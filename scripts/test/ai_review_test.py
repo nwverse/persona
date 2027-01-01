@@ -897,13 +897,78 @@ class EndToEndDriverFlowTests(unittest.TestCase):
         self.assertEqual(ai_review.select_agent(4, "byok", ""), ("byok", True))
         self.assertEqual(ai_review.select_agent(5, "", "ds"), ("ds", False))
 
-    def test_missing_secrets_exits_zero_gracefully(self):
+    def test_missing_secrets_fails_closed_by_default_and_skips_when_allowed(self):
         with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/repo", "PR_NUMBER": "12"}, clear=True):
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
                 rc = ai_review.main([])
-            self.assertEqual(rc, 0)
-            self.assertIn("Skipping MA Review", buf.getvalue())
+            self.assertEqual(rc, 1)
+            self.assertIn("MA Review unavailable", err_buf.getvalue())
+
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc_soft = ai_review.main(["--allow-unconfigured"])
+            self.assertEqual(rc_soft, 0)
+            self.assertIn("Skipping MA Review", out_buf.getvalue())
+
+    def test_recheck_aborts_publish_when_pr_becomes_draft_or_gains_skip_label(self):
+        agent_json = json.dumps(
+            {
+                "summary": "Review done before PR became draft.",
+                "findings": [
+                    {
+                        "fingerprint": "server/app.py|p1|late",
+                        "title": "[P1] Late finding",
+                        "body": "Should not publish once draft or ma-skip.",
+                        "severity": "P1",
+                        "code_location": {"path": "server/app.py", "start_line": 12, "end_line": 12},
+                    }
+                ],
+                "overall_correctness": "patch is incorrect",
+            }
+        )
+        for latest in (make_pr(draft=True), make_pr(labels=["ma-skip"])):
+            gh = FakeGitHubClient(pr=make_pr(), latest_pr=latest)
+            ark = FakeArkClient(agent_json)
+            res = ai_review.run_review(
+                make_config(),
+                gh_factory=lambda *a, **kw: gh,
+                ark_factory=lambda *a, **kw: ark,
+            )
+            self.assertEqual(res["status"], "skipped")
+            self.assertEqual(gh.created_comments, [])
+            self.assertEqual(gh.created_reviews, [])
+            self.assertEqual(gh.updated_checks[-1][1]["conclusion"], "skipped")
+            self.assertEqual(ark.archived_sessions, ["sesn-fake-1"])
+
+    def test_out_of_diff_p2_findings_are_not_republished_in_summary(self):
+        agent_json = json.dumps(
+            {
+                "summary": "Clean diff with one hallucinated out-of-diff P2.",
+                "findings": [
+                    {
+                        "fingerprint": "server/app.py|p2|ood",
+                        "title": "[P2] Hallucinated line 99",
+                        "body": "Pre-existing code outside diff.",
+                        "severity": "P2",
+                        "code_location": {"path": "server/app.py", "start_line": 99, "end_line": 99},
+                    }
+                ],
+                "overall_correctness": "patch is correct",
+            }
+        )
+        gh = FakeGitHubClient(pr=make_pr())
+        ark = FakeArkClient(agent_json)
+        outcome = ai_review.run_review(
+            make_config(),
+            gh_factory=lambda *a, **kw: gh,
+            ark_factory=lambda *a, **kw: ark,
+        )
+        self.assertEqual(outcome["conclusion"], "success")
+        self.assertEqual(outcome["findings_total"], 0)
+        self.assertEqual(outcome["out_of_diff"], 0)
+        self.assertEqual(outcome["discarded_unanchored"], 1)
+        self.assertNotIn("Hallucinated line 99", gh.created_comments[0][1])
 
     def test_error_and_logs_redact_secrets(self):
         gh = FakeGitHubClient(pr=make_pr())
@@ -1243,6 +1308,9 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'ai-review')", job["if"])
         self.assertIn("github.event.pull_request.draft != true", job["if"])
         self.assertIn("!contains(github.event.pull_request.labels.*.name, 'ma-skip')", job["if"])
+        self.assertIn("vars.PERSONASIDE_BOT_APP_ID != ''", job["if"])
+        self.assertIn("vars.MA_REVIEW_ARK_BASE_URL != ''", job["if"])
+        self.assertIn("vars.MA_REVIEW_ENVIRONMENT_ID != ''", job["if"])
         # Concurrency must be job-level so skipped unrelated label events never cancel an active review.
         self.assertNotIn("concurrency", wf)
         self.assertIn("concurrency", job)

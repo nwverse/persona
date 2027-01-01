@@ -1852,15 +1852,22 @@ def check_pr_eligibility(pr: dict[str, Any], *, skip_label: str) -> None:
         )
 
 
-def verify_head_unchanged(gh: GitHubAppClient, pr_number: int, expected_head_sha: str) -> None:
+def verify_head_unchanged(
+    gh: GitHubAppClient,
+    pr_number: int,
+    expected_head_sha: str,
+    *,
+    skip_label: str = DEFAULT_SKIP_LABEL,
+) -> None:
     latest_pr = gh.get_pull_request(pr_number)
-    if latest_pr.get("state") != "open":
-        raise ReviewSkipped(f"PR #{pr_number} closed before publishing review")
+    check_pr_eligibility(latest_pr, skip_label=skip_label)
     current_head = str(((latest_pr.get("head") or {}).get("sha")) or "")
     if current_head != expected_head_sha:
         raise ReviewSkipped(
             f"PR #{pr_number} head moved from {expected_head_sha[:12]} to {current_head[:12]}; "
-            "dropping stale review result"
+            "dropping stale review result",
+            check_conclusion="cancelled",
+            check_title="Superseded by newer commit",
         )
 
 
@@ -1892,10 +1899,11 @@ def publish_review_outputs(
     check_run_id: int | None,
     review: NormalizedReview,
     diff_text: str,
+    skip_label: str = DEFAULT_SKIP_LABEL,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Publish Check Run completion, single Summary comment, deduplicated inline review, and thread resolutions."""
-    verify_head_unchanged(gh, pr_number, head_sha)
+    verify_head_unchanged(gh, pr_number, head_sha, skip_label=skip_label)
 
     added_lines, hunk_right_lines = parse_unified_diff_lines(diff_text)
     threads = gh.list_review_threads(pr_number)
@@ -1952,14 +1960,9 @@ def publish_review_outputs(
     else:
         conclusion = decide_check_conclusion(effective_review)
 
-    # Only non-blocking unanchored notes that fit within the PR's remaining non-blocking budget are
-    # surfaced as informational fallback in Summary; discarded out-of-diff P0/P1 findings never block.
-    eligible_nb_fps = {f.fp_hash for f in effective_review.findings if f.priority not in (0, 1)}
-    remaining_nb_summary = max(0, DEFAULT_MAX_NON_BLOCKING_PER_PR - len(published_nb_fps | eligible_nb_fps))
-    summary_extra_notes = [
-        *overflow_findings,
-        *[f for f in discarded_unanchored if f.priority not in (0, 1)][:remaining_nb_summary],
-    ]
+    # Keep only eligible anchored findings that overflowed max_inline in Summary fallback; never
+    # republish discarded out-of-diff findings (REVIEW.md:29 changed-head-only scope).
+    summary_extra_notes = list(overflow_findings)
 
     resolved_count = 0
     # Do not auto-resolve prior open threads when the review itself was inconclusive due to
@@ -2224,6 +2227,7 @@ def run_review(
             check_run_id=check_run_id,
             review=normalized,
             diff_text=diff_text,
+            skip_label=config.skip_label,
             dry_run=config.dry_run,
         )
         log(f"Published MA Review for PR #{config.pr_number}: {json.dumps(outcome)}")
@@ -2237,11 +2241,11 @@ def run_review(
                     {
                         "status": "completed",
                         "completed_at": utc_now_iso(),
-                        "conclusion": "cancelled",
-                        "output": {"title": "Superseded by newer commit", "summary": skipped.reason},
+                        "conclusion": skipped.check_conclusion or "cancelled",
+                        "output": {"title": skipped.check_title or "Review skipped", "summary": skipped.reason},
                     },
                 )
-            except Exception:  # noqa: BLE001 - best-effort check update on stale head
+            except Exception:  # noqa: BLE001 - best-effort check update on stale/ineligible PR
                 pass
         return {"status": "skipped", "reason": skipped.reason}
     except Exception as err:
@@ -2275,12 +2279,23 @@ def run_review(
 
 
 def load_config_from_env(argv: list[str] | None = None) -> ReviewConfig | None:
-    """Parse CLI args and environment variables. Returns None when required secrets are absent (graceful skip)."""
+    """Parse CLI args and environment variables.
+
+    Fail closed (raise ReviewError) when required App/Ark/agent configuration is missing so an
+    unavailable reviewer can never report a green Actions job or count as approval (REVIEW.md:14-15).
+    An unconfigured fork repository avoids running the job via the workflow `if:` vars gate; callers
+    that explicitly opt into soft-skip may pass `--allow-unconfigured`.
+    """
     parser = argparse.ArgumentParser(description="Run CI-triggered read-only Ark MA PR review.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="owner/repo")
     parser.add_argument("--pr", type=int, default=0, help="Pull request number")
     parser.add_argument("--bundle-mode", choices=("auto", "always", "never"), default="auto")
     parser.add_argument("--dry-run", action="store_true", help="Do not write Check Runs or PR comments")
+    parser.add_argument(
+        "--allow-unconfigured",
+        action="store_true",
+        help="Return None (exit 0) instead of failing when required secrets/vars are unset",
+    )
     args = parser.parse_args(argv)
 
     repo = args.repo.strip()
@@ -2311,8 +2326,10 @@ def load_config_from_env(argv: list[str] | None = None) -> ReviewConfig | None:
     if not agent_byok and not agent_deepseek:
         missing.append("MA_REVIEW_AGENT_BYOK|MA_REVIEW_AGENT_DEEPSEEK")
     if missing:
-        log(f"Skipping MA Review: missing required configuration ({', '.join(missing)})")
-        return None
+        if args.allow_unconfigured:
+            log(f"Skipping MA Review: missing required configuration ({', '.join(missing)})")
+            return None
+        raise ReviewError(f"MA Review unavailable: missing required configuration ({', '.join(missing)})")
 
     return ReviewConfig(
         repo=repo,

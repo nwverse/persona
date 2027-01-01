@@ -32,6 +32,9 @@ jobs:
         github.event_name == 'pull_request_target'
         && github.event.pull_request.draft != true
         && !contains(github.event.pull_request.labels.*.name, 'ma-skip')
+        && vars.PERSONASIDE_BOT_APP_ID != ''
+        && vars.MA_REVIEW_ARK_BASE_URL != ''
+        && vars.MA_REVIEW_ENVIRONMENT_ID != ''
         && (
           (github.event.action != 'labeled' && github.event.action != 'unlabeled')
           || (github.event.action == 'labeled' && github.event.label.name == 'ai-review')
@@ -63,6 +66,7 @@ jobs:
       - name: Run read-only MA PR review
         shell: bash
         env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
           PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
