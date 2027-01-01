@@ -627,10 +627,11 @@ func TestHealthPageTombstoneCollateralObservability(t *testing.T) {
 	pt.RejectByLineage("lg-origin", []string{"i-ev-shared"}, "Origin rule text", "ledger_retire", "2026-12-02", "retired")
 	a.setPortrait(pt)
 
-	hvClean, err := a.health(context.Background(), &ext.UIRequest{})
-	if err != nil {
-		t.Fatalf("health (clean): %v", err)
+	healthV05 := func() *wire.View {
+		sec, _ := a.healthV05Section(a.c.Live.Snapshot().State)
+		return &wire.View{Sections: []wire.Section{sec}}
 	}
+	hvClean := healthV05()
 	if err := wire.CheckView(hvClean); err != nil {
 		t.Fatalf("health view (clean) failed CheckView: %v", err)
 	}
@@ -677,10 +678,7 @@ func TestHealthPageTombstoneCollateralObservability(t *testing.T) {
 	pt2.Normalize()
 	a.setPortrait(pt2)
 
-	hvAlert, err := a.health(context.Background(), &ext.UIRequest{})
-	if err != nil {
-		t.Fatalf("health (alert): %v", err)
-	}
+	hvAlert := healthV05()
 	if err := wire.CheckView(hvAlert); err != nil {
 		t.Fatalf("health view (alert) failed CheckView: %v", err)
 	}

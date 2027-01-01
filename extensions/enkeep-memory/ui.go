@@ -891,6 +891,16 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 	if snap := c.Live.Snapshot(); snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
 		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
 	}
+	if ls := a.ledgerSnapshot(); ls != nil && ls.MappedRefused > 0 {
+		sub := t.f("最近一次总账映射有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "%d ledger-mapping batches were refused and will be retried in the next weekly run.", ls.MappedRefused)
+		if ls.MappedAt != "" {
+			sub = t.f("最近一次总账映射（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "The latest ledger mapping (%s) had %d refused batches; they will be retried in the next weekly run.", ls.MappedAt, ls.MappedRefused)
+		}
+		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{{
+			Type: wire.ComponentRow, Title: t.s("总账映射拒答", "Ledger mapping refused"), Subtitle: sub,
+			Badge: &wire.Badge{Text: t.f("拒答 %d 批", "%d batches refused", ls.MappedRefused), Tone: wire.ToneCaution},
+		}}})
+	}
 	return v, nil
 }
 
