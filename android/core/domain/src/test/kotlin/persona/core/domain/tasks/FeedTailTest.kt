@@ -1384,6 +1384,134 @@ class FeedTailTest {
         readGate = null
         pushGate.complete(Unit)
         assertEquals(listOf(lockedFwd, activeDispatch), store.feedTimelineEntries.value["c"])
+
+        // 3. After reprojection completes cleanly to movable verdicts, a delayed pre-change live push carrying
+        // a stale locked active_task_card verdict must ALSO trigger a whole-feed reprojection so the stale lock
+        // does not persist indefinitely.
+        serverMeta = listOf(movableFwd, settledDispatch)
+        connection.events.emit(TodosEvent())
+        assertEquals(listOf(movableFwd, settledDispatch), store.feedTimelineEntries.value["c"])
+        val askedBeforeLockedPush = askedSince.size
+        connection.events.emit(
+            AssistantFeedEvent(
+                conversation = "c",
+                item = dispatchItem,
+                manager = "assistant",
+                timelineEntries = listOf(activeDispatch),
+            ),
+        )
+        assertEquals(listOf<String?>(null), askedSince.drop(askedBeforeLockedPush))
+        assertEquals(listOf(movableFwd, settledDispatch), store.feedTimelineEntries.value["c"])
+    }
+
+    /**
+     * On tail-supported managers, a whole feed read only fetches the tail and pending pages; any retained
+     * todo-dependent timeline verdict from an older page not covered by that tail read must be evicted and its
+     * earlier range re-read so older receipts also converge after a `TodosEvent`.
+     */
+    @Test fun tailWholeReprojectionEvictsAndReprojectsOlderRetainedTodoDependentVerdicts() = runBlocking {
+        val oldItem = FeedItem(
+            id = "r-old-fwd",
+            conversation = "c",
+            at = now.minusSeconds(3 * 86_400L).toString(),
+            kind = "routed",
+            ref = "todo-old",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("inbox_item", "inbox-old")
+                put("todo_forward_status", "forwarded")
+                put("text", "Inbox auto-forward (forwarded): older history")
+            },
+        )
+        val recentItem = FeedItem(
+            id = "r-recent-sup",
+            conversation = "c",
+            at = now.minusSeconds(30).toString(),
+            kind = "routed",
+            ref = "todo-recent",
+            body = buildJsonObject {
+                put("from", "assistant")
+                put("text", "Recent supervision update")
+            },
+        )
+        val oldMovable = TimelineEntryMeta(
+            id = TimelineEntryID("feed:r-old-fwd"),
+            classId = TimelineEntryClass.InboxAutoForward,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("r-old-fwd")),
+        )
+        val oldLocked = oldMovable.copy(
+            eligibility = TimelineEligibility.LockedOutside,
+            lockReason = TimelineLockReason.OwnerContent,
+        )
+        val recentSup = TimelineEntryMeta(
+            id = TimelineEntryID("feed:r-recent-sup"),
+            classId = TimelineEntryClass.Supervision,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("r-recent-sup")),
+        )
+
+        var oldServerMeta = oldMovable
+        var earlierGate: CompletableDeferred<Unit>? = null
+        val tailCalls = mutableListOf<String?>()
+        val rangeCalls = mutableListOf<String?>()
+        val hub = object : TasksApi by Hub(emptyList()) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override val owner = "assistant"
+                override suspend fun tail(cursor: String?): FeedTail {
+                    tailCalls += cursor
+                    return FeedTail(
+                        page = FeedResponse(
+                            items = listOf(recentItem),
+                            timelineEntries = listOf(recentSup),
+                            watermark = now.toString(),
+                        ),
+                        oldest = recentItem.at,
+                    )
+                }
+                override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                    rangeCalls += since
+                    if (since == null) {
+                        earlierGate?.await()
+                        return FeedResponse(
+                            items = listOf(oldItem, recentItem),
+                            timelineEntries = listOf(oldServerMeta, recentSup),
+                            watermark = now.toString(),
+                        )
+                    }
+                    return FeedResponse(
+                        items = listOf(recentItem),
+                        timelineEntries = listOf(recentSup),
+                        watermark = now.toString(),
+                    )
+                }
+            }
+        }
+        val store = store(hub)
+        store.open()
+        store.loadEarlierFeed("c", null)
+        assertEquals(
+            setOf("r-old-fwd", "r-recent-sup"),
+            store.feedTimelineEntries.value["c"].orEmpty().mapNotNull { it.anchor.itemId?.raw }.toSet(),
+        )
+
+        // Todo changes on another device: server now locks r-old-fwd outside.
+        // Hold the earlier-range re-read so we verify the stale older verdict is evicted after the tail pass
+        // (not left stale while awaiting the older range), and then converges to oldLocked once the earlier pass lands.
+        oldServerMeta = oldLocked
+        val gate = CompletableDeferred<Unit>()
+        earlierGate = gate
+        connection.events.emit(TodosEvent())
+
+        val afterTailBeforeEarlier = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(null, afterTailBeforeEarlier["r-old-fwd"])
+        assertEquals(recentSup, afterTailBeforeEarlier["r-recent-sup"])
+
+        earlierGate = null
+        gate.complete(Unit)
+        val afterEarlier = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(oldLocked, afterEarlier["r-old-fwd"])
+        assertEquals(recentSup, afterEarlier["r-recent-sup"])
     }
 
     private companion object {

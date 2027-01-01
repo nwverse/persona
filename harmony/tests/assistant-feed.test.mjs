@@ -925,6 +925,116 @@ test('locked and active_task_card verdicts still retrigger head reprojection on 
       ['feed:r-dispatch-cycle', 'active_task_card', 'locked_outside', 'pending']
     ]
   );
+
+  // 3. After reprojection reconciles back to movable verdicts, a delayed pre-change live push carrying a stale
+  // locked active_task_card verdict must also request a head reread so it converges back to authoritative movable.
+  serverMeta = [movableFwd, settledDispatch];
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  await feed.refresh(true);
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.eligibility, 'movable');
+
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({
+      type: 'assistant_feed',
+      conversation: conversationId,
+      manager: managerId,
+      item: dispatchItem,
+      timeline_entries: [activeDispatch]
+    }));
+  }
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.class_id, 'active_task_card');
+  const callsBeforeLockedPushReproject = f.repository.calls.length;
+  await feed.refresh(true);
+  const lockedPushCall = f.repository.calls.slice(callsBeforeLockedPushReproject).find(c => c.path.includes('/feed'));
+  assert.ok(lockedPushCall && !new URL(lockedPushCall.path, 'https://test.invalid').searchParams.has('since'), lockedPushCall?.path);
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.class_id, 'settled_dispatch');
+  assert.equal(feed.timelineEntries.find(e => e.id === 'feed:r-dispatch-cycle')?.eligibility, 'movable');
+});
+
+test('tail head reprojection evicts uncovered older todo-dependent timeline verdicts until their older page is re-read', async t => {
+  const recentSupItem = feedItem('r-recent-sup', 'routed', {
+    at: '2026-11-11T10:05:00.000Z',
+    body: { from: 'assistant', text: 'Recent supervision' }
+  });
+  const olderFwdItem = feedItem('r-older-fwd', 'routed', {
+    at: '2026-11-08T10:00:00.000Z',
+    ref: 'todo-older',
+    body: {
+      from: 'assistant',
+      inbox_item: 'inbox-older',
+      todo_forward_status: 'forwarded',
+      text: 'Inbox auto-forward (forwarded): older history'
+    }
+  });
+  const recentSupMeta = {
+    id: 'feed:r-recent-sup',
+    class_id: 'supervision',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-recent-sup' }
+  };
+  const olderMovableMeta = {
+    id: 'feed:r-older-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'movable',
+    anchor: { source_kind: 'feed', item_id: 'r-older-fwd' }
+  };
+  const olderLockedMeta = {
+    id: 'feed:r-older-fwd',
+    class_id: 'inbox_auto_forward',
+    eligibility: 'locked_outside',
+    lock_reason: 'owner_content',
+    anchor: { source_kind: 'feed', item_id: 'r-older-fwd' }
+  };
+
+  let olderMeta = olderMovableMeta;
+  const f = fixture(async (call) => {
+    if (call.path.includes('/feed')) {
+      const url = new URL(call.path, 'https://test.invalid');
+      if (url.searchParams.has('older_cursor')) {
+        return feedPage([olderFwdItem], {}, { older_cursor: '', timeline_entries: [olderMeta] });
+      }
+      if (url.searchParams.has('tail')) {
+        return feedPage([recentSupItem], {}, {
+          watermark: '2026-11-11T10:06:00.000Z',
+          older_cursor: 'page-older',
+          pending_items: [],
+          timeline_entries: [recentSupMeta]
+        });
+      }
+      return feedPage([], {}, { timeline_entries: [] });
+    }
+    if (call.path.startsWith('/api/v1/todos')) return { todos: [] };
+    return {};
+  }, {
+    features: ['assistant_timeline_v1'],
+    managers: [{ id: managerId, online: true, feed_tail: true, assistant_timeline_v1: true }]
+  });
+
+  const feed = new AssistantFeedModel();
+  t.after(() => feed.close());
+  await feed.open(f.model, f.row);
+  await feed.loadMore();
+  assert.deepEqual(
+    feed.timelineEntries.map(e => [e.id, e.eligibility]).sort(),
+    [['feed:r-older-fwd', 'movable'], ['feed:r-recent-sup', 'movable']]
+  );
+
+  // Todo changes: tail head reprojection does not return r-older-fwd, so its stale verdict must be evicted
+  // rather than remaining cached until loadMore fetches the fresh authoritative verdict.
+  olderMeta = olderLockedMeta;
+  for (const handler of f.state.handlers) {
+    handler(JSON.stringify({ type: 'todos', manager: managerId }));
+  }
+  await feed.refresh(true);
+  assert.deepEqual(feed.timelineEntries.map(e => e.id), ['feed:r-recent-sup']);
+
+  // Loading the older page restores the fresh authoritative owner_content lock.
+  await feed.loadMore();
+  const reconciledOlder = feed.timelineEntries.find(e => e.id === 'feed:r-older-fwd');
+  assert.equal(reconciledOlder?.eligibility, 'locked_outside');
+  assert.equal(reconciledOlder?.lock_reason, 'owner_content');
 });
 
 async function waitFor(predicate, timeoutMs = 2000) {

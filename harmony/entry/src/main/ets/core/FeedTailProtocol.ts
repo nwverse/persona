@@ -549,6 +549,41 @@ export function pruneFeedTimelineEntries(
   return filtered.length === entries.length ? entries.slice() : filtered;
 }
 
+/** Collects anchored `item_id` strings from a batch of feed `timeline_entries` into `target`. */
+export function collectTimelineEntryItemIds(
+  entries: readonly Record<string, Object>[],
+  target: Set<string>
+): void {
+  for (let i = 0; i < entries.length; i++) {
+    const anchor = asRecord(entries[i]['anchor']);
+    const itemId = anchor ? asString(anchor['item_id']) : '';
+    if (itemId) target.add(itemId);
+  }
+}
+
+/**
+ * Removes stale todo-dependent feed `timeline_entries` whose anchor `item_id` was not covered by a fresh
+ * head/tail reprojection, keeping all other entries intact so older uncovered entries fail closed until re-read.
+ */
+export function evictUncoveredTodoDependentFeedTimelineEntries(
+  entries: readonly Record<string, Object>[],
+  coveredItemIds: ReadonlySet<string>
+): { readonly entries: Record<string, Object>[]; readonly evicted: boolean } {
+  if (!entries.length) return { entries: entries.slice(), evicted: false };
+  let evicted = false;
+  const kept = entries.filter((entry: Record<string, Object>): boolean => {
+    if (!isTodoDependentFeedTimelineEntry(entry)) return true;
+    const anchor = asRecord(entry['anchor']);
+    const itemId = anchor ? asString(anchor['item_id']) : '';
+    if (!itemId || !coveredItemIds.has(itemId)) {
+      evicted = true;
+      return false;
+    }
+    return true;
+  });
+  return { entries: evicted ? kept : entries.slice(), evicted };
+}
+
 /** Merge incoming feed `timeline_entries`, preserving intra-batch conflicts so callers fail closed. */
 export function mergeFeedTimelineEntries(
   existing: readonly Record<string, Object>[],
