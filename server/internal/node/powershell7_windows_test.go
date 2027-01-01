@@ -181,7 +181,7 @@ func TestWindowsHerdrRestorePowerShellUsesNativeScript(t *testing.T) {
 	}
 	withWindowsRestore(t, "bash.exe")
 	n, _ := testNode(t)
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, startID); ok {
+	if _, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, startID); ok {
 		t.Fatal("Windows Bash restore was registered")
 	}
 }

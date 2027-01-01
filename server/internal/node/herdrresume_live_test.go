@@ -67,8 +67,8 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		out, _ := exec.Command(herdrBin, append([]string{"--session", session}, args...)...).CombinedOutput()
 		return strings.TrimSpace(string(out))
 	}
-	launchHerdr, findHerdr = launchHerdrServer, herdrBinary // the package's tests stub both out
-	herdrPaneShell = userShell                              // TestMain pins it to zsh: the panes run the user's own shell
+	termherdr.LaunchProcess, termherdr.Find = termherdr.LaunchServer, herdrBinary // the package's tests stub both out
+	termherdr.PaneShell = termherdr.UserShell                                     // TestMain pins it to zsh: the panes run the user's own shell
 	herdr.ReportSeq = func() int64 { return time.Now().UnixNano() }
 	ctx := context.Background()
 	c := herdr.New()
@@ -91,19 +91,19 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 
 	type agent struct {
 		name, pane, id, profile string
-		spec                    claudeLaunch
+		spec                    termherdr.Launch
 		start                   herdrLiveClaudeProc // its first claude, as started
 	}
 	var agents []*agent
 	if len(launchers) > 0 {
 		profile := cmp.Or(configDir, filepath.Join(home, ".claude"))
 		for _, l := range launchers {
-			agents = append(agents, &agent{name: l, spec: claudeLaunch{Launcher: l}, profile: profile})
+			agents = append(agents, &agent{name: l, spec: termherdr.Launch{Launcher: l}, profile: profile})
 		}
 	} else {
 		agents = []*agent{
-			{name: "settings", spec: claudeLaunch{Launcher: "claude", Settings: settings}, profile: configDir},
-			{name: "config-dir", spec: claudeLaunch{Launcher: "claude"}, profile: configDir},
+			{name: "settings", spec: termherdr.Launch{Launcher: "claude", Settings: settings}, profile: configDir},
+			{name: "config-dir", spec: termherdr.Launch{Launcher: "claude"}, profile: configDir},
 		}
 		n.claudeStartDir.Store(&configDir) // claude_start_dir: the node's, for every Claude it starts with the launcher "claude"
 	}
@@ -119,7 +119,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	n.panes = boundPanes(nil)
 	for _, a := range agents {
 		a.id = newUUID()
-		line := n.agentCommand(classic.WithHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
+		line := n.agentCommand(classic.WithHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, termherdr.PaneShell())
 		t.Logf("LIVE start %s in %s: %s", a.name, a.pane, line)
 		if err := c.PaneRun(ctx, a.pane, line); err != nil {
 			t.Fatal(err)

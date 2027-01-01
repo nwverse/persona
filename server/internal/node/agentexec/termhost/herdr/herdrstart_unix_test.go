@@ -1,6 +1,6 @@
-//go:build !windows && (!node_shard || node_host)
+//go:build !windows
 
-package node
+package herdr
 
 import (
 	"context"
@@ -8,8 +8,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // The systemd/ops white-box tests (LauncherOps injection, unit-state parsing,
@@ -34,8 +32,8 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			}
 		})
 
-		prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdr.ReadyWait
-		launchHerdr = func(ctx context.Context, bin, s string) (<-chan error, error) {
+		prevLaunch, prevFind, prevWait := LaunchProcess, Find, ReadyWait
+		LaunchProcess = func(ctx context.Context, bin, s string) (<-chan error, error) {
 			starts.Add(1)
 			select {
 			case startEntered <- struct{}{}:
@@ -45,9 +43,9 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			serveSocket(t, s) // the managed unit binds only after the start call returns
 			return nil, nil
 		}
-		findHerdr = func(context.Context, string) string { return "/opt/test/bin/herdr" }
-		herdr.ReadyWait = 5 * time.Second
-		t.Cleanup(func() { launchHerdr, findHerdr, herdr.ReadyWait = prevLaunch, prevFind, prevWait })
+		Find = func(context.Context, string) string { return "/opt/test/bin/herdr" }
+		ReadyWait = 5 * time.Second
+		t.Cleanup(func() { LaunchProcess, Find, ReadyWait = prevLaunch, prevFind, prevWait })
 
 		const callers = 8
 		errs := make([]error, callers)
@@ -56,7 +54,7 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = n.ensureHerdr(context.Background(), "concurrent-test")
+				errs[i] = n.Ensure(context.Background(), n.hosts, "concurrent-test")
 			}()
 		}
 
@@ -76,10 +74,10 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 		if got := starts.Load(); got != 1 {
 			t.Fatalf("start called %d times, want 1", got)
 		}
-		if !herdrAlive(context.Background(), sock) {
+		if !Alive(context.Background(), sock) {
 			t.Fatal("herdr socket not alive after managed systemd start")
 		}
-		if got := n.hstart.StartedSocket(); got != sock {
+		if got := n.starter.StartedSocket(); got != sock {
 			t.Fatalf("started socket = %q, want %q", got, sock)
 		}
 	})
@@ -90,10 +88,10 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 		var starts atomic.Int32
 		probed := make(chan struct{}, 1)
 
-		prevLaunch, prevFind, prevWait := launchHerdr, findHerdr, herdr.ReadyWait
+		prevLaunch, prevFind, prevWait := LaunchProcess, Find, ReadyWait
 		// The core launcher probed an activating unit and returned handled with
 		// no child exit channel; the node still waits for the socket.
-		launchHerdr = func(context.Context, string, string) (<-chan error, error) {
+		LaunchProcess = func(context.Context, string, string) (<-chan error, error) {
 			starts.Add(1)
 			select {
 			case probed <- struct{}{}:
@@ -101,9 +99,9 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			}
 			return nil, nil
 		}
-		findHerdr = func(context.Context, string) string { return "/opt/test/bin/herdr" }
-		herdr.ReadyWait = 5 * time.Second
-		t.Cleanup(func() { launchHerdr, findHerdr, herdr.ReadyWait = prevLaunch, prevFind, prevWait })
+		Find = func(context.Context, string) string { return "/opt/test/bin/herdr" }
+		ReadyWait = 5 * time.Second
+		t.Cleanup(func() { LaunchProcess, Find, ReadyWait = prevLaunch, prevFind, prevWait })
 
 		const callers = 8
 		errs := make([]error, callers)
@@ -112,7 +110,7 @@ func TestEnsureHerdrConcurrentCallersWithManagedSystemdUnit(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = n.ensureHerdr(context.Background(), "activating-test")
+				errs[i] = n.Ensure(context.Background(), n.hosts, "activating-test")
 			}()
 		}
 

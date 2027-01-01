@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 )
 
@@ -87,7 +88,7 @@ func TestHerdrAgentReachesClaudeInRealShells(t *testing.T) {
 						if l.startDir != "" {
 							n.claudeStartDir.Store(&l.startDir)
 						}
-						spec := claudeLaunch{Launcher: l.launcher}
+						spec := termherdr.Launch{Launcher: l.launcher}
 						line := classic.WithHerdrAgent(classic.TypedHerdrAgent(&herdrHost{}, "claude", bin), n.claudeCommandLine(spec, "--session-id "+startID, shellQuote))
 						args := []string{"--session-id", startID}
 						if resume {
