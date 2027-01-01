@@ -33,10 +33,6 @@ type fullPoolCaller struct {
 func newFullPoolCaller(t *testing.T) *fullPoolCaller {
 	t.Helper()
 	c := &fullPoolCaller{pages: make(map[string]json.RawMessage), laterDelay: 3 * time.Millisecond}
-	standing := make([]string, poolStandingCount)
-	for i := range standing {
-		standing[i] = fmt.Sprintf("standing-%02d", i)
-	}
 	for start := 0; start < poolEntries; start += poolPageEntries {
 		end := min(start+poolPageEntries, poolEntries)
 		page := wire.MemoryEntriesResult{Tagged: true, StandingFirst: true, HasMore: end < poolEntries}

@@ -124,7 +124,13 @@ func (l *lkgTestLog) waitFor(t *testing.T, text string) {
 				return
 			}
 		case <-timer.C:
-			t.Fatalf("timed out waiting for log containing %q", text)
+			l.mu.Lock()
+			lines := append([]string(nil), l.lines...)
+			l.mu.Unlock()
+			if len(lines) > 12 {
+				lines = lines[len(lines)-12:]
+			}
+			t.Fatalf("timed out waiting for log containing %q; recent logs: %v", text, lines)
 		}
 	}
 }

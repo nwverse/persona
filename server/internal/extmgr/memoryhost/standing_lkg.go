@@ -46,8 +46,13 @@ func (e *memoryReadError) Unwrap() error { return e.cause }
 type standingLKGCache struct {
 	mu         sync.Mutex
 	sources    map[memorySourceKey]*standingLKGSource
-	refreshing map[memorySourceKey]context.CancelFunc
+	refreshing map[memorySourceKey]*standingRefreshCall
 	refreshWG  sync.WaitGroup
+	closed     bool
+}
+
+type standingRefreshCall struct {
+	cancel context.CancelFunc
 }
 
 type standingLKGSource struct {
@@ -85,10 +90,20 @@ func (c *standingLKGCache) begin(key memorySourceKey, procGen, settingsEpoch, or
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	src := c.sourceLocked(key)
-	if src.procGen != procGen || src.settingsEpoch != settingsEpoch {
+	if src.settingsEpoch != settingsEpoch {
 		src.procGen, src.settingsEpoch = procGen, settingsEpoch
 		src.newestOrder, src.publishOrder = 0, 0
 		src.snapshot = nil
+	} else if src.procGen != procGen {
+		if src.procGen == 0 && procGen > 0 {
+			// The same runtime completed its initial startup transition. Keep
+			// the preheated snapshot and promote its generation.
+			src.procGen = procGen
+		} else {
+			src.procGen = procGen
+			src.newestOrder, src.publishOrder = 0, 0
+			src.snapshot = nil
+		}
 	}
 	if order > src.newestOrder {
 		src.newestOrder = order
@@ -98,70 +113,168 @@ func (c *standingLKGCache) begin(key memorySourceKey, procGen, settingsEpoch, or
 
 // beginRefresh starts the single background completion for one source. The
 // caller owns cancel and must cancel it if ok is false.
-func (c *standingLKGCache) beginRefresh(key memorySourceKey, procGen, settingsEpoch uint64, cancel context.CancelFunc) (token, published uint64, ok bool) {
+func (c *standingLKGCache) beginRefresh(key memorySourceKey, startGen, settingsEpoch uint64, cancel context.CancelFunc) (token, published uint64, call *standingRefreshCall, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return 0, 0, nil, false
+	}
 	src := c.sourceLocked(key)
-	if src.procGen != procGen || src.settingsEpoch != settingsEpoch {
-		src.procGen, src.settingsEpoch = procGen, settingsEpoch
+	if src.settingsEpoch != settingsEpoch {
+		src.procGen, src.settingsEpoch = startGen, settingsEpoch
+		src.newestOrder, src.publishOrder = 0, 0
+		src.snapshot = nil
+	} else if startGen > 0 && src.procGen != startGen {
+		src.procGen = startGen
 		src.newestOrder, src.publishOrder = 0, 0
 		src.snapshot = nil
 	}
 	if c.refreshing == nil {
-		c.refreshing = map[memorySourceKey]context.CancelFunc{}
+		c.refreshing = map[memorySourceKey]*standingRefreshCall{}
 	}
 	if _, running := c.refreshing[key]; running {
-		return 0, 0, false
+		return 0, 0, nil, false
 	}
-	c.refreshing[key] = cancel
+	call = &standingRefreshCall{cancel: cancel}
+	c.refreshing[key] = call
 	c.refreshWG.Add(1)
-	return src.changeGen, src.publishOrder, true
+	return src.changeGen, src.publishOrder, call, true
 }
 
-func (c *standingLKGCache) endRefresh(key memorySourceKey) {
+func (c *standingLKGCache) endRefresh(key memorySourceKey, call *standingRefreshCall) {
 	c.mu.Lock()
-	delete(c.refreshing, key)
+	if c.refreshing[key] == call {
+		delete(c.refreshing, key)
+	}
 	c.mu.Unlock()
 	c.refreshWG.Done()
 }
 
-func (c *standingLKGCache) waitIdle() { c.refreshWG.Wait() }
-
-func (c *standingLKGCache) readiness(extensionID string, now time.Time) (ready bool, entries int, age time.Duration, refreshing bool) {
+func (c *standingLKGCache) isRefreshing(keys []memorySourceKey) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, src := range c.sources {
-		if key.extension != extensionID {
-			continue
+	for _, key := range keys {
+		if c.refreshing[key] != nil {
+			return true
 		}
+	}
+	return false
+}
+
+func (c *standingLKGCache) close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	for key, call := range c.refreshing {
+		call.cancel()
+		delete(c.refreshing, key)
+	}
+	for _, src := range c.sources {
+		src.changeGen++
+		src.snapshot = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *standingLKGCache) waitIdle() { c.refreshWG.Wait() }
+
+func (t *Tracker) bindLifetime(ctx context.Context) {
+	if t == nil || ctx == nil {
+		return
+	}
+	t.lifetimeOnce.Do(func() { context.AfterFunc(ctx, t.Close) })
+}
+
+// Close cancels detached refreshes and drops all snapshots at manager shutdown.
+func (t *Tracker) Close() { t.lkg.close() }
+
+// WaitIdle joins detached refreshes after cancellation or shutdown.
+func (t *Tracker) WaitIdle() { t.lkg.waitIdle() }
+
+func (ps *Sources) lifetimeContext() context.Context {
+	if ps.parentCtx == nil {
+		return context.Background()
+	}
+	return ps.parentCtx
+}
+
+func (ps *Sources) purgeRevisionValue() uint64 {
+	if ps.purgeRevision != nil {
+		return ps.purgeRevision()
+	}
+	return memorypurge.Revision()
+}
+
+func (c *standingLKGCache) readiness(keys []memorySourceKey, gen, epoch uint64, now time.Time) (ready bool, entries int, age time.Duration, refreshing bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(keys) == 0 || gen == 0 {
+		return false, 0, 0, c.isRefreshingLocked(keys)
+	}
+	ready = true
+	for _, key := range keys {
 		if c.refreshing[key] != nil {
 			refreshing = true
 		}
+		src := c.sources[key]
+		if src == nil || src.procGen != gen || src.settingsEpoch != epoch {
+			ready = false
+			continue
+		}
 		if src.snapshot == nil {
+			ready = false
 			continue
 		}
 		snap := src.snapshot
 		snapAge := now.Sub(snap.storedAt)
 		if snapAge < 0 || snapAge > standingLKGMaxAge {
 			src.snapshot = nil
+			src.changeGen++
+			if call := c.refreshing[key]; call != nil {
+				call.cancel()
+				delete(c.refreshing, key)
+			}
+			ready = false
 			continue
 		}
-		ready = true
 		entries += snap.standing
-		age = snapAge
+		if snapAge > age {
+			age = snapAge
+		}
 	}
 	return ready, entries, age, refreshing
 }
 
+func (c *standingLKGCache) isRefreshingLocked(keys []memorySourceKey) bool {
+	for _, key := range keys {
+		if c.refreshing[key] != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // recordRefresh publishes a detached full read unless a newer foreground read
 // published or confirmed empty, or a generation/change fence moved.
-func (c *standingLKGCache) recordRefresh(key memorySourceKey, token, procGen, settingsEpoch, publishedAtStart uint64, purgeEpoch assistantwire.PolicyEpoch, now time.Time, pages []wire.MemoryEntriesResult, drops map[string]int) (standing int, stale bool) {
+func (c *standingLKGCache) recordRefresh(key memorySourceKey, token, startGen, finalGen, settingsEpoch, publishedAtStart uint64, purgeEpoch assistantwire.PolicyEpoch, now time.Time, pages []wire.MemoryEntriesResult, drops map[string]int) (standing int, stale bool) {
 	entries, standing := standingEntryCounts(pages)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	src := c.sources[key]
-	if src == nil || src.changeGen != token || src.procGen != procGen || src.settingsEpoch != settingsEpoch ||
+	if src == nil || src.changeGen != token || finalGen == 0 || src.settingsEpoch != settingsEpoch ||
 		src.publishOrder > publishedAtStart {
+		return standing, true
+	}
+	switch {
+	case startGen == 0:
+		if src.procGen != 0 && src.procGen != finalGen {
+			return standing, true
+		}
+		src.procGen = finalGen
+	case finalGen != startGen || src.procGen != startGen:
 		return standing, true
 	}
 	if !standingReadConfirmed(pages) {
@@ -221,8 +334,9 @@ func (c *standingLKGCache) take(key memorySourceKey, procGen, settingsEpoch uint
 	invalidate := func(reason string) standingLKGHit {
 		src.snapshot = nil
 		src.changeGen++
-		if cancel := c.refreshing[key]; cancel != nil {
-			cancel()
+		if call := c.refreshing[key]; call != nil {
+			call.cancel()
+			delete(c.refreshing, key)
 		}
 		return standingLKGHit{reason: reason, invalid: true}
 	}
@@ -259,8 +373,9 @@ func (c *standingLKGCache) invalidateExtension(id string) int {
 			continue
 		}
 		src.changeGen++
-		if cancel := c.refreshing[key]; cancel != nil {
-			cancel()
+		if call := c.refreshing[key]; call != nil {
+			call.cancel()
+			delete(c.refreshing, key)
 		}
 		if src.snapshot != nil {
 			src.snapshot = nil
@@ -278,8 +393,9 @@ func (c *standingLKGCache) invalidateContribution(key memorySourceKey) int {
 		return 0
 	}
 	src.changeGen++
-	if cancel := c.refreshing[key]; cancel != nil {
-		cancel()
+	if call := c.refreshing[key]; call != nil {
+		call.cancel()
+		delete(c.refreshing, key)
 	}
 	cleared := 0
 	if src.snapshot != nil {
@@ -295,8 +411,9 @@ func (c *standingLKGCache) invalidateAll() int {
 	cleared := 0
 	for key, src := range c.sources {
 		src.changeGen++
-		if cancel := c.refreshing[key]; cancel != nil {
-			cancel()
+		if call := c.refreshing[key]; call != nil {
+			call.cancel()
+			delete(c.refreshing, key)
 		}
 		if src.snapshot != nil {
 			src.snapshot = nil
@@ -425,7 +542,8 @@ func memoryLKGRefresh(ctx context.Context) bool {
 // its detached completion can still help later turns. Generation, grant and
 // purge refusals remain non-refreshable.
 func refreshableMemoryReadError(err error) bool {
-	return err != nil && (errors.Is(err, context.Canceled) || transientMemoryReadError(err))
+	return err != nil && !errors.Is(err, ErrSourceBackoff) &&
+		(errors.Is(err, context.Canceled) || transientMemoryReadError(err))
 }
 
 // StandingInstallation is the extension detail's memory_installation object
@@ -448,8 +566,12 @@ func (ps *Sources) startStandingRefresh(b MemoryReadBounds, target memoryEngineT
 	if timeout <= 0 {
 		timeout = DefaultMemoryReadBounds().ReadTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	token, published, ok := ps.tracker.lkg.beginRefresh(key, result.generation, result.epoch, cancel)
+	ctx, cancel := context.WithTimeout(ps.lifetimeContext(), timeout)
+	if ps.lifetimeContext().Err() != nil {
+		cancel()
+		return
+	}
+	token, published, call, ok := ps.tracker.lkg.beginRefresh(key, result.generation, result.epoch, cancel)
 	if !ok {
 		cancel()
 		return
@@ -459,7 +581,7 @@ func (ps *Sources) startStandingRefresh(b MemoryReadBounds, target memoryEngineT
 	}
 	go func() {
 		defer cancel()
-		defer ps.tracker.lkg.endRefresh(key)
+		defer ps.tracker.lkg.endRefresh(key, call)
 		started := ps.tracker.clock()
 		rctx := assistantwire.WithStandingMemoryRead(withMemoryLKGRefresh(ctx))
 		st := memorypurge.StoreOf(ps.store)
@@ -478,11 +600,12 @@ func (ps *Sources) startStandingRefresh(b MemoryReadBounds, target memoryEngineT
 			}
 			return
 		}
-		if !ps.validMemoryRead(res) {
+		if !ps.validMemoryRead(res) || res.generation == 0 || res.epoch != result.epoch ||
+			(result.generation > 0 && res.generation != result.generation) {
 			return
 		}
-		if memorypurge.Revision() != purgeRevision {
-			ps.tracker.fence(memorypurge.Revision())
+		if ps.purgeRevisionValue() != purgeRevision {
+			ps.tracker.fence(ps.purgeRevisionValue())
 			return
 		}
 		if st != nil && ledger != nil {
@@ -494,15 +617,15 @@ func (ps *Sources) startStandingRefresh(b MemoryReadBounds, target memoryEngineT
 				return
 			}
 		}
-		if memorypurge.Revision() != purgeRevision {
-			ps.tracker.fence(memorypurge.Revision())
+		if ps.purgeRevisionValue() != purgeRevision {
+			ps.tracker.fence(ps.purgeRevisionValue())
 			return
 		}
 		purgeEpoch := assistantwire.PolicyEpoch(0)
 		if ledger != nil {
 			purgeEpoch = ledger.Epoch
 		}
-		standing, stale := ps.tracker.lkg.recordRefresh(key, token, result.generation, result.epoch, published,
+		standing, stale := ps.tracker.lkg.recordRefresh(key, token, result.generation, res.generation, result.epoch, published,
 			purgeEpoch, ps.tracker.clock(), res.read.Pages, res.read.Drops)
 		if stale {
 			if ps.logf != nil {
@@ -527,20 +650,47 @@ func (ps *Sources) startStandingRefresh(b MemoryReadBounds, target memoryEngineT
 // standing snapshot and asks for one detached preheat when it does not.
 func (ps *Sources) StandingInstallation(p *extension.Extension) *StandingInstallation {
 	out := &StandingInstallation{}
-	if p == nil {
+	if p == nil || ps == nil || ps.registry == nil {
 		return out
 	}
+	id := p.Record.ID
 	out.MemoryInstallation = Installation{InstalledAt: p.Record.InstalledAt, PermissionDigest: p.Record.GrantedDigest}
-	ready, entries, age, refreshing := ps.tracker.lkg.readiness(p.Record.ID, ps.tracker.clock())
+	if ps.tracker.fence(ps.purgeRevisionValue()) && ps.logf != nil {
+		ps.logf("memory: standing_lkg_invalidated source=all reason=purge")
+	}
+	cur, epoch := ps.registry.SnapshotExactWithSettingsEpoch(id)
+	if cur == nil || epoch&1 != 0 || !cur.Record.Enabled || cur.Problem != "" || ps.tracker.EngineConfig() != nil {
+		ps.tracker.lkg.invalidateExtension(id)
+		return out
+	}
+	keys := ps.activeStandingKeys(id)
+	hp := ps.lookup(id)
+	gen := ps.tracker.procGeneration(hp)
+	if len(keys) == 0 || hp == nil || !memoryRuntimeEpoch(hp, epoch) || !ps.memorySourceCurrent(id, hp, epoch, gen) {
+		ps.tracker.lkg.invalidateExtension(id)
+		return out
+	}
+	ready, entries, age, refreshing := ps.tracker.lkg.readiness(keys, gen, epoch, ps.tracker.clock())
 	out.StandingReady, out.StandingEntries, out.StandingAgeMS, out.StandingRefreshing = ready, entries, age.Milliseconds(), refreshing
 	if !ready {
-		ps.preheat(p.Record.ID)
+		ps.preheat(id)
+		out.StandingRefreshing = ps.tracker.lkg.isRefreshing(keys)
 	}
 	return out
 }
 
+func (ps *Sources) activeStandingKeys(extensionID string) []memorySourceKey {
+	var keys []memorySourceKey
+	for _, src := range ps.registry.MemorySources() {
+		if src.On && src.Extension == extensionID && src.Contribution != "" {
+			keys = append(keys, memorySourceKey{extension: src.Extension, contribution: src.Contribution})
+		}
+	}
+	return keys
+}
+
 func (ps *Sources) preheat(extensionID string) {
-	if ps == nil || ps.registry == nil || ps.store == nil {
+	if ps == nil || ps.registry == nil || ps.store == nil || ps.tracker.EngineConfig() != nil {
 		return
 	}
 	for _, src := range ps.registry.MemorySources() {
@@ -558,7 +708,7 @@ func (ps *Sources) preheat(extensionID string) {
 		gen := ps.tracker.procGeneration(hp)
 		target := memoryEngineTarget{source: src}
 		result := memoryReadResult{hp: hp, epoch: epoch, generation: gen}
-		ps.startStandingRefresh(DefaultMemoryReadBounds(), target, result, nil, memorypurge.Revision())
+		ps.startStandingRefresh(DefaultMemoryReadBounds(), target, result, nil, ps.purgeRevisionValue())
 	}
 }
 

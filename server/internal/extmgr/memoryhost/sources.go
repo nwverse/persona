@@ -96,6 +96,8 @@ type Tracker struct {
 	engines *Config
 	lkg     standingLKGCache
 
+	lifetimeOnce sync.Once
+
 	now            func() time.Time
 	openCaller     func(extension string) Caller
 	generationOf   func(Runtime) uint64
@@ -213,6 +215,10 @@ func (t *Tracker) sourceState(key memorySourceKey, hp Runtime, procGen, epoch ui
 		return st
 	}
 	if st != nil {
+		if st.runtime == hp && st.epoch == epoch && st.procGen == 0 && procGen > 0 {
+			st.procGen = procGen
+			return st
+		}
 		st.cancel()
 		t.lkg.invalidateContribution(key)
 	}
