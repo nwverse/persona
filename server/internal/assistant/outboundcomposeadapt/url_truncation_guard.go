@@ -12,7 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -30,7 +31,7 @@ const (
 var urlGuardLookupTimeout = 500 * time.Millisecond
 
 type sendFactQueryReader interface {
-	QuerySendFacts(ctx context.Context, filter db.SendFactQuery) ([]db.SentAsUser, error)
+	QuerySendFacts(ctx context.Context, filter sentstore.SendFactQuery) ([]connectorwire.SentAsUser, error)
 }
 
 type recentInboxItemsReader interface {
@@ -393,6 +394,11 @@ func (c *Component) recentSentAsUserURLs(
 	}
 	reader, ok := st.(sendFactQueryReader)
 	if !ok {
+		if ss := sentstore.StoreOf(st); ss != nil {
+			reader, ok = ss, true
+		}
+	}
+	if !ok {
 		return nil
 	}
 	trimmedTarget := strings.TrimSpace(target)
@@ -433,10 +439,10 @@ func (c *Component) recentSentAsUserURLs(
 			acctScope = "default"
 		}
 	}
-	var filters []db.SendFactTargetFilter
+	var filters []sentstore.SendFactTargetFilter
 	for _, src := range sources {
 		for _, tgt := range targetForms {
-			filters = append(filters, db.SendFactTargetFilter{
+			filters = append(filters, sentstore.SendFactTargetFilter{
 				Connector:           src,
 				Target:              tgt,
 				AccountScope:        acctScope,
@@ -444,7 +450,7 @@ func (c *Component) recentSentAsUserURLs(
 			})
 		}
 	}
-	rows, err := reader.QuerySendFacts(ctx, db.SendFactQuery{
+	rows, err := reader.QuerySendFacts(ctx, sentstore.SendFactQuery{
 		Targets:         filters,
 		AccountScope:    acctScope,
 		Since:           since,

@@ -26,7 +26,7 @@ func TestSelfCheckHalfOpenWindowOver200ArchiveRowsAndProbeDirConsistency(t *test
 	atMid := now.Add(-2 * time.Hour)
 
 	// Build 250 archive rows (> 200 SentAsUserMost cap): 245 noise rows + 3 valid bot group rows at the tail + 2 at exact until (must be excluded!).
-	sentRows := make([]db.SentAsUser, 0, 250)
+	sentRows := make([]connectorwire.SentAsUser, 0, 250)
 	for i := range 245 {
 		sentRows = append(sentRows, makeSentRow(since.Add(time.Duration(i)*time.Minute), "larkcli", "message_send",
 			fmt.Sprintf("oc_single_%d", i), "bot", "card", "assistant_message", "sent"))
@@ -110,7 +110,7 @@ func TestSelfCheckNeverRecommendsSendAsUserAutoRule(t *testing.T) {
 			{ID: "u4", Kind: proto.IxPermission, ToolName: "message_send", UserNotifiedAt: &notifiedAt},
 			{ID: "u5", Kind: proto.IxPermission, ToolName: "message_send", UserNotifiedAt: &notifiedAt},
 		},
-		sentAsUser: []db.SentAsUser{
+		sentAsUser: []connectorwire.SentAsUser{
 			makeSentRow(now.Add(-1*time.Hour), "larkcli", "message_send", "oc_owner_only", "user", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_owner_only", "user", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-3*time.Hour), "larkcli", "message_send", "oc_owner_only", "user", "card", "assistant_message", "sent"),

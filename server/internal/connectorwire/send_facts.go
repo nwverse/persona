@@ -2,6 +2,7 @@ package connectorwire
 
 import (
 	"strings"
+	"time"
 )
 
 const (
@@ -190,4 +191,55 @@ func (s AliasStatus) Valid() bool {
 	default:
 		return false
 	}
+}
+
+// OutboundTargetAliasEndpoint identifies one connector-scoped destination within
+// an (AccountScope, TargetKind) namespace. Thread is empty for chat-level aliases
+// and non-empty for thread-level aliases.
+type OutboundTargetAliasEndpoint struct {
+	Connector string
+	Target    string
+	Thread    string
+}
+
+// OutboundTargetAlias is one canonical, scoped cross-connector alias edge persisted
+// in outbound_target_aliases.
+type OutboundTargetAlias struct {
+	AccountScope   string
+	Kind           TargetKind
+	Left           OutboundTargetAliasEndpoint
+	Right          OutboundTargetAliasEndpoint
+	Status         AliasStatus
+	EvidenceSource AliasEvidenceSource
+	FirstSeenAt    time.Time
+	LastVerifiedAt time.Time
+	ConflictReason string
+}
+
+// SendFactTargetFilter matches one scoped connector target (and optional thread) in QuerySendFacts.
+// When AllowDefaultAccount is true (set only for explicitly aliased cross-connector peer targets
+// when AccountScope is a non-default account), rows on that single-account peer connector with
+// empty or 'default' account_scope also match (while rows with any other explicit account never do).
+type SendFactTargetFilter struct {
+	Connector           string
+	Target              string
+	Thread              string
+	AccountScope        string
+	AllowDefaultAccount bool
+}
+
+// SendFactQuery parameterizes authoritative Postgres reads over sent_as_user.
+type SendFactQuery struct {
+	Targets         []SendFactTargetFilter
+	AccountScope    string
+	TargetKind      TargetKind
+	Since           time.Time
+	Until           time.Time
+	AfterSettledSeq int64
+	AfterRowID      int64
+	DeliveredOnly   bool
+	IncludePending  bool
+	ExcludeRecalled bool
+	NewestFirst     bool
+	Limit           int
 }

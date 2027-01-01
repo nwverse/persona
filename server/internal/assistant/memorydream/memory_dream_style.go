@@ -17,7 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -96,6 +97,11 @@ func (s *Component) memoryDreamStyle(ctx context.Context) {
 		return
 	}
 	ledger, ok := st.(StyleSentStore)
+	if !ok {
+		if ss := sentstore.StoreOf(st); ss != nil {
+			ledger, ok = ss, true
+		}
+	}
 	if !ok {
 		return
 	}
@@ -503,7 +509,7 @@ func (c *Component) undoMemoryDreamStyle(ctx context.Context, run Run, change Ch
 // repository's actual write paths (outbound_messages.go and extmgr/sent_ledger.go:RecordNodeSent).
 // Missing/corrupt JSON, non-delivered outcomes, bot identity, unedited sends, pure whitespace
 // changes, placeholder/truncation pseudo-diffs, and deterministic PII all fail closed.
-func parseDreamStyleEditRow(row db.SentAsUser) (dreamStyleEditRow, bool) {
+func parseDreamStyleEditRow(row connectorwire.SentAsUser) (dreamStyleEditRow, bool) {
 	if row.ID <= 0 || row.RecalledAt != nil || outboundvoice.IsBotIdentitySend(row) {
 		return dreamStyleEditRow{}, false
 	}

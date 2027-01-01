@@ -12,7 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -39,7 +39,7 @@ func TestOutboundToneAdaptOwnerStyleSamples(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ledger.addSent(db.SentAsUser{
+	ledger.addSent(connectorwire.SentAsUser{
 		ID: 1, At: now.Add(-10 * time.Minute), Connector: "larkcli",
 		Target: json.RawMessage(`{"chat":"oc_release_1","identity":"user"}`), Text: "您好，我这边已经为您处理完毕，请查收。", MessageRef: "om_a1", // i18n-ignore: test fixture
 	})

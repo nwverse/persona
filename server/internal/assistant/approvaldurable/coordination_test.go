@@ -11,14 +11,13 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestSendFactAndEventGetters(t *testing.T) {
 	at := time.Date(2026, 12, 19, 10, 30, 0, 0, time.UTC)
-	row := db.SentAsUser{
+	row := connectorwire.SentAsUser{
 		ID:              42,
 		SettledSeq:      42,
 		At:              at,
@@ -73,7 +72,7 @@ func TestBuildCoordinationViewWindowCapAliasesAndHashEquality(t *testing.T) {
 
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	// Insert 1 stale send (>2h ago) and 7 recent sends (to verify newest-5 cap, not oldest-5).
-	_, _ = st.RecordSentAsUser(ctx, db.SentAsUser{
+	_, _ = st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:              now.Add(-3 * time.Hour),
 		Connector:       "lark",
 		Text:            "old body",
@@ -90,7 +89,7 @@ func TestBuildCoordinationViewWindowCapAliasesAndHashEquality(t *testing.T) {
 			conn, chat, acct = "larkcli", "oc_1", "default"
 		}
 		hash := fmt.Sprintf("hash_%d", i)
-		_, _ = st.RecordSentAsUser(ctx, db.SentAsUser{
+		_, _ = st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 			At:              now.Add(-time.Duration(70-i*8) * time.Minute),
 			Connector:       conn,
 			Text:            "OTHER_SESSION_SECRET_BODY",
@@ -101,7 +100,7 @@ func TestBuildCoordinationViewWindowCapAliasesAndHashEquality(t *testing.T) {
 		})
 	}
 	// Cross-account send must NEVER appear.
-	_, _ = st.RecordSentAsUser(ctx, db.SentAsUser{
+	_, _ = st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		At:              now.Add(-5 * time.Minute),
 		Connector:       "lark",
 		Text:            "acct 2 body",
@@ -186,7 +185,7 @@ func TestCardNoticesWakeDedupAndApplySendFactToPendingCards(t *testing.T) {
 	// - ix_same_conv (same logical conversation as sender) -> annotated, NO wake
 	// - ix_other_waiting (different logical conv, waiting) -> annotated + wake (1st send only)
 	// - ix_other_not_waiting (different logical conv, not waiting) -> annotated, NO wake
-	ev := SendFactEventFromRow(db.SentAsUser{
+	ev := SendFactEventFromRow(connectorwire.SentAsUser{
 		ID:         10,
 		SettledSeq: 10,
 		At:         now,
@@ -248,7 +247,7 @@ func TestQueryConfirmSendFactsWatermarkShortCircuit(t *testing.T) {
 	ctx := context.Background()
 
 	k := NewTargetKey("1", connectorwire.TargetKindGroup, "lark", "feed_1", "")
-	id1, _ := st.RecordSentAsUser(ctx, db.SentAsUser{
+	id1, _ := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "lark",
 		Text:            "first send",
 		Target:          json.RawMessage(`{"chat":"feed_1","account_scope":"1","target_kind":"group"}`),
@@ -278,7 +277,7 @@ func TestQueryConfirmSendFactsWatermarkShortCircuit(t *testing.T) {
 
 func TestSendFactEmptyAccountScopeNormalizationAndStrictCardPeerMatching(t *testing.T) {
 	// P0-1: Empty/omitted account_scope normalizes to "default" so ChatTargetKey().Valid() is true.
-	ev := SendFactEventFromRow(db.SentAsUser{
+	ev := SendFactEventFromRow(connectorwire.SentAsUser{
 		ID:         7,
 		SettledSeq: 7,
 		Connector:  "larkcli",
@@ -402,7 +401,7 @@ func TestSendFactEmptyAccountScopeNormalizationAndStrictCardPeerMatching(t *test
 	// P2-2: onLive returning false clears stale notice, emits 0 actions, and does NOT consume the 10m wake bucket!
 	comp.SetCardNotice("ix_live", now, "stale notice")
 	cardLive := NewPendingCardMeta("ix_live", "m1", "s_origin", "larkcli", "oc_w", nil, "default", connectorwire.TargetKindGroup, "", "", now, true, false)
-	evWake := SendFactEventFromRow(db.SentAsUser{
+	evWake := SendFactEventFromRow(connectorwire.SentAsUser{
 		ID: 99, SettledSeq: 99, At: now, Connector: "lark",
 		Target:     json.RawMessage(`{"chat":"feed_w","account_scope":"work","target_kind":"group"}`),
 		Origin:     json.RawMessage(`{"machine_id":"m1","session_id":"s_leader"}`),
@@ -440,7 +439,7 @@ func TestQueryConfirmSendFactsMultiPagePaginationAndTieSafety(t *testing.T) {
 	}
 
 	// Baseline send captured at draftSeq.
-	draftSeq, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+	draftSeq, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "lark",
 		Text:            "baseline before draft",
 		Target:          json.RawMessage(`{"chat":"feed_pag","account_scope":"1","target_kind":"group"}`),
@@ -452,7 +451,7 @@ func TestQueryConfirmSendFactsMultiPagePaginationAndTieSafety(t *testing.T) {
 	}
 
 	// Earliest attributable reply right after draftSeq (index 0 of returned facts).
-	earlyID, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+	earlyID, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:       "larkcli",
 		Text:            "early attributable reply",
 		Target:          json.RawMessage(`{"chat":"oc_pag","account_scope":"default","target_kind":"group","reply_to":"om_early"}`),
@@ -472,7 +471,7 @@ func TestQueryConfirmSendFactsMultiPagePaginationAndTieSafety(t *testing.T) {
 		if i%2 == 0 {
 			conn, chat, acct = "lark", "feed_pag", "1"
 		}
-		id, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+		id, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 			Connector:       conn,
 			Text:            fmt.Sprintf("root send %d", i),
 			Target:          json.RawMessage(fmt.Sprintf(`{"chat":%q,"account_scope":%q,"target_kind":"group"}`, chat, acct)),

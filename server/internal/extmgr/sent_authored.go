@@ -11,8 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/voicelint"
 )
@@ -36,43 +36,38 @@ func inboxDraftSurface(d *assistantwire.InboxDraftSent) string {
 	return string(assistantwire.InboxDraftSuggestion)
 }
 
-// sentRefStore says whether the ledger already has a row for a message id (db.HasSentAsUserMessage).
+// sentRefStore says whether the ledger already has a row for a message id (sentstore.Store).
 type sentRefStore interface {
 	HasSentAsUserMessage(ctx context.Context, messageRef string, since time.Time) (bool, error)
 }
-
 type sentIntentStore interface {
-	RecordSentAsUserIntent(ctx context.Context, s db.SentAsUser) (int64, bool, error)
+	RecordSentAsUserIntent(ctx context.Context, s connectorwire.SentAsUser) (int64, bool, error)
 }
-
 type sentSettlementSeqStore interface {
 	SetSentAsUserSettlementSeq(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) (int64, bool, error)
 }
-
 type sentSettlementStore interface {
 	SetSentAsUserSettlement(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) error
 }
-
 type sentResultStore interface {
 	SetSentAsUserResult(ctx context.Context, id int64, outcome, messageRef string) error
 }
-
 type sentOutcomeStore interface {
 	SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error
 }
 
 var (
-	_ sentRefStore           = (*db.DB)(nil)
-	_ sentIntentStore        = (*db.DB)(nil)
-	_ sentSettlementSeqStore = (*db.DB)(nil)
-	_ sentSettlementStore    = (*db.DB)(nil)
-	_ sentResultStore        = (*db.DB)(nil)
-	_ sentOutcomeStore       = (*db.DB)(nil)
+	_ sentRefStore           = (*sentstore.Store)(nil)
+	_ sentIntentStore        = (*sentstore.Store)(nil)
+	_ sentSettlementSeqStore = (*sentstore.Store)(nil)
+	_ sentSettlementStore    = (*sentstore.Store)(nil)
+	_ sentResultStore        = (*sentstore.Store)(nil)
+	_ sentOutcomeStore       = (*sentstore.Store)(nil)
 )
 
 type inboxSendIntent struct {
 	id   int64
-	row  db.SentAsUser
+	row  connectorwire.SentAsUser
 	what string
 }
 
@@ -91,7 +86,7 @@ func parseThreadAccountScope(thread string) string {
 
 func (h *Manager) buildInboxSendRow(d *assistantwire.InboxDraftSent, source, identity, thread, accountScope string,
 	targetKind connectorwire.TargetKind, replyTo string, replyInThread bool, sendID, inboxItemID string,
-	eventID connectorwire.OutboundEventID, target map[string]string, text, outcome string) db.SentAsUser {
+	eventID connectorwire.OutboundEventID, target map[string]string, text, outcome string) connectorwire.SentAsUser {
 	authored := proto.SentAuthoredOwner
 	originKind := connectorwire.SentOriginDesktop
 	surface := "inbox_reply"
@@ -175,7 +170,7 @@ func (h *Manager) buildInboxSendRow(d *assistantwire.InboxDraftSent, source, ide
 		through["inbox_item_id"] = v
 	}
 	clean := cutRunes(cleanText(text), connector.SentTextMost)
-	row := db.SentAsUser{
+	row := connectorwire.SentAsUser{
 		At:              time.Now(),
 		Connector:       source,
 		Action:          sentMessageAction,
@@ -217,19 +212,18 @@ func (h *Manager) beginInboxSendFact(ctx context.Context, preRecorded bool, d *a
 	if preRecorded {
 		return inboxSendIntent{}, func() {}
 	}
-	st, _ := h.store.(sentStore)
+	sentRaw := h.sentLedgerStore()
+	st, _ := sentRaw.(sentStore)
 	if st == nil {
 		return inboxSendIntent{}, func() {}
 	}
 	row := h.buildInboxSendRow(d, source, identity, thread, accountScope, targetKind, replyTo, replyInThread, sendID, inboxItemID, eventID, target, text, string(connectorwire.SendFactOutcomePending))
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	var (
-		id       int64
-		existing bool
-		err      error
-	)
-	if is, ok := h.store.(sentIntentStore); ok {
+	var id int64
+	var existing bool
+	var err error
+	if is, ok := sentRaw.(sentIntentStore); ok {
 		id, existing, err = is.RecordSentAsUserIntent(writeCtx, row)
 	} else {
 		id, err = st.RecordSentAsUser(writeCtx, row)
@@ -274,19 +268,20 @@ func (h *Manager) finishInboxSendFact(ctx context.Context, intent inboxSendInten
 		transitioned = true
 		saveErr      error
 	)
+	sentRaw := h.sentLedgerStore()
 	switch {
-	case h.store == nil:
+	case sentRaw == nil:
 		saveErr = nil
 	default:
-		if ss, ok := h.store.(sentSettlementSeqStore); ok {
+		if ss, ok := sentRaw.(sentSettlementSeqStore); ok {
 			settledSeq, transitioned, saveErr = ss.SetSentAsUserSettlementSeq(settleCtx, intent.id, outcome, ref, "", nil)
-		} else if ss, ok := h.store.(sentSettlementStore); ok {
+		} else if ss, ok := sentRaw.(sentSettlementStore); ok {
 			saveErr = ss.SetSentAsUserSettlement(settleCtx, intent.id, outcome, ref, "", nil)
 			settledSeq = intent.id
-		} else if rs, ok := h.store.(sentResultStore); ok {
+		} else if rs, ok := sentRaw.(sentResultStore); ok {
 			saveErr = rs.SetSentAsUserResult(settleCtx, intent.id, outcome, ref)
 			settledSeq = intent.id
-		} else if os, ok := h.store.(sentOutcomeStore); ok {
+		} else if os, ok := sentRaw.(sentOutcomeStore); ok {
 			saveErr = os.SetSentAsUserOutcome(settleCtx, intent.id, outcome)
 			settledSeq = intent.id
 		}
@@ -348,7 +343,7 @@ func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p 
 		return
 	}
 	ref := proto.CleanMessageRef(out.MessageID)
-	if refs, ok := h.store.(sentRefStore); ok && ref != "" {
+	if refs, ok := h.sentLedgerStore().(sentRefStore); ok && ref != "" {
 		if seen, err := refs.HasSentAsUserMessage(ctx, ref, time.Now().Add(-time.Hour)); err != nil || seen {
 			return
 		}
@@ -369,7 +364,7 @@ func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p 
 		origin["extension"] = pc.extension.Record.ID
 	}
 	text := cutRunes(cleanText(p.Text), connector.SentTextMost)
-	row := db.SentAsUser{At: time.Now(), Connector: source, Action: channel.InPlugin(channel.MSend), Target: mustJSON(where),
+	row := connectorwire.SentAsUser{At: time.Now(), Connector: source, Action: channel.InPlugin(channel.MSend), Target: mustJSON(where),
 		Text: text, Summary: cutRunes(oneLine(text), sentSummaryMost), Origin: mustJSON(origin),
 		LetThrough: mustJSON(map[string]string{"kind": string(channel.KindMention), "channel": pc.item.ID}),
 		MessageRef: ref, OriginKind: connectorwire.SentOriginAPI, Authored: proto.SentAuthoredModel}
@@ -380,8 +375,8 @@ func (h *Manager) recordMentionSent(ctx context.Context, pc extensionChannel, p 
 
 // writeSentRow writes row (its language detected from its text) and logs a failure, never the text: the send it
 // records has happened and stands.
-func (h *Manager) writeSentRow(ctx context.Context, row db.SentAsUser, what string) {
-	st, _ := h.store.(sentStore)
+func (h *Manager) writeSentRow(ctx context.Context, row connectorwire.SentAsUser, what string) {
+	st, _ := h.sentLedgerStore().(sentStore)
 	if st == nil {
 		return
 	}

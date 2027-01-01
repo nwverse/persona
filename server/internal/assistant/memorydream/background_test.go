@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -112,10 +112,10 @@ func (dreamOwnerStyleHost) ConversationVisibilityExcluded(context.Context, owner
 
 type dreamSentStore struct {
 	*platformtest.MemStore
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 }
 
-func (s dreamSentStore) SentAsUsers(context.Context, int64, int, string) ([]db.SentAsUser, int64, error) {
+func (s dreamSentStore) SentAsUsers(context.Context, int64, int, string) ([]connectorwire.SentAsUser, int64, error) {
 	return s.rows, 0, nil
 }
 
@@ -136,7 +136,7 @@ func seedDreamStyleEdits(t *testing.T, h *backgroundDreamHost) string {
 	if err := e.Store.PutChat(&kb.Chat{ID: chatID, Source: "lark", SourceID: "f_test", Kind: "group", Name: "Project chat"}); err != nil {
 		t.Fatal(err)
 	}
-	row := db.SentAsUser{
+	row := connectorwire.SentAsUser{
 		ID: 2, At: time.Now(), Connector: "lark", Action: "message_send",
 		Text:       "Hi Alice, updated proposal below.",
 		Target:     json.RawMessage(`{"chat":"f_test","identity":"user"}`),
@@ -147,7 +147,7 @@ func seedDreamStyleEdits(t *testing.T, h *backgroundDreamHost) string {
 	older.ID = 1
 	older.Text = "Let me know if anything looks off."
 	older.LetThrough = json.RawMessage(`{"kind":"card","outcome":"sent","edited_from":"Please do not hesitate to reach out if you have any questions."}`)
-	h.store = &dreamSentStore{MemStore: h.MemStore(), rows: []db.SentAsUser{row, older}}
+	h.store = &dreamSentStore{MemStore: h.MemStore(), rows: []connectorwire.SentAsUser{row, older}}
 	return kb.KindChat + ":" + chatID
 }
 

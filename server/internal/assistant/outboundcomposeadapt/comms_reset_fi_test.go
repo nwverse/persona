@@ -1610,18 +1610,18 @@ func (fi6Devices) Views() []devices.View {
 
 type fi6SentStore struct {
 	mu   sync.Mutex
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 }
 
 func (s *fi6SentStore) Setting(context.Context, string, any) (bool, error) { return false, nil }
 func (s *fi6SentStore) PutSetting(context.Context, string, any) error      { return nil }
-func (s *fi6SentStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *fi6SentStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows = append(s.rows, row)
 	return int64(len(s.rows)), nil
 }
-func (s *fi6SentStore) SentAsUsers(context.Context, int64, int, string) ([]db.SentAsUser, int64, error) {
+func (s *fi6SentStore) SentAsUsers(context.Context, int64, int, string) ([]connectorwire.SentAsUser, int64, error) {
 	return nil, 0, nil
 }
 func (s *fi6SentStore) PruneSentAsUser(context.Context, time.Time) (int64, error) { return 0, nil }
