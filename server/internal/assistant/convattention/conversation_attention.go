@@ -18,7 +18,8 @@ import (
 // on main and on tracked assistant chats. A silent reaction can also suppress
 // push mirrors on tracked assistant chats. Both keep the full audit transcript intact.
 const (
-	conversationAttentionKey = "assistant.conversation_attention.v2"
+	conversationAttentionKey     = "assistant.conversation_attention.v3"
+	conversationAttentionPrevKey = "assistant.conversation_attention.v2"
 	// ScanPages is how many pages of the conversation's tail a scan reads at most before it fails open; the root's
 	// owner result history reads its tail as far (supervise_owner_result.go).
 	ScanPages = 4
@@ -96,14 +97,39 @@ func (c *Component) loadConversationAttentionLocked(ctx context.Context) bool {
 	}
 	var loaded map[string]conversationAttentionEntry
 	if st := c.host.Store(); st != nil {
-		if _, err := st.Setting(ctx, conversationAttentionKey, &loaded); err != nil {
+		ok, err := st.Setting(ctx, conversationAttentionKey, &loaded)
+		if err != nil {
 			c.host.Logf("load conversation attention: %v", err)
 			return false
+		}
+		if !ok {
+			var prev map[string]conversationAttentionEntry
+			prevOK, err := st.Setting(ctx, conversationAttentionPrevKey, &prev)
+			if err != nil {
+				c.host.Logf("load prior conversation attention: %v", err)
+				return false
+			}
+			if prevOK {
+				// Preserve only Track hints from v2; drop cached revision verdicts so
+				// every conversation is re-classified under the updated silent-round gate.
+				loaded = carryTrackedHints(prev)
+			}
 		}
 	}
 	b.entries = normalizeConversationAttentionEntries(loaded)
 	b.loaded = true
 	return true
+}
+
+func carryTrackedHints(prev map[string]conversationAttentionEntry) map[string]conversationAttentionEntry {
+	normalized := normalizeConversationAttentionEntries(prev)
+	out := make(map[string]conversationAttentionEntry)
+	for k, e := range normalized {
+		if e.Track {
+			out[k] = conversationAttentionEntry{Track: true}
+		}
+	}
+	return out
 }
 
 func (c *Component) conversationAttentionCached(machine, session string, rev int64) (conversationAttentionEntry, bool) {

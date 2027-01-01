@@ -262,4 +262,57 @@ func TestAssistantSilentSupervisionAndFoldedBackgroundUnread(t *testing.T) {
 			t.Fatalf("Apply after Refresh state = %s, want idle", row.State)
 		}
 	})
+
+	t.Run("upgrading from v2 invalidates stale visible verdicts while preserving tracked hints", func(t *testing.T) {
+		store := &platformtest.MemStore{}
+		if err := store.PutSetting(ctx, conversationAttentionPrevKey, map[string]conversationAttentionEntry{
+			conversationAttentionCacheKey("server", "conv-main"): {Rev: 9, HasVisible: true, VisibleAt: t0.Add(3 * time.Minute)},
+			conversationAttentionCacheKey("server", "tracked-1"): {Rev: 14, Track: true, HasVisible: true, VisibleAt: t0.Add(3 * time.Minute)},
+			conversationAttentionCacheKey("server", "untracked"): {Rev: 7, HasVisible: true, VisibleAt: t0.Add(3 * time.Minute)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		c, h := newAttentionOn(t, store)
+		items := []proto.Item{
+			{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText,
+				Text: prompts.MessageSourceText("Automatic relay", &proto.MessageSource{Kind: proto.SourceConversation, Title: "Worker"})},
+			attentionTestTool(2, t0.Add(time.Second), "t1", "Read", `{}`),
+			attentionTestResult(3, t0.Add(2*time.Second), "t1", "ok", false),
+			attentionTestItem(4, t0.Add(3*time.Second), "", "turn_duration", ""),
+		}
+		h.setItems(items...)
+
+		// Stale v2 visible verdict for main must be invalidated and re-classified as silent.
+		mainRow := proto.Session{MachineID: "server", SessionID: "conv-main", Assistant: true, Status: proto.StatusDone, State: proto.StateUnread, Rev: 9}
+		if _, ok := c.CachedVerdict("server", "conv-main", 9); ok {
+			t.Fatal("stale v2 verdict survived upgrade for main")
+		}
+		if _, ok := c.mainConversationAttention(ctx, "server", "conv-main", 9); !ok {
+			t.Fatal("expected main conversation to re-scan under v3")
+		}
+		c.Apply(&mainRow, "conv-main", "server")
+		if mainRow.State != proto.StateIdle || attentionReads(h) != 1 {
+			t.Fatalf("main after v2->v3 upgrade: state=%s reads=%d, want idle with 1 read", mainRow.State, attentionReads(h))
+		}
+
+		// Track hint from v2 must survive for tracked-1 while its stale rev-14 visible verdict is dropped.
+		if _, ok := c.CachedVerdict("server", "tracked-1", 14); ok {
+			t.Fatal("stale v2 verdict survived upgrade for tracked-1")
+		}
+		if !c.tracksReaction("server", "tracked-1") {
+			t.Fatal("v2 Track hint was lost on v3 upgrade")
+		}
+		if c.tracksReaction("server", "untracked") {
+			t.Fatal("untracked v2 entry unexpectedly became tracked on v3 upgrade")
+		}
+		if _, ok := c.mainConversationAttention(ctx, "server", "tracked-1", 14); !ok {
+			t.Fatal("expected tracked-1 to re-scan under v3")
+		}
+		trackedRow := proto.Session{MachineID: "server", SessionID: "tracked-1", Assistant: true, Status: proto.StatusDone, State: proto.StateUnread, Rev: 14}
+		c.Apply(&trackedRow, "conv-main", "server")
+		if trackedRow.State != proto.StateIdle || attentionReads(h) != 2 {
+			t.Fatalf("tracked-1 after v2->v3 upgrade: state=%s reads=%d, want idle with 2 reads", trackedRow.State, attentionReads(h))
+		}
+	})
 }

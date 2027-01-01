@@ -615,14 +615,11 @@ func completedFoldedBackgroundRound(round []proto.Item) bool {
 	return true
 }
 
-// externalWatchWakeOpening reports a followup round carrying an external watch wake (<persona_inbox_event>).
-// Historical watch wakes predate OwnerSubscribed on WatchWakeMessage's MessageSource; failing open on them preserves
-// unread attention for owner-created external watches even across rolling upgrades or older transcripts.
+// externalWatchWakeOpening reports a round carrying an external watch or inbox event wake (<persona_inbox_event>),
+// regardless of whether it arrived directly as SourceFollowup or via the relay queue as SourceNotice.
+// Historical and queued watch wakes may omit OwnerSubscribed on MessageSource; failing open on them preserves
+// unread attention for owner-created external watches even across rolling upgrades, queued retries, or older transcripts.
 func externalWatchWakeOpening(opening *proto.Item) bool {
-	src := prompts.ItemSource(*opening)
-	if src == nil || src.Kind != proto.SourceFollowup {
-		return false
-	}
 	return strings.Contains(opening.Text, "<persona_inbox_event>")
 }
 

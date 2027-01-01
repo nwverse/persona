@@ -339,6 +339,15 @@ func TestSupervisionRoundVisibilitiesFoldedBackgroundRounds(t *testing.T) {
 				},
 			},
 			{
+				name: "queued external watch wake notice without owner_subscribed flag",
+				items: []proto.Item{
+					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "<persona_inbox_event>evt-1</persona_inbox_event>\nA watch rule matched.", Source: &proto.MessageSource{Kind: proto.SourceNotice, Title: "Release watch"}},
+					toolUse(2, "t1", "Read", `{}`),
+					toolRes(3, "t1", "ok", false),
+					closeItem(4),
+				},
+			},
+			{
 				name: "owner-subscribed external watch wake followup",
 				items: []proto.Item{
 					{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "<persona_inbox_event>evt-1</persona_inbox_event>\nA watch rule matched.", Source: &proto.MessageSource{Kind: proto.SourceFollowup, Title: "Release watch", OwnerSubscribed: true}},
@@ -381,6 +390,7 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			"owner_quoted_conv",
 			"owner_subscribed_notice",
 			"external_watch_wake_legacy",
+			"external_watch_wake_queued_notice",
 			"external_watch_wake_subscribed",
 			proto.SourceSupervision,
 			proto.SourceConversation,
@@ -403,6 +413,9 @@ func TestSupervisionRoundVisibilitiesBackgroundGateRapid(t *testing.T) {
 			ownerProtected = true
 		case "external_watch_wake_legacy":
 			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "<persona_inbox_event>evt-1</persona_inbox_event>\nA watch rule matched.", Source: &proto.MessageSource{Kind: proto.SourceFollowup, Title: "Release watch"}}
+			ownerProtected = true
+		case "external_watch_wake_queued_notice":
+			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "<persona_inbox_event>evt-1</persona_inbox_event>\nA watch rule matched.", Source: &proto.MessageSource{Kind: proto.SourceNotice, Title: "Release watch"}}
 			ownerProtected = true
 		case "external_watch_wake_subscribed":
 			opening = proto.Item{Seq: 1, TS: t0, Role: "user", Kind: proto.KindText, Text: "<persona_inbox_event>evt-1</persona_inbox_event>\nA watch rule matched.", Source: &proto.MessageSource{Kind: proto.SourceFollowup, Title: "Release watch", OwnerSubscribed: true}}
