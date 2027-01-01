@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -498,7 +499,7 @@ func (n *Node) sendRuntimeInput(ctx context.Context, target nodeassistant.Target
 			return "", errors.New("changing runtime assistant origin requires input to restart the worker")
 		}
 	}
-	var agyChannel *agyChannelSpec
+	var agyChannel *panebind.ChannelSpec
 	var agyScope string
 	defer func() {
 		if agyScope != "" {

@@ -23,6 +23,7 @@ var movedClusters = []struct {
 	filePrefixes   []string
 	names          []string
 }{
+	{"node", "node/runtimehost/companions", []string{"kirobridge", "opencodebridge", "agybridge", "agydesktopbridge"}, []string{"companionHello", "companionAdmission", "kiroBridge", "opencodeBridge", "agyBridge", "agyDesktopBridge", "replacesInstance"}},
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only

@@ -264,7 +264,7 @@ only the prompt and the answer travel.
   the agy directory its hello names (`data_dir`) is the node's. The node then lists the launcher with `model_run: true`
   and answers `model.run` with its own `agy`, as for the built-in companion; nothing runs through the companion. Without
   any one of these the launcher stays refused, so a companion on another agy directory never runs on the node's
-  sign-in (#12120). Code: `localAgyAccount` in `server/internal/node/agybridge.go`.
+  sign-in (#12120). See `agyBridge.localAccount` in `server/internal/node/runtimehost/companions/agy_admission.go`.
 - **Which computer**: the main chat's (Settings › Assistant), which the purpose's `machine_id` in
   `GET /api/v1/model-config` names. With none set, the purpose says so.
 - **What is sent**: the manager resolves the purpose as always, then sends one `model.run` call to that computer's node

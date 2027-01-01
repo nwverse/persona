@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -757,7 +758,7 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 			return map[string]any{"agent": "agy", "models": []map[string]any{{"id": "acct-model"}}}, nil
 		case "session.check_resume":
 			var p struct {
-				Channel agyChannelSpec `json:"channel"`
+				Channel panebind.ChannelSpec `json:"channel"`
 			}
 			_ = json.Unmarshal(raw, &p)
 			switch p.Channel.Env["AGY_ACCOUNT"] {
@@ -932,8 +933,8 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 	}
 	sends := host.got("session.send")
 	var resumed struct {
-		Session string         `json:"session_id"`
-		Channel agyChannelSpec `json:"channel"`
+		Session string               `json:"session_id"`
+		Channel panebind.ChannelSpec `json:"channel"`
 	}
 	if len(host.got("session.start")) != 1 || len(sends) != 2 || json.Unmarshal(sends[1], &resumed) != nil || resumed.Session != sid || resumed.Channel.Env["AGY_ACCOUNT"] != "b" {
 		t.Fatal("resume must send the original session to account B without starting another session")

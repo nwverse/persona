@@ -183,9 +183,7 @@ func writeInboxKey(t *testing.T, home string, pid int, socket, token string) {
 
 func dialBuiltinAgyForInbox(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeowner.Conn) {
 	t.Helper()
-	n.runtimeHost.agy().mu.Lock()
-	n.runtimeHost.agy().instance = instance
-	n.runtimeHost.agy().mu.Unlock()
+	stageAgy(t, n.runtimeHost, instance, 0, "")
 	// Use serveStream with the test runner's PID so spawnTestWorkerChild(t) is verified as a strict descendant.
 	fr := dialRuntimeAs(t, n, "", os.Getpid(), true, builtinAgyInboxHello(instance, capOverrides))
 	var conn *runtimeowner.Conn

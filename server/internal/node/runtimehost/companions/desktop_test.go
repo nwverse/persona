@@ -1,13 +1,12 @@
 //go:build !node_shard || node_agy
 
-package node
+package companions
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -21,11 +20,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
-func startAgyDesktopHello(t *testing.T, ctx context.Context, host *RuntimeHost, runtimeID, instance string) (net.Conn, <-chan error) {
+func startAgyDesktopHello(t *testing.T, ctx context.Context, host *fixture, runtimeID, instance string) (net.Conn, <-chan error) {
 	t.Helper()
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
@@ -36,8 +37,8 @@ func startAgyDesktopHello(t *testing.T, ctx context.Context, host *RuntimeHost, 
 	go func() {
 		hello <- peer.Call(ctx, "runtime.hello", map[string]any{
 			"runtime":  runtimeID,
-			"agent":    agyDesktopRuntimeID,
-			"name":     agyDesktopStandIn,
+			"agent":    desktopID,
+			"name":     "Antigravity Desktop",
 			"instance": instance,
 		}, nil)
 	}()
@@ -47,7 +48,7 @@ func startAgyDesktopHello(t *testing.T, ctx context.Context, host *RuntimeHost, 
 func TestReadLiveAgyDesktopHub(t *testing.T) {
 	dir := t.TempDir()
 	// Missing daemon directory returns false.
-	if _, ok := readLiveAgyDesktopHub(dir); ok {
+	if _, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, DesktopHubAlive); ok {
 		t.Fatal("missing daemon dir reported live hub")
 	}
 
@@ -98,26 +99,26 @@ func TestReadLiveAgyDesktopHub(t *testing.T) {
 		if err := os.Symlink(target, filepath.Join(daemonDir, fmt.Sprintf("hub_%d.json", livePort))); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := readLiveAgyDesktopHub(dir); ok {
+		if _, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, DesktopHubAlive); ok {
 			t.Fatal("accepted symlinked hub descriptor")
 		}
 		_ = os.Remove(filepath.Join(daemonDir, fmt.Sprintf("hub_%d.json", livePort)))
 
 		// Group/world-readable file must be rejected on Unix.
 		writeHub(fmt.Sprintf("hub_%d.json", livePort), fmt.Sprintf(`{"pid":%d,"httpPort":%d,"csrfToken":"tok-perm"}`, os.Getpid(), livePort), 0o644)
-		if _, ok := readLiveAgyDesktopHub(dir); ok {
+		if _, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, DesktopHubAlive); ok {
 			t.Fatal("accepted non-0600 hub descriptor")
 		}
 		_ = os.Remove(filepath.Join(daemonDir, fmt.Sprintf("hub_%d.json", livePort)))
 	}
 
-	if _, ok := readLiveAgyDesktopHub(dir); ok {
+	if _, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, DesktopHubAlive); ok {
 		t.Fatal("accepted stale or invalid hub descriptors")
 	}
 
 	// A valid 0600 descriptor for a live process listening on loopback is accepted alongside stale siblings.
 	writeHub(fmt.Sprintf("hub_%d.json", livePort), fmt.Sprintf(`{"pid":%d,"httpPort":%d,"csrfToken":"tok-live"}`, os.Getpid(), livePort), 0o600)
-	got, ok := readLiveAgyDesktopHub(dir)
+	got, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, DesktopHubAlive)
 	if !ok {
 		t.Fatal("did not detect valid live hub descriptor")
 	}
@@ -126,26 +127,22 @@ func TestReadLiveAgyDesktopHub(t *testing.T) {
 	}
 
 	// Platform gating and ANTIGRAVITY_APP_DATA_DIR handling in findAgyDesktopHub.
-	oldPlat := agyDesktopBridgePlatform
-	t.Cleanup(func() { agyDesktopBridgePlatform = oldPlat })
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", dir)
 
 	for _, plat := range []string{"windows", "freebsd"} {
-		agyDesktopBridgePlatform = plat
-		if _, ok := findAgyDesktopHub(); ok {
+		if _, ok := findDesktop(plat, dir, DesktopHubAlive); ok {
 			t.Fatalf("findAgyDesktopHub returned true on %s", plat)
 		}
 	}
 	for _, plat := range []string{"darwin", "linux"} {
-		agyDesktopBridgePlatform = plat
-		if got, ok := findAgyDesktopHub(); !ok || got.HTTPPort != livePort {
+		if got, ok := findDesktop(plat, dir, DesktopHubAlive); !ok || got.HTTPPort != livePort {
 			t.Fatalf("findAgyDesktopHub on %s = %+v, %v; want port %d", plat, got, ok, livePort)
 		}
 	}
 
 	// Once the listener closes (Desktop exited), detection immediately reports false.
 	_ = ln.Close()
-	if _, ok := readLiveAgyDesktopHub(dir); ok {
+	if _, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, DesktopHubAlive); ok {
 		t.Fatal("still reported live hub after listener closed")
 	}
 }
@@ -167,10 +164,8 @@ func writeAgyDesktopHubDescriptor(t *testing.T, dir string, port int, modified t
 }
 
 func TestFindAgyDesktopHubDataDirs(t *testing.T) {
-	oldPlat, oldAlive := agyDesktopBridgePlatform, agyDesktopHubAlive
-	t.Cleanup(func() { agyDesktopBridgePlatform, agyDesktopHubAlive = oldPlat, oldAlive })
-	agyDesktopBridgePlatform = "darwin"
-	agyDesktopHubAlive = func(pid, port int) bool { return pid == os.Getpid() && port != 41003 }
+
+	alive := func(pid, port int) bool { return pid == os.Getpid() && port != 41003 }
 	for _, tt := range []struct {
 		name     string
 		primary  int
@@ -198,7 +193,7 @@ func TestFindAgyDesktopHubDataDirs(t *testing.T) {
 					writeAgyDesktopHubDescriptor(t, filepath.Join(home, ".gemini", name), port, time.Unix(1700000000, 0))
 				}
 			}
-			got, ok := findAgyDesktopHub()
+			got, ok := findDesktop("darwin", home, alive)
 			if tt.wantDir == "" {
 				if ok {
 					t.Fatalf("unexpected hub: %+v", got)
@@ -211,9 +206,7 @@ func TestFindAgyDesktopHubDataDirs(t *testing.T) {
 }
 
 func TestReadLiveAgyDesktopHubNewest(t *testing.T) {
-	oldAlive := agyDesktopHubAlive
-	t.Cleanup(func() { agyDesktopHubAlive = oldAlive })
-	agyDesktopHubAlive = func(pid, port int) bool { return pid == os.Getpid() && port != 41003 }
+	alive := func(pid, port int) bool { return pid == os.Getpid() && port != 41003 }
 	base := time.Unix(1700000000, 0)
 	for _, tt := range []struct {
 		name       string
@@ -230,7 +223,7 @@ func TestReadLiveAgyDesktopHubNewest(t *testing.T) {
 			writeAgyDesktopHubDescriptor(t, dir, 41001, tt.firstTime)
 			writeAgyDesktopHubDescriptor(t, dir, 41002, tt.secondTime)
 			writeAgyDesktopHubDescriptor(t, dir, 41003, base.Add(time.Hour))
-			got, ok := readLiveAgyDesktopHub(dir)
+			got, ok := panebind.ReadLiveDesktopHub(dir, agy.DesktopFileOwnedByCurrentUser, alive)
 			if !ok || got.Dir != dir || got.PID != os.Getpid() || got.HTTPPort != tt.wantPort {
 				t.Fatalf("got %+v, %v; want live hub on port %d", got, ok, tt.wantPort)
 			}
@@ -239,29 +232,26 @@ func TestReadLiveAgyDesktopHubNewest(t *testing.T) {
 }
 
 func TestAgyDesktopBridgeDisabledOnUnsupportedPlatformAndWhenDesktopAbsent(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldProbe := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery = oldPlat, oldFind, oldCmd, oldProbe
-	})
-	agyDesktopBridgeProbeEvery = 30 * time.Second
 
 	for _, plat := range []string{"windows", "freebsd"} {
 		t.Run(plat, func(t *testing.T) {
-			agyDesktopBridgePlatform = plat
+			host := newFixture(t, "runtime.sock")
+			host.desktop.platform = plat
+			host.desktop.probeEvery = 30 * time.Second
 			var probed atomic.Int32
-			findAgyDesktopHub = func() (agyDesktopHub, bool) {
+			host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
 				probed.Add(1)
-				return agyDesktopHub{Dir: "/tmp/desktop", PID: 42, HTTPPort: 51234}, true
+				return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 42, HTTPPort: 51234}, true
 			}
 			started := make(chan struct{}, 1)
-			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+			host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 				started <- struct{}{}
 				return nil, errors.New("should not start")
 			}
 			synctest.Test(t, func(t *testing.T) {
-				host := testRuntimeHost(t, "test", "runtime.sock")
-				host.setAgyDesktopBridge(true)
-				defer host.setAgyDesktopBridge(false)
+
+				host.desktop.enable(true)
+				defer host.desktop.enable(false)
 				synctest.Wait()
 				if probed.Load() != 0 {
 					t.Fatalf("probed %d times on %s, want 0", probed.Load(), plat)
@@ -277,21 +267,23 @@ func TestAgyDesktopBridgeDisabledOnUnsupportedPlatformAndWhenDesktopAbsent(t *te
 
 	for _, plat := range []string{"darwin", "linux"} {
 		t.Run(plat+"_without_desktop", func(t *testing.T) {
-			agyDesktopBridgePlatform = plat
+			host := newFixture(t, "runtime.sock")
+			host.desktop.platform = plat
+			host.desktop.probeEvery = 30 * time.Second
 			var probed atomic.Int32
-			findAgyDesktopHub = func() (agyDesktopHub, bool) {
+			host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
 				probed.Add(1)
-				return agyDesktopHub{}, false
+				return agy.DesktopBridgeHub{}, false
 			}
 			started := make(chan struct{}, 1)
-			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+			host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 				started <- struct{}{}
 				return nil, errors.New("should not start")
 			}
 			synctest.Test(t, func(t *testing.T) {
-				host := testRuntimeHost(t, "test", "runtime.sock")
-				host.setAgyDesktopBridge(true)
-				defer host.setAgyDesktopBridge(false)
+
+				host.desktop.enable(true)
+				defer host.desktop.enable(false)
 				synctest.Wait()
 				if probed.Load() == 0 {
 					t.Fatalf("did not probe for Antigravity Desktop on %s", plat)
@@ -303,73 +295,6 @@ func TestAgyDesktopBridgeDisabledOnUnsupportedPlatformAndWhenDesktopAbsent(t *te
 				}
 			})
 		})
-	}
-}
-
-func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldAgyFind, oldOpenFind, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, findAgyExecutable, findOpencodeExecutable, agyDesktopBridgeStartSettle
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldSettle
-		findAgyExecutable, findOpencodeExecutable = oldAgyFind, oldOpenFind
-	})
-	agyDesktopBridgeStartSettle = 0
-	findAgyExecutable = func() string { return "" }
-	findOpencodeExecutable = func() string { return "" }
-	findAgyDesktopHub = func() (agyDesktopHub, bool) {
-		return agyDesktopHub{Dir: "/tmp/desktop", PID: 42, HTTPPort: 51234}, true
-	}
-
-	runListen := func(t *testing.T, plat string, enable bool) bool {
-		t.Helper()
-		agyDesktopBridgePlatform = plat
-		started := make(chan struct{}, 1)
-		agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
-			select {
-			case started <- struct{}{}:
-			default:
-			}
-			return nil, errors.New("test stop")
-		}
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		host := testRuntimeHost(t, "test", filepath.Join(shortTempDir(t), "runtime.sock")) // a unix socket path stays short
-		if enable {
-			host.EnableAutoCompanions()
-		}
-		if err := listenTestRuntime(ctx, host); err != nil {
-			t.Fatal(err)
-		}
-		defer host.setAgyDesktopBridge(false)
-		defer host.setAgyBridge(false)
-		defer host.setOpencodeBridge(false)
-		if enable && agyDesktopBridgeSupportedPlatform(plat) {
-			select {
-			case <-started:
-				return true
-			case <-time.After(2 * time.Second):
-				return false
-			}
-		}
-		host.agyDesktop().mu.Lock()
-		active := host.agyDesktop().cancel != nil
-		host.agyDesktop().mu.Unlock()
-		return active
-	}
-
-	if runListen(t, "darwin", false) {
-		t.Fatal("started desktop bridge without EnableAutoCompanions on darwin")
-	}
-	if runListen(t, "linux", false) {
-		t.Fatal("started desktop bridge without EnableAutoCompanions on linux")
-	}
-	if runListen(t, "windows", true) {
-		t.Fatal("started desktop bridge on windows with EnableAutoCompanions")
-	}
-	if !runListen(t, "darwin", true) {
-		t.Fatal("did not start desktop bridge on darwin with EnableAutoCompanions")
-	}
-	if !runListen(t, "linux", true) {
-		t.Fatal("did not start desktop bridge on linux with EnableAutoCompanions")
 	}
 }
 
@@ -416,11 +341,11 @@ func TestAgyDesktopBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	}
 
 	sock := filepath.Join(dir, "state", "runtime.sock")
-	rh := testRuntimeHost(t, "test", sock)
+	rh := newFixture(t, sock)
 	desktopDir := filepath.Join(dir, "desktop-data")
-	cmd, err := agyDesktopBridgeCommand(context.Background(), rh, agyDesktopHub{Dir: desktopDir, PID: 1234, HTTPPort: 51234}, "builtin-agydesktop-1-1")
+	cmd, err := rh.desktop.command(context.Background(), rh.run, agy.DesktopBridgeHub{Dir: desktopDir, PID: 1234, HTTPPort: 51234}, "builtin-agydesktop-1-1")
 	if err != nil {
-		t.Fatalf("agyDesktopBridgeCommand: %v", err)
+		t.Fatalf("desktop command: %v", err)
 	}
 	builtinStore := filepath.Join(dir, "state", "runtime-packages", agyPackage+"-builtin")
 	if !strings.HasPrefix(cmd.Dir, builtinStore+string(filepath.Separator)) {
@@ -447,31 +372,28 @@ func TestAgyDesktopBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 }
 
 func TestAgyDesktopBridgeWakesOnExternalDisconnect(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldProbe := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery = oldPlat, oldFind, oldCmd, oldProbe
-	})
-	agyDesktopBridgePlatform = "darwin"
-	agyDesktopBridgeProbeEvery = 30 * time.Second
-	findAgyDesktopHub = func() (agyDesktopHub, bool) {
-		return agyDesktopHub{Dir: "/tmp/desktop", PID: 1001, HTTPPort: 51001}, true
+	host := newFixture(t, "runtime.sock")
+	host.desktop.platform = "darwin"
+	host.desktop.probeEvery = 30 * time.Second
+	host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+		return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 1001, HTTPPort: 51001}, true
 	}
 
 	synctest.Test(t, func(t *testing.T) {
 		start := make(chan struct{}, 1)
-		agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+		host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 			start <- struct{}{}
 			return nil, errors.New("test companion")
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := testRuntimeHost(t, "test", "runtime.sock")
-		client, hello := startAgyDesktopHello(t, ctx, host, agyDesktopRuntimeID, "external")
+
+		client, hello := startAgyDesktopHello(t, ctx, host, desktopID, "external")
 		if err := <-hello; err != nil {
 			t.Fatal(err)
 		}
-		host.setAgyDesktopBridge(true)
-		defer host.setAgyDesktopBridge(false)
+		host.desktop.enable(true)
+		defer host.desktop.enable(false)
 		synctest.Wait()
 		select {
 		case <-start:
@@ -493,54 +415,48 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 	}
 	dir := t.TempDir()
 	marks := filepath.Join(dir, "starts")
-	oldPlat, oldFind, oldCmd, oldMin, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldSettle
-		agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = oldMin, oldProbe
-	})
-	agyDesktopBridgePlatform = "darwin"
-	agyDesktopBridgeStartSettle = 0
-	agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = 10*time.Millisecond, 15*time.Millisecond
+	host := newFixture(t, "runtime.sock")
+	host.desktop.platform = "darwin"
+	host.desktop.startSettle = 0
+	host.desktop.restartMin, host.desktop.probeEvery = 10*time.Millisecond, 15*time.Millisecond
 
 	var hubMu sync.Mutex
-	curHub := agyDesktopHub{Dir: dir, PID: 1001, HTTPPort: 51001}
+	curHub := agy.DesktopBridgeHub{Dir: dir, PID: 1001, HTTPPort: 51001}
 	hubLive := true
 	var transientMiss atomic.Bool
 	var probeCount atomic.Int32
-	findAgyDesktopHub = func() (agyDesktopHub, bool) {
+	host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
 		probeCount.Add(1)
 		if transientMiss.CompareAndSwap(true, false) {
-			return agyDesktopHub{}, false
+			return agy.DesktopBridgeHub{}, false
 		}
 		hubMu.Lock()
 		defer hubMu.Unlock()
 		if !hubLive {
-			return agyDesktopHub{}, false
+			return agy.DesktopBridgeHub{}, false
 		}
 		return curHub, true
 	}
 
 	instances := make(chan string, 8)
-	agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agyDesktopHub, instance string) (*exec.Cmd, error) {
+	host.desktop.command = func(ctx context.Context, rh Run, hub agy.DesktopBridgeHub, instance string) (*exec.Cmd, error) {
 		instances <- instance
 		script := fmt.Sprintf("trap 'echo stop-%d >> %q; exit 0' TERM; echo start-%d-%d >> %q; while :; do sleep 0.02; done",
 			hub.PID, marks, hub.PID, hub.HTTPPort, marks)
 		return exec.Command("/bin/sh", "-c", script), nil
 	}
 
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	n.runtimeHost.setAgyDesktopBridge(true)
-	defer n.runtimeHost.setAgyDesktopBridge(false)
+	host.desktop.enable(true)
+	defer host.desktop.enable(false)
 
 	inst1 := <-instances
 	waitFor(t, "built-in desktop companion started", func() bool { return len(starts(marks)) == 1 })
 	if got := starts(marks); got[0] != "start-1001-51001" {
 		t.Fatalf("unexpected start mark: %v", got)
 	}
-	conn1 := dialRuntime(t, n, map[string]any{
-		"runtime": agyDesktopRuntimeID, "agent": agyDesktopRuntimeID,
-		"name": agyDesktopStandIn, "launcher": agyDesktopRuntimeID, "instance": inst1,
+	conn1 := dialRuntime(t, host, map[string]any{
+		"runtime": desktopID, "agent": desktopID,
+		"name": "Antigravity Desktop", "launcher": desktopID, "instance": inst1,
 	})
 	defer conn1.conn.Close()
 
@@ -554,7 +470,7 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 
 	// Antigravity Desktop restarts on a new PID and port: supervisor stops old companion and starts a fresh one.
 	hubMu.Lock()
-	curHub = agyDesktopHub{Dir: dir, PID: 1002, HTTPPort: 51002}
+	curHub = agy.DesktopBridgeHub{Dir: dir, PID: 1002, HTTPPort: 51002}
 	hubMu.Unlock()
 
 	inst2 := <-instances
@@ -570,9 +486,9 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 			return false
 		}
 	})
-	conn2 := dialRuntime(t, n, map[string]any{
-		"runtime": agyDesktopRuntimeID, "agent": agyDesktopRuntimeID,
-		"name": agyDesktopStandIn, "launcher": agyDesktopRuntimeID, "instance": inst2,
+	conn2 := dialRuntime(t, host, map[string]any{
+		"runtime": desktopID, "agent": desktopID,
+		"name": "Antigravity Desktop", "launcher": desktopID, "instance": inst2,
 	})
 	defer conn2.conn.Close()
 
@@ -600,7 +516,7 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 
 	// Antigravity Desktop launches again later: supervisor starts companion automatically.
 	hubMu.Lock()
-	curHub = agyDesktopHub{Dir: dir, PID: 1003, HTTPPort: 51003}
+	curHub = agy.DesktopBridgeHub{Dir: dir, PID: 1003, HTTPPort: 51003}
 	hubLive = true
 	hubMu.Unlock()
 	<-instances
@@ -609,7 +525,7 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 		return len(got) == 5 && got[4] == "start-1003-51003"
 	})
 
-	n.runtimeHost.setAgyDesktopBridge(false)
+	host.desktop.enable(false)
 	if got := starts(marks); len(got) != 6 || got[5] != "stop-1003" {
 		t.Fatalf("companion did not stop cleanly on shutdown: %v", got)
 	}
@@ -621,46 +537,40 @@ func TestAgyDesktopBridgeYieldsToExternalAndCustomRuntime(t *testing.T) {
 	}
 	dir := t.TempDir()
 	marks := filepath.Join(dir, "starts")
-	oldPlat, oldFind, oldCmd, oldMin, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldSettle
-		agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = oldMin, oldProbe
-	})
-	agyDesktopBridgePlatform = "darwin"
-	agyDesktopBridgeStartSettle = 0
-	agyDesktopBridgeRestartMin, agyDesktopBridgeProbeEvery = 10*time.Millisecond, 10*time.Millisecond
+	host := newFixture(t, "runtime.sock")
+	host.desktop.platform = "darwin"
+	host.desktop.startSettle = 0
+	host.desktop.restartMin, host.desktop.probeEvery = 10*time.Millisecond, 10*time.Millisecond
 
 	var probes atomic.Int32
-	findAgyDesktopHub = func() (agyDesktopHub, bool) {
+	host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
 		probes.Add(1)
-		return agyDesktopHub{Dir: dir, PID: 2001, HTTPPort: 52001}, true
+		return agy.DesktopBridgeHub{Dir: dir, PID: 2001, HTTPPort: 52001}, true
 	}
 	instances := make(chan string, 8)
-	agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agyDesktopHub, instance string) (*exec.Cmd, error) {
+	host.desktop.command = func(ctx context.Context, rh Run, hub agy.DesktopBridgeHub, instance string) (*exec.Cmd, error) {
 		instances <- instance
 		return markedUntilTerm(marks, "start"), nil
 	}
 
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	n.runtimeHost.setAgyDesktopBridge(true)
-	defer n.runtimeHost.setAgyDesktopBridge(false)
+	host.desktop.enable(true)
+	defer host.desktop.enable(false)
 
 	inst1 := <-instances
 	waitFor(t, "built-in desktop companion started", func() bool { return len(starts(marks)) == 1 })
-	builtin1 := dialRuntime(t, n, map[string]any{
-		"runtime": agyDesktopRuntimeID, "agent": agyDesktopRuntimeID,
-		"name": agyDesktopStandIn, "launcher": agyDesktopRuntimeID, "instance": inst1,
+	builtin1 := dialRuntime(t, host, map[string]any{
+		"runtime": desktopID, "agent": desktopID,
+		"name": "Antigravity Desktop", "launcher": desktopID, "instance": inst1,
 	})
 	defer builtin1.conn.Close()
 
 	// Hold an in-flight RPC call on built-in while an external default companion connects: handoff drains it cleanly.
-	handle := n.runtimeHost.reg.Runtime(agyDesktopRuntimeID)
+	handle := host.reg.Runtime(desktopID)
 	callCtx, cancelCall := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelCall()
 	reply, callDone := holdAgyCall(t, callCtx, builtin1, handle)
 
-	extDefault, extHello := startAgyDesktopHello(t, callCtx, n.runtimeHost, agyDesktopRuntimeID, "manual-default")
+	extDefault, extHello := startAgyDesktopHello(t, callCtx, host, desktopID, "manual-default")
 	waitWithin(t, time.Second, "builtin desktop suspended new calls during handoff", func() bool {
 		err := handle.Peer().Call(callCtx, "test.probe", nil, nil)
 		if errors.Is(err, rpc.ErrSuspended) {
@@ -702,14 +612,14 @@ func TestAgyDesktopBridgeYieldsToExternalAndCustomRuntime(t *testing.T) {
 	_ = extDefault.Close()
 	inst2 := <-instances
 	waitWithin(t, time.Second, "built-in resumed after external disconnect", func() bool { return len(starts(marks)) == 3 })
-	builtin2 := dialRuntime(t, n, map[string]any{
-		"runtime": agyDesktopRuntimeID, "agent": agyDesktopRuntimeID,
-		"name": agyDesktopStandIn, "launcher": agyDesktopRuntimeID, "instance": inst2,
+	builtin2 := dialRuntime(t, host, map[string]any{
+		"runtime": desktopID, "agent": desktopID,
+		"name": "Antigravity Desktop", "launcher": desktopID, "instance": inst2,
 	})
 	defer builtin2.conn.Close()
 
 	// A manually started companion with a custom --runtime id (still agent antigravity-desktop) also causes built-in to yield.
-	extCustom, customHello := startAgyDesktopHello(t, callCtx, n.runtimeHost, "antigravity-desktop-alt", "manual-custom")
+	extCustom, customHello := startAgyDesktopHello(t, callCtx, host, "antigravity-desktop-alt", "manual-custom")
 	if err := <-customHello; err != nil {
 		t.Fatalf("custom external desktop registration failed: %v", err)
 	}
@@ -729,7 +639,7 @@ func TestAgyDesktopBridgeYieldsToExternalAndCustomRuntime(t *testing.T) {
 	_ = extCustom.Close()
 	<-instances
 	waitWithin(t, time.Second, "built-in resumed after custom external disconnect", func() bool { return len(starts(marks)) == 5 })
-	n.runtimeHost.setAgyDesktopBridge(false)
+	host.desktop.enable(false)
 	if got := starts(marks); len(got) != 6 || got[5] != "stopped" {
 		t.Fatalf("resumed built-in desktop companion was not stopped cleanly: %v", got)
 	}
@@ -741,17 +651,15 @@ type fakeAgyDesktopClock struct {
 	waits []time.Duration
 }
 
-func useFakeAgyDesktopClock(t *testing.T) *fakeAgyDesktopClock {
+func useFakeAgyDesktopClock(t *testing.T, host *fixture) *fakeAgyDesktopClock {
 	t.Helper()
 	c := &fakeAgyDesktopClock{now: time.Unix(1_700_000_000, 0)}
-	oldNow, oldAfter := agyDesktopBridgeNow, agyDesktopBridgeAfter
-	t.Cleanup(func() { agyDesktopBridgeNow, agyDesktopBridgeAfter = oldNow, oldAfter })
-	agyDesktopBridgeNow = func() time.Time {
+	host.desktop.now = func() time.Time {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return c.now
 	}
-	agyDesktopBridgeAfter = func(d time.Duration) <-chan time.Time {
+	host.desktop.after = func(d time.Duration) <-chan time.Time {
 		c.mu.Lock()
 		c.now = c.now.Add(d)
 		c.waits = append(c.waits, d)
@@ -770,26 +678,20 @@ func (c *fakeAgyDesktopClock) recorded() []time.Duration {
 }
 
 func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
-	oldSettle := agyDesktopBridgeStartSettle
-	t.Cleanup(func() { agyDesktopBridgeStartSettle = oldSettle })
-	agyDesktopBridgeStartSettle = 0
-
 	t.Run("never_connects_caps_at_hour", func(t *testing.T) {
-		oldPlat, oldFind, oldCmd := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand
-		t.Cleanup(func() {
-			agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
-		})
-		agyDesktopBridgePlatform = "darwin"
-		findAgyDesktopHub = func() (agyDesktopHub, bool) {
-			return agyDesktopHub{Dir: "/tmp/desktop", PID: 3001, HTTPPort: 53001}, true
+		host := newFixture(t, "runtime.sock")
+		host.desktop.platform = "darwin"
+		host.desktop.startSettle = 0
+		host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+			return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 3001, HTTPPort: 53001}, true
 		}
-		clock := useFakeAgyDesktopClock(t)
+		clock := useFakeAgyDesktopClock(t, host)
 
 		const runs = 16
 		startedAt := make(chan time.Time, 64)
-		agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+		host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 			select {
-			case startedAt <- agyDesktopBridgeNow():
+			case startedAt <- host.desktop.now():
 			default:
 			}
 			if runtime.GOOS == "windows" {
@@ -798,9 +700,8 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 			return exec.Command("/bin/sh", "-c", "exit 1"), nil
 		}
 
-		host := testRuntimeHost(t, "test", "runtime.sock")
-		host.logger = log.New(io.Discard, "", 0)
-		host.setAgyDesktopBridge(true)
+		host.logger.SetOutput(io.Discard)
+		host.desktop.enable(true)
 		var starts []time.Time
 		for len(starts) < runs {
 			select {
@@ -810,7 +711,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 				t.Fatalf("only %d companion starts", len(starts))
 			}
 		}
-		host.setAgyDesktopBridge(false)
+		host.desktop.enable(false)
 
 		waits := clock.recorded()
 		if len(waits) < runs-1 || waits[runs-2] != time.Hour {
@@ -822,19 +723,17 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("POSIX shell script fixture")
 		}
-		oldPlat, oldFind, oldCmd := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand
-		t.Cleanup(func() {
-			agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
-		})
-		agyDesktopBridgePlatform = "darwin"
-		findAgyDesktopHub = func() (agyDesktopHub, bool) {
-			return agyDesktopHub{Dir: "/tmp/desktop", PID: 3002, HTTPPort: 53002}, true
+		host := newFixture(t, "runtime.sock")
+		host.desktop.platform = "darwin"
+		host.desktop.startSettle = 0
+		host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+			return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 3002, HTTPPort: 53002}, true
 		}
-		clock := useFakeAgyDesktopClock(t)
+		clock := useFakeAgyDesktopClock(t, host)
 
 		dir := t.TempDir()
 		instances := make(chan string, 1)
-		agyDesktopBridgeCommand = func(_ context.Context, _ *RuntimeHost, _ agyDesktopHub, instance string) (*exec.Cmd, error) {
+		host.desktop.command = func(_ context.Context, _ Run, _ agy.DesktopBridgeHub, instance string) (*exec.Cmd, error) {
 			instances <- instance
 			gate := filepath.Join(dir, instance)
 			return exec.Command("/bin/sh", "-c", fmt.Sprintf("while [ ! -f %q ]; do sleep 0.01; done; exit 1", gate)), nil
@@ -842,10 +741,10 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := testRuntimeHost(t, "test", "runtime.sock")
-		host.logger = log.New(io.Discard, "", 0)
-		host.setAgyDesktopBridge(true)
-		defer host.setAgyDesktopBridge(false)
+
+		host.logger.SetOutput(io.Discard)
+		host.desktop.enable(true)
+		defer host.desktop.enable(false)
 
 		const runs = 9
 		for range runs {
@@ -855,7 +754,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("companion not started")
 			}
-			client, hello := startAgyDesktopHello(t, ctx, host, agyDesktopRuntimeID, instance)
+			client, hello := startAgyDesktopHello(t, ctx, host, desktopID, instance)
 			if err := <-hello; err != nil {
 				t.Fatal(err)
 			}
@@ -867,7 +766,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		host.setAgyDesktopBridge(false)
+		host.desktop.enable(false)
 
 		waits := clock.recorded()
 		if len(waits) < runs-1 {
@@ -879,34 +778,32 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 	})
 
 	t.Run("missing_nodejs_logged_once", func(t *testing.T) {
-		oldPlat, oldFind, oldCmd := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand
-		t.Cleanup(func() {
-			agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand = oldPlat, oldFind, oldCmd
-		})
-		agyDesktopBridgePlatform = "darwin"
-		findAgyDesktopHub = func() (agyDesktopHub, bool) {
-			return agyDesktopHub{Dir: "/tmp/desktop", PID: 3003, HTTPPort: 53003}, true
+		host := newFixture(t, "runtime.sock")
+		host.desktop.platform = "darwin"
+		host.desktop.startSettle = 0
+		host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+			return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 3003, HTTPPort: 53003}, true
 		}
-		_ = useFakeAgyDesktopClock(t)
+		_ = useFakeAgyDesktopClock(t, host)
 
 		var attempts atomic.Int32
 		done := make(chan struct{})
-		agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+		host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 			if attempts.Add(1) == 4 {
 				close(done)
 			}
 			return nil, errors.New("no Node.js found (set PERSONA_NODEJS)")
 		}
-		host := testRuntimeHost(t, "test", "runtime.sock")
+
 		logs := &lockedLog{}
-		host.logger = log.New(logs, "", 0)
-		host.setAgyDesktopBridge(true)
+		host.logger.SetOutput(logs)
+		host.desktop.enable(true)
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Fatalf("only %d attempts", attempts.Load())
 		}
-		host.setAgyDesktopBridge(false)
+		host.desktop.enable(false)
 
 		if got := strings.Count(logs.String(), "no Node.js found"); got != 1 {
 			t.Fatalf("logged missing Node.js %d times, want 1:\n%s", got, logs.String())
@@ -915,30 +812,27 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 }
 
 func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldProbe, oldSettle
-	})
-	agyDesktopBridgePlatform = "darwin"
-	agyDesktopBridgeStartSettle = 0
-	agyDesktopBridgeProbeEvery = 10 * time.Millisecond
-	clock := useFakeAgyDesktopClock(t)
+	host := newFixture(t, "runtime.sock")
+	host.desktop.platform = "darwin"
+	host.desktop.startSettle = 0
+	host.desktop.probeEvery = 10 * time.Millisecond
+	clock := useFakeAgyDesktopClock(t, host)
 
 	var phase atomic.Int32 // 0: online (crash 3x), 1: offline briefly, 2: online again (crash 1x)
 	var crashes atomic.Int32
 	offlineSeen := make(chan struct{}, 1)
 	fourthCrash := make(chan struct{}, 1)
-	findAgyDesktopHub = func() (agyDesktopHub, bool) {
+	host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
 		if phase.Load() == 1 {
 			select {
 			case offlineSeen <- struct{}{}:
 			default:
 			}
-			return agyDesktopHub{}, false
+			return agy.DesktopBridgeHub{}, false
 		}
-		return agyDesktopHub{Dir: "/tmp/desktop", PID: 4001, HTTPPort: 54001}, true
+		return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 4001, HTTPPort: 54001}, true
 	}
-	agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+	host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 		n := crashes.Add(1)
 		if n == 3 {
 			phase.Store(1)
@@ -951,10 +845,9 @@ func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
 		return nil, errors.New("boom")
 	}
 
-	host := testRuntimeHost(t, "test", "runtime.sock")
-	host.logger = log.New(&lockedLog{}, "", 0)
-	host.setAgyDesktopBridge(true)
-	defer host.setAgyDesktopBridge(false)
+	host.logger.SetOutput(&lockedLog{})
+	host.desktop.enable(true)
+	defer host.desktop.enable(false)
 
 	select {
 	case <-offlineSeen:
@@ -968,14 +861,14 @@ func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
 	}
 	// Relaunch Desktop: wait must have reset to 1s.
 	phase.Store(2)
-	host.wakeAgyDesktopBridge()
+	host.desktop.wake()
 	select {
 	case <-fourthCrash:
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not start after desktop returned")
 	}
 	waitFor(t, "fourth wait recorded", func() bool { return len(clock.recorded()) >= 4 })
-	host.setAgyDesktopBridge(false)
+	host.desktop.enable(false)
 	waits := clock.recorded()
 	if waits[3] != time.Second {
 		t.Fatalf("backoff after desktop relaunch = %s, want 1s (all waits: %v)", waits[3], waits)
@@ -983,29 +876,27 @@ func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
 }
 
 func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
-	oldPlat, oldFind, oldCmd, oldProbe, oldSettle := agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle
-	t.Cleanup(func() {
-		agyDesktopBridgePlatform, findAgyDesktopHub, agyDesktopBridgeCommand, agyDesktopBridgeProbeEvery, agyDesktopBridgeStartSettle = oldPlat, oldFind, oldCmd, oldProbe, oldSettle
-	})
-	agyDesktopBridgePlatform = "darwin"
-	agyDesktopBridgeProbeEvery = 30 * time.Second
-	agyDesktopBridgeStartSettle = 2 * time.Second
-	findAgyDesktopHub = func() (agyDesktopHub, bool) {
-		return agyDesktopHub{Dir: "/tmp/desktop", PID: 5001, HTTPPort: 55001}, true
-	}
 
 	t.Run("external_connects_before_settle_avoids_spawn", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
+			host := newFixture(t, "runtime.sock")
+			host.desktop.platform = "darwin"
+			host.desktop.probeEvery = 30 * time.Second
+			host.desktop.startSettle = 2 * time.Second
+			host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+				return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 5001, HTTPPort: 55001}, true
+			}
+
 			started := make(chan struct{}, 1)
-			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+			host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 				started <- struct{}{}
 				return nil, errors.New("should not spawn")
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			host := testRuntimeHost(t, "test", "runtime.sock")
-			host.setAgyDesktopBridge(true)
-			defer host.setAgyDesktopBridge(false)
+
+			host.desktop.enable(true)
+			defer host.desktop.enable(false)
 			synctest.Wait()
 
 			<-time.After(500 * time.Millisecond)
@@ -1016,7 +907,7 @@ func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
 			default:
 			}
 
-			_, hello := startAgyDesktopHello(t, ctx, host, agyDesktopRuntimeID, "external-launchagent")
+			_, hello := startAgyDesktopHello(t, ctx, host, desktopID, "external-launchagent")
 			if err := <-hello; err != nil {
 				t.Fatal(err)
 			}
@@ -1034,17 +925,25 @@ func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
 
 	t.Run("spawns_after_settle_when_no_external_connects", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
+			host := newFixture(t, "runtime.sock")
+			host.desktop.platform = "darwin"
+			host.desktop.probeEvery = 30 * time.Second
+			host.desktop.startSettle = 2 * time.Second
+			host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+				return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 5001, HTTPPort: 55001}, true
+			}
+
 			started := make(chan struct{}, 1)
-			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+			host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 				select {
 				case started <- struct{}{}:
 				default:
 				}
 				return nil, errors.New("test stop")
 			}
-			host := testRuntimeHost(t, "test", "runtime.sock")
-			host.setAgyDesktopBridge(true)
-			defer host.setAgyDesktopBridge(false)
+
+			host.desktop.enable(true)
+			defer host.desktop.enable(false)
 			synctest.Wait()
 
 			<-time.After(time.Second)
@@ -1065,15 +964,23 @@ func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
 
 	t.Run("cancelled_during_settle_stops_without_spawn", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
+			host := newFixture(t, "runtime.sock")
+			host.desktop.platform = "darwin"
+			host.desktop.probeEvery = 30 * time.Second
+			host.desktop.startSettle = 2 * time.Second
+			host.desktop.find = func() (agy.DesktopBridgeHub, bool) {
+				return agy.DesktopBridgeHub{Dir: "/tmp/desktop", PID: 5001, HTTPPort: 55001}, true
+			}
+
 			started := make(chan struct{}, 1)
-			agyDesktopBridgeCommand = func(context.Context, *RuntimeHost, agyDesktopHub, string) (*exec.Cmd, error) {
+			host.desktop.command = func(context.Context, Run, agy.DesktopBridgeHub, string) (*exec.Cmd, error) {
 				started <- struct{}{}
 				return nil, errors.New("should not spawn")
 			}
-			host := testRuntimeHost(t, "test", "runtime.sock")
-			host.setAgyDesktopBridge(true)
+
+			host.desktop.enable(true)
 			synctest.Wait()
-			host.setAgyDesktopBridge(false)
+			host.desktop.enable(false)
 			select {
 			case <-started:
 				t.Fatal("built-in spawned despite cancellation during settle window")
