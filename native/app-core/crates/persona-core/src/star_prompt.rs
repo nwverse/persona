@@ -30,6 +30,7 @@ pub enum StarPromptEvent {
     Launch,
     Later,
     Star,
+    #[serde(rename = "hidePill")]
     HidePill,
     Onboarded,
 }
@@ -92,4 +93,16 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     }
     let input: Record<Input> = serde_json::from_str(json).map_err(|_| INVALID)?;
     serde_json::to_string(&input.state.step(input.event, input.now)?).map_err(|_| "star_prompt: invalid result")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hide_pill_accepts_only_the_camel_case_event() {
+        let decode = |raw| serde_json::from_str::<StarPromptEvent>(raw);
+        assert_eq!(decode(r#""hidePill""#).unwrap(), StarPromptEvent::HidePill);
+        assert!(decode(r#""hide_pill""#).is_err());
+    }
 }
