@@ -4034,7 +4034,7 @@ class CalendarTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"requests": fake_requests}):
             items = self.c.items_list({})["items"]
         self.assertEqual((get.call_count, post.call_count), (3, 1))
-        self.assertTrue(all(0 < call.kwargs["timeout"] <= 2 for call in get.call_args_list))
+        self.assertTrue(all(0 < call.kwargs["timeout"] <= 4 for call in get.call_args_list))
         self.assertTrue(all("content" not in entry for entry in items))
         self.assertIsNone(docs.collection_guard.get())
 

@@ -7088,7 +7088,7 @@ class Connector:
                         continue
                     self.store.set_meta(cursor, index + 1)
                     left -= 1
-                    deadline = min(end, time.monotonic() + 2)
+                    deadline = min(end, time.monotonic() + 4)
                     raw = self.read_document(link["url"])
                     if not (raw.get("authority") or {}).get("copy", True):
                         continue
