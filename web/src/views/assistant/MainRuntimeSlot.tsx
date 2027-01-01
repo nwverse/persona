@@ -2,6 +2,8 @@ import { lazy, Suspense } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
 import { activityOf } from "../../lib/format";
+import { isPureBackgroundWait } from "../../lib/conversation-subtask-status";
+import { hasBlockingBackgroundCommand } from "../../lib/workflow-reads";
 import { stateName } from "../../lib/state-labels";
 import type { Session } from "../../lib/types";
 import { useStore } from "../../lib/store";
@@ -24,6 +26,9 @@ export function directionRuntimeSummary(session: Session): string {
   if (session.starting) return t("main-runtime.active_starting");
   const state = activityOf(session);
   if (state === "idle" || state === "offline" || state === "unknown") return "";
+  // A supervision-only wait is not foreground work: keep the header quiet like an idle chat. Real commands and active
+  // subagents/workflows continue to show Working.
+  if (state === "working" && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session)) return "";
   return stateName(state);
 }
 

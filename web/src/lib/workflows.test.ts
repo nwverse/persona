@@ -37,6 +37,7 @@ import {
   STRIP_CELLS,
   WORKFLOW_KEEP_MS,
 } from "./workflows";
+import { hasBlockingBackgroundCommand } from "./workflow-reads";
 
 const start = Date.parse("2026-11-05T13:46:57Z");
 const run: Workflow = {
@@ -469,8 +470,8 @@ describe("heldBackgroundCommands", () => {
   });
 });
 
-describe("backgroundWaitLine", () => {
-  it("omits session state_since when background_waiting has no shell or monitor commands", () => {
+describe("backgroundWaitLine (#6045)", () => {
+  it("returns no footer wait line for supervised tasks without a blocking command", () => {
     const supervisedOnly: Session = {
       machine_id: "hub",
       session_id: "conv_1",
@@ -482,12 +483,20 @@ describe("backgroundWaitLine", () => {
       background_waiting: true,
       state_since: "2026-12-02T09:00:00Z",
     };
+    expect(hasBlockingBackgroundCommand(supervisedOnly)).toBe(false);
+    // The empty line remains the base for the sidebar's supervised-task resolver; the chat footer gates on
+    // hasBlockingBackgroundCommand before rendering it.
     expect(backgroundWaitLine(supervisedOnly)).toEqual({ what: "", more: 0 });
+
+    const summaryCount: Session = { ...supervisedOnly, background_tasks_count: 1 };
+    expect(hasBlockingBackgroundCommand(summaryCount)).toBe(true);
+    expect(backgroundWaitLine(summaryCount)).toEqual({ what: "", more: 0, since: "2026-12-02T09:00:00Z" });
 
     const withShell: Session = {
       ...supervisedOnly,
       background: [{ id: "b1", kind: "shell", description: "Watch CI checks", command: "gh pr checks --watch" }],
     };
+    expect(hasBlockingBackgroundCommand(withShell)).toBe(true);
     expect(backgroundWaitLine(withShell)).toEqual({ what: "Watch CI checks", more: 0, since: "2026-12-02T09:00:00Z" });
   });
 });

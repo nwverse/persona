@@ -49,6 +49,31 @@ describe("follow-ups after delivery confirmation expires", () => {
     expect(followUpDeliveryMode(row, { ...options, cardWaits: true })).toBe("queue");
     expect(followUpDeliveryMode(row, { ...options, heldBackground: true })).toBe("queue");
   });
+
+  it("sends immediately after a supervised task wait that has no blocking command", () => {
+    const supervisedWait: Session = {
+      ...workingAssistant,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+    };
+    const endedOptions = { ...options, backgroundEnded: true, heldBackground: false };
+    expect(followUpDeliveryMode(supervisedWait, endedOptions)).toBe("send");
+    expect(followUpSendPlan(supervisedWait, endedOptions)).toEqual({ queueing: false });
+  });
+
+  it("keeps queueing for a real command wait even after the foreground turn ended", () => {
+    const commandWait: Session = {
+      ...workingAssistant,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+      background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }],
+    };
+    const endedOptions = { ...options, backgroundEnded: true, heldBackground: true };
+    expect(followUpDeliveryMode(commandWait, endedOptions)).toBe("queue");
+    expect(followUpSendPlan(commandWait, endedOptions)).toEqual({ queueing: true });
+  });
 });
 
 describe("unified Queue vs Steer follow-up delivery across Assistant and Agents", () => {

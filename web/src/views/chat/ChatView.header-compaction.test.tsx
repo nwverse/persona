@@ -225,6 +225,38 @@ describe("ChatView inline runtime status", () => {
     expect(headerProbe.renders).toBe(settledHeaderRenders);
   });
 
+  it("hides the header Working pill for supervised-only waits but keeps it for real background work", async () => {
+    const renderDirection = async (session: Session) => {
+      upsertSession(session);
+      await act(async () => {
+        root.render(<ChatView mid="hub" sid="dir-1" assistant onToggleSidebar={noop} />);
+      });
+      await flush();
+      return host.querySelector<HTMLButtonElement>('[data-chat-title-row] button[data-main-runtime]');
+    };
+
+    const supervisedOnly: Session = {
+      ...directionSession,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+      state_since: "2026-12-01T00:00:00Z",
+    };
+    expect(await renderDirection(supervisedOnly)).toBeNull();
+
+    const commandWait: Session = {
+      ...supervisedOnly,
+      background: [{ id: "shell", kind: "shell", command: "gh pr checks --watch" }],
+    };
+    expect((await renderDirection(commandWait))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+
+    const subagentWork: Session = {
+      ...supervisedOnly,
+      subagents: [{ id: "sub-1", session_id: "dir-1@sub", running: true, background: true }],
+    };
+    expect((await renderDirection(subagentWork))?.getAttribute("aria-label")).toBe(t("lib-state-labels.working"));
+  });
+
   it("omits the PersistentAssistantStatus banner underneath the header unless a section or rotation notice exists", async () => {
     const slot = document.createElement("span");
     document.body.append(slot);

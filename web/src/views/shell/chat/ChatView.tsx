@@ -236,8 +236,9 @@ import { useAssistantTokenSpeed } from "../../../lib/assistant-token-speed";
 import { latestPlan, usePlanClosed, usePlanOutOfView, withSessionPlan } from "../../chat/latest-plan";
 import { ApprovalHostChat, ChatContext, collaborationRolesEnabled, LiveClockContext, type ChatContextValue } from "../../chat/chat-context";
 import { addFreshWords, resetFreshWords } from "../../chat/fresh-words";
-import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../../lib/workflow-reads";
+import { activeBackgroundCommands, backgroundCount, backgroundLine, backgroundWaitLine, hasBlockingBackgroundCommand, heldBackgroundCommands, workflowAgentFor, workflowCalls, workflowCallsKey } from "../../../lib/workflow-reads";
 import { backgroundTurn, waitingOnSubagents } from "../../../lib/background-work";
+import { isPureBackgroundWait } from "../../../lib/conversation-subtask-status";
 import { doneOverviewSubagentsAsk, doneSubagentLink, doneSubagentPanelAsk, splitSubagentLink, useOverviewSubagentsAsk, useSubagentLink, useSubagentPanelAsk } from "../../../lib/subagent-link";
 import { childCall, childCardKey, childOfCall, childPlaces, childRefOfCall, exchangeStarts, placeChildren, type ChildPlace } from "../../../lib/child-cards";
 import { useChildRow, useChildSessions } from "../../../lib/use-child-sessions";
@@ -5157,7 +5158,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const harness = session && !assistant ? sessionAgentName(session) : undefined;
   // Streaming makes the turn live again, but an Agent's existing wait / subagent bar stays as it was while the answer
   // streams. Only the new command line is withheld there; in a quiet turn the four-kind order decides the bar.
-  const commandQueueHeld = session?.agent === "agy" && session.background_waiting === true;
+  const commandQueueHeld = session?.agent === "agy" && session.background_waiting === true && hasBlockingBackgroundCommand(session);
+  const supervisedTaskWait = Boolean(session && isPureBackgroundWait(session) && !hasBlockingBackgroundCommand(session));
   const wait = commandQueueHeld || (streaming && !outgoing && !awaiting) ? backgroundWaitLine(session) : backgroundState?.kind === "waiting" ? backgroundState.line : null;
   const subtasks = streaming ? waitingOnSubagents(session, subagents) && !outgoing && !awaiting : backgroundState?.kind === "subtasks";
   const command = backgroundState?.kind === "command" ? backgroundState.line : null;
@@ -5169,7 +5171,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // phase (not on the live line being mounted) keeps the bar out even while a transcript loads or a state push is in flight.
   // A Persona chat on either route — the Persona tab's prop, or on the generic /s route the session's own assistant
   // flag — so the dock never repeats its foreground turn (#6230). Background work keeps the bar either way.
-  const dockBarShown = !compactingOnly && (!isAssistantMode || backgroundOnly);
+  const dockBarShown = !compactingOnly && (isAssistantMode ? backgroundOnly && !supervisedTaskWait : !supervisedTaskWait);
   const assistantTokenSpeed = useAssistantTokenSpeed();
   const assistantSpeedShown = !compactingOnly && isAssistantMode && !backgroundOnly && assistantTokenSpeed;
   const runningWorking = !withdrawnTail && (state === "working" || awaiting || streaming);
@@ -5854,13 +5856,13 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} session={session} manager={skillManager} working={runningWorking} done={done} withdrawn={withdrawnTail}
+      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
         startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
         showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
         items={assistantSpeedShown ? tr.items : undefined}
         step={step}
         background={!backgroundState || backgroundState.kind === "workflow" ? background : null}
-        wait={wait} subtasks={subtasks} command={command}
+        wait={supervisedTaskWait ? null : wait} subtasks={subtasks} command={command}
         hideForegroundVerb={assistantSpeedShown ? true : Boolean(dockTurnClock && clocks > 0)}
         backgroundRound={canStopBackgroundRound}
         onStop={canStopBackgroundRound ? interrupt : undefined}
