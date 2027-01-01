@@ -462,6 +462,11 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "graph_layout" => return persona_core::graph_layout::project_json(frame.input.get()).map_err(str::to_owned),
         "minutes_wait" => return persona_core::minutes_wait::project_json(frame.input.get()).map_err(str::to_owned),
         "prompt_cache" => return persona_core::prompt_cache::project_json(frame.input.get()).map_err(str::to_owned),
+        "bot_sessions" => return persona_core::bot_sessions::project_json(frame.input.get()).map_err(str::to_owned),
+        "passed_up_cards" => {
+            return persona_core::passed_up_cards::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "chat_export" => return persona_core::chat_export::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

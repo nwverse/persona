@@ -164,6 +164,12 @@ PersonaCoreBytes persona_core_project_graph_layout(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_minutes_wait(const uint8_t *input, size_t length);
 // {prompt_cache, now, price?} -> {expired, extra_usd}. Missing prices yield JSON null for the amount, not failure.
 PersonaCoreBytes persona_core_project_prompt_cache(const uint8_t *input, size_t length);
+// {row, seen_at} -> {state, awaits_reply, unseen_result, asks, bot}. For undecorated node rows only.
+PersonaCoreBytes persona_core_project_bot_sessions(const uint8_t *input, size_t length);
+// {main, lead, manager, sessions, interactions, mutes?} -> {main, lead} in authoritative request order.
+PersonaCoreBytes persona_core_project_passed_up_cards(const uint8_t *input, size_t length);
+// {items, words, meta, work, partial, time: "utc" | "formatted"} -> a JSON string of Markdown.
+PersonaCoreBytes persona_core_project_chat_export(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

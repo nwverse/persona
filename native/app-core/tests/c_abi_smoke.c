@@ -674,8 +674,8 @@ typedef PersonaCoreBytes (*Projection)(const uint8_t *, size_t);
 static JValue *project_case(Projection projection, const JValue *input) {
     if (!input) return NULL;
     Buffer encoded = {0};
-    /* Tool values in chat search follow wire order, not the canonical comparison order. */
-    write_json(&encoded, input, projection != persona_core_project_chat_search);
+    /* Both chat readers need tool arguments in wire order, not canonical comparison order. */
+    write_json(&encoded, input, projection != persona_core_project_chat_search && projection != persona_core_project_chat_export);
     if (encoded.failed) { buf_free(&encoded); return NULL; }
     PersonaCoreBytes result = projection((const uint8_t *)encoded.data, encoded.length);
     JValue *parsed = NULL;
@@ -4202,8 +4202,82 @@ static void check_layout_wait_cache(const char *fixtures, const char *manifest_p
     jfree(manifest);
 }
 
+/* Export shares its meta and words across cases. Neither the fixture's name nor
+ * the expected Markdown is passed into Rust. */
+static JValue *export_request(const JValue *doc, const JValue *row) {
+    const char *const fields[] = {"items", "work", "partial", NULL};
+    JValue *input = pick_fields(row, fields);
+    if (!jset(input, "meta", jclone(jget(doc, "meta"))) || !jset(input, "words", jclone(jget(doc, "words"))) ||
+        !jset(input, "time", jstring("utc"))) {
+        jfree(input);
+        return NULL;
+    }
+    return input;
+}
+
+static void check_chat_projections(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file, *control;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"bot_sessions", "bot-sessions", "state", 30, persona_core_project_bot_sessions},
+        {"passed_up_cards", "passed-up-cards", "main", 13, persona_core_project_passed_up_cards},
+        {"chat_export", "chat-export", NULL, 5, persona_core_project_chat_export},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3) {
+        fail("chat_projections", "manifest", "expected three suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        int markdown = project == persona_core_project_chat_export;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if ((!markdown && (!jint(jget(doc, "version"), &version) || version != 1)) ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *want = jget(row, markdown ? "markdown" : "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *input = markdown ? export_request(doc, row) : jclone(jget(row, "input"));
+            JValue *actual = project_case(project, input);
+            if (!actual || !want || !jequal(actual, want)) {
+                fail(kind, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = markdown ? jstring("# Wrong\n") : jclone(want);
+                if (!wrong || (!markdown && !jset(wrong, suites[s].control, jnumber(-1))) || jequal(actual, wrong))
+                    fail(kind, name, "changed expectation not detected");
+                jfree(wrong);
+            }
+            jfree(input);
+            jfree(actual);
+        }
+        if (matched != suites[s].count) fail(kind, "cases", "incomplete replay");
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 24) {
+    if (argc != 25) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4211,7 +4285,7 @@ int main(int argc, char **argv) {
                         "<reply language and look colors manifest> <injected and star manifest> "
                         "<sidebar and usage manifest> <message cases> <message manifest> "
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
-                        "<graph layout, minutes wait and prompt cache manifest>\n");
+                        "<graph layout, minutes wait and prompt cache manifest> <chat projections manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4239,6 +4313,7 @@ int main(int argc, char **argv) {
         "todo-counts/todo_counts.json", "pref-scope/cases.json",
         "rewind-edit/eligibility.json", "rewind-edit/rewind_points.json", "rewind-edit/branch_view.json",
         "graph-layout/cases.json", "minutes-wait/cases.json", "prompt-cache/cases.json",
+        "bot-sessions/cases.json", "passed-up-cards/cases.json", "chat-export/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -4284,6 +4359,7 @@ int main(int argc, char **argv) {
     check_counts_scope_types(argv[1], argv[21]);
     check_rewind_edit(argv[1], argv[22]);
     check_layout_wait_cache(argv[1], argv[23]);
+    check_chat_projections(argv[1], argv[24]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
