@@ -996,7 +996,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
     // With a subtask badge the inline marks still precede it in the right trailing column.
     const withSubtask = drawRow({ ...chats[2]!, session_id: "dir-subtask", title: "Direction Subtask Chat" }, {
-      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, activeCount: 2, userCheck: 0, deferred: 0, deferredItems: [], items: [] },
+      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, queued: 0, activeCount: 2, userCheck: 0, deferred: 0, deferredItems: [], items: [] },
     });
     const subtaskBadge = withSubtask.querySelector("[data-subtask-badge]");
     const subtaskDirBadge = withSubtask.querySelector("[data-direction-indicator]");

@@ -14,10 +14,11 @@ export interface CoreProjectionHooks {
   coreProjectEntries?: (input: string) => string;
   /** Optional replay only. Never overrides the manager's To-do list or counts. */
   coreProjectTriage?: (input: string) => string;
-  /** Optional host replay. Empty string signals failure, not an empty sidebar. */
+  /** Background ordering of scoped Recent candidates. Never a synchronous replacement for sidebar state. */
   coreProjectSidebarChats?: (input: string) => string;
-  /** Optional unfolded-run replays. Empty string is failure, never a summary with no matches. */
+  /** Successful, unfolded file changes. The client checks equivalence before caching. */
   coreProjectFoldChanges?: (input: string) => string;
+  /** Optional replay only. An empty string is failure, never a summary with no matches. */
   coreProjectFoldSources?: (input: string) => string;
   /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
   coreProjectBackgroundFold?: (input: string) => string;
@@ -33,6 +34,9 @@ export interface CoreProjectionHooks {
   coreProjectSideFold?: (input: string) => string;
   /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
   coreProjectCardActions?: (input: string) => string;
+  /** Display-only host replays. A successful empty label or false comparison is still JSON. */
+  coreProjectModelNames?: (input: string) => string;
+  coreProjectFileKinds?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -70,6 +74,8 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectDeepLinks) next.coreProjectDeepLinks = source.coreProjectDeepLinks;
   if (source.coreProjectSideFold) next.coreProjectSideFold = source.coreProjectSideFold;
   if (source.coreProjectCardActions) next.coreProjectCardActions = source.coreProjectCardActions;
+  if (source.coreProjectModelNames) next.coreProjectModelNames = source.coreProjectModelNames;
+  if (source.coreProjectFileKinds) next.coreProjectFileKinds = source.coreProjectFileKinds;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -119,6 +125,8 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
   if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
+  if (hooks.coreProjectModelNames) merged.coreProjectModelNames = hooks.coreProjectModelNames;
+  if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -148,7 +156,19 @@ export function getCoreProjections(): Readonly<CoreProjectionHooks> {
 // Replay only. A caller's decoder can reject an unsupported result by returning undefined.
 // Keep the pure-TS reader outside the try block so even a failing fallback runs only once.
 export function projectSideFoldOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  const project = activeHooks.coreProjectSideFold;
+  return replayOrFallback(activeHooks.coreProjectSideFold, input, decode, pureTS);
+}
+
+export function projectModelNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectModelNames, input, decode, pureTS);
+}
+
+export function projectFileKindsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectFileKinds, input, decode, pureTS);
+}
+
+function replayOrFallback<T>(project: ((input: string) => string) | undefined, input: string,
+  decode: (json: string) => T | undefined, pureTS: () => T): T {
   if (project) {
     try {
       const result = project(input);

@@ -67,7 +67,7 @@ func newLarkEditRig(t *testing.T, answer func(proto.Interaction) proto.Resolutio
 	n.dir = t.TempDir()
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL, user...)}}, time.Now())
 	n.mu.Unlock()
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	return &spaceRig{t: t, n: n, api: api, hub: hub, state: filepath.Join(t.TempDir(), ".persona")}
 }
 
@@ -130,9 +130,9 @@ func TestLarkEditGrantKeepsTheApprovedAgentAccount(t *testing.T) {
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{gate}}
 	call := larkgate.LarkCall{Gate: 0, Method: http.MethodPost, Path: "/conversations/F1/messages", Body: `{"text":"edited"}`, Account: "2"}
 	n.setPolicy(cfg, time.Now())
-	p := n.gates()
+	p := n.commandLink().Proxy()
 	t.Cleanup(p.Close)
-	if err := p.IssueEdited(n.policy.Snapshot(), testThread, call, nil, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now()); err != nil {
+	if err := p.IssueEdited(n.commands.Policy().Snapshot(), testThread, call, nil, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	base, _, err := p.OpenIn(gate.Command, testThread, true, false) // in a space only this conversation's grant counts
@@ -173,7 +173,7 @@ func TestLarkEditHookRetiresOriginalAndGrantsOnlyEditedCallOnce(t *testing.T) {
 	}
 	updatedCommand, _ := updated["command"].(string)
 	innerCommand := unwrapEditedHookCommand(t, updatedCommand, edited)
-	v := larkgate.ClassifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+	v := larkgate.ClassifyLark(innerCommand, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 	if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 		t.Fatalf("updated command is not the same one standalone call: %q\n%+v", innerCommand, v)
 	}
@@ -290,7 +290,7 @@ func TestLarkEditAcceptsStaticShellQuoting(t *testing.T) {
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, "changed")
-			v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+			v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 			if len(v.Calls) != 1 {
 				t.Fatalf("updated command %q parsed as %+v", inner, v)
 			}
@@ -313,7 +313,7 @@ func TestLarkEditRetiresTheGrantOfItsOwnCard(t *testing.T) {
 		t.Fatalf("edited Allow = %#v", spec)
 	}
 	card := r.hub.lastCreated(t)
-	p := r.n.gates()
+	p := r.n.commandLink().Proxy()
 	var ownOriginal, otherOriginal, edited bool
 	for _, grant := range p.Pending() {
 		switch grant.InteractionID {
@@ -343,7 +343,7 @@ func TestLarkEditHookRetiresDetachedContinuationGrantByApprovalID(t *testing.T) 
 	updated, _ := spec["updatedInput"].(map[string]any)
 	command, _ := updated["command"].(string)
 	inner := unwrapEditedHookCommand(t, command, "edited after detach")
-	v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+	v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 	if len(v.Calls) != 1 {
 		t.Fatalf("updated command = %q (%+v)", inner, v)
 	}
@@ -432,14 +432,14 @@ func TestLarkEditEligibilityIsOnlyStaticAuthenticatedSendOrReply(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, got := r.n.editableLarkCall(r.n.policyConfig(), tc.command, cwd)
+			_, _, _, got := r.n.commandGate().EditableCall(r.n.policyConfig(), tc.command, cwd)
 			if got != tc.editable {
 				t.Errorf("editableLarkCall(%q) = %v, want %v", tc.command, got, tc.editable)
 			}
 		})
 	}
 	r.n.editPolicy(func(c *proto.AssistantLark) { c.Gates[0] = exampleGate(r.api.URL) })
-	if _, _, _, got := r.n.editableLarkCall(r.n.policyConfig(), `ex POST /conversations/F1/messages '{"text":"hello"}'`, cwd); got {
+	if _, _, _, got := r.n.commandGate().EditableCall(r.n.policyConfig(), `ex POST /conversations/F1/messages '{"text":"hello"}'`, cwd); got {
 		t.Error("a direct command whose credentials are not held by the proxy became editable")
 	}
 }
@@ -456,7 +456,7 @@ func TestLarkEditDeniedByTheSameRuleAfterApproval(t *testing.T) {
 	if cards := r.cards(); cards != 1 {
 		t.Fatalf("edit validation created %d cards, want only the original", cards)
 	}
-	p := r.n.gates()
+	p := r.n.commandLink().Proxy()
 	grants := len(p.Pending())
 	if grants != 0 {
 		t.Fatalf("%d grants survived a denied edit; the original must be retired and no edited grant made", grants)
@@ -490,7 +490,7 @@ func TestLarkEditShellPayloadsStayInsideTheTextField(t *testing.T) {
 			updated, _ := spec["updatedInput"].(map[string]any)
 			command, _ := updated["command"].(string)
 			inner := unwrapEditedHookCommand(t, command, edited)
-			v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+			v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 			if len(v.Calls) != 1 || v.Other || v.Unparsed || v.Unknown || v.Unsure || v.Deny != "" {
 				t.Fatalf("text escaped into shell syntax: %q\n%+v", inner, v)
 			}
@@ -532,7 +532,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		if spec["permissionDecision"] != "deny" || spec["updatedInput"] != nil {
 			t.Fatalf("hot-reloaded deny edit = %#v, want deny without updatedInput", spec)
 		}
-		p := r.n.gates()
+		p := r.n.commandLink().Proxy()
 		grants := len(p.Pending())
 		if grants != 0 {
 			t.Fatalf("%d grant(s) leaked after hot-reloaded deny edit", grants)
@@ -557,7 +557,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		cwd := t.TempDir()
 		r.processIn(cwd, testThread)
 		spec := runLarkEditHook(t, r, cwd, `ex POST /conversations/F1/messages '{"text":"before"}'`, nil)
-		if spec["permissionDecision"] != "deny" || len(r.n.gates().Pending()) != 0 {
+		if spec["permissionDecision"] != "deny" || len(r.n.commandLink().Proxy().Pending()) != 0 {
 			t.Fatal("edited grant followed a changed endpoint")
 		}
 	})
@@ -582,7 +582,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 		updated, _ := spec["updatedInput"].(map[string]any)
 		cmd, _ := updated["command"].(string)
 		inner := unwrapEditedHookCommand(t, cmd, "reordered ok")
-		v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+		v := larkgate.ClassifyLark(inner, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 		if len(v.Calls) != 1 || v.Calls[0].Gate != 1 {
 			t.Fatalf("reordered updated command = %q (%+v)", inner, v)
 		}
@@ -597,7 +597,7 @@ func TestLarkEditAppliesHotReloadedRulesAndGateReorderWithoutLeakingOriginalGran
 }
 
 func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
-	t.Run("shellCommandUnknown, classifyLark, and editableLarkCall fail closed; Full access allows", func(t *testing.T) {
+	t.Run("shellCommandUnknown, larkgate.ClassifyLark, and editableLarkCall fail closed; Full access allows", func(t *testing.T) {
 		for _, cmd := range []string{
 			`$'l\x61rk-cli' im +messages-send --text hi`,
 			`$"lark-cli" im +messages-send --text hi`,
@@ -622,14 +622,14 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`$"lark-cli" im +messages-send --text hi`,
 			`lark-c\li\`,
 		} {
-			out, err := r.n.larkCheckOutcome(context.Background(), testThread, cwd, cmd, proto.Interaction{
+			out, err := r.n.commandGate().Evaluate(context.Background(), testThread, cwd, cmd, proto.Interaction{
 				SessionID: testThread, Cwd: cwd, ToolName: "Bash",
 			})
 			if err != nil {
 				t.Fatalf("larkCheckOutcome(%q): %v", cmd, err)
 			}
 			// Full access lets the unreadable command through without a card (#25228).
-			if out.decision != "allow" {
+			if out.Decision() != "allow" {
 				t.Fatalf("larkCheckOutcome(%q) in bypass = %+v, want allow", cmd, out)
 			}
 		}
@@ -639,7 +639,7 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`echo "foo\`,
 			`lark-c\li\`,
 		} {
-			v := larkgate.ClassifyLark(cmd, r.n.policyConfig().Gates, cwd, r.n.larkCLI().Risk(r.n.policyConfig()))
+			v := larkgate.ClassifyLark(cmd, r.n.policyConfig().Gates, cwd, r.n.commands.Lookup(larkShellOutput).Risk(r.n.policyConfig()))
 			if !v.Unparsed || !v.Other {
 				t.Errorf("larkgate.ClassifyLark(%q) = %+v, want unparsed=true other=true", cmd, v)
 			}
@@ -651,7 +651,7 @@ func TestLarkEditExecutionWordEscapesAndFailClosedQuoting(t *testing.T) {
 			`ex POST /conversations/F1/messages hi\`,
 			`ex POST /conversations/F1/messages "foo\`,
 		} {
-			if _, _, _, ok := r.n.editableLarkCall(r.n.policyConfig(), cmd, cwd); ok {
+			if _, _, _, ok := r.n.commandGate().EditableCall(r.n.policyConfig(), cmd, cwd); ok {
 				t.Errorf("editableLarkCall(%q) = true, want false", cmd)
 			}
 		}

@@ -1040,6 +1040,7 @@ go server/internal/node/agentexec/agy/usagedir core
 go server/internal/node/agentexec/catalogsupport core
 go server/internal/node/agentexec/cindy core
 go server/internal/node/agentexec/claude core
+go server/internal/node/agentexec/claude/ccplugin core
 go server/internal/node/agentexec/claude/claudemodels core
 go server/internal/node/agentexec/claude/desktop core
 go server/internal/node/agentexec/claude/inputbox core
@@ -1142,6 +1143,7 @@ go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
 go server/internal/node/iphoneport core
 go server/internal/node/larkgate core
+go server/internal/node/larkgate/approval core
 go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localclitest core

@@ -31,7 +31,7 @@ func (n *Node) outsideAskCards() []proto.Interaction {
 		if c.Status != "waiting" || seen[c.SessionID] || n.outsideSource(c) == "" || outsidePane(c) != "" {
 			continue // status file first: almost no claude is waiting
 		}
-		if n.ccPluginPermissionsCapable(c.SessionID, c.pid) {
+		if n.ccPlugins.PermissionsCapable(c.SessionID, c.pid, time.Now()) {
 			continue // the plugin's native ix_ card owns the question
 		}
 		if p, has := peerOf(c); !has || !peerReachable(p) {
@@ -58,11 +58,11 @@ func (n *Node) pendingOutsideAsk(c claudeProc) *proto.Item {
 // question cannot be one card.
 func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 	id := c.SessionID
-	if n.ccPluginPermissionsCapable(id, c.pid) {
+	if n.ccPlugins.PermissionsCapable(id, c.pid, time.Now()) {
 		return proto.Interaction{}, false
 	}
 	call := n.pendingOutsideAsk(c)
-	if call == nil || n.activeAskTable().CoversAsk(id, call.ToolUseID) || n.ccPlugins.coversAsk(id, call.ToolUseID) {
+	if call == nil || n.activeAskTable().CoversAsk(id, call.ToolUseID) || n.approvalLedger().CoversAsk(id, call.ToolUseID) {
 		return proto.Interaction{}, false
 	}
 	var ix proto.Interaction

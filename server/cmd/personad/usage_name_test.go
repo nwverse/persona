@@ -30,7 +30,7 @@ func TestUsageMistakesNameTheProgram(t *testing.T) {
 		}
 		return string(out), code
 	}
-	if out, code := run("personad", "settings", "disable", "assistant.readonly_mode", "--apply"); code != 3 || !strings.Contains(out, "protected") {
+	if out, code := run("personad", "settings", "disable", "assistant.default_permission_mode", "--apply"); code != 3 || !strings.Contains(out, "protected") {
 		t.Errorf("protected setting: exit %d, output %q", code, out)
 	}
 	if out, code := run("personad", "settings", "--help"); code != 0 || !strings.Contains(out, "settings ls") {

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -265,8 +264,8 @@ func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pr
 // handoff was judged for another one or for none: that took a task without a computer for one that stays where it was. If
 // it does stay there, a same-profile refresh is no switch and follows the setting like any start.
 func (s *Service) capPlacedContinuation(ctx context.Context, t *PlanTask, machine string) error {
-	if t.HandoffID == "" || t.Readonly && t.startReadonlyMode(s.settings(ctx).Permissions.Readonly()) != permissions.ReadonlyPrompt {
-		return nil // under sandbox the computer enforces read-only work in any mode
+	if t.HandoffID == "" {
+		return nil
 	}
 	judged, err := s.getTodoContextHandoff(ctx, t.HandoffID)
 	if err != nil || judged == nil || judged.TargetMachine.String() == machine {

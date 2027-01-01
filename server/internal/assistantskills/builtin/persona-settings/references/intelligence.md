@@ -8,7 +8,7 @@ These pages can share the same tool category. Use `{"action":"list","category":"
 | Memory | Saved prompts, memory, and task lessons. Search for `assistant.memory_dreaming` or `assistant.task_lessons`. |
 | Knowledge | Knowledge organization and visibility. Topic curation is always on. Search for `assistant.kb_rewrite_pacing`, or use Knowledge in Settings for selection rules and controls absent from the catalog. |
 | Automation | Routines and automatic supervision. Search for `assistant.auto_supervision_mode`. Individual routines and follow-ups use their own tools. |
-| Permissions | Read-only mode, outward confirmation, communication, and standing authorizations. Search for `assistant.readonly_mode`, `assistant.agent_communication`, or `assistant.standing_authorizations`. The Settings route calls this page `safety`. |
+| Permissions | Outward confirmation, communication, and standing authorizations. Search for `assistant.permission_tier`, `assistant.agent_communication`, or `assistant.standing_authorizations`. The Settings route calls this page `safety`. |
 
 ## Capability and scope verification
 

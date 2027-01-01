@@ -450,6 +450,11 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 			_ = os.RemoveAll(work)
 		}
 	}()
+	// The helper is larger than Linux's per-argument limit when passed as `python -c`; run the embedded copy.
+	helperPath := filepath.Join(work, "webdev.py")
+	if err := os.WriteFile(helperPath, []byte(developmentHelper), 0o600); err != nil {
+		return err
+	}
 	if runtime.GOOS == "darwin" && operation == "build" {
 		if err := os.WriteFile(filepath.Join(work, "macsign.py"), developmentMacSigner, 0o600); err != nil {
 			return err
@@ -573,7 +578,7 @@ func DevelopmentRequest(ctx context.Context, config *DevelopmentConfig, dir, ope
 		fmt.Fprintln(log, "Development update helper not started:", err)
 		return err
 	}
-	cmd := exec.CommandContext(ctx, python, "-c", developmentHelper)
+	cmd := exec.CommandContext(ctx, python, helperPath)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = bytes.NewReader(data), log, log
 	cmd.ExtraFiles = extraFiles
 	if !inspection {

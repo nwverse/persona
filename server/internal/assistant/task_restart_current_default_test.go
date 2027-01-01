@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -616,38 +615,8 @@ func TestTaskRetryDoesNotResolveOldLauncherOnDestination(t *testing.T) {
 	if _, _, err := s.startTaskAgent(context.Background(), &pt, true); err != nil {
 		t.Fatal(err)
 	}
-	if st := startsOf(f)[before]; st["permission_mode"] != "plan" {
-		t.Fatalf("rerouted retry permission_mode %v, want the destination runtime's plan (start %v)", st["permission_mode"], st)
-	}
-}
-
-// A retry can wait while the owner strengthens read-only mode. Current normalization must win over the mode captured
-// from the earlier attempt, even when the launcher still runs the same agent.
-func TestTaskRetryReadonlyModeChangeWinsOverSettledPermission(t *testing.T) {
-	s, f := restartHub(t)
-	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.other", Model: "model-two"})
-	setSettings(t, s, func(v *Settings) {
-		v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlyPrompt)
-	})
-	empty := ""
-	pt := PlanTask{Title: "Fix", Prompt: "Fix", Machine: "box", Cwd: "/Users/me/code/app", Launcher: "other", Readonly: true,
-		Permission: "default", CallerPermission: &empty, ErrorArgs: map[string]string{"launcher": "other"}}
-	m, ok := s.machineByName(context.Background(), "box")
-	if !ok {
-		t.Fatal("box not found")
-	}
-	if err := s.retryOn(context.Background(), &pt, m, retryWith{launcher: "other"}); err != nil {
-		t.Fatal(err)
-	}
-	setSettings(t, s, func(v *Settings) {
-		v.Permissions = savedtest.With(v.Permissions, "readonly_mode", permissions.ReadonlySandbox)
-	}) // changed while the retry waited
-	before := len(startsOf(f))
-	if _, _, err := s.startTaskAgent(context.Background(), &pt, true); err != nil {
-		t.Fatal(err)
-	}
-	if st := startsOf(f)[before]; st["permission_mode"] != "plan" {
-		t.Fatalf("retry after read-only change permission_mode %v, want normalized plan (start %v)", st["permission_mode"], st)
+	if st := startsOf(f)[before]; st["permission_mode"] != "default" {
+		t.Fatalf("rerouted retry permission_mode %v, want the destination runtime's default (start %v)", st["permission_mode"], st)
 	}
 }
 

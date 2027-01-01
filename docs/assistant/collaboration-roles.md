@@ -129,16 +129,14 @@ Pass as successful. Structured checks preserve the full multiline note and each 
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
 "Needs you" for a non-decision block.
 
-A review or verification, or any other read-only stage whose contract asks for a verdict, runs on the Agent it is
-configured with, alone or in a parallel seat, in the first stage, after a handoff and after a restart. Where that Agent can be held to read-only it is, whatever `assistant.readonly_mode` says.
-Where it cannot, Antigravity on Linux without Landlock say, the same Agent starts with the same settings, its message is
-all that tells it not to write, and the stage session (or the seat) records `readonly_mode: "instructions"`, which the
-task's reason line says too. It starts in the mode of the work it reviews at most, and never in `plan`. A computer that
-refuses only at the start (`readonly_unsupported`, `delivered: "none"`) has started nothing, so the same start is sent
-once more that way; an answer that leaves the outcome open is reconciled and never repeated. The stage stays read-only in
-the document either way: it never counts as the author, and rework goes back to the author's session and checkout. This
-holds for nobody who has to be kept from writing: an inbox item's or a visitor's task, one under a read-only caller and
-one that was itself asked to only read keep the hard guard, and their review does not start without it.
+Read-only stages run on the role's configured launcher and runtime with `capability=readonly` and the read-only stage
+instruction, without hard `enforce_readonly` hooks or rerouting to another Agent for hard read-only support
+([to-dos](todos.md), "Read-only planned tasks"). Allow-all launchers (such as Claude Code) run in `bypassPermissions`,
+and other launchers run in `default` (or the role's explicit permission mode when set). Reviews and verifications run
+on their configured Agent, record `readonly_mode: "instructions"`, never start in `plan` or wider than the work they
+review when that mode is on record, and stay read-only in the pipeline document (they never count as the author, and
+rework returns to the author's session and checkout). Pass explicit `boundary_constraints` when hard runtime write or
+command restrictions are required.
 
 A pass counts only when the code stood still while it was reviewed. The manager reads `git.status` in the author's
 checkout when a review begins and again before it takes a pass, from a reviewer, from each seat and from the supervisor.
@@ -155,24 +153,6 @@ the directory is gone it counts, noted as not verified. `changes`, `blocked` and
 made on no computer of the owner's (a personal Agent's), read no checkout. The reading cannot show a further edit of a
 file that was modified already, a change that was undone again, ignored files or other refs
 (`server/internal/assistant/rolepipeline/checkout.go`).
-
-Any other read-only stage, an investigation say, never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
-computer, the stage runs on another Agent there that can, is within quota and can start. Hidden launchers and desktop
-apps are left alone, and a stage whose Agent or model somebody picked is not switched. The stage session records both
-(`instead_of`, `used`) and the task's reason line says who stands in for whom. With no such Agent the stage does not start: its attempt has `not_started:
-"no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
-(`server/internal/assistant/models/readonly_elsewhere.go`).
-
-`assistant.readonly_mode` applies to read-only stages that are no trusted review as it does to read-only tasks ([to-dos](todos.md), "Read-only planned
-tasks"): the first stage, one restored from the queue and later ones read it when they start (#46122). By
-default (`sandbox`) every one is enforced. With `prompt`, Claude Code and Codex start without `enforce_readonly`, and the
-stage message is what tells them not to edit or commit. Claude Code then runs in `bypassPermissions`; Codex runs in its
-read-only `plan` sandbox for a read-only role and in `default` for a writable role on a review or verify stage. Once the
-setting is back to `sandbox`, a later stage starts a new Agent instead of reusing a session that runs on instructions alone.
-The setting never loosens a stage whose role is only limited to `permission_mode: plan`: its Agent is not told that the work
-is read-only. Nor does it loosen a pipeline the owner started from its card: the card names one mode, that of the first
-stage, and no read-only stage may run in a wider one. Only the first stage of a pipeline that is read-only as a whole still
-follows the setting, and runs in the `plan` its card named. The `task_plan` receipt of a read-only pipeline names no mode: each stage settles its own.
 
 **A stage that did not start goes to the task's supervisor**, within half a minute and also after a restart
 (`server/internal/assistant/rolepipeline/auto_hand_over.go`). It is the owner's own hand-over, made by the manager: the
@@ -279,17 +259,14 @@ The stage persists one strongly typed `verify_seats` entry per seat:
 | `session_id`, `machine_id` | The independent read-only session and computer the seat runs on. |
 | `head` | The exact upstream commit SHA the stage locked when it entered; every seat must name this same full SHA. |
 | `summary`, `findings` | The seat's conclusion and its blocking findings/evidence. |
-| `readonly_mode` | What holds the seat's Agent back: `sandbox`, or `instructions` where it cannot be held. |
+| `readonly_mode` | How the seat is kept read-only (for example `instructions`). |
 | `started_at` | When the read-only session started, anchoring the bounded timeout across restarts. |
 
 When the pipeline advances to the stage it locks the commit the preceding commit-producing stage accepted
 (`last_produced_head`) on every seat, releases the previous stage's Agent, and starts one independent session per
 seat concurrently through the unified `/model-roles` resolution: each seat uses its role's real launcher, runtime,
-channel, model and effort, is forced into `capability=readonly` and, where its Agent can be held to it (above),
-starts with `enforce_readonly=true` (wire `permission_mode=plan`
-for older-node compatibility; on Claude the node launches in `default` (ask) mode under its fail-closed default-deny
-`PreToolUse` `readonlyguard` while keeping `PermissionRequest` / hub capability rules as a second gate, and Codex keeps
-its read-only sandbox). Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
+channel, model and effort, receives `capability=readonly` and the read-only stage instruction, and starts under its
+normal permission mode without `enforce_readonly`. Local read-only Codex threads on macOS and Linux receive a scoped `persona_reports` MCP
 channel with a session-lifetime reusable grant token, for both direct terminal starts (process-scoped: the token
 reaches only the launched Codex process and its reporting helper, never argv or the shared daemon environment) and
 prepared shared-daemon threads (thread-scoped: the token rides in that thread's `thread/start` config, not the TUI

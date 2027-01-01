@@ -202,5 +202,3 @@ func (n *Node) assistantAsideLinkRPC(_ context.Context, p assistantAsideLinkPara
 	n.markSide(p.SessionID, p.SideOf, p.SourceID)
 	return map[string]bool{"ok": true}, nil
 }
-
-const asideScriptRefusal = "this conversation cannot use this command" // guest and closed-worker socket refusal
