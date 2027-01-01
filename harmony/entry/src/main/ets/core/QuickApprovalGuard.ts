@@ -20,10 +20,96 @@ export const OUTWARD_MESSAGE_CHANNELS: readonly string[] = [
   'larkcli'
 ];
 
+/** Closed set mirrored from server `proto.OutboundReviewState`. */
+export type OutboundReviewState =
+  | 'message'
+  | 'external_operation_complete'
+  | 'external_operation_incomplete'
+  | 'opaque_agent_proxy'
+  | 'unknown';
+
+const OUTBOUND_REVIEW_STATES: readonly string[] = [
+  'message',
+  'external_operation_complete',
+  'external_operation_incomplete',
+  'opaque_agent_proxy',
+  'unknown'
+];
+
 /** Mirrors server `proto.OutwardMessageChannel`: trims and lowercases the channel name. */
 export function outwardMessageChannel(channel: string): boolean {
   const clean = (channel || '').trim().toLowerCase();
   return clean.length > 0 && OUTWARD_MESSAGE_CHANNELS.includes(clean);
+}
+
+/**
+ * Mirrors server `proto.ParseOutboundReviewState` and its JSON decoding: an absent value or `''` stays
+ * `''` (legacy Hub U1-V7 fallback); an explicit `null`, any unrecognized non-empty string or any
+ * non-string value decodes to `'unknown'`. Matching is exact with no trim or case folding.
+ */
+export function parseOutboundReviewState(raw: Object | null | undefined): OutboundReviewState | '' {
+  if (raw === undefined) return '';
+  if (raw === null) return 'unknown';
+  if (typeof raw !== 'string') return 'unknown';
+  const text = raw as string;
+  if (text === '') return '';
+  return OUTBOUND_REVIEW_STATES.includes(text) ? (text as OutboundReviewState) : 'unknown';
+}
+
+/** Fail-closed merge precedence: `message` > `unknown` > `opaque_agent_proxy` > `external_operation_incomplete` > `external_operation_complete` > `''`. */
+function outboundReviewStateRank(state: OutboundReviewState | ''): number {
+  if (state === 'message') return 5;
+  if (state === 'unknown') return 4;
+  if (state === 'opaque_agent_proxy') return 3;
+  if (state === 'external_operation_incomplete') return 2;
+  if (state === 'external_operation_complete') return 1;
+  return 0;
+}
+
+function mergeOutboundReviewState(
+  current: OutboundReviewState | '',
+  next: OutboundReviewState | ''
+): OutboundReviewState | '' {
+  return outboundReviewStateRank(current) >= outboundReviewStateRank(next) ? current : next;
+}
+
+function recordOutboundReviewState(obj: Record<string, Object> | null): OutboundReviewState | '' {
+  if (!obj) return '';
+  let state: OutboundReviewState | '' = '';
+  if (Object.keys(obj).includes('outbound_review_state')) {
+    state = mergeOutboundReviewState(state, parseOutboundReviewState(obj['outbound_review_state']));
+  }
+  if (Object.keys(obj).includes('outboundReviewState')) {
+    state = mergeOutboundReviewState(state, parseOutboundReviewState(obj['outboundReviewState']));
+  }
+  return state;
+}
+
+/**
+ * Decode the closed `outbound_review_state` (snake or camel key) from every wire layer: the top level,
+ * `interaction`, `data`, `data.interaction` and each layer's `card`. Conflicting layers merge fail-closed
+ * so an outer `external_operation_complete` can never downgrade an inner stricter state.
+ */
+export function payloadOutboundReviewState(payload: Object | null | undefined): OutboundReviewState | '' {
+  const root = asRecord(payload);
+  if (!root) return '';
+  let state: OutboundReviewState | '' = '';
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(root));
+  const rootCard = asRecord(root['card']);
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(rootCard));
+  const interaction = asRecord(root['interaction']);
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(interaction));
+  const interactionCard = interaction ? asRecord(interaction['card']) : null;
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(interactionCard));
+  const data = asRecord(root['data']);
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(data));
+  const dataCard = data ? asRecord(data['card']) : null;
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(dataCard));
+  const nestedInteraction = data ? asRecord(data['interaction']) : null;
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(nestedInteraction));
+  const nestedInteractionCard = nestedInteraction ? asRecord(nestedInteraction['card']) : null;
+  state = mergeOutboundReviewState(state, recordOutboundReviewState(nestedInteractionCard));
+  return state;
 }
 
 export interface QuickApprovalCardSnapshot {
@@ -70,6 +156,7 @@ export interface QuickApprovalGuardOptions<T> {
   body: Record<string, Object>;
   payloadRequiresReview?: boolean;
   payloadIsOutwardCard?: boolean;
+  payloadOutboundReviewState?: OutboundReviewState | '';
   liveLoaded?: readonly QuickApprovalCardSnapshot[];
   fetchLiveCards: () => Promise<readonly QuickApprovalCardSnapshot[]>;
   resolve: (body: Record<string, Object>) => Promise<T>;
@@ -171,6 +258,7 @@ function recordEstablishesReviewState(obj: Record<string, Object> | null): boole
  * across outer envelope, `interaction`, and `data` wrappers.
  */
 export function payloadRequiresReview(payload: Object | null | undefined): boolean {
+  if (payloadOutboundReviewState(payload) !== '') return true;
   const root = asRecord(payload);
   if (!root) return false;
   if (recordHasRequiresReview(root)) return true;
@@ -186,8 +274,10 @@ export function payloadRequiresReview(payload: Object | null | undefined): boole
 /**
  * Whether a live-fetched payload affirmatively carries a boolean `requires_review`
  * (top-level or on `card`), matching iOS `requiresReview != nil || card?.requiresReview != nil`.
+ * A declared `outbound_review_state` also establishes review state because every declared state blocks quick approval.
  */
 export function payloadEstablishesReviewState(payload: Object | null | undefined): boolean {
+  if (payloadOutboundReviewState(payload) !== '') return true;
   const root = asRecord(payload);
   if (!root) return false;
   if (recordEstablishesReviewState(root)) return true;
@@ -223,7 +313,7 @@ export function notificationCategoryForPayload(
   payload: Object | null | undefined
 ): string {
   const clean = (rawCategory || '').trim();
-  if (!payloadRequiresReview(payload)) return clean;
+  if (payloadOutboundReviewState(payload) === '' && !payloadRequiresReview(payload)) return clean;
   if (!clean || clean === 'INTERACTION_PERMISSION' || clean === 'INTERACTION_PLAN') {
     return INTERACTION_INPUT_CATEGORY;
   }
@@ -358,8 +448,9 @@ export function quickApprovalSnapshotFromWire(
   const delegating = readBoolLoose(data, 'delegating') || readBoolLoose(row, 'delegating');
   const supervisorHeld = delegating && kind !== 'question';
   const isOpen = !!id && (status === 'open' || status === 'pending');
-  const requiresReview = payloadRequiresReview(row);
-  const reviewStateEstablished = payloadEstablishesReviewState(row);
+  const declaredOutboundReviewState = payloadOutboundReviewState(row);
+  const requiresReview = payloadRequiresReview(row) || declaredOutboundReviewState !== '';
+  const reviewStateEstablished = payloadEstablishesReviewState(row) || declaredOutboundReviewState !== '';
   const authoritativeLive = options?.authoritativeLive === true;
   const tool = readStr(data, 'tool_name').trim();
   const planThen = readStr(data, 'plan_then').trim();
@@ -476,7 +567,8 @@ function matchesGuardTarget<T>(card: QuickApprovalCardSnapshot, options: QuickAp
  */
 export async function guardQuickApproval<T>(options: QuickApprovalGuardOptions<T>): Promise<T> {
   if (isQuickApprovePayload(options.body)) {
-    if (options.payloadRequiresReview === true || options.payloadIsOutwardCard === true) {
+    if (options.payloadRequiresReview === true || options.payloadIsOutwardCard === true ||
+      (options.payloadOutboundReviewState !== undefined && options.payloadOutboundReviewState !== '')) {
       throw new Error(QUICK_APPROVAL_NEEDS_CONFIRMATION);
     }
     const loaded = options.liveLoaded || [];

@@ -50,7 +50,12 @@ import type {
   InteractionReansweredPayload,
   InteractionResolutionInfo
 } from '../core/DelegateDecisions';
-import { payloadRequiresReview, interactionOutwardCard as wireInteractionOutwardCard } from '../core/QuickApprovalGuard';
+import {
+  outwardMessageChannel,
+  payloadOutboundReviewState,
+  payloadRequiresReview,
+  interactionOutwardCard as wireInteractionOutwardCard
+} from '../core/QuickApprovalGuard';
 import { parseScreenNotice } from '../core/ScreenNotice';
 import type { ScreenNotice } from '../core/ScreenNotice';
 
@@ -885,6 +890,43 @@ function previewReplyDisplay(preview: Record<string, Object>): string {
   return Wire.text(preview, 'reply_to').trim();
 }
 
+function hasPresentValue(obj: Record<string, Object>, key: string): boolean {
+  if (!Object.keys(obj).includes(key)) return false;
+  const value = obj[key];
+  return value !== undefined && value !== null;
+}
+
+function hasOutboundMessageMetadata(data: Record<string, Object>): boolean {
+  if (hasPresentValue(data, 'editable_text')) return true;
+  const senders = data['sender_options'];
+  if (Array.isArray(senders) && (senders as Object[]).length > 0) return true;
+  if (Wire.text(data, 'default_sender').trim().length > 0) return true;
+  if (Wire.text(data, 'draft_sha256').trim().length > 0) return true;
+  return hasPresentValue(data, 'lint_report');
+}
+
+/** Mirrors server Rule 1: a message indicator always wins over a declared non-message review state. */
+function hasOutboundMessageIndicators(
+  request: Decision,
+  data: Record<string, Object>,
+  hasPreview: boolean
+): boolean {
+  if (hasPreview) return true;
+  if (hasPresentValue(data, 'gated_command') && interactionOutwardWrite(request)) return true;
+  if (outwardMessageChannel(Wire.text(data, 'tool_name'))) return true;
+  return hasOutboundMessageMetadata(data);
+}
+
+function missingOutboundPreviewReview(): OutboundBodyReview {
+  return {
+    body: '', subject: '', attachments: [],
+    targetName: '', targetId: '', targetKind: '', mentions: [], replyPreview: '', senderLabel: '', senderIdentity: '', senderKey: '',
+    truncated: false, truncationReason: '', originalRunes: 0,
+    hasEditableDraft: false, textless: false,
+    blocked: true, reasonKey: 'permission_body_missing', reviewableTruncation: false, missingPreview: true
+  };
+}
+
 export function interactionOutboundBodyReview(request: Decision): OutboundBodyReview | null {
   if (request.kind !== 'permission') return null;
   const data = rawInteraction(request);
@@ -893,6 +935,8 @@ export function interactionOutboundBodyReview(request: Decision): OutboundBodyRe
   const preview = Wire.object(data, 'message_preview');
   const editable = Wire.text(data, 'editable_text').trim();
   const hasEditable = editable.length > 0;
+  const declaredState = payloadOutboundReviewState(rawRecord(request));
+  const messageIndicators = hasOutboundMessageIndicators(request, data, hasPreview);
 
   const targetName = Wire.text(preview, 'target_name').trim();
   const targetId = Wire.text(preview, 'target_id').trim();
@@ -906,14 +950,18 @@ export function interactionOutboundBodyReview(request: Decision): OutboundBodyRe
   const senderKey = Wire.text(preview, 'sender_key').trim();
 
   if (!hasPreview && !hasEditable) {
-    if (!interactionOutwardCard(request)) return null;
-    return {
-      body: '', subject: '', attachments: [],
-      targetName: '', targetId: '', targetKind: '', mentions: [], replyPreview: '', senderLabel: '', senderIdentity: '', senderKey: '',
-      truncated: false, truncationReason: '', originalRunes: 0,
-      hasEditableDraft: false, textless: false,
-      blocked: true, reasonKey: 'permission_body_missing', reviewableTruncation: false, missingPreview: true
-    };
+    if (declaredState === '') {
+      // Rule 3 (legacy Hub U1-V7): preserve the baseline outward-card floor unchanged.
+      if (!interactionOutwardCard(request)) return null;
+      return missingOutboundPreviewReview();
+    }
+    // Rule 1: message indicators always require message-card review, never exempted by a declared state.
+    if (messageIndicators) return missingOutboundPreviewReview();
+    // Rule 2: only a complete non-message operation with a non-blank summary may pass without a preview.
+    if (declaredState === 'external_operation_complete' && interactionSummary(request).length > 0) {
+      return null;
+    }
+    return missingOutboundPreviewReview();
   }
 
   const rawBody = Wire.text(preview, 'body');
