@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -55,11 +54,4 @@ func (s *Service) SendTrackMessage(ctx context.Context, c proto.Session, text, o
 // TrackOwnerReceipts loads durable owner-direct send receipts for a space conversation read.
 func (s *Service) TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts {
 	return s.conversationHistoryOptions(ctx, true).LoadOwnerReceipts(ctx, s.store(), c.MachineID, c.SessionID)
-}
-
-// OwnerReceiptRows loads owner-text receipts for a physical turn segment, including the
-// logical conversation root, its segments and known machine aliases. Turn resume quotes
-// the owner's original words from these rows.
-func (s *Service) OwnerReceiptRows(ctx context.Context, machine, session string) []db.AssistantShareReceipt {
-	return s.conversationHistoryOptions(ctx, true).LoadOwnerReceiptRows(ctx, s.store(), machine, session)
 }

@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -142,24 +142,10 @@ func (h *turnReplyHost) AppendFeedOnce(ctx context.Context, id, conversation, ki
 	return h.Host.AppendFeedOnce(ctx, id, conversation, kind, ref, body)
 }
 
-// ownerReceiptText finds the recorded owner text for a lost input. The first
-// owner turn is written under the reserved first-turn key even when the turn
-// itself carries a channel message id, so that key is accepted too.
-func ownerReceiptText(rows []db.AssistantShareReceipt, clientMsgID string, firstOwnerInput bool) string {
-	for _, r := range rows {
-		if r.ClientMsgID == clientMsgID ||
-			(firstOwnerInput && r.ClientMsgID == assistantshare.FirstTurnReceiptKey) {
-			return r.OwnerTypedText
-		}
-	}
-	return ""
-}
-
-// ownerReceiptRows loads receipts across the turn segment, its logical root and
-// the machine aliases that share the conversation. Ordinary app sends record
-// under the public logical ids, so the physical segment alone can miss them.
-type ownerReceiptRows interface {
-	OwnerReceiptRows(ctx context.Context, machine, session string) []db.AssistantShareReceipt
+// ownerReceiptTracker loads owner receipts through the same history path as the conversation read, including the
+// logical root, its segments and machine aliases. Ordinary app sends record under the public logical ids.
+type ownerReceiptTracker interface {
+	TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts
 }
 
 // replyNoticeID names the one notice of an owner input. The ordinary recovery uses the same
@@ -185,20 +171,13 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 			// After the input grace period, show the owner's own words in the
 			// existing notice. Never send the missing input to the runtime again.
 			text = i18n.T(h.Lang(ctx), "injected.restart_undelivered")
-			var rows []db.AssistantShareReceipt
-			if loader, ok := h.(ownerReceiptRows); ok {
-				rows = loader.OwnerReceiptRows(ctx, turn.SegmentMachine, turn.SegmentSession)
-			} else if receipts, ok := store.(interface {
-				AssistantShareReceipts(context.Context, string, string) ([]db.AssistantShareReceipt, error)
-			}); ok {
-				got, lookupErr := receipts.AssistantShareReceipts(ctx, turn.SegmentMachine, turn.SegmentSession)
-				if lookupErr != nil {
-					return false, lookupErr
+			if tracker, ok := h.(ownerReceiptTracker); ok {
+				receipts := tracker.TrackOwnerReceipts(ctx, proto.Session{
+					MachineID: turn.SegmentMachine, SessionID: turn.SegmentSession,
+				})
+				if original := receipts.OwnerText(turn.ClientMsgID, turn.FirstOwnerInput); original != "" {
+					text += "\n" + original
 				}
-				rows = got
-			}
-			if original := ownerReceiptText(rows, turn.ClientMsgID, turn.FirstOwnerInput); original != "" {
-				text += "\n" + original
 			}
 		}
 		settled, _, err := finishTurnNotice(ctx, store, publish, turn, reason, id, itemID,

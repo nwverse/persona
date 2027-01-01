@@ -20,7 +20,9 @@ type OwnerReceiptStore interface {
 type OwnerReceipts struct {
 	byClientMsgID   map[string]string // client_msg_id -> content_digest
 	byItemID        map[string]string // item_id -> content_digest
+	textByClientMsg map[string]string // client_msg_id -> original owner-typed text
 	firstTurnDigest string
+	firstTurnText   string
 	hasFirstTurn    bool
 }
 
@@ -36,6 +38,7 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			if !out.hasFirstTurn {
 				out.hasFirstTurn = true
 				out.firstTurnDigest = r.ContentDigest
+				out.firstTurnText = r.OwnerTypedText
 			}
 		} else if r.ClientMsgID != "" {
 			if out.byClientMsgID == nil {
@@ -43,6 +46,12 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 			}
 			if _, exists := out.byClientMsgID[r.ClientMsgID]; !exists {
 				out.byClientMsgID[r.ClientMsgID] = r.ContentDigest
+			}
+			if out.textByClientMsg == nil {
+				out.textByClientMsg = map[string]string{}
+			}
+			if _, exists := out.textByClientMsg[r.ClientMsgID]; !exists {
+				out.textByClientMsg[r.ClientMsgID] = r.OwnerTypedText
 			}
 		}
 		if r.ItemID != "" {
@@ -57,13 +66,26 @@ func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
 	return out
 }
 
-// LoadOwnerReceiptRows loads the persisted receipt rows for a conversation read,
-// including any logical conversation segments and machine aliases known to opts.
-// Errors or unsupported stores fail closed with the rows collected so far.
-func (o Options) LoadOwnerReceiptRows(ctx context.Context, store any, machine, session string) []db.AssistantShareReceipt {
+// OwnerText returns the persisted original owner text for clientMsgID. The reserved first-turn key is accepted only
+// when allowFirstTurn is true, so a later turn cannot read the first turn's text.
+func (r OwnerReceipts) OwnerText(clientMsgID string, allowFirstTurn bool) string {
+	if clientMsgID != "" {
+		if text, ok := r.textByClientMsg[clientMsgID]; ok {
+			return text
+		}
+	}
+	if allowFirstTurn {
+		return r.firstTurnText
+	}
+	return ""
+}
+
+// LoadOwnerReceipts loads persisted write-once owner receipts for conversation (machine, session), including any
+// logical conversation segments and machine aliases known to opts. Errors or unsupported stores fail closed.
+func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, session string) OwnerReceipts {
 	rs, ok := store.(OwnerReceiptStore)
 	if !ok || rs == nil || machine == "" || session == "" {
-		return nil
+		return OwnerReceipts{}
 	}
 	type key struct{ machine, session string }
 	seen := map[key]bool{}
@@ -100,13 +122,7 @@ func (o Options) LoadOwnerReceiptRows(ctx context.Context, store any, machine, s
 			}
 		}
 	}
-	return rows
-}
-
-// LoadOwnerReceipts loads persisted write-once owner receipts for conversation (machine, session), including any
-// logical conversation segments and machine aliases known to opts. Errors or unsupported stores fail closed.
-func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, session string) OwnerReceipts {
-	return NewOwnerReceipts(o.LoadOwnerReceiptRows(ctx, store, machine, session))
+	return NewOwnerReceipts(rows)
 }
 
 // Matches reports whether it is corroborated by a durable write-once owner receipt.

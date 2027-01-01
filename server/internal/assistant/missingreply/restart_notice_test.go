@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
-	"github.com/nwverse/persona/server/internal/assistantshare"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -136,25 +136,9 @@ func TestMissingReplyLedgerAndNoticeReload(t *testing.T) {
 	}
 }
 
-func TestOwnerReceiptText(t *testing.T) {
-	rows := []db.AssistantShareReceipt{
-		{ClientMsgID: "channel-msg-1", OwnerTypedText: "channel words"},
-		{ClientMsgID: assistantshare.FirstTurnReceiptKey, OwnerTypedText: "first-turn words"},
-		{ClientMsgID: "other", OwnerTypedText: "other words"},
-	}
-	if got := ownerReceiptText(rows, "channel-msg-1", false); got != "channel words" {
-		t.Fatalf("exact key = %q", got)
-	}
-	// A channel first turn carries its channel message id while its receipt
-	// was recorded under the reserved first-turn key.
-	if got := ownerReceiptText(rows, "channel-msg-1", true); got != "channel words" && got != "first-turn words" {
-		t.Fatalf("first-turn lookup = %q", got)
-	}
-	// When the exact id is absent the reserved key still supplies first-turn text.
-	if got := ownerReceiptText(rows, "channel-msg-2", true); got != "first-turn words" {
-		t.Fatalf("reserved key fallback = %q", got)
-	}
-	if got := ownerReceiptText(rows, "channel-msg-2", false); got != "" {
-		t.Fatalf("non-first turn must not read the reserved key: %q", got)
-	}
+// TrackOwnerReceipts is the test host's receipt entry; the DB-backed cases read
+// the same store through the history loader, while the in-memory base has no receipts.
+func (h *fakeHost) TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts {
+	return conversationhistory.NewOptions(true, nil, nil, nil, time.Now).
+		LoadOwnerReceipts(ctx, h.Store(), c.MachineID, c.SessionID)
 }

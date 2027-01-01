@@ -84,9 +84,9 @@ func (m *Machine) activity() updateprogram.MachineActivity {
 	list, archived := m.keptWhole()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return updateprogram.NewMachineActivity(updateprogram.MachineActivityInput{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+	return updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
 		LocalSlot: m.hub != nil && m.hub.slot != nil, Deploying: deploying,
-		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived})
+		Offline: !m.online && !m.warmLocked(time.Now()), Sessions: list, Archived: archived}
 }
 
 func (h *Hub) updateBusy() []busyItem { return updateprogram.ActivityBusy(h.busyFleet()) }
@@ -132,9 +132,9 @@ func (h *Hub) idleFleet(hubSwitch bool) updateprogram.IdleFleet[*Machine] {
 			cards := updateprogram.UnwaitedCards(pendingCards)
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			activity := updateprogram.NewMachineActivity(updateprogram.MachineActivityInput{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
+			activity := updateprogram.MachineActivity{ID: m.cfg.ID, Name: m.name(), Info: m.info, Local: m.cfg.Kind == "local",
 				LocalSlot: m.hub != nil && m.hub.slot != nil,
-				Offline:   !m.online && !m.warmLocked(time.Now()), Sessions: m.sessions})
+				Offline:   !m.online && !m.warmLocked(time.Now()), Sessions: m.sessions}
 			return updateprogram.NewIdleSource(m.peer, m.connectedAt, m.owner, activity, cards,
 				m.online, m.listedOnce && !time.Now().Before(m.warmUntil), hubSwitch)
 		},
