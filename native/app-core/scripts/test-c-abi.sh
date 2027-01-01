@@ -13,6 +13,7 @@
 # stream_repair (80 complete objects, #9241),
 # forwarding (12), time forms (12) and tool input clipping (21 per encoder),
 # filed to-do counts (11), preference scope (9), file types (2 byte probes and extension checks),
+# timeline highlights (7 transcripts + 3 cold overlays), to-do waits (14), onboarding (8 traces),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -48,7 +49,8 @@ python3 -I "$WORK/tests/message_projection_cases.py" > "$OUT/message_cases.json"
   "$WORK/tests/reply_language_look_colors_manifest.json" \
   "$WORK/tests/injected_star_prompt_manifest.json" "$WORK/tests/sidebar_usage_manifest.json" \
   "$OUT/message_cases.json" "$WORK/tests/message_projection_manifest.json" \
-  "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json"
+  "$WORK/tests/todo_counts_pref_scope_file_types_manifest.json" \
+  "$WORK/tests/timeline_wait_onboarding_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

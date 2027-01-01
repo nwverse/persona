@@ -48,6 +48,7 @@ pub mod markdown;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
+pub mod onboarding;
 pub mod permission_title;
 pub mod pref_scope;
 pub mod recents;
@@ -64,7 +65,9 @@ pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
 pub mod time_rule;
+pub mod timeline_highlights;
 pub mod todo_counts;
+pub mod todo_wait;
 pub mod token_count;
 #[cfg(feature = "tool-names")]
 pub mod tool_names;

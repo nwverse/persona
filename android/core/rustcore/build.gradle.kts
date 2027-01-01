@@ -156,6 +156,8 @@ tasks.withType<Test>().configureEach {
             .withPropertyName("sidebarUsageManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         inputs.file(coreWorkspace.file("tests/todo_counts_pref_scope_file_types_manifest.json"))
             .withPropertyName("todoCountsPrefScopeFileTypesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.file(coreWorkspace.file("tests/timeline_wait_onboarding_manifest.json"))
+            .withPropertyName("timelineWaitOnboardingManifest").withPathSensitivity(PathSensitivity.RELATIVE)
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

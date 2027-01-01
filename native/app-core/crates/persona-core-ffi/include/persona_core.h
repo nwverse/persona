@@ -165,6 +165,13 @@ PersonaCoreBytes persona_core_project_file_types_ext(const uint8_t *input, size_
 // Borrow raw probe bytes (0..65536), not JSON -> JSON string "text/typescript", "video/mp2t" or "".
 // A non-null, zero-length probe is text. Null or oversized inputs return the empty failure buffer.
 PersonaCoreBytes persona_core_project_file_types(const uint8_t *head, size_t length);
+// Off-thread host replays, not Android Release exports. Input and output are UTF-8 JSON.
+// {items, pending_tool_use_ids?, starred_item_ids?} or {inputs, stars} for one cold session -> {inputs}.
+PersonaCoreBytes persona_core_project_timeline_highlights(const uint8_t *input, size_t length);
+// {now, todo, sessions?, steps?} -> waiting reason or the four bytes null. An empty buffer is an error.
+PersonaCoreBytes persona_core_project_todo_wait(const uint8_t *input, size_t length);
+// {enabled, operations} -> ordered replies with cumulative writes. Restart restores bytes and has no reply.
+PersonaCoreBytes persona_core_project_onboarding(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

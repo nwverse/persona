@@ -50,6 +50,9 @@ export interface PersonaCoreNative {
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;
   coreProjectFileTypes(head: Uint8Array): string;
+  coreProjectTimelineHighlights(input: string): string;
+  coreProjectTodoWait(input: string): string;
+  coreProjectOnboarding(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

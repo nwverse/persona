@@ -202,6 +202,14 @@ impl TryFrom<String> for Time {
     }
 }
 
+impl Serialize for Time {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let utc =
+            crate::turns::timestamp_text(self.0).ok_or_else(|| serde::ser::Error::custom("UTC year out of range"))?;
+        s.serialize_str(&utc)
+    }
+}
+
 /// Unit variants also accept externally tagged objects. A projection tag must be a string.
 pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
     T::deserialize(String::deserialize(d)?.into_deserializer())
@@ -215,7 +223,13 @@ pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D
         .transpose()
 }
 
-#[derive(Debug)]
+/// `serde(default)` permits an omitted key; a present key must have the declared shape, never null.
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 pub(super) struct Record<T>(T);
 
 impl<T> Deref for Record<T> {

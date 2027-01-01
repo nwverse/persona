@@ -257,6 +257,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectFileTypesExt(input));
   hooks.coreProjectFileTypes = displayReplay(() => typeof native.coreProjectFileTypes === 'function',
     (head: Uint8Array): string => native.coreProjectFileTypes(head));
+  hooks.coreProjectTimelineHighlights = displayReplay(() => typeof native.coreProjectTimelineHighlights === 'function',
+    (input: string): string => native.coreProjectTimelineHighlights(input));
+  hooks.coreProjectTodoWait = displayReplay(() => typeof native.coreProjectTodoWait === 'function',
+    (input: string): string => native.coreProjectTodoWait(input));
+  hooks.coreProjectOnboarding = displayReplay(() => typeof native.coreProjectOnboarding === 'function',
+    (input: string): string => native.coreProjectOnboarding(input));
   try {
     if (typeof native.coreProjectSort === 'function') {
       hooks.coreProjectSort = (input: string): string => native.coreProjectSort(input);
@@ -469,6 +475,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');
   if (hooks.coreProjectFileTypes) names.push('coreProjectFileTypes');
+  if (hooks.coreProjectTimelineHighlights) names.push('coreProjectTimelineHighlights');
+  if (hooks.coreProjectTodoWait) names.push('coreProjectTodoWait');
+  if (hooks.coreProjectOnboarding) names.push('coreProjectOnboarding');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

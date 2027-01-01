@@ -4018,15 +4018,128 @@ static void check_messages(const char *cases_path, const char *manifest_path) {
     jfree(doc);
 }
 
+/* Onboarding interleaves inputs and expectations. Never send want_* to the projection.
+ * Fill the four step slots independently from each owner's successful prefix, including across restarts. */
+static JValue *setup_request(const JValue *row, JValue *replies) {
+    static const char *const fields[] = {"op", "owner", "device", "receipt", "step"};
+    static const char *const steps[] = {"computer", "claude", "model", "first_message"};
+    const JValue *ops = jget(row, "operations");
+    JValue *input = jnew(J_OBJECT), *events = jnew(J_ARRAY), *owners = jnew(J_OBJECT);
+    jset(input, "enabled", jclone(jget(row, "enabled")));
+    for (size_t i = 0; i < jcount(ops); ++i) {
+        const JValue *op = jat(ops, i);
+        JValue *event = jnew(J_OBJECT);
+        for (size_t k = 0; k < sizeof(fields) / sizeof(fields[0]); ++k) {
+            if (jget(op, fields[k])) jset(event, fields[k], jclone(jget(op, fields[k])));
+        }
+        jpush(events, event);
+        const char *action = jstr(jget(op, "op")), *owner = jstr(jget(op, "owner"));
+        if (action && !strcmp(action, "restart")) continue;
+        if (!action || !owner) { fail("onboarding", "operation", "missing action or owner"); continue; }
+        JValue *state = jget(owners, owner);
+        if (!state) {
+            state = jnew(J_OBJECT);
+            for (size_t k = 0; k < sizeof(steps) / sizeof(steps[0]); ++k) jset(state, steps[k], jstring("pending"));
+            if (!jset(owners, owner, state)) { fail("onboarding", owner, "cannot store steps"); continue; }
+        }
+        int enabled, duplicate;
+        if (!jbool(jget(op, "want_enabled"), &enabled) || !jbool(jget(op, "want_duplicate"), &duplicate)) {
+            fail("onboarding", owner, "missing expectation"); continue;
+        }
+        const char *step = jstr(jget(op, "step")), *checked = jstr(jget(op, "want_step"));
+        if (step && enabled && !duplicate) jset(state, step, jstring(!strcmp(action, "skip") ? "skipped" : "completed"));
+        if (checked && (!jget(state, checked) || !jequal(jget(state, checked), jget(op, "want_step_status"))))
+            fail("onboarding", owner, "wrong step expectation");
+        JValue *want = jnew(J_OBJECT);
+        jset(want, "steps", jclone(state));
+        jset(want, "enabled", jbool_value(enabled));
+        jset(want, "duplicate", jbool_value(duplicate));
+        jset(want, "status", jclone(jget(op, "want_status")));
+        jset(want, "next", jclone(jget(op, "want_next")));
+        jset(want, "writes", jclone(jget(op, "want_writes")));
+        if (jget(op, "want_receipt")) jset(want, "receipt", jclone(jget(op, "want_receipt")));
+        jpush(replies, want);
+    }
+    jset(input, "operations", events);
+    jfree(owners);
+    return input;
+}
+
+static void check_timeline_wait_onboarding(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *key, *file; size_t count; Projection project; } suites[] = {
+        {"timeline_highlights", "timeline-highlights/cases.json", 7, persona_core_project_timeline_highlights},
+        {"star_seq", "timeline-highlights/star-seq-cases.json", 3, persona_core_project_timeline_highlights},
+        {"todo_wait", "todo-wait/todo_wait.json", 14, persona_core_project_todo_wait},
+        {"onboarding", "onboarding/cases.json", 8, persona_core_project_onboarding},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != 4) fail("timeline_wait_onboarding", "manifest", "expected four sections");
+    size_t operations = 0, replies = 0;
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *key = suites[s].key;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, key);
+        long version;
+        if (!ordered_manifest_matches(cases, names, suites[s].count) ||
+            (project != persona_core_project_onboarding && (!jint(jget(doc, "version"), &version) || version != 1))) {
+            fail(key, "manifest", "wrong version or missing, duplicate or reordered name");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(key, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(cases); ++i) {
+            const JValue *row = jat(cases, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *events = NULL, *trace = NULL;
+            if (project == persona_core_project_todo_wait) want = jget(want, "wait");
+            if (project == persona_core_project_onboarding) {
+                trace = jnew(J_ARRAY);
+                events = setup_request(row, trace);
+                input = events;
+                want = trace;
+                operations += jcount(jget(events, "operations"));
+                replies += jcount(trace);
+            }
+            JValue *got = project_case(project, input);
+            /* A successful non-wait parses to J_NULL. NULL here means no owned bytes or invalid JSON. */
+            if (!got || !want || !jequal(got, want)) fail(key, name, "complete result mismatch");
+            else ++matched;
+            JValue *wrong = jclone(want);
+            if (wrong && wrong->kind == J_ARRAY) jpush(wrong, jnew(J_OBJECT));
+            else if (wrong && wrong->kind == J_NULL) { jfree(wrong); wrong = jnew(J_OBJECT); }
+            else jset(wrong, "extra", jbool_value(1));
+            if (!wrong || (got && jequal(got, wrong))) fail(key, name, "wrong expectation not detected");
+            jfree(wrong); jfree(got); jfree(events); jfree(trace);
+        }
+        if (matched != suites[s].count) fail(key, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results\n", key, matched, suites[s].count);
+        check_display_errors(project, key);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(key, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        jfree(doc);
+    }
+    if (operations != 34 || replies != 31) fail("onboarding", "trace", "expected 31 replies and three restarts");
+    expect_empty(persona_core_project_timeline_highlights, "timeline", "mixed", "{\"items\":[],\"inputs\":[],\"stars\":[]}");
+    expect_empty(persona_core_project_todo_wait, "todo_wait", "clock", "{\"now\":\"today\",\"todo\":{\"id\":\"a\",\"title\":\"b\"}}");
+    expect_empty(persona_core_project_onboarding, "onboarding", "unknown", "{\"enabled\":true,\"operations\":[{\"op\":\"reset\"}]}");
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 22) {
+    if (argc != 23) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
                         "<background fold manifest> <link and title manifest> <counts manifest> <tool names manifest> "
                         "<reply language and look colors manifest> <injected and star manifest> "
                         "<sidebar and usage manifest> <message cases> <message manifest> "
-                        "<to-do counts, preference scope and file types manifest>\n");
+                        "<to-do counts, preference scope and file types manifest> "
+                        "<timeline, wait and onboarding manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4052,6 +4165,8 @@ int main(int argc, char **argv) {
         "navigation/sidebar-default-hidden.json", "navigation/sidebar-page-aliases.json",
         "usage-windows/visibility.json", "agent-names/names.json",
         "todo-counts/todo_counts.json", "pref-scope/cases.json",
+        "timeline-highlights/cases.json", "timeline-highlights/star-seq-cases.json",
+        "todo-wait/todo_wait.json", "onboarding/cases.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
     };
@@ -4095,6 +4210,7 @@ int main(int argc, char **argv) {
     check_sidebar_usage(argv[1], argv[18]);
     check_messages(argv[19], argv[20]);
     check_counts_scope_types(argv[1], argv[21]);
+    check_timeline_wait_onboarding(argv[1], argv[22]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -4113,6 +4229,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, tool-names 81, reply-language 22, look-colors 5, injected 18, star-prompt 13, todo-counts 11, pref-scope 9, file-types 2+8 extensions, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 64+13, triage 75+14+3, session-search 32+2 Web, chat-search 20, inbox 65, sidebar-chats 39, fold changes 13, fold sources 11, deep-links 28+4+78+12, side-fold 15, card-actions 33+4, background-fold 20, link-routing 50, permission-title 16, model-names 164, file-kinds 426, counts-views 14, token-count 26, tool-names 81, reply-language 22, look-colors 5, injected 18, star-prompt 13, todo-counts 11, pref-scope 9, file-types 2+8 extensions, timeline-highlights 7+3, todo-wait 14, onboarding 8, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

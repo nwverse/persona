@@ -131,6 +131,18 @@ export function hostAgentNames(input) {
   return project(12, 'agent_names', input);
 }
 
+export function hostTimelineHighlights(input) {
+  return project(12, 'timeline_highlights', input);
+}
+
+export function hostTodoWait(input) {
+  return project(12, 'todo_wait', input);
+}
+
+export function hostOnboarding(input) {
+  return project(12, 'onboarding', input);
+}
+
 export function hostTodoCounts(input) {
   return project(12, 'todo_counts', input);
 }

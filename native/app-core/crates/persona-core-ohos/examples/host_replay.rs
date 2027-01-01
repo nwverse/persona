@@ -7,8 +7,9 @@
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
 //! link classification, permission titles, reply language, model names, file kinds, tool names, injected messages,
 //! star prompts, navigation, usage windows, agent names, forwarding, relative time, tool input clipping, Needs You, answer/display,
-//! stream chunks, task indexes, turns, filed to-do counts, preference scope and file extensions. Only a device build
-//! links the NAPI library and exercises its argument conversion and thread-safe functions.
+//! stream chunks, task indexes, turns, filed to-do counts, preference scope, file extensions, timeline highlights,
+//! to-do waits and onboarding. Only a device build links the NAPI library and exercises its argument conversion
+//! and thread-safe functions.
 //!
 //! # Framing
 //!
@@ -437,6 +438,11 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind: String = serde_json::from_str(frame.kind.get()).map_err(|_| "projection: kind is not a string")?;
     let kind = kind.as_str();
     match kind {
+        "timeline_highlights" => {
+            return persona_core::timeline_highlights::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "todo_wait" => return persona_core::todo_wait::project_json(frame.input.get()).map_err(str::to_owned),
+        "onboarding" => return persona_core::onboarding::project_json(frame.input.get()).map_err(str::to_owned),
         "todo_counts" => return persona_core::todo_counts::project_json(frame.input.get()).map_err(str::to_owned),
         "pref_scope" => return persona_core::pref_scope::project_json(frame.input.get()).map_err(str::to_owned),
         "file_types_ext" => {

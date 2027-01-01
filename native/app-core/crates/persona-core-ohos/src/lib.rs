@@ -284,6 +284,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_timeline_highlights(input: String) -> Result<String> {
+        persona_core::timeline_highlights::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_todo_wait(input: String) -> Result<String> {
+        persona_core::todo_wait::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_onboarding(input: String) -> Result<String> {
+        persona_core::onboarding::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_answer(input: String) -> Result<String> {
         let input: persona_core::answer::Input = from_json(&input)?;
         let transition = persona_core::answer::project(&input)

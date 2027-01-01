@@ -3,8 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-mod text;
-mod tools;
+pub(crate) mod text;
+pub(crate) mod tools;
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,7 +35,7 @@ struct ToolId(String);
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Role {
+pub(crate) enum Role {
     User,
     Assistant,
     System,
@@ -45,7 +45,7 @@ enum Role {
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     Image,
     ToolUse,
@@ -143,7 +143,7 @@ pub struct Projection<'a> {
 
 // prompts.ItemSource accepts a persisted conversation only for the matching A2A delivery.
 // Older supervision segments may lack relay_id, but a contradictory one is never trusted.
-fn matches_delivery(id: &str, source: &crate::projection_input::MessageSource) -> bool {
+pub(crate) fn matches_delivery(id: &str, source: &crate::projection_input::MessageSource) -> bool {
     if id.is_empty() {
         return true;
     }

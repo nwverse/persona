@@ -1,0 +1,42 @@
+{
+  "timeline_highlights": [
+    "plain_user_turn_no_marks",
+    "process_noise_edits_errors_and_interrupts_produce_no_marks",
+    "deterministic_categories_and_priority_order",
+    "withdrawn_and_cancelled_decisions_not_marked",
+    "non_user_visible_important_vs_silent_background",
+    "non_owner_decisions_and_task_plan_excluded",
+    "botmux_trigger_and_bot_excluded_from_own_inputs"
+  ],
+  "star_seq": [
+    "cold_node_assistant_reply_with_seq",
+    "cold_node_positional_reply_requires_fingerprint",
+    "legacy_client_without_seq_and_boundary_seqs"
+  ],
+  "todo_wait": [
+    "parked_person_reply_with_contact",
+    "parked_merge_review",
+    "parked_external_event",
+    "parked_date",
+    "parked_todo_handoff",
+    "parked_legacy_generic",
+    "pr_open_with_review_and_checks",
+    "pr_open_with_conflicts_changes_and_failing_checks",
+    "usage_limit_with_reset_time",
+    "run_waits_on_another_agent",
+    "run_waits_on_external_ci_with_fallback",
+    "parent_rolls_up_waiting_step",
+    "working_todo_has_no_wait",
+    "parked_watch_current_observation"
+  ],
+  "onboarding": [
+    "start",
+    "resume",
+    "skip",
+    "complete",
+    "cross-device",
+    "idempotent-receipt",
+    "disabled-zero-writes",
+    "owner-isolation"
+  ]
+}

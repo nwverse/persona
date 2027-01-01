@@ -14,7 +14,7 @@ pub(super) struct Call<'a> {
     incomplete: bool,
 }
 
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     // PersonaToolName accepts both generations, but not an identically named tool on another server.
     let namespaces = crate::compat::message_namespaces();
     if let Some((server, tool)) = name
@@ -68,6 +68,26 @@ fn clipped(value: &Value) -> bool {
     }
 }
 
+/// One level of dispatch only. Return the inner name as written for approval matching.
+pub(crate) fn inner<'a>(name: &str, input: &'a Value) -> Result<(&'a str, &'a Value), &'static str> {
+    let envelope = input.as_object().ok_or("invalid tool envelope")?;
+    if envelope.keys().any(|s| {
+        !matches!(s.as_str(), "name" | "arguments") && !(name == "persona_call" && s == "query" && input[s].is_string())
+    }) {
+        return Err("unexpected tool envelope field");
+    }
+    let inner = input["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid inner tool")?;
+    let arguments = &input["arguments"];
+    if !(arguments.is_null() || arguments.is_object()) || matches!(bare(inner), "persona_tool_call" | "persona_call") {
+        return Err("invalid inner call");
+    }
+    Ok((inner, arguments))
+}
+
 impl<'a> Call<'a> {
     pub(super) fn read(item: &'a Item) -> Result<Self, &'static str> {
         let name = item
@@ -83,24 +103,10 @@ impl<'a> Call<'a> {
         let incomplete = item.incomplete() || clipped(input);
         let dispatcher = matches!(name, "persona_tool_call" | "persona_call");
         if dispatcher {
-            let envelope = input.as_object().ok_or("invalid tool envelope")?;
-            if envelope.keys().any(|s| {
-                !matches!(s.as_str(), "name" | "arguments")
-                    && !(name == "persona_call" && s == "query" && input[s].is_string())
-            }) {
-                return Err("unexpected tool envelope field");
-            }
-            let inner = input["name"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("invalid inner tool")?;
+            let (inner, arguments) = inner(name, input)?;
             action |= approval(inner);
             name = bare(inner);
-            input = &input["arguments"];
-            if !(input.is_null() || input.is_object()) || matches!(name, "persona_tool_call" | "persona_call") {
-                return Err("invalid inner call");
-            }
+            input = arguments;
         }
         action |= matches!(name, "task_review" | "ask_user" | "ask_escalate" | "task_plan");
         Ok(Self {
@@ -251,7 +257,7 @@ impl Finish {
 }
 
 // Runtime timestamps wrap the receipt. Do not treat an embedded JSON example as a receipt.
-fn receipt_body(mut text: &str) -> &str {
+pub(crate) fn receipt_body(mut text: &str) -> &str {
     let mut wrapped = false;
     while let Some((created, rest)) = text.strip_prefix("Created At: ").and_then(|s| s.split_once('\n'))
         && let Some((completed, tail)) = rest.strip_prefix("Completed At: ").and_then(|s| s.split_once('\n'))
@@ -309,7 +315,7 @@ fn plan_needs_start(body: &str) -> bool {
 
 // Capture the original argument object before Value can collapse duplicate dispatcher keys.
 // Non-object arguments still need the old unknown-verdict path for direct review calls.
-pub(super) fn tool_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+pub(crate) fn tool_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     use serde::de::Error;
     let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(d)? else {
         return Ok(None);
