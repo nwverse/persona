@@ -57,7 +57,8 @@ import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 
 /**
- * State and UI tests for revoking legacy implied event grants (`implied_events`) in Settings › Extensions (#19652).
+ * State and UI tests for revoking legacy implied event grants (`implied_events`) in Settings › Extensions (#19652),
+ * driven directly by the server-authored `ExtensionDetail.canRevokeImpliedEvents` affordance.
  */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35])
@@ -83,6 +84,7 @@ class ExtensionImpliedEventsTest {
     private fun sampleDetail(
         id: String = "implied-ext",
         readOnly: Boolean = false,
+        canRevokeImpliedEvents: Boolean = true,
         origin: String? = null,
         permissions: List<ExtensionPermission> = listOf(networkPermission, impliedPermission),
     ) = ExtensionDetail(
@@ -100,6 +102,7 @@ class ExtensionImpliedEventsTest {
         form = listOf(ExtensionField("note", "string", title = "Note")),
         config = buildJsonObject { put("note", "initial") },
         permissions = permissions,
+        canRevokeImpliedEvents = canRevokeImpliedEvents,
     )
 
     private class RecordingFeedback : AppFeedback {
@@ -113,24 +116,19 @@ class ExtensionImpliedEventsTest {
 
     private class FakeImpliedEventsApi(
         var current: ExtensionDetail,
-        var fullRights: Boolean = true,
     ) : ExtensionApiStub() {
-        var rightsChecks = 0
+        @Volatile var detailLoads = 0
         val revokeCalls = mutableListOf<Pair<String, String?>>()
         val revokePins = mutableListOf<ManagerPins?>()
         var revokeFailure: Exception? = null
-        var rightsFailure: Exception? = null
         var gate: CompletableDeferred<Unit>? = null
         var entered: CompletableDeferred<Unit>? = null
         var catalogGate: CompletableDeferred<Unit>? = null
         var catalogEntered: CompletableDeferred<Unit>? = null
 
-        override suspend fun extension(id: String): ExtensionDetail = current
-
-        override suspend fun hasFullDeviceRights(): Boolean {
-            rightsChecks += 1
-            rightsFailure?.let { throw it }
-            return fullRights
+        override suspend fun extension(id: String): ExtensionDetail {
+            detailLoads += 1
+            return current
         }
 
         override suspend fun catalog(query: String, market: String?, refresh: Boolean): ExtensionCatalog {
@@ -149,7 +147,10 @@ class ExtensionImpliedEventsTest {
             entered?.complete(Unit)
             gate?.await()
             revokeFailure?.let { throw it }
-            current = current.copy(permissions = current.permissions.filterNot { it.key == ExtensionPermission.KEY_IMPLIED_EVENTS })
+            current = current.copy(
+                permissions = current.permissions.filterNot { it.key == ExtensionPermission.KEY_IMPLIED_EVENTS },
+                canRevokeImpliedEvents = false,
+            )
             return current
         }
     }
@@ -157,11 +158,10 @@ class ExtensionImpliedEventsTest {
     // ---- Model / State tests ----
 
     @Test fun modelRevokesImpliedEventsRefreshesPermissionsKeepsDraftAndNotifiesChanges() = runBlocking {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true)
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true))
         val model = ExtensionModel(api, "implied-ext", res)
         model.load()
 
-        assertTrue(model.state.value.fullDeviceRights)
         assertTrue(model.state.value.canRevokeImpliedEvents)
 
         // Edit an unrelated form field before revoking: the unsaved draft must survive.
@@ -186,7 +186,7 @@ class ExtensionImpliedEventsTest {
     }
 
     @Test fun modelPassesTopicToApiWhenRevokingSingleTopic() = runBlocking {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true)
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true))
         val model = ExtensionModel(api, "implied-ext", res)
         model.load()
 
@@ -194,39 +194,28 @@ class ExtensionImpliedEventsTest {
         assertEquals(listOf("implied-ext" to "inbox.changed"), api.revokeCalls)
     }
 
-    @Test fun modelBlocksRevokeOnRestrictedDevicesAndReadOnlyExtensions() = runBlocking {
-        val restrictedApi = FakeImpliedEventsApi(sampleDetail(), fullRights = false)
-        val restrictedModel = ExtensionModel(restrictedApi, "implied-ext", res)
-        restrictedModel.load()
-        assertEquals(1, restrictedApi.rightsChecks)
-        assertFalse(restrictedModel.state.value.fullDeviceRights)
-        assertFalse(restrictedModel.state.value.canRevokeImpliedEvents)
-        assertFalse(restrictedModel.revokeImpliedEvents())
-        assertTrue(restrictedApi.revokeCalls.isEmpty())
+    @Test fun modelRespectsServerCanRevokeImpliedEventsAffordance() = runBlocking {
+        // When server omits or sets can_revoke_implied_events=false (older hub or restricted caller),
+        // client blocks revoke fail-closed with no secondary /auth/tokens probe.
+        val unavailableApi = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = false))
+        val unavailableModel = ExtensionModel(unavailableApi, "implied-ext", res)
+        unavailableModel.load()
+        assertFalse(unavailableModel.state.value.canRevokeImpliedEvents)
+        assertFalse(unavailableModel.revokeImpliedEvents())
+        assertTrue(unavailableApi.revokeCalls.isEmpty())
 
-        // Rights probe failure also fails closed.
-        val failingProbeApi = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
-            rightsFailure = IllegalStateException("offline")
-        }
-        val failingProbeModel = ExtensionModel(failingProbeApi, "implied-ext", res)
-        failingProbeModel.load()
-        assertFalse(failingProbeModel.state.value.fullDeviceRights)
-        assertFalse(failingProbeModel.state.value.canRevokeImpliedEvents)
-        assertFalse(failingProbeModel.revokeImpliedEvents())
-        assertTrue(failingProbeApi.revokeCalls.isEmpty())
-
-        // hub.json read-only extensions skip the probe and never expose revoke.
-        val readOnlyExtApi = FakeImpliedEventsApi(sampleDetail(readOnly = true), fullRights = true)
+        // Even when detail.readOnly is true, client obeys server can_revoke_implied_events=true directly
+        // without re-deriving eligibility locally (DELETE …/-/implied-events does not gate on read_only).
+        val readOnlyExtApi = FakeImpliedEventsApi(sampleDetail(readOnly = true, canRevokeImpliedEvents = true))
         val readOnlyExtModel = ExtensionModel(readOnlyExtApi, "implied-ext", res)
         readOnlyExtModel.load()
-        assertEquals(0, readOnlyExtApi.rightsChecks)
-        assertFalse(readOnlyExtModel.state.value.canRevokeImpliedEvents)
-        assertFalse(readOnlyExtModel.revokeImpliedEvents())
-        assertTrue(readOnlyExtApi.revokeCalls.isEmpty())
+        assertTrue(readOnlyExtModel.state.value.canRevokeImpliedEvents)
+        assertTrue(readOnlyExtModel.revokeImpliedEvents())
+        assertEquals(listOf("implied-ext" to null), readOnlyExtApi.revokeCalls)
     }
 
     @Test fun modelHandles403DegradesWriteAffordanceAndKeepsPermissionRow() = runBlocking {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             revokeFailure = HubFailure(
                 kind = HubError.PairingExpired, // uncoded 403 must still report forbidden, not pairing expired
                 message = "HTTP 403",
@@ -238,7 +227,6 @@ class ExtensionImpliedEventsTest {
         assertTrue(model.state.value.canRevokeImpliedEvents)
 
         assertFalse(model.revokeImpliedEvents())
-        assertFalse(model.state.value.fullDeviceRights)
         assertFalse(model.state.value.canRevokeImpliedEvents)
         assertEquals(listOf("network", ExtensionPermission.KEY_IMPLIED_EVENTS), model.state.value.detail?.permissions?.map { it.key })
         val expected = res.getString(
@@ -249,7 +237,7 @@ class ExtensionImpliedEventsTest {
     }
 
     @Test fun modelHandlesOlderHub404AndUnsupportedFallbackGracefully() = runBlocking {
-        val api404 = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val api404 = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             revokeFailure = HubFailure(kind = HubError.Server, message = "HTTP 404", status = 404, code = null)
         }
         val model404 = ExtensionModel(api404, "implied-ext", res)
@@ -264,7 +252,7 @@ class ExtensionImpliedEventsTest {
         assertEquals(expectedUnsupported, model404.state.value.error)
 
         // UnsupportedOperationException from default interface / older adapter produces the same clear fallback.
-        val apiUnsupported = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val apiUnsupported = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             revokeFailure = UnsupportedOperationException("not supported")
         }
         val modelUnsupported = ExtensionModel(apiUnsupported, "implied-ext", res)
@@ -276,7 +264,7 @@ class ExtensionImpliedEventsTest {
     @Test fun modelIgnoresDuplicateRevokeWhileRequestInFlight() = runBlocking {
         val entered = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             this.entered = entered
             this.gate = gate
         }
@@ -297,7 +285,7 @@ class ExtensionImpliedEventsTest {
     // ---- Compose UI tests ----
 
     @Test fun uiShowsStopOnlyOnImpliedEventsRowAndCancelsWithoutDeleting() {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true)
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true))
         val feedback = RecordingFeedback()
         rule.setContent {
             CompositionLocalProvider(LocalAppFeedback provides feedback) {
@@ -306,7 +294,7 @@ class ExtensionImpliedEventsTest {
                 }
             }
         }
-        rule.waitUntil { api.rightsChecks > 0 }
+        rule.waitUntil { api.detailLoads > 0 }
         rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-network").assertExists()
         rule.onNodeWithTag("permission-implied_events").assertIsDisplayed()
@@ -326,7 +314,7 @@ class ExtensionImpliedEventsTest {
     }
 
     @Test fun uiConfirmRevokesRemovesRowPreservesManagerPinAndShowsNotice() {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true)
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true))
         val feedback = RecordingFeedback()
         rule.setContent {
             CompositionLocalProvider(LocalAppFeedback provides feedback) {
@@ -335,7 +323,7 @@ class ExtensionImpliedEventsTest {
                 }
             }
         }
-        rule.waitUntil { api.rightsChecks > 0 }
+        rule.waitUntil { api.detailLoads > 0 }
         rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-implied-events-stop").performClick()
 
@@ -353,41 +341,34 @@ class ExtensionImpliedEventsTest {
         assertEquals(listOf(res.getString(R.string.settings_ext_implied_events_stopped)), feedback.notices)
     }
 
-    @Test fun uiHidesStopButtonForRestrictedDeviceAndReadOnlyExtension() {
-        val restrictedApi = FakeImpliedEventsApi(sampleDetail(), fullRights = false)
+    @Test fun uiHidesStopButtonWhenServerOmitsOrDisablesAffordance() {
+        val restrictedApi = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = false))
         rule.setContent {
             PersonaTheme(darkTheme = false, reduceMotion = true) {
                 ExtensionPage(restrictedApi, "implied-ext", onBack = {})
             }
         }
-        rule.waitUntil { restrictedApi.rightsChecks > 0 }
+        rule.waitUntil { restrictedApi.detailLoads > 0 }
         rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-implied_events").assertIsDisplayed()
         rule.onNodeWithTag("permission-implied-events-stop").assertDoesNotExist()
     }
 
-    @Test fun uiHidesStopButtonForReadOnlyExtensionEvenOnFullRightsDevice() {
-        val readOnlyExtApi = FakeImpliedEventsApi(sampleDetail(readOnly = true), fullRights = true)
+    @Test fun uiFollowsServerAffordanceEvenForReadOnlyExtension() {
+        val readOnlyExtApi = FakeImpliedEventsApi(sampleDetail(readOnly = true, canRevokeImpliedEvents = true))
         rule.setContent {
             PersonaTheme(darkTheme = false, reduceMotion = true) {
                 ExtensionPage(readOnlyExtApi, "implied-ext", onBack = {})
             }
         }
-        rule.waitUntil {
-            try {
-                rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
-                true
-            } catch (_: AssertionError) {
-                false
-            }
-        }
+        rule.waitUntil { readOnlyExtApi.detailLoads > 0 }
+        rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-implied_events").assertIsDisplayed()
-        rule.onNodeWithTag("permission-implied-events-stop").assertDoesNotExist()
-        assertEquals(0, readOnlyExtApi.rightsChecks)
+        rule.onNodeWithTag("permission-implied-events-stop").assertIsDisplayed().assertIsEnabled()
     }
 
     @Test fun uiShowsFeedbackAndHidesStopOn403Failure() {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             revokeFailure = HubFailure(kind = HubError.Server, message = "read-only device", status = 403, code = "forbidden")
         }
         val feedback = RecordingFeedback()
@@ -398,7 +379,7 @@ class ExtensionImpliedEventsTest {
                 }
             }
         }
-        rule.waitUntil { api.rightsChecks > 0 }
+        rule.waitUntil { api.detailLoads > 0 }
         rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-implied-events-stop").performClick()
 
@@ -415,7 +396,7 @@ class ExtensionImpliedEventsTest {
     }
 
     @Test fun uiShowsClearFallbackOnOlderHub404Failure() {
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             revokeFailure = HubFailure(kind = HubError.Server, message = "HTTP 404", status = 404, code = null)
         }
         val feedback = RecordingFeedback()
@@ -426,7 +407,7 @@ class ExtensionImpliedEventsTest {
                 }
             }
         }
-        rule.waitUntil { api.rightsChecks > 0 }
+        rule.waitUntil { api.detailLoads > 0 }
         rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-implied-events-stop").performClick()
 
@@ -448,7 +429,7 @@ class ExtensionImpliedEventsTest {
     @Test fun uiDisablesConfirmWhileDeleteRequestIsInFlight() {
         val entered = CompletableDeferred<Unit>()
         val gate = CompletableDeferred<Unit>()
-        val api = FakeImpliedEventsApi(sampleDetail(), fullRights = true).apply {
+        val api = FakeImpliedEventsApi(sampleDetail(canRevokeImpliedEvents = true)).apply {
             this.entered = entered
             this.gate = gate
         }
@@ -460,7 +441,7 @@ class ExtensionImpliedEventsTest {
                 }
             }
         }
-        rule.waitUntil { api.rightsChecks > 0 }
+        rule.waitUntil { api.detailLoads > 0 }
         rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
         rule.onNodeWithTag("permission-implied-events-stop").performClick()
 
@@ -484,7 +465,9 @@ class ExtensionImpliedEventsTest {
     @Test fun uiDisablesStopButtonWhileCheckingForUpdatesAndReenablesAfterwards() {
         val catalogEntered = CompletableDeferred<Unit>()
         val catalogGate = CompletableDeferred<Unit>()
-        val api = FakeImpliedEventsApi(sampleDetail(origin = "market:example/implied-ext"), fullRights = true).apply {
+        val api = FakeImpliedEventsApi(
+            sampleDetail(canRevokeImpliedEvents = true, origin = "market:example/implied-ext"),
+        ).apply {
             this.catalogEntered = catalogEntered
             this.catalogGate = catalogGate
         }
@@ -493,7 +476,7 @@ class ExtensionImpliedEventsTest {
                 ExtensionPage(api, "implied-ext", onBack = {})
             }
         }
-        rule.waitUntil { api.rightsChecks > 0 }
+        rule.waitUntil { api.detailLoads > 0 }
 
         val checkUpdatesLabel = res.getString(R.string.settings_extension_check)
         rule.onNode(hasScrollAction()).performScrollToNode(hasText(checkUpdatesLabel))
@@ -519,8 +502,7 @@ class ExtensionImpliedEventsTest {
 
     @Test fun uiConfirmDialogDisablesConfirmWhileCheckingForUpdates() {
         val baseState = ExtensionState(
-            detail = sampleDetail(origin = "market:example/implied-ext"),
-            fullDeviceRights = true,
+            detail = sampleDetail(canRevokeImpliedEvents = true, origin = "market:example/implied-ext"),
         )
         var dialogState by mutableStateOf(baseState.copy(updates = ExtensionSettingsUpdates(checking = true)))
         var confirms = 0

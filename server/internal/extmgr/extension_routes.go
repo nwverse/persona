@@ -43,16 +43,20 @@ type ExtensionDetail struct {
 	// Available false means no rollback is accepted right now. Version names what rollback restores
 	// (the previous package version, or the yielded compiled-in built-in's version with Target
 	// "builtin"). Additive: older clients ignore the object and keep using previous_version.
-	Rollback           extwire.RollbackView       `json:"rollback"`
-	ReadOnly           bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
-	Form               *extension.Schema          `json:"form,omitempty"`
-	Config             json.RawMessage            `json:"config,omitempty"`
-	Revision           string                     `json:"revision,omitempty"`
-	Secrets            []ExtensionSecretView      `json:"secrets,omitempty"`
-	Permissions        []extension.PermissionLine `json:"permissions"`
-	PendingPermissions []extension.PermissionLine `json:"pending_permissions,omitempty"`
-	PendingDigest      string                     `json:"pending_permissions_digest,omitempty"`
-	PendingVersion     string                     `json:"pending_version,omitempty"`
+	Rollback    extwire.RollbackView       `json:"rollback"`
+	ReadOnly    bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
+	Form        *extension.Schema          `json:"form,omitempty"`
+	Config      json.RawMessage            `json:"config,omitempty"`
+	Revision    string                     `json:"revision,omitempty"`
+	Secrets     []ExtensionSecretView      `json:"secrets,omitempty"`
+	Permissions []extension.PermissionLine `json:"permissions"`
+	// CanRevokeImpliedEvents is the server-computed affordance matching DELETE …/-/implied-events (#19652):
+	// true only when the caller holds full rights (same predicate as full()) and the extension currently
+	// holds legacy implied event grants. Additive: older hubs omit it (clients treat absent as false).
+	CanRevokeImpliedEvents bool                       `json:"can_revoke_implied_events,omitempty"`
+	PendingPermissions     []extension.PermissionLine `json:"pending_permissions,omitempty"`
+	PendingDigest          string                     `json:"pending_permissions_digest,omitempty"`
+	PendingVersion         string                     `json:"pending_version,omitempty"`
 	// MemoryInstallation lets the owner pin a memory provider in manager.json.
 	MemoryInstallation *memoryhost.StandingInstallation `json:"memory_installation,omitempty"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
@@ -163,6 +167,12 @@ func entryNetworkForm(form *extension.Schema, m *extension.Manifest) *extension.
 	return &out
 }
 
+// hasFullExtensionRights is the single predicate shared by full() routes (including DELETE …/-/implied-events)
+// and ExtensionDetail.CanRevokeImpliedEvents so UI affordance and route enforcement stay identical.
+func hasFullExtensionRights(ctx context.Context) bool {
+	return principalOf(ctx).Role == roleFull
+}
+
 func (ps *extensions) detail(ctx context.Context, p *extension.Extension) ExtensionDetail {
 	m := p.Full
 	l := ps.h.contextLang(ctx)
@@ -210,6 +220,7 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	}
 	if implied := ps.impliedEvents(p); len(implied) > 0 { // revocable: DELETE …/-/implied-events (event_scope_grants.go)
 		d.Permissions = append(d.Permissions, extension.ImpliedEventsLine(l, implied))
+		d.CanRevokeImpliedEvents = hasFullExtensionRights(ctx)
 	}
 	if d.Permissions == nil {
 		d.Permissions = []extension.PermissionLine{}
@@ -440,7 +451,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	// The hub's own routes under a plugin: what changes it is for a device with full rights.
 	full := func(f func(w http.ResponseWriter, r *http.Request, p *extension.Extension)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if principalOf(r.Context()).Role != roleFull {
+			if !hasFullExtensionRights(r.Context()) {
 				writeExtensionResponseErr(w, r, http.StatusForbidden, i18n.ErrEnglish("extension-status.read_only_device"))
 				return
 			}

@@ -858,44 +858,37 @@ class HttpExtensionManagementTest {
         val olderHub = runCatching { api.revokeImpliedEvents("example-notes") }.exceptionOrNull() as HubFailure
         assertEquals(404, olderHub.status)
         assertNull(olderHub.code)
+        server.takeRequest()
+        Unit
     }
 
-    @Test fun checksFullDeviceRightsFailClosed(): Unit = withHub { server, api ->
-        server.enqueue(MockResponse().setBody("""{"tokens":[{"id":"d1","role":"full"},{"id":"d2","role":"readonly"}],"current":"d1"}"""))
-        assertTrue(api.hasFullDeviceRights())
-        server.takeRequest().let {
-            assertEquals("GET", it.method)
-            assertEquals("/api/v1/auth/tokens", it.path)
-        }
-
-        // Hub master token reports an empty current device id.
-        server.enqueue(MockResponse().setBody("""{"tokens":[],"current":""}"""))
-        assertTrue(api.hasFullDeviceRights())
+    @Test fun decodesCanRevokeImpliedEventsAdditivelyWithFailClosedDefault(): Unit = withHub { server, api ->
+        server.enqueue(
+            MockResponse().setBody(
+                """{"id":"example-notes","name":"Example Notes","kind":"events","status":"running","can_revoke_implied_events":true,"permissions":[{"key":"implied_events","title":"Kept from before"}]}""",
+            ),
+        )
+        val revocable = api.extension("example-notes")
+        assertTrue(revocable.canRevokeImpliedEvents)
         server.takeRequest()
 
-        // Non-full roles fail closed.
-        for (role in listOf("readonly", "answer", "scoped")) {
-            server.enqueue(MockResponse().setBody("""{"tokens":[{"id":"d2","role":"$role"}],"current":"d2"}"""))
-            assertFalse("role=$role must not have full rights", api.hasFullDeviceRights())
-            server.takeRequest()
-        }
-
-        // Missing current id in tokens list fails closed.
-        server.enqueue(MockResponse().setBody("""{"tokens":[{"id":"d1","role":"full"}],"current":"d9"}"""))
-        assertFalse(api.hasFullDeviceRights())
+        server.enqueue(
+            MockResponse().setBody(
+                """{"id":"example-notes","name":"Example Notes","kind":"events","status":"running","can_revoke_implied_events":false,"permissions":[{"key":"implied_events","title":"Kept from before"}]}""",
+            ),
+        )
+        val explicitFalse = api.extension("example-notes")
+        assertFalse(explicitFalse.canRevokeImpliedEvents)
         server.takeRequest()
 
-        // 403 (with or without code) and malformed responses fail closed without throwing.
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"full device access required"}"""))
-        assertFalse(api.hasFullDeviceRights())
-        server.takeRequest()
-
-        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"code":"readonly_forbidden","error":"read-only device"}"""))
-        assertFalse(api.hasFullDeviceRights())
-        server.takeRequest()
-
-        server.enqueue(MockResponse().setBody("not-json"))
-        assertFalse(api.hasFullDeviceRights())
+        // Older hubs omit can_revoke_implied_events; client decodes false (fail-closed) with zero extra requests.
+        server.enqueue(
+            MockResponse().setBody(
+                """{"id":"example-notes","name":"Example Notes","kind":"events","status":"running","permissions":[{"key":"implied_events","title":"Kept from before"}]}""",
+            ),
+        )
+        val olderHub = api.extension("example-notes")
+        assertFalse(olderHub.canRevokeImpliedEvents)
         server.takeRequest()
         Unit
     }

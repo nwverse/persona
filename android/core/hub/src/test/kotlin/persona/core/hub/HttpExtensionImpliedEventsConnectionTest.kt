@@ -3,7 +3,6 @@ package persona.core.hub
 import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -27,19 +26,20 @@ import persona.core.contracts.Endpoint
 import persona.core.contracts.api.ConnectionState
 
 /**
- * Verifies the live [OkHttpHubConnection] path of [HttpExtensionManagement.hasFullDeviceRights] and
- * [HttpExtensionManagement.revokeImpliedEvents]: restricted 403 refusals fail closed without revoking the pairing,
- * read-only socket hellos short-circuit before calling `/api/v1/auth/tokens`, and 401 still revokes the pairing.
+ * Verifies the live [OkHttpHubConnection] path of [HttpExtensionManagement.revokeImpliedEvents]:
+ * uncoded 403 refusals fail closed without revoking the pairing, 200 refreshes `can_revoke_implied_events`,
+ * and 401 still revokes the pairing.
  */
 class HttpExtensionImpliedEventsConnectionTest {
-    @Test fun restricted403OnTokensOrRevokeDoesNotRevokePairingWhile401StillDoes(): Unit = runBlocking {
+    @Test fun restricted403OnRevokeDoesNotRevokePairingWhile401StillDoes(): Unit = runBlocking {
         val certificate = HeldCertificate.Builder().commonName("example.com").build()
-        val tokensResponse = AtomicReference(MockResponse().setResponseCode(403).setBody("""{"error":"full device access required"}"""))
         val revokeResponse = AtomicReference(MockResponse().setResponseCode(403).setBody("""{"error":"read-only device"}"""))
 
-        mockServer(certificate, readOnlyHello = false) { request ->
+        mockServer(certificate) { request ->
             when (request.requestUrl?.encodedPath) {
-                "/api/v1/auth/tokens" -> tokensResponse.get()
+                "/api/v1/extensions/implied-ext/-/" -> MockResponse().setBody(
+                    """{"id":"implied-ext","name":"Implied","kind":"events","status":"running","can_revoke_implied_events":true,"permissions":[{"key":"implied_events","title":"Kept from before"}]}""",
+                )
                 "/api/v1/extensions/implied-ext/-/implied-events" -> revokeResponse.get()
                 else -> MockResponse().setResponseCode(404)
             }
@@ -47,44 +47,27 @@ class HttpExtensionImpliedEventsConnectionTest {
             connect(certificate, hub).use { conn ->
                 val api = HttpExtensionManagement(conn, flowOf(true))
 
-                // Answer-only / uncoded 403 on GET /api/v1/auth/tokens fails closed without revoking pairing.
-                assertFalse(api.hasFullDeviceRights())
-                assertNotEquals(ConnectionState.Revoked, conn.state.value)
+                // Detail exposes the authoritative server affordance with no /auth/tokens probe.
+                val before = api.extension("implied-ext")
+                assertTrue(before.canRevokeImpliedEvents)
 
                 // Uncoded 403 on DELETE …/-/implied-events surfaces HubFailure(403) without revoking pairing.
                 val forbidden = runCatching { api.revokeImpliedEvents("implied-ext") }.exceptionOrNull() as HubFailure
                 assertEquals(403, forbidden.status)
                 assertNotEquals(ConnectionState.Revoked, conn.state.value)
 
-                // Full-rights response succeeds on the same live connection.
-                tokensResponse.set(MockResponse().setBody("""{"tokens":[{"id":"d1","role":"full"}],"current":"d1"}"""))
-                assertTrue(api.hasFullDeviceRights())
+                // Successful revoke refreshes the detail and clears can_revoke_implied_events.
+                revokeResponse.set(
+                    MockResponse().setBody("""{"id":"implied-ext","name":"Implied","kind":"events","status":"running","permissions":[]}"""),
+                )
+                val after = api.revokeImpliedEvents("implied-ext")
+                assertFalse(after.canRevokeImpliedEvents)
 
                 // 401 must still revoke the pairing so credential expiry is never weakened.
                 revokeResponse.set(MockResponse().setResponseCode(401).setBody("""{"error":"revoked","code":"invalid_token"}"""))
                 val unauthorized = runCatching { api.revokeImpliedEvents("implied-ext") }.exceptionOrNull() as HubFailure
                 assertEquals(401, unauthorized.status)
                 assertEquals(ConnectionState.Revoked, withTimeout(5_000) { conn.state.first { it == ConnectionState.Revoked } })
-            }
-        }
-    }
-
-    @Test fun readOnlySocketHelloShortCircuitsFullDeviceRightsProbe(): Unit = runBlocking {
-        val certificate = HeldCertificate.Builder().commonName("example.com").build()
-        val tokenProbeCalls = AtomicInteger(0)
-
-        mockServer(certificate, readOnlyHello = true) { request ->
-            if (request.requestUrl?.encodedPath == "/api/v1/auth/tokens") {
-                tokenProbeCalls.incrementAndGet()
-                MockResponse().setBody("""{"tokens":[],"current":""}""")
-            } else {
-                MockResponse().setResponseCode(404)
-            }
-        }.use { hub ->
-            connect(certificate, hub).use { conn ->
-                val api = HttpExtensionManagement(conn, flowOf(true))
-                assertFalse(api.hasFullDeviceRights())
-                assertEquals(0, tokenProbeCalls.get())
             }
         }
     }
@@ -108,7 +91,6 @@ class HttpExtensionImpliedEventsConnectionTest {
 
     private fun mockServer(
         certificate: HeldCertificate,
-        readOnlyHello: Boolean,
         handler: (RecordedRequest) -> MockResponse,
     ): MockWebServer = MockWebServer().apply {
         useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory(), false)
@@ -118,8 +100,7 @@ class HttpExtensionImpliedEventsConnectionTest {
                 if (request.requestUrl?.encodedPath == "/api/v1/ws") {
                     return MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            val ro = if (readOnlyHello) ""","read_only":true""" else ""
-                            webSocket.send("""{"type":"hello","hub_id":"test-hub","features":["extension_manager"]$ro}""")
+                            webSocket.send("""{"type":"hello","hub_id":"test-hub","features":["extension_manager"]}""")
                         }
                     })
                 }

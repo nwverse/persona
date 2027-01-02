@@ -90,16 +90,11 @@ class ExtensionImpliedEventsShotsTest {
         )
     }
 
-    private class ShotsApi(private val detail: ExtensionDetail, private val fullRights: Boolean) : ExtensionApiStub() {
+    private class ShotsApi(private val detail: ExtensionDetail) : ExtensionApiStub() {
         @Volatile var loaded = 0
-        @Volatile var rightsChecked = 0
         override suspend fun extension(id: String): ExtensionDetail {
             loaded += 1
             return detail
-        }
-        override suspend fun hasFullDeviceRights(): Boolean {
-            rightsChecked += 1
-            return fullRights
         }
     }
 
@@ -142,14 +137,14 @@ class ExtensionImpliedEventsShotsTest {
             val theme = if (isDark) "dark" else "light"
 
             // 1. Before / restricted view (no Stop button on implied_events row).
-            val beforeApi = ShotsApi(detail, fullRights = false)
+            val beforeApi = ShotsApi(detail.copy(canRevokeImpliedEvents = false))
             rule.runOnIdle {
                 dark = isDark
                 api = beforeApi
                 sceneKey += 1
             }
             rule.waitForIdle()
-            rule.waitUntil(timeoutMillis = 15_000) { beforeApi.rightsChecked > 0 }
+            rule.waitUntil(timeoutMillis = 15_000) { beforeApi.loaded > 0 }
             rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
             rule.waitForIdle()
             rule.onNodeWithTag("permission-implied-events-stop").assertDoesNotExist()
@@ -159,13 +154,13 @@ class ExtensionImpliedEventsShotsTest {
             )
 
             // 2. After / full-rights view (Stop button rendered on implied_events row only).
-            val afterApi = ShotsApi(detail, fullRights = true)
+            val afterApi = ShotsApi(detail.copy(canRevokeImpliedEvents = true))
             rule.runOnIdle {
                 api = afterApi
                 sceneKey += 1
             }
             rule.waitForIdle()
-            rule.waitUntil(timeoutMillis = 15_000) { afterApi.rightsChecked > 0 }
+            rule.waitUntil(timeoutMillis = 15_000) { afterApi.loaded > 0 }
             rule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("permission-implied_events"))
             rule.waitForIdle()
             assertTrue(rule.onAllNodesWithText(stopLabel).fetchSemanticsNodes().isNotEmpty())

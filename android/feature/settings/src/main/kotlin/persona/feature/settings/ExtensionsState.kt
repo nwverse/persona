@@ -797,8 +797,6 @@ internal data class ExtensionState(
     val saving: Boolean = false,
     /** A switch or secret call is on its way. */
     val busy: Boolean = false,
-    /** Whether the paired device holds full rights for owner-only permission revocations (#19652). */
-    val fullDeviceRights: Boolean = false,
     /** A `DELETE …/-/implied-events` call is in flight (#19652). */
     val revokingImpliedEvents: Boolean = false,
     val error: String? = null,
@@ -815,12 +813,11 @@ internal data class ExtensionState(
 ) {
     val editable: Boolean get() = detail?.readOnly == false
     /**
-     * Only full-rights devices on a mutable (non-read_only) extension may revoke legacy implied event grants (#19652).
-     * Read-only / restricted devices and read-only extensions keep the implied_events row read-only.
+     * Authoritative server-computed affordance for revoking legacy implied event grants (#19652).
+     * Blocked while the last canonical read failed; older hubs omit the field so it defaults to false.
      */
     val canRevokeImpliedEvents: Boolean
-        get() = fullDeviceRights && editable && !loadFailed &&
-            detail?.permissions?.any { it.key == ExtensionPermission.KEY_IMPLIED_EVENTS } == true
+        get() = detail?.canRevokeImpliedEvents == true && !loadFailed
     val requiredEntryLists: Set<String>
         get() = ExtensionDraft.keepEmptyArrayFields(detail?.form.orEmpty())
     val dirty: Boolean
@@ -888,20 +885,9 @@ internal class ExtensionModel(
         try {
             val loaded = run { api.extension(id) }
             mutable.update { it.copy(loadFailed = !loaded) }
-            val loadedDetail = state.value.detail
-            if (loaded && loadedDetail != null) {
-                val needsRightsCheck = !loadedDetail.readOnly &&
-                    loadedDetail.permissions.any { it.key == ExtensionPermission.KEY_IMPLIED_EVENTS }
-                val fullRights = if (needsRightsCheck) {
-                    try { api.hasFullDeviceRights() }
-                    catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { false }
-                } else false
-                mutable.update { it.copy(fullDeviceRights = fullRights) }
-                if (ExtensionSettingsCapabilities(loadedDetail).automatic) {
-                    val global = try { api.autoUpgrades() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
-                    mutable.update { it.copy(updates = it.updates.copy(globalAuto = global)) }
-                }
+            if (loaded && state.value.detail?.let { ExtensionSettingsCapabilities(it).automatic } == true) {
+                val global = try { api.autoUpgrades() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                mutable.update { it.copy(updates = it.updates.copy(globalAuto = global)) }
             }
         } finally { mutable.update { it.copy(loading = false) } }
     }
@@ -1560,7 +1546,7 @@ internal class ExtensionModel(
             val message = revokeImpliedEventsFailureText(error)
             mutable.update {
                 it.copy(
-                    fullDeviceRights = if (status == 403) false else it.fullDeviceRights,
+                    detail = if (status == 403) it.detail?.copy(canRevokeImpliedEvents = false) else it.detail,
                     error = message,
                 )
             }

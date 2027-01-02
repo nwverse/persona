@@ -197,20 +197,6 @@ class HttpExtensionManagement internal constructor(
     override suspend fun removeHandoffRule(id: String, rule: String) =
         detail(call(withEntryLists(path(id, "-", "handoff-rules", this@HttpExtensionManagement.id(rule))), "DELETE"))
 
-    override suspend fun hasFullDeviceRights(): Boolean {
-        streamConnection?.let { return it.fullDeviceRights() }
-        return try {
-            request("/api/v1/auth/tokens", "GET", null, null, null).use { response ->
-                if (!response.isSuccessful) return false
-                parseFullDeviceRights(response.body?.string().orEmpty())
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     override suspend fun revokeImpliedEvents(id: String, topic: String?): ExtensionDetail {
         require(id.matches(ExtensionId)) { "Invalid extension id" }
         val trimmedTopic = topic?.trim()?.takeIf { it.isNotEmpty() }
@@ -832,17 +818,5 @@ class HttpExtensionManagement internal constructor(
         private val OperationId = Regex("[A-Za-z0-9_.-]{1,128}")
         private val UploadId = Regex("[A-Za-z0-9_.-]{1,128}")
         private val SecretName = Regex("[A-Za-z][A-Za-z0-9_]{0,63}")
-    }
-}
-
-/** Parses `GET /api/v1/auth/tokens` to confirm full device rights (`role == "full"` or hub master token). */
-internal fun parseFullDeviceRights(raw: String): Boolean {
-    val body = runCatching { JsonCodec.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return false
-    val tokens = body["tokens"] as? JsonArray ?: return false
-    val current = (body["current"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
-    return current.isEmpty() || tokens.any { entry ->
-        val obj = entry as? JsonObject ?: return@any false
-        (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content == current &&
-            (obj["role"] as? JsonPrimitive)?.takeIf { it.isString }?.content == "full"
     }
 }

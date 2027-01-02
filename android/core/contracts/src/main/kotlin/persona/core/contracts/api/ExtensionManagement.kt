@@ -138,13 +138,6 @@ interface ExtensionManagement : ExtensionUi, ExtensionMarkets {
         throw UnsupportedOperationException("Hand-off rules unsupported by this hub")
 
     /**
-     * Whether the paired device holds full rights (`role == "full"` or hub master token) and may perform owner-only
-     * extension permission writes such as revoking kept-from-before event grants (#19652). Defaults to false
-     * (fail-closed) so read-only and restricted devices never expose executable revoke controls.
-     */
-    suspend fun hasFullDeviceRights(): Boolean = false
-
-    /**
      * `DELETE /api/v1/extensions/{id}/-/implied-events[?topic=…]`: revokes kept-from-before event grants for [id]
      * (all of them when [topic] is null or blank, or one topic) and returns the refreshed detail (#19652).
      */
@@ -384,6 +377,11 @@ data class ExtensionDetail(
     val revision: String? = null,
     val secrets: List<ExtensionSecret> = emptyList(),
     val permissions: List<ExtensionPermission> = emptyList(),
+    /**
+     * Server-computed affordance matching `DELETE /api/v1/extensions/{id}/-/implied-events` (#19652):
+     * true when this caller may revoke the extension's legacy implied event grants. Older hubs omit it (false).
+     */
+    val canRevokeImpliedEvents: Boolean = false,
     /** The pages it draws: its `extension_page` and `nav_page` UI (both whole pages, opened from its settings too). */
     val ui: List<ExtensionUiPlace> = emptyList(),
     val contributions: List<ExtensionContribution>? = null,
@@ -428,6 +426,7 @@ data class ExtensionDetail(
         val revision: String? = null,
         val secrets: List<ExtensionSecret> = emptyList(),
         val permissions: List<ExtensionPermission> = emptyList(),
+        @SerialName("can_revoke_implied_events") val canRevokeImpliedEvents: Boolean = false,
         val ui: List<ExtensionUiPlace> = emptyList(),
         val contributions: List<ExtensionContribution>? = null,
         @SerialName("node_machines") val nodeMachines: String? = null,
@@ -453,6 +452,7 @@ data class ExtensionDetail(
             return ExtensionDetail(
                 extension, extra.publisher, extra.homepage, extra.origin, extra.previousVersion, extra.readOnly,
                 extra.form?.fields.orEmpty(), extra.config ?: JsonObject(emptyMap()), extra.revision?.takeIf { it.isNotBlank() }, extra.secrets, extra.permissions,
+                extra.canRevokeImpliedEvents,
                 extra.ui.filter { it.placement.isEmpty() || it.placement == "extension_page" || it.placement == "plugin_page" || it.placement == "nav_page" },
                 extra.contributions, extra.nodeMachines?.takeIf { it.isNotBlank() },
                 extra.depends, extra.extensionPack, extra.packMembersFollow, extra.packOn, extra.packOff,

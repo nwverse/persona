@@ -779,29 +779,6 @@ class OkHttpHubConnection(
     }
 
     /**
-     * Checks whether this paired connection holds full device rights (`role == "full"` or hub master token) via the
-     * full-device-only `GET /api/v1/auth/tokens` route. Restricted roles (`readonly`, `answer`, `scoped`) receive 403
-     * (sometimes without a structured error code) and must return false fail-closed without revoking the pairing.
-     */
-    internal suspend fun fullDeviceRights(): Boolean {
-        if (currentHello.value?.hello?.readOnly == true || lastHello?.readOnly == true) return false
-        return try {
-            val (call, owner) = prepareRequest("/api/v1/auth/tokens", "GET", null, emptyMap(), null, null, null)
-            call.awaitResponse(buffered = true).use { response ->
-                if (!response.isSuccessful) {
-                    if (response.code == 401) recordRequestFailure(HubFailure.from(response), owner)
-                    return false
-                }
-                parseFullDeviceRights(response.body?.string().orEmpty())
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    /**
      * Executes a full-rights-only API call where a 403 refusal (even without an error `code` field, as returned by
      * `extmgr`'s `full()` guard) indicates insufficient device rights rather than an expired pairing. Only 401 or
      * terminal incompatibility triggers [recordRequestFailure].

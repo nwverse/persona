@@ -152,23 +152,50 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 		t.Fatal("a restart dropped the implied grant")
 	}
 
-	// Shown with its permissions, in the request's language.
+	// Shown with its permissions, in the request's language, along with the server-computed revoke affordance.
 	mux := h.routes()
 	master := h.cfg.Token
-	implied := func() string {
+	implied := func() (string, bool) {
 		_, d := call(t, mux, "GET", "/api/v1/extensions/example-ui/-/", master, "")
+		canRevoke, _ := d["can_revoke_implied_events"].(bool)
 		for _, line := range d["permissions"].([]any) {
 			if l := line.(map[string]any); l["key"] == "implied_events" {
-				return fmt.Sprint(l["detail"])
+				return fmt.Sprint(l["detail"]), canRevoke
 			}
 		}
-		return ""
+		return "", canRevoke
 	}
-	if got := implied(); !strings.Contains(got, "Agent") || !strings.Contains(got, "收件箱") { // the hub's default language in tests
-		t.Fatalf("the implied grant is shown with its permissions: %q", got)
+	if got, canRevoke := implied(); !strings.Contains(got, "Agent") || !strings.Contains(got, "收件箱") || !canRevoke { // the hub's default language in tests
+		t.Fatalf("the implied grant is shown with its permissions and revoke affordance: detail=%q canRevoke=%v", got, canRevoke)
 	}
-	if _, d := call(t, mux, "GET", "/api/v1/extensions/example-declared/-/", master, ""); strings.Contains(fmt.Sprint(d["permissions"]), "implied_events") {
-		t.Fatal("an extension granted its scopes shows no implied grant")
+	if code, d := call(t, mux, "GET", "/api/v1/extensions/example-ui/-/", deviceToken("dev_phone", roleFull), ""); code != 200 || d["can_revoke_implied_events"] != true {
+		t.Fatalf("full-rights device detail must advertise can_revoke_implied_events=true: code=%d got=%v", code, d["can_revoke_implied_events"])
+	}
+	if code, _ := call(t, mux, "GET", "/api/v1/extensions/example-ui/-/", deviceToken("dev_watch", "readonly"), ""); code != 403 {
+		t.Fatalf("restricted device detail must be refused: code=%d", code)
+	}
+	// Even when detail() is evaluated directly for a restricted principal, can_revoke_implied_events stays false;
+	// for a full-rights principal it matches DELETE …/-/implied-events (full() checks Role == roleFull and does not gate on ReadOnly).
+	if snap := ps.reg.Snapshot("example-ui"); snap != nil {
+		for _, role := range []string{"readonly", roleAnswer, "scoped", roleExtension} {
+			restrictedDetail := ps.detail(withPrincipal(context.Background(), principal{ID: "dev_" + role, Role: role}), snap)
+			if restrictedDetail.CanRevokeImpliedEvents {
+				t.Fatalf("role %q must not receive CanRevokeImpliedEvents=true", role)
+			}
+		}
+		ownerDetail := ps.detail(withPrincipal(context.Background(), principal{Role: roleFull, Owner: true}), snap)
+		if !ownerDetail.CanRevokeImpliedEvents {
+			t.Fatal("owner full principal must receive CanRevokeImpliedEvents=true")
+		}
+		roSnap := *snap
+		roSnap.Record.Source = extension.SourceHubJSON
+		roDetail := ps.detail(withPrincipal(context.Background(), principal{Role: roleFull, Owner: true}), &roSnap)
+		if !roDetail.CanRevokeImpliedEvents {
+			t.Fatal("read-only hub.json extension with implied grants must still match full() and advertise CanRevokeImpliedEvents=true")
+		}
+	}
+	if _, d := call(t, mux, "GET", "/api/v1/extensions/example-declared/-/", master, ""); strings.Contains(fmt.Sprint(d["permissions"]), "implied_events") || d["can_revoke_implied_events"] != nil {
+		t.Fatalf("an extension granted its scopes shows no implied grant or revoke affordance: %v", d["can_revoke_implied_events"])
 	}
 
 	// Delivered to the program as it was before.
@@ -186,22 +213,22 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events?topic=kb.changed", master, ""); code != 400 {
 		t.Fatalf("revoking what no implied grant holds: %d %v", code, out)
 	}
-	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events?topic=inbox.changed", deviceToken("dev_phone", roleFull), ""); code != 200 {
-		t.Fatalf("revoke: %d %v", code, out)
+	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events?topic=inbox.changed", deviceToken("dev_phone", roleFull), ""); code != 200 || out["can_revoke_implied_events"] != true {
+		t.Fatalf("revoke one topic keeps remaining revoke affordance: %d %v", code, out)
 	}
 	if slices.Contains(told("inbox.changed"), "example-ui") || !slices.Contains(told("agent.finished"), "example-ui") {
 		t.Fatal("revoking one topic stops that one only")
 	}
-	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events", master, ""); code != 200 {
-		t.Fatalf("revoke all: %d %v", code, out)
+	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events", master, ""); code != 200 || out["can_revoke_implied_events"] != nil {
+		t.Fatalf("revoke all clears revoke affordance: %d %v", code, out)
 	}
 	for _, topic := range all {
 		if slices.Contains(told(topic), "example-ui") {
 			t.Errorf("%s: still told after the revoke", topic)
 		}
 	}
-	if got := implied(); got != "" {
-		t.Fatalf("a revoked grant is still shown: %q", got)
+	if got, canRevoke := implied(); got != "" || canRevoke {
+		t.Fatalf("a revoked grant is still shown: detail=%q canRevoke=%v", got, canRevoke)
 	}
 	// Revoking again changes nothing and writes nothing.
 	call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events", master, "")
