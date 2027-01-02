@@ -1,5 +1,13 @@
 # Lessons: Android
 
+## Compare the decision where both inputs still exist (#53433)
+
+A single pick closes Android's Other editor by removing its key. Rust retains that one empty key;
+other empty entries still matter. A server fold request is not a settled round. Look for the original
+opening in the inline presentation, including open and grouped summaries. Check page order and tool
+identity before slicing. For Agents, opt into the published five-phase view: the legacy order cannot
+check rank, and an equal latest time can put two computers in a different order.
+
 ## Compare only the section or symbol the reader actually chose (#53314)
 
 All chats is flat and unlimited. Recent spends places differently on active rows, and two updates in

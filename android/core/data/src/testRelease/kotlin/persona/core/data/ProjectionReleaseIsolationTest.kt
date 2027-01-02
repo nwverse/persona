@@ -30,6 +30,8 @@ class ProjectionReleaseIsolationTest {
             "persona.core.data.ShadowApprovalPolicyAdapter", "persona.core.data.ShadowTokenCountAdapter",
             "persona.core.data.ShadowTodoWritesAdapter", "persona.core.data.ShadowSidebarChatsAdapter",
             "persona.core.data.ShadowChatSearchAdapter", "persona.core.data.ShadowFileKindsAdapter",
+            "persona.core.data.ShadowAnswerStepAdapter", "persona.core.data.ShadowBackgroundFoldAdapter",
+            "persona.core.data.ShadowSortOrderAdapter", "persona.core.rustcore.RustCoreAnswer",
             "persona.core.data.ShadowTaskSnapshotKt", "persona.core.data.ShadowProjectionWorker",
             "persona.core.data.ProjectionKind", "persona.core.data.ProjectionRule",
             "persona.core.data.ProjectionDiagnostic", "persona.core.rustcore.RustCoreSort", "persona.core.rustcore.RustCoreProjections")) {
