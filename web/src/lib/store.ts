@@ -9,8 +9,8 @@ import { noteSignInRecovered } from "./sign-in-preservation";
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
 import { chosenManager, confirmedDefaultManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
-import { BASE } from "./base";
-import { todoReadsChanged } from "./todo-read-changes";
+import { BASE, stripBase } from "./base";
+import { onTaskPageSettled, todoReadsChanged, type TaskPage } from "./todo-read-changes";
 import { forgetScopedTaskMembership } from "./task-conversation-memberships";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
 import { clearAssistantSnapshot, filterOrdinaryPins, normalizeConversationPins, readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
@@ -1756,16 +1756,10 @@ export function connect() {
     retryTimer = window.setTimeout(connect, wait);
   };
   if (cold && socketToken) {
-    // A tunnel hello takes several round trips and arrives too late for a 250 ms head start to help.
-    // Start the assistant immediately. On the main screen, avoid a speculative legacy list before hello.
-    // That read uses the ETag saved by a successful startup read when available and fetches the full list otherwise.
+    // A tunnel hello can take several round trips. Start the assistant immediately.
     const current = () => ws === sock && sockOwner === credentialOwner();
-    const main = isMainFirstScreenPending();
-    if (main) beginTaskDiscovery();
     const readAssistant = afterStartupRead(refreshAssistant({ coalesce: true }), refreshAssistant, current);
-    const readTodos = main
-      ? startupSidebarRead(current, () => refreshTodos({ coalesce: true }))
-      : afterStartupRead(refreshTodos({ coalesce: true }), refreshTodos, current);
+    const readTodos = coldSidebarTodos(current);
     refreshOnHello = () => current() ? refreshState(readAssistant, readTodos) : refresh();
   }
 }
@@ -2043,7 +2037,7 @@ function readFeatures(msg: Record<string, unknown>): string[] {
   const features = Array.isArray(msg.features) ? msg.features as string[] : [];
   // Manager settings can report a task kernel while the hub still rejects /tasks.
   // Both hello and features_changed may be the first usable relay advertisement.
-  if (features.includes(TASK_CONTRACTS_FEATURE)) finishTaskDiscovery?.(true);
+  if (features.includes(TASK_CONTRACTS_FEATURE)) finishTaskDiscovery?.(true, features);
   setCompatibilityFeatures(features);
   // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
   setSideFold(features.includes(SESSIONS_SIDE_FOLD_FEATURE));
@@ -3288,8 +3282,8 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
 // foreground events and push invalidations all need the same transport decision (#44608).
 let taskDiscovery: Promise<boolean> | undefined;
 let discoveredRead: { answer: Promise<boolean>; invalidate?: boolean; invalidateDetails?: boolean } | undefined;
-let finishTaskDiscovery: ((current: boolean) => void) | undefined;
-function beginTaskDiscovery() {
+let finishTaskDiscovery: ((current: boolean, features?: readonly string[]) => void) | undefined;
+function beginTaskDiscovery(page?: TaskPage) {
   taskDiscovery = new Promise((resolve) => {
     // Allow one extra interval only while the default manager is absent from the roster or offline there: the hub
     // sends task flags only for a connected manager. Once it is online, an omitted contract flag is the
@@ -3313,12 +3307,54 @@ function beginTaskDiscovery() {
         release();
       }
     }, 4_000);
-    finishTaskDiscovery = (current) => {
+    // The page reads its own board or personal list. Give it the connections first.
+    // A hidden module, alternate view or navigation away must never strand the sidebar.
+    let waitingForPage = !!page;
+    let advertised = false;
+    const foregroundDone = () => {
+      waitingForPage = false;
+      if (advertised) release();
+    };
+    const stop = page && onTaskPageSettled((ready) => {
+      if (page === ready) foregroundDone();
+    });
+    const cap = page ? setTimeout(foregroundDone, 2_000) : undefined;
+    finishTaskDiscovery = (current, features) => {
+      if (current && waitingForPage && moduleFeatureEnabled(features, `module.${page}`)) {
+        advertised = true;
+        return;
+      }
+      stop?.();
+      clearTimeout(cap);
       clearTimeout(timer);
       discoveredRead = taskDiscovery = finishTaskDiscovery = undefined;
       resolve(current);
     };
   });
+  return taskDiscovery;
+}
+
+function coldSidebarTodos(current: () => boolean) {
+  const read = () => refreshTodos({ coalesce: true });
+  if (isMainFirstScreenPending()) {
+    beginTaskDiscovery();
+    return startupSidebarRead(current, read);
+  }
+  const path = stripBase(location.pathname);
+  if (!/^\/(?:tasks|todos|personal-todos)(?:\/|$)/.test(path)) {
+    return afterStartupRead(read(), refreshTodos, current);
+  }
+  // Direct task links have no transcript to wait for. Let hello own the first read
+  // unless discovery times out before it arrives. A late hello still reconciles.
+  let greeted = false;
+  const page = /^\/tasks\/?$/.test(path) ? "task-workspace" : /^\/personal-todos\/?$/.test(path) ? "personal-todos" : undefined;
+  void beginTaskDiscovery(page).then((valid) => {
+    if (valid && !greeted && current()) void read();
+  });
+  return () => {
+    greeted = true;
+    return read();
+  };
 }
 
 /** Resolve once the startup capability window has settled (hello/roster advertisement or its bound). Writes that must
