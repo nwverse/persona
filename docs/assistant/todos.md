@@ -580,7 +580,6 @@ write envelopes.
 | GET | `/api/v1/todos/{id}/decisions` | Decision list → `{"decisions": [...]}`, chronological; effective only by default, `?all=1` includes superseded decisions (with `superseded_by`); `[]` when none; missing 404, and so is a to-do an extension's token is not shown (#10941, `docs/extensions/extensions.md` "Never shown to extensions") |
 | POST | `/api/v1/todos/{id}/decisions` | Record manually `{"question", "choice", "reason"?, "supersedes_id"?}` → `{"decision": Decision}`; empty question/choice 400, `supersedes_id` not an earlier decision in this to-do 400; read-only role 403 |
 | POST | `/api/v1/todos/{id}/decisions` (extension, `todos.write`) | An extension's outcome `{"question", "choice", "reason"?, "ref"?}` (e.g. a scheduler's acceptance evidence) → `{"decision": Decision, "inserted"}`; `source` is always `outcome` (`manual` or another source 400), `source_machine` is `extension:<id>`; `ref` (at most 200 characters, no `#`) becomes `source_message` `ext:<id>:<ref>`, so a replay with the same ref and question writes nothing and answers `inserted: false`; `supersedes_id` 400. A full device may also pass `"source": "outcome"`; `ref` is the extension's only |
-| POST | `/api/v1/todos/{id}/decisions` (`"owner_cancel_intent": true`) | Mint a server-authenticated cancellation decision on a received investigation follow-up when no cancellation card exists: `{"owner_cancel_intent": true, "expected_version"?, "idempotency_key"?, "supersedes_id"?, "question"?, "choice"?, "reason"?}` -> `{"decision": Decision, "inserted": bool}`. Requires one of the owner's signed-in full devices (403 otherwise); missing to-do returns 404 before body decode; `expected_version` enforces optimistic CAS (400 if negative, 409 `version_conflict` on mismatch) without advancing `state_revision` while strictly advancing `updated_at`. Omitted `question`/`choice` store language-neutral audit tokens (`owner_cancel_intent` / `cancel_follow_up`). The server snapshots the follow-up's current source findings and `binding_version`s in `source_message`; exact retries reuse the active decision (`inserted: false`), while replacing an active intent requires passing its id in `supersedes_id` so a late retry cannot overwrite another device's newer intent. Non-follow-ups, completed tasks (including legacy reviewed/auto-done rows with leftover `start_error`), stale `idempotency_key`s, and scope mismatches fail closed with 409. |
 | POST | `/api/v1/todos/{id}/decisions` (`"source": "reported"`) | Report a concern's outcome by hand `{"choice", "source": "reported"}` (`choice`: what the owner was told; the question is the concern's title) → `{"todo": Todo, "closed"}`: writes the `reported` decision and closes the concern in one write; already closed: the report is kept and `closed` is false; not a concern or empty `choice` 400; an extension 400; missing 404; read-only role 403 ("Concerns") |
 | PATCH | `/api/v1/todos/{id}/decisions/{did}` | Mark supersession after the fact `{"supersedes_id"}` (empty string undoes) → `{"decision": Decision}`; same rules; missing 404; read-only role 403 |
 | POST | `/api/v1/sessions` | Create session, optional `todo_id`: after successful creation, automatically link within the same request; missing to-do 404, completed 409, read-only role 403 |
@@ -1636,79 +1635,6 @@ review are stored together. The supervision sweep recovers a result that has yet
 A failed check, a cancelled receiving to-do or a missed deadline returns the originating to-do to its supervisor
 with the reason. A receiving Agent stopping by itself leaves the wait in place. New work and later reviews of the
 originating to-do end the old wait. Owner decisions and acceptance keep their existing handling.
-
-## Multi-issue investigation reports
-
-Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. Only that explicit
-opt-in accepts `report_to_supervisor.findings`: an ordinary task refuses non-empty findings and ignores `findings: []`,
-so incidental report fields cannot create a findings gate. Each finding has a stable `id`, a short `summary`, a
-concrete `next` action, and a `source` such as a report section. On an opted-in task, `findings: []` records a report
-with no new findings. Earlier findings stay on the task until they are accounted for.
-
-The supervisor reads the list using `task_review` with `verdict: "findings"`. `todo_get` prints each decision's ID so a
-supervisor can reference it. Submit the displayed version in `findings_review` and record dispositions by ID. This
-confirms the current report without moving the task. A follow-up may use the legacy single `follow_up_todo_id`, or
-`follow_up_todo_ids` for a split; the two are mutually exclusive. Every receiver must be an independent supervised to-do,
-open or already completed, and explicitly bound to the finding by `part_of` equal to the investigation, the exact
-`next` action in its `done_when`, or an explicit copy of that action in its title or notes. This allows a receiver in
-another direction or under another supervisor to use its own criteria without making unrelated to-dos count. A single
-finding may remain on the parked task when its `wait_target` matches the validated external park evidence.
-
-`done_evidence` is recorded directly as a supervisor check once the finding's exact `next` action is in the task's
-current `done_when`; the same evidence does not also need a byte-identical `checks` entry. If the action is not in
-`done_when`, the review names `task_scope` as the fix, unless a completed bound follow-up already proves it. A
-contradictory `checks` entry with `met: false` for that action refuses the findings review.
-
-For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on
-that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
-answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
-as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
-`owner_drop_decision_id`. One owner answer can drop several findings when the question lists them explicitly,
-`Drop investigation findings <id>, <id>?` (each ID once, at most 30); every listed finding references the same decision
-ID, and a finding the question does not list, including one reported after the answer, stays open. No word stands for
-all findings. An authenticated owner app can answer through `/accept`, the to-do ask route or the explicit
-batch route. An individual Feishu or Lark button works when the active bot connection uses verified TLS from the
-official platform and the server verifies the paired owner and chat. Grouped bot confirmation excludes these cards.
-Unverified answers, chat replies, extensions, `task_decided` and automatic defaults leave the decision open for a
-direct answer. The decision is recorded for the supervisor, and an immediate handoff carries its ID and chosen option.
-
-Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
-new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
-supervisor can review that exact recorded version with the same disposition checks, or cancel the investigation with
-`task_review` and keep the report as history. A follow-up with an outstanding finding stays open until the exact
-action is confirmed complete, its handoff is moved, or its owner explicitly abandons that follow-up.
-
-For the last case, use `task_review` with `verdict: "cancelled"`, `owner_cancel_decision_id` naming the existing owner
-answer on the follow-up, and a `note` explaining why that choice means cancellation. The caller must supervise both
-the follow-up and each source investigation. Agent decisions, defaults, superseded answers and unverified manual
-entries do not authorize abandonment. Each source finding retains its original follow-up binding and records the
-owner decision snapshot in `owner_abandoned_follow_ups`; `todo_get` exposes these source records even when the receiver
-has no investigation report of its own. This is abandonment, never completion evidence or a met criterion. Source
-records are saved before cancellation: a later close failure leaves an auditable record and an open, retryable task.
-When a received investigation follow-up has no cancellation card, one of the owner's signed-in full devices can mint a
-scope-bound cancellation decision via `POST /api/v1/{todos,tasks}/{id}/decisions` with `"owner_cancel_intent": true`
-(and optional `expected_version`, `idempotency_key`, and `supersedes_id` when intentionally replacing an active intent)
-and pass the returned decision ID as `owner_cancel_decision_id` to `POST /cancel`, `PATCH {done: true}`, `DELETE`, or
-`task_review(verdict="cancelled")`. Both direct HTTP execution and `task_review` verify that the follow-up's bound
-source findings and `binding_version`s still match the snapshotted scope, and a newer `owner_cancel_intent` invalidates
-an earlier unconsumed cancellation card consistently across both paths. Once recorded on a cancelled follow-up, an
-ordinary non-superseding manual decision does not revoke the recorded abandonment credential; only reopening, explicit
-supersession, or a source finding change invalidates it.
-Ordinary tasks keep their existing workflow.
-
-### Verified owner chat cancellation
-
-`task_decided` accepts an optional `quote` selecting an owner message ID or exact words from the recording
-conversation, including a verified owner quote it received. The hub verifies the source, requires `said` to match
-the owner's words, and retains both words and source through record-only and relay paths. For a received
-investigation follow-up, its latest effective decision may authorize `owner_cancel_decision_id` only when recorded
-by the main conversation or its current supervisor and backed by that verified owner input. Source findings retain
-owner abandonment rather than invented completion.
-
-An older conversation-recorded manual decision can qualify only if its saved words can still be independently
-verified against an actual owner message. Agent notes and unsupported manual reasons remain insufficient. Reopened
-tasks, newer/superseding decisions, revoked quotes, unrelated conversations and input predating the task or findings
-are refused. Missing old words cannot be reconstructed from an Agent's claim.
 
 ## Parked tasks
 

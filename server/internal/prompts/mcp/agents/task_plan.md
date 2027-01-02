@@ -132,7 +132,6 @@ No answer/accept question/task,resend/cancel;Older node timeout,no wrong reply{{
             "type": "string",
             "enum": ["boost", "goal", "teamwork", "swarm"]
           },
-          "multi_issue_report": {"type": "boolean"},
           "readonly": {
             "type": "boolean"
           },

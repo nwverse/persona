@@ -30,35 +30,9 @@ Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope
     },
     "verdict": {
       "type": "string",
-      "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "findings", "stage"]
-    },
-    "owner_cancel_decision_id": {
-      "type":"string"
+      "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "stage"]
     },
     "owner_delivery_decision_id": {"type":"string"},
-    "findings_review": {
-      "type": "object",
-      "required": ["version"],
-      "properties": {
-        "version": {"type":"integer","minimum":1},
-        "dispositions": {
-          "type":"array",
-          "items": {
-            "type":"object",
-            "required":["id"],
-            "properties": {
-              "id":{"type":"string"},
-              "follow_up_todo_id":{"type":"string"},
-              "follow_up_todo_ids":{"type":"array","items":{"type":"string"}},
-              "needs_user_todo_id":{"type":"string"},
-              "wait_target":{"type":"string"},
-              "done_evidence":{"type":"string"},
-              "owner_drop_decision_id":{"type":"string"}
-            }
-          }
-        }
-      }
-    },
     "stage": {"type": "object"},
     "rework_kind": {
       "type": "string",
@@ -148,7 +122,6 @@ Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope
           "label": {"type": "string"},
           "leads_to": {"type": "string", "maxLength": 80},
           "grants_execute": {"type": "boolean"},
-          "drops_findings":{"type":"array","items":{"type":"string"}},
           "attests_delivery": {"type": "boolean"},
           "follow_up_message": {
             "type": "object",

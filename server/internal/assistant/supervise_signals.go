@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
@@ -164,18 +163,6 @@ type superviseBook struct {
 	// inboxReminders answers the Inbox's side of a queued reminder's recheck (supervise_digest.go); the Inbox module
 	// sets it when it registers (inbox_module.go), before any digest runs.
 	inboxReminders inboxReminderReader
-	// investigationWakes bounds repeated supervisor wakes when owner Pass/Close/Delete
-	// hits the same unconfirmed or stale investigation findings version. Protected by mu.
-	investigationWakes  map[string]investigationWakeRecord
-	closeoutRejectSweep closeoutgate.SweepThrottle
-}
-
-const closeoutRejectSweepEvery = time.Minute
-
-type investigationWakeRecord struct {
-	key string
-	at  time.Time
-	seq uint64
 }
 
 func (b *superviseBook) init() {
@@ -1322,7 +1309,6 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.sweepParentCloseout(ctx)
 	s.sweepCoveredByLookbacks(ctx)
 	s.sweepStaleTodos(ctx, now)
-	s.sweepCloseoutRejectionReminders(ctx, now)
 	if err := s.replayPRStatusClaims(ctx); err != nil {
 		s.logf("PR status: replay observations: %v", err)
 	}

@@ -96,9 +96,6 @@ func (s *Service) supervisedDecisionCandidates(supervisorID string) []todobook.T
 			ownerDecisionReturned(t.Supervision) {
 			continue
 		}
-		if a.IsFindingDrop() {
-			continue
-		}
 		out = append(out, t)
 	}
 	return out
@@ -155,7 +152,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	}
 	a, ok := s.accept.Ask(id)
 	if !ok || a.Held() || !a.Open(taskFacts(cur)) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
-		a.IsFindingDrop() || !p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
+		!p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
 		return
 	}
 	label := supervisorOptionLabel(p.text, a.Options)
@@ -340,7 +337,7 @@ func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, client
 	}
 	a, ok := s.accept.Ask(id)
 	if !ok || a.Held() || !a.Open(taskFacts(cur)) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
-		a.IsFindingDrop() || !at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
+		!at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
 		return
 	}
 	s.deferSupervisorSettle(ctx, r, clientMsgID, id, a.AskedAt, at, text)

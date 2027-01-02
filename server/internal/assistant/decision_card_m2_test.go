@@ -1055,57 +1055,6 @@ func TestDecisionTightOptionAndCostBudgets(t *testing.T) {
 	}
 }
 
-// TestDecisionM2InvestigationFindingsLongNextClosure verifies MAJOR-1: a 121-200 rune investigation finding Next action can open a child needs_user decision and close needs_user_todo_id cleanly using BOTH legacy reason and new headline fields.
-func TestDecisionM2InvestigationFindingsLongNextClosure(t *testing.T) {
-	longNext := "Approve enabling the Region-B automated nightly pipeline on cluster-b for service-alpha and confirm whether read-only audit access should also be provisioned now"
-	if n := utf8.RuneCountInString(longNext); n <= 120 || n > 200 {
-		t.Fatalf("test fixture length = %d, want 121..200", n)
-	}
-	for _, mode := range []string{"legacy_reason", "new_headline"} {
-		t.Run(mode, func(t *testing.T) {
-			s, todo := findingTask(t, nil)
-			finding := todobook.InvestigationFinding{
-				ID: "region-b-schedule", Summary: "Stage-1 backfill passed; nightly schedule and audit permissions await owner sign-off.",
-				Next: longNext, Source: "service-alpha/rollout.md:42",
-			}
-			r := reportFindings(t, s, todo, []todobook.InvestigationFinding{finding})
-			child := createRequestAndPiece(t, s, "conv1", "Decide Region-B schedule", "", todo.ID, nil)
-			reviewArgs := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
-				"verdict": "needs_user", "why_owner": "irreversible", "recommend": "Enable nightly",
-				"options":         []todobook.DecisionOption{{Label: "Enable nightly", LeadsTo: "Activates daily run"}, {Label: "Keep paused", LeadsTo: "Holds rollout"}},
-				"cost_of_waiting": "Delays next cycle",
-			}
-			if mode == "legacy_reason" {
-				reviewArgs["reason"] = finding.Next
-			} else {
-				reviewArgs["headline"] = finding.Next
-				reviewArgs["evidence_detail"] = "Backfill verified 1,516 rows with zero duplicates."
-			}
-			if _, err := reviewErr(s, child.ID, reviewArgs); err != nil {
-				t.Fatalf("needs_user on unsupervised child piece failed: %v", err)
-			}
-			ask := askOf(s, child.ID)
-			if ask == nil {
-				t.Fatal("missing child ask")
-			}
-			if ask.Reason != longNext {
-				t.Errorf("ask.Reason = %q, want exact unclipped f.Next %q", ask.Reason, longNext)
-			}
-			if n := utf8.RuneCountInString(ask.Headline); n == 0 || n > decisionHeadlineMaxRunes {
-				t.Errorf("ask.Headline len = %d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, ask.Headline)
-			}
-			disposition := todobook.FindingDisposition{ID: finding.ID, NeedsUser: child.ID}
-			if _, err := confirmTestFindings(s, todo.ID, r.Version, disposition); err != nil {
-				t.Fatalf("confirmTestFindings failed while decision open: %v", err)
-			}
-			if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true}); err != nil {
-				t.Fatalf("accepting parent investigation with open 150-rune finding decision failed: %v", err)
-			}
-		})
-	}
-}
-
-// TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate verifies MAJOR-2: decisionFullQuestion and Web/API listed asks never drop explicit evidence_detail when reason > 120 runes and never duplicate truncated headline prefixes.
 func TestDecisionM2FullQuestionPreservesEvidenceAndNoDuplicate(t *testing.T) {
 	t.Run("long reason plus explicit evidence_detail preserves both without duplication", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)

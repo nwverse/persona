@@ -5,7 +5,7 @@ import "context"
 // TodoSupervisionReviewsByIDs returns the supervision review ledger columns
 // needed by usage task outcomes for the requested todo IDs. Narrowing by the
 // primary-key ANY($1) set and skipping unrelated JSON columns (owner_work,
-// criteria, waits, auto_review, investigation_findings) avoids full-table scans
+// criteria, waits, auto_review) avoids full-table scans
 // of historical supervision ledgers.
 func (d *DB) TodoSupervisionReviewsByIDs(ctx context.Context, todoIDs []string) ([]TodoSupervisionRow, error) {
 	if len(todoIDs) == 0 {

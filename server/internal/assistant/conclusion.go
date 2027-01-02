@@ -243,13 +243,6 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t todobook.Todo, a
 		}
 	}
 
-	// Never fit consent scope into the truncated option preview or folded evidence.
-	for i, o := range a.Options {
-		if len(o.DropsFindings) > 0 {
-			c.Markdown(botcard.EscapeMarkdown(decisionformat.FindingDropNotice(l, i, o)))
-		}
-	}
-
 	var deadlineLine string
 	if a.AcceptedAt.IsZero() {
 		waits := s.directionDecisionWaits(ctx, a.WhyOwner)

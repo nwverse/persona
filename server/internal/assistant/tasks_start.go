@@ -833,7 +833,7 @@ func (c continuedBrief) ScopeOf(todoID string) ([]string, int, bool) {
 // if the scope changed between accepting the card and preparing dispatch.
 func (s *Service) supervisePlanTask(ctx context.Context, id, supervisor string, t *PlanTask) error {
 	leaderSource := s.supervisionRoleOf(ctx, supervisor).IsLeader() || s.liveSideSupervisor(ctx, supervisor)
-	out, changed, err := s.book().SupervisePlanTask(ctx, id, supervisor, t.MultiIssueReport, t.Continues, t.DoneWhen, t.ExpectMinutes, leaderSource, continuedBrief{s}, s.supervisionDB(), s.todoDB() != nil)
+	out, changed, err := s.book().SupervisePlanTask(ctx, id, supervisor, t.Continues, t.DoneWhen, t.ExpectMinutes, leaderSource, continuedBrief{s}, s.supervisionDB(), s.todoDB() != nil)
 	if err == nil && changed {
 		s.ledgerCommitEffects(ctx, id, out)
 		s.notifyLedgerProgress(out.Progress())

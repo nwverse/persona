@@ -12,11 +12,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compose_cli import skip_without_compose
-from test_persona_install import PersonaInstallTests
-from test_persona_script_identity import identity, executable, environment
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts/test/, for sibling helpers
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+
+from compose_cli import skip_without_compose  # noqa: E402
+import test_persona_install  # noqa: E402
+from test_persona_script_identity import identity, executable, environment  # noqa: E402
 import host_bash  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -58,7 +59,7 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
                     baseline("scripts/deploy/install.sh")
 
     def test_baseline_and_current_installers_can_alternate_without_new_state(self):
-        runner = PersonaInstallTests()
+        runner = test_persona_install.PersonaInstallTests()
         for order in (("old", "new", "old"), ("new", "old", "new")):
             with self.subTest(order=order), tempfile.TemporaryDirectory() as directory:
                 home = Path(directory)
@@ -86,7 +87,7 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
             home = Path(directory)
             old = home / "selected old profile"
             link = '#!/bin/sh\nprintf "link-fixture\\n"\n'
-            result = PersonaInstallTests().run_install(home, legacy_artifacts=True, link=link,
+            result = test_persona_install.PersonaInstallTests().run_install(home, legacy_artifacts=True, link=link,
                         extra={PREFIX + "HOME": str(old), "PERSONA_ROLE": "node", "PERSONA_LISTEN": ":18663"})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((old / "bin/personad").is_file())
@@ -420,7 +421,7 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
                     unit = home / ".config/systemd/user" / (FORMER + "d.service")
                     unit.parent.mkdir(parents=True)
                     unit.write_text('[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(state) + '"\n')
-                result = PersonaInstallTests().run_install(home, system='Linux', extra={'PERSONA_ROLE': ''})
+                result = test_persona_install.PersonaInstallTests().run_install(home, system='Linux', extra={'PERSONA_ROLE': ''})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 if legacy_present:
                     self.assertIn('hub setup', result.stdout)
@@ -755,7 +756,7 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
             unit = home / ".config/systemd/user" / (FORMER + "d.service")
             unit.parent.mkdir(parents=True)
             unit.write_text('[Service]\nEnvironment="' + PREFIX + 'HOME=' + str(profile) + '"\n')
-            result = PersonaInstallTests().run_install(home, script=rendered)
+            result = test_persona_install.PersonaInstallTests().run_install(home, script=rendered)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((profile / "bin/personad").is_file())
             self.assertFalse((home / '.persona').exists())
