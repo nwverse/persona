@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 	"github.com/nwverse/persona/server/internal/botport"
+	botsyncstore "github.com/nwverse/persona/server/internal/botport/syncstore"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -42,7 +43,7 @@ func (h *switchHost) Setting(ctx context.Context, key string, out any) (bool, er
 func (h *switchHost) PutSetting(ctx context.Context, key string, v any) error {
 	return h.d.PutSetting(ctx, key, v)
 }
-func (h *switchHost) SyncStore() larksyncwire.Store           { return h.d }
+func (h *switchHost) SyncStore() larksyncwire.Store           { return botsyncstore.NewFromDB(h.d) }
 func (h *switchHost) SealSecret(plain string) (string, error) { return h.box.Seal(plain) }
 func (h *switchHost) OpenSecret(s string) (string, error)     { return h.box.Open(s) }
 func (h *switchHost) PrimaryApp(context.Context) (appID, secret, domain string) {
@@ -117,11 +118,12 @@ func TestTheSyncGoesAndComesBackOnTheRealStorage(t *testing.T) {
 	}
 	h := &switchHost{d: d, box: secretkey.New(filepath.Join(t.TempDir(), "key")), next: records}
 	svc := larksync.NewService(h)
+	ss := botsyncstore.NewFromDB(d)
 	var last int64 // the tables' sequence, which goes on from one test to the next
 	tablesHold := func() string {
 		t.Helper()
 		var sum syncstore.Digest
-		if err := d.ReadLarkSync(ctx, hubSaved{&sum, &last}); err != nil {
+		if err := ss.ReadLarkSync(ctx, hubSaved{&sum, &last}); err != nil {
 			t.Fatal(err)
 		}
 		return sum.String()
@@ -179,14 +181,14 @@ func TestTheSyncGoesAndComesBackOnTheRealStorage(t *testing.T) {
 	if err := syncstore.New(stopped, time.Now).For("b").Commit(ctx, cursors, nil, nil); err == nil {
 		t.Fatal("the stopped process of the extension stored a run")
 	}
-	held, err := d.LarkSyncTenure(ctx)
+	held, err := ss.LarkSyncTenure(ctx)
 	if err != nil || held != (capabilitywire.Tenure{Owner: capabilitywire.OwnerBuiltin, Generation: 3}) {
 		t.Fatalf("%+v, %v", held, err)
 	}
-	if err := d.CommitLarkSyncRun(ctx, held, "b", nil, nil, []larksyncwire.OutboxRow{{Kind: larksyncwire.OutboxDoc, CanonicalKey: "next", Payload: larksyncwire.OutboxPayload(`{}`)}}); err != nil {
+	if err := ss.CommitLarkSyncRun(ctx, held, "b", nil, nil, []larksyncwire.OutboxRow{{Kind: larksyncwire.OutboxDoc, CanonicalKey: "next", Payload: larksyncwire.OutboxPayload(`{}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	next, err := d.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxDoc, last, 10)
+	next, err := ss.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxDoc, last, 10)
 	if err != nil || len(next) != 1 || next[0].Seq != last+1 {
 		t.Fatalf("after row %d come %d rows, %v", last, len(next), err)
 	}

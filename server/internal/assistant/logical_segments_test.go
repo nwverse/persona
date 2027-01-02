@@ -1342,15 +1342,13 @@ func TestLogicalQueueRetryIgnoresRefreshedRoleAndDoesNotReplayAcceptedInput(t *t
 
 func TestLogicalInputIdentityDoesNotIncludeAutomaticRole(t *testing.T) {
 	first, err := marshalLogicalInput(t.Context(), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "old role"})
-	if err != nil {
-		t.Fatal(err)
+	second, err2 := marshalLogicalInput(models.WithRelayedSend(t.Context()), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role", models.NamedModelParam: false})
+	if err != nil || err2 != nil {
+		t.Fatalf("marshal failed: %v / %v", err, err2)
 	}
-	second, err := marshalLogicalInput(t.Context(), DeviceSessionSend, map[string]any{"text": "same content", "client_msg_id": "same-id", "supervision_instructions": "new role"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(first) != string(second) || strings.Contains(string(first), "role") {
-		t.Fatalf("automatic policy retained in input identity: %s / %s", first, second)
+	// Receipts an older manager wrote must still match, and the other way round.
+	if want := `{"method":"session.send","params":{"client_msg_id":"same-id","text":"same content"}}`; string(first) != want || string(second) != want {
+		t.Fatalf("input identity is %s / %s, want %s", first, second, want)
 	}
 }
 

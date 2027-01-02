@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -39,6 +40,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.TextUnit
+import kotlin.math.ceil
 import persona.core.contracts.Session
 import persona.core.designsystem.JDialog
 import persona.core.designsystem.JIcon
@@ -178,6 +181,7 @@ internal data class CompactConversationRowData(
     val compactHint: String? = null,
     /** Deferred (Can wait) hint, drawn neutrally in ink3, never in the urgent colour (U8). */
     val compactDeferredHint: String? = null,
+    /** When it last moved; drawn only while neither hint is there. */
     val time: String? = null,
     val said: AnnotatedString? = null,
     val displayedGroupTag: String? = null,
@@ -328,35 +332,16 @@ private fun CompactConversationPrimaryLine(
             )
         }
         CompactConversationTitle(titleLead, titleTopic, emphasized, muted, Modifier.weight(1f))
-        if (accessory != null || compactHint != null || compactDeferredHint != null || time != null) {
+        // The row's end says one thing, as on Web: what waits on you when something does, else when it last moved (#50400).
+        val idleTime = time.takeIf { compactHint == null && compactDeferredHint == null }
+        if (accessory != null || compactHint != null || compactDeferredHint != null || idleTime != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             ) {
                 accessory?.invoke()
-                compactHint?.let { hintText ->
-                    Text(
-                        text = hintText,
-                        modifier = Modifier.widthIn(max = Tokens.Size.box80),
-                        style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.Medium),
-                        color = palette.status(Status.NeedsYou).text,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                compactDeferredHint?.let { hintText ->
-                    Text(
-                        text = hintText,
-                        modifier = Modifier.widthIn(max = Tokens.Size.box80),
-                        style = PersonaTheme.type.micro,
-                        color = palette.ink3,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                time?.let { timeText ->
+                if (compactHint != null || compactDeferredHint != null) CompactConversationHints(compactHint, compactDeferredHint)
+                idleTime?.let { timeText ->
                     Text(
                         text = timeText,
                         modifier = Modifier.widthIn(max = Tokens.Size.box80),
@@ -370,6 +355,54 @@ private fun CompactConversationPrimaryLine(
             }
         }
     }
+}
+
+/** What waits on the user, then what can wait; the second steps aside when both would leave the title too little room. */
+@Composable
+private fun CompactConversationHints(urgent: String?, deferred: String?) {
+    val palette = PersonaTheme.palette
+    val titleSize = PersonaTheme.type.body.fontSize
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        urgent?.let { hintText ->
+            Text(
+                text = hintText,
+                modifier = Modifier.widthIn(max = Tokens.Size.box80),
+                style = PersonaTheme.type.micro.copy(fontWeight = FontWeight.Medium),
+                color = palette.status(Status.NeedsYou).text,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        deferred?.let { hintText ->
+            Text(
+                text = hintText,
+                modifier = Modifier
+                    .then(if (urgent != null) Modifier.leavingTitleRoom(titleSize).padding(start = Tokens.Space.s) else Modifier)
+                    .widthIn(max = Tokens.Size.box80),
+                style = PersonaTheme.type.micro,
+                color = palette.ink3,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/** Characters of a title kept whole beside both hints (the web keeps its titles a floor too, `ROW_TITLE_MIN`). */
+private const val CompactTitleFloor = 4
+
+/**
+ * Takes its place only where [CompactTitleFloor] characters of [titleSize] still fit before it. Measured last in the row, so the
+ * constraints are what the source mark, the urgent count and the gaps before it have left.
+ */
+private fun Modifier.leavingTitleRoom(titleSize: TextUnit) = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    // One character to pixels, then times the floor: Android scales large sizes less, so four times the sp comes out too narrow.
+    val title = ceil(titleSize.toPx() * CompactTitleFloor).toInt() + Tokens.Space.s.roundToPx()
+    if (placeable.width + title <= constraints.maxWidth) layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+    else layout(0, 0) {}
 }
 
 @Composable

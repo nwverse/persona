@@ -136,6 +136,9 @@ type Capture struct {
 	Text              string         `json:"text,omitempty"`
 	URL               string         `json:"url,omitempty"`
 	SpaceHint         string         `json:"space_hint,omitempty"`
+	Project           string         `json:"project,omitempty"`
+	Tags              []string       `json:"tags,omitempty"`
+	AutoTag           *bool          `json:"auto_tag,omitempty"`
 	Status            Status         `json:"status"`
 	Classification    Classification `json:"classification"`
 	FiledTo           *FiledTo       `json:"filed_to,omitempty"`
@@ -335,6 +338,9 @@ type CreateInput struct {
 	Text              string
 	URL               string
 	SpaceHint         string
+	Project           string
+	Tags              []string
+	AutoTag           *bool
 }
 
 type normalizedCreate struct {
@@ -344,6 +350,9 @@ type normalizedCreate struct {
 	Text        string
 	URL         string
 	SpaceHint   string
+	Project     string
+	Tags        []string
+	AutoTag     *bool
 }
 
 var (
@@ -363,7 +372,17 @@ func normalizeCreate(in CreateInput) (normalizedCreate, error) {
 		Text:        strings.TrimSpace(in.Text),
 		URL:         strings.TrimSpace(in.URL),
 		SpaceHint:   strings.TrimSpace(in.SpaceHint),
+		Project:     in.Project,
+		AutoTag:     in.AutoTag,
 	}
+	if err := validateProject(in.Project); err != nil {
+		return out, err
+	}
+	tags, err := normalizeTags(in.Tags)
+	if err != nil {
+		return out, err
+	}
+	out.Tags = tags
 	if !clientOperationIDPattern.MatchString(in.ClientOperationID) {
 		return out, invalidCapture("client_operation_id")
 	}

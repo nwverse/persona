@@ -998,4 +998,85 @@ struct ChatTimelineU7LiveTests {
         #expect(timeline.syncTranscript([u1, a1], earlierHistoryPending: false))
         #expect(timeline.rewindContext != nil)
     }
+
+    @Test func preWindowAnchoredCardsStayHeldAcrossActiveAndSettledTurnsAndIgnoreUntimedEarliest() {
+        let timeline = U7.LiveTimeline(conversation: "conv-pre-window-hold")
+        timeline.recordClearFloorSeq(2056)
+
+        // Four earlier dispatched cards anchored before the loaded tail window (seq 2738...2824).
+        let old1 = card("plan-1", causalSeq: 2321, epoch: 2, turnID: "t1", after: "u2321#0", ns: 1_000_000_000)
+        let old2 = card("plan-2", causalSeq: 2609, epoch: 2, turnID: "t2", after: "u2609#0", ns: 2_000_000_000)
+        let old3 = card("plan-3", causalSeq: 2615, epoch: 2, turnID: "t3", after: "u2615#0", ns: 3_000_000_000)
+        let old4 = card("plan-4", causalSeq: 2656, epoch: 2, turnID: "t4", after: "u2656#0", ns: 4_000_000_000)
+        let inWindow = card("plan-5", causalSeq: 2739, epoch: 2, turnID: "t5", after: "u2739#0", ns: 5_100_000_000)
+        let allCards = [old1, old2, old3, old4, inWindow]
+
+        let u2739 = item("u2739#0", .user, turn: 5, causalSeq: 2739, ns: 5_000_000_000)
+        let a2740 = item("a2740#0", .assistant, turn: 5, causalSeq: 2740, ns: 5_200_000_000)
+        let u2824 = item("u2824#0", .user, turn: 6, causalSeq: 2824, ns: 6_000_000_000)
+        let tailItems = [u2739, a2740, u2824]
+        let tailEntries = entries(tailItems)
+
+        // 1. Tail window with `hasMore == true` and valid earliest timestamp holds all 4 pre-window cards whether
+        //    the latest turn is running (`settled: false`), idle (`settled: true`), or errored (`error: true`).
+        for (settled, err) in [(false, false), (true, false), (true, true)] {
+            var input = U7.LiveProjectInput(
+                entries: tailEntries,
+                cards: allCards,
+                transcriptItems: tailItems,
+                settled: settled,
+                error: err,
+                hasMore: true,
+                clearFloorOverride: 2057
+            )
+            input.earliest = U7.Timestamp(atNs: 5_000_000_000, atMs: nil)
+            let projection = timeline.project(input)
+            #expect(projection.order == ["u2739#0", "plan-5", "a2740#0", "u2824#0"])
+            #expect(Set(projection.held) == ["plan-1", "plan-2", "plan-3", "plan-4"])
+            #expect(projection.settled.isEmpty)
+        }
+        #expect(timeline.settledFallbackIDs.isEmpty)
+
+        // 2. Untimed `earliest` (`bucket == 1`, e.g. `U7.Timestamp(date: nil)`) is never treated as a numeric cutoff.
+        let untimedTimeline = U7.LiveTimeline(conversation: "conv-untimed-earliest")
+        var untimedInput = U7.LiveProjectInput(
+            entries: tailEntries,
+            cards: [old1, inWindow],
+            transcriptItems: tailItems,
+            settled: false,
+            error: true,
+            hasMore: true
+        )
+        untimedInput.earliest = U7.Timestamp(date: nil)
+        let untimedProj = untimedTimeline.project(untimedInput)
+        #expect(untimedProj.settled.contains("plan-1"))
+
+        // 3. Loading the older history page resolves all 4 cards at their original turns ahead of `u2824#0`.
+        let fullItems = [
+            item("u2321#0", .user, turn: 1, causalSeq: 2321, ns: 900_000_000),
+            item("u2609#0", .user, turn: 2, causalSeq: 2609, ns: 1_900_000_000),
+            item("u2615#0", .user, turn: 3, causalSeq: 2615, ns: 2_900_000_000),
+            item("u2656#0", .user, turn: 4, causalSeq: 2656, ns: 3_900_000_000),
+        ] + tailItems
+        let fullEntries = entries(fullItems)
+        let fullProjection = timeline.project(U7.LiveProjectInput(
+            entries: fullEntries,
+            cards: allCards,
+            transcriptItems: fullItems,
+            settled: true,
+            error: false,
+            hasMore: false,
+            clearFloorOverride: 2057
+        ))
+        #expect(fullProjection.order == [
+            "u2321#0", "plan-1",
+            "u2609#0", "plan-2",
+            "u2615#0", "plan-3",
+            "u2656#0", "plan-4",
+            "u2739#0", "plan-5", "a2740#0",
+            "u2824#0",
+        ])
+        #expect(fullProjection.held.isEmpty)
+        #expect(fullProjection.settled.isEmpty)
+    }
 }

@@ -21,9 +21,6 @@ type Host interface {
 	platform.Base
 	platform.SessionLookup
 
-	Call(ctx context.Context, machine, method string, params, out any) error
-	NodeCall(ctx context.Context, machine, method string, params, out any) error
-	PhysicalSession(machine, id string) (proto.Session, bool)
 	MarkSeen(ctx context.Context, machine, id string, at time.Time)
 	Late()
 
@@ -32,13 +29,10 @@ type Host interface {
 	Unarchived(machine string) ([]proto.Session, error)
 	Fold(machine string, rows []proto.Session)
 	ReadNodeSession(machine, id string) (proto.Session, bool, error)
-	Visible(machine string, rows []proto.Session) []proto.Session
 
-	PublishList(machine string) []proto.Session
 	PublishListAtArchiveMark(machine string, mark ...uint64) ([]proto.Session, bool)
 	RefreshDirectionTree(bool)
 	MarkRead(ctx context.Context, row proto.Session)
-	Reclaim(ctx context.Context, machine, id, dir string)
 	EndDepartedCodexQuestions(machine string)
 	WithdrawScreenCards(row proto.Session, keep func(proto.Interaction) bool) int
 
@@ -46,7 +40,6 @@ type Host interface {
 	Resolve(id string, resolution proto.Resolution) error
 
 	TodosHidden(ctx context.Context, ids []string) map[string]bool
-	Manager() string
 	ExtensionHides(ctx context.Context, space string) bool
 	Restricted(ctx context.Context) bool
 }

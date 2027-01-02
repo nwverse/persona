@@ -10,6 +10,7 @@
 // Domain itself is platform-free and loads under the Node host suite. Unknown wire fields and
 // older hubs that omit scope/rounds/categories degrade to the original `work` semantics.
 
+import { projectedBackgroundCategory } from './BackgroundFoldProjection.ts';
 import { compareItems, foldContains } from './Domain.ts';
 import type { TranscriptFold, TranscriptItem } from './Domain';
 
@@ -651,12 +652,21 @@ function segmentSubRounds(items: readonly TranscriptItem[]): TranscriptItem[][] 
  */
 function classifySubRound(
   round: readonly TranscriptItem[],
+  probes: FoldProbeBudget,
   active?: ActivePendingSignals,
   requireProvenance: boolean = false,
 ): UnifiedBackgroundCategory | undefined {
-  const results = buildResultMap(round);
-  const signal = roundSignal(round, results, active);
   const sourced = sourceCategory(round);
+  if (sourced && probes.remaining > 0) {
+    probes.remaining--;
+    return projectedBackgroundCategory(round, active, sourced, () => classifySubRoundTS(round, sourced, active, requireProvenance));
+  }
+  return classifySubRoundTS(round, sourced, active, requireProvenance);
+}
+
+function classifySubRoundTS(round: readonly TranscriptItem[], sourced: UnifiedBackgroundCategory | undefined,
+  active: ActivePendingSignals | undefined, requireProvenance: boolean): UnifiedBackgroundCategory | undefined {
+  const signal = roundSignal(round, buildResultMap(round), active);
   if (requireProvenance && sourced === undefined) return undefined;
   if (signal === 'owner') return undefined; // whole-run guard keeps the group open
   if (signal === 'settled') return 'settled_approval';
@@ -676,6 +686,15 @@ export function buildUnifiedBackgroundGroup(
   items: readonly TranscriptItem[],
   options: UnifiedGroupOptions = {},
 ): UnifiedBackgroundGroup | null {
+  return backgroundGroup(items, options, { remaining: 4 });
+}
+
+interface FoldProbeBudget {
+  remaining: number;
+}
+
+function backgroundGroup(items: readonly TranscriptItem[], options: UnifiedGroupOptions,
+  probes: FoldProbeBudget): UnifiedBackgroundGroup | null {
   if (items.length === 0) return null;
   const counts = new Map<UnifiedBackgroundCategory, number>();
   const serverFoldIds: string[] = [];
@@ -709,7 +728,7 @@ export function buildUnifiedBackgroundGroup(
   // heterogeneous supervision/patrol/review/approval activity coalesces into one breakdown.
   const loose = items.filter(item => item.kind !== 'fold');
   for (const subRound of segmentSubRounds(loose)) {
-    const category = classifySubRound(subRound, options.active, options.requireBackgroundProvenance === true);
+    const category = classifySubRound(subRound, probes, options.active, options.requireBackgroundProvenance === true);
     if (category) bumpCategory(counts, category);
   }
 
@@ -737,6 +756,8 @@ export function projectUnifiedBackgroundGroups(
   items: readonly TranscriptItem[],
   options: UnifiedGroupOptions = {},
 ): UnifiedBackgroundGroup[] {
+  // Share the snapshot budget across owner boundaries, even for a long history.
+  const probes: FoldProbeBudget = { remaining: 4 };
   const groups: UnifiedBackgroundGroup[] = [];
   let run: TranscriptItem[] = [];
   const flush = (): void => {
@@ -744,7 +765,7 @@ export function projectUnifiedBackgroundGroups(
     // Projection spans real owner boundaries, so loose rounds must carry automated-background
     // provenance. A run with no counted contribution (the owner's ordinary foreground reply)
     // is not a background group and must not surface as an empty/fail-visible summary row.
-    const group = buildUnifiedBackgroundGroup(run, { ...options, requireBackgroundProvenance: true });
+    const group = backgroundGroup(run, { ...options, requireBackgroundProvenance: true }, probes);
     run = [];
     if (group && group.count > 0) groups.push(group);
   };

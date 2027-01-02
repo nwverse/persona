@@ -1,5 +1,6 @@
 package persona.android.privacy
 
+import android.app.Application
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -27,7 +28,7 @@ import persona.platform.phonetools.control.WirelessAdbPauseOutcome
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(application = Application::class, sdk = [34])
 class SafePauseFullPauseTest {
     private lateinit var context: Context
     private var controller: SafePauseControllerImpl? = null
