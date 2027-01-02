@@ -29,6 +29,4 @@
     <string name="settings_update_v7_system_incompatible">安装包与当前设备不兼容。</string>
     <string name="settings_update_v7_system_conflict">安装包与当前应用冲突，请核对版本和签名。</string>
     <string name="settings_update_v7_system_failed">系统安装未完成，请重试。</string>
-    <string name="settings_update_v7_native_title">默认打开原生聊天</string>
-    <string name="settings_update_v7_native_subtitle">开启使用左右气泡聊天；关闭使用插件事件详情。下次打开事项时生效。</string>
 </resources>

@@ -53,17 +53,6 @@ class AppStyleStoreTest {
         assertEquals(false, reopen().terminalNativeVt.value)
     }
 
-    @Test fun nativeTerminalAndNativeInboxAreIndependent() {
-        val store = reopen()
-        store.setNativeInboxChats(false)
-        store.setTerminalNativeVt(true)
-
-        assertEquals(false, store.nativeInboxChats.value)
-        assertEquals(true, store.terminalNativeVt.value)
-        assertEquals(false, reopen().nativeInboxChats.value)
-        assertEquals(true, reopen().terminalNativeVt.value)
-    }
-
     @Test fun learnedCeilingSurvivesReopeningAndLowersOneStepAtATime() {
         reopen()
         assertEquals(GlassLevel.Liquid, GlassThrottle.ceiling.value)

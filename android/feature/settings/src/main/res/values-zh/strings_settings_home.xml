@@ -65,7 +65,7 @@
     <string name="settings_search_advanced_aliases">高级 助手管理 助手 设备 配对</string>
     <string name="settings_home_labs">实验室</string>
     <string name="settings_home_labs_detail">试用功能</string>
-    <string name="settings_search_labs_aliases">实验室 实验功能 试用 预览 原生对话 原生聊天 收件箱 待办 时间轴 推荐 Highlights Labs</string>
+    <string name="settings_search_labs_aliases">实验室 实验功能 试用 预览 待办 时间轴 推荐 Highlights Labs</string>
     <string name="settings_hide_dispatched_agents">仅在对话下显示派发的 Agent</string>
     <string name="settings_hide_dispatched_agents_hint">开启后，由对话派发的 Agent 只附着在所属对话与任务下，不再出现在 Agent 列表中；你仍可在对应对话和任务中查看与打开。此设置会在你的设备间同步。</string>
     <string name="settings_hide_dispatched_agents_saving">正在保存派发 Agent 显示设置…</string>

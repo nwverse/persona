@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.res.Configuration
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,7 +45,6 @@ class SettingsSearchAliasesTest {
                 SettingsPage.Labs,
                 R.string.settings_home_labs,
                 listOf(
-                    R.string.settings_update_v7_native_title,
                     R.string.settings_labs_timeline_highlights_title,
                     R.string.settings_labs_agents_highlights_title,
                 ),
@@ -64,17 +63,24 @@ class SettingsSearchAliasesTest {
         }
     }
 
-    @Test fun retiredIntegrationQueriesDoNotFindLabsInAnyLanguage() {
+    @Test fun retiredQueriesDoNotFindLabsInAnyLanguage() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val formerAliases = mapOf("en" to "integrations", "zh-CN" to "统一集成", "ja" to "拡張機能")
-        for ((language, query) in formerAliases) {
+        // The graduated integrations page, and the removed native inbox chats switch (#13410).
+        val retired = mapOf(
+            "en" to listOf("integrations", "native chats", "inbox"),
+            "zh-CN" to listOf("统一集成", "原生聊天", "原生对话", "收件箱"),
+            "ja" to listOf("拡張機能", "ネイティブチャット", "受信箱"),
+        )
+        val stillFound = mutableListOf<String>()
+        for ((language, queries) in retired) {
             val config = Configuration(context.resources.configuration).apply { setLocale(Locale.forLanguageTag(language)) }
             val resources = context.createConfigurationContext(config).resources
             val title = resources.getString(R.string.settings_home_labs)
             val subtitle = resources.getString(R.string.settings_home_labs_detail)
             val aliases = resources.getString(R.string.settings_search_labs_aliases) + " " +
                 settingsFormerEntryAliases(resources, SettingsPage.Labs)
-            assertFalse("$language: $query should not find Labs", settingsSearchMatches(query, title, subtitle, aliases))
+            queries.filterTo(stillFound) { settingsSearchMatches(it, title, subtitle, aliases) }
         }
+        assertEquals("these should not find Labs", emptyList<String>(), stillFound)
     }
 }

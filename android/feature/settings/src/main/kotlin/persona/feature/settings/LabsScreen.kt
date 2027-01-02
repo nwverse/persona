@@ -353,11 +353,8 @@ private fun LazyListScope.labsDeviceSection(styleStore: AppStyleStore, compactPh
             DevicePhoneChatsPreview(styleStore)
         }
     }
-    item("labs-native-inbox-chats") {
-        DeviceNativeInboxRow(styleStore, first = !compactPhone)
-    }
     item("labs-terminal-native-vt") {
-        DeviceTerminalNativeVtRow(styleStore)
+        DeviceTerminalNativeVtRow(styleStore, first = !compactPhone)
     }
     item("labs-device-caption") {
         SettingsCaption(
@@ -511,25 +508,9 @@ private fun PhoneChatsPreviewTile(
 }
 
 @Composable
-private fun DeviceNativeInboxRow(styleStore: AppStyleStore, first: Boolean = true) {
-    val native by styleStore.nativeInboxChats.collectAsState()
-    JGroupItem(GroupPosition(first = first, last = false)) {
-        JSwitchRow(
-            title = stringResource(R.string.settings_update_v7_native_title),
-            checked = native,
-            onCheckedChange = styleStore::setNativeInboxChats,
-            modifier = Modifier.testTag("labs-toggle-native_inbox_chats"),
-            subtitle = stringResource(R.string.settings_update_v7_native_subtitle),
-            subtitleLines = Int.MAX_VALUE,
-            titleLines = 2,
-        )
-    }
-}
-
-@Composable
-private fun DeviceTerminalNativeVtRow(styleStore: AppStyleStore) {
+private fun DeviceTerminalNativeVtRow(styleStore: AppStyleStore, first: Boolean) {
     val native by styleStore.terminalNativeVt.collectAsState()
-    JGroupItem(GroupPosition(first = false, last = true)) {
+    JGroupItem(GroupPosition(first = first, last = true)) {
         JSwitchRow(
             title = stringResource(R.string.settings_labs_terminal_native_vt_title),
             checked = native,

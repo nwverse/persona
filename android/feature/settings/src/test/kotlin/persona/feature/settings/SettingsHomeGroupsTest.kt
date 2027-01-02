@@ -185,8 +185,8 @@ class SettingsHomeGroupsTest {
         assertTrue(top("Integrations & Extensions") < top("System"))
         systemOrder.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
 
-        // Consolidated items and temporary native chats toggle stay off Settings home.
-        listOf("Language", "Organize sidebar", "Translation", "About and updates", "Assistants", "Devices", "Open native chats by default")
+        // Consolidated items stay off Settings home.
+        listOf("Language", "Organize sidebar", "Translation", "About and updates", "Assistants", "Devices")
             .forEach { label -> assertEquals("Expected $label off Settings home", 0, rule.onAllNodesWithText(label).fetchSemanticsNodes().size) }
 
         rule.onNodeWithText("Repositories").performClick()
@@ -249,7 +249,6 @@ class SettingsHomeGroupsTest {
 
     @Test fun generalAndAdvancedPagesNavigateAndSurviveBack() {
         val store = AppStyleStore(rule.activity)
-        store.setNativeInboxChats(true)
         rule.setContent {
             CompositionLocalProvider(LocalAppStyleStore provides store) {
                 PersonaTheme(reduceMotion = true) {
@@ -270,23 +269,22 @@ class SettingsHomeGroupsTest {
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Appearance").assertExists()
 
-        // Advanced -> Assistants / Devices only (native inbox chats moved to Labs).
+        // Advanced -> Assistants / Devices only.
         rule.onNodeWithText("Advanced").performClick()
         rule.onNodeWithText("Assistants").assertExists()
         rule.onNodeWithText("Devices").assertExists()
-        assertEquals(0, rule.onAllNodesWithText("Open native chats by default").fetchSemanticsNodes().size)
         rule.onNodeWithText("Devices").performClick()
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Assistants").assertExists()
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Appearance").assertExists()
 
-        // Labs -> hosts consolidated native inbox chats toggle and returns cleanly on back.
+        // Labs -> hosts the device toggles and returns cleanly on back.
         rule.onNodeWithText("Labs").performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("Open native chats by default").performClick()
+        rule.onNodeWithTag("labs-toggle-terminal_native_vt").performClick()
         rule.waitForIdle()
-        assertFalse(store.nativeInboxChats.value)
+        assertTrue(store.terminalNativeVt.value)
         rule.runOnIdle { rule.activity.onBackPressedDispatcher.onBackPressed() }
         rule.onNodeWithText("Appearance").assertExists()
     }
@@ -375,7 +373,7 @@ class SettingsHomeGroupsTest {
             "assistants" to "Assistants",
             "devices" to "Devices",
             "pairing" to "Pairing",
-            "native chats" to "Labs",
+            "highlights" to "Labs",
             "labs" to "Labs",
             "capabilities" to "Models",
             "intelligence" to "Automation",
@@ -384,9 +382,8 @@ class SettingsHomeGroupsTest {
             rule.waitForIdle()
             rule.onNodeWithText(expectedLabel).assertExists()
         }
-        rule.runOnIdle { query = "native chats" }
+        rule.runOnIdle { query = "highlights" }
         rule.waitForIdle()
-        assertEquals(0, rule.onAllNodesWithText("Open native chats by default").fetchSemanticsNodes().size)
         rule.onNodeWithText("Labs").performClick()
         assertEquals(listOf(SettingsPage.Labs), opened)
 

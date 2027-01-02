@@ -1,8 +1,9 @@
 # GitHub star prompt fixtures
 
-Android (with an iOS proposal in #5910) asks for a GitHub star in three places (#5761, `docs/design/DESIGN_SYSTEM.md`,
-"GitHub star prompts"): a pill on the empty Agents page, a card in the Agents list's notice slot once this device has
-started enough Agents, and a toast when first setup finishes. These cases pin that client's rules. The web removed
+Android (with an iOS proposal in #5910) asks for a GitHub star in two places (#5761, `docs/design/DESIGN_SYSTEM.md`,
+"GitHub star prompts"): a pill on the empty Agents page, and a card in the Agents list's notice slot once this device has
+started enough Agents. These cases pin that client's rules. They also keep the toast when first setup finishes, which
+Android no longer shows (#13410), for the iOS proposal. The web removed
 all three prompts in #6570 and instead shows the project source in Settings; it no longer consumes these fixtures.
 
 | Rule | Cases |

@@ -208,7 +208,6 @@ class LabsScreenTest {
 
     @Test fun labsOmitsGraduatedSwitchesAndKeepsSupportedToggles() {
         val store = AppStyleStore(rule.activity)
-        store.setNativeInboxChats(true)
         val repo = FakeAssistantRepo(
             AssistantSnapshot(
                 managerId = "assistant",
@@ -274,7 +273,7 @@ class LabsScreenTest {
         rule.onNodeWithTag("labs-toggle-integrations_v2").assertDoesNotExist()
         rule.onNodeWithTag("labs-toggle-todos_v2").assertDoesNotExist()
         rule.onNodeWithTag("labs-toggle-timeline_highlights").assertIsOff().assertIsEnabled().performClick()
-        rule.onNodeWithTag("labs-toggle-native_inbox_chats").assertIsOn().assertIsEnabled().performClick()
+        rule.onNodeWithTag("labs-toggle-terminal_native_vt").assertIsOff().assertIsEnabled().performClick()
         rule.waitForIdle()
 
         assertEquals(
@@ -283,7 +282,7 @@ class LabsScreenTest {
         )
         assertTrue(repo.assistant.value.timelineHighlightsEnabled)
         assertTrue(repo.refreshCount >= 1)
-        assertFalse(store.nativeInboxChats.value)
+        assertTrue(store.terminalNativeVt.value)
 
         rule.runOnIdle { showLabs = false }
         rule.onNodeWithText("Integrations & Extensions").assertIsDisplayed()
@@ -394,7 +393,6 @@ class LabsScreenTest {
 
     @Test fun demoModeIsReadOnlyWithZeroNetworkCallsWhileDeviceSwitchWorks() {
         val store = AppStyleStore(rule.activity)
-        store.setNativeInboxChats(true)
         val management = FakeAssistantManagement(mutableMapOf("assistant" to AssistantConfig(manager = "assistant")))
         rule.setContent {
             CompositionLocalProvider(LocalAppStyleStore provides store) {
@@ -415,9 +413,9 @@ class LabsScreenTest {
         assertTrue(management.getManagers.isEmpty())
         assertTrue(management.updates.isEmpty())
 
-        rule.onNodeWithTag("labs-toggle-native_inbox_chats").assertIsEnabled().performClick()
+        rule.onNodeWithTag("labs-toggle-terminal_native_vt").assertIsEnabled().performClick()
         rule.waitForIdle()
-        assertFalse(store.nativeInboxChats.value)
+        assertTrue(store.terminalNativeVt.value)
     }
 
     @Test fun switchingAssistantReloadsLabsForSelectedAssistant() {
@@ -452,7 +450,6 @@ class LabsScreenTest {
 
     @Test fun offlineAssistantShowsOfflineNoticeWhileKeepingDeviceTogglesUsable() {
         val store = AppStyleStore(rule.activity)
-        store.setNativeInboxChats(true)
         val management = FakeAssistantManagement(mutableMapOf("work" to AssistantConfig(manager = "work")))
         rule.setContent {
             CompositionLocalProvider(LocalAppStyleStore provides store) {
@@ -469,10 +466,6 @@ class LabsScreenTest {
         rule.waitForIdle()
         rule.onNodeWithTag("labs-assistant-offline").assertIsDisplayed()
         assertTrue(management.getManagers.isEmpty())
-        rule.onNodeWithTag("labs-toggle-native_inbox_chats").assertIsEnabled().performClick()
-        rule.waitForIdle()
-        assertFalse(store.nativeInboxChats.value)
-
         val terminalNativeVt = rule.onNodeWithTag("labs-toggle-terminal_native_vt")
         terminalNativeVt.assertIsEnabled().assertIsOff().performClick()
         terminalNativeVt.assertIsOn()
@@ -521,7 +514,6 @@ class LabsScreenTest {
                 rule.waitForIdle()
                 rule.onNodeWithText("Labs").assertExists()
                 rule.onNodeWithTag("labs-toggle-agents_highlights").assertIsOn()
-                rule.onNodeWithTag("labs-toggle-native_inbox_chats").assertExists()
                 rule.onNodeWithTag("labs-toggle-terminal_native_vt").assertExists()
                 rule.onNodeWithTag("labs-toggle-phone_chats").assertExists()
                 rule.onNodeWithTag("settings-preview-phone-chats").assertExists()

@@ -39,7 +39,6 @@ internal fun settingsFormerEntryAliases(resources: Resources, page: SettingsPage
         SettingsPage.Appearance -> listOf(R.string.settings_directions_max_visible)
         SettingsPage.Advanced -> listOf(R.string.settings_managers_title, R.string.settings_devices_title)
         SettingsPage.Labs -> listOf(
-            R.string.settings_update_v7_native_title,
             R.string.settings_labs_timeline_highlights_title,
             R.string.settings_labs_agents_highlights_title,
             R.string.settings_push_grading_task_prefs_title,

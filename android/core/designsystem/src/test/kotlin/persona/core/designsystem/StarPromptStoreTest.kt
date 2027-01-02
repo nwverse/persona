@@ -56,20 +56,6 @@ class StarPromptStoreTest {
     }
 
     @Test
-    fun theOnboardingToastIsOwedOncePerPhone() {
-        val store = StarPromptStore(context) { now }
-        assertFalse(store.welcome.value)
-        assertTrue(store.onboarded())
-        assertTrue("owed until the shell shows it", store.welcome.value)
-        store.welcomeShown()
-        assertFalse(store.welcome.value)
-
-        val again = StarPromptStore(context) { now }
-        assertFalse("a second setup (a re-pairing) shows nothing", again.onboarded())
-        assertFalse(again.welcome.value)
-    }
-
-    @Test
     fun aDamagedRecordFallsBackToTheStart() {
         context.getSharedPreferences(StarPromptStore.NAME, Context.MODE_PRIVATE).edit()
             .putInt("launches", -3).putInt("threshold", 0).commit()

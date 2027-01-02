@@ -6184,7 +6184,7 @@ prompt state is ignored, not migrated or deleted; no hub data changes (principle
 
 ## GitHub star prompts (#5761)
 
-The Android client retains the three prompts below; iOS has a separate, unmerged implementation proposal (#5910).
+The Android client retains the two prompts below; iOS has a separate, unmerged implementation proposal (#5910).
 The web removed them in #6570. The frozen Mac app, the watch and Vision have none. The phone rules are replayed from
 `spec/fixtures/star-prompt`; state is device-local and never goes to the hub. A tap on **Star on GitHub** counts
 as finished without verifying a star, and opens GitHub outside the app.
@@ -6193,8 +6193,9 @@ as finished without verifying a star, and opens GitHub outside the app.
   removes the pill on that device.
 - **Milestone line**: initially after 20 new Agent starts. **Later** doubles the threshold past the current count
   and waits three days. It stays away while requests or sessions need the user, or a search is active.
-- **Onboarding toast**: once per device on Android's setup **Done** (proposed iOS **Get started**), unless Star was
-  already tapped. It uses the platform's timed toast and action.
+
+Android's one-time onboarding toast was removed (#13410): finishing setup asks for nothing. The shared rule and its
+fixture keep the `onboarded` event for the iOS proposal's **Get started**.
 
 ## Knowledge map outline (#7251)
 
