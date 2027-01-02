@@ -39,7 +39,7 @@ export const agentsHistoryPlacementBinding = {
   entries: AGENTS_HISTORY_DEFAULTS,
 } as const;
 
-// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+// Kept here, not in views/ui-placements-released.ts, which would bring this file onto the first screen.
 export function releasedAgentsHistorySpec(): ReleasedRegionSpec<AgentsHistoryEntryID> {
   return releasedSpecFromDefaults(
     AGENTS_HISTORY_REGION,

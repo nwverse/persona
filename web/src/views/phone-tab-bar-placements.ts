@@ -21,7 +21,7 @@ export const mobileTabBarPlacementBinding = {
 
 export type MobileTabBarEntryID = keyof typeof mobileTabBarPlacementBinding.entries;
 
-// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+// Kept here, not in views/ui-placements-released.ts, which would bring this file onto the first screen.
 export function releasedMobileTabBarSpec(): ReleasedRegionSpec<MobileTabBarEntryID> {
   return {
     regionId: MOBILE_TAB_BAR_REGION,
