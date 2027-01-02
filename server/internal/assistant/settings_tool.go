@@ -1239,7 +1239,7 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 		if o.Key == settings.UIPlacementsUsageKey {
 			return s.layoutSetting().GetUsage(ctx, value)
 		}
-		return o.get(ctx)
+		return o.get(assistantwire.WithPersonaSettingsGetInput(ctx, value))
 	}
 	change, err := s.prepareOwnSettingAction(ctx, o, action, value)
 	if err != nil {

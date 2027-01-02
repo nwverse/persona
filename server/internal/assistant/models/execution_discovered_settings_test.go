@@ -203,3 +203,135 @@ func TestDiscoveredOptInSettingValidationErrors(t *testing.T) {
 		t.Fatalf("expected shell kind in card text, got %q", prop.CardText(i18n.En))
 	}
 }
+
+func TestDiscoveredOptInSettingGetScoped(t *testing.T) {
+	c, _ := newDiscoveredSettingsComponent(t)
+	ctx := t.Context()
+
+	full, err := c.GetDiscoveredOptInSetting(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same, err := c.GetDiscoveredOptInSettingScoped(ctx, nil); err != nil || same != full {
+		t.Fatalf("nil selector must keep the full read: err=%v same=%v", err, same == full)
+	}
+
+	scoped, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"Workstation A","launcher":"custom-wrap"}`))
+	if err != nil {
+		t.Fatalf("GetScoped: %v", err)
+	}
+	if len(scoped) >= len(full) {
+		t.Fatalf("scoped %d bytes must be smaller than full %d", len(scoped), len(full))
+	}
+	t.Logf("discovered bytes full=%d scoped=%d", len(full), len(scoped))
+
+	// The registered get entry receives the selector through the settings input context.
+	viaCtx, err := c.GetDiscoveredOptInSetting(assistantwire.WithPersonaSettingsGetInput(ctx,
+		json.RawMessage(`{"machine":"Workstation A","launcher":"custom-wrap"}`)))
+	if err != nil || viaCtx != scoped {
+		t.Fatalf("GetDiscoveredOptInSetting through input context err=%v same=%v", err, viaCtx == scoped)
+	}
+	var view discoveredSettingGetView
+	if err := json.Unmarshal([]byte(scoped), &view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Tools) != 1 || view.Tools[0].Machine != "box-a" || view.Tools[0].Launcher != "custom-wrap" {
+		t.Fatalf("scoped tools = %+v", view.Tools)
+	}
+	if strings.Contains(scoped, "dup-cli") || strings.Contains(scoped, "Workstation B") {
+		t.Fatalf("unrelated launchers/machines leaked:\n%s", scoped)
+	}
+
+	// The same launcher name under two sources stays distinguishable.
+	dup, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"box-a","launcher":"dup-cli"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dupView discoveredSettingGetView
+	if err := json.Unmarshal([]byte(dup), &dupView); err != nil {
+		t.Fatal(err)
+	}
+	sources := map[string]bool{}
+	for _, tool := range dupView.Tools {
+		sources[tool.Source] = true
+	}
+	if len(dupView.Tools) != 2 || len(sources) != 2 {
+		t.Fatalf("ambiguous launcher should keep both sources: %+v", dupView.Tools)
+	}
+	one, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"box-a","launcher":"dup-cli","source":"zshrc"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oneView discoveredSettingGetView
+	if err := json.Unmarshal([]byte(one), &oneView); err != nil {
+		t.Fatal(err)
+	}
+	if len(oneView.Tools) != 1 || oneView.Tools[0].Source != "zshrc" {
+		t.Fatalf("source filter = %+v", oneView.Tools)
+	}
+
+	// A source mismatch gives the bounded source list; a total miss errors and
+	// never returns the catalog.
+	if _, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"box-a","launcher":"custom-wrap","source":"zshrc"}`)); err == nil ||
+		!strings.Contains(err.Error(), "discovered sources: path") {
+		t.Fatalf("source mismatch err = %v", err)
+	}
+	if missing, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"box-a","launcher":"does-not-exist"}`)); err == nil {
+		t.Fatalf("missing match returned %d bytes instead of an error", len(missing))
+	}
+	if _, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"box-missing","launcher":"custom-wrap"}`)); err == nil ||
+		!strings.Contains(err.Error(), "unknown computer") {
+		t.Fatalf("unknown machine err = %v", err)
+	}
+	for _, bad := range []string{`{}`, `{"machine":"box-a","launcher":"x","extra":1}`, `{"launcher":123}`} {
+		if _, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(bad)); err == nil {
+			t.Fatalf("accepted invalid selector %s", bad)
+		}
+	}
+}
+
+func TestDiscoveredOptInSettingGetScopedKeepsWildcardEntries(t *testing.T) {
+	c, h := newDiscoveredSettingsComponent(t)
+	ctx := t.Context()
+
+	// A machine-wide launcher rule with no source, and a source-wide rule with
+	// no launcher, both cover custom-wrap on box-a/path under matchDiscoveredEntry.
+	store := discoveredOptInStore{
+		Version:     discoveredOptInVersion,
+		Initialized: true,
+		Enabled: []discoveredOptInEntry{
+			{Machine: "*", Launcher: "custom-wrap", Enabled: true, Reason: "machine wildcard"},
+			{Machine: "box-a", Source: "path", Enabled: true, Reason: "source wildcard"},
+		},
+	}
+	if err := h.Store().PutSetting(ctx, discoveredOptInKey, store); err != nil {
+		t.Fatal(err)
+	}
+
+	scoped, err := c.GetDiscoveredOptInSettingScoped(ctx, json.RawMessage(`{"machine":"box-a","launcher":"custom-wrap","source":"path"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view discoveredSettingGetView
+	if err := json.Unmarshal([]byte(scoped), &view); err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Tools) != 1 || view.Tools[0].Launcher != "custom-wrap" {
+		t.Fatalf("tools = %+v", view.Tools)
+	}
+	if len(view.Entries) != 2 {
+		t.Fatalf("entries = %+v, want both wildcard-covering rules", view.Entries)
+	}
+	sawMachineWildcard, sawSourceWildcard := false, false
+	for _, entry := range view.Entries {
+		if entry.Machine == "*" && entry.Launcher == "custom-wrap" && entry.Source == "" {
+			sawMachineWildcard = true
+		}
+		if entry.Machine == "box-a" && entry.Launcher == "" && entry.Source == "path" {
+			sawSourceWildcard = true
+		}
+	}
+	if !sawMachineWildcard || !sawSourceWildcard {
+		t.Fatalf("wildcard rules missing: machine=%v source=%v entries=%+v", sawMachineWildcard, sawSourceWildcard, view.Entries)
+	}
+}

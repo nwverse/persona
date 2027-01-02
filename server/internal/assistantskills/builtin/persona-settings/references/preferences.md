@@ -30,6 +30,8 @@ separately requested change.
 
 First call `persona_settings` with `{"action":"list","query":"ui_placements"}`, then `{"action":"get","key":"appearance.ui_placements"}`. Find the requested layout in `locations` and the matching surface in `surfaces`. Copy its `scope` and `region_id` and the entry's exact `id`. Compare the effective and recommended states and use only the listed choices.
 
+For one target, pass an exact `value` selector to `get`: `{"action":"get","key":"appearance.ui_placements","value":{"scope":"web:regular","region_id":"core/conversation.header","id":"core/conversation.new-segment"}}`. Every non-empty field must match exactly; `scope`, `region_id`, and `id` are the same stable identifiers used by the edit target. The response keeps the matching surface groups, their `locations`, effective/recommended rows, `entry_choices`, and relevant `indent_choices`; the full catalog is returned only when `value` is omitted. A region may have several surface groups: without `scope` all matching groups are returned and their `locations` distinguish them, so add `scope` to select one. A selector that matches nothing returns an error, never the full catalog. The filtered JSON is still byte-paged with `offset`/`next_offset` when large.
+
 Use `action=set` on the same key with up to 64 operations. They all succeed or fail together. This `value` puts New segment in the web conversation header's More menu.
 
 ```json

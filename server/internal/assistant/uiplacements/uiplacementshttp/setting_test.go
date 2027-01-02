@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const headerTarget = `{"scope":"web:regular","region_id":"core/conversation.header","id":"core/conversation.new-segment"}`
@@ -350,5 +351,169 @@ func TestLayoutSettingRejectsInvalidIndent(t *testing.T) {
 	}
 	if ok, _ := st.Setting(t.Context(), settingKey(owner), new(json.RawMessage)); ok {
 		t.Fatal("rejected indent edits persisted")
+	}
+}
+
+func TestLayoutSettingGetScoped(t *testing.T) {
+	ctx := t.Context()
+	st := &platformtest.MemStore{}
+	owner := w.UIPlacementOwnerRef{Kind: w.UIPlacementOwnerKindHubPublic, HubScope: "test-hub", ManagerID: "layouts"}
+	s := NewSetting("layouts", func(context.Context) w.Hello { return w.Hello{UIPlacementsOwner: owner} }, func() Store { return st }, nil)
+
+	const targetID = "core/conversation.new-segment"
+	full, err := s.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reads must not persist a row.
+	st.FailPuts(errors.New("get must not write"))
+
+	// Absent selector keeps the full, byte-identical read.
+	unfiltered, err := s.GetScoped(ctx, nil)
+	if err != nil || unfiltered != full {
+		t.Fatalf("nil selector changed the full read: err=%v same=%v", err, unfiltered == full)
+	}
+
+	scoped, err := s.GetScoped(ctx, json.RawMessage(headerTarget))
+	if err != nil {
+		t.Fatalf("GetScoped target: %v", err)
+	}
+	// The registered get entry receives the selector through the settings input context.
+	viaCtx, err := s.Get(w.WithPersonaSettingsGetInput(ctx, json.RawMessage(headerTarget)))
+	if err != nil || viaCtx != scoped {
+		t.Fatalf("Get through input context err=%v same=%v", err, viaCtx == scoped)
+	}
+	if len(scoped) >= len(full) {
+		t.Fatalf("scoped read %d bytes must be smaller than full %d", len(scoped), len(full))
+	}
+	t.Logf("layout bytes full=%d scoped=%d", len(full), len(scoped))
+
+	var view struct {
+		Surfaces map[string][]struct {
+			Locations   []string `json:"locations"`
+			Recommended [][]any  `json:"recommended"`
+			Effective   [][]any  `json:"effective"`
+		} `json:"surfaces"`
+		EntryChoices []struct {
+			Scope    string `json:"scope"`
+			RegionID string `json:"region_id"`
+			ID       string `json:"id"`
+		} `json:"entry_choices"`
+	}
+	if err := json.Unmarshal([]byte(scoped), &view); err != nil {
+		t.Fatalf("scoped JSON invalid: %v\n%s", err, scoped)
+	}
+	if len(view.Surfaces) != 1 {
+		t.Fatalf("surfaces = %d groups, want only core/conversation.header: %+v", len(view.Surfaces), view.Surfaces)
+	}
+	groups := view.Surfaces["core/conversation.header"]
+	if len(groups) != 1 {
+		t.Fatalf("header groups = %d, want one for web:regular: %+v", len(groups), groups)
+	}
+	group := groups[0]
+	if !slices.Contains(group.Locations, "web:regular") {
+		t.Fatalf("locations = %v, want web:regular", group.Locations)
+	}
+	for _, rows := range [][][]any{group.Recommended, group.Effective} {
+		for _, row := range rows {
+			if len(row) == 0 || row[0] != targetID {
+				t.Fatalf("row not filtered to %s: %v", targetID, row)
+			}
+		}
+	}
+	if len(group.Recommended) == 0 && len(group.Effective) == 0 {
+		t.Fatal("target entry missing from both recommended and effective rows")
+	}
+	for _, choice := range view.EntryChoices {
+		if choice.ID != targetID || choice.RegionID != "core/conversation.header" || choice.Scope != "web:regular" {
+			t.Fatalf("entry_choices not scoped to target: %+v", choice)
+		}
+	}
+	if strings.Contains(scoped, "core/composer.model") || strings.Contains(scoped, "core/composer.actions") {
+		t.Fatalf("unrelated surface leaked into scoped read:\n%s", scoped)
+	}
+
+	// Scope + region without id keeps the whole surface and its other rows.
+	surface, err := s.GetScoped(ctx, json.RawMessage(`{"scope":"web:regular","region_id":"core/conversation.header"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(surface, targetID) || strings.Contains(surface, "core/composer.model") {
+		t.Fatalf("surface selector should keep header rows only:\n%s", surface)
+	}
+
+	// An id-only selector keeps every matching group and its locations, so
+	// cross-scope matches stay distinguishable.
+	byID, err := s.GetScoped(ctx, json.RawMessage(`{"id":"`+targetID+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid([]byte(byID)) || !strings.Contains(byID, `"locations"`) {
+		t.Fatalf("id-only read lost group locations:\n%s", byID)
+	}
+
+	// Choices inherited from the global layer must survive a client-scope filter,
+	// as edit validation merges scope layers (Recommendation.choicesFor).
+	const bgID = "core/message.background-activity"
+	inherited, err := s.GetScoped(ctx, json.RawMessage(`{"scope":"web:regular","region_id":"core/message.process-blocks","id":"`+bgID+`"}`))
+	if err != nil {
+		t.Fatalf("inherited-choice read: %v", err)
+	}
+	var inheritedView struct {
+		EntryChoices []struct {
+			Scope    string `json:"scope"`
+			RegionID string `json:"region_id"`
+			ID       string `json:"id"`
+		} `json:"entry_choices"`
+	}
+	if err := json.Unmarshal([]byte(inherited), &inheritedView); err != nil {
+		t.Fatal(err)
+	}
+	foundGlobal := false
+	for _, choice := range inheritedView.EntryChoices {
+		if choice.ID == bgID && choice.RegionID == "core/message.process-blocks" && choice.Scope == "global" {
+			foundGlobal = true
+		}
+	}
+	if !foundGlobal {
+		t.Fatalf("global inherited choice missing from scoped read:\n%s", inherited)
+	}
+
+	// A missing match is an error, never the full catalog.
+	if missing, err := s.GetScoped(ctx, json.RawMessage(`{"scope":"web:regular","region_id":"core/conversation.header","id":"core/conversation.absent"}`)); err == nil {
+		t.Fatalf("missing match returned %d bytes instead of an error", len(missing))
+	} else if !strings.Contains(err.Error(), "no appearance.ui_placements catalog entry matches") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, bad := range []string{`{}`, `{"scope":"web:regular","unknown":1}`, `{"id":123}`} {
+		if _, err := s.GetScoped(ctx, json.RawMessage(bad)); err == nil {
+			t.Fatalf("accepted invalid selector %s", bad)
+		}
+	}
+
+	// Filtered output is valid JSON and byte-pages back to the exact bytes.
+	var rebuilt strings.Builder
+	offset := 0
+	for {
+		page := textfmt.JSONBytePage(scoped, offset, 512, "persona_settings", "appearance.ui_placements")
+		var envelope struct {
+			NextOffset int    `json:"next_offset"`
+			Complete   bool   `json:"complete"`
+			Data       string `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(page), &envelope); err != nil {
+			t.Fatalf("page not valid JSON: %v\n%s", err, page)
+		}
+		rebuilt.WriteString(envelope.Data)
+		if envelope.Complete {
+			break
+		}
+		if envelope.NextOffset <= offset {
+			t.Fatalf("paging did not advance: offset=%d next=%d", offset, envelope.NextOffset)
+		}
+		offset = envelope.NextOffset
+	}
+	if rebuilt.String() != scoped {
+		t.Fatal("filtered bytes do not reconstruct from pages")
 	}
 }

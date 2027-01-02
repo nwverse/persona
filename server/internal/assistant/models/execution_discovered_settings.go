@@ -116,6 +116,21 @@ type discoveredSettingGetView struct {
 
 // GetDiscoveredOptInSetting implements persona_settings get for execution.discovered_opt_in.
 func (c *Component) GetDiscoveredOptInSetting(ctx context.Context) (string, error) {
+	return c.GetDiscoveredOptInSettingScoped(ctx, assistantwire.PersonaSettingsGetInput(ctx))
+}
+
+// discoveredOptInSettingJSON marshals the complete read view.
+func (c *Component) discoveredOptInSettingJSON(ctx context.Context) (string, error) {
+	out := c.discoveredOptInGetView(ctx)
+	raw, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// discoveredOptInGetView builds the complete read view.
+func (c *Component) discoveredOptInGetView(ctx context.Context) discoveredSettingGetView {
 	ctx = WithSettingsMemo(ctx)
 	view := c.DiscoveredToolsView(ctx, "")
 	_, _, seenMap, _ := c.discoveredInventory(ctx)
@@ -153,19 +168,143 @@ func (c *Component) GetDiscoveredOptInSetting(ctx context.Context) (string, erro
 			References:        slices.Clone(tv.References),
 		})
 	}
-	out := discoveredSettingGetView{
+	entries := view.Entries
+	if entries == nil {
+		entries = []discoveredOptInEntry{}
+	}
+	return discoveredSettingGetView{
 		Version: view.Version,
 		Tools:   tools,
-		Entries: view.Entries,
+		Entries: entries,
 	}
-	if out.Entries == nil {
-		out.Entries = []discoveredOptInEntry{}
+}
+
+// discoveredOptInGetSelector is the opt-in exact filter for a persona_settings
+// get of execution.discovered_opt_in. Every non-empty field must match.
+type discoveredOptInGetSelector struct {
+	Machine  string `json:"machine,omitempty"`
+	Launcher string `json:"launcher,omitempty"`
+	Source   string `json:"source,omitempty"`
+}
+
+var errDiscoveredOptInSelector = errors.New(`use get with value {"machine":...,"launcher":...,"source":...} using identifiers from the unfiltered get; omit value for the full catalog`)
+
+// GetDiscoveredOptInSettingScoped narrows the catalog by an exact selector. A
+// selection with no match returns an error, never the unfiltered catalog. When
+// the same launcher name matches several sources or machines, every match is
+// returned with its machine/source fields so the distinction stays visible; add
+// source (and the exact machine ID) to disambiguate.
+func (c *Component) GetDiscoveredOptInSettingScoped(ctx context.Context, raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return c.discoveredOptInSettingJSON(ctx)
 	}
-	raw, err := json.MarshalIndent(out, "", "  ")
+	var sel discoveredOptInGetSelector
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&sel); err != nil {
+		return "", errDiscoveredOptInSelector
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return "", errDiscoveredOptInSelector
+	}
+	sel.Machine = strings.TrimSpace(sel.Machine)
+	sel.Launcher = strings.TrimSpace(sel.Launcher)
+	sel.Source = compat.Source(strings.TrimSpace(sel.Source))
+	if sel.Machine == "" && sel.Launcher == "" && sel.Source == "" {
+		return "", errDiscoveredOptInSelector
+	}
+
+	ctx = WithSettingsMemo(ctx)
+	out := c.discoveredOptInGetView(ctx)
+	if sel.Machine != "" {
+		_, devByID, _, machineIDs := c.discoveredInventory(ctx)
+		resolved, _, err := c.resolveDiscoveredMachine(sel.Machine, devByID, machineIDs)
+		if err != nil {
+			return "", err
+		}
+		sel.Machine = resolved
+	}
+
+	tools := make([]discoveredSettingToolView, 0, len(out.Tools))
+	for _, tv := range out.Tools {
+		if sel.Machine != "" && tv.Machine != sel.Machine {
+			continue
+		}
+		if sel.Launcher != "" && tv.Launcher != sel.Launcher {
+			continue
+		}
+		if sel.Source != "" && tv.Source != sel.Source {
+			continue
+		}
+		tools = append(tools, tv)
+	}
+	if len(tools) == 0 {
+		// Keep the bounded source disambiguation the set path already gives,
+		// without returning the full catalog.
+		if sel.Source != "" && sel.Machine != "" && sel.Launcher != "" {
+			sources := map[string]bool{}
+			for _, tv := range out.Tools {
+				if tv.Machine == sel.Machine && tv.Launcher == sel.Launcher {
+					sources[tv.Source] = true
+				}
+			}
+			if len(sources) > 0 {
+				list := make([]string, 0, len(sources))
+				for src := range sources {
+					list = append(list, src)
+				}
+				slices.Sort(list)
+				return "", fmt.Errorf("discovered launcher %q on %s was not found with source %q (discovered sources: %s)",
+					sel.Launcher, sel.Machine, sel.Source, strings.Join(list, ", "))
+			}
+		}
+		return "", fmt.Errorf("no execution.discovered_opt_in entry matches %s; use exact machine/launcher/source from a prior get, or omit value for the full catalog",
+			describeDiscoveredOptInSelector(sel))
+	}
+
+	entries := make([]discoveredOptInEntry, 0, len(out.Entries))
+	for _, entry := range out.Entries {
+		// Entries use empty source/launcher (and machine "*") as wildcards,
+		// exactly as matchDiscoveredEntry does when computing tools[].enabled.
+		em := strings.TrimSpace(entry.Machine)
+		if em == "" {
+			continue
+		}
+		if sel.Machine != "" && em != "*" && em != sel.Machine && !c.samePhysicalMachine(em, sel.Machine) {
+			continue
+		}
+		es := compat.Source(strings.TrimSpace(entry.Source))
+		if sel.Source != "" && es != "" && es != sel.Source {
+			continue
+		}
+		el := strings.TrimSpace(entry.Launcher)
+		if sel.Launcher != "" && el != "" && el != sel.Launcher {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	out.Tools = tools
+	out.Entries = entries
+	rawOut, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	return string(raw), nil
+	return string(rawOut), nil
+}
+
+func describeDiscoveredOptInSelector(sel discoveredOptInGetSelector) string {
+	parts := make([]string, 0, 3)
+	if sel.Machine != "" {
+		parts = append(parts, "machine="+sel.Machine)
+	}
+	if sel.Launcher != "" {
+		parts = append(parts, "launcher="+sel.Launcher)
+	}
+	if sel.Source != "" {
+		parts = append(parts, "source="+sel.Source)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // PrepareDiscoveredOptInSetting validates a persona_settings set request against live discovered launchers
