@@ -1007,12 +1007,8 @@ func TestMainSupervisionRoundsAreSupervisionRounds(t *testing.T) {
 		return len(rounds) == 1
 	})
 	failSupervisionIf(t, rounds[0]["source"] != proto.SourceSupervision || rounds[0]["main"] != true, "main's round: %+v", rounds[0])
-	s.avail.mu.Lock()
-	s.avail.rounds[[2]string{"server", "bg-late"}] = availRound{source: roundOther, started: time.Now()}
-	s.avail.mu.Unlock()
+	s.avail.rounds.Start("server", "bg-late", roundOther, time.Now())
 	s.availStartedBy("server", "bg-late", proto.SourceSupervision, time.Now())
-	s.avail.mu.Lock()
-	got := s.avail.rounds[[2]string{"server", "bg-late"}].source
-	s.avail.mu.Unlock()
+	got, _, _ := s.avail.rounds.Open("server", "bg-late")
 	failSupervisionIf(t, got != proto.SourceSupervision, "the round already under way is %q", got)
 }
