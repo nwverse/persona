@@ -41,3 +41,20 @@ func TestAgentStartPlanWorkDefaults(t *testing.T) {
 		t.Fatalf("launcher defaults shadowed: %+v", plan)
 	}
 }
+
+func TestAgentStartPlanKeepsReadonlyAtWorkspaceLevel(t *testing.T) {
+	for _, tc := range []struct{ capability, then, want string }{
+		{"readonly", proto.ModeBypass, "default"},
+		{"readonly", "acceptEdits", "acceptEdits"},
+		{"readonly", "", ""},
+		{"full", proto.ModeBypass, proto.ModeBypass},
+		{"", proto.ModeBypass, proto.ModeBypass},
+	} {
+		p := assistantwire.AgentStartParams{MachineID: "box", Plan: &assistantwire.AgentStartIntent{},
+			Params: map[string]any{"launcher": "cli", "permission_mode": proto.ModePlan, "plan_then": tc.then}}
+		p.Plan.Capability = tc.capability
+		if got := StartPlan(p, ""); got.PlanThen != tc.want || got.PermissionMode != proto.ModePlan {
+			t.Errorf("capability %q after %q: plan_then=%q mode=%q, want %q", tc.capability, tc.then, got.PlanThen, got.PermissionMode, tc.want)
+		}
+	}
+}

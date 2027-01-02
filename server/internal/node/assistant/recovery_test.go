@@ -165,7 +165,11 @@ func TestAConversationHasOneChain(t *testing.T) {
 				}
 				parked, failed = false, false
 			case 4: // a result that needs no chain
-				rs.Over("conv", "claude")
+				rs.mu.Lock()
+				o.mu.Lock()
+				rs.finishLocked(o, "conv", p)
+				o.mu.Unlock()
+				rs.mu.Unlock()
 				parked, failed = false, false
 			case 5: // p fails between two connections
 				if sending == nil && rs.Park(o, p, nil, NewFailure(failedWords, nil), true) {

@@ -1051,7 +1051,7 @@ shell of each start tab the node opens in it is given:
 - **Where**: start tabs on engines that take an environment for a new shell (herdr, the Herdr App, Orca), in a linked
   worktree. The main checkout, a folder outside a repository and a bare repository get nothing and keep the defaults;
   so do Tern's tabs (no environment) and terminals the user opens. The variables are not startup switches: the typed
-  start line keeps them (`node/startenv.go`).
+  start line keeps them (`node/terminal_launch_env.go`).
 - **Metadata**: `worktree.status` reports the block as `port` and `port_range` (`docs/protocol/protocol.md`).
 - **Not a reservation**: nothing holds the ports; a program outside Persona can still take one. The range only keeps
   Persona's worktrees apart from each other and from the defaults.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
@@ -112,7 +113,7 @@ func TestAcceptedRefusedOverLiveSupervisorDeliveryHold(t *testing.T) {
 			st.mu.Lock()
 			sup := st.sups[id]
 			st.mu.Unlock()
-			var reviews []assistant.TaskReview
+			var reviews []todobook.TaskReview
 			if len(sup.Reviews) > 0 {
 				if err := json.Unmarshal(sup.Reviews, &reviews); err != nil {
 					t.Fatal(err)

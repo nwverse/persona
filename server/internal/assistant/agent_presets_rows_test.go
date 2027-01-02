@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -68,7 +67,7 @@ func TestA2ALaunchWithoutResolvedAuthorityStops(t *testing.T) {
 	ctx := t.Context()
 	body := `{"wake":true,"events":[{"seq":1,"message_id":"old-1","kind":"message","text":"Inspect the build.","state":"submitted",` +
 		`"at":"2026-11-20T00:00:00Z","delivery":"queued"}],"launch":{"cwd":"/code/app","launcher":"codex","pending":true,"subagent":true}}`
-	if _, err := st.A2ACreate(ctx, db.A2ARow{ID: "t-old", Owner: parent.Owner, Request: "old-1", Context: "c-old",
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{ID: "t-old", Owner: parent.Owner, Request: "old-1", Context: "c-old",
 		TargetMachine: "box", TargetSession: newStartSessionID(), SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session,
 		State: "submitted", Body: json.RawMessage(body)}); err != nil {
 		t.Fatal(err)

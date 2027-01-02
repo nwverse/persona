@@ -1,5 +1,25 @@
 # Lessons: extension settings lifecycle
 
+- A strict version-2 history decoder rejects new nonzero source settings (#52860).
+  Probe the optional capability before sharing the field, isolate the affected
+  source with an update hint, and retain the default wire shape for older programs.
+  Discard an entire corrupt quiet interval; a repaired zero start can manufacture
+  a persistent quiet wait. Display corruption in one source must not stop another.
+
+- A window-only history fixture needs an explicit clock and retention horizon
+  (#52860). Otherwise empty calendar years legitimately add start probes and
+  backward fallback calls, invalidating exact query-count assertions. Pin the
+  fixture inputs, keep those assertions, and retain separate year-fallback tests.
+
+- History status crosses the host/program boundary before the program can repair
+  it (#52860). Normalize known timestamp fields on the host read path as well as
+  in the program's decoder, preserve counters and unknown fields, and log only
+  repair counts. Exercise the installed program against a malformed persisted
+  status file; a fixture-only decoder test misses host-side validation failures.
+- A retired Manager registration cannot tell a test whether the standalone extension is available (#52382).
+  Run the real program for connector tests and register its old slot only on the test Manager that needs it.
+  Run the Assistant archive tests with the same fixture. Schedule both trim checks from connector metadata.
+
 - An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
 
 - A historical package can match its signed checksum and still report the wrong version

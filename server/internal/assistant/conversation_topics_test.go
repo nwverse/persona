@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -180,7 +181,7 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 	}
 }
 
-func TestConversationTopicsContextIsolationAndCleanRound(t *testing.T) {
+func TestConversationTopicsContextIsolation(t *testing.T) {
 	ctx := context.Background()
 	s, _, st := topicContextFixture(t, "English")
 	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
@@ -267,21 +268,6 @@ func TestConversationTopicsContextIsolationAndCleanRound(t *testing.T) {
 	if strings.Contains(bgCtx, "Background decoy") {
 		t.Fatalf("background supervisor must not inject topics:\n%s", bgCtx)
 	}
-
-	// 7. Granted cleanRound scheduled turn gets 0 topics even on a session that has a board.
-	s.schedule().SchedState().Mu.Lock()
-	if s.schedule().SchedState().Clean == nil {
-		s.schedule().SchedState().Clean = map[string]string{}
-	}
-	s.schedule().SchedState().Clean["main-chat"] = "sched-task-1"
-	s.schedule().SchedState().Mu.Unlock()
-	cleanCtx := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main-chat"}).Text
-	if strings.Contains(cleanCtx, "Main secret pending") || strings.Contains(cleanCtx, "Conversation topics") {
-		t.Fatalf("cleanRound must never inject conversation topics:\n%s", cleanCtx)
-	}
-	s.schedule().SchedState().Mu.Lock()
-	delete(s.schedule().SchedState().Clean, "main-chat")
-	s.schedule().SchedState().Mu.Unlock()
 
 	// 8. Direction firstAfterClear turn gets no topics.
 	clearCtx := context.WithValue(ctx, directionClearFirstTurnKey{}, true)
@@ -411,17 +397,14 @@ func TestConversationTopicsRecoveryOnlyNonMainSpaceAndIsolation(t *testing.T) {
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{
 		{MachineID: "server", SessionID: "health-worker", Space: SpaceHealth},
 	})
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos["todo-health"] = &Todo{
+	seedTodoMap(s, map[string]*todobook.Todo{"todo-health": &todobook.Todo{
 		ID:        "todo-health",
 		Title:     "Health routine",
 		Stage:     "develop",
 		UpdatedAt: now,
-		Agents:    []TodoAgent{{MachineID: "server", SessionID: "health-worker"}},
-	}
-	s.todos.activeBySession[[2]string{"server", "health-worker"}] = "todo-health"
-	s.todos.mu.Unlock()
+		Agents:    []todobook.TodoAgent{{MachineID: "server", SessionID: "health-worker"}},
+	}})
+	bookSetActiveSession(s, "server", "health-worker", "todo-health")
 
 	// Track with context=none must omit topics even on RecoveryOnly hooks.
 	s.trackReg.mu.Lock()

@@ -9,20 +9,21 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 const importBatchMax = 1000
 
-func (s *Service) createImportedTodo(ctx context.Context, title, notes string, due db.TodoEdit) (Todo, error) {
+func (s *Service) createImportedTodo(ctx context.Context, title, notes string, due db.TodoEdit) (todobook.Todo, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	row := newPlannedTodo(title, notes, due)
 	row = lifecycle.CreationDefaults(ctx, s.store(), row, row.LifecycleProtected)
 	t, err := s.putPersonalTodo(ctx, s.personalStore(), row, nil)
 	if err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	s.categoryAfterTodoWrite(ctx, t.ID)
 	s.todosChangedImmediate(ctx)
@@ -47,7 +48,7 @@ func (a reminderActions) Remove(ctx context.Context, id string) {
 }
 
 func (a reminderActions) Alive(id string) bool {
-	_, ok := a.s.todoNow(id)
+	_, ok := a.s.book().Now(id)
 	return ok
 }
 
@@ -91,7 +92,7 @@ func (s *Service) todoImportRoutes() {
 		for i, item := range in.Items {
 			items[i] = lifecycle.NewReminder(item.ExternalID, item.Title, item.Notes, item.DueAt, item.DueDate)
 		}
-		res, err := s.todos.imports.ImportReminders(r.Context(), items, s.reminderActions())
+		res, err := s.book().ImportReminders(r.Context(), items, s.reminderActions())
 		var bad *lifecycle.BadImport
 		switch {
 		case errors.As(err, &bad):

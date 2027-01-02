@@ -447,6 +447,8 @@ func (e *Engine) topicRefs() []prompts.KBTopicRef {
 // the two only files the same candidates again, which the merge folds into the points they match.
 func (e *Engine) fileCandidates(src distillSource, points []distillPoint, mark topicMark, now time.Time, bounds distillBounds) error {
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.topicMu.Lock()
 	defer s.topicMu.Unlock()
 	if !s.sourceExists(src) {

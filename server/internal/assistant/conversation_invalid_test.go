@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -97,7 +98,7 @@ func TestSealedCompactionRejectsManualTaskContinue(t *testing.T) {
 			f.sessions["box"] = []proto.Session{c}
 			resumingNode(f)
 			startsBefore, sendsBefore := len(startCalls(f)), sessionSends(f)
-			task := Todo{ID: "task", Agents: []TodoAgent{{MachineID: "box", SessionID: "sealed"}}}
+			task := todobook.Todo{ID: "task", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "sealed"}}}
 			_, err := s.continueTask(context.Background(), task)
 			if starts := startCalls(f)[startsBefore:]; len(starts) != 0 {
 				t.Errorf("manual Continue resumed the invalid conversation with %s: %v", DeviceSessionStart, starts)
@@ -113,7 +114,7 @@ func TestSealedCompactionRejectsManualTaskContinue(t *testing.T) {
 }
 
 func TestReplacementAgentOutranksOldInterruption(t *testing.T) {
-	task := Todo{Agents: []TodoAgent{{MachineID: "box", SessionID: "old"}, {MachineID: "box", SessionID: "new"}}}
+	task := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "old"}, {MachineID: "box", SessionID: "new"}}}
 	for _, state := range []string{proto.StateWorking, proto.StateNeedsYou} {
 		look := func(_, sid string) (proto.Session, bool) {
 			if sid == "old" {

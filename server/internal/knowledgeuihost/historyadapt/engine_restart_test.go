@@ -104,6 +104,10 @@ func checkInterruptedImage(t *testing.T, restart bool) {
 	if stop, ok := h.assets.ReadStop(); !ok || stop.Code != "call_timeout" || h.notices != 1 {
 		t.Fatalf("stop=%+v notices=%d", stop, h.notices)
 	}
+	backupsBefore, err := os.ReadDir(historyBackupDir(p.dir))
+	if err != nil || len(backupsBefore) != 1 {
+		t.Fatalf("initial recovery points=%v err=%v", backupsBefore, err)
+	}
 	check(nil)
 	if st, _, err := h.assets.HistoryState("source0-a"); err != nil || st.Cursor != "" || st.Read != 0 {
 		t.Fatalf("moved beyond aborted page %+v %v", st, err)
@@ -119,6 +123,10 @@ func checkInterruptedImage(t *testing.T, restart bool) {
 	}
 	if err := dispatch(t.Context(), prog, nil); err != nil {
 		t.Fatal(err)
+	}
+	backupsAfter, err := os.ReadDir(historyBackupDir(p.dir))
+	if err != nil || len(backupsAfter) != 1 || backupsAfter[0].Name() != backupsBefore[0].Name() {
+		t.Fatalf("resume replaced its recent backup: before=%v after=%v err=%v", backupsBefore, backupsAfter, err)
 	}
 	var want []int
 	for n := range 30 {

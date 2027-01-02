@@ -117,8 +117,8 @@ func TestReadinessClaudeHealthMissWhileUpdating(t *testing.T) {
 	f.devices = []assistantwire.Device{{ID: "server", Name: "server", Online: true, Reachable: true, ClaudeVersion: "2.1.308"}}
 	record := models.LauncherHealth{Machine: "server", Launcher: "claude", State: models.HealthFailing, Kind: models.ClassifyLauncherError("zsh:1: command not found: claude"),
 		Error: "zsh:1: command not found: claude", CheckedAt: time.Now(), Source: models.HealthSourceCheck, Fails: 1, MissingFails: 1}
-	s.host.Models().HealthState().Loaded = true
-	s.host.Models().HealthState().Recs = map[string]*models.LauncherHealth{models.HealthKey("server", "claude"): &record}
+	s.modelsComp().HealthState().Loaded = true
+	s.modelsComp().HealthState().Recs = map[string]*models.LauncherHealth{models.HealthKey("server", "claude"): &record}
 	r := getReadinessRD1(t, s, "", "")
 	if cl := readinessStepRD1(t, r, StepClaude); cl.State != StepOK || r.Mode != ReadinessFull {
 		t.Fatalf("one miss: claude = %+v (%s)", cl, r.Mode)
@@ -137,7 +137,7 @@ func TestReadinessClaudeHealthMissAfterAnotherFailure(t *testing.T) {
 	f.devices = []assistantwire.Device{{ID: "server", Name: "server", Online: true, Reachable: true, ClaudeVersion: "2.1.308"}}
 	ctx := context.Background()
 	fail := func(err string) models.LauncherHealth {
-		return s.host.Models().RecordHealth(ctx, "server", "claude", models.HealthResult{Agent: "claude", Err: err, Source: models.HealthSourceCheck})
+		return s.modelsComp().RecordHealth(ctx, "server", "claude", models.HealthResult{Agent: "claude", Err: err, Source: models.HealthSourceCheck})
 	}
 	claude := func() ReadinessStep {
 		return readinessStepRD1(t, getReadinessRD1(t, s, "", ""), StepClaude)
@@ -216,7 +216,7 @@ func TestReadinessNotLoggedInDesktopLauncher(t *testing.T) {
 	f.mu.Lock()
 	f.zshrc = map[string][]proto.Launcher{"server": {desktop, codexApp, {Name: "cx", Agent: "codex"}}}
 	f.mu.Unlock()
-	s.host.Models().InvalidateLauncherListCache("server")
+	s.modelsComp().InvalidateLauncherListCache("server")
 	m = readinessStepRD1(t, getReadinessRD1(t, s, "", ""), StepModel)
 	if len(m.AltActions) != 2 || m.AltActions[0].ID != "login_claude" || m.AltActions[1].ID != "main_chat_model" ||
 		m.Detail != notLoggedInSwitchZh+desktopAgentZh {
@@ -225,7 +225,7 @@ func TestReadinessNotLoggedInDesktopLauncher(t *testing.T) {
 	f.mu.Lock()
 	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "cx", Agent: "codex"}}}
 	f.mu.Unlock()
-	s.host.Models().InvalidateLauncherListCache("server")
+	s.modelsComp().InvalidateLauncherListCache("server")
 	if m = readinessStepRD1(t, getReadinessRD1(t, s, "", ""), StepModel); len(m.AltActions) != 2 || m.Detail != notLoggedInSwitchZh {
 		t.Fatalf("no desktop app: %+v", m)
 	}
@@ -382,11 +382,11 @@ func TestReadinessLauncher(t *testing.T) {
 // is there, not launcher_missing, right after the key is added.
 func TestReadinessManagedAPILauncher(t *testing.T) {
 	f, s, _ := readyMachineRD1(t)
-	key, err := s.host.Models().SealKey("sk-test")
+	key, err := s.modelsComp().SealKey("sk-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.host.Models().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: "direct",
+	if err := s.modelsComp().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{ManagedLauncher: proto.ManagedLauncher{Name: "direct",
 		Kind: "api", API: "messages", BaseURL: "https://api.example.com", Model: "m"}, KeySealed: key}}); err != nil {
 		t.Fatal(err)
 	}
@@ -486,8 +486,8 @@ func TestReadinessFailureOccurrence(t *testing.T) {
 	_, healthService, _ := readyMachineRD1(t)
 	record := models.LauncherHealth{Machine: "server", Launcher: "claude", State: models.HealthFailing, Kind: models.ErrKindUsageLimit,
 		Error: "API Error: 429", CheckedAt: time.Now().Add(-time.Minute), ResetsAt: &reset}
-	healthService.host.Models().HealthState().Loaded = true
-	healthService.host.Models().HealthState().Recs = map[string]*models.LauncherHealth{models.HealthKey("server", "claude"): &record}
+	healthService.modelsComp().HealthState().Loaded = true
+	healthService.modelsComp().HealthState().Recs = map[string]*models.LauncherHealth{models.HealthKey("server", "claude"): &record}
 	if got, want := occurrence(getReadinessRD1(t, healthService, "", "")), reset.Format(time.RFC3339Nano); got != want {
 		t.Fatalf("health occurrence = %q, want reset window %q", got, want)
 	}
@@ -509,8 +509,8 @@ func TestReadinessFailureOccurrence(t *testing.T) {
 	beforeHealth := occurrence(getReadinessRD1(t, turnService, "", ""))
 	settled := models.LauncherHealth{Machine: "server", Launcher: "claude", State: models.HealthFailing, Kind: models.ErrKindUsageLimit,
 		Error: limitTextRD1, CheckedAt: firstAt.Add(time.Minute), ResetsAt: &turnReset}
-	turnService.host.Models().HealthState().Loaded = true
-	turnService.host.Models().HealthState().Recs = map[string]*models.LauncherHealth{models.HealthKey("server", "claude"): &settled}
+	turnService.modelsComp().HealthState().Loaded = true
+	turnService.modelsComp().HealthState().Recs = map[string]*models.LauncherHealth{models.HealthKey("server", "claude"): &settled}
 	if got := occurrence(getReadinessRD1(t, turnService, "", "")); got != beforeHealth {
 		t.Fatalf("settling the same turn changed its occurrence from %q to %q", beforeHealth, got)
 	}
@@ -520,7 +520,7 @@ func TestReadinessFailureOccurrence(t *testing.T) {
 	laterTurnReset := turnReset.Add(time.Hour)
 	turn.TurnErrorResetsAt, turn.UpdatedAt = &laterTurnReset, firstAt.Add(time.Minute)
 	turnHub.setSessions("server", turn)
-	turnService.host.Models().HealthState().Recs = nil
+	turnService.modelsComp().HealthState().Recs = nil
 	if got, want := occurrence(getReadinessRD1(t, turnService, "", "")), firstAt.Add(time.Minute).Format(time.RFC3339Nano); got != want {
 		t.Fatalf("a later turn occurrence = %q, want %q", got, want)
 	}
@@ -918,7 +918,7 @@ func TestReadinessAuthStatusOlderNodeCompat(t *testing.T) {
 // A computer whose Persona is too old for a local launcher is told to update it, not that the launcher is gone (#4406).
 func TestReadinessLocalLauncherOnAnOutdatedComputer(t *testing.T) {
 	f, s, _ := readyMachineRD1(t)
-	if err := s.host.Models().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{
+	if err := s.modelsComp().PutSetting(context.Background(), models.LaunchersManagedKey, []models.StoredLauncher{{
 		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Local: true}}}); err != nil {
 		t.Fatal(err)
 	}

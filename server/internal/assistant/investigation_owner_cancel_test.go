@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func findingReceiver(t *testing.T, s *Service, title, notes, supervisor, criterion string, source ...string) Todo {
+func findingReceiver(t *testing.T, s *Service, title, notes, supervisor, criterion string, source ...string) todobook.Todo {
 	receiver, err := s.newTodo(t.Context(), title, notes, "conv1", "", false)
 	requireSupervisionOK(t, err)
 	requireSupervisionOK(t, s.superviseTodo(t.Context(), receiver.ID, supervisor, []string{criterion}, 0, source...))
@@ -44,14 +44,14 @@ func TestInvestigationOwnerCancellationRecordsSourceAndClosesFollowUp(t *testing
 func testOwnerCancellation(t *testing.T, scenario string) {
 	ctx, st := t.Context(), taskRecoveryDatabase(t)
 	s, parent := findingTask(t, st)
-	report := reportFindings(t, s, parent, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, parent, []todobook.InvestigationFinding{investigateLogs})
 	receiver := findingReceiver(t, s, investigateLogs.Next, "", "conv1", investigateLogs.Next)
-	binding := findingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID}
-	var other Todo
+	binding := todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID}
+	var other todobook.Todo
 	switch scenario {
 	case "both abandoned", "completed", "ongoing", "unauthorized":
 		other = findingReceiver(t, s, investigateLogs.Next, "", "conv1", investigateLogs.Next)
-		binding = findingDisposition{ID: investigateLogs.ID, FollowUps: []string{receiver.ID, other.ID}}
+		binding = todobook.FindingDisposition{ID: investigateLogs.ID, FollowUps: []string{receiver.ID, other.ID}}
 	}
 	_, err := confirmTestFindings(s, parent.ID, report.Version, binding)
 	requireSupervisionOK(t, err)
@@ -92,7 +92,7 @@ func testOwnerCancellation(t *testing.T, scenario string) {
 	failSupervisionIf(t, findingActionMet(got.Supervision, f.Next), "abandonment became a completed action")
 	ledgers, err := st.ListTodoSupervision(ctx)
 	requireSupervisionOK(t, err)
-	var persisted investigationFindings
+	var persisted todobook.InvestigationFindings
 	for _, row := range ledgers {
 		if row.TodoID == parent.ID {
 			requireSupervisionOK(t, json.Unmarshal(row.InvestigationFindings, &persisted))
@@ -182,9 +182,7 @@ func TestInvestigationOwnerCancellationRejectsUnverifiedDecisions(t *testing.T) 
 			case "other task":
 				d.TodoID = "other"
 			case "foreign supervisor":
-				s.todos.mu.Lock()
-				s.todos.todos[parent.ID].Supervision.Supervisor = "other"
-				s.todos.mu.Unlock()
+				bookEditFull(s, parent.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "other" })
 			}
 			store.decisions = []db.TodoDecisionRow{d}
 			if err := s.recordFollowUpAbandonment(context.Background(), "conv1", receiver, d.ID); err == nil {
@@ -200,9 +198,7 @@ func TestInvestigationOwnerCancellationRejectsUnverifiedDecisions(t *testing.T) 
 		store := &memOwnerDropStore{profileTaskStore: &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 		s.setStore(func() Store { return store })
 		setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-		s.todos.mu.Lock()
-		s.todos.todos[parent.ID].Supervision.Supervisor = "archived-dir"
-		s.todos.mu.Unlock()
+		bookEditFull(s, parent.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "archived-dir" })
 		if _, err := s.archive().Set(context.Background(), "server", "archived-dir", true, titleByUser); err != nil {
 			t.Fatal(err)
 		}
@@ -219,10 +215,10 @@ func TestTaskDecidedRelayCannotAuthorizeOwnerAbandonment(t *testing.T) {
 		t.Run(map[bool]string{false: "other option", true: "recommended"}[recommended], func(t *testing.T) {
 			st := taskRecoveryDatabase(t)
 			s, _, parent := findingTaskWithHub(t, st)
-			report := reportFindings(t, s, parent, []investigationFinding{investigateLogs})
+			report := reportFindings(t, s, parent, []todobook.InvestigationFinding{investigateLogs})
 			ctx := context.Background()
 			receiver := findingReceiver(t, s, investigateLogs.Next, "", "conv1", investigateLogs.Next)
-			_, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID})
+			_, err := confirmTestFindings(s, parent.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID})
 			requireSupervisionOK(t, err)
 			recommend := "Continue"
 			if recommended {

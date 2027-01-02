@@ -24,7 +24,7 @@ type a2aStoreMem struct {
 	*platformtest.MemStore
 	mu      sync.Mutex
 	tracks  []db.Track
-	rows    map[string]db.A2ARow
+	rows    map[string]assistantwire.A2ARow
 	byReq   map[[2]string]string
 	onReady func(machine, session string)
 }
@@ -39,13 +39,13 @@ func (st *a2aStoreMem) taskCount() int {
 	defer st.mu.Unlock()
 	return len(st.rows)
 }
-func (st *a2aStoreMem) taskByID(id string) (db.A2ARow, bool) {
+func (st *a2aStoreMem) taskByID(id string) (assistantwire.A2ARow, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	r, ok := st.rows[id]
 	return r, ok
 }
-func (st *a2aStoreMem) A2ACreate(_ context.Context, row db.A2ARow) (*db.A2ARow, error) {
+func (st *a2aStoreMem) A2ACreate(_ context.Context, row assistantwire.A2ARow) (*assistantwire.A2ARow, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if id, ok := st.byReq[[2]string{row.Owner, row.Request}]; ok {
@@ -58,7 +58,7 @@ func (st *a2aStoreMem) A2ACreate(_ context.Context, row db.A2ARow) (*db.A2ARow, 
 	got := row
 	return &got, nil
 }
-func (st *a2aStoreMem) A2ARequest(_ context.Context, owner, req string) (*db.A2ARow, error) {
+func (st *a2aStoreMem) A2ARequest(_ context.Context, owner, req string) (*assistantwire.A2ARow, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	id, ok := st.byReq[[2]string{owner, req}]
@@ -68,7 +68,7 @@ func (st *a2aStoreMem) A2ARequest(_ context.Context, owner, req string) (*db.A2A
 	got := st.rows[id]
 	return &got, nil
 }
-func (st *a2aStoreMem) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
+func (st *a2aStoreMem) A2AGet(_ context.Context, id string) (*assistantwire.A2ARow, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	r, ok := st.rows[id]
@@ -77,13 +77,13 @@ func (st *a2aStoreMem) A2AGet(_ context.Context, id string) (*db.A2ARow, error) 
 	}
 	return &r, nil
 }
-func (st *a2aStoreMem) A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]db.A2ARow, error) {
+func (st *a2aStoreMem) A2AList(context.Context, string, string, string, string, string, string, bool, *time.Time, int) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 func (st *a2aStoreMem) A2ACount(context.Context, string, string, string, string, string, *time.Time) (int, error) {
 	return st.taskCount(), nil
 }
-func (st *a2aStoreMem) A2AUpdate(_ context.Context, row *db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (st *a2aStoreMem) A2AUpdate(_ context.Context, row *assistantwire.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	cur, ok := st.rows[row.ID]
@@ -94,17 +94,19 @@ func (st *a2aStoreMem) A2AUpdate(_ context.Context, row *db.A2ARow, _ time.Time,
 	st.rows[row.ID] = *row
 	return true, nil
 }
-func (st *a2aStoreMem) A2AClaim(context.Context, int) ([]db.A2ARow, error) { return nil, nil }
+func (st *a2aStoreMem) A2AClaim(context.Context, int) ([]assistantwire.A2ARow, error) {
+	return nil, nil
+}
 func (st *a2aStoreMem) A2AReady(_ context.Context, machine, session string) error {
 	if st.onReady != nil {
 		st.onReady(machine, session)
 	}
 	return nil
 }
-func (st *a2aStoreMem) A2ADispatches(context.Context, string, string, string, time.Time) ([]db.A2ARow, error) {
+func (st *a2aStoreMem) A2ADispatches(context.Context, string, string, string, time.Time) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
-func (st *a2aStoreMem) A2ALaunchesForTargets(context.Context, string, []string) ([]db.A2ARow, error) {
+func (st *a2aStoreMem) A2ALaunchesForTargets(context.Context, string, []string) ([]assistantwire.A2ARow, error) {
 	return nil, nil
 }
 
@@ -277,7 +279,7 @@ func newA2AConfirmService(t *testing.T) (*assistant.Service, *a2aSpyHub, *a2aSto
 	st := &a2aStoreMem{
 		MemStore: &platformtest.MemStore{},
 		tracks:   []db.Track{{Slug: "qa-money", Kind: "space", Title: "QA money", Template: "space", DefaultCategories: []string{"finance"}, Revision: 1}},
-		rows:     map[string]db.A2ARow{},
+		rows:     map[string]assistantwire.A2ARow{},
 		byReq:    map[[2]string]string{},
 	}
 	ctx := t.Context()

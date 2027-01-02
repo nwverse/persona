@@ -153,7 +153,7 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 			cancel()
 			n.firstWait.Wait()
 		})
-		t.Cleanup(n.starts.close)
+		t.Cleanup(n.sessionLaunch.Close)
 		if err := (&Node{dir: dir, bin: bin}).writeClaudeConfig(); err != nil {
 			t.Fatal(err)
 		}
@@ -296,7 +296,7 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 				t.Fatalf("typeStart: %v", err)
 			}
 			probe := n.probeFor(ctx, id, "gw8107", shells)
-			probe.typed(typed)
+			probe.Typed(typed)
 			a, err := n.waitReady(ctx, pane, probe)
 			typed.Done()
 			if err != nil {

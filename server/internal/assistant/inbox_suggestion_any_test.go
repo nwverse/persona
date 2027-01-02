@@ -63,14 +63,14 @@ func TestInboxSayAnythingOnWaitingItem(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("say something with no suggestion: %d %v", code, out)
 	}
-	if out["suggestion"] != nil || out["status"] != StatusWorking || out["handling"].(map[string]any)["state"] != record.HandlingLooking {
+	if out["suggestion"] != nil || out["status"] != record.StatusWorking || out["handling"].(map[string]any)["state"] != record.HandlingLooking {
 		t.Fatalf("listed after saying something: %v", out)
 	}
 	h.Service.inbox.Hold()
 	e := it.Chain[len(it.Chain)-1]
 	state, session, open := it.Handling.State, it.Agent.SessionID, it.Open()
 	h.Service.inbox.Release()
-	if e.Kind != ChainInstructed || e.Detail != "先问清楚什么时候要" || state != record.HandlingLooking || session != "s2" || !open {
+	if e.Kind != record.ChainInstructed || e.Detail != "先问清楚什么时候要" || state != record.HandlingLooking || session != "s2" || !open {
 		t.Fatalf("chain %+v, handling %s, conversation %q, open %v", e, state, session, open)
 	}
 	toldConv(t, h, "先问清楚什么时候要")
@@ -78,18 +78,18 @@ func TestInboxSayAnythingOnWaitingItem(t *testing.T) {
 
 // From a failed turn and from a running Agent too: both go back to looking on the same conversation.
 func TestInboxSayAnythingFromFailedAndAgent(t *testing.T) {
-	for _, state := range []string{HandlingFailed, record.HandlingAgent} {
+	for _, state := range []string{record.HandlingFailed, record.HandlingAgent} {
 		t.Run(state, func(t *testing.T) {
 			h, _ := sayAnythingHub(t)
 			it := sayItem(t, h, "say:"+state, state, true)
 			code, out := suggestionCall(t, h, it.ID, `{"version":0,"action":"instruct","text":"换个问法"}`)
-			if code != 200 || out["status"] != StatusWorking {
+			if code != 200 || out["status"] != record.StatusWorking {
 				t.Fatalf("%s: %d %v", state, code, out)
 			}
 			h.Service.inbox.Hold()
 			next, last := it.Handling.State, it.Chain[len(it.Chain)-1].Kind
 			h.Service.inbox.Release()
-			if next != record.HandlingLooking || last != ChainInstructed {
+			if next != record.HandlingLooking || last != record.ChainInstructed {
 				t.Fatalf("%s: handling %s, chain %v", state, next, last)
 			}
 			toldConv(t, h, "换个问法")
@@ -106,7 +106,7 @@ func TestInboxSayAnythingStartsAConversation(t *testing.T) {
 	h.Service.inbox.handing.Lock()
 	defer h.Service.inbox.handing.Unlock()
 	code, out := suggestionCall(t, h, it.ID, `{"version":0,"action":"instruct","text":"先问预算"}`)
-	if code != 200 || out["status"] != StatusWorking {
+	if code != 200 || out["status"] != record.StatusWorking {
 		t.Fatalf("say something with no conversation: %d %v", code, out)
 	}
 	h.Service.inbox.Hold()
@@ -215,7 +215,7 @@ func TestInboxSayAnythingWatch(t *testing.T) {
 func TestInboxSayAnythingTwinOff(t *testing.T) {
 	h, _ := sayAnythingHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
-	it := sayItem(t, h, "say:off", HandlingFailed, true)
+	it := sayItem(t, h, "say:off", record.HandlingFailed, true)
 	words := "先问时间"
 	out, err := h.Service.actOnSuggestion(context.Background(), it.ID, suggestionReq{Version: 0, Action: suggestInstruct, Text: &words}, true)
 	if err != nil {

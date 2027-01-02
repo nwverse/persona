@@ -19,10 +19,8 @@ func TestInboxParkedEventWakesSupervisorWithoutStartingWorker(t *testing.T) {
 	agent := task.Agents[0]
 	f.setSessions(agent.MachineID, proto.Session{MachineID: agent.MachineID, SessionID: agent.SessionID, Status: proto.StatusIdle, State: proto.StateIdle}, proto.Session{MachineID: agent.MachineID, SessionID: "conv1", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle})
 	task.Supervision.State = todobook.ReviewParked
-	task.Supervision.Reviews = append(task.Supervision.Reviews, TaskReview{At: time.Now().Add(-time.Minute), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent})
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Supervision = task.Supervision
-	s.todos.mu.Unlock()
+	task.Supervision.Reviews = append(task.Supervision.Reviews, todobook.TaskReview{At: time.Now().Add(-time.Minute), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent})
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision = task.Supervision })
 	it := &record.InboxItem{ID: "notification-42", Source: "connector", Last: "finished", Context: "Release finished; verify the approval before continuing."}
 	envelope := formatInboxTodoForwardEnvelope(it, task, "https://release.example.org/tickets/42", todoForwardMatchLink)
 	before := len(sentToAgent(f))
@@ -60,7 +58,7 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 			agent := task.Agents[0]
 			f.setSessions(agent.MachineID, proto.Session{MachineID: agent.MachineID, SessionID: agent.SessionID, Status: proto.StatusIdle, State: proto.StateIdle}, proto.Session{MachineID: agent.MachineID, SessionID: "conv1", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle})
 			task.Supervision.State = todobook.ReviewParked
-			task.Supervision.Reviews = append(task.Supervision.Reviews, TaskReview{At: at, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Evidence: &ParkEvidence{Kind: todobook.ParkExternalEvent, URL: object}})
+			task.Supervision.Reviews = append(task.Supervision.Reviews, todobook.TaskReview{At: at, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Evidence: &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, URL: object}})
 			if scenario == "ordinary registered link" {
 				task.Supervision.State, task.Supervision.Reviews = "", nil
 				task.PRURL = linkedPRURL
@@ -70,14 +68,12 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 				task.Phase, task.RuntimeAt = assistantwire.TaskPhaseWaiting, at
 				task.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: object}}
 			}
-			s.todos.mu.Lock()
-			*s.todos.todos[task.ID] = task
+			putTodoAt(s, task.ID, task)
 			if scenario == "ambiguous" {
 				other := task
 				other.ID = "other-waiting-task"
-				s.todos.todos[other.ID] = &other
+				putTodoAt(s, other.ID, other)
 			}
-			s.todos.mu.Unlock()
 			it := &record.InboxItem{ID: "muted-notification", Source: "connector", Kind: KindBot, Sender: "Release bot", Last: "finished", Preview: "Release update: " + object, UpdatedAt: at.Add(time.Second)}
 			switch scenario {
 			case "different object":
@@ -114,7 +110,7 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 				if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback || !hasFallbackDelivery(s, f, "conv1", it.ID) {
 					t.Fatalf("explicit muted wait did not reach supervisor: %+v", it.TodoForward)
 				}
-				if it.NowKey() != NowDoneMuted {
+				if it.NowKey() != record.NowDoneMuted {
 					t.Fatal("exception reopened an ordinary muted notification")
 				}
 				if scenario == "exact" && todoNow(s, task.ID).Supervision.Parking() == nil {

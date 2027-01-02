@@ -6,8 +6,9 @@
 //! existing session/hub fixtures through `persona_core::state`. The projection command covers entries, triage, sidebar chats,
 //! fold changes and sources, background folds, session and chat search, deep links, Inbox, side fold, pending cards,
 //! link classification, permission titles, reply language, model names, file kinds, tool names, injected messages,
-//! star prompts, navigation, usage windows, agent names, forwarding, relative time, tool input clipping, Needs You, answer/display,
-//! stream chunks, task indexes, turns, filed to-do counts, preference scope and file extensions. Only a device build
+//! star prompts, navigation, usage windows, agent names, forwarding, relative time, tool input clipping, Needs You,
+//! answer/display, stream chunks, task indexes, turns, filed to-do counts, preference scope, file extensions,
+//! bot rows and chats, and attention. Only a device build
 //! links the NAPI library and exercises its argument conversion and thread-safe functions.
 //!
 //! # Framing
@@ -431,6 +432,8 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             Some("counts_views") => "counts_views: invalid request",
             Some("token_count") => "token_count: invalid request",
             Some("background_fold") => "background_fold: invalid request",
+            Some("agent_bots") => "agent_bots: invalid request",
+            Some("attention") => "attention: invalid request",
             _ => "projection: expected exactly kind and input",
         }
     })?;
@@ -458,6 +461,33 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "forward" => return persona_core::forward::project_json(frame.input.get()).map_err(str::to_owned),
         "time_rule" => return persona_core::time_rule::project_json(frame.input.get()).map_err(str::to_owned),
         "input_clip" => return persona_core::input_clip::project_json(frame.input.get()).map_err(str::to_owned),
+        "rewind_edit" => return persona_core::rewind_edit::project_json(frame.input.get()).map_err(str::to_owned),
+        "graph_layout" => return persona_core::graph_layout::project_json(frame.input.get()).map_err(str::to_owned),
+        "minutes_wait" => return persona_core::minutes_wait::project_json(frame.input.get()).map_err(str::to_owned),
+        "prompt_cache" => return persona_core::prompt_cache::project_json(frame.input.get()).map_err(str::to_owned),
+        "session_info" => return persona_core::session_info::project_json(frame.input.get()).map_err(str::to_owned),
+        "provider_import_link" => {
+            return persona_core::provider_import_link::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "inbox_sources" => return persona_core::inbox_sources::project_json(frame.input.get()).map_err(str::to_owned),
+        "bot_sessions" => return persona_core::bot_sessions::project_json(frame.input.get()).map_err(str::to_owned),
+        "passed_up_cards" => {
+            return persona_core::passed_up_cards::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "chat_export" => return persona_core::chat_export::project_json(frame.input.get()).map_err(str::to_owned),
+        "due_groups" => return persona_core::due_groups::project_json(frame.input.get()).map_err(str::to_owned),
+        "attention_decay" => {
+            return persona_core::attention_decay::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "screen_input" => return persona_core::screen_input::project_json(frame.input.get()).map_err(str::to_owned),
+        "approval_policy" => {
+            return persona_core::approval_policy::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "screen_link" => return persona_core::screen_link::project_json(frame.input.get()).map_err(str::to_owned),
+        "screen_video" => return persona_core::screen_video::project_json(frame.input.get()).map_err(str::to_owned),
+        "todo_writes" => return persona_core::todo_writes::project_json(frame.input.get()).map_err(str::to_owned),
+        "comments" => return persona_core::comments::project_json(frame.input.get()).map_err(str::to_owned),
+        "map_tiles" => return persona_core::map_tiles::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }
@@ -472,6 +502,8 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "background_fold" => {
             return persona_core::background_fold::project_json(frame.input.get()).map_err(str::to_owned);
         }
+        "agent_bots" => return persona_core::agent_bots::project_json(frame.input.get()).map_err(str::to_owned),
+        "attention" => return persona_core::attention::project_json(frame.input.get()).map_err(str::to_owned),
         _ => {}
     }
     let input = &serde_json::from_str::<serde_json::Value>(frame.input.get())

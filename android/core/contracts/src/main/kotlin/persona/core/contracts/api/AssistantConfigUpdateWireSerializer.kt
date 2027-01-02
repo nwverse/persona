@@ -48,6 +48,8 @@ internal data class AssistantConfigUpdateConversationGroup(
 internal data class AssistantConfigUpdatePermissionsGroup(
     @SerialName("default_permission_mode") val defaultPermissionMode: String? = null,
     @SerialName("permission_tier") val permissionTier: PermissionTier? = null,
+    @Serializable(with = PermissionPolicyWriteSerializer::class)
+    @SerialName("permission_policy") val permissionPolicy: PermissionPolicyWrite? = null,
     @SerialName("agent_card_supervision") val agentCardSupervision: String? = null,
     @SerialName("agent_cards_to_owner") val agentCardsToOwner: Boolean? = null,
     @SerialName("owner_reply_approval") val ownerReplyApproval: Boolean? = null,
@@ -282,6 +284,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
     private fun AssistantConfigUpdate.toPermissionsGroup(): AssistantConfigUpdatePermissionsGroup = AssistantConfigUpdatePermissionsGroup(
         defaultPermissionMode = this.defaultPermissionMode,
         permissionTier = this.permissionTier,
+        permissionPolicy = this.permissionPolicy,
         agentCardSupervision = this.agentCardSupervision,
         agentCardsToOwner = this.agentCardsToOwner,
         ownerReplyApproval = this.ownerReplyApproval,
@@ -391,6 +394,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         closeEndedTerminals = conversation.closeEndedTerminals,
         defaultPermissionMode = permissions.defaultPermissionMode,
         permissionTier = permissions.permissionTier,
+        permissionPolicy = permissions.permissionPolicy,
         agentCardSupervision = permissions.agentCardSupervision,
         agentCardsToOwner = permissions.agentCardsToOwner,
         ownerReplyApproval = permissions.ownerReplyApproval,

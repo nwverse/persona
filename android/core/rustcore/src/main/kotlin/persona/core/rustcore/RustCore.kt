@@ -186,6 +186,51 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInputClip(input: String): String
 
+    /** Off-thread host/debug rewind decisions and branch views. Failure is a non-null empty string. */
+    @JvmStatic external fun projectRewindEdit(input: String): String
+
+    /** Off-thread host/debug replays only. A non-null empty string signals failure. */
+    @JvmStatic external fun projectGraphLayout(input: String): String
+
+    @JvmStatic external fun projectMinutesWait(input: String): String
+
+    @JvmStatic external fun projectPromptCache(input: String): String
+
+    /** Off-thread host/debug only. Never log the request or reply: import links may contain a key. */
+    @JvmStatic external fun projectSessionInfo(input: String): String
+
+    @JvmStatic external fun projectProviderImportLink(input: String): String
+
+    @JvmStatic external fun projectInboxSources(input: String): String
+
+    /** Host/debug only. Consume the hub's decorated session in the app, not this node replay. */
+    @JvmStatic external fun projectBotSessions(input: String): String
+
+    @JvmStatic external fun projectPassedUpCards(input: String): String
+
+    @JvmStatic external fun projectChatExport(input: String): String
+
+    /** Off-thread host/debug only. JSON null (no wait) and record refusals are successes, not empty strings. */
+    @JvmStatic external fun projectDueGroups(input: String): String
+
+    @JvmStatic external fun projectAttentionDecay(input: String): String
+
+    @JvmStatic external fun projectScreenInput(input: String): String
+
+    /** Offline host/debug replays only. Do not authorize actions or open a session from these results. */
+    @JvmStatic external fun projectApprovalPolicy(input: String): String
+
+    @JvmStatic external fun projectScreenLink(input: String): String
+
+    @JvmStatic external fun projectScreenVideo(input: String): String
+
+    /** Off-thread host/debug only. JSON null is a result; an empty string is a failed call. */
+    @JvmStatic external fun projectTodoWrites(input: String): String
+
+    @JvmStatic external fun projectComments(input: String): String
+
+    @JvmStatic external fun projectMapTiles(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 
@@ -222,4 +267,8 @@ internal object NativeBridge {
 
     /** Projects the viewed-image strip for the first represented work group in a lines input. Pure function. */
     @JvmStatic external fun projectViewedImages(input: String): String
+    /** Off-thread bot and Persona Link replays. Empty on rejection; no Android Release exports. */
+    @JvmStatic external fun projectAgentBots(input: String): String
+
+    @JvmStatic external fun projectAttention(input: String): String
 }

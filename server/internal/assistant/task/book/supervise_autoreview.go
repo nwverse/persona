@@ -8,7 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-const AutoRunning = "running"
+const (
+	AutoRunning   = "running"
+	AutoBlocking  = "blocking"
+	AutoCancelled = "cancelled"
+)
 
 // SourceReview is the todo_agents source of a reviewer.
 const SourceReview = "review"

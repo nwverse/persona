@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -169,7 +170,7 @@ func TestTaskConversationAPICreatesIndependentTasksWithoutAGroup(t *testing.T) {
 	}
 	for _, receipt := range []independentTaskReceipt{a, b} {
 		row := request[struct {
-			Todo assistant.Todo `json:"todo"`
+			Todo todobook.Todo `json:"todo"`
 		}](t, s, http.MethodGet, "/api/v1/todos/"+receipt.TaskID, "full", nil, http.StatusOK).Todo
 		if row.Thread != nil || row.Origin != receipt.Session.SessionID || row.Supervision == nil || len(row.Agents) != 1 || row.Agents[0].SessionID != receipt.Session.SessionID {
 			t.Fatalf("task lost isolation or overview supervision: %+v", row)
@@ -382,7 +383,7 @@ func TestTaskConversationSpacePrivacyOnlyStaysOutOfMain(t *testing.T) {
 	// Space with only space_privacy: true (no sensitive categories or tighter usage rules) must stay out of main.
 	priv := startIndependentTaskInSpace(t, s, "private-only", "PRIVATE_ONLY_SPACE_TASK_TITLE", "", http.StatusOK)
 	privTodo := request[struct {
-		Todo assistant.Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}](t, s, http.MethodGet, "/api/v1/todos/"+priv.TaskID, "full", nil, http.StatusOK).Todo
 	if privTodo.Origin != priv.Session.SessionID || privTodo.Supervision != nil {
 		t.Fatalf("space_privacy task lost origin or gained main supervision: %+v", privTodo)
@@ -401,7 +402,7 @@ func TestTaskConversationSpacePrivacyOnlyStaysOutOfMain(t *testing.T) {
 		t.Fatalf("retry created another task: first=%+v second=%+v", first, second)
 	}
 	retryTodo := request[struct {
-		Todo assistant.Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}](t, s, http.MethodGet, "/api/v1/todos/"+second.TaskID, "full", nil, http.StatusOK).Todo
 	if retryTodo.Supervision != nil || hasFeedTask(mainFeed(), second.TaskID) {
 		t.Fatalf("reconciled space_privacy task leaked to main: todo=%+v feed=%+v", retryTodo, mainFeed())
@@ -410,7 +411,7 @@ func TestTaskConversationSpacePrivacyOnlyStaysOutOfMain(t *testing.T) {
 	// Space with space_privacy: true and context: none receives no main supervision, no overview feed, and no automatic context.
 	none := startIndependentTaskInSpace(t, s, "private-none", "PRIVATE_NONE_TASK_TITLE", "", http.StatusOK)
 	noneTodo := request[struct {
-		Todo assistant.Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}](t, s, http.MethodGet, "/api/v1/todos/"+none.TaskID, "full", nil, http.StatusOK).Todo
 	if noneTodo.Supervision != nil || hasFeedTask(mainFeed(), none.TaskID) {
 		t.Fatalf("private context:none task leaked to main: todo=%+v", noneTodo)
@@ -422,7 +423,7 @@ func TestTaskConversationSpacePrivacyOnlyStaysOutOfMain(t *testing.T) {
 	// Ordinary public space retains main supervision and overview feed.
 	pub := startIndependentTaskInSpace(t, s, "public-space", "PUBLIC_SPACE_TASK_TITLE", "", http.StatusOK)
 	pubTodo := request[struct {
-		Todo assistant.Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}](t, s, http.MethodGet, "/api/v1/todos/"+pub.TaskID, "full", nil, http.StatusOK).Todo
 	if pubTodo.Origin != pub.Session.SessionID || pubTodo.Supervision == nil || pubTodo.Supervision.Supervisor != "conv1" {
 		t.Fatalf("public space task lost main supervision: %+v", pubTodo)

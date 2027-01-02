@@ -96,7 +96,7 @@ func TestCodexRewindNativeAndLegacyMethod(t *testing.T) {
 				return nil, false
 			}
 			f.Mu.Unlock()
-			before, err := n.file(id)
+			before, err := n.files().Open(id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -142,7 +142,7 @@ func TestCodexPaginatedHistoryKeepsThePrefixAndAnEmptyConversation(t *testing.T)
 	if err := os.WriteFile(src.Path(), []byte(`{"type":"session_meta","payload":{}}`+"\n"+`{"type":"event_msg","payload":{"type":"user_message","message":"abandoned raw rollout"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestCodexPaginatedHistoryKeepsThePrefixAndAnEmptyConversation(t *testing.T)
 		t.Fatalf("prefix: %s %v", historyText(got), err)
 	}
 	writeCodexHistory(t, home, nil)
-	if err := n.refreshCodexAppHistory(id); err != nil {
+	if err := n.RefreshCodexAppHistory(id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(f.Where()); err != nil {
@@ -167,7 +167,7 @@ func TestCodexPaginatedHistoryKeepsThePrefixAndAnEmptyConversation(t *testing.T)
 	turns[0].thread = remoteOther
 	turns[0].id, turns[0].items = "replacement", [][2]string{userItem("new", "new branch")}
 	writeCodexHistory(t, home, turns)
-	n.refreshCodexAppHistory(id)
+	n.RefreshCodexAppHistory(id)
 	fresh, err := transcript.NewFile(f.Where()).Refresh()
 	if err != nil || !strings.Contains(historyText(fresh), "new branch") || strings.Contains(historyText(fresh), "retained prefix") {
 		t.Fatalf("replacement: %s %v", historyText(fresh), err)
@@ -230,7 +230,7 @@ func TestCodexOrdinaryPaginatedHistoryKeepsItsRollout(t *testing.T) {
 	home := n.codexHome()
 	id := paginatedCodex(t, n, home, remoteRaw, []historyTurn{{thread: remoteRaw, id: "a", ordinal: 0, status: "completed", items: [][2]string{userItem("a", "Indexed input")}}})
 	src, _ := n.codexPool.Source(id)
-	file, err := n.file(id)
+	file, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 			{thread: remoteRaw, id: "b", ordinal: 1, status: "completed", items: [][2]string{userItem("ub", "second"), answerItem("ab", "Second answer")}},
 		}
 		id := setupPaginatedContinuation(t, n, home, turns)
-		before, err := n.file(id)
+		before, err := n.files().Open(id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -452,7 +452,7 @@ func TestCodexRewindTargetItemIDAndFreshExpectedHistory(t *testing.T) {
 			{thread: remoteRaw, id: "b", ordinal: 1, status: "completed", items: [][2]string{userItem("ub", "second"), answerItem("ab", "Second answer")}},
 		}
 		id := setupPaginatedContinuation(t, n, home, turns)
-		before, err := n.file(id)
+		before, err := n.files().Open(id)
 		if err != nil {
 			t.Fatal(err)
 		}

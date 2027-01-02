@@ -245,6 +245,34 @@ export function decodeCapabilityCatalogItem(raw: unknown, manager: string): Deco
   };
 }
 
+/**
+ * True when a built-in extension host's standalone provider is not installed. Current Hubs omit these placeholders
+ * from the catalog list and set the explicit `provider_missing` flag on direct detail responses; older Hubs omit the
+ * flag and stamp `unavailable/runtime_error` alongside `missing_dependency`/`install` on catalog-only placeholders.
+ */
+export function isExtensionProviderMissing(item: {
+  origin?: string;
+  availability?: { state?: string; reason?: string };
+  module_lifecycle?: unknown;
+  effective?: {
+    provider_missing?: boolean;
+    reason_code?: string;
+    next_action?: string;
+  };
+}): boolean {
+  // Older Hubs stamped `provider_missing: true` even when a built-in extension module failed to load
+  // (`reason_code: "module_load_failed"`). Never hide or misclassify a real load failure as "not installed".
+  if (item.effective?.reason_code === "module_load_failed") return false;
+  const explicit = item.effective?.provider_missing;
+  if (typeof explicit === "boolean") return explicit;
+  return item.origin === "builtin_extension" &&
+    item.availability?.state === "unavailable" &&
+    item.availability?.reason === "runtime_error" &&
+    Boolean(item.module_lifecycle) &&
+    item.effective?.reason_code === "missing_dependency" &&
+    item.effective?.next_action === "install";
+}
+
 /** Decodes `GET /api/v1/assistant/capabilities` while enforcing exact manager ownership. */
 export function decodeCapabilitiesCatalog(raw: unknown, manager: string): DecodedCapabilityCatalog {
   const rec = asRecord(raw);
@@ -285,7 +313,13 @@ export function decodeCapabilityDetail(raw: unknown, manager: string, kind: stri
     });
   }
   const matches = (ref: DecodedCapabilityRef) => ref.kind === kind && ref.id === id;
-  if (!matches(item.ref) && !sections.some(({ ref }) => matches(ref))) {
+  // Rolling-upgrade / deep-link aliases (builtin_module:<id> or legacy connector/channel:<id>) can resolve
+  // server-side to a canonical extension item with no sections when catalog-only or stopped; validate the
+  // explicit module or contribution ownership on the returned item instead of relaxing scope verification.
+  const matchesModuleAlias = kind === "builtin_module" && item.module_lifecycle?.module_id === id;
+  const matchesContributionAlias = (kind === "connector" || kind === "channel") &&
+    Boolean(item.contributions?.some((c) => (c.point === kind || c.point === `${kind}s`) && c.names?.includes(id)));
+  if (!matches(item.ref) && !sections.some(({ ref }) => matches(ref)) && !matchesModuleAlias && !matchesContributionAlias) {
     throw new AssistantScopeUnverified();
   }
   return { item, sections };

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
 
@@ -17,7 +18,7 @@ type prStatusClaim struct {
 	TodoID              string
 	Status              stages.TodoPRStatus
 	Previous            *stages.TodoPRStatus
-	Held                *TaskReview
+	Held                *todobook.TaskReview
 	Submitted           stages.PrSubmittedReview
 	CurrentHeadReviewed *bool
 	Review              stages.PrActionableReview
@@ -35,7 +36,7 @@ func (c prStatusClaim) key() string {
 	return prStatusClaimPrefix + c.TodoID + "/" + namedClientID(c.Status.URL+"\n"+c.Status.CheckedAt.UTC().Format(time.RFC3339Nano))
 }
 
-func (s *Service) newPRStatusClaim(t Todo, status stages.TodoPRStatus, held *TaskReview) prStatusClaim {
+func (s *Service) newPRStatusClaim(t todobook.Todo, status stages.TodoPRStatus, held *todobook.TaskReview) prStatusClaim {
 	claim := prStatusClaim{
 		TodoID: t.ID, Status: status, Held: held, PreStage: t.Stage,
 		Submitted: status.SubmittedReview, CurrentHeadReviewed: status.CurrentHeadReviewed, Review: status.ActionableReview, Check: status.FailingCheck,

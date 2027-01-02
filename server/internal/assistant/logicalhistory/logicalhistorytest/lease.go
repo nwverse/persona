@@ -6,10 +6,11 @@ package logicalhistorytest
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
-	"github.com/nwverse/persona/server/internal/db"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // HeldLease is a live lease at epoch, as the store grants one, released when the test ends.

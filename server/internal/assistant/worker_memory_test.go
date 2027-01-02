@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -28,7 +29,7 @@ type workerMemoryEnv struct {
 	s    *Service
 	f    *fakeHub
 	e    *kb.Engine
-	todo Todo
+	todo todobook.Todo
 	log  string
 	cwd  string
 }
@@ -55,8 +56,8 @@ func newWorkerMemoryEnv(t *testing.T) *workerMemoryEnv {
 			t.Fatal(err)
 		}
 	}
-	todo := Todo{ID: "todo_worker", Title: "title-only", Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
+	todo := todobook.Todo{ID: "todo_worker", Title: "title-only", Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: "conv1"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/worker"}}}
 	putTodo(s, todo)
 	// The supervising conversation, outside the health space: its worker outcome goes to a project (todo_scope.go).
 	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "conv1", Title: "Persona", Assistant: true})
@@ -103,10 +104,8 @@ func (env *workerMemoryEnv) triageDone(t *testing.T) {
 
 func (env *workerMemoryEnv) setProject(t *testing.T, slug string) {
 	t.Helper()
-	env.s.todos.mu.Lock()
-	env.s.todos.todos[env.todo.ID].Project = slug
-	env.todo = copyTodoLocked(env.s.todos.todos[env.todo.ID])
-	env.s.todos.mu.Unlock()
+	bookEditRow(env.s, env.todo.ID, func(t *todobook.Todo) { t.Project = slug })
+	env.todo = todoNow(env.s, env.todo.ID)
 }
 
 func (env *workerMemoryEnv) record(t *testing.T) {
@@ -611,10 +610,7 @@ func TestWorkerMemoryDoneSkipsTurnAfterTodoCompletion(t *testing.T) {
 	env := newWorkerMemoryEnv(t)
 	env.setProject(t, "explicit")
 	completedAt := turnEnd.Add(-time.Hour)
-	env.s.todos.mu.Lock()
-	env.s.todos.todos[env.todo.ID].DoneAt = &completedAt
-	delete(env.s.todos.activeBySession, [2]string{"box", "s1"})
-	env.s.todos.mu.Unlock()
+	bookEditRow(env.s, env.todo.ID, func(t *todobook.Todo) { t.DoneAt = &completedAt })
 	items := []proto.Item{
 		{ID: "later-prompt", Seq: 20, Kind: proto.KindText, Role: "user", Text: "Unrelated later turn"},
 		{ID: "later-answer", Seq: 21, Kind: proto.KindText, Role: "assistant", Text: "Unrelated later outcome"},
@@ -711,12 +707,9 @@ func TestWorkerMemoryDoneSkipsReleasedAgent(t *testing.T) {
 	env := newWorkerMemoryEnv(t)
 	env.setProject(t, "explicit")
 	now := time.Now()
-	env.s.todos.mu.Lock()
-	todo := env.s.todos.todos[env.todo.ID]
-	todo.DoneAt = &now
-	todo.Agents[0].ReleasedAt = &now
-	delete(env.s.todos.activeBySession, [2]string{"box", "s1"})
-	env.s.todos.mu.Unlock()
+	bookEditRow(env.s, env.todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
+	bookReleaseFirstAgent(env.s, env.todo.ID)
+	bookDeleteActiveSession(env.s, "box", "s1")
 	items := []proto.Item{
 		{Seq: 10, Kind: proto.KindText, Role: "user", Text: "First turn"},
 		{Seq: 11, Kind: proto.KindText, Role: "assistant", Text: "Stale outcome"},
@@ -853,9 +846,7 @@ func TestWorkerMemoryReportWritesAfterFinalAnswerWithoutWorkDone(t *testing.T) {
 func TestWorkerMemoryRuntimeDoneReadsTranscriptAndUsesReportText(t *testing.T) {
 	env := newWorkerMemoryEnv(t)
 	env.setProject(t, "explicit")
-	env.s.todos.mu.Lock()
-	env.s.todos.todos[env.todo.ID].Phase = assistantwire.TaskPhaseDone
-	env.s.todos.mu.Unlock()
+	bookEditRow(env.s, env.todo.ID, func(t *todobook.Todo) { t.Phase = assistantwire.TaskPhaseDone })
 
 	multilineReport := "Fixed the retry loop.\nVerified with targeted unit tests."
 	rawReport, _ := json.Marshal(map[string]any{
@@ -916,7 +907,7 @@ func TestWorkerMemoryRuntimeDoneReadsTranscriptAndUsesReportText(t *testing.T) {
 
 	// Verify taskRuntimeWork uses assistant-agents_triage.done across all supported locales.
 	for _, lang := range i18n.Langs {
-		got := taskRuntimeWork(Todo{Phase: assistantwire.TaskPhaseDone}, lang)
+		got := taskRuntimeWork(todobook.Todo{Phase: assistantwire.TaskPhaseDone}, lang)
 		want := i18n.T(lang, "assistant-agents_triage.done")
 		if got.Line != want || strings.Contains(got.Line, "assistant-agents_work.done") {
 			t.Errorf("taskRuntimeWork(done, %q).Line = %q, want %q", lang, got.Line, want)
@@ -926,9 +917,7 @@ func TestWorkerMemoryRuntimeDoneReadsTranscriptAndUsesReportText(t *testing.T) {
 	// Long report text is normalized to one line and clipped to 200 runes as the conclusion fallback.
 	envLong := newWorkerMemoryEnv(t)
 	envLong.setProject(t, "explicit")
-	envLong.s.todos.mu.Lock()
-	envLong.s.todos.todos[envLong.todo.ID].Phase = assistantwire.TaskPhaseDone
-	envLong.s.todos.mu.Unlock()
+	bookEditRow(envLong.s, envLong.todo.ID, func(t *todobook.Todo) { t.Phase = assistantwire.TaskPhaseDone })
 	longText := "Header line\n" + strings.Repeat("x", 240)
 	longRaw, _ := json.Marshal(map[string]any{"kind": "done", "text": longText})
 	envLong.f.setItems(
@@ -977,9 +966,7 @@ func TestWorkerMemoryRuntimeDoneSkipsWhenNewTurnStarted(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			env := newWorkerMemoryEnv(t)
 			env.setProject(t, "explicit")
-			env.s.todos.mu.Lock()
-			env.s.todos.todos[env.todo.ID].Phase = assistantwire.TaskPhaseDone
-			env.s.todos.mu.Unlock()
+			bookEditRow(env.s, env.todo.ID, func(t *todobook.Todo) { t.Phase = assistantwire.TaskPhaseDone })
 
 			session := stopped("s1", "All checks pass.")
 			session.Cwd = "/code/worker"

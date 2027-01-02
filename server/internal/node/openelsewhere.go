@@ -19,7 +19,6 @@ import (
 // session open; the machine's engine (herdr) is not running or not installed.
 const (
 	openElsewhere = "open_elsewhere"
-	engineMissing = "engine_missing"
 )
 
 // claudeOpenElsewhere is the running claude that has session id open, outside any pane Persona drives (callers ask

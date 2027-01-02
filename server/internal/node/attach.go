@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -172,10 +173,10 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	// Process-long Resident kernel (issue-33387 Wave6-1): the node-free L1 aggregate owns the execution
 	// directory and the injectable generic slots. It is shared by every Node generation.
 	kernel := resident.New(filepath.Join(config.DataDir, "run", "perm-occurrences.json"))
-	defer kernel.HandoverHold().Close()
+	defer kernel.Close()
 	share := newResidentShare()
 	carry := &connectionCarry{
-		bg:         &transcriptindex.Carry[quickMeta, *bgScan]{},
+		bg:         &transcriptindex.Carry[metadata.Meta, *metadata.Scan]{},
 		finished:   &finishedCarry{},
 		ownerLines: ownerlines.New(config.DataDir, logf),
 		readonly:   readonlyreport.OpenShared(filepath.Join(config.DataDir, "run", "readonly-report-grants.json"), logf),

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"io"
 	"maps"
 	"net/http"
@@ -14,6 +13,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -28,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -40,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskfiles"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -101,9 +105,9 @@ type PlanTask struct {
 	schedulerForceAudited bool
 	startPlanCreatedAt    time.Time
 	startAllowOverlap     bool
-	stopped               taskapp.AgentLinks // kept through queueing and retries, never supplied by a plan editor
-	handedOver            func(Todo) bool    // of its Agent's link (todoAgentLinkMode): only for a to-do the owner hands on by hand (#39784)
-	noRecommendation      bool               // a resumed session cannot move to another computer
+	stopped               taskapp.AgentLinks       // kept through queueing and retries, never supplied by a plan editor
+	handedOver            func(todobook.Todo) bool // of its Agent's link (todoAgentLinkMode): only for a to-do the owner hands on by hand (#39784)
+	noRecommendation      bool                     // a resumed session cannot move to another computer
 	// prepareSpaceFirst marks an ordinary Space task bound to another computer before its managed workspace is made.
 	prepareSpaceFirst bool
 	shareDelegation   *devicewire.ShareDelegationRequest
@@ -182,6 +186,7 @@ type PlanTask struct {
 	// StartPermission is the effective mode of the last started assignment, not a caller choice. It lets task_spawn
 	// recover that mode when an older node omits the live parent permission.
 	StartPermission string `json:"start_permission,omitempty"`
+	PlanOnly        bool   `json:"plan_only,omitempty"` // reading for an untrusted source: in plan until the owner's Start; only the hub sets it
 	// CallerPermission is the permission the caller actually named: empty when it named none, before the card or a
 	// start settles Permission. Nil is an opaque legacy row whose Permission is retained rather than guessing its source.
 	// The hub owns this pointer; tool input cannot set it directly.
@@ -229,14 +234,10 @@ type PlanTask struct {
 	TerminalTarget     taskTerminalTarget `json:"terminal_target,omitzero"`
 	TerminalCleanup    string             `json:"terminal_cleanup,omitempty"`
 	TerminalAuthorized bool               `json:"terminal_authorized,omitempty"`
-	// Schedule and ScheduleTitle: the scheduled task whose own round planned this (#8045), so its card can offer to let
-	// that schedule start this kind by itself. The hub's: set from the round the hub started, never from a tool call
-	// or an edit.
+	// Schedule and ScheduleTitle: the scheduled task whose own round planned this. The hub sets them from the live
+	// round, never from a tool call or an edit.
 	Schedule      string `json:"schedule,omitempty"`
 	ScheduleTitle string `json:"schedule_title,omitempty"`
-	// ScheduleBasis: the schedule's prompt and target when its round planned this (Task.grantBasis): a grant on Start
-	// applies only while they are the same.
-	ScheduleBasis string `json:"schedule_basis,omitempty"`
 	// Reroute is set once a flexible task has been moved to another machine; nil while it runs where it was asked.
 	// Repeated moves keep the original FromMachine and refresh ToMachine and Reason (#2271).
 	Reroute       *PlanReroute                     `json:"reroute,omitempty"`
@@ -379,9 +380,6 @@ type PlanTask struct {
 	// repoOf: the machine NUL folder Repo was resolved for, so that admission resolves again only when the folder
 	// that runs is another one.
 	repoOf string
-	// grantSchedule: the owner ticked "let this scheduled task start these" on Start; the kind is added to that
-	// schedule's StartGrant once admission fixed the folder that runs, as rememberKind is (schedule_grant.go).
-	grantSchedule string
 	// rememberKind: the owner ticked "start these directly" on Start; the kind is remembered once the task's
 	// workspace is admitted, from the repository that actually runs (startTaskAgent).
 	rememberKind bool
@@ -521,6 +519,8 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 }
 
 type tasksState struct {
+	bookInit      sync.Mutex                    // serializes lazy first construction of the shared to-do book
+	titling       sync.WaitGroup                // the model naming tasks' to-dos (todo_titles.go)
 	stageBook     atomic.Pointer[stages.Book]   // how far the tasks' work went (reports.go stages)
 	reportQueue   atomic.Pointer[reports.Queue] // their changes waiting for the bot's next card (reports.go reports)
 	deliveryGates deliveryverify.GateCache
@@ -536,10 +536,11 @@ type tasksState struct {
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
 	recoverBefore time.Time
 	// completionMu serializes a resumed turn with committing an earlier judgment.
-	completionMu   sync.Mutex
-	planApprovalMu sync.Mutex // serialize pending-plan snapshots without nesting fleet and todo locks
-	planBook       records.Plans
-	memory         feed.Memory
+	completionMu        sync.Mutex
+	planBook            records.Plans
+	confirmedPlacements placementrank.ConfirmedCache
+	taskFileRecords     taskfiles.Book
+	memory              feed.Memory
 	// working: when one of a task's agents last started a turn; receipted: when its last receipt went out. A
 	// receipt is due when the task settles after working since the last one.
 	working      map[string]time.Time
@@ -642,7 +643,7 @@ func (p *TaskPlan) storedRow() db.TaskPlanRow {
 func (s *Service) savePlan(ctx context.Context, p *TaskPlan) error {
 	for i := range p.Tasks {
 		t := p.Tasks[i]
-		s.todos.confirmedPlacements.InvalidateIfPending(t.TodoID, t.Placement != nil && t.Placement.isPending())
+		s.tasks.confirmedPlacements.InvalidateIfPending(t.TodoID, t.Placement != nil && t.Placement.isPending())
 	}
 	if err := s.tasks.planBook.Create(ctx, s.store(), p.storedRow()); err != nil {
 		return err
@@ -805,7 +806,7 @@ func (e *planTaskPatch) apply(task *PlanTask) error {
 	if err := e.change(task); err != nil {
 		return err
 	}
-	e.s.todos.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
+	e.s.tasks.confirmedPlacements.InvalidateIfPending(task.TodoID, task.Placement != nil && task.Placement.isPending())
 	return nil
 }
 
@@ -1037,9 +1038,9 @@ func (s *Service) pureReadOnlyRolePipeline(ctx context.Context, t PlanTask) bool
 	return err == nil && rolepipeline.PureReadOnly(p)
 }
 
-// planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A scheduled
-// round's grant is read only if a task needs it (schedule_grant.go).
-func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, granted func() func(PlanTask) bool) []string {
+// planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A verified
+// owner schedule round is trusted only when its fingerprint matches and the whole conversation is external-content-free (schedule_rounds.go).
+func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, scheduleCover func() func(PlanTask) bool) []string {
 	trusted := s.trustCover(ctx)
 	requested := s.startRequestedTasks(ctx)
 	reasons := make([]string, len(tasks))
@@ -1055,14 +1056,14 @@ func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, gr
 		case trustedTask(trusted, t):
 			reasons[i] = "trusted directory or repository"
 		default:
-			if cover == nil && granted != nil {
-				cover = granted()
-				granted = nil
+			if cover == nil && scheduleCover != nil {
+				cover = scheduleCover()
+				scheduleCover = nil
 			}
 			if cover == nil || !cover(t) {
 				return nil
 			}
-			reasons[i] = "allowed by the user's schedule grant"
+			reasons[i] = "trusted owner schedule round"
 		}
 	}
 	return reasons
@@ -1524,7 +1525,7 @@ func (h workflowBudgetHost) MainConversation(ctx context.Context) string {
 }
 func (h workflowBudgetHost) ModelPrice(m string) *proto.ModelPrice { return h.s.models().ModelPrice(m) }
 func (h workflowBudgetHost) TodoLookup(id string) (string, string, bool, bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	return t.PartOf, t.Origin, len(t.Agents) > 0, ok
 }
 func (h workflowBudgetHost) TaskOf(ctx context.Context, m, sid string) (string, string, bool) {
@@ -1570,7 +1571,7 @@ func budgetCtrl(s *Service) *workflowbudget.Controller {
 	if c := s.tasks.budget.Load(); c != nil {
 		return c
 	}
-	st, _ := s.store().(workflowbudget.Store)
+	st := workflowbudget.ResolveStore(s.store())
 	dst, _ := s.store().(workflowbudget.DigestStore)
 	c := workflowbudget.NewController(st, workflowbudget.WithDigest(dst, time.Hour))
 	if s.tasks.budget.CompareAndSwap(nil, c) {
@@ -1597,7 +1598,7 @@ func parkBudgetPausedTask(s *Service, ctx context.Context, planID, conv string, 
 }
 
 func wakeBudgetPausedTask(s *Service, ctx context.Context, p *TaskPlan, i int, pt PlanTask, force bool) {
-	todo, ok := s.todoNow(pt.TodoID)
+	todo, ok := s.book().Now(pt.TodoID)
 	if !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || (pt.RequestGate != "" && todo.ReopenedAt != nil && todo.ReopenedAt.After(pt.Queue.QueuedAt)) {
 		_ = s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) { t.Queue = nil })
 		return
@@ -1639,7 +1640,7 @@ func stopLossCtrl(s *Service) *stoploss.Controller {
 
 func stopLossTarget(s *Service, ctx context.Context, todoID, directionID, machine, launcher, model, session string) stoploss.Target {
 	rootID, dir := taskapp.ResolveStopLossRootTodo(todoID, func(id string) (string, string, bool) {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if !ok {
 			return "", "", false
 		}

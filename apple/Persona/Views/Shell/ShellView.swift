@@ -26,6 +26,39 @@ struct ShellView: View {
     /// Settings › Appearance › Sidebar (#24480): the Tab Bar layout lays the places along the foot. Nothing picked is
     /// the Tab Bar at this width (`NavigationLayout.effective`).
     @StoredValue(NavigationLayout.key) private var navigation = ""
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
+    #endif
+    /// Whether iPhone Duo's folded cover screen is in Compact Floating Capsules mode (`chat.compactFloatingChrome`):
+    /// disables the legacy horizontal `ShellPager` swipe and floating `ShellMovingBar` vertical rail so left-swipes
+    /// never reveal a semi-transparent Agents preview or pop out the classic side rail.
+    nonisolated static func usesFoldedMinimalChrome(
+        compactFloatingChrome: Bool,
+        isPhone: Bool,
+        isCompactWidth: Bool,
+        railEdge: HorizontalEdge?
+    ) -> Bool {
+        CompactFloatingFoldedRailLayout.isActive(
+            preferenceEnabled: compactFloatingChrome,
+            isPhone: isPhone,
+            isCompactWidth: isCompactWidth,
+            railEdge: railEdge
+        )
+    }
+
+    private var foldedMinimal: Bool {
+        #if os(iOS)
+        Self.usesFoldedMinimalChrome(
+            compactFloatingChrome: compactFloatingChrome,
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            isCompactWidth: horizontalSizeClass == .compact,
+            railEdge: railEdge
+        )
+        #else
+        false
+        #endif
+    }
     /// Bottom-tab Conversation-first navigation (`PhoneChatTabs` + history-only drawer): never enabled where the
     /// system puts its bars down the side (`railEdge != nil`, iPhone Duo's folded cover screen and landscape shell,
     /// #4231 / #52107 / #52170). Assistant reading layout (`ChatLayout.reading`) is decoupled via `model.usesPhoneChats`.
@@ -57,7 +90,7 @@ struct ShellView: View {
         #endif
         @Bindable var model = model
         AssistantDrawerLayout(drawer: shell.drawer, enabled: shell.atRoot && !shell.phoneEditorOpen && !shell.messageLiftRaised,
-                              backdrop: Theme.Shell.drawer, pager: tabBar ? nil : shell.pager, edgeOpens: tabBar,
+                              backdrop: Theme.Shell.drawer, pager: (tabBar || foldedMinimal) ? nil : shell.pager, edgeOpens: tabBar,
                               history: phoneChats, codexRailEdge: railEdge, sidebar: { sidebar }, page: content, codexRail: {
                                   #if os(iOS)
                                   DuoFoldedCodexRail(
@@ -81,6 +114,7 @@ struct ShellView: View {
                               })
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
+            .readsSideBarTop(edge: railEdge)
             .readsVerticalBarEdge($railEdge)
             .sheet(isPresented: $model.shellSettings, onDismiss: { model.consumePendingLinkSheet() }) {
                 // The sheet outlives RootView's rebuild for a new look: it takes the look as its identity too, or Appearance's
@@ -93,6 +127,10 @@ struct ShellView: View {
                 shell.setPageCount(enabled ? 3 : 2)
             }
             .onChange(of: tabBar, initial: true) { _, on in shell.tabBar = on }
+            .onChange(of: foldedMinimal, initial: true) { _, on in
+                shell.foldedMinimalChrome = on
+                if on { shell.pager.slide(to: shell.slot(for: shell.page), animated: false) }
+            }
             .onChange(of: shell.phoneEditorOpen ? model.assistantCurrent : nil) { old, new in
                 // Targeted opens can replace the chat in place without the old footer disappearing,
                 // including on folded iPhone Duo (`railEdge != nil`) where compact reading uses the inline editor.
@@ -174,7 +212,7 @@ struct ShellView: View {
             ZStack {
                 if shell.assistantBuilt {
                     AssistantView()
-                        .environment(\.inHorizontalShellPager, !phoneChats)
+                        .environment(\.inHorizontalShellPager, !phoneChats && !foldedMinimal)
                         .modifier(ShellPageSlide(shell: shell, index: 0))
                 }
                 if shell.agentsBuilt {
@@ -191,7 +229,7 @@ struct ShellView: View {
             .frame(width: g.size.width, height: g.size.height, alignment: .top)
             // More from the drawer, over the strip, which keeps its own state and comes back as it was.
             .overlay { if shell.moreShown { MoreTab().transition(.opacity) } }
-            .overlay(alignment: .top) { if !phoneChats && !shell.moreShown { ShellMovingBar(pager: shell.pager) } }
+            .overlay(alignment: .top) { if !phoneChats && !shell.moreShown && !foldedMinimal { ShellMovingBar(pager: shell.pager) } }
             #if DEBUG
             .overlay(alignment: .bottomTrailing) { ShellPagerProbe(shell: shell, height: g.size.height) }
             #endif

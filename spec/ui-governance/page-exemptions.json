@@ -64,6 +64,16 @@
       "client": "apple",
       "path": "apple/Persona/Views/Assistant/ParkWatchAutoApprove.swift",
       "rationale": "Standalone secondary Command Watches approval settings section mounted inside AgentFollowUp. Not a registered slot host and carries no protected shell or conversation symbol."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Persona/Features/TasksKernel/DirectionOKRView.swift",
+      "rationale": "Standalone task-workspace direction OKR board and observation card bodies, mounted only inside the governed DirectionPage and TaskWorkspaceBoardView (matching web/src/modules/task-workspace/ and android/module/task-workspace/). Its controls are local (refresh/retry, KR expansion, load more, opening linked tasks, choosing a direction in the overview); the file carries no protected shell, sidebar or first-level navigation symbol, no SHARED_SYMBOLS, and slots.json registers no host in it."
+    },
+    {
+      "client": "apple",
+      "path": "apple/Packages/TasksKernel/Sources/TaskWorkspace/TaskWorkspaceOKRWire.swift",
+      "rationale": "Pure data and Decodable Wire models for the TasksKernel task-workspace OKR contract; it defines no SwiftUI view, shell or navigation surface, carries no SHARED_SYMBOLS, and slots.json registers no host in it. Audited separately so the upcoming retirement of the legacy OKR display DSL and its two ExtensionVisibility.shows projections does not trip native-host visibility findings on this data-only file."
     }
   ],
   "page_roots": [

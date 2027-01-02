@@ -525,6 +525,28 @@ fn byte_matrix(mut visit: impl FnMut(&[u8], FileType)) {
             }
         }
     }
+    // The ASCII fast path cannot reset the packet origin, skip a NUL, or
+    // start validating in the middle of a code point across a block boundary.
+    for n in 60..=132 {
+        let prefix = vec![b'x'; n];
+        for (suffix, expected) in [
+            ("🦀".as_bytes(), TypeScript),
+            (&[0xf0, 0x90, 0x80], TypeScript),
+            (&[0xed, 0xa0], Unknown),
+            (&[0x80], Unknown),
+            (&[0], Unknown),
+        ] {
+            visit(&[prefix.as_slice(), suffix].concat(), expected);
+        }
+        for (offset, width) in [(0, 188), (4, 192)] {
+            let mut packet = vec![b'x'; 577];
+            packet[n] = 0;
+            for byte in packet[offset..].iter_mut().step_by(width) {
+                *byte = 0x47;
+            }
+            visit(&packet, TransportStream);
+        }
+    }
     visit(&[b'G'; 600], TypeScript);
     visit(&[0xf0, 0x9f, 0x98, b' '], Unknown);
     for n in 0..=SCRIPT_OR_STREAM_PROBE {
@@ -551,7 +573,7 @@ fn every_byte_pair_truncated_rune_and_packet_start() {
         n += 1;
         assert_eq!(script_or_stream(head), expected, "{head:x?}");
     });
-    assert_eq!(n, 68_411);
+    assert_eq!(n, 68_411 + 73 * 7);
     assert_eq!(file_types::project_json(&[0]).unwrap(), "\"\"");
     assert!(file_types::project_json(&vec![0; 65536]).is_ok());
     assert!(file_types::project_json(&vec![0; 65537]).is_err());

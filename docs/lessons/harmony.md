@@ -1,5 +1,38 @@
 # HarmonyOS client lessons
 
+## An equal projection can still belong to a different view (#53045)
+
+A graph layout contains endpoint pairs, not the edge labels or actions on this render. Validate all seven
+fields against the cold result, rebuild maps in reading order and take edge objects from the current view.
+For an export, keep the sheet header and require an exact round trip through both separator conventions.
+For older-hub due groups, key by the caller's next local midnight, not a fixed day length. A validated
+`null` wait means stop, while a missing result still needs the local reader.
+
+## A retained counts view is not a decoded view (#52981)
+
+The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons
+and omits fields it cannot display. Check the byte limit before cache lookup and admit only an exact match for
+the decoded object. For badges, an absent manager or metric invalidates the scoped sum, even if other managers
+have values. Never substitute a partial total or use an epoch and revision alone as the cache key.
+
+## A text prefix is not a text file (#52927)
+
+The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it
+examined, never the remaining bytes. Copy just that prefix from the supplied view before task transfer;
+a subarray still shares the caller's buffer. Test a changed suffix after an identical cached prefix.
+
+## Pass the original instant and both calendar days (#52883)
+
+At 44,500 ms the client rounds to 45 seconds before selecting the form. The native reader still selects
+`just_now`. Never round the request to force agreement. Key by both exact instants and both host-resolved
+days, and admit only a response that matches the complete local form, including the year flag.
+
+## A file icon cannot choose a preview (#52757)
+
+The shared `sheet` kind includes both CSV and spreadsheets. MIME can even select a notebook for a CSV name.
+Check the entire kind/color pair against the local preview choice before reuse. Key the slot by name, MIME
+and text flag even though only the name goes to the worker. Leave text, binary and edit permissions local.
+
 ## Check the cold fold before reusing native line counts (#52366)
 
 For two changed lines separated by an unchanged line, the local edit estimate can count three replacements

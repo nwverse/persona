@@ -451,7 +451,7 @@ would make the extension uninstallable on older hubs, while files they do not re
   marketplace catalog items (name, description and tags from the index entry's `l10n`, see "Extension marketplace"; the search also matches every translation's name,
   description and tags) and install / upgrade previews (the name and description of the preview's `manifest`). What gets approved and installed, the
   permission digest and the official-provenance check do not change with the language. `ui.<contribution id>` (#8712) translates a page's
-  title (and the extension's name beside it) in `GET /api/v1/extensions/-/ui` and the details' `ui`, and `groups.<group id>` a `nav_page`'s sidebar group's title (#9071); `schedules.<job id>` (#13402) translates a scheduled job's title in the install/upgrade preview's "Runs on a schedule" line and in the extension's Automatic runs section (at most 80 characters); `notification_categories.<category id>` (#13402) translates an alert category's title in the install preview's "Sends these kinds of alerts" line and in the later Extension alerts list (at most 40 characters). Other contribution titles (navigation
+  title (and the extension's name beside it) in `GET /api/v1/extensions/-/ui` and the details' `ui`, and `groups.<group id>` a `nav_page`'s sidebar group's title (#9071); `schedules.<job id>` (#13402) translates a scheduled job's title in the install/upgrade preview's "Runs on a schedule" line and in the extension's Automatic runs section (at most 80 characters); `notification_categories.<category id>` (#13402) translates an alert category's title in the install preview's "Sends these kinds of alerts" line and in the later Extension alerts list (at most 40 characters); `cloud_hosts.<contribution id>` translates a cloud provider's `name` and, under `custom_actions.<action id>`, an action's `title` and `confirm` (never adds one). Other contribution titles (navigation
   entries' badges, shortcuts, themes) have one language for now. A built-in extension written in English carries its translations itself
   (`Registry.AddBuiltinTranslated`: computer, browser and iPhone control).
 - **Checks**: a file is at most 64 KB, `name` 1–40 characters, `tags` at most 16 entries of 1–24 non-blank characters each, any other string at most 2000. A file that does not check out (not JSON, a
@@ -656,6 +656,10 @@ elsewhere. Its lifetime is one `browser.run` call: it covers navigations that sc
 runs, not page timers or redirects scheduled after the call returns. A popup can begin loading before
 `waitForEvent("popup")` returns it, so popups are outside this slice's site boundary; extensions should navigate with
 `task.newPage()` and `page.goto()` instead.
+
+A new task space's first tab may open on the browser's own new tab page. While it has been nowhere else, the node empties
+it to `about:blank` before the script runs. Every other address outside the declared sites is refused, internal browser
+pages included.
 
 **Compatibility:** a `browser.run` grant with no `permissions.browser.sites` keeps today's all-site behavior for one
 compatibility release. Its install and extension pages show a visible warning that the access is not limited to

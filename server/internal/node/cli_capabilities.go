@@ -48,7 +48,7 @@ func (n *Node) addContextInventory(s *proto.Session, p *listRound) {
 	if p == nil {
 		p = newListRound()
 	}
-	p.inventory.Add(s, n.home, profile, tools, p.files().stat)
+	p.inventory.Add(s, n.home, profile, tools, p.files().Stat)
 }
 
 func (n *Node) sessionContextDetail(ctx context.Context, id string) (any, error) {

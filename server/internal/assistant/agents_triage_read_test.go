@@ -110,9 +110,7 @@ func TestTriageIdleRetryKeepsModelFailureAfterTodoReadError(t *testing.T) {
 	f.setSessions("box", c)
 	// The to-dos cannot be read during the retry: the attempt exits without saving a result.
 	st.failTodo.Store(true)
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetColdBookForTest(s)
 	s.work.mu.Lock()
 	tried.at = time.Now().Add(-workRetryTriage - time.Second)
 	s.work.tried[key] = tried

@@ -8,9 +8,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -78,9 +78,11 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, r ledger.Ref) (*ledger
 const ownerPromiseClassifications = "inbox.owner_promise_classifications"
 
 type promiseObservationStore interface {
-	HasSentAsUserMessage(context.Context, string, time.Time) (bool, error)
 	Setting(context.Context, string, any) (bool, error)
 	PutSetting(context.Context, string, any) error
+}
+type promiseSentMessageStore interface {
+	HasSentAsUserMessage(context.Context, string, time.Time) (bool, error)
 }
 
 type promiseClassification struct {
@@ -101,6 +103,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 
 	out := make([]connector.InboxThing, 0, len(src.Things))
 	st, _ := s.store().(promiseObservationStore)
+	sentSt, _ := sentstore.Resolve[promiseSentMessageStore](s.store())
 	cfg, cfgErr := s.inboxConfigFresh(ctx)
 	now := time.Now()
 	todosReady := s.ensureTodosLoaded(ctx) == nil
@@ -121,7 +124,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 			out = append(out, t)
 			continue
 		}
-		if cfgErr != nil || st == nil || !todosReady || t.At.IsZero() || now.Before(t.At.Add(15*time.Minute)) ||
+		if cfgErr != nil || st == nil || sentSt == nil || !todosReady || t.At.IsZero() || now.Before(t.At.Add(15*time.Minute)) ||
 			now.Sub(t.At) > 2*time.Hour || source.ThingItem(src.ID, t).VisibilityMatches(cfg.Visibility) {
 			continue
 		}
@@ -139,7 +142,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 		if s.inbox.sources.Recorded(id) {
 			continue
 		}
-		echo, err := st.HasSentAsUserMessage(ctx, t.Last, t.At.Add(-5*time.Minute))
+		echo, err := sentSt.HasSentAsUserMessage(ctx, t.Last, t.At.Add(-5*time.Minute))
 		if err != nil || echo {
 			continue
 		}
@@ -219,11 +222,5 @@ func (s *Service) ownerPromiseCovered(requestItems map[string]bool, p *connector
 		return false
 	}
 	requestID := string(p.RequestID)
-	return s.todos.promiseCovered(requestID, requestItems, message, itemID, string(p.ChatID))
-}
-
-func (b *todoBook) promiseCovered(requestID string, requestItems map[string]bool, message, itemID, chatID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PromiseCovered(b.todos, requestID, requestItems, message, itemID, chatID)
+	return s.book().PromiseCovered(requestID, requestItems, message, itemID, string(p.ChatID))
 }

@@ -11,6 +11,17 @@ nonisolated extension Theme {
         static let foldCharacters = 240
     }
 
+    /// Inline pinned action icons under a chat message (`MessagePinnedActions`, `PinnedReactionPicker`, #53047):
+    /// restrained metadata-scale icons paired with a full `Theme.Size.tapTarget` hit area.
+    enum MessageActionIcon {
+        /// Symbol font level matching message metadata lines (`Theme.Font.caption`, 13 pt `.footnote` at default size).
+        static let font = Theme.Font.caption
+        /// Compact SF Symbol scale so action icons stay quieter than message body copy while scaling with Dynamic Type.
+        static let scale: Image.Scale = .small
+        /// Minimum square touch target for each action button (`Theme.Size.tapTarget`, 44 pt).
+        static let tapTarget = Theme.Size.tapTarget
+    }
+
     /// Every message of the new layout sits in a box: the user's pale blue, Persona's and its agents' pale gray. Their
     /// words stay the primary text color in both modes (dark: deep boxes under light words), well past 4.5:1.
     enum ChatBox {

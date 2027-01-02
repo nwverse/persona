@@ -28,11 +28,11 @@ func TestZeroCriteriaGoalProductObservationsSurviveRestart(t *testing.T) {
 			if kind == "pr" {
 				artifact = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/99", HeadOid: "checked"}
 			}
-			_, _, err = s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+			_, _, err = s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 				v.Supervisor = "conv1"
 				v.State = todobook.ReviewUserCheck
 				v.DoneWhen = []string{}
-				v.Reviews = []TaskReview{{At: time.Now().UTC().Add(-time.Minute), Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}
+				v.Reviews = []todobook.TaskReview{{At: time.Now().UTC().Add(-time.Minute), Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}
 				return true
 			})
 			if err != nil {

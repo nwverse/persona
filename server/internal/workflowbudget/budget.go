@@ -19,9 +19,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/breakerreg"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 const (
@@ -443,13 +443,25 @@ func (d *Digest) FlushDue(ctx context.Context, now time.Time) ([]DigestEntry, bo
 }
 
 type Store interface {
-	ReserveWorkflowBudget(ctx context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error)
-	RecordWorkflowUsage(ctx context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error)
-	ReconcileWorkflowSessionUsage(ctx context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error)
+	ReserveWorkflowBudget(ctx context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error)
+	RecordWorkflowUsage(ctx context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error)
+	ReconcileWorkflowSessionUsage(ctx context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error)
 	ReleaseWorkflowReservation(ctx context.Context, workflowID assistantwire.WorkflowID, tokens int64) (assistantwire.WorkflowBudgetSnapshot, bool, error)
 	LoadWorkflowBudget(ctx context.Context, workflowID assistantwire.WorkflowID) (assistantwire.WorkflowBudgetSnapshot, bool, error)
 	ListWorkflowBudgets(ctx context.Context, stateFilter assistantwire.BudgetState, limit int) ([]assistantwire.WorkflowBudgetSnapshot, error)
 	ResumeWorkflowBudget(ctx context.Context, workflowID assistantwire.WorkflowID, req assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error)
+}
+
+// ResolveStore returns raw as a Store directly when it implements Store, or adapts a
+// *db.DB / db.SQLHandle / provider via budgetstore.StoreOf. Returns nil otherwise.
+func ResolveStore(raw any) Store {
+	if st, ok := raw.(Store); ok {
+		return st
+	}
+	if bs := budgetstore.StoreOf(raw); bs != nil {
+		return bs
+	}
+	return nil
 }
 
 type Option func(*Controller)
@@ -688,11 +700,11 @@ func LoadPolicy(ctx context.Context, st DigestStore, c *Controller) error {
 	return c.SetPolicy(saved)
 }
 
-func (c *Controller) dbScope(sc Scope, mode Mode, defaults Limits) db.WorkflowBudgetScope {
+func (c *Controller) dbScope(sc Scope, mode Mode, defaults Limits) budgetstore.WorkflowBudgetScope {
 	eff := defaults.Narrow(sc.rootLimits)
 	pol := eff.policy
 	pol.Mode = assistantwire.BudgetMode(mode.String())
-	return db.WorkflowBudgetScope{WorkflowID: sc.workflow, LineageID: sc.lineage, RootTodoID: sc.rootTodo, OriginConversation: sc.originConv, ScopeKind: assistantwire.BudgetScopeKind(sc.scopeKind.String()), Policy: pol, DeadlineAt: eff.deadline}
+	return budgetstore.WorkflowBudgetScope{WorkflowID: sc.workflow, LineageID: sc.lineage, RootTodoID: sc.rootTodo, OriginConversation: sc.originConv, ScopeKind: assistantwire.BudgetScopeKind(sc.scopeKind.String()), Policy: pol, DeadlineAt: eff.deadline}
 }
 
 func (c *Controller) recordClearedRevLocked(wf assistantwire.WorkflowID, rev int64) {
@@ -836,7 +848,7 @@ func (c *Controller) recordShadowBreachLocked(key shadowWarnKey, revision int64,
 	return true, evicted
 }
 
-func (c *Controller) afterMutation(mode Mode, res db.WorkflowBudgetResult, checked []Dimension) {
+func (c *Controller) afterMutation(mode Mode, res budgetstore.WorkflowBudgetResult, checked []Dimension) {
 	s, dim := res.Snapshot, ParseDimension(string(res.BreachedDimension))
 	if s.WorkflowID != "" {
 		var now time.Time
@@ -898,7 +910,7 @@ func (c *Controller) Reserve(ctx context.Context, req ReservationRequest) (Reser
 	if mode == ModeOff {
 		return ReservationResult{allowed: true}, nil
 	}
-	res, err := c.store.ReserveWorkflowBudget(ctx, db.WorkflowBudgetReserveParams{
+	res, err := c.store.ReserveWorkflowBudget(ctx, budgetstore.WorkflowBudgetReserveParams{
 		Scope: c.dbScope(req.scope, mode, defaults), Override: req.scope.overrideLimits.policy, OverrideDeadline: req.scope.overrideLimits.deadline,
 		HasOverride: req.scope.hasOverride, ReserveTokens: req.reserveTokens, AddAttempts: req.addAttempts, Depth: req.scope.depth, AddChildren: req.addChildren,
 	})
@@ -915,15 +927,15 @@ func (c *Controller) Reserve(ctx context.Context, req ReservationRequest) (Reser
 }
 
 func (c *Controller) RecordSessionUsage(ctx context.Context, sc Scope, m wireids.MachineID, s wireids.SessionID, d UsageDelta, inc bool) (Snapshot, error) {
-	return c.recordUsage(ctx, sc, "node_session", m, s, d, inc)
+	return c.recordUsage(ctx, sc, budgetstore.WorkflowUsageSourceNodeSession, m, s, d, inc)
 }
 func (c *Controller) ReconcileTranscriptUsage(ctx context.Context, sc Scope, m wireids.MachineID, s wireids.SessionID, d UsageDelta) (Snapshot, error) {
-	return c.recordUsage(ctx, sc, "transcript_session", m, s, d, true)
+	return c.recordUsage(ctx, sc, budgetstore.WorkflowUsageSourceTranscriptSession, m, s, d, true)
 }
 func (c *Controller) RecordModelUsage(ctx context.Context, sc Scope, d UsageDelta) (Snapshot, error) {
-	return c.recordUsage(ctx, sc, "", "", "", d, false)
+	return c.recordUsage(ctx, sc, budgetstore.WorkflowUsageSourceNone, "", "", d, false)
 }
-func (c *Controller) recordUsage(ctx context.Context, sc Scope, src string, m wireids.MachineID, s wireids.SessionID, d UsageDelta, inc bool) (Snapshot, error) {
+func (c *Controller) recordUsage(ctx context.Context, sc Scope, src budgetstore.WorkflowUsageSource, m wireids.MachineID, s wireids.SessionID, d UsageDelta, inc bool) (Snapshot, error) {
 	if c == nil || c.store == nil || sc.workflow == "" {
 		return Snapshot{}, nil
 	}
@@ -933,10 +945,10 @@ func (c *Controller) recordUsage(ctx context.Context, sc Scope, src string, m wi
 	if mode == ModeOff {
 		return Snapshot{}, nil
 	}
-	p := db.WorkflowUsageParams{Scope: c.dbScope(sc, mode, defaults), Source: src, MachineID: m, SessionID: s, Incremental: inc, InputTokens: d.inTok, OutputTokens: d.outTok, CacheReadTokens: d.crTok, CacheWriteTokens: d.cwTok, CostMicroUSD: d.costMicro, ReleaseTokens: d.relRes}
-	var res db.WorkflowBudgetResult
+	p := budgetstore.WorkflowUsageParams{Scope: c.dbScope(sc, mode, defaults), Source: src, MachineID: m, SessionID: s, Incremental: inc, InputTokens: d.inTok, OutputTokens: d.outTok, CacheReadTokens: d.crTok, CacheWriteTokens: d.cwTok, CostMicroUSD: d.costMicro, ReleaseTokens: d.relRes}
+	var res budgetstore.WorkflowBudgetResult
 	var err error
-	if src != "" {
+	if src != budgetstore.WorkflowUsageSourceNone {
 		res, err = c.store.ReconcileWorkflowSessionUsage(ctx, p)
 	} else {
 		res, err = c.store.RecordWorkflowUsage(ctx, p)

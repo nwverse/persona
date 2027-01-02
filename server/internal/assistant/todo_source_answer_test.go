@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -233,10 +234,8 @@ func TestSourceReportBackgroundWaitSurvivesUnclearReads(t *testing.T) {
 	e.clock.advance(0)
 
 	// The background work outlives the short wait.
-	e.s.todos.mu.Lock()
 	old := time.Now().Add(-sourceReportWait - time.Minute)
-	e.s.todos.todos[todo.ID].DoneAt = &old
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 
 	e.f.mu.Lock()
 	e.f.itemsFail = 1 // the node does not answer this read
@@ -369,10 +368,8 @@ func TestSourceReportWaitsForTheContinuationTurn(t *testing.T) {
 	e.closeDone(todo.ID)
 	e.clock.advance(0)
 
-	e.s.todos.mu.Lock()
 	old := time.Now().Add(-sourceReportWait - time.Minute)
-	e.s.todos.todos[todo.ID].DoneAt = &old
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 
 	// The check ends and wakes the handoff; the continuation is still reading its log.
 	items = append(items,

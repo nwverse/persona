@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -75,7 +74,7 @@ func a2aPromptExecutable(t *testing.T, text string) string {
 	return ""
 }
 
-func seedA2ATask(t *testing.T, st *memA2AStore, row db.A2ARow, body a2ahop.Body) *a2ahop.Task {
+func seedA2ATask(t *testing.T, st *memA2AStore, row assistantwire.A2ARow, body a2ahop.Body) *a2ahop.Task {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -621,7 +620,7 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 		t.Run("deliver_terminal_request/"+locale, func(t *testing.T) {
 			s, h, st := a2aExecFixture(t)
 			h.hello.Locale = locale
-			tk := seedA2ATask(t, st, db.A2ARow{
+			tk := seedA2ATask(t, st, assistantwire.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "req-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "target-0001",
 				State: "submitted",
@@ -637,7 +636,7 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 			s, h, st := a2aExecFixture(t)
 			h.hello.Locale = locale
 			h.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "Caller", Status: proto.StatusIdle, Agent: "codex"}}
-			tk := seedA2ATask(t, st, db.A2ARow{
+			tk := seedA2ATask(t, st, assistantwire.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "req-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "target-0001",
 				State: a2ahop.Input,
@@ -656,7 +655,7 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 			s, h, st := a2aExecFixture(t)
 			h.hello.Locale = locale
 			h.sessions["box"] = []proto.Session{{SessionID: "target-0001", Title: "Target", Status: proto.StatusIdle, Agent: "claude"}}
-			tk := seedA2ATask(t, st, db.A2ARow{
+			tk := seedA2ATask(t, st, assistantwire.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "req-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "target-0001",
 				State: "submitted",
@@ -677,7 +676,7 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 				row.SessionID = args["session_id"].(string)
 				return nil
 			}
-			tk := seedA2ATask(t, st, db.A2ARow{
+			tk := seedA2ATask(t, st, assistantwire.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "launch-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "sub-0001",
 				State: "submitted",

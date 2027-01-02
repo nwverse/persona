@@ -459,6 +459,7 @@ Reduce Motion:
 - One SF Symbol per meaning, registered in `Theme.Icon` (`apple/Shared/Design/Icons.swift`, 350 entries). Draw through `ThemedIcon` (`apple/Persona/DesignSystem/ThemedIcon.swift`) so the style's icon language applies (weight, outline form, substitutions).
 - Some states stay filled in every style (`keepsFill`, `apple/Shared/Design/IconSpec.swift`).
 - Beside text, size an icon with a font level. In a box, use `Size.mark*`, `icon*`, `well*` or `avatar*` with `scaledFrame`. Details in `docs/apple/icons.md`.
+- Inline pinned message shortcuts on iOS (`MessagePinnedActions` in `apple/Persona/Views/Chat/MessageMenu.swift` and sibling `PinnedReactionPicker` in `apple/Persona/DesignSystem/MessageReactionViews.swift`, #53047) use `Theme.MessageActionIcon` (`apple/Shared/Design/ChatLayoutTokens.swift`): `Theme.Font.caption` (13 pt `.footnote`) with `Image.Scale.small` in `.secondary` ink (about 13–15 pt glyphs at default Dynamic Type, aligned with message metadata and the web's 14 px footer icons) inside a `Theme.Size.tapTarget` (44 pt) `tapTargetFrame`.
 - Raw symbol names still appear in about 87 baselined places (settings rows, Lark, notification actions, controls).
 - Extension catalog artwork uses `ExtensionLogo` with the existing `ExtensionRemoteImage` loader on market rows,
   market details and installed-extension settings. HTTPS artwork is fitted rather than cropped, sized with existing
@@ -6955,3 +6956,30 @@ Overview reuses its section rule, text roles, borders and status words for Direc
 server counts and task/Agent nesting; never calculate supervision state in the client. Omit the new section when
 older hubs omit its data or no space supervisor exists. Private rows show a generic private-space label and counts,
 without names, task trees, progress text or links. Existing light/dark theme tokens apply without a new visual style.
+
+## Show Touches screen-recording overlay (iOS, #52943)
+
+Audience: people recording an iPhone or iPad screen while testing or demonstrating Persona, not everyday Assistant users.
+The switch lives inside **Settings › About › Developing Persona** (`DevModeSection` in `apple/Persona/DevMode/DevModeViews.swift`,
+registered under `settings-appearance` in `spec/ui-governance/slots.json`), uses `SettingsSwitchRow` with `Theme.Icon.tap`,
+defaults to off (`dev.showTouches`), stays hidden until Developing Persona is enabled, and activates only while both switches
+are on (`DevMode.showTouchesInUse`).
+
+- **Tokens (`Theme.TouchOverlay` in `apple/Shared/Design/TouchOverlayTokens.swift`)**:
+  - Geometry: `40 pt` resting fingertip indicator (`dotDiameter`), `2 pt` contrasting white outer halo (`haloStrokeWidth`,
+    `haloColor`) with a subtle drop shadow (`shadowRadius: 6`, `shadowOffsetY: 1`, `shadowOpacity: 0.28`), `2.5 pt` primary
+    accent ring (`ringStrokeWidth`) using `Theme.accent`, `6 pt` white exact-center pinpoint dot (`centerDotDiameter`,
+    `centerDotColor`), and a 6-band tapered swipe trail (`trailBands: 6`, `trailMaxWidth: 12`, `trailTailWidthScale: 0.25`).
+  - Light and dark contrast: `lightFillOpacity` (`0.28`), `darkFillOpacity` (`0.38`), `ringOpacity` (`0.94`), `haloOpacity`
+    (`0.88`), `centerDotOpacity` (`0.96`), and `trailMaxOpacity` (`0.55`). Colors re-resolve live on interface-style changes.
+  - Motion, sampling and bounds: `0.10 s` press-in settle from `1.18×` to `1.0×` (`pressDuration`, `pressInitialScale`),
+    `0.28 s` trail lifetime (`trailLifetime`), `0.22 s` release fade-out to `0.84×` (`fadeDuration`, `releaseFinalScale`),
+    bounded to `24` samples per finger (`maxTrailPoints`) with `2 pt` distance coalescing (`minSampleDistance`) and a `60 s`
+    orphan safety timeout (`staleActiveTimeout`) for dropped callbacks while live stationary presses stay active via heartbeat.
+- **Reduce Motion**: when `UIAccessibility.isReduceMotionEnabled` is on, both the press-in and release scale transitions are
+  omitted (`scale` stays `1.0`) while the tap indicator and fading trail remain visible for recordings.
+- **Non-intercepting and zero-idle behavior**: the CoreAnimation overlay (`TouchOverlayWindow` at `.alert + 100`,
+  `TouchOverlayController` in `apple/Persona/DevMode/TouchOverlayController.swift`) sets `isUserInteractionEnabled = false`,
+  returns `nil` from `hitTest(_:with:)`, never becomes key, hides itself from VoiceOver, and forwards status-bar and
+  orientation rules via `ToastWindowStatusBar` and `AppOrientation.mask`. While disabled no windows, recognizers, observers,
+  or display links exist; while enabled and idle, the `CADisplayLink` stops and the overlay window stays hidden.

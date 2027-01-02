@@ -144,7 +144,7 @@ describe("plan start overlap notice", () => {
     await act(async () => { primary.click(); });
     await flush();
     expect(startPlan).toHaveBeenCalledTimes(1);
-    expect(startPlan.mock.calls[0]?.[4]).toEqual({ skipIndices: [0] });
+    expect(startPlan.mock.calls[0]?.[3]).toEqual({ skipIndices: [0] });
   });
 
   it("pre-skips suspected overlap in multi-task plan by default and allows 1-click Start anyway override", async () => {
@@ -187,7 +187,7 @@ describe("plan start overlap notice", () => {
     expect(primaryAfter.textContent).toBe(t("assistant-tasks.plan_start_n", { count: 3 }));
     await act(async () => { primaryAfter.click(); });
     await flush();
-    expect(startPlan.mock.calls[0]?.[4]).toEqual({ allowOverlapIndices: [0] });
+    expect(startPlan.mock.calls[0]?.[3]).toEqual({ allowOverlapIndices: [0] });
   });
 
   it("offers primary Don't start and secondary Start anyway on single-task suspected overlap", async () => {
@@ -222,7 +222,7 @@ describe("plan start overlap notice", () => {
 
     await act(async () => { buttons[0]!.click(); });
     await flush();
-    expect(startPlan.mock.calls[0]?.[4]).toEqual({ allowOverlapIndices: [0] });
+    expect(startPlan.mock.calls[0]?.[3]).toEqual({ allowOverlapIndices: [0] });
   });
 
   it("renders calm covered receipt for auto-dismissed covered plan and excludes it from pending counts", async () => {
@@ -328,7 +328,7 @@ describe("plan start overlap notice", () => {
 
       expect(startPlan).toHaveBeenCalledTimes(1);
       const sentEdits = startPlan.mock.calls[0]?.[2] as Partial<PlanTask>[];
-      const sentOptions = startPlan.mock.calls[0]?.[4];
+      const sentOptions = startPlan.mock.calls[0]?.[3];
       expect(sentEdits?.[0]?.title).toBe("Fix remaining SSTD bugs");
       expect(sentEdits?.[0]?.prompt).toBe("Handle edge case 8 separately");
       expect(sentOptions).toBeUndefined();

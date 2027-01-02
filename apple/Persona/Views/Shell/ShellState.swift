@@ -70,6 +70,10 @@ import SwiftUI
     /// The Tab Bar layout (#24480, `NavigationLayout.tabs`): the places lie along the foot, a tap switches them and the
     /// strip pages between them in the bar's order (`slot(for:)`). Off, the shell is the Separate layout's strip as it was.
     var phoneChats = false
+    /// Folded iPhone Duo running in Compact Floating Capsules mode (`chat.compactFloatingChrome`):
+    /// horizontal page-strip swipes and `ShellMovingBar` are disabled, so any route switch snaps without
+    /// cross-fading pages or summoning the classic floating vertical rail.
+    var foldedMinimalChrome = false
     var phoneEditorOpen = false
     var editingBar = false
     @ObservationIgnored private var raisedMessageLifts: Set<ObjectIdentifier> = []
@@ -325,7 +329,7 @@ import SwiftUI
             ShellTrace.shared.note("select \(p)")
             #endif
         }
-        pager.slide(to: slot(for: p), animated: animated && routed && !phoneChats)
+        pager.slide(to: slot(for: p), animated: animated && routed && !phoneChats && !foldedMinimalChrome)
         routed = true
         let tab = Self.tab(for: p)
         if let model, model.selectedTab != tab { model.selectedTab = tab }

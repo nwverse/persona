@@ -1,18 +1,15 @@
 // What stands in place of a bot's chat, or of its own page, while its owner keeps the bot to Orca (lib/bot-blocked.ts):
 // what to do in one line, and what was typed or left unsent here, to copy. Nothing is read, sent or opened from it. The
 // view it replaces is gone with its subscription, dialogs and box, and comes back when the hub says the bot is open.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { agentPath } from "../../lib/agent-more";
-import { personalAgentDraftKey, refreshAgentSessions, useAgentRows, type AgentSession, type Outgoing } from "../../lib/agents";
-import { api } from "../../lib/api";
-import { botIn, isRow } from "../../lib/bot-blocked";
-import { again, botNews, shut, useShut } from "../../lib/bot-shut";
+import { personalAgentDraftKey, refreshAgentSessions, useAgentRows, type Outgoing } from "../../lib/agents";
+import { botIn, checkChat, checkRow, isOwn, isRow, seen, voided } from "../../lib/bot-blocked";
+import { again, shut, useShut } from "../../lib/bot-shut";
 import { handledInApp } from "../../lib/bot-rows";
 import { storedPageDraft } from "../../lib/drafts";
 import { entryReason, outboxKey, type OutboxEntry } from "../../lib/outbox";
-import { exactSession } from "../../lib/runtime-session";
-import { applyCompleteSessions, getSession, useStore } from "../../lib/store";
+import { getSession, useStore } from "../../lib/store";
 import { parseUserText } from "../../lib/turns";
 import { Button, copyText, IconButton } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
@@ -49,26 +46,39 @@ export function BlockedBot({ mid = "", sid = "", row = "", out = NOTHING }: { mi
   const kept = useKept(mid, sid, row, out);
   const open = useShut(() => again.has(`${mid}/${sid}`));
   const [busy, setBusy] = useState(false);
+  const [tries, setTries] = useState(0);
+  /** The last try: one before it, or for what was drawn here before, goes on no more and changes nothing here. */
+  const last = useRef(0);
+  useEffect(() => () => {
+    last.current++;
+    setBusy(false);
+  }, [mid, sid, row]);
   // the bot's rows say whether it is open, the chat's own row whether the chat is: reading them asks for nothing in it
   const retry = useCallback(async () => {
+    const mine = ++last.current, login = seen, chat = `${mid}/${sid}`;
+    const anew = () => { if (last.current === mine) setTries((n) => n + 1); };
+    /** Whether this try ends here. Under another sign-in the chat can wait as well, and is asked for from the start. */
+    const over = () => last.current !== mine || (seen !== login && (anew(), true));
     setBusy(true);
     try {
       await refreshAgentSessions();
+      if (over()) return;
       // by the id of the row that said so, as the list can have it on a page that is not loaded
-      const of = botIn(shut.get(`${mid}/${sid}`)), own = row || (of && [...shut].find(([what, bot]) => botIn(bot) === of && isRow(what))?.[0]);
-      const told = own && (await api<{ session: AgentSession }>(agentPath(own)).catch(() => undefined))?.session;
-      if (told) botNews({ rows: [told] });
-      const found = sid ? await exactSession(mid, sid) : undefined;
-      if (found) { botNews({ chats: [found] }); applyCompleteSessions([found]); }
+      const of = botIn(shut.get(chat)), own = row || (of && [...shut].find(([what, bot]) => botIn(bot) === of && isRow(what))?.[0]);
+      // void by a new block, it has the chat closed as well. A chat that waits all the same is open as far as its bot goes, and
+      // one that was told of alone is not closed by word of that row alone
+      const block = voided.get(chat), counted = !own || await checkRow(own);
+      if (over() || !sid || (!counted && !again.has(chat) && (!isOwn(shut.get(chat)) || (voided.get(chat) ?? block) !== block))) return;
+      if (!(await checkChat(mid, sid))) anew();
     } catch {
       // still refused, or out of reach: it stays as it is
     } finally {
-      setBusy(false);
+      if (last.current === mine) setBusy(false);
     }
   }, [mid, sid, row]);
   // once its bot is open again a chat only waits for a row of its own, also when that was before this was drawn. Of a bot that
-  // no row called blocked, nothing says that it is open.
-  useEffect(() => { if (open) void retry(); }, [open, retry]);
+  // no row called blocked, nothing says that it is open. One that still waits when its read was void has nobody else to ask.
+  useEffect(() => { if (open) void retry(); }, [open, retry, tries]);
   return (
     <div data-bot-blocked className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-6">
       <div role="status" className="flex flex-1 flex-col justify-center py-6">

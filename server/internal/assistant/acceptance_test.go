@@ -242,9 +242,11 @@ func TestAcceptanceAskEndedElsewhere(t *testing.T) {
 	}{
 		{"closed manually", func(_ context.Context, s *Service, id string) {
 			done := time.Now()
-			s.todos.mu.Lock()
-			s.todos.todos[id].DoneAt, s.todos.todos[id].DoneBy, s.todos.todos[id].DoneReason = &done, "", ""
-			s.todos.mu.Unlock()
+			bookEditFull(s, id, func(t *todobook.Todo) {
+				t.DoneAt = &done
+				t.DoneBy = ""
+				t.DoneReason = ""
+			})
 		}, false},
 		{"closed by a review", func(ctx context.Context, s *Service, id string) {
 			if ok, err := s.reviewDoneTodo(ctx, id, "验收通过", true); err != nil || !ok {
@@ -466,9 +468,9 @@ func TestAcceptanceReopenRound(t *testing.T) {
 			if s.accepted(ctx, id, "") || !askOf(s, id).AcceptedAt.IsZero() {
 				t.Fatal("the old card's button verified the reopened task")
 			}
-			s.todos.mu.Lock()
-			delete(s.todos.todos, id)
-			s.todos.mu.Unlock()
+			if err := s.deleteTodo(ctx, id); err != nil {
+				t.Fatal(err)
+			}
 			if !s.accepted(ctx, id, "") || askOf(s, id).AcceptedAt.IsZero() {
 				t.Fatal("a deleted todo's button changed its old accept behavior")
 			}
@@ -571,9 +573,11 @@ func TestAcceptanceSweepKeepsANewRound(t *testing.T) {
 	t.Run("reminder sweep, task closed manually then reopened", func(t *testing.T) {
 		s, posts, id, hook := setup(t, true)
 		done := time.Now()
-		s.todos.mu.Lock()
-		s.todos.todos[id].DoneAt, s.todos.todos[id].DoneBy, s.todos.todos[id].DoneReason = &done, "", ""
-		s.todos.mu.Unlock()
+		bookEditFull(s, id, func(t *todobook.Todo) {
+			t.DoneAt = &done
+			t.DoneBy = ""
+			t.DoneReason = ""
+		})
 		acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = time.Now().Add(-30 * time.Hour) })
 		s.acceptSweepHook = hook
 		start := time.Now()
@@ -628,7 +632,7 @@ func TestSupervisorAcceptedPassesPleaseVerify(t *testing.T) {
 	updated := updatedCards(f)
 	deployedForReview(t, s, f, todo.ID)
 	res := reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "上线了",
-		"checks": []ReviewCheck{
+		"checks": []todobook.ReviewCheck{
 			{Criterion: "PR 合并到 master", Met: true, Evidence: "https://github.com/o/r/pull/9 merged"},
 			{Criterion: "浅色 / 深色截图贴进 PR", Met: true, Evidence: "both screenshots verified"},
 		}})
@@ -763,9 +767,7 @@ func TestSupervisorUserCheckStillAsksTheOwner(t *testing.T) {
 func TestSupervisorAcceptedLeavesABigFeatureToTheOwner(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, _, _ := conclusionService(t, false)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Priority = "high"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Priority = "high" })
 	deployedForReview(t, s, f, todo.ID)
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "note": "上线了", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	s.verifySupervisedAsks(context.Background())
@@ -870,9 +872,7 @@ func TestAcceptedAfterJudgeDeliveryWaitsForNobody(t *testing.T) {
 // A big feature accepted with user_check still asks the owner to look themselves.
 func TestAcceptedBigFeatureWithUserCheckWaitsForTheOwner(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Priority = "high"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Priority = "high" })
 	acceptedAfterJudgeDelivery(t, s, f, todo.ID, true)
 	s.verifySupervisedAsks(context.Background())
 	if a := askOf(s, todo.ID); a == nil || a.Conclusion || !a.AcceptedAt.IsZero() {

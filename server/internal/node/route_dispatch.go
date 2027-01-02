@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -34,7 +35,7 @@ func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
 	if p.Route != nil && p.Route.Valid() {
 		route = *p.Route
 	}
-	n.execution().Routes().Advance(n.resolveAlias(p.SessionID), route, p.Epoch)
+	n.execution().Routes().Advance(n.ResolveAlias(p.SessionID), route, p.Epoch)
 	return true
 }
 
@@ -58,7 +59,7 @@ func (n *Node) confirmCodexPane(ctx context.Context, id, pane string, expected p
 			return false
 		}
 	}
-	return !n.codexBlocked(id) && n.codexTerminalControlRoute("session.keys", id) == expected
+	return !n.CodexBlocked(id) && n.codexTerminalControlRoute("session.keys", id) == expected
 }
 
 // codexTerminalControlRoute selects the live Codex pane on this session's own row.
@@ -81,7 +82,7 @@ func (n *Node) codexTerminalControlRoute(method, id string) proto.SessionRouteRe
 			return proto.SessionRouteRef{}
 		}
 	}
-	return terminalAgentRoute(a).Ref()
+	return sessionlist.TerminalAgentRoute(a).Ref()
 }
 
 // runtimeForRoute finds the specific connected runtime matching a manager-leased runtime route (#12604).
@@ -102,7 +103,7 @@ func (n *Node) PaneForRoute(id string, route proto.SessionRouteRef) (string, err
 	if a, ok := n.agent(id); ok && a.PaneID != "" && a.AgentStatus != proto.StatusOffline && sessionexec.TerminalRouteID(a.PaneID) == route.ID {
 		return a.PaneID, nil
 	}
-	for _, a := range n.contestedPanesSnapshot()[id] {
+	for _, a := range n.owners.ContestedPanes()[id] {
 		if a.PaneID != "" && a.AgentStatus != proto.StatusOffline && sessionexec.TerminalRouteID(a.PaneID) == route.ID {
 			return a.PaneID, nil
 		}
@@ -144,7 +145,11 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 	const method = "session.interrupt"
 	none := agentexec.Binding{}
 	assistantTarget := func() (agentexec.Interrupter, agentexec.Binding, error) {
-		return n.resolveAssistant(ctx, id, n.assistantInput(hubAt))
+		target, err := n.processes.Bind(id, n.assistantInput(hubAt))
+		if err != nil {
+			return nil, none, err
+		}
+		return target, target.Binding(), nil
 	}
 	if n.codexServes(id, route, hasRoute) {
 		return n.codexPool, agentexec.SessionBinding(id), nil

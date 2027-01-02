@@ -1,0 +1,400 @@
+{
+  "string": [
+    {
+      "name": "permission_policy_title",
+      "value": "権限"
+    },
+    {
+      "name": "permission_policy_scope_intro",
+      "value": "Persona に何を許可するかをここでまとめて設定します。プリセットを選ぶか下の各項目を調整してください。保存するまで反映されず、権限を広げる変更は先に確認を求めます。"
+    },
+    {
+      "name": "permission_policy_saved_state",
+      "value": "このアシスタントに保存済み"
+    },
+    {
+      "name": "permission_policy_unsaved",
+      "value": "未保存の変更があります"
+    },
+    {
+      "name": "permission_policy_save",
+      "value": "変更を保存"
+    },
+    {
+      "name": "permission_policy_discard",
+      "value": "破棄"
+    },
+    {
+      "name": "permission_policy_saved",
+      "value": "権限を保存しました"
+    },
+    {
+      "name": "permission_policy_save_failed",
+      "value": "変更はまだ保存されていません。接続を確認してもう一度お試しください。"
+    },
+    {
+      "name": "permission_policy_confirm_required",
+      "value": "この変更は権限を広げます。続けるには確認してください。"
+    },
+    {
+      "name": "permission_policy_confirm_title",
+      "value": "権限を広げますか？"
+    },
+    {
+      "name": "permission_policy_confirm_intro",
+      "value": "この変更により、Persona は毎回確認せずに作業できる範囲が広がります。次の保護は常に有効です："
+    },
+    {
+      "name": "permission_policy_confirm_action",
+      "value": "確認して保存"
+    },
+    {
+      "name": "permission_policy_presets_title",
+      "value": "クイックプリセット"
+    },
+    {
+      "name": "permission_policy_current_preset",
+      "value": "現在のプリセット：{preset}"
+    },
+    {
+      "name": "permission_policy_preset_strict_control",
+      "value": "厳格な管理"
+    },
+    {
+      "name": "permission_policy_preset_strict_control_desc",
+      "value": "ほぼすべての操作の前に確認します。厳しく見守りたい場合に最適です。"
+    },
+    {
+      "name": "permission_policy_preset_developer_velocity",
+      "value": "開発者スピード"
+    },
+    {
+      "name": "permission_policy_preset_developer_velocity_desc",
+      "value": "ワークスペース内の日常作業は確認なしで進めますが、高リスクの変更や個人的な領域は確認します。日常利用におすすめです。"
+    },
+    {
+      "name": "permission_policy_preset_full_custody",
+      "value": "完全委任"
+    },
+    {
+      "name": "permission_policy_preset_full_custody_desc",
+      "value": "ワークスペース、個人領域、認証情報の作業を最小限の確認で代行します。下記の保護は引き続き有効です。"
+    },
+    {
+      "name": "permission_policy_preset_custom",
+      "value": "カスタム"
+    },
+    {
+      "name": "permission_policy_preset_custom_desc",
+      "value": "このページの設定を組み合わせた状態です。"
+    },
+    {
+      "name": "permission_policy_value_custom",
+      "value": "別の端末で設定済み"
+    },
+    {
+      "name": "permission_policy_value_custom_desc",
+      "value": "この値は新しいバージョンの Persona で設定されました。ここで選択し直してください。"
+    },
+    {
+      "name": "permission_policy_block_workspace",
+      "value": "ワークスペースと端末"
+    },
+    {
+      "name": "permission_policy_block_workspace_desc",
+      "value": "ファイル、コマンド、お使いのコンピュータに対して Persona ができること。"
+    },
+    {
+      "name": "permission_policy_block_personal",
+      "value": "外向き・個人領域"
+    },
+    {
+      "name": "permission_policy_block_personal_desc",
+      "value": "お金、健康とプライバシー、あなたとしての行動・発言を個別に設定します。"
+    },
+    {
+      "name": "permission_policy_block_credentials",
+      "value": "認証情報と主権"
+    },
+    {
+      "name": "permission_policy_block_credentials_desc",
+      "value": "パスワード、認証コード、端末のロック、権限変更に対してどこまで許可するか。"
+    },
+    {
+      "name": "permission_policy_block_trigger",
+      "value": "トリガーと自動化"
+    },
+    {
+      "name": "permission_policy_block_trigger_desc",
+      "value": "誰が Persona を起動できるか、予定された作業や外部から起動された作業が何をできるか。"
+    },
+    {
+      "name": "permission_policy_workspace_label_ask_every_time",
+      "value": "毎回確認"
+    },
+    {
+      "name": "permission_policy_workspace_label_auto_edit",
+      "value": "ワークスペースを自動編集"
+    },
+    {
+      "name": "permission_policy_workspace_label_full_access",
+      "value": "フルアクセス"
+    },
+    {
+      "name": "permission_policy_workspace_desc_ask_every_time",
+      "value": "ファイルの編集やコマンドの実行前に確認します。"
+    },
+    {
+      "name": "permission_policy_workspace_desc_auto_edit",
+      "value": "ワークスペース内のファイル編集は自動で行いますが、コマンド実行と高リスクの変更の前には確認します。"
+    },
+    {
+      "name": "permission_policy_workspace_desc_full_access",
+      "value": "ファイルの編集やコマンドの実行を日常的な確認なしで行えます。"
+    },
+    {
+      "name": "permission_policy_confirm_high_risk_label",
+      "value": "高リスクの変更を確認"
+    },
+    {
+      "name": "permission_policy_confirm_high_risk_hint",
+      "value": "強制プッシュ、保護ブランチのマージ、本番デプロイ、不可逆な削除の前には確認します。フルアクセス時のみ設定できます。"
+    },
+    {
+      "name": "permission_policy_personal_domain_money_spending",
+      "value": "お金と支払い"
+    },
+    {
+      "name": "permission_policy_personal_domain_health_privacy",
+      "value": "健康とプライバシー"
+    },
+    {
+      "name": "permission_policy_personal_domain_speaking_as_owner",
+      "value": "あなたとして行動"
+    },
+    {
+      "name": "permission_policy_personal_label_disabled",
+      "value": "オフ"
+    },
+    {
+      "name": "permission_policy_personal_label_ask_every_time",
+      "value": "毎回確認"
+    },
+    {
+      "name": "permission_policy_personal_label_auto_within_scope",
+      "value": "範囲内で自動"
+    },
+    {
+      "name": "permission_policy_personal_label_full_delegation",
+      "value": "完全委任"
+    },
+    {
+      "name": "permission_policy_personal_desc_disabled",
+      "value": "この領域では Persona は行動しません。"
+    },
+    {
+      "name": "permission_policy_personal_desc_ask_every_time",
+      "value": "この領域の操作ごとに確認します。"
+    },
+    {
+      "name": "permission_policy_personal_desc_auto_within_scope",
+      "value": "ハブで設定した上限と許可リストの範囲内で自動的に行動できます。"
+    },
+    {
+      "name": "permission_policy_personal_desc_full_delegation",
+      "value": "この領域で日常的な確認なしに行動できます。"
+    },
+    {
+      "name": "permission_policy_credential_domain_passwords_login",
+      "value": "パスワードとログイン"
+    },
+    {
+      "name": "permission_policy_credential_domain_second_factor",
+      "value": "二段階認証コード"
+    },
+    {
+      "name": "permission_policy_credential_domain_device_physical_lock",
+      "value": "端末と物理ロック"
+    },
+    {
+      "name": "permission_policy_credential_domain_policy_settings_mutation",
+      "value": "権限の変更"
+    },
+    {
+      "name": "permission_policy_credential_label_disabled",
+      "value": "オフ"
+    },
+    {
+      "name": "permission_policy_credential_label_owner_isolated_only",
+      "value": "本人のみ"
+    },
+    {
+      "name": "permission_policy_credential_label_managed_vault_auto_fill",
+      "value": "保管庫から自動入力"
+    },
+    {
+      "name": "permission_policy_credential_label_full_delegation",
+      "value": "完全委任"
+    },
+    {
+      "name": "permission_policy_credential_desc_disabled",
+      "value": "Persona はこれを使用も変更もできません。"
+    },
+    {
+      "name": "permission_policy_credential_desc_owner_isolated_only",
+      "value": "あなただけの隔離された領域に留まり、Persona は代行しません。"
+    },
+    {
+      "name": "permission_policy_credential_desc_managed_vault_auto_fill",
+      "value": "許可された対象では管理された保管庫から自動入力できます。"
+    },
+    {
+      "name": "permission_policy_credential_desc_full_delegation",
+      "value": "日常的な確認なしで代行できます。"
+    },
+    {
+      "name": "permission_policy_external_title",
+      "value": "外部からの入力"
+    },
+    {
+      "name": "permission_policy_external_label_ignore",
+      "value": "無視"
+    },
+    {
+      "name": "permission_policy_external_label_read_only_draft",
+      "value": "下書きのみ"
+    },
+    {
+      "name": "permission_policy_external_label_allowlisted",
+      "value": "許可リストのみ"
+    },
+    {
+      "name": "permission_policy_external_label_full_delegation",
+      "value": "完全委任"
+    },
+    {
+      "name": "permission_policy_external_desc_ignore",
+      "value": "外部入力から作業は始まりません。"
+    },
+    {
+      "name": "permission_policy_external_desc_read_only_draft",
+      "value": "返信の下書きは作れますが、送信や変更はしません。"
+    },
+    {
+      "name": "permission_policy_external_desc_allowlisted",
+      "value": "許可リストにある操作だけを実行できます。"
+    },
+    {
+      "name": "permission_policy_external_desc_full_delegation",
+      "value": "許可された作業を日常的な確認なしで実行できます。"
+    },
+    {
+      "name": "permission_policy_automation_title",
+      "value": "自動化ルール"
+    },
+    {
+      "name": "permission_policy_automation_label_draft",
+      "value": "下書きのみ"
+    },
+    {
+      "name": "permission_policy_automation_label_rule_allowlist",
+      "value": "許可リストのルールのみ"
+    },
+    {
+      "name": "permission_policy_automation_label_full_delegation",
+      "value": "完全委任"
+    },
+    {
+      "name": "permission_policy_automation_desc_draft",
+      "value": "下書きを準備しますが、実行前に確認を求めます。"
+    },
+    {
+      "name": "permission_policy_automation_desc_rule_allowlist",
+      "value": "明示的に登録した自動化ルールだけを実行します。"
+    },
+    {
+      "name": "permission_policy_automation_desc_full_delegation",
+      "value": "許可された作業を日常的な確認なしで実行できます。"
+    },
+    {
+      "name": "permission_policy_boundaries_title",
+      "value": "常に保護される境界"
+    },
+    {
+      "name": "permission_policy_boundary_read_only",
+      "value": "読み取り専用のアクセスは変更権限になりません。権限の拡大要求も読み取り専用のままです。"
+    },
+    {
+      "name": "permission_policy_boundary_irreversible",
+      "value": "不可逆なプランには必ず確認が必要です。"
+    },
+    {
+      "name": "permission_policy_boundary_credentials",
+      "value": "パスワード、ログイン、二段階認証コードには必ず確認が必要です。"
+    },
+    {
+      "name": "permission_policy_boundary_physical_lock",
+      "value": "物理ロックと端末のロック解除には必ず確認が必要です。"
+    },
+    {
+      "name": "permission_policy_boundary_privacy_outbound",
+      "value": "プライバシー空間から外部へ送る内容には必ず確認が必要です。"
+    },
+    {
+      "name": "permission_policy_scope_notes_title",
+      "value": "適用範囲"
+    },
+    {
+      "name": "permission_policy_scope_global",
+      "value": "このアシスタント上のすべての Agent と Assistant に適用されるグローバルな権限ポリシーです。"
+    },
+    {
+      "name": "permission_policy_scope_session",
+      "value": "会話やセッションごとの一時的な権限切り替えは別個に保たれます。"
+    },
+    {
+      "name": "permission_policy_scope_launcher",
+      "value": "独自の既定値を持つランチャー（Cursor など）は個別の設定を保持します。ランチャー画面で確認してください。"
+    },
+    {
+      "name": "permission_policy_scope_legacy",
+      "value": "従来の権限項目を保存する古いアプリもこのポリシーと整合します。古い値が食い違う場合は、確認するまでより安全な選択が適用されます。"
+    },
+    {
+      "name": "permission_policy_migration_title",
+      "value": "権限設定の確認が必要です"
+    },
+    {
+      "name": "permission_policy_migration_mixed_body",
+      "value": "以前の設定どうしが食い違っていました。安全のため、確認するか厳格な管理に切り替えるまではより厳しい値が適用されます。"
+    },
+    {
+      "name": "permission_policy_migration_legacy_body",
+      "value": "以前の権限設定を新しいモデルに変換しました。確認するか厳格な管理に切り替えてください。"
+    },
+    {
+      "name": "permission_policy_migration_invalid_body",
+      "value": "保存された権限設定を読み取れなかったため、確認するか厳格な管理に切り替えるまでは安全な既定値が適用されます。"
+    },
+    {
+      "name": "permission_policy_migration_reconfirm",
+      "value": "この設定を確認"
+    },
+    {
+      "name": "permission_policy_migration_downgrade",
+      "value": "厳格な管理に切り替え"
+    },
+    {
+      "name": "permission_policy_managed_title",
+      "value": "権限"
+    },
+    {
+      "name": "permission_policy_managed_hint",
+      "value": "「設定 → 権限」で管理します。タップして確認または変更。"
+    },
+    {
+      "name": "settings_copy_permission_boundary_note",
+      "value": "設定のコピーでは、この 5 つの持ち運び可能なスイッチのみをコピーします。権限レベルや権限ポリシーはコピーされません。"
+    }
+  ]
+}

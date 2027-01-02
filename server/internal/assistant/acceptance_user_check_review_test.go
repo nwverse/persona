@@ -155,9 +155,9 @@ func TestUserCheckFeedbackDoesNotHoldActionLockWhileSending(t *testing.T) {
 		}
 	}()
 	at := time.Now().UTC()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewUserCheck
-		v.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewAccepted, UserCheck: true}}
+		v.Reviews = []todobook.TaskReview{{At: at, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -271,14 +271,14 @@ func TestUserCheckRejectedReviewPreservesVerification(t *testing.T) {
 			a := askOf(s, todo.ID)
 			args := map[string]any{"verdict": "rework", "note": "Please fix the spacing."}
 			if reason == "leader parking" {
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].Agents = append(s.todos.todos[todo.ID].Agents,
-					TodoAgent{MachineID: "box", SessionID: "leader", Source: sourceLeader})
-				s.todos.mu.Unlock()
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-					v.Supervisor = leaderRef("box", "leader")
-					return true
-				}); err != nil {
+				if err := s.linkTodoAgentWithSource(ctx, todo.ID, "box", "leader", "", "", "", "", "leader", ""); err != nil {
+					t.Fatal(err)
+				}
+				supLedger1 := seedSupervisionCopy(t, s, todo.ID)
+				{
+					supLedger1.Supervisor = leaderRef("box", "leader")
+				}
+				if _, _, err := seedSupervisionValue(ctx, s, todo.ID, supLedger1); err != nil {
 					t.Fatal(err)
 				}
 				args = waitingPark()

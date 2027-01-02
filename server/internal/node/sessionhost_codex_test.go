@@ -105,7 +105,7 @@ func TestCodexHandOffRefusesAConversationWithoutAThread(t *testing.T) {
 
 func TestCodexRestoreRefusesForeignAdapterState(t *testing.T) {
 	valid := codexHandover{Version: codexHandoverVersion, Agent: runnerRuntimeCodex, Key: "proc-0123456789abcdef", ThreadID: "thread-1",
-		Proc: runnerRecord{Conv: "0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"}}
+		Proc: nodeassistant.RunnerRecord{Conv: "0195aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"}}
 	for name, change := range map[string]func(*codexHandover, *sessionhost.Hosted){
 		"version":      func(h *codexHandover, _ *sessionhost.Hosted) { h.Version++ },
 		"agent":        func(h *codexHandover, _ *sessionhost.Hosted) { h.Agent = traexAgent },

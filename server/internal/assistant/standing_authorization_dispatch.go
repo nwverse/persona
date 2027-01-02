@@ -242,7 +242,7 @@ func (s *Service) prepareStandingLaunchAttempt(ctx context.Context, t *PlanTask,
 func (s *Service) buildStandingHoldTask(ctx context.Context, conversation string, t PlanTask, target string, scopes []string, releasedWorktree bool, sourceCwd string) (string, PlanTask) {
 	holdConv := conversation
 	if t.Parent != "" {
-		if parent, ok := s.todoNow(t.Parent); ok && parent.Origin != "" {
+		if parent, ok := s.book().Now(t.Parent); ok && parent.Origin != "" {
 			holdConv = parent.Origin
 		}
 	}
@@ -344,7 +344,7 @@ func (s *Service) ensureStandingHoldPlan(ctx context.Context, p *TaskPlan, i int
 	if existing, err := s.loadPlan(ctx, pt.StandingHoldPlanID); pt.StandingHoldPlanID == "" || (err == nil && existing != nil) {
 		return
 	}
-	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || len(todo.Agents) > 0 {
+	if todo, ok := s.book().Now(pt.TodoID); !ok || todo.DoneAt != nil || len(todo.Agents) > 0 {
 		return
 	}
 	holdConv, holdTask := s.buildStandingHoldTask(ctx, p.Conversation, pt, firstNonEmpty(taskRunDir(pt), pt.Cwd), pt.StandingConfirmedScopes, false, "")

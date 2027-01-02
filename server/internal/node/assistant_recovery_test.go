@@ -411,7 +411,7 @@ func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 	if f.turnOver(id) {
 		t.Fatal("the registered replacement, not yet busy, ended a turn its recovery still holds")
 	}
-	if sessions := n.assistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
+	if sessions := n.AssistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the node publishes the model switch as %+v, want working", sessions)
 	}
 	n.mu.Lock()
@@ -439,7 +439,7 @@ func TestAssistantStartupRetryKeepsItsRecovery(t *testing.T) {
 	cwd := t.TempDir()
 	p := keptProc(t, n, id, "claude", func(v *procNow) { v.Launcher, v.Cwd = "claude", cwd; v.TasksObserved = true })
 	r := n.failTurn(p).Recovery()
-	_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", startTries: tries})
+	_, err := n.admitAssistant(nodeassistant.WithRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", input: nodeassistant.NewSendInput(nil, tries)})
 	if err := <-back; err != nil {
 		t.Fatal(err)
 	}
@@ -522,14 +522,14 @@ func TestAssistantRecoveryKeepsSessionWorkingBetweenProcesses(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Forget(p.ID(), "", n.processes.Session(p.ID())) // the old process is gone; the replacement has not finished starting
 	n.mu.Unlock()
-	sessions := n.assistantSessionsIn(nil)
+	sessions := n.AssistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].SessionID != id || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the recovery gap was published as a final non-working state: %+v", sessions)
 	}
 	n.mu.Lock()
 	n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "fallback-model"}))
 	n.mu.Unlock()
-	sessions = n.assistantSessionsIn(nil)
+	sessions = n.AssistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the registered replacement published Done before its message was delivered: %+v", sessions)
 	}
@@ -567,7 +567,7 @@ func TestAssistantFallbackNeverKillsUnknownOrRunningBackgroundTasks(t *testing.T
 			p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{TasksObserved: tc.observed, Tasks: tc.tasks}, modelExecution{})
 			n.processes.Register(id, "", p)
 			r := n.retried(p)
-			_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, launcher: "claude", text: "retry"})
+			_, err := n.admitAssistant(nodeassistant.WithRecovery(context.Background(), r, true), assistantMessage{id: id, launcher: "claude", text: "retry"})
 			if !errors.Is(err, errAssistantRecoveryTasks) {
 				t.Fatalf("restart error = %v, want %v", err, errAssistantRecoveryTasks)
 			}
@@ -610,8 +610,8 @@ func TestAssistantHandoverKeepsTheDeliveredRecoveryTurnWorking(t *testing.T) {
 		v.Busy, v.Model, v.ReplyModel = true, modelExecution{Model: "primary-model"}, "resolved-primary"
 	})
 	r := a.retried(p)
-	a.handOverAssistants()
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	a.seat().HandOverConnection(a.execution())
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the running recovery turn was not handed over: %+v", adopted)
 	}
 	if !nowOf(p).Busy {
@@ -637,19 +637,19 @@ func TestAssistantHandoverResumesPendingFailureWithTheSameBudget(t *testing.T) {
 		v.Model, v.Busy, v.TasksObserved = modelExecution{Model: "primary-model"}, true, true
 	})
 	r := a.retried(p)
-	a.handOverAssistants()
-	if !a.recoverAssistantResult(p, true, recoveryChoiceFailure(p)) {
+	a.seat().HandOverConnection(a.execution())
+	if !a.recoverAssistantResult(p, nil, true, recoveryChoiceFailure(p)) {
 		t.Fatal("a result in the handover gap was published instead of queued")
 	}
 	stubRecoveryModels(t, proto.LauncherModels{Models: []proto.AgentModel{{ID: "primary-model"}, {ID: "fallback-model"}}})
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
 	if _, sending := b.processes.Recoveries().Sending(id); sending {
 		t.Fatal("the carried failure resumed before the new connection's session state loaded")
 	}
 	logs, release := sendsStop(t, b, id), b.execution().Writes().Take(id)
-	b.resumeAdoptedFailures(true) // startState, once the state is in
+	b.seat().ResumeAdopted(b.state, nil, true, adoptionOutput{b}) // startState, once the state is in
 	if b.processes.Recoveries().Of(id) != r {
 		t.Fatal("the pending handover lost its original recovery budget")
 	}
@@ -666,11 +666,11 @@ func TestAssistantSuccessAroundAdoptionEndsTheRecovery(t *testing.T) {
 		const id = "11111111-2222-3333-4444-555555555555"
 		p := keptProc(t, a, id, "claude", func(v *procNow) { v.Busy = true })
 		a.retried(p)
-		a.handOverAssistants()
+		a.seat().HandOverConnection(a.execution())
 		if before {
 			a.clearAssistantRecovery(p, true)
 		}
-		adopted := b.takeOverAssistants()
+		adopted := b.seat().TakeOver()
 		if !before {
 			a.clearAssistantRecovery(p, true)
 		}
@@ -690,8 +690,8 @@ func TestAssistantResultOnTheOldNodeForwardsAfterAdoption(t *testing.T) {
 		v.Model, v.Busy = modelExecution{Model: "primary-model"}, true
 	})
 	a.retried(p)
-	a.handOverAssistants()
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 {
+	a.seat().HandOverConnection(a.execution())
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
 	stubRecoveryModels(t, proto.LauncherModels{Models: []proto.AgentModel{{ID: "primary-model"}, {ID: "fallback-model"}}})
@@ -734,7 +734,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 		attempt.Sent()
 	}()
 	go func() {
-		a.handOverAssistants()
+		a.seat().HandOverConnection(a.execution())
 		close(handed)
 	}()
 	select {
@@ -749,7 +749,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 	}
 	// Adoption clears the old recovery map. Join the sender first so it cannot hide an old-node restart.
 	attempts.wait(t)
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not handed over: %+v", adopted)
 	}
 	if spawned.Load() != 0 {
@@ -786,7 +786,7 @@ func TestAssistantPendingFailureUsesTheReplacementProcess(t *testing.T) {
 	n.processes.Register(id, "", replacement)
 	n.mu.Unlock()
 	// The replacement's first result arrives before its recovery send has returned.
-	n.recoverAssistantResult(replacement, true, recoveryChoiceFailure(replacement))
+	n.recoverAssistantResult(replacement, nil, true, recoveryChoiceFailure(replacement))
 	logs := sendsStop(t, n, id)
 	n.attemptSent(old, attempt, nil)
 	attempt.Ended()
@@ -848,7 +848,7 @@ func TestTaskExecutionEachTurnCanRetryWithoutModelFallback(t *testing.T) {
 		if recovery != nil {
 			t.Errorf("turn %d left its exhausted recovery on the idle process", turn)
 		}
-		rows := f.n.assistantSessionsIn(nil)
+		rows := f.n.AssistantSessionsIn(nil)
 		if len(rows) != 1 || rows[0].SessionID != id || rows[0].TurnErrorKind != proto.TurnErrorUser || !strings.Contains(rows[0].TurnError, "503") {
 			t.Fatalf("turn %d exposed a failure for generic continuation: %+v", turn, rows)
 		}
@@ -943,7 +943,7 @@ func TestAssistantRecoveryCancelKeepsADeliveredTurnBusy(t *testing.T) {
 		p := testProcAt(agentexec.ProcessStart{ID: id}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 		n.processes.Register(id, "", p)
 		tc.recovery(n, p)
-		n.cancelAssistantRecovery(id)
+		n.seat().CancelRecovery(id)
 		busy := nowOf(p).Busy
 		if busy != tc.busy {
 			t.Errorf("%s: busy %v after a newer message, want %v", tc.name, busy, tc.busy)
@@ -968,16 +968,16 @@ func TestAssistantAdoptedFailureEndsWhenItCannotResume(t *testing.T) {
 		old, n := assistantNode(t), assistantNode(t)
 		residentOf(old, n)
 		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
-		old.publishSession(p)
-		old.handOverAssistants()
+		old.seat().Publish(p)
+		old.seat().HandOverConnection(old.execution())
 		failure := nodeassistant.NewFailure("API Error: 503 no eligible upstream account is currently available", nil)
-		if parked, _ := old.seat().Park(p, nil, failure, old.processes.Recoveries()); !parked || len(n.takeOverAssistants()) != 1 {
+		if parked, _ := old.seat().Park(p, nil, failure, old.processes.Recoveries()); !parked || len(n.seat().TakeOver()) != 1 {
 			t.Fatalf("%s: the failure did not come with the conversation", tc.name)
 		}
 		if tc.manual {
 			p.CompactionAsked("", time.Now())
 		}
-		n.resumeAdoptedFailures(tc.loaded)
+		n.seat().ResumeAdopted(n.state, nil, tc.loaded, adoptionOutput{n})
 		busy := nowOf(p).Busy
 		if busy || n.processes.Recoveries().Of(id) != nil {
 			t.Errorf("%s: the conversation stays Working (busy %v, recovery %v)", tc.name, busy, n.processes.Recoveries().Of(id) != nil)
@@ -993,7 +993,7 @@ func TestAssistantFallbackRefusedKeepsTheProcess(t *testing.T) {
 	cwd := t.TempDir()
 	old := keptProc(t, n, id, "claude", func(v *procNow) { v.Launcher, v.Cwd = "claude", cwd; v.TasksObserved = true })
 	r := n.failTurn(old).Recovery()
-	_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", mode: "not-a-mode"}, modelExecution{Model: "fallback-model"})
+	_, err := n.admitAssistant(nodeassistant.WithRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", mode: "not-a-mode"}, modelExecution{Model: "fallback-model"})
 	if err == nil {
 		t.Fatal("an invalid start was accepted")
 	}
@@ -1065,16 +1065,16 @@ func TestAssistantFirstFailureInTheHandoverGapIsCarried(t *testing.T) {
 		v.Launcher = "claude"
 		v.Model, v.Busy = modelExecution{Model: "primary-model"}, true
 	})
-	a.handOverAssistants()
-	if !a.recoverAssistantResult(p, true, recoveryChoiceFailure(p)) {
+	a.seat().HandOverConnection(a.execution())
+	if !a.recoverAssistantResult(p, nil, true, recoveryChoiceFailure(p)) {
 		t.Fatal("the first failure in the handover gap was published as final")
 	}
 	handoverRecoveries(t, a)
 	logs := sendsStop(t, b, id)
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
-	b.resumeAdoptedFailures(true)
+	b.seat().ResumeAdopted(b.state, nil, true, adoptionOutput{b})
 	waitFor(t, "the carried first failure to retry primary-model first", func() bool { return strings.Contains(logs.String(), "stopped on primary-model") })
 }
 
@@ -1086,7 +1086,7 @@ func TestAssistantSafeguardsRefusalNeverRecovers(t *testing.T) {
 		n := assistantNode(t)
 		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: agent, Launcher: agent}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 		n.processes.Register(id, "", p)
-		if n.recoverAssistantResult(p, true, "API Error: Opus 5.5's safeguards flagged this message") {
+		if n.recoverAssistantResult(p, nil, true, "API Error: Opus 5.5's safeguards flagged this message") {
 			t.Fatalf("%s: safeguards refusal entered automatic recovery", agent)
 		}
 	}
@@ -1110,7 +1110,7 @@ func TestAssistantUnavailableFallbackMovesOn(t *testing.T) {
 	own := assistantNode(t)
 	q := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "fable"})
 	own.processes.Register(id, "", q)
-	if own.recoverAssistantResult(q, true, missing, proto.TurnErrorUser, assistantrecovery.RecordKind) {
+	if own.recoverAssistantResult(q, nil, true, missing, proto.TurnErrorUser, assistantrecovery.RecordKind) {
 		t.Fatal("a model the user asked for that does not exist was replayed")
 	}
 }

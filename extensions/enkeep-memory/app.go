@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -463,10 +464,14 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	route := a.buildRoute(cfg, dir, loc)
 	a.route = route
 	a.routeRef = model.NewRouteRef(route)
+	hubBuild := ""
+	if in.Hub.Build != 0 {
+		hubBuild = strconv.FormatInt(in.Hub.Build, 10)
+	}
 	a.c = &curate.Curator{Src: src, Model: model.Hub{H: hub, Extension: info.ID, Route: route, RouteRef: a.routeRef,
 		SupportsCandidateEffort: model.SupportsCandidateEffort(a.hubCapabilities()),
 		SupportsCacheSystem:     model.SupportsCacheSystem(a.hubCapabilities())}, St: st, Cfg: cfg, Loc: loc,
-		Lang: in.Hub.Locale, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
+		Lang: in.Hub.Locale, HubBuild: hubBuild, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
 		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{}, Workers: cfg.CurationConcurrency}
 	if hub != nil {
 		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without

@@ -15,44 +15,44 @@
 # interface that is gone. Nothing raises them, and nothing but a reviewed change adds a line.
 schedule              36   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
 models                25   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
-views                 29   # embeds platform.Base, platform.Routes, platform.SessionLookup
-knowledge             30   # embeds platform.Base
-topics                26   # embeds platform.Base, platform.Routes
-webpublishadapt       27   # embeds nothing
-memorydream           19   # embeds platform.Base, platform.Routes
-agentswitch           22   # embeds nothing
+views                 18   # embeds platform.Base, platform.Routes, platform.SessionLookup
+knowledge             12   # embeds platform.Base
+topics                14   # embeds platform.Base, platform.Routes
+webpublishadapt       15   # embeds nothing
+memorydream           10   # embeds platform.Base, platform.Routes
+agentswitch           11   # embeds nothing
 logicalhistory        22   # embeds platform.Base, platform.Routes
-convswitch            15   # embeds platform.Base, platform.Routes
-trackapi              20   # embeds nothing
+convswitch            5    # embeds platform.Base, platform.Routes
+trackapi              10   # embeds nothing
 task/supervisionpolicy 20   # embeds nothing
-feed                  19   # embeds platform.Base
-approvaldurable       18   # embeds platform.Base
-autofresh             18   # embeds platform.Base
-externalsources       18   # embeds platform.Base, platform.Request
-urgentcall            17   # embeds platform.Base, platform.Routes
-sessionreview         16   # embeds platform.Base, platform.Routes
-machinehandoff        16   # embeds nothing
-availability          15   # embeds platform.Base, platform.Routes, platform.SessionLookup
+feed                  10   # embeds platform.Base
+approvaldurable       4    # embeds platform.Base
+autofresh             4    # embeds platform.Base
+externalsources       10   # embeds platform.Base, platform.Request
+urgentcall            7    # embeds platform.Base, platform.Routes
+sessionreview         6    # embeds platform.Base, platform.ModelSource, platform.Routes
+machinehandoff        7    # embeds platform.Base, platform.Routes, platform.SessionLookup
+availability          7    # embeds platform.Base, platform.Routes, platform.SessionLookup
 captures              7    # embeds platform.Routes
-fleetlive             14   # embeds platform.Base
-rulebooks             15   # embeds platform.Base
+fleetlive             6    # embeds platform.Base
+rulebooks             5    # embeds platform.Base
 task/records          15   # embeds platform.Base
-undelivered           15   # embeds platform.Base, platform.Routes
+undelivered           7    # embeds platform.Base, platform.Routes
 platform.Base         16   # the shared base every component's Host embeds (internal/assistant/platform)
-secondopinionadapt    12   # embeds nothing
+secondopinionadapt    5    # embeds nothing
 platform.Store        14   # the assistant's durable state, the store interface the root once declared itself
-spaceclose            14   # embeds nothing
-autocompact           13   # embeds nothing
-secrets               13   # embeds platform.Base
+spaceclose            4    # embeds platform.Routes
+autocompact           4    # embeds nothing
+secrets               4    # embeds platform.Base
 task/recovery         13   # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
-entrysources          13   # embeds nothing
-agentnaming           12   # embeds platform.Base, platform.Routes, platform.SessionLookup
-larkagentmodel        12   # embeds platform.Base
-aside                 11   # embeds platform.Base, platform.Routes
+entrysources          6    # embeds nothing
+agentnaming           6    # embeds platform.Base, platform.Routes, platform.SessionLookup
+larkagentmodel        4    # embeds platform.Base
+aside                 4    # embeds platform.Base, platform.Routes
 mcpdiscovery          11   # embeds nothing
 notifygate            10   # embeds platform.Base
-readiness             11   # embeds platform.Base, platform.Routes
+readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base
 durablehistory        9    # embeds platform.Base, platform.Routes
 pageroutine           9    # embeds platform.Base

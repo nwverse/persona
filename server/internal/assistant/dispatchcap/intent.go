@@ -25,6 +25,15 @@ func ReadonlyIntent(readonly bool, permission, capability string) bool {
 	return strings.TrimSpace(permission) == "plan" && !IsPlanCapability(capability) && !NamedWriteCapability(capability)
 }
 
+// AskedPermission is the permission a task's launch asks for: what its caller named, unless the settled one is kept or an
+// older record does not say.
+func AskedPermission(caller *string, settled string, kept bool) string {
+	if caller != nil && !kept {
+		return *caller
+	}
+	return settled
+}
+
 // NamedWriteCapability reports whether capability explicitly names a ceiling above readonly.
 func NamedWriteCapability(capability string) bool {
 	switch strings.ToLower(strings.TrimSpace(capability)) {

@@ -75,6 +75,14 @@ func (s *notesStore) DeleteTodo(ctx context.Context, id string) error {
 func (s *notesStore) FailTodo(ctx context.Context, id, startError string, at time.Time, runs ...*db.TodoRun) (*db.TodoRow, error) {
 	return s.rt.FailTodo(ctx, id, startError, at, runs...)
 }
+func (s *notesStore) RetryTodo(ctx context.Context, id string, at time.Time, _ ...time.Time) (*db.TodoRow, *db.TodoRun, error) {
+	row, err := s.GetTodo(ctx, id)
+	if err != nil || row == nil {
+		return nil, nil, err
+	}
+	row.DoneAt, row.StartError, row.UpdatedAt = nil, "", at
+	return row, nil, s.rt.CreateTodo(ctx, *row)
+}
 func (s *notesStore) LinkTodoAgentWithSource(ctx context.Context, todoID, machineID, sessionID, title, cwd, agent, startError, source, via string, linkedAt time.Time, runs ...*db.TodoRun) ([]string, error) {
 	return s.rt.LinkTodoAgentWithSource(ctx, todoID, machineID, sessionID, title, cwd, agent, startError, source, via, linkedAt, runs...)
 }
@@ -124,6 +132,8 @@ type notesTestHub struct {
 	kbDir          string
 	notesMu        sync.Mutex
 	gitStatusCalls int
+	offline        bool
+	turn           []proto.Item // the turn every conversation is in, none when its computer cannot tell
 }
 
 func (h *notesTestHub) Hello(ctx context.Context) (assistant.Hello, error) {
@@ -137,20 +147,24 @@ func (h *notesTestHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (
 	switch p.Method {
 	case assistantwire.DeviceDevicesList:
 		return json.Marshal(map[string]any{"devices": []assistantwire.Device{
-			{ID: "server", Name: "Server", Kind: "local", Home: "/home/server", Online: true, Reachable: true, ClaudeVersion: "2.1.0", BoundaryConstraints: true},
+			{ID: "server", Name: "Server", Kind: "local", Home: "/home/server", Online: !h.offline, Reachable: !h.offline, ClaudeVersion: "2.1.0", BoundaryConstraints: true},
 		}})
 	case assistantwire.DeviceLaunchersList:
-		return json.Marshal(map[string]any{"launchers": []proto.Launcher{
+		return json.Marshal(map[string]any{"launchers": append([]proto.Launcher{
 			{Name: "claude", Agent: "claude", Model: "claude-sonnet-4-6"},
 			{Name: "isoline-claude", Agent: "claude", Model: "claude-opus-4-6"},
 			{Name: "codex", Agent: "codex"},
 			{Name: "agy", Agent: agentprompt.Antigravity, Source: "zshrc"},
-		}})
+		}, h.otherLaunchers...)})
 	case proto.MethodGitStatus:
 		h.notesMu.Lock()
 		h.gitStatusCalls++
 		h.notesMu.Unlock()
 		return json.Marshal(proto.RepositoryIdentity{IsRepo: true, Origin: "https://example.com/org/widget.git"})
+	case assistantwire.DeviceSessionItems:
+		if len(h.turn) > 0 {
+			return json.Marshal(proto.TurnOriginPage{Items: h.turn})
+		}
 	case "assistant.guest_prepare":
 		return json.Marshal(map[string]any{"cwd": "/tmp/guest"})
 	case "assistant.send":
@@ -184,8 +198,13 @@ func (h *notesTestHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (
 		}
 		h.roleBoundaryHub.mu.Lock()
 		h.roleBoundaryHub.nextSeq++
-		sid := fmt.Sprintf("notes-sess-%d", h.roleBoundaryHub.nextSeq)
+		sid, refuse := fmt.Sprintf("notes-sess-%d", h.roleBoundaryHub.nextSeq), h.refuseStart
 		h.roleBoundaryHub.mu.Unlock()
+		if refuse != nil {
+			if err := refuse(params); err != nil {
+				return nil, err
+			}
+		}
 		cwd, _ := params["cwd"].(string)
 		if cwd == "" {
 			cwd = "/code/app"

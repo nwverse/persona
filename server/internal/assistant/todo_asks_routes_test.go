@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -142,9 +143,7 @@ func todoAskScene(t *testing.T, state string) askScene {
 	case "decision_no_agent":
 		f.setSessions("box")
 	case "decision_no_origin", "decision_no_origin_no_agent":
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].Origin = ""
-		s.todos.mu.Unlock()
+		bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Origin = "" })
 		if state == "decision_no_origin_no_agent" {
 			f.setSessions("box")
 		}
@@ -158,13 +157,11 @@ func todoAskScene(t *testing.T, state string) askScene {
 	case "step_decision":
 		rec := httptest.NewRecorder()
 		s.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/todos", strings.NewReader(`{"title":"Trip to Kyoto"}`)))
-		var made struct{ Todo Todo }
+		var made struct{ Todo todobook.Todo }
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &made) != nil || made.Todo.ID == "" {
 			t.Fatalf("the to-do: %d %s", rec.Code, rec.Body)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PartOf = made.Todo.ID
-		s.todos.mu.Unlock()
+		bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.PartOf = made.Todo.ID })
 		sc.row, sc.values[fixtureStep] = made.Todo.ID, todo.ID
 		sc.own = askStepPrefix + todo.ID + "/" + sc.own
 	default:
@@ -418,7 +415,7 @@ func TestTodoAskDeclineThenUndo(t *testing.T) {
 func TestTodoAskDeclineNewerReview(t *testing.T) {
 	sc := todoAskScene(t, "decision")
 	ctx := context.Background()
-	if _, _, err := sc.s.updateSupervision(ctx, sc.row, func(v *Supervision) bool {
+	if _, _, err := sc.s.updateSupervision(ctx, sc.row, func(v *todobook.Supervision) bool {
 		r := v.Reviews[len(v.Reviews)-1]
 		r.At = time.Now().UTC()
 		v.Reviews = append(v.Reviews, r)
@@ -521,13 +518,13 @@ func TestTodoAskRetryChangedMeanwhileIsStale(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		cut    bool // the to-do's agent s1 on box is cut off by the model service
-		change func(todo *Todo)
+		change func(todo *todobook.Todo)
 	}{
-		{"reopened", true, func(todo *Todo) {
+		{"reopened", true, func(todo *todobook.Todo) {
 			todo.DoneAt = nil
-			todo.Agents = append(todo.Agents, TodoAgent{MachineID: "box", SessionID: "s1"})
+			todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: "box", SessionID: "s1"})
 		}},
-		{"failed anew", false, func(todo *Todo) {
+		{"failed anew", false, func(todo *todobook.Todo) {
 			later := todo.DoneAt.Add(time.Minute)
 			todo.DoneAt = &later
 		}},
@@ -542,9 +539,7 @@ func TestTodoAskRetryChangedMeanwhileIsStale(t *testing.T) {
 					cut.MachineID = "box"
 					sc.f.setSessions("box", cut)
 				}
-				sc.s.todos.mu.Lock()
-				c.change(sc.s.todos.todos[id])
-				sc.s.todos.mu.Unlock()
+				bookEditFull(sc.s, id, c.change)
 				changed = true
 			}
 			rec := answerTodoAsk(sc.s, sc.row, sc.own, `{}`)
@@ -575,9 +570,7 @@ func TestTodoAskClosedWhileSendingIsStale(t *testing.T) {
 	sc.f.mu.Lock()
 	sc.f.afterList = map[string]func(){"box": func() { // the to-do's agents were just read
 		now := time.Now()
-		sc.s.todos.mu.Lock()
-		sc.s.todos.todos[sc.row].DoneAt = &now
-		sc.s.todos.mu.Unlock()
+		bookEditRow(sc.s, sc.row, func(t *todobook.Todo) { t.DoneAt = &now })
 	}}
 	sc.f.mu.Unlock()
 	ask, err := sc.s.ownAskOf(sc.row, sc.own)

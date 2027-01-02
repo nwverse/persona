@@ -13,7 +13,7 @@ func (d assistantRuntimeDriver) CanonicalSession(id string) string {
 	return d.n.canonicalAssistantSession(id)
 }
 func (d assistantRuntimeDriver) ReconnectingAgy(line []int) bool {
-	return d.n.runtimeHost != nil && d.n.runtimeHost.reconnectingAgy(line)
+	return d.n.runtimeHost != nil && d.n.runtimeHost.companions.ReconnectingAgy(line)
 }
 
 func (d assistantRuntimeDriver) RuntimeSupportsGuest(h *runtimeowner.Conn) bool {

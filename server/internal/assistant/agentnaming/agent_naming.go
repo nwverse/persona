@@ -335,7 +335,7 @@ func (s *Component) SessionsChanged(d assistantwire.DeviceSessions) {
 		if !ok || !prefs.on || s.SwitchedOff(ctx) {
 			return
 		}
-		preferTab := s.host.UseHerdrTabName(ctx)
+		preferTab := s.useHerdrTabName(ctx)
 		machines := make([]string, 0, len(pending))
 		for mid := range pending {
 			machines = append(machines, mid)
@@ -556,12 +556,12 @@ const reasonSwitchedOff = "model_switched_off"
 // Sorting's operations: models/triage_operations.go). Then nothing is named: the background pass, a desktop start and
 // a requested name stop before they read a dialogue, and the ledger is left as it is.
 func (s *Component) SwitchedOff(ctx context.Context) bool {
-	m := s.host.Models()
+	m := s.models()
 	return m != nil && m.PurposeDisabled(ctx, assistantwire.PurposeAgentNaming)
 }
 
 func (s *Component) namingTab(ctx context.Context, c proto.Session) string {
-	if name := c.HerdrTabName(); name != "" && s.host.UseHerdrTabName(ctx) {
+	if name := c.HerdrTabName(); name != "" && s.useHerdrTabName(ctx) {
 		return name
 	}
 	return ""
@@ -610,8 +610,12 @@ func (c *Component) NameFromDialogue(ctx context.Context, first, recent string) 
 		return "", agentNamingCtxReason(ctx, "no_dialogue")
 	}
 	lang := titlelang.Hint(titlelang.Source(first, recent))
+	m := c.models()
+	if m == nil {
+		return "", agentNamingCtxReason(ctx, "model_not_configured")
+	}
 	reason = "model_call_failed"
-	reply, err := c.host.Models().PurposeModel(assistantwire.PurposeAgentNaming).Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent, Language: lang})}}, MaxTokens: 256, BoundOutput: true})
+	reply, err := m.PurposeModel(assistantwire.PurposeAgentNaming).Chat(ctx, ai.Request{System: prompts.RenderAgentSessionName(), Messages: []ai.Message{{Role: ai.RoleUser, Content: prompts.RenderAgentSessionNameInput(prompts.AgentSessionNameInput{First: first, Recent: recent, Language: lang})}}, MaxTokens: 256, BoundOutput: true})
 	switch {
 	case models.IsPurposeDisabled(err):
 		reason = reasonSwitchedOff
@@ -643,7 +647,7 @@ func agentNamingCtxReason(ctx context.Context, reason string) string {
 }
 
 func (s *Component) RawSession(ctx context.Context, machine, id string) (proto.Session, bool) {
-	if s.host.FleetOn() {
+	if s.fleetOn() {
 		c, ok := s.host.NodeSession(machine, id)
 		if _, isAssistant, found := s.host.FleetMachine(machine); found {
 			c.Assistant = isAssistant(c)
@@ -780,7 +784,7 @@ func (s *Component) Rename(ctx context.Context, p assistantwire.RenameParams, c 
 	manualTitle := strings.TrimSpace(title) != ""
 	manualTab := strings.TrimSpace(tab) != "" && c.HerdrTabName() != ""
 	raw := c
-	if manualTitle && s.host.FleetOn() {
+	if manualTitle && s.fleetOn() {
 		// The app's row can already show an earlier ledger rename while the node still reports the old title.
 		if row, ok := s.RawSession(ctx, p.MachineID, p.SessionID); ok {
 			raw = row

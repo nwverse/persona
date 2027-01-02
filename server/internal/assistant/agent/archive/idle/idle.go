@@ -132,21 +132,6 @@ func (svc *Owner) verifyLiveIdleObservation(mid string, raw proto.Session, now t
 	return svc.audit.obs.Verify(svc.host.Canonical(mid), raw, connected, now)
 }
 
-// OpenReason reads the same task facts in both final checks. The task
-// owner decides whether to reserve a fence with the check.
-func (svc *Owner) OpenReason(mid string, candidates []string) string {
-	links := agentarchive.SessionLinks(svc.host)
-	for _, id := range candidates {
-		if open, _, _, _ := links.Link(mid, id); open {
-			return "session is linked to an open to-do"
-		}
-	}
-	if svc.HasOpenResponsibleTodo(mid, candidates) {
-		return "session is responsible for an open to-do"
-	}
-	return ""
-}
-
 // lockIdleArchiveSession serializes guarded idle-archive operations for one (machine, session) pair
 // so concurrent callers cannot race between verification and terminal retirement / archive writes.
 func (svc *Owner) lockIdleArchiveSession(ctx context.Context, mid, sid string) (func(), error) {

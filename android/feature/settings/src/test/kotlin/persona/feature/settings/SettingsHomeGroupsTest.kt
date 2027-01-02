@@ -156,7 +156,7 @@ class SettingsHomeGroupsTest {
             "Assistant profile",
             "Knowledge selection",
             "Automation",
-            "Standing Authorizations",
+            "Permissions",
         )
         assertTrue(top("Default digital assistant") < top("Intelligence"))
         intelligenceOrder.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
@@ -170,7 +170,7 @@ class SettingsHomeGroupsTest {
             "Saved Prompts",
             "Integrations & Extensions",
         )
-        assertTrue(top("Standing Authorizations") < top("Capabilities"))
+        assertTrue(top("Permissions") < top("Capabilities"))
         capabilitiesOrder.zipWithNext().forEach { (a, b) -> assertTrue("$a before $b", top(a) < top(b)) }
         // 4. System (enabled module pages first, then Advanced, Connection, Hubs, Storage, Labs)
         val systemOrder = listOf(

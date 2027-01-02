@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"maps"
 	"net/http"
 	"slices"
@@ -13,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -386,8 +387,8 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 		return false, err
 	}
 	visitOpenTodos := func(yield func(origin, supervisor string) bool) {
-		for _, p := range s.todos.parties() {
-			if p.open && !p.cancelled && !yield(p.origin, p.supervisor) {
+		for _, p := range s.book().PartyFacts() {
+			if p.Open && !p.Cancelled && !yield(p.Origin, p.Supervisor) {
 				return
 			}
 		}

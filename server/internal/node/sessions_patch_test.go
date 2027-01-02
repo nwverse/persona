@@ -252,7 +252,7 @@ func TestSessionsPatchOnlyOnWhatTheManagerHolds(t *testing.T) {
 				case "notify":
 					n.notifyList(s.list, false)
 				case "publish":
-					n.publish(s.list, false)
+					n.publisher().Publish(s.list, false)
 				case "list":
 					list()
 				case "reconnect":

@@ -171,7 +171,8 @@ func (c *Component) kbForgotten(source string) {
 // kbQueueEvent keeps writes independent of a slow or disconnected bus. Identical pending invalidations coalesce;
 // overload drops an older hint. These notifications are best effort, like the existing extension events.
 func (c *Component) kbQueueEvent(n kbNotice) {
-	if c.host.EventPublisher() == nil {
+	publisher := c.eventPublisher()
+	if publisher == nil {
 		return
 	}
 	q := &c.kb.events
@@ -188,12 +189,11 @@ func (c *Component) kbQueueEvent(n kbNotice) {
 	q.pending = append(q.pending, n)
 	if !q.running {
 		q.running = true
-		go c.kbSendEvents()
+		go c.kbSendEvents(publisher)
 	}
 }
 
-func (c *Component) kbSendEvents() {
-	publisher := c.host.EventPublisher()
+func (c *Component) kbSendEvents(publisher EventPublisher) {
 	q := &c.kb.events
 	for {
 		q.mu.Lock()

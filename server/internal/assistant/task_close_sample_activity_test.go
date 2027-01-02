@@ -30,7 +30,7 @@ func TestPassingJudgeCheckCannotCloseAnActiveTask(t *testing.T) {
 	var checks []turns.AutoCheckItem
 	for _, criterion := range todo.Supervision.DoneWhen {
 		checks = append(checks, turns.AutoCheckItem{
-			ReviewCheck: ReviewCheck{Criterion: criterion, Met: true, Evidence: "Checked"},
+			ReviewCheck: todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: "Checked"},
 			Checkable:   true,
 		})
 	}

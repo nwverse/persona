@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // The hub's low-distraction mode, as the assistant honours it (docs/server/server.md "Push grading"), is the
@@ -22,7 +23,7 @@ type quietSwitch = notifygate.Quiet
 func (s *Service) quietModeOn(ctx context.Context) bool { return s.notifyGate().QuietModeOn(ctx) }
 
 // quietHoldsAskFor reports whether low-distraction mode keeps ask a off the chat bot for task t.
-func (s *Service) quietHoldsAskFor(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) quietHoldsAskFor(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	ch, _ := s.taskOriginChannel(t)
 	return acceptance.QuietHoldsAsk(s.quietModeOn(ctx), ch, a)
 }

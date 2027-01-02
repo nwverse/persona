@@ -49,11 +49,22 @@ fun needsYouWaiting(sessions: List<Session>): List<Session> =
  * session waiting while it has one whatever its state says; a session with no card read (a prompt only its terminal
  * shows) and each card on no session are rows of their own. Rows go oldest first, by their oldest card or, with none,
  * by when the session started waiting.
+ *
+ * A card its task's supervisor holds ([Interaction.isSupervisorHeld], D11) is the supervisor's, not the owner's: it is
+ * in no row, and a session whose pending cards here are all held (one at least) is no row either, though its state says
+ * needs_you (the terminal dialog behind a held screen card is what makes it so); with one card not held it is a row
+ * with that card alone. A `delegating` question stays listed, as decided.
  */
 fun needsYouRows(cards: List<Interaction>, waiting: List<Session>): List<NeedsYouRow> {
     val rows = ArrayList<NeedsYouRow>()
     val at = HashMap<SessionKey, Int>()
+    // The sessions a card its task's supervisor holds sits under: no row of their own unless a card not held is.
+    val held = HashSet<SessionKey>()
     cards.distinctBy { it.id }.sortedBy { parseTime(it.createdAt) ?: Instant.MIN }.forEach { card ->
+        if (card.isSupervisorHeld) {
+            if (card.sessionId.isNotEmpty()) held += card.homeKey
+            return@forEach
+        }
         val i = at[card.homeKey]
         when {
             card.sessionId.isEmpty() -> rows += NeedsYouRow(card.sessionKey, listOf(card), parseTime(card.createdAt))
@@ -66,7 +77,7 @@ fun needsYouRows(cards: List<Interaction>, waiting: List<Session>): List<NeedsYo
     }
     waiting.filter { !it.archived }.forEach { session ->
         val home = session.foldedUnderKey ?: session.key
-        if (home !in at) {
+        if (home !in at && home !in held) {
             at[home] = rows.size
             rows += NeedsYouRow(home, emptyList(), parseTime(session.stateSince ?: session.updatedAt))
         }

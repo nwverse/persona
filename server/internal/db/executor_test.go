@@ -444,3 +444,165 @@ func TestWriteBatchesFailClosedAndNonHandleExecutor(t *testing.T) {
 			stub.txCalls, spTx.subBegins, spTx.subCommits, spTx.subRollback)
 	}
 }
+
+type stubTxOptionsExecutor struct {
+	Executor
+	calls int
+	opts  pgx.TxOptions
+	err   error
+}
+
+func (s *stubTxOptionsExecutor) BeginTxWithOptions(_ context.Context, opts pgx.TxOptions, fn func(pgx.Tx) error) error {
+	s.calls++
+	s.opts = opts
+	if s.err != nil {
+		return s.err
+	}
+	return fn(nil)
+}
+
+func TestBeginTxWithOptionsFailClosedAndCustomExecutors(t *testing.T) {
+	ctx := context.Background()
+	wantOpts := pgx.TxOptions{IsoLevel: pgx.Serializable}
+
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			if err := BeginTxWithOptions(ctx, tc.exec, wantOpts, func(pgx.Tx) error {
+				called = true
+				return nil
+			}); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("BeginTxWithOptions() = %v, want ErrNilExecutor", err)
+			}
+			if called {
+				t.Fatal("callback invoked on nil/detached executor")
+			}
+		})
+	}
+
+	// Custom executor implementing optional BeginTxWithOptions receives opts directly.
+	optStub := &stubTxOptionsExecutor{}
+	called := false
+	if err := BeginTxWithOptions(ctx, optStub, wantOpts, func(pgx.Tx) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("BeginTxWithOptions(optStub) = %v", err)
+	}
+	if !called || optStub.calls != 1 || optStub.opts != wantOpts {
+		t.Fatalf("optStub: called=%v calls=%d opts=%+v, want true 1 %+v", called, optStub.calls, optStub.opts, wantOpts)
+	}
+
+	// Plain custom executor falls back to Transaction.
+	plainStub := &stubWriteBatchesExecutor{tx: &stubSavepointTx{}}
+	called = false
+	if err := BeginTxWithOptions(ctx, plainStub, wantOpts, func(pgx.Tx) error {
+		called = true
+		return nil
+	}); err != nil {
+		t.Fatalf("BeginTxWithOptions(plainStub) = %v", err)
+	}
+	if !called || plainStub.txCalls != 1 {
+		t.Fatalf("plainStub: called=%v txCalls=%d, want true 1", called, plainStub.txCalls)
+	}
+}
+
+func TestBeginTxWithOptionsSerializablePostgres(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	var iso string
+	if err := BeginTxWithOptions(ctx, NewExecutor(d), pgx.TxOptions{IsoLevel: pgx.Serializable}, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SHOW transaction_isolation`).Scan(&iso)
+	}); err != nil {
+		t.Fatalf("BeginTxWithOptions(Serializable) = %v", err)
+	}
+	if iso != "serializable" {
+		t.Fatalf("transaction_isolation = %q, want %q", iso, "serializable")
+	}
+}
+
+func TestWriterLeaseInfoAndCheckWriterLeaseEpochTxFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	// Nil / zero / non-handle executors return zero values from WriterLeaseInfo.
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"non_handle_stub", &stubWriteBatchesExecutor{}},
+	} {
+		t.Run("info_"+tc.name, func(t *testing.T) {
+			epoch, from, expires, renewed := WriterLeaseInfo(tc.exec)
+			if epoch != 0 || from != 0 || !expires.IsZero() || renewed != nil {
+				t.Fatalf("WriterLeaseInfo() = (%d, %d, %v, %v), want (0, 0, zero, nil)", epoch, from, expires, renewed)
+			}
+		})
+	}
+
+	// Attached *DB (even without pool) exposes lease binding + renewal channel.
+	d := &DB{}
+	h := NewExecutor(d)
+	epoch, from, expires, ch0 := WriterLeaseInfo(h)
+	if epoch != 0 || from != 0 || !expires.IsZero() || ch0 == nil {
+		t.Fatalf("unleased WriterLeaseInfo = (%d, %d, %v, %v), want (0, 0, zero, non-nil ch)", epoch, from, expires, ch0)
+	}
+	exp := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	d.SetWriterLease(&ManagerWriterLease{Epoch: 4, ExpiresAt: exp, Probation: true})
+	epoch, from, expires, _ = WriterLeaseInfo(h)
+	if epoch != 4 || from != 0 || !expires.IsZero() {
+		t.Fatalf("probation WriterLeaseInfo = (%d, %d, %v), want (4, 0, zero)", epoch, from, expires)
+	}
+	d.SetWriterLease(&ManagerWriterLease{Epoch: 5, takeBackFrom: 3, ExpiresAt: exp})
+	select {
+	case <-ch0:
+	default:
+		t.Fatal("takeback SetWriterLease did not close WriterLeaseInfo renewal channel")
+	}
+	epoch, from, expires, _ = WriterLeaseInfo(&h)
+	if epoch != 5 || from != 3 || !expires.Equal(exp) {
+		t.Fatalf("active WriterLeaseInfo = (%d, %d, %v), want (5, 3, %v)", epoch, from, expires, exp)
+	}
+
+	// CheckWriterLeaseEpochTx fails closed on nil/detached executors and non-writerTx with pinned epoch.
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run("check_"+tc.name, func(t *testing.T) {
+			if err := CheckWriterLeaseEpochTx(ctx, tc.exec, nil, 0); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("CheckWriterLeaseEpochTx(0) err = %v, want ErrNilExecutor", err)
+			}
+			if err := CheckWriterLeaseEpochTx(ctx, tc.exec, nil, 1); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("CheckWriterLeaseEpochTx(1) err = %v, want ErrNilExecutor", err)
+			}
+		})
+	}
+	stub := &stubWriteBatchesExecutor{}
+	if err := CheckWriterLeaseEpochTx(ctx, stub, nil, 0); err != nil {
+		t.Fatalf("non-handle CheckWriterLeaseEpochTx(0) err = %v, want nil", err)
+	}
+	if err := CheckWriterLeaseEpochTx(ctx, stub, nil, 2); !errors.Is(err, ErrWriterLeaseLost) {
+		t.Fatalf("non-handle CheckWriterLeaseEpochTx(2) err = %v, want ErrWriterLeaseLost", err)
+	}
+}

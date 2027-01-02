@@ -127,8 +127,8 @@
         {"file": "android/core/domain/src/test/kotlin/persona/core/domain/sort/AgentsNeedsYouFixtureTest.kt", "symbol": "AgentsNeedsYouFixtureTest"}
       ],
       "status": "differs",
-      "decisions": ["D1", "D11"],
-      "why": "It reads no hidden_by_directory, so a directory-hidden session's cards count on every hub; on hubs with bounded lists it counts over the 50 rows it holds until the Agents page is shown. Since #15397 a session counts by the manager's view (view.counted), so a held card's session no longer does, though its rows still list a card the task's supervisor holds (the needs-you fixture's Android marks, D11)."
+      "decisions": ["D1"],
+      "why": "It reads no hidden_by_directory, so a directory-hidden session's cards count on every hub; on hubs with bounded lists it counts over the 50 rows it holds until the Agents page is shown. Since #15397 a session counts by the manager's view (view.counted), and a card its task's supervisor holds is in no row either."
     },
     {
       "client": "android",
@@ -140,8 +140,8 @@
       "code": [{"file": "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsListInfo.kt", "symbol": "agentNeedsYouRows"}],
       "tests": [{"file": "android/feature/agents/src/test/kotlin/persona/feature/agents/AgentsListInfoTest.kt", "symbol": "agentNeedsYouRows"}],
       "status": "differs",
-      "decisions": ["D1", "D11"],
-      "why": "Reading no hidden_by_directory, a directory-hidden session that waits counts (D1). Since #15397 its header and filter count the badge's rows by the manager's view (view.counted), leaving muted, quiet and held agents out as D6 decides; its rows still list a card the task's supervisor holds (the needs-you fixture's Android marks, D11)."
+      "decisions": ["D1"],
+      "why": "Reading no hidden_by_directory, a directory-hidden session that waits counts (D1). Since #15397 its header and filter count the badge's rows by the manager's view (view.counted), leaving muted, quiet and held agents out as D6 decides; a card its task's supervisor holds is in no row either."
     },
     {
       "client": "web",

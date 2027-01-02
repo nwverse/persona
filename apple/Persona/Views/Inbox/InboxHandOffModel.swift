@@ -111,7 +111,11 @@ final class InboxHandOffModel {
         selectionReady = false
         do {
             let selection = try route.recall(bar: bar, defaults: defaults)
-            guard let selection else { selectionReady = true; return }
+            guard let selection else {
+                selectionReady = true
+                await readOffers()
+                return
+            }
             let saved = Target(stored: selection.value)
             guard saved.stored == selection.value else { throw InboxHandOffRoute.unavailable }
             target = saved
@@ -119,16 +123,34 @@ final class InboxHandOffModel {
             case .main, .newChat: break
             case .agent, .conversation:
                 let page = try await route.page()
+                offered(page.offers.presets)
                 let row = try await route.resolve(saved, page: page)
                 guard !selectionReady else { return } // an explicit choice won the race
                 selectionTitle = row.title.isEmpty ? nil : row.title
             }
             lastTime = selection.source
             selectionReady = true
+            await readOffers()
         } catch {
             guard !selectionReady else { return }
             self.error = InboxHandOffRoute.unavailable.message
         }
+    }
+
+    /// Keeps the presets an item page sent (`handoff.presets`); an older hub's silence keeps this client's own asks.
+    private func offered(_ presets: [InboxHandOffPreset]?) {
+        offersRead = true
+        guard let presets else { return }
+        self.presets = presets
+    }
+
+    /// Reads the item's page once for its hand-off offers when no page was read yet, so the bar speaks the manager's
+    /// words. A failure leaves this client's own asks and changes nothing else.
+    private func readOffers() async {
+        guard !offersRead, let route else { return }
+        offersRead = true
+        guard let page = try? await route.page() else { return }
+        offered(page.offers.presets)
     }
 
     func choose(_ next: Target, title: String? = nil, bar: Bool) {
@@ -165,6 +187,12 @@ final class InboxHandOffModel {
     private(set) var queued: String?
     /// The last ask sent or tried, for Retry.
     private(set) var lastAsk: String?
+    /// The manager's one-tap asks from the item's page (`handoff.presets`, #19151); nil from an older hub or before
+    /// the page is read, when the bar and sheet draw this client's own (`InboxAsk.allCases`).
+    private(set) var presets: [InboxHandOffPreset]?
+    /// The one-tap asks the bar and the sheet draw, in the manager's order.
+    var asks: [InboxHandOffAsk] { InboxHandOffOffers.asks(presets) }
+    @ObservationIgnored private var offersRead = false
     /// New Agent… is reading the item for New Agent's page (`newAgent`).
     private(set) var preparing = false
 

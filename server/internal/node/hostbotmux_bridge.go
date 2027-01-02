@@ -6,15 +6,15 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/subagentlife/agentusage"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tmux"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -200,11 +200,11 @@ func (n *Node) botmuxHost() engineport.BotmuxHost {
 
 func (n *Node) botmux() scan.Botmux { return scan.New(n.hosts, &n.panes).Botmux(n.codexPool) }
 
-func (n *Node) refreshWatchedBotmux(w *watch) {
-	if w == nil || w.ctx == nil || w.ctx.Err() != nil || n.peer == nil {
+func (n *Node) RefreshWatchedBotmux(w *stream.Watch[watchCLI]) {
+	if w == nil || w.Context() == nil || w.Context().Err() != nil || n.peer == nil {
 		return
 	}
-	bmxSID, live := n.botmux().SessionID(w.id)
+	bmxSID, live := n.botmux().SessionID(w.ID())
 	if !live || bmxSID == "" {
 		return
 	}
@@ -212,27 +212,27 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 	if h == nil {
 		return
 	}
-	h.RefreshSessionTurnsAsync(w.ctx, bmxSID, func(previous []transcript.BotmuxTurn) {
-		mu := n.pushLock(w.id)
+	h.RefreshSessionTurnsAsync(w.Context(), bmxSID, func(previous []transcript.BotmuxTurn) {
+		mu := n.output().Lock(w.ID())
 		mu.Lock()
 		defer mu.Unlock()
 		n.mu.Lock()
-		watched := n.watchBook.ActiveValue(w.id) == w
+		watched := n.watchBook.ActiveValue(w.ID()) == w
 		n.mu.Unlock()
-		current, live := n.botmux().SessionID(w.id)
-		if !watched || w.ctx.Err() != nil || !live || current != bmxSID {
+		current, live := n.botmux().SessionID(w.ID())
+		if !watched || w.Context().Err() != nil || !live || current != bmxSID {
 			return
 		}
-		items, history := w.f.LoadedItems()
-		transcriptID := n.botmux().TranscriptID(w.id)
+		items, history := w.File().LoadedItems()
+		transcriptID := n.botmux().TranscriptID(w.ID())
 		before := scan.DecorateTurns(items, previous, transcriptID)
 		after := scan.DecorateTurns(items, h.CachedSessionTurns(bmxSID), transcriptID)
 		changed := scan.ChangedItems(before, after)
 		if len(changed) > 0 {
-			agentusage.AgentUsage(w.f, changed)
-			changed = n.echoed(w.id, w.f, w.f.WithImages(changed))
+			agentusage.AgentUsage(w.File(), changed)
+			changed = n.messages().Tag(w.ID(), w.File(), w.File().WithImages(changed))
 			_ = n.peer.Notify("session.items", map[string]any{
-				"session_id": w.id, "items": changed, "history": history,
+				"session_id": w.ID(), "items": changed, "history": history,
 			})
 		}
 	})

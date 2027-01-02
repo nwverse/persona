@@ -36,8 +36,8 @@ func (n *Node) RestoreQuestionFromTranscript(in hookwire.Input, attempt string, 
 // questionFromTranscript finds one matching call in the current turns. More than one identical call is ambiguous:
 // even completed + outstanding does not say whether this resumed attempt is the old or the new one.
 func (n *Node) questionFromTranscript(in hookwire.Input) transcriptQuestion {
-	f, err := n.file(string(in.SessionID))
-	if err != nil || n.refresh(string(in.SessionID), f) != nil {
+	f, err := n.files().Open(string(in.SessionID))
+	if err != nil || n.output().Refresh(string(in.SessionID), f) != nil {
 		return transcriptQuestion{}
 	}
 	items, _, _ := f.PageTurns(0, 2, 2000)

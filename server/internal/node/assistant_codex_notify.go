@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,7 +65,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		n.listPolicy.Suggestions().DropNative(p.ID())
 		n.ttft.armIfUnarmed(p.ID(), time.Now(), ev.TurnObjectID())
 		had, resumed := p.CodexTurnStarted()
-		n.clearExitErrorBy(p)
+		n.processes.ClearExitErrorByProcess(p)
 		if resumed {
 			n.notifySessions()
 		}
@@ -126,8 +127,8 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 				n.emitLive(p, "")
 			}
 		}
-		if f, err := n.file(p.ID()); err == nil {
-			n.refresh(p.ID(), f)
+		if f, err := n.files().Open(p.ID()); err == nil {
+			n.output().Refresh(p.ID(), f)
 		}
 	case "turn/completed":
 		n.ttft.clearPending(p.ID())
@@ -149,7 +150,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 			n.logger.Printf("assistant codex %s: turn %s: %s", short(p.ID()), ev.TurnStatus(), failure)
 		}
 		failureKinds, failureKind := nodeassistant.CodexFailureKinds(failureKind, modelServiceFailure, assistantrecovery.ModelServiceFailure)
-		recovering := n.recoverAssistantResult(p, failure != "", failure, failureKinds...)
+		recovering := n.recoverAssistantResult(p, nil, failure != "", failure, failureKinds...)
 		if !recovering {
 			n.clearAssistantRecovery(p, failure == "")
 			if failure != "" {
@@ -157,12 +158,12 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 			}
 		}
 		manual, turnOK := p.CodexTurnEnded(recovering, ev.TurnStatus() == "completed", failure, failureKind)
-		n.clearExitErrorBy(p)
+		n.processes.ClearExitErrorByProcess(p)
 		if manual && !n.successorCompacts(p) { // the turn the compaction ran in ended before its item came: done, unless it failed
-			n.compactions().EndCompaction(p.ID(), snippet(failure))
+			n.compactions().EndCompaction(p.ID(), metadata.Snippet(failure))
 		}
-		if f, err := n.file(p.ID()); err == nil {
-			n.refresh(p.ID(), f)
+		if f, err := n.files().Open(p.ID()); err == nil {
+			n.output().Refresh(p.ID(), f)
 		}
 		n.emitLive(p, "")
 		if !recovering {

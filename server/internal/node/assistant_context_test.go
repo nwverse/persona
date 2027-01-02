@@ -136,7 +136,7 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 		{Kind: proto.SourceExtension, Origin: proto.MessageOriginChannelHuman, Title: "Feishu"},
 	}
 	for i := range sources {
-		n.assistantContextForCwd(sessionassistant.WithSource(ctx, &sources[i]), "", spaceDir, "hello codex", "")
+		n.assistantContextForCwd(sessionassistant.WithSource(ctx, &sources[i]), "", spaceDir, "<persona-context kind=\"context\">"+strings.Repeat("x", 4096)+"</persona-context>\nalpha-gateway", "")
 	}
 
 	// Real admitAssistant supplies cwd on assistant.context during a send even when session state has none.
@@ -155,7 +155,7 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 		if i > 0 && i <= len(sources) {
 			kind = sources[i-1].Kind
 		}
-		if call["cwd"] != spaceDir || call["message_source_kind"] != kind || i > 0 && call["query"] == nil {
+		if call["cwd"] != spaceDir || call["message_source_kind"] != kind || i > 0 && call["query"] == nil || i >= 1 && i <= len(sources) && call["query"] != "alpha-gateway" {
 			t.Fatalf("context %d: want cwd %q and kind %v, got %v", i, spaceDir, kind, call)
 		}
 	}
@@ -222,7 +222,7 @@ func TestSupervisionDecisionDelivery(t *testing.T) {
 	if got := send("card-3", first, second); strings.Contains(got, first.Choice) || strings.Contains(got, second.Choice) {
 		t.Fatalf("replayed unchanged decisions: %s", got)
 	}
-	n.contextCompacted(testThread)
+	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, testThread)
 	if got := send("card-4", first, second); !strings.Contains(got, first.Choice) || !strings.Contains(got, second.Choice) {
 		t.Fatalf("missing decisions after compaction: %s", got)
 	}
@@ -251,7 +251,7 @@ func TestSupervisionDecisionNeedsSuccessfulTurn(t *testing.T) {
 				p.CommandLifecycle(id, "cancelled")
 				success()
 			case "compaction during write":
-				n.contextCompacted(testThread)
+				n.processes.ContextCompacted(n.recoveryRecords(), newUUID, testThread)
 				commit()
 				success()
 			case "replacement process":

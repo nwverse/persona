@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/publicpage"
 )
@@ -77,7 +78,7 @@ func (h *Service) artifactStateUnavailable(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *Service) writeArtifactStateErr(w http.ResponseWriter, r *http.Request, err error, page bool) {
-	var conflict *db.ArtifactStateConflictError
+	var conflict *statestore.ArtifactStateConflictError
 	if errors.As(err, &conflict) {
 		var cur any
 		if conflict.Current != nil {
@@ -174,7 +175,7 @@ func (h *Service) resolveArtifactStateCaller(w http.ResponseWriter, r *http.Requ
 	if sid == "" {
 		return caller, true
 	}
-	sess, renewed, err := s.LookupArtifactOwnerSession(ctx, hashToken(sid), artifactOwnerSessionTTL, artifactOwnerRenewAfter, now)
+	sess, renewed, err := statestore.NewFromDB(s).LookupArtifactOwnerSession(ctx, hashToken(sid), artifactOwnerSessionTTL, artifactOwnerRenewAfter, now)
 	switch {
 	case err == nil && sess.Issuer == art.Issuer && sess.OwnerSubject == art.OwnerSubject:
 		caller = caller.AsOwner()
@@ -183,7 +184,7 @@ func (h *Service) resolveArtifactStateCaller(w http.ResponseWriter, r *http.Requ
 		}
 		return caller, true
 	case err == nil: // a live session, but not of this page's owner
-	case errors.Is(err, db.ErrArtifactOwnerSessionInvalid):
+	case errors.Is(err, statestore.ErrArtifactOwnerSessionInvalid):
 		artifactrules.SetOwnerCookie(w, origin, "", 0) // ended or unknown: stop sending it
 	default:
 		h.artifactStateUnavailable(w, r)
@@ -248,7 +249,7 @@ func (h *Service) serveArtifactState(w http.ResponseWriter, r *http.Request, isP
 	allowed := map[string]bool{"_session": r.Method == http.MethodGet || r.Method == http.MethodHead,
 		"_quota": r.Method == http.MethodGet || r.Method == http.MethodHead,
 		"list":   r.Method == http.MethodGet || r.Method == http.MethodHead, "batch-get": r.Method == http.MethodPost,
-		"item": r.Method != http.MethodPost, "append": r.Method == http.MethodPost && scope == db.ArtifactStateGuestAppend}
+		"item": r.Method != http.MethodPost, "append": r.Method == http.MethodPost && scope == statestore.ArtifactStateGuestAppend}
 	if !allowed[op] || (scope == "") != (op == "_session" || op == "_quota") || strings.Contains(op, "/") {
 		h.artifactStateErr(w, r, http.StatusNotFound, "NOT_FOUND", nil)
 		return
@@ -268,6 +269,7 @@ func (h *Service) serveArtifactState(w http.ResponseWriter, r *http.Request, isP
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	ss := statestore.NewFromDB(s)
 	switch op {
 	case "_session":
 		artifactrules.WriteStateJSON(w, r, http.StatusOK, map[string]any{
@@ -276,14 +278,14 @@ func (h *Service) serveArtifactState(w http.ResponseWriter, r *http.Request, isP
 		})
 		return
 	case "_quota":
-		h.serveArtifactStateQuota(ctx, w, r, s, caller, now)
+		h.serveArtifactStateQuota(ctx, w, r, ss, caller, now)
 		return
 	}
-	if !db.ValidArtifactStateScope(scope) {
+	if !statestore.ValidArtifactStateScope(scope) {
 		h.artifactStateErr(w, r, http.StatusBadRequest, "INVALID_KEY", nil)
 		return
 	}
-	if scope == db.ArtifactStateGuestAppend && r.Method == http.MethodPut {
+	if scope == statestore.ArtifactStateGuestAppend && r.Method == http.MethodPut {
 		h.artifactStateErr(w, r, http.StatusForbidden, "APPEND_ONLY", nil) // entries are added (append), never set
 		return
 	}
@@ -294,16 +296,16 @@ func (h *Service) serveArtifactState(w http.ResponseWriter, r *http.Request, isP
 	}
 	switch op {
 	case "append":
-		h.serveArtifactStateAppend(ctx, w, r, s, caller, now)
+		h.serveArtifactStateAppend(ctx, w, r, ss, caller, now)
 	case "list":
 		opts, ok := artifactrules.ParseStateList(r.URL.Query())
 		if !ok {
 			h.artifactStateErr(w, r, http.StatusBadRequest, "INVALID_KEY", nil)
 			return
 		}
-		var page db.ArtifactStateListPage
+		var page statestore.ArtifactStateListPage
 		var err error
-		page, err = artifactapp.NewPage(s).List(ctx, caller, scope, opts, now)
+		page, err = artifactapp.NewPage(ss).List(ctx, caller, scope, opts, now)
 		if err != nil {
 			h.writeArtifactStateErr(w, r, err, true)
 			return
@@ -317,9 +319,9 @@ func (h *Service) serveArtifactState(w http.ResponseWriter, r *http.Request, isP
 			h.artifactStateErr(w, r, http.StatusBadRequest, "INVALID_KEY", nil)
 			return
 		}
-		var items map[string]db.ArtifactStateItem
+		var items map[string]statestore.ArtifactStateItem
 		var err error
-		items, err = artifactapp.NewPage(s).Many(ctx, caller, scope, in.Keys, now)
+		items, err = artifactapp.NewPage(ss).Many(ctx, caller, scope, in.Keys, now)
 		if err != nil {
 			h.writeArtifactStateErr(w, r, err, true)
 			return
@@ -330,11 +332,11 @@ func (h *Service) serveArtifactState(w http.ResponseWriter, r *http.Request, isP
 		}
 		artifactrules.WriteStateJSON(w, r, http.StatusOK, map[string]any{"items": out})
 	case "item":
-		h.serveArtifactStateItem(ctx, w, r, s, caller, scope, now)
+		h.serveArtifactStateItem(ctx, w, r, ss, caller, scope, now)
 	}
 }
 
-func (h *Service) serveArtifactStateQuota(ctx context.Context, w http.ResponseWriter, r *http.Request, s *db.DB, caller artifactrules.Caller, now time.Time) {
+func (h *Service) serveArtifactStateQuota(ctx context.Context, w http.ResponseWriter, r *http.Request, ss *statestore.Store, caller artifactrules.Caller, now time.Time) {
 	if caller.Mode() == artifactrules.ModeVisitor {
 		h.artifactStateErr(w, r, http.StatusUnauthorized, "OWNER_REQUIRED", nil)
 		return
@@ -343,7 +345,7 @@ func (h *Service) serveArtifactStateQuota(ctx context.Context, w http.ResponseWr
 	if caller.Mode() == artifactrules.ModePreview {
 		limits = h.artifactPreviewStateLimits()
 	}
-	usage, err := artifactapp.NewPage(s).Usage(ctx, caller, now)
+	usage, err := artifactapp.NewPage(ss).Usage(ctx, caller, now)
 	if err != nil {
 		h.writeArtifactStateErr(w, r, err, true)
 		return
@@ -355,7 +357,7 @@ func (h *Service) serveArtifactStateQuota(ctx context.Context, w http.ResponseWr
 	})
 }
 
-func (h *Service) serveArtifactStateItem(ctx context.Context, w http.ResponseWriter, r *http.Request, s *db.DB, caller artifactrules.Caller, scope string, now time.Time) {
+func (h *Service) serveArtifactStateItem(ctx context.Context, w http.ResponseWriter, r *http.Request, ss *statestore.Store, caller artifactrules.Caller, scope string, now time.Time) {
 	key, ok := artifactrules.StateKeyParam(r)
 	if !ok {
 		h.artifactStateErr(w, r, http.StatusBadRequest, "INVALID_KEY", nil)
@@ -367,7 +369,7 @@ func (h *Service) serveArtifactStateItem(ctx context.Context, w http.ResponseWri
 		return
 	}
 	preview := caller.Mode() == artifactrules.ModePreview
-	page := artifactapp.NewPage(s)
+	page := artifactapp.NewPage(ss)
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		it, found, err := page.Get(ctx, caller, scope, key, now)
@@ -497,7 +499,7 @@ func (h *Service) serveArtifactOwnerAuth(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		if sid != "" {
-			if _, err := s.RevokeArtifactOwnerSession(ctx, hashToken(sid), now); err != nil {
+			if _, err := statestore.NewFromDB(s).RevokeArtifactOwnerSession(ctx, hashToken(sid), now); err != nil {
 				h.artifactStateUnavailable(w, r)
 				return
 			}
@@ -537,8 +539,8 @@ func (h *Service) serveArtifactOwnerAuth(w http.ResponseWriter, r *http.Request,
 		publicpage.WriteUnavailableHTML(w, r, http.StatusServiceUnavailable)
 		return
 	}
-	sess, err := s.ClaimArtifactOwnerSession(ctx, hashToken(code), sidHash, r.UserAgent(), artifactOwnerSessionTTL, now)
-	if errors.Is(err, db.ErrArtifactOwnerSessionInvalid) {
+	sess, err := statestore.NewFromDB(s).ClaimArtifactOwnerSession(ctx, hashToken(code), sidHash, r.UserAgent(), artifactOwnerSessionTTL, now)
+	if errors.Is(err, statestore.ErrArtifactOwnerSessionInvalid) {
 		http.Redirect(w, r, home, http.StatusSeeOther) // used, expired or revoked: the page opens as a visitor
 		return
 	}

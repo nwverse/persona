@@ -19,6 +19,21 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// CookieOp is the closed set of ego profile cookie operations handled by BrowserBridge.Cookies.
+// The zero CookieOp is invalid; callers must pass one of the exported Cookie* values.
+type CookieOp struct {
+	kind uint8
+}
+
+var (
+	// CookieList lists the sites with sign-ins in ego's profile, never returning cookie values.
+	CookieList = CookieOp{kind: 1}
+	// CookieImport imports the cookies the user picked into ego's profile.
+	CookieImport = CookieOp{kind: 2}
+	// CookieClear clears the cookies of the given sites, or all of them.
+	CookieClear = CookieOp{kind: 3}
+)
+
 // BrowserBridge is the ego browser program's methods, as the node routes them (internal/node/builtin.go). Every
 // signature uses the strong proto/wire types; no bridge value is degraded to map[string]any.
 type BrowserBridge interface {
@@ -36,12 +51,8 @@ type BrowserBridge interface {
 	DownloadInfo(params json.RawMessage) (proto.BrowserDownloadInfo, error)
 	// DownloadChunk reads one byte range of a resolved download.
 	DownloadChunk(params json.RawMessage) (proto.BrowserDownloadChunk, error)
-	// CookiesList lists the sites with sign-ins in ego's profile, never cookie values.
-	CookiesList(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error)
-	// CookiesImport imports the cookies the user picked into ego's profile.
-	CookiesImport(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error)
-	// CookiesClear clears the cookies of the given sites, or all of them.
-	CookiesClear(ctx context.Context, params json.RawMessage) (*proto.BrowserCookies, error)
+	// Cookies runs one closed profile cookie operation (CookieList, CookieImport or CookieClear), never returning cookie values.
+	Cookies(ctx context.Context, op CookieOp, params json.RawMessage) (*proto.BrowserCookies, error)
 	// CookiesExport returns non-expired cookies for the requested registrable sites for cross-machine sync.
 	CookiesExport(ctx context.Context, params json.RawMessage) (*proto.BrowserCookieExport, error)
 }
@@ -58,6 +69,22 @@ func ProvideBrowser(module string, b BrowserBridge) { browserPort.Provide(module
 func Browser(s moduleswitch.Set) BrowserBridge {
 	b, _ := browserPort.Get(s)
 	return b
+}
+
+// browserShutdown is the linked browser module's synchronous process shutdown hook; nil in a build without the
+// computer-use module. The node composition root registers it beside ProvideBrowser from init.
+var browserShutdown func()
+
+// ProvideBrowserShutdown registers fn as the browser module's shutdown hook. Called once by the node's composition
+// root from init.
+func ProvideBrowserShutdown(fn func()) { browserShutdown = fn }
+
+// ShutdownBrowser stops browser processes and listeners started through the linked browser module, waiting for
+// cleanup. It is a no-op when no browser module is linked and safe to call repeatedly.
+func ShutdownBrowser() {
+	if browserShutdown != nil {
+		browserShutdown()
+	}
 }
 
 // FillTaker consumes a secret-fill ticket staged by the node core's secret stage (secret.stage with fill) and returns

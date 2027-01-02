@@ -38,7 +38,7 @@ func TestCriteriaReviewAndDecisionDigest(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法")
 	args := rolloutDecision()
-	args["checks"] = []ReviewCheck{{Criterion: todo.Supervision.DoneWhen[0], Met: true, Evidence: "PR merged before rollout"}}
+	args["checks"] = []todobook.ReviewCheck{{Criterion: todo.Supervision.DoneWhen[0], Met: true, Evidence: "PR merged before rollout"}}
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestCriteriaReportAndReview(t *testing.T) {
 			// A review changes only what it checked, including a later correction to an agent's report.
 			_, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 				"todo_id": todo.ID, "verdict": "rework",
-				"checks": []ReviewCheck{{Criterion: todo.Supervision.DoneWhen[1], Evidence: "dark screenshot missing"}},
+				"checks": []todobook.ReviewCheck{{Criterion: todo.Supervision.DoneWhen[1], Evidence: "dark screenshot missing"}},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -158,7 +158,7 @@ func TestCriteriaReportAndReview(t *testing.T) {
 			// A final review confirms every current entry without relying on an earlier agent report.
 			_, err = runJSON(t, s, "conv1", "task_review", map[string]any{
 				"todo_id": todo.ID, "verdict": "accepted",
-				"checks": []ReviewCheck{
+				"checks": []todobook.ReviewCheck{
 					{Criterion: todo.Supervision.DoneWhen[0], Met: true, Evidence: "PR merged"},
 					{Criterion: todo.Supervision.DoneWhen[1], Met: true, Evidence: "both screenshots verified"},
 				},
@@ -208,7 +208,7 @@ func TestAcceptedReviewRequiresCompleteCurrentCriteria(t *testing.T) {
 			}
 
 			ctx := context.Background()
-			newTask := func(title string, criteria []string) Todo {
+			newTask := func(title string, criteria []string) todobook.Todo {
 				t.Helper()
 				created, err := s.createTaskTodo(ctx, title, "", "conv1", "", "")
 				if err != nil {
@@ -219,7 +219,7 @@ func TestAcceptedReviewRequiresCompleteCurrentCriteria(t *testing.T) {
 			}
 			cannot := newTask("cannot be done", []string{"first", "second"})
 			if res, err := reviewErr(s, cannot.ID, map[string]any{"verdict": "accepted", "outcome": "cannot",
-				"checks": []ReviewCheck{{Criterion: "first", Evidence: "not possible"}}}); err != nil ||
+				"checks": []todobook.ReviewCheck{{Criterion: "first", Evidence: "not possible"}}}); err != nil ||
 				!strings.Contains(res, "accepted and closed") || todoNow(s, cannot.ID).DoneAt == nil {
 				t.Fatalf("outcome cannot: %s, %v", res, err)
 			}
@@ -263,17 +263,17 @@ func TestAcceptedReviewCriterionSelectors(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	criteria := []string{"Check preview screen", "Check preview logs", "Record the deployed build", "Leave a note...", "Leave a note for the owner"}
 	s.superviseTodo(t.Context(), todo.ID, "conv1", criteria, 0)
-	check := func(criterion string, evidence string) ReviewCheck {
-		return ReviewCheck{Criterion: criterion, Met: true, Evidence: evidence}
+	check := func(criterion string, evidence string) todobook.ReviewCheck {
+		return todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: evidence}
 	}
-	indexed := ReviewCheck{Index: new(2), Met: true, Evidence: "indexed proof"}
-	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": []ReviewCheck{check("Check preview…", "proof")}}); err == nil || !strings.Contains(err.Error(), "is ambiguous") {
+	indexed := todobook.ReviewCheck{Index: new(2), Met: true, Evidence: "indexed proof"}
+	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": []todobook.ReviewCheck{check("Check preview…", "proof")}}); err == nil || !strings.Contains(err.Error(), "is ambiguous") {
 		t.Fatalf("ambiguous selector error: %v", err)
 	}
 	if got := todoNow(s, todo.ID); got.DoneAt != nil || len(got.Supervision.Reviews) != 0 {
 		t.Fatal("invalid selector wrote a review or closed the task")
 	}
-	checks := []ReviewCheck{
+	checks := []todobook.ReviewCheck{
 		indexed, check("Check preview sc…", "unicode prefix proof"), check("Record the deployed...", "ASCII prefix proof"),
 		check(criteria[3], "literal ellipsis proof"), check(criteria[4], "exact proof"),
 	}

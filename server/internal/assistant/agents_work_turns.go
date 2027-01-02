@@ -5,16 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -303,7 +305,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return
 	}
-	task, linked := s.todos.activeTodo([2]string{machine, c.SessionID})
+	task, linked := s.book().ActiveTodo([2]string{machine, c.SessionID})
 	if retryCandidate && w.On == proto.WaitUser && turnrecovery.OwnsTransientRetry(c, inbox, linked) {
 		w = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: workT(s.lang(ctx), "upstream_invalid_argument_retrying"),
 			Wait: clip(oneLine(c.TurnError), 200)}
@@ -513,7 +515,7 @@ func (s *Service) workTurn1PlanBlocked(ctx context.Context, pt PlanTask) bool {
 		(pt.RolePipeline != nil && pt.RolePipeline.Enabled && s.rolePipelineOn(ctx))
 }
 
-func (s *Service) todoTurn1FailoverDone(ctx context.Context, t Todo, pt *PlanTask, machine, sid string) bool {
+func (s *Service) todoTurn1FailoverDone(ctx context.Context, t todobook.Todo, pt *PlanTask, machine, sid string) bool {
 	if pt != nil && pt.Turn1Failover != nil || !s.loadWork(ctx) {
 		return true
 	}
@@ -554,24 +556,24 @@ func (s *Service) markWorkTurn1FailoverDone(ctx context.Context, machine, sid st
 func (s *Service) stopOrphanTurn1Replacement(ctx context.Context, mid, sid string) {
 	sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
 	defer scancel()
-	if err := s.stopContinuedAgent(sctx, TodoAgent{MachineID: mid, SessionID: sid}, proto.Session{MachineID: mid, SessionID: sid, Status: proto.StatusWorking}, true, nil); err != nil &&
+	if err := s.stopContinuedAgent(sctx, todobook.TodoAgent{MachineID: mid, SessionID: sid}, proto.Session{MachineID: mid, SessionID: sid, Status: proto.StatusWorking}, true, nil); err != nil &&
 		!taskapp.StopErrSaysSessionGone(err, sid) && !taskapp.IsNoTerminalStopError(err) {
 		s.logf("turn1 failover: stop orphan %s/%s: %v", mid, short(sid), err)
 	}
 }
 
-func (s *Service) reportWorkTurn1FailoverFailure(ctx context.Context, todo Todo, plan *TaskPlan, idx int, targetMachine, label string, err error) {
+func (s *Service) reportWorkTurn1FailoverFailure(ctx context.Context, todo todobook.Todo, plan *TaskPlan, idx int, targetMachine, label string, err error) {
 	msg := clip(oneLine(err.Error()), 200)
 	s.logf("task %s: turn1 failover %s failed: %v", todo.ID, label, err)
 	if plan != nil {
 		_ = s.patchPlanTask(ctx, plan.ID, idx, func(pTask *PlanTask) { pTask.Error = err.Error() })
 	}
-	_, _ = s.failTodoIf(ctx, todo.ID, msg, func(t Todo) bool { return !todobook.TodoHasActiveAgent(t) })
+	_, _ = s.failTodoIf(ctx, todo.ID, msg, func(t todobook.Todo) bool { return !todobook.TodoHasActiveAgent(t) })
 	s.taskStartFailed(ctx, todo, targetMachine, nil, msg)
 }
 
-func (s *Service) workTurn1TodoEligible(t Todo, machine, sid string) bool {
-	if t.Cancelled() || s.isLeaderSession(machine, sid) || hasOtherTaskAgent(t, machine, sid) || s.todos.followUpsHeld(machine, sid) || s.todos.parkedSession(machine, sid) {
+func (s *Service) workTurn1TodoEligible(t todobook.Todo, machine, sid string) bool {
+	if t.Cancelled() || s.isLeaderSession(machine, sid) || hasOtherTaskAgent(t, machine, sid) || s.book().FollowUpsHeld(machine, sid) || s.book().ParkedSession(machine, sid) {
 		return false
 	}
 	st := t.Supervision.StateOf(t)
@@ -615,7 +617,7 @@ func (s *Service) revertWorkTurn1FailoverDone(ctx context.Context, machine, sid 
 		}, s.logf)
 }
 
-func (s *Service) workTurn1FailoverPending(ctx context.Context, t Todo, c proto.Session) bool {
+func (s *Service) workTurn1FailoverPending(ctx context.Context, t todobook.Todo, c proto.Session) bool {
 	if !s.triageSwitches(ctx).transientOn() || !s.loadWork(ctx) {
 		return false
 	}
@@ -711,7 +713,7 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 	if s.todoTurn1FailoverDone(ctx, todo, pt, machine, c.SessionID) {
 		return false, false
 	}
-	var oldAgent TodoAgent
+	var oldAgent todobook.TodoAgent
 	for _, a := range todo.Agents {
 		if a.Active() && a.MachineID == machine && a.SessionID == c.SessionID {
 			oldAgent = a
@@ -811,7 +813,7 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 				return fmt.Errorf("stop old session %s/%s: %w", machine, short(c.SessionID), err)
 			}
 			s.endSessionCards(machine, c.SessionID)
-			if err := s.releaseStoppedAgents(linkCtx, todo.ID, []TodoAgent{oldAgent}); err != nil {
+			if err := s.releaseStoppedAgents(linkCtx, todo.ID, []todobook.TodoAgent{oldAgent}); err != nil {
 				return fmt.Errorf("release old session %s/%s: %w", machine, short(c.SessionID), err)
 			}
 			return nil
@@ -825,12 +827,13 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 				return s.launchWorkTurn1PlanReplacement(ctx, linkCtx, todo, plan, idx, *pt, effectivePreset, upstreamClass, machine, targetMachine, failedL, failedM, toL, toM, toEff)
 			}
 			backupWire.Todo, backupWire.Workdir = todo.ID, cwd
-			if custodyWire.DelegatedReadScopes != nil {
-				backupWire.DelegatedReadScopes = custodyWire.DelegatedReadScopes
-			}
+			backupWire.DelegatedReadScopes = cmp.Or(custodyWire.DelegatedReadScopes, backupWire.DelegatedReadScopes)
 			params := agentdelivery.BuildWorkTurn1AgentStartParams(todo.ID, todo.Title, cwd, prompt, readonly, custodyWire, c, backupWire, s.models().StartAgentForResolved(linkCtx, backupWire))
+			if err := s.holdToPlan(rolepipeline.WithStart(linkCtx), todo, nil, backupWire, s.models().StartAgentForResolved(linkCtx, backupWire), params); err != nil {
+				return "", "", "", "", err
+			}
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
-			newSess, err := s.startResolved(sctx, backupWire, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: cmp.Or(supervisorOf(todo), todo.Origin), Origin: "assistant_start", TodoID: todo.ID})
+			newSess, err := s.startResolved(sctx, backupWire, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: cmp.Or(todobook.SupervisorOf(todo), todo.Origin), Origin: "assistant_start", TodoID: todo.ID})
 			scancel()
 			if err != nil {
 				return "", "", "", "", err
@@ -861,7 +864,7 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 	return handled, false
 }
 
-func (s *Service) launchWorkTurn1PlanReplacement(ctx, linkCtx context.Context, todo Todo, plan *TaskPlan, idx int, pt PlanTask, effectivePreset, upstreamClass, machine, targetMachine, failedL, failedM, toL, toM, toEff string) (string, string, string, string, error) {
+func (s *Service) launchWorkTurn1PlanReplacement(ctx, linkCtx context.Context, todo todobook.Todo, plan *TaskPlan, idx int, pt PlanTask, effectivePreset, upstreamClass, machine, targetMachine, failedL, failedM, toL, toM, toEff string) (string, string, string, string, error) {
 	repl := pt
 	repl.planID, repl.planIndex, repl.freshRerun = plan.ID, idx, true
 	repl.Resolved, repl.Dispatch, repl.Placement, repl.Queue, repl.Start = nil, nil, nil, nil, nil

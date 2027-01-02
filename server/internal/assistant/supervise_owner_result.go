@@ -5,12 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/convattention"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/convattention"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -20,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -43,27 +43,6 @@ type ownerResultWakeSearchStore interface {
 
 var errOwnerResultNeedsReview = errors.New("bare accepted refused: the owner needs this task's result; use accepted with user_check: true to show the result, or needs_user if the owner has a decision to make")
 
-// ownerResultDelivery is bound to the Agent work and conversation checked before the review. For a
-// same-turn delivery, notice must be committed with the closure. A promotion alone can leave an empty turn.
-type ownerResultDelivery struct {
-	task      Todo
-	work      time.Time
-	after     time.Time
-	agents    []turns.TurnLook
-	archived  map[SessionRef]ownerResultArchivedProof
-	replyID   string
-	replyText string
-	notice    *assistantwire.FeedItem
-}
-
-// ownerResultArchivedProof is a settled session that has left the live
-// inventory. row is synthetic settlement evidence, never a live observation;
-// end comes from its independently read persisted turn.
-type ownerResultArchivedProof struct {
-	row proto.Session
-	end turns.TurnClose
-}
-
 // ownerResultRelayTurn correlates the delivered wake with the turn that raised its review.
 // A digest about multiple tasks can still deliver each explicitly in a review notice.
 func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay.Message) proto.TaskResultTurnID {
@@ -72,7 +51,7 @@ func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay
 		return ""
 	}
 	g := signals[0]
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Origin != to || t.PlanID == "" || t.DoneAt != nil {
 		return ""
 	}
@@ -85,7 +64,7 @@ func (s *Service) ownerResultRelayTurn(ctx context.Context, to string, msg relay
 
 // checkOwnerResultBeforeAccept separates delivery of an investigation from requests for owner action.
 // Group Inbox links and existing owner gates take precedence over audience.
-func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string, t Todo, in conclusionInput) (*ownerResultDelivery, error) {
+func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string, t todobook.Todo, in conclusionInput) (*todobook.OwnerResultDelivery, error) {
 	// A selected option in the current review is an owner action. An expired, superseded or previous
 	// decision does not establish that the owner settled the current result.
 	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == todobook.ReviewNeedsUser {
@@ -122,7 +101,7 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 		return nil, nil
 	}
 	space, inSpace := s.selfSpace(ctx, self)
-	origin, assigned, human := self == t.Origin, supervisorOf(t) == self, t.Audience == db.AudienceHuman
+	origin, assigned, human := self == t.Origin, todobook.SupervisorOf(t) == self, t.Audience == db.AudienceHuman
 	var originSpace string
 	var active, known bool
 	if !origin && assigned && !human && inSpace && space != "" && t.Origin != "" {
@@ -143,13 +122,13 @@ func (s *Service) checkOwnerResultBeforeAccept(ctx context.Context, self string,
 	return delivery, nil
 }
 
-func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, in conclusionInput) *ownerResultDelivery {
+func (s *Service) ownerResultDelivery(ctx context.Context, self string, t todobook.Todo, in conclusionInput) *todobook.OwnerResultDelivery {
 	if t.Origin == "" || s.isLeaderRef(t.Origin) || s.isBackground(ctx, s.supervisionHoldKey(ctx, t.Origin)) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	delivery := &ownerResultDelivery{task: t, work: s.taskStretch(t)}
+	delivery := todobook.NewOwnerResultDelivery(t, s.taskStretch(t))
 	if heard, _ := s.turnStartHeard(t.ID); heard && !s.ownerResultCompactTail(ctx, t) {
 		// A later start invalidates the stopped row unless it only compacted the judged turn.
 		return nil
@@ -159,7 +138,7 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	if !ok || !s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, todobook.CurrentTaskAgents(agents, gone)), gone) {
 		return nil
 	}
-	delivery.archived = archived
+	delivery.SetArchived(archived)
 	var resultTurnEnd time.Time
 	for _, agent := range todobook.CurrentTaskAgents(agents, gone) {
 		proof, isArchived := archived[SessionRef{MachineID: agent.MachineID, SessionID: agent.SessionID}]
@@ -170,9 +149,9 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 				raw.Rev == 0 && !raw.UpdatedAt.Equal(agent.UpdatedAt) {
 				return nil
 			}
-			delivery.agents = append(delivery.agents, turns.LookOf(raw))
+			delivery.AddAgent(turns.LookOf(raw))
 		}
-		end := proof.end
+		end := proof.End()
 		if !isArchived {
 			end = s.ownerResultAgentEnd(ctx, t.ID, agent, turn)
 		}
@@ -182,19 +161,19 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 		if turn.State == turns.Done && turn.Of(agent, end) {
 			resultTurnEnd = end.At
 		}
-		delivery.after = maxTime(delivery.after, end.At)
+		delivery.SetAfter(maxTime(delivery.After(), end.At))
 	}
 	if t.ReopenedAt != nil {
-		delivery.after = maxTime(delivery.after, *t.ReopenedAt)
+		delivery.SetAfter(maxTime(delivery.After(), *t.ReopenedAt))
 	}
 	machine := s.conversationMachine(ctx, t.Origin, "")
 	var resultTurn proto.TaskResultTurnID
-	if !resultTurnEnd.IsZero() && resultTurnEnd.Equal(delivery.after) && s.taskWorkCurrent(t.ID, turn.Work) {
+	if !resultTurnEnd.IsZero() && resultTurnEnd.Equal(delivery.After()) && s.taskWorkCurrent(t.ID, turn.Work) {
 		resultTurn = proto.TaskResultTurnID(taskapp.TurnReceiptID(t.ID, turn.Machine, turn.Session, turn.Key))
 	}
-	replyID, supervising := s.ownerResultHistoryInto(ctx, machine, t.Origin, delivery.after, resultTurn, &delivery.replyText)
+	replyID, supervising := s.ownerResultHistoryInto(ctx, machine, t.Origin, delivery.After(), resultTurn, delivery.ReplyTextPtr())
 	if replyID != "" {
-		delivery.replyID = replyID
+		delivery.SetReply(replyID, delivery.ReplyText())
 		return delivery
 	}
 	caller, _ := ctx.Value(toolCallerKey{}).(toolCaller)
@@ -202,15 +181,15 @@ func (s *Service) ownerResultDelivery(ctx context.Context, self string, t Todo, 
 	if self != t.Origin || caller.machine != "" && !s.sameMachine(machine, caller.machine) || !supervising || result == "" {
 		return nil
 	}
-	delivery.notice = s.ownerResultNotice(ctx, t, result)
+	delivery.SetNotice(s.ownerResultNotice(ctx, t, result))
 	return delivery
 }
 
 // ownerResultAgents adds only those missing rows whose archived completion can
 // be proven independently. Supersession stays fixed to the actual live inventory:
 // a synthetic archived row must never hide an older live worker that still runs.
-func (s *Service) ownerResultAgents(ctx context.Context, t Todo, turn turns.TaskTurn) (
-	agents []proto.Session, gone map[[2]string]bool, archived map[SessionRef]ownerResultArchivedProof, ok bool,
+func (s *Service) ownerResultAgents(ctx context.Context, t todobook.Todo, turn turns.TaskTurn) (
+	agents []proto.Session, gone map[[2]string]bool, archived map[SessionRef]todobook.OwnerResultArchivedProof, ok bool,
 ) {
 	agents = s.taskAgents(ctx, t)
 	gone = todobook.SupersededAgents(t, agents)
@@ -230,11 +209,11 @@ func (s *Service) ownerResultAgents(ctx context.Context, t Todo, turn turns.Task
 			return nil, nil, nil, false
 		}
 		if archived == nil {
-			archived = make(map[SessionRef]ownerResultArchivedProof)
+			archived = make(map[SessionRef]todobook.OwnerResultArchivedProof)
 		}
 		ref := SessionRef{MachineID: link.MachineID, SessionID: link.SessionID}
 		archived[ref] = proof
-		agents = append(agents, proof.row)
+		agents = append(agents, proof.Row())
 	}
 	return agents, gone, archived, true
 }
@@ -244,10 +223,10 @@ func (s *Service) ownerResultAgents(ctx context.Context, t Todo, turn turns.Task
 // sessions, a fresh node probe must still omit the session, no interaction may
 // wait for it, and its persisted last turn must close through the same proof
 // required of a listed session (or an exact unnamed turns.Done receipt).
-func (s *Service) ownerResultArchivedAgent(ctx context.Context, t Todo, link TodoAgent, turn turns.TaskTurn) (ownerResultArchivedProof, bool) {
+func (s *Service) ownerResultArchivedAgent(ctx context.Context, t todobook.Todo, link todobook.TodoAgent, turn turns.TaskTurn) (todobook.OwnerResultArchivedProof, bool) {
 	if s.logicalHistory().PhysicalDevices() == nil || !s.logicalHistory().PhysicalSessionMissing(ctx, link.MachineID, link.SessionID) ||
 		s.ownerResultArchivedInteractionPending(link.MachineID, link.SessionID) {
-		return ownerResultArchivedProof{}, false
+		return todobook.OwnerResultArchivedProof{}, false
 	}
 	row := proto.Session{MachineID: link.MachineID, SessionID: link.SessionID, Agent: link.Agent, Status: proto.StatusDone}
 	if turn.State == turns.Done && turn.Machine == link.MachineID && turn.Session == link.SessionID {
@@ -255,9 +234,9 @@ func (s *Service) ownerResultArchivedAgent(ctx context.Context, t Todo, link Tod
 	}
 	end := s.ownerResultAgentEnd(ctx, t.ID, row, turn)
 	if end.At.IsZero() {
-		return ownerResultArchivedProof{}, false
+		return todobook.OwnerResultArchivedProof{}, false
 	}
-	return ownerResultArchivedProof{row: row, end: end}, true
+	return todobook.NewOwnerResultArchivedProof(row, end), true
 }
 
 // ownerResultArchivedInteractionPending reads only the manager's in-memory
@@ -686,51 +665,46 @@ func ownerResultPageUsable(page historyPage, meta *historyPageMeta, checkSupervi
 	return ownerResultPageIntegrityOK(page, meta) && supervision.OwnerResultItemsSafe(page.Items, checkSupervisionTools)
 }
 
-func (d *ownerResultDelivery) messageID() string {
+func ownerDeliveryMessageID(d *todobook.OwnerResultDelivery) string {
 	if d == nil {
 		return ""
 	}
-	if d.notice != nil {
-		return d.notice.ID
+	if d.Notice() != nil {
+		return d.Notice().ID
 	}
-	return d.replyID
+	return d.ReplyID()
 }
 
 // current rechecks the proof at the review transaction's final guard without making any RPC or DB calls.
-func (d *ownerResultDelivery) current(s *Service, t Todo) bool {
+func ownerDeliveryCurrent(s *Service, d *todobook.OwnerResultDelivery, t todobook.Todo) bool {
 	if d == nil || t.DoneAt != nil {
 		return true
 	}
-	if d.messageID() == "" || t.ID != d.task.ID || t.Origin != d.task.Origin || t.PlanID != d.task.PlanID || t.InboxItem != d.task.InboxItem ||
-		!sameOptionalTime(t.ReopenedAt, d.task.ReopenedAt) || !slices.EqualFunc(t.Agents, d.task.Agents, sameOwnerResultAgent) || !s.taskWorkCurrent(t.ID, d.work) {
+	if ownerDeliveryMessageID(d) == "" || t.ID != d.Task().ID || t.Origin != d.Task().Origin || t.PlanID != d.Task().PlanID || t.InboxItem != d.Task().InboxItem ||
+		!sameOptionalTime(t.ReopenedAt, d.Task().ReopenedAt) || !slices.EqualFunc(t.Agents, d.Task().Agents, todobook.SameOwnerResultAgent) || !s.taskWorkCurrent(t.ID, d.Work()) {
 		return false
 	}
-	if (t.Supervision == nil) != (d.task.Supervision == nil) || t.Supervision != nil && t.Supervision.Round != d.task.Supervision.Round {
+	if (t.Supervision == nil) != (d.Task().Supervision == nil) || t.Supervision != nil && t.Supervision.Round != d.Task().Supervision.Round {
 		return false
 	}
 	if state := t.Supervision.StateOf(t); state == todobook.ReviewUserCheck || state == todobook.ReviewNeedsUser {
 		return false
 	}
-	for _, observed := range d.agents {
+	for _, observed := range d.Agents() {
 		current, ok := s.logicalHistory().NodeSessionNoDB(observed.Machine, observed.Session)
 		if !ok || current.Starting || turns.LookOf(current) != observed {
 			return false
 		}
 	}
-	for _, proof := range d.archived {
+	for _, proof := range d.Archived() {
 		// No RPC or DB read is allowed here. The current connection must still
 		// have a known list that omits the archived session; any reappearance,
 		// disconnect, reconnection grace or newly pending interaction refuses.
-		if proof.end.At.IsZero() ||
-			!logicalhistory.PhysicalSessionUnlisted(s.logicalHistory().PhysicalDevices(), proof.row.MachineID, proof.row.SessionID) ||
-			s.ownerResultArchivedInteractionPending(proof.row.MachineID, proof.row.SessionID) {
+		if proof.End().At.IsZero() ||
+			!logicalhistory.PhysicalSessionUnlisted(s.logicalHistory().PhysicalDevices(), proof.Row().MachineID, proof.Row().SessionID) ||
+			s.ownerResultArchivedInteractionPending(proof.Row().MachineID, proof.Row().SessionID) {
 			return false
 		}
 	}
 	return true
-}
-
-func sameOwnerResultAgent(a, b TodoAgent) bool {
-	return a.MachineID == b.MachineID && a.SessionID == b.SessionID && a.LinkedAt.Equal(b.LinkedAt) &&
-		sameOptionalTime(a.ReleasedAt, b.ReleasedAt) && sameOptionalTime(a.DismissedAt, b.DismissedAt)
 }

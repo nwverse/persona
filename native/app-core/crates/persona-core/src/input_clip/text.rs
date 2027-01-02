@@ -2,31 +2,46 @@
 
 use super::Encoding;
 use serde::Deserializer;
+use std::borrow::Cow;
 use std::fmt::Write;
 
-pub(super) struct JsonText {
-    pub decoded: String,
-    pub quoted: String,
+pub(super) struct JsonText<'a> {
+    pub decoded: Cow<'a, str>,
+    pub quoted: Cow<'a, str>,
 }
 
 impl Encoding {
     pub(super) fn quote(self, s: &str) -> String {
         let quoted = serde_json::to_string(s).expect("JSON string");
-        if self == Self::Go && quoted.contains(['\u{2028}', '\u{2029}']) {
+        if self == Self::Go && (quoted.contains('\u{2028}') || quoted.contains('\u{2029}')) {
             quoted.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
         } else {
             quoted
         }
     }
 
-    pub(super) fn text(self, decoded: String) -> JsonText {
+    pub(super) fn text(self, decoded: String) -> JsonText<'static> {
         JsonText {
-            quoted: self.quote(&decoded),
-            decoded,
+            quoted: self.quote(&decoded).into(),
+            decoded: decoded.into(),
         }
     }
 
-    pub(super) fn read_text(self, token: &str) -> Option<JsonText> {
+    pub(super) fn read_text(self, token: &str) -> Option<JsonText<'_>> {
+        // RawValue already validated the token. Without escapes, the interior is the
+        // decoded UTF-8 and the original quotes are canonical except for Go separators.
+        let inner = &token[1..token.len() - 1];
+        if !inner.contains('\\') {
+            let quoted = if self == Self::Go && (inner.contains('\u{2028}') || inner.contains('\u{2029}')) {
+                Cow::Owned(self.quote(inner))
+            } else {
+                Cow::Borrowed(token)
+            };
+            return Some(JsonText {
+                decoded: Cow::Borrowed(inner),
+                quoted,
+            });
+        }
         if let Ok(s) = serde_json::from_str(token) {
             return Some(self.text(s));
         }
@@ -66,7 +81,10 @@ impl Encoding {
             rest = suffix;
         }
         quoted.push('"');
-        Some(JsonText { decoded, quoted })
+        Some(JsonText {
+            decoded: decoded.into(),
+            quoted: quoted.into(),
+        })
     }
 }
 

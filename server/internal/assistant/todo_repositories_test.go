@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +22,7 @@ func TestTodoRepositoryHTTPJourneyAndLegacyCompatibility(t *testing.T) {
 	repoID := savedRepository(t, s, `{"url":"https://github.com/example/web"}`).ID
 	payload := fmt.Sprintf(`{"title":"Linked work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[{"kind":"pull_request","number":"7"},{"kind":"pull_request","number":"8"}]}]}}`, repoID)
 	w := placeDo(s, "", "POST", "/api/v1/todos", payload)
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil || created.Todo.ID == "" {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -48,10 +49,7 @@ func TestTodoRepositoryHTTPJourneyAndLegacyCompatibility(t *testing.T) {
 		t.Fatal("restart/old client lost links", got)
 	}
 	// Existing task metadata, legacy PR progress and workspace admission remain untouched.
-	s.todos.mu.Lock()
-	s.todos.todos[id].Stage = "review"
-	s.todos.todos[id].PRURL = "https://github.com/example/web/pull/99"
-	s.todos.mu.Unlock()
+	s.book().SetStage(id, stages.TodoStage{Stage: "review", PR: "https://github.com/example/web/pull/99"})
 	w = placeDo(s, "", "PUT", path+"/"+repoID+"/links", `{"expected_revision":1,"links":[{"kind":"issue","number":"7"}]}`)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
@@ -59,7 +57,7 @@ func TestTodoRepositoryHTTPJourneyAndLegacyCompatibility(t *testing.T) {
 	if w := placeDo(s, "", "PUT", path, `{"expected_revision":2,"expected_catalog_revision":1,"repositories":[]}`); w.Code != 200 {
 		t.Fatal("task associations permanently frozen", w.Code, w.Body)
 	}
-	todo, _ := s.todoNow(id)
+	todo, _ := s.book().Now(id)
 	if todo.Stage != "review" || todo.PRURL != "https://github.com/example/web/pull/99" || len(read(s).Repositories) != 0 {
 		t.Fatal("association edit changed task progress", todo)
 	}

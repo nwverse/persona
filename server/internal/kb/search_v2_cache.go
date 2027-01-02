@@ -567,7 +567,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 			}
 		} else if settling(st) {
 			// Recheck bytes even when two writes share a coarse mtime tick.
-			t, ok = e.find.textAtObserved(path, s.gen, st, s.stats)
+			t, ok = e.find.textAtObservedWithStore(e.Store, path, s.gen, st, s.stats)
 			if !ok || t.stat != st {
 				return
 			}
@@ -599,15 +599,23 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 					s.stats.readDone(readStart, false)
 					return
 				}
+				decoded, openErr := e.Store.openFileIfSealed(path, data)
+				if openErr != nil {
+					if cap(data) <= 512<<10 {
+						scratch.Put(data[:0])
+					}
+					s.stats.readDone(readStart, false)
+					return
+				}
 				s.stats.readDone(readStart, true)
-				raw = string(searchableReplayText(path, data))
+				raw = string(searchableReplayText(path, decoded))
 				if cap(data) <= 512<<10 {
 					scratch.Put(data[:0])
 				}
 			}
 			t = &findText{raw: raw}
 		}
-		if int64(len(t.raw)) > st.size {
+		if codec, _ := e.Store.blobCodecConfig(); codec == nil && int64(len(t.raw)) > st.size {
 			return
 		}
 		p := &v2Parsed{raw: t.raw, stat: st}

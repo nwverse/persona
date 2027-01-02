@@ -215,7 +215,7 @@ func TestSessionsHistoryListsClaudeTranscriptsOlderThanAWeek(t *testing.T) {
 	if !live[ids[3]] || live[ids[20]] || live[ids[60]] {
 		t.Fatalf("the live list keeps only the last week: %v", live)
 	}
-	ans, err := n.sessionsHistory(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)}))
+	ans, err := n.history().Page(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,12 +233,12 @@ func TestSessionsHistoryListsClaudeTranscriptsOlderThanAWeek(t *testing.T) {
 		t.Errorf("the node's own sources are complete: %+v", ans.Sources)
 	}
 	// A window ending before the newest one.
-	ans, _ = n.sessionsHistory(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano),
+	ans, _ = n.history().Page(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano),
 		"until": now.Add(-10 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "claude", "limit": 1}))
 	if len(ans.Rows) != 1 || ans.Rows[0].Session.SessionID != ids[20] || ans.NextCursor == "" {
 		t.Fatalf("first page of [90 days, 10 days): %+v", ans)
 	}
-	ans, _ = n.sessionsHistory(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano),
+	ans, _ = n.history().Page(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano),
 		"until": now.Add(-10 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "claude", "limit": 1, "cursor": ans.NextCursor}))
 	if len(ans.Rows) != 1 || ans.Rows[0].Session.SessionID != ids[60] || ans.NextCursor != "" {
 		t.Fatalf("second and last page: %+v", ans)
@@ -280,7 +280,7 @@ func TestSessionsHistoryListsCodexRolloutsOlderThanTwoWeeks(t *testing.T) {
 	dir, at = day(200)
 	write(dir, tooOld, `{"id":"`+tooOld+`","cwd":"/work/app","source":"cli"}`, at)
 
-	ans, err := n.sessionsHistory(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "codex"}))
+	ans, err := n.history().Page(t.Context(), mustHistoryJSON(t, map[string]any{"since": now.Add(-90 * 24 * time.Hour).UTC().Format(time.RFC3339Nano), "source": "codex"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +559,7 @@ func TestSessionsHistoryWaitsForInitialStateBeforeRestoringOrigin(t *testing.T) 
 	}
 	resultCh := make(chan historyResult, 1)
 	go func() {
-		ans, err := n.sessionsHistory(ctx, raw)
+		ans, err := n.history().Page(ctx, raw)
 		resultCh <- historyResult{answer: ans, err: err}
 	}()
 	select {
@@ -620,7 +620,7 @@ func TestRuntimeHistoryKeepsStartedAtKeyWhenNormalizationFillsUpdatedAt(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	part, source := n.runtimeHistory(context.Background(), n.runtimes.Ready()[0], q, func(*proto.Session) bool { return false }, nil)
+	part, source := n.history().RuntimePage(context.Background(), n.runtimes.Ready()[0], q, func(*proto.Session) bool { return false }, nil)
 	if !source.Honored || !source.Complete {
 		t.Fatalf("runtime history source: %+v", source)
 	}

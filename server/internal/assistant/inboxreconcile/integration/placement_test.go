@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -67,7 +68,7 @@ func TestInboxRetryRecordsBackup(t *testing.T) {
 	waitUntil(t, 5*time.Second, "backup handling event", func() bool {
 		item := readStoredInboxItem(t, store, "retry")
 		for _, event := range item.Chain {
-			if event.Kind == assistant.ChainHandling && event.Detail == "second" && item.Agent.MachineID == "second" {
+			if event.Kind == record.ChainHandling && event.Detail == "second" && item.Agent.MachineID == "second" {
 				return true
 			}
 		}

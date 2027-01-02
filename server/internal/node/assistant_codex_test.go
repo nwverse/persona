@@ -21,9 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
@@ -31,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -254,7 +253,7 @@ func TestAssistantCodexLiveChecklist(t *testing.T) {
 	}
 	row := func() proto.Session {
 		t.Helper()
-		for _, session := range n.assistantSessionsIn(nil) {
+		for _, session := range n.AssistantSessionsIn(nil) {
 			if session.SessionID == testThread {
 				return session
 			}
@@ -357,7 +356,7 @@ func TestCodexAssistantInterruptForgetsTasksWhenProcessExitsDuringCleanup(t *tes
 	done := make(chan error, 1)
 	go func() { done <- interruptAssistantEntry(n, p.ID()) }()
 	clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
-	n.takeAssistant(p.ID())
+	n.seat().Take(p.ID())
 	conn.Receive(agentexec.CodexMessage{ID: clean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{}`))})
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -500,6 +499,12 @@ type fakeHub struct {
 type pushRow struct {
 	status string
 	at     time.Time
+}
+
+func (h *fakeHub) answers(f func(proto.Interaction) proto.Resolution) {
+	h.mu.Lock()
+	h.answer = f
+	h.mu.Unlock()
 }
 
 func (h *fakeHub) setCatalog(digest string, probe func()) {
@@ -945,7 +950,7 @@ func TestResolveAssistantKey(t *testing.T) {
 	p := testProc(agentexec.ProcessStart{ID: testThread})
 	n.processes.Register("", "proc-1", p)
 	for key, want := range map[string]string{"proc-1": testThread, "proc-unknown": "proc-unknown", testThread: testThread} {
-		if got := n.resolveAssistantKey(key); got != want {
+		if got := n.processes.ResolveKey(key); got != want {
 			t.Errorf("%s → %s, want %s", key, got, want)
 		}
 	}
@@ -953,20 +958,6 @@ func TestResolveAssistantKey(t *testing.T) {
 
 func codexSandboxPolicy(mode, memDir string) map[string]any {
 	return codexapptest.SandboxPolicy(mode, memDir)
-}
-
-func TestModeFromCodex(t *testing.T) {
-	for _, mode := range []string{"default", "auto", "plan", proto.ModeBypass} {
-		a, s := codex.ThreadPolicy(mode)
-		if got := modelpool.ModeFromCodex(a, s); got != mode {
-			t.Errorf("%s → (%s, %s) → %s", mode, a, s, got)
-		}
-	}
-	for sandbox, want := range map[string]string{"danger-full-access": proto.ModeBypass, "read-only": proto.ModePlan} {
-		if got := modelpool.ModeFromCodex("untrusted", sandbox); got != want {
-			t.Errorf("historical %s read as %q, want %q", sandbox, got, want)
-		}
-	}
 }
 
 // A Codex rollout of the assistant starts with tens of KB of instructions: the first prompt (the title until Codex
@@ -983,8 +974,8 @@ func TestQuickMetaFindsAFirstPromptPastLongInstructions(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := os.Stat(path)
-	if m := readQuickMeta(path, st); m.first != "今天有什么会" {
-		t.Fatalf("first prompt %q", m.first)
+	if m := metadata.Read(path, st); m.Tail().First != "今天有什么会" {
+		t.Fatalf("first prompt %q", m.Tail().First)
 	}
 }
 
@@ -1196,7 +1187,7 @@ func TestAssistantCodexTurnError(t *testing.T) {
 		})
 	}
 	session := func() proto.Session {
-		list := n.assistantSessionsIn(nil)
+		list := n.AssistantSessionsIn(nil)
 		for _, s := range list {
 			if s.SessionID == testThread {
 				return s
@@ -1620,7 +1611,7 @@ func tellClaude(p *nodeassistant.Process, in agentexec.ProcessInput, urgent ...b
 		return err
 	}
 	target.WentOnWith(p.ID(), p)
-	target.ThroughClaude(noSendEffects{}, "", p.Runs(), nil, false, in, len(urgent) > 0, "", nodeassistant.StartTries{})
+	target.ThroughClaude(noSendEffects{}, "", p.Runs(), nil, false, in, len(urgent) > 0, "")
 	target.Tries(false, nil)
 	if !p.Turning() {
 		defer p.ReleaseTurn()
@@ -1631,7 +1622,7 @@ func tellClaude(p *nodeassistant.Process, in agentexec.ProcessInput, urgent ...b
 
 // bound is a request for conversation id, as the admission of a message makes it.
 func bound(n *Node, id string) nodeassistant.Target {
-	target, _, err := n.resolveAssistant(context.Background(), id, n.assistantInput(time.Time{}))
+	target, err := n.processes.Bind(id, n.assistantInput(time.Time{}))
 	if err != nil {
 		panic(err)
 	}

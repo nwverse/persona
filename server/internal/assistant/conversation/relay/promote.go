@@ -60,12 +60,19 @@ func (r receiver) SaveReleased(ctx context.Context, quiet []Message) error {
 	return nil
 }
 
+// SenderExempt reports whether sender bypasses the per-sender wake cap: the owner's main conversation and a
+// direction leader fan out by role. Ordinary conversations keep the cap. The hub supplies the main conversation and
+// the leader predicate because the ledger itself knows only the relay state.
+func SenderExempt(main, sender string, leader bool) bool {
+	return sender != "" && (main == sender || leader)
+}
+
 // PromoteDue moves what sender's due deferred wakes keep for target into target's queue, past sender's wake cap and the
 // limits of route.
-func (b *Ledger) PromoteDue(ctx context.Context, sender, target string, now time.Time, route Route) Woken {
+func (b *Ledger) PromoteDue(ctx context.Context, sender, target string, now time.Time, route Route, exempt bool) Woken {
 	at := receiver{b: b, to: target, now: now.UTC()}
 	route.Queue = true
-	return NewReceiver(&b.mu, at).Wake(ctx, &quietWake{receiver: at, sender: sender, route: route}, at.now)
+	return NewReceiver(&b.mu, at).Wake(ctx, &quietWake{receiver: at, sender: sender, route: route, exempt: exempt}, at.now)
 }
 
 // HasDeferred reports whether a message of sender's that is to wake target waits, also when that cannot be read.
@@ -81,6 +88,7 @@ type quietWake struct {
 	receiver
 	sender string
 	route  Route
+	exempt bool      // main conversation or direction leader: no per-sender wake cap
 	woke   time.Time // when sender woke the receiver before, if again
 	again  bool
 	hops   map[string]hop
@@ -97,6 +105,9 @@ func (w *quietWake) Message(due []Message) Message {
 }
 
 func (w *quietWake) TakeSlot() (next time.Time, ok bool) {
+	if w.exempt {
+		return time.Time{}, true
+	}
 	ok, w.woke, w.again, next = w.b.fanout.AdmitReturningPrev(w.sender, w.to, w.now)
 	return next, ok
 }

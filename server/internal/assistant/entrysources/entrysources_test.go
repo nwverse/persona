@@ -5,16 +5,29 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
+	"github.com/nwverse/persona/server/internal/assistant/entries"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -45,8 +58,8 @@ func (s *ledgerStore) AppendAssistantEntry(_ context.Context, e proto.AssistantE
 	return e, nil
 }
 
-// ListAssistantEntries is not the component's to call: the ledger's list goes through Host.ListEntries.
-func (s *ledgerStore) ListAssistantEntries(context.Context, proto.AssistantEntriesParams, bool) (proto.AssistantEntriesResult, error) {
+// ListAssistantEntries is not the component's to call directly: the ledger's list goes through entries.Component.List.
+func (s *ledgerStore) ListAssistantEntries(_ context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
 	s.asked = append(s.asked, "list")
 	return proto.AssistantEntriesResult{}, errors.New("not the component's")
 }
@@ -68,32 +81,114 @@ func (s *ledgerStore) RecordAskBehavior(_ context.Context, machine, session, car
 	return s.behaviorErr
 }
 
-// todoRow is a to-do as the book has it: what CardTodoScope answers.
+// listEntriesStore implements entries.Ledger for entries.Component.List while recording every list call on h.
+type listEntriesStore struct {
+	*platformtest.MemStore
+	h *fakeHost
+}
+
+func (s *listEntriesStore) AppendAssistantEntry(context.Context, proto.AssistantEntry) (proto.AssistantEntry, error) {
+	return proto.AssistantEntry{}, errors.New("not used")
+}
+
+func (s *listEntriesStore) AssistantEntry(context.Context, string) (proto.AssistantEntry, error) {
+	return proto.AssistantEntry{}, errors.New("not used")
+}
+
+func (s *listEntriesStore) ListAssistantEntries(_ context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
+	raw, _ := json.Marshal(p)
+	s.h.call("ListEntries %s %t", raw, personal)
+	return s.h.page, s.h.listErr
+}
+
+type fakeEntriesHost struct {
+	st platform.Store
+}
+
+func (h *fakeEntriesHost) Handle(string, http.HandlerFunc)     {}
+func (h *fakeEntriesHost) Store() platform.Store               { return h.st }
+func (h *fakeEntriesHost) Logf(string, ...any)                 {}
+func (h *fakeEntriesHost) OwnerMachine(context.Context) string { return "" }
+func (h *fakeEntriesHost) Hub() ports.Hub                      { return nil }
+func (h *fakeEntriesHost) WithExtensionReader(ctx context.Context, _ string) context.Context {
+	return ctx
+}
+func (h *fakeEntriesHost) ExtensionHidesEntry(context.Context) func(proto.AssistantEntry) bool {
+	return func(proto.AssistantEntry) bool { return false }
+}
+
+type failingSettingsStore struct{ err error }
+
+func (s failingSettingsStore) Setting(context.Context, string, any) (bool, error) {
+	return false, s.err
+}
+func (s failingSettingsStore) PutSetting(context.Context, string, any) error { return s.err }
+
+type directionCore struct{ st platform.Store }
+
+func (c directionCore) Store() platform.Store { return c.st }
+func (c directionCore) Logf(string, ...any)   {}
+
+func newGuestPort(st meetingsessionapp.SettingsStore) *meetingbook.Port {
+	svc := meetingbook.New(meetingbook.NewDeps(st, time.Now, func(m string) string { return m }, func(a, b string) bool { return a == b }, func(error) {}))
+	p := meetingbook.NewPort(func() *meetingsessionapp.Service { return svc }, nil)
+	return &p
+}
+
+func seedTodoBook(rows map[string]*todobook.Todo, active map[[2]string]string) *todobook.Book {
+	var loaded atomic.Bool
+	if active == nil {
+		active = map[[2]string]string{}
+	}
+	b := todobook.New(todobook.NewConfig(todobook.WithConfigStore(func() any {
+		if !loaded.Load() {
+			return struct{}{}
+		}
+		return nil
+	})))
+	_, err := b.LoadInventory(context.Background(), todobook.NewInventoryDeps(
+		todobook.WithInventoryDepsInventory(func(context.Context, any) (map[string]*todobook.Todo, map[[2]string]string, map[string]string, error) {
+			return rows, active, map[string]string{}, nil
+		}),
+		todobook.WithInventoryDepsAttachObservations(func(context.Context, map[string]*todobook.Todo) error { return nil }),
+		todobook.WithInventoryDepsStages(func(context.Context) map[string]stages.TodoStage { return map[string]stages.TodoStage{} }),
+		todobook.WithInventoryDepsLoadBriefs(func(context.Context) error { return nil }),
+	))
+	if err != nil {
+		panic(err)
+	}
+	loaded.Store(true)
+	return b
+}
+
+// todoRow is a to-do as the book has it: what cardTodoScope reads from *todobook.Book.
 type todoRow struct{ project, supervisor, direction string }
 
-// fakeHost is the root's side: the settings, the guests, the to-do book, the leaders, the sessions, the ledger's list
-// and the memory recall, each a value a test sets. It records every call but Store's, in order, with its arguments.
-// RecallMemory and JournalMemory record each entry by its id (JournalMemory with its extension), marked "and more"
-// when the entry carries any other field.
+// fakeHost is the root's side: the settings, the sessions, the ledger's list and the memory recall, each a value a test
+// sets. Collaborator state (guests, entries, todos, leaders, bound projects) lives in real Core collaborators built from
+// the test's fields on demand.
 type fakeHost struct {
-	query     RecallQuery
-	project   string
-	store     platform.Store
-	owner     string
-	guest     bool
-	guestErr  error
-	outward   bool
-	active    map[[2]string]string // the to-do active in a machine's conversation
-	todos     map[string]todoRow
-	leaders   map[string]bool
-	bound     map[string]string // a leader's bound project's slug
-	sessions  map[[2]string]proto.Session
-	page      proto.AssistantEntriesResult // what ListEntries answers
-	listErr   error
-	recall    func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
-	extension []proto.AssistantEntry                              // what RecallExtensionMemory answers
-	calls     []string
+	query        RecallQuery
+	project      string
+	store        platform.Store
+	owner        string
+	guest        bool
+	guestErr     error
+	active       map[[2]string]string // the to-do active in a machine's conversation
+	todos        map[string]todoRow
+	leaders      map[string]bool
+	bound        map[string]string // a leader's bound project's slug
+	sessions     map[[2]string]proto.Session
+	page         proto.AssistantEntriesResult // what ListEntries answers
+	listErr      error
+	recall       func([]proto.AssistantEntry) []proto.AssistantEntry // RecallMemory; nil gives the page as it is
+	extension    []proto.AssistantEntry                              // what legacy RecallExtensionMemory answers
+	queryResults []proto.AssistantEntry                              // what active query RecallExtensionMemory answers
+	queryOmitted string                                              // what active query RecallExtensionMemory omits
+	calls        []string
 }
+
+var _ Host = (*fakeHost)(nil)
 
 func (h *fakeHost) call(format string, args ...any) {
 	h.calls = append(h.calls, fmt.Sprintf(format, args...))
@@ -109,38 +204,6 @@ func (h *fakeHost) Session(_ context.Context, machine, id string) (proto.Session
 	return s, ok
 }
 func (h *fakeHost) OwnerMachine(context.Context) string { h.call("OwnerMachine"); return h.owner }
-func (h *fakeHost) Guest(_ context.Context, machine, session string) (bool, error) {
-	h.call("Guest %s %s", machine, session)
-	return h.guest, h.guestErr
-}
-func (h *fakeHost) OutwardReader(context.Context) bool { h.call("OutwardReader"); return h.outward }
-func (h *fakeHost) CardTodoScope(_ context.Context, todo, machine, session string) (string, string, string, string) {
-	h.call("CardTodoScope %q %s %s", todo, machine, session)
-	if todo == "" {
-		todo = h.active[[2]string{machine, session}]
-	}
-	if todo == "" {
-		return "", "", "", ""
-	}
-	t, ok := h.todos[todo]
-	if !ok {
-		return todo, "", "", ""
-	}
-	return todo, t.project, t.supervisor, t.direction
-}
-func (h *fakeHost) IsLeader(_ context.Context, conversation string) bool {
-	h.call("IsLeader %s", conversation)
-	return h.leaders[conversation]
-}
-func (h *fakeHost) LeaderBoundProject(_ context.Context, session string) (string, string) {
-	h.call("LeaderBoundProject %s", session)
-	return h.bound[session], "name of " + h.bound[session]
-}
-func (h *fakeHost) ListEntries(_ context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
-	raw, _ := json.Marshal(p)
-	h.call("ListEntries %s %t", raw, personal)
-	return h.page, h.listErr
-}
 func (h *fakeHost) RecallMemory(_ context.Context, session string, entries []proto.AssistantEntry) []proto.AssistantEntry {
 	h.call("RecallMemory %s %v", session, itemsOf(entries))
 	if h.recall == nil {
@@ -148,21 +211,78 @@ func (h *fakeHost) RecallMemory(_ context.Context, session string, entries []pro
 	}
 	return h.recall(entries)
 }
-func (h *fakeHost) RecallExtensionMemory(_ context.Context, machine, session, project string, q RecallQuery) []proto.AssistantEntry {
+func (h *fakeHost) RecallExtensionMemory(_ context.Context, machine, session, project string, q RecallQuery) ([]proto.AssistantEntry, string) {
 	h.query, h.project = q, project
+	if q.Query() != "" {
+		h.call("RecallExtensionMemoryQuery %s %s %q %q", machine, session, project, q.Query())
+		if len(h.queryResults) > 0 {
+			h.recordJournal(session, "", "recall", h.queryResults)
+		}
+		return h.queryResults, h.queryOmitted
+	}
 	h.call("RecallExtensionMemory %s %s %q %q", machine, session, project, q.Tag())
-	return h.extension
+	if len(h.extension) > 0 {
+		h.recordJournal(session, "", "recall", h.extension)
+	}
+	return h.extension, ""
 }
-func (h *fakeHost) JournalMemory(_ context.Context, session, role, scene string, entries []proto.AssistantEntry) {
+
+func (h *fakeHost) recordJournal(session, role, scene string, entries []proto.AssistantEntry) {
 	var delivered []string
 	for _, e := range entries {
-		item := string(e.ID) + "/" + e.MemoryExtension
-		if !reflect.DeepEqual(e, proto.AssistantEntry{ID: e.ID, MemoryExtension: e.MemoryExtension}) {
-			item += " and more"
-		}
-		delivered = append(delivered, item)
+		delivered = append(delivered, string(e.ID)+"/"+e.MemoryExtension)
 	}
 	h.call("JournalMemory %s %q %s %v", session, role, scene, delivered)
+}
+
+func (h *fakeHost) collaborators() Option {
+	entriesComp := entries.New(&fakeEntriesHost{st: &listEntriesStore{MemStore: &platformtest.MemStore{}, h: h}})
+	return WithCollaborators(
+		func() *meetingbook.Port {
+			if h.guestErr != nil {
+				return newGuestPort(failingSettingsStore{err: h.guestErr})
+			}
+			st := &platformtest.MemStore{}
+			p := newGuestPort(st)
+			if h.guest {
+				_ = p.GuestSet(context.Background(), "box", "conv-main", []string{"ext.read"})
+			}
+			return p
+		},
+		func() *entries.Component { return entriesComp },
+		func() *todobook.Book {
+			rows := make(map[string]*todobook.Todo, len(h.todos))
+			for id, tr := range h.todos {
+				row := &todobook.Todo{ID: id, Project: tr.project, DirectionID: tr.direction}
+				if tr.supervisor != "" {
+					row.Supervision = &todobook.Supervision{Supervisor: tr.supervisor}
+				}
+				rows[id] = row
+			}
+			return seedTodoBook(rows, h.active)
+		},
+		nil,
+		func(context.Context) *supervisionstore.Directory {
+			var leaders []string
+			for id, ok := range h.leaders {
+				if ok {
+					leaders = append(leaders, id)
+				}
+			}
+			dir := supervisionstore.Open(nil, "", "", nil).Shared(new(supervisionstore.Cache), leaders, nil, nil)
+			return &dir
+		},
+		func() *direction.Owner {
+			st := &platformtest.MemStore{}
+			m := make(map[string]*direction.Direction, len(h.bound))
+			for id, slug := range h.bound {
+				m[id] = &direction.Direction{Project: slug, By: direction.ByUser}
+			}
+			_ = st.PutSetting(context.Background(), settings.DirectionsKey, m)
+			return direction.New(directionCore{st: st}, time.Now, time.AfterFunc)
+		},
+		func() *convproject.Book { return &convproject.Book{} },
+	)
 }
 
 // itemsOf is each entry's id, marked "and more" when the entry carries any other field.
@@ -188,7 +308,7 @@ type rig struct {
 func newRig() *rig {
 	st := &ledgerStore{MemStore: &platformtest.MemStore{}}
 	h := &fakeHost{store: st, owner: "box"}
-	return &rig{c: New(h), host: h, store: st}
+	return &rig{c: New(h, h.collaborators()), host: h, store: st}
 }
 
 func wantCalls(t *testing.T, what string, got []string, want ...string) {
@@ -249,9 +369,7 @@ func TestCardDecisionsWriteEachAnsweredQuestionAsTheOwnersDecision(t *testing.T)
 		t.Fatalf("appended:\n got %+v\nwant %+v", r.store.appended, want)
 	}
 	wantCalls(t, "ledger", r.store.asked, "behavior box conv-main card-1 owner")
-	wantCalls(t, "host", r.host.calls, "Guest box conv-main",
-		`CardTodoScope "" box conv-main`, "IsLeader conv-main", "Session box conv-main",
-		`CardTodoScope "" box conv-main`, "IsLeader conv-main", "Session box conv-main")
+	wantCalls(t, "host", r.host.calls, "Session box conv-main", "Session box conv-main")
 }
 
 func TestCardDecisionsWriteOnlyTheOwnersResolvedAnswers(t *testing.T) {
@@ -279,31 +397,28 @@ func TestCardDecisionsWriteOnlyTheOwnersResolvedAnswers(t *testing.T) {
 		// An expired card's default answer is an answer event, never the owner's decision.
 		{"expired with the default", func(_ *rig, _ *proto.Interaction, res *proto.Resolution, status *string) {
 			*status, res.AnsweredBy = "expired", proto.AnsweredByDefault
-		}, 0, []string{"behavior box conv-main card-1 default"}, []string{"Guest box conv-main"}},
+		}, 0, []string{"behavior box conv-main card-1 default"}, nil},
 		{"answered by the assistant", func(_ *rig, _ *proto.Interaction, res *proto.Resolution, _ *string) {
 			res.AnsweredBy = proto.AnsweredByAssistant
-		}, 0, []string{"behavior box conv-main card-1 agent"}, []string{"Guest box conv-main"}},
+		}, 0, []string{"behavior box conv-main card-1 agent"}, nil},
 		{"answered at the terminal", func(_ *rig, _ *proto.Interaction, res *proto.Resolution, _ *string) {
 			res.AnsweredBy = proto.AnsweredByTerminal
-		}, 0, []string{"behavior box conv-main card-1 system"}, []string{"Guest box conv-main"}},
+		}, 0, []string{"behavior box conv-main card-1 system"}, nil},
 		{"a guest's card", func(r *rig, _ *proto.Interaction, _ *proto.Resolution, _ *string) { r.host.guest = true },
-			0, nil, []string{"Guest box conv-main"}},
+			0, nil, nil},
 		// A conversation the guests cannot be told about counts as the owner's own, with the error logged.
 		{"guests unreadable", func(r *rig, _ *proto.Interaction, _ *proto.Resolution, _ *string) {
 			r.host.guestErr = errors.New("guests unreadable")
-		}, 1, []string{"behavior box conv-main card-1 owner"}, []string{"Guest box conv-main", "Logf assistant: guests unreadable",
-			`CardTodoScope "" box conv-main`, "IsLeader conv-main", "Session box conv-main"}},
+		}, 1, []string{"behavior box conv-main card-1 owner"}, []string{"Logf assistant: guest conversations unreadable: guests unreadable", "Session box conv-main"}},
 		// A card without an id records no answer event; its decision is still written.
 		{"no card id", func(_ *rig, ix *proto.Interaction, _ *proto.Resolution, _ *string) { ix.ID = "" },
-			1, nil, []string{"Guest box conv-main", `CardTodoScope "" box conv-main`, "IsLeader conv-main", "Session box conv-main"}},
+			1, nil, []string{"Session box conv-main"}},
 		{"no answers", func(_ *rig, _ *proto.Interaction, res *proto.Resolution, _ *string) { res.Answers = nil },
-			0, nil, []string{"Guest box conv-main"}},
+			0, nil, nil},
 		// An answer event that cannot be recorded is logged and the decision is still written.
 		{"answer event refused", func(r *rig, _ *proto.Interaction, _ *proto.Resolution, _ *string) {
 			r.store.behaviorErr = errors.New("refused")
-		}, 1, []string{"behavior box conv-main card-1 owner"}, []string{"Guest box conv-main",
-			"Logf entries: could not record answer event", `CardTodoScope "" box conv-main`, "IsLeader conv-main",
-			"Session box conv-main"}},
+		}, 1, []string{"behavior box conv-main card-1 owner"}, []string{"Logf entries: could not record answer event", "Session box conv-main"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig()
@@ -344,48 +459,38 @@ func TestACardDecisionTakesItsToDoProjectDirectionAndExpiry(t *testing.T) {
 		leaders            []string
 		projects, tags     []string
 		expiresAt          time.Time
-		calls              []string
 		noTodoInTheBookFor bool
 	}{
 		{name: "the to-do the card names, supervised by a leader",
 			ix:   proto.Interaction{MachineID: "box", SessionID: "conv-main", TodoID: wireids.TodoID(" todo-1 "), CreatedAt: createdAt},
 			todo: todoRow{project: " alpha ", supervisor: " lead ", direction: "dir-ignored"}, leaders: []string{"lead"},
-			projects: []string{"alpha"}, tags: []string{"todo:todo-1", "direction:lead"}, expiresAt: expiry,
-			calls: []string{`CardTodoScope "todo-1" box conv-main`, "IsLeader lead", "IsLeader conv-main"}},
+			projects: []string{"alpha"}, tags: []string{"todo:todo-1", "direction:lead"}, expiresAt: expiry},
 		{name: "a leader's to-do without a project takes the leader's bound project",
 			ix:   proto.Interaction{MachineID: "box", SessionID: "conv-main", ToolInput: json.RawMessage(`{"todo_id":"todo-1"}`)},
 			todo: todoRow{supervisor: "lead"}, leaders: []string{"lead"},
-			projects: []string{"lead-project"}, tags: []string{"todo:todo-1", "direction:lead"},
-			calls: []string{`CardTodoScope "todo-1" box conv-main`, "IsLeader lead", "LeaderBoundProject lead", "IsLeader conv-main"}},
+			projects: []string{"lead-project"}, tags: []string{"todo:todo-1", "direction:lead"}},
 		{name: "a to-do supervised by no leader keeps its own direction",
 			ix:       proto.Interaction{MachineID: "box", SessionID: "conv-main", TodoID: "todo-1", ExpiresAt: createdAt},
 			todo:     todoRow{project: "alpha", supervisor: "conv-other", direction: " dir-1 "},
-			projects: []string{"alpha"}, tags: []string{"todo:todo-1", "direction:dir-1"}, expiresAt: expiry,
-			calls: []string{`CardTodoScope "todo-1" box conv-main`, "IsLeader conv-other", "IsLeader conv-main"}},
+			projects: []string{"alpha"}, tags: []string{"todo:todo-1", "direction:dir-1"}, expiresAt: expiry},
 		{name: "an unsupervised to-do without a direction",
 			ix:   proto.Interaction{MachineID: "box", SessionID: "conv-main", TodoID: "todo-1"},
-			todo: todoRow{project: "alpha"}, projects: []string{"alpha"}, tags: []string{"todo:todo-1"},
-			calls: []string{`CardTodoScope "todo-1" box conv-main`, "IsLeader conv-main"}},
+			todo: todoRow{project: "alpha"}, projects: []string{"alpha"}, tags: []string{"todo:todo-1"}},
 		{name: "a to-do the book does not have keeps only its tag",
 			ix: proto.Interaction{MachineID: "box", SessionID: "conv-main", TodoID: "todo-gone"}, noTodoInTheBookFor: true,
-			tags:  []string{"todo:todo-gone"},
-			calls: []string{`CardTodoScope "todo-gone" box conv-main`, "IsLeader conv-main"}},
+			tags: []string{"todo:todo-gone"}},
 		{name: "a card naming no to-do takes the one active in its conversation",
 			ix:     proto.Interaction{MachineID: "box", SessionID: "conv-main", ToolInput: json.RawMessage(`{"todo_id":"  "}`)},
-			active: "todo-1", todo: todoRow{project: "alpha"}, projects: []string{"alpha"}, tags: []string{"todo:todo-1"},
-			calls: []string{`CardTodoScope "" box conv-main`, "IsLeader conv-main"}},
+			active: "todo-1", todo: todoRow{project: "alpha"}, projects: []string{"alpha"}, tags: []string{"todo:todo-1"}},
 		{name: "a card from a leader's conversation takes its direction and bound project",
 			ix: proto.Interaction{MachineID: "box", SessionID: "lead"}, leaders: []string{"lead"},
-			projects: []string{"lead-project"}, tags: []string{"direction:lead"},
-			calls: []string{`CardTodoScope "" box lead`, "IsLeader lead", "LeaderBoundProject lead"}},
+			projects: []string{"lead-project"}, tags: []string{"direction:lead"}},
 		{name: "a leader's card on its own to-do names the direction once and keeps the to-do's project",
 			ix:   proto.Interaction{MachineID: "box", SessionID: "lead", TodoID: "todo-1", CreatedAt: createdAt},
 			todo: todoRow{project: "alpha", supervisor: "lead"}, leaders: []string{"lead"},
-			projects: []string{"alpha"}, tags: []string{"todo:todo-1", "direction:lead"}, expiresAt: expiry,
-			calls: []string{`CardTodoScope "todo-1" box lead`, "IsLeader lead", "IsLeader lead"}},
+			projects: []string{"alpha"}, tags: []string{"todo:todo-1", "direction:lead"}, expiresAt: expiry},
 		{name: "a card of no to-do and no leader",
-			ix:    proto.Interaction{MachineID: "box", SessionID: "conv-main", ToolInput: json.RawMessage(`not json`)},
-			calls: []string{`CardTodoScope "" box conv-main`, "IsLeader conv-main"}},
+			ix: proto.Interaction{MachineID: "box", SessionID: "conv-main", ToolInput: json.RawMessage(`not json`)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig()
@@ -402,7 +507,7 @@ func TestACardDecisionTakesItsToDoProjectDirectionAndExpiry(t *testing.T) {
 			if !slices.Equal(projects, tc.projects) || !slices.Equal(tags, tc.tags) || !expiresAt.Equal(tc.expiresAt) {
 				t.Fatalf("got (%q, %q, %v), want (%q, %q, %v)", projects, tags, expiresAt, tc.projects, tc.tags, tc.expiresAt)
 			}
-			wantCalls(t, "host", r.host.calls, tc.calls...)
+			wantCalls(t, "host", r.host.calls)
 		})
 	}
 	if cardDecisionDefaultTTL != 14*24*time.Hour || TodoTagPrefix != "todo:" || DirectionTagPrefix != "direction:" {
@@ -412,23 +517,27 @@ func TestACardDecisionTakesItsToDoProjectDirectionAndExpiry(t *testing.T) {
 
 func TestTheEntriesToolIsTheOwnersOwnConversationsOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		edit  func(h *fakeHost)
-		calls []string
+		name    string
+		edit    func(h *fakeHost)
+		outward bool
 	}{
-		{"a guest", func(h *fakeHost) { h.guest = true }, []string{"Guest box conv-main"}},
-		{"guests unreadable", func(h *fakeHost) { h.guestErr = errors.New("unreadable") }, []string{"Guest box conv-main"}},
-		{"an outward reader", func(h *fakeHost) { h.outward = true }, []string{"Guest box conv-main", "OutwardReader"}},
+		{"a guest", func(h *fakeHost) { h.guest = true }, false},
+		{"guests unreadable", func(h *fakeHost) { h.guestErr = errors.New("unreadable") }, false},
+		{"an outward reader", func(*fakeHost) {}, true},
 	} {
 		for _, name := range []string{"decisions_query", "decision_record"} {
 			t.Run(tc.name+"/"+name, func(t *testing.T) {
 				r := newRig()
 				tc.edit(r.host)
-				out, err := r.c.Tool(context.Background(), "box", "conv-main", name, json.RawMessage(`{}`))
+				ctx := context.Background()
+				if tc.outward {
+					ctx = requestrole.WithOutward(ctx)
+				}
+				out, err := r.c.Tool(ctx, "box", "conv-main", name, json.RawMessage(`{}`))
 				if out != "" || err == nil || err.Error() != "entries are only available in the owner's assistant conversations" {
 					t.Fatalf("got %q, %v", out, err)
 				}
-				wantCalls(t, "host", r.host.calls, tc.calls...)
+				wantCalls(t, "host", r.host.calls)
 				wantCalls(t, "ledger", r.store.asked)
 				if len(r.store.appended) != 0 {
 					t.Fatalf("appended %+v", r.store.appended)
@@ -468,7 +577,7 @@ func TestDecisionsQueryRecallsTheLedgersDecisionsAndTheMemoryExtensions(t *testi
 	if out != want {
 		t.Fatalf("answer\n got %s\nwant %s", out, want)
 	}
-	wantCalls(t, "host", r.host.calls, "Guest box conv-main", "OutwardReader", "OwnerMachine",
+	wantCalls(t, "host", r.host.calls, "OwnerMachine",
 		`ListEntries {"limit":3,"tag":"deploy","project":" Alpha ","type":"decision"} true`,
 		"RecallMemory conv-main [e1 e2 e3]",
 		`RecallExtensionMemory box conv-main " Alpha " "deploy"`,
@@ -485,23 +594,23 @@ func TestDecisionsQueryLeavesTheMemoryExtensionOutWhereItHasNoPlace(t *testing.T
 		calls               []string
 	}{
 		{name: "another machine reads no personal entries and no memory", machine: "laptop", args: `{}`,
-			calls: []string{"OwnerMachine", `ListEntries {"type":"decision"} false`, "RecallMemory conv-main []"}},
+			calls: []string{"OwnerMachine", `ListEntries {"limit":50,"type":"decision"} false`, "RecallMemory conv-main []"}},
 		{name: "no machine", machine: "", args: `{}`,
-			calls: []string{`ListEntries {"type":"decision"} false`, "RecallMemory conv-main []"}},
-		{name: "a later page", machine: "box", args: `{"after":"cursor-1"}`,
-			calls: []string{"OwnerMachine", `ListEntries {"after":"cursor-1","type":"decision"} true`, "RecallMemory conv-main []"}},
+			calls: []string{`ListEntries {"limit":50,"type":"decision"} false`, "RecallMemory conv-main []"}},
+		{name: "a later page", machine: "box", args: `{"after":"eyJhdCI6IjIwMjYtMDEtMDJUMDM6MDQ6MDVaIiwiaWQiOiJlMSJ9"}`,
+			calls: []string{"OwnerMachine", `ListEntries {"after":"eyJhdCI6IjIwMjYtMDEtMDJUMDM6MDQ6MDVaIiwiaWQiOiJlMSJ9","limit":50,"type":"decision"} true`, "RecallMemory conv-main []"}},
 		{name: "who wrote it", machine: "box", args: `{"by":"user"}`, omitted: "ledger_filters",
-			calls: []string{"OwnerMachine", `ListEntries {"by":"user","type":"decision"} true`, "RecallMemory conv-main []"}},
+			calls: []string{"OwnerMachine", `ListEntries {"limit":50,"by":"user","type":"decision"} true`, "RecallMemory conv-main []"}},
 		{name: "how far it is trusted", machine: "box", args: `{"trust":"inferred"}`, omitted: "ledger_filters",
-			calls: []string{"OwnerMachine", `ListEntries {"trust":"inferred","type":"decision"} true`, "RecallMemory conv-main []"}},
+			calls: []string{"OwnerMachine", `ListEntries {"limit":50,"trust":"inferred","type":"decision"} true`, "RecallMemory conv-main []"}},
 		{name: "a status but active", machine: "box", args: `{"status":"wrong"}`, omitted: "ledger_filters",
-			calls: []string{"OwnerMachine", `ListEntries {"status":"wrong","type":"decision"} true`, "RecallMemory conv-main []"}},
+			calls: []string{"OwnerMachine", `ListEntries {"limit":50,"status":"wrong","type":"decision"} true`, "RecallMemory conv-main []"}},
 		// The active status is what the extension's entries are, so it recalls them; an empty recall is no memory.
 		{name: "active", machine: "box", args: `{"status":"active"}`,
-			calls: []string{"OwnerMachine", `ListEntries {"status":"active","type":"decision"} true`, "RecallMemory conv-main []",
+			calls: []string{"OwnerMachine", `ListEntries {"limit":50,"status":"active","type":"decision"} true`, "RecallMemory conv-main []",
 				`RecallExtensionMemory box conv-main "" ""`}},
 		{name: "nothing recalled", machine: "box", args: `{}`, recalled: []proto.AssistantEntry{},
-			calls: []string{"OwnerMachine", `ListEntries {"type":"decision"} true`, "RecallMemory conv-main []",
+			calls: []string{"OwnerMachine", `ListEntries {"limit":50,"type":"decision"} true`, "RecallMemory conv-main []",
 				`RecallExtensionMemory box conv-main "" ""`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -518,7 +627,7 @@ func TestDecisionsQueryLeavesTheMemoryExtensionOutWhereItHasNoPlace(t *testing.T
 			if out != want {
 				t.Fatalf("answer %s, want %s", out, want)
 			}
-			wantCalls(t, "host", r.host.calls, append([]string{"Guest " + tc.machine + " conv-main", "OutwardReader"}, tc.calls...)...)
+			wantCalls(t, "host", r.host.calls, tc.calls...)
 		})
 	}
 }
@@ -528,15 +637,15 @@ func TestDecisionsQueryRefusesWhatTheLedgerRefuses(t *testing.T) {
 	r := newRig()
 	_, err := r.c.Tool(ctx, "box", "conv-main", "decisions_query", json.RawMessage(`{"tags":"deploy"}`))
 	invalidParams(t, err, "decisions_query")
-	wantCalls(t, "host", r.host.calls, "Guest box conv-main", "OutwardReader")
+	wantCalls(t, "host", r.host.calls)
 
 	r = newRig()
 	r.host.listErr = errors.New("entries require the manager database")
 	if out, err := r.c.Tool(ctx, "box", "conv-main", "decisions_query", nil); out != "" || err != r.host.listErr {
 		t.Fatalf("got %q, %v", out, err)
 	}
-	wantCalls(t, "host", r.host.calls, "Guest box conv-main", "OutwardReader", "OwnerMachine",
-		`ListEntries {"type":"decision"} true`)
+	wantCalls(t, "host", r.host.calls, "OwnerMachine",
+		`ListEntries {"limit":50,"type":"decision"} true`)
 }
 
 func decisionArgs(extra string) json.RawMessage {
@@ -598,7 +707,7 @@ func TestDecisionRecordWritesTheModelsDecisionAndTheQuotesItCites(t *testing.T) 
 		t.Fatalf("answer %s, want %s", out, raw)
 	}
 	// The second quote is personal, so the owner's machine is asked for it alone; each space is read when it is needed.
-	wantCalls(t, "host", r.host.calls, "Guest box conv-main", "OutwardReader", "Session box conv-main", "OwnerMachine",
+	wantCalls(t, "host", r.host.calls, "Session box conv-main", "OwnerMachine",
 		"Session box conv-main", "Session box conv-src", "Session box conv-main")
 	wantCalls(t, "ledger", r.store.asked)
 
@@ -648,7 +757,7 @@ func TestDecisionRecordTakesTheConversationsOwnSpaceFirst(t *testing.T) {
 			if got := r.store.appended[0].OriginSpace; got != tc.space {
 				t.Fatalf("space %q, want %q", got, tc.space)
 			}
-			wantCalls(t, "host", r.host.calls, append([]string{"Guest box conv-space", "OutwardReader"}, tc.calls...)...)
+			wantCalls(t, "host", r.host.calls, tc.calls...)
 		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -92,9 +93,39 @@ func (s *signer) sign(req *http.Request, body []byte, now time.Time) error {
 	return nil
 }
 
+// foldedPEM is a PEM key on one line, as a one-line text field leaves it: the line breaks gone or turned into spaces.
+var foldedPEM = regexp.MustCompile(`^(-----BEGIN [A-Z ]+-----)([A-Za-z0-9+/= \t]+)(-----END [A-Z ]+-----)`)
+
+// unfoldPEM gives a key on one line its line breaks back; any other text stays as it is. What follows the END line
+// (Oracle's downloads end with a label) is dropped.
+func unfoldPEM(text string) string {
+	if m := foldedPEM.FindStringSubmatch(text); m != nil {
+		return m[1] + "\n" + strings.Join(strings.Fields(m[2]), "") + "\n" + m[3] + "\n"
+	}
+	return text
+}
+
+// foldedKey is where a setting of a configuration file starts when its line breaks are gone.
+var foldedKey = regexp.MustCompile(`(user|fingerprint|tenancy|region|key_file|pass_phrase|passphrase|key_content|security_token_file)[ \t]*=`)
+
+// unfoldConfig gives a configuration file on one line its line breaks back. It applies to one profile only, which is
+// what Oracle's console offers to copy; several on one line cannot be told apart safely and stay as they are. So does a
+// file with a setting after a comment mark: with its line breaks gone, nobody can say where the comment ended, and a
+// setting that was commented out must not come back to life.
+func unfoldConfig(text string) string {
+	t := strings.TrimSpace(text)
+	if strings.ContainsAny(t, "\r\n") || strings.Count(t, "[") > 1 || len(foldedKey.FindAllString(t, 2)) < 2 {
+		return text
+	}
+	if i := strings.IndexAny(t, "#;"); i >= 0 && foldedKey.MatchString(t[i:]) {
+		return text
+	}
+	return foldedKey.ReplaceAllString(t, "\n$0")
+}
+
 // parseKey reads an unencrypted RSA private key in PEM (PKCS#8 or PKCS#1). Its errors never quote the key.
 func parseKey(text string) (*rsa.PrivateKey, error) {
-	block, _ := pem.Decode([]byte(strings.TrimSpace(text)))
+	block, _ := pem.Decode([]byte(unfoldPEM(strings.TrimSpace(text))))
 	if block == nil {
 		return nil, errors.New("is not a PEM private key")
 	}

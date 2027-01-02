@@ -1,14 +1,31 @@
 package persona.core.data
 
 import java.time.Instant
+import java.time.ZoneId
+import java.util.concurrent.TimeUnit
+import persona.core.contracts.ConversationBranch
+import persona.core.contracts.Item
+import persona.core.contracts.TailBranch
+import persona.core.domain.rewind.BranchViewState
+import persona.core.domain.rewind.RewindEligibility
+import persona.core.domain.rewind.SelectedBranch
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.TasksApi
+import persona.core.domain.sort.AgentBotLine
+import persona.core.domain.tasks.PassedUpFrom
+import persona.core.domain.tasks.TrayNeedsYou
+import persona.core.contracts.api.ChatActions
+import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.generated.InboxStoredSources
 import persona.core.contracts.api.ManagerRoster
+import persona.core.contracts.api.UsageAccount
 import persona.core.domain.counts.CountsViewEvent
 import persona.core.domain.counts.KeptCountsViews
 import persona.core.domain.inbox.InboxBar
@@ -25,6 +42,23 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun botLine(bot: AgentBot, local: AgentBotLine?) = Unit
+    fun botOrder(input: List<AgentBot>, rows: List<AgentBot>) = Unit
+    fun passedUpCards(main: String?, manager: String?, sessions: List<Session>, pending: List<Interaction>,
+        from: PassedUpFrom, local: TrayNeedsYou) = Unit
+    fun dueTasks(delegate: TasksApi): TasksApi = delegate
+    fun dueWait(boundary: String?, now: Instant) = Unit
+    fun inboxSources(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?, lark: Boolean, mail: Boolean) = Unit
+    fun sessionActions(delegate: ChatActions, connection: HubConnection): ChatActions = delegate
+    fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
+        assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) = Unit
+    fun branchView(items: List<Item>, feed: List<FeedItem>, tails: List<TailBranch>, payloads: Map<String, ConversationBranch>,
+        selection: SelectedBranch?, local: BranchViewState) = Unit
+    fun chatTime(time: Instant, now: Instant, zone: ZoneId, unit: TimeUnit?, count: Int) = Unit
+    fun agentTime(time: Instant, now: Instant, unit: TimeUnit, count: Long) = Unit
+    internal fun sidebarAlias(raw: String, local: String) = Unit
+    internal fun restoredSidebarKeys(keys: List<String>) = Unit
+    fun usageWindows(accounts: List<UsageAccount>, now: Instant, live: List<UsageAccount>) = Unit
     internal fun countsViews(before: KeptCountsViews, event: CountsViewEvent, after: KeptCountsViews) = Unit
     internal fun countsRoster(before: KeptCountsViews, hub: String, features: Set<String>, roster: ManagerRoster, after: KeptCountsViews) = Unit
     fun sideFold(rows: List<AgentSession>, listed: List<AgentSession>, hierarchy: Boolean) = Unit

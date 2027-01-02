@@ -58,7 +58,8 @@ func retiredBuiltins(extra ...extension.RetiredEvidence) map[string]extension.Re
 		// GitHub: the owner's sign-in source choice or the connector credential.
 		"github": extension.NewRetiredBuiltin(retiredGitHubManifest,
 			extension.NewRetiredEvidence(extension.RetiredEvidenceSettingKey, "github_auth"),
-			extension.NewRetiredEvidence(extension.RetiredEvidenceConnectorSecret, "github")),
+			extension.NewRetiredEvidence(extension.RetiredEvidenceConnectorSecret, "github")).
+			WithModuleContributions("connectors/github"),
 		// Recording: active track recordings in Postgres prove prior recording use
 		// transactionally; an enabled modules choice proves the opt-in module ran
 		// even when its sessions wrote only files under ~/.persona/data/recordings,
