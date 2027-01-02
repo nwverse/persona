@@ -15,11 +15,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
-func researchDeliveryTask(t *testing.T) (*Service, *fakeHub, Todo, string) {
+func researchDeliveryTask(t *testing.T) (*Service, *fakeHub, todobook.Todo, string) {
 	t.Helper()
 	st := todoTestDB(t)
 	s, f := newQuietServiceOn(t, st)
@@ -67,11 +69,11 @@ func TestAcceptedResearchDropsUnownedPRReferences(t *testing.T) {
 				s.setTaskStage(ctx, todo.ID, "review", "https://github.com/o/r/pull/"+n)
 			}
 			wrong := "https://github.com/o/r/pull/" + current
-			if err := s.applyPRStatus(ctx, todoNow(s, todo.ID), TodoPRStatus{URL: wrong, State: "open"}); err != nil {
+			if err := s.applyPRStatus(ctx, todoNow(s, todo.ID), stages.TodoPRStatus{URL: wrong, State: "open"}); err != nil {
 				t.Fatal(err)
 			}
-			s.watchDeploy(ctx, todo.ID, deployWatch{PR: wrong, Since: time.Now()})
-			s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryMerged})
+			s.stages().WatchDeploy(ctx, todo.ID, stages.DeployWatch{PR: wrong, Since: time.Now()})
+			s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryMerged})
 			report := researchNoPRCloseout
 			if current == "9" {
 				report = researchMarkdown
@@ -105,24 +107,24 @@ func TestAcceptedResearchDropsUnownedPRReferences(t *testing.T) {
 			s.deploy.listPaths = []string{}
 			_, err := acceptReview(s, todo.ID, map[string]any{
 				"link":   "https://github.com/o/r/issues/4",
-				"checks": []ReviewCheck{{Criterion: criterion, Met: true, Evidence: "The research document was reviewed"}},
+				"checks": []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: "The research document was reviewed"}},
 			})
 			if err != nil {
 				t.Fatalf("unowned PR references blocked research acceptance: %v", err)
 			}
 			got := todoNow(s, todo.ID)
-			if got.DoneAt == nil || got.Supervision.State != reviewAccepted || got.PRURL != "" || len(got.PRs) != 0 || got.PRStatus != nil {
+			if got.DoneAt == nil || got.Supervision.State != todobook.ReviewAccepted || got.PRURL != "" || len(got.PRs) != 0 || got.PRStatus != nil {
 				t.Fatalf("research kept unowned delivery references: %+v", got)
 			}
 			if checkedRelated.Load() {
 				t.Fatal("an ordinary research reference was checked as a delivery PR")
 			}
-			stage := s.todoStages(ctx)[todo.ID]
+			stage := s.taskStage(ctx, todo.ID)
 			if stage.PR != "" || len(stage.PRs) != 0 || stage.Deploy != nil || stage.Delivery != nil {
 				t.Fatalf("unowned delivery hold survived acceptance: %+v", stage)
 			}
 			restarted, _ := newTaskServiceOn(t, s.store())
-			if saved := restarted.todoStages(ctx)[todo.ID]; saved.PR != "" || len(saved.PRs) != 0 ||
+			if saved := restarted.taskStage(ctx, todo.ID); saved.PR != "" || len(saved.PRs) != 0 ||
 				saved.Deploy != nil || saved.Delivery != nil || saved.PRStatus != nil {
 				t.Fatalf("unowned PR facts survived restart: %+v", saved)
 			}

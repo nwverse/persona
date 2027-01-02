@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -48,40 +48,27 @@ type HubClient interface {
 	ArtifactsGuestAppendSet(ctx context.Context, p assistantwire.ArtifactGuestAppendSetParams) (assistantwire.ArtifactGuestAppendSetResult, error)
 }
 
-// Host provides the narrow core dependencies needed by webpublishadapt.
+// Host provides the narrow core dependencies needed by webpublishadapt beyond platform.Base and direct collaborators.
 type Host interface {
-	AssistantID() string
-	CanonicalMachine(machine string) string
-	ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string
-	Session(ctx context.Context, machine, id string) (proto.Session, bool)
-	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
-	OutwardReader(ctx context.Context, machine, session string) bool
-	ConversationOrigin(ctx context.Context, machine, session string) (originMachine, origin, ref, ext string, found bool, err error)
-	IsReporter(ctx context.Context, session string) (bool, error)
-	ExternalAgentOrigin(ctx context.Context, machine, session string) (role, ext string, external bool, err error)
-	InboxSessionLinked(ctx context.Context, machine, session string, assistant bool) (bool, error)
+	platform.Base
+
+	SessionOriginTrust(ctx context.Context, machine, session string, assistant, inferAssistant, checkExternalAgent bool) (SessionOriginTrust, error)
+	AssistantActivity(ctx context.Context, machine, session string) (outward, routine, background bool, err error)
 	AgentTodoLinks(ctx context.Context, machine, session, cwd string) ([]TodoOriginInfo, error)
 	AgentParentSession(ctx context.Context, machine, session string) (parentMachine, parentSession, origin string, found bool, err error)
-	PageRoutineOf(ctx context.Context, machine, session string) (string, string, bool, error)
-	RoutineConversation(ctx context.Context, machine, session string) (bool, error)
-	IsBackground(ctx context.Context, id string) bool
-	SupervisionHoldKey(ctx context.Context, self string) string
 	ConfirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error
-	ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error)
-	DeviceList(ctx context.Context) []assistantwire.Device
-	PhysicalDevices() filetransfer.Physical
-	MachineTrust(ctx context.Context, id string) error
-	Call(ctx context.Context, device, method string, params, out any) error
-	HubClient() HubClient
 	AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
 	DismissQuestion(ctx context.Context, interactionID string)
-	Lang(ctx context.Context) i18n.Lang
-	Now() time.Time
 }
 
 // Port retains admitted confirmation waiters across program and settings changes.
 type Port struct {
 	host            Host
+	deps            collaborators
+	assistantID     func() string
+	hubClient       func() HubClient
+	physicalDevices func() filetransfer.Physical
+	clock           func() time.Time
 	extensions      func() any
 	appCall         func(context.Context, string, string, any, any) error
 	externalReviews func(context.Context) bool
@@ -98,18 +85,24 @@ type Port struct {
 	states waiters[assistantwire.ArtifactStatePendingID, assistantwire.ArtifactStateSettledEvent]
 }
 
-// NewPort binds the publishing host.
-func NewPort(host Host) *Port {
-	return &Port{
+// NewPort binds the publishing host and optional runtime collaborators.
+func NewPort(host Host, opts ...Option) *Port {
+	p := &Port{
 		host:   host,
 		drafts: newWaiters[assistantwire.ArtifactDraftID, assistantwire.ArtifactDraftSettledEvent](),
 		states: newWaiters[assistantwire.ArtifactStatePendingID, assistantwire.ArtifactStateSettledEvent](),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	return p
 }
 
 func (p *Port) now() time.Time {
-	if p != nil && p.host != nil {
-		if t := p.host.Now(); !t.IsZero() {
+	if p != nil && p.clock != nil {
+		if t := p.clock(); !t.IsZero() {
 			return t.UTC()
 		}
 	}
@@ -120,7 +113,10 @@ func (p *Port) isBuiltinManager() bool {
 	if p == nil || p.host == nil {
 		return false
 	}
-	id := p.host.AssistantID()
+	if p.assistantID == nil {
+		return true
+	}
+	id := p.assistantID()
 	return id == "" || id == assistantwire.AssistantID
 }
 
@@ -129,7 +125,7 @@ func (p *Port) Available(ctx context.Context) bool {
 	if !p.isBuiltinManager() {
 		return false
 	}
-	hub := p.host.HubClient()
+	hub := p.resolveHub()
 	if hub == nil {
 		return false
 	}
@@ -212,22 +208,17 @@ func (p *Port) askConfirmation(ctx context.Context, card proto.Interaction) bool
 
 func (p *Port) resolveTargetMachine(ctx context.Context, callerMachine, query string) (string, error) {
 	if query == "" {
-		return p.host.CanonicalMachine(callerMachine), nil
+		return p.canonicalMachine(callerMachine), nil
 	}
-	phys := p.host.PhysicalDevices()
+	phys := p.resolvePhysicalDevices()
 	if phys == nil {
 		return "", fmt.Errorf("cannot resolve machine %q: physical devices unavailable", query)
 	}
-	raw := p.host.DeviceList(ctx)
-	catalog := make([]devices.Summary, len(raw))
-	for i, m := range raw {
-		catalog[i] = devices.Summary{ID: m.ID, Name: m.Name, SSHHost: m.SSHHost, Home: m.Home, Online: m.Online}
-	}
-	id, name, ok := filetransfer.Target(phys, catalog, query)
+	id, name, ok := filetransfer.Target(phys, filetransfer.Catalog(p.host.DeviceList(ctx)), query)
 	if !ok {
 		return "", fmt.Errorf("no machine found matching %q", query)
 	}
-	if err := p.host.MachineTrust(ctx, id); err != nil {
+	if err := p.checkMachineTrust(ctx, id); err != nil {
 		return "", fmt.Errorf("%s is not confirmed yet", name)
 	}
 	return id, nil
@@ -253,7 +244,7 @@ func (p *Port) execute(ctx context.Context, caller assistantwire.WebPublishCalle
 		return assistantwire.WebPublishResult{}, fmt.Errorf("web_publish: invalid downloads_policy %q (use allow or deny)", req.DownloadsPolicy)
 	}
 
-	hub := p.host.HubClient()
+	hub := p.resolveHub()
 	if hub == nil {
 		return assistantwire.WebPublishResult{}, errors.New("web_publish: hub connection does not support web publishing")
 	}
@@ -392,7 +383,7 @@ func (p *Port) executePublish(
 		if req.FromView.ID == "" || req.FromView.Version < 1 {
 			return assistantwire.WebPublishResult{}, errors.New("web_publish: from_view requires id and positive version")
 		}
-		htmlBody, viewTitle, err := p.host.ReadViewHTML(ctx, string(caller.MachineID), resolved.SessionID, string(req.FromView.ID), req.FromView.Version)
+		htmlBody, viewTitle, err := p.readViewHTML(ctx, string(caller.MachineID), resolved.SessionID, string(req.FromView.ID), req.FromView.Version)
 		if err != nil {
 			return assistantwire.WebPublishResult{}, err
 		}
@@ -405,7 +396,7 @@ func (p *Port) executePublish(
 		}}
 	default:
 		isAssistant := resolved.SourceKind == assistantwire.ArtifactSourceAssistantTool
-		execMachine := p.host.ExecutionMachine(ctx, string(caller.MachineID), resolved.SessionID, isAssistant)
+		execMachine := p.executionMachine(ctx, string(caller.MachineID), resolved.SessionID, isAssistant)
 		reqMachine := strings.TrimSpace(req.Machine)
 		targetMachine, err := p.resolveTargetMachine(ctx, execMachine, reqMachine)
 		if err != nil {

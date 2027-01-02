@@ -193,10 +193,10 @@ func (s *Service) adoptSyncedSpaceConversation(ctx context.Context, store any, m
 
 func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows []db.ConversationSpace) {
 	launcher := s.settings(ctx).Launcher
-	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) }, func(machine, session string) string {
+	spaceretain.Adopt(ctx, store, rows, func() string { return randomHex(16) }, func(machine, session string) (string, string) {
 		if row, known := s.historySession(ctx, machine, session); known {
-			if agent := sessionEngineAgent(row); models.AssistantKind(agent) != "" {
-				return proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher)
+			if agent := proto.SessionEngineAgent(row); models.AssistantKind(agent) != "" {
+				return proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher), row.Launcher
 			}
 		}
 		machine = s.canonical(machine)
@@ -204,8 +204,8 @@ func (s *Service) adoptSpaceConversations(ctx context.Context, store any, rows [
 		if models.AssistantKind(agent) == "" {
 			agent = "claude"
 		}
-		return proto.AssistantExecutionIdentity(agent, "", "", launcher)
-	}, s.physicalAliases, s.logf, s.logicalHistory().LogicalChanged)
+		return proto.AssistantExecutionIdentity(agent, "", "", launcher), ""
+	}, s.PhysicalAliases, s.logf, s.logicalHistory().LogicalChanged)
 }
 
 func (s *Service) listedSpace(c proto.Session) (string, bool) {

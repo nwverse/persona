@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -76,7 +77,7 @@ func TestClaudeDesktopConfigLibraryModelsAndFallback(t *testing.T) {
 
 	got, err := n.launcherModels(context.Background(), "claude-desktop", "", true)
 	if err != nil {
-		t.Fatalf("launcherModels: %v", err)
+		t.Fatalf("LauncherModels: %v", err)
 	}
 	if seenAuth != "Bearer sk-test-secret" || seenKey != "sk-test-secret" {
 		t.Fatalf("unexpected headers: auth=%q key=%q", seenAuth, seenKey)
@@ -98,7 +99,7 @@ func TestClaudeDesktopConfigLibraryModelsAndFallback(t *testing.T) {
 	srv.Close()
 	fallback, err := n.launcherModels(context.Background(), "claude-desktop", "", true)
 	if err != nil {
-		t.Fatalf("fallback launcherModels: %v", err)
+		t.Fatalf("fallback LauncherModels: %v", err)
 	}
 	if len(fallback.Models) != 2 || fallback.Models[0].ID != "claude-sonnet-5-5" || !fallback.Models[0].Default || fallback.Models[1].Name != "Gateway Opus (1M)" {
 		t.Fatalf("unexpected static fallback: %+v", fallback)
@@ -124,7 +125,7 @@ func TestCCPluginSettingsSwitchOnOutsideClaudeSession(t *testing.T) {
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 2*desktop.GatewayModelsTimeout)
-	shortPluginWaits(t)
+	shortPluginWaits(n)
 	p := bgTranscript(t, home, home, sidA, "plan")
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "claude-desktop", "idle", inbox, nil)
@@ -135,7 +136,7 @@ func TestCCPluginSettingsSwitchOnOutsideClaudeSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	t.Cleanup(func() { cancel(); <-done })
-	var delivered *ccPluginSettings
+	var delivered *peer.PluginSettings
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
@@ -151,7 +152,7 @@ func TestCCPluginSettingsSwitchOnOutsideClaudeSession(t *testing.T) {
 			if err != nil {
 				continue
 			}
-			var out ccPluginDelivery
+			var out peer.PluginDelivery
 			_ = json.NewDecoder(res.Body).Decode(&out)
 			_ = res.Body.Close()
 			if out.Settings != nil {

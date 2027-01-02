@@ -61,6 +61,7 @@ type Meta struct {
 	ID         string    `json:"id"`
 	Slug       string    `json:"slug"`
 	Source     string    `json:"source"`
+	SourceID   string    `json:"source_id,omitempty"`
 	Kind       string    `json:"kind"` // chats: dm | group | bot | mail; projects: short | long
 	Name       string    `json:"name"`
 	Status     string    `json:"status"`
@@ -90,8 +91,9 @@ type Meta struct {
 	Code string `json:"code,omitempty"`
 	// Space is the assistant space the unit was said in ("": the main space): entries from it carry it as their
 	// origin space, with the space's default categories (0.2.0-beta.40).
-	Space  string `json:"space,omitempty"`
-	Origin string `json:"origin,omitempty"`
+	Space       string `json:"space,omitempty"`
+	SpaceDomain string `json:"space_domain,omitempty"`
+	Origin      string `json:"origin,omitempty"`
 	// Single-file entity fields (docs, meetings, events) and recording provenance/version fields.
 	Title          string    `json:"title,omitempty"`
 	URL            string    `json:"url,omitempty"`
@@ -287,6 +289,13 @@ func (Hub) PerPageBoundedDay() {}
 
 func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 	t0 := time.Now()
+	if kind == "people" {
+		var cached []wire.KBEntry
+		if LoadSourceCheckpoint(ctx, "kb.list:people", &cached) && len(cached) > 0 {
+			return cached, nil
+		}
+	}
+	total := 0
 	out, pages, err := RunSource(ctx, "kb.list:"+kind, kind != "people", func(c context.Context) (items []wire.KBEntry, err error) {
 		for offset := 0; ; {
 			if err = CheckYield(c); err != nil {
@@ -298,6 +307,7 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 			if rerr != nil {
 				return items, mapErr(rerr)
 			}
+			total = r.Total
 			items = append(items, r.Items...)
 			if r.NextOffset == nil || *r.NextOffset <= offset {
 				return dedupe(items), nil
@@ -305,6 +315,9 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 			offset = *r.NextOffset
 		}
 	})
+	if err == nil && kind == "people" && len(out) > 0 && total == len(out) {
+		SaveSourceCheckpoint(ctx, "kb.list:people", out)
+	}
 	Logf(ctx, "source=kb.list:%s count=%d pages=%d elapsed=%.2fs", kind, len(out), pages, time.Since(t0).Seconds())
 	return out, err
 }
@@ -313,12 +326,27 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 // transcript.md remains available as a fallback when minutes, recap, and summary are all absent.
 const RecordingRecentChars = 16000
 
+func nonEmptyPeopleDetail(d wire.KBDetail) bool {
+	var meta map[string]any
+	_ = json.Unmarshal(d.Meta, &meta)
+	return len(meta) > 0 || d.Summary != "" || d.Recent != ""
+}
+
 func (h Hub) Get(ctx context.Context, kind, id string) (wire.KBDetail, error) {
+	if kind == "people" {
+		var cached wire.KBDetail
+		if LoadSourceCheckpoint(ctx, "kb.get:people:"+id, &cached) {
+			return cached, nil
+		}
+	}
 	recent := 0
 	if kind == "recordings" {
 		recent = RecordingRecentChars
 	}
 	r, err := h.H.KBGet(ctx, wire.KBGetParams{Kind: kind, ID: id, RecentChars: &recent})
+	if err == nil && kind == "people" && nonEmptyPeopleDetail(r.Detail) {
+		SaveSourceCheckpoint(ctx, "kb.get:people:"+id, r.Detail)
+	}
 	return r.Detail, mapReadErr(err)
 }
 
@@ -528,9 +556,17 @@ func invalidParams(err error) bool {
 }
 
 func (h Hub) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
+	key := "kb.day:" + chat + ":" + day
+	var cached wire.KBDayResult
+	if LoadSourceCheckpoint(ctx, key, &cached) {
+		return cached, nil
+	}
 	r, err := RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
 		return h.H.KBDay(c, wire.KBDayParams{ID: chat, Day: day})
 	})
+	if err == nil && len(r.Messages) > 0 && r.SentOrigin == "available" {
+		SaveSourceCheckpoint(ctx, key, r)
+	}
 	return r, mapReadErr(err)
 }
 

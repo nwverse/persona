@@ -9,7 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,7 +40,7 @@ func TestLeaderConversationTaskIsSupervisedByItsLead(t *testing.T) {
 	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "补了测试", 0)
-	waitFor(t, "second review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "second review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	reportCleanFindings(t, s, todo)
 	out, err = runJSON(t, s, "lead1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "PR merged", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	failSupervisionIf(t, err != nil || !strings.Contains(out, "accepted and closed"), "lead acceptance: %s %v", out, err)
@@ -50,7 +54,7 @@ func TestMainReviewKeepsSupervisorWithLead(t *testing.T) {
 	s, f, todo := newLeaderService(t)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "做完了", 0)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "补截图"}); err == nil {
 		t.Fatal("main chat was allowed to review a lead-supervised task")
 	}
@@ -72,8 +76,8 @@ func TestDigestGoesToMainWithoutAnExplicitLeader(t *testing.T) {
 	todo, err := s.createTodo(ctx, "甲", "做甲", "lead1", "")
 	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, todo.ID, "lead1", []string{"PR 合并"}, 0)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true })))
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "1", Detail: "做完了"})
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })))
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "1", Detail: "做完了"})
 	waitFor(t, "the main message", func() bool { return len(f.noticesTo("conv1")) == 1 })
 	requireSupervisionText(t, f.noticesTo("conv1")[0], "📋 督办", true, "main's supervision message:\n%s")
 	s.supervise.dedupMu.Lock()
@@ -87,9 +91,9 @@ func TestDigestGoesToMainWithoutAnExplicitLeader(t *testing.T) {
 	res, err := s.toolTaskPlan(ctx, "lead1", planArgs(true))
 	requireSupervisionOK(t, err)
 	failSupervisionIf(t, !strings.Contains(res, "You supervise them"), "a live side conversation is not told it supervises: %s", res)
-	var planned Todo
+	var planned todobook.Todo
 	waitFor(t, "the task", func() bool {
-		for _, t := range s.todosOf(ctx, "*") {
+		for _, t := range s.book().ConversationHistory(ctx, "*") {
 			if t.ID != todo.ID {
 				planned = t
 				return true
@@ -109,31 +113,31 @@ func TestDigestTo(t *testing.T) {
 		requireSupervisionOK(t, err)
 		mustDo(t, s.superviseTodo(ctx, todo.ID, supervisor, nil, 0))
 		if state != "" {
-			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = state; return true })
+			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = state; return true })
 			mustDo(t, err)
 		}
 		return todo.ID
 	}
 	leaders := Settings{Main: "conv1", Leaders: []string{"lead1"}}
 	none := Settings{Main: "conv1"}
-	mains, leads, waits := mk("conv1", ""), mk("lead1", ""), mk("lead1", reviewNeedsUser)
+	mains, leads, waits := mk("conv1", ""), mk("lead1", ""), mk("lead1", todobook.ReviewNeedsUser)
 	for _, c := range []struct {
 		name string
 		cfg  Settings
-		g    superviseSignal
+		g    supervisequeue.Signal
 		want string
 	}{
-		{"main's task", leaders, superviseSignal{Todo: mains, Kind: sigReview}, "conv1"},
-		{"leader's task", leaders, superviseSignal{Todo: leads, Kind: sigReview}, "lead1"},
-		{"leader's report", leaders, superviseSignal{Todo: leads, Kind: sigReport, Report: upReportQuestion}, "lead1"},
-		{"no leaders: main", none, superviseSignal{Todo: leads, Kind: sigReview}, "conv1"},
-		{"leader's task waits for the user", leaders, superviseSignal{Todo: waits, Kind: sigIdle}, "conv1"},
-		{"leader's escalation", leaders, superviseSignal{Todo: waits, Kind: sigEscalated}, "conv1"},
-		{"leader's failed start", leaders, superviseSignal{Todo: leads, Kind: sigFailed}, "lead1"},
-		{"failed start while needs_user", leaders, superviseSignal{Todo: waits, Kind: sigFailed}, "conv1"},
-		{"main's failed start", leaders, superviseSignal{Todo: mains, Kind: sigFailed}, "conv1"},
-		{"a removed leader's failed start", none, superviseSignal{Todo: leads, Kind: sigFailed}, "conv1"},
-		{"gone", leaders, superviseSignal{Todo: "nope", Kind: sigReview}, "conv1"},
+		{"main's task", leaders, supervisequeue.Signal{Todo: mains, Kind: supervisequeue.SigReview}, "conv1"},
+		{"leader's task", leaders, supervisequeue.Signal{Todo: leads, Kind: supervisequeue.SigReview}, "lead1"},
+		{"leader's report", leaders, supervisequeue.Signal{Todo: leads, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion}, "lead1"},
+		{"no leaders: main", none, supervisequeue.Signal{Todo: leads, Kind: supervisequeue.SigReview}, "conv1"},
+		{"leader's task waits for the user", leaders, supervisequeue.Signal{Todo: waits, Kind: supervisequeue.SigIdle}, "conv1"},
+		{"leader's escalation", leaders, supervisequeue.Signal{Todo: waits, Kind: supervisequeue.SigEscalated}, "conv1"},
+		{"leader's failed start", leaders, supervisequeue.Signal{Todo: leads, Kind: supervisequeue.SigFailed}, "lead1"},
+		{"failed start while needs_user", leaders, supervisequeue.Signal{Todo: waits, Kind: supervisequeue.SigFailed}, "conv1"},
+		{"main's failed start", leaders, supervisequeue.Signal{Todo: mains, Kind: supervisequeue.SigFailed}, "conv1"},
+		{"a removed leader's failed start", none, supervisequeue.Signal{Todo: leads, Kind: supervisequeue.SigFailed}, "conv1"},
+		{"gone", leaders, supervisequeue.Signal{Todo: "nope", Kind: supervisequeue.SigReview}, "conv1"},
 	} {
 		setSettings(t, s, func(v *Settings) { v.Leaders = c.cfg.Leaders })
 		if got := s.digestTo(ctx, c.cfg, c.g); got != c.want {
@@ -162,7 +166,7 @@ func TestWorkerCannotHandOutTasks(t *testing.T) {
 		res = s.mcpCall(ctx, "box", "s1", name, args, false)
 		failSupervisionIf(t, !res.IsError, "%s through the agent's tools went through", name)
 	}
-	requireSupervisionEqual(t, len(s.todosOf(ctx, "*")), 1, "%d todos: the worker handed one out")
+	requireSupervisionEqual(t, len(s.book().ConversationHistory(ctx, "*")), 1, "%d todos: the worker handed one out")
 	for _, self := range []string{"conv1", "lead1"} {
 		setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
 		if err := s.workerRefusal(ctx, "server", self); err != nil {
@@ -200,15 +204,10 @@ func TestCancelDefersStoppingAndArchivingAgents(t *testing.T) {
 		t.Fatalf("closed task conversation is not writable: %v", err)
 	}
 	old := time.Now().Add(-time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].DoneAt = &old
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 	s.taskActivity.mu.Lock()
-	s.taskActivity.times[runtimeListID("mac", row.SessionID)] = old
+	s.taskActivity.times[archiveread.RuntimeListID("mac", row.SessionID)] = old
 	s.taskActivity.mu.Unlock()
-	s.fleet.mu.Lock()
-	s.fleet.seen[[2]string{"mac", row.SessionID}] = old
-	s.fleet.mu.Unlock()
 	row.Status, row.State, row.PendingInteractions = proto.StatusIdle, proto.StateIdle, 0
 	ft.d.setSessions("mac", []proto.Session{row})
 	s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{{"mac", row.SessionID}: {done: old, running: old}})
@@ -249,7 +248,7 @@ func TestAssignedLeadUnavailabilityKeepsItsQueue(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "做完了", 0)
-	waitFor(t, "lead queue", func() bool { return s.queuedFor("lead1") == 1 })
+	waitFor(t, "lead queue", func() bool { return s.relays.QueueCount("lead1") == 1 })
 	failSupervisionIf(t, len(f.noticesTo("conv1")) != 0 || todoNow(s, todo.ID).Supervision.Supervisor != "lead1", "an unavailable lead silently reassigned its task to main")
 }
 
@@ -299,12 +298,26 @@ func TestClosedTaskRetirementRefusalKeepsAgent(t *testing.T) {
 			if ok, err := s.reviewDoneTodo(ctx, todo.ID, "Cancelled", false); err != nil || !ok {
 				t.Fatalf("close: %v %v", ok, err)
 			}
-			s.todos.mu.Lock()
 			at := time.Now().Add(-time.Hour)
-			s.todos.todos[todo.ID].DoneAt = &at
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &at })
 			s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{{"mac", row.SessionID}: {done: at, running: at}})
 			failSupervisionIf(t, archivedIDs(t, s)[row.SessionID], "a refused retirement was archived")
 		})
+	}
+}
+
+// The confirmation callback logs once, with the short session id; the finish a direct send shares with it logs nothing.
+func TestLeaderConfirmationLogsOnceWithShortSession(t *testing.T) {
+	s, _, todo := pendingService(t)
+	logs := &logBuffer{}
+	s.logf = logs.logf
+	list := []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "leader-log-key", To: "conv1"}}
+	s.finishLeaderDelivery(t.Context(), list, list, list)
+	if got := logs.String(); strings.Contains(got, "after confirmation") {
+		t.Fatalf("a direct send logged a confirmation:\n%s", got)
+	}
+	s.leaderDelivered(t.Context(), todobook.TodoAgent{MachineID: "box", SessionID: "0123456789abcdef"}, []prompts.SuperviseEntry{{ID: todo.ID, Kind: supervisequeue.SigReview}}, list, list, list)
+	if got := logs.String(); strings.Count(got, "after confirmation") != 1 || !strings.Contains(got, short("0123456789abcdef")) || strings.Contains(got, "0123456789abcdef") {
+		t.Fatalf("want one confirmation line with the short session id:\n%s", got)
 	}
 }

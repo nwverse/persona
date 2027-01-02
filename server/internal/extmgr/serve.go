@@ -25,17 +25,21 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
+	"github.com/nwverse/persona/server/internal/extmgr/invokehttp"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/spacetools"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/skydive/controlplane"
 	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
@@ -73,7 +77,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.starting.Store(true)
 	defer h.starting.Store(false)
 	h.refreshLocalDRQuarantine(ctx)
-	h.roleMemberApplied.Store(h.isMember())
+	h.roleMemberApplied.Store(h.memberNow())
 	h.startMail()
 	h.initAgents()
 	h.startConnectorGate(ctx) // the connectors' registry, with the gate's rules: connector_gate and the user's own
@@ -261,6 +265,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.notificationCategoryRoutes(api)
 	h.speechSetupRoutes(api)
 	h.textLookupRoutes(api)
+	h.peopleLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
@@ -270,6 +275,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.mapTileRoutes(api)
 	h.larkDocsRoutes(api)        // a Feishu document for the native reader, through lark-cli (lark_docs.go)
 	h.aggregateCursorRoutes(api) // read-only, off unless assistant.aggregate_cursor is on
+	controlplane.RegisterRoutes(api, h.skydive())
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	api.HandleFunc("POST /api/v1/telemetry/web", h.postWebTelemetry) // the web app's own timings (web_telemetry.go)
 	// the apps' Sentry SDK envelopes, forwarded to the operator's backend (sdk_envelope.go)
@@ -303,6 +309,11 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
 	api.HandleFunc("DELETE /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
 	api.HandleFunc("POST /api/v1/machines/{mid}/browser/cookies/sync", withMachine(h.syncBrowserCookies))
+	api.HandleFunc("GET /api/v1/machines/{mid}/browser/profiles/{profile}/cookies", withMachine(h.profileBrowserCookies))
+	api.HandleFunc("POST /api/v1/machines/{mid}/browser/profiles/{profile}/cookies", withMachine(h.profileBrowserCookies))
+	api.HandleFunc("DELETE /api/v1/machines/{mid}/browser/profiles/{profile}/cookies", withMachine(h.profileBrowserCookies))
+	api.HandleFunc("POST /api/v1/machines/{mid}/browser/profiles/{profile}/storage-state", withMachine(h.profileBrowserStorageState))
+	api.HandleFunc("POST /api/v1/machines/{mid}/browser/profiles/cookies/sync", withMachine(h.syncProfileBrowserCookies))
 	api.HandleFunc("GET /api/v1/machines/{mid}/iphone", withMachine(h.getIPhone))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
@@ -549,12 +560,16 @@ func (h *Manager) Hello(res json.RawMessage) {
 	if !hl.Assistant.DRQuarantine && (wasDR || h.drLocalQuarantined.Load()) {
 		h.refreshLocalDRQuarantine(context.Background())
 	}
-	nowMember := h.isMember()
-	if h.roleMemberApplied.Swap(nowMember) != nowMember && h.startedNow() && h.extensions != nil {
-		go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
+	if member := h.memberNow(); h.followRole(member) {
+		if h.startedNow() && h.extensions != nil {
+			go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
+		}
 		go func() {
 			defer h.containPanic()
-			h.restartBot() // the center's Feishu bot answers for the group
+			if member || h.store == nil { // the center's Feishu bot answers for the group; a new host connects with what it reads
+				h.restartBot()
+			}
+			_ = h.loadBotSettings(context.Background())
 			h.sendReport()
 		}()
 	}
@@ -749,6 +764,12 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 	}
 	p := e.principal()
 	out := extwire.Authorized{Extension: p.Extension, Name: p.Name, Scopes: p.Scopes}
+	if h.extensions != nil {
+		if ok, handled, scope := invokehttp.Authorize(h.extensions.reg, e.extension, a.Method, a.Path); handled {
+			out.OK, out.Scope = ok, scope
+			return out
+		}
+	}
 	if dotSegment(a.Path) {
 		// A "." or ".." segment, escaped or not, is no route's: a decoded path (an older hub) would be cleaned onto
 		// another route than the one the escaped path is served on (#5182).
@@ -978,12 +999,9 @@ func (h *Manager) report() extwire.Report {
 			x.Computer, _ = json.Marshal(c)
 			x.ScreenPort = x.ScreenPort || c.Enabled
 		}
-		if b := h.browserOf(m); b != nil {
+		if b := h.browserOf(m); b != nil && devicecontrol.ProjectBrowserInMachineExtras(m.browserOS()) {
 			x.Browser, _ = json.Marshal(b)
-			m.mu.Lock()
-			isDarwin := m.info.OS == "darwin"
-			m.mu.Unlock()
-			if isDarwin && b.Backend != CDPBrowserBackend {
+			if m.browserOS() == "darwin" && b.Backend != CDPBrowserBackend {
 				x.ScreenPort = x.ScreenPort || b.Enabled
 			}
 		}
@@ -1056,6 +1074,12 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 		if t.hostManaged {
 			// The assistant owns this tool's prompt definition; the offer only routes execution and approval.
 			continue
+		}
+		if gate := h.toolGate(); gate.Protected(t.ext, string(t.item.ID)) {
+			scope := spacetools.FromContext(ctx, assistant)
+			if _, ok := gate.Dispatch(ctx, scope, t.ext, string(t.item.ID), assistant, scope.Session()); !ok {
+				continue
+			}
 		}
 		def := h.toolDef(ctx, t)
 		if t.agents {
@@ -1137,7 +1161,8 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 	// contribution flipping unoffered→offered after the assistant's discovery check cannot execute an extension tool
 	// from a health/domain space or a guest (the authorization is part of this atomic dispatch decision).
 	if t, ok := h.offered(ctx, name, assistant); ok {
-		if !h.mcpToolCallAllowed(ctx, assistant, t) {
+		t.run, ok = h.toolGate().Dispatch(ctx, spacetools.FromContext(ctx, assistant), t.ext, name, assistant, session)
+		if !ok {
 			return proto.TextResult(name+" is not offered in this conversation", true), true
 		}
 		by := asker{machine, session}

@@ -268,6 +268,8 @@ set `default` if you want it to wait for your approval at every step. Member hub
 - A state change broadcasts a `launcher_health` event (`{type, record}`, only to connected clients, not a push).
   The "decisions / blocked / progress" board reads `state=blocked` records, or subscribes to this event, to list what is blocked.
 
+`state=failing` and `state=blocked` filter the raw health state, so an Antigravity model-scoped quota record remains available to quota/model views. Whole-machine `failing_launchers` summaries and Web channel-alert counts exclude a channel only when every active protocol endpoint carries its own concrete `model:<id>` entry in `endpoints[].limit_models`. A parent `limit_models` list is not inherited by another failing protocol endpoint; a missing/empty endpoint list, a blank `model:` prefix, or a separate auth/timeout failure keeps the channel in whole-channel alerts. This does not change the raw wire filter.
+
 ## In the App
 
 Decided with the user (2026-11-11): the two model lists offer only what works now, so a launcher whose latest check failed is not listed at all (#4437). Earlier (#1643) the clients grayed out a `blocked` launcher with the reason and kept it selectable.
@@ -391,12 +393,21 @@ as automatic, while an explicitly configured cap remains a hard line. Machine pl
 resolved estimate as `free_slots` in `headroom`; the legacy ratio used by other placement previews is not published as
 `free_slots`. Dispatch capacity can use the same fleet headroom while dynamic slots are on.
 
-`spill` is `off` (the default) or `on_refusal`; `proactive` is reserved and rejected. Spill has no effect unless
-`dynamic_slots` is `on`. On refusal, the existing immediate alternative-placement path may move only work that is
-otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose stored `machine_policy` is omitted.
-Explicit `fixed`, local-bound, Space, prepared and other pinned work never spills. On the spill-only path, a task that
-named a dedicated source computer is not moved to an ordinary computer; ordinary explicit-flexible rerouting keeps its
-existing rules. Dedicated target isolation, `require_hub`, OS/capability, launcher, runtime-pool and directory checks still run.
+`spill` is `off` (the default), `on_refusal` or `proactive`. Spill has no effect unless `dynamic_slots` is `on`.
+`on_refusal` keeps the existing behavior: the immediate alternative-placement path starts only after the named computer
+refuses the task. `proactive` also compares the named computer's dynamic free slots before that first claim and may move
+work when the best fully compatible alternative has at least two more free slots; it uses the same candidate ordering,
+workload budget, recent-start reservations and health facts as admission. If no sufficiently better alternative can be
+claimed, the original computer still gets its normal admission attempt, and refusal fallback remains available.
+
+Both spill modes move only work that is otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose
+stored `machine_policy` is omitted. Explicit `fixed`, an explicitly named target normalized to fixed, local `existing`
+workspaces, in-pane/remedying sessions, Space, backend/container, prepared and already created/reused workspaces never
+spill. On either spill path, a task that named a dedicated source computer is not moved to an ordinary computer; ordinary
+explicit-flexible rerouting keeps its existing rules. Candidate-machine lists, `require_hub`, OS/capability and manifest
+constraints, dedicated target isolation, launcher presence and health, runtime pools, resource locks, scheduler verdicts
+and directory/repository checks still run before a proactive move. Read-only and other launch-constrained work must also
+resolve successfully on the alternative.
 
 The persistence detail matters for older plans: plans saved before the omitted-policy distinction was introduced have
 `machine_policy: "fixed"` and therefore stay on their named machine under `on_refusal`. New non-local plans may store
@@ -708,7 +719,7 @@ Assistant model selection keeps subscription-exhausted launchers visible but uns
 
 An Antigravity quota failure is evidence about the answering model, not every model on that launcher. Health keeps exact model IDs as `model:<id>` limit keys, preserves each known reset, and never guesses shared tier membership. An older error without a model does not disable the entire Antigravity launcher. Estimated reset timestamps are display metadata only; neither passing that time nor a future estimate determines availability. Authentication and other launcher failures retain their existing behavior.
 
-The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable, and dispatch health folding (`ExecDecl.foldDispatchHealth`) leaves the launcher usable for unaffected models. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model (and any cached catalog alias of the same model row); it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. Explicit task starts and main-chat sends that hit an active Antigravity per-model limit run one single-flight, model-targeted on-demand probe (`Component.ModelQuotaUnavailableNow`, #38518) once that model's evidence is at least 30 seconds (`HealthRecheckThrottle`) old, sharing the same 30-second throttle per `(machine, launcher, model)` so concurrent starts coalesce into one probe; a passing probe clears the model and admits the start, a renewed quota failure keeps the block and advances that model's cooldown, and a transient non-quota error keeps the cached block. Sidebar quota defaults and collection are unchanged.
+The model-list response optionally supplies `unavailable_models` (model ID to reset timestamp, or null if unknown). Only those rows are disabled; the launcher and other models remain selectable, and dispatch health folding (`ExecDecl.foldDispatchHealth`) leaves the launcher usable for unaffected models. The same evidence guards model admission. A successful probe or settled idle reply corrects its answering model (and any cached catalog alias of the same model row); it does not erase another model's known quota. Periodic recovery probes request the failed model explicitly. A whole-channel **Test again** does not request a known model whose future reset is still being deferred. Before deferring for lack of a safe target, the hub makes one zero-model forced `launchers.list` read; if the current account scope changed, existing account-switch cleanup drops the old account's limits and the normal channel probe can recover immediately, even inside the ordinary launcher-list cache window. If the account is unchanged, a cached default or another model not covered by the quota evidence (including normalized window/alias variants) verifies the channel; with no safe cached candidate it sends no model check and returns the existing record without incrementing `fails` or changing `checked_at`, `limit_models`, or `limit_resets`. This is only probe selection: it never admits a start of the limited model. Explicit model-targeted probes and the separate quota refresh route still request the named model immediately. Explicit task starts and main-chat sends that hit an active Antigravity per-model limit run one single-flight, model-targeted on-demand probe (`Component.ModelQuotaUnavailableNow`, #38518) once that model's evidence is at least 30 seconds (`HealthRecheckThrottle`) old, sharing the same 30-second throttle per `(machine, launcher, model)` so concurrent starts coalesce into one probe; a passing probe clears the model and admits the start, a renewed quota failure keeps the block and advances that model's cooldown, and a transient non-quota error keeps the cached block. Sidebar quota defaults and collection are unchanged.
 
 ### Antigravity quota cooldown
 

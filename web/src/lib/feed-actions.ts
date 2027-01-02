@@ -30,9 +30,8 @@ export async function previewPlanPermissions(plan: Pick<TaskPlan, "id" | "conver
   });
 }
 
-/** Starts an open plan. `scheduleGrant` (#8045): the owner lets the scheduled task whose run planned it start this kind
- *  of task by itself from now on; sent only when ticked, so a hub before it never sees the key. */
-export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], scheduleGrant = false, options?: PlanStartOptions): Promise<TaskPlan | undefined> {
+/** Starts an open plan. */
+export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Partial<PlanTask>[], options?: PlanStartOptions): Promise<TaskPlan | undefined> {
   const owner = credentialOwner(), alive = () => owner === credentialOwner();
   if (getFeedState().busy[plan.id]) return;
   setFeedActionBusy(plan.id, true);
@@ -40,7 +39,6 @@ export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Parti
     const json = {
       ...planTaskSelection(edits, options),
       remember,
-      ...(scheduleGrant ? { schedule_grant: true } : {}),
       ...(options?.permissions ? { permissions: options.permissions } : {}),
       ...(options?.startReadyOnly ? { start_ready_only: true } : {}),
       ...(options?.confirmUnverified?.length ? { confirm_unverified: options.confirmUnverified } : {}),
@@ -149,10 +147,7 @@ export async function retryTask(todo: Todo, on?: { launcher: string; model?: str
 export async function removeTask(todo: Todo, ask: (message: string) => boolean | Promise<boolean> = askRemoveTask): Promise<boolean> {
   const ran = (todo.agents ?? []).length > 0;
   if (!(await ask(t(ran ? "lib-feed.remove_confirm" : "lib-feed.remove_confirm_unstarted", { title: todo.title })))) return false;
-  if ((todo.close_guard ?? todo.view?.close_guard)?.code === "investigation_handoff_open") {
-    const { cancelFollowUp } = await import("./owner-cancel");
-    if (!await cancelFollowUp(todo, "DELETE")) return false;
-  } else await deleteTodo(todo.id);
+  await deleteTodo(todo.id);
   clearTaskRoutes(todo.id);
   const panel = getPanel();
   if (panel?.kind === "task" && panel.todo === todo.id) closePanel();
@@ -255,7 +250,8 @@ export async function sendMessage(card: FeedItem, text: string, selectedSender?:
     if (!conflict) throw err;
     // The task draft was dismissed or the Inbox item was filed/done elsewhere: converge silently instead of a
     // send-failed toast and a retry loop. The reply route sends no projected item, so this re-reads the feed.
-    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER]);
+    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER], alive);
+    if (!alive()) return undefined;
     return false;
   } finally {
     if (alive()) setFeedActionBusy(card.id, false);
@@ -295,16 +291,29 @@ function projectedConflictItem(err: ApiError, card: FeedItem): FeedItem | undefi
   return it as unknown as FeedItem;
 }
 
+function feedBeforeAt(at: string | undefined): string | undefined {
+  const parsed = at ? Date.parse(at) : Number.NaN;
+  return Number.isFinite(parsed) ? new Date(parsed - 1).toISOString() : undefined;
+}
+
+function isDraftSettled(card: FeedItem): boolean {
+  return Boolean(cardSent(card) || cardFiled(card) || cardDismissed(card));
+}
+
 /** Converge a terminal draft conflict into the feed store the same way an assistant_feed event does, so a card the
  *  hub already filed/sent/dismissed leaves Needs you instead of looping 409. A conflict that carries the projected
- *  card merges it directly; one without it (the reply route today, or older hubs) gets one bounded feed re-read. */
-async function reconcileConflict(card: FeedItem, conflict: ApiError, owner: string): Promise<void> {
+ *  card merges it directly; one without it (the reply route today, or older hubs) gets one bounded feed re-read
+ *  routed to the card's manager from just before the card's timestamp, and surfaces the conflict if still unsettled. */
+async function reconcileConflict(card: FeedItem, conflict: ApiError, owner: string, alive: () => boolean): Promise<void> {
   const item = projectedConflictItem(conflict, card);
   if (item) {
     applyDraftReceipt(card, currentCard(card).body, item, owner);
-  } else {
-    await loadFeed(card.conversation);
+    return;
   }
+  await loadFeed(card.conversation, { beforeAt: feedBeforeAt(card.at), manager: owner, waitForInFlight: true });
+  if (!alive()) return;
+  const latest = getFeedState().feeds[card.conversation]?.find((it) => it.id === card.id);
+  if (latest && !isDraftSettled(latest)) throw conflict;
 }
 
 /** Resolve only this draft on the hub. Send and dismiss share a synchronous admission guard. */
@@ -326,7 +335,7 @@ export async function dismissMessage(card: FeedItem): Promise<string | undefined
     const conflict = draftStaleConflict(err);
     if (!conflict) throw err;
     // Filed/sent elsewhere: merge the hub projection (or re-read on old hubs) and stay silent, no error toast/loop.
-    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER]);
+    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER], alive);
     return undefined;
   } finally {
     if (alive()) setFeedActionBusy(card.id, false);
@@ -349,7 +358,7 @@ export async function undoDismissMessage(card: FeedItem, dismissalId: string): P
   } catch (err) {
     const conflict = draftStaleConflict(err);
     if (!conflict) throw err;
-    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER]);
+    if (alive()) await reconcileConflict(card, conflict, headers[MANAGER_HEADER], alive);
   } finally {
     if (alive()) setFeedActionBusy(card.id, false);
   }

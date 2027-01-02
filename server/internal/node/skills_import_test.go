@@ -13,10 +13,13 @@ import (
 	"slices"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 )
 
 func TestSkillImportNodeRoutingAndDiscovery(t *testing.T) {
@@ -61,16 +64,16 @@ func TestSkillImportNodeRoutingAndDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Exercise the real node list and both actual provisioning entry points, without starting a paid runtime.
-	raw, _ := json.Marshal(map[string]any{"cwd": n.assistantDirOf(dir)})
+	raw, _ := json.Marshal(map[string]any{"cwd": assistantguest.AssistantDirOf(n.dir, n.home, dir)})
 	out, err := n.handle(context.Background(), "skills.list", raw)
 	if err != nil || !slices.ContainsFunc(out.(map[string]any)["skills"].([]assistantskills.Skill),
 		func(s assistantskills.Skill) bool { return s.Name == "example-upload" && s.Source == "user" }) {
 		t.Fatalf("node list: %v %v", out, err)
 	}
-	cwd := n.assistantDirOf(dir)
-	_, release := n.assistantLarkEnv(cwd, "synthetic-session")
+	cwd := assistantguest.AssistantDirOf(n.dir, n.home, dir)
+	_, release := n.commandLaunch().Process(cwd, "synthetic-session")
 	defer release()
-	n.assistantRuntimeSkills(cwd)
+	nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 	for _, runtime := range []string{".claude", ".agents"} {
 		if b, err := os.ReadFile(filepath.Join(cwd, runtime, "skills", "example-upload", "scripts", "check.sh")); err != nil ||
 			string(b) != "#!/bin/sh\nexit 98\n" {

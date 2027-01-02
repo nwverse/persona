@@ -3,6 +3,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,9 +21,9 @@ func TestModelRunCodexHomeIsNotRemembered(t *testing.T) {
 	}
 	defer os.RemoveAll(home)
 	profile := t.TempDir()
-	node.codices.scan = func() []codexProcess { return []codexProcess{{home: home}, {home: profile}} }
-	node.discoverCodex()
-	homes := node.codexInventory().Homes
+	setProcesses(node, func() []codexdiscovery.Process { return []codexdiscovery.Process{{Home: home}, {Home: profile}} })
+	node.codexPool.Discover()
+	homes := node.codexPool.Inventory().Homes
 	if slices.Contains(homes, evalPath(home)) || !slices.Contains(homes, evalPath(profile)) {
 		t.Fatalf("discovery should retain only persistent homes: %v", homes)
 	}

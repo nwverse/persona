@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 import UIKit
 
@@ -33,6 +34,10 @@ enum PersonaHostApp: ModuleHost {
         var failed: FailedStart.Message? = nil
         var resend: () -> Void = {}
         var delete: () -> Void = {}
+        /// Whether the page carrying this context also shows the official extension home beside it as a tab
+        /// (the Health workspace in `HealthPlacePage`). Only then may the legacy dashboard hide the sections
+        /// the extension home already provides; direct shell/drawer/iPad pages keep the full dashboard.
+        var besideExtensionHome: Bool = false
     }
 
     /// Where a module's views go, each in one slot.

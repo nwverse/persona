@@ -1,4 +1,4 @@
-Retry a failed task in its kept tab after clearing the blocker, or reopen it in a new tab. An optional launcher uses the same computer and workspace. The main conversation may retry any task. Other conversations may retry only tasks they supervise. Up to 3 manual retries. Returns at once. Look for the result in supervision. The task history records the reason.{{template "shared/mcp_language" .}}
+Retry a failed task in its kept tab after clearing the blocker, or reopen it in a new tab. An optional launcher uses the same computer and workspace. The main conversation may retry any task. Other conversations may retry only tasks they supervise. Auto retries capped. Returns at once. Look for the result in supervision. The task history records the reason.{{template "shared/mcp_language" .}}
 
 ```json
 {

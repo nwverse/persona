@@ -30,6 +30,7 @@ import { NativeScreenVideo } from './NativeScreenVideo';
 import { defaultHealthIntakeRoute } from '../core/WireCompatibility';
 import { extensionStreamManagerOverride } from '../core/VoiceManagerRouting';
 import { clientLocale } from '../core/ClientLocale';
+import { HUB_SOCKET_FEATURES } from '../core/CoreSyncDriver';
 import { getCachedBundleInfo, isDebugBundle } from './BundleInfoCache';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
@@ -1137,7 +1138,7 @@ export class HubTransport {
   }
 
   async connect(onMessage: (payload: string) => void, onState?: (state: string, cause?: Error) => void,
-    onBinary?: (payload: ArrayBuffer) => void, connectionKey?: number): Promise<void> {
+    onBinary?: (payload: ArrayBuffer) => void, connectionKey?: number, query?: string[][]): Promise<void> {
     this.assertLive(this.generation);
     if (this.connectionStage !== 'idle') throw new Error('already_connecting');
     if (!this.token) throw new Error('missing_credential');
@@ -1150,7 +1151,10 @@ export class HubTransport {
     this.connectionStage = 'open_socket';
     this.socketEvent('attempt');
     try {
-      const path = this.streamPath === '/api/v1/ws' ? this.streamPath + '?features=sessions_list,counts_view,features_changed' : this.streamPath;
+      // A stream name is opaque: it must never add a parameter or alter the upgrade path.
+      const path = this.streamPath !== '/api/v1/ws' ? this.streamPath : this.streamPath + '?' +
+        (query ? query.map((pair: string[]): string => encodeURIComponent(pair[0]) + '=' + encodeURIComponent(pair[1])).join('&') :
+          'features=' + HUB_SOCKET_FEATURES);
       const requestPath = routePath(this.endpoint, path);
       const cancelled = new Promise<void>((_, reject) => { this.openReject = reject; });
       const open = this.endpoint.scheme === 'https' ? this.connectSecure(requestPath, generation) : this.connectPlain(requestPath, generation);
@@ -1597,6 +1601,13 @@ export class HubTransport {
     return sent;
   }
 
+  ping(): void {
+    if (!this.upgraded || this.closed || this.closing) return;
+    this.enqueueFrame(9, new Uint8Array(0)).catch((error: Error): void => {
+      if (!this.closing) this.failSocket(error);
+    });
+  }
+
   send(payload: string): boolean {
     const bytes = utf8(payload); if (!this.upgraded || this.closed || this.closing || bytes.length > this.outgoingLimit(1) || this.proxy && !this.proxy.isCurrent()) return false;
     this.enqueueFrame(1, bytes).catch((error: Error) => { if (!this.closing) this.failSocket(error); });
@@ -1638,8 +1649,7 @@ export class HubTransport {
     this.backpressure.reset();
     this.assistantEtagCache.clear();
     const fields = _error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
-    const diagnostic = /^[a-z_0-9]{1,64}$/.test(_error.message || '') ? _error.message : typeof code === 'number' ? 'native_' + code : 'socket_failed';
-    if (state !== 'closed') hilog.error(0x0000, 'PersonaNet', '%{public}s:%{public}s', this.connectionStage, diagnostic);
+    if (state !== 'closed') hilog.error(0x0000, 'PersonaNet', '%{public}s:socket_failed', this.connectionStage);
     this.openReject?.(_error);
     this.generation++; this.closed = true; this.upgraded = false;
     this.children.forEach((child: HubTransport) => child.close()); this.children = [];

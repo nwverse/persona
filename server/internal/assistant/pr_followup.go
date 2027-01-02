@@ -7,7 +7,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -40,7 +44,7 @@ func withFollowupWatchHints(ctx context.Context) context.Context {
 
 func followupWatchHintKey(prURL string) string {
 	prURL = strings.TrimSpace(prURL)
-	if ciPRURL.MatchString(prURL) {
+	if todobook.CiPRURL.MatchString(prURL) {
 		return triageNormalizePRURL(prURL)
 	}
 	return prURL
@@ -89,7 +93,7 @@ func (s *Service) prFollowupDB() prFollowupStore {
 
 // sweepPRFollowupsBounded is sweepPRFollowups with the same per-pass deadline as the open-to-do PR sweep.
 func (s *Service) sweepPRFollowupsBounded(now time.Time) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", prStatusPassMost, func(ctx context.Context) { s.sweepPRFollowups(ctx, now) })
+	s.tasks.judging.RunTimeout(context.Background(), "", prStatusPassMost, func(ctx context.Context) { s.sweepPRFollowups(ctx, now) })
 }
 
 // followupRecheck bounds how often one subscription's PR is polled, reusing the deploy sweep's cadence. A var so tests
@@ -100,7 +104,7 @@ var followupRecheck = deployRecheck
 const followupStaleAfter = 24 * time.Hour
 
 // deliveryPRsForFollowup returns the still-open delivery PRs that may change after closure.
-func deliveryPRsForFollowup(t Todo, delivery []string) []string {
+func deliveryPRsForFollowup(t todobook.Todo, delivery []string) []string {
 	out := make([]string, 0, len(delivery))
 	seen := map[string]bool{}
 	add := func(u string) {
@@ -108,7 +112,7 @@ func deliveryPRsForFollowup(t Todo, delivery []string) []string {
 		if u == "" || seen[u] {
 			return
 		}
-		if facts := prFacts(t, u); facts != nil && facts.State == repository.ReviewMerged {
+		if facts := todobook.PrFacts(t, u); facts != nil && facts.State == repository.ReviewMerged {
 			return
 		}
 		seen[u] = true
@@ -125,7 +129,7 @@ func (s *Service) initialFollowupWatchState(ctx context.Context, prURL string) (
 	if hint, ok := lookupFollowupWatchHint(ctx, prURL); ok && hint.status != "" {
 		return hint.status, hint.reason
 	}
-	if ciPRURL.MatchString(prURL) {
+	if todobook.CiPRURL.MatchString(prURL) {
 		forge := s.forge()
 		if _, ok := forge.(prStatusForge); !ok {
 			return repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonHostNotConnected
@@ -150,7 +154,7 @@ func (s *Service) initialFollowupWatchState(ctx context.Context, prURL string) (
 
 // createPRFollowups records the task's closure time and initial watch status so the first sweep can date any terminal
 // events it finds and unwatched subscriptions are recorded durably from closure.
-func (s *Service) createPRFollowups(ctx context.Context, t Todo) {
+func (s *Service) createPRFollowups(ctx context.Context, t todobook.Todo) {
 	st := s.prFollowupDB()
 	if st == nil || t.DoneAt == nil {
 		return
@@ -210,7 +214,7 @@ func newPRFollowupDeliveryFilter(s *Service) *prFollowupDeliveryFilter {
 }
 
 func (f *prFollowupDeliveryFilter) allows(ctx context.Context, sub repository.PRFollowup) (bool, error) {
-	t, ok := f.service.todoNow(sub.TodoID)
+	t, ok := f.service.book().Now(sub.TodoID)
 	if !ok {
 		return true, nil
 	}
@@ -226,11 +230,11 @@ func (f *prFollowupDeliveryFilter) allows(ctx context.Context, sub repository.PR
 		}
 		allowed = map[string]bool{}
 		for _, u := range delivery {
-			allowed[normalizePRKey(u)] = true
+			allowed[taskapp.NormalizePRURL(u)] = true
 		}
 		f.delivery[t.ID] = allowed
 	}
-	return allowed[normalizePRKey(sub.PRURL)], nil
+	return allowed[taskapp.NormalizePRURL(sub.PRURL)], nil
 }
 
 // sweepPRFollowups polls every active or unwatched post-closure subscription: terminal PRs clear the subscription and
@@ -310,14 +314,14 @@ const (
 
 type followupObserveResult struct {
 	outcome followupObserveOutcome
-	status  TodoPRStatus
+	status  stages.TodoPRStatus
 	reason  string
 }
 
 // observeFollowupPR reads one PR through the GitHub forge or the matching code host, distinguishing a live observation
 // from a disconnected/unsupported host (persisted as host_not_connected) and a transient error (retried next pass).
 func (s *Service) observeFollowupPR(ctx context.Context, url string, f prStatusForge, github bool) followupObserveResult {
-	m := ciPRURL.FindStringSubmatch(url)
+	m := todobook.CiPRURL.FindStringSubmatch(url)
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	if m != nil {
@@ -371,7 +375,7 @@ func (s *Service) observeFollowupPR(ctx context.Context, url string, f prStatusF
 
 // applyFollowupObservation clears terminal subscriptions, records news for the next conversation turn, and refreshes
 // the stored facts and active watch status for PRs that remain open.
-func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupStore, sub repository.PRFollowup, status TodoPRStatus, observedAt time.Time) {
+func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupStore, sub repository.PRFollowup, status stages.TodoPRStatus, observedAt time.Time) {
 	terminal := status.State == "merged" || status.State == "closed"
 	// Conflict and review only act on the current head, and each head is recorded once.
 	newConflict := status.State == "open" && status.Conflicts && status.HeadOID != "" &&
@@ -380,7 +384,7 @@ func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupSto
 		status.ChangesRequestedAt != nil && sub.NotifiedReviewHead != status.HeadOID &&
 		!status.ChangesRequestedAt.After(observedAt)
 
-	t, hasTodo := s.todoNow(sub.TodoID)
+	t, hasTodo := s.book().Now(sub.TodoID)
 	title := sub.TodoID
 	supervisor := sub.Supervisor
 	if hasTodo {
@@ -391,7 +395,7 @@ func (s *Service) applyFollowupObservation(ctx context.Context, st prFollowupSto
 	case terminal:
 		s.observeWorkspaceMerge(ctx, sub.TodoID, status)
 		// An open observation proves a transition. Forge time can also prove one before the first poll.
-		if (sub.State == repository.ReviewOpen || status.terminalAt.After(sub.CreatedAt)) &&
+		if (sub.State == repository.ReviewOpen || status.TerminalAt.After(sub.CreatedAt)) &&
 			!s.keepPRFollowup(ctx, sub, title, supervisor, status.State, status.HeadOID) {
 			return // retry the observation until the quiet record is safe
 		}
@@ -434,8 +438,8 @@ func (s *Service) keepPRFollowup(ctx context.Context, sub repository.PRFollowup,
 		ID: sub.TodoID, Title: title, PRURL: sub.PRURL, Event: event,
 		Language: answerLanguage(s.hello(ctx).Locale),
 	})
-	_, kept := s.keepRelayLater(supervisor, relayMsg{
-		From: sub.TodoID, FromTitle: title, Tool: prFollowupTool, Text: text, At: time.Now().UTC(),
+	_, kept := s.keepRelayLater(supervisor, relay.Message{
+		From: sub.TodoID, FromTitle: title, Tool: relay.PrFollowupTool, Text: text, At: time.Now().UTC(),
 		OnceID: sub.ID + ":" + event + ":" + head,
 	})
 	return kept

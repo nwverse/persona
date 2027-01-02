@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -53,7 +54,7 @@ func TestPRFromNumberRequiresPullRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := newTaskServiceOn(t, &memStore{})
 			s.deploy.forge = tc.forge
-			todo := Todo{Notes: "https://github.com/o/r/issues/1"}
+			todo := todobook.Todo{Notes: "https://github.com/o/r/issues/1"}
 			if got := s.prFromNumber(context.Background(), todo, "", "", tc.text); got != tc.want {
 				t.Fatalf("prFromNumber(%q) = %q, want %q", tc.text, got, tc.want)
 			}
@@ -95,16 +96,16 @@ func TestPRFromNumber(t *testing.T) {
 	reply := "Pushed the fix to #7350; the PR waits for the maintainer"
 	for _, tc := range []struct {
 		name string
-		t    Todo
+		t    todobook.Todo
 		text string
 		want string
 	}{
-		{"own PR", Todo{PRURL: "https://github.com/Owner/App/pull/7"}, reply, "https://github.com/owner/app/pull/7350"},
-		{"earlier PR", Todo{PRs: []string{"https://github.com/o/a/pull/1"}}, reply, "https://github.com/o/a/pull/7350"},
-		{"link in the reply", Todo{}, reply + " (issue https://github.com/o/b/issues/9)", "https://github.com/o/b/pull/7350"},
-		{"link in the notes", Todo{Notes: "see https://github.com/o/c/issues/2"}, reply, "https://github.com/o/c/pull/7350"},
-		{"two repositories", Todo{Notes: "https://github.com/o/c/issues/2 https://github.com/o/d/issues/3"}, reply, ""},
-		{"unknown", Todo{}, reply, ""},
+		{"own PR", todobook.Todo{PRURL: "https://github.com/Owner/App/pull/7"}, reply, "https://github.com/owner/app/pull/7350"},
+		{"earlier PR", todobook.Todo{PRs: []string{"https://github.com/o/a/pull/1"}}, reply, "https://github.com/o/a/pull/7350"},
+		{"link in the reply", todobook.Todo{}, reply + " (issue https://github.com/o/b/issues/9)", "https://github.com/o/b/pull/7350"},
+		{"link in the notes", todobook.Todo{Notes: "see https://github.com/o/c/issues/2"}, reply, "https://github.com/o/c/pull/7350"},
+		{"two repositories", todobook.Todo{Notes: "https://github.com/o/c/issues/2 https://github.com/o/d/issues/3"}, reply, ""},
+		{"unknown", todobook.Todo{}, reply, ""},
 	} {
 		if got := s.prFromNumber(ctx, tc.t, "box", "s1", tc.text); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
@@ -113,10 +114,10 @@ func TestPRFromNumber(t *testing.T) {
 	// A full link from an agent in /code/app teaches its repository; a later number from the same root resolves, one
 	// from another root does not.
 	s.learnRepoRoot(ctx, "box", "s1", "https://github.com/o/app/pull/1")
-	if got := s.prFromNumber(ctx, Todo{}, "box", "s1", reply); got != "https://github.com/o/app/pull/7350" {
+	if got := s.prFromNumber(ctx, todobook.Todo{}, "box", "s1", reply); got != "https://github.com/o/app/pull/7350" {
 		t.Fatalf("learned root: %q", got)
 	}
-	if got := s.prFromNumber(ctx, Todo{}, "box", "s2", reply); got != "" {
+	if got := s.prFromNumber(ctx, todobook.Todo{}, "box", "s2", reply); got != "" {
 		t.Fatalf("other root: %q", got)
 	}
 }

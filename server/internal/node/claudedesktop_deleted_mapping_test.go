@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,7 +26,7 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 		local   = "86730000-0000-4000-8000-000000000101"
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -70,9 +71,9 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 
 	// Hiding the offline copy must not hide or duplicate the same session while it is live.
 	seedLiveAgent(n, current, host.Agent{Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: "/src/app"})
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	var liveRows []proto.Session
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == current {
 			liveRows = append(liveRows, s)
 		}
@@ -128,7 +129,7 @@ func TestDesktopLocalMarkerWithoutObservedEntryDoesNotHide(t *testing.T) {
 		local        = "86730000-0000-4000-8000-000000000111"
 	)
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)

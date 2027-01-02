@@ -9,10 +9,12 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,9 +79,9 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "extra": "ignored"}), `{"paths":[],"truncated":false}`)
 	})
 	t.Run("publish, search, read and revoke", func(t *testing.T) {
-		defer setSettings(t, s, func(v *Settings) { v.AgentBackgroundSearch = nil })
+		defer setSettings(t, s, func(v *Settings) { v.Knowledge = knowledge.BackgroundSearchSettings{} })
 		kbtoolstest.CheckPublishedNotes(t, archive, agentKnowledgeToolNames, func() {
-			setSettings(t, s, func(v *Settings) { v.AgentBackgroundSearch = new(true) })
+			setSettings(t, s, func(v *Settings) { v.Knowledge.Turn(true) })
 		}, func(machine, session string) []string {
 			return platformtest.ToolNames(t, ctx, s.NodeRequest, machine, session, false)
 		}, call)
@@ -90,25 +92,18 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		reader := &kbtoolstest.WorkerReader{}
 		s.ext = reader
 		reader.Load(t, ctx, s.knowledge, s.toolKB)
-		if got := resultText(find(t, map[string]string{"query": query, "scope": "memory"})); strings.Contains(got, "synthesis") {
-			t.Fatal(got)
-		}
+		kbtoolstest.AssertMemoryDisabled(t, resultText(find(t, map[string]string{"query": query, "scope": "memory"})))
 		setSettings(t, s, func(v *Settings) { v.MachineID = "mac"; v.AgentMemorySearch = new(true); v.Main = "main" })
 		write(t, "projects/example/meta.json", `{"slug":"example"}`)
 		env := todoEventEnv{todoEnv: &todoEnv{t: t, s: s, f: hub}}
 		env.leaders(task.Origin, "scoped", "worker-guest")
 		reader.CheckBoundOpenings(t, archive, s.knowledge, func(tc kbtoolstest.OpeningCase) *memoryapp.Dispatch {
-			s.origins.mu.Lock()
-			s.origins.m[tc.Source] = &convOrigin{Origin: tc.Kind, MachineID: "mac", Visitor: tc.Visitor}
-			s.origins.mu.Unlock()
+			storeOrigin(t, s, tc.Source, map[string]any{"machine_id": "mac", "origin": tc.Kind, "visitor": tc.Visitor})
 			s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "mac", SessionID: tc.Source, Space: tc.Space}})
 			if space, known := s.conversationSpace(ctx, tc.Source); !known || space != tc.Space {
 				t.Fatalf("unexpected source space %q known=%t", space, known)
 			}
-			s.todos.mu.Lock()
-			td := s.todos.todos[task.ID]
-			td.Origin, td.Project, td.InboxItem = tc.Source, tc.Project, tc.Inbox
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(td *todobook.Todo) { td.Origin, td.Project, td.InboxItem = tc.Source, tc.Project, tc.Inbox })
 			c := ctx
 			if tc.Outward {
 				c = withOutwardReader(c)
@@ -129,23 +124,20 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 			if tc.Change == "direction" {
 				bind("other")
 			}
-			s.todos.mu.Lock()
-			td.Origin, td.Project = tc.AfterPreparation()
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(td *todobook.Todo) { td.Origin, td.Project = tc.AfterPreparation() })
 			return d
 		})
-		kbtoolstest.CheckWorkerAccess(t, func(tc kbtoolstest.WorkerAccess) (string, string) {
-			s.origins.mu.Lock()
-			s.origins.m["worker"] = &convOrigin{Visitor: tc.Guest, MachineID: "mac", Origin: OriginUser}
-			s.origins.m[task.Origin] = &convOrigin{Origin: tc.Origin, MachineID: "mac", Visitor: tc.Visitor}
-			s.origins.mu.Unlock()
+		reader.CheckWorkerAccess(t, s.knowledge, func(tc kbtoolstest.WorkerAccess) (string, string) {
+			setSettings(t, s, func(v *Settings) { v.AgentMemoryCrossProject = new(tc.CrossProject) })
+			storeOrigin(t, s, "worker", map[string]any{"machine_id": "mac", "origin": conversationhistory.OriginUser, "visitor": tc.Guest})
+			storeOrigin(t, s, task.Origin, map[string]any{"machine_id": "mac", "origin": tc.Origin, "visitor": tc.Visitor})
 			devs.setSessions("mac", []proto.Session{{SessionID: "worker", Space: tc.Space, Cwd: "/code"}, {SessionID: task.Origin, Assistant: true, Cwd: "/assistant"}})
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].Project = tc.Project
-			if tc.Closed {
-				s.todos.todos[task.ID].DoneAt = new(time.Now())
-			}
-			s.todos.mu.Unlock()
+			bookEditRow(s, task.ID, func(td *todobook.Todo) {
+				td.Project = tc.Project
+				if tc.Closed {
+					td.DoneAt = new(time.Now())
+				}
+			})
 			var opening string
 			if tc.Allow {
 				opening = memoryapp.RenderEntries(s.handOffMemory(ctx, PlanTask{OwnerStarted: true, Title: query, Origin: task.Origin, TodoID: task.ID, Project: tc.Project}, "mac").Entries, answerLanguage(s.hello(ctx).Locale))

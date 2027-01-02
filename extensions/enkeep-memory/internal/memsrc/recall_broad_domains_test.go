@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestBroadDomains_AllEightTaskTypesAdmittedByDefault(t *testing.T) {
@@ -326,7 +330,7 @@ func TestBroadDomains_LongQueryTokenizationPreservesTailEntities(t *testing.T) {
 
 func TestBroadDomains_WorstCaseHeapBudgetAndConstantLocks(t *testing.T) {
 	// Verify dynamic and standing budget locks are unchanged.
-	if Nucleus4KContentBudgetBytes != 3800 || RecallDefaultTotalBytes != 1400 ||
+	if Nucleus4KTotalBudgetBytes != 4096 || RecallDefaultTotalBytes != 1400 ||
 		RecallPhaseShiftTotalBytes != 600 || RecallMissRetryTotalBytes != 600 ||
 		RecallToolErrorItemMaxBytes != 256 {
 		t.Fatal("recall or standing budget constants drifted")
@@ -486,11 +490,11 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 		{Token: "cd", RunID: 1, Pos: 2},
 	}
 	weights := []int{200, 420, 300}
-	sc3, hits3 := ScoreRecallTermMasks(cjkTerms, weights, 0b011, 0) // pos 0 & 1 overlap
+	sc3, hits3 := ScoreRecallTermMasks(cjkTerms, weights, 0b011) // pos 0 & 1 overlap
 	if sc3 != 420 || hits3 != 1 {
 		t.Fatalf("3-char overlap scored (%d, %d), want (420, 1)", sc3, hits3)
 	}
-	sc4, hits4 := ScoreRecallTermMasks(cjkTerms, weights, 0b111, 0) // pos 0 + pos 2 = 500 > 420
+	sc4, hits4 := ScoreRecallTermMasks(cjkTerms, weights, 0b111) // pos 0 + pos 2 = 500 > 420
 	if sc4 != 500 || hits4 != 2 {
 		t.Fatalf("4-char match scored (%d, %d), want (500, 2)", sc4, hits4)
 	}
@@ -500,7 +504,7 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 	// remain intact.
 	valleyDF := []int{600, 12, 800}
 	valleyW := []int{450, 900, 420}
-	SuppressRecallBigramValleys(cjkTerms, valleyDF, valleyW)
+	SuppressRecallBigramValleys([][]int{{0, 1, 2}}, valleyDF, valleyW)
 	if valleyW[0] != 450 || valleyW[1] != 0 || valleyW[2] != 420 {
 		t.Fatalf("valley suppression produced %v, want [450 0 420]", valleyW)
 	}
@@ -693,18 +697,6 @@ func TestLifeSwitchDisabledExcludesProjectionAndCatalog(t *testing.T) {
 			t.Fatalf("life item entered index while recallAllowLifeDomain=false: %+v", it)
 		}
 	}
-	cat := idx.Catalog()
-	for _, b := range cat.WorkflowBuckets {
-		if b.Name == "personal-affair" {
-			t.Fatalf("catalog advertised personal-affair bucket while life disabled: %+v", cat)
-		}
-	}
-	if cat.KeyPeopleCount != 0 || cat.VerifiedStance != 0 || cat.PortraitDims != 0 {
-		t.Fatalf("catalog leaked life counts while life disabled: %+v", cat)
-	}
-	if cat.ProjectCount != 1 || len(cat.TopProjects) != 1 || cat.TopProjects[0] != "broker" {
-		t.Fatalf("unexpected catalog projects: %+v", cat)
-	}
 }
 
 func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
@@ -853,6 +845,8 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		case isStr, isStrSlice:
 		case f.Type.Kind() == reflect.Int, f.Type.Kind() == reflect.Bool:
 			continue
+		case f.Name == "SpaceDomains" && f.Type.Kind() == reflect.Map:
+			continue
 		default:
 			t.Fatalf("unsupported RecallSource field %s of type %s: update reflection privacy test and ClassifyRecallSourcePrivacy", f.Name, f.Type)
 		}
@@ -894,18 +888,85 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 					if strings.Contains(strings.ToLower(string(itemsRaw)), needle) {
 						t.Fatalf("field %s (%s/%s) leaked phrase %q into index JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(itemsRaw))
 					}
-					catRaw, err := json.Marshal(idx.Catalog())
-					if err != nil {
-						t.Fatalf("marshal catalog: %v", err)
-					}
-					if strings.Contains(strings.ToLower(string(catRaw)), needle) {
-						t.Fatalf("field %s (%s/%s) leaked phrase %q into catalog JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(catRaw))
-					}
 				}
 			}
 		}
 	}
 	if checkedFields < 20 {
 		t.Fatalf("reflection test unexpectedly checked too few RecallSource fields: %d", checkedFields)
+	}
+}
+
+func TestHubSpaceDomainResolutionAndOlderHubFallback(t *testing.T) {
+	// 1. ClassifyRecallPrivacy honors Hub-resolved SpaceDomains over slug guessing,
+	// while keeping legacy slug fallback when SpaceDomains omits the space.
+	privacyCases := []struct {
+		name         string
+		space        string
+		spaceDomains map[string]string
+		want         RecallPrivacyClass
+	}{
+		{name: "hub work overrides life-space slug", space: "life-space", spaceDomains: map[string]string{"life-space": WireDomainWork}, want: RecallPrivacyPublicOrWork},
+		{name: "hub work overrides exact life slug", space: "life", spaceDomains: map[string]string{"life": WireDomainWork}, want: RecallPrivacyPublicOrWork},
+		{name: "hub explicit life on neutral slug", space: "team-ops", spaceDomains: map[string]string{"team-ops": WireDomainLife}, want: RecallPrivacyOwnerPrivate},
+		{name: "hub explicit health on neutral slug", space: "clinic-notes", spaceDomains: map[string]string{"clinic-notes": WireDomainHealth}, want: RecallPrivacyBlock},
+		{name: "builtin health always blocks even with work override", space: "health", spaceDomains: map[string]string{"health": WireDomainWork}, want: RecallPrivacyBlock},
+		{name: "older hub omitting domain keeps legacy life-space fallback", space: "life-space", spaceDomains: nil, want: RecallPrivacyOwnerPrivate},
+	}
+	for _, tc := range privacyCases {
+		t.Run("privacy/"+tc.name, func(t *testing.T) {
+			got := ClassifyRecallPrivacy(RecallPrivacyInput{
+				Domain:       WireDomainWork,
+				OriginSpaces: []string{tc.space},
+				SpaceDomains: tc.spaceDomains,
+				Texts:        []string{"quarterly planning checklist"},
+			})
+			if got != tc.want {
+				t.Fatalf("ClassifyRecallPrivacy(%q, %v) = %v, want %v", tc.space, tc.spaceDomains, got, tc.want)
+			}
+		})
+	}
+
+	// 2. HubPageWithContext reflects Hub-resolved SpaceDomains on wire Domain and track tags,
+	// and preserves legacy fallback when SpaceDomains is nil.
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"e-life-slug": {
+			ID: "e-life-slug", Facet: entry.World, Status: entry.Stable,
+			Domain: entry.Work, OriginSpace: "life-space",
+			Text: "Review weekly milestone checklist.", ActiveDays: []string{"2026-12-20"}, Count: 2,
+			Last: "2026-12-20", Updated: "2026-12-20T09:00:00Z",
+		},
+	}}
+	resWork, _, err := HubPageWithContext(t.Context(), st, nil, nil, Params{
+		Contribution: "memory", Limit: 20, Space: "life-space", Domain: WireDomainWork,
+		SpaceDomains: map[string]string{"life-space": WireDomainWork},
+		Views:        NewViewSet(),
+	})
+	if err != nil {
+		t.Fatalf("HubPageWithContext work: %v", err)
+	}
+	if len(resWork.Entries) != 1 || resWork.Entries[0].Domain != WireDomainWork || slices.Contains(resWork.Entries[0].Subjects, TrackLife) {
+		t.Fatalf("Hub work space_domain entries = %+v, want domain=work without track:life", resWork.Entries)
+	}
+	resLife, _, err := HubPageWithContext(t.Context(), st, nil, nil, Params{
+		Contribution: "memory", Limit: 20, Space: "life-space", Domain: WireDomainLife,
+		SpaceDomains: map[string]string{"life-space": WireDomainLife},
+		Views:        NewViewSet(),
+	})
+	if err != nil {
+		t.Fatalf("HubPageWithContext life: %v", err)
+	}
+	if len(resLife.Entries) != 1 || resLife.Entries[0].Domain != WireDomainLife {
+		t.Fatalf("Hub life space_domain entries = %+v, want domain=life", resLife.Entries)
+	}
+	resLegacy, _, err := HubPageWithContext(t.Context(), st, nil, nil, Params{
+		Contribution: "memory", Limit: 20,
+		Views: NewViewSet(),
+	})
+	if err != nil {
+		t.Fatalf("HubPageWithContext legacy: %v", err)
+	}
+	if len(resLegacy.Entries) != 1 || !slices.Contains(resLegacy.Entries[0].Subjects, TrackLife) {
+		t.Fatalf("older hub omitting SpaceDomains entries = %+v, want legacy track:life tag", resLegacy.Entries)
 	}
 }

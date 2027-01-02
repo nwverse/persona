@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -86,11 +87,11 @@ func (s *Service) delegatePolicyBlocked(ctx context.Context, ix proto.Interactio
 		return true
 	}
 	machine := s.canonical(ix.MachineID)
-	if t, open := s.openTodoOfAgent(machine, ix.SessionID); open && s.todoPolicyBlocked(ctx, machine, t) {
+	if t, open := s.book().ActiveTodo([2]string{machine, ix.SessionID}); open && s.todoPolicyBlocked(ctx, machine, t) {
 		return true
 	}
 	if ix.MachineID != "" && ix.MachineID != machine {
-		if t, open := s.openTodoOfAgent(ix.MachineID, ix.SessionID); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
+		if t, open := s.book().ActiveTodo([2]string{ix.MachineID, ix.SessionID}); open && s.todoPolicyBlocked(ctx, ix.MachineID, t) {
 			return true
 		}
 	}
@@ -235,15 +236,9 @@ func (s *Service) recentTurns(ctx context.Context, machine, sid string, n int) (
 }
 
 // todoOfSession is the open todo the agent machine/sid works for, a task or not.
-func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (Todo, bool) {
+func (s *Service) todoOfSession(ctx context.Context, machine, sid string) (todobook.Todo, bool) {
 	if s.ensureTodosLoaded(ctx) != nil {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[[2]string{machine, sid}]]
-	if t == nil || t.DoneAt != nil {
-		return Todo{}, false
-	}
-	return copyTodoLocked(t), true
+	return s.book().OpenSessionTask(machine, sid)
 }

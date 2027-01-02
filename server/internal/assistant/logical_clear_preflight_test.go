@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,7 +52,7 @@ func newClearPreflightFixture(t *testing.T, row proto.Session, turnState map[str
 		case "assistant.segment.turn":
 			return turnState, nil
 		case "assistant.segment.check":
-			return segmentTarget{Registered: true, Engine: "agy", SupervisionPolicy: true, Prepare: true}, nil
+			return devicewire.SegmentTarget{Registered: true, Engine: "agy", SupervisionPolicy: true, Prepare: true}, nil
 		default:
 			return map[string]bool{"ok": true}, nil
 		}

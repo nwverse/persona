@@ -106,7 +106,7 @@ func (c *Component) CursorDefaultPermissionModeNodeCall(ctx context.Context, mac
 }
 
 func (c *Component) pushCursorDefaultPermissionMode(ctx context.Context) {
-	layer := c.host.DeviceLayer()
+	layer := c.deviceLayer()
 	if layer == nil {
 		return
 	}

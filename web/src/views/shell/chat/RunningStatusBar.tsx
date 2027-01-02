@@ -22,7 +22,7 @@ import { useSessionLive } from "../../../lib/live";
 import type { RunStep } from "../../../lib/run-step";
 import { useStore } from "../../../lib/store";
 import { formatTokens } from "../../../lib/tokens";
-import { timeOrNaN } from "../../../lib/times";
+import { isMeaningfulTime, timeOrNaN } from "../../../lib/times";
 import type { Item, SessionLive } from "../../../lib/types";
 import { TICKING_DURATION, workDuration } from "../../../lib/work-groups";
 import { workflowCounts, type BackgroundLine, type WaitLine } from "../../../lib/workflow-reads";
@@ -116,19 +116,20 @@ function Disconnected({ sep = true }: { sep?: boolean }) {
 
 /** The bar of an agent that only waits in the background (#6045): still, timed from when it began. */
 export function WaitingView({ wait, offline }: { wait: WaitLine; offline?: boolean }) {
-  const now = useNow(1000, !offline);
   const since = timeOrNaN(wait.since);
+  const timed = Number.isFinite(since) && isMeaningfulTime(wait.since);
+  const now = useNow(1000, !offline && timed);
   // what it waits on: the header's title line says the state ("Waiting in the background"), once (#3956); the state's name
   // only stands in when the wait has no words of its own
   const words = [wait.what || stateName("bg_waiting"), wait.more > 0 ? t("chat-runningstatusbar.more_waits", { count: wait.more }) : ""].filter(Boolean).join(" · ");
   return (
     <div data-running-status="on" data-running-background="waiting" className="flex select-none items-center justify-between gap-3 px-2 py-1.5 text-[13px] font-medium">
-      <div className="flex min-w-0 items-center gap-1.5 text-ink-2">
-        <Icon name="clock" size={14} className="shrink-0 -translate-y-px text-accent-ink" />
+      <div className="flex min-w-0 items-center gap-1.5 text-ink-2" title={wait.what ? words : undefined}>
+        <Icon name="clock" size={14} className="shrink-0 -translate-y-px text-status-waiting" />
         {offline && <Disconnected />}
         <span className="truncate" data-running-verb>{words}</span>
       </div>
-      {Number.isFinite(since) && <span className="shrink-0 whitespace-nowrap text-ink-3 tabular-nums" data-running-elapsed>{elapsedText(Math.max(0, Math.floor((now - since) / 1000)))}</span>}
+      {timed && <span className="shrink-0 whitespace-nowrap text-ink-3 tabular-nums" data-running-elapsed>{elapsedText(Math.max(0, Math.floor((now - since) / 1000)))}</span>}
     </div>
   );
 }

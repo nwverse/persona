@@ -1,12 +1,12 @@
 // Machine details (/machines/<id>, docs/server/machines.md "App", iOS MachineDetailView): one page, the most used on top — how the
 // computer is (online, system, which hub when there are several), its agents by herdr space (a row opens the chat),
 // its values now, CPU / memory / network / load over 1, 6 or 24 hours (hover a chart to read a moment, all follow) and
-// each core now (Linux), the system, the launchers. Its engine (which one the agents come from) follows the agents. A Mac the hub's extension cua is on for gets "Computer control" after that, and "Browser" (ego lite) while ego is on; then "iPhone control" while the extension iphone is on (a Mac or a Linux computer).
-// A Mac whose live screen can be shown (showsScreen) gets "View screen" in the top bar, the page's one way to it: it stays in view
+// each core now (Linux), the system, the launchers. Its engine (which one the agents come from) follows the agents. A Mac the hub's extension cua is on for gets "Computer control" after that, and "Browser" while ego is on (ego lite on macOS and Windows, a local Chromium CDP browser on Linux; the section follows the machine's OS); then "iPhone control" while the extension iphone is on (a Mac or a Linux computer).
+// A computer whose live screen can be shown (showsScreen: Screen Sharing on a Mac, or a Linux or Windows desktop over VNC) gets "View screen" in the top bar, the page's one way to it: it stays in view
 // while the page scrolls, and does not wait for Cua Driver, which the screen does not use. The screen is the screen-share
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
-import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
+import { bindingOf, ensureCloud, readBinding, useCloudStore } from "../../lib/cloud-hosts";
 import { offlineManagerOf, useRoster } from "../../lib/managers";
 import { hostedManagersForMachine } from "../../lib/managers-admin";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -40,7 +40,7 @@ import {
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherHealthStale, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherEndpointFailing, launcherEndpointModelLimited, launcherFailing, launcherHealthStale, launcherModelLimited, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel } from "../../lib/mesh";
 import { routeText } from "../../lib/hub-route";
@@ -66,7 +66,8 @@ import { MetricChart, type ChartSeries } from "./MetricChart";
 import { HostedManagersList } from "./HostedManagersList";
 import { lazyOverlay } from "../LazyOverlay";
 import { homeUser, LinkSwitch } from "./LinkSwitch";
-import { BrowserSection } from "./BrowserSection";
+import { BrowserSection, REMOTE_ONLY_BROWSER } from "./BrowserSection";
+import { parseBrowserSigninsHash } from "../../lib/cookies";
 import { ComputerSection } from "./ComputerSection";
 import { DesktopSection } from "./DesktopSection";
 import { IPhoneSection } from "./IPhoneSection";
@@ -83,6 +84,10 @@ import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
 import { PersonaSessionFilter } from "./PersonaSessionFilter";
 import { PersonaSessionFilterChip } from "./PersonaSessionFilterChip";
+import { WorkDirAdvancedSection } from "./WorkDirSetting";
+import { MACHINE_DETAIL_WORK_DIR, projectMachineDetailWorkDir } from "./machine-detail-placements";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../ui/media-query";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
@@ -169,11 +174,23 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // of this computer's. A child session folds into its parent (#5120): never an agent of the computer of its own.
   const full = useFullAgentSessions(work);
   const sessions = useMemo(() => full.sessions.filter((s) => s.machine_id === mid), [full.sessions, mid]);
-  const m = machines.find((x) => x.id === mid);
+  const row = machines.find((x) => x.id === mid);
+  // Remote-only cookie profiles mount even when the assistant browser extra is absent. The sentinel keeps the
+  // existing BrowserSection mount condition intact while BrowserSection hides the assistant browser controls.
+  const m = useMemo(
+    () => (row && !row.browser && row.remote_browser_cookies === true ? { ...row, browser: REMOTE_ONLY_BROWSER } : row),
+    [row],
+  );
   const online = m?.online ?? false;
   const timedOut = m && connectionTimedOut(m);
-  const cloudBound = !!bindingOf(useCloudStore(), mid);
-  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel
+  useEffect(() => void ensureCloud(), []); // read ahead, so that Reconnect knows at once whether it is rented
+  const cloudLinked = !!bindingOf(useCloudStore(false), mid);
+  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel, while Management is open
+  const managing = useRef(management);
+  managing.current = management;
+  useEffect(() => {
+    if (!management) setCloudShown(0); // left: opening Management again is no press
+  }, [management]);
   const deployment = m ? machineDeployment(m) : null;
   const expectedDisconnect = deployment?.expectedDisconnect ?? false;
 
@@ -189,14 +206,25 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
     card?.focus({ preventScroll: true });
     card?.scrollIntoView?.({ behavior: scrollBehavior() });
   };
+  const signinsProfile = management ? parseBrowserSigninsHash(location.hash) : undefined;
+  const scrollToSignins = () => {
+    const card = document.getElementById("browser-signins");
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView?.({ behavior: scrollBehavior() });
+  };
   useEffect(() => {
-    if (management && m && location.hash === "#agy-accounts") scrollToAccounts();
-  }, [management, m?.id]);
+    if (!management || !m) return;
+    if (location.hash === "#agy-accounts") scrollToAccounts();
+    if (signinsProfile) scrollToSignins();
+  }, [management, m?.id, signinsProfile]);
   const [launcherError, setLauncherError] = useState("");
   const [channelHealth, setChannelHealth] = useState<LauncherHealthRecord[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
   const alive = useRef(true);
-  useEffect(() => () => void (alive.current = false), []);
+  useEffect(() => {
+    alive.current = true; // React's StrictMode unmounts and mounts once more
+    return () => void (alive.current = false);
+  }, []);
 
   const setRange = (r: MetricRange) => {
     navigate({ name: "machine", mid, subview: "monitoring", range: r === "1h" ? undefined : r }, true);
@@ -257,12 +285,14 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // Asks the hub to reconnect, then watches the machine list (up to 15 s) for it to come online.
   // A rented computer may be powered off, where that does nothing: its cloud panel has what brings it back.
   const reconnect = async () => {
-    if (cloudBound) {
-      if (!management) navigate({ name: "machine", mid, subview: "management" });
+    setReconnecting(true);
+    if (await readBinding(mid)) {
+      if (!alive.current) return;
+      setReconnecting(false);
+      if (!managing.current) navigate({ name: "machine", mid, subview: "management" });
       setCloudShown((n) => n + 1);
       return;
     }
-    setReconnecting(true);
     try {
       await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
     } catch (e) {
@@ -326,6 +356,12 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // a hub that renames computers, and one of its own (a linked hub's is renamed there)
   const canRename = useStore((s) => s.features.includes(MACHINE_RENAME_FEATURE)) && m?.kind !== "hub" && ownHub;
   const [renaming, setRenaming] = useState(false);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const devicesPlacement = useMemo(
+    () => projectMachineDetailWorkDir(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const spatial = useSpatialActive();
 
   if (!m) {
@@ -376,7 +412,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <h2 className="truncate text-[15px] font-semibold text-ink">{m.name}</h2>
+                <h2 className="truncate text-body font-semibold text-ink">{m.name}</h2>
                 <MachineStatusBadgeAtom online={online} tone={timedOut ? "timeout" : undefined}
                   label={online ? t("machines-machinedetail.online") : t(timedOut ? "node-health.timeout_title" : "machines-machinedetail.offline")} />
                 {hub && (
@@ -578,10 +614,11 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         </section>
       </>}
       {management && <>
+        <div className="flex flex-col gap-4">
         <section>
           <Heading title={t("machines-machinedetail.configuration")} />
           <PersonaSessionFilter key={`persona-filter-${m.id}`} machineID={m.id} manager={m.manager} />
-          <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
+          <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-meta font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
           <div className="my-3 flex flex-wrap items-center gap-2">
             {canRename && (renaming ? <RenameMachine m={m} onDone={() => setRenaming(false)} /> :
               <Button icon="write" onClick={() => setRenaming(true)}>{t("machines-machinedetail.rename")}</Button>)}
@@ -601,14 +638,28 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
             className="mx-4 mb-3.5"
           />
           <HostedManagersList managers={hostedManagers} nodeVersion={m.node_version} className="border-t border-line px-4 py-3" />
+          {devicesPlacement.showWorkDir && (
+            <WorkDirAdvancedSection
+              key={`work-dir-adv-${m.id}`}
+              data-ui-placement={MACHINE_DETAIL_WORK_DIR}
+              machineID={m.id}
+              machineName={m.name}
+              online={online}
+              manager={m.manager}
+            />
+          )}
         </section>
 
-        <Suspense fallback={null}>
-          <CloudSection mid={mid} machineName={m.name} reveal={cloudShown} heading={(title, right) => <Heading title={title} right={right} />} />
-        </Suspense>
+        {/* a linked server comes first: whether it runs matters more than how its engines are set up */}
+        <div className={cx("empty:hidden", cloudLinked && "order-first")}>
+          <Suspense fallback={null}>
+            <CloudSection mid={mid} machineName={m.name} reveal={cloudShown} heading={(title, right) => <Heading title={title} right={right} />} />
+          </Suspense>
+        </div>
+        </div>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
-        {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} />}
+        {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} os={m.os?.trim() || m.system?.os} remoteBrowserCookies={m.remote_browser_cookies === true} initialCookieProfile={signinsProfile} />}
         {m.desktop && <DesktopSection mid={mid} desktop={m.desktop} online={online} screenModule={standaloneOn(SCREEN_PAGE)} />}
         {m.iphone && <IPhoneSection mid={mid} iphone={m.iphone} online={online} mac={osFamily(m) === "macos"} />}
 
@@ -625,12 +676,15 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                 const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
                 const notLoggedIn = launcherNotLoggedIn(r);
                 const failing = launcherFailing(r);
-                const tone = r.state === "ok" ? "green" : failing ? "red" : r.state === "repairing" ? "orange" : undefined;
+                const modelLimited = launcherModelLimited(r);
+                const tone = r.state === "ok" ? "green" : failing ? "red" : (r.state === "repairing" || modelLimited) ? "orange" : undefined;
                 const badge = r.state === "ok"
                   ? t("machines-machinedetail.channel_ok")
                   : notLoggedIn
                     ? t("machines-machinedetail.channel_not_logged_in")
-                    : r.state === "repairing"
+                    : modelLimited
+                      ? t("machines-machinedetail.channel_model_limited")
+                      : r.state === "repairing"
                       ? t("machines-machinedetail.channel_repairing")
                       : t("machines-machinedetail.channel_failing");
                 return (
@@ -649,7 +703,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     {notLoggedIn && (
                       <p className="text-submeta text-ink-3">{t("machines-machinedetail.channel_not_logged_in_hint")}</p>
                     )}
-                    {failing && r.error && (
+                    {(failing || modelLimited) && r.error && (
                       <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
                     )}
                     {(() => {
@@ -658,8 +712,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                       return (
                         <div className="flex flex-wrap gap-1 pt-0.5">
                           {eps.map((ep) => (
-                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
-                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherEndpointFailing(r, ep) ? "red" : launcherEndpointModelLimited(r, ep) ? "orange" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : launcherEndpointModelLimited(r, ep) ? t("machines-machinedetail.channel_model_limited") : t("machines-machinedetail.channel_failing")}
                             </Pill>
                           ))}
                         </div>
@@ -684,7 +738,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                   {item.model && <code className="break-all text-submeta">{item.model}</code>}
                 </div>
               ))}
-              heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-sm font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
+              heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-meta font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
           </div>
           <div className="overflow-hidden rounded-card bg-surface shadow-card">
             {!online ? (
@@ -767,7 +821,7 @@ function Page({ mid, subview, title, right, onToggleSidebar, children }: { mid: 
           <Icon name="chevronLeft" size={14} stroke={2.2} />
           {t(back || parent.name === "machine" ? "machines.view_back" : "machines-machinedetail.machines")}
         </a>
-        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink" title={mid}>
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink" title={mid}>
           {title}
         </h1>
         {right}
@@ -782,7 +836,7 @@ function Page({ mid, subview, title, right, onToggleSidebar, children }: { mid: 
 function Heading({ title, count, right }: { title: string; count?: number; right?: React.ReactNode }) {
   return (
     <div className="mb-2.5 flex min-h-7 items-center gap-2 px-1">
-      <h2 className="text-meta font-medium text-ink">{title}</h2>
+      <h2 className="text-body font-semibold text-ink">{title}</h2>
       {count !== undefined && <span className="text-label text-ink-3 tabular-nums">{count}</span>}
       <span className="flex-1" />
       {right}

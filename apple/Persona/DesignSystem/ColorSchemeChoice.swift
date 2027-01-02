@@ -43,8 +43,13 @@ nonisolated enum ColorSchemeChoice: String, CaseIterable, Identifiable, Sendable
     /// On every window of every scene (an iPad can have several); a window already on it is left alone.
     @MainActor func apply() {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
-            for w in scene.windows where w.overrideUserInterfaceStyle != interfaceStyle {
-                w.overrideUserInterfaceStyle = interfaceStyle
+            for w in scene.windows {
+                if w.overrideUserInterfaceStyle != interfaceStyle {
+                    w.overrideUserInterfaceStyle = interfaceStyle
+                }
+                #if os(iOS)
+                w.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+                #endif
             }
         }
     }

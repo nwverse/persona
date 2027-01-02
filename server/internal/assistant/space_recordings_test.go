@@ -3,9 +3,10 @@
 package assistant
 
 import (
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/recordingwire"
 
 	"github.com/nwverse/persona/server/internal/kb"
 )

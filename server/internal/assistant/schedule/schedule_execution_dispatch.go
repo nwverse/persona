@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -30,7 +31,7 @@ type WorkoutRouting struct {
 }
 
 // nativeThreadStartedError is a briefing's failure to send its prompt after its native thread was made
-// (startBriefingInNativeSession): a retry of the run would make another empty thread, so the node's preparation timeout
+// (startEmptyThreadThenSend): a retry of the run would make another empty thread, so the node's preparation timeout
 // is not retried there (isTransientPreDeliveryError).
 type nativeThreadStartedError struct{ error }
 
@@ -115,33 +116,39 @@ func TaskResumeParamsFor(t Task, text string, ex TaskExecution, compactIfFull bo
 	return params
 }
 
-func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, clean, canNameSession bool, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+// startScheduledConversation starts task's run in a new conversation, manual or automatic alike. A round the owner
+// trusts is started so that its first turn provably carries no live snapshot where its Agent allows that
+// (startProofFor): Claude Code takes the id the hub registered, Codex opens an empty thread the hub registers before
+// the prompt. What was proven stays on the round, and the save that binds the conversation goes by it
+// (releaseUnprovenRunsLocked).
+func (c *Component) startScheduledConversation(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, launcherAgent string, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
 	ctx = c.withDefaultLauncher(ctx, task)
-	briefing := snapshot.ScheduledBriefingAllowed()
-	if briefing && !canNameSession {
-		return c.startBriefingInNativeSession(ctx, task, snapshot, text, ex, dispatch)
+	proof := task.startProofFor(launcherAgent)
+	registerFirst := proof == runClean || snapshot.ScheduledBriefingAllowed()
+	if registerFirst && launcherAgent != "claude" {
+		return c.startEmptyThreadThenSend(ctx, task, snapshot, text, ex, launcherAgent, proof, dispatch)
 	}
 	startedAt := time.Now()
 	var newID string
-	if clean || briefing {
-		newID = c.host.NewGuestSessionID()
-		if clean {
-			c.NoteCleanRound(newID, task.ID)
-		}
-		c.noteRunRound(ex.MachineID, newID, task.ID, task.RunGrantBasis, task.promptRunID, startedAt, snapshot)
+	if registerFirst {
+		newID = newSessionUUID()
+		c.noteStartRound(ex.MachineID, newID, task, startedAt, snapshot, proof)
 	}
 	sess, err := c.host.StartTaskConversation(ctx, task, text, ex, newID)
-	matched := newID != "" && sess.SessionID == newID && sess.MachineID == ex.MachineID
-	if newID != "" && (err != nil || !matched) {
+	if newID != "" && (err != nil || sess.SessionID != newID || sess.MachineID != ex.MachineID || !proof.holds(sess, launcherAgent)) {
 		c.EndRound(ex.MachineID, newID, task.ID)
+		newID = ""
 	}
-	if err == nil && !matched {
-		c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, startedAt, snapshot)
+	if err == nil && newID == "" {
+		if proof == runClean {
+			proof = runUnproven // registered only now: the Agent may have read its first context already
+		}
+		c.noteStartRound(sess.MachineID, sess.SessionID, task, startedAt, snapshot, proof)
 	}
-	return sess, err != nil && c.host.SendUnknown(err), err
+	return sess, err != nil && c.sendUnknown(err), err
 }
 
-func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
+func (c *Component) startEmptyThreadThenSend(ctx context.Context, task, snapshot Task, text string, ex TaskExecution, launcherAgent string, proof runProof, dispatch *scheduledDispatchTracker) (proto.Session, bool, error) {
 	sess, err := c.host.StartTaskConversation(ctx, task, "", ex, "")
 	if err != nil {
 		return sess, false, err
@@ -149,19 +156,26 @@ func (c *Component) startBriefingInNativeSession(ctx context.Context, task, snap
 	if sess.SessionID == "" || sess.MachineID != ex.MachineID {
 		return sess, false, errors.New("briefing startup did not identify a session on the selected machine")
 	}
+	if !proof.holds(sess, launcherAgent) {
+		proof = runUnproven
+	}
 	task.RunSessionID = sess.SessionID
 	params := TaskResumeParamsFor(task, text, ex, c.followupCompact(ctx, sess.MachineID, sess.SessionID))
 	if dispatch.onceID != "" {
 		params["once_id"] = dispatch.onceID
 	}
 	launched := assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort}
-	if err := c.host.Models().FinishModel(ctx, "task."+task.ID, params, launched); err != nil {
+	m := c.modelsComp()
+	if m == nil {
+		return sess, false, errModelsUnavailable
+	}
+	if err := m.FinishModel(ctx, "task."+task.ID, params, launched); err != nil {
 		return sess, false, err
 	}
-	c.noteRunRound(sess.MachineID, sess.SessionID, task.ID, task.RunGrantBasis, task.promptRunID, time.Now(), snapshot)
+	c.noteStartRound(sess.MachineID, sess.SessionID, task, time.Now(), snapshot, proof)
 	if err := c.resumeOwn(ctx, sess.MachineID, sess.SessionID, params, task.PromptSelections, dispatch); err != nil {
 		c.EndRound(sess.MachineID, sess.SessionID, task.ID)
-		return sess, c.host.SendUnknown(err), nativeThreadStartedError{err}
+		return sess, c.sendUnknown(err), nativeThreadStartedError{err}
 	}
 	sess.Status, sess.State = proto.StatusWorking, proto.StateWorking
 	return sess, false, nil
@@ -324,16 +338,30 @@ func (c *Component) failTaskRun(ctx context.Context, t Task, run ScheduleRun, er
 			c.SettleFailureNoticeFailure(ctx, t, run, run.Error, streak)
 		}
 		c.oneOffNotStarted(ctx, t, run, err)
-		if reran, escalated := c.fallBackOrEscalate(ctx, t, run, run.MachineID, run.Error, !models.LocalNodeRefused(err)); !reran && !escalated {
+		canFallBack := !models.LocalNodeRefused(err) &&
+			!errors.Is(err, models.ErrScheduledLauncherUnsupported) &&
+			!isAccountRestrictedPreDispatchError(err, run.Error)
+		if reran, escalated := c.fallBackOrEscalate(ctx, t, run, run.MachineID, run.Error, canFallBack); !reran && !escalated {
 			c.relayConclusion(ctx, t, run, run.MachineID, proto.Session{}, run.Error)
 		}
 	}
 	return proto.Session{}, err
 }
 
+func isAccountRestrictedPreDispatchError(err error, text string) bool {
+	if modelretry.AccountRestricted(text) {
+		return true
+	}
+	var re *rpc.Error
+	return errors.As(err, &re) && (re.Code == proto.TurnErrorAccountRestricted || modelretry.AccountRestricted(re.Message))
+}
+
 // Only structured parameter refusals stop the automatic retry. Provider configuration can change between
 // admission and request preparation, so provider/RPC/discovery errors retain their existing recovery path.
 func taskConfigurationRefusal(err error) bool {
+	if errors.Is(err, models.ErrScheduledLauncherUnsupported) {
+		return true
+	}
 	var message *i18n.Message
 	if !errors.As(err, &message) {
 		return false

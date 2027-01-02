@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -244,12 +243,14 @@ func TestLarkSyncSuiteA(t *testing.T) {
 	}
 	accA, accB := "feishu:t1:ou_a", "feishu:t1:ou_b"
 	keyA, keyB := "primary~acct_a", "syncb~acct_b"
+	site := strings.Split(suiteADocURL, "/")[2]
+	sites, _ := json.Marshal(map[string][]string{keyA: {site}, keyB: {site}})
+	t.Setenv("PERSONA_LARKSYNC_SITES", string(sites))
 	authAt := now()
 	expAt := authAt.Add(30 * 24 * time.Hour)
 
 	if err := store.PutSetting(ctx, larksyncwire.SettingBots, []map[string]any{{
-		"bot_id":     "syncb",
-		"label":      "Sync B",
+		"bot_id": "syncb", "label": "Sync B",
 		"app_id":     "cli_syncb",
 		"secret_enc": seal("syncb-secret"),
 		"domain":     open.srv.URL,
@@ -272,16 +273,14 @@ func TestLarkSyncSuiteA(t *testing.T) {
 			"tier": larksyncwire.TierFull, "enabled": true,
 			"access_token_enc": seal("tok-a"), "refresh_token_enc": seal("ref-a"),
 			"token_expires_at": expAt, "authorized_at": authAt,
-			"granted_scopes": larksyncwire.ScopesFor(larksyncwire.TierFull),
-			"health":         larksyncwire.HealthOK,
+			"granted_scopes": larksyncwire.ScopesFor(larksyncwire.TierFull), "health": larksyncwire.HealthOK,
 		},
 		{
 			"key": keyB, "bot_id": "syncb", "account_id": accB,
 			"tier": larksyncwire.TierFull, "enabled": true,
 			"access_token_enc": seal("tok-b"), "refresh_token_enc": seal("ref-b"),
 			"token_expires_at": expAt, "authorized_at": authAt,
-			"granted_scopes": larksyncwire.ScopesFor(larksyncwire.TierFull),
-			"health":         larksyncwire.HealthOK,
+			"granted_scopes": larksyncwire.ScopesFor(larksyncwire.TierFull), "health": larksyncwire.HealthOK,
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -390,7 +389,7 @@ func TestLarkSyncSuiteA(t *testing.T) {
 		defer store.lmu.Unlock()
 		n := 0
 		for _, o := range store.outbox {
-			if o.Kind == db.LarkSyncDoc {
+			if o.Kind == larksyncwire.OutboxDoc {
 				n++
 			}
 		}

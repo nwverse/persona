@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -224,8 +226,8 @@ func TestDayRecapAskTodosAndPush(t *testing.T) {
 	// Confirming: a todo_day_ to-do once, however often; its notes name the day and when it was said there.
 	todos := path + "/minutes/todos"
 	var out struct {
-		Todos []Todo      `json:"todos"`
-		Recap kb.DayRecap `json:"recap"`
+		Todos []todobook.Todo `json:"todos"`
+		Recap kb.DayRecap     `json:"recap"`
 	}
 	conf := func(version int, actions ...string) {
 		t.Helper()
@@ -428,7 +430,7 @@ func TestEveningFactsDayReadOnlyInTheOwnersZone(t *testing.T) {
 		owner = hours - 12
 	}
 	loc := etcZone(t, owner)
-	setSettings(t, d.s, func(v *Settings) { v.Timezone = loc.String() })
+	setSettings(t, d.s, func(v *Settings) { v.Zone = timezone.Named(loc.String()) })
 	y := time.Now().In(loc).AddDate(0, 0, -1)
 	start := time.Date(y.Year(), y.Month(), y.Day(), 8, 0, 0, 0, loc)
 	end, now := start.Add(time.Hour), start.Add(5*time.Hour)

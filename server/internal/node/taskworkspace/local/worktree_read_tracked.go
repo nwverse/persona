@@ -33,17 +33,17 @@ func (n *Service) WorktreeReadTracked(ctx context.Context, p proto.WorktreeReadT
 	if len(p.Paths) > worktreeReadMaxFiles {
 		return proto.WorktreeReadTrackedResult{}, fmt.Errorf("too many context files: max %d", worktreeReadMaxFiles)
 	}
-	id, err := n.host.GitIdentity(ctx, p.Cwd)
+	id, err := n.paths.GitIdentity(ctx, p.Cwd)
 	if err != nil {
 		return proto.WorktreeReadTrackedResult{}, fmt.Errorf("worktree required: %w", err)
 	}
 	if !id.IsRepo || id.Root == "" {
 		return proto.WorktreeReadTrackedResult{}, errors.New("worktree required: cwd is not a git worktree")
 	}
-	if err := n.host.OffLimits(id.Root); err != nil {
+	if err := n.paths.OffLimits(id.Root); err != nil {
 		return proto.WorktreeReadTrackedResult{}, err
 	}
-	if err := n.host.OffLimitsResolved(id.Root); err != nil {
+	if err := n.paths.OffLimitsResolved(id.Root); err != nil {
 		return proto.WorktreeReadTrackedResult{}, err
 	}
 
@@ -89,14 +89,14 @@ func (n *Service) WorktreeReadTracked(ctx context.Context, p proto.WorktreeReadT
 	totalRead := 0
 	for _, rel := range cleanPaths {
 		osRel := filepath.FromSlash(rel)
-		if err := n.host.GuardRepoPath(id.Root, osRel); err != nil {
+		if err := n.paths.GuardRepoPath(id.Root, osRel); err != nil {
 			return proto.WorktreeReadTrackedResult{}, fmt.Errorf("path refused (%s): %w", rel, err)
 		}
 		absCandidate := filepath.Join(id.Root, osRel)
-		if err := n.host.OffLimits(absCandidate); err != nil {
+		if err := n.paths.OffLimits(absCandidate); err != nil {
 			return proto.WorktreeReadTrackedResult{}, fmt.Errorf("path refused (%s): %w", rel, err)
 		}
-		if err := n.host.OffLimitsResolved(absCandidate); err != nil {
+		if err := n.paths.OffLimitsResolved(absCandidate); err != nil {
 			return proto.WorktreeReadTrackedResult{}, fmt.Errorf("path refused (%s): %w", rel, err)
 		}
 		leafInfo, err := verifyNoSymlinkSegments(root, rel)

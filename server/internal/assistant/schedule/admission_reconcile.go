@@ -48,7 +48,7 @@ func (c *Component) reconcileAdmission(ctx context.Context, attempt *uncertainAd
 	for _, r := range skipped {
 		c.RecordRun(r)
 	}
-	c.host.SnapshotOld()
+	c.snapshotOld()
 	c.BroadcastSchedule()
 	c.resumePendingDispatches(ctx, ready)
 }
@@ -56,7 +56,7 @@ func (c *Component) reconcileAdmission(ctx context.Context, attempt *uncertainAd
 // Startup owns watch and claim recovery. During normal operation even a very
 // old claim may still be active, so only consider overdue unclaimed work.
 func (c *Component) sweepPendingDispatches(ctx context.Context) {
-	if !c.delayedRestoredDone.Load() || ctx.Err() != nil || c.host.IsStopping() ||
+	if !c.delayedRestoredDone.Load() || ctx.Err() != nil || c.isStopping() ||
 		schedulesPaused(ctx, c.host) || c.host.Hello(ctx).Assistant.Standby {
 		return
 	}
@@ -69,7 +69,7 @@ func (c *Component) sweepPendingDispatches(ctx context.Context) {
 }
 
 func (c *Component) resumePendingDispatches(ctx context.Context, ready []DelayedWait) {
-	if len(ready) == 0 || ctx.Err() != nil || c.host.IsStopping() || schedulesPaused(ctx, c.host) || c.host.Hello(ctx).Assistant.Standby {
+	if len(ready) == 0 || ctx.Err() != nil || c.isStopping() || schedulesPaused(ctx, c.host) || c.host.Hello(ctx).Assistant.Standby {
 		return
 	}
 	for _, w := range ready {

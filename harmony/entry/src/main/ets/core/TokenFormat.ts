@@ -1,3 +1,5 @@
+import { projectedTokenCount } from './TokenFormatProjection.ts';
+
 /**
  * Unified token count formatting matching `spec/fixtures/token-count/cases.json` and iOS `TokenFormat.swift`:
  * K / M / B / T (`1e12`) with 3 significant digits, no trailing zeros, and unit rollover (`999_500 -> 1M`,
@@ -21,6 +23,10 @@ export class TokenFormat {
   ];
 
   static count(n: number): string {
+    return projectedTokenCount(n, TokenFormat.countTS);
+  }
+
+  private static countTS(n: number): string {
     if (!Number.isFinite(n)) return '0';
     const truncated = Math.trunc(n);
     const sign = truncated < 0 ? '-' : '';

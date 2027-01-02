@@ -111,7 +111,7 @@ func TestHubChangelogCachedSettingsAndPRsAreValidated(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	h.changelogRoutes(mux)
-	api := h.auth(mux)
+	api := h.requestAuth().Wrap(mux)
 	get := func() changelogwire.Response {
 		t.Helper()
 		return readChangelogResponse(t, changelogRequest(api, http.MethodGet, "/api/v1/hub/changelog?since="+previous+"&lang=en", h.cfg.Token, ""))
@@ -156,7 +156,7 @@ func TestHubChangelogPreferenceSurvivesPostgresReconnect(t *testing.T) {
 	mux := http.NewServeMux()
 	h.changelogRoutes(mux)
 	const path = "/api/v1/hub/changelog/settings"
-	if w := changelogRequest(h.auth(mux), http.MethodPut, path, h.cfg.Token, `{"auto_popup_enabled":false}`); w.Code != http.StatusOK {
+	if w := changelogRequest(h.requestAuth().Wrap(mux), http.MethodPut, path, h.cfg.Token, `{"auto_popup_enabled":false}`); w.Code != http.StatusOK {
 		t.Fatalf("persist preference = %d %s", w.Code, w.Body)
 	}
 	store.Close()
@@ -236,9 +236,7 @@ func TestChangelogCacheLogsFailuresAndRetriesAfterCooldown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := update.ChangelogSummaryPath(t.TempDir(), "old", "new", i18n.En)
 			if tc.name == "save failure" {
-				if err := os.MkdirAll(path+".new", 0o700); err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, os.MkdirAll(path, 0o700)) // a cache file cannot replace a directory
 			}
 			synctest.Test(t, func(t *testing.T) {
 				var logs strings.Builder
@@ -286,13 +284,12 @@ func TestChangelogCacheLogsFailuresAndRetriesAfterCooldown(t *testing.T) {
 				if draft, pending := lookup(path, 8, true, summarize); len(draft.Highlights) != 0 || pending {
 					t.Fatalf("fallback result = %+v pending=%t", draft, pending)
 				}
-				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("failure was cached: %v", err)
-				}
+				info, err := os.Stat(path)
 				if tc.name == "save failure" {
-					if err := os.Remove(path + ".new"); err != nil {
-						t.Fatal(err)
-					}
+					requireThat(t, err == nil && info.IsDir(), "cache directory was replaced: %v, %v", info, err)
+					requireNoError(t, os.Remove(path))
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failure was cached: %v", err)
 				}
 				<-time.After(time.Nanosecond)
 				if _, pending := lookup(path, 8, true, summarize); !pending {

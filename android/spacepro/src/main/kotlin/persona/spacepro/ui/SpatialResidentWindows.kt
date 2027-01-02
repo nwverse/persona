@@ -38,6 +38,7 @@ import persona.spacepro.R
 import persona.spacepro.state.MicroAnchorProjection
 import persona.spacepro.state.MicroAnchorState
 import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.SpatialResidentAssistantCoordinator
 import persona.spacepro.state.SpatialUiState
 
 private fun SpatialUiState.toMicroAnchorState(): MicroAnchorState = MicroAnchorProjection.from(
@@ -87,8 +88,10 @@ internal fun MicroAnchorWindow(controller: SpatialAppController) {
 
 /** The one resident card. It reports itself as shown only after its content was really drawn. */
 @Composable
-internal fun PopupCardWindow(controller: SpatialAppController) {
-    val resident = controller.residentAssistant
+internal fun PopupCardWindow(controller: SpatialAppController) = PopupCardWindow(controller.residentAssistant)
+
+@Composable
+internal fun PopupCardWindow(resident: SpatialResidentAssistantCoordinator) {
     val state by resident.state.collectAsState()
     val card = state.router.activeCard ?: return
     val item = card.item

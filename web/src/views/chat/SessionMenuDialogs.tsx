@@ -33,6 +33,7 @@ import { cleanupReady, KEEP, runCleanup, useAgentWorktree, WorktreeCleanup, type
  *  the trimmed title when a tab id exists but its label is blank (review finding 2). */
 export function renameInitialName(session: Session, preferTab: boolean): string {
   if (session.assistant) return session.title ?? "";
+  if (session.bot?.untitled) return ""; // nobody has named it: there is no name to edit
   const hasTab = sessionHasRenameTab(session);
   const hasTitle = sessionHasRenameTitle(session);
   const tabName = herdrTabName(session);
@@ -409,7 +410,7 @@ export function SnoozeSessionDialog({ session, open, onClose }: { session: Sessi
             className="rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-none focus:inset-ring-1 focus:inset-ring-accent"
           />
         )}
-        {error && <p className="text-xs text-danger">{error}</p>}
+        {error && <p className="text-xs text-red">{error}</p>}
       </form>
     </Dialog>
   );

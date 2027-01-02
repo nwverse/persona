@@ -2,13 +2,14 @@ package node
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,43 +17,12 @@ import (
 // agentexec/codex/codexmodel (node-free). This file keeps the node refusal
 // payload for invalid config and the Node/process launcher/CLI probes.
 
-// validateCodexConfigModel fails fast when <home>/config.toml sets a non-empty `model` that is not a valid slug.
-func validateCodexConfigModel(home string) error {
-	raw := codexmodel.ReadConfigRawModel(home)
-	if raw == "" || proto.ValidModelID(raw) {
-		return nil
-	}
-	data := map[string]any{"model": raw}
-	sug := codexmodel.SuggestSlug(home, raw)
-	var msg string
-	if sug != "" {
-		data["suggestion"] = sug
-		msg = fmt.Sprintf("Codex config.toml sets invalid model %q (use slug %q instead). Fix it in Settings › Codex Settings or pick an explicit model.", raw, sug)
-	} else {
-		msg = fmt.Sprintf("Codex config.toml sets invalid model %q. Fix it in Settings › Codex Settings or pick an explicit model.", raw)
-	}
-	return refusal(proto.CodeCodexInvalidConfigModel, msg, data)
-}
-
-// readCodexHomeModelEfforts reads effort metadata (including hidden models) from <home>/models_cache.json.
-func readCodexHomeModelEfforts(home string) (map[string]codexModelEfforts, bool) {
-	leaf, ok := codexmodel.ReadHomeModelEfforts(home)
-	if !ok {
-		return nil, false
-	}
-	out := make(map[string]codexModelEfforts, len(leaf))
-	for k, v := range leaf {
-		out[k] = codexModelEfforts{levels: v.Levels, def: v.Def, tiers: v.Tiers}
-	}
-	return out, len(out) > 0
-}
-
 func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.LauncherModels, error) {
 	home := n.codexHome()
 	_, model, effort, stamp := modelswitch.CodexCatalogConfig(nil, []string{"CODEX_HOME=" + home}, n.home)
-	key := n.home + "\x00" + codexAppLauncher + "\x00codex\x00" + home + "\x00" + stamp
-	res, err := readLauncherModelsCache(key, refresh, nil, func() (proto.LauncherModels, error) {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launcherModelsTimeout)
+	key := n.home + "\x00" + codexdesktop.Launcher + "\x00codex\x00" + home + "\x00" + stamp
+	res, err := launchers.ReadModels(key, refresh, nil, func() (proto.LauncherModels, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launchers.ModelsTimeout)
 		defer cancel()
 		var models []proto.AgentModel
 		if cli, err := codexAppCLI(); err == nil && cli != "" {
@@ -77,7 +47,7 @@ func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.
 		}
 		res.LocalDefault = codexmodel.LocalDefault(home, res.Models)
 	}
-	if !codexDesktopBusAvailable(home) {
+	if !codexdesktop.CodexDesktopBusAvailable(home) {
 		res.Locked = codexAppModelLocked
 	}
 	return res, nil

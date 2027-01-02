@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -331,14 +332,14 @@ func (s *Service) sendsSettle(ctx context.Context, key [2]string, id string, don
 	s.tasks.mu.Unlock()
 	s.saveSendsOut(ctx)
 	if followed && (ended || look) {
-		s.tasks.turns.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.taskTurnSettled(ctx, mid, sid) })
+		s.tasks.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.taskTurnSettled(ctx, mid, sid) })
 	}
 }
 
 // sendsOpened: closed task t, accepted, was opened again by a turn of its agent mid/sid that started while a send of
 // more for it still counted (closedTurnReopens, taskWorking), under s.tasks.completionMu. Those sends are done with,
 // and so is a turn held for them before (that turn is over, or this is it, followed from here).
-func (s *Service) sendsOpened(ctx context.Context, t Todo, mid, sid string) {
+func (s *Service) sendsOpened(ctx context.Context, t todobook.Todo, mid, sid string) {
 	key := [2]string{mid, sid}
 	s.tasks.mu.Lock()
 	o := s.tasks.sendsOut[key]
@@ -558,11 +559,11 @@ func (s *Service) saveSendsOut(ctx context.Context) error {
 	})
 	wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := s.tasks.turns.judging.Write(wctx, func(ctx context.Context) error { return st.PutSetting(ctx, sendsOutKey, list) }); err != nil {
+	if err := s.tasks.judging.Write(wctx, func(ctx context.Context) error { return st.PutSetting(ctx, sendsOutKey, list) }); err != nil {
 		s.logf("sends of more for accepted tasks: write: %v", err)
 		s.tasks.sendsDirty = true
 		if !s.tasks.sendsRetrying {
-			s.tasks.sendsRetrying = s.tasks.turns.judging.Go(s.runCtx(), "", s.retrySendsOut)
+			s.tasks.sendsRetrying = s.tasks.judging.Go(s.runCtx(), "", s.retrySendsOut)
 		}
 		return fmt.Errorf("write the sends: %w", err)
 	}

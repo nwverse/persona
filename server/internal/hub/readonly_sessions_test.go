@@ -396,8 +396,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	m := readOnlyFakeNode(t, time.Now().UTC())
 	m.hub = h
 	m.sessions = []proto.Session{{MachineID: "m1", SessionID: "s1", Title: "Public", Status: proto.StatusIdle, Cwd: "/work"}}
-	h.machines = []*Machine{m}
-	h.byID["m1"] = m
+	h.reg().SetRosterMachine("m1", m)
 	// Advertise a third-party extension prefix and a migratable prefix to verify h.auth blocks them before extensionAPIs.
 	h.keepExtReport("extmgr", &extwire.Report{
 		APIs: []extwire.APIPrefix{{Prefix: "acme-ext"}, {Prefix: "lark"}},
@@ -624,7 +623,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	if h.ownerExtension(roCtxReq) {
 		t.Fatal("roleReadOnly must never satisfy ownerExtension")
 	}
-	if !h.spacesHidden(roCtxReq) {
+	if !h.sessionAccess().HideSpaces(roCtxReq) {
 		t.Fatal("roleReadOnly must satisfy spacesHidden")
 	}
 }
@@ -644,8 +643,7 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 		{MachineID: "m1", SessionID: "s1", Title: "Public Chat", Status: proto.StatusIdle, Cwd: "/work/project"},
 		{MachineID: "m1", SessionID: "sh", Title: "Health Private Chat", Status: proto.StatusIdle, Cwd: "/home/me/.persona/health", Space: "health"},
 	}
-	h.machines = []*Machine{m}
-	h.byID["m1"] = m
+	h.reg().SetRosterMachine("m1", m)
 
 	replacePending(h, "", []proto.Interaction{
 		{ID: "ix_ok", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
@@ -1027,15 +1025,10 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 	// Issue a very short-lived (220ms) read-only session well inside the 30s token cache window.
 	ro := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"short-ttl","ttl":"220ms"}`)
 
-	// Warm the 30s h.devtok.cache via HTTP.
+	// Warm the 30s device-token cache via HTTP (its entry assertions live in
+	// httpauth TestDeviceCacheChecksExpiryOnHit).
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro.Token, "", "127.0.0.1:43000", nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("initial HTTP before expiry: %d %s", rec.Code, rec.Body.String())
-	}
-	h.devtok.mu.Lock()
-	_, cached := h.devtok.cache[hashToken(ro.Token)]
-	h.devtok.mu.Unlock()
-	if !cached {
-		t.Fatal("expected readonly token to populate 30s token cache")
 	}
 
 	// Connect a live WebSocket before expiry.
@@ -1086,15 +1079,10 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 		t.Fatal("trackRelayed context did not cancel at ExpiresAt")
 	}
 
-	// Immediately after expiry (still well within 30s cache TTL), HTTP must return 401 and evict the cache entry.
+	// Immediately after expiry (still well within 30s cache TTL), HTTP must return 401;
+	// the cache eviction itself is asserted in TestDeviceCacheChecksExpiryOnHit.
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro.Token, "", "127.0.0.1:43000", nil, nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("HTTP right after expiry within 30s cache window: got %d %s, want 401", rec.Code, rec.Body.String())
-	}
-	h.devtok.mu.Lock()
-	_, stillCached := h.devtok.cache[hashToken(ro.Token)]
-	h.devtok.mu.Unlock()
-	if stillCached {
-		t.Fatal("expired readonly token remained in h.devtok.cache")
 	}
 }
 
@@ -1375,7 +1363,7 @@ func TestReactionOwnerOriginAndReadOnlyVisibility(t *testing.T) {
 			}
 		}
 	}
-	if !userDeviceWrite(principal{Role: roleFull, ID: "phone", registeredDevice: true}) || !managerMessageTypes["assistant_message_reactions"] {
+	if !(principal{Role: roleFull, ID: "phone", registeredDevice: true}).facts().UserDeviceWrite() || !managerMessageTypes["assistant_message_reactions"] {
 		t.Fatal("reaction admission missing")
 	}
 }

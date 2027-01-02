@@ -37,7 +37,8 @@ func kernelManager(t *testing.T, store *db.DB, task Task) (*Component, *kernelTe
 	base.store = store
 	base.sendFn = func(busyCallRecord) error { return errors.New("reply lost after delivery") }
 	host := &kernelTestHost{busyScheduleHost: base}
-	component := NewWithFeatures(host, nil, nil, host.PushRoutine)
+	component := NewWithFeatures(host, nil, nil, host.PushRoutine, WithTestPorts())
+	component.validateTaskSelectionsFn = host.ValidateTaskSelections
 	if err := component.ScheduleReadable(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +192,8 @@ func TestKernelPostgresIndependentDueClaims(t *testing.T) {
 	}
 	component, host := kernelManager(t, store, task)
 	host.base.SetSessions(task.MachineID, sessions...)
-	host.models = models.New(kernelTaskModels{&busyModelsHost{store: host.base.MemStore()}, tasks})
+	km := kernelTaskModels{&busyModelsHost{store: host.base.MemStore()}, tasks}
+	host.models = models.New(km, models.WithSchedule(func() models.ScheduleCollaborator { return km }))
 	component.RunDue(t.Context(), time.Now())
 	component.sched.Inflight.Wait()
 	if host.sendCount() != len(tasks) {

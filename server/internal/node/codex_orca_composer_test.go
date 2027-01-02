@@ -12,8 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -38,7 +42,7 @@ func writeOrcaCodexRollout(t *testing.T, home, cwd string, lines ...string) stri
 func assertCodexLiveWritable(t *testing.T, n *Node, wantPane string) {
 	t.Helper()
 	// Use sessionList directly so asserting does not trigger another refreshHosts call.
-	m := byID(n.sessionList(context.Background(), false))
+	m := byID(n.listing().List(context.Background(), false))
 	row, ok := m[cxID]
 	if !ok {
 		t.Fatalf("codex session %s missing from sessionList: %+v", cxID, m)
@@ -115,7 +119,7 @@ func codexOrcaSnapshotFixture(t *testing.T, pid int) (*Node, *orcarttest.Fake, *
 	writeOrcaCodexRollout(t, home, orcaCwd, cxUserLine("hello"))
 	procs.set("tab1:leaf1", orca.NewProc(pid, "codex", "", time.Time{}, ""))
 	n.mu.Lock()
-	n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "orca:tab1:leaf1", cxID)
 	n.mu.Unlock()
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x",
 		orcarttest.Agent("tab1:leaf1", "codex", "done")))
@@ -288,9 +292,9 @@ func TestRefreshHostsSupersededSnapshotListsTheNewerOne(t *testing.T) {
 // Orca can return the paste as a separate draft (#2133) or inline above
 // the status row once Codex hides its shortcuts hint (#33588).
 func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
-	oldStep, oldPoll, oldConfirm := codexStep, codexPoll, codexConfirm
-	codexStep, codexPoll, codexConfirm = 5*time.Millisecond, 10*time.Millisecond, time.Second
-	t.Cleanup(func() { codexStep, codexPoll, codexConfirm = oldStep, oldPoll, oldConfirm })
+	oldStep, oldPoll, oldConfirm := codexdialog.Step, codexdialog.Poll, codexdialog.Confirm
+	codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = 5*time.Millisecond, 10*time.Millisecond, time.Second
+	t.Cleanup(func() { codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = oldStep, oldPoll, oldConfirm })
 
 	const active = "• Working (12s • esc to interrupt) · 1 background terminal running\n\n" +
 		"• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n›\n" +
@@ -322,7 +326,7 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 				orcarttest.Agent("tab1:leaf1", "codex", state)))
 			procs.set("tab1:leaf1", orca.NewProc(5153, "codex", "", time.Time{}, ""))
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrants(), "orca:tab1:leaf1", cxID)
+			n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "orca:tab1:leaf1", cxID)
 			n.mu.Unlock()
 			if err := n.refreshHosts(t.Context()); err != nil {
 				t.Fatal(err)
@@ -331,11 +335,11 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 			o.Reset()
 			o.SetBoxScreen("term_1", initial, tc.draft)
 			card := onlyCard(t, n)
-			if tc.queued && !card.ix.CanQueueAnswer {
+			if tc.queued && !card.Interaction.CanQueueAnswer {
 				t.Fatal("expected a queueable question")
 			}
 			answer := proto.Resolution{Answers: map[string]string{"Which color should the banner be?": "Blue"}}
-			msg, err := codexReplyText(&card, answer)
+			msg, err := codexdialog.ReplyText(&card, answer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -360,7 +364,7 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
-			err = n.codexAnswerAtDelivery(ctx, cxID, card.ix.ID, card.ix.CreatedAt, answer, tc.queued, tc.queued)
+			err = n.answerInteraction(ctx, cxID, card.Interaction.ID, card.Interaction.CreatedAt, answer, tc.queued, tc.queued)
 			w := orcaWritten(o)
 			switch {
 			case tc.draft != "":
@@ -368,14 +372,14 @@ func TestOrcaCodexAsyncQuestionActiveFooterAndPasteConfirmation(t *testing.T) {
 					t.Fatalf("expected draft refusal without writes, got %q, %v", w, err)
 				}
 			case tc.wrongAnswer:
-				if !maybeDelivered(err) || len(w) != 1 || w[0] != pasteStart+msg+pasteEnd {
+				if !sessionexec.MaybeDelivered(err) || len(w) != 1 || w[0] != pasteStart+msg+pasteEnd {
 					t.Fatalf("expected an unconfirmed paste without Enter, got %q, %v", w, err)
 				}
 			default:
 				if err != nil || len(w) != 2 || w[0] != pasteStart+msg+pasteEnd || w[1] != "\r" {
 					t.Fatalf("expected one paste and one Enter, got %q, %v", w, err)
 				}
-				if cards := n.codexCardsNow(ctx, cxID); len(cards) != 0 {
+				if cards := n.codexQuestions().Open(ctx, cxID); len(cards) != 0 {
 					t.Fatalf("question still open after answer: %+v", cards)
 				}
 			}

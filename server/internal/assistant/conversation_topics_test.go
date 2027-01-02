@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -108,8 +109,8 @@ func topicContextFixture(t *testing.T, locale string) (*Service, *fakeHub, *fake
 		Leaders:                       []string{"lead-chat"},
 		BackgroundSupervisor:          "bg-chat",
 		BackgroundSupervisorMachineID: "server",
-		ConversationTopicsContext:     new(true), // these tests cover the opt-in behaviour (#24589)
 	}
+	f.settings.Topics.Turn(topics.ContextKey, true) // these tests cover the opt-in behaviour (#24589)
 	f.setSessions("server",
 		proto.Session{MachineID: "server", SessionID: "main-chat", Assistant: true, Cwd: "/home/u/.persona/assistant"},
 		proto.Session{MachineID: "server", SessionID: "lead-chat", Assistant: true, Cwd: "/home/u/.persona/assistant"},
@@ -153,7 +154,8 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 
 	// 1. Store without conversationTopicContextStore emits nothing.
 	fPlain := newFakeHub().withMachine()
-	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat", ConversationTopicsContext: new(true)}
+	fPlain.settings = &Settings{MachineID: "server", Main: "main-chat"}
+	fPlain.settings.Topics.Turn(topics.ContextKey, true)
 	sPlain := newServiceOn(t, fPlain, &memStore{})
 	sPlain.live.cache.Publish(&prompts.Snapshot{Now: time.Now(), Zone: "UTC"}, nil, false, 0, time.Now())
 	if sec := sPlain.topics().Section(ctx, "server", "main-chat", ""); sec != "" {
@@ -179,7 +181,7 @@ func TestConversationTopicsContextEmptyAndDeletedZeroCost(t *testing.T) {
 	}
 }
 
-func TestConversationTopicsContextIsolationAndCleanRound(t *testing.T) {
+func TestConversationTopicsContextIsolation(t *testing.T) {
 	ctx := context.Background()
 	s, _, st := topicContextFixture(t, "English")
 	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
@@ -266,21 +268,6 @@ func TestConversationTopicsContextIsolationAndCleanRound(t *testing.T) {
 	if strings.Contains(bgCtx, "Background decoy") {
 		t.Fatalf("background supervisor must not inject topics:\n%s", bgCtx)
 	}
-
-	// 7. Granted cleanRound scheduled turn gets 0 topics even on a session that has a board.
-	s.schedule().SchedState().Mu.Lock()
-	if s.schedule().SchedState().Clean == nil {
-		s.schedule().SchedState().Clean = map[string]string{}
-	}
-	s.schedule().SchedState().Clean["main-chat"] = "sched-task-1"
-	s.schedule().SchedState().Mu.Unlock()
-	cleanCtx := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main-chat"}).Text
-	if strings.Contains(cleanCtx, "Main secret pending") || strings.Contains(cleanCtx, "Conversation topics") {
-		t.Fatalf("cleanRound must never inject conversation topics:\n%s", cleanCtx)
-	}
-	s.schedule().SchedState().Mu.Lock()
-	delete(s.schedule().SchedState().Clean, "main-chat")
-	s.schedule().SchedState().Mu.Unlock()
 
 	// 8. Direction firstAfterClear turn gets no topics.
 	clearCtx := context.WithValue(ctx, directionClearFirstTurnKey{}, true)
@@ -410,17 +397,14 @@ func TestConversationTopicsRecoveryOnlyNonMainSpaceAndIsolation(t *testing.T) {
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{
 		{MachineID: "server", SessionID: "health-worker", Space: SpaceHealth},
 	})
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos["todo-health"] = &Todo{
+	seedTodoMap(s, map[string]*todobook.Todo{"todo-health": &todobook.Todo{
 		ID:        "todo-health",
 		Title:     "Health routine",
 		Stage:     "develop",
 		UpdatedAt: now,
-		Agents:    []TodoAgent{{MachineID: "server", SessionID: "health-worker"}},
-	}
-	s.todos.activeBySession[[2]string{"server", "health-worker"}] = "todo-health"
-	s.todos.mu.Unlock()
+		Agents:    []todobook.TodoAgent{{MachineID: "server", SessionID: "health-worker"}},
+	}})
+	bookSetActiveSession(s, "server", "health-worker", "todo-health")
 
 	// Track with context=none must omit topics even on RecoveryOnly hooks.
 	s.trackReg.mu.Lock()
@@ -519,7 +503,12 @@ func TestConversationTopicsContextSettingGatesInjection(t *testing.T) {
 		value *bool
 	}{{"unset", nil}, {"false", new(false)}, {"true", new(true)}} {
 		t.Run(tc.name, func(t *testing.T) {
-			setSettings(t, s, func(v *Settings) { v.ConversationTopicsContext = tc.value })
+			setSettings(t, s, func(v *Settings) {
+				v.Topics = topics.TopicSettings{}
+				if tc.value != nil {
+					v.Topics.Turn(topics.ContextKey, *tc.value)
+				}
+			})
 			want := tc.value != nil && *tc.value
 			p := ContextParams{MachineID: "server", SessionID: "main-chat"}
 			text := s.Context(ctx, p).Text

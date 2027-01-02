@@ -5,7 +5,7 @@
 // (docs/server/architecture.md "The assistant root package"): it reaches the rest of the assistant only through its
 // Host, and the root reaches it only through its exported names. The boundary's side that reads and writes the Inbox's
 // book under its lock (an item's exclusion with its merged members, the quarantine, the check before a model reads an
-// item, and the owner style's inbox checks) stays in the root with the Inbox (inbox_visibility.go).
+// item, and the owner style's inbox checks) lives in inbox/assist/access; inbox_visibility.go adapts its Host.
 //
 //persona:layer application
 package inboxvisibility
@@ -32,9 +32,9 @@ type Host interface {
 	// ToolPreflight says whether the provider of tool name declares the boundary's own group-type preflight (the
 	// extension manager's InboxVisibilityPreflight); false when the manager cannot say (2 uses).
 	ToolPreflight(name string) bool
-	// ToolSource is the source an extension's tool reads, as the extension manager resolves it (its
-	// InboxVisibilitySource); false when the manager cannot resolve it (1 use).
-	ToolSource(name string) (source string, ok bool)
+	// ToolSource resolves the source a tool reads, whether that source keeps the hub's chat/thread argument
+	// boundary, and whether the manager resolves it (its InboxVisibilitySource).
+	ToolSource(name string) (source string, visibilityArgs bool, ok bool)
 }
 
 // Component is the visibility boundary on a Host. It holds no state of its own: the boundary is the Inbox's

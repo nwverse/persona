@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setPairedToken, setToken } from "./api";
 import { t } from "../i18n";
 import {
   answeredItems,
@@ -271,6 +272,18 @@ describe("negotiated feed windows", () => {
     await loadEarlierFeed(conversation, Date.parse(at("01")));
     await loadFeed(conversation);
     expect(queries).toEqual(["?paginate=1", "?cursor=legacy-cursor&snapshot=0", `?paginate=1&since=${encodeURIComponent(later.at)}`]);
+  });
+
+  it("keeps feed_tail available after an initial beforeAt read on an uninitialized conversation", async () => {
+    const conversation = "tail-before-at-init";
+    const replies = [
+      { items: [item(conversation, "older-verdict", "10")], next_cursor: "" },
+      { items: [item(conversation, "recent-tail", "30")], watermark: at("31"), older_cursor: "history" },
+    ];
+    const queries = setup(conversation, () => Response.json(replies.shift()));
+    await loadFeed(conversation, { beforeAt: at("05"), manager: manager.id });
+    await loadFeed(conversation);
+    expect(queries).toEqual([`?paginate=1&since=${encodeURIComponent(at("05"))}`, "?tail=200&plans=ref"]);
   });
 
   it("exposes the authoritative clear floor and notifies only when it advances", () => {
@@ -1182,4 +1195,157 @@ it("does not bump a message card revision when re-received with jsonb key order"
     disconnect();
     vi.unstubAllGlobals();
   }
+});
+
+describe("queued feed read bounds across sign-in changes", () => {
+  const defer = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+  const makeStorage = () => {
+    const data = new Map<string, string>();
+    return {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => { data.set(key, value); },
+      removeItem: (key: string) => { data.delete(key); },
+      clear: () => { data.clear(); },
+    };
+  };
+  const notice = (conversation: string, id: string, at: string): FeedItem => ({
+    id,
+    conversation,
+    at,
+    kind: "notice",
+    body: { text: id },
+  });
+
+  afterEach(() => {
+    resetRoster();
+    resetManagerChoice();
+    vi.unstubAllGlobals();
+  });
+
+  it("clears queued beforeAt bounds on sign-out and re-pair so the new sign-in does not inherit them", async () => {
+    const conversation = "queued-bound-reset";
+    const oldBound = "2026-12-10T08:00:00Z";
+    vi.stubGlobal("localStorage", makeStorage());
+    setPairedToken("first-sign-in");
+
+    const requests: { since: string | null; deferred: ReturnType<typeof defer<Response>> }[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://localhost");
+      const deferred = defer<Response>();
+      requests.push({ since: url.searchParams.get("since"), deferred });
+      return deferred.promise;
+    }));
+
+    const oldRead = loadFeed(conversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await loadFeed(conversation, { beforeAt: oldBound });
+
+    setToken("");
+    setPairedToken("second-sign-in");
+
+    const newRead = loadFeed(conversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1].since).toBeNull();
+
+    requests[1].deferred.resolve(Response.json({ items: [notice(conversation, "new-row", "2026-12-10T09:00:00Z")], next_cursor: "" }));
+    await newRead;
+    requests[0].deferred.resolve(Response.json({ items: [notice(conversation, "old-row", "2026-12-10T08:30:00Z")], next_cursor: "" }));
+    await oldRead;
+
+    expect(getFeedState().feeds[conversation]?.map((entry) => entry.id)).toEqual(["new-row"]);
+  });
+
+  it("lets only the current feed generation release its own queued beforeAt bound when reads overlap across re-pair", async () => {
+    const conversation = "queued-bound-overlap";
+    const newBound = "2026-12-10T08:05:00Z";
+    const newerAt = "2026-12-10T09:00:00Z";
+    vi.stubGlobal("localStorage", makeStorage());
+    setPairedToken("first-sign-in");
+
+    const requests: { since: string | null; deferred: ReturnType<typeof defer<Response>> }[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://localhost");
+      const deferred = defer<Response>();
+      requests.push({ since: url.searchParams.get("since"), deferred });
+      return deferred.promise;
+    }));
+
+    const oldRead = loadFeed(conversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    // Re-pair with the same token while the previous read is still pending.
+    setPairedToken("first-sign-in");
+
+    const newRead = loadFeed(conversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    await loadFeed(conversation, { beforeAt: newBound });
+
+    // The previous sign-in's request finishes before the new sign-in's first request settles.
+    requests[0].deferred.resolve(Response.json({ items: [notice(conversation, "old-row", "2026-12-10T07:00:00Z")], next_cursor: "" }));
+    await oldRead;
+
+    // Resolving the new sign-in's first request triggers the queued follow-up read, which must keep newBound.
+    requests[1].deferred.resolve(Response.json({ items: [notice(conversation, "new-latest", newerAt)], next_cursor: "" }));
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2].since).toBe(newBound);
+
+    requests[2].deferred.resolve(Response.json({ items: [notice(conversation, "new-backfill", "2026-12-10T08:10:00Z")], next_cursor: "" }));
+    await newRead;
+
+    expect(getFeedState().feeds[conversation]?.map((entry) => entry.id)).toEqual(["new-backfill", "new-latest"]);
+  });
+
+  it("keeps earliest beforeAt batching within one sign-in and leaves other conversations unaffected", async () => {
+    const conversation = "queued-bound-batch";
+    const otherConversation = "queued-bound-other";
+    const earliestBound = "2026-12-10T08:05:00Z";
+    const middleBound = "2026-12-10T08:15:00Z";
+    const laterBound = "2026-12-10T08:25:00Z";
+    const newestAt = "2026-12-10T09:00:00Z";
+    vi.stubGlobal("localStorage", makeStorage());
+    setPairedToken("single-sign-in");
+
+    const requests: { conversation: string; since: string | null; deferred: ReturnType<typeof defer<Response>> }[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://localhost");
+      const match = /\/conversations\/([^/]+)\/feed$/.exec(url.pathname);
+      const deferred = defer<Response>();
+      requests.push({ conversation: decodeURIComponent(match?.[1] ?? ""), since: url.searchParams.get("since"), deferred });
+      return deferred.promise;
+    }));
+
+    const first = loadFeed(conversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+
+    await loadFeed(conversation, { beforeAt: middleBound });
+    await loadFeed(conversation, { beforeAt: earliestBound });
+    await loadFeed(conversation, { beforeAt: laterBound });
+
+    const other = loadFeed(otherConversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[1]).toMatchObject({ conversation: otherConversation, since: null });
+    requests[1].deferred.resolve(Response.json({ items: [notice(otherConversation, "other-row", "2026-12-10T08:50:00Z")], next_cursor: "" }));
+    await other;
+
+    requests[0].deferred.resolve(Response.json({ items: [notice(conversation, "latest", newestAt)], next_cursor: "" }));
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2]).toMatchObject({ conversation, since: earliestBound });
+
+    requests[2].deferred.resolve(Response.json({ items: [notice(conversation, "earlier", "2026-12-10T08:10:00Z")], next_cursor: "" }));
+    await first;
+
+    // Once the batch settles, the current generation releases its queued bound for subsequent reads.
+    const next = loadFeed(conversation);
+    await vi.waitFor(() => expect(requests).toHaveLength(4));
+    expect(requests[3]).toMatchObject({ conversation, since: newestAt });
+    requests[3].deferred.resolve(Response.json({ items: [], next_cursor: "" }));
+    await next;
+
+    expect(getFeedState().feeds[conversation]?.map((entry) => entry.id)).toEqual(["earlier", "latest"]);
+    expect(getFeedState().feeds[otherConversation]?.map((entry) => entry.id)).toEqual(["other-row"]);
+  });
 });

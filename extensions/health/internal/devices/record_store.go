@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -20,7 +21,11 @@ import (
 // receipts and large raw-report chunks in exact-grant collections. The host
 // owns installation partitioning; all identity fields below still come from
 // the trusted caller binding and are persisted explicitly.
-type RecordStore struct{ hub *ext.Hub }
+type RecordStore struct {
+	hub       *ext.Hub
+	historyMu sync.Mutex
+	history   recordio.Timeline[WorkoutInterval]
+}
 
 // NewRecordStore constructs the production Devices store. Callers should only
 // use it after checking storage_records and the device collection grants.
@@ -42,6 +47,9 @@ const (
 	// the host's record metadata and base64 RPC expansion.
 	workoutRawChunkBytes = 48 << 10
 
+	// workoutRawMaxBytes is the largest split report the store reads back, so nothing may split a larger one.
+	workoutRawMaxBytes = 1 << 20
+
 	// tellOrderKey shares the tell collection but is never returned as an inbox
 	// row. Its compare-and-set allocates the stable oldest-first order.
 	tellOrderKey = "__tell_order__"
@@ -55,24 +63,24 @@ const (
 )
 
 type tellDTO struct {
-	ID             string       `json:"id"`
-	InstallationID string       `json:"installation_id"`
-	ClientID       string       `json:"client_id"`
-	DeviceID       string       `json:"device_id"`
-	Text           string       `json:"text"`
-	Source         CallerSource `json:"source"`
-	State          TellState    `json:"state"`
-	ReceivedAt     time.Time    `json:"received_at"`
-	DeliveredAt    time.Time    `json:"delivered_at,omitempty"`
-	ExecutedAt     time.Time    `json:"executed_at,omitempty"`
-	Attempts       int          `json:"attempts"`
-	LastAttemptAt  time.Time    `json:"last_attempt_at,omitempty,omitzero"`
-	LastFailure    string       `json:"last_failure,omitempty"`
-	DeliveryID     string       `json:"delivery_id,omitempty"`
-	ExecutionID    string       `json:"execution_id,omitempty"`
-	Order          int64        `json:"order"`
-	// ReconcileRequired blocks automatic delivery of an uncertain legacy send.
-	ReconcileRequired bool `json:"reconcile_required,omitempty"`
+	ID                string       `json:"id"`
+	InstallationID    string       `json:"installation_id"`
+	ClientID          string       `json:"client_id"`
+	DeviceID          string       `json:"device_id"`
+	Text              string       `json:"text"`
+	Source            CallerSource `json:"source"`
+	State             TellState    `json:"state"`
+	ReceivedAt        time.Time    `json:"received_at"`
+	DeliveredAt       time.Time    `json:"delivered_at,omitempty"`
+	ExecutedAt        time.Time    `json:"executed_at,omitempty"`
+	Attempts          int          `json:"attempts"`
+	LastAttemptAt     time.Time    `json:"last_attempt_at,omitempty,omitzero"`
+	LastFailure       string       `json:"last_failure,omitempty"`
+	DeliveryID        string       `json:"delivery_id,omitempty"`
+	ExecutionID       string       `json:"execution_id,omitempty"`
+	Order             int64        `json:"order"`
+	ReconcileRequired bool         `json:"reconcile_required,omitempty"`
+	HostReceipt       bool         `json:"host_receipt,omitempty"`
 }
 
 type tellClientDTO struct {
@@ -110,6 +118,7 @@ func tellToDTO(tell Tell, order int64) tellDTO {
 		ReceivedAt: tell.ReceivedAt, DeliveredAt: tell.DeliveredAt, ExecutedAt: tell.ExecutedAt,
 		Attempts: tell.Attempts, LastAttemptAt: tell.LastAttemptAt, LastFailure: tell.LastFailure,
 		DeliveryID: tell.DeliveryID, ExecutionID: tell.ExecutionID, Order: order, ReconcileRequired: tell.ReconcileRequired,
+		HostReceipt: tell.HostReceipt,
 	}
 }
 
@@ -119,7 +128,7 @@ func (d tellDTO) tell() Tell {
 		Text: d.Text, Source: d.Source, State: d.State, ReceivedAt: d.ReceivedAt,
 		DeliveredAt: d.DeliveredAt, ExecutedAt: d.ExecutedAt, Attempts: d.Attempts,
 		LastAttemptAt: d.LastAttemptAt, LastFailure: d.LastFailure, DeliveryID: d.DeliveryID,
-		ExecutionID: d.ExecutionID, ReconcileRequired: d.ReconcileRequired,
+		ExecutionID: d.ExecutionID, ReconcileRequired: d.ReconcileRequired, HostReceipt: d.HostReceipt,
 	}
 }
 
@@ -202,8 +211,8 @@ func (s *RecordStore) CreateTell(ctx context.Context, tell Tell) (Tell, bool, er
 		if existing, found, err := s.tellByClientKey(ctx, clientKey); err != nil {
 			return Tell{}, false, err
 		} else if found {
-			if existing.Text != tell.Text || existing.Source != tell.Source {
-				return Tell{}, false, ErrConflict
+			if err := checkTellReplay(existing, tell); err != nil {
+				return Tell{}, false, err
 			}
 			return existing, false, nil
 		}
@@ -221,8 +230,8 @@ func (s *RecordStore) CreateTell(ctx context.Context, tell Tell) (Tell, bool, er
 			if existing, found, readErr := s.tellByClientKey(ctx, clientKey); readErr != nil {
 				return Tell{}, false, readErr
 			} else if found {
-				if existing.Text != tell.Text || existing.Source != tell.Source {
-					return Tell{}, false, ErrConflict
+				if err := checkTellReplay(existing, tell); err != nil {
+					return Tell{}, false, err
 				}
 				return existing, false, nil
 			}
@@ -267,8 +276,8 @@ func (s *RecordStore) CreateTell(ctx context.Context, tell Tell) (Tell, bool, er
 			}
 			// A lost response may already have committed this exact tell.
 			if existing, found, readErr := s.tellByClientKey(ctx, clientKey); readErr == nil && found {
-				if existing.Text != tell.Text || existing.Source != tell.Source {
-					return Tell{}, false, ErrConflict
+				if err := checkTellReplay(existing, tell); err != nil {
+					return Tell{}, false, err
 				}
 				return existing, false, nil
 			}
@@ -282,8 +291,8 @@ func (s *RecordStore) CreateTell(ctx context.Context, tell Tell) (Tell, bool, er
 	if existing, found, readErr := s.tellByClientKey(ctx, clientKey); readErr != nil {
 		return Tell{}, false, readErr
 	} else if found {
-		if existing.Text != tell.Text || existing.Source != tell.Source {
-			return Tell{}, false, ErrConflict
+		if err := checkTellReplay(existing, tell); err != nil {
+			return Tell{}, false, err
 		}
 		return existing, false, nil
 	}
@@ -404,51 +413,51 @@ func (t Tell) LegacyFailed() (reason string, ok bool) {
 
 // updateTell performs one compare-and-set transition. mutate returns false
 // when the current row already represents the requested idempotent outcome.
-func (s *RecordStore) updateTell(ctx context.Context, id string, mutate func(*Tell) (bool, error)) (Tell, error) {
+func (s *RecordStore) updateTell(ctx context.Context, id string, mutate func(*Tell) (bool, error)) (Tell, bool, error) {
 	if err := s.available(); err != nil {
-		return Tell{}, err
+		return Tell{}, false, err
 	}
 	for attempt := 0; attempt < recordCreateAttempts; attempt++ {
 		record, found, err := recordio.Get(ctx, s.hub, recordCollectionTells, id)
 		if err != nil {
-			return Tell{}, err
+			return Tell{}, false, err
 		}
 		if !found || id == tellOrderKey {
-			return Tell{}, ErrNotFound
+			return Tell{}, false, ErrNotFound
 		}
 		var dto tellDTO
 		if err := json.Unmarshal(record.Data, &dto); err != nil {
-			return Tell{}, err
+			return Tell{}, false, err
 		}
 		tell := dto.tell()
 		changed, err := mutate(&tell)
 		if err != nil {
-			return Tell{}, err
+			return Tell{}, false, err
 		}
 		if !changed {
-			return tell, nil
+			return tell, false, nil
 		}
 		next := tellToDTO(tell, dto.Order)
 		data, err := json.Marshal(next)
 		if err != nil {
-			return Tell{}, err
+			return Tell{}, false, err
 		}
 		op, err := ext.RecordPut(recordCollectionTells, id, record.Seq, record.SortKey, data)
 		if err != nil {
-			return Tell{}, err
+			return Tell{}, false, err
 		}
 		if err := recordio.Commit(ctx, s.hub, []wire.RecordOperation{op}); err != nil {
 			if recordio.IsConflict(err) {
 				continue
 			}
-			return Tell{}, err
+			return Tell{}, false, err
 		}
-		return tell, nil
+		return tell, true, nil
 	}
-	return Tell{}, ErrConflict
+	return Tell{}, false, ErrConflict
 }
 
-func (s *RecordStore) MarkTellDelivered(ctx context.Context, id, deliveryID string, at time.Time) (Tell, error) {
+func (s *RecordStore) MarkTellDelivered(ctx context.Context, id, deliveryID string, at time.Time) (Tell, bool, error) {
 	return s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
 		switch tell.State {
 		case TellExecuted, TellDelivered:
@@ -458,6 +467,7 @@ func (s *RecordStore) MarkTellDelivered(ctx context.Context, id, deliveryID stri
 			tell.DeliveredAt = at
 			tell.DeliveryID = deliveryID
 			tell.LastFailure = ""
+			tell.ReconcileRequired = false
 			return true, nil
 		default:
 			return false, ErrInvalidTransition
@@ -465,7 +475,7 @@ func (s *RecordStore) MarkTellDelivered(ctx context.Context, id, deliveryID stri
 	})
 }
 
-func (s *RecordStore) MarkTellExecuted(ctx context.Context, id, executionID string, at time.Time) (Tell, error) {
+func (s *RecordStore) MarkTellExecuted(ctx context.Context, id, executionID string, at time.Time) (Tell, bool, error) {
 	return s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
 		switch tell.State {
 		case TellExecuted:
@@ -484,7 +494,7 @@ func (s *RecordStore) MarkTellExecuted(ctx context.Context, id, executionID stri
 }
 
 func (s *RecordStore) RecordTellAttempt(ctx context.Context, id, failure string, at time.Time) (Tell, error) {
-	return s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
+	tell, _, err := s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
 		if tell.State != TellReceived {
 			return false, nil
 		}
@@ -493,11 +503,28 @@ func (s *RecordStore) RecordTellAttempt(ctx context.Context, id, failure string,
 		tell.LastFailure = failure
 		return true, nil
 	})
+	return tell, err
+}
+
+// ReserveTellDelivery marks a received row in doubt on the revision it read.
+func (s *RecordStore) ReserveTellDelivery(ctx context.Context, id string) (Tell, bool, error) {
+	reserved := false
+	tell, _, err := s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
+		reserved = tell.reserve()
+		return reserved, nil
+	})
+	return tell, reserved && err == nil, err
+}
+
+// ReleaseTellDelivery frees a reserved row the host proved it never sent.
+func (s *RecordStore) ReleaseTellDelivery(ctx context.Context, id string) (Tell, error) {
+	tell, _, err := s.updateTell(ctx, id, func(tell *Tell) (bool, error) { return tell.release(), nil })
+	return tell, err
 }
 
 // MarkTellFailed terminally preserves an exhausted or expired received tell.
 func (s *RecordStore) MarkTellFailed(ctx context.Context, id, reason string, _ time.Time) (Tell, error) {
-	return s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
+	tell, _, err := s.updateTell(ctx, id, func(tell *Tell) (bool, error) {
 		switch tell.State {
 		case TellFailed:
 			return false, nil
@@ -509,6 +536,7 @@ func (s *RecordStore) MarkTellFailed(ctx context.Context, id, reason string, _ t
 			return false, ErrInvalidTransition
 		}
 	})
+	return tell, err
 }
 
 func (s *RecordStore) GetWorkoutReceipt(ctx context.Context, key string) (WorkoutReceipt, bool, error) {
@@ -519,14 +547,22 @@ func (s *RecordStore) GetWorkoutReceipt(ctx context.Context, key string) (Workou
 	if err != nil || !found {
 		return WorkoutReceipt{}, false, err
 	}
-	var dto workoutReceiptDTO
+	receipt, err := s.decodeReceipt(ctx, record)
+	return receipt, err == nil, err
+}
+
+func (s *RecordStore) decodeReceipt(ctx context.Context, record recordio.Record) (WorkoutReceipt, error) {
+	var dto legacyWorkoutReceiptDTO
 	if err := json.Unmarshal(record.Data, &dto); err != nil {
-		return WorkoutReceipt{}, false, err
+		return WorkoutReceipt{}, err
 	}
-	if err := s.hydrateWorkoutRaw(ctx, &dto); err != nil {
-		return WorkoutReceipt{}, false, err
+	if err := s.hydrateWorkoutRaw(ctx, &dto.workoutReceiptDTO); err != nil {
+		return WorkoutReceipt{}, err
 	}
-	return workoutReceiptFromDTO(dto), true, nil
+	if len(dto.CompatRaw) == 0 {
+		dto.CompatRaw = dto.LegacyReport
+	}
+	return workoutReceiptFromDTO(dto.workoutReceiptDTO), nil
 }
 
 func (s *RecordStore) SaveWorkoutReceipt(ctx context.Context, receipt WorkoutReceipt) (WorkoutReceipt, bool, error) {
@@ -565,16 +601,7 @@ func (s *RecordStore) SaveWorkoutReceipt(ctx context.Context, receipt WorkoutRec
 func (s *RecordStore) workoutReceiptOperations(ctx context.Context, dto *workoutReceiptDTO) ([]wire.RecordOperation, error) {
 	var chunkOps []wire.RecordOperation
 	if len(dto.CompatRaw) > workoutRawChunkBytes {
-		raw := dto.CompatRaw
-		digest := sha256.Sum256(raw)
-		parts := &workoutRawParts{Digest: hex.EncodeToString(digest[:]), Size: len(raw)}
-		chunks := make(map[string][]byte)
-		for start, index := 0, 0; start < len(raw); start, index = start+workoutRawChunkBytes, index+1 {
-			end := min(start+workoutRawChunkBytes, len(raw))
-			key := workoutRawPartKey(parts.Digest, index)
-			parts.PartKeys = append(parts.PartKeys, key)
-			chunks[key] = raw[start:end]
-		}
+		parts, chunks := splitWorkoutRaw(dto.CompatRaw)
 		dto.CompatRaw = nil
 		dto.RawParts = parts
 
@@ -611,6 +638,19 @@ func (s *RecordStore) workoutReceiptOperations(ctx context.Context, dto *workout
 	return append([]wire.RecordOperation{receiptOp}, chunkOps...), nil
 }
 
+// splitWorkoutRaw cuts a report into content-addressed parts, which hydrateWorkoutRaw puts together and checks.
+func splitWorkoutRaw(raw []byte) (*workoutRawParts, map[string][]byte) {
+	digest := sha256.Sum256(raw)
+	parts := &workoutRawParts{Digest: hex.EncodeToString(digest[:]), Size: len(raw)}
+	chunks := make(map[string][]byte)
+	for start, index := 0, 0; start < len(raw); start, index = start+workoutRawChunkBytes, index+1 {
+		key := workoutRawPartKey(parts.Digest, index)
+		parts.PartKeys = append(parts.PartKeys, key)
+		chunks[key] = raw[start:min(start+workoutRawChunkBytes, len(raw))]
+	}
+	return parts, chunks
+}
+
 func workoutRawPartKey(digest string, index int) string {
 	return "raw_" + digest + "_" + strconv.Itoa(index)
 }
@@ -621,7 +661,7 @@ func (s *RecordStore) hydrateWorkoutRaw(ctx context.Context, dto *workoutReceipt
 		return nil
 	}
 	expectedParts := (parts.Size + workoutRawChunkBytes - 1) / workoutRawChunkBytes
-	if parts.Size <= 0 || parts.Size > 1<<20 || len(parts.PartKeys) != expectedParts {
+	if parts.Size <= 0 || parts.Size > workoutRawMaxBytes || len(parts.PartKeys) != expectedParts {
 		return ext.ErrRecordInvalid
 	}
 	records, err := recordio.GetMany(ctx, s.hub, recordCollectionWorkoutParts, parts.PartKeys)
@@ -693,4 +733,50 @@ func workoutReceiptFromDTO(dto workoutReceiptDTO) WorkoutReceipt {
 		TrainingDay: dto.TrainingDay, AcceptedAt: dto.AcceptedAt,
 		CompatRaw: dto.CompatRaw,
 	}
+}
+
+// ReceiptWindow is for matching retained reports. Unlike the inbox it needs
+// neither a total nor reverse order. Read just one host page and resume
+// after its last sequence, even when record sizes shorten the page.
+func (w *Workouts) ReceiptWindow(ctx context.Context, cursor string) (WorkoutReceiptPage, error) {
+	const limit = 32
+	s, ok := w.store.(*RecordStore)
+	if !ok {
+		return w.List(ctx, WorkoutReceiptQuery{Cursor: cursor, Limit: limit})
+	}
+	if err := s.available(); err != nil {
+		return WorkoutReceiptPage{}, err
+	}
+	after := 0
+	if cursor != "" {
+		n, err := decodeCursor(cursor)
+		if err != nil || n <= 0 {
+			return WorkoutReceiptPage{}, ErrInvalidQuery
+		}
+		after = n
+	}
+	page, err := s.hub.RecordsScan(ctx, wire.RecordsScanParams{Collection: recordCollectionWorkouts, Order: "seq_asc", AfterSeq: strconv.Itoa(after), Limit: limit})
+	if err != nil {
+		return WorkoutReceiptPage{}, err
+	}
+	out := WorkoutReceiptPage{HasMore: page.HasMore}
+	for _, raw := range page.Records {
+		record, err := recordio.DecodeRecord(raw)
+		if err != nil || record.Seq <= int64(after) {
+			return WorkoutReceiptPage{}, ext.ErrRecordInvalid
+		}
+		var dto workoutReceiptDTO
+		if err := json.Unmarshal(record.Data, &dto); err != nil {
+			return WorkoutReceiptPage{}, err
+		}
+		out.Items = append(out.Items, workoutReceiptFromDTO(dto))
+		after = int(record.Seq)
+	}
+	if out.HasMore {
+		if len(out.Items) == 0 {
+			return WorkoutReceiptPage{}, ext.ErrRecordInvalid
+		}
+		out.NextCursor = encodeCursor(after)
+	}
+	return out, nil
 }

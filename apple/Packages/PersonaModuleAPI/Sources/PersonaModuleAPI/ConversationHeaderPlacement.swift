@@ -12,6 +12,9 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
     case terminal = "core/conversation.terminal"
     case find = "core/conversation.find"
     case contextDetails = "core/conversation.context-details"
+    case runHistory = "core/conversation.run-history"
+    /// The chats of the bot whose chat this is, on a server that lists them (#50237).
+    case botChats = "core/conversation.bot-chats"
 
     public static let region = UIPlacementRegion(
         id: UIPlacementRegionID("core/conversation.header"),
@@ -20,7 +23,12 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
 
     public var id: UIPlacementID { UIPlacementID(rawValue) }
 
-    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+    public func shows(in projection: UIPlacementProjection?) -> Bool {
+        if self == .runHistory { return projection?.visibility(of: id) == .more }
+        // Opt-in: a layout that does not name it, an older server's too, does not show it.
+        if self == .botChats { return (projection?.visibility(of: id) ?? .hidden) != .hidden }
+        return projection?.visibility(of: id) != .hidden
+    }
 
     public static func actions(on scope: AppleUIPlacementScope) -> [Self] {
         allCases.filter { $0.isHosted(on: scope) }
@@ -33,11 +41,11 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
         // Find in Chat and Context Details are hosted on iPhone Duo's regular window as well
         // as iPad; the settings list hides them on a compact window (#45619 follow-up).
         switch scope {
-        case .iPhone:
-            self == .overview || self == .files || self == .newChat || self == .share
+        case .iPhone: true
+        case .iPad:
+            self == .overview || self == .files || self == .share
                 || self == .knowledge || self == .rename || self == .terminal
-                || self == .find || self == .contextDetails
-        case .iPad: self != .newChat
+                || self == .find || self == .contextDetails || self == .botChats
         case .mac: self == .terminal
         }
     }
@@ -68,7 +76,7 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
         case .overview, .newChat: return .pinned
         case .terminal: return scope == .mac ? .pinned : .more
         case .files, .share, .knowledge, .rename: return .more
-        case .find, .contextDetails: return .hidden
+        case .find, .contextDetails, .runHistory, .botChats: return .hidden
         }
     }
 }

@@ -4263,6 +4263,32 @@ func TestExternalEnforcedReadonlyPlainSameIDAsReadonlyPending(t *testing.T) {
 	}
 }
 
+// A read-only session stays the runtime's that holds it to that, also while that one is away: another runtime that
+// answers a read-only start of its own with the session's id does not get it.
+func TestExternalEnforcedReadonlyReplyNamesAnotherRuntimesSession(t *testing.T) {
+	h := newVisitorNodeHarness(t, "", nil)
+	const sid = "ro-bound-elsewhere"
+	holder := connectRORuntime(t, h, "ro-holder", "reviewbot", "reviewbot", roCaps(true, true, true, true, false))
+	if _, raw, err := roStart(t, h, "reviewbot", sid, nil); err != nil {
+		t.Fatalf("read-only start: %v raw=%s", err, raw)
+	}
+	bound := string(h.state(sid))
+	_ = holder.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}})
+	holder.barrierCall("mcp.tools", map[string]any{"session_id": sid}) // the empty list is taken by now
+	other := connectRORuntime(t, h, "ro-other", "otherbot", "otherbot", roCaps(true, true, true, true, false))
+	other.setStartReturnID(sid)
+	_, raw, err := roStart(t, h, "otherbot", "ro-asked", nil)
+	assertROCode(t, err, raw, "runtime_away")
+	if got := string(h.state(sid)); got != bound {
+		t.Fatalf("the session's record changed:\n%s\nwas\n%s", got, bound)
+	}
+	sends := other.callCount("session.send")
+	_, _ = roSend(t, h, sid, "after-the-wrong-reply")
+	if got := other.callCount("session.send"); got != sends {
+		t.Fatal("the other runtime was sent a message of the session")
+	}
+}
+
 func TestExternalEnforcedReadonlyWrongReturnID(t *testing.T) {
 	for _, explicit := range []bool{true, false} {
 		name := "explicit expected id"

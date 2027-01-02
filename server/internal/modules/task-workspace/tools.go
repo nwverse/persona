@@ -8,8 +8,9 @@ import (
 )
 
 type directionToolArgs struct {
-	ID    modapi.WorkspaceDirectionID `json:"id"`
-	Notes *string                     `json:"notes"`
+	ID      modapi.WorkspaceDirectionID `json:"id"`
+	Notes   *string                     `json:"notes"`
+	Project *string                     `json:"project"`
 }
 
 type profileToolArgs struct {
@@ -19,6 +20,13 @@ type profileToolArgs struct {
 func workspaceTools(config modapi.WorkspaceConfigPort, prompts modapi.PromptPort) []modapi.MCPTool {
 	return []modapi.MCPTool{
 		workspaceTool(prompts, "workspace_directions", func(ctx context.Context, call modapi.ToolCall, tool string, in directionToolArgs) (modapi.ToolResult, error) {
+			if in.Project != nil {
+				proposer, ok := config.(modapi.WorkspaceDirectionProjectProposer)
+				if !ok || in.ID == "" || in.Notes != nil {
+					return modapi.ToolResult{}, modapi.ErrWorkspaceConfigInvalid
+				}
+				return toolConfigText(proposer.ProposeDirectionProject(ctx, call, tool, in.ID, *in.Project))
+			}
 			if in.Notes != nil {
 				if in.ID == "" {
 					return modapi.ToolResult{}, modapi.ErrWorkspaceConfigInvalid

@@ -15,12 +15,14 @@ import { composerActionsPlacementBinding } from "../views/chat/composer-actions-
 import { composerDraftPlacementBinding } from "../views/chat/composer-draft-placements";
 import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
 import { checkpointForkPlacementBinding } from "../views/chat/checkpoint-fork-placements";
+import { queueWaitPlacementBinding } from "../views/chat/queue-wait-placements";
 import { rewindPlacementBinding } from "../views/chat/rewind-placements";
 import { compactWindowPlacementBinding } from "../views/chat/compact-window-placements";
 import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
 import { navRailBucketPlacementBinding } from "../views/chat/nav-rail-bucket-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding, messageMorePlacementBinding } from "../views/chat/message-footer-placements";
+import { linkRoutingPlacementBinding } from "../views/link/link-routing-placements";
 import { messageProcessBlocksPlacementBinding } from "../views/chat/message-process-blocks-placements";
 import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
 import { conversationTaskTrayPlacementBinding } from "../views/assistant/conversation-task-tray-placements";
@@ -33,6 +35,7 @@ import { devicesActionsPlacementBinding } from "../views/machines/devices-action
 import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
 import { meetingAutoJoinPlacementBinding } from "../views/settings/integrations/meeting-auto-join-placements";
 import { overviewHeaderPlacementBinding } from "../views/overview-header-placements";
+import { assistantMigrationPlacementBinding } from "../views/settings-v2/assistant-migration-placements";
 import { pagePinPlacementBinding } from "../views/page-pin-placements";
 import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
 import { fileBrowserToolbarPlacementBinding } from "../views/session/files/file-browser-toolbar-placements";
@@ -113,6 +116,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/conversation.chrome:web/src/views/shell/chat/ChatView.tsx": conversationChromePlacementBinding,
   "core/conversation.nav-rail-bucket:web/src/views/chat/NavRail.tsx": navRailBucketPlacementBinding,
   "core/conversation.checkpoint-fork:web/src/views/chat/CheckpointForkBar.tsx": checkpointForkPlacementBinding,
+  "core/conversation.queue-wait:web/src/views/chat/QueueBackgroundWait.tsx": queueWaitPlacementBinding,
   "core/conversation.rewind:web/src/views/chat/RewindHere.tsx": rewindPlacementBinding,
   "core/conversation.compact-window:web/src/views/chat/SessionInsightsPopover.tsx": compactWindowPlacementBinding,
   "core/conversation.header:web/src/views/shell/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
@@ -120,6 +124,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/devices.actions:web/src/views/Machines.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/machines/AddComputer.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/machines/AddComputerEntry.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/machines/MachineDetail.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/settings/Devices.tsx": devicesActionsPlacementBinding,
   "core/files.browser-toolbar:web/src/views/FileOpenPage.tsx": fileBrowserToolbarPlacementBinding,
   "core/files.browser-toolbar:web/src/views/session/FilesPanel.tsx": fileBrowserToolbarPlacementBinding,
@@ -151,6 +156,9 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/MessageOutlineSlot.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/MessageReactions.tsx": messageFooterPlacementBinding,
+  "core/link-routing:web/src/views/shell/chat/ChatView.tsx": linkRoutingPlacementBinding,
+  "core/link-routing:web/src/views/session/TerminalPanel.tsx": linkRoutingPlacementBinding,
+  "core/link-routing:web/src/views/link/LinkRoutingPickerOverlay.tsx": linkRoutingPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
   "core/media.online-meetings:web/src/modules/recording/meetings/MeetingsPage.tsx": onlineMeetingsPlacementBinding,
@@ -164,12 +172,15 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/navigation.sidebar-agents:web/src/views/shell/navigation/Sidebar.tsx": sidebarAgentsPlacementBinding,
   "core/navigation.sidebar-agents:web/src/views/agents/LocalAgentsTab.tsx": sidebarAgentsPlacementBinding,
   "core/navigation.sidebar-agents:web/src/views/agents/SnoozedAgentsSection.tsx": sidebarAgentsPlacementBinding,
+  "core/navigation.sidebar-agents:web/src/views/agents/ShowHiddenSessionsNotice.tsx": sidebarAgentsPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenuItems.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationRowMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/Sidebar.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDirections.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDirectionContents.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDirectionTodoTree.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDisplayControls.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRail.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRows.tsx": sidebarConversationsPlacementBinding,
@@ -227,6 +238,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/conversation.side-chat-actions:web/src/views/chat/SideQuestionPanel.tsx": sideChatActionsPlacementBinding,
   "core/conversation.side-chat-actions:web/src/views/assistant/DerivedChatsPopover.tsx": sideChatActionsPlacementBinding,
   "core/conversation.search-topics-and-pins:web/src/views/chat/PinnedMessagePanel.tsx": pinnedMessagePlacementBinding,
+  "core/settings.assistant-migration:web/src/views/settings-v2/AssistantPage.tsx": assistantMigrationPlacementBinding,
   "core/extensions.published-pages-toolbar:web/src/views/artifacts/PublishedPages.tsx": publishedPagesPlacementBinding,
   "core/knowledge.toolbar:web/src/views/knowledge/KBList.tsx": knowledgeToolbarPlacementBinding,
   "core/execution.pool-studio-actions:web/src/modules/execution-pools/PoolsStudioView.tsx": poolStudioPlacementBinding,

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -31,8 +32,8 @@ import (
 func searchTestNode(t *testing.T) *Node {
 	t.Helper()
 	n := codexTestNode(t)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
 	return n
 }
 
@@ -122,7 +123,7 @@ func TestSessionsSearchHitOpensThroughSessionItems(t *testing.T) {
 		searchTurnEndLine("t1", "a1", 3),
 	})
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "zephyrlog42"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "zephyrlog42"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +171,7 @@ func TestSessionsSearchDoesNotCombineWordsAcrossItems(t *testing.T) {
 		searchTurnEndLine("t1", "a1", 3),
 	})
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "alphaword betaword"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "alphaword betaword"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,10 +196,11 @@ func TestSessionsSearchExcludesPlatformFilteredRun(t *testing.T) {
 	)
 	writeClaudeTranscript(t, dir, filteredID, "fix the quuxmatch93 bug", []string{bundle}, time.Hour)
 	writeClaudeTranscript(t, dir, mineID, "fix the quuxmatch93 bug", nil, time.Hour)
-	n.setAgentFilters(platformFilters)
-	t.Cleanup(func() { n.setAgentFilters(nil) })
+	n.listPolicy.SetFilters(platformFilters)
+	sessionlist.ForgetOfflineScan()
+	t.Cleanup(func() { n.listPolicy.SetFilters(nil); sessionlist.ForgetOfflineScan() })
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "quuxmatch93"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "quuxmatch93"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +232,7 @@ func TestSessionsSearchExcludesAbandonedRewoundBranch(t *testing.T) {
 		searchTurnEndLine("t3", "a3", 9),
 	})
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "wobblecode"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "wobblecode"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +264,7 @@ func TestSessionsSearchCodexOlderSegmentCountsTheThreadOnce(t *testing.T) {
 	writeRollout(t, n.home, threadID, cwd, day2, day2,
 		`{"timestamp":"2026-01-02T00:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"unrelated new segment text"}]}}}`)
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "ribcasefirst"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "ribcasefirst"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,19 +305,17 @@ func TestSessionsSearchFindsHitsInACodexAppChatWithNoRollout(t *testing.T) {
 	// The node's session list (every second on a running node) registers the chat before any search can ask for it.
 	listCodexUntil(t, n, appChat)
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sess := findSearchSession(reply, appChat)
-	if sess == nil {
+	if sess == nil || sess.Harness != "codex_app" || len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
 		t.Fatalf("no hit in the Codex App chat with no rollout: %+v", reply)
 	}
-	if sess.Harness != "codex_app" {
-		t.Fatalf("Harness = %q, want codex_app", sess.Harness)
-	}
-	if len(sess.Hits) == 0 || !strings.Contains(sess.Hits[0].Snippet, "marmowave") {
-		t.Fatalf("hits = %+v", sess.Hits)
+	testSetBlockedAgent(n, []string{project})
+	if reply, err = n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "marmowave"}); err != nil || len(reply.Sessions) != 0 {
+		t.Fatalf("its folder is blocked: %+v, %v", reply, err)
 	}
 }
 
@@ -338,7 +338,7 @@ func TestSessionsSearchCapsHitsPerSessionAndCountsMoreHits(t *testing.T) {
 	}
 	writeSearchTranscript(t, dir, id, time.Hour, lines)
 
-	reply, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "zotcap"})
+	reply, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "zotcap"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestSessionsSearchBudgetExhaustionReportsPartialAndSearchedBackTo(t *testin
 	// the third candidate's own loop-top check, trips.
 	ctx := newCtxCountdown(10)
 	words := []string{"budgetword"}
-	reply := n.sessionsSearchScan(ctx, words, devicewire.SessionsSearchParams{Query: "budgetword"}, sessionexec.SearchDefaultLimit)
+	reply := n.search().Scan(ctx, words, devicewire.SessionsSearchParams{Query: "budgetword"}, sessionexec.SearchDefaultLimit)
 	if !reply.Partial {
 		t.Fatalf("Partial = false, want true: %+v", reply)
 	}
@@ -420,17 +420,15 @@ func TestSessionsSearchNewCallSupersedesOldOne(t *testing.T) {
 
 	errc := make(chan error, 1)
 	go func() {
-		_, err := n.sessionsSearch(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary", BudgetMS: int(sessionexec.SearchMaxBudget / time.Millisecond)})
+		_, err := n.search().Run(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary", BudgetMS: int(sessionexec.SearchMaxBudget / time.Millisecond)})
 		errc <- err
 	}()
 
 	waitFor(t, "the first search to become the node's active one", func() bool {
-		n.searchMu.Lock()
-		defer n.searchMu.Unlock()
-		return n.searchActive != nil
+		return n.searchBook.Active() != nil
 	})
 
-	if _, err := n.sessionsSearch(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary"}); err != nil {
+	if _, err := n.search().Run(context.Background(), devicewire.SessionsSearchParams{Query: "ordinary"}); err != nil {
 		var re *rpc.Error
 		if !(errors.As(err, &re) && re.Code == sessionexec.CodeSearchSuperseded) {
 			t.Fatalf("the second (newer) search itself failed: %v", err)
@@ -490,7 +488,7 @@ func TestSessionsSearchNeverLogsQueryOrSnippetText(t *testing.T) {
 		searchUserLine("u1", "", "/work/privacy", "the quietspell94 token must stay out of any log line", 1),
 	})
 
-	if _, err := n.sessionsSearch(t.Context(), devicewire.SessionsSearchParams{Query: "quietspell94"}); err != nil {
+	if _, err := n.search().Run(t.Context(), devicewire.SessionsSearchParams{Query: "quietspell94"}); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(logged.String(), "quietspell94") {
@@ -503,8 +501,8 @@ func TestSessionsSearchNeverLogsQueryOrSnippetText(t *testing.T) {
 // ./internal/node -run '^$'.
 func BenchmarkSessionsSearchScan(b *testing.B) {
 	n := codexTestNode(b)
-	n.codices = newCodexRegistry()
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(n.home, ".codex")}})
 	dir := filepath.Join(n.home, ".claude", "projects", "-work-bench")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		b.Fatal(err)
@@ -531,7 +529,7 @@ func BenchmarkSessionsSearchScan(b *testing.B) {
 	ctx := b.Context()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := n.sessionsSearch(ctx, devicewire.SessionsSearchParams{Query: "benchneedle"}); err != nil {
+		if _, err := n.search().Run(ctx, devicewire.SessionsSearchParams{Query: "benchneedle"}); err != nil {
 			b.Fatal(err)
 		}
 	}

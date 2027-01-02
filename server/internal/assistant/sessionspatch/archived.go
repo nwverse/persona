@@ -24,7 +24,7 @@ func (h *History) ForgetArchived(machine string) { delete(h.archived, machine) }
 // archivedSentKey tracks the fast-path inputs to tellArchived so unchanged
 // node+archive inputs skip building rows and attaching views altogether.
 type archivedSentKey struct {
-	of         *map[string]archiveread.Record
+	of         archiveread.Version
 	listed     string
 	hidden     string
 	incomplete bool
@@ -54,34 +54,30 @@ func (h *History) TellArchivedPatch(machine string, part archiveread.Part, hide 
 }
 
 func (h *History) tellArchived(machine string, part archiveread.Part, hide map[[2]string]bool, incomplete, allowPatch bool, attach func(string, []proto.Session), tell func(string, any) error) bool {
-	var hidden []string
+	hidden, withheld := []string(nil), []wireids.SessionID{}
 	for k := range hide {
 		if k[0] == machine {
 			hidden = append(hidden, k[1])
 		}
 	}
 	sort.Strings(hidden)
-	rows := make([]proto.Session, 0, len(part.Rows))
-	for _, r := range part.Rows {
+	for _, id := range hidden {
+		withheld = append(withheld, wireids.SessionID(id))
+	}
+	rows := make([]proto.Session, 0, len(part.Rows()))
+	for _, r := range part.Rows() {
 		if !hide[[2]string{machine, r.SessionID}] {
 			rows = append(rows, r)
 		}
 	}
 	b, _ := json.Marshal(rows)
-	key := archivedSentKey{of: part.Of, listed: part.Listed, hidden: strings.Join(hidden, "\n"), incomplete: incomplete, n: len(b), sum: sha256.Sum256(b)}
+	key := archivedSentKey{of: part.Version(), listed: part.Listed(), hidden: strings.Join(hidden, "\n"), incomplete: incomplete, n: len(b), sum: sha256.Sum256(b)}
 	canPatch := allowPatch && !incomplete
 	last, hadLast := h.archived[machine]
 	if hadLast && last.key == key && (!canPatch || last.patched) {
 		return true
 	}
-	rows = slices.Grow(rows, len(part.Keys))
-	release := part.Read()
-	for _, key := range part.Keys {
-		if r := archiveread.Row(part.Records[key]); !hide[[2]string{machine, r.SessionID}] {
-			rows = append(rows, r)
-		}
-	}
-	release()
+	rows = part.AppendVisible(rows, machine, hide)
 	if h.archived == nil {
 		h.archived = map[string]archivedSent{}
 	}
@@ -93,10 +89,15 @@ func (h *History) tellArchived(machine string, part archiveread.Part, hide map[[
 	}
 	if canPatch && digestsOK && hadLast && last.patched {
 		upsert, remove := diffArchivedRows(rows, rowDigests, last.rows)
-		if len(upsert) == 0 && len(remove) == 0 {
+		same := last.key.hidden == key.hidden
+		if len(upsert) == 0 && len(remove) == 0 && same {
 			last.key = key
 			h.archived[machine] = last
 			return true
+		}
+		told := &withheld
+		if same {
+			told = nil
 		}
 		base := last.patches
 		if err := tell(assistantwire.EventFleetArchivedPatch, assistantwire.FleetArchivedPatch{
@@ -104,6 +105,7 @@ func (h *History) tellArchived(machine string, part archiveread.Part, hide map[[
 			Base:      &base,
 			Upsert:    upsert,
 			Remove:    remove,
+			Withheld:  told,
 		}); err != nil {
 			delete(h.archived, machine)
 			return false
@@ -120,6 +122,7 @@ func (h *History) tellArchived(machine string, part archiveread.Part, hide map[[
 		MachineID:  wireids.MachineID(machine),
 		Sessions:   rows,
 		Incomplete: incomplete,
+		Withheld:   &withheld,
 	}); err != nil {
 		delete(h.archived, machine)
 		return false

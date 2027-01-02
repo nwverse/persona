@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,7 +35,7 @@ func goalAnswers(t *testing.T, f *fakeHerdr, home, cwd, plain, ansi, verdict str
 			if verdict != "" {
 				f.setScreens("w1:p2", plain+"\n❯ "+text+"\n  ⎿  "+verdict+"\n", ansi)
 			}
-		case text == ultracodeCommand(true):
+		case text == "/effort ultracode on":
 			f.setScreens("w1:p2", plain+"\n❯ "+text+"\n  ⎿ Ultracode on (this session only): dynamic workflows on every task. Effort stays max.\n", ansi)
 		default:
 			writeUserLine(t, home, cwd, startedID(f), text)
@@ -62,7 +63,7 @@ func TestStartGoalAfterFirstPrompt(t *testing.T) {
 	if len(got) != 2 || !strings.Contains(got[0], "fix the build") || !strings.Contains(got[1], `"/goal `+goal+`"`) {
 		t.Fatalf("wrong start order: %v", got)
 	}
-	if _, lost := n.lostFirst.get(startedID(f)); lost {
+	if _, lost := n.lostFirst.Get(startedID(f)); lost {
 		t.Error("the first message was marked as lost")
 	}
 }
@@ -108,7 +109,7 @@ func TestStartGoalRefusedByClaudeLeavesTheStartAlone(t *testing.T) {
 	if got := f.trace("agent.prompt"); len(got) != 2 || !strings.Contains(got[0], "fix the build") || !strings.Contains(got[1], "/goal ") {
 		t.Fatalf("typed %v", got)
 	}
-	if _, lost := n.lostFirst.get(startedID(f)); lost {
+	if _, lost := n.lostFirst.Get(startedID(f)); lost {
 		t.Error("the first message was marked as lost")
 	}
 }
@@ -131,40 +132,8 @@ func TestStartGoalNotTypedWhenTheFirstMessageIsLost(t *testing.T) {
 			t.Fatalf("the goal was typed without its task: %v", f.trace("agent.prompt"))
 		}
 	}
-	if _, lost := n.lostFirst.get(startedID(f)); !lost {
+	if _, lost := n.lostFirst.Get(startedID(f)); !lost {
 		t.Fatal("the lost first message is not reported")
-	}
-}
-
-// What Claude Code answers to /goal, read off the screen: only what is new since the command was typed counts.
-func TestGoalOutcome(t *testing.T) {
-	before := "╭────╮\n│ > │\n╰────╯\n"
-	for _, tc := range []struct {
-		name, shown string
-		set         bool
-		note        string
-	}{
-		{"set", before + "❯ /goal tests pass\n  ⎿  Goal set: tests pass\n", true, ""},
-		{"wrapped", before + "❯ /goal the whole\n  suite passes\n  ⎿  Goal\n  set: the whole suite passes\n", true, ""},
-		{"untrusted", before + "  ⎿  /goal is only available in trusted workspaces. Restart, accept the trust dialog, and try again.\n", false, "trusted"},
-		{"hooks", before + "  ⎿  /goal can't run while hooks are restricted (disableAllHooks or allowManagedHooksOnly is set in settings or by policy).\n", false, "hooks"},
-		{"policy", before + "  ⎿  /goal can't run yet: your organization's settings haven't been read, so it isn't known whether it allows hooks.\n", false, "organization"},
-		{"long", before + "  ⎿  Goal condition is limited to 4000 characters (got 4100)\n", false, "too long"},
-		{"empty", before + "  ⎿  The goal condition is empty once whitespace and invisible characters are removed. Provide a visible condition.\n", false, "empty"},
-		{"old", before + "  ⎿  Unknown command: /goal\n", false, "no /goal"},
-		{"nothing yet", before + "❯ /goal tests pass\n", false, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			set, note := goalOutcome(before, tc.shown)
-			if set != tc.set || tc.note == "" && note != "" || tc.note != "" && !strings.Contains(note, tc.note) {
-				t.Fatalf("set=%v note=%q", set, note)
-			}
-		})
-	}
-	// An earlier goal's line on the screen is not this one's answer.
-	old := before + "  ⎿  Goal set: an earlier goal\n"
-	if set, _ := goalOutcome(old, old+"❯ /goal tests pass\n"); set {
-		t.Fatal("an earlier goal's line counted")
 	}
 }
 
@@ -208,15 +177,6 @@ func TestStartGoalRefusedInAScreenlessHost(t *testing.T) {
 	}
 }
 
-func TestCleanStartGoal(t *testing.T) {
-	if got := cleanStartGoal("  tests pass\n and\tthe PR is merged  "); got != "tests pass and the PR is merged" {
-		t.Fatalf("%q", got)
-	}
-	if got := cleanStartGoal(" \n "); got != "" {
-		t.Fatalf("%q", got)
-	}
-}
-
 // Before typing /goal, the node looks at the terminal the way the ultracode switch does: a dialog keeps the command
 // out, and an unsent draft in the box is never answered or sent.
 func TestStartGoalRefusesWhenTheTerminalIsNotReady(t *testing.T) {
@@ -224,7 +184,7 @@ func TestStartGoalRefusesWhenTheTerminalIsNotReady(t *testing.T) {
 	plain, ansi := screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi")
 	startPane(t, f, plain, ansi)
 	// A typed draft in the box: checkPane refuses it, so no command is typed.
-	n.startGoal(context.Background(), "id", "w1:p2", "CI is green")
+	n.opening().StartGoal(context.Background(), "id", "w1:p2", "CI is green")
 	if c := f.trace("agent.prompt"); len(c) != 0 {
 		t.Fatalf("the goal was typed over a draft: %v", c)
 	}
@@ -282,7 +242,7 @@ func TestStartGoalAfterADialogHeldFirstMessage(t *testing.T) {
 	}
 	// Held while the dialog is up: nothing has been typed and the session asks for the user.
 	waitFor(t, "the held first message", func() bool {
-		if l, ok := n.lostFirst.get(startedID(f)); ok && l.why == lostDialogHeld {
+		if l, ok := n.lostFirst.Get(startedID(f)); ok && l.Reason() == termflow.LostDialogHeld {
 			return true
 		}
 		return false
@@ -301,10 +261,10 @@ func TestStartGoalAfterADialogHeldFirstMessage(t *testing.T) {
 	})
 	// The held mark is cleared once the first message's own check confirms it; the goal waits behind that check.
 	waitFor(t, "the held mark to clear", func() bool {
-		lost, ok := n.lostFirst.get(startedID(f))
-		return !ok || lost.why == ""
+		lost, ok := n.lostFirst.Get(startedID(f))
+		return !ok || lost.Reason() == ""
 	})
-	if lost, ok := n.lostFirst.get(startedID(f)); ok && lost.why != "" {
+	if lost, ok := n.lostFirst.Get(startedID(f)); ok && lost.Reason() != "" {
 		t.Fatalf("the held mark was not cleared: %+v", lost)
 	}
 }

@@ -242,6 +242,19 @@ describe("service worker atomic shell cache and self-healing", () => {
     expect(await bootable?.text()).toContain("main-old.js");
   });
 
+  it("skips trimming after a partial download when reading the previous shell times out", async () => {
+    const shells = memoryCache([["/", html(shellWithDynamicChunks("old"))]]);
+    const assets = memoryCache([["/assets/main-old.js", new Response("old")]]);
+    const timeout = async () => { throw new Error("Cache read timed out"); };
+    const kept = await keepCompleteShell(
+      html(shellWithDynamicChunks("new")), { ...shells, match: timeout }, assets,
+      async () => new Response(null, { status: 503 }), 0, assetsIn,
+    );
+    expect(kept).toBe(false);
+    expect(shells.store.has("/")).toBe(true);
+    expect(assets.store.has("/assets/main-old.js")).toBe(true);
+  });
+
   it("drops an incomplete cached shell so navigation never boots into missing startup chunks", async () => {
     const shells = memoryCache([["/", html(shellWithDynamicChunks("old"))]]);
     const assets = memoryCache([["/assets/main-old.js", new Response("export {};", { status: 200 })]]);

@@ -92,6 +92,8 @@ type activeQueryTestExtensions struct {
 	readCalls int
 }
 
+func (*activeQueryTestExtensions) ConnectorTool(string) bool { return false }
+
 func (e *activeQueryTestExtensions) MemorySourceReads(ctx context.Context, b extmgr.MemoryReadBounds) []extmgr.MemorySourceRead {
 	e.extMu.Lock()
 	e.readCalls++
@@ -251,8 +253,9 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 			}
 		}
 
-		// Master off + active explicit 1 -> enabled on cold cache without triggering memory.entries read;
-		// JournalMemory must attribute the authenticated extension ID (never the display name).
+		// Master off + active explicit 1 -> enabled on cold cache; server warms trusted
+		// validity metadata once via memory.entries and JournalMemory attributes the
+		// authenticated extension ID (never the display name).
 		st.resetDeliveries()
 		t.Setenv(memrecall.EnvMemoryRecall, "0")
 		t.Setenv(memrecall.EnvMemoryActiveRecall, "1")
@@ -260,15 +263,15 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		if omitted != "" || !slices.Equal(ids, []string{"sw-1"}) {
 			t.Fatalf("cold-cache explicit on = ids=%v omitted=%q", ids, omitted)
 		}
-		if gotReads := ext.snapshotReadCalls(); gotReads != 0 {
-			t.Fatalf("cold-cache active recall unexpectedly triggered %d memory.entries reads", gotReads)
+		if gotReads := ext.snapshotReadCalls(); gotReads != 1 {
+			t.Fatalf("cold-cache active recall memory.entries reads = %d, want 1", gotReads)
 		}
 		recs := st.deliveryRecords()
 		if len(recs) != 1 || recs[0].extID != "qa-memory-ext-id" || !slices.Equal(recs[0].entries, []string{"sw-1"}) {
 			t.Fatalf("cold-cache journal records = %+v, want extID=qa-memory-ext-id entries=[sw-1]", recs)
 		}
 
-		// Master on + active unset -> follows master on.
+		// Master on + active unset -> follows master on and reuses warm validity cache.
 		t.Setenv(memrecall.EnvMemoryRecall, "1")
 		t.Setenv(memrecall.EnvMemoryActiveRecall, "")
 		ext.mu.Lock()
@@ -282,6 +285,9 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		ext.mu.Unlock()
 		if ids, omitted := callQuery("qa-main", `{"query":"follow master"}`); omitted != "" || !slices.Equal(ids, []string{"sw-2"}) {
 			t.Fatalf("follow master on = ids=%v omitted=%q", ids, omitted)
+		}
+		if gotReads := ext.snapshotReadCalls(); gotReads != 1 {
+			t.Fatalf("warm-cache active recall unexpectedly re-read memory.entries: %d", gotReads)
 		}
 	})
 
@@ -476,6 +482,38 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 		}
 		if calls2 := ext.snapshotCalls(); len(calls2) != 1 || !slices.Contains(calls2[0].ExcludeIds, wire.MemoryRecallItemID("active-fresh")) {
 			t.Fatalf("second active query ExcludeIds = %v, want active-fresh", calls2[0].ExcludeIds)
+		}
+	})
+
+	t.Run("journal does not require applicability", func(t *testing.T) {
+		if err := mem.PutSetting(ctx, settings.ProfileKey, map[string]any{"main": "qa-main", "memory_applicability": false}); err != nil {
+			t.Fatal(err)
+		}
+		svc.ProfileChanged(ctx)
+		st.resetDeliveries()
+		ext.resetCalls()
+		text := "qa: applicability independent journal"
+		ext.mu.Lock()
+		ext.handle = func(_ context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+			return wire.MemoryRecallResult{Items: []wire.MemoryRecallItem{{ID: "journal-off", Text: text, Status: wire.MemoryRecallItemStatusActive}}}, nil
+		}
+		ext.mu.Unlock()
+		t.Setenv(memrecall.EnvMemoryRecall, "1")
+		t.Setenv(memrecall.EnvMemoryActiveRecall, "1")
+		ids, omitted := callQuery("qa-main", `{"query":"applicability journal"}`)
+		if omitted != "" || !slices.Equal(ids, []string{"journal-off"}) {
+			t.Fatalf("recall with applicability off = ids=%v omitted=%q", ids, omitted)
+		}
+		recs := st.deliveryRecords()
+		if len(recs) != 1 || recs[0].row.TotalBytes != len(text) {
+			t.Fatalf("journal with applicability off = %+v, want one row with %d bytes", recs, len(text))
+		}
+		encoded, err := json.Marshal(recs[0].row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), text) {
+			t.Fatalf("journal persisted entry text: %s", encoded)
 		}
 	})
 }

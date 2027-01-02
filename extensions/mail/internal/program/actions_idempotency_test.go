@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -19,7 +20,8 @@ import (
 func TestActionsDoIdempotencyAndCrossActionConflict(t *testing.T) {
 	srv := newTestIMAPCaps(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapMove: {}})
 	s := newServiceWithAccount(t, srv)
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 
 	var sends atomic.Int32
 	s.sendMail = func(context.Context, *MailAccount, string, []string, []byte) error {
@@ -215,17 +217,24 @@ func TestActionsDoIdempotencyAndCrossActionConflict(t *testing.T) {
 
 	// 9. Concurrent in-flight conflict: while req-inflight-1 runs mail_send, a concurrent call
 	// with the same request_id and different args must get conflict immediately without waiting or double-sending.
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startOnce, releaseOnce sync.Once
 	defer releaseOnce.Do(func() { close(release) })
-	s.sendMail = func(context.Context, *MailAccount, string, []string, []byte) error {
+	s.sendMail = func(sendCtx context.Context, _ *MailAccount, _ string, _ []string, _ []byte) error {
 		sends.Add(1)
 		startOnce.Do(func() { close(started) })
-		<-release
-		return nil
+		select {
+		case <-release:
+			return nil
+		case <-sendCtx.Done():
+			return sendCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	var wg sync.WaitGroup
 	var primaryRes mailwire.Result
 	var primaryErr error
 	wg.Go(func() {
@@ -238,7 +247,13 @@ func TestActionsDoIdempotencyAndCrossActionConflict(t *testing.T) {
 			},
 		})
 	})
-	<-started
+	select {
+	case <-started:
+	case <-ctx.Done():
+		releaseOnce.Do(func() { close(release) })
+		wg.Wait()
+		t.Fatalf("timed out waiting for in-flight send to start: %v (primary=%+v, err=%v)", ctx.Err(), primaryRes, primaryErr)
+	}
 	_, conflictErr := callDo(mailwire.Apply{
 		ConnectorDoParams: wire.ConnectorDoParams{
 			Contribution: id,

@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -93,7 +95,7 @@ func TestKBRouteRemovesOneLinkAndAllowsItAgain(t *testing.T) {
 func TestKBToolsFormatTheData(t *testing.T) {
 	f := newFakeHub()
 	s := newKBService(t, f)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	e := kbEng(t, s)
 	dir := e.Store.Dir
 	c := &kb.Chat{ID: kb.ChatID("lark", "f1"), Source: "lark", SourceID: "f1", Kind: "group", Name: "发布群", Created: time.Now()}
@@ -433,7 +435,7 @@ func TestInboxDraftRules(t *testing.T) {
 	if doc.Agent.State != record.AgentRunning || doc.Agent.Draft != "" {
 		t.Fatalf("a refused draft went to the inbox: %+v", doc.Agent)
 	}
-	if draftPlaceholder("【通知】 不算吗") == "" || draftPlaceholder("周五前给你") != "" {
+	if outboundtext.DraftPlaceholder("【通知】 不算吗") == "" || outboundtext.DraftPlaceholder("周五前给你") != "" {
 		t.Fatal("draftPlaceholder")
 	}
 

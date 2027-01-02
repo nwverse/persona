@@ -495,3 +495,139 @@ func TestCronText(t *testing.T) {
 		t.Fatal("Japanese has words too")
 	}
 }
+
+func TestCronCadence(t *testing.T) {
+	var zero Rule
+	if zero.IsHourly() || zero.IsDaily() || zero.IsWeekly() || zero.IsMonthly() {
+		t.Fatal("zero Rule matched a fixed cadence")
+	}
+	for _, tc := range []struct {
+		expr string
+		want string
+	}{
+		// Hourly and aliases
+		{"0 * * * *", "hourly"},
+		{"30 * * * *", "hourly"},
+		{"@hourly", "hourly"},
+		{"@HOURLY", "hourly"},
+		{"15 */1 * * *", "hourly"},
+		{"15 0-23 * * *", "hourly"},
+		{"0 * 1-31 * 1", "hourly"}, // Vixie OR: all doms cover every day
+		{"0 * 15 * 0-6", "hourly"}, // Vixie OR: all dows cover every day
+		{"0 * 1-31 * 1-7", "hourly"},
+		{"0 * * * 0-6", "hourly"},
+		{"0 * * * 1-7", "hourly"},
+		// Hourly false-positive counterexamples (windowed hours, days, or months)
+		{"0 9-18 * * 1-5", "custom"},
+		{"0 9-18 * * *", "custom"},
+		{"0 0-9 * * *", "custom"},
+		{"0 * * 1-6 *", "custom"},
+		{"0 * * * 1-5", "custom"},
+		{"0 * 25-31 * *", "custom"},
+		{"0 * 1-30 * 1-6", "custom"}, // Vixie OR misses Sunday the 31st
+		{"0,30 * * * *", "custom"},
+		{"0 */2 * * *", "custom"},
+		// Daily and aliases
+		{"0 9 * * *", "daily"},
+		{"@daily", "daily"},
+		{"@midnight", "daily"},
+		{"0 9 */1 * *", "daily"},
+		{"0 9 1-31 * *", "daily"},
+		{"0 9 * * 0-6", "daily"},
+		{"0 9 * * 1-7", "daily"},
+		{"0 9 ? * ?", "daily"},
+		{"0 9 1-31 * 1", "daily"},   // Vixie OR: all doms cover every day
+		{"0 9 1 * 0-6", "daily"},    // Vixie OR: all dows cover every day
+		{"0 9 1-31 * ?/2", "daily"}, // ?/2 clears starBit -> Vixie OR -> all doms cover every day
+		// Daily counterexamples
+		{"0 9 1-31 * */2", "custom"}, // */2 keeps cronStar -> Vixie AND -> skips odd weekdays
+		{"0 9 * * 1-5", "custom"},
+		{"0 9 * 1-11 *", "custom"},
+		{"0 9 */2 * *", "custom"},
+		{"0 9 1-30 * *", "custom"},
+		{"0 9 1-30 * 1-6", "custom"},
+		{"0 9,18 * * *", "custom"},
+		{"0,30 9 * * *", "custom"},
+		// Weekly and aliases
+		{"0 9 * * 2", "weekly"},
+		{"0 9 * * 7", "weekly"},
+		{"0 9 * * 7-7", "weekly"},
+		{"@weekly", "weekly"},
+		{"0 9 */1 * 2", "weekly"},
+		{"0 9 ? * 2", "weekly"},
+		// Weekly counterexamples
+		{"0 9 * 1-5 1", "custom"},
+		{"0 9 * 1-11 1", "custom"},
+		{"0 9 */2 * 1", "custom"}, // Vixie AND: odd-day Mondays only
+		{"0 9 13 * 5", "custom"},  // Vixie OR: 13th or Friday
+		{"0 9 1 * 1", "custom"},   // Vixie OR: 1st or Monday
+		{"0 9 * * 1,3", "custom"},
+		{"0 9 * * 6-7", "custom"},
+		// Monthly and aliases (including days 29–31 skipping shorter months)
+		{"0 9 1 * *", "monthly"},
+		{"@monthly", "monthly"},
+		{"0 9 1 * ?", "monthly"},
+		{"0 9 1 * */1", "monthly"},
+		{"0 9 */31 * *", "monthly"}, // step 31 from 1 selects only day 1
+		{"0 9 28 * *", "monthly"},
+		{"0 9 29 * *", "monthly"},
+		{"0 9 30 * *", "monthly"},
+		{"0 9 30 1,3-12 *", "monthly"}, // Feb never has day 30
+		{"0 9 31 * *", "monthly"},
+		{"0 9 31 1,3,5,7,8,10,12 *", "monthly"}, // all seven 31-day months
+		// Monthly counterexamples
+		{"0 9 1 1-11 *", "custom"},
+		{"0 9 1 */2 *", "custom"},
+		{"0 9 29 1,3-12 *", "custom"},       // skips leap-year Feb 29
+		{"0 9 30 1,3-11 *", "custom"},       // skips Dec 30
+		{"0 9 31 1,3,5,7,8,10 *", "custom"}, // skips Dec 31
+		{"0 9 1,15 * *", "custom"},
+		{"0 9 */30 * *", "custom"}, // days 1 and 31
+		{"0 9 */31 * 1", "custom"}, // 1st only when Monday
+		{"0 9 15 * */2", "custom"}, // 15th only on even weekdays
+		{"0 9 15 * ?/2", "custom"}, // Vixie OR: 15th or even weekdays
+		{"0 9 29 2 *", "custom"},
+		{"@yearly", "custom"},
+		{"@annually", "custom"},
+	} {
+		rule, err := Parse(tc.expr, 1)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.expr, err)
+		}
+		if rule.IsHourly() != (tc.want == "hourly") ||
+			rule.IsDaily() != (tc.want == "daily") ||
+			rule.IsWeekly() != (tc.want == "weekly") ||
+			rule.IsMonthly() != (tc.want == "monthly") {
+			t.Errorf("Parse(%q): hourly=%v daily=%v weekly=%v monthly=%v, want %q",
+				tc.expr, rule.IsHourly(), rule.IsDaily(), rule.IsWeekly(), rule.IsMonthly(), tc.want)
+		}
+	}
+}
+
+func TestCronMatchesClock(t *testing.T) {
+	var zero Rule
+	if zero.MatchesClock(0, 0) {
+		t.Fatal("zero Rule matched 00:00")
+	}
+	r := mustCron(t, "15,45 9,18 * * 1-5")
+	for _, tc := range []struct {
+		h, m int
+		want bool
+	}{
+		{9, 15, true},
+		{18, 45, true},
+		{9, 0, false},
+		{12, 15, false},
+		{-1, 15, false},
+		{24, 15, false},
+		{9, -1, false},
+		{9, 60, false},
+	} {
+		if got := r.MatchesClock(tc.h, tc.m); got != tc.want {
+			t.Errorf("MatchesClock(%d, %d) = %v, want %v", tc.h, tc.m, got, tc.want)
+		}
+	}
+	if !mustCron(t, "@hourly").MatchesClock(17, 0) || mustCron(t, "@hourly").MatchesClock(17, 30) {
+		t.Fatal("@hourly clock check mismatch")
+	}
+}

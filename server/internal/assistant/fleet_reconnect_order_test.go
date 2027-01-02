@@ -101,7 +101,7 @@ func TestReconnectInventoryOrdersConcurrentCardChanges(t *testing.T) {
 			go func() {
 				close(started)
 				if withdrawing {
-					ft.s.finishInteraction(ix.ID)
+					ft.s.FinishInteraction(ix.ID)
 				} else {
 					ft.hold(ix)
 					ft.s.tellCard(ix)
@@ -171,7 +171,7 @@ func TestFirstInteractionCannotBeExpiredByStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := make(chan struct{})
-	go func() { svc.restoreInteractions(ctx); close(restored) }()
+	go func() { svc.RestoreInteractions(ctx); close(restored) }()
 	<-store.scanning
 	card := proto.Interaction{ID: "new-process-card", MachineID: "mac", SessionID: "new", Kind: proto.IxPermission, OutwardWrite: true}
 	done := make(chan struct{})

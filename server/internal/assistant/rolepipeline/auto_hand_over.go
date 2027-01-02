@@ -32,7 +32,7 @@ func handedOverByManager(p *assistantwire.RolePipeline) bool {
 	return p.HandedOffToSupervisor && autoHandOverOp(currentSupervisorHandoff(p))
 }
 
-// mayHandOver reports a stage that no Agent could start, also when the manager handed it over already: whom the task has
+// mayHandOver reports a stage that no Agent could start, or whose pass did not count, also when the manager handed it over already: whom the task has
 // for a supervisor may have changed since. It tells by the document alone.
 func mayHandOver(p *assistantwire.RolePipeline) bool {
 	if p == nil || !p.ArchivedAt.IsZero() || p.Delivery != nil || isTerminalState(p) || hasPendingRecovery(p) || p.Current < 0 || p.Current >= len(p.Stages) {
@@ -40,6 +40,9 @@ func mayHandOver(p *assistantwire.RolePipeline) bool {
 	}
 	if p.HandedOffToSupervisor {
 		return handedOverByManager(p) && strings.HasPrefix(currentSupervisorHandoff(p).Key, autoHandOverStage(p))
+	}
+	if passWithheld(p) {
+		return true
 	}
 	if last := len(p.Attempts) - 1; (last < 0 || p.Attempts[last].NotStarted == "") && !p.Stages[p.Current].ReadOnly {
 		// A document from before the reason was kept. A writing Agent that started and failed its check left the same.
@@ -72,7 +75,7 @@ func handOvers(p *assistantwire.RolePipeline, supervisor string) (made bool, to 
 	return made, to
 }
 
-// handOverNotStarted hands a stage that no Agent could start to the task's supervisor, as the owner can: the same
+// handOverNotStarted hands a stage that no Agent could start, or whose pass did not count, to the task's supervisor, as the owner can: the same
 // operation, so it is claimed once, tried again after a restart and taken back by the owner's own retry. When that is
 // refused too, the stage stays with the owner, who knows of it. The hand-over holds for the supervisor the task has:
 // another one is told in turn, and with none that can be told the stage waits for the owner again. It leaves alone a task

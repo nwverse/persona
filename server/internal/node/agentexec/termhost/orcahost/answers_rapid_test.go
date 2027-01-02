@@ -556,7 +556,7 @@ func (w *answersWorld) nodeRuns(on bool) {
 			}
 		}
 	}
-	b := NewBridge(&orcart.Client{MetaPath: w.o.Fake.MetaPath}, bridgeEnd, chatsLocal{}, func(string, ...any) {})
+	b := NewBridge(&orcart.Client{MetaPath: w.o.Fake.MetaPath}, bridgeEnd, chatsDeps(), func(string, ...any) {})
 	b.now, b.tabsPoll, b.botsPoll, b.peer = w.now, time.Hour, time.Hour, rpc.New("o", bridgeEnd)
 	b.bots.at = time.Now() // do not spawn background bot polls during chat-answer checks
 	w.mu.Lock()

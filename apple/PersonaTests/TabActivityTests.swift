@@ -1,6 +1,7 @@
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaWire
 
 @MainActor
 struct TabActivityTests {

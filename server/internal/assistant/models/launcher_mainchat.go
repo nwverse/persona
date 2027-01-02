@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -453,7 +454,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		if switching, segment := c.conversationMoving(machine, sid); switching {
 			return "", nil
 		} else if segment != "" { // it switched while the message waited
-			return "", c.host.LogicalRefusal(ctx, "segment_clear_epoch_changed")
+			return "", conversationhistory.LogicalRefusal(ctx, "segment_clear_epoch_changed")
 		}
 	}
 	if r.Fit == MainChatFits {
@@ -742,6 +743,8 @@ type UnavailableLauncher struct {
 	Reason      string     `json:"reason"`
 	ResetsAt    *time.Time `json:"resets_at,omitempty"` // known subscription reset; unavailable entries remain unselectable
 	Instead     string     `json:"instead,omitempty"`   // the launcher set up to run the assistant for this one here (assistantFor), by name
+	// QuotaRoute is the unhealthy launcher's: a session it already runs still shows its quota, used up as it may be.
+	QuotaRoute *assistantwire.LauncherQuotaRoute `json:"quota_route,omitempty"`
 }
 
 // mainChatUnavailable lists what the main chat's model panel shows as unavailable on machine, with why in lang: the

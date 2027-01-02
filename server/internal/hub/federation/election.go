@@ -44,7 +44,7 @@ func (h *peer) loadGroup(ctx context.Context) {
 	h.groupUnread = false
 	h.mu.Unlock()
 	if recovered {
-		h.Host.GroupChanged("", g.Center)
+		h.OnGroupChanged("", g.Center)
 	} else if g.Center != self {
 		h.logf("mesh: a member of the group whose center is %s (term %d)", shortID(g.Center), g.Term)
 	}
@@ -86,11 +86,11 @@ func (h *peer) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, propos
 	if from != nil {
 		peerID = from.HubID
 	}
-	if fence := EvaluateDRFence(h.hubID(), h.Host.DRInstance(), h.groupState(), h.Host.DRSelfFenced(), peerID, proposal.Center, proposal.Term, proposalInstance); fence.Action() == DRFenceSelfFence {
-		h.Host.EnterDRSelfFence(context.Background(), fence.LocalTerm(), fence.ObservedTerm(), fence.ObservedFrom(), fence.Reason())
+	if fence := EvaluateDRFence(h.hubID(), h.drInstance(), h.groupState(), h.drSelfFenced(), peerID, proposal.Center, proposal.Term, proposalInstance); fence.Action() == DRFenceSelfFence {
+		h.enterDRSelfFence(context.Background(), fence.LocalTerm(), fence.ObservedTerm(), fence.ObservedFrom(), fence.Reason())
 		return false
 	}
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		return false
 	}
 	h.groupMu.Lock()
@@ -111,6 +111,26 @@ func (h *peer) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, propos
 		h.logf("mesh: adopt group: %v", err)
 	}
 	return changed
+}
+
+// centerInstance is the instance of g's center as this hub names it to others beside g's term: the one on the center's
+// record held here, or known when there is none. A DR promotion keeps the hub ID, gives the hub another instance and
+// raises the term by DRPromoteEpochBump, so a record that far behind the term is of the hub that was replaced, and
+// naming its instance would make the promoted one fence itself. None is named then, as by a hub that knows none, until
+// the promoted hub's own record comes. An election raises the term by one and the promoted hub may start from a backup
+// that misses a few, so half the bump tells the two apart.
+func (h *peer) centerInstance(g meshGroup, known string) string {
+	if g.Center == h.hubID() {
+		return known
+	}
+	held := h.recordOf(g.Center)
+	if held == nil || held.Instance == "" {
+		return known
+	}
+	if g.Term-held.Term > db.DRPromoteEpochBump/2 {
+		return ""
+	}
+	return held.Instance
 }
 
 // prunePendingGroupLocked drops a queued remote election whose sender was unpaired or re-paired.
@@ -150,7 +170,7 @@ func (h *peer) selectPairedGroupLocked(center string, term int64, why string) (m
 }
 
 func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, error) {
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		return cur, ErrDRSelfFenced
 	}
 	if cur.Center == "" {
@@ -213,7 +233,7 @@ func (h *peer) installGroup(cur, next meshGroup, why string) {
 	h.mu.Unlock()
 	if cur != next {
 		h.logf("mesh: the center is now %s, term %d (%s)", h.hubLabel(next.Center), next.Term, why)
-		h.Host.GroupChanged(cur.Center, next.Center)
+		h.OnGroupChanged(cur.Center, next.Center)
 	}
 }
 
@@ -247,7 +267,7 @@ func (h *peer) viewReachable(id string) bool {
 func (h *peer) setCenter(ctx context.Context, target string, confirm bool) (meshGroup, error) {
 	h.groupMu.Lock()
 	defer h.groupMu.Unlock()
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		return h.groupState(), ErrDRSelfFenced
 	}
 	g := h.groupState()
@@ -274,7 +294,7 @@ func (h *peer) setCenter(ctx context.Context, target string, confirm bool) (mesh
 }
 
 func (h *peer) leftGroup() {
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		return
 	}
 	h.groupMu.Lock()
@@ -302,7 +322,7 @@ func (h *peer) leftGroup() {
 func (h *peer) retryGroup() {
 	h.groupMu.Lock()
 	defer h.groupMu.Unlock()
-	if h.Host.DRSelfFenced() {
+	if h.drSelfFenced() {
 		return
 	}
 	if local := h.pendingLocal; local.Center != "" {

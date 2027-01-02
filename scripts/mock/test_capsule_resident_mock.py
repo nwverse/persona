@@ -3,11 +3,16 @@ import base64
 from datetime import datetime, timezone
 import json
 import os
+from pathlib import Path
 import socket
 import struct
+import sys
 import time
 import unittest
+from urllib.error import URLError
 from urllib.parse import urlencode
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mock_hub_mesh import Mock
 
 
@@ -95,9 +100,17 @@ class CapsuleResidentMockTests(unittest.TestCase):
         return next(c for c in self.hub.get("/mock/ws_clients")["clients"] if c["id"] == client.hello["client_id"])
 
     def wait_observation(self, client, predicate):
-        deadline = time.monotonic() + 3
+        # The hub answers /mock/ws_clients over HTTP with a five-second socket timeout. On a contended CI runner a
+        # single request can time out even while the hub is alive; retry inside one monotonic budget instead of
+        # treating that transient timeout as a test failure (#52641).
+        deadline = time.monotonic() + 15
+        value = None
         while time.monotonic() < deadline:
-            value = self.observation(client)
+            try:
+                value = self.observation(client)
+            except (URLError, OSError):
+                time.sleep(.1)
+                continue
             if predicate(value):
                 return value
             time.sleep(.05)

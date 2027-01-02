@@ -9,13 +9,12 @@ publish.workspace = true
 
 [features]
 test-support = []
+android-attribution = []
 
 [dependencies]
 persona-core.workspace = true
 serde.workspace = true
 bincode.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
 
 [lints]

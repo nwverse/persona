@@ -11,9 +11,11 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/usagemeter"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestUsageDirectionsManualAndUnknownPostgres(t *testing.T) {
@@ -36,6 +38,7 @@ func TestUsageDirectionsManualAndUnknownPostgres(t *testing.T) {
 	total := counts(12)
 	bucket := proto.UsageBucket{Minute: time.Now().UTC().Truncate(time.Minute).Unix(), Agent: "claude", Model: "model", Dir: "/repo/shared", Input: total.Input, Output: total.Output, CacheRead: total.CacheRead, CacheWrite: total.CacheWrite, Requests: total.Requests}
 	shards := map[string]proto.UsageCounts{"cli": proto.UsageCounts(counts(5)), "orphan": proto.UsageCounts(counts(7))}
+	typedShards := map[wireids.SessionID]proto.UsageCounts{"cli": proto.UsageCounts(counts(5)), "orphan": proto.UsageCounts(counts(7))}
 	lookup := func(_, sid string, _ int64) devicewire.UsageOwner {
 		role := devicewire.UsageUnknown
 		if sid == "cli" {
@@ -43,8 +46,11 @@ func TestUsageDirectionsManualAndUnknownPostgres(t *testing.T) {
 		}
 		return devicewire.UsageOwner{DirectionID: devicewire.UsageUnassigned, Role: role}
 	}
-	w := db.UsageWrite{Machine: "box", Buckets: []proto.UsageBucket{bucket}, SessionShards: []map[string]proto.UsageCounts{shards}, OwnerLookup: lookup, Directions: [][]devicewire.UsageAllocation{usagemeter.Allocate("box", bucket, shards, lookup)}}
-	if rejected, err := store.PutUsages(ctx, []db.UsageWrite{w}); err != nil || len(rejected) > 0 {
+	typedLookup := func(_ wireids.MachineID, sid wireids.SessionID, minute int64) devicewire.UsageOwner {
+		return lookup("box", string(sid), minute)
+	}
+	w := usagestore.UsageWrite{Machine: "box", Buckets: []proto.UsageBucket{bucket}, SessionShards: []map[wireids.SessionID]proto.UsageCounts{typedShards}, OwnerLookup: typedLookup, Directions: [][]devicewire.UsageAllocation{usagemeter.Allocate("box", bucket, shards, lookup)}}
+	if rejected, err := usagestore.NewFromDB(store).PutUsages(ctx, []usagestore.UsageWrite{w}); err != nil || len(rejected) > 0 {
 		t.Fatalf("write: %v %v", rejected, err)
 	}
 	d := devices.New(devices.Options{Store: store})

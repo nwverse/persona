@@ -149,14 +149,21 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 	proposal := f.createProposal(t, "todo_compat_race")
 	var recordCalls, closeCalls atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	confirm := ConfirmHandler(f.first, fullTestCredentials, func(ctx context.Context, decision db.TodoDecisionRow) error {
 		recordCalls.Add(1)
 		stored, err := f.first.TodoReconcileProposalByID(ctx, "todo_compat_race", string(proposal.ID))
 		if err != nil {
 			return err
 		}
-		if stored.State != db.TodoReconcileProposalProposed {
-			return fmt.Errorf("legacy record order changed: %s", stored.State)
+		if stored.State != db.TodoReconcileProposalConfirmed {
+			return fmt.Errorf("CAS-first record order violated: %s", stored.State)
 		}
 		inserted, err := f.first.InsertTodoDecision(ctx, decision)
 		if err == nil && !inserted {
@@ -171,9 +178,31 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 		_, err := f.first.EditTodo(ctx, id, db.TodoEdit{Done: &done, DoneReason: &reason}, f.now.Add(time.Minute))
 		return err
 	})
-	dismissStore := &lockSignalStore{DB: f.two, attempting: make(chan struct{})}
+	dismissStore := &blockingProposalReadStore{
+		DB:          f.two,
+		read:        make(chan struct{}),
+		proceed:     make(chan struct{}),
+		lockAttempt: make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-dismissStore.proceed:
+		default:
+			close(dismissStore.proceed)
+		}
+	}()
 	dismiss := DismissHandler(dismissStore, fullTestCredentials)
 	confirmResult, dismissResult := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w, req := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
+		dismiss.ServeHTTP(w, req)
+		dismissResult <- w
+	}()
+	select {
+	case <-dismissStore.read: // dismiss observed proposed before confirm committed, paused before locking
+	case <-time.After(10 * time.Second):
+		t.Fatal("dismiss did not complete its pre-lock read")
+	}
 	go func() {
 		w, req := proposalRequestForTest("todo_compat_race", "confirm", proposal.ID, "full")
 		confirm.ServeHTTP(w, req)
@@ -184,12 +213,26 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("confirm did not reach its legacy close")
 	}
-	go func() {
-		w, req := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
-		dismiss.ServeHTTP(w, req)
-		dismissResult <- w
-	}()
-	<-dismissStore.attempting // the dismiss worker is now blocked on the lock held through the legacy close
+	// Once confirm has CAS-committed proposed->confirmed (while still holding the lock inside closeOwner),
+	// a fresh dismiss fast-fails lock-free with 409 Conflict without calling LockTodoReconcileDecision.
+	fastDismissStore := &lockSignalStore{DB: f.two, attempting: make(chan struct{})}
+	fastW, fastReq := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
+	DismissHandler(fastDismissStore, fullTestCredentials).ServeHTTP(fastW, fastReq)
+	if fastW.Code != http.StatusConflict {
+		t.Fatalf("post-CAS lock-free dismiss status=%d body=%s", fastW.Code, fastW.Body.String())
+	}
+	select {
+	case <-fastDismissStore.attempting:
+		t.Fatal("post-CAS dismiss unexpectedly dialed the reconcile decision lock")
+	default:
+	}
+	// Release the pre-CAS dismiss so it enters LockTodoReconcileDecision and blocks on confirm's held lock.
+	close(dismissStore.proceed)
+	select {
+	case <-dismissStore.lockAttempt: // the dismiss worker is now blocked on the lock held through closeOwner
+	case <-time.After(10 * time.Second):
+		t.Fatal("pre-CAS dismiss did not attempt the reconcile decision lock")
+	}
 	select {
 	case w := <-dismissResult:
 		t.Fatalf("dismiss crossed confirm: status=%d body=%s", w.Code, w.Body.String())
@@ -214,6 +257,21 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 	}
 	if got := f.lockBackendCount(t); got != 0 {
 		t.Fatalf("definitive terminal replay opened a backend: %d", got)
+	}
+	// Post-settlement dismiss also fast-fails lock-free with 409 Conflict without opening a lock backend.
+	settledDismissStore := &lockSignalStore{DB: f.two, attempting: make(chan struct{})}
+	settledW, settledReq := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
+	DismissHandler(settledDismissStore, fullTestCredentials).ServeHTTP(settledW, settledReq)
+	if settledW.Code != http.StatusConflict {
+		t.Fatalf("post-settlement dismiss status=%d body=%s", settledW.Code, settledW.Body.String())
+	}
+	select {
+	case <-settledDismissStore.attempting:
+		t.Fatal("post-settlement dismiss unexpectedly dialed the reconcile decision lock")
+	default:
+	}
+	if got := f.lockBackendCount(t); got != 0 {
+		t.Fatalf("post-settlement dismiss opened a backend: %d", got)
 	}
 }
 
@@ -303,23 +361,53 @@ func TestPostgresCompatibilityDismissAndAutomaticClose(t *testing.T) {
 		}
 	})
 
-	t.Run("failed automatic close does not retry", func(t *testing.T) {
+	t.Run("failed automatic close recovers on next sweep and settles once", func(t *testing.T) {
 		f := newCompatFixture(t)
 		f.createTodoForCompatibility(t, "todo_auto_failed")
 		var closeCalls atomic.Int32
+		var failFirst atomic.Bool
+		failFirst.Store(true)
 		auto := newReconciler(f.first, config{Now: func() time.Time { return f.now },
 			Snapshot: func(context.Context, db.TodoRow) (Snapshot, error) { return Snapshot{}, nil },
-			Close: func(context.Context, string, string, time.Time, db.TodoProtectionGuard) (bool, error) {
+			Close: func(ctx context.Context, id, reason string, work time.Time, closeGuard db.TodoProtectionGuard) (bool, error) {
 				closeCalls.Add(1)
-				return false, errors.New("interrupted automatic close")
+				if failFirst.Swap(false) {
+					return false, errors.New("interrupted automatic close")
+				}
+				if err := closeGuard(ctx, nil, db.TodoRow{ID: id}); err != nil {
+					return false, err
+				}
+				_, closed, err := f.first.AutoDoneTodo(ctx, id, reason, f.now.Add(time.Minute), work, nil)
+				return closed, err
 			}})
 		proposal, err := auto.ExternalAttestation(context.Background(), ModeAuto, true, f.attestation("todo_auto_failed"))
 		if err == nil || proposal == nil || closeCalls.Load() != 1 {
 			t.Fatalf("proposal=%+v err=%v close=%d", proposal, err, closeCalls.Load())
 		}
-		again, err := auto.ExternalAttestation(context.Background(), ModeAuto, true, f.attestation("todo_auto_failed"))
-		if err != nil || again != nil || closeCalls.Load() != 1 || f.todo(t, "todo_auto_failed").DoneAt != nil {
-			t.Fatalf("automatic retry=%+v err=%v close=%d", again, err, closeCalls.Load())
+		// Dismissal cannot override a confirmed-pending automatic close.
+		w, req := proposalRequestForTest("todo_auto_failed", "dismiss", proposal.ID, "full")
+		DismissHandler(f.two, fullTestCredentials).ServeHTTP(w, req)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("dismiss during auto recovery status=%d body=%s", w.Code, w.Body.String())
+		}
+		// Restarted/second pool recovers the pending automatic close and closes the todo once.
+		autoTwo := newReconciler(f.two, config{Now: func() time.Time { return f.now.Add(time.Minute) },
+			Snapshot: func(context.Context, db.TodoRow) (Snapshot, error) { return Snapshot{}, nil },
+			Close: func(ctx context.Context, id, reason string, work time.Time, closeGuard db.TodoProtectionGuard) (bool, error) {
+				closeCalls.Add(1)
+				if err := closeGuard(ctx, nil, db.TodoRow{ID: id}); err != nil {
+					return false, err
+				}
+				_, closed, err := f.two.AutoDoneTodo(ctx, id, reason, f.now.Add(2*time.Minute), work, nil)
+				return closed, err
+			}})
+		again, err := autoTwo.ExternalAttestation(context.Background(), ModeAuto, true, f.attestation("todo_auto_failed"))
+		if err != nil || again != nil || closeCalls.Load() != 2 || f.todo(t, "todo_auto_failed").DoneAt == nil {
+			t.Fatalf("automatic recovery=%+v err=%v close=%d done=%v", again, err, closeCalls.Load(), f.todo(t, "todo_auto_failed").DoneAt)
+		}
+		// A third sweep after settlement is a pure no-op without dialing lock backends.
+		if _, err := autoTwo.ExternalAttestation(context.Background(), ModeAuto, true, f.attestation("todo_auto_failed")); err != nil || closeCalls.Load() != 2 || f.lockBackendCount(t) != 0 {
+			t.Fatalf("post-settlement sweep err=%v close=%d backends=%d", err, closeCalls.Load(), f.lockBackendCount(t))
 		}
 	})
 }
@@ -555,4 +643,108 @@ func TestPostgresCompatibilityDynamicProtectionAtCloseBoundary(t *testing.T) {
 		f.storedProposal(t, "todo_close_boundary", proposal).State != db.TodoReconcileProposalConfirmed {
 		t.Fatalf("close=%d snapshots=%d", closeCalls.Load(), snapshots.Load())
 	}
+}
+
+func TestPostgresCrashRecoveryAfterRecordAndCloseAcrossRestart(t *testing.T) {
+	t.Run("crash after record blocks dismiss and restarts into close without duplicate decision", func(t *testing.T) {
+		f := newCompatFixture(t)
+		proposal := f.createProposal(t, "todo_pg_crash_record")
+		var recordCalls, closeCalls atomic.Int32
+		// Process 1 (f.first): commits CAS + owner decision, then crashes before close commits.
+		_, _, err := Confirm(context.Background(), f.first, "todo_pg_crash_record", string(proposal.ID),
+			func(ctx context.Context, decision db.TodoDecisionRow) error {
+				recordCalls.Add(1)
+				inserted, err := f.first.InsertTodoDecision(ctx, decision)
+				if err == nil && !inserted {
+					return errors.New("expected initial decision insert")
+				}
+				return err
+			},
+			func(context.Context, string, string) error {
+				closeCalls.Add(1)
+				return errors.New("simulated process crash before close")
+			})
+		if err == nil || recordCalls.Load() != 1 || closeCalls.Load() != 1 {
+			t.Fatalf("process 1 err=%v record=%d close=%d", err, recordCalls.Load(), closeCalls.Load())
+		}
+		// Another caller (f.two) cannot dismiss the confirmed-in-progress proposal.
+		if _, _, err := Dismiss(context.Background(), f.two, "todo_pg_crash_record", string(proposal.ID)); !errors.Is(err, ErrProposalConflict) {
+			t.Fatalf("dismiss after crash err=%v, want conflict", err)
+		}
+		// Refreshing the proposal list keeps the unsettled owner confirmation discoverable for retry.
+		listed, err := ListProposals(context.Background(), f.two, "todo_pg_crash_record")
+		if err != nil || len(listed) != 1 || listed[0].ID != proposal.ID || listed[0].State != db.TodoReconcileProposalConfirmed {
+			t.Fatalf("list after crash=%+v err=%v", listed, err)
+		}
+		// Restarted process (f.two): recovers close without calling record again.
+		got, changed, err := Confirm(context.Background(), f.two, "todo_pg_crash_record", string(proposal.ID),
+			func(context.Context, db.TodoDecisionRow) error {
+				recordCalls.Add(1)
+				return errors.New("recovery should not repeat owner decision record")
+			},
+			func(ctx context.Context, id, reason string) error {
+				closeCalls.Add(1)
+				done := true
+				_, err := f.two.EditTodo(ctx, id, db.TodoEdit{Done: &done, DoneReason: &reason}, f.now.Add(time.Minute))
+				return err
+			})
+		if err != nil || !changed || got.State != db.TodoReconcileProposalConfirmed || recordCalls.Load() != 1 || closeCalls.Load() != 2 || f.todo(t, "todo_pg_crash_record").DoneAt == nil {
+			t.Fatalf("restart recovery got=%+v changed=%v err=%v record=%d close=%d done=%v",
+				got, changed, err, recordCalls.Load(), closeCalls.Load(), f.todo(t, "todo_pg_crash_record").DoneAt)
+		}
+		if listed, err := ListProposals(context.Background(), f.two, "todo_pg_crash_record"); err != nil || len(listed) != 0 {
+			t.Fatalf("list after settlement=%+v err=%v", listed, err)
+		}
+		decisions, err := f.two.ListTodoDecisions(context.Background(), "todo_pg_crash_record", true)
+		if err != nil || len(decisions) != 1 {
+			t.Fatalf("decisions=%+v err=%v", decisions, err)
+		}
+		// Settled replay returns changed=false without dialing lock backends.
+		replay, changed, err := Confirm(context.Background(), f.two, "todo_pg_crash_record", string(proposal.ID), nil, nil)
+		if err != nil || changed || replay.State != db.TodoReconcileProposalConfirmed || f.lockBackendCount(t) != 0 {
+			t.Fatalf("settled replay=%+v changed=%v err=%v backends=%d", replay, changed, err, f.lockBackendCount(t))
+		}
+	})
+
+	t.Run("crash before final settlement followed by reopen does not reclose new round", func(t *testing.T) {
+		f := newCompatFixture(t)
+		proposal := f.createProposal(t, "todo_pg_crash_settle_reopen")
+		failSettle := &failSettleStore{DB: f.first}
+		_, _, err := Confirm(context.Background(), failSettle, "todo_pg_crash_settle_reopen", string(proposal.ID),
+			func(ctx context.Context, decision db.TodoDecisionRow) error {
+				_, err := f.first.InsertTodoDecision(ctx, decision)
+				return err
+			},
+			func(ctx context.Context, id, reason string) error {
+				done := true
+				_, err := f.first.EditTodo(ctx, id, db.TodoEdit{Done: &done, DoneReason: &reason}, f.now.Add(time.Minute))
+				return err
+			})
+		if err == nil || f.todo(t, "todo_pg_crash_settle_reopen").DoneAt == nil {
+			t.Fatalf("expected settlement error after close: err=%v done=%v", err, f.todo(t, "todo_pg_crash_settle_reopen").DoneAt)
+		}
+		done := false
+		if _, err := f.two.EditTodo(context.Background(), "todo_pg_crash_settle_reopen", db.TodoEdit{Done: &done}, f.now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		called := false
+		got, changed, err := Confirm(context.Background(), f.two, "todo_pg_crash_settle_reopen", string(proposal.ID),
+			func(context.Context, db.TodoDecisionRow) error { called = true; return nil },
+			func(context.Context, string, string) error { called = true; return nil })
+		if err != nil || changed || called || got.State != db.TodoReconcileProposalConfirmed || f.todo(t, "todo_pg_crash_settle_reopen").DoneAt != nil {
+			t.Fatalf("post-reopen recovery got=%+v changed=%v called=%v err=%v done=%v",
+				got, changed, called, err, f.todo(t, "todo_pg_crash_settle_reopen").DoneAt)
+		}
+	})
+}
+
+type failSettleStore struct {
+	*db.DB
+}
+
+func (s *failSettleStore) UpdateTodoReconcileProposalPayload(ctx context.Context, todoID, id, state string, fromPayload, toPayload json.RawMessage) (*db.TodoReconcileProposal, bool, error) {
+	if strings.Contains(string(toPayload), `"settled"`) {
+		return nil, false, errors.New("simulated crash before final settlement")
+	}
+	return s.DB.UpdateTodoReconcileProposalPayload(ctx, todoID, id, state, fromPayload, toPayload)
 }

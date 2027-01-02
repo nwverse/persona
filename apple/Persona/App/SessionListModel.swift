@@ -1,6 +1,17 @@
 import Foundation
 import Observation
+import PersonaAppCore
 import PersonaWire
+
+/// Stamps for `SessionListModel.rowsStamp`: never reused, so a projection of several lists can tell by them alone
+/// whether it still stands, whichever list objects it was built from.
+@MainActor enum SessionListStamp {
+    private static var last: UInt64 = 0
+    static func next() -> UInt64 {
+        last &+= 1
+        return last
+    }
+}
 
 /// One filtered, frozen list window. HTTP work is serialized; changing the query cancels and fences the old work.
 /// Delta upserts outside the window do not become rows. Their overlay only prevents a later frozen page resurrecting
@@ -10,11 +21,24 @@ import PersonaWire
 @MainActor @Observable final class SessionListModel<Row: Decodable & Equatable & Sendable> {
     typealias Page = SessionListPage<Row>
     typealias Fetch = @MainActor (SessionListQuery, String?, String?) async throws -> Page
-    private(set) var rows: [Row] = []
-    private(set) var counts: SessionListCounts?
+    private(set) var rows: [Row] = [] {
+        didSet { rowsStamp = SessionListStamp.next() }
+    }
+    /// Names the current `rows` (`SessionListStamp`).
+    @ObservationIgnored private(set) var rowsStamp = SessionListStamp.next()
+    /// The hub's last counts. Only their numbers are observed: the revision they were counted at moves with every answer
+    /// and is drawn nowhere, so an answer with the same numbers redraws nothing.
+    var counts: SessionListCounts? {
+        var counts = countedNumbers
+        counts?.revision = countsRevision
+        return counts
+    }
+    /// `counts` without its revision.
+    private var countedNumbers: SessionListCounts?
+    @ObservationIgnored private var countsRevision = ""
     /// Incremented whenever `counts` is replaced by a hub answer or cleared, so views can key local adjustments
-    /// to the exact counts snapshot (#13524).
-    private(set) var countsGeneration: UInt64 = 0
+    /// to the exact counts snapshot (#13524). Not observed: what such a view draws changes with the rows or the numbers.
+    @ObservationIgnored private(set) var countsGeneration: UInt64 = 0
     /// IDs whose rows arrived in the same answer as `counts`; nil means a separate, authoritative counts read.
     @ObservationIgnored private var countRowIDs: Set<String>?
     private(set) var total = 0
@@ -35,13 +59,28 @@ import PersonaWire
     @ObservationIgnored private var cursor: String?
     @ObservationIgnored private var overlays: [String: Row] = [:]
     @ObservationIgnored private var removed = Set<String>()
+    /// The rows of answers that are not committed yet, or never were as a later page or the counts failed (`takeBack`).
+    @ObservationIgnored private var uncommitted: [String: Row] = [:]
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var recoveries = 0
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var taskID: UUID?
     @ObservationIgnored private let refreshes = CoalescedRefresh()
-    @ObservationIgnored private var hintTask: Task<Void, Never>?
+    // Only an unambiguous row revision can be covered by the baseline that is still in flight.
+    private final class PendingHint {
+        var revision: String?
+        /// How long after the last hint read this one may wait, past the window (`HintWindow.enter`).
+        var within: Duration
+        var task: Task<Void, Never>?
+        init(revision: String?, within: Duration) {
+            self.revision = revision
+            self.within = within
+        }
+    }
+    @ObservationIgnored private var hint: PendingHint?
+    /// `hurryHints` was called since the last hint read started.
+    @ObservationIgnored private var hurried = false
     @ObservationIgnored private let waitForHints: @MainActor () async throws -> Void
     /// The list's hint reads, one per window (#9487). Zero-length unless the owner passes one (the hub's live lists do,
     /// while no Agents list is in sight).
@@ -51,12 +90,24 @@ import PersonaWire
     @ObservationIgnored private var fetch: Fetch
     @ObservationIgnored private var fetchCounts: @MainActor (SessionListQuery) async throws -> SessionListCounts
     @ObservationIgnored var changed: (([Row]) -> Void)?
+    /// The rows a delta brought to a window: the ones it changed there, then the ones outside it; empty when it only
+    /// removed some. When set, a window's delta calls this alone, in place of `changed` with every loaded row and
+    /// `outside`, so what lands costs what came and not what is held (#50715). A whole answer still calls `changed`.
+    @ObservationIgnored var changedRows: (([Row]) -> Void)?
+    /// What a delta touched in a complete copy: the rows it changed or brought, and those it removed as they were last
+    /// held. When set, a complete copy's delta calls this alone, in place of `changed`, so the owner can land the
+    /// computers it touched and not the whole collection.
+    @ObservationIgnored var changedCopy: (([Row]) -> Void)?
     /// A complete row/count publication landed, including a delta that changed only counts.
     @ObservationIgnored var published: (() -> Void)?
     /// Rows a delta brought that are not in the window (sessions started after it was read, or further down): they
     /// stay out of `rows`, as the window is frozen, but what looks sessions up by id still needs them (#2003: a
     /// to-do's new agent was missing and shown as Follow Up while it worked).
     @ObservationIgnored var outside: (([Row]) -> Void)?
+    /// A held row without what the same row in a newer answer takes back, and otherwise as it is. An answer is committed
+    /// whole or not at all, but what the hub no longer lets the app show does not wait for the rest of it. Nil: nothing
+    /// is taken back early.
+    @ObservationIgnored var withdraw: ((_ held: Row, _ newer: Row) -> Row)?
 
     init(id: @escaping (Row) -> String, removalID: @escaping (String) -> String?,
          fetch: @escaping Fetch, counts: @escaping @MainActor (SessionListQuery) async throws -> SessionListCounts,
@@ -78,14 +129,31 @@ import PersonaWire
     func cancel() { reset(query) }
 
     /// The list came into sight: a hint read waiting for its window goes now.
-    func releaseHintWindow() { hintWindow.release() }
+    func releaseHintWindow() {
+        hint?.within = .zero
+        hintWindow.release()
+    }
+
+    /// Something the user may be waiting for changed: a hint read that could wait past its window no longer does, nor does
+    /// the next one. The hub tells a question before the hint that names its session.
+    func hurryHints() {
+        hurried = true
+        keepToWindow()
+    }
+
+    private func keepToWindow() {
+        guard let hint, hint.within > .zero else { return }
+        hint.within = .zero
+        hintWindow.hurry()
+    }
 
     private func reset(_ query: SessionListQuery) {
         recoveries = 0
         generation += 1
         refreshes.reset()
-        hintTask?.cancel()
-        hintTask = nil
+        hint?.task?.cancel()
+        hint = nil
+        hurried = false
         hintWindow.reset()
         task?.cancel()
         task = nil
@@ -105,8 +173,17 @@ import PersonaWire
         cursor = nil
         overlays = [:]
         removed = []
+        uncommitted = [:]
         error = nil
         dirty = false
+    }
+
+    /// Rows of an answer newer than `rows`, each as it arrives. Never those of the frozen window's next page.
+    private func takeBack(_ newer: [Row]) {
+        guard let withdraw, !newer.isEmpty else { return }
+        for row in newer { uncommitted[id(row)] = row }
+        let kept = rows.map { row in uncommitted[id(row)].map { withdraw(row, $0) } ?? row }
+        if kept != rows { rows = kept; changed?(kept) }
     }
 
     func load() async {
@@ -120,11 +197,12 @@ import PersonaWire
     /// Manual refresh absorbs the queued hint and shares the serialized read without discarding the paging window.
     func refresh() async {
         let gen = generation
-        let hadHint = hintTask != nil
-        hintTask?.cancel()
-        hintTask = nil
-        await refreshes.refresh(afterCurrent: hadHint) { [weak self] in
-            await self?.read(generation: gen, refresh: true)
+        let pending = hint
+        pending?.task?.cancel()
+        hint = nil
+        let coveredByLoad = loading && !loaded ? pending?.revision : nil
+        await refreshes.refresh(afterCurrent: pending != nil) { [weak self] in
+            await self?.read(generation: gen, refresh: true, unlessCovered: coveredByLoad)
         }
     }
 
@@ -145,25 +223,37 @@ import PersonaWire
     /// and starts no read, unless the space order changed (`spaceOrder`: a pin, no row changed) and the list reads the
     /// order (the owner decides, by the hub's features): then a `since` read at that revision brings the new order, the
     /// hints of a burst sharing it. Manual refreshes, pages and query changes never wait for the window.
-    func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false) {
+    /// `within`: how long after the last hint read this hint's may start, where its owner knows that nothing on screen
+    /// follows what it names closely; the first hint that says nothing of it takes the wait back to the window.
+    func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false, within: Duration = .zero) {
         if let hinted, loaded, paged || complete, hinted == revision, !reordered { return }
-        guard hintTask == nil else { return }
+        let candidate = reordered ? nil : hinted
+        let within = hurried ? .zero : within
+        if let hint {
+            if candidate != hint.revision { hint.revision = nil }
+            if within <= .zero { keepToWindow() }
+            return
+        }
+        let pending = PendingHint(revision: candidate, within: within)
+        hint = pending
         let gen = generation
-        hintTask = Task { [weak self] in
+        pending.task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.waitForHints()
-                try await self.hintWindow.enter()
+                try await self.hintWindow.enter(within: pending.within)
             } catch { return }
             guard self.generation == gen, !Task.isCancelled else { return }
-            self.hintTask = nil
+            self.hurried = false
             self.refreshes.invalidate { [weak self] in
-                await self?.read(generation: gen, refresh: true)
+                guard let self, self.hint === pending else { return }
+                self.hint = nil
+                await self.read(generation: gen, refresh: true, unlessCovered: pending.revision)
             }
         }
     }
 
-    private func read(generation gen: Int, refresh: Bool) async {
+    private func read(generation gen: Int, refresh: Bool, unlessCovered hinted: String? = nil) async {
         // Loading another frozen page is serialized with the refresh, but is not itself an invalidation.
         while let task {
             await task.value
@@ -173,6 +263,9 @@ import PersonaWire
             await Task.yield()
         }
         guard generation == gen, !Task.isCancelled else { return }
+        // The connect hint may have preceded its own first page. Check again after the
+        // serialized wait, including when a foreground refresh absorbed the hint.
+        if let hinted, loaded, paged || complete, error == nil, revision == hinted { return }
         if !loaded { await run(first: true) }
         else if refresh {
             if paged || complete { await synchronizeRead() }
@@ -221,6 +314,7 @@ import PersonaWire
                 }
                 if first {
                     self.rows = self.unique(page.sessions)
+                    self.uncommitted = [:]
                     self.complete = complete
                     self.paged = page.isPaged && !complete
                     if !self.paged { self.setHubCounts(nil) }
@@ -232,7 +326,8 @@ import PersonaWire
                     let added = page.sessions.compactMap { row -> Row? in
                         let key = self.id(row)
                         guard !ids.contains(key), !self.removed.contains(key) else { return nil }
-                        return self.overlays[key] ?? row
+                        let held = self.overlays[key] ?? row
+                        return self.uncommitted[key].flatMap { self.withdraw?(held, $0) } ?? held
                     }
                     self.rows += self.unique(added)
                 }
@@ -321,6 +416,7 @@ import PersonaWire
                     let page = try await self.fetch(self.query, next, since)
                     try Task.checkCancellation()
                     guard self.generation == gen else { return }
+                    self.takeBack(page.sessions)
                     if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
                     target = page.revision
                     if let counts = page.counts {
@@ -349,26 +445,29 @@ import PersonaWire
                 guard self.generation == gen else { return }
                 let landing = SDKOperations.beginLanding("read", "sessions")
                 defer { SDKOperations.endLanding(landing, rows: upserts.count + removals.count) }
-                let window = Set(self.rows.map(self.id))
-                var rows = self.rows.compactMap { row -> Row? in
-                    let key = self.id(row)
-                    return removals.contains(key) ? nil : upserts[key] ?? row
-                }
-                let beyond = upserts.filter { !window.contains($0.key) && !removals.contains($0.key) }
-                    .sorted { $0.key < $1.key }.map { $0.value }
-                if self.complete { rows += beyond } // a new session belongs to the whole collection
+                let merged = self.merging(upserts, removals: removals)
+                let beyond = merged.beyond
                 self.countRowIDs = embeddedCounts == nil ? nil : embeddedIDs
                 if !self.complete { self.setHubCounts(counts) }
                 self.keep(order)
-                if rows != self.rows { self.rows = rows; self.changed?(rows) }
-                if !self.complete, !beyond.isEmpty { self.outside?(beyond) }
+                if let rows = merged.rows { self.rows = rows }
+                self.uncommitted = [:]
+                if !self.complete, let changedRows = self.changedRows {
+                    if merged.rows != nil || !beyond.isEmpty { changedRows(merged.changed + beyond) }
+                } else if self.complete, let changedCopy = self.changedCopy {
+                    if merged.rows != nil { changedCopy(merged.changed + beyond + merged.gone) }
+                } else {
+                    if merged.rows != nil { self.changed?(self.rows) }
+                    if !self.complete, !beyond.isEmpty { self.outside?(beyond) }
+                }
                 if self.hasMore {
                     for key in removals { self.overlays[key] = nil; self.removed.insert(key) }
                     for (key, row) in upserts where !removals.contains(key) { self.overlays[key] = row; self.removed.remove(key) }
                 }
-                self.total = self.complete ? rows.count : total
+                let counted = self.complete ? self.rows.count : total
+                if self.total != counted { self.total = counted }
                 self.revision = target // only the last successful delta page advances the checkpoint
-                self.error = nil
+                if self.error != nil { self.error = nil }
                 self.recoveries = 0
                 self.published?()
             } catch {
@@ -395,12 +494,38 @@ import PersonaWire
         }
     }
 
+    /// A delta laid over the held rows. `rows` is nil when none of them changed: an empty delta looks at no row at all
+    /// (#41917). `changed` are the held rows it replaced, `gone` the held ones it removed, `beyond` the ones not held (a
+    /// complete copy takes them in).
+    private func merging(_ upserts: [String: Row],
+                         removals: Set<String>) -> (rows: [Row]?, changed: [Row], gone: [Row], beyond: [Row]) {
+        guard !upserts.isEmpty || !removals.isEmpty else { return (nil, [], [], []) }
+        var next: [Row] = []
+        next.reserveCapacity(rows.count + upserts.count)
+        var changed: [Row] = [], gone: [Row] = []
+        var held = Set<String>()
+        for row in rows {
+            let key = id(row)
+            if removals.contains(key) { gone.append(row); continue }
+            guard let new = upserts[key] else { next.append(row); continue }
+            held.insert(key)
+            if new != row { changed.append(new) }
+            next.append(new)
+        }
+        let beyond = upserts.filter { !held.contains($0.key) && !removals.contains($0.key) }
+            .sorted { $0.key < $1.key }.map { $0.value }
+        if complete { next += beyond } // a new session belongs to the whole collection
+        let same = changed.isEmpty && gone.isEmpty && (!complete || beyond.isEmpty)
+        return (same ? nil : next, changed, gone, beyond)
+    }
+
     /// A fresh frozen window at least `depth` rows deep (or all there is), swapped in at once: the rows on screen stay
     /// until then.
     private func rebaseline(depth: Int, generation gen: Int) async throws {
         let first = try await fetch(query, nil, nil)
         try Task.checkCancellation()
         guard generation == gen else { return }
+        takeBack(first.sessions)
         var fresh = unique(first.sessions)
         var page = first
         var pager = CursorPager()
@@ -409,12 +534,14 @@ import PersonaWire
             page = try await fetch(query, next, nil)
             try Task.checkCancellation()
             guard generation == gen else { return }
+            takeBack(page.sessions)
             // Not a 409: the recovery below would start over from the first page and shrink the list after all.
             guard page.revision == first.revision else { throw APIError(status: 0, message: "List snapshot changed") }
             let seen = Set(fresh.map(id))
             fresh += unique(page.sessions.filter { !seen.contains(id($0)) })
         }
         rows = fresh
+        uncommitted = [:]
         keep(page.spaceOrder ?? first.spaceOrder)
         paged = first.isPaged
         snapshotRevision = first.revision
@@ -447,8 +574,11 @@ import PersonaWire
     }
 
     private func setHubCounts(_ value: SessionListCounts?) {
-        counts = value
         countsGeneration &+= 1
+        countsRevision = value?.revision ?? ""
+        var numbers = value
+        numbers?.revision = ""
+        if numbers != countedNumbers { countedNumbers = numbers }
     }
 
     private func unique(_ rows: [Row]) -> [Row] {

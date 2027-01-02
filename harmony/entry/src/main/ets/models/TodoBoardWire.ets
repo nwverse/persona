@@ -371,13 +371,6 @@ export interface TodoDecisionOption {
   leads_to: string;
   grants_execute?: boolean;
   execution_permission?: TodoExecutionPermission;
-  /** Investigation finding IDs this option drops only on an explicit owner press. */
-  drops_findings?: string[];
-  /**
-   * Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
-   * rendering.
-   */
-  finding_drop_notice?: string;
   /**
    * The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
    * deployment proof for the delivery gate.
@@ -671,12 +664,21 @@ export interface TodoWriteDelta {
 }
 
 /**
+ * A recorded owner decision identifier.
+ */
+export type TodoDecisionID = string;
+/** A TodoDecisionID from its raw string. */
+export function todoDecisionID(raw: string): TodoDecisionID {
+  return raw;
+}
+
+/**
  * The owner's explicit, round-bound confirmation that an external deployment target the hub cannot inspect is live.
  * Written only from an owner card answer.
  */
 export interface TodoOwnerAttestation {
-  decision_id?: string;
-  ask_id: string;
+  decision_id?: TodoDecisionID;
+  ask_id: TodoAskID;
   option_label: string;
   why_owner?: string;
   completion_mode: string;

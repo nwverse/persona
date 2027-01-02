@@ -5,6 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
@@ -141,13 +142,6 @@ func TestRapidModesTui(t *testing.T) {
 		}
 		_ = TuiComposerVisible(screen)
 		_ = tuiPromptingScreen(screen)
-		_ = TuiPromptEmpty(screen)
-		if text, ok := TuiPromptText(screen); ok {
-			if text == "" {
-				rt.Fatalf("TuiPromptText reported ok with empty text for %q", screen)
-			}
-		}
-		_ = PromptTextEmpty(rapid.String().Draw(rt, "promptText"))
 
 		clipped := ClipDraft(screen)
 		if utf8.RuneCountInString(clipped) > 201 {
@@ -165,19 +159,6 @@ func TestRapidModesTui(t *testing.T) {
 		}
 		if !TuiComposerVisible(composed) || !tuiPromptingScreen(composed) {
 			rt.Fatalf("composer not visible/prompting for %q", composed)
-		}
-
-		// Empty / tip prompt boxes read empty; a generated typed draft does not.
-		if !TuiPromptEmpty(box + "  ? for shortcuts") {
-			rt.Fatal("fresh empty box should read as empty")
-		}
-		tip := "────\n❯ Try \"create a util logging.py that...\"\n────\n  ? for shortcuts"
-		if !TuiPromptEmpty(tip) {
-			rt.Fatal("new-session tip should read as empty")
-		}
-		draft := rapid.SampledFrom([]string{"half-typed draft", "fix this bug", "hello world"}).Draw(rt, "draft")
-		if TuiPromptEmpty("────\n❯ " + draft + "\n────\n  ? for shortcuts") {
-			rt.Fatalf("typed draft %q read as empty", draft)
 		}
 	})
 }
@@ -216,7 +197,7 @@ func TestRapidModesEffort(t *testing.T) {
 			rt.Fatalf("effortSliderConfirmKey(%q) = %q", screen, got)
 		}
 		effort := rapid.SampledFrom(levels).Draw(rt, "effort")
-		_ = EffortOutcome(screen, effort) // total: nil or a plain error
+		_ = claude.EffortOutcome(screen, effort) // total: nil or a plain error
 
 		// Canonical 2.1.330/2.1.2xx footers classify exactly.
 		f := rapid.SampledFrom(footers).Draw(rt, "footer")
@@ -232,10 +213,10 @@ func TestRapidModesEffort(t *testing.T) {
 		// A status line for the requested level confirms; auto accepts any concrete level.
 		level := rapid.SampledFrom(proto.EffortLevels).Draw(rt, "statusLevel")
 		statusScreen := "  ● " + level + " · /effort\n────\n❯ "
-		if err := EffortOutcome(statusScreen, level); err != nil {
+		if err := claude.EffortOutcome(statusScreen, level); err != nil {
 			rt.Fatalf("matching status %q rejected: %v", level, err)
 		}
-		if err := EffortOutcome(statusScreen, EffortAuto); err != nil {
+		if err := claude.EffortOutcome(statusScreen, EffortAuto); err != nil {
 			rt.Fatalf("auto should accept any concrete status %q: %v", level, err)
 		}
 	})

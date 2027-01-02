@@ -29,6 +29,7 @@ export function SearchField({
   onKeyDown,
   className,
   autoFocus,
+  "data-ui-placement": placement,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -43,9 +44,10 @@ export function SearchField({
   /** Placement only (margins, shrink); the look is the tone's. */
   className?: string;
   autoFocus?: boolean;
+  "data-ui-placement"?: string;
 }) {
   return (
-    <label className={cx("flex items-center gap-2 rounded-control", size === "sm" ? "h-8 px-2.5" : "h-9 px-3", TONE[tone], SEARCH_FOCUS, className)}>
+    <label data-ui-placement={placement} className={cx("flex items-center gap-2 rounded-control", size === "sm" ? "h-8 px-2.5" : "h-9 px-3", TONE[tone], SEARCH_FOCUS, className)}>
       {icon && <Icon name="search" size={13} stroke={2} className="shrink-0 text-ink-3" />}
       <input
         value={value}
@@ -62,7 +64,7 @@ export function SearchField({
         autoFocus={autoFocus}
         placeholder={placeholder}
         aria-label={label ?? placeholder}
-        className={cx("min-w-0 flex-1 bg-transparent text-ink outline-none placeholder:text-ink-3", size === "sm" ? "text-[12.5px]" : "text-[13px]")}
+        className={cx("min-w-0 flex-1 bg-transparent text-ink outline-none placeholder:text-ink-3", size === "sm" ? "text-label" : "text-meta")}
       />
       {value && <IconButton icon="x" label={t("ui-searchfield.clear")} size={size === "sm" ? 20 : 22} iconSize={size === "sm" ? 11 : 12} onClick={() => onChange("")} />}
     </label>

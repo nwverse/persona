@@ -103,7 +103,7 @@ func TestBuildExtensionLookFSCustomLooksMilkFrog(t *testing.T) {
 		}
 	}
 	var root map[string]any
-	if err := json.Unmarshal(fsys["persona.json"].Data, &root); err != nil {
+	if err := json.Unmarshal(fsys["persona.json"], &root); err != nil {
 		t.Fatal(err)
 	}
 	if root["tiers"] == nil {

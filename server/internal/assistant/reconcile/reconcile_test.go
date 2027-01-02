@@ -1,9 +1,11 @@
 package reconcile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -15,19 +17,24 @@ import (
 )
 
 type fakeStore struct {
-	mu            sync.Mutex
-	decisionMu    sync.Mutex
-	todos         map[string]db.TodoRow
-	blockers      map[string][]db.TodoBlockerRow
-	observations  map[string][]db.TodoPRMergeObservation
-	proposals     map[string]db.TodoReconcileProposal
-	byID          map[string]string
-	blockerErr    error
-	observedErr   error
-	proposalErr   error
-	decideErr     error
-	markErr       error
-	recipientMark []string
+	mu               sync.Mutex
+	decisionMu       sync.Mutex
+	todos            map[string]db.TodoRow
+	blockers         map[string][]db.TodoBlockerRow
+	observations     map[string][]db.TodoPRMergeObservation
+	proposals        map[string]db.TodoReconcileProposal
+	byID             map[string]string
+	onGetTodo        func() error
+	onListBlockers   func() error
+	onListProposals  func(state string)
+	blockerErr       error
+	observedErr      error
+	proposalErr      error
+	decideErr        error
+	updatePayloadErr error
+	onUpdatePayload  func(toPayload json.RawMessage) error
+	markErr          error
+	recipientMark    []string
 }
 
 func newFakeStore(row db.TodoRow) *fakeStore {
@@ -36,6 +43,14 @@ func newFakeStore(row db.TodoRow) *fakeStore {
 }
 
 func (f *fakeStore) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
+	f.mu.Lock()
+	onGetTodo := f.onGetTodo
+	f.mu.Unlock()
+	if onGetTodo != nil {
+		if err := onGetTodo(); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	row, ok := f.todos[id]
@@ -47,6 +62,14 @@ func (f *fakeStore) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
 }
 
 func (f *fakeStore) ListTodoBlockersByTodo(_ context.Context, todoID string) ([]db.TodoBlockerRow, error) {
+	f.mu.Lock()
+	onListBlockers := f.onListBlockers
+	f.mu.Unlock()
+	if onListBlockers != nil {
+		if err := onListBlockers(); err != nil {
+			return nil, err
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]db.TodoBlockerRow(nil), f.blockers[todoID]...), f.blockerErr
@@ -121,10 +144,79 @@ func (f *fakeStore) DecideTodoReconcileProposal(_ context.Context, todoID, id, f
 		f.proposals[key] = row
 	}
 	copy := row
+	copy.Payload = append(json.RawMessage(nil), row.Payload...)
+	return &copy, changed, f.proposalErr
+}
+
+func (f *fakeStore) DecideTodoReconcileProposalPayload(_ context.Context, todoID, id, from, to string, at time.Time, payload json.RawMessage) (*db.TodoReconcileProposal, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.decideErr != nil {
+		return nil, false, f.decideErr
+	}
+	key, ok := f.byID[todoID+"\x00"+id]
+	if !ok {
+		return nil, false, db.ErrTodoReconcileProposalNotFound
+	}
+	row := f.proposals[key]
+	changed := row.State == from
+	if changed {
+		row.State, row.DecidedAt = to, &at
+		row.Payload = append(json.RawMessage(nil), payload...)
+		f.proposals[key] = row
+	}
+	copy := row
+	copy.Payload = append(json.RawMessage(nil), row.Payload...)
+	return &copy, changed, f.proposalErr
+}
+
+func jsonPayloadEqual(a, b json.RawMessage) bool {
+	if bytes.Equal(a, b) {
+		return true
+	}
+	var va, vb any
+	if err := json.Unmarshal(a, &va); err != nil {
+		return false
+	}
+	if err := json.Unmarshal(b, &vb); err != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
+}
+
+func (f *fakeStore) UpdateTodoReconcileProposalPayload(_ context.Context, todoID, id, state string, fromPayload, toPayload json.RawMessage) (*db.TodoReconcileProposal, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.onUpdatePayload != nil {
+		if err := f.onUpdatePayload(toPayload); err != nil {
+			return nil, false, err
+		}
+	}
+	if f.updatePayloadErr != nil {
+		return nil, false, f.updatePayloadErr
+	}
+	key, ok := f.byID[todoID+"\x00"+id]
+	if !ok {
+		return nil, false, db.ErrTodoReconcileProposalNotFound
+	}
+	row := f.proposals[key]
+	changed := row.State == state && jsonPayloadEqual(row.Payload, fromPayload)
+	if changed {
+		row.Payload = append(json.RawMessage(nil), toPayload...)
+		f.proposals[key] = row
+	}
+	copy := row
+	copy.Payload = append(json.RawMessage(nil), row.Payload...)
 	return &copy, changed, f.proposalErr
 }
 
 func (f *fakeStore) ListTodoReconcileProposals(_ context.Context, todoID, state string) ([]db.TodoReconcileProposal, error) {
+	f.mu.Lock()
+	onList := f.onListProposals
+	f.mu.Unlock()
+	if onList != nil {
+		onList(state)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []db.TodoReconcileProposal

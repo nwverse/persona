@@ -1,20 +1,24 @@
-//go:build !persona_without_recording && !persona_without_openai_speech && !persona_without_task_workspace && !persona_core_only
+//go:build !persona_without_recording && !persona_without_task_workspace && !persona_core_only
 
 package all
 
 import (
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/procdrain"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -43,7 +47,11 @@ func (h *recordingHub) requests() int {
 }
 
 func (h *recordingHub) drain(action extension.DrainAction) extwire.ExtensionDrainReport {
-	return h.ext.DrainExtensions(h.t.Context(), extwire.ExtensionDrainRequest{Action: action, TimeoutMS: 4000, // as a hub that stops gives it
+	return h.drainWithin(action, 4000) // as a hub that stops gives it
+}
+
+func (h *recordingHub) drainWithin(action extension.DrainAction, ms int) extwire.ExtensionDrainReport {
+	return h.ext.DrainExtensions(h.t.Context(), extwire.ExtensionDrainRequest{Action: action, TimeoutMS: ms,
 		ExtensionIDs: []wireids.ExtensionID{"recording"}})
 }
 
@@ -122,10 +130,13 @@ func TestAServiceThatKeepsFailingIsAskedThreeTimes(t *testing.T) {
 
 // Restarts change nothing of that: one between two tries forgets no failure, and one in the middle of a try is none.
 func TestRestartsDoNotChangeHowOftenAFailingServiceIsAsked(t *testing.T) {
+	// Runs serially because it temporarily lowers the package-level procdrain.RestartWait.
+	saved := procdrain.RestartWait
+	t.Cleanup(func() { procdrain.RestartWait = saved }) // after the hub stopped
 	h := newRecordingHub(t)
-	restart := func() {
+	restart := func(drainMS int) {
 		h.t.Helper()
-		h.drain(extension.DrainActionDrain)
+		h.drainWithin(extension.DrainActionDrain, drainMS)
 		h.ok("POST", "/api/v1/extensions/recording/-/restart", `{}`)
 	}
 	h.finishing(refused)
@@ -137,7 +148,7 @@ func TestRestartsDoNotChangeHowOftenAFailingServiceIsAsked(t *testing.T) {
 		<-r.Context().Done()
 	}
 	h.mu.Unlock()
-	restart()
+	restart(4000)
 	select {
 	case <-hung:
 	case <-time.After(30 * time.Second):
@@ -146,27 +157,59 @@ func TestRestartsDoNotChangeHowOftenAFailingServiceIsAsked(t *testing.T) {
 	h.mu.Lock()
 	h.speech = refused
 	h.mu.Unlock()
-	restart()
+	// The try under way never ends: however long the restart waits for it, it is cut off.
+	procdrain.RestartWait = time.Second
+	restart(1000)
 	h.failed(3) // the second failure
 	h.tryAgain()
 	h.failed(4)
 	h.ended(4) // three failed, one was cut off
 }
 
-// The core keeps every field of a meeting's transcription that the extension writes.
+// The core keeps every field of a meeting's transcription that the standalone extension writes.
 func TestTheCoreKeepsTheTranscriptionTheExtensionWrites(t *testing.T) {
-	fields := func(v any) map[string]bool {
-		out := map[string]bool{}
-		for _, f := range reflect.VisibleFields(reflect.TypeOf(v)) {
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			out[name] = true
-		}
-		return out
+	core := map[string]bool{}
+	for _, f := range reflect.VisibleFields(reflect.TypeOf(recordingwire.MeetingTranscription{})) {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		core[name] = true
 	}
-	core := fields(recordingwire.MeetingTranscription{})
-	for name := range fields(docwriter.TranscriptionInfo{}) {
-		if !core[name] {
-			t.Errorf("transcription.%s is lost at the first write of meeting.json", name)
+	src := filepath.Join("..", "..", "..", "..", "extensions", "recording", "internal", "recording", "docwriter", "meeting_raw.go")
+	file, err := parser.ParseFile(token.NewFileSet(), src, nil, 0)
+	if err != nil {
+		t.Fatalf("parse standalone docwriter TranscriptionInfo: %v", err)
+	}
+	found := false
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
 		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok || (ts.Name.Name != "TranscriptionInfo" && ts.Name.Name != "transcriptionInfo") {
+				continue
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok {
+				continue
+			}
+			found = true
+			for _, field := range st.Fields.List {
+				if field.Tag == nil {
+					continue
+				}
+				tag, err := strconv.Unquote(field.Tag.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				name, _, _ := strings.Cut(reflect.StructTag(tag).Get("json"), ",")
+				if name != "" && name != "-" && !core[name] {
+					t.Errorf("transcription.%s is lost at the first write of meeting.json", name)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("TranscriptionInfo struct not found in %s", src)
 	}
 }

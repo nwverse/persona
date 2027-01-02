@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import operation_lock
 
 SCRIPT = Path(__file__).with_name("operation_lock.py")
+SUBPROCESS_TIMEOUT = 30
 
 
 class OperationLockTests(unittest.TestCase):
@@ -26,7 +27,8 @@ class OperationLockTests(unittest.TestCase):
                 env = dict(os.environ, HOME=home)
                 env.pop("PERSONA_OPERATION_LOCKS", None)
                 result = subprocess.run([sys.executable, str(SCRIPT), "release", "--", sys.executable,
-                                         "-c", "raise Exception('must not run')"], env=env, capture_output=True, text=True)
+                                         "-c", "raise Exception('must not run')"],
+                                        env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
                 self.assertEqual(result.returncode, 75, result.stderr)
                 self.assertIn("busy", result.stdout)
 
@@ -36,7 +38,7 @@ class OperationLockTests(unittest.TestCase):
             env.pop("PERSONA_OPERATION_LOCKS", None)
             command = [sys.executable, str(SCRIPT), "release", "--", sys.executable,
                        str(SCRIPT), "release", "--", sys.executable, "-c", "raise SystemExit(3)"]
-            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(result.returncode, 3, result.stderr)
             self.assertEqual(result.stdout.count("acquired"), 1)
 
@@ -54,7 +56,8 @@ class OperationLockTests(unittest.TestCase):
                 env = dict(os.environ, HOME=home, PERSONA_CONFIG=str(cfg), PERSONA_HOME=str(root))
                 env.pop("PERSONA_OPERATION_LOCKS", None)
                 result = subprocess.run([sys.executable, str(SCRIPT), "deploy", "--", sys.executable,
-                                         "-c", "raise Exception('must not run')"], env=env, capture_output=True, text=True)
+                                         "-c", "raise Exception('must not run')"],
+                                        env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
                 self.assertEqual(result.returncode, 75, result.stderr)
 
     def test_inherited_lock_env_handles_empty_false_and_sets_locked_flag(self):
@@ -66,7 +69,7 @@ class OperationLockTests(unittest.TestCase):
             empty_env = dict(base_env, PERSONA_OPERATION_LOCKS="")
             empty_run = subprocess.run([sys.executable, str(SCRIPT), "release", "--", sys.executable,
                                         "-c", "import os,sys; sys.exit(0 if os.environ.get('PERSONA_OPERATION_RELEASE_LOCKED')=='1' else 9)"],
-                                       env=empty_env, capture_output=True, text=True, timeout=10)
+                                       env=empty_env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(empty_run.returncode, 0, empty_run.stderr)
             self.assertIn("acquired", empty_run.stdout)
 
@@ -76,18 +79,18 @@ class OperationLockTests(unittest.TestCase):
                 false_env = dict(base_env, PERSONA_OPERATION_LOCKS='{"release": false}')
                 false_run = subprocess.run([sys.executable, str(SCRIPT), "release", "--", sys.executable,
                                             "-c", "raise SystemExit(0)"],
-                                           env=false_env, capture_output=True, text=True, timeout=10)
+                                           env=false_env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
                 self.assertEqual(false_run.returncode, 75, false_run.stderr)
 
             inherited_env = dict(base_env, PERSONA_OPERATION_LOCKS='{"deploy": true}')
             inherited_run = subprocess.run([sys.executable, str(SCRIPT), "deploy", "--", sys.executable,
                                             "-c", "import os,sys; sys.exit(0 if os.environ.get('PERSONA_OPERATION_DEPLOY_LOCKED')=='1' else 8)"],
-                                           env=inherited_env, capture_output=True, text=True, timeout=10)
+                                           env=inherited_env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(inherited_run.returncode, 0, inherited_run.stderr)
 
             bad_env = dict(base_env, PERSONA_OPERATION_LOCKS="[]")
             bad_run = subprocess.run([sys.executable, str(SCRIPT), "release", "--", sys.executable, "-c", "pass"],
-                                     env=bad_env, capture_output=True, text=True, timeout=10)
+                                     env=bad_env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertNotEqual(bad_run.returncode, 0)
             self.assertNotIn("Traceback", bad_run.stderr)
 
@@ -115,7 +118,7 @@ class OperationLockTests(unittest.TestCase):
                        PATH=f"{bindir}:{os.environ.get('PATH', '/usr/bin:/bin')}")
             env.pop("PERSONA_OPERATION_LOCKS", None)
             ok = subprocess.run([sys.executable, str(SCRIPT), "deploy", "--", sys.executable, "-c", "pass"],
-                                env=env, capture_output=True, text=True, timeout=10)
+                                env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             ssh_args = json.loads(calls.read_text())
             sep_idx = ssh_args.index("--")
@@ -129,7 +132,7 @@ class OperationLockTests(unittest.TestCase):
             ):
                 cfg.write_text(json.dumps(bad_cfg))
                 bad = subprocess.run([sys.executable, str(SCRIPT), "deploy", "--", sys.executable, "-c", "pass"],
-                                     env=env, capture_output=True, text=True, timeout=10)
+                                     env=env, capture_output=True, text=True, timeout=SUBPROCESS_TIMEOUT)
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertFalse(calls.exists())
 
@@ -225,6 +228,121 @@ class OperationLockTests(unittest.TestCase):
             self.assertEqual(result, 0)
             fake_remote.wait.assert_called_once_with(timeout=5)
             fake_remote.stdout.close.assert_called_once()
+
+    def test_remote_identity_prefix_timeout_and_failure_raise_runtime_error(self):
+        cfg = {"hub": {"machine": "remote-hub"}, "machines": [
+            {"id": "remote-hub", "ssh": "hub.example.test", "hostnames": ["other-host.invalid"]},
+        ]}
+        with self.subTest("timeout"), tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home)
+            env.pop("PERSONA_OPERATION_LOCKS", None)
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["operation_lock.py", "deploy", "--", "true"]), \
+                    patch.object(operation_lock, "load", return_value=cfg), \
+                    patch.object(
+                        operation_lock.subprocess,
+                        "check_output",
+                        side_effect=subprocess.TimeoutExpired(
+                            cmd=["python3", "persona_identity.py"],
+                            timeout=operation_lock.IDENTITY_PREFIX_TIMEOUT,
+                        ),
+                    ) as mock_check_output, \
+                    patch.object(operation_lock.subprocess, "Popen") as mock_popen:
+                with self.assertRaisesRegex(RuntimeError, "timed out resolving the hub identity prefix"):
+                    operation_lock.main()
+            self.assertEqual(
+                mock_check_output.call_args.kwargs.get("timeout"),
+                operation_lock.IDENTITY_PREFIX_TIMEOUT,
+            )
+            mock_popen.assert_not_called()
+
+        with self.subTest("called_process_error"), tempfile.TemporaryDirectory() as home:
+            env = dict(os.environ, HOME=home)
+            env.pop("PERSONA_OPERATION_LOCKS", None)
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["operation_lock.py", "deploy", "--", "true"]), \
+                    patch.object(operation_lock, "load", return_value=cfg), \
+                    patch.object(
+                        operation_lock.subprocess,
+                        "check_output",
+                        side_effect=subprocess.CalledProcessError(
+                            returncode=2,
+                            cmd=["python3", "persona_identity.py"],
+                            stderr="state symlink target is unavailable\n",
+                        ),
+                    ), \
+                    patch.object(operation_lock.subprocess, "Popen") as mock_popen:
+                with self.assertRaisesRegex(RuntimeError, "state symlink target is unavailable"):
+                    operation_lock.main()
+            mock_popen.assert_not_called()
+
+    def test_remote_cleanup_bounds_post_kill_wait_and_preserves_original_error(self):
+        cfg = {"hub": {"machine": "remote-hub"}, "machines": [
+            {"id": "remote-hub", "ssh": "hub.example.test", "hostnames": ["other-host.invalid"]},
+        ]}
+        with tempfile.TemporaryDirectory() as home:
+            fake_remote = MagicMock()
+            fake_remote.stdin.close.side_effect = BrokenPipeError("ssh exited")
+            fake_remote.wait.side_effect = [
+                subprocess.TimeoutExpired(cmd="ssh", timeout=operation_lock.REMOTE_CLOSE_TIMEOUT),
+                subprocess.TimeoutExpired(cmd="ssh", timeout=operation_lock.REMOTE_KILL_WAIT_TIMEOUT),
+            ]
+            env = dict(os.environ, HOME=home)
+            env.pop("PERSONA_OPERATION_LOCKS", None)
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["operation_lock.py", "deploy", "--", "true"]), \
+                    patch.object(operation_lock, "load", return_value=cfg), \
+                    patch.object(operation_lock.subprocess, "check_output", return_value=""), \
+                    patch.object(operation_lock.select, "select", return_value=([], [], [])), \
+                    patch.object(operation_lock.subprocess, "Popen", return_value=fake_remote):
+                with self.assertRaisesRegex(RuntimeError, "timed out acquiring the hub operation lock"):
+                    operation_lock.main()
+            fake_remote.kill.assert_called_once_with()
+            self.assertEqual(
+                [call.kwargs for call in fake_remote.wait.call_args_list],
+                [
+                    {"timeout": operation_lock.REMOTE_CLOSE_TIMEOUT},
+                    {"timeout": operation_lock.REMOTE_KILL_WAIT_TIMEOUT},
+                ],
+            )
+            fake_remote.stdout.close.assert_called_once_with()
+
+    def test_stop_child_bounds_post_sigkill_wait_and_restores_signal_handlers(self):
+        with tempfile.TemporaryDirectory() as home:
+            fake_child = MagicMock()
+            fake_child.pid = 999997
+            fake_child.poll.return_value = None
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+            previous_sigint = signal.getsignal(signal.SIGINT)
+            previous_sighup = signal.getsignal(signal.SIGHUP)
+
+            wait_calls = 0
+
+            def fake_wait(**kwargs):
+                nonlocal wait_calls
+                wait_calls += 1
+                if wait_calls == 1:
+                    handler = signal.getsignal(signal.SIGTERM)
+                    handler(signal.SIGTERM, None)
+                raise subprocess.TimeoutExpired(cmd="true", timeout=kwargs.get("timeout", 0))
+
+            fake_child.wait.side_effect = fake_wait
+            env = dict(os.environ, HOME=home)
+            env.pop("PERSONA_OPERATION_LOCKS", None)
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(sys, "argv", ["operation_lock.py", "release", "--", "true"]), \
+                    patch.object(operation_lock.subprocess, "Popen", return_value=fake_child), \
+                    patch.object(operation_lock.os, "killpg"):
+                with self.assertRaises(SystemExit) as cm:
+                    operation_lock.main()
+            self.assertEqual(cm.exception.code, 128 + signal.SIGTERM)
+            self.assertEqual(
+                fake_child.wait.call_args_list[-1].kwargs,
+                {"timeout": operation_lock.CHILD_KILL_WAIT_TIMEOUT},
+            )
+            self.assertEqual(signal.getsignal(signal.SIGTERM), previous_sigterm)
+            self.assertEqual(signal.getsignal(signal.SIGINT), previous_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), previous_sighup)
 
 
 if __name__ == "__main__":

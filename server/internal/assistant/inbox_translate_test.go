@@ -382,7 +382,14 @@ type unknownMailAccount string
 
 func (u unknownMailAccount) Error() string { return u.Text(i18n.En) }
 func (u unknownMailAccount) Text(l i18n.Lang) string {
-	return i18n.T(l, "mail-errors.account_unknown", i18n.Args{"account": string(u)})
+	switch l {
+	case i18n.Ja:
+		return "メールアカウント「" + string(u) + "」はこのアシスタントに接続されていません。"
+	case i18n.ZhHans:
+		return "邮箱账号“" + string(u) + "”已不在这个助手上了。" // i18n-ignore: fixture text matching extensions/mail catalog
+	default:
+		return `The mail account "` + string(u) + `" isn't connected to this assistant any more.`
+	}
 }
 func (unknownMailAccount) Code() string    { return "mail_account_unknown" }
 func (unknownMailAccount) HTTPStatus() int { return http.StatusNotFound }

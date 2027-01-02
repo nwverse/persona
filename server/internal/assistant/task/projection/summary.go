@@ -111,6 +111,9 @@ func ShownTo[R any](extension bool, rows []R, idOf func(R) string) func(assistan
 	}
 	return func(summary assistantwire.TaskSummary) assistantwire.TaskSummary {
 		summary.StoryProgress = nil
+		if summary.Planning != nil {
+			summary.Planning = visiblePlanning(summary.Planning, shown)
+		}
 		if !shown[summary.PartOf] {
 			summary.PartOf = ""
 		}
@@ -371,7 +374,7 @@ func ExternalRun(run *assistantwire.TodoExternalRun) *assistantwire.TaskExternal
 // ApplyPipelineAttention folds an owner-action-required collaboration pipeline into the task's unified "needs you"
 // phase, so a blocked, escalated or failed pipeline surfaces where every client already looks for the owner's action.
 func ApplyPipelineAttention(task *assistantwire.TaskSummary, rp *assistantwire.RolePipelineSummary) {
-	if task == nil || rp == nil || rp.OwnerActionRequired == nil || !*rp.OwnerActionRequired {
+	if task == nil || rp == nil || rp.OwnerActionRequired != assistantwire.RolePipelineOwnerActionRequiredTrue {
 		return
 	}
 	if task.Phase == assistantwire.CoreTaskPhaseDone || task.Phase == assistantwire.CoreTaskPhaseCancelled {

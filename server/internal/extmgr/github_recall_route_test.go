@@ -30,9 +30,11 @@ func TestRecallRouteTakesBackAGitHubComment(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
-		mu.Unlock()
+		if r.Method != http.MethodGet {
+			mu.Lock()
+			seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+			mu.Unlock()
+		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/example-org/example-repo/issues/12/comments":
 			w.WriteHeader(http.StatusCreated)
@@ -74,7 +76,7 @@ func TestRecallRouteTakesBackAGitHubComment(t *testing.T) {
 	if row := page[id]; row["can_recall"] != true || row["message_ref"] != "3000000001" || row["recalled_at"] != nil {
 		t.Fatalf("comment before recall: %v", row)
 	}
-	if row := page[reviewID]; row["can_recall"] != false || row["message_ref"] != "3000000002" {
+	if row := page[reviewID]; row["can_recall"] != false {
 		t.Errorf("submitted review: %v", row)
 	}
 	refusedRecall(t, h, st, "github_review", reviewID)

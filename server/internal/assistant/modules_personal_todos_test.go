@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -120,7 +121,7 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	off := personalTodoEnv(t, st)
 	legacy := off.create("A legacy note")
 	first := `{"items":[{"external_id":"milk","title":"Buy milk","notes":"Two bottles","due_date":"2026-12-01"}]}`
-	if got := importBatch(t, off, first); got != (ImportResult{Created: 1}) {
+	if got := importBatch(t, off, first); got != (modapi.ReminderImportResult{Created: 1}) {
 		t.Fatalf("legacy import while off = %+v", got)
 	}
 	milk := todoTitled(off, "Buy milk")
@@ -169,7 +170,7 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	if got := on.get(milk.ID); got.Title != "Buy oat milk" || got.Notes != "Local note" || got.DueDate != "2026-12-03" {
 		t.Fatalf("module import overwrote fields that did not change at the source: %+v", got)
 	}
-	if got := importBatch(t, on, second); got != (ImportResult{Unchanged: 1}) {
+	if got := importBatch(t, on, second); got != (modapi.ReminderImportResult{Unchanged: 1}) {
 		t.Fatalf("legacy API did not see the module's fingerprint: %+v", got)
 	}
 	third := `{"items":[{"external_id":"flowers","title":"Order flowers"}]}`
@@ -187,7 +188,7 @@ func TestPersonalTodosSharePostgresWithLegacyClients(t *testing.T) {
 	personalRequest[struct{}](t, on, "DELETE", milkURL, "", 204)
 	setPersonalModule(t, st, true, ModuleSwitch{})
 	restarted := personalTodoEnv(t, st)
-	if got := importBatch(t, restarted, second); got != (ImportResult{Skipped: 1}) {
+	if got := importBatch(t, restarted, second); got != (modapi.ReminderImportResult{Skipped: 1}) {
 		t.Fatalf("legacy import after disabling did not honor the module deletion: %+v", got)
 	}
 	if w := restarted.do("GET", "/api/v1/todos/"+milk.ID, ""); w.Code != http.StatusNotFound {
@@ -221,7 +222,7 @@ func TestPersonalTodoDetailsOnLegacyAndNewItems(t *testing.T) {
 			t.Fatalf("%s %s: %d %s, want %d with %s", req.method, req.path, w.Code, w.Body, req.status, want)
 		}
 	}
-	if w := e.do("GET", personalItems, ""); w.Code != 200 || strings.Count(w.Body.String(), want) != 2 {
+	if w := e.do("GET", personalItems, ""); w.Code != 200 || strings.Count(w.Body.String(), want) != 2 || strings.Count(w.Body.String(), `"section":"Errands"`) != 2 {
 		t.Fatalf("list did not read both sets of details: %d %s", w.Code, w.Body)
 	}
 	if w := e.do("PATCH", oldURL, `{"title":"Must not be saved","checklist":[{"id":"x","title":"  "}]}`); w.Code != 400 {
@@ -434,7 +435,7 @@ func TestPersonalTodosReminderLoopAcrossLiveSwitches(t *testing.T) {
 	awaitReminder(string(first.ID))
 	awaitReminder(string(mixed.ID))
 	switchTestModule(t, e.s, personalModuleID, false)
-	created := personalRequest[struct{ Todo Todo }](t, e, "POST", "/api/v1/todos", schedule("Core reminder while off"), 200)
+	created := personalRequest[struct{ Todo todobook.Todo }](t, e, "POST", "/api/v1/todos", schedule("Core reminder while off"), 200)
 	awaitReminder(created.Todo.ID)
 	switchTestModule(t, e.s, personalModuleID, true)
 	next := personalRequest[personalItemResponse](t, e, "POST", personalItems, schedule("Another checklist reminder"), 201).Item

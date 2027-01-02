@@ -55,6 +55,8 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 	defer e.Store.bumpMutationVersion()
 	defer e.Store.bumpCountsVersion()
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	e.Store.ingestMu.Lock()
@@ -252,8 +254,10 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 			}
 		}
 		// Forgetting is the owner's request: the summary that may still hold what was forgotten is rewritten at the
-		// next round, not at the end of the rewrite cooldown (pacing.go).
-		p.askRewrite()
+		// next round, not at the end of the rewrite cooldown (pacing.go). Merged stubs stay clean.
+		if p.Live() {
+			p.askRewrite()
+		}
 		var overlay func(map[string]json.RawMessage, map[string]json.RawMessage)
 		if purge {
 			overlay = func(incoming, _ map[string]json.RawMessage) {
@@ -289,13 +293,19 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	var forgottenChats, forgottenPeople []string
+	var forgottenItems []EntityRef
 	var syncIndex bool
 	defer func() {
 		for _, id := range forgottenChats {
 			e.Store.noteCommunicationStyle(KindChat, id, false)
+			e.Store.notifyContextDelete(KindChat, id)
 		}
 		for _, id := range forgottenPeople {
 			e.Store.noteCommunicationStyle(KindPerson, id, false)
+			e.Store.notifyContextDelete(KindPerson, id)
+		}
+		for _, ref := range forgottenItems {
+			e.Store.notifyContextDelete(string(ref.Kind), string(ref.ID))
 		}
 		if syncIndex {
 			e.Store.syncIndexIfExists()
@@ -313,6 +323,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
 			return out, err
 		}
+		e.Store.reads.invalidate(KindChat)
 		e.Store.invalidatePrompt()
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
 		e.Store.chatFactsIdx.drop(e.Store.path(KindChat, id, "meta.json"))
@@ -324,6 +335,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindPerson, id)); err != nil {
 			return out, err
 		}
+		e.Store.reads.invalidate(KindPerson)
 		forgottenPeople = append(forgottenPeople, id)
 	}
 	for kind, ids := range out.Items {
@@ -332,12 +344,14 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 			if err := removeForgottenFile(path); err != nil {
 				return out, err
 			}
+			e.Store.reads.invalidate(kind)
 			if kind == KindDoc || kind == KindMeeting || kind == KindEvent {
 				e.Store.itemMeta.drop(path)
 				if err := e.Store.withdrawPrivateSummaryLocked(kind, id); err != nil {
 					return out, err
 				}
 			}
+			forgottenItems = append(forgottenItems, EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)})
 		}
 	}
 	for _, id := range out.Posts {
@@ -515,6 +529,8 @@ func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
 	if !validProjectSlug(slug) {
 		return fmt.Errorf("invalid project slug %q", slug)
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	defer func() {
 		s.unlockArchive()

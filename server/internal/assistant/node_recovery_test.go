@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -53,7 +55,7 @@ func (r *recoveryNodeTable) set(id, name, hostname string, bootTime int64, conne
 	}
 }
 
-func createSupervisedRecoveryTodo(t *testing.T, s *Service, title, machine, session string) Todo {
+func createSupervisedRecoveryTodo(t *testing.T, s *Service, title, machine, session string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, title, "Recovery test task.", "conv1", "")
@@ -187,12 +189,12 @@ func TestNodeRecoveryDisconnectReconnect(t *testing.T) {
 		t.Fatalf("waiter wake message missing outage/lost job details: %q", waiterMsg)
 	}
 
-	// Unresumable closed Agent emits sigOrphaned; needs_you Agent emits sigRecovered.
+	// Unresumable closed Agent emits supervisequeue.SigOrphaned; needs_you Agent emits supervisequeue.SigRecovered.
 	s.supervise.mu.Lock()
-	gOrphan, okOrphan := s.supervise.pending[tClosed.ID+"|"+sigOrphaned]
-	gRecovered, okRecovered := s.supervise.pending[tNeedsYou.ID+"|"+sigRecovered]
-	_, hasResumableSig := s.supervise.pending[tResumable.ID+"|"+sigRecovered]
-	_, hasWaiterSig := s.supervise.pending[tWaiter.ID+"|"+sigRecovered]
+	gOrphan, okOrphan := s.supervise.pending[tClosed.ID+"|"+supervisequeue.SigOrphaned]
+	gRecovered, okRecovered := s.supervise.pending[tNeedsYou.ID+"|"+supervisequeue.SigRecovered]
+	_, hasResumableSig := s.supervise.pending[tResumable.ID+"|"+supervisequeue.SigRecovered]
+	_, hasWaiterSig := s.supervise.pending[tWaiter.ID+"|"+supervisequeue.SigRecovered]
 	s.supervise.mu.Unlock()
 
 	if !okOrphan || gOrphan.Minutes != 20 || !strings.Contains(gOrphan.Detail, "running migration") || !strings.Contains(gOrphan.Detail, "20m") {
@@ -207,11 +209,11 @@ func TestNodeRecoveryDisconnectReconnect(t *testing.T) {
 
 	// Both signals render into the supervision digest cleanly.
 	eOrphan, ok := s.digestEntry(ctx, gOrphan, "")
-	if !ok || eOrphan.Kind != sigOrphaned {
+	if !ok || eOrphan.Kind != supervisequeue.SigOrphaned {
 		t.Fatalf("digestEntry(orphaned) = %+v %v", eOrphan, ok)
 	}
 	eRecovered, ok := s.digestEntry(ctx, gRecovered, "")
-	if !ok || eRecovered.Kind != sigRecovered || eRecovered.Minutes != 20 {
+	if !ok || eRecovered.Kind != supervisequeue.SigRecovered || eRecovered.Minutes != 20 {
 		t.Fatalf("digestEntry(recovered) = %+v %v", eRecovered, ok)
 	}
 	rendered := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{eOrphan, eRecovered}})
@@ -252,7 +254,7 @@ func TestNodeRecoveryReboot(t *testing.T) {
 	tInterrupted := createSupervisedRecoveryTodo(t, s, "Build release on builder", "builder", "s-interrupted")
 	// Task 2: Waiter Agent on controller waiting on a CI job routed to builder.
 	tWaiter := createSupervisedRecoveryTodo(t, s, "Run remote CI on builder", "controller", "s-ci-waiter")
-	// Task 3: Agent whose wake fails falls back to sigRecovered.
+	// Task 3: Agent whose wake fails falls back to supervisequeue.SigRecovered.
 	tWakeFail := createSupervisedRecoveryTodo(t, s, "Wake failure fallback", "builder", "s-wake-fail")
 	// Task 4: Agent the user stopped before the reboot: listed as interrupted, but it is not the reboot's doing.
 	tUserStopped := createSupervisedRecoveryTodo(t, s, "User stopped before reboot", "builder", "s-user-stopped")
@@ -336,11 +338,11 @@ func TestNodeRecoveryReboot(t *testing.T) {
 	// in doubt beside them as queued; the user's stop stays orphaned as closed; a task whose only wake is queued is not
 	// signalled at all.
 	s.supervise.mu.Lock()
-	gCut, okCut := s.supervise.pending[tInterrupted.ID+"|"+sigRecovered]
-	gUser, okUser := s.supervise.pending[tUserStopped.ID+"|"+sigOrphaned]
-	gMissing, okMissing := s.supervise.pending[tMissing.ID+"|"+sigRecovered]
-	_, queuedRecovered := s.supervise.pending[tQueued.ID+"|"+sigRecovered]
-	_, queuedOrphaned := s.supervise.pending[tQueued.ID+"|"+sigOrphaned]
+	gCut, okCut := s.supervise.pending[tInterrupted.ID+"|"+supervisequeue.SigRecovered]
+	gUser, okUser := s.supervise.pending[tUserStopped.ID+"|"+supervisequeue.SigOrphaned]
+	gMissing, okMissing := s.supervise.pending[tMissing.ID+"|"+supervisequeue.SigRecovered]
+	_, queuedRecovered := s.supervise.pending[tQueued.ID+"|"+supervisequeue.SigRecovered]
+	_, queuedOrphaned := s.supervise.pending[tQueued.ID+"|"+supervisequeue.SigOrphaned]
 	s.supervise.mu.Unlock()
 	if !okCut || !strings.Contains(gCut.Detail, "agent_send resume: true") || !strings.Contains(gCut.Detail, "rebasing branch (wake queued") {
 		t.Fatalf("reboot-interrupted Agent beside a queued wake: want a recovered signal saying both, got %+v (ok=%v)", gCut, okCut)
@@ -401,15 +403,15 @@ func TestNodeRecoveryMovedToAnotherNode(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, task.ID, "new-node", "s-new", "Ship feature branch", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[task.ID].Agents {
-		if s.todos.todos[task.ID].Agents[i].MachineID == "old-node" {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(-30 * time.Minute)
-		} else {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(5 * time.Minute)
+	bookEditRow(s, task.ID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			if t.Agents[i].MachineID == "old-node" {
+				t.Agents[i].LinkedAt = base.Add(-30 * time.Minute)
+			} else {
+				t.Agents[i].LinkedAt = base.Add(5 * time.Minute)
+			}
 		}
-	}
-	s.todos.mu.Unlock()
+	})
 
 	wakeAt := base.Add(25 * time.Minute)
 	s.putWork(ctx, db.SessionWork{MachineID: "old-node", SessionID: "s-old", WakeAt: &wakeAt, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wakeAt}})
@@ -491,15 +493,15 @@ func TestNodeRecoveryBothSidesPushedConflict(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, task.ID, "node-b", "s-b", "Refactor scheduler", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[task.ID].Agents {
-		if s.todos.todos[task.ID].Agents[i].MachineID == "node-a" {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(-20 * time.Minute)
-		} else {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(6 * time.Minute)
+	bookEditRow(s, task.ID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			if t.Agents[i].MachineID == "node-a" {
+				t.Agents[i].LinkedAt = base.Add(-20 * time.Minute)
+			} else {
+				t.Agents[i].LinkedAt = base.Add(6 * time.Minute)
+			}
 		}
-	}
-	s.todos.mu.Unlock()
+	})
 
 	// Both sides pushed commits on the same branch after outageStart.
 	f.setSessions("node-a", proto.Session{
@@ -595,7 +597,7 @@ func TestNodeRecoveryPersistsAcrossColdStartAndFreezeGuard(t *testing.T) {
 			t.Fatalf("freeze failure must block wake and signal: %+v (wakes=%v)", res, wakes)
 		}
 		s.supervise.mu.Lock()
-		g, ok := s.supervise.pending[todo.ID+"|"+sigRecovered]
+		g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigRecovered]
 		s.supervise.mu.Unlock()
 		if !ok || !strings.Contains(g.Detail, "freeze failed") {
 			t.Fatalf("expected freeze failure detail, got %+v (ok=%v)", g, ok)

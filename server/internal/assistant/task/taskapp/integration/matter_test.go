@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -172,53 +171,5 @@ func TestMatterDateDecision(t *testing.T) {
 	ledger, err := database.ListTodoSupervision(ctx)
 	if err != nil || len(ledger) != 1 || ledger[0].State != "parked" {
 		t.Fatalf("ledger: %+v %v", ledger, err)
-	}
-}
-
-func TestMatterReadonlyReport(t *testing.T) {
-	for _, clean := range []bool{true, false} {
-		database, store := openTerminalTestDB(t)
-		ctx, now := t.Context(), time.Now().UTC()
-		mustSeedSetting(t, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "dev-box", "main": "owner", "tasks_kernel": true}))
-		mustSeedSetting(t, database.CreateTodo(ctx, db.TodoRow{ID: "audit", Title: "Audit", Origin: "owner", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
-		mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "audit", Supervisor: "owner", UpdatedAt: now}))
-		_, err := store.LinkTodoAgent(ctx, "audit", "dev-box", "worker", "Worker", "/repo", "claude", "", now)
-		mustSeedSetting(t, err)
-		mustSeedSetting(t, store.PutSetting(ctx, db.TodoStagesKey, map[string]any{"audit": map[string]bool{"readonly": true}}))
-		hub := &handoffTestHub{}
-		hub.setSessions(proto.Session{SessionID: "worker", MachineID: "dev-box", Status: proto.StatusIdle, Agent: "claude"})
-		svc := newService(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }})
-		report := func(fields string) proto.ToolResult {
-			return callAgentTool(t, svc, "dev-box", "worker", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Sample size zero. No discrepancies."`+fields+`}`))
-		}
-		if r := callAgentTool(t, svc, "dev-box", "worker", "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"Awaiting access","findings":[]}`)); r.IsError {
-			t.Fatalf("blocked update: %+v", r)
-		}
-		matterReview(t, svc, `{"todo_id":"audit","verdict":"accepted","note":"No issues found","user_check":true}`, "findings_required")
-		matterReview(t, svc, `{"todo_id":"audit","verdict":"accepted","note":"No issues found"}`, "findings_required")
-		if r := report(""); !r.IsError || !strings.Contains(r.Content[0].Text, "findings_required") {
-			t.Fatalf("missing: %+v", r)
-		}
-		findings := `,"findings":[]`
-		if !clean {
-			findings = `,"findings":[{"id":"one","summary":"Missing receipt","next":"Verify delivery","source":"Audit log"}]`
-		}
-		if r := report(findings); r.IsError {
-			t.Fatalf("declared: %+v", r)
-		}
-		if !clean {
-			if r := report(`,"findings":[]`); r.IsError {
-				t.Fatalf("repeat: %+v", r)
-			}
-		}
-		want := ""
-		if !clean {
-			want = "investigation"
-		}
-		matterReview(t, svc, `{"todo_id":"audit","verdict":"accepted","note":"Audit complete"}`, want)
-		row, err := database.GetTodo(ctx, "audit")
-		if err != nil || (row.DoneAt != nil) != clean {
-			t.Fatalf("clean=%v: %+v %v", clean, row, err)
-		}
 	}
 }

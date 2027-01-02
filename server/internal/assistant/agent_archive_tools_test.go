@@ -39,7 +39,7 @@ func TestAgentArchiveReadOnlyDiscoveredCodex(t *testing.T) {
 			if !ok || got.ArchiveSource() == nil || got.ArchiveSource().Kind != proto.ArchiveSourceAssistant {
 				t.Fatal("unchanged blocked session lost its assistant archive")
 			}
-			if ft.s.nativeArchiveView("mac", row.SessionID) != nil || len(retiredOf(ft)) != 0 {
+			if ft.s.archives().Native().View("mac", row.SessionID) != nil || len(retiredOf(ft)) != 0 {
 				t.Fatal("archive affected the external agent")
 			}
 			switch restore {
@@ -61,7 +61,7 @@ func TestAgentArchiveReadOnlyDiscoveredCodex(t *testing.T) {
 			if list := ft.s.decorated("mac"); len(list) != 1 || list[0].Archived || archivedIDs(t, ft.s)[row.SessionID] {
 				t.Fatal("session did not return to the active list")
 			}
-			if ft.s.nativeArchiveView("mac", row.SessionID) != nil {
+			if ft.s.archives().Native().View("mac", row.SessionID) != nil {
 				t.Fatal("restore requested a native change")
 			}
 		})
@@ -98,7 +98,7 @@ func TestAgentArchiveDiscoveredCodexCloseRefused(t *testing.T) {
 	if _, err := archiveTool(t, ft, "agent_archive", args); err == nil || !strings.Contains(err.Error(), "external owner") {
 		t.Fatalf("forced close: %v", err)
 	}
-	if archivedIDs(t, ft.s)[row.SessionID] || ft.s.nativeArchiveView("mac", row.SessionID) != nil {
+	if archivedIDs(t, ft.s)[row.SessionID] || ft.s.archives().Native().View("mac", row.SessionID) != nil {
 		t.Fatal("refused close changed the archive")
 	}
 }
@@ -148,7 +148,7 @@ func TestAgentArchiveTool(t *testing.T) {
 		!strings.Contains(err.Error(), "no agent") {
 		t.Fatalf("unknown session: %v", err)
 	}
-	machine, _ := ft.s.fleetMachine("mac")
+	machine, _ := ft.s.fleetMachineByID("mac", false)
 	conv := proto.Session{SessionID: "persona-conv", Agent: "claude", Cwd: machine.AssistantCwd(), Status: proto.StatusIdle,
 		UpdatedAt: time.Now().Add(-time.Hour)}
 	ft.d.setSessions("mac", []proto.Session{row, conv})

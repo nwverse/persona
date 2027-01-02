@@ -401,7 +401,9 @@ final class VideoAttachments {
                 Task { @MainActor in self.update(id) { $0.sent = max($0.sent, sent) } }
             }
             try Task.checkCancellation()
-            AttachedVideos.keep(fitted, machine, out.path) // plays at once from the sent message
+            await Task.detached(priority: .userInitiated) {
+                AttachedVideos.keep(fitted, machine, out.path) // plays at once from the sent message
+            }.value
             Haptics.tap()
             update(id) {
                 $0.step = .ready
@@ -436,9 +438,10 @@ final class VideoAttachments {
     }
 }
 
-/// The videos above the input box: on their way (reading, compressing, uploading — cancel), or ready to go (remove).
+/// The videos above or embedded inside the input box: on their way (reading, compressing, uploading — cancel), or ready to go (remove).
 struct VideoAttachmentsBar: View {
     var videos: VideoAttachments
+    var embedded = false
 
     var body: some View {
         VStack(spacing: Theme.Space.sm) {
@@ -451,6 +454,9 @@ struct VideoAttachmentsBar: View {
                 .accessibilityIdentifier(item.file == nil ? "video-attachment-busy" : "video-attachment-ready")
             }
         }
+        .padding(.horizontal, embedded ? Theme.Space.m : Theme.Space.flush)
+        .padding(.top, embedded ? Theme.Space.s : Theme.Space.flush)
+        .padding(.bottom, embedded ? Theme.Space.xxs : Theme.Space.flush)
     }
 
     static func status(_ item: VideoAttachments.Item) -> String {

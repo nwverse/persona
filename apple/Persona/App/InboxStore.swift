@@ -27,10 +27,30 @@ final class InboxStore {
     }
 
     private(set) var items: [InboxItem] {
-        didSet { itemsRevision &+= 1 }
+        didSet {
+            itemsRevision &+= 1
+            syncItemsIndexAndCells()
+            settleNeedsYou()
+        }
     }
     /// A synchronous cache stamp for every assignment and in-place optimistic item mutation.
     @ObservationIgnored private(set) var itemsRevision: UInt64 = 0
+    /// A synchronous cache stamp for every mutation to paginated Done `history`.
+    @ObservationIgnored private(set) var historyRevision: UInt64 = 0
+
+    /// Per-item observable box so `InboxDetailView` observes only its displayed item's key rather than the whole
+    /// `items` and `history` arrays (P5).
+    @MainActor @Observable
+    final class ItemCell {
+        var item: InboxItem?
+        init(_ item: InboxItem?) { self.item = item }
+    }
+
+    @ObservationIgnored private var itemsByKey: [String: InboxItem] = [:]
+    @ObservationIgnored private var historyByKey: [String: InboxItem] = [:]
+    @ObservationIgnored private var itemCells: [String: ItemCell] = [:]
+    @ObservationIgnored private var itemCellOrder: [String] = []
+    @ObservationIgnored var itemCellCacheLimit = 256
     /// How triage stands on the hub (new items held back until the model sorts them), with every list; nil from an
     /// older hub, and until the first list of this run (it is not kept on disk: an old count must not show offline).
     private(set) var triage: InboxTriageStatus?
@@ -44,6 +64,9 @@ final class InboxStore {
     @ObservationIgnored private(set) var hubVisit: UInt64 = 0
     @ObservationIgnored private var reloading: Task<Void, Never>?
     @ObservationIgnored private var pendingHint: APIClient?
+    /// True once cold-start `inbox-items.json` hydration has finished (immediately true for injected test stores).
+    private(set) var isLaunchCacheLoaded = true
+    @ObservationIgnored private var launchCacheTask: Task<Void, Never>?
     private let cacheFolder: URL?
     @ObservationIgnored private var cacheOwner: () -> String?
     /// Done marks the hub may not have yet, by `InboxItem.key`, laid over every list that comes in (#2201): a list from
@@ -52,7 +75,7 @@ final class InboxStore {
     /// The list on disk paints a cold start: written at most once a minute (3.3 MB on a busy hub, #4740), and when the
     /// app leaves. The cursor travels in this same record only while the items are exactly the hub list it names.
     @ObservationIgnored private let saver = Throttle(gap: .seconds(60))
-    private static let stateName = "inbox-items"
+    private nonisolated static let stateName = "inbox-items"
     nonisolated struct Saved: Codable, Sendable {
         let items: [InboxItem]
         let cursor: String?
@@ -98,9 +121,69 @@ final class InboxStore {
         self.cacheOwner = cacheOwner
         items = saved.items
         self.history = history
+        rebuildItemIndexes()
+        settleNeedsYou()
         if !saved.items.isEmpty, let stored = saved.storedCursor {
             cursor = stored
             cursorRevision = itemsRevision
+        }
+    }
+
+    /// Narrow per-item lookup for `InboxDetailView`: subscribes only to changes of `key` across `items` and `history`.
+    func item(for key: String, fallback: InboxItem) -> InboxItem {
+        itemCell(for: key).item ?? fallback
+    }
+
+    /// Returns a bounded per-key observable cell for `key`.
+    func itemCell(for key: String) -> ItemCell {
+        if let existing = itemCells[key] {
+            touchItemCell(key)
+            return existing
+        }
+        let cell = ItemCell(itemsByKey[key] ?? historyByKey[key])
+        itemCells[key] = cell
+        touchItemCell(key)
+        evictItemCellsIfNeeded()
+        return cell
+    }
+
+    private func rebuildItemIndexes() {
+        itemsByKey = Dictionary(items.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        historyByKey = Dictionary(history.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func syncItemsIndexAndCells() {
+        itemsByKey = Dictionary(items.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        syncItemCells()
+    }
+
+    private func syncHistoryIndexAndCells() {
+        historyByKey = Dictionary(history.map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+        syncItemCells()
+    }
+
+    private func syncItemCells() {
+        guard !itemCells.isEmpty else { return }
+        for (key, cell) in itemCells {
+            let next = itemsByKey[key] ?? historyByKey[key]
+            if cell.item != next {
+                cell.item = next
+            }
+        }
+    }
+
+    private func touchItemCell(_ key: String) {
+        if let idx = itemCellOrder.firstIndex(of: key) {
+            itemCellOrder.remove(at: idx)
+        }
+        itemCellOrder.append(key)
+    }
+
+    private func evictItemCellsIfNeeded() {
+        let limit = max(1, itemCellCacheLimit)
+        while itemCells.count > limit, !itemCellOrder.isEmpty {
+            let oldest = itemCellOrder.removeFirst()
+            itemCells.removeValue(forKey: oldest)
         }
     }
 
@@ -121,7 +204,34 @@ final class InboxStore {
             guard let group = model.hub?.group else { return nil }
             return model.registry.primary(group).map(Saved.owner(of:))
         }
-        let saved = Self.loadSaved().forHub(group: model.hub?.group, registry: model.registry, demo: model.isDemo)
+        restoreLaunchCacheAsync(group: model.hub?.group, registry: model.registry, demo: model.isDemo, folder: cacheFolder)
+    }
+
+    /// Reads `inbox-items.json` off `@MainActor` and hydrates `items` / `cursor` smoothly once decoded unless live
+    /// listings, local mutations, or a hub switch (`forget`) arrived first (P1 / P10).
+    func restoreLaunchCacheAsync(group: String?, registry: HubRegistry, demo: Bool, folder: URL? = nil) {
+        launchCacheTask?.cancel()
+        let visit = hubVisit
+        let startRevision = itemsRevision
+        let targetFolder = folder ?? cacheFolder
+        isLaunchCacheLoaded = false
+        launchCacheTask = Task { [weak self] in
+            let saved = await Task.detached(priority: .userInitiated) {
+                InboxStore.loadSaved(in: targetFolder).forHub(group: group, registry: registry, demo: demo)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.applyLaunchCache(saved, expectedVisit: visit, expectedRevision: startRevision)
+        }
+    }
+
+    /// Awaits completion of the off-main-actor cold-start `inbox-items.json` hydration.
+    func waitForLaunchCacheLoad() async {
+        await launchCacheTask?.value
+    }
+
+    private func applyLaunchCache(_ saved: Saved, expectedVisit: UInt64, expectedRevision: UInt64) {
+        isLaunchCacheLoaded = true
+        guard expectedVisit == hubVisit, !listed, itemsRevision == expectedRevision, items.isEmpty else { return }
         guard !saved.items.isEmpty else { return }
         items = saved.items
         cursor = saved.storedCursor
@@ -152,7 +262,7 @@ final class InboxStore {
 
     /// The current record, or the bare item array written before cursors were kept. One key keeps each pair atomic
     /// and decodes both formats from a single disk read.
-    static func loadSaved(in folder: URL? = nil) -> Saved {
+    nonisolated static func loadSaved(in folder: URL? = nil) -> Saved {
         StateCache.load(Self.stateName, as: StoredPayload.self, in: folder)?.saved
             ?? Saved(items: [], cursor: nil, hub: nil)
     }
@@ -179,16 +289,18 @@ final class InboxStore {
     /// The items the pages list: the current assistant's, on a hub with several (`AppModel.assistantScope`,
     /// docs/assistant/managers.md "Pages"). `items` stays whole, so another assistant's item still opens as itself from a
     /// notification or a link.
-    var scopedItems: [InboxItem] {
-        guard let scope = AppModel.shared.assistantScope else { return items }
-        return items.filter { scope.has($0.manager) }
-    }
+    var scopedItems: [InboxItem] { scoped(items) }
 
     // MARK: Done's history (#2200)
 
     /// Done items older than the list's few days, from the hub's history (GET /api/v1/inbox/done), newest done first:
     /// the current assistant's, as the history is one manager's (its cursor is, docs/protocol/protocol.md "Paged lists").
-    private(set) var history: [InboxItem] = []
+    private(set) var history: [InboxItem] = [] {
+        didSet {
+            historyRevision &+= 1
+            syncHistoryIndexAndCells()
+        }
+    }
     /// The hub may have more history: true until a page comes back without a next one, or a hub without it (404).
     private(set) var historyMore = true
     private(set) var historyLoading = false
@@ -324,6 +436,9 @@ final class InboxStore {
     func forget() {
         hubVisit &+= 1
         retryingFailed = false
+        launchCacheTask?.cancel()
+        launchCacheTask = nil
+        isLaunchCacheLoaded = true
         reloading?.cancel()
         reloading = nil
         pendingHint = nil
@@ -345,23 +460,45 @@ final class InboxStore {
         save()
     }
 
-    /// The Inbox widget's Needs You count includes the current assistant's read and unread open action items.
-    var actionCount: Int { scopedItems.filter { !$0.isDone && $0.triage == .action }.count }
+    /// The open items in Needs you, whole and in the list's order, and how many of them are unread by manager. Worked
+    /// out once per change of `items` and written only when they differ, so what the shell and the conversation show of
+    /// the Inbox is not drawn again for a push about anything else in it (#50715). The avatar dot and the sidebar's
+    /// Inbox row read the count many times over while an iPhone Duo turns; filtering every item each time once ran a
+    /// Debug build out of the scene's 10 seconds (0x8BADF00D, #4206).
+    private(set) var needsYou: [InboxItem] = []
+    /// The open items handed off to a conversation, kept the same way: its Wrap Up entry and tray list them.
+    private(set) var handedOff: [InboxItem] = []
+    private var unreadByManager: [String?: Int] = [:]
 
-    /// Unread open items in Needs you. Counted once per change of the items or of the current assistant and kept: the
-    /// avatar dot and the sidebar's Inbox row both read it. A turn of an iPhone Duo in the background drew that row many times
-    /// over; a Debug build filtering (and copying) every item each time ran out of the scene's 10 seconds (0x8BADF00D,
-    /// #4206). Reading `items` and the scope here keeps the readers redrawn when either changes.
+    private func settleNeedsYou() {
+        let open = items.filter { !$0.isDone && $0.triage == .action }
+        if open != needsYou { needsYou = open }
+        let handed = items.filter { !$0.isDone && $0.handoffs?.isEmpty == false }
+        if handed != handedOff { handedOff = handed }
+        var unread: [String?: Int] = [:]
+        for item in open where item.isUnreadAction { unread[item.manager, default: 0] += 1 }
+        if unread != unreadByManager { unreadByManager = unread }
+    }
+
+    /// `needsYou` of the current assistant (`scopedItems`).
+    var scopedNeedsYou: [InboxItem] { scoped(needsYou) }
+
+    /// `handedOff` of the current assistant.
+    var scopedHandedOff: [InboxItem] { scoped(handedOff) }
+
+    private func scoped(_ items: [InboxItem]) -> [InboxItem] {
+        guard let scope = AppModel.shared.assistantScope else { return items }
+        return items.filter { scope.has($0.manager) }
+    }
+
+    /// The Inbox widget's Needs You count includes the current assistant's read and unread open action items.
+    var actionCount: Int { scopedNeedsYou.count }
+
+    /// Unread open items in Needs you, the current assistant's.
     var unreadCount: Int {
         let scope = AppModel.shared.assistantScope
-        let revision = itemsRevision
-        if let memo = unreadMemo, memo.revision == revision, memo.scope == scope { _ = items.count; return memo.count }
-        var count = 0
-        for item in items where item.isUnreadAction && (scope?.has(item.manager) ?? true) { count += 1 }
-        unreadMemo = (revision, scope, count)
-        return count
+        return unreadByManager.reduce(0) { $0 + (scope.has($1.key) ? $1.value : 0) }
     }
-    @ObservationIgnored private var unreadMemo: (revision: UInt64, scope: AssistantScope?, count: Int)?
 
     /// Pulls the list. Opening and reconnecting join a read already in flight.
     func reload() {
@@ -417,6 +554,11 @@ final class InboxStore {
             return
         }
         guard visit == hubVisit else { return }
+        // Let any in-flight cold-start disk hydration finish off-main-actor so delta requests reuse the cached cursor.
+        if !isLaunchCacheLoaded {
+            await launchCacheTask?.value
+            guard visit == hubVisit else { return }
+        }
         let hub = api.config.url
         let held = listTag.flatMap { $0.hub == hub && $0.revision == itemsRevision ? $0.etag : nil }
         let baseRevision = itemsRevision

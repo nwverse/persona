@@ -40,7 +40,7 @@ const (
 
 var metricNotes = []string{
 	"est_step_tps is estimated step TPS: estimated output tokens divided by total step elapsed time (including queueing and setup), not measured decode-only TPS.",
-	"reasoning_explicit uses provider-reported reasoning token counts; visible_thinking_proxy uses visible thinking text markers only. They are reported separately and never combined.",
+	"reasoning_explicit uses provider-reported reasoning token counts; visible_thinking_proxy uses visible thinking text markers, optional text-estimated token means, and explicit thinking durations. They are reported separately and never combined.",
 	"parallel_overlap_rate is overlap_steps divided by timed_multi_tool_steps, counting only multi-tool steps where every tool call has independent trusted start and end timestamps; it is null when none are measurable.",
 	"ttft_median_ms and ttft_p95_ms are weighted quantiles over daily (model, runtime, effort) bucket mean TTFT values weighted by TTFT sample count; raw per-step TTFT samples are not stored.",
 	"All values come from derived numeric aggregates; no prompts, message text, or file paths are included.",
@@ -371,6 +371,81 @@ func checkStrictFlatObject(raw []byte, allowed map[string]bool) error {
 	return nil
 }
 
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		var d uint16
+		c := b[i]
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+// hasLoneSurrogateEscape reports whether raw JSON contains an unpaired UTF-16 surrogate
+// escape (\uD800-\uDFFF) inside any JSON string literal. Go's encoding/json silently turns
+// lone surrogates into U+FFFD rather than failing.
+func hasLoneSurrogateEscape(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		u1, ok := parseHex4(raw[i+2 : i+6])
+		if !ok {
+			return false
+		}
+		i += 5
+		switch {
+		case u1 >= 0xDC00 && u1 <= 0xDFFF:
+			return true
+		case u1 >= 0xD800 && u1 <= 0xDBFF:
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return true
+			}
+			u2, ok2 := parseHex4(raw[i+3 : i+7])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 6
+		}
+	}
+	return false
+}
+
 func decodeStrictObject(raw json.RawMessage, allowed map[string]bool, out any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -381,6 +456,9 @@ func decodeStrictObject(raw json.RawMessage, allowed map[string]bool, out any) e
 	}
 	if !utf8.Valid(trimmed) {
 		return invalidArgs("arguments must be valid UTF-8 JSON")
+	}
+	if hasLoneSurrogateEscape(trimmed) {
+		return invalidArgs("arguments must not contain unpaired UTF-16 surrogates")
 	}
 	if err := checkStrictFlatObject(trimmed, allowed); err != nil {
 		switch {

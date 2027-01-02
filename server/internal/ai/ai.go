@@ -113,6 +113,9 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if strings.TrimSpace(c.cfg.APIKey) == "" && c.cfg.APIKeyFile == "" && !aiwire.KeylessLoopback(req.URL.String()) {
+		return http.ErrUseLastResponse
+	}
 	return checkRedirectHeaders(req, via, c.cfg.Headers)
 }
 
@@ -177,17 +180,20 @@ func NewRun(cfg Config, run func(context.Context, Request) (Reply, error)) *Clie
 	if cfg.RunLauncher != "" && run != nil {
 		g := gateForRun(cfg)
 		return &Client{cfg: cfg, run: func(ctx context.Context, r Request) (Reply, error) {
-			return g.run(ctx, r, run)
+			return g.run(ctx, cfg, r, run)
 		}}
 	}
 	return &Client{cfg: cfg, run: run}
 }
 
 func (c *Client) key() (string, error) {
-	if c.cfg.APIKey != "" {
-		return c.cfg.APIKey, nil
+	if key := strings.TrimSpace(c.cfg.APIKey); key != "" {
+		return key, nil
 	}
 	path := c.cfg.APIKeyFile
+	if path == "" && aiwire.KeylessLoopback(c.cfg.BaseURL) {
+		return "", nil
+	}
 	if strings.HasPrefix(path, "~/") {
 		home, _ := os.UserHomeDir()
 		path = filepath.Join(home, path[2:])
@@ -196,7 +202,11 @@ func (c *Client) key() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("ai: read api key: %w", err)
 	}
-	return strings.TrimSpace(string(b)), nil
+	key := strings.TrimSpace(string(b))
+	if key == "" {
+		return "", errNotConfigured
+	}
+	return key, nil
 }
 
 // Complete sends one user message with a system prompt and returns the text reply. A reply the upstream cut off at
@@ -570,6 +580,13 @@ func (c *Client) chat(ctx context.Context, r Request) (Reply, error) {
 			_ = g.done(t, finding(), false, errUnwound)
 		}
 	}()
+	if a := admissionFor(c.cfg); a != nil {
+		defer a.release()
+		copied := *hc
+		a.next = hc.Transport
+		copied.Transport = a
+		hc = &copied
+	}
 	var reply Reply
 	var breakdown outputBreakdown
 	var answered bool
@@ -669,6 +686,19 @@ func apiEndpoint(base, path string) string {
 	return base + "/" + path
 }
 
+// setAPIKey leaves authentication to the local gateway when no key was supplied.
+// An empty header name selects Bearer authentication unconditionally for keyed requests.
+func (c *Client) setAPIKey(req *http.Request, key, header string) {
+	if key == "" {
+		return
+	}
+	if header == "" || c.cfg.Bearer {
+		req.Header.Set("authorization", "Bearer "+key)
+	} else {
+		req.Header.Set(header, key)
+	}
+}
+
 // setCustomHeaders applies provider fields before the protocol's own credentials and metadata, which always win.
 func (c *Client) setCustomHeaders(req *http.Request) {
 	for name, value := range c.cfg.Headers {
@@ -735,11 +765,7 @@ func (c *Client) messagesWithBreakdown(ctx context.Context, hc *http.Client, key
 		c.setCustomHeaders(req)
 		req.Header.Set("content-type", "application/json")
 		req.Header.Set("accept", "text/event-stream")
-		if c.cfg.Bearer {
-			req.Header.Set("authorization", "Bearer "+key)
-		} else {
-			req.Header.Set("x-api-key", key)
-		}
+		c.setAPIKey(req, key, "x-api-key")
 		req.Header.Set("anthropic-version", "2023-06-01")
 		c.setGatewayHeaders(ctx, req, r)
 		r.reportEffort(effective)
@@ -1352,7 +1378,7 @@ func (c *Client) responsesAttempt(ctx context.Context, hc *http.Client, key stri
 	c.setCustomHeaders(hreq)
 	hreq.Header.Set("content-type", "application/json")
 	hreq.Header.Set("accept", "text/event-stream")
-	hreq.Header.Set("authorization", "Bearer "+key)
+	c.setAPIKey(hreq, key, "")
 	c.setGatewayHeaders(ctx, hreq, r)
 	r.reportEffort(*effort)
 	resp, err := hc.Do(hreq)
@@ -1589,7 +1615,16 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 	}
 	// guessedOff: the retry asks for thinking off in the caller's place; these are the caller's own settings.
 	var guessedOff *[2]bool
+	var execCfg Config
+	origOnConfig := req.OnConfig
+	req.OnConfig = func(cfg Config) {
+		execCfg = cfg
+		if origOnConfig != nil {
+			origOnConfig(cfg)
+		}
+	}
 	for attempt := 0; ; attempt++ {
+		execCfg = c.cfg
 		r, err := c.Chat(ctx, req)
 		if err != nil && guessedOff != nil && offGuessRefused(err) {
 			// The upstream took the caller's request and refused only the guess: ask once more as the caller did,
@@ -1597,6 +1632,7 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 			logf("ai: upstream refused thinking off on the retry (%s); retrying once with the caller's settings", LogReason(err))
 			req.DisableThinking, req.thoughtThrough = guessedOff[0], guessedOff[1]
 			guessedOff = nil
+			execCfg = c.cfg
 			r, err = c.Chat(ctx, req)
 		}
 		if err != nil {
@@ -1617,9 +1653,11 @@ func (c *Client) JSONRequest(ctx context.Context, req Request, out any) error {
 			return uerr
 		}
 		if err == ErrUnterminated && !r.Truncated {
-			if alt, aerr := tolerantFirstObject(r.Text); aerr == nil && unmarshalReply([]byte(alt), out) == nil {
-				return nil
+			if alt, aerr := tolerantFirstObject(r.Text); aerr == nil {
+				return unmarshalReply([]byte(alt), out)
 			}
+			logUnterminatedJSON(cmp.Or(execCfg.API, c.cfg.API), cmp.Or(r.Model, execCfg.Model, c.cfg.Model), req.MaxTokens, req.DisableThinking, r)
+			return err
 		}
 		if !r.Truncated {
 			return err
@@ -2113,16 +2151,24 @@ func closesJSONString(data []byte, quoteAt int, inKey bool, stack []jsonFrame, a
 // escape JSON lacks (#2151: \' as JavaScript and Python write a quote, a lone backslash as in a Windows path), a
 // control character written as it is (#4872: the line breaks of a summary in paragraphs, a tab), or an unescaped
 // interior double quote inside a string. Those are repaired only when the object does not parse as it is, so valid
-// JSON is never touched; when the repair does not help, the first error stands, as it is the one that says what the
-// model wrote.
+// JSON is never touched; when the repaired JSON parses cleanly and fails with a non-syntax decode error (such as a
+// type mismatch), that decode error is returned, and when the repaired JSON still has a syntax error, the first error
+// stands as it is the one that says what the model wrote.
 func unmarshalReply(data []byte, out any) error {
 	err := json.Unmarshal(data, out)
 	var syntax *json.SyntaxError
 	if err == nil || !errors.As(err, &syntax) {
 		return err
 	}
-	if fixed, changed := fixEscapes(data); changed && json.Unmarshal(fixed, out) == nil {
-		return nil
+	if fixed, changed := fixEscapes(data); changed {
+		ferr := json.Unmarshal(fixed, out)
+		if ferr == nil {
+			return nil
+		}
+		var fixedSyntax *json.SyntaxError
+		if !errors.As(ferr, &fixedSyntax) {
+			return ferr
+		}
 	}
 	return err
 }

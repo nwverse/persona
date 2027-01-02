@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/marketseed"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/netproxy"
 	"golang.org/x/sync/singleflight"
@@ -170,12 +171,12 @@ func (h *Manager) marketsLoad(ctx context.Context) error {
 		}
 		ms.byID[r.ID] = state
 	}
-	id, err := h.seedOfficialMarket(ctx)
+	refreshIDs, err := h.seedOfficialMarket(ctx)
 	if err != nil {
 		return err
 	}
 	ms.loaded = true
-	if id != "" {
+	for _, id := range refreshIDs {
 		ms.readLater(h, id)
 	}
 	for id, state := range ms.byID {
@@ -191,76 +192,45 @@ func (h *Manager) marketsLoad(ctx context.Context) error {
 // owner removed is not added again; a new official spec is added once more.
 const officialMarketKey = "extension_official_market"
 
-// seedOfficialMarket adds the official market to a hub that has not had it yet (a new one, or one upgraded from before
-// #2351), with its pinned key; a market of the same repository the owner already added counts as it (ms.mu held).
-// It is the id of the one it added ("" none).
-func (h *Manager) seedOfficialMarket(ctx context.Context) (string, error) {
-	o := extension.Official
-	if o.Spec == "" {
-		return "", nil
-	}
-	var done struct {
-		Spec string `json:"spec"`
-	}
-	found, err := h.store.Setting(ctx, officialMarketKey, &done)
-	if err != nil {
-		return "", err
-	}
+// seedOfficialMarket runs startup official marketplace seeding, in-place legacy spec migration, and approved pin rotation (ms.mu held).
+func (h *Manager) seedOfficialMarket(ctx context.Context) ([]string, error) {
 	ms, st := h.marketsState(), h.marketStore()
-	rotated := ""
-	for _, s := range ms.byID {
-		if !extension.IsOfficialMarket(s.rec.Spec) || s.rec.SigningKey == "" || s.rec.SigningKey == o.SigningKey ||
-			!slices.Contains(o.PreviousSigningKeys, s.rec.SigningKey) {
-			continue
-		}
-		key, err := extension.ParseSigningKey(o.SigningKey)
-		if err != nil {
-			return "", err
-		}
-		if !found || done.Spec != o.Spec {
-			registered := done
-			registered.Spec = o.Spec
-			if err := h.store.PutSetting(ctx, officialMarketKey, registered); err != nil {
-				return "", err
-			}
-			done, found = registered, true
-		}
-		rec := s.rec
-		rec.SigningKey = o.SigningKey
-		rec.Signature = extension.MarketSignature{State: extension.SigKeyChanged, KeyID: extension.KeyID(key)}
-		rec.Error = i18n.T(h.contextLang(ctx), "hub-extension_market.pin_rotated_pending")
-		if err := st.PutExtensionMarket(ctx, rec); err != nil {
-			return "", err
-		}
-		s.rec, s.index = rec, nil
-		rotated = rec.ID
+	records := make(map[string]extension.MarketRecord, len(ms.byID))
+	for id, s := range ms.byID {
+		records[id] = s.rec
 	}
-	if rotated != "" {
-		return rotated, nil
-	}
-	if found && done.Spec == o.Spec {
-		return "", nil
-	}
-	mark := func() error { done.Spec = o.Spec; return h.store.PutSetting(ctx, officialMarketKey, done) }
-	for _, s := range ms.byID {
-		if extension.IsOfficialMarket(s.rec.Spec) {
-			return "", mark()
+	return marketseed.Run(ctx, extension.Official, officialMarketKey, h.marketsDir(),
+		i18n.T(h.contextLang(ctx), "hub-extension_market.pin_rotated_pending"),
+		officialSeedStore{settings: h.store, markets: st}, records, officialSeedHooks{ms: ms})
+}
+
+type officialSeedStore struct {
+	settings Store
+	markets  extension.MarketStore
+}
+
+func (s officialSeedStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	return s.settings.Setting(ctx, key, out)
+}
+func (s officialSeedStore) PutSetting(ctx context.Context, key string, value any) error {
+	return s.settings.PutSetting(ctx, key, value)
+}
+func (s officialSeedStore) PutExtensionMarket(ctx context.Context, rec extension.MarketRecord) error {
+	return s.markets.PutExtensionMarket(ctx, rec)
+}
+
+type officialSeedHooks struct{ ms *markets }
+
+func (h officialSeedHooks) RecordUpdated(rec extension.MarketRecord, clearIndex bool) {
+	if s := h.ms.byID[rec.ID]; s != nil {
+		s.rec = rec
+		if clearIndex {
+			s.index = nil
 		}
 	}
-	spec, err := extension.ParseMarket(o.Spec)
-	if err != nil {
-		return "", err
-	}
-	rec := extension.MarketRecord{ID: extension.MarketID(spec), Spec: spec.String(), SigningKey: o.SigningKey, AddedAt: time.Now(), Warnings: []string{},
-		Signature: extension.MarketSignature{State: extension.SigInvalid}, Error: i18n.T(i18n.Default, "extension-market_security.cache")}
-	if err := st.PutExtensionMarket(ctx, rec); err != nil {
-		return "", err
-	}
-	ms.byID[rec.ID] = &marketState{rec: rec}
-	if err := mark(); err != nil {
-		return "", err
-	}
-	return rec.ID, nil
+}
+func (h officialSeedHooks) RecordInserted(rec extension.MarketRecord) {
+	h.ms.byID[rec.ID] = &marketState{rec: rec}
 }
 
 func (h *Manager) market(rec extension.MarketRecord) (*extension.Market, error) {

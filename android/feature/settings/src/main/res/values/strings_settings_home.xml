@@ -22,7 +22,7 @@
     <string name="settings_search_extensions_aliases">extension plugin marketplace</string>
     <string name="settings_search_about_aliases">app version check update APK install</string>
     <string name="settings_search_connection_aliases">Hub server status diagnostics network pairing address</string>
-    <string name="settings_search_appearance_aliases">style theme color dark light density compact margins appearance sidebar separate merged sidebar icons monochrome colored icons &amp; navigation expand tasks agents in sidebar needs you auto open main chat tray return enter keyboard send token speed tps tok/s throughput</string>
+    <string name="settings_search_appearance_aliases">style theme color dark light density compact margins appearance sidebar separate merged sidebar icons monochrome colored icons &amp; navigation needs you auto open main chat tray return enter keyboard send token speed tps tok/s throughput</string>
     <string name="settings_search_assistant_aliases">assistant profile task autonomy guided full autonomy memory dreaming about me persona notes routine scheduled supervision mode follow-up standing memory 4 KB 8 KB 16 KB timezone quiet dashboards acceptance landing guard goal check structured handoff</string>
     <string name="settings_model_add_provider">Add provider</string>
     <string name="settings_model_how_runs">How models run</string>
@@ -99,9 +99,11 @@
     <string name="settings_group_system">System</string>
     <string name="settings_group_system_footer">Applies to this device and Hub whichever assistant is current.</string>
     <string name="settings_home_automation">Automation</string>
-    <string name="settings_home_automation_detail">Automatic Agent check-ins and task follow-up</string>
-    <string name="settings_search_automation_aliases">automation automatic agent check-ins triage follow-up auto continue wake closeout schedule routine</string>
-    <string name="settings_home_permissions_detail">Long-term permissions and safety boundaries</string>
+    <string name="settings_home_automation_detail">Read-only automation summary, triage, and task follow-up</string>
+    <string name="settings_search_automation_aliases">automation automatic agent check-ins triage follow-up auto continue wake closeout schedule routine permissions policy read-only summary trigger trust</string>
+    <string name="settings_home_permissions_title">Permissions</string>
+    <string name="settings_home_permissions_detail">Permission tiers, personal domains, credentials, and safety boundaries</string>
+    <string name="settings_home_permissions_aliases">permissions permission policy preset strict control developer velocity full custody workspace full access auto-edit ask every time personal domains money spending health privacy speaking as owner credentials passwords login 2FA device physical locks trigger trust automation standing authorizations go-ahead always allowed revoke merge push deploy safety boundaries</string>
     <string name="settings_search_sent_aliases">sent as you outgoing messages records safety permissions audit</string>
     <string name="settings_home_repositories">Repositories</string>
     <string name="settings_home_repositories_detail">Bound Git repositories and task workflows</string>

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/persona-extensions/extensions/health/internal/devices"
 )
@@ -20,6 +21,9 @@ const (
 	hostWorkoutTaskMethod = "host.health.workout.task"
 	hostStateMethod       = "host.health.state"
 
+	hostPreferencesSyncMethod  = "host.health.preferences.sync"
+	hostPreferencesSyncTimeout = 2 * time.Second
+
 	hostStateTTL = 10 * time.Second
 )
 
@@ -31,6 +35,9 @@ type hostTellDeliverParams struct {
 	IdempotencyKey string `json:"idempotency_key"`
 	Source         string `json:"source,omitempty"`
 	Timezone       string `json:"timezone,omitempty"`
+	// ReceivedAt tells the Manager the training day, and that this version holds
+	// its left-over sentences back itself.
+	ReceivedAt time.Time `json:"received_at"`
 }
 
 type hostTellDeliverResult struct {
@@ -76,6 +83,27 @@ type hostHealthState struct {
 	Standby  bool   `json:"standby,omitempty"`
 	Quiet    bool   `json:"quiet,omitempty"`
 	Timezone string `json:"timezone,omitempty"`
+
+	// Nil means the host did not supply a choice to import.
+	LegacyOngoingChat *bool `json:"legacy_ongoing_chat,omitempty"`
+}
+
+func syncConversationPreferences(ctx context.Context, hub *ext.Hub, prefs conversationPreferences) error {
+	ctx, cancel := context.WithTimeout(ctx, hostPreferencesSyncTimeout)
+	defer cancel()
+	params := struct {
+		OngoingMainChat bool  `json:"ongoing_main_chat"`
+		Revision        int64 `json:"revision"`
+	}{OngoingMainChat: prefs.OngoingMainChat, Revision: prefs.Revision}
+	err := hub.Call(ctx, hostPreferencesSyncMethod, params, nil)
+	var rpcErr *ext.Error
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case wire.ErrorCodeUnknownMethod, wire.ErrorCodeUnsupported, "method_not_found":
+			return nil
+		}
+	}
+	return err
 }
 
 type healthStatePort interface {
@@ -174,6 +202,7 @@ func (d *hostTellDelivery) DeliverTell(ctx context.Context, cmd devices.TellDeli
 		IdempotencyKey: cmd.IdempotencyKey,
 		Source:         string(cmd.Source),
 		Timezone:       cmd.UserTimezone,
+		ReceivedAt:     cmd.ReceivedAt,
 	}, &res)
 	if err != nil {
 		return devices.TellDeliveryResult{}, err

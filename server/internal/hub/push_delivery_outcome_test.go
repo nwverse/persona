@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,11 +22,11 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/relay"
@@ -74,31 +73,21 @@ func newOutcomeTestEnv(t *testing.T, apnsHandler http.Handler, deadAPNs bool) *o
 
 	h := newTestHub(t)
 	h.store = store
-	p := newPusher(t.TempDir(), store, t.Logf)
-	p.quiesce = &h.quiesce
-	p.revoked = h.isDeviceRevoked
-	p.hubID = h.hubID
-	p.retryWaits = nil
-	h.push = p
-
+	wiring := []func(*push.Config){withStore(store), quickRetries}
 	if apnsHandler != nil || deadAPNs {
 		handler := apnsHandler
 		if handler == nil {
 			handler = http.NewServeMux()
 		}
-		apnsSrv := httptest.NewServer(handler)
+		key := apnsKeyFor(t, handler)
 		if deadAPNs {
-			apnsSrv.Close()
-		} else {
-			t.Cleanup(apnsSrv.Close)
+			dead := httptest.NewServer(handler)
+			dead.Close()
+			key.Base = dead.URL
 		}
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-		p.direct.Base = apnsSrv.URL
+		wiring = append(wiring, withAPNs(key))
 	}
+	testPush(h, wiring...)
 
 	h.bus.idents = &memIdents{}
 	mux := http.NewServeMux()
@@ -106,7 +95,7 @@ func newOutcomeTestEnv(t *testing.T, apnsHandler http.Handler, deadAPNs bool) *o
 	busSrv := httptest.NewServer(mux)
 	t.Cleanup(busSrv.Close)
 	t.Cleanup(func() {
-		p.sends.Wait()
+		waitPushes(t, h)
 		for _, c := range h.stopBus() {
 			_ = c.ws.CloseNow()
 		}
@@ -142,10 +131,10 @@ func newOutcomeTestEnv(t *testing.T, apnsHandler http.Handler, deadAPNs bool) *o
 
 func (e *outcomeTestEnv) registerAPNsDevice(t *testing.T, id, token string) {
 	t.Helper()
-	if err := e.h.push.register(Device{DeviceID: id, Name: id, APNSToken: token, Topic: "app.example"}); err != nil {
+	if err := register(e.h.push, push.Device{DeviceID: id, Name: id, APNSToken: token, Topic: "app.example"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.h.push.setPrefs(id, NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(e.h.push, id, push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -159,12 +148,10 @@ func (e *outcomeTestEnv) notify(t *testing.T, n assistantwire.Notification) assi
 	return res
 }
 
-func (e *outcomeTestEnv) waitFinished(t *testing.T) {
+func (e *outcomeTestEnv) waitFinished(t *testing.T, relatedKey string) {
 	t.Helper()
-	e.h.push.sends.Wait()
-	if !e.h.push.waitInterceptsSaved(5 * time.Second) {
-		t.Fatal("hub_push_sent writer did not drain")
-	}
+	waitPushes(t, e.h)
+	waitOutcomeSaved(t, e.store, relatedKey)
 }
 
 func (e *outcomeTestEnv) queryOutcomeRow(t *testing.T, relatedKey string) pushSentOutcomeRow {
@@ -224,7 +211,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		if !res.OK || res.Devices == nil || *res.Devices != 2 {
 			t.Fatalf("notify.request = %+v, want ok with 2 selected devices", res)
 		}
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:all-accepted")
 
 		row := env.queryOutcomeRow(t, "rk:all-accepted")
 		if row.Outcome != "accepted" || row.AcceptedCount != 2 || row.RefusedCount != 0 || row.UnknownCount != 0 || row.LastError != "" {
@@ -250,7 +237,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		if !res.OK || res.Devices == nil || *res.Devices != 2 {
 			t.Fatalf("notify.request = %+v, want ok with 2 selected devices", res)
 		}
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:partial-refusal")
 
 		row := env.queryOutcomeRow(t, "rk:partial-refusal")
 		if row.Outcome != "accepted" || row.AcceptedCount != 1 || row.RefusedCount != 1 || row.UnknownCount != 0 {
@@ -279,7 +266,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		if !res.OK || res.Devices == nil || *res.Devices != 2 {
 			t.Fatalf("notify.request = %+v, want immediate ok with 2 selected devices", res)
 		}
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:all-refused")
 
 		row := env.queryOutcomeRow(t, "rk:all-refused")
 		if row.Outcome != "refused" || row.AcceptedCount != 0 || row.RefusedCount != 2 || row.UnknownCount != 0 {
@@ -314,7 +301,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		if !res.OK || res.Devices == nil || *res.Devices != 1 {
 			t.Fatalf("notify.request = %+v, want ok with 1 selected device", res)
 		}
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:all-timeout")
 
 		row := env.queryOutcomeRow(t, "rk:all-timeout")
 		if row.Outcome != "unknown" || row.AcceptedCount != 0 || row.RefusedCount != 0 || row.UnknownCount != 1 {
@@ -372,7 +359,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			pub := base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes())
-			if err := env.h.push.register(Device{
+			if err := register(env.h.push, push.Device{
 				DeviceID:   id,
 				Name:       id,
 				APNSToken:  tok,
@@ -383,7 +370,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if err := env.h.push.setPrefs(id, NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+			if err := setPrefs(env.h.push, id, push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -401,7 +388,7 @@ func TestPushSentOutcomeWritebackPostgres(t *testing.T) {
 		if !res.OK || res.Devices == nil || *res.Devices != 2 {
 			t.Fatalf("notify.request = %+v, want ok with 2 selected devices", res)
 		}
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:relay-refused")
 
 		row := env.queryOutcomeRow(t, "rk:relay-refused")
 		if row.Outcome != "refused" || row.AcceptedCount != 0 || row.RefusedCount != 2 || row.UnknownCount != 0 || row.LastError == "" {
@@ -435,7 +422,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 			Body:       "APNs failed, WS took it.",
 			RelatedKey: "rk:live-ws",
 		})
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:live-ws")
 
 		row := env.queryOutcomeRow(t, "rk:live-ws")
 		if row.Outcome != "refused" || row.RefusedCount != 1 {
@@ -450,7 +437,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 		env.registerAPNsDevice(t, "phone-gone", "tok-web-gone")
 
 		wpSrv := newFakePushService(t)
-		w := env.h.push.web
+		w := env.h.push.WebPusher()
 		w.SetHTTPClient(wpSrv.srv.Client())
 		host, _ := url.Parse(wpSrv.srv.URL)
 		w.SetEndpointChecker(func(raw string) (string, error) {
@@ -465,7 +452,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := w.Subscribe(webSub{
+		if err := w.Subscribe(push.Subscription{
 			Device:   "browser-1",
 			Endpoint: b.Sub.Endpoint,
 			P256DH:   b.Sub.P256DH,
@@ -486,7 +473,7 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 			RelatedKey: "rk:web-push",
 		})
 		wpSrv.next(t)
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:web-push")
 
 		row := env.queryOutcomeRow(t, "rk:web-push")
 		if row.Outcome != "refused" || row.RefusedCount != 1 {
@@ -522,136 +509,11 @@ func TestPushDeliveryFailedSuppressedByLiveWSOrWebPush(t *testing.T) {
 		if res.Kept != 1 {
 			t.Fatalf("notify.request kept = %d, want 1 offline WS device in ring", res.Kept)
 		}
-		env.waitFinished(t)
+		env.waitFinished(t, "rk:ring-only")
 
 		ev := env.waitFailure(t)
 		if ev.NotificationID != "ntf_ring_only" || ev.RelatedKey != "rk:ring-only" || ev.Outcome != assistantwire.PushDeliveryOutcomeRefused {
 			t.Fatalf("push.delivery_failed = %+v, want refused event despite offline ring", ev)
-		}
-	})
-}
-
-func TestPushSentOutcomeWritebackInMemory(t *testing.T) {
-	setup := func(t *testing.T, handler http.Handler, dead bool) (*Hub, *gradingStore, chan assistantwire.PushDeliveryFailed) {
-		t.Helper()
-		srv := httptest.NewServer(handler)
-		if dead {
-			srv.Close()
-		} else {
-			t.Cleanup(srv.Close)
-		}
-		store := newGradingStore()
-		p := newPusher(t.TempDir(), nil, t.Logf)
-		t.Cleanup(p.sends.Wait)
-		p.store = store
-		p.retryWaits = nil
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-		p.direct.Base = srv.URL
-		failures := make(chan assistantwire.PushDeliveryFailed, 4)
-		p.onZeroAccepted = func(_ string, ev assistantwire.PushDeliveryFailed) {
-			failures <- ev
-		}
-		h := &Hub{push: p}
-		h.push.quiesce = &h.quiesce
-		disablePushGradingForTest(t, h.push)
-		return h, store, failures
-	}
-
-	t.Run("all accepted", func(t *testing.T) {
-		h, store, failures := setup(t, &fakeAPNs{gone: map[string]bool{}}, false)
-		_ = h.push.register(Device{DeviceID: "d1", Name: "d1", APNSToken: "tok-1", Topic: "app.example"})
-		_ = h.push.register(Device{DeviceID: "d2", Name: "d2", APNSToken: "tok-2", Topic: "app.example"})
-		h.push.sendFromPolicy(assistantwire.AssistantID, pushPolicy{level: assistantwire.LevelP1, relatedKey: "mem:ok"},
-			func(i18n.Lang) map[string]any {
-				return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "hi"}}}
-			},
-			"", nil, quietNone, nil, nil)
-		h.push.sends.Wait()
-		if !h.push.waitInterceptsSaved(5 * time.Second) {
-			t.Fatal("writer did not drain")
-		}
-		rows := store.sentTable()
-		if len(rows) != 1 || rows[0].Outcome != db.PushOutcomeAccepted || rows[0].AcceptedCount != 2 || rows[0].RefusedCount != 0 || rows[0].UnknownCount != 0 || rows[0].LastErrorSummary != "" {
-			t.Fatalf("rows = %+v, want accepted (2/0/0)", rows)
-		}
-		select {
-		case ev := <-failures:
-			t.Fatalf("unexpected zero-acceptance callback: %+v", ev)
-		default:
-		}
-	})
-
-	t.Run("partial refusal", func(t *testing.T) {
-		h, store, failures := setup(t, &fakeAPNs{gone: map[string]bool{"tok-bad": true}}, false)
-		_ = h.push.register(Device{DeviceID: "d1", Name: "d1", APNSToken: "tok-ok", Topic: "app.example"})
-		_ = h.push.register(Device{DeviceID: "d2", Name: "d2", APNSToken: "tok-bad", Topic: "app.example"})
-		h.push.sendFromPolicy(assistantwire.AssistantID, pushPolicy{level: assistantwire.LevelP1, relatedKey: "mem:partial"},
-			func(i18n.Lang) map[string]any {
-				return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "hi"}}}
-			},
-			"", nil, quietNone, nil, nil)
-		h.push.sends.Wait()
-		if !h.push.waitInterceptsSaved(5 * time.Second) {
-			t.Fatal("writer did not drain")
-		}
-		rows := store.sentTable()
-		if len(rows) != 1 || rows[0].Outcome != db.PushOutcomeAccepted || rows[0].AcceptedCount != 1 || rows[0].RefusedCount != 1 || rows[0].UnknownCount != 0 || !strings.Contains(rows[0].LastErrorSummary, "410") {
-			t.Fatalf("rows = %+v, want accepted (1/1/0, 410 summary)", rows)
-		}
-		select {
-		case ev := <-failures:
-			t.Fatalf("unexpected zero-acceptance callback on partial acceptance: %+v", ev)
-		default:
-		}
-	})
-
-	t.Run("all refused and all unknown", func(t *testing.T) {
-		h, store, failures := setup(t, &fakeAPNs{gone: map[string]bool{"tok-1": true, "tok-2": true}}, false)
-		_ = h.push.register(Device{DeviceID: "d1", Name: "d1", APNSToken: "tok-1", Topic: "app.example"})
-		_ = h.push.register(Device{DeviceID: "d2", Name: "d2", APNSToken: "tok-2", Topic: "app.example"})
-		h.push.sendFromPolicy(assistantwire.AssistantID, pushPolicy{level: assistantwire.LevelP0, relatedKey: "mem:refused", notificationID: "ntf_m1"},
-			func(i18n.Lang) map[string]any {
-				return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "hi"}}}
-			},
-			"", nil, quietNone, nil, nil)
-		h.push.sends.Wait()
-		if !h.push.waitInterceptsSaved(5 * time.Second) {
-			t.Fatal("writer did not drain")
-		}
-		rows := store.sentTable()
-		if len(rows) != 1 || rows[0].Outcome != db.PushOutcomeRefused || rows[0].AcceptedCount != 0 || rows[0].RefusedCount != 2 || rows[0].UnknownCount != 0 {
-			t.Fatalf("rows = %+v, want refused (0/2/0)", rows)
-		}
-		ev := <-failures
-		if string(ev.PushID) != rows[0].ID || ev.NotificationID != "ntf_m1" || ev.RelatedKey != "mem:refused" || ev.Outcome != assistantwire.PushDeliveryOutcomeRefused {
-			t.Fatalf("callback event = %+v", ev)
-		}
-
-		h2, store2, failures2 := setup(t, http.NewServeMux(), true)
-		_ = h2.push.register(Device{DeviceID: "d3", Name: "d3", APNSToken: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", Topic: "app.example"})
-		h2.push.sendFromPolicy(assistantwire.AssistantID, pushPolicy{level: assistantwire.LevelP0, relatedKey: "mem:unknown", notificationID: "ntf_m2"},
-			func(i18n.Lang) map[string]any {
-				return map[string]any{"aps": map[string]any{"alert": map[string]any{"title": "hi"}}}
-			},
-			"", nil, quietNone, nil, nil)
-		h2.push.sends.Wait()
-		if !h2.push.waitInterceptsSaved(5 * time.Second) {
-			t.Fatal("writer did not drain")
-		}
-		rows2 := store2.sentTable()
-		if len(rows2) != 1 || rows2[0].Outcome != db.PushOutcomeUnknown || rows2[0].AcceptedCount != 0 || rows2[0].RefusedCount != 0 || rows2[0].UnknownCount != 1 {
-			t.Fatalf("rows2 = %+v, want unknown (0/0/1)", rows2)
-		}
-		if strings.Contains(rows2[0].LastErrorSummary, "deadbeef") || strings.Contains(rows2[0].LastErrorSummary, "http://") {
-			t.Fatalf("last_error was not sanitized: %q", rows2[0].LastErrorSummary)
-		}
-		ev2 := <-failures2
-		if string(ev2.PushID) != rows2[0].ID || ev2.NotificationID != "ntf_m2" || ev2.Outcome != assistantwire.PushDeliveryOutcomeUnknown {
-			t.Fatalf("callback event2 = %+v", ev2)
 		}
 	})
 }
@@ -674,26 +536,11 @@ func ownerAskedPushHub(t *testing.T, device, token, session string) (*Hub, *http
 	t.Cleanup(clear)
 
 	f := &fakeAPNs{gone: map[string]bool{token: true}}
-	apnsSrv := httptest.NewServer(f)
-	t.Cleanup(apnsSrv.Close)
-	p := newPusher(t.TempDir(), hubDB, t.Logf)
-	t.Cleanup(p.sends.Wait)
-	p.quiesce = &h.quiesce
-	p.revoked = h.isDeviceRevoked
-	p.hubID = h.hubID
-	p.onZeroAccepted = h.pushZeroAccepted
-	p.retryWaits = nil
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
+	testPush(h, withStore(hubDB), withAPNs(apnsKeyFor(t, f)), quickRetries)
+	if err := register(h.push, push.Device{DeviceID: device, Name: device, APNSToken: token, Topic: "app.example"}); err != nil {
 		t.Fatal(err)
 	}
-	p.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-	p.direct.Base = apnsSrv.URL
-	h.push = p
-	if err := h.push.register(Device{DeviceID: device, Name: device, APNSToken: token, Topic: "app.example"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.push.setPrefs(device, NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(h.push, device, push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -704,7 +551,7 @@ func ownerAskedPushHub(t *testing.T, device, token, session string) (*Hub, *http
 		return []proto.Session{{SessionID: session, Cwd: convDir, Title: "Main", UpdatedAt: time.Now().UTC()}}
 	})
 	n.known[session] = true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: session, Timezone: "UTC"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: session, Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	dialAssistant(t, h, srv.URL, false)
@@ -746,10 +593,8 @@ func TestNotifyUserZeroAcceptanceEndToEndOverBus(t *testing.T) {
 		t.Fatalf("notify_user text = %q, want unchanged sent copy in one of %q", gotText, wantAnyLang)
 	}
 
-	h.push.sends.Wait()
-	if !h.push.waitInterceptsSaved(5 * time.Second) {
-		t.Fatal("hub_push_sent writer did not drain")
-	}
+	waitPushes(t, h)
+	waitOutcomeSaved(t, hubDB, relatedKey)
 
 	rows, err := hubDB.PushSentAfter(ctx, time.Now().Add(-time.Hour), 200)
 	if err != nil {
@@ -814,7 +659,7 @@ func TestNotifyUserZeroAcceptanceEndToEndOverBus(t *testing.T) {
 // End-to-end check over Hub + Bus + Assistant: when APNs accepts OR a live WebSocket client receives the push,
 // no push.delivery_failed event fires and the originating conversation is NOT woken.
 func TestNotifyUserAcceptedOrLiveWSDoesNotFollowUpEndToEnd(t *testing.T) {
-	h, srv, _, n := ownerAskedPushHub(t, "phone-live", "tok-e2e-ws-gone", "main-ws")
+	h, srv, hubDB, n := ownerAskedPushHub(t, "phone-live", "tok-e2e-ws-gone", "main-ws")
 	ctx := context.Background()
 
 	// Connect a live WebSocket client taking ws_notify events so even though APNs returns 410,
@@ -835,10 +680,8 @@ func TestNotifyUserAcceptedOrLiveWSDoesNotFollowUpEndToEnd(t *testing.T) {
 	app.wait(t, "ws notify delivered", func(m map[string]any) bool {
 		return m["type"] == "notify" && m["title"] == "Live WS delivered"
 	})
-	h.push.sends.Wait()
-	if !h.push.waitInterceptsSaved(5 * time.Second) {
-		t.Fatal("hub_push_sent writer did not drain")
-	}
+	waitPushes(t, h)
+	waitOutcomeSaved(t, hubDB, relatedKey)
 
 	n.mu.Lock()
 	sends := len(n.sends)
@@ -848,10 +691,14 @@ func TestNotifyUserAcceptedOrLiveWSDoesNotFollowUpEndToEnd(t *testing.T) {
 	}
 }
 
-func TestPusherDefaultRetryWaitsUnchanged(t *testing.T) {
-	p := newPusher(t.TempDir(), nil, t.Logf)
-	want := []time.Duration{time.Second, 4 * time.Second}
-	if len(p.retryWaits) != len(want) || p.retryWaits[0] != want[0] || p.retryWaits[1] != want[1] {
-		t.Fatalf("default retryWaits = %v, want %v", p.retryWaits, want)
-	}
+// waitOutcomeSaved waits until the push about relatedKey has its transport outcome in hub_push_sent. Other tests of the
+// package leave rows in the same database.
+func waitOutcomeSaved(t *testing.T, store *db.DB, relatedKey string) {
+	t.Helper()
+	eventually(t, 5*time.Second, "hub_push_sent to hold the outcome of "+relatedKey, func() bool {
+		rows, err := store.PushSentAfter(context.Background(), time.Now().Add(-time.Hour), 200)
+		return err == nil && slices.ContainsFunc(rows, func(r db.PushSent) bool {
+			return r.RelatedKey == relatedKey && r.Outcome != db.PushOutcomePending
+		})
+	})
 }

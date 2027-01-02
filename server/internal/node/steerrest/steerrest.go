@@ -6,56 +6,13 @@
 package steerrest
 
 import (
-	"context"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
-
-// InterruptWindow is interruptForSteer's settlement wait.
-const InterruptWindow = 3 * time.Second
-
-// SteerTick is the settlement poll interval.
-const SteerTick = 50 * time.Millisecond
-
-// WaitInterrupt performs one interrupt attempt then polls settled until the
-// window elapses. It returns settled=true when the attempt reported done or
-// the predicate first held. An interrupt error while the window is still live
-// is returned verbatim for the root to map to its localized refusal; a window
-// that ends without settlement returns (false, nil), which the root maps to
-// steer_timeout. The poll loop mirrors interruptForSteer exactly (#33624).
-func WaitInterrupt(ctx context.Context, interrupt func(context.Context) (bool, error), settled func(context.Context) bool) (bool, error) {
-	if interrupt == nil {
-		return false, nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, InterruptWindow)
-	defer cancel()
-	done, err := interrupt(ctx)
-	if err != nil && ctx.Err() == nil {
-		return false, err
-	}
-	if done && ctx.Err() == nil {
-		return true, nil
-	}
-	if settled == nil {
-		return false, nil
-	}
-	tick := time.NewTicker(SteerTick)
-	defer tick.Stop()
-	for ctx.Err() == nil {
-		if settled(ctx) {
-			return true, nil
-		}
-		select {
-		case <-ctx.Done():
-		case <-tick.C:
-		}
-	}
-	return false, nil
-}
 
 // ScreenSettleQuiet is the short transcript-quiet window the interactive TUI
 // bridge uses for a screen-only settle right after an explicit Esc, so it lands
@@ -65,7 +22,7 @@ const ScreenSettleQuiet = 300 * time.Millisecond
 // ScreenQuietForInterrupt returns the quiet threshold to use given the age of
 // the last interrupt attempt.
 func ScreenQuietForInterrupt(age time.Duration) time.Duration {
-	if age > 0 && age < InterruptWindow {
+	if age > 0 && age < sessionexec.InterruptWindow {
 		return ScreenSettleQuiet
 	}
 	return 0 // caller keeps its default idle quiet
@@ -122,18 +79,6 @@ func (m *InterruptMarker) Take() time.Time {
 	m.at = time.Time{}
 	m.mu.Unlock()
 	return at
-}
-
-// AtRest reports whether a runtime status is a settled state after an
-// interrupt: idle, done, explicitly interrupted, or offline. An interrupted
-// request is settled even before the process busy flag is cleared (#33479).
-func AtRest(status string) bool {
-	switch status {
-	case proto.StatusIdle, proto.StatusDone, proto.StatusInterrupted, proto.StatusOffline:
-		return true
-	default:
-		return false
-	}
 }
 
 // InterruptedResult reports whether a stream-json result text says the turn was
@@ -386,5 +331,5 @@ func Settled(busy bool, interruptedAt, issuedAt time.Time, paneLive bool, paneSt
 	if InterruptEvidenceFresh(interruptedAt, issuedAt) {
 		return true
 	}
-	return paneLive && AtRest(paneStatus)
+	return paneLive && sessionexec.AtRest(paneStatus)
 }

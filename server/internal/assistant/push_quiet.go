@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // The hub's low-distraction mode, as the assistant honours it (docs/server/server.md "Push grading"), is the
@@ -21,7 +22,7 @@ type quietSwitch = notifygate.Quiet
 func (s *Service) quietModeOn(ctx context.Context) bool { return s.notifyGate().QuietModeOn(ctx) }
 
 // quietHoldsAskFor reports whether low-distraction mode keeps ask a off the chat bot for task t.
-func (s *Service) quietHoldsAskFor(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) quietHoldsAskFor(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	ch, _ := s.taskOriginChannel(t)
 	return acceptance.QuietHoldsAsk(s.quietModeOn(ctx), ch, a)
 }
@@ -39,16 +40,14 @@ func (s *Service) notifyGate() *notifygate.Component {
 	return assembly.NewNotifyGate(s, assembly.NotifyGatePorts{
 		AttentionNow:      s.attentionNow,
 		ConversationSpace: s.conversationSpace,
-		InboxOrigin:       s.inboxOrigin,
-		IsMain:            s.isMain,
 		MainAndSupervisor: func(ctx context.Context) (main, supervisor string) {
 			cfg := s.settings(ctx)
 			return cfg.Main, cfg.BackgroundSupervisor
 		},
 		OwnerSubscribedExternalWatch: s.ownerSubscribedExternalWatch,
-		Quotes:                       func() *notifygate.Quotes { return &s.notifs.quotes },
+		Origins:                      s.origins,
+		Quotes:                       &s.notifs.quotes,
 		Schedule:                     s.schedule,
-		TaskOrigin:                   s.notifyTaskOrigin,
 		Tracks: func(ctx context.Context) []notifygate.Track {
 			list := s.tracks(ctx)
 			out := make([]notifygate.Track, len(list))
@@ -58,18 +57,6 @@ func (s *Service) notifyGate() *notifygate.Component {
 			return out
 		},
 	}, &s.pushQuiet, cardNotifyScheduled, cardNotifyOwnerAsked, donealert.ReportLead)
-}
-
-// notifyTaskOrigin reads the conversations' origins: session's, when it is OriginTask and its machine matches.
-func (s *Service) notifyTaskOrigin(machine, session string) string {
-	origins, ok := s.conversationOrigins()
-	if !ok {
-		return ""
-	}
-	if o, found := origins[session]; found && o.origin == OriginTask && (machine == "" || o.machine == "" || o.machine == machine) {
-		return o.ref
-	}
-	return ""
 }
 
 // notifyGateDecision is the gate's verdict, under the name tools.go and fleet_tools.go read it.

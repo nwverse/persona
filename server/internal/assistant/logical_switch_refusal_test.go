@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -223,7 +224,7 @@ func phaseOf(sw *db.ConversationSwitch) string {
 // anonymous minimum body. Its nested target gets the same four-field projection as an ordinary switch request.
 func TestLogicalSwitchSessionInterruptRefusalCarriesDirectionClearProgress(t *testing.T) {
 	pinSwitchRefusalClock(t)
-	request, err := json.Marshal(directionClearOperation{Clear: &directionClearIntent{Target: logicalSwitchRequest{
+	request, err := json.Marshal(directionClearOperation{Clear: &directionClearIntent{Target: convswitch.LogicalSwitchRequest{
 		Launcher: "codex", Model: "model-x", Runtime: "runtime-x", Channel: "channel-x",
 		MachineID: "private-machine", ConfigDir: "private-config", PermissionMode: "private-mode",
 	}}})

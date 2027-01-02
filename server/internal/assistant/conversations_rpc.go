@@ -190,37 +190,34 @@ func (s *Service) extensionSessionPlaces(ctx context.Context, p assistantwire.As
 	return s.conversationHistoryOptions(ctx, false).SessionPlaces(ctx, p.IDs)
 }
 
-// conversationHistoryOptions wires the Service's live state into the history package without an import cycle.
+func (s *Service) memorySessionPlaces(ctx context.Context, ext string, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	return s.extensionSessionPlaces(s.withExtensionReader(ctx, ext), p)
+}
+
 func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
 	here := s.settings(ctx)
 	machines := s.assistantMachines(ctx, here)
-	origins, _ := s.conversationOrigins()
+	opened, _ := s.origins().All(context.Background())
 	_, logicalIndex, logicalErr := s.logicalHistory().ReadLogicalIndex(false)
 	logical := func(machine, id string) (*db.LogicalConversation, error) {
 		if logicalErr != nil {
 			return nil, logicalErr
 		}
-		return s.physicalLogicalIndex(logicalIndex, machine, id)
+		return s.logicalHistory().PhysicalLogicalIndex(logicalIndex, machine, id)
 	}
 	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, s.extensionHidesConversation, s.archive().Has, func(ctx context.Context, machine, id string) bool {
 		_, ok, err := s.deletedConversation(ctx, machine, id)
 		return err == nil && ok
 	}).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
-		func(id string) (string, bool) { o, ok := origins[id]; return o.origin, ok },
-		func(id string) (time.Time, bool) {
-			_, t := s.titles.Of(id)
-			return t, !t.IsZero()
-		},
+		func(id string) (string, bool) { o, ok := opened[id]; return o.Kind(), ok },
+		func(id string) (time.Time, bool) { _, t := s.titles.Of(id); return t, !t.IsZero() },
 	).Places(func(ctx context.Context, ids []string) (map[string]string, map[string]string) {
 		told := s.conversationSpaces(ctx, ids)
-		spaces := make(map[string]string, len(told))
-		for id, t := range told {
-			if t.known {
+		spaces, leaders := map[string]string{}, map[string]string{}
+		for _, id := range ids {
+			if t := told[id]; t.known {
 				spaces[id] = t.space
 			}
-		}
-		leaders := map[string]string{}
-		for _, id := range ids {
 			if s.supervisionRoleOf(ctx, id).IsLeader() {
 				leaders[id], _ = s.leaderBoundProject(ctx, id)
 			}
@@ -228,7 +225,7 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 		return spaces, leaders
 	}).SpaceDomain(func(ctx context.Context, sp string) string {
 		e, _ := s.trackEntryOf(ctx, sp)
-		return conversationhistory.ExplicitSpaceDomain(sp, e.Config.Domain)
+		return conversationhistory.ResolvedSpaceDomain(sp, e.Config.Domain)
 	}).Read(time.Time{}, time.Time{}, 0, 0, here.Main)
 }
 

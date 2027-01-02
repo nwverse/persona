@@ -15,9 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Validate the packaged Manager and Node together against the host policy.
+// Validate the standalone packaged Manager and Node manifest against the host policy.
 func TestIMessageDarwinNodeManifest(t *testing.T) {
-	raw, err := os.ReadFile("../../extensions/imessage/manifest.json")
+	raw, err := os.ReadFile("../../../extensions/imessage/persona-extension.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,18 +30,17 @@ func TestIMessageDarwinNodeManifest(t *testing.T) {
 		t.Fatal("reader does not meet the single-Mac handoff policy")
 	}
 	n := m.NodeProgram()
-	if n.KeepRunning != extension.KeepLease || len(n.Env) != 0 || len(n.Args) != 0 {
+	if n.KeepRunning != extension.KeepLease || len(n.Env) != 0 || !slices.Equal(n.Args, []string{"node"}) {
 		t.Fatalf("unexpected reader launch settings: %+v", n)
 	}
 	for _, platform := range []string{"darwin-arm64", "darwin-amd64"} {
-		if cmd, ok := n.Command.For(platform); !ok || cmd != "node/imessage-node-"+platform {
+		if cmd, ok := n.Command.For(platform); !ok || cmd != "bin/imessage-"+platform {
 			t.Fatalf("%s command = %q", platform, cmd)
 		}
 	}
 }
 
 func TestBuiltinMarketUpgradeIMessageReaderContract(t *testing.T) {
-	needsIMessageModule(t)
 	h, phone := imessageCutoverHub(t, "")
 	setUpBuiltinIMessageRow(t, h, []string{"mac"}, true)
 	mid := stageOfficialIMessageMarket(t, h, phone, imessagePackageDir(t, imessageTestVersion))
@@ -172,7 +171,7 @@ func TestBuiltinMarketUpgradeIMessageWithoutShell(t *testing.T) {
 
 func TestIMessageSelectedReaderScope(t *testing.T) {
 	ctx := t.Context()
-	h, mac, _ := imessageNodeScopeHub(t, true)
+	h, mac, macCalls := imessageNodeScopeHub(t, true)
 	_, otherCalls := extensionNodeMachine(t, h, "other", "darwin", "arm64", false)
 	read := func(machine string) error {
 		raw := fmt.Sprintf(`{"machine":%q,"method":"connector.changes","params":{"id":"imessage","keep":"contacts","cursor":"17"}}`, machine)
@@ -183,12 +182,24 @@ func TestIMessageSelectedReaderScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := h.extensions.reg
+	// Each config write starts a background sync. Keep the fake Macs and
+	// official market intact until both nodes have received that revision.
+	macStart, otherStart := len(macCalls()), len(otherCalls())
+	waitConfigSync := func() {
+		t.Helper()
+		synced := func(call browserCallSeen) bool { return call.Method == "plugin.node.sync" }
+		waitLong(t, "both Macs to sync the selection", func() bool {
+			return slices.ContainsFunc(macCalls()[macStart:], synced) && slices.ContainsFunc(otherCalls()[otherStart:], synced)
+		})
+		macStart, otherStart = len(macCalls()), len(otherCalls())
+	}
 	if err := reg.SetConfig(ctx, imessagewire.ID, json.RawMessage(`{"machines":[]}`), "test"); err != nil {
 		t.Fatal(err)
 	}
 	if err := read("mac"); !permissionDenied(err) || h.imessageSurface() != nil || h.imessageContentHanded() {
 		t.Fatalf("cleared selection still allows local reads: %v", err)
 	}
+	waitConfigSync()
 	if err := reg.SetConfig(ctx, imessagewire.ID, mustIMessageMachinesJSON(t, "mac"), "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -200,6 +211,7 @@ func TestIMessageSelectedReaderScope(t *testing.T) {
 			t.Fatalf("allowed unselected machine %q", id)
 		}
 	}
+	waitConfigSync()
 	mac.mu.Lock()
 	mac.info.OS = "linux"
 	mac.mu.Unlock()
@@ -376,9 +388,8 @@ func TestIMessageNoReaderAfterDeactivation(t *testing.T) {
 }
 
 func TestIMessageHandoffArchiveFence(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := t.Context()
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	h.store = &marketTestStore{extensionStore: newExtensionStore()}
 	imessageNode(t, h, func(method string, params json.RawMessage) (any, error) {
 		if method != imessagewire.MethodChanges {
@@ -413,6 +424,7 @@ func TestIMessageHandoffArchiveFence(t *testing.T) {
 	if page, err := read(); err == nil || len(page.Batches) != 0 || page.Next != "" {
 		t.Fatalf("revoked archive read: %+v %v", page, err)
 	}
+	waitIMessageReaderStopped(t, h)
 	mid := stageOfficialIMessageMarket(t, h, phone, imessagePackageDir(t, imessageTestVersion))
 	handoffIMessage(t, h, phone, mid)
 	if code, out := imessagePutAI(t, h, true); code != 200 {

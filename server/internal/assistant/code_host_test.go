@@ -13,11 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
-func codeHostReviewService(t *testing.T, p *mergeRequestProvider, pr string) (*Service, Todo) {
+func codeHostReviewService(t *testing.T, p *mergeRequestProvider, pr string) (*Service, todobook.Todo) {
 	t.Helper()
 	s, _, todo := newSupervisedService(t)
 	s.deploy.forge = &fakeForge{} // GitHub must not be asked about another host
@@ -85,7 +86,7 @@ func TestAcceptedReadsOtherCodeHosts(t *testing.T) {
 			}
 			if tc.unchecked {
 				r := triageLatestReview(got.Supervision)
-				if r == nil || r.Verdict != reviewAccepted || r.DeliveryVerification == nil ||
+				if r == nil || r.Verdict != todobook.ReviewAccepted || r.DeliveryVerification == nil ||
 					!slices.ContainsFunc(r.DeliveryVerification.Checks, func(c assistantwire.DeliveryCheck) bool {
 						return c.Kind == assistantwire.DeliveryCheckPR && c.URL == tc.pr &&
 							c.Status == assistantwire.DeliveryUnverified && c.Reason == repository.PRFollowupReasonHostNotConnected
@@ -207,7 +208,7 @@ func TestAcceptedReadsNodeAdapterDelivery(t *testing.T) {
 
 			reply, err := acceptReview(s, todo.ID, map[string]any{
 				"note":   "Review the delivery.",
-				"checks": []ReviewCheck{{Criterion: "The fix is merged and running.", Met: true, Evidence: "Checked the review."}},
+				"checks": []todobook.ReviewCheck{{Criterion: "The fix is merged and running.", Met: true, Evidence: "Checked the review."}},
 			})
 			if tc.blocked {
 				if err == nil || !strings.Contains(err.Error(), adapterTaskLink) || todoNow(s, todo.ID).DoneAt != nil {

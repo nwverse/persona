@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -189,12 +190,12 @@ func replayFleet(t *testing.T, recs []recorded, gap time.Duration) (pushes, crit
 	la.SetClock(func() time.Time { return clock })
 	clock = recs[0].at
 	la.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken, v.StartedAt = "act1", "acttok", clock })
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, LiveActivity: true, LockDetails: true,
-		Island: IslandPrefs{Preset: "custom", Left: SlotStatus, Right: SlotTokens}}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, LiveActivity: true, LockDetails: true,
+		Island: push.IslandPrefs{Preset: "custom", Left: push.SlotStatus, Right: push.SlotTokens}}); err != nil {
 		t.Fatal(err)
 	}
 	tailored := func(st FleetState) []byte {
-		b, _ := json.Marshal(forDevice(st, h.push.prefs("phone"), FleetStats{}))
+		b, _ := json.Marshal(forDevice(st, h.push.Prefs("phone"), FleetStats{}))
 		return b
 	}
 	var truth FleetState

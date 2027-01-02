@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 func TestWebBundleSingleOwnerAPI(t *testing.T) {
@@ -25,7 +26,7 @@ func TestWebBundleSingleOwnerAPI(t *testing.T) {
 	ctx := t.Context()
 	h.cfg.Token = "fixture-master-token"
 	h.public.mu.Lock()
-	h.public.id = randomToken() // a fresh issuer in this package's shared database
+	h.public.id = httpauth.RandomToken() // a fresh issuer in this package's shared database
 	h.public.mu.Unlock()
 	webBundleManager(t, h, srv, assistantwire.AssistantID)
 
@@ -105,7 +106,7 @@ func TestWebBundleSingleOwnerAPI(t *testing.T) {
 	const ownerPath = api + "/-/web-bundles/master"
 	makeDevice := func(role, kind string) (string, string) {
 		t.Helper()
-		token, id := randomToken(), randomToken()
+		token, id := httpauth.RandomToken(), httpauth.RandomToken()
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Role: role, Kind: kind, Name: "Fixture device"}, hashToken(token)); err != nil {
 			t.Fatal(err)
 		}
@@ -115,11 +116,11 @@ func TestWebBundleSingleOwnerAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pair := "jp_" + randomToken()
+	pair := "jp_" + httpauth.RandomToken()
 	if err := store.CreatePairToken(ctx, hashToken(pair), time.Now().Add(time.Minute), ""); err != nil {
 		t.Fatal(err)
 	}
-	refused := map[string]string{"view link": view, "pairing code": pair, "extension prefix": extTokenPrefix + randomToken()}
+	refused := map[string]string{"view link": view, "pairing code": pair, "extension prefix": extTokenPrefix + httpauth.RandomToken()}
 	for _, kind := range []string{"link", "peer", "pair", "master", "manager", "extension"} {
 		refused[kind], _ = makeDevice(roleFull, kind)
 	}

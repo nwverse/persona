@@ -47,6 +47,12 @@ type fakeHubAN1 struct {
 	sessions map[string][]proto.Session
 	items    []proto.Item
 	calls    []assistantwire.DeviceCall
+	// beforeSessionGet, when set, runs at the start of a session.get call with mu held.
+	beforeSessionGet func()
+	// renameTab, when set, judges a guarded tab rename with mu held.
+	renameTab func(params map[string]any) error
+	// unguardedRenames counts session.rename calls; start naming must never use them.
+	unguardedRenames int
 }
 
 // setSessions sets machine's sessions, as the root fake hub's setSessions does.
@@ -72,6 +78,9 @@ func (f *fakeHubAN1) deviceCall(p assistantwire.DeviceCall) (json.RawMessage, er
 	_ = json.Unmarshal(p.Params, &a)
 	switch p.Method {
 	case assistantwire.DeviceSessionGet:
+		if f.beforeSessionGet != nil {
+			f.beforeSessionGet()
+		}
 		for _, s := range list {
 			if s.SessionID == a["session_id"] {
 				return json.Marshal(map[string]any{"session": s, "ok": true})
@@ -80,6 +89,18 @@ func (f *fakeHubAN1) deviceCall(p assistantwire.DeviceCall) (json.RawMessage, er
 		return json.Marshal(map[string]any{"ok": false})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": f.items})
+	case assistantwire.DeviceSessionRenameTabIfCurrent:
+		if f.renameTab != nil {
+			var params map[string]any
+			_ = json.Unmarshal(p.Params, &params)
+			if err := f.renameTab(params); err != nil {
+				return nil, err
+			}
+		}
+		return json.Marshal(map[string]any{"ok": true})
+	case assistantwire.DeviceSessionRename:
+		f.unguardedRenames++
+		return json.Marshal(map[string]any{"ok": true})
 	}
 	return nil, fmt.Errorf("agentnaming test: the fake hub does not answer %s", p.Method)
 }
@@ -98,8 +119,7 @@ func (f *fakeHubAN1) helloNow() assistantwire.Hello {
 // NewPrefs(true, 1, 0).
 type hostAN1 struct {
 	fakeHost
-	hub    *fakeHubAN1
-	models *models.Component
+	hub *fakeHubAN1
 }
 
 func (h hostAN1) Hello(context.Context) assistantwire.Hello { return h.hub.helloNow() }
@@ -108,8 +128,6 @@ func (h hostAN1) Hello(context.Context) assistantwire.Hello { return h.hub.hello
 func (h hostAN1) Lang(ctx context.Context) i18n.Lang {
 	return i18n.Lang(h.Hello(ctx).Locale).Or(i18n.Default)
 }
-
-func (h hostAN1) Models() *models.Component { return h.models }
 
 // Call is the root Service's call as it reaches the hub here: the params as JSON, the hub's answer read into out. On
 // namingFixture's Service nothing on the way changes these calls: its memStore keeps no logical conversations, no
@@ -157,8 +175,8 @@ func newComponentOnAN1(t testing.TB, f *fakeHubAN1, st platform.Store) *Componen
 	b := platformtest.NewBase(t)
 	b.SetStore(st)
 	h := hostAN1{fakeHost: fakeHost{b}, hub: f}
-	h.models = models.New(&modelsHostAN1{service: h})
-	return New(h)
+	m := models.New(&modelsHostAN1{service: h})
+	return New(h, WithCollaborators(nil, func() *models.Component { return m }, nil, nil, nil))
 }
 
 // namingFixtureAN1 is the root's namingFixture (testkit_fleet_test.go), on hostAN1.

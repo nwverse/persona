@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/netshape"
 	"github.com/nwverse/persona/server/internal/pushcrypto"
@@ -148,32 +149,41 @@ func TestRemoteGoroutineDumpControlLaneAndTimeout(t *testing.T) {
 // though the database hangs and the relay wants a new grant first, which cannot be stored.
 func TestOwnerHearsThatTheDatabaseIsDown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := &Hub{cfg: defaultConfig(), push: newPusher(t.TempDir(), nil, t.Logf)}
-		h.push.store = &registrationErrorStore{device: func(ctx context.Context, _ db.Device) error { <-ctx.Done(); return ctx.Err() }}
+		h := &Hub{cfg: defaultConfig()}
 		h.healthMon.probeHubPG = func(context.Context) (bool, string) { return false, "connection refused" }
 		key, err := ecdh.P256().GenerateKey(rand.Reader)
 		requireNoError(t, err)
 		began, told := time.Now(), make(chan string, 8)
-		h.push.relay = &http.Client{Transport: registrationTransport(func(r *http.Request) (*http.Response, error) {
-			status, push := http.StatusOK, relayproto.PushRequest{}
+		setRelay(h, registrationTransport(func(r *http.Request) (*http.Response, error) {
+			status, sent := http.StatusOK, relayproto.PushRequest{}
 			if strings.HasSuffix(r.URL.Path, "/push") && r.Header.Get("Authorization") != "Bearer new" {
 				status = http.StatusUnauthorized
-			} else if _ = json.NewDecoder(r.Body).Decode(&push); push.Sealed != "" {
-				sealed, _ := base64.StdEncoding.DecodeString(push.Sealed)
+			} else if _ = json.NewDecoder(r.Body).Decode(&sent); sent.Sealed != "" {
+				sealed, _ := base64.StdEncoding.DecodeString(sent.Sealed)
 				plain, _ := pushcrypto.Open(key, sealed)
-				told <- push.CollapseID + string(plain)
+				told <- sent.CollapseID + string(plain)
 			}
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"grant":"new"}`))}, nil
-		})}
+		}))
+		rows := &hungDeviceRows{deviceRows: &deviceRows{rows: map[string]push.Device{}}}
 		for _, kind := range []string{"iphone", "watch"} { // the bubble's clock starts at midnight UTC
-			h.push.devices[kind] = Device{DeviceID: kind, Kind: kind, APNSToken: kind, Topic: "app.example", RelayURL: "https://relay.example.com", RelayGrant: "old", PushKey: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()), Prefs: json.RawMessage(`{"quiet":{"enabled":true,"start":"23:00","end":"07:00"}}`)}
+			rows.rows[kind] = push.Device{DeviceID: kind, Kind: kind, APNSToken: kind, Topic: "app.example", RelayURL: "https://relay.example.com", RelayGrant: "old", PushKey: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()), Prefs: json.RawMessage(`{"quiet":{"enabled":true,"start":"23:00","end":"07:00"}}`)}
 		}
+		testPush(h, withStore(rows), func(c *push.Config) { c.UserLoc = nil }) // no zone known: UTC
 		go h.healthMonitorLoop(t.Context())
-		push := <-told
-		for !strings.HasPrefix(push, relayCollapseID("server_alert.db")) { // this computer's disk may be low as well
-			push = <-told
+		alert := <-told
+		for !strings.HasPrefix(alert, push.RelayCollapseID("server_alert.db")) { // this computer's disk may be low as well
+			alert = <-told
 		}
 		synctest.Wait()
-		requireThat(t, len(told) == 0 && time.Since(began) >= time.Minute && time.Since(began) < 80*time.Second && strings.Contains(push, `"interruption-level":"passive"`) && !strings.Contains(push, `"sound"`), "after %s, %d more: %s", time.Since(began), len(told), push)
+		requireThat(t, len(told) == 0 && time.Since(began) >= time.Minute && time.Since(began) < 80*time.Second && strings.Contains(alert, `"interruption-level":"passive"`) && !strings.Contains(alert, `"sound"`), "after %s, %d more: %s", time.Since(began), len(told), alert)
 	})
+}
+
+// hungDeviceRows is a database that stops answering once the hub has read its devices.
+type hungDeviceRows struct{ *deviceRows }
+
+func (hungDeviceRows) UpsertDevice(ctx context.Context, _ db.Device) error {
+	<-ctx.Done()
+	return ctx.Err()
 }

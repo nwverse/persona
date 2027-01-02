@@ -3,6 +3,8 @@ package assistant
 import (
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 )
 
 func TestFollowHandoffIsOffByDefault(t *testing.T) {
@@ -28,7 +30,7 @@ func TestSwitchAllFollowsAcrossAgentsOnlyWithSegments(t *testing.T) {
 	if !s.followHandoffOn(ctx) {
 		t.Fatal("does not follow across agents with the setting and segments on")
 	}
-	if err := d.PutSetting(ctx, conversationSegmentsKey, map[string]bool{"enabled": false}); err != nil {
+	if err := d.PutSetting(ctx, convswitch.SegmentsKey, map[string]bool{"enabled": false}); err != nil {
 		t.Fatal(err)
 	}
 	if s.followHandoffOn(ctx) {

@@ -284,10 +284,11 @@ type AssistantMemoryDeliveriesParams struct {
 }
 
 // AssistantMemoryDelivery is one recorded delivery round of one calling
-// extension. It carries entry ids and assembly metadata only, never entry
-// text. ConversationID is empty for a dispatched worker or background path
-// with no receiving assistant conversation; Space and Project are empty when
-// the assembly could not establish them.
+// extension. It carries entry ids, the rendered byte total for this row's ids
+// and assembly metadata only, never entry text. TotalBytes is zero for rows
+// written by older binaries. ConversationID is empty for a dispatched worker
+// or background path with no receiving assistant conversation; Space and
+// Project are empty when the assembly could not establish them.
 type AssistantMemoryDelivery struct {
 	DeliveredAt    time.Time                     `json:"delivered_at"`
 	EntryIDs       []AssistantMemoryEntryID      `json:"entry_ids"`
@@ -296,6 +297,7 @@ type AssistantMemoryDelivery struct {
 	Space          string                        `json:"space"`
 	Project        string                        `json:"project"`
 	Scene          string                        `json:"scene"`
+	TotalBytes     int                           `json:"total_bytes,omitempty"`
 }
 
 // AssistantMemoryDeliveriesResult is the read-only answer: matching rounds
@@ -463,10 +465,11 @@ func (e *AssistantEntry) unmarshalJSON(data []byte, strict bool) error {
 		return err
 	}
 	*e = AssistantEntry(a)
-	// The cheap prefilter skips the token scan for the common case with no
-	// null anywhere; the helper only inspects top-level keys, so a null nested
-	// in another field never clears the deadline.
-	if bytes.Contains(data, []byte("null")) && assistantEntryExpiresAtNull(data) {
+	// The token scan only matters while a deadline is set: an entry without one
+	// stores "expires_at": null, which has nothing to clear. The helper only
+	// inspects top-level keys, so a null nested in another field never clears
+	// the deadline.
+	if e.ExpiresAt != (time.Time{}) && bytes.Contains(data, []byte("null")) && assistantEntryExpiresAtNull(data) {
 		e.ExpiresAt = time.Time{}
 	}
 	return nil

@@ -7,16 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,21 +29,15 @@ import (
 type ResolvePort interface {
 	ClarifyPort
 
-	Durable() *Component
 	AlreadyAnswered(id, status string, kept proto.Resolution) error
 	// TerminalError builds the root's typed terminal receipt for a structured
 	// ended reason (HTTP 410 code/reason/localized copy).
 	TerminalError(notice cardbook.TerminalNotice) error
 
-	JournalApplying(ctx context.Context, ix proto.Interaction) error
 	KeepAlways(ix proto.Interaction, r proto.Resolution)
 
 	RecordEndOccurrenceStrictBy(ix proto.Interaction, status, by string, kept *proto.Resolution) error
 	RecordEndBy(id, status, by string, kept *proto.Resolution)
-	JournalFinished(ctx context.Context, ix proto.Interaction, status, text string, finalized bool)
-	// ClearCardNotice drops a transient coordination notice once its card ends
-	// (#35658), so a later render never resurfaces it.
-	ClearCardNotice(id string, createdAt time.Time)
 
 	ChannelsEnded(ix proto.Interaction, kept *proto.Resolution)
 	CardBurstResolved(ctx context.Context, ix proto.Interaction, kept proto.Resolution, status string)
@@ -154,14 +147,14 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 		if note := outboundtext.SanitizeOwnerDenyNote(r.Message, cardpolicy.ClarifyQuestionRunes); note != "" {
 			out.text += " Owner note: " + note
 		}
-		p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalDenied)
+		p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalDenied)
 		return out
 	case !r.UserAllowed():
 		if r.Allow != nil {
 			// An assistant's or a supervisor's Allow is neither the owner's Allow nor their Deny.
 			out.report, out.text = "cancelled", textfmt.CmpOr(op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
 		}
-		p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
+		p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCancelled)
 		return out
 	}
 	out.report = "resolved"
@@ -175,7 +168,7 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 			out.r = proto.Resolution{Dismiss: true, Reason: "caller_gone"}
 			out.text = fmt.Sprintf("The change was approved after its caller stopped waiting: nothing changed (%v).", err)
 			out.notice = cardbook.TerminalNoticeFor(ix, out.status, out.r, nil)
-			p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
+			p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCancelled)
 			return out
 		}
 	}
@@ -186,7 +179,8 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 		out.err = p.Durable().Claim(ctx, ix, durable)
 	}
 	if out.err == nil && d.Clarified() {
-		if err := p.JournalApplying(ctx, ix); err != nil {
+		steps, jp := p.Journal()
+		if err := steps.Applying(jp, ctx, ix); err != nil {
 			// An uncertain earlier apply may already have executed: that failure is kept as it is, and grants nothing.
 			if out.err = err; !errors.Is(err, ErrExecutionUncertain) {
 				out.err = fmt.Errorf("%w: the approval journal could not record execution: %v", approvalops.ErrNotApplied, err)
@@ -198,7 +192,7 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 		out.text, out.err = op.Apply(applyCtx, r)
 	}
 	if out.err == nil {
-		p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCompleted)
+		p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCompleted)
 		return out
 	}
 	// One classifier maps stale, withdrawn, not applied and uncertain to status, words, receipt and the row's end
@@ -260,7 +254,7 @@ func (f ResolveFlow) Publish(p ResolvePort, card *cardbook.Card, status string) 
 	if pub.Op.Discard != nil {
 		go pub.Op.Discard(bg, pub.Report)
 	}
-	p.ClearCardNotice(ix.ID, ix.CreatedAt)
+	p.Durable().ClearCardNotice(ix.ID, ix.CreatedAt)
 	if pub.Durable != nil && !withdrawn {
 		p.Durable().Finish(bg, ix, pub.Durable, TerminalState(pub.Report))
 	}
@@ -280,13 +274,14 @@ func (f ResolveFlow) Publish(p ResolvePort, card *cardbook.Card, status string) 
 		if historyErr = p.RecordEndOccurrenceStrictBy(ix, status, by, kept); historyErr != nil {
 			p.Logf("record approval occurrence outcome: %v", historyErr)
 		}
+		steps, jp := p.Journal()
 		switch {
 		case !withdrawn:
 			// The delivery retries an entry that is not final before it hands off or removes the result, so a failed history
 			// write cannot leave a pending row without its journal.
-			p.JournalFinished(bg, ix, pub.Report, pub.Text, historyErr == nil)
+			steps.Finished(jp, bg, ix, pub.Report, pub.Text, historyErr == nil)
 		case historyErr == nil:
-			p.JournalAborted(bg, ix) // a withdrawn card is not a result to send back (#35551)
+			steps.Aborted(jp, bg, ix) // a withdrawn card is not a result to send back (#35551)
 		}
 	}
 	if kept != nil {

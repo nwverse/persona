@@ -2,24 +2,35 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // commitProject checks the frozen model input and writes both files under the same persistence lock.
 // Observers run after both writes, so a callback that forgets a source cannot be followed by a stale write.
 func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectDigest) (err error) {
+	return e.commitProjectContext(context.Background(), snapshot, input, d)
+}
+
+func (e *Engine) commitProjectContext(ctx context.Context, snapshot *Project, input projectInput, d projectDigest) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s := e.Store
+	defer s.DeferContextCallbacks()()
 	s.metaMu.Lock()
 	var current *Project
 	var summaryChanged, metadataChanged bool
+	var committedSummary string
 	defer func() {
 		s.metaMu.Unlock()
 		if metadataChanged {
-			e.index(KindProject, current.Slug, current.Name, current.Tagging, current.OneLine, current.Updated)
+			e.indexContext(ctx, KindProject, current.Slug, current.Name, current.Tagging, current.OneLine, current.Updated)
 		}
 		if summaryChanged {
 			s.notify(KindProject, snapshot.Slug, "summary")
@@ -27,10 +38,13 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		if metadataChanged {
 			s.notify(KindProject, snapshot.Slug, "metadata")
 		}
+		if summaryChanged || metadataChanged {
+			s.notifyContextPut(KindProject, snapshot.Slug, nil, committedSummary, summaryChanged, ctx)
+		}
 	}()
 	var ok bool
 	current, ok = s.Project(snapshot.Slug)
-	if !ok {
+	if !ok || !current.Live() {
 		return nil
 	}
 	if current.referenceOnly() {
@@ -47,6 +61,13 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 		prompts.RenderKBProjectInput(currentInput.KBProjectInput) != prompts.RenderKBProjectInput(input.KBProjectInput) {
 		return nil
 	}
+	// Validation and potentially large reads precede disk exclusivity. metaMu
+	// still pins the validated state through the local atomic writes.
+	_, end, err := heavydisk.BeginPhase(ctx)
+	if err != nil {
+		return err
+	}
+	defer end() // Runs before observers and the remote index callback.
 	if input.reuseSummary {
 		if !canReuseProject(current, input) {
 			return nil
@@ -102,15 +123,14 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 	current.Updated, current.RewrittenAt = now, now
 	summary := input.Summary
 	if strings.TrimSpace(d.Summary) != "" && !taggingFieldLocked(&current.Tagging, "summary") {
-		path := s.path(KindProject, current.Slug, "summary.md")
 		body := stripLeadingH1(d.Summary)
-		limit := projectSummaryLimit(current.Kind)
+		limit := ProjectSummaryLimit(current.Kind)
 		if size := utf8.RuneCountInString(body); size > limit {
 			e.logf("event=project_summary_truncated project=%q kind=%q runes=%d limit=%d", current.Slug, current.Kind, size, limit)
 			body = clip(body, limit-1) // Reserve one rune for the ellipsis.
 		}
-		next := []byte(strings.TrimSpace("# "+current.Name+"\n\n"+body) + "\n")
-		old, _, err := readRegularFileStrict(path)
+		next := []byte(strings.TrimSpace(projectSummaryHeading(current.Name)+body) + "\n")
+		old, _, err := s.readSummaryBytesStrict(KindProject, current.Slug)
 		if err != nil {
 			return err
 		}
@@ -118,10 +138,11 @@ func (e *Engine) commitProject(snapshot *Project, input projectInput, d projectD
 			return err
 		}
 		if !bytes.Equal(old, next) {
-			if err = writeFile(path, next); err != nil {
+			if err = s.writeSummaryBytes(KindProject, current.Slug, next); err != nil {
 				return err
 			}
 			summaryChanged = true
+			committedSummary = string(next)
 			s.bumpMutationVersion()
 			if !wroteOneLine && current.OneLine != "" {
 				current.OneLineNeedsReview = true

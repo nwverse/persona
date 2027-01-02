@@ -20,7 +20,8 @@ type fakeBrowserBridge struct {
 	call       int
 	info       int
 	chunk      int
-	cookies    []string
+	cookies    []computerport.CookieOp
+	export     int
 	callParams json.RawMessage
 }
 
@@ -53,20 +54,12 @@ func (f *fakeBrowserBridge) DownloadChunk(json.RawMessage) (proto.BrowserDownloa
 	f.chunk++
 	return proto.BrowserDownloadChunk{Name: "f.bin"}, nil
 }
-func (f *fakeBrowserBridge) CookiesList(context.Context, json.RawMessage) (*proto.BrowserCookies, error) {
-	f.cookies = append(f.cookies, "list")
-	return &proto.BrowserCookies{}, nil
-}
-func (f *fakeBrowserBridge) CookiesImport(context.Context, json.RawMessage) (*proto.BrowserCookies, error) {
-	f.cookies = append(f.cookies, "import")
-	return &proto.BrowserCookies{}, nil
-}
-func (f *fakeBrowserBridge) CookiesClear(context.Context, json.RawMessage) (*proto.BrowserCookies, error) {
-	f.cookies = append(f.cookies, "clear")
+func (f *fakeBrowserBridge) Cookies(_ context.Context, op computerport.CookieOp, _ json.RawMessage) (*proto.BrowserCookies, error) {
+	f.cookies = append(f.cookies, op)
 	return &proto.BrowserCookies{}, nil
 }
 func (f *fakeBrowserBridge) CookiesExport(context.Context, json.RawMessage) (*proto.BrowserCookieExport, error) {
-	f.cookies = append(f.cookies, "export")
+	f.export++
 	return &proto.BrowserCookieExport{}, nil
 }
 
@@ -110,8 +103,9 @@ func TestEgoBuiltinDelegatesToTheComputerUseBridge(t *testing.T) {
 			t.Fatalf("%s: %v", method, err)
 		}
 	}
-	if len(fb.cookies) != 4 || fb.cookies[0] != "list" || fb.cookies[1] != "import" || fb.cookies[2] != "clear" || fb.cookies[3] != "export" {
-		t.Fatalf("cookies delegation: %v", fb.cookies)
+	wantCookies := []computerport.CookieOp{computerport.CookieList, computerport.CookieImport, computerport.CookieClear}
+	if len(fb.cookies) != len(wantCookies) || fb.cookies[0] != wantCookies[0] || fb.cookies[1] != wantCookies[1] || fb.cookies[2] != wantCookies[2] || fb.export != 1 {
+		t.Fatalf("cookies delegation: ops=%v export=%d", fb.cookies, fb.export)
 	}
 
 	if _, err := callBuiltin(ctx, "ego", "status", nil, nil); err != nil {

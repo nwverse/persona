@@ -28,17 +28,17 @@ func filingItem(h *inboxHub, id string) *record.InboxItem {
 	it.Title = "Example"
 	now := time.Now().UTC()
 	changes := []DocChange{{Field: "status", Value: "complete"}}
-	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now}
+	it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now}
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, Wake: true, Draft: "Keep this draft", Note: "Keep this context",
 		Changes: changes, DraftedAt: &now, StartedAt: &now, Back: record.HandlingWaiting, Lost: []string{"old-session"}}
 	it.Suggestion = &record.InboxSuggestion{Version: 7, Kind: record.SuggestReply, Text: it.Agent.Draft, Note: it.Agent.Note, Changes: changes, At: now}
 	for i := range 20 {
 		it.Agent.QueueNote(record.InboxNote{Name: prompts.NoteInstructed, Text: fmt.Sprintf("pending-%d", i)})
 	}
-	it.Chain = make([]record.InboxChainEntry, 1, chainMax+1)
+	it.Chain = make([]record.InboxChainEntry, 1, record.ChainMax+1)
 	it.Chain[0] = record.InboxChainEntry{ID: "c1", Kind: record.ChainReceived, Text: "Original message", At: now,
 		Link:     &record.InboxChainLink{Type: record.LinkSource, URL: "https://example.com/message"},
-		Messages: []InboxChainMessage{{Sender: "Example", Text: "Original message", At: &now}}}
+		Messages: []assistantwire.InboxChainMessage{{Sender: "Example", Text: "Original message", At: &now}}}
 	it.ChainSeq, it.SuggestSeq = 1, 7
 	h.Service.inbox.look().Items()[id] = it
 	return it
@@ -53,7 +53,7 @@ func filingRequest(h *inboxHub, bulk bool, ids ...string) bool {
 	for i, id := range ids {
 		targets[i].ID = id
 	}
-	res := h.Service.setInboxDoneBulk(context.Background(), targets, true, time.Now())
+	res := h.Service.setInboxBulk(context.Background(), bulkDone, targets, nil, time.Time{}, time.Now())
 	return len(res.Failed) > 0
 }
 
@@ -132,7 +132,7 @@ func TestInboxFilingDoesNotDeliverBeforeCommit(t *testing.T) {
 				}
 				// This pass runs while the candidate write is still in progress. A failed send avoids a nested save,
 				// letting the test observe even the old implementation's premature closure delivery deterministically.
-				h.Service.deliverNotes(context.Background(), it)
+				h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 				h.f.mu.Lock()
 				defer h.f.mu.Unlock()
 				for _, c := range h.f.calls {
@@ -145,7 +145,7 @@ func TestInboxFilingDoesNotDeliverBeforeCommit(t *testing.T) {
 				t.Fatal("the failed candidate did not surface as a failure")
 			}
 			// An explicit pass removes scheduling luck from the negative delivery assertion after rollback too.
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 			if len(h.f.sentToAgents()) != 0 || it.Suggestion == nil || !it.Agent.Wake {
 				t.Fatal("the failed candidate leaked into live handling")
 			}
@@ -193,12 +193,12 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 			t.Errorf("delivery preceded the complete durable closure of %s: %s, %v", id, st.rows[id], err)
 		}
 	}
-	res := h.Service.setInboxDoneBulk(context.Background(), []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "a"}}, true, time.Now())
+	res := h.Service.setInboxBulk(context.Background(), bulkDone, []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "a"}}, nil, time.Time{}, time.Now())
 	if !slices.Equal(res.Failed, []string{"b"}) || len(res.Changed) != 2 || res.Changed[0].ID != "a" || res.Changed[1].ID != "c" {
 		t.Fatalf("partial filing result: %+v", res)
 	}
 	for _, it := range items {
-		h.Service.deliverNotes(context.Background(), it) // serialize with tellSoon and drain each successful note
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it)) // serialize with tellSoon and drain each successful note
 	}
 	sent := h.f.sentToAgents()
 	slices.Sort(sent)
@@ -215,8 +215,8 @@ func TestInboxBulkFilingPartialSuccessDeliversOnlyCommittedRows(t *testing.T) {
 	}
 	// Retrying the same bulk operation leaves the successes alone and closes only the recovered failed row.
 	st.fail = nil
-	res = h.Service.setInboxDoneBulk(context.Background(), []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}}, true, time.Now())
-	h.Service.deliverNotes(context.Background(), items[1])
+	res = h.Service.setInboxBulk(context.Background(), bulkDone, []inboxBulkTarget{{ID: "a"}, {ID: "b"}, {ID: "c"}}, nil, time.Time{}, time.Now())
+	h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(items[1]))
 	if len(res.Failed) != 0 || len(res.Changed) != 1 || res.Changed[0].ID != "b" || len(h.f.sentToAgents()) != 3 {
 		t.Fatalf("retry did not close only b once: %+v, %q", res, h.f.sentToAgents())
 	}
@@ -250,11 +250,11 @@ func TestInboxFilingSuccessPersistsAndTellsOnce(t *testing.T) {
 			if code, _ := inboxCall(t, mux, tc.method, tc.path, tc.body); code != 200 {
 				t.Fatalf("filing status: %d", code)
 			}
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 			if code, _ := inboxCall(t, mux, tc.method, tc.path, tc.body); code != 200 {
 				t.Fatalf("idempotent retry status: %d", code)
 			}
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 			if got := h.f.sentToAgents(); len(got) != 1 || got[0] != "filing-session: "+closedText {
 				t.Fatalf("closure deliveries: %q", got)
 			}
@@ -287,7 +287,7 @@ func TestInboxFilingTellsNobodyAfterATakeover(t *testing.T) {
 				defer b.Release()
 				it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "server", SessionID: "new-conversation", Draft: "New draft", Wake: true}
 				it.Suggestion = &record.InboxSuggestion{Version: 8, Kind: record.SuggestReply, Text: "New draft", At: time.Now().UTC()}
-				it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
+				it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "new-conversation"}
 			}
 			st.failAll = tc.fails
 			failed := false
@@ -306,7 +306,7 @@ func TestInboxFilingTellsNobodyAfterATakeover(t *testing.T) {
 			if failed != tc.fails {
 				t.Fatalf("failed %v, want %v", failed, tc.fails)
 			}
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 			if got := h.f.sentToAgents(); len(got) != 0 || it.Open() != tc.fails || it.Suggestion == nil || it.Suggestion.Version != 8 ||
 				!it.Agent.Wake || it.Handling.State != record.HandlingLooking {
 				t.Fatalf("the filing reached the newer handling: told %q, %s", got, stateOf(h, it))
@@ -357,7 +357,7 @@ func TestInboxFilingConcurrentOutcomes(t *testing.T) {
 						case <-time.After(5 * time.Second):
 							t.Fatal("the second filing did not finish")
 						}
-						h.Service.deliverNotes(context.Background(), it)
+						h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 						wantDone := !reopen
 						if secondFail {
 							wantDone = !firstFail
@@ -419,7 +419,7 @@ func TestInboxFilingCommitsDuringEarlierDelivery(t *testing.T) {
 			}
 			delivered := make(chan struct{})
 			go func() {
-				h.Service.deliverNotes(context.Background(), it)
+				h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 				close(delivered)
 			}()
 			select {
@@ -442,7 +442,7 @@ func TestInboxFilingCommitsDuringEarlierDelivery(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the earlier delivery's queued save never finished")
 			}
-			h.Service.deliverNotes(context.Background(), it)
+			h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 			closedText := inboxProcessingPrompt("", renderNote(record.InboxNote{Name: prompts.NoteClosed, Text: "user"}, h.Service.owner(context.Background())))
 			got := h.f.sentToAgents()
 			if len(got) != 2 || got[1] != "filing-session: "+closedText || it.Suggestion != nil || it.Agent.Draft != "" ||

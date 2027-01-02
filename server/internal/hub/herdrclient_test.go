@@ -35,10 +35,11 @@ func newFullNode(t *testing.T, openErr error) *termNode {
 		}
 		return map[string]any{}, nil
 	}, record)
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = peer
-	h.byID[m.cfg.ID], fn.hub = m, h
+	h.reg().PutMachine(m.cfg.ID, m)
+	fn.hub = h
 	return fn
 }
 func (fn *termNode) nothingMore(t *testing.T, n int) {
@@ -360,7 +361,7 @@ func TestHerdrViewEndsWithItsNodesConnection(t *testing.T) {
 	say(h, a, map[string]any{"type": "herdr_open", "machine_id": "m1", "id": "v1", "cols": 80, "rows": 24})
 	fn.await(t, 1)
 	told(a)
-	h.connectionEnded(h.byID["m1"], "电脑离线") // what the hub does when a node's connection is gone
+	h.connectionEnded(h.reg().MachineByID("m1"), "电脑离线") // what the hub does when a node's connection is gone
 	m := awaitTold(t, a, 1)[0]
 	requireThat(t, m["type"] == "herdr_end" && m["code"] == "offline", "told %v", m)
 	requireThat(t, views(h) == 0, "a view stays on a machine whose connection ended")
@@ -433,7 +434,7 @@ func BenchmarkHerdrClientData(b *testing.B) {
 	c.terminal = socketflow.NewTerminalQueue(socketflow.DefaultTerminalFrames, socketflow.DefaultTerminalBytes, nil)
 	r := &fullRelay{c: c, machineID: "m1", id: "v1", nodeID: "hc_1"}
 	c.terminal.Open("h\x00" + r.nodeID)
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	h.fulls.byNode = map[string]*fullRelay{"hc_1": r}
 	params := dataMsg("hc_1", base64.StdEncoding.EncodeToString(make([]byte, 4096)))
 	b.ReportAllocs()
@@ -479,7 +480,7 @@ func TestHerdrStalledPasteAndCrossViewFocus(t *testing.T) {
 		h := &Hub{}
 		m := newMachine(h, MachineConfig{ID: "m"})
 		m.peer = node
-		h.byID = map[string]*Machine{"m": m}
+		h.reg().ReplaceRosterIndex(map[string]*Machine{"m": m})
 		c := &client{role: roleFull, out: make(chan []byte, 8), fullViews: make(map[string]*fullRelay)}
 		h.fulls.byNode = make(map[string]*fullRelay)
 		for _, id := range []string{"a", "b"} {

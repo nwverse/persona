@@ -9,20 +9,30 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
-type failingPrefsStore struct{ Store }
+type failingPrefsStore struct {
+	push.Store
+	down bool
+}
 
-func (failingPrefsStore) SetDevicePrefs(context.Context, string, string, json.RawMessage) error {
-	return errors.New("storage unavailable")
+func (s *failingPrefsStore) SetDevicePrefs(context.Context, string, string, json.RawMessage) error {
+	if s.down {
+		return errors.New("storage unavailable")
+	}
+	return nil
 }
 
 func TestDevicePrefsStorageFailure(t *testing.T) {
 	h := newTestHub(t)
-	if err := h.push.setPrefs("device", defaultPrefs()); err != nil {
+	store := &failingPrefsStore{Store: newGradingStore()}
+	testPush(h, withStore(store))
+	if err := setPrefs(h.push, "device", push.DecodePrefs(nil)); err != nil {
 		t.Fatal(err)
 	}
-	h.push.store = failingPrefsStore{}
+	store.down = true
 	srv := httptest.NewServer(h.routes())
 	defer srv.Close()
 	r, err := http.NewRequest(http.MethodPut, srv.URL+"/api/v1/devices/device/prefs", strings.NewReader(`{"input":false,"done":"off"}`))
@@ -35,7 +45,7 @@ func TestDevicePrefsStorageFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusInternalServerError || !reflect.DeepEqual(h.push.prefs("device"), defaultPrefs()) {
-		t.Fatalf("failed write = %d, prefs = %+v", resp.StatusCode, h.push.prefs("device"))
+	if resp.StatusCode != http.StatusInternalServerError || !reflect.DeepEqual(h.push.Prefs("device"), push.DecodePrefs(nil)) {
+		t.Fatalf("failed write = %d, prefs = %+v", resp.StatusCode, h.push.Prefs("device"))
 	}
 }

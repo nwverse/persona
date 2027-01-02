@@ -10,9 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistant/task/background/backgroundtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,10 +36,10 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	s.setStore(func() Store { return st })
 	ctx := t.Context()
 	setRoundSupervisor(t, s, "other")
-	todo := Todo{
+	todo := todobook.Todo{
 		ID: "todo-fork-1", Title: "Investigate flaky check", Origin: "conv1",
-		Agents:      []TodoAgent{{MachineID: "twin", SessionID: "agent1"}},
-		Supervision: &Supervision{Supervisor: "conv1", State: "running", DoneWhen: []string{"Root cause documented"}},
+		Agents:      []todobook.TodoAgent{{MachineID: "twin", SessionID: "agent1"}},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: "running", DoneWhen: []string{"Root cause documented"}},
 	}
 	requireSupervisionOK(t, s.ensureTodosLoaded(ctx))
 	putTodo(s, todo)
@@ -49,8 +52,8 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 		return map[string]any{"session_id": forkFromRelay, "context": "fresh"}
 	}
 	f.mu.Unlock()
-	requireSupervisionOK(t, s.deliverRelay(ctx, "other", "bg1", relayMsg{
-		From: superviseTool, Tool: superviseTool, Text: prompts.SuperviseRoundMarker + "\n📋 督办：检查任务", At: time.Now().UTC(),
+	requireSupervisionOK(t, s.deliverRelay(ctx, "other", "bg1", relay.Message{
+		From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: prompts.SuperviseRoundMarker + "\n📋 督办：检查任务", At: time.Now().UTC(),
 	}))
 	d.setSessions("other", []proto.Session{
 		{SessionID: "bg1", MachineID: "other", Cwd: "/home/u/.persona/assistant", Status: proto.StatusIdle},
@@ -66,8 +69,8 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 		{SessionID: "spoofed-root-server", MachineID: "server", RootSessionID: "bg1", Cwd: "/code/example", Status: proto.StatusWorking},
 	})
 	d.setSessions("work", []proto.Session{{SessionID: forkFromRelay, MachineID: "work", ParentSessionID: "bg1", Cwd: "/code/example", Status: proto.StatusWorking}})
-	s.setSessions("other", append([]proto.Session(nil), d.machines["other"].sessions...))
-	s.setSessions("server", append([]proto.Session(nil), d.machines["server"].sessions...))
+	listRows(s, "other", append([]proto.Session(nil), d.machines["other"].sessions...))
+	listRows(s, "server", append([]proto.Session(nil), d.machines["server"].sessions...))
 
 	for _, sid := range []string{"bg1", forkFromRelay} {
 		t.Run("authorized/"+sid, func(t *testing.T) {
@@ -120,7 +123,7 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	failSupervisionIf(t, len(finish.Content) == 0 || !strings.Contains(finish.Content[0].Text, `"level":"triage"`), "unexpected finish: %+v", finish)
 
 	// The fork inherits the base's delivered legacy notice (#5732).
-	s.rememberLegacyBackground("bg1", []superviseSignal{{Todo: todo.ID, Kind: sigReview, To: "bg1"}})
+	s.rememberLegacyBackground("bg1", []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigReview, To: "bg1"}})
 	call("task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "Verified", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	done := todoNow(s, todo.ID)
 	failSupervisionIf(t, done.DoneAt == nil, "fork failed to accept todo: %+v", done)
@@ -143,7 +146,7 @@ func TestBackgroundForkedRoundsExcludedFromAgentsList(t *testing.T) {
 	}
 	d.setSessions("server", list)
 	f.setSessions("server", list...)
-	s.setSessions("server", list)
+	listRows(s, "server", list)
 
 	byID := map[string]proto.Session{}
 	for _, row := range s.publishList("server") {
@@ -168,7 +171,7 @@ func TestBackgroundForkedRoundsExcludedFromAgentsList(t *testing.T) {
 }
 
 // Advance the stop timestamp each step to give checkedAllStopped a fresh valid signal key.
-func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, Todo, string, func(step int) superviseSignal) {
+func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, todobook.Todo, string, func(step int) supervisequeue.Signal) {
 	t.Helper()
 	s, f, todo, _ := newRoundService(t)
 	presenceTimes(t, 0, 0)
@@ -178,7 +181,7 @@ func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, Todo, string, 
 	todo.Supervision.ExpectMinutes = 1440
 	putTodo(s, todo)
 	baseStop := time.Now().Add(-superviseAllStoppedAfter - 10*time.Minute)
-	nextSignal := func(step int) superviseSignal {
+	nextSignal := func(step int) supervisequeue.Signal {
 		t.Helper()
 		stoppedAt := baseStop.Add(time.Duration(step) * time.Minute)
 		agent := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone, State: proto.StateUnread, StateSince: stoppedAt,
@@ -249,7 +252,7 @@ func TestBackgroundBreakerTripsOnAssistantDeniedAndFallsBackOnce(t *testing.T) {
 	}
 }
 
-func checkBreakerFallback(t *testing.T, s *Service, f *fakeHub, bg string, next func(int) superviseSignal, wakes int, reason, detail string) {
+func checkBreakerFallback(t *testing.T, s *Service, f *fakeHub, bg string, next func(int) supervisequeue.Signal, wakes int, reason, detail string) {
 	t.Helper()
 	wakeRound(s, next(wakes+1))
 	mainSends := assistantSendsTo(f, "conv1")
@@ -290,7 +293,7 @@ func pauseBackgroundProgress(t *testing.T, s *Service, call ToolCall) func() {
 			<-release
 			return res, err
 		})
-		checkSupervisionIf(t, err != nil || !supervisepure.BackgroundToolProgress(call.Name, result), "%s receipt: %s, err=%v", call.Name, result, err)
+		checkSupervisionIf(t, err != nil || !backgroundToolProgress(call, result), "%s receipt: %s, err=%v", call.Name, result, err)
 	}()
 	<-returned
 	return resume
@@ -302,7 +305,7 @@ func TestBackgroundBreakerIdleEpoch(t *testing.T) {
 			s, f, todo, bg, next := setupAllStoppedBackground(t)
 			ctx := t.Context()
 			s.registerBackgroundRoundFork(ctx, "server", "verified-fork", bg)
-			s.rememberLegacyBackground(bg, []superviseSignal{{Todo: todo.ID, Kind: sigReview, To: bg}})
+			s.rememberLegacyBackground(bg, []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigReview, To: bg}})
 			args := reviewRaw(t, todo.ID, map[string]any{"change": "Clarify the scope", "why": "Record the criteria"})
 			call := ToolCall{MachineID: "server", SessionID: bg, Name: "task_scope", Arguments: args}
 			resume := pauseBackgroundProgress(t, s, call)
@@ -343,7 +346,7 @@ func TestBackgroundBreakerFinishTarget(t *testing.T) {
 	wakeRound(s, next(1))
 	checkBackgroundRound(t, s, todo.ID, 1, false, 1)
 	result, failed := toolFrom(t, s, bg, "supervision_finish", map[string]string{"visibility": "silent", "summary": "Checked.", "todo_id": other.ID})
-	failSupervisionIf(t, failed || !supervisepure.BackgroundToolProgress("supervision_finish", result), "finish: %s", result)
+	failSupervisionIf(t, failed || !backgroundToolProgress(ToolCall{Name: "supervision_finish"}, result), "finish: %s", result)
 	checkBackgroundRound(t, s, todo.ID, 1, true, 0)
 	checkBackgroundRound(t, s, other.ID, 1, true, 1)
 	s.backgroundRoundTurnEnded(t.Context(), bg, time.Now())
@@ -442,7 +445,7 @@ func TestBackgroundBreakerTripsOnMCPToolsDiscoveryDowngrade(t *testing.T) {
 		{SessionID: "pane-agent", MachineID: "server", Cwd: "/home/u/.persona/assistant", PaneID: "pane-1", Status: proto.StatusWorking},
 		{SessionID: "unrelated-headless", MachineID: "server", ParentSessionID: "bg1", Cwd: "/code/example", Status: proto.StatusWorking},
 	})
-	s.backgroundRoundDelivered(ctx, "bg1", relayMsg{Tool: superviseTool}, time.Now())
+	s.backgroundRoundDelivered(ctx, "bg1", relay.Message{Tool: relay.SuperviseTool}, time.Now())
 
 	for _, sid := range []string{"pane-agent", "unrelated-headless"} {
 		_ = privacyTools(t, s, "server", sid, true)
@@ -469,7 +472,7 @@ func TestOutgrownBackgroundKeepsForkAndBreakerStateWithoutReplacement(t *testing
 		wakeRound(s, nextSignal(step))
 		s.backgroundRoundTurnEnded(ctx, bg, time.Now())
 	}
-	s.backgroundRoundDelivered(ctx, bg, relayMsg{Tool: superviseTool}, time.Now())
+	s.backgroundRoundDelivered(ctx, bg, relay.Message{Tool: relay.SuperviseTool}, time.Now())
 	s.noteAssistantDenied(ctx, "server", staleFork, "task_review")
 	s.superviseRoundAnswered(bg, superviseRoundReply{Context: "kept", Why: "no_anchor"})
 

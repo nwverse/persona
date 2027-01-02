@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
@@ -179,7 +181,7 @@ func TestToneAdaptedSendNamesTheAdaptationsCard(t *testing.T) {
 	h, st, _, _ := outboundTestHub(t)
 	draft, adapted := "Persona can review the release plan for next week and share what it thinks about the rollout order before the Friday meeting.",
 		"I can review the release plan for next week and share what I think about the rollout order before the Friday meeting."
-	if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+	if err := st.PutSetting(context.Background(), standing.IdentityKey, "user"); err != nil {
 		t.Fatal(err)
 	}
 	h.Service.tonecards().Spoke("s1", proto.ToneCardRef{ID: "tc_00000000000000e1", Version: 2})

@@ -23,7 +23,7 @@ type inboxTaskLinkResult struct {
 
 func (s *Service) inboxTaskLinkRoutes() {
 	s.handle("POST /api/v1/inbox/{id}/task-link/recheck", func(w http.ResponseWriter, r *http.Request) {
-		if !inboxItemUp(s, w, r) {
+		if !s.inboxAccess().ItemUp(w, r) {
 			return
 		}
 		out, code, err := s.recheckInboxTask(r.Context(), r.PathValue("id"))
@@ -59,7 +59,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		return out, http.StatusOK, nil
 	case inboxlink.RecheckCleared:
 		out.Method = "policy"
-		if s.inboxLinks().Save(ctx, []*ledger.Write{r.Write()}, "its excluded task link")[id] {
+		if s.inbox.SaveWrites(ctx, []*ledger.Write{r.Write()}, "its excluded task link")[id] {
 			out.Status = inboxlink.RecheckExcluded
 			return out, http.StatusServiceUnavailable, ledger.ErrNotPersisted
 		}
@@ -68,7 +68,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		return out, http.StatusOK, nil
 	}
 	snapshot := r.Snap()
-	allowed, visibilityErr := s.inboxItemModelAllowed(ctx, id)
+	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, id)
 	if visibilityErr != nil {
 		return out, http.StatusServiceUnavailable, visibilityErr
 	}
@@ -92,7 +92,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 			return out, http.StatusOK, nil
 		}
 		var err error
-		chosen, conf, _, err = s.judgeInboxAssociation(ctx, snapshot, tasks, false, "link_manual")
+		chosen, conf, _, err = s.judgeInboxAssociation(ctx, ledger.Ref{}, snapshot, tasks, false, "link_manual")
 		if err != nil {
 			return out, http.StatusBadGateway, err
 		}
@@ -101,7 +101,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 			return out, http.StatusOK, nil
 		}
 	}
-	if t, ok := s.todoNow(chosen); !ok || t.DoneAt != nil || t.Cancelled() {
+	if t, ok := s.book().Now(chosen); !ok || t.DoneAt != nil || t.Cancelled() {
 		out.Status = "task_closed"
 		return out, http.StatusConflict, nil
 	}
@@ -125,15 +125,15 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 		}
 		return ended(r)
 	}
-	if s.inboxLinks().Save(ctx, []*ledger.Write{r.Write()}, "its task link recheck")[id] {
+	if s.inbox.SaveWrites(ctx, []*ledger.Write{r.Write()}, "its task link recheck")[id] {
 		return out, http.StatusServiceUnavailable, ledger.ErrNotPersisted
 	}
-	it := r.Item()
-	now := s.inbox.CopyOf(it)
+	ref := r.Ref()
+	now := s.inbox.CopyOf(ref)
 	out.Status, out.Item = r.Status(), now.Listed()
 	if card := messageCardOf(&now); card != nil {
 		s.messageCard(ctx, id, *card)
 	}
-	s.superviseInbox(ctx, []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(ctx, []ledger.Ref{ref}, map[ledger.Ref]bool{ref: true})
 	return out, http.StatusOK, nil
 }

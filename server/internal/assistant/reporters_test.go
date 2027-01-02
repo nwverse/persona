@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -108,13 +110,13 @@ func TestStopReportingDropsQueuedNotices(t *testing.T) {
 	s, f := reportingWithTask(t)
 	agentTurn(s, f, proto.StatusDone, "MR 提好了", 0)
 	waitFor(t, "the queued notice", func() bool {
-		q, _ := s.queuedRelays()
+		q, _ := s.relays.WaitingSenders(context.Background())
 		return len(q["lark1"]) == 1
 	})
 	if w := serve(s, "POST", "/api/v1/assistant/conversations/lark1/stop", ""); w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	if q, _ := s.queuedRelays(); len(q["lark1"]) != 0 {
+	if q, _ := s.relays.WaitingSenders(context.Background()); len(q["lark1"]) != 0 {
 		t.Fatalf("still queued: %q", q["lark1"])
 	}
 }
@@ -124,7 +126,7 @@ func TestStopReportingDropsQueuedNotices(t *testing.T) {
 func TestStopReportingDropsPendingSupervision(t *testing.T) {
 	s, f := reportingWithTask(t)
 	todo := onlyTodo(s)
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "before-stop", Detail: "ready"})
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Key: "before-stop", Detail: "ready"})
 	if w := serve(s, "POST", "/api/v1/assistant/conversations/lark1/stop", ""); w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
@@ -140,7 +142,7 @@ func TestStopReportingDropsPendingSupervision(t *testing.T) {
 		t.Fatalf("pending supervision reached main after stop: %q", got)
 	}
 	s.supervise.mu.Lock()
-	_, pending := s.supervise.pending[todo.ID+"|"+sigUnjudged]
+	_, pending := s.supervise.pending[todo.ID+"|"+supervisequeue.SigUnjudged]
 	s.supervise.mu.Unlock()
 	if pending {
 		t.Fatal("the stopped task's signal is still pending")
@@ -152,7 +154,7 @@ func TestStopReportingDropsPendingSupervision(t *testing.T) {
 func TestStopReportingDropsSupervisionQueuedBeforeRestart(t *testing.T) {
 	s, _ := reportingWithTask(t)
 	todo := onlyTodo(s)
-	if s.queueRelay("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "📋 督办 " + todo.ID, At: time.Now().UTC()}) == 0 {
+	if s.queueRelay("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "📋 督办 " + todo.ID, At: time.Now().UTC()}) == 0 {
 		t.Fatal("could not queue the legacy supervision message")
 	}
 	// A restart loses this in-memory index, but not the persisted relay queue above.
@@ -162,7 +164,7 @@ func TestStopReportingDropsSupervisionQueuedBeforeRestart(t *testing.T) {
 	if w := serve(s, "POST", "/api/v1/assistant/conversations/lark1/stop", ""); w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	if n := s.queuedFor("conv1"); n != 0 {
+	if n := s.relays.QueueCount("conv1"); n != 0 {
 		t.Fatalf("the stopped task's pre-restart supervision is still queued: %d", n)
 	}
 }

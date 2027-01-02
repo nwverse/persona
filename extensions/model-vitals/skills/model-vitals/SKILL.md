@@ -16,7 +16,7 @@ Call only these read-only tools; there are no write tools:
 ## Metric honesty rules
 
 - `est_step_tps` is estimated step TPS: estimated output tokens divided by total step elapsed time (including queueing and setup). It is not measured decode-only TPS. Always say "estimated step TPS" and never call it decode TPS.
-- `reasoning_explicit` (provider-reported reasoning token trigger rate, active mean, and `>=4k` / `>=8k` counts) and `visible_thinking_proxy` (visible thinking text markers only) are separate. Never add, merge, or substitute one for the other.
+- `reasoning_explicit` (provider-reported reasoning token trigger rate, active mean, and `>=4k` / `>=8k` counts) and `visible_thinking_proxy` (visible thinking text markers plus optional text-estimated token means `est_mean_tokens` and explicit thinking durations `think_mean_ms`) are separate. Never add, merge, or substitute one for the other.
 - `parallel_overlap_rate` is measurable only when every tool call in a multi-tool step has independent trusted start and end timestamps (`timed_multi_tool_steps`). When it is null, say parallel overlap is not measurable; do not report 0%.
 - TTFT median and P95 are weighted quantiles over daily `(model, runtime, effort)` bucket mean TTFT values weighted by TTFT sample count; raw per-step TTFT samples are not retained.
 - A missing baseline (`trend.available` is false, or `30d` because only 30 days of history are retained) means no comparison exists. Never invent a 0% change or an earlier comparison; report the reason instead.

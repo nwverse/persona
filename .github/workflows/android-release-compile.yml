@@ -22,14 +22,20 @@ concurrency:
 jobs:
   changes:
     name: Android release compile selection
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 5
     outputs:
       android: ${{ steps.paths.outputs.android }}
     steps:
+      # checkout@v4 writes non-cone patterns directly into .git/info, absent on minimal runners.
+      - name: Prepare Git's sparse checkout directory
+        if: github.event_name == 'pull_request'
+        run: mkdir -p "$RUNNER_TEMP/checkout-template/info"
       # The synthetic merge and its two parents, as Git objects only: the diff below needs no file contents.
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
+        env:
+          GIT_TEMPLATE_DIR: ${{ runner.temp }}/checkout-template
         with:
           ref: ${{ github.sha }}
           fetch-depth: 2
@@ -70,7 +76,7 @@ jobs:
     needs: changes
     # Only an explicit "false" skips: a selection that failed or never set its output still compiles.
     if: "!cancelled() && needs.changes.outputs.android != 'false'"
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     # A cold compile of every release module (feature:chat alone is ~166k lines) on a 4-core runner.
     timeout-minutes: 45
     steps:

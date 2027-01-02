@@ -14,8 +14,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -24,13 +31,13 @@ import (
 // (and a hook's), so an assistant conversation that `cd`s into a skill's folder had its latest cwd there, and the
 // hub took it for an agent. An assistant or health conversation is where it started; an agent is where it is now.
 
-func quickMetaOf(t *testing.T, path string) quickMeta {
+func quickMetaOf(t *testing.T, path string) metadata.Meta {
 	t.Helper()
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return readQuickMeta(path, st)
+	return metadata.Read(path, st)
 }
 
 // The exact drift: a transcript whose first lines have the assistant (or health) directory as cwd and whose later
@@ -59,8 +66,8 @@ func TestQuickMetaKeepsAnAssistantConversationWhereItStarted(t *testing.T) {
 	} {
 		p := writeDrift(t, home, "aaaaaaaa-0000-0000-0000-00000000000"+string(rune('1'+i)), c.start, c.later)
 		m := quickMetaOf(t, p)
-		if m.cwd != c.want || m.start != c.start {
-			t.Errorf("%s: cwd %q start %q, want cwd %q start %q", c.name, m.cwd, m.start, c.want, c.start)
+		if m.Tail().Cwd != c.want || m.Tail().Start != c.start {
+			t.Errorf("%s: cwd %q start %q, want cwd %q start %q", c.name, m.Tail().Cwd, m.Tail().Start, c.want, c.start)
 		}
 	}
 	// A Codex rollout says its directory once, in session_meta: a later turn's directory does not move it.
@@ -70,8 +77,8 @@ func TestQuickMetaKeepsAnAssistantConversationWhereItStarted(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if m := quickMetaOf(t, rollout); m.cwd != "/work/app" {
-		t.Errorf("a Codex rollout's cwd: %q", m.cwd)
+	if m := quickMetaOf(t, rollout); m.Tail().Cwd != "/work/app" {
+		t.Errorf("a Codex rollout's cwd: %q", m.Tail().Cwd)
 	}
 }
 
@@ -80,7 +87,7 @@ func TestQuickMetaKeepsAnAssistantConversationWhereItStarted(t *testing.T) {
 func TestMetaWithoutAHeadGoesByTheAssistantProject(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	write := func(project, id, start, later string) string {
 		dir := filepath.Join(n.home, ".claude", "projects", project)
@@ -97,32 +104,32 @@ func TestMetaWithoutAHeadGoesByTheAssistantProject(t *testing.T) {
 		}
 		return p
 	}
-	meta := func(p string) quickMeta {
+	meta := func(p string) metadata.Meta {
 		st, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return n.meta(p, st)
+		return n.metadata().Read(p, st)
 	}
 	assistant, health := identity.AssistantDir(n.home), identity.HealthDir(n.home)
-	own := n.assistantProject()
+	own := sessionexec.AssistantProjectName(n.home)
 	p := write(own, "cccccccc-0000-0000-0000-000000000001", assistant, filepath.Join(assistant, ".claude", "skills", "x"))
-	if m := meta(p); m.start != "" || m.cwd != assistant {
-		t.Errorf("the assistant's project: start %q cwd %q, want no start and %q", m.start, m.cwd, assistant)
+	if m := meta(p); m.Tail().Start != "" || m.Tail().Cwd != assistant {
+		t.Errorf("the assistant's project: start %q cwd %q, want no start and %q", m.Tail().Start, m.Tail().Cwd, assistant)
 	}
 	p = write(strings.TrimSuffix(own, "-assistant")+"-health", "cccccccc-0000-0000-0000-000000000002", health, filepath.Join(health, "reports"))
-	if m := meta(p); m.cwd != health {
-		t.Errorf("the health project: cwd %q, want %q", m.cwd, health)
+	if m := meta(p); m.Tail().Cwd != health {
+		t.Errorf("the health project: cwd %q, want %q", m.Tail().Cwd, health)
 	}
 	p = write("-src-app", "cccccccc-0000-0000-0000-000000000003", "/src/app", "/src/app/web")
-	if m := meta(p); m.cwd != "/src/app/web" {
-		t.Errorf("an agent's project: cwd %q", m.cwd)
+	if m := meta(p); m.Tail().Cwd != "/src/app/web" {
+		t.Errorf("an agent's project: cwd %q", m.Tail().Cwd)
 	}
 	// The names a symlinked home or the former state directory give the project are not mapped back: lossy.
-	if d := n.assistantDirOfProject("-data-home-me--persona-assistant"); d != "" {
+	if d := sessionexec.AssistantProjectOf(n.home, "-data-home-me--persona-assistant"); d != "" {
 		t.Errorf("another home's assistant project mapped to %q", d)
 	}
-	if d := n.assistantDirOfProject(own + "-bin"); d != "" {
+	if d := sessionexec.AssistantProjectOf(n.home, own+"-bin"); d != "" {
 		t.Errorf("a project next to the assistant's mapped to %q", d)
 	}
 }
@@ -158,11 +165,11 @@ func TestOfflineAssistantConversationIsListedWhereItStarted(t *testing.T) {
 	}
 	rows := func() map[string]proto.Session {
 		t.Helper()
-		offlineCache.Lock()
-		offlineCache.at = time.Time{}
-		offlineCache.Unlock()
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Time{})
+		sessionlist.CachedScan().Unlock()
 		out := map[string]proto.Session{}
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			out[s.SessionID] = s
 		}
 		return out
@@ -196,13 +203,12 @@ func TestOfflineAssistantConversationIsListedWhereItStarted(t *testing.T) {
 	}
 
 	// A blocked pattern that matches the skill's folder, not the assistant directory: still listed.
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return nil }
-	n.cdirs.blocked = []string{"skills"}
+	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
+	testSetBlocked(n, []string{"skills"})
 	if _, ok := rows()[mine]; !ok {
 		t.Error("a blocked pattern for the folder it cd'd into hid the assistant's conversation")
 	}
-	n.cdirs = nil
+	n.claudeDirs = nil
 
 	// A node scoped to its state directory: a conversation that `cd`d out of it is still its own.
 	const out = "dddddddd-0000-0000-0000-000000000004"
@@ -223,8 +229,8 @@ func TestOfflineAssistantConversationIsListedWhereItStarted(t *testing.T) {
 func TestStartRecordPlacesARowAtRest(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
-	n.state = newState()
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.state = newRecords()
 	realHome := filepath.Join(n.home, "real")
 	link := filepath.Join(n.home, "link")
 	if err := os.MkdirAll(filepath.Join(realHome, ".persona", "assistant"), 0o700); err != nil {
@@ -238,8 +244,8 @@ func TestStartRecordPlacesARowAtRest(t *testing.T) {
 	const linked, moved = "eeeeeeee-0000-0000-0000-000000000001", "eeeeeeee-0000-0000-0000-000000000002"
 	writeDrift(t, n.home, linked, resolved, filepath.Join(resolved, ".claude", "skills", "x"))
 	writeDrift(t, n.home, moved, filepath.Join(n.home, ".persona", "assistant"), "/tmp/x")
-	n.state.Sessions[linked] = sessionState{Cwd: unresolved, Launcher: "claude", StartedAt: time.Now()}
-	n.state.Sessions[moved] = sessionState{Cwd: former, Launcher: "claude", StartedAt: time.Now()}
+	recordtest.Set(n.state, linked, recordtest.Row{Cwd: unresolved, Launcher: "claude", StartedAt: time.Now()})
+	recordtest.Set(n.state, moved, recordtest.Row{Cwd: former, Launcher: "claude", StartedAt: time.Now()})
 	got := map[string]string{}
 	for _, s := range n.scanOffline() {
 		got[s.SessionID] = s.Cwd
@@ -248,26 +254,26 @@ func TestStartRecordPlacesARowAtRest(t *testing.T) {
 		t.Errorf("listed in %q and %q, want the records' %q and %q", got[linked], got[moved], unresolved, former)
 	}
 	s := proto.Session{SessionID: linked, Cwd: filepath.Join(resolved, ".claude", "skills", "x")}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if s.Cwd != unresolved {
 		t.Errorf("a pane-less row decorated: %q", s.Cwd)
 	}
 	s = proto.Session{SessionID: linked, Cwd: "/work/x", PaneID: "w1:p1"}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if s.Cwd != "/work/x" {
 		t.Errorf("a pane's row decorated: %q", s.Cwd)
 	}
 	const healthRun = "eeeeeeee-0000-0000-0000-000000000004"
 	healthWork := filepath.Join(n.home, ".persona", "health", "work")
-	n.state.Sessions[healthRun] = sessionState{Cwd: healthWork, Launcher: "claude", StartedAt: time.Now()}
+	recordtest.Set(n.state, healthRun, recordtest.Row{Cwd: healthWork, Launcher: "claude", StartedAt: time.Now()})
 	s = proto.Session{SessionID: healthRun, Cwd: "/work/x", PaneID: "w1:p1"}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if s.Cwd != "/work/x" || s.Space != identity.SpaceHealth {
 		t.Errorf("health pane: cwd %q, space %q", s.Cwd, s.Space)
 	}
-	n.state.Sessions["eeeeeeee-0000-0000-0000-000000000003"] = sessionState{Cwd: "/work/app", Launcher: "claude", StartedAt: time.Now()}
+	recordtest.Set(n.state, "eeeeeeee-0000-0000-0000-000000000003", recordtest.Row{Cwd: "/work/app", Launcher: "claude", StartedAt: time.Now()})
 	s = proto.Session{SessionID: "eeeeeeee-0000-0000-0000-000000000003", Cwd: "/work/app/web"}
-	n.decorate(&s)
+	n.decorateIn(&s, nil)
 	if s.Cwd != "/work/app/web" {
 		t.Errorf("an agent's record moved its row: %q", s.Cwd)
 	}
@@ -286,15 +292,15 @@ func TestStoppedAssistantConversationStaysPut(t *testing.T) {
 	}
 	path := writeDrift(t, home, sidA, assistant, skill)
 	n.mu.Lock()
-	n.paths[sidA] = path
-	n.processes.Register(sidA, "", &assistantProc{id: sidA, cwd: assistant, agent: "claude", exited: make(chan struct{})})
+	n.localTranscripts.Paths().SetNow(sidA, path)
+	n.processes.Register(sidA, "", testProc(agentexec.ProcessStart{ID: sidA, Cwd: assistant, Agent: "claude"}))
 	n.mu.Unlock()
 	row := func() proto.Session {
 		t.Helper()
-		offlineCache.Lock()
-		offlineCache.at = time.Time{}
-		offlineCache.Unlock()
-		for _, s := range n.sessionList(context.Background(), false) {
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Time{})
+		sessionlist.CachedScan().Unlock()
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == sidA {
 				return s
 			}
@@ -342,8 +348,8 @@ func TestHookCardsArePlacedInTheConversationsDirectory(t *testing.T) {
 	fh := withFakeHub(t, n)
 	assistant, health := identity.AssistantDir(n.home), identity.HealthDir(n.home)
 	const healthSession, mainSession, agentSession = "11111111-0000-4000-8000-000000000001", "11111111-0000-4000-8000-000000000002", "11111111-0000-4000-8000-000000000003"
-	n.processes.Register(healthSession, "", &assistantProc{id: healthSession, agent: "claude", cwd: health, exited: make(chan struct{})})
-	n.processes.Register(mainSession, "", &assistantProc{id: mainSession, agent: "claude", cwd: assistant, exited: make(chan struct{})})
+	n.processes.Register(healthSession, "", testProc(agentexec.ProcessStart{ID: healthSession, Agent: "claude", Cwd: health}))
+	n.processes.Register(mainSession, "", testProc(agentexec.ProcessStart{ID: mainSession, Agent: "claude", Cwd: assistant}))
 	question, _ := json.Marshal(map[string]any{"questions": []map[string]any{{"question": "Which one?", "options": []map[string]any{{"label": "A"}, {"label": "B"}}}}})
 	for i, c := range []struct{ name, session, hookCwd, want, title string }{
 		{"health, from its reports", healthSession, filepath.Join(health, "reports"), health, "health"},
@@ -352,10 +358,10 @@ func TestHookCardsArePlacedInTheConversationsDirectory(t *testing.T) {
 		{"main, from a skill's folder", mainSession, filepath.Join(assistant, ".claude", "skills", "x"), assistant, "assistant"},
 		{"no process", agentSession, "/work/app/web", "/work/app/web", "web"},
 	} {
-		raw, _ := json.Marshal(hookInput{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion", SessionID: wireids.SessionID(c.session),
+		raw, _ := json.Marshal(hookwire.Input{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion", SessionID: wireids.SessionID(c.session),
 			Cwd: c.hookCwd, ToolUseID: hookwire.ToolUseID("toolu_" + string(rune('a'+i))), ToolInput: question})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
+		_, err := n.hookRequest(ctx, sockRequest{Input: raw, Attempt: "a1"}, nil, nil)
 		cancel()
 		if err != nil {
 			t.Fatal(err)
@@ -380,9 +386,7 @@ func TestCodexApprovalCardIsPlacedInTheConversationsDirectory(t *testing.T) {
 	n.setPolicy(olCfg(proto.LarkRule{Method: "POST", Path: "/conversations/7123/messages", Action: "allow"}), time.Now().Add(time.Hour))
 	assistant, health := identity.AssistantDir(n.home), identity.HealthDir(n.home)
 	skill := filepath.Join(assistant, ".claude", "skills", "x")
-	p, c, f := newFakeCodex(t, n, assistant)
-	p.id = testThread
-	c.threadID, c.turnID = testThread, "turn-1"
+	_, _, f := newFakeCodexOn(t, n, assistant, agentexec.CodexLink{Thread: testThread, Turn: "turn-1"}, func(s *procNow) { s.ID = testThread })
 	n.noteModes(testThread, "default", "")
 	res := f.request(1, "item/commandExecution/requestApproval", map[string]any{"kind": "command", "threadId": testThread,
 		"turnId": "turn-1", "itemId": "call_a", "command": "/bin/zsh -lc 'rm -rf build'", "cwd": skill})
@@ -416,10 +420,13 @@ func TestHealthChecksCountItsSubfolders(t *testing.T) {
 	home := t.TempDir()
 	health := filepath.Join(home, ".persona", "health")
 	reports := filepath.Join(health, "reports")
-	if !runtimeInSpace(&runtimeConn{}, proto.Interaction{SessionID: "r1", Cwd: reports}) {
+	reg := newRuntimeDir()
+	empty := reg.Add(nil)
+	if !runtimeInSpace(empty, proto.Interaction{SessionID: "r1", Cwd: reports}) {
 		t.Error("a runtime card from the health space's reports")
 	}
-	h := &runtimeConn{sessions: []proto.Session{{SessionID: "r1", Cwd: reports}, {SessionID: "r2", Cwd: filepath.Join(home, ".persona", "assistant", "health")}}}
+	h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "rt"})
+	reg.SetSessions(h, []proto.Session{{SessionID: "r1", Cwd: reports}, {SessionID: "r2", Cwd: filepath.Join(home, ".persona", "assistant", "health")}})
 	if !runtimeInSpace(h, proto.Interaction{SessionID: "r1", Cwd: "/tmp/x"}) {
 		t.Error("a runtime row in the health space's reports")
 	}

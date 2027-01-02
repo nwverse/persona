@@ -13,9 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,7 +42,7 @@ func newChatReplyHarness(t *testing.T, convs ...proto.Session) *chatReplyHarness
 	t.Helper()
 	f := newFakeHub().withMachine()
 	on := true // the relay is off by default; these tests are about what it does on
-	f.settings = &Settings{MachineID: "server", Timezone: "Asia/Shanghai", ChatReplyRelay: &on}
+	f.settings = &Settings{MachineID: "server", Zone: timezone.Named("Asia/Shanghai"), ChatReplyRelay: &on}
 	st := &replyLedger{memStore: &memStore{}}
 	h := &chatReplyHarness{f: f, st: st}
 	h.s = withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
@@ -60,15 +64,15 @@ func replyConv(id string) proto.Session {
 
 // wrote records a message conversation session of machine wrote into chat feed as the user at at, through the node's
 // gate (extmgr RecordNodeSent).
-func (h *chatReplyHarness) wrote(t *testing.T, machine, session, feed string, at time.Time) *db.SentAsUser {
+func (h *chatReplyHarness) wrote(t *testing.T, machine, session, feed string, at time.Time) *connectorwire.SentAsUser {
 	t.Helper()
 	path := "/conversations/" + feed + "/messages"
-	return h.add(db.SentAsUser{At: at, Connector: connector.Lark, Action: "POST " + path,
+	return h.add(connectorwire.SentAsUser{At: at, Connector: connector.Lark, Action: "POST " + path,
 		Target: replyJSON(t, map[string]string{"method": "POST", "path": path, "command": "ol", "conversation": feed}),
 		Origin: replyJSON(t, map[string]string{"machine_id": machine, "session_id": session})})
 }
 
-func (h *chatReplyHarness) add(r db.SentAsUser) *db.SentAsUser {
+func (h *chatReplyHarness) add(r connectorwire.SentAsUser) *connectorwire.SentAsUser {
 	h.st.mu.Lock()
 	defer h.st.mu.Unlock()
 	r.ID = int64(len(h.st.rows) + 1)
@@ -104,11 +108,8 @@ func (h *chatReplyHarness) told(id string) []string {
 	return out
 }
 
-func (h *chatReplyHarness) queued(id string) []relayMsg {
-	b := &h.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.Clone(b.st.Queue[id])
+func (h *chatReplyHarness) queued(id string) []relay.Message {
+	return queuedRelays(h.s, id)
 }
 
 // #10777: someone answers in a chat a conversation wrote into as the user: the conversation gets their messages once,
@@ -136,9 +137,8 @@ func TestChatReplyTellsTheConversationThatWrote(t *testing.T) {
 	if q := h.queued("conv-a"); len(q) != 0 {
 		t.Fatalf("still queued after it went in: %+v", q)
 	}
-	h.s.relays.mu.Lock()
-	_, hop := h.s.relays.st.Hops["conv-a"]
-	h.s.relays.mu.Unlock()
+	rs := relayNow(t, h.s)
+	_, hop := rs.Hops["conv-a"]
 	if hop {
 		t.Fatal("other people's words started a hop")
 	}
@@ -171,7 +171,7 @@ func TestChatReplyOnlyWhereAndWhenItWrote(t *testing.T) {
 			}},
 		{name: "a connector's send that names the chat", told: true,
 			setup: func(t *testing.T, h *chatReplyHarness) {
-				h.add(db.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "send",
+				h.add(connectorwire.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "send",
 					Target: replyJSON(t, map[string]string{"chat": replyChat}),
 					Origin: replyJSON(t, map[string]string{"machine_id": "server", "session_id": "conv-a"})})
 			}},
@@ -199,7 +199,7 @@ func TestChatReplyOnlyWhereAndWhenItWrote(t *testing.T) {
 		{name: "a reaction, not a message",
 			setup: func(t *testing.T, h *chatReplyHarness) {
 				path := "/conversations/" + replyChat + "/messages/m0/reactions"
-				h.add(db.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "POST " + path,
+				h.add(connectorwire.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "POST " + path,
 					Target: replyJSON(t, map[string]string{"method": "POST", "path": path, "conversation": replyChat, "message": "m0"}),
 					Origin: replyJSON(t, map[string]string{"machine_id": "server", "session_id": "conv-a"})})
 			}},
@@ -221,7 +221,7 @@ func TestChatReplyOnlyWhereAndWhenItWrote(t *testing.T) {
 		{name: "the Inbox's own conversation",
 			setup: func(t *testing.T, h *chatReplyHarness) {
 				h.wrote(t, "server", "conv-a", replyChat, now.Add(-time.Hour))
-				h.s.originSet(context.Background(), "server", "conv-a", OriginInbox, "", "")
+				h.s.originSet(context.Background(), "server", "conv-a", conversationhistory.OriginInbox, "", "")
 			}},
 		{name: "a bot's chat", batch: replyBatch(replyChat, KindBot, reply, "m1"),
 			setup: func(t *testing.T, h *chatReplyHarness) {
@@ -289,7 +289,7 @@ func TestChatReplySpacesAndMerges(t *testing.T) {
 		t.Fatalf("a batch within the gap went in: %q", got)
 	}
 	q := h.queued("conv-a")
-	if len(q) != 1 || q[0].Tool != chatReplyTool || q[0].Due.Before(now.Add(chatReplyGap-time.Minute)) || q[0].Due.After(time.Now().Add(chatReplyGap)) {
+	if len(q) != 1 || q[0].Tool != relay.ChatReplyTool || q[0].Due.Before(now.Add(chatReplyGap-time.Minute)) || q[0].Due.After(time.Now().Add(chatReplyGap)) {
 		t.Fatalf("the waiting message: %+v", q)
 	}
 	due := q[0].Due
@@ -309,7 +309,7 @@ func TestChatReplySpacesAndMerges(t *testing.T) {
 		!strings.Contains(q[0].Text, "3 条别人的新消息") || strings.Contains(q[0].Text, "之前转给过你") {
 		t.Fatalf("a batch that has the waiting one's messages: %+v", q)
 	}
-	if labels, _ := h.s.queuedRelays(); !slices.Equal(labels["conv-a"], []string{"群「On-call」的新消息"}) {
+	if labels, _ := h.s.relays.WaitingSenders(context.Background()); !slices.Equal(labels["conv-a"], []string{"群「On-call」的新消息"}) {
 		t.Fatalf("the queue's label: %q", labels["conv-a"])
 	}
 }
@@ -401,7 +401,7 @@ func TestChatReplyRelaySettingOnAndOff(t *testing.T) {
 	if got := h.told("conv-a"); len(got) != 1 {
 		t.Fatalf("on: %q", got)
 	}
-	if q := h.queued("conv-a"); len(q) != 1 || q[0].Tool != chatReplyTool {
+	if q := h.queued("conv-a"); len(q) != 1 || q[0].Tool != relay.ChatReplyTool {
 		t.Fatalf("a reply should wait in the queue: %+v", q)
 	}
 	off, err := h.s.setChatReplyRelay(ctx, json.RawMessage(`false`))
@@ -624,7 +624,7 @@ func TestChatReplyMutedChatsCapEnforcedOnApply(t *testing.T) {
 func TestChatReplyStaleChecksMutedAndTakeover(t *testing.T) {
 	h := newChatReplyHarness(t, replyConv("conv-a"))
 	now := time.Now()
-	msg := relayMsg{Tool: chatReplyTool, Chat: &chatReply{Thread: "chat:" + replyChat, Sent: now.Add(-time.Hour)}}
+	msg := relay.Message{Tool: relay.ChatReplyTool, Chat: &relay.ChatReply{Thread: "chat:" + replyChat, Sent: now.Add(-time.Hour)}}
 	if h.s.chatReplyStale(context.Background(), msg) {
 		t.Fatal("active chat reply marked stale")
 	}
@@ -639,7 +639,7 @@ func TestChatReplyStaleChecksMutedAndTakeover(t *testing.T) {
 	if !h.s.chatReplyStale(context.Background(), msg) {
 		t.Fatal("taken-over chat reply not marked stale")
 	}
-	newerMsg := relayMsg{Tool: chatReplyTool, Chat: &chatReply{Thread: "chat:" + replyChat, Sent: now.Add(-10 * time.Minute)}}
+	newerMsg := relay.Message{Tool: relay.ChatReplyTool, Chat: &relay.ChatReply{Thread: "chat:" + replyChat, Sent: now.Add(-10 * time.Minute)}}
 	if h.s.chatReplyStale(context.Background(), newerMsg) {
 		t.Fatal("chat reply from send newer than takeover marked stale")
 	}
@@ -710,7 +710,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 		h.wrote(t, "server", "conv-b", replyChat, sendAt.Add(2*time.Minute)).MessageRef = "m-asst-b"
 		// Assistant reply via /messages/<id>/replies (MessageRef empty).
 		replyActionPath := "/messages/m-peer-0/replies"
-		h.add(db.SentAsUser{
+		h.add(connectorwire.SentAsUser{
 			At:        sendAt.Add(3 * time.Minute),
 			Connector: connector.Lark,
 			Action:    "POST " + replyActionPath,
@@ -722,7 +722,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 			return map[string]any{"messages": []settleMsg{
 				{ID: "m-before", Pos: "90", At: sendAt.Add(-5 * time.Minute).Format(time.RFC3339), Sender: "Me", Text: "earlier", Mine: true},
 				{ID: "m-asst-a", Pos: "100", At: sendAt.Format(time.RFC3339), Sender: "Me", Text: "from a", Mine: true},
-				{ID: "m-recalled", Pos: "101", At: sendAt.Add(time.Minute).Format(time.RFC3339), Sender: "Me", Text: recalledText, Mine: true},
+				{ID: "m-recalled", Pos: "101", At: sendAt.Add(time.Minute).Format(time.RFC3339), Sender: "Me", Text: inboxcontext.RecalledMessageText, Mine: true},
 				{ID: "m-asst-b", Pos: "102", At: sendAt.Add(2 * time.Minute).Format(time.RFC3339), Sender: "Me", Text: "from b", Mine: true},
 				{ID: "m-asst-reply", Pos: "103", At: sendAt.Add(3*time.Minute + 5*time.Second).Format(time.RFC3339), Sender: "Me", Text: "reply", ReplyTo: "m-peer-0", Mine: true},
 				{ID: "m1", Pos: "104", At: sendAt.Add(5 * time.Minute).Format(time.RFC3339), Sender: "Sam", Text: "noted", Mine: false},
@@ -855,7 +855,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 		sendAt := now.Add(-time.Hour)
 		h.wrote(t, "server", "conv-a", replyChat, sendAt).MessageRef = "m-asst"
 		replyActionPath := "/messages/m-peer-0/replies"
-		h.add(db.SentAsUser{
+		h.add(connectorwire.SentAsUser{
 			At:        sendAt.Add(10 * time.Second),
 			Connector: connector.Lark,
 			Action:    "POST " + replyActionPath,
@@ -864,7 +864,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 			Origin:    replyJSON(t, map[string]string{"machine_id": "server", "session_id": "conv-a"}),
 		})
 		// Non-Lark ledger row sharing same text must not exclude Lark owner messages.
-		h.add(db.SentAsUser{
+		h.add(connectorwire.SentAsUser{
 			At:        sendAt.Add(30 * time.Second),
 			Connector: "mail",
 			Action:    "mail_send",

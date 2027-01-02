@@ -16,7 +16,11 @@ import (
 // chat started on the main conversation's model before health.workout was configured), continuing in that chat would
 // silently route the analysis through the main conversation's model instead of health.workout (#38845).
 func (c *Component) workoutSessionMatchesBinding(ctx context.Context, machine, sid string, b assistantwire.ModelBinding) bool {
-	pick, ok := c.host.Models().ModelPickOf(ctx, machine, sid)
+	m := c.modelsComp()
+	if m == nil {
+		return false
+	}
+	pick, ok := m.ModelPickOf(ctx, machine, sid)
 	if !ok {
 		return false
 	}
@@ -30,9 +34,9 @@ func (c *Component) workoutSessionMatchesBinding(ctx context.Context, machine, s
 	var catalog proto.LauncherModels
 	var hasCatalog bool
 	if launcher != "" && !proto.IsExternalLauncher(launcher) {
-		managed, hasManaged = c.host.Models().ManagedOn(ctx, machine, launcher)
+		managed, hasManaged = m.ManagedOn(ctx, machine, launcher)
 		cctx, cancel := context.WithTimeout(models.WithLauncherPurpose(ctx, "assistant"), 10*time.Second)
-		res, err := c.host.Models().AskLauncherModels(cctx, machine, launcher, false)
+		res, err := m.AskLauncherModels(cctx, machine, launcher, false)
 		cancel()
 		if err == nil && (res.Locked != "" || res.Agent != "" || len(res.Models) > 0) {
 			catalog, hasCatalog = res, true
@@ -41,7 +45,7 @@ func (c *Component) workoutSessionMatchesBinding(ctx context.Context, machine, s
 	wantModel, wantEffort := resolveWorkoutComparableModel(managed, hasManaged, catalog, hasCatalog, b.Model, b.Effort)
 	pickModel, pickEffort := resolveWorkoutComparableModel(managed, hasManaged, catalog, hasCatalog, pick.Model, pick.Effort)
 	if launcher != "" && proto.IsExternalLauncher(launcher) {
-		if e, err := c.host.Models().ExternalTarget(ctx, machine, launcher); err == nil {
+		if e, err := m.ExternalTarget(ctx, machine, launcher); err == nil {
 			if m, err := models.ExternalModel(e, wantModel); err == nil && m != "" {
 				wantModel = m
 			}

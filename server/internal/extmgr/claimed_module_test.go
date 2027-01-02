@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,191 +11,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/testkit/claimtest"
 )
 
-const testClaimedID = "claimed-provider"
-
-func claimedTestExtension(t *testing.T) *extension.Extension {
-	t.Helper()
-	raw, err := os.ReadFile("../../../extensions/health/persona-extension.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	full, err := extension.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	installed := time.UnixMicro(1766476800123456).UTC()
-	record := extension.Record{
-		ID: testClaimedID, Source: extension.SourceInstalled, Version: full.Version,
-		Enabled: true, InstalledAt: installed, UpdatedAt: installed,
-		Granted: full.Permissions, GrantedDigest: extension.Digest(full),
-	}
-	return &extension.Extension{Record: record, Full: full, Manifest: full}
-}
-
-func claimedTestContract(p *extension.Extension) modapi.ClaimedModuleContract {
-	records := slices.Clone(p.Record.Granted.Storage.Records)
-	var contributions []string
-	for point := range p.Full.Contributes {
-		if ids := p.Full.Items(point); len(ids) > 0 {
-			contributions = append(contributions, point+"/"+ids[0])
-			break
-		}
-	}
-	return modapi.ClaimedModuleContract{ID: testClaimedID, RequiredRecords: records, RequiredContributions: contributions,
-		AllowUnclaimedDevelopment: true}
-}
-
-func claimedTestTarget(p *extension.Extension, contract modapi.ClaimedModuleContract) modapi.ClaimedInstallationTarget {
-	return modapi.ClaimedInstallationTarget{
-		Extension: contract.ID, StorageKey: p.Record.StorageKey(), SpaceID: "space-stable-1",
-		InstallationGeneration: p.Record.InstalledAt.UnixMicro(),
-	}
-}
-
-func TestClaimedInstallationMatchesExactTarget(t *testing.T) {
-	p := claimedTestExtension(t)
-	contract := claimedTestContract(p)
-	target := claimedTestTarget(p, contract)
-	matched, enabled := claimedInstallationMatches(p, target.SpaceID, true, target, modapi.PackageEvidence{}, contract, true)
-	if !matched || !enabled {
-		t.Fatalf("valid claimed installation rejected: matched=%v enabled=%v", matched, enabled)
-	}
-}
-
-func TestClaimedInstallationRejectsWrongSourceSpaceGenerationGrantsAndContributions(t *testing.T) {
-	tests := []struct {
-		name   string
-		mutate func(*testing.T, *extension.Extension, *modapi.ClaimedInstallationTarget, modapi.ClaimedModuleContract)
-	}{
-		{name: "hub.json source", mutate: func(_ *testing.T, p *extension.Extension, _ *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			p.Record.Source = extension.SourceHubJSON
-		}},
-		{name: "attached remote runtime", mutate: func(_ *testing.T, p *extension.Extension, _ *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			p.Record.Remote = &extension.Remote{Package: true, RPCSocket: "attach.sock"}
-		}},
-		{name: "different package id", mutate: func(_ *testing.T, p *extension.Extension, _ *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			p.Record.ID = "other-provider"
-		}},
-		{name: "load problem", mutate: func(_ *testing.T, p *extension.Extension, _ *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			p.Problem = "missing program"
-		}},
-		{name: "wrong storage key", mutate: func(_ *testing.T, _ *extension.Extension, target *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			target.StorageKey = "another-storage-space"
-		}},
-		{name: "wrong stable space", mutate: func(_ *testing.T, _ *extension.Extension, target *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			target.SpaceID = "space-independent-history"
-		}},
-		{name: "stale installation generation", mutate: func(_ *testing.T, _ *extension.Extension, target *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			target.InstallationGeneration--
-		}},
-		{name: "missing record grant", mutate: func(_ *testing.T, p *extension.Extension, _ *modapi.ClaimedInstallationTarget, contract modapi.ClaimedModuleContract) {
-			granted := *p.Record.Granted.Storage
-			granted.Records = nil
-			for _, collection := range p.Record.Granted.Storage.Records {
-				if collection != contract.RequiredRecords[0] {
-					granted.Records = append(granted.Records, collection)
-				}
-			}
-			p.Record.Granted.Storage = &granted
-		}},
-		{name: "stale grant digest", mutate: func(_ *testing.T, p *extension.Extension, _ *modapi.ClaimedInstallationTarget, _ modapi.ClaimedModuleContract) {
-			p.Record.GrantedDigest = "stale"
-		}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			p := claimedTestExtension(t)
-			contract := claimedTestContract(p)
-			target := claimedTestTarget(p, contract)
-			tc.mutate(t, p, &target, contract)
-			matched, _ := claimedInstallationMatches(p, "space-stable-1", true, target, modapi.PackageEvidence{}, contract, true)
-			if matched {
-				t.Fatal("invalid installation matched the claimed target")
-			}
-		})
-	}
-
-	t.Run("missing required contribution", func(t *testing.T) {
-		p := claimedTestExtension(t)
-		contract := claimedTestContract(p)
-		target := claimedTestTarget(p, contract)
-		point, _, _ := strings.Cut(contract.RequiredContributions[0], "/")
-		p.Full.Contributes[point] = []byte(`[]`)
-		p.Record.GrantedDigest = extension.Digest(p.Full)
-		if matched, _ := claimedInstallationMatches(p, target.SpaceID, true, target, modapi.PackageEvidence{}, contract, true); matched {
-			t.Fatal("installation without a required contribution matched")
-		}
-	})
-	t.Run("unsigned or non-official market package", func(t *testing.T) {
-		p := claimedTestExtension(t)
-		contract := claimedTestContract(p)
-		target := claimedTestTarget(p, contract)
-		if matched, _ := claimedInstallationMatches(p, target.SpaceID, false, target, modapi.PackageEvidence{}, contract, true); matched {
-			t.Fatal("non-official package matched")
-		}
-	})
-	t.Run("package evidence mismatches", func(t *testing.T) {
-		p := claimedTestExtension(t)
-		contract := claimedTestContract(p)
-		target := claimedTestTarget(p, contract)
-		for _, evidence := range []modapi.PackageEvidence{
-			{PackageVersion: "different"},
-			{PackageDigest: "sha256:different"},
-		} {
-			if matched, _ := claimedInstallationMatches(p, target.SpaceID, true, target, evidence, contract, true); matched {
-				t.Fatalf("different approved package evidence matched: %+v", evidence)
-			}
-		}
-	})
-}
-
-func TestClaimedModuleSwitchControlsEnablementWithoutRevokingMatch(t *testing.T) {
-	p := claimedTestExtension(t)
-	contract := claimedTestContract(p)
-	target := claimedTestTarget(p, contract)
-
-	matched, enabled := claimedInstallationMatches(p, target.SpaceID, true, target, modapi.PackageEvidence{}, contract, false)
-	if !matched || enabled {
-		t.Fatalf("modules switch off: matched=%v enabled=%v, want match retained but disabled", matched, enabled)
-	}
-	matched, enabled = claimedInstallationMatches(p, target.SpaceID, true, target, modapi.PackageEvidence{}, contract, true)
-	if !matched || !enabled {
-		t.Fatalf("modules switch on again: matched=%v enabled=%v, want trusted provider restored", matched, enabled)
-	}
-}
-
-func TestClaimedInstallationDisabledRecordOrContributionDoesNotRevokeMatch(t *testing.T) {
-	p := claimedTestExtension(t)
-	contract := claimedTestContract(p)
-	target := claimedTestTarget(p, contract)
-	p.Record.Enabled = false
-	matched, enabled := claimedInstallationMatches(p, target.SpaceID, true, target, modapi.PackageEvidence{}, contract, true)
-	if !matched || enabled {
-		t.Fatalf("disabled installation: matched=%v enabled=%v", matched, enabled)
-	}
-
-	p = claimedTestExtension(t)
-	contract = claimedTestContract(p)
-	target = claimedTestTarget(p, contract)
-	p.Manifest = p.Full.Without(contract.RequiredContributions[:1])
-	matched, enabled = claimedInstallationMatches(p, target.SpaceID, true, target, modapi.PackageEvidence{}, contract, true)
-	if !matched || enabled {
-		t.Fatalf("disabled contribution: matched=%v enabled=%v", matched, enabled)
-	}
-}
+const claimManifest = "../../../extensions/health/persona-extension.json"
 
 func TestClaimedProviderIdentitiesHaveDifferentLifetimes(t *testing.T) {
-	first := claimedTestExtension(t)
+	first := claimtest.Installed(t, claimManifest)
 	firstID := claimedProviderIdentity("manager-a", first)
-	second := claimedTestExtension(t)
+	second := claimtest.Installed(t, claimManifest)
 	second.Record.InstalledAt = first.Record.InstalledAt.Add(time.Microsecond)
 	secondID := claimedProviderIdentity("manager-a", second)
 
@@ -242,8 +74,8 @@ func (p *testClaimedPolicy) RefreshClaimEvidence(_ context.Context, ownership mo
 
 func TestClaimedModuleCallIsolationBeforeClaim(t *testing.T) {
 	ctx := t.Context()
-	p := claimedTestExtension(t)
-	contract := claimedTestContract(p)
+	p := claimtest.Installed(t, claimManifest)
+	contract := claimtest.Contract(p)
 	policy := &testClaimedPolicy{contract: contract, ownership: modapi.ModuleOwnership{
 		State: modapi.ModuleOwnershipLegacy, Epoch: 1,
 	}}
@@ -269,9 +101,9 @@ func TestClaimedModuleCallIsolationBeforeClaim(t *testing.T) {
 
 func TestClaimedModuleSwitchWithholdsContributionsWithoutDisablingRecord(t *testing.T) {
 	ctx := t.Context()
-	claimed := claimedTestExtension(t)
-	claimed.Full.ID = testClaimedID
-	contract := claimedTestContract(claimed)
+	claimed := claimtest.Installed(t, claimManifest)
+	claimed.Full.ID = claimtest.ProviderID
+	contract := claimtest.Contract(claimed)
 	policy := &testClaimedPolicy{contract: contract, ownership: modapi.ModuleOwnership{
 		State: modapi.ModuleOwnershipLegacy, Epoch: 1,
 	}}
@@ -282,7 +114,7 @@ func TestClaimedModuleSwitchWithholdsContributionsWithoutDisablingRecord(t *test
 
 	otherID := "unrelated-extension"
 	for _, manifest := range []*extension.Manifest{claimed.Full, func() *extension.Manifest {
-		other := claimedTestExtension(t)
+		other := claimtest.Installed(t, claimManifest)
 		other.Full.ID = otherID
 		return other.Full
 	}()} {
@@ -305,17 +137,17 @@ func TestClaimedModuleSwitchWithholdsContributionsWithoutDisablingRecord(t *test
 	scheduler := &scheduler{h: h}
 	assertState := func(moduleOn bool) {
 		t.Helper()
-		if got := hasUI(testClaimedID); got != moduleOn {
+		if got := hasUI(claimtest.ProviderID); got != moduleOn {
 			t.Fatalf("claimed ui/home visible=%v, want %v", got, moduleOn)
 		}
-		if got := hasShortcut(testClaimedID); got != moduleOn {
+		if got := hasShortcut(claimtest.ProviderID); got != moduleOn {
 			t.Fatalf("claimed water_today shortcut visible=%v, want %v", got, moduleOn)
 		}
 		if !hasUI(otherID) || !hasShortcut(otherID) {
 			t.Fatal("switching the claimed module changed an unrelated extension's contributions")
 		}
 
-		p := reg.Snapshot(testClaimedID)
+		p := reg.Snapshot(claimtest.ProviderID)
 		if p == nil {
 			t.Fatal("claimed installation registry row was removed")
 		}
@@ -332,7 +164,7 @@ func TestClaimedModuleSwitchWithholdsContributionsWithoutDisablingRecord(t *test
 	}
 
 	assertState(true)
-	off := moduleswitch.Off(testClaimedID)
+	off := moduleswitch.Off(claimtest.ProviderID)
 	h.moduleSwitch.Store(&off)
 	assertState(false)
 	on := moduleswitch.Set{}
@@ -352,10 +184,11 @@ func (s *claimedSpaceStore) ExtensionStorageSpaceID(context.Context, string, tim
 }
 
 type claimedUpgradeOptions struct {
+	previous bool
 	manifest func(*extension.Manifest)
 	record   func(*extension.Record)
 	target   func(*modapi.ClaimedInstallationTarget)
-	state    string
+	state    modapi.ModuleOwnershipState
 	spaceID  string
 }
 
@@ -369,14 +202,7 @@ func newClaimedUpgradeHarness(t *testing.T, opts claimedUpgradeOptions) (
 	key := newMarketKey(t)
 	useOfficialMarket(t, "github:example/plugins", key.text)
 
-	raw, err := os.ReadFile("../../../extensions/health/persona-extension.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	full, err := extension.Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	full := claimtest.Manifest(t, claimManifest)
 	if opts.manifest != nil {
 		opts.manifest(full)
 	}
@@ -401,10 +227,13 @@ func newClaimedUpgradeHarness(t *testing.T, opts claimedUpgradeOptions) (
 		spaceID = "space-1"
 	}
 	store := &claimedSpaceStore{extensionStore: newExtensionStore(), spaceID: spaceID}
+	root := t.TempDir()
+	if opts.previous {
+		claimtest.StagePrevious(t, root, newExtensionStore(), &row, *full)
+	}
 	if err := store.PutExtension(ctx, row); err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
 	reg := extension.NewRegistry(root, store, nil, 0)
 	dir := filepath.Join(root, "installed", row.StorageKey(), row.Version)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -551,6 +380,131 @@ func TestClaimedModuleEvidenceRefreshRefusesInvalidUpgrades(t *testing.T) {
 			}
 			if status.Matched {
 				t.Fatalf("invalid upgrade matched after refresh refusal: %+v", status)
+			}
+		})
+	}
+}
+
+// While a takeover is frozen its package stays: neither the owner nor the hub replaces it, and it keeps running. Before
+// and after one, updates go as ever.
+func TestFrozenTakeoverKeepsItsPackage(t *testing.T) {
+	h, mux, phone, mk, dir, mid := upgradeHub(t)
+	policy := &testClaimedPolicy{contract: modapi.ClaimedModuleContract{ID: "example-ui"}, ownership: modapi.ModuleOwnership{State: modapi.ModuleOwnershipLegacy}}
+	h.opts.ClaimedModule = policy
+	autoUpgradeTo(t, h, mk, dir, mid, "1.1.0")
+	policy.ownership.State = modapi.ModuleOwnershipFrozen
+	run := h.extensions.get("example-ui")
+	setUIVersion(t, dir, "1.2.0")
+	mk.publish(dir)
+	if _, err := h.marketRead(t.Context(), mid); err != nil {
+		t.Fatal(err)
+	}
+	h.extensionUpgrades().upgrade(t.Context())
+	if up := upgradeOf(t, mux, phone); up["state"] != upgradeWaitingIdle || !strings.Contains(fmt.Sprint(up["detail"]), "中止迁移") {
+		t.Fatalf("automatic update: %v", up)
+	}
+	_, pv := call(t, mux, "POST", "/api/v1/plugins/-/catalog/preview", phone, fmt.Sprintf(`{"market": %q, "plugin": "example-ui", "upgrade": "example-ui"}`, mid))
+	consent := fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"])
+	for path, body := range map[string]string{"upgrade": consent, "rollback": ""} {
+		if code, out := call(t, mux, "POST", "/api/v1/plugins/example-ui/-/"+path, phone, body); code == 200 || !strings.Contains(fmt.Sprint(out["error"]), "中止迁移") {
+			t.Fatalf("%s while frozen: %d %v", path, code, out)
+		}
+	}
+	if installedVersion(h) != "1.1.0" || h.extensions.get("example-ui") != run || !run.proc.Idle() {
+		t.Fatalf("a refused update left %s", installedVersion(h))
+	}
+	policy.ownership.State = modapi.ModuleOwnershipClaimed
+	autoUpgradeTo(t, h, mk, dir, mid, "1.3.0")
+}
+
+func TestConverterStartsOnlyTheCheckedPackage(t *testing.T) {
+	h, _, target, p := newClaimedUpgradeHarness(t, claimedUpgradeOptions{})
+	checked := db.HealthMigrationTarget{Extension: string(target.Extension), StorageKey: target.StorageKey, InstallationGeneration: target.InstallationGeneration,
+		InstallationID: "install", PackageVersion: p.Record.Version}
+	for digest, replaced := range map[string]bool{"sha256:package-old": true, p.Record.PackageDigest: false} { // the fixture has no program to start
+		checked.PackageDigest = digest
+		if _, err := h.StartOfflineMigrationConverter(t.Context(), checked, "", ""); err == nil || strings.Contains(err.Error(), "no longer the installed one") != replaced {
+			t.Fatalf("package %s = %v", digest, err)
+		}
+	}
+}
+
+// A frozen takeover also keeps its installation: neither removing it, alone or with its pack, nor attaching another
+// program is begun, and what depends on it stays on. Once it is undone both work.
+func TestFrozenTakeoverKeepsItsInstallation(t *testing.T) {
+	shortHostTimings(t)
+	h, _ := extensionTestHub(t)
+	mux, master := h.routes(), h.cfg.Token
+	manifest := installAttachable(t, h, mux)
+	installForTest(t, h, declarativePackage(t, `{"manifest_version":1,"id":"both","name":"both","version":"1.0.0","extension_pack":[{"id":"scoped"}]}`))
+	installForTest(t, h, bundleGraphPackage(t, "user", "1.0.0", extension.Dependency{ID: "scoped", Version: ">=1.0.0"}))
+	installForTest(t, h, bundleGraphPackage(t, "free", "1.0.0"))
+	rpcSock, httpSock, _, _ := startAttached(t, shortSocketDir(t), manifest, "1.0.0")
+	attach := fmt.Sprintf(`{"source": "remote:rpc=%s,http=%s"}`, rpcSock, httpSock)
+	policy := &testClaimedPolicy{contract: modapi.ClaimedModuleContract{ID: "scoped"}, ownership: modapi.ModuleOwnership{State: modapi.ModuleOwnershipFrozen}}
+	h.opts.ClaimedModule = policy
+	before := h.extensions.reg.SnapshotExact("scoped").Record
+	for _, c := range [][3]string{{"DELETE", "scoped/-/?cascade=1", ""}, {"DELETE", "both/-/?members=1&cascade=1", ""}, {"POST", "scoped/-/attach", attach}} {
+		if code, out := call(t, mux, c[0], "/api/v1/extensions/"+c[1], master, c[2]); code < 400 || !strings.Contains(fmt.Sprint(out["error"]), "中止迁移") {
+			t.Fatalf("%s %s while frozen: %d %v", c[0], c[1], code, out)
+		}
+	}
+	if after := h.extensions.reg.SnapshotExact("scoped").Record; !after.UpdatedAt.Equal(before.UpdatedAt) || after.Remote != nil ||
+		h.extensions.reg.Get("both") == nil || !h.extensions.reg.Get("user").Record.Enabled {
+		t.Fatalf("a refusal changed %+v to %+v", before, after)
+	}
+	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/free/-/", master, ""); code != 200 {
+		t.Fatalf("another extension: %d %v", code, out)
+	}
+	policy.ownership.State = modapi.ModuleOwnershipLegacy
+	for _, c := range [][3]string{{"POST", "scoped/-/attach", attach}, {"POST", "scoped/-/detach", ""}, {"DELETE", "both/-/?members=1&cascade=1", ""}} {
+		if code, out := call(t, mux, c[0], "/api/v1/extensions/"+c[1], master, c[2]); code != 200 {
+			t.Fatalf("%s %s after the undo: %d %v", c[0], c[1], code, out)
+		}
+	}
+}
+
+// A refused clear must be detected before a cascade switches off dependents or removes a pack member.
+func TestClaimedSpaceClearLeavesDependentsEnabled(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, bundleGraphPackage(t, "scoped", "1.0.0"))
+	installForTest(t, h, bundleGraphPackage(t, "user", "1.0.0", extension.Dependency{ID: "scoped", Version: ">=1.0.0"}))
+	h.opts.ClaimedModule = &testClaimedPolicy{contract: modapi.ClaimedModuleContract{ID: "scoped"}, ownership: modapi.ModuleOwnership{State: modapi.ModuleOwnershipClaimed}}
+	mux := h.routes()
+	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/scoped/-/?keep_data=0&cascade=1", h.cfg.Token, ""); code < 400 || !strings.Contains(fmt.Sprint(out["error"]), "保留数据") {
+		t.Fatalf("destructive uninstall: HTTP %d", code)
+	}
+	if h.extensions.reg.Get("scoped") == nil || !h.extensions.reg.Get("user").Record.Enabled {
+		t.Fatal("refusal changed the installation or a dependent")
+	}
+}
+
+func TestHealthClaimRollbackRefresh(t *testing.T) {
+	for _, kind := range []string{"manual", "automatic"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			base, policy, target, p := newClaimedUpgradeHarness(t, claimedUpgradeOptions{previous: true, record: func(r *extension.Record) { r.Enabled = false }})
+			h := newTestManager(t)
+			h.opts.ClaimedModule, h.opts.Store, h.store = policy, base.store, base.store
+			h.extensions = newExtensionsWith(h.cfg.dir, nil, h.logf, h)
+			ps := h.extensions
+			ps.reg = base.extensions.reg
+			ps.markets.loaded, ps.markets.byID = true, base.extensions.markets.byID
+			ps.reg.OnChange = ps.changed
+			h.refreshClaimedModuleEvidenceAfterUpgrade(ctx, p, "upgrade")
+			if policy.ownership.Evidence.PackageDigest != p.Record.PackageDigest {
+				t.Fatal("upgrade did not pin the new package")
+			}
+			if kind == "manual" {
+				if _, err := h.rollbackExtension(ctx, p.Record.ID, "owner"); err != nil {
+					t.Fatal(err)
+				}
+			} else if result, reason := ps.rollBackUpgrade(ctx, p, nil, nil, "startup failed"); result != watchRolledBack {
+				t.Fatalf("automatic rollback: %d %s", result, reason)
+			}
+			status, err := h.moduleProviderStatus(ctx, policy)
+			if err != nil || !status.Matched || policy.ownership.Target != target || policy.ownership.Evidence.PackageVersion != p.Record.PreviousVersion || policy.ownership.Evidence.PackageDigest != p.Record.PreviousPackageDigest {
+				t.Fatalf("rollback did not restore the verified package evidence: %v", err)
 			}
 		})
 	}

@@ -4,7 +4,7 @@ import { STATE_LABEL } from "../lib/state-labels";
 import { foldedCounts } from "../lib/folded-counts";
 import type { AgentState, StatusMarkState, Session } from "../lib/types";
 import { Icon } from "./icons";
-import { markOf, StateTally, StatusMark, type MarkShape } from "./StatusMark";
+import { markOf, PersonaProgressOrbit, StateTally, StatusMark, type MarkShape } from "./StatusMark";
 
 const ALL = Object.keys(STATE_LABEL) as StatusMarkState[];
 
@@ -69,7 +69,14 @@ describe("folded counts", () => {
     expect(html).toContain(renderToStaticMarkup(<Icon name="clock" />).match(/<path d="[^"]+"/)![0]); // the clock's hands, as the chat's running bar has them
     const mark = renderToStaticMarkup(<StatusMark state="working" waiting />);
     expect(mark).toContain('aria-label="后台等待中"');
+    expect(mark).toContain('title="后台等待中"');
     expect(mark).not.toContain("busy");
+    const detailed = renderToStaticMarkup(<StatusMark state="working" waiting title="后台等待中 · Check deploy · 等 PR 合并" />);
+    expect(detailed).toContain('aria-label="后台等待中 · Check deploy · 等 PR 合并"');
+    expect(detailed).toContain('title="后台等待中 · Check deploy · 等 PR 合并"');
+    const quietWait = renderToStaticMarkup(<StatusMark state="working" waiting label={false} title="后台等待中 · Check deploy" />);
+    expect(quietWait).toContain('aria-hidden="true"');
+    expect(quietWait).not.toContain("title=");
     expect(renderToStaticMarkup(<StatusMark state="idle" waiting />)).toContain('data-shape="dot"'); // only a working state waits
 
     const starting = renderToStaticMarkup(<StatusMark state="working" starting />);
@@ -79,6 +86,36 @@ describe("folded counts", () => {
     expect(starting).toContain('aria-label="启动中"');
     expect(starting).not.toContain("busy");
     expect(renderToStaticMarkup(<StatusMark state="idle" starting />)).toContain('data-shape="dot"');
+
+    const bgWorking = renderToStaticMarkup(<StatusMark state="working" background />);
+    expect(bgWorking).toContain('data-shape="bg"');
+    expect(bgWorking).toContain('data-state="bg_working"');
+    expect(bgWorking).toContain("--mark-color:var(--ink-2)");
+    expect(bgWorking).toContain('aria-label="正在后台工作"');
+    expect(bgWorking).toContain(renderToStaticMarkup(<Icon name="activity" />).match(/<path d="[^"]+"/)![0]);
+    expect(bgWorking).not.toContain("busy-motion");
+    expect(renderToStaticMarkup(<StatusMark state="idle" background />)).toContain('data-shape="dot"');
+    expect(renderToStaticMarkup(<StatusMark state="working" background waiting />)).toContain('data-shape="wait"');
+    expect(renderToStaticMarkup(<StatusMark state="working" background starting />)).toContain('data-shape="ring"');
+  });
+
+  it("renders background PersonaProgressOrbit as a neutral breathing ring for circle and tile", () => {
+    const circleBg = renderToStaticMarkup(<PersonaProgressOrbit background />);
+    expect(circleBg).toContain('data-persona-orbit="true"');
+    expect(circleBg).toContain('data-shape="bg"');
+    expect(circleBg).toContain('data-state="bg_working"');
+    expect(circleBg).toContain("--mark-color:var(--ink-2)");
+    expect(circleBg).not.toContain("stroke-dasharray");
+    expect(circleBg).not.toContain("busy-motion");
+
+    const tileBg = renderToStaticMarkup(<PersonaProgressOrbit shape="tile" size={22} background />);
+    expect(tileBg).toContain('data-persona-orbit="true"');
+    expect(tileBg).toContain('data-orbit-shape="tile"');
+    expect(tileBg).toContain('data-shape="bg"');
+    expect(tileBg).toContain('data-state="bg_working"');
+    expect(tileBg).toContain("--sidebar-tile-orbit:22px");
+    expect(tileBg).toContain("--mark-color:var(--ink-2)");
+    expect(tileBg).not.toContain("sidebar-tile-orbit-track");
   });
 
   it("shows needs you first, then working, then done, a monospace count beside each mark", () => {
@@ -87,6 +124,15 @@ describe("folded counts", () => {
     expect(order).toEqual(["needs_you", "working", "unread"]);
     expect(html).toMatch(/data-state="needs_you"[^>]*>.*?<\/span>2</);
     expect(html).toContain('class="state-tally"');
+  });
+
+  it("renders tile PersonaProgressOrbit with a compositor-only spinning track and busy-motion class", () => {
+    const html = renderToStaticMarkup(<PersonaProgressOrbit shape="tile" size={22} />);
+    expect(html).toContain('data-persona-orbit="true"');
+    expect(html).toContain('data-orbit-shape="tile"');
+    expect(html).toContain("--sidebar-tile-orbit:22px");
+    expect(html).toContain('class="sidebar-tile-orbit-track busy-motion"');
+    expect(html).not.toContain("stroke-dasharray");
   });
 
   it("renders nothing for a group with nothing to tally", () => {

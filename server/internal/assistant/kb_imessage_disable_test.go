@@ -19,10 +19,11 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -207,9 +208,7 @@ func newArchiveSwitchRig(t *testing.T, remote, holdReply, oldPeer bool, drop ...
 
 func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer bool, drop ...*archiveDropBegin) *archiveSwitchRig {
 	t.Helper()
-	if _, ok := builtinext.LookupProgram(imessagewire.ID); !ok {
-		t.Skip("Messages is not built in")
-	}
+	executable, builtins := imessagetest.LegacyBuiltin(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &archiveSwitchNode{entered: make(chan struct{}), release: make(chan struct{})}
 	store := &archiveSwitchStore{writes: make(chan bool, 32),
@@ -272,7 +271,8 @@ func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer boo
 	bh := NewBusHub(BusOptions{Hub: hub, Token: "synthetic", Backoff: 10 * time.Millisecond})
 	s := New(Options{Hub: bh, Store: func() Store { return store.over }, KB: &knowledge.Options{Dir: t.TempDir()}})
 	bh.svc = s
-	h := extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{IMessage: &imessagewire.Config{Machine: "example"}},
+	h := extmgr.New(extmgr.Options{BuiltinExecutable: executable, ExtraBuiltins: builtins,
+		Dir: t.TempDir(), Config: &extmgr.Config{IMessage: &imessagewire.Config{Machine: "example"}},
 		Store: store.over, Devices: node, Assistant: bh.Answer, AssistantEvent: bh.TellLocal})
 	delayed := &delayedArchiveReply{Extensions: h, mode: mode, returned: make(chan struct{}), release: make(chan struct{})}
 	ext = h
@@ -424,11 +424,9 @@ func TestIMessageDisableDuringArchiveRead(t *testing.T) {
 			waitArchiveSwitch(t, archived, "archive completion")
 			chat, exists := r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 			cursor, err := os.ReadFile(filepath.Join(r.e.Store.Dir, "cursors", "imessage.json"))
-			if tc.disable {
-				if exists || !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("retired read was committed: chat=%+v cursor=%s error=%v", chat, cursor, err)
-				}
-			} else if !exists || chat.Messages != 1 || err != nil || string(cursor) != `{"cursor":"9"}` {
+			if tc.disable && (exists || !kbtoolstest.RetiredConnectorCursorOK(cursor, err, "")) {
+				t.Fatalf("retired read was committed: chat=%+v cursor=%s error=%v", chat, cursor, err)
+			} else if !tc.disable && (!exists || chat.Messages != 1 || err != nil || string(cursor) != `{"cursor":"9"}`) {
 				t.Fatalf("enabled read: chat=%+v cursor=%s error=%v", chat, cursor, err)
 			}
 			if tc.reenable {
@@ -770,7 +768,7 @@ func TestIMessageMultipleBatchesResumeAtLastCommittedCursor(t *testing.T) {
 	waitArchiveSwitch(t, archived, "retired second page")
 	first, firstOK := r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 	other, otherOK := r.e.Store.Chat(kb.ChatID("imessage", "0123456789ac"))
-	if cursor, err := os.ReadFile(checkpoint); err != nil || string(cursor) != `{"cursor":"5"}` || !firstOK || !otherOK || first.Messages != 1 || other.Messages != 1 {
+	if cursor, err := os.ReadFile(checkpoint); err != nil || !kbtoolstest.RetiredConnectorCursorOK(cursor, err, "5") || !firstOK || !otherOK || first.Messages != 1 || other.Messages != 1 {
 		t.Fatalf("retired page changed committed data: cursor=%s err=%v first=%+v other=%+v", cursor, err, first, other)
 	}
 	r.readyArchive(t)

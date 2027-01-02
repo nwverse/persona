@@ -127,7 +127,8 @@ func (e *Engine) AppendProjectMemoryBatch(slug string, records []ProjectMemoryRe
 	}
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
+	slug, err := s.projectMemoryWriteTarget(slug, "project memory")
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -135,7 +136,6 @@ func (e *Engine) AppendProjectMemoryBatch(slug string, records []ProjectMemoryRe
 	var (
 		all      []ProjectMemoryRecord
 		existing map[string]bool
-		err      error
 	)
 	if anyLinks {
 		all, existing, err = s.projectMemoryRecordsLocked(slug)
@@ -317,6 +317,14 @@ func (e *Engine) ProjectMemory(slug string, limit int) []ProjectMemoryRecord {
 // ProjectMemoryForDispatch reads backwards until each requested quota is filled or the file ends. ok is false when the
 // file is missing, unreadable, empty, or has no usable records, allowing old projects to retain their legacy prompt.
 func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMost, pitfallsMost int) (out ProjectMemoryDispatch, ok bool) {
+	return e.ProjectMemoryForDispatchBounded(slug, outcomesMost, decisionsMost, pitfallsMost, 0)
+}
+
+// ProjectMemoryForDispatchBounded behaves like ProjectMemoryForDispatch while also capping the total number of
+// non-empty lines inspected from the tail of memory.jsonl when maxScanRecords > 0. This keeps Store.mu hold time
+// strictly O(1) bounded for slim/index dispatches even when a category has fewer records than its quota on long-lived
+// projects.
+func (e *Engine) ProjectMemoryForDispatchBounded(slug string, outcomesMost, decisionsMost, pitfallsMost, maxScanRecords int) (out ProjectMemoryDispatch, ok bool) {
 	s := e.Store
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,10 +338,24 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 		return out, false
 	}
 	superseded := map[string]bool{}
+	scanned := 0
+	emptyLines := 0
 	_ = linesBack(f, info.Size(), logChunk, func(line []byte) bool {
-		var record ProjectMemoryRecord
-		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &record) != nil || record.ID == "" {
+		if len(bytes.TrimSpace(line)) == 0 {
+			if maxScanRecords > 0 {
+				emptyLines++
+				if emptyLines > maxScanRecords+1 {
+					return false
+				}
+			}
 			return true
+		}
+		if maxScanRecords > 0 {
+			scanned++
+		}
+		var record ProjectMemoryRecord
+		if json.Unmarshal(line, &record) != nil || record.ID == "" {
+			return maxScanRecords <= 0 || scanned < maxScanRecords
 		}
 		if record.SupersedesID != "" {
 			superseded[record.SupersedesID] = true
@@ -366,6 +388,9 @@ func (e *Engine) ProjectMemoryForDispatch(slug string, outcomesMost, decisionsMo
 				out.Pitfalls = append(out.Pitfalls, record)
 			}
 		}
+		if maxScanRecords > 0 && scanned >= maxScanRecords {
+			return false
+		}
 		return len(out.Outcomes) < outcomesMost || len(out.Decisions) < decisionsMost || len(out.Pitfalls) < pitfallsMost
 	})
 	return out, ok
@@ -377,12 +402,21 @@ func (s *Store) ProjectSummary(slug string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
-	f, err := os.Open(s.path(KindProject, slug, "summary.md"))
-	if err != nil {
-		return ""
+	var r *bufio.Reader
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		raw, ok, err := s.readSummaryBytes(KindProject, slug)
+		if err != nil || !ok {
+			return ""
+		}
+		r = bufio.NewReader(bytes.NewReader(raw))
+	} else {
+		f, err := os.Open(s.path(KindProject, slug, "summary.md"))
+		if err != nil {
+			return ""
+		}
+		defer f.Close()
+		r = bufio.NewReader(f)
 	}
-	defer f.Close()
-	r := bufio.NewReader(f)
 	var b strings.Builder
 	started := false
 	count := 0
@@ -404,10 +438,17 @@ func (s *Store) ProjectSummary(slug string, limit int) string {
 			break
 		}
 	}
-	if _, _, err := r.ReadRune(); errors.Is(err, io.EOF) {
-		return strings.TrimSpace(b.String())
-	} else if err != nil {
-		return ""
+	for {
+		ch, _, err := r.ReadRune()
+		if errors.Is(err, io.EOF) {
+			return strings.TrimSpace(b.String())
+		}
+		if err != nil {
+			return ""
+		}
+		if !unicode.IsSpace(ch) {
+			break
+		}
 	}
 	if limit == 1 {
 		return "…"
@@ -483,7 +524,8 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	defer s.invalidatePrompt()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
-	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
+	slug, err := s.projectMemoryWriteTarget(slug, "project memory")
+	if err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -807,6 +849,7 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	}()
 	s.metaMu.Lock()
 	defer s.metaMu.Unlock()
+	// Retirement is scoped to the project the caller authorized.
 	if err := s.checkProjectDetailWrite(slug, "project memory"); err != nil {
 		return ProjectMemoryRecord{}, "", err
 	}

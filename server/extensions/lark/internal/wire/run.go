@@ -63,8 +63,9 @@ type Item struct {
 
 // LinkStub is an entry of the knowledge base that has a link and no body.
 type LinkStub struct {
-	URL string
-	At  time.Time
+	Source SourceRef
+	URL    string
+	At     time.Time
 }
 
 // Reader reads one account (syncread.Syncer).
@@ -111,6 +112,7 @@ type Job struct {
 
 // Outcome is how a run went. Err failed the reading and CommitErr the hand-over; neither moved anything.
 type Outcome struct {
+	Started              time.Time // when the run began
 	Result               Result
 	Err, CommitErr       error
 	Chats, Docs          int  // rows handed over

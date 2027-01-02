@@ -352,19 +352,6 @@ internal fun TaskEditorPage(
                 supportingText = stringResource(R.string.assistant_proactive_prompt_note))
         }
         runsWithSection(draft, isNew, task, busy, onModelConfiguration.takeUnless { hasExecution }, onChooseMode = { choosingMode = true })
-        if (task != null) {
-            val grants = parseStartGrantKinds(task.startGrant?.kinds.orEmpty())
-            if (grants.isNotEmpty()) {
-                startGrantSection(
-                    taskId = task.id,
-                    grants = grants,
-                    machines = machines,
-                    busy = busy,
-                    state = state,
-                    onRevoke = { rawKind -> scope.launch { val _ = store.revokeStartGrant(task.id, rawKind) } },
-                )
-            }
-        }
         // A hub without "Push when done" would not keep it; one already set on the task still shows, to be turned back.
         if (ScheduledTask.PUSH_FEATURE in features || task?.pushesOnlyAsked == true) {
             pushSection(draft, busy, onPush = { pushTouched = true; edit(draft.pushing(it)) })
@@ -863,49 +850,5 @@ private fun androidx.compose.foundation.lazy.LazyListScope.runSection(
                 )
             }
         }
-    }
-}
-
-private fun androidx.compose.foundation.lazy.LazyListScope.startGrantSection(
-    taskId: String,
-    grants: List<ParsedStartGrant>,
-    machines: List<Machine>,
-    busy: Boolean,
-    state: ProactiveState,
-    onRevoke: (String) -> Unit,
-) {
-    item("start-grant-header") { JSectionHeader(stringResource(R.string.assistant_proactive_start_grant_title)) }
-    grants.forEachIndexed { index, grant ->
-        item("start-grant-$index-${grant.raw}") {
-            val revoking = state.revokingGrant(taskId, grant.raw)
-            JGroupItem(GroupPosition.of(index, grants.size)) {
-                JRow(
-                    title = grantPlace(grant, machines),
-                    subtitle = stringResource(
-                        if (grant.readonly) R.string.assistant_proactive_start_grant_readonly
-                        else R.string.assistant_proactive_start_grant_edit,
-                    ),
-                    leadingIcon = PersonaIcons.folder,
-                    chevron = false,
-                    trailing = {
-                        if (revoking) {
-                            JSpinner(Modifier.size(Tokens.Space.Standard.xl))
-                        } else {
-                            JButton(
-                                text = stringResource(R.string.assistant_proactive_start_grant_remove),
-                                onClick = { onRevoke(grant.raw) },
-                                modifier = Modifier.testTag("start-grant-revoke-$index"),
-                                kind = JButtonKind.Destructive,
-                                size = JButtonSize.Small,
-                                enabled = !busy,
-                            )
-                        }
-                    },
-                )
-            }
-        }
-    }
-    item("start-grant-note") {
-        SectionNote(stringResource(R.string.assistant_proactive_start_grant_note))
     }
 }

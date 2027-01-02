@@ -56,7 +56,7 @@ function standard(source: UIPlacementResolvedSource): PublicPlacements {
 
 /** Everything but the record of who chose it. */
 const drawn = (projected: object) => JSON.parse(JSON.stringify(projected, (key, value) =>
-  ["live", "adopted", "source", "overflow"].includes(key) ? undefined
+  ["live", "adopted", "source", "overflow", "explicitPinned"].includes(key) ? undefined
     : value instanceof Map ? [...value] : value instanceof Set ? [...value] : value));
 
 /** The order of what the composer hides, and a hidden draft tool being named, show nowhere. */
@@ -68,13 +68,30 @@ const composer: typeof resolveComposerLayout = (placements, formFactor) => {
 describe("an untouched layout draws what the hub declares", () => {
   // Otherwise a template that changes one entry of an area, or a first edit there, would move others with it.
   it.each(Object.entries({
-    projectAgentsDirectory, projectConversationTaskTray, projectDevicesActions, projectInboxDetailToolbar, projectMessageProcessBlocks,
+    projectAgentsDirectory, projectConversationTaskTray, projectDevicesActions, projectInboxDetailToolbar,
     projectMessagesWorkspaceToolbar, projectSidebarAgents, projectSidebarConversations, projectSidebarHoverCard,
     composer, resolveMessageFooterPlacements, resolveSelectionToolbarPlacements, resolveSidebarConversationMenuPlacements,
   }))("%s", (_, project) => {
     for (const formFactor of ["regular", "compact"] as const) {
       expect(drawn(project(standard("released"), formFactor)), formFactor).toEqual(drawn(project(standard("override"), formFactor)));
     }
+  });
+
+  it.each(["regular", "compact"] as const)("reserves the released turn-memory position unless explicitly hidden (%s)", (formFactor) => {
+    const order = [
+      "core/message.thinking-block", "core/message.work-steps", "core/message.answer-body",
+      "core/message.turn-sources", "core/message.turn-changes",
+    ];
+    const visible = {
+      order, showTurnMemory: false, showThinkingBlock: true, showWorkSteps: true,
+      showAnswerBody: true, showTurnSources: true, showTurnChanges: true, combineThinkingAndWork: true,
+    };
+    expect(projectMessageProcessBlocks(standard("released"), formFactor)).toEqual({
+      ...visible, renderOrder: ["core/message.turn-memory", ...order], turnMemoryPlacement: "unset", isDefaultOrder: true,
+    });
+    expect(projectMessageProcessBlocks(standard("override"), formFactor)).toEqual({
+      ...visible, renderOrder: order, turnMemoryPlacement: "hidden", isDefaultOrder: false,
+    });
   });
 
   it("keeps Full screen in the sidebar menu until somebody hides it", () => {

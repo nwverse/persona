@@ -6,11 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 // Existing Inbox and supervisor entry points keep these tests compilable when
@@ -36,7 +37,7 @@ func TestInboxReplyApprovalOverdueNeedsYou(t *testing.T) {
 		t.Fatal("draft became overdue before its four-hour threshold")
 	}
 	h.Service.superviseWatch(ctx, now)
-	if !it.Urgent || it.Section() != StatusAction || it.NowKey() != NowConfirmReply {
+	if !it.Urgent || it.Section() != record.StatusAction || it.NowKey() != record.NowConfirmReply {
 		t.Fatalf("overdue draft was not actionable in its existing Needs you home: %+v", it.Listed())
 	}
 	if it.Suggestion.Text != "Here is the prepared answer." || !strings.Contains(it.Suggestion.Note, "20") {
@@ -120,7 +121,7 @@ func TestInboxReplyApprovalReceiptSurvivesManagerReconstruction(t *testing.T) {
 	s.inbox.Hold()
 	s.inbox.look().Items()[it.ID] = it
 	s.inbox.Release()
-	if failed := s.inbox.Save(ctx, []*record.InboxItem{it}); failed[it.ID] {
+	if failed := s.inbox.Save(ctx, s.inbox.inboxRefs([]*record.InboxItem{it})); failed[it.ID] {
 		t.Fatal("could not prepare the stored Inbox item")
 	}
 	s.superviseWatch(ctx, now)
@@ -169,9 +170,9 @@ func TestInboxReplyApprovalSkipsResolvedAndUnrelatedDrafts(t *testing.T) {
 			case "merged":
 				it.MergedInto = "survivor"
 			case "agent":
-				it.Suggestion.Kind = SuggestAgent
+				it.Suggestion.Kind = record.SuggestAgent
 			case "conclusion":
-				it.Suggestion.Kind = SuggestConclusion
+				it.Suggestion.Kind = record.SuggestConclusion
 			case "noise":
 				it.Tier = TierNoise
 			case "future":
@@ -282,7 +283,7 @@ func TestInboxReplyApprovalFailedSavePreservesReplacement(t *testing.T) {
 				t.Error("an unpersisted or replaced reminder notified the owner")
 			}
 			f.mu.Unlock()
-			if failed := s.inbox.Save(context.Background(), []*record.InboxItem{it}); failed[it.ID] {
+			if failed := s.inbox.Save(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it})); failed[it.ID] {
 				t.Fatal("the replacement could not be saved after the failed write")
 			}
 		})

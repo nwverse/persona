@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -210,7 +210,7 @@ func TestSentRecordLimits(t *testing.T) {
 	st := newSentLedgerStore()
 	h.store = st
 	spec := sentExtensionSpec(t, h, "example-chat", `[{"id":"limitchat","name":"Limit Chat","capabilities":["status"],"sends_as_user":true}]`)
-	record := func(params map[string]any) db.SentAsUser {
+	record := func(params map[string]any) connectorwire.SentAsUser {
 		t.Helper()
 		params["contribution"] = "limitchat"
 		if _, ok := params["text"]; !ok {
@@ -379,7 +379,7 @@ func TestSentRecordIsRateLimited(t *testing.T) {
 // failingSentStore is the ledger when the database is down.
 type failingSentStore struct{ *sentLedgerStore }
 
-func (failingSentStore) RecordSentAsUser(context.Context, db.SentAsUser) (int64, error) {
+func (failingSentStore) RecordSentAsUser(context.Context, connectorwire.SentAsUser) (int64, error) {
 	return 0, errors.New("connection reset by peer, text was: secret words")
 }
 

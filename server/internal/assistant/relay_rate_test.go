@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,7 +19,7 @@ import (
 func fillRate(t *testing.T, s *Service, from, to string, n int) {
 	t.Helper()
 	for i := range n {
-		if _, err := s.relayAdmit(relayRoute{}, from, to, time.Now()); err != nil {
+		if _, err := admitRelay(s, relay.Route{}, from, to, time.Now()); err != nil {
 			t.Fatalf("message %d of the fill: %v", i+1, err)
 		}
 	}
@@ -28,25 +30,25 @@ func fillRate(t *testing.T, s *Service, from, to string, n int) {
 func TestRelayQuoteFreeOncePerTarget(t *testing.T) {
 	s := newTestService(t, newFakeHub())
 	fillRate(t, s, "a", "b", relayPairMax)
-	s.relays.mu.Lock()
-	s.relays.st.Hops["a"] = relayHop{Hop: relayMaxHops, At: time.Now().UTC()}
-	s.relays.mu.Unlock()
-	quoted := relayRoute{quote: "owner/m1", queue: true}
-	a, err := s.relayAdmit(quoted, "a", "b", time.Now())
-	if err != nil || !a.free || a.hop != 1 || !a.due.IsZero() {
+	editRelay(t, s, func(rs *savedRelay) {
+		rs.Hops["a"] = savedHop{Hop: autonomy.DefaultRelayMaxHops, At: time.Now().UTC()}
+	})
+	quoted := relay.Route{Quote: "owner/m1", Queue: true}
+	a, err := admitRelay(s, quoted, "a", "b", time.Now())
+	if err != nil || !a.Free || a.Hop != 1 || !a.Due.IsZero() {
 		t.Fatalf("the owner's words past the rate and the hops: %+v, %v (want free at hop 1)", a, err)
 	}
-	if _, err := s.relayAdmit(quoted, "a", "b", time.Now()); err == nil || !strings.Contains(err.Error(), "hop 4") {
+	if _, err := admitRelay(s, quoted, "a", "b", time.Now()); err == nil || !strings.Contains(err.Error(), "hop 4") {
 		t.Fatalf("the same quote again was not counted: %v", err)
 	}
-	s.relays.mu.Lock()
-	delete(s.relays.st.Hops, "a")
-	s.relays.mu.Unlock()
-	a, err = s.relayAdmit(quoted, "a", "b", time.Now())
-	if err != nil || a.free || a.due.IsZero() {
+	editRelay(t, s, func(rs *savedRelay) {
+		delete(rs.Hops, "a")
+	})
+	a, err = admitRelay(s, quoted, "a", "b", time.Now())
+	if err != nil || a.Free || a.Due.IsZero() {
 		t.Fatalf("the same quote again past the rate: %+v, %v (want counted and queued)", a, err)
 	}
-	if a, err := s.relayAdmit(quoted, "a", "c", time.Now()); err != nil || !a.free {
+	if a, err := admitRelay(s, quoted, "a", "c", time.Now()); err != nil || !a.Free {
 		t.Fatalf("the quote to another conversation: %+v, %v (want free)", a, err)
 	}
 }
@@ -55,24 +57,24 @@ func TestRelayQuoteFreeOncePerTarget(t *testing.T) {
 func TestRelayOneWayWithinTheLooseCap(t *testing.T) {
 	s := newTestService(t, newFakeHub())
 	fillRate(t, s, "a", "b", relayPairMax)
-	if _, err := s.relayAdmit(relayRoute{}, "a", "b", time.Now()); err == nil || !strings.Contains(err.Error(), "messages to that conversation") {
+	if _, err := admitRelay(s, relay.Route{}, "a", "b", time.Now()); err == nil || !strings.Contains(err.Error(), "messages to that conversation") {
 		t.Fatalf("past the cap on a route that does not queue: %v", err)
 	}
 	now := time.Now()
-	a, err := s.relayAdmit(relayRoute{queue: true}, "a", "b", now)
-	if err != nil || !a.due.After(now) || a.due.After(now.Add(relayWindow+time.Second)) {
+	a, err := admitRelay(s, relay.Route{Queue: true}, "a", "b", now)
+	if err != nil || !a.Due.After(now) || a.Due.After(now.Add(relay.RateWindow+time.Second)) {
 		t.Fatalf("past the cap on a queue route: %+v, %v (want a due time within the window)", a, err)
 	}
 	for i := 1; i < relayQueueMax; i++ {
-		s.queueRelay("b", relayMsg{From: "a", Tool: "conversation_send", Text: "waits", At: now.UTC(), Due: a.due.Add(time.Duration(i) * time.Second)})
+		s.queueRelay("b", relay.Message{From: "a", Tool: "conversation_send", Text: "waits", At: now.UTC(), Due: a.Due.Add(time.Duration(i) * time.Second)})
 	}
-	s.queueRelay("b", relayMsg{From: "a", Tool: "conversation_send", Text: "waits", At: now.UTC(), Due: a.due})
-	if _, err := s.relayAdmit(relayRoute{queue: true}, "a", "b", now); err == nil || !strings.Contains(err.Error(), "already wait for the rate") {
+	s.queueRelay("b", relay.Message{From: "a", Tool: "conversation_send", Text: "waits", At: now.UTC(), Due: a.Due})
+	if _, err := admitRelay(s, relay.Route{Queue: true}, "a", "b", now); err == nil || !strings.Contains(err.Error(), "already wait for the rate") {
 		t.Fatalf("past the queue's limit: %v", err)
 	}
 }
 
-// Two conversations that keep turning back to each other are cut after relayRoundsMax round trips, even the main
+// Two conversations that keep turning back to each other are cut after relay.RoundsMax round trips, even the main
 // conversation whose hops are capped; the owner speaking in one of them starts the count again.
 func TestRelayRoundTripsCut(t *testing.T) {
 	s, send := routedChain(t)
@@ -90,10 +92,10 @@ func TestRelayRoundTripsCut(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "back and forth") {
 		t.Fatalf("cut by %v, not the round trips", err)
 	}
-	if sent != 2*relayRoundsMax+1 {
-		t.Fatalf("%d messages went before the cut, want %d", sent, 2*relayRoundsMax+1)
+	if sent != 2*relay.RoundsMax+1 {
+		t.Fatalf("%d messages went before the cut, want %d", sent, 2*relay.RoundsMax+1)
 	}
-	s.userSpoke("main")
+	s.relays.OwnerSpoke("main")
 	if _, err := send("main", "lead-1"); err != nil {
 		t.Fatalf("after the owner spoke: %v", err)
 	}
@@ -113,7 +115,7 @@ func TestConversationSendQueuesPastTheRate(t *testing.T) {
 	if !strings.Contains(text, "Queued for") || !strings.Contains(text, "goes in at about") || !strings.Contains(text, "once") {
 		t.Fatalf("the sender is not told it is queued and when: %q", text)
 	}
-	if n := d.s.queuedFor(d.sideID); n != 1 {
+	if n := d.s.relays.QueueCount(d.sideID); n != 1 {
 		t.Fatalf("%d queued, want 1", n)
 	}
 	before := d.f.sentTo(d.sideID)
@@ -136,15 +138,15 @@ func TestRelayRateQueueGoesInOrderOnce(t *testing.T) {
 	stopHolds(t, s)
 	conv := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	now := time.Now()
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "the first", At: now.UTC(), Due: now.Add(150 * time.Millisecond).UTC()})
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "the second", At: now.UTC(), Due: now.Add(300 * time.Millisecond).UTC()})
+	s.queueRelay("conv1", relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "the first", At: now.UTC(), Due: now.Add(150 * time.Millisecond).UTC()})
+	s.queueRelay("conv1", relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "the second", At: now.UTC(), Due: now.Add(300 * time.Millisecond).UTC()})
 	s.drainRelays("server", []proto.Session{conv})
 	if n := f.sentTo("conv1"); time.Since(now) < 150*time.Millisecond && n != 0 {
 		t.Fatalf("a message went before its time: %d", n)
 	}
-	waitFor(t, "the first to go in", func() bool { return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 1 })
+	waitFor(t, "the first to go in", func() bool { return f.sentTo("conv1") == 1 && s.relays.QueueCount("conv1") == 1 })
 	s.drainRelays("server", []proto.Session{conv}) // its turn ended: the list shows it idle again
-	waitFor(t, "the second to go in", func() bool { return f.sentTo("conv1") == 2 && s.queuedFor("conv1") == 0 })
+	waitFor(t, "the second to go in", func() bool { return f.sentTo("conv1") == 2 && s.relays.QueueCount("conv1") == 0 })
 	s.drainRelays("server", []proto.Session{conv})
 	if n := f.sentTo("conv1"); n != 2 {
 		t.Fatalf("%d sends, want each message once", n)

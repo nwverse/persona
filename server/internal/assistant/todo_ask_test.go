@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -77,7 +80,7 @@ func TestTodoGetReportsTheCurrentPendingDecision(t *testing.T) {
 	}
 	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "reason": "How should the release proceed?", "recommend": "Try a staged rollout",
-		"options": []DecisionOption{{Label: "Try a staged rollout", LeadsTo: "Check a small group first"}, {Label: "Wait for verification", LeadsTo: "Keep the current release"}},
+		"options": []todobook.DecisionOption{{Label: "Try a staged rollout", LeadsTo: "Check a small group first"}, {Label: "Wait for verification", LeadsTo: "Keep the current release"}},
 	})
 	ask := listedAsk(t, s, todo.ID)
 	at := ask["asked_at"].(string)
@@ -171,7 +174,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 				}
 				at := ask["asked_at"].(string)
 				sent := len(sentToAgent(e.f))
-				var response struct{ Todo Todo }
+				var response struct{ Todo todobook.Todo }
 				if err := json.Unmarshal(e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`).Body.Bytes(), &response); err != nil {
 					t.Fatal(err)
 				}
@@ -209,7 +212,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 					}
 				}
 				// A later working report must not undo the user's choice, even with a needs_user ledger.
-				e.s.taskWorking(ctx, "box", "s1", startRow{})
+				e.s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 				if todoNow(e.s, todo.ID).DoneAt == nil {
 					t.Fatal("agent activity reopened the user-completed task")
 				}
@@ -335,9 +338,9 @@ func TestDecisionPushSaysItsLockscreen(t *testing.T) {
 func legacyDecision(t *testing.T, s *Service, id, reason string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewNeedsUser, Note: reason})
+	if _, _, err := s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewNeedsUser
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewNeedsUser, Note: reason})
 		return true
 	}); err != nil {
 		t.Fatal(err)

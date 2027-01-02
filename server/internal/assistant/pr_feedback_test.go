@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestPRFeedbackFailureReportsAndExplicitOptOut(t *testing.T) {
@@ -58,12 +60,10 @@ func TestPRFeedbackFailureReportsAndExplicitOptOut(t *testing.T) {
 	}
 }
 
-func feedbackTestQueue(t *testing.T, s *Service, task Todo) prFeedbackQueue {
+func feedbackTestQueue(t *testing.T, s *Service, task todobook.Todo) prFeedbackQueue {
 	t.Helper()
 	q, err := readPRFeedbackQueue(t.Context(), s.store(), prFeedbackKey(task.ID, task.PRURL))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return q
 }
 
@@ -93,15 +93,11 @@ func TestPRFeedbackBatchesBurstAndDeduplicatesAcrossHeads(t *testing.T) {
 	source.reviews = []githubPRReview{review, review}
 	source.mu.Unlock()
 	p := todoNow(s, task.ID).PRStatus
-	if err := s.refreshPRFeedback(t.Context(), task.ID, p.URL, p.HeadOID, forge, more); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.refreshPRFeedback(t.Context(), task.ID, p.URL, p.HeadOID, forge, more))
 	if got := sentToAgent(hub)[before:]; len(got) != 0 {
 		t.Fatalf("arrivals within the first window started a second wake: %q", got)
 	}
-	if err := s.refreshPRFeedback(t.Context(), task.ID, p.URL, p.HeadOID, forge, first.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.refreshPRFeedback(t.Context(), task.ID, p.URL, p.HeadOID, forge, first.Add(time.Minute)))
 	got := sentToAgent(hub)[before:]
 	if len(got) != 1 {
 		t.Fatalf("expected one batch for both streams, got %q", got)
@@ -163,20 +159,12 @@ func TestPRFeedbackStaleFallbackSurvivesRestartAndReplaysOnce(t *testing.T) {
 	holdDigest(restarted)
 	turnPREventsRouteOn(t, restarted)
 	restarted.deploy.forge = forge
-	if err := restarted.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
-	restored := todoNow(s, task.ID)
-	restarted.todos.mu.Lock()
-	restarted.todos.todos[restored.ID] = &restored
-	restarted.todos.activeBySession[[2]string{agent.MachineID, agent.SessionID}] = restored.ID
-	restarted.todos.mu.Unlock()
+	mustDo(t, restarted.ensureTodosLoaded(ctx))
+	replaceTodoRowsForTest(restarted, todoRowsForTest(s))
 	restartedHub.setSessions(agent.MachineID, agent)
 	feedbackTestSendReceipt(restartedHub, agentSendReply{OK: true})
 	due := observedAt.Add(6 * time.Hour)
-	if err := restarted.refreshPRFeedback(ctx, task.ID, task.PRURL, q.HeadSHA, forge, due.Add(-time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.refreshPRFeedback(ctx, task.ID, task.PRURL, q.HeadSHA, forge, due.Add(-time.Second)))
 	if got := sentToAgent(restartedHub); len(got) != 0 {
 		t.Fatalf("fallback woke before six hours: %q", got)
 	}
@@ -201,7 +189,7 @@ func TestPRFeedbackStaleFallbackSurvivesRestartAndReplaysOnce(t *testing.T) {
 
 func TestPRFeedbackRetryKeepsDiscussionWhenTheReviewHeadMoves(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	st := &feedbackTestFaultStore{feedbackTestBackend: &memStore{}, key: relayKey}
+	st := &feedbackTestFaultStore{feedbackTestBackend: &memStore{}, key: relayStateKey}
 	s, hub, task := newBoundPRTask(t, st, feedbackTestAgent(now, true))
 	turnPREventsRouteOn(t, s)
 	source, forge := newFeedbackTestForge(t)
@@ -330,16 +318,10 @@ func TestPRFeedbackDiscardsSuppressedFeedbackOnTerminalStateOrNewHead(t *testing
 			source.mu.Unlock()
 			var feedback prFeedback
 			p, err := forge.readPRStatus(ctx, "example/app", 12, &feedback)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			p.URL, p.CheckedAt = task.PRURL, observedAt.Add(7*time.Hour)
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), p); err != nil {
-				t.Fatal(err)
-			}
-			if err := s.routePRFeedback(ctx, task.ID, p, forge, feedback); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), p))
+			mustDo(t, s.routePRFeedback(ctx, task.ID, p, forge, feedback))
 			if got := sentToAgent(hub)[before:]; len(got) != 0 {
 				t.Fatalf("discarded feedback woke the Agent: %q", got)
 			}

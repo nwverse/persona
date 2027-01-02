@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 )
 
 // omp starts with its own command, never with Claude Code's flags, and its first message is one literal argument.
@@ -36,7 +37,7 @@ func TestOmpStartCommand(t *testing.T) {
 	}
 
 	// The same through a shell: the prompt is one argument, its quotes and command substitution left as text.
-	cmd := otherAgentCommand("omp", "", prompt)
+	cmd := classic.OtherAgentCommand("omp", "", prompt)
 	out, err := exec.Command("sh", "-c", `omp() { printf '%s\n' "$#" "$@"; }; `+cmd).Output()
 	if err != nil || string(out) != "1\n"+prompt+"\n" {
 		t.Fatalf("omp arguments = %q (%v)", out, err)

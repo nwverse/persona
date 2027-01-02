@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,7 +26,21 @@ import (
 // makes it on the Service, a Service a test builds as a literal too, and the move adds no field; it is no Service
 // method, so the move adds none either.
 func taskRecoveryOf(s *Service) *recovery.Component {
-	return recovery.New(taskRecoveryHost{Base: s, StartClaims: &s.tasks.starts, s: s})
+	return recovery.New(
+		taskRecoveryHost{Base: s, s: s},
+		recovery.WithStartClaims(&s.tasks.starts),
+		recovery.WithBootEpoch(s.runtimeBootEpoch),
+		recovery.WithLiveSendWait(func() time.Duration { return liveSendWait }),
+		recovery.WithAppendFeedOnce(s.appendFeedOnce),
+		recovery.WithOpenAsks(func(ctx context.Context) map[string]bool {
+			asks := s.todoAsks(ctx)
+			ids := make(map[string]bool, len(asks))
+			for id := range asks {
+				ids[id] = true
+			}
+			return ids
+		}),
+	)
 }
 
 // runtimeBootEpoch is stable for the lifetime of this manager, including in-place restarts.
@@ -66,16 +82,18 @@ func (s *Service) runRestartRecovery(ctx context.Context, cfg Settings, now time
 // why).
 type taskRecoveryHost struct {
 	platform.Base
-	*taskapp.StartClaims
 	s *Service
 }
 
 var _ recovery.Host = taskRecoveryHost{}
 
-func (h taskRecoveryHost) BootEpoch() string { return h.s.runtimeBootEpoch() }
-
 func (h taskRecoveryHost) ActiveAgent(ctx context.Context, todoID, machine, session string) (bool, error) {
-	t, ok, err := h.s.todo(ctx, todoID)
+	t, ok, err := func() (todobook.Todo, bool, error) {
+		if err := h.s.ensureTodosLoaded(ctx); err != nil {
+			return todobook.Todo{}, false, err
+		}
+		return h.s.book().Detail(ctx, todoID)
+	}()
 	if err != nil || !ok {
 		return false, err
 	}
@@ -83,7 +101,12 @@ func (h taskRecoveryHost) ActiveAgent(ctx context.Context, todoID, machine, sess
 }
 
 func (h taskRecoveryHost) Task(ctx context.Context, rec db.TodoRecoveryState) (string, bool, error) {
-	t, ok, err := h.s.todo(ctx, rec.TodoID)
+	t, ok, err := func() (todobook.Todo, bool, error) {
+		if err := h.s.ensureTodosLoaded(ctx); err != nil {
+			return todobook.Todo{}, false, err
+		}
+		return h.s.book().Detail(ctx, rec.TodoID)
+	}()
 	if err != nil || !ok {
 		return "", false, err
 	}
@@ -91,20 +114,11 @@ func (h taskRecoveryHost) Task(ctx context.Context, rec db.TodoRecoveryState) (s
 }
 
 func (h taskRecoveryHost) TaskNow(rec db.TodoRecoveryState) (string, bool) {
-	t, ok := h.s.todoNow(rec.TodoID)
+	t, ok := h.s.book().Now(rec.TodoID)
 	if !ok {
 		return "", false
 	}
 	return t.Origin, recoveryTaskReady(t, rec)
-}
-
-func (h taskRecoveryHost) OpenAsks(ctx context.Context) map[string]bool {
-	asks := h.s.todoAsks(ctx)
-	ids := make(map[string]bool, len(asks))
-	for id := range asks {
-		ids[id] = true
-	}
-	return ids
 }
 
 func (h taskRecoveryHost) SessionUnresolvedApproval(c proto.Session) bool {
@@ -116,8 +130,8 @@ func (h taskRecoveryHost) SessionReceipt(ctx context.Context, to todoruntime.Tra
 }
 
 func (h taskRecoveryHost) ReportToSupervisor(ctx context.Context, rec db.TodoRecoveryState) error {
-	return h.s.enqueueTodoWake(ctx, superviseSignal{
-		Todo: rec.TodoID, Kind: sigRecovered, Key: rec.OperationID,
+	return h.s.enqueueTodoWake(ctx, supervisequeue.Signal{
+		Todo: rec.TodoID, Kind: supervisequeue.SigRecovered, Key: rec.OperationID,
 		Machine: rec.MachineID, Session: rec.SessionID, Detail: rec.ReportReason,
 	})
 }
@@ -131,33 +145,25 @@ func (h taskRecoveryHost) ResumeStopped(ctx context.Context, origin, machine str
 		return true, rpc.NotSent(lookupErr)
 	}
 	const why = "a Persona manager or computer restart interrupted this supervised task"
-	if err := h.s.resumeAllowed(ctx, origin, device, session, why, nil, resumeReview{}); err != nil {
+	if err := h.s.resumeAllowed(ctx, origin, device, session, why, nil, todobook.NewResumeReview()); err != nil {
 		return true, rpc.NotSent(err)
 	}
 	_, err := h.s.resumeAndSend(ctx, origin, device, session, params, why, prompt, "", nil)
 	return true, err
 }
 
-func (h taskRecoveryHost) LiveSendWait() time.Duration { return liveSendWait }
-
-func (h taskRecoveryHost) SendUnknown(err error) bool { return sendUnknown(err) }
-
-func (h taskRecoveryHost) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
-	return h.s.appendFeedOnce(ctx, id, conversation, kind, ref, body)
-}
-
 // recoveryTaskReady: rec's Agent is still t's active supervised Agent, and t's supervision waits on nothing: no review
 // state, no wait, no pending plan, no check that needs the owner or is done, no progress reported done.
-func recoveryTaskReady(t Todo, rec db.TodoRecoveryState) bool {
+func recoveryTaskReady(t todobook.Todo, rec db.TodoRecoveryState) bool {
 	return activeRecoveryAgent(t, rec.MachineID, rec.SessionID) &&
-		t.Supervision.state(t) == "" && t.Supervision.Waits == nil && !t.planPending &&
-		(t.Check == nil || t.Check.Verdict != verdictNeedsUser && t.Check.Verdict != verdictDone) &&
+		t.Supervision.StateOf(t) == "" && t.Supervision.Waits == nil && !t.PlanPending &&
+		(t.Check == nil || t.Check.Verdict != turns.VerdictNeedsUser && t.Check.Verdict != verdictDone) &&
 		(t.Supervision.Progress == nil || t.Supervision.Progress.Kind != "done")
 }
 
-func activeRecoveryAgent(t Todo, machine, session string) bool {
-	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.State == reviewAccepted ||
-		t.Supervision.State == reviewParked || strings.TrimSpace(t.Origin) == "" {
+func activeRecoveryAgent(t todobook.Todo, machine, session string) bool {
+	if t.DoneAt != nil || t.Cancelled() || t.Supervision == nil || t.Supervision.State == todobook.ReviewAccepted ||
+		t.Supervision.State == todobook.ReviewParked || strings.TrimSpace(t.Origin) == "" {
 		return false
 	}
 	a, linked := findActiveLinkedAgent(t, machine, session)
@@ -165,11 +171,11 @@ func activeRecoveryAgent(t Todo, machine, session string) bool {
 		slices.ContainsFunc(t.Supervision.DoneWhen, func(criterion string) bool { return strings.TrimSpace(criterion) != "" })
 }
 
-func findActiveLinkedAgent(t Todo, machine, session string) (TodoAgent, bool) {
+func findActiveLinkedAgent(t todobook.Todo, machine, session string) (todobook.TodoAgent, bool) {
 	for _, a := range t.Agents {
-		if a.active() && a.MachineID == machine && a.SessionID == session {
+		if a.Active() && a.MachineID == machine && a.SessionID == session {
 			return a, true
 		}
 	}
-	return TodoAgent{}, false
+	return todobook.TodoAgent{}, false
 }

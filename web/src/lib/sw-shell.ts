@@ -256,7 +256,8 @@ export async function keepCompleteShell(
         keep = new Set([...extractAssets(text), ...extractKept(text)]);
       }
     } catch {
-      // trim without protection if the kept shell cannot be read
+      // A failed read leaves the previous shell's required assets unknown.
+      return false;
     }
   }
   await trimAssetCache(assetCache, limit, keep);
@@ -286,7 +287,7 @@ export async function verifiedCachedShell(
   return undefined;
 }
 
-/** Drops the cached shell when a hashed asset it depends on is confirmed missing (404) on the hub. */
+/** Drops the cached shell when a hashed asset it depends on is confirmed missing (direct 404 or 410) on the hub. */
 export async function dropShellIfMissingAsset(
   shellCache: CacheLike,
   pathname: string,

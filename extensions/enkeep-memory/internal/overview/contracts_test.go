@@ -545,6 +545,44 @@ func TestAbstractAndOwnedCandidatesIncluded(t *testing.T) {
 	}
 }
 
+func TestContractCandidates_DurableCalmFastHotDoesNotBypassScore(t *testing.T) {
+	mk := func(id, typ string, flags []string) *entry.Entry {
+		return &entry.Entry{
+			ID: id, Facet: entry.Interaction, Grain: entry.Action, Type: typ,
+			Text: "Synthetic requirement " + id, Status: entry.Candidate, Origin: entry.Behavior,
+			First: "2026-12-01", Last: "2026-12-01", Count: 1, Flags: flags,
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcAssistant, Ref: "chats/" + id, Day: "2026-12-01",
+				Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement,
+				Quote: "End the reply after the result " + id,
+			}},
+		}
+	}
+	calm := mk("e-calm", "rule", []string{"fast_hot:2026-12-01", "durable"})
+	real := mk("e-real", "correction", []string{"fast_hot:2026-12-01"})
+	picked := contractCandidates(state(calm, real), "")
+	got := map[string]bool{}
+	for _, e := range picked {
+		got[e.ID] = true
+	}
+	if got[calm.ID] || !got[real.ID] || len(got) != 1 {
+		t.Fatalf("contract candidates = %v, want only the real correction", got)
+	}
+	marked := mk("e-marked", "rule", nil)
+	marked.Verdicts = []entry.Verdict{{Disposition: &entry.DispositionRecord{Repeat: true, PendingDay: "2026-12-01"}}}
+	picked = contractCandidates(state(marked), "")
+	if len(picked) != 1 || picked[0].ID != marked.ID {
+		t.Fatalf("supervisor-marked contract candidates=%+v, want %s", picked, marked.ID)
+	}
+	preserved := mk("e-preserved-direct", "rule", nil)
+	preserved.Evidence[0].Authority = entry.AuthDirectSelfCorrection
+	preserved.Verdicts = []entry.Verdict{{Disposition: &entry.DispositionRecord{Action: "merge", PendingDay: "2026-12-01"}}}
+	picked = contractCandidates(state(preserved), "")
+	if len(picked) != 1 || picked[0].ID != preserved.ID {
+		t.Fatalf("unmarked direct correction lost contract eligibility: %+v", picked)
+	}
+}
+
 func TestContractHard_CueAndConfirmationAndIgnoresRejectedFieldAlone(t *testing.T) {
 	t.Run("correction_days_and_cues_without_user_confirmation_not_hard", func(t *testing.T) {
 		e := &entry.Entry{

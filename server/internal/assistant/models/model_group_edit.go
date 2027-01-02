@@ -59,6 +59,23 @@ func BindingOverridden(b assistantwire.ModelBinding) bool {
 // the validated revision and the eventual write cannot drift. providerRequired keeps the original persona_settings
 // contract that a provider-only set names a compatible provider. strictList additionally requires a named model and
 // effort to be in the selected provider's advertised lists (the four background groups' object contract).
+type targetMachineKey struct{}
+
+// WithTargetMachine overrides the default assistant machine used by ModelPurposeDef / ValidateModel during a batch
+// edit that changes assistant.machine_id and assistant.launcher together.
+func WithTargetMachine(ctx context.Context, machine string) context.Context {
+	machine = strings.TrimSpace(machine)
+	if machine == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, targetMachineKey{}, machine)
+}
+
+func targetMachineFrom(ctx context.Context) string {
+	m, _ := ctx.Value(targetMachineKey{}).(string)
+	return m
+}
+
 func (c *Component) PrepareModelGroupPatch(ctx context.Context, id string, in ModelPatch, providerRequired, strictList bool) (ModelGroupPreparation, error) {
 	c.LockModels()
 	defer c.UnlockModels()

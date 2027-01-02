@@ -60,9 +60,9 @@ struct ExtensionOperationSection: View {
         HStack(spacing: Theme.Space.m) {
             Group {
                 if failed {
-                    Image(systemName: Theme.Icon.errorFilled).resizable().scaledToFit().foregroundStyle(Theme.danger)
+                    ThemedIcon(Theme.Icon.errorFilled, fitted: true).foregroundStyle(Theme.danger)
                 } else if waiting {
-                    Image(systemName: Theme.Icon.infoFilled).resizable().scaledToFit().foregroundStyle(Theme.caution)
+                    ThemedIcon(Theme.Icon.infoFilled, fitted: true).foregroundStyle(Theme.caution)
                 } else {
                     ProgressView().controlSize(.small)
                 }
@@ -107,13 +107,19 @@ struct ExtensionOperationSection: View {
                 Text("Stopped at “\(ExtensionOperationText.step(step.id, kind: operation.kind, keepData: keepData))”")
                     .font(Theme.Font.labelStrong).foregroundStyle(Theme.danger)
             }
-            if partial == nil, let e = operation.error, !e.isEmpty {
-                Text(e).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled)
+            if partial == nil, let message = ExtensionOperationText.failureMessage(operation) {
+                Text(message).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled)
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("extension-operation-error")
-        if let resolveRetainedData {
+        if ExtensionStorageChoice.matches(operation: operation) {
+            Button(action: dismiss) {
+                Text("Close").lineLimit(1).formActionWidth()
+            }
+            .themedButton()
+            .accessibilityIdentifier("extension-operation-dismiss")
+        } else if let resolveRetainedData {
             buttons(primary: String(localized: "Resolve Retained Data"), id: "extension-operation-resolve-retained", action: resolveRetainedData,
                     secondary: String(localized: "Close"), secondaryID: "extension-operation-dismiss")
         } else {
@@ -215,13 +221,13 @@ private struct ExtensionOperationMark: View {
     var body: some View {
         switch state {
         case .done:
-            Image(systemName: Theme.Icon.successFilled).resizable().scaledToFit().foregroundStyle(Theme.positive)
+            ThemedIcon(Theme.Icon.successFilled, fitted: true).foregroundStyle(Theme.positive)
         case .running:
             ProgressView().controlSize(.mini)
         case .failed:
-            Image(systemName: Theme.Icon.errorFilled).resizable().scaledToFit().foregroundStyle(Theme.danger)
+            ThemedIcon(Theme.Icon.errorFilled, fitted: true).foregroundStyle(Theme.danger)
         case .pending, .skipped:
-            Image(systemName: Theme.Icon.unchecked).resizable().scaledToFit().foregroundStyle(.tertiary)
+            ThemedIcon(Theme.Icon.unchecked, fitted: true).foregroundStyle(.tertiary)
         }
     }
 }

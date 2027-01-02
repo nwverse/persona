@@ -252,13 +252,6 @@ import UIKit
 }
 
 extension AppModel {
-    func phoneAccount(in group: String) -> String? {
-        if link(group)?.isDemo == true { return NavigationCounts.demo }
-        guard let pairing = registry.primary(group) else { return nil }
-        // Retain the account through a pairing-to-device credential trade, not a replacement pairing.
-        return pairing.id + "-" + (pairing.tradedPairing ?? DeviceCredentialTrade.fingerprint(pairing.config.token))
-    }
-
     var phoneChatScope: PhoneChatResume.Scope? {
         guard let hub, let account = phoneAccount(in: hub.group) else { return nil }
         return .init(group: hub.group, account: account,

@@ -33,6 +33,9 @@ func (h *probeHost) AuditRead(ctx context.Context, device, method string, params
 
 func (h *probeHost) Call(ctx context.Context, device, method string, params, out any) error {
 	if method == assistantwire.DeviceAssistantHandoff {
+		if err := h.fakeHost.Call(ctx, device, method, params, nil); err != nil {
+			return err
+		}
 		b, _ := json.Marshal(map[string]string{"summary": h.summary})
 		return json.Unmarshal(b, out)
 	}
@@ -43,7 +46,7 @@ func (h *probeHost) AuditWaits(ctx context.Context, mid, sid, text string) { h.r
 func TestBoundaryProbe(t *testing.T) {
 	now := time.Now()
 	h := &probeHost{&fakeHost{hasSession: true}, "Waiting for the user: approval", make(chan string, 1)}
-	c := New(h, &maincompact.Book{})
+	c := h.wire(New(h, &maincompact.Book{}))
 	ref := maincompact.NewRef("box", "main")
 	for _, items := range [][]proto.Item{nil, {{Kind: proto.KindText, Text: h.summary}}, {{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now.Add(-time.Hour)}}} {
 		h.items = items
@@ -152,7 +155,7 @@ func (h *rotatingProbe) AuditRead(ctx context.Context, device, method string, pa
 func TestAuditRejectsRotation(t *testing.T) {
 	now := time.Now()
 	h := &rotatingProbe{&probeHost{&fakeHost{hasSession: true, items: []proto.Item{{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now}}}, "Waiting for user approval", make(chan string, 1)}, &db.LogicalConversation{MachineID: "box", SessionID: "main", Epoch: 2, Segments: []logwire.Segment{{MachineID: "physical", SessionID: "active", State: "active"}}}}
-	New(h, &maincompact.Book{}).audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
+	h.wire(New(h, &maincompact.Book{})).audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
 	if h.current.Epoch != 3 || len(h.result) != 0 {
 		t.Fatal("audit used a stale or unpinned source")
 	}
@@ -168,7 +171,7 @@ func TestAuditPhysicalInteractionAndAlias(t *testing.T) {
 	now := time.Now()
 	host := &fakeHost{hasSession: true, items: []proto.Item{{Kind: proto.KindNotice, Compact: &proto.Compact{}, TS: now}}}
 	h := aliasProbe{&probeHost{host, "Waiting for user approval", make(chan string, 2)}}
-	c := New(h, &maincompact.Book{})
+	c := host.wire(New(h, &maincompact.Book{}))
 	host.questions = []proto.Interaction{{MachineID: "physical", SessionID: "active"}}
 	c.audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
 	if len(h.result) != 0 {
@@ -178,6 +181,12 @@ func TestAuditPhysicalInteractionAndAlias(t *testing.T) {
 	c.audit(t.Context(), maincompact.NewRef("box", "main"), h, now)
 	if len(h.result) != 1 {
 		t.Fatal("validated alias was rejected")
+	}
+	call := host.devices[len(host.devices)-1]
+	params, ok := call.params.(map[string]any)
+	if call.method != assistantwire.DeviceAssistantHandoff || call.device != "physical" || !ok ||
+		params["session_id"] != "active" || params["summary_only"] != true || params["skip_background"] != true {
+		t.Fatalf("expected a summary-only handoff for the active segment, got %+v", call)
 	}
 }
 
@@ -241,7 +250,7 @@ func checkIdleRotation(t *testing.T, cached bool) {
 	large := proto.Item{Seq: 17120, Kind: proto.KindText, Text: strings.Repeat("x", maincompact.FallbackBytes)}
 	f.h.items = append(f.h.items, large)
 	h := &idleProbe{aliasProbe: aliasProbe{&probeHost{fakeHost: f.h}}}
-	c = New(h, f.book)
+	c = f.h.wire(New(h, f.book))
 	row.SetOutputTokens(0)
 	row.Rev++
 	f.setSession(row)

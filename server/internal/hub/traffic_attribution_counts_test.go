@@ -9,13 +9,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // This fixture also compiles on the pre-attribution implementation to record
 // actual before/after counts without exercising any production device.
 func TestTrafficUAAggregation(t *testing.T) {
 	var output bytes.Buffer
-	h := &Hub{logger: log.New(&output, "", 0), apiMux: http.NewServeMux(), push: &Pusher{devices: map[string]Device{"test": {Kind: "iphone", CredentialID: "test", APNSToken: "fixture-only"}}}}
+	h := &Hub{logger: log.New(&output, "", 0), apiMux: http.NewServeMux(), push: newPusher(nil, nil)}
+	if err := register(h.push, push.Device{DeviceID: "test", Kind: "iphone", CredentialID: "test", APNSToken: "fixture-only"}); err != nil {
+		t.Fatal(err)
+	}
 	h.apiMux.HandleFunc("GET /api/v1/todos", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("{}")) })
 	for _, sample := range []struct {
 		ua string

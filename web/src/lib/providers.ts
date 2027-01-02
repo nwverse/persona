@@ -25,6 +25,12 @@ export const AUTH_AUTO_FEATURE = "launcher_auth_auto";
  *  offers and sends them only when this flag is listed. */
 export const LAUNCHER_REMOTE_BASE_URLS_FEATURE = "launcher_remote_base_urls";
 
+/** The hub's hello feature for opt-in hub-relayed model gateway routing (`hub_relay` and `hub_relay_machines`,
+ *  server/internal/proto/features_launcher_hub_relay.go). */
+export const LAUNCHER_HUB_RELAY_FEATURE = "launcher_hub_relay";
+
+export type HubRelayMode = "off" | "all" | "selected";
+
 /** Claude Code's thinking levels (proto.EffortLevels), in order. */
 export const EFFORT_LEVELS = EFFORT_IDS;
 
@@ -89,6 +95,10 @@ export interface ProviderView extends ScopeView {
   remote_base_url?: string;
   /** Per-computer Base URL overrides keyed by machine ID (models_launchers_baseurl.go). */
   machine_base_urls?: Record<string, string>;
+  /** Opt-in hub-relayed model gateway routing policy for remote computers ("off" | "all" | "selected"). */
+  hub_relay?: HubRelayMode;
+  /** Machine IDs enabled for hub relay when hub_relay is "selected". */
+  hub_relay_machines?: string[];
   model?: string;
   small_model?: string;
   subagent_model?: string;
@@ -165,6 +175,10 @@ export interface ProviderForm {
   remote_base_url: string;
   /** Per-computer Base URL overrides; kept as ordered rows so unknown/offline machine IDs stay preserved. */
   machine_base_urls: MachineBaseUrlRow[];
+  /** Opt-in hub-relayed model gateway routing mode for remote computers. */
+  hub_relay: HubRelayMode;
+  /** Machine IDs when hub_relay is "selected". */
+  hub_relay_machines: string[];
   /** "auto" (a hub with `launcher_auth_auto`): the connection check finds the method, `auth_found`. */
   auth: "auto" | AuthMethod;
   /** What the connection check found the gateway signs in with while `auth` is "auto"; "" until then. Cleared whenever
@@ -193,6 +207,8 @@ export interface ProviderForm {
   env: string;
   env_touched: boolean;
   proxy: string;
+  /** True once the user edits the proxy field, including changing it away and back to the masked value. */
+  proxy_touched: boolean;
   no_proxy: string;
   timeout_ms: string;
   compact_window: string;
@@ -217,6 +233,8 @@ export function newForm(): ProviderForm {
     base_url: "",
     remote_base_url: "",
     machine_base_urls: [],
+    hub_relay: "off",
+    hub_relay_machines: [],
     // the check finds it (a hub without launcher_auth_auto takes Bearer, withoutAutoAuth)
     auth: "auto",
     auth_found: "",
@@ -237,6 +255,7 @@ export function newForm(): ProviderForm {
     env: "",
     env_touched: false,
     proxy: "",
+    proxy_touched: false,
     no_proxy: "",
     timeout_ms: "",
     compact_window: "",
@@ -321,6 +340,8 @@ export function formFromView(v: ProviderView): ProviderForm {
       .filter(([, url]) => typeof url === "string" && url.trim() !== "")
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([machine_id, url]) => ({ machine_id, url })),
+    hub_relay: v.hub_relay === "all" || v.hub_relay === "selected" ? v.hub_relay : "off",
+    hub_relay_machines: [...(v.hub_relay_machines ?? [])],
     auth: storedAuth(v),
     key_by_reference: !!v.key_reference,
     models,
@@ -335,6 +356,7 @@ export function formFromView(v: ProviderView): ProviderForm {
     // a saved provider's tiers are its own: nothing fills them in (#4975)
     tier_source: Object.fromEntries(TIER_SLOTS.map((s) => [s, "user"])),
     proxy: v.proxy ?? "",
+    proxy_touched: false,
     no_proxy: v.no_proxy ?? "",
     timeout_ms: numText(v.timeout_ms),
     compact_window: numText(v.compact_window),
@@ -477,23 +499,53 @@ export function isLoopbackBaseUrl(raw: string): boolean {
   return false;
 }
 
-/** Whether the form has any configured remote URL or per-computer override row (including half-edited rows). */
-export function hasConfiguredRemoteBaseUrls(f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls">): boolean {
-  return !!f.remote_base_url.trim() || f.machine_base_urls.some((row) => !!row.machine_id.trim() || !!row.url.trim());
+/** Launchers and Messages direct API providers can use hub-relayed model gateways; Responses/Chat direct APIs cannot. */
+export function supportsHubRelay(f: Pick<ProviderForm, "kind" | "api">): boolean {
+  return f.kind !== "api" || !f.api || f.api === "messages";
 }
 
-/** Whether the form provides at least one usable cross-computer address (either remote_base_url or a complete machine row). */
-export function hasEffectiveRemoteBaseUrls(f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls">): boolean {
-  return !!f.remote_base_url.trim() || f.machine_base_urls.some((row) => !!row.machine_id.trim() && !!row.url.trim());
+/** Whether the form has any configured remote URL, per-computer override row, or supported hub relay enabled. */
+export function hasConfiguredRemoteBaseUrls(
+  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "kind" | "api" | "hub_relay">>,
+): boolean {
+  const relayOn =
+    (f.kind === undefined || supportsHubRelay({ kind: f.kind, api: f.api ?? "messages" })) &&
+    (f.hub_relay === "all" || f.hub_relay === "selected");
+  return (
+    !!f.remote_base_url.trim() ||
+    f.machine_base_urls.some((row) => !!row.machine_id.trim() || !!row.url.trim()) ||
+    relayOn
+  );
+}
+
+/** Whether the form provides at least one usable cross-computer path (remote_base_url, complete machine row, or supported hub relay). */
+export function hasEffectiveRemoteBaseUrls(
+  f: Pick<ProviderForm, "remote_base_url" | "machine_base_urls"> &
+    Partial<Pick<ProviderForm, "kind" | "api" | "hub_relay" | "hub_relay_machines">>,
+): boolean {
+  const relayAllowed = f.kind === undefined || supportsHubRelay({ kind: f.kind, api: f.api ?? "messages" });
+  const relayReady =
+    relayAllowed &&
+    (f.hub_relay === "all" || (f.hub_relay === "selected" && (f.hub_relay_machines ?? []).some((m) => !!m.trim())));
+  return (
+    relayReady ||
+    !!f.remote_base_url.trim() ||
+    f.machine_base_urls.some((row) => !!row.machine_id.trim() && !!row.url.trim())
+  );
 }
 
 /** Launchers and Messages direct API providers can be delivered to remote computers; Responses/Chat direct APIs run on the server unless already configured. */
-export function supportsRemoteBaseUrls(f: Pick<ProviderForm, "kind" | "api" | "remote_base_url" | "machine_base_urls">): boolean {
+export function supportsRemoteBaseUrls(
+  f: Pick<ProviderForm, "kind" | "api" | "remote_base_url" | "machine_base_urls"> & Partial<Pick<ProviderForm, "hub_relay">>,
+): boolean {
   return f.kind !== "api" || f.api === "messages" || hasConfiguredRemoteBaseUrls(f);
 }
 
-/** True when a loopback main URL still lacks any cross-computer address and warrants plain-language guidance. */
-export function needsLoopbackRemoteHint(f: Pick<ProviderForm, "kind" | "api" | "base_url" | "remote_base_url" | "machine_base_urls">): boolean {
+/** True when a loopback main URL still lacks any cross-computer path and warrants plain-language guidance. */
+export function needsLoopbackRemoteHint(
+  f: Pick<ProviderForm, "kind" | "api" | "base_url" | "remote_base_url" | "machine_base_urls"> &
+    Partial<Pick<ProviderForm, "hub_relay" | "hub_relay_machines">>,
+): boolean {
   return supportsRemoteBaseUrls(f) && isLoopbackBaseUrl(f.base_url) && !hasEffectiveRemoteBaseUrls(f);
 }
 
@@ -697,7 +749,7 @@ export function formProblems(
 
   const advanced =
     (!chat && f.env_touched && envProblem(f.env)) ||
-    (!chat && proxyProblem(f.proxy)) ||
+    proxyProblem(f.proxy) ||
     (!chat && !nonNegInt(f.timeout_ms) && t("lib-providers.timeout_int")) ||
     (!chat && !nonNegInt(f.compact_window) && t("lib-providers.compact_int")) ||
     (!chat && !nonNegInt(f.max_context) && t("lib-providers.max_context_int")) ||
@@ -784,12 +836,12 @@ function extraFields(f: ProviderForm, previousReportedIds?: ReadonlySet<string>)
   };
 }
 
-/** Explicit clears for settings an older Chat provider may have stored but cannot use. */
+/** Explicit clears for settings a Chat provider cannot use for model launches. HTTP routing stays supported. */
 export function legacyChatClears(v: ProviderView | null): Record<string, string | number | boolean> {
   if (!v || v.kind !== "api" || v.api !== "chat") return {};
   const clears: Record<string, string | number | boolean> = {};
   if (v.has_env) clears.env = "";
-  for (const key of ["proxy", "no_proxy", "opus_model", "sonnet_model", "haiku_model", "fable_model"] as const) {
+  for (const key of ["opus_model", "sonnet_model", "haiku_model", "fable_model"] as const) {
     if (v[key]) clears[key] = "";
   }
   for (const key of ["timeout_ms", "compact_window", "max_context"] as const) {
@@ -808,6 +860,7 @@ export function providerBody(
   old: ProviderView | null,
   clearLegacyChat = false,
   remoteBaseUrls = true,
+  hubRelayOn = true,
 ): Record<string, unknown> {
   const api = f.kind === "api";
   const chat = api && f.api === "chat";
@@ -839,10 +892,16 @@ export function providerBody(
   const extra = extraFields(f, previousReportedIds);
   const before = old && extraFields(formFromView(old));
   for (const [k, v] of Object.entries(extra)) {
-    if (chat && ["proxy", "no_proxy", "timeout_ms", "compact_window", "max_context", "opus_model", "sonnet_model", "haiku_model", "fable_model", "subagent_force"].includes(k)) continue;
+    if (chat && ["timeout_ms", "compact_window", "max_context", "opus_model", "sonnet_model", "haiku_model", "fable_model", "subagent_force"].includes(k)) continue;
     if (before ? !sameJSON(before[k], v) : v !== "" && v !== 0 && v !== false && !(Array.isArray(v) && v.length === 0)) body[k] = v;
   }
   if (f.headers_touched) body.headers = f.headers.trim();
+  if (f.proxy_touched) {
+    // The final value may equal the masked view value after an edit away and back. Send it explicitly with the
+    // touched flag so the hub replaces the stored historical userinfo instead of treating it as an unchanged echo.
+    body.proxy = f.proxy.trim();
+    body.proxy_changed = true;
+  }
   if (!chat && f.env_touched) body.env = f.env.replace(/\s+$/, ""); // the start kept: the hub's line numbers match the box
   // The hub migrates affected purpose aliases in the same transaction as these clears.
   if (chat && clearLegacyChat) Object.assign(body, legacyChatClears(old));
@@ -873,6 +932,14 @@ export function providerBody(
       body.machine_base_urls = nextMachineUrls;
     }
   }
+  if (hubRelayOn && supportsHubRelay(f)) {
+    const nextMode: HubRelayMode = f.hub_relay === "all" || f.hub_relay === "selected" ? f.hub_relay : "off";
+    const prevMode: HubRelayMode = old?.hub_relay === "all" || old?.hub_relay === "selected" ? old.hub_relay : "off";
+    const nextMachines = nextMode === "selected" ? f.hub_relay_machines.map((m) => m.trim()).filter(Boolean) : [];
+    const prevMachines = prevMode === "selected" ? (old?.hub_relay_machines ?? []).map((m) => m.trim()).filter(Boolean) : [];
+    if (old ? nextMode !== prevMode : nextMode !== "off") body.hub_relay = nextMode;
+    if (old ? !sameJSON(nextMachines, prevMachines) : nextMachines.length > 0) body.hub_relay_machines = nextMachines;
+  }
   return body;
 }
 
@@ -888,6 +955,11 @@ export function probeBody(f: ProviderForm, stored: string | null, model?: string
   b.agent = f.kind === "api" ? "" : f.agent;
   if (f.api_key.trim() && !f.key_by_reference) b.api_key = f.api_key.trim();
   if (f.headers_touched) b.headers = f.headers.trim();
+  if (f.kind === "api" && (stored || f.proxy.trim() || f.no_proxy.trim())) {
+    // Draft routing must match what Save stores; for an existing provider these explicit values also clear old ones.
+    b.proxy = f.proxy.trim();
+    b.no_proxy = f.no_proxy.trim();
+  }
   if (model !== undefined) b.model = model;
   if (model !== undefined) b.effort = f.effort.trim();
   if (f.kind === "api") b.via_machine = f.via_machine; // tested from where it will be sent

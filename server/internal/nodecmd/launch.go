@@ -41,7 +41,7 @@ func runLaunch(stopSignals func(), ticket, name string, args []string) error {
 	return err
 }
 
-// launchTicket takes a leading `--ticket <ticket>` off args: the start's one-time hand-off (node/secretenv.go). A
+// launchTicket takes a leading `--ticket <ticket>` off args: the start's one-time hand-off (node/secgate/secrets). A
 // launcher's name never starts with "--", so without the flag args are as they were. "--" (or "--shell --") after the
 // ticket stays, for runLaunch to tell a command or a shell launcher from a managed one; without a ticket it is refused.
 func launchTicket(args []string) (ticket string, rest []string, err error) {

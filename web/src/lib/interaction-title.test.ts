@@ -1,6 +1,8 @@
+import { t } from "../i18n";
 import { describe, expect, it } from "vitest";
 import {
   displayInteractionTitle,
+  type InteractionTitleContext,
   isGenericInteractionTitle,
   realInteractionTitle,
   resolveInteractionFallbackTitle,
@@ -183,5 +185,65 @@ describe("interaction-title", () => {
     });
     expect(resolveInteractionFallbackTitle(mainWithCwdAndTask, { assistant })).toBe("");
     expect(displayInteractionTitle(mainWithCwdAndTask, "")).toBe("Persona");
+  });
+});
+
+describe("a card from a bot's chat (#50239)", () => {
+  const card = (session_title?: string, over: Partial<Interaction> = {}): Interaction => ({ id: "i", machine_id: "m1", session_id: "s1", kind: "question", session_title, cwd: "/home/me/.orca/bots/bot-4", bot: { id: "b", name: "Helper", home: false }, ...over }) as Interaction;
+  const untitled = { bot: { id: "b", name: "Helper", home: false, untitled: true } };
+  const row = (status: string, over: Partial<Session> = {}) => ({ machine_id: "m1", session_id: "s1", title: "Home", cwd: "/x", status, state: "idle", ...untitled, ...over }) as Session;
+  const named = (status: string, title = "Quarterly plan") => row(status, { title, bot: { id: "b", name: "Helper", home: false } });
+  const shown = (ix: Interaction, sessions: Record<string, Session[]> = {}, more: Partial<InteractionTitleContext> = {}) => displayInteractionTitle(ix, resolveInteractionFallbackTitle(ix, { sessions, ...more }));
+  const words = (key: "untitled_session" | "new_chat" | "earlier_chat") => `Helper · ${t(`lib-format.${key}`)}`;
+
+  it("does not show the app's word for a chat nobody has named, nor its folder", () => {
+    expect(shown(card("Home", untitled))).toBe(words("untitled_session"));
+    expect(displayInteractionTitle(card("Grok Chat", untitled))).toBe(words("untitled_session"));
+    expect(shown(card("Grok Chat", untitled), { m1: [row("idle")] })).toBe(words("new_chat"));
+    expect(shown(card("Home", untitled), { m1: [row("offline")] })).toBe(words("earlier_chat"));
+    expect(shown(card("Home", untitled), { m2: [row("offline", { machine_id: "m2" })] })).toBe(words("untitled_session")); // another computer's
+  });
+
+  it("goes by the chat's own row where that says nobody has named the chat", () => {
+    expect(shown(card("Helper"), { m1: [row("offline")] })).toBe(words("earlier_chat"));
+  });
+
+  it.each(["Home", "Grok Chat", "Quarterly plan"])("keeps a name the hub sends with the card, %s too", (name) => {
+    expect(shown(card(name))).toBe(name);
+    expect(shown(card(name), { m1: [named("idle", "Another name")] })).toBe(name);
+  });
+
+  // #50607: the hub decides for each card whether it may name its chat
+  it.each([undefined, "", " ", "Persona", "Claude Code", "assistant"])("fills a card without a name (%j) in from nothing else the page has", (title) => {
+    const ix = card(title, { task_title: "Quarterly plan task", cwd: "/work/quarterly-plan" });
+    const everything: Partial<InteractionTitleContext> = {
+      directionName: "Quarterly plan direction",
+      sessionSummaries: [named("idle")],
+      assistant: { machine_id: "m1", main: "main", conversations: [{ ...named("idle"), assistant: true }] } as unknown as AssistantInfo,
+      todos: [{ id: "t", title: "Quarterly plan to-do", agents: [{ machine_id: "m1", session_id: "s1" }] } as unknown as Todo],
+    };
+    expect(shown(ix, { m1: [{ ...named("idle"), cwd: "/work/quarterly-plan" }] }, everything)).toBe(words("new_chat"));
+    expect(shown(ix, { m1: [named("offline")] }, everything)).toBe(words("earlier_chat")); // which chat it is comes from the row all the same
+    expect(displayInteractionTitle(ix)).toBe(words("untitled_session"));
+    expect(shown({ ...ix, bot: undefined }, { m1: [named("idle")] }, everything)).toBe(words("new_chat")); // an older hub's card
+    // another computer's session of the same id says nothing about this one
+    expect(shown(ix, { m2: [{ ...named("offline"), machine_id: "m2" }] }, { ...everything, sessionSummaries: [] })).toBe(words("untitled_session"));
+  });
+
+  it("calls a Home Chat without a name by its bot", () => {
+    const home = { bot: { id: "b", name: "Helper", home: true } };
+    expect(shown(card("", home), { m1: [{ ...named("idle"), ...home }] })).toBe("Helper");
+  });
+
+  it("does not bring a name back from the card's earlier version, and takes a new one", () => {
+    const rows = { m1: [named("idle")] };
+    expect([card("Quarterly plan"), card(), card("Release plan"), card("Persona"), card("Quarterly plan", untitled)].map((ix) => shown(ix, rows)))
+      .toEqual(["Quarterly plan", words("new_chat"), "Release plan", words("new_chat"), words("new_chat")]);
+  });
+
+  it("leaves a card of any other session to its session, direction or to-do", () => {
+    const ix = card("Persona", { bot: undefined });
+    expect(shown(ix, { m1: [{ ...named("idle"), bot: undefined }] })).toBe("Quarterly plan");
+    expect(shown(ix, {}, { directionName: "Launch" })).toBe("Launch");
   });
 });

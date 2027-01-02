@@ -15,12 +15,14 @@ import {
   getHealthClaimRecovery,
   getHealthClaimStatus,
   guidanceOf,
+  healthClaimCheckFix,
   healthClaimCheckLabel,
   healthClaimGuidanceLabel,
   healthClaimPhaseLabel,
   isHealthClaimSilentError,
   isOfficialHealthExtension,
   normalizeClaimState,
+  reconnectHealthRecords,
   resumeHealthClaim,
   type HealthClaimView,
   type HealthMigrationBackupEvidence,
@@ -118,7 +120,7 @@ export function HealthClaimSection({
   const [loadPhase, setLoadPhase] = useState<LoadPhase>(eligible ? "loading" : "hidden");
   const [loadError, setLoadError] = useState("");
   const [view, setView] = useState<HealthClaimView | null>(null);
-  const [actionBusy, setActionBusy] = useState<"" | "preflight" | "claim" | "resume" | "abort" | "recovery">("");
+  const [actionBusy, setActionBusy] = useState<"" | "preflight" | "claim" | "resume" | "abort" | "recovery" | "reconnect">("");
   const [actionError, setActionError] = useState("");
   const [actionNotice, setActionNotice] = useState("");
   const [failureRecovery, setFailureRecovery] = useState<{
@@ -151,6 +153,7 @@ export function HealthClaimSection({
         if (signal?.aborted) return;
         setView(next);
         setLoadPhase("ready");
+        return next;
       } catch (error) {
         if (isAbort(error) || signal?.aborted) return;
         if (isHealthClaimSilentError(error)) {
@@ -217,9 +220,10 @@ export function HealthClaimSection({
   if (!view) return null;
 
   const state = normalizeClaimState(view.state);
-  // Keep disabled Health quiet in non-FROZEN states (default zero change), while still surfacing
-  // FROZEN recovery/abort controls so an owner is never stranded if the extension was disabled mid-cutover.
-  if (disabled && state !== "FROZEN") return null;
+  const reconnect = state === "CLAIMED" ? view.reconnect : undefined;
+  const blocker = state === "CLAIMED" ? view.reconnect_blocker : undefined;
+  const needsReconnect = Boolean(reconnect || blocker);
+  if (disabled && state !== "FROZEN" && !needsReconnect) return null;
   const preflight = view.preflight;
   const activeMigrationId = view.run?.migration_id || view.recovery?.migration_id || failureRecovery?.recovery?.migration_id || "";
   const effectiveRecovery = view.recovery ?? failureRecovery?.recovery;
@@ -244,6 +248,10 @@ export function HealthClaimSection({
     setBackup((prev) => ({ ...prev, ...patch }));
     setBackupDirty(true);
   };
+
+  // While the extension is off the section goes away with the last step, so the toast carries the first thing left to know.
+  const toastDone = (text: string, codes?: string[] | null) =>
+    toast(disabled && codes?.length ? `${text} · ${healthClaimGuidanceLabel(codes[0])}` : text, "ok");
 
   const runPreflight = async () => {
     if (offline || actionBusy) return;
@@ -300,6 +308,7 @@ export function HealthClaimSection({
       } else {
         await refreshStatus();
       }
+      if (result.guidance?.length) setFailureRecovery({ guidance: result.guidance });
       toast(t("settings-extensions.health_claim_completed_toast"), "ok");
       onChanged?.();
     } catch (error) {
@@ -329,7 +338,8 @@ export function HealthClaimSection({
       } else {
         await refreshStatus();
       }
-      toast(t("settings-extensions.health_claim_resumed_toast"), "ok");
+      if (result.guidance?.length) setFailureRecovery({ guidance: result.guidance });
+      toastDone(t("settings-extensions.health_claim_resumed_toast"), result.guidance);
       onChanged?.();
     } catch (error) {
       if (!isAbort(error)) {
@@ -354,7 +364,7 @@ export function HealthClaimSection({
       setAbortOpen(false);
       setFailureRecovery({ recovery: res.recovery, guidance: res.guidance });
       setActionNotice(t("settings-extensions.health_claim_aborted_notice"));
-      toast(t("settings-extensions.health_claim_aborted_toast"), "ok");
+      toastDone(t("settings-extensions.health_claim_aborted_toast"), res.guidance);
       await refreshStatus();
       onChanged?.();
     } catch (error) {
@@ -385,23 +395,46 @@ export function HealthClaimSection({
     }
   };
 
-  const summaryText =
-    state === "CLAIMED"
+  const runReconnect = async () => {
+    if (!reconnect || actionBusy || offline) return;
+    setActionBusy("reconnect");
+    setActionError("");
+    setActionNotice("");
+    setFailureRecovery(null);
+    try {
+      await reconnectHealthRecords(detail.id, reconnect, client);
+      await refreshStatus();
+      onChanged?.();
+    } catch (error) {
+      if (!isAbort(error)) {
+        // The restore may have committed before its reply was lost.
+        const latest = await refreshStatus();
+        if (!latest || latest.reconnect) setActionError(errorText(error));
+      }
+    } finally {
+      setActionBusy("");
+    }
+  };
+
+  const summaryText = needsReconnect
+    ? t("settings-extensions.health_reconnect_summary")
+    : state === "CLAIMED"
       ? t("settings-extensions.health_claim_summary_claimed")
       : state === "FROZEN"
         ? t("settings-extensions.health_claim_summary_frozen")
         : t("settings-extensions.health_claim_summary_legacy");
 
-  const badgeNode =
-    state === "CLAIMED" ? (
-      <Pill tone="green">{t("settings-extensions.health_claim_badge_claimed")}</Pill>
-    ) : state === "FROZEN" ? (
-      <Pill tone="orange">{t("settings-extensions.health_claim_badge_frozen")}</Pill>
-    ) : (
-      <Pill>{t("settings-extensions.health_claim_badge_legacy")}</Pill>
-    );
+  const badgeNode = needsReconnect ? (
+    <Pill tone="orange">{t("settings-extensions.health_reconnect_badge")}</Pill>
+  ) : state === "CLAIMED" ? (
+    <Pill tone="green">{t("settings-extensions.health_claim_badge_claimed")}</Pill>
+  ) : state === "FROZEN" ? (
+    <Pill tone="orange">{t("settings-extensions.health_claim_badge_frozen")}</Pill>
+  ) : (
+    <Pill>{t("settings-extensions.health_claim_badge_legacy")}</Pill>
+  );
 
-  const disclosureTone = state === "CLAIMED" ? "positive" : state === "FROZEN" ? "caution" : "default";
+  const disclosureTone = needsReconnect || state === "FROZEN" ? "caution" : state === "CLAIMED" ? "positive" : "default";
   const targetVersion =
     preflight?.target.package_version ||
     view.claim_evidence?.package_version ||
@@ -418,19 +451,34 @@ export function HealthClaimSection({
         summary={summaryText}
         badge={badgeNode}
         tone={disclosureTone}
-        autoOpen={state === "FROZEN"}
+        autoOpen={state === "FROZEN" || needsReconnect}
         testId="health-claim-disclosure"
       >
         <div className="divide-y divide-line" data-health-claim-panel data-health-claim-state={state}>
           {/* Plain-language status explanation */}
           <div className="flex flex-col gap-2 px-4 py-3">
             <p className="text-meta leading-relaxed text-ink">
-              {state === "CLAIMED"
-                ? t("settings-extensions.health_claim_desc_claimed")
-                : state === "FROZEN"
-                  ? t("settings-extensions.health_claim_desc_frozen")
-                  : t("settings-extensions.health_claim_desc_legacy")}
+              {needsReconnect
+                ? blocker || t("settings-extensions.health_reconnect_description")
+                : state === "CLAIMED"
+                  ? t("settings-extensions.health_claim_desc_claimed")
+                  : state === "FROZEN"
+                    ? t("settings-extensions.health_claim_desc_frozen")
+                    : t("settings-extensions.health_claim_desc_legacy")}
             </p>
+            {reconnect && (
+              <Button
+                tone="primary"
+                size="sm"
+                className="touch-hit self-start"
+                busy={actionBusy === "reconnect"}
+                disabled={offline || Boolean(actionBusy)}
+                onClick={() => void runReconnect()}
+                testId="health-reconnect"
+              >
+                {t("settings-extensions.health_reconnect_action")}
+              </Button>
+            )}
             {state === "LEGACY" && (
               <p className="text-submeta leading-relaxed text-ink-3">
                 {t("settings-extensions.health_claim_default_zero_change")}
@@ -582,6 +630,11 @@ export function HealthClaimSection({
                           />
                           <span className={cx("min-w-0 flex-1 break-words", check.passed ? "text-ink-2" : "font-medium text-red")}>
                             {healthClaimCheckLabel(check.id)}
+                            {!check.passed && healthClaimCheckFix(check.id) && (
+                              <span className="block font-normal text-ink-2" data-health-claim-fix={check.id}>
+                                {healthClaimCheckFix(check.id)}
+                              </span>
+                            )}
                           </span>
                         </li>
                       ))}
@@ -780,7 +833,7 @@ export function HealthClaimSection({
           )}
 
           {/* CLAIMED state: clear active ownership summary */}
-          {state === "CLAIMED" && (
+          {state === "CLAIMED" && !needsReconnect && (
             <div className="flex flex-col gap-2 px-4 py-3" data-health-claim-claimed>
               <div className="flex items-start gap-2 rounded-control bg-green-tint px-3 py-2 text-label leading-relaxed text-green">
                 <Icon name="check" size={14} stroke={2.4} className="mt-0.5 shrink-0" />
@@ -791,12 +844,15 @@ export function HealthClaimSection({
             </div>
           )}
 
-          {/* Failure guidance in non-FROZEN states (e.g. failed execute before status transition) */}
-          {state !== "FROZEN" && failureRecovery && guidance.length > 0 && (
+          {/* Guidance in non-FROZEN states: after a failed execute, or beside a finished takeover whose program is not up.
+              A needed reconnect comes first: until it is done, earlier advice does not help. */}
+          {state !== "FROZEN" && !needsReconnect && failureRecovery && guidance.length > 0 && (
             <div className="flex flex-col gap-1.5 px-4 py-3" data-health-claim-guidance>
-              <div className="text-label font-medium text-ink">
-                {t("settings-extensions.health_claim_recovery_heading")}
-              </div>
+              {state !== "CLAIMED" && (
+                <div className="text-label font-medium text-ink">
+                  {t("settings-extensions.health_claim_recovery_heading")}
+                </div>
+              )}
               <ul className="flex flex-col gap-1">
                 {guidance.map((code) => (
                   <li key={code} className="flex items-start gap-2 text-label leading-snug text-ink-2">

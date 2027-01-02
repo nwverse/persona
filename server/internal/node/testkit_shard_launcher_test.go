@@ -4,14 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
+	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/workspace"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // Universal launcher helpers for every node compile shard. Mechanically split from the former
@@ -20,46 +29,22 @@ import (
 // probedLaunchers answers the launcher probe for these names (agent by name) for the test's length.
 func probedLaunchers(t *testing.T, agents map[string]string) {
 	t.Helper()
-	probeCache.Lock()
 	for name, agent := range agents {
-		probeCache.at[name], probeCache.got[name] = time.Now(), proto.LauncherDetail{Agent: agent}
+		mprobe.DefaultLauncherCache.ForTestSet(name, time.Now(), &proto.LauncherDetail{Agent: agent})
 	}
-	probeCache.Unlock()
 	t.Cleanup(func() {
-		probeCache.Lock()
 		for name := range agents {
-			delete(probeCache.at, name)
-			delete(probeCache.got, name)
+			mprobe.DefaultLauncherCache.ForTestSet(name, time.Time{}, nil)
 		}
-		probeCache.Unlock()
 	})
-}
-
-func checkRun(t *testing.T, n *Node, params map[string]any) proto.LauncherCheck {
-	t.Helper()
-	res, err := nodeCall(t, n, "launchers.check", params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var check proto.LauncherCheck
-	if err := json.Unmarshal(res, &check); err != nil {
-		t.Fatalf("%s: %v", res, err)
-	}
-	return check
 }
 
 // withLauncherSettings is the launcher list's --settings for the test, put back after it.
 func withLauncherSettings(t *testing.T, settings map[string]string) {
 	t.Helper()
-	launcherCache.Lock()
-	old, oldAt := launcherCache.settings, launcherCache.at
-	launcherCache.settings, launcherCache.at = settings, time.Now()
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.at = old, oldAt
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoverySettings(settings)
+	tkSetDiscoveryLoaded(true)
 }
 
 func byName(list []proto.Launcher) map[string]proto.Launcher {
@@ -75,25 +60,7 @@ func byName(list []proto.Launcher) map[string]proto.Launcher {
 // runner's leaks into the output, nor what is installed on this machine.
 func asNode(t *testing.T, defs, script string) string {
 	t.Helper()
-	return asNodeIn(t, t.TempDir(), defs, script)
-}
-
-// withoutInstalledWorkAgents drops pi, cursor and agy. The launcher script lists them whenever the program is
-// installed, and this machine may have one; the assertions here are about the rc file, not those programs.
-func withoutInstalledWorkAgents(list []proto.Launcher) []proto.Launcher {
-	out := make([]proto.Launcher, 0, len(list))
-	for _, l := range list {
-		if l.Name == "pi" || l.Name == "cursor" || l.Name == "agy" || l.Name == agyRemoteCLILauncher {
-			continue
-		}
-		out = append(out, l)
-	}
-	return out
-}
-
-// asNodeIn is asNode with dir as the HOME, for a test that puts something in it first.
-func asNodeIn(t *testing.T, dir, defs, script string) string {
-	t.Helper()
+	dir := t.TempDir()
 	zsh, err := exec.LookPath("zsh")
 	if err != nil {
 		t.Skip("no zsh")
@@ -111,42 +78,29 @@ func asNodeIn(t *testing.T, dir, defs, script string) string {
 	return string(out)
 }
 
-// listFrom is the node's launcher list for a ~/.zshrc made of defs.
-func listFrom(t *testing.T, defs string) []proto.Launcher {
+// The production constructor seeds the tool path before launching a process.
+// Fixtures that install a private CLI supply the same path to the launcher.
+func installTestToolPath(t *testing.T, path string) {
 	t.Helper()
-	list, _, _, _ := mergeLaunchers(asNode(t, defs, launcherScript))
-	return withoutInstalledWorkAgents(list)
+	t.Setenv("PATH", path)
+	previous := workspace.NodePath
+	workspace.NodePath = &workspace.ToolPath{}
+	workspace.NodePath.Reset(path)
+	t.Cleanup(func() { workspace.NodePath = previous })
 }
 
 func saveAndRestoreNodeLauncherState(t *testing.T) {
 	t.Helper()
 	origPath := os.Getenv("PATH")
-	resetExtraPath(origPath)
+	workspace.NodePath.Reset(origPath)
 
-	launcherCache.Lock()
-	oldAt, oldList, oldGen, oldInv, oldGate := launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate
-	oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
-	oldFailed, oldRC, oldRCAt, oldRCChecked := launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked
-	launcherCache.Unlock()
-	lastPathScan.Lock()
-	oldScan := lastPathScan.got
-	lastPathScan.Unlock()
-	oldScanFn := scanLaunchersFunc
-
+	useTestDiscovery(t)
+	oldShell := localShell
+	localShell = launchers.NewShell(launcherShellOutput, launchers.ProbeTimeout)
 	t.Cleanup(func() {
-		scanLaunchersFunc = oldScanFn
+		localShell = oldShell
 		_ = os.Setenv("PATH", origPath)
-		extraPath.mu.Lock()
-		extraPath.base, extraPath.dirs = nil, nil
-		extraPath.mu.Unlock()
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate = oldAt, oldList, oldGen, oldInv, oldGate
-		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath
-		launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked = oldFailed, oldRC, oldRCAt, oldRCChecked
-		launcherCache.Unlock()
-		lastPathScan.Lock()
-		lastPathScan.got = oldScan
-		lastPathScan.Unlock()
+		workspace.NodePath = &workspace.ToolPath{}
 	})
 }
 
@@ -154,9 +108,8 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 func emptyLauncherCache(t *testing.T) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
+	tkSetDiscoveryLoaded(false)
+	tkSetDiscoveryList(nil)
 }
 
 func confirmedMissingFlag(err error) bool {
@@ -173,18 +126,13 @@ func confirmedMissingFlag(err error) bool {
 // knownProbes keeps a start from running a login shell to look at launchers it does not know (codexFunctionLauncher).
 func knownProbes(t *testing.T, names ...string) {
 	t.Helper()
-	probeCache.Lock()
 	for _, name := range names {
-		probeCache.at[name], probeCache.got[name] = time.Now(), proto.LauncherDetail{Agent: "claude"}
+		mprobe.DefaultLauncherCache.ForTestSet(name, time.Now(), &proto.LauncherDetail{Agent: "claude"})
 	}
-	probeCache.Unlock()
 	t.Cleanup(func() {
-		probeCache.Lock()
 		for _, name := range names {
-			delete(probeCache.at, name)
-			delete(probeCache.got, name)
+			mprobe.DefaultLauncherCache.ForTestSet(name, time.Time{}, nil)
 		}
-		probeCache.Unlock()
 	})
 }
 
@@ -195,4 +143,178 @@ func withLoginShellConfigDir(t *testing.T, dir string, ok bool) {
 	old := loginShellConfigDir
 	loginShellConfigDir = func(context.Context) (string, bool) { return dir, ok }
 	t.Cleanup(func() { loginShellConfigDir = old })
+}
+
+func writeScript(t *testing.T, path, body string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeexe.WriteMode(t, path, body, mode)
+}
+
+// withScripts is the launcher list's wrapper scripts for the test, put back after it.
+func withScripts(t *testing.T, scripts map[string]string) {
+	t.Helper()
+	useTestDiscovery(t)
+	tkSetDiscoveryScripts(scripts)
+	tkSetDiscoveryLoaded(true)
+}
+
+// setManagedEntries replaces the managed catalog from a map keyed by launcher name.
+func setManagedEntries(n *Node, e map[string]proto.ManagedLauncher) {
+	list := make([]proto.ManagedLauncher, 0, len(e))
+	for _, v := range e {
+		list = append(list, v)
+	}
+	n.setManaged(list)
+}
+
+// hideMachineAgents isolates system, NVM and fnm directories so only the fixture CLIs are found.
+func hideMachineAgents(t *testing.T) {
+	t.Helper()
+	t.Setenv("NVM_DIR", "")
+	t.Setenv("FNM_DIR", "")
+	t.Setenv("XDG_DATA_HOME", "")
+	oldPrograms := agentPrograms
+	systemDirs, distroDir := agentSystemDirs, distroNodeDir
+	agentSystemDirs, distroNodeDir = []string{t.TempDir()}, t.TempDir()
+	agentPrograms = launchers.NewPrograms(agentSystemDirs, distroNodeDir)
+	t.Cleanup(func() { agentPrograms = oldPrograms; agentSystemDirs, distroNodeDir = systemDirs, distroDir })
+}
+
+// switchNode is a node with Claude session sidA in herdr pane w1:p1 with status (Persona started it on plain claude in
+// ~/proj, its transcript in ~/.claude: finishedTurn when transcript is nil), the managed launchers work (a gateway
+// running Claude Code on its own model), bare (one that names no model), cx (Codex) and elsewhere (another Claude
+// profile), no shell launchers, a login shell with no $CLAUDE_CONFIG_DIR and an empty input box on the pane. persisted
+// collects what the record writes through.
+func switchNode(t *testing.T, status string, transcript func(cwd string) []string) (n *Node, f *fakeHerdr, home, cwd string, persisted func() []recordtest.Row) {
+	t.Helper()
+	n, f, home = herdrNode(t)
+	withLoginShellConfigDir(t, "", true)
+	withShellLaunchers(t)
+	cwd = mkdir(t, filepath.Join(home, "proj"))
+	if transcript == nil {
+		transcript = finishedTurn
+	}
+	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), transcript(cwd)...)
+	persisted = recordtest.Saves(n.state, sidA)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
+	knownProbes(t, "work", "bare", "elsewhere")
+	n.setManaged([]proto.ManagedLauncher{
+		{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"},
+		{Name: "bare", BaseURL: "https://bare.example.com"},
+		{Name: "cx", Agent: "codex", BaseURL: "https://codex.example.com"},
+		{Name: "elsewhere", BaseURL: "https://gateway.example.com", Model: "glm-5", Env: "CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude-work")},
+	})
+	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, status, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
+	f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{
+		map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}}}})
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
+	listSessions(t, n)
+	// Persona started it: the refresh gives herdr its resume command in the background, once (backfillResume).
+	waitCalls(t, f, "pane.report_agent_session", 1)
+	f.reset()
+	return n, f, home, cwd, persisted
+}
+
+// pick is POST …/modes with params for sidA.
+func pick(t *testing.T, n *Node, params map[string]any) error {
+	t.Helper()
+	p := map[string]any{"session_id": sidA}
+	for k, v := range params {
+		p[k] = v
+	}
+	_, err := request(t, n, "session.modes", p)
+	return err
+}
+
+// tell is the user's message from the chat (apply_switch) to sidA; others false is any other sender's.
+func tell(t *testing.T, n *Node, text string, user bool) error {
+	t.Helper()
+	p := map[string]any{"session_id": sidA, "text": text}
+	if user {
+		p["apply_switch"] = true
+	}
+	_, err := request(t, n, "session.send", p)
+	return err
+}
+
+// tellNow is the assistant's message to sidA with switch_now (apply_switch left out: switch_now implies it).
+func tellNow(t *testing.T, n *Node, id, text string) error {
+	t.Helper()
+	_, err := request(t, n, "session.send", map[string]any{"session_id": id, "text": text, "switch_now": true})
+	return err
+}
+
+func excludesOf(s map[string]any) []string {
+	var out []string
+	list, _ := s["claudeMdExcludes"].([]any)
+	for _, v := range list {
+		f, _ := v.(string)
+		out = append(out, f)
+	}
+	return out
+}
+
+// homeSpellings is home as written and, when it differs, as its symlinks resolve (t.TempDir is below one on macOS).
+func homeSpellings(t *testing.T, home string) []string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if real != home {
+		return []string{home, real}
+	}
+	return []string{home}
+}
+
+func (h *fakeHub) ackCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.acks)
+}
+
+func readSettings(t *testing.T, path string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v map[string]any
+	if err := json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func scopedTestNode(t *testing.T) *Node {
+	t.Helper()
+	n, home := testNode(t)
+	n.dir = filepath.Join(home, "work-node")
+	n.logger = log.New(io.Discard, "", 0)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	scope := filepath.Join(n.dir, "assistant-m-work")
+	claude, codex := filepath.Join(n.dir, "claude"), filepath.Join(n.dir, "codex")
+	for _, p := range []string{scope, claude, codex} {
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PERSONA_HOME", n.dir)
+	t.Setenv("PERSONA_NODE_SESSION_DIR", scope)
+	t.Setenv("CLAUDE_CONFIG_DIR", claude)
+	t.Setenv("CODEX_HOME", codex)
+	var err error
+	n.sessionScope, err = readNodeSessionScope(home, n.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.claudeDirs = newTestClaudeDirs(n)
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
+	setFatalClaudeScan(n, t)
+	setProcesses(n, func() []codexdiscovery.Process { t.Fatal("scoped node scanned the user's Codex processes"); return nil })
+	return n
 }

@@ -311,8 +311,28 @@ describe("connector links", () => {
       "https://x:1",
     ])
       expect(validHostPort(bad), bad).toBe(false);
-    for (const ok of ["socks5://192.0.2.5:1080", "socks5h://proxy.example.com:1080", "SOCKS5://u:p@[2001:db8::5]:1080"]) expect(validProxy(ok), ok).toBe(true);
-    for (const bad of ["http://192.0.2.5:3128", "socks5://192.0.2.5", "192.0.2.5:1080", "socks5://", "socks5://[workstation]:1080"]) expect(validProxy(bad), bad).toBe(false);
+    for (const ok of [
+      "socks5://192.0.2.5:1080",
+      "socks5h://proxy.example.com:1080",
+      "SOCKS5://u:p@[2001:db8::5]:1080",
+      "http://192.0.2.5:3128",
+      "HTTP://u:p@proxy.example.com:3128",
+      "http://[2001:db8::5]:3128/",
+    ])
+      expect(validProxy(ok), ok).toBe(true);
+    for (const bad of [
+      "https://192.0.2.5:3128",
+      "http://192.0.2.5",
+      "http://192.0.2.5:3128/path",
+      "http://192.0.2.5:3128?q=1",
+      "http://192.0.2.5:3128#frag",
+      "http://",
+      "socks5://192.0.2.5",
+      "192.0.2.5:1080",
+      "socks5://",
+      "socks5://[workstation]:1080",
+    ])
+      expect(validProxy(bad), bad).toBe(false);
   });
   it("builds the Linux one-liner, quoted for the shell", () => {
     expect(shellQuote("it's")).toBe("'it'\\''s'");

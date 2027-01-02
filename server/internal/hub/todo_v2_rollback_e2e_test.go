@@ -69,7 +69,7 @@ func TestTasksGAUpgradeOverHTTP(t *testing.T) {
 		srv := httptest.NewServer(h.routes())
 		t.Cleanup(srv.Close)
 		node := connectTaskNode(t, h, "box")
-		h.byID["box"].setSessions(append([]proto.Session{
+		h.reg().MachineByID("box").setSessions(append([]proto.Session{
 			{SessionID: owner, Title: "Owner", Cwd: "/work/app"},
 			{SessionID: planner, Title: "Release planning", Cwd: "/work/app"},
 		}, workers...))
@@ -113,14 +113,14 @@ func TestTasksGAUpgradeOverHTTP(t *testing.T) {
 		}
 	}
 	type todoReply struct {
-		Todo assistant.Todo `json:"todo"`
+		Todo Todo `json:"todo"`
 		assistantwire.TodoWriteDelta
 	}
 	type listReply struct {
 		assistantwire.TodoReadMetadata
 		assistantwire.TodoBoardRead
 		Todos []struct {
-			assistant.Todo
+			Todo
 			ActiveBlockers []assistantwire.TodoActiveBlocker `json:"active_blockers"`
 		} `json:"todos"`
 	}
@@ -130,7 +130,7 @@ func TestTasksGAUpgradeOverHTTP(t *testing.T) {
 		do("GET", "/todos", "", http.StatusOK, &reply)
 		return reply
 	}
-	create := func(body string) assistant.Todo {
+	create := func(body string) Todo {
 		t.Helper()
 		var reply todoReply
 		do("POST", "/todos", body, http.StatusOK, &reply)

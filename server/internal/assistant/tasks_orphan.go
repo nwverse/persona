@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -63,8 +65,8 @@ func agentGone(a orphanAgent, now time.Time) string {
 	return taskapp.EvaluateAgentGone(a.reachable, a.listed, a.connected, orphanReconnectWait, a.c, orphanSessionClosed(a.c), archiveread.WakePending(a.c), now)
 }
 
-func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (orphans.Observation, bool) {
-	if t.DoneAt != nil || len(agents) == 0 || orphanWaitsOnDecision(t) {
+func taskOrphan(t todobook.Todo, agents []orphanAgent, now time.Time) (orphans.Observation, bool) {
+	if t.DoneAt != nil || len(agents) == 0 || todobook.OrphanWaitsOnDecision(t) {
 		return orphans.Observation{}, false
 	}
 	reason, key, machine, session, detail, since, ok := taskapp.EvaluateTaskOrphan(len(agents), func(i int) (string, string, bool, proto.Session, string) {
@@ -79,7 +81,7 @@ func taskOrphan(t Todo, agents []orphanAgent, now time.Time) (orphans.Observatio
 
 // orphanAgents are open to-do t's active agents as their computers show them now; known is false when a computer that
 // is connected could not be asked, its snapshot is incomplete, or an unlisted session is not confirmed absent.
-func (s *Service) orphanAgents(ctx context.Context, t Todo, now time.Time, reachable map[string]bool, cache *taskapp.OrphanSessionCache) (agents []orphanAgent, known bool) {
+func (s *Service) orphanAgents(ctx context.Context, t todobook.Todo, now time.Time, reachable map[string]bool, cache *taskapp.OrphanSessionCache) (agents []orphanAgent, known bool) {
 	fetch := func(machine string) ([]proto.Session, bool, error) {
 		got, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
 		if err != nil {
@@ -126,32 +128,6 @@ type workerCompletion struct {
 	incomplete bool
 }
 
-func completedWorkerSets(todos map[string]*Todo) map[string]workerCompletion {
-	groups := map[string]workerCompletion{}
-	for _, t := range todos {
-		parent := t.PartOf
-		if parent == "" {
-			for _, a := range t.Agents {
-				if a.Source == sourceWorker && a.Via != "" {
-					parent = a.Via
-					break
-				}
-			}
-		}
-		if parent == "" || todos[parent] == nil || todos[parent].DoneAt != nil {
-			continue
-		}
-		group := groups[parent]
-		if t.DoneAt == nil || t.StartError != "" || t.Supervision.state(*t) != reviewAccepted {
-			group.incomplete = true
-		} else {
-			group.accepted = append(group.accepted, t.ID+"@"+t.DoneAt.UTC().Format(time.RFC3339Nano))
-		}
-		groups[parent] = group
-	}
-	return groups
-}
-
 func (w workerCompletion) key() string {
 	if w.incomplete || len(w.accepted) == 0 {
 		return ""
@@ -167,15 +143,7 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	if !s.todosLoaded() {
 		return
 	}
-	s.todos.mu.RLock()
-	workers := completedWorkerSets(s.todos.todos)
-	var open []Todo
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (len(t.Agents) > 0 || t.Origin != "") {
-			open = append(open, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	accepted, open := s.book().OrphanInputs()
 
 	queued := map[string]orphans.Observation{}
 	if len(open) > 0 {
@@ -200,7 +168,7 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	for _, t := range open {
 		agents, known := s.orphanAgents(ctx, t, now, reachable, cache)
 		if !known {
-			unknown[t.ID] = !orphanWaitsOnDecision(t)
+			unknown[t.ID] = !todobook.OrphanWaitsOnDecision(t)
 			continue
 		}
 		listed[t.ID] = agents
@@ -209,8 +177,8 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 			!queuedStartWaits(t) && !s.taskStartInFlight(t.ID) {
 			found[t.ID] = q
 		} else if orphaned {
-			if group := workers[t.ID]; !group.incomplete && len(group.accepted) > 0 && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-				return a.active() && a.Source == sourceLeader
+			if group := (workerCompletion{accepted: accepted[t.ID]}); len(group.accepted) > 0 && slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
+				return a.Active() && a.Source == sourceLeader
 			}) {
 				o = o.WithAcceptedWorkers(group.key(), i18n.T(s.botLang(ctx), "assistant-tasks.workers_accepted", i18n.Args{"count": len(group.accepted)}))
 			}
@@ -236,22 +204,10 @@ func (s *Service) orphanWatch(ctx context.Context, now time.Time) {
 	}
 }
 
-// orphanWaitsOnDecision says whether supervised task t waits on purpose, for its review or for the owner, so that
-// nobody is meant to work on it and an agent it no longer has is no orphan. The owner's check is not such a wait for
-// its agents: a worker gone during it is still an orphan, so the supervisor hears of it and can review findings that
-// went stale meanwhile (#15578).
-func orphanWaitsOnDecision(t Todo) bool {
-	switch t.Supervision.state(t) {
-	case reviewPending, reviewNeedsUser, reviewParked, reviewTimedOut, reviewClosing:
-		return true
-	}
-	return false
-}
-
-// queuedStartWaits says whether a start still queued for t waits on purpose: as orphanWaitsOnDecision, and also while
+// queuedStartWaits says whether a start still queued for t waits on purpose: as OrphanWaitsOnDecision, and also while
 // the owner checks the result, when no start is due (#17090).
-func queuedStartWaits(t Todo) bool {
-	return orphanWaitsOnDecision(t) || t.Supervision.state(t) == reviewUserCheck
+func queuedStartWaits(t todobook.Todo) bool {
+	return todobook.OrphanWaitsOnDecision(t) || t.Supervision.StateOf(t) == todobook.ReviewUserCheck
 }
 
 func queuedTaskOrphan(planID string, t PlanTask, now time.Time) (orphans.Observation, bool) {
@@ -266,14 +222,14 @@ func queuedTaskOrphan(planID string, t PlanTask, now time.Time) (orphans.Observa
 }
 
 // orphanSignal is the supervisor's signal for supervised task t while nobody works on it: one per stretch (its key).
-func (s *Service) orphanSignal(t Todo) (superviseSignal, bool) {
+func (s *Service) orphanSignal(t todobook.Todo) (supervisequeue.Signal, bool) {
 	o, ok := s.orphans.Snapshot(t.ID)
 	if !ok || t.Supervision == nil || t.DoneAt != nil {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	if st := t.Supervision.state(t); st == reviewTimedOut || st == reviewClosing {
-		return superviseSignal{}, false
+	if st := t.Supervision.StateOf(t); st == reviewTimedOut || st == reviewClosing {
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigOrphaned, Key: o.Key(), Machine: o.Machine(), Session: o.Session(),
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigOrphaned, Key: o.Key(), Machine: o.Machine(), Session: o.Session(),
 		Detail: o.Detail(), Orphan: o.Reason(), WorkerSet: o.WorkerSet()}, true
 }

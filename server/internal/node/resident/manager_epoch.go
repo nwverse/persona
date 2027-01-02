@@ -136,6 +136,7 @@ var readOnlyManagerEpochMethods = map[string]bool{
 	"sessions.list":                 true,
 	"sessions.history":              true,
 	"sessions.exists":               true,
+	"sessions.bots":                 true,
 	"sessions.search":               true,
 	"session.items":                 true,
 	"session.item":                  true,
@@ -150,6 +151,7 @@ var readOnlyManagerEpochMethods = map[string]bool{
 	"node.doctor":                   true,
 	"machine.diagnose":              true,
 	"machine.storage.usage":         true,
+	"machine.work_dir.get":          true,
 	"fs.list":                       true,
 	"fs.read":                       true,
 	"fs.stat":                       true,
@@ -162,6 +164,7 @@ var readOnlyManagerEpochMethods = map[string]bool{
 	"agentbot.items":                true,
 	"agentbot.describe":             true,
 	"agentbot.history":              true,
+	"agentbot.chats":                true,
 	"clipboard.get":                 true,
 	"preview.servers":               true,
 	"assistant.segment.check":       true,
@@ -201,6 +204,7 @@ func ApplyManagerFeatures(
 	features []string,
 	once *sync.Once,
 	toolVisibility, netTunnel, routeLeases, listPatch, goalWait, firstTry *atomic.Bool,
+	tunnels ...interface{ SetModelRelaySupported(bool) },
 ) {
 	if len(features) == 0 || once == nil {
 		return
@@ -212,6 +216,12 @@ func ApplyManagerFeatures(
 		listPatch.Store(slices.Contains(features, nodeproto.SessionListPatch))
 		goalWait.Store(slices.Contains(features, assistantwire.NodeGoalWait))
 		firstTry.Store(slices.Contains(features, nodeproto.NotifyFirstTry))
+		modelRelay := slices.Contains(features, nodeproto.ModelRelay)
+		for _, t := range tunnels {
+			if t != nil {
+				t.SetModelRelaySupported(modelRelay)
+			}
+		}
 	})
 }
 

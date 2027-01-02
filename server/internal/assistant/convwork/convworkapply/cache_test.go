@@ -35,7 +35,7 @@ func makeScaleFacts(now time.Time) []fact {
 func sourceOfFacts(facts []fact) convworkapply.TodoSource {
 	return func(yield convworkapply.TodoYield) {
 		for _, f := range facts {
-			yield(f.supervisor, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held, f.heldUntil)
+			yield(f.supervisor, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.hasWork, f.held, f.heldUntil)
 		}
 	}
 }
@@ -200,7 +200,7 @@ func TestHeldSLADeadlineAndInvalidateRecompute(t *testing.T) {
 	withSource := func(fn func(uint64, convworkapply.TodoSource)) {
 		scans++
 		fn(5, func(yield convworkapply.TodoYield) {
-			yield("", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", held, heldUntil)
+			yield("", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", false, held, heldUntil)
 		})
 	}
 
@@ -362,7 +362,7 @@ func TestCacheInvalidateDuringAComputeNeitherBlocksNorKeepsIt(t *testing.T) {
 			if first {
 				cache.Invalidate() // under the compute's lock: must not wait for it
 			}
-			yield("", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", false, time.Time{})
+			yield("", "conv", nil, "", nil, "", nil, assistantwire.TaskPhaseWaiting, "needs_user", false, false, time.Time{})
 		})
 	}
 	if got := cache.TodoWorkCached(now, 1, withSource)["conv"].NeedsYou; got != 1 || reads != 2 {

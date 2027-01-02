@@ -121,7 +121,7 @@ func TestEditQueueUsesFreshMetaAndReconcilesSettle(t *testing.T) {
 	// Populate the meta cache so n.meta stays stale within metaMinInterval.
 	cached := func() []string {
 		st, _ := os.Stat(p)
-		return n.meta(p, st).queue
+		return n.metadata().Read(p, st).Tail().Queue
 	}
 	if q := cached(); !slices.Equal(q, []string{"first"}) {
 		t.Fatalf("warm queue = %v, want [first]", q)
@@ -158,7 +158,7 @@ func TestSendQueuedNowClaudeInvalidatesMetaAndWatchesSettle(t *testing.T) {
 	h := &queueHost{bareHost: bareHost{kind: host.Orca}, queued: testkit.ClaudeQueuedScreen}
 	n, _ := testNode(t)
 	n.hosts = host.NewRegistry(h)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	seedLiveAgents(n, map[string]host.Agent{sidA: {Agent: "claude", PaneID: "orca:t1:l1", AgentStatus: proto.StatusWorking}})
 	ctx, cancel := context.WithCancel(context.Background())
 	n.firstPromptParent = ctx
@@ -170,12 +170,12 @@ func TestSendQueuedNowClaudeInvalidatesMetaAndWatchesSettle(t *testing.T) {
 
 	p := filepath.Join(t.TempDir(), sidA+".jsonl")
 	writeLines(t, p, []string{`{"type":"queue-operation","operation":"enqueue","content":"Also run the linter at the end."}`})
-	n.paths[sidA] = p
+	n.localTranscripts.Paths().SetNow(sidA, p)
 	st, err := os.Stat(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := n.meta(p, st).queue; !slices.Equal(q, []string{"Also run the linter at the end."}) {
+	if q := n.metadata().Read(p, st).Tail().Queue; !slices.Equal(q, []string{"Also run the linter at the end."}) {
 		t.Fatalf("warm queue = %v", q)
 	}
 
@@ -201,7 +201,7 @@ func TestSessionInterruptInvalidatesMetaAndWatchesSettle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := n.meta(p, st).queue; !slices.Equal(q, []string{"queued item"}) {
+	if q := n.metadata().Read(p, st).Tail().Queue; !slices.Equal(q, []string{"queued item"}) {
 		t.Fatalf("warm queue = %v", q)
 	}
 

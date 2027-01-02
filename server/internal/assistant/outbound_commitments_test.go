@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -147,12 +150,12 @@ func TestOutboundPromiseEscalationAndExactTopicFulfillment(t *testing.T) {
 	if !signalled {
 		t.Fatal("expired promise did not signal its supervisor with the original source and wording")
 	}
-	if task := todoNow(s, e.Reply.TodoID); task.Supervision.State == reviewNeedsUser {
+	if task := todoNow(s, e.Reply.TodoID); task.Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatal("first expiry skipped supervisor handling and asked the owner immediately")
 	}
 	s.superviseWatch(ctx, e.DueAt.Add(24*time.Hour))
 	task := todoNow(s, e.Reply.TodoID)
-	if task.Supervision.State != reviewNeedsUser || len(task.Supervision.Reviews) == 0 {
+	if task.Supervision.State != todobook.ReviewNeedsUser || len(task.Supervision.Reviews) == 0 {
 		t.Fatalf("second expiry did not enter Needs you: %+v", task.Supervision)
 	}
 	review := task.Supervision.Reviews[len(task.Supervision.Reviews)-1]
@@ -185,14 +188,14 @@ func TestOutboundPromiseEscalationAndExactTopicFulfillment(t *testing.T) {
 		t.Fatal("confirmed update in the same topic did not fulfill the promise")
 	}
 	s.superviseWatch(ctx, e.DueAt.Add(25*time.Hour))
-	if task := todoNow(s, e.Reply.TodoID); task.Supervision.State == reviewNeedsUser {
+	if task := todoNow(s, e.Reply.TodoID); task.Supervision.State == todobook.ReviewNeedsUser {
 		t.Fatal("fulfilled promise left its owner request active")
 	}
 	if task := todoNow(s, e.Reply.TodoID); !strings.Contains(task.Notes, e.FulfilledAt.Format(time.RFC3339)) &&
 		!strings.Contains(task.Notes, "outward-fulfilled") {
 		t.Fatal("fulfilled promise did not update the readable task record")
 	}
-	if _, holds := s.digestEntry(ctx, superviseSignal{Todo: e.Reply.TodoID, Kind: sigReport, Report: upReportBlocked,
+	if _, holds := s.digestEntry(ctx, supervisequeue.Signal{Todo: e.Reply.TodoID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 		Key: "promise:" + e.Reply.ID}, ""); holds {
 		t.Fatal("fulfilled promise left an obsolete supervisor signal deliverable")
 	}
@@ -211,7 +214,7 @@ func TestOutboundPromiseSurvivesManagerReconstruction(t *testing.T) {
 	mustDo(t, restarted.ensureTodosLoaded(ctx))
 	restarted.superviseWatch(ctx, before[0].DueAt.Add(24*time.Hour))
 	task := todoNow(restarted, before[0].Reply.TodoID)
-	if task.Supervision.State != reviewNeedsUser || !strings.Contains(task.Notes, before[0].Reply.Text) {
+	if task.Supervision.State != todobook.ReviewNeedsUser || !strings.Contains(task.Notes, before[0].Reply.Text) {
 		t.Fatalf("restart lost the obligation or its escalation: %+v", task)
 	}
 	update.ID = "after-reconstruction"
@@ -238,9 +241,9 @@ func testOutwardInboxSend(t *testing.T, mode string) {
 	it := openItem(t, h)
 	task, err := h.Service.createTodo(ctx, "Example linked task", "", "conv1", "")
 	mustDo(t, err)
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[task.ID].Thread = &TodoThread{Channel: channel.Feishu, ChatID: "oc_work", ThreadID: "omt_work"}
-	h.Service.todos.mu.Unlock()
+	bookEditFull(h.Service, task.ID, func(t *todobook.Todo) {
+		t.Thread = &db.TodoThread{Channel: channel.Feishu, ChatID: "oc_work", ThreadID: "omt_work"}
+	})
 	h.Service.inbox.Hold()
 	it.Connector.URL = "https://github.com/example/project/issues/17"
 	it.Agent = &record.InboxAgent{TodoID: task.ID}
@@ -275,10 +278,10 @@ func TestOutboundPromiseOriginalSourceIsNotTheWorkTopic(t *testing.T) {
 	s, f, run, _ := outwardBot(t, st)
 	task, err := s.createTodo(ctx, "Example linked task", "", "conv1", "")
 	mustDo(t, err)
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Thread = &TodoThread{Channel: channel.Feishu, ChatID: "oc_work", ThreadID: "omt_work"}
-	s.todos.mu.Unlock()
-	var src TodoSource
+	bookEditFull(s, task.ID, func(t *todobook.Todo) {
+		t.Thread = &db.TodoThread{Channel: channel.Feishu, ChatID: "oc_work", ThreadID: "omt_work"}
+	})
+	var src db.TodoSource
 	mustDo(t, json.Unmarshal([]byte(`{"channel":"feishu","chat_id":"oc_original","thread_id":"omt_original","message_id":"om_original","report_text":"I'll share the results later."}`), &src))
 	f.answerApp(AppFeishu, FeishuText, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	mustDo(t, s.sendSourceReport(ctx, src, task.ID))
@@ -556,7 +559,7 @@ func TestOutboundPromiseLaterRefusalKeepsEarlierUncertainSend(t *testing.T) {
 func TestOutboundPromiseFulfillmentRestoresPriorSupervisionAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	for _, previous := range []struct{ name, state string }{
-		{"ongoing", ""}, {"pending", reviewPending}, {"parked", reviewParked},
+		{"ongoing", ""}, {"pending", todobook.ReviewPending}, {"parked", todobook.ReviewParked},
 	} {
 		t.Run(previous.name, func(t *testing.T) {
 			st := taskRecoveryDatabase(t)
@@ -564,17 +567,17 @@ func TestOutboundPromiseFulfillmentRestoresPriorSupervisionAfterRestart(t *testi
 			sendOutwardBot(t, s, run, "I'll share the results later.")
 			promise := outwardReceipts(t, st)[0]
 			id := promise.Reply.TodoID
-			_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+			_, _, err := s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool {
 				v.State = previous.state
-				if v.State == reviewParked {
-					v.Reviews = append(v.Reviews, TaskReview{Verdict: reviewParked, At: time.Now(), Note: "Waiting for the source."})
+				if v.State == todobook.ReviewParked {
+					v.Reviews = append(v.Reviews, todobook.TaskReview{Verdict: todobook.ReviewParked, At: time.Now(), Note: "Waiting for the source."})
 				}
 				return true
 			})
 			mustDo(t, err)
 			due := promise.DueAt.Add(24 * time.Hour)
 			s.superviseWatch(ctx, due)
-			if got := todoNow(s, id).Supervision.State; got != reviewNeedsUser {
+			if got := todoNow(s, id).Supervision.State; got != todobook.ReviewNeedsUser {
 				t.Fatalf("escalation state = %q", got)
 			}
 			restarted, _, next, _ := outwardBot(t, st)
@@ -586,8 +589,8 @@ func TestOutboundPromiseFulfillmentRestoresPriorSupervisionAfterRestart(t *testi
 			if v.State != previous.state {
 				t.Fatalf("fulfillment changed %q into %q", previous.state, v.State)
 			}
-			if previous.state == reviewParked {
-				if park := v.parking(); park == nil || !park.ParkEndedAt.IsZero() {
+			if previous.state == todobook.ReviewParked {
+				if park := v.Parking(); park == nil || !park.ParkEndedAt.IsZero() {
 					t.Fatalf("fulfillment lost the open parking record: %+v", v.Reviews)
 				}
 			}
@@ -665,7 +668,7 @@ func TestOutboundPromiseInboxFreshDeliveryUsesActualSendTime(t *testing.T) {
 			text := "I'll share the results later."
 			const clientID = "44444444-4444-4444-8444-444444444444"
 			intent := []map[string]any{{
-				"reply":   map[string]any{"id": replySendID(it.ID, text, clientID, nil), "topic": topic, "url": topicURL, "text": text},
+				"reply":   map[string]any{"id": replyflow.ReplySendID(it.ID, text, clientID, nil), "topic": topic, "url": topicURL, "text": text},
 				"promise": true, "prepared_at": time.Now().Add(-3 * time.Hour).UTC(),
 			}}
 			mustDo(t, h.Service.store().PutSetting(ctx, "assistant.outbound_commitments", intent))
@@ -897,9 +900,7 @@ func TestOutboundPromiseReceiptRetryDoesNotReopenCompletedTask(t *testing.T) {
 	mustDo(t, err)
 	mustDo(t, outwardReviewRecord(t, s, task.ID, receipt))
 	got := outwardReceipts(t, st)
-	s.todos.mu.RLock()
-	tasks := len(s.todos.todos)
-	s.todos.mu.RUnlock()
+	tasks := len(s.book().TreeRows())
 	if len(got) != 1 || got[0].Reply.TodoID != task.ID || tasks != 1 || todoNow(s, task.ID).DoneAt == nil {
 		t.Fatalf("receipt retry reopened or replaced the owner's completed task: receipts=%+v tasks=%d", got, tasks)
 	}
@@ -1009,7 +1010,7 @@ func TestOutboundPromiseUntrackedOldProviderReplayCannotFulfillNewerPromise(t *t
 	it := openItem(t, h)
 	const oldText = "The earlier results are available."
 	// The provider remembers a successful update from before tracking started; its first intent is created on retry.
-	sendID := replySendID(it.ID, oldText, "old-untracked-update", nil)
+	sendID := replyflow.ReplySendID(it.ID, oldText, "old-untracked-update", nil)
 	_, err := h.in.sendOnce(sendID, func() error {
 		return c.Reply(ctx, connector.InboxReply{Thread: it.Connector.Thread, Text: oldText})
 	})

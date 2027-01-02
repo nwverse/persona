@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -43,7 +44,7 @@ func TestOrcaAgentWorktreeIsOrcasChild(t *testing.T) {
 		t.Fatal("not on its own branch from the worktree's HEAD")
 	}
 	w.n.mu.Lock()
-	marked := w.n.agentRoots[host.PaneRef{Kind: host.Orca, ID: "tab-new:leaf-new"}.String()]
+	marked := w.n.terminals.Worktree(host.PaneRef{Kind: host.Orca, ID: "tab-new:leaf-new"}.String())
 	w.n.mu.Unlock()
 	if !marked {
 		t.Fatal("the shell Orca opened in the worktree is not Persona's to close")
@@ -163,7 +164,7 @@ func TestOrcaAgentWorktreeRemovedThroughOrca(t *testing.T) {
 	var removed []map[string]any
 	w.o.Handle("worktree.rm", func(p map[string]any) any {
 		removed = append(removed, p)
-		if out, err := gitRun(t.Context(), w.repo, gitOpTimeout, "worktree", "remove", "--", a.Path); err != nil {
+		if out, err := scan.GitRun(t.Context(), w.repo, scan.GitOpTimeout, "worktree", "remove", "--", a.Path); err != nil {
 			return orcarttest.Fail{Code: "git: " + out}
 		}
 		w.orcaListed()

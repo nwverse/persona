@@ -11,12 +11,16 @@ import (
 // They are thin wrappers over the package's internals so the moved tests keep their white-box call sites. The node
 // root enriches Status with the machine-wide peripheral fields before returning it over plugin.node.call.
 
-// Install starts the ego lite install background job on macOS; Linux uses local loopback Chromium CDP.
+// Install starts the ego lite install background job on macOS (winget on Windows); Linux uses local loopback Chromium CDP.
 func Install(ctx context.Context) (proto.Browser, error) {
 	if browserOS == "linux" {
 		return proto.Browser{}, errLinuxCDPLifecycle
 	}
-	if err := egoJob.Start("install", installEgo, nil); err != nil {
+	run := installEgo
+	if browserOS == "windows" {
+		run = installEgoWindows
+	}
+	if err := egoJob.Start("install", run, nil); err != nil {
 		return proto.Browser{}, err
 	}
 	return Status(ctx), nil
@@ -27,13 +31,18 @@ func Open(ctx context.Context) (proto.Browser, error) {
 	if browserOS == "linux" {
 		return proto.Browser{}, errLinuxCDPLifecycle
 	}
-	if err := egoJob.Start("open", openEgo, nil); err != nil {
+	run := openEgo
+	if browserOS == "windows" {
+		run = openEgoWindows
+	}
+	if err := egoJob.Start("open", run, nil); err != nil {
 		return proto.Browser{}, err
 	}
 	return Status(ctx), nil
 }
 
-// Cancel stops a running install and returns the browser status; Linux uses local loopback Chromium CDP.
+// Cancel stops a running install and returns the browser status; Linux uses local loopback Chromium CDP. On Windows
+// it cancels any running install or open job.
 func Cancel(ctx context.Context) proto.Browser {
 	if browserOS == "linux" {
 		b := cdpStatus(ctx)
@@ -42,7 +51,11 @@ func Cancel(ctx context.Context) proto.Browser {
 		}
 		return b
 	}
-	egoJob.CancelInstall()
+	if browserOS == "windows" {
+		egoJob.Cancel()
+	} else {
+		egoJob.CancelInstall()
+	}
 	return Status(ctx)
 }
 

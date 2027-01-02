@@ -23,6 +23,7 @@ import type { Session } from "../lib/types";
 import { Icon } from "../ui/icons";
 import { SESSION_LIST_STYLE } from "../ui/list-metrics";
 import { Sidebar, SidebarRail } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 class FakeSocket {
@@ -92,8 +93,10 @@ const foldAll = async (titles: string[], folded: boolean) => {
 };
 
 beforeAll(loadPages); // the paged list is a chunk of its own (views/agents/paged-list.ts)
+beforeAll(loadSidebarParts, 60_000);
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   reset();
   FakeSocket.all = [];
@@ -210,7 +213,7 @@ describe("the headings' icon buttons on a touch screen (#11511)", () => {
     });
     const refBox = document.createElement("div");
     const refRoot = createRoot(refBox);
-    act(() => refRoot.render(<><Icon name="plus" size={12} stroke={2} /><Icon name="compose" size={15} stroke={1.8} /><Icon name="plus" size={15} stroke={1.8} /></>));
+    act(() => refRoot.render(<><Icon name="plus" size={12} stroke={2} /><Icon name="compose" size={16} stroke={1.8} /><Icon name="plus" size={16} stroke={1.8} /></>));
     const [expectedPlus, expectedRailCompose, expectedRailPlus] = [...refBox.querySelectorAll("svg")].map(svgSignature);
     act(() => refRoot.unmount());
 
@@ -248,7 +251,8 @@ describe("the headings' icon buttons on a touch screen (#11511)", () => {
       root = createRoot(host);
     }
 
-    // The collapsed icon-only SidebarRail has no section titles, so New chat keeps compose and New agent keeps plus.
+    // The collapsed icon-only SidebarRail has no section titles, so New chat keeps compose and New agent keeps plus,
+    // both at the rail's one icon size (16 px, #51485).
     act(() => root.render(<SidebarRail route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
     await flush();
     const railNewChat = host.querySelector<HTMLAnchorElement>(`a[aria-label="${t("sidebar.new_chat")}"]`)!;

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/threadguard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -19,8 +20,8 @@ type threadPoster struct {
 	asked func()
 }
 
-func (s *Service) threadOf(id string) *TodoThread {
-	if t, ok := s.todos.resident(id); ok && t.Thread != nil {
+func (s *Service) threadOf(id string) *db.TodoThread {
+	if t, ok := s.book().Resident(id); ok && t.Thread != nil {
 		th := *t.Thread
 		return &th
 	}
@@ -37,8 +38,8 @@ func (s *Service) insertDecision(ctx context.Context, st todoStore, row db.TodoD
 }
 
 func (s *Service) decisionInserted(ctx context.Context, row db.TodoDecisionRow) {
-	s.bridgeTodoDecision(ctx, bridgeEventTodoDecisionCreated, row)
-	s.todoDecisionEvent(row)
+	s.dbridge.Decision(ctx, decisionbridge.Created, row)
+	s.tevents.Decision(row)
 	if row.Source == db.DecisionManual {
 		s.askTodoDecided(context.WithoutCancel(ctx), row)
 	}
@@ -82,7 +83,7 @@ func (s *Service) threadPostBlocked(ctx context.Context, todoID, sourceMachine, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
 		return true
 	}
@@ -110,7 +111,7 @@ func (s *Service) postThreadEventInSpace(ctx context.Context, todoID, sourceMach
 }
 
 func (s *Service) threadAgentDone(machine string, sess proto.Session) {
-	if id := s.activeTodoOf(machine, sess.SessionID); id != "" {
+	if id := s.ActiveTodoOf(machine, sess.SessionID); id != "" {
 		s.postThreadEventInSpace(nil, id, machine, sess.SessionID, runSpace(sess), larkhost.ThreadEvent{Kind: larkhost.ThreadAgentFinished, Agent: threadName(agentLabel(sess))})
 	}
 }
@@ -119,7 +120,7 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 	if f := s.tposts.asked; f != nil {
 		defer f()
 	}
-	id := s.activeTodoOf(ix.MachineID, ix.SessionID)
+	id := s.ActiveTodoOf(ix.MachineID, ix.SessionID)
 	th := s.threadOf(id)
 	if th == nil {
 		return
@@ -131,7 +132,7 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 	}
 	private, topic := s.interactionRuns(ix)
 	if topic != nil {
-		if ext := s.runExts(topic, "chat", "thread"); ext["chat"] == th.ChatID && ext["thread"] == th.ThreadID {
+		if ext := s.channels().Exts(topic, "chat", "thread"); ext["chat"] == th.ChatID && ext["thread"] == th.ThreadID {
 			return
 		}
 	}
@@ -140,8 +141,8 @@ func (s *Service) threadAgentAsks(ix proto.Interaction) {
 
 func threadName(s string) string { return threadguard.AgentName(s) }
 
-func (s *Service) activeTodoOf(machine, session string) string {
-	id, _ := s.todos.activeTodoForSession(machine, session)
+func (s *Service) ActiveTodoOf(machine, session string) string {
+	id, _ := s.book().ActiveTodoForSession(machine, session)
 	return id
 }
 

@@ -1,6 +1,7 @@
 package coalesce
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -89,6 +90,25 @@ func (c PRClass) Immediate() bool {
 // one must always pass, while the cross-channel duplicate rule still removes the same event's echo.
 func (c PRClass) Churnable() bool {
 	return c == PRClassStatus || c == PRClassCI
+}
+
+// ClassifyPREvent maps a routed PR event kind and review state to its urgency class.
+func ClassifyPREvent(kind, reviewState string) PRClass {
+	switch kind {
+	case "pr_merged", "pr_closed":
+		return PRClassTerminal
+	case "pr_conflict":
+		return PRClassConflict
+	case "pr_review":
+		if strings.EqualFold(reviewState, "CHANGES_REQUESTED") {
+			return PRClassReview
+		}
+		return PRClassFeedback
+	case "ci_failure":
+		return PRClassCI
+	default:
+		return PRClassFeedback
+	}
 }
 
 // ClassifyInboxPR derives the urgency class from the coarse cached PR facts the Inbox channel can read. It is the

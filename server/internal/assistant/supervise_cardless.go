@@ -2,13 +2,17 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,9 +24,8 @@ import (
 // never synthesizes a question from chat text and cannot tell an owner wait from a late review, so the rendered
 // message names the whole review vocabulary; the supervisor picks the verdict the work actually needs.
 
-// sigCardlessWait: a pending_review task, or an owner wait held below Needs you, has stayed with no card the owner can
+// supervisequeue.SigCardlessWait: a pending_review task, or an owner wait held below Needs you, has stayed with no card the owner can
 // answer past the settle time.
-const sigCardlessWait = "cardless_wait"
 
 const ownerWaitCardlessKeyPrefix = "cardless-wait@"
 
@@ -31,7 +34,7 @@ const ownerWaitCardlessKeyPrefix = "cardless-wait@"
 const cardlessSettle = 10 * time.Minute
 
 // cardlessSince is when the current pending_review round began: the ledger's PendingSince, else its last write.
-func cardlessSince(t Todo) time.Time {
+func cardlessSince(t todobook.Todo) time.Time {
 	v := t.Supervision
 	if v == nil {
 		return time.Time{}
@@ -61,7 +64,7 @@ func cardlessWorkersStopped(agents []proto.Session) bool {
 // pass. taskAgentsIn records a failed read in lists but drops that machine's sessions from the slice, so without this
 // check a transient device/RPC failure would look like every worker having stopped and spend the round's one
 // hand-back (and its CardlessToldAt stamp) on an unknown state. A failed pass simply retries on a later watch tick.
-func cardlessAgentsReachable(t Todo, lists machineSessions) bool {
+func cardlessAgentsReachable(t todobook.Todo, lists machineSessions) bool {
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
@@ -76,7 +79,7 @@ func cardlessAgentsReachable(t Todo, lists machineSessions) bool {
 // cardlessRoundKey is stable across Postgres reloads, which retain microseconds rather than nanoseconds. Legacy
 // reviews have no PendingSince: their UpdatedAt changes when stamped, so retain both the original time and the
 // exact prospective stamp in the pending claim instead of changing the timestamp the UI uses.
-func cardlessRoundKey(t Todo, now time.Time) string {
+func cardlessRoundKey(t todobook.Todo, now time.Time) string {
 	since := cardlessSince(t).UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	if t.Supervision.PendingSince == nil {
 		return "cardless-legacy@" + since + "@" + now.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
@@ -84,7 +87,7 @@ func cardlessRoundKey(t Todo, now time.Time) string {
 	return "cardless@" + since
 }
 
-func ownerWaitCardlessAnchor(w *OwnerWait) time.Time {
+func ownerWaitCardlessAnchor(w *todobook.OwnerWait) time.Time {
 	if w == nil {
 		return time.Time{}
 	}
@@ -94,7 +97,7 @@ func ownerWaitCardlessAnchor(w *OwnerWait) time.Time {
 	return w.At
 }
 
-func ownerWaitCardlessKey(w *OwnerWait) string {
+func ownerWaitCardlessKey(w *todobook.OwnerWait) string {
 	anchor := ownerWaitCardlessAnchor(w)
 	if anchor.IsZero() {
 		return ""
@@ -102,44 +105,44 @@ func ownerWaitCardlessKey(w *OwnerWait) string {
 	return ownerWaitCardlessKeyPrefix + anchor.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 }
 
-func ownerWaitCardlessClaim(g superviseSignal) bool {
+func ownerWaitCardlessClaim(g supervisequeue.Signal) bool {
 	return strings.HasPrefix(g.Key, ownerWaitCardlessKeyPrefix)
 }
 
 // cardlessSignal builds the signal for whichever card-less shape the task is in now. The pending-review path keeps its
 // original round identity; an owner wait gets its own identity from the work stretch that stopped for the owner.
-func cardlessSignal(t Todo, now time.Time) (superviseSignal, bool) {
+func cardlessSignal(t todobook.Todo, now time.Time) (supervisequeue.Signal, bool) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	if v.state(t) == reviewPending {
+	if v.StateOf(t) == todobook.ReviewPending {
 		if v.CardlessToldAt != nil {
-			return superviseSignal{}, false
+			return supervisequeue.Signal{}, false
 		}
 		since := cardlessSince(t)
 		if since.IsZero() || now.Sub(since) < cardlessSettle {
-			return superviseSignal{}, false
+			return supervisequeue.Signal{}, false
 		}
-		return superviseSignal{
-			Todo: t.ID, Kind: sigCardlessWait, Key: cardlessRoundKey(t, now),
+		return supervisequeue.Signal{
+			Todo: t.ID, Kind: supervisequeue.SigCardlessWait, Key: cardlessRoundKey(t, now),
 			Minutes: int(now.Sub(since).Minutes()),
 		}, true
 	}
 	w := v.Waits
 	if w == nil || w.CardlessToldAt != nil || w.At.IsZero() || now.Sub(w.At) < cardlessSettle {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	if st := v.state(t); st != "" && st != reviewRework {
-		return superviseSignal{}, false
+	if st := v.StateOf(t); st != "" && st != todobook.ReviewRework {
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{
-		Todo: t.ID, Kind: sigCardlessWait, Key: ownerWaitCardlessKey(w),
+	return supervisequeue.Signal{
+		Todo: t.ID, Kind: supervisequeue.SigCardlessWait, Key: ownerWaitCardlessKey(w),
 		Minutes: int(now.Sub(w.At).Minutes()), Detail: clip(oneLine(w.Reason), 200),
 	}, ownerWaitCardlessKey(w) != ""
 }
 
-func legacyCardlessClaim(g superviseSignal) (since, stamp time.Time, ok bool) {
+func legacyCardlessClaim(g supervisequeue.Signal) (since, stamp time.Time, ok bool) {
 	raw, legacy := strings.CutPrefix(g.Key, "cardless-legacy@")
 	if !legacy {
 		return
@@ -150,16 +153,16 @@ func legacyCardlessClaim(g superviseSignal) (since, stamp time.Time, ok bool) {
 	return since, stamp, separated && firstErr == nil && secondErr == nil && !stamp.Before(since)
 }
 
-func cardlessClaimMatches(t Todo, g superviseSignal) bool {
+func cardlessClaimMatches(t todobook.Todo, g supervisequeue.Signal) bool {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
 		return false
 	}
 	if ownerWaitCardlessClaim(g) {
-		st := v.state(t)
-		return v.Waits != nil && (st == "" || st == reviewRework) && g.Key == ownerWaitCardlessKey(v.Waits)
+		st := v.StateOf(t)
+		return v.Waits != nil && (st == "" || st == todobook.ReviewRework) && g.Key == ownerWaitCardlessKey(v.Waits)
 	}
-	if v.state(t) != reviewPending {
+	if v.StateOf(t) != todobook.ReviewPending {
 		return false
 	}
 	if strings.HasPrefix(g.Key, "cardless-legacy@") {
@@ -187,7 +190,7 @@ func cardlessClaimMatches(t Todo, g superviseSignal) bool {
 
 // cardlessClaimToldAt returns the marker belonging to this claim's shape. The two markers deliberately live on
 // different state: a pending-review hand-back belongs to its round, while an owner wait belongs to that work stretch.
-func cardlessClaimToldAt(v *Supervision, g superviseSignal) (*time.Time, bool) {
+func cardlessClaimToldAt(v *todobook.Supervision, g supervisequeue.Signal) (*time.Time, bool) {
 	if ownerWaitCardlessClaim(g) {
 		if v == nil || v.Waits == nil {
 			return nil, false
@@ -203,31 +206,11 @@ func cardlessClaimToldAt(v *Supervision, g superviseSignal) (*time.Time, bool) {
 	return nil, false
 }
 
-func (s *Service) stampCardlessClaimLocked(ctx context.Context, g superviseSignal, stamp time.Time) (Supervision, error) {
-	v, _, err := s.updateSupervisionLockedAt(ctx, g.Todo, time.Now().UTC(), func(v *Supervision) bool {
-		told, ok := cardlessClaimToldAt(v, g)
-		if !ok || told != nil {
-			return false
-		}
-		at := stamp.UTC()
-		if ownerWaitCardlessClaim(g) {
-			v.Waits.CardlessToldAt = &at
-			return true
-		}
-		if _, claimStamp, legacy := legacyCardlessClaim(g); legacy {
-			at = claimStamp
-		}
-		v.CardlessToldAt = &at
-		return true
-	})
-	return v, err
-}
-
-func cardlessPendingAsk(t Todo, a acceptance.Ask, ok bool) bool {
+func cardlessPendingAsk(t todobook.Todo, a acceptance.Ask, ok bool) bool {
 	return ok && !a.Stale(taskFacts(t)) && a.AcceptedAt.IsZero()
 }
 
-func (s *Service) cardlessAskStops(t Todo, readableRequired bool) (stops, retry bool) {
+func (s *Service) cardlessAskStops(t todobook.Todo, readableRequired bool) (stops, retry bool) {
 	if readableRequired {
 		a, readable, ok := s.accept.Read(t.ID)
 		if !readable {
@@ -240,7 +223,7 @@ func (s *Service) cardlessAskStops(t Todo, readableRequired bool) (stops, retry 
 }
 
 // cardlessConditions applies the current card and worker gates shared by admission and crash recovery.
-func (s *Service) cardlessConditions(t Todo, agents []proto.Session, lists machineSessions, readableAsk bool) (stale, retry bool) {
+func (s *Service) cardlessConditions(t todobook.Todo, agents []proto.Session, lists machineSessions, readableAsk bool) (stale, retry bool) {
 	if stops, retry := s.cardlessAskStops(t, readableAsk); stops || retry {
 		return stops && !retry, retry
 	}
@@ -257,57 +240,78 @@ func (s *Service) cardlessConditions(t Todo, agents []proto.Session, lists machi
 
 // commitCardlessClaim is the one write boundary for both card-less shapes. It rechecks the claim after the worker read,
 // proves the outbox entry durable, and only then stamps the marker that prevents another delivery.
-func (s *Service) commitCardlessClaim(ctx context.Context, g superviseSignal, stamp time.Time, admit bool) (valid, retry bool) {
-	s.supervise.writeMu.Lock()
-	defer s.supervise.writeMu.Unlock()
-	current, ok := s.todoNow(g.Todo)
+func (s *Service) commitCardlessClaim(ctx context.Context, g supervisequeue.Signal, stamp time.Time, admit bool) (valid, retry bool) {
 	if ctx.Err() != nil {
 		return false, true
 	}
-	if !ok || !cardlessClaimMatches(current, g) {
+	claim := &cardlessClaim{s: s, ctx: ctx, signal: g, admit: admit}
+	out, changed, err := s.book().StampCardlessClaim(ctx, g.Todo, ownerWaitCardlessClaim(g), claim, stamp, s.supervisionDB(), s.todoDB() != nil)
+	switch {
+	case errors.Is(err, db.ErrTodoNotFound):
 		return false, false
-	}
-	told, ok := cardlessClaimToldAt(current.Supervision, g)
-	if !ok {
-		return false, false
-	}
-	if told != nil {
-		return true, false
-	}
-	if admit {
-		// A failed or ambiguously committed marker write retries the same claim, including its prospective legacy
-		// stamp. Replacing that identity could strand an earlier committed stamp with a different pending signal.
-		s.superviseOutbox().Read(ctx, func(_ map[string][]relayMsg, pending map[string]superviseSignal) {
-			if p, exists := pending[g.id()]; exists && cardlessClaimMatches(current, p) {
-				g.Key = p.Key
-			}
-		})
-		s.queueSignal(g)
-	}
-	if ctx.Err() != nil || !s.supervisePendingDurably([]superviseSignal{g}) {
-		return false, true // no stamp until the pending signal has survived its durable write
-	}
-	v, err := s.stampCardlessClaimLocked(ctx, g, stamp)
-	if err != nil {
+	case err != nil:
 		s.logf("task %s: card-less claim: %v (retried from the pending signal)", g.Todo, err)
 		return false, true
+	case claim.unqueued:
+		return false, true // no stamp until the pending signal has survived its durable write
 	}
-	told, ok = cardlessClaimToldAt(&v, g)
-	return ok && told != nil, false
+	if changed {
+		s.ledgerCommitEffects(ctx, g.Todo, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
+	v := out.Ledger()
+	told, ok := cardlessClaimToldAt(&v, claim.signal)
+	return claim.matched && ok && told != nil, false
+}
+
+// cardlessClaim is the signal a card-less hand-back is claimed with, queued while its ledger is held.
+type cardlessClaim struct {
+	s                 *Service
+	ctx               context.Context
+	signal            supervisequeue.Signal
+	admit             bool
+	matched, unqueued bool
+}
+
+func (c *cardlessClaim) Matches(cur todobook.Todo) bool {
+	c.matched = cardlessClaimMatches(cur, c.signal)
+	return c.matched
+}
+
+func (c *cardlessClaim) Queue(cur todobook.Todo) bool {
+	if c.admit {
+		// A failed or ambiguously committed marker write retries the same claim, including its prospective legacy
+		// stamp. Replacing that identity could strand an earlier committed stamp with a different pending signal.
+		if v, ok := c.s.relays.ReadSignals(c.ctx); ok {
+			if p, exists := v.Pending[c.signal.ID()]; exists && cardlessClaimMatches(cur, p) {
+				c.signal.Key = p.Key
+			}
+		}
+		c.s.queueSignal(c.signal)
+	}
+	c.unqueued = c.ctx.Err() != nil || !c.s.supervisePendingDurably([]supervisequeue.Signal{c.signal})
+	return !c.unqueued
+}
+
+func (c *cardlessClaim) LegacyStamp() time.Time {
+	if _, stamp, legacy := legacyCardlessClaim(c.signal); legacy {
+		return stamp
+	}
+	return time.Time{}
 }
 
 // signalCardlessWait persists the pending hand-back before acknowledging its round or owner wait. A crash or failed
 // marker write leaves the outbox able to finish the claim; an old completed stamp without an outbox entry is never
 // reconstructed.
-func (s *Service) signalCardlessWait(ctx context.Context, t Todo, agents []proto.Session, lists machineSessions, now time.Time) {
+func (s *Service) signalCardlessWait(ctx context.Context, t todobook.Todo, agents []proto.Session, lists machineSessions, now time.Time) {
 	// A structured owner wait is authoritative even if the stopped-turn judge never recorded OwnerWait.
 	// Reuse its durable supervisor handoff and cardless outbox; never invent an owner question or consent.
 	if t.Supervision != nil && t.Supervision.Waits == nil && t.DoneAt == nil &&
 		t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitUser &&
-		!t.runtimeAt.IsZero() && now.Sub(t.runtimeAt) >= cardlessSettle &&
-		(t.Supervision.state(t) == "" || t.Supervision.state(t) == reviewRework) {
+		!t.RuntimeAt.IsZero() && now.Sub(t.RuntimeAt) >= cardlessSettle &&
+		(t.Supervision.StateOf(t) == "" || t.Supervision.StateOf(t) == todobook.ReviewRework) {
 		if stale, retry := s.cardlessConditions(t, agents, lists, true); !stale && !retry {
-			s.noteOwnerWait(ctx, t, t.runtimeAt, t.WaitState.Reason)
+			s.noteOwnerWait(ctx, t, t.RuntimeAt, t.WaitState.Reason)
 		}
 		return
 	}
@@ -334,8 +338,8 @@ func (s *Service) signalCardlessWait(ctx context.Context, t Todo, agents []proto
 
 // completeCardlessClaim finishes only an existing pending claim. It never guesses whether an old marker without an
 // outbox entry was delivered. False/retry keeps transient failures pending instead of acknowledging them as moot.
-func (s *Service) completeCardlessClaim(ctx context.Context, g superviseSignal) (valid, retry bool) {
-	t, ok := s.todoNow(g.Todo)
+func (s *Service) completeCardlessClaim(ctx context.Context, g supervisequeue.Signal) (valid, retry bool) {
+	t, ok := s.book().Now(g.Todo)
 	if !ok || !cardlessClaimMatches(t, g) {
 		return false, false
 	}
@@ -346,7 +350,7 @@ func (s *Service) completeCardlessClaim(ctx context.Context, g superviseSignal) 
 	if told != nil {
 		return true, false
 	}
-	if ctx.Err() != nil || !s.supervisePendingDurably([]superviseSignal{g}) {
+	if ctx.Err() != nil || !s.supervisePendingDurably([]supervisequeue.Signal{g}) {
 		return false, true
 	}
 	if s.reporterStopped(ctx, t.Origin) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const desktopLocal = "eeeeeeee-0000-4000-8000-000000000001" // the app's own id of sidA's session: local_<this>
@@ -125,6 +126,11 @@ func TestADesktopSessionThatGoesOnInANewTranscriptIsFollowed(t *testing.T) {
 	moved := make(chan struct{})
 	recordDesktopLinks(t, nil, func() { time.Sleep(200 * time.Millisecond); close(moved) }) // sleep-ok: the desktop app takes a moment to open the link
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+	n.ccPlugins.QueueSettings(sidA, "claude-opus-4-6", "high")
+	n.mu.Lock()
+	n.settings.SetModelPick(sidA, &pendingModel{Model: "claude-opus-4-6"})
+	n.settings.Note(sidA, "", "high", time.Now())
+	n.mu.Unlock()
 	done := sendWithin(context.Background(), n, sidA, "go on")
 	<-moved
 	time.Sleep(20 * time.Millisecond) // sleep-ok: the entry's file must look changed (a newer mtime) for the index to read it again
@@ -135,6 +141,19 @@ func TestADesktopSessionThatGoesOnInANewTranscriptIsFollowed(t *testing.T) {
 	}
 	if len(inbox.users()) != 1 {
 		t.Fatalf("the new transcript's inbox read %d messages", len(inbox.users()))
+	}
+	n.mu.Lock()
+	movedModel, movedEffort := n.settings.ModelPick(sidB), n.settings.Effort(sidB)
+	n.mu.Unlock()
+	if movedModel == nil || movedModel.Model != "claude-opus-4-6" || movedEffort != "high" {
+		t.Fatalf("transferred modes on new transcript = (%+v, %q), want model claude-opus-4-6 and effort high", movedModel, movedEffort)
+	}
+	n.ccPlugins.Mu.Lock()
+	_, oldQueued := n.ccPlugins.Queued[sidA]
+	newQueued, hasNewQueued := n.ccPlugins.Queued[sidB]
+	n.ccPlugins.Mu.Unlock()
+	if oldQueued || !hasNewQueued || newQueued.Settings.Model != "claude-opus-4-6" || newQueued.Settings.Effort != "high" {
+		t.Fatalf("queued settings after transfer: old=%v new=(%v, %+v)", oldQueued, hasNewQueued, newQueued)
 	}
 }
 
@@ -286,7 +305,7 @@ func TestWithoutABackgroundOpenTheIndexIsForTheListAlone(t *testing.T) {
 	if len(links) != 0 {
 		t.Fatalf("%d links opened", len(links))
 	}
-	if code, _ := refusalOf(t, err); code != agentStopped {
+	if code, _ := refusalOf(t, err); code != proto.CodeAgentStopped {
 		t.Fatalf("send: %v", err)
 	}
 	if _, added := n.withDesktopLauncher(nil); added {

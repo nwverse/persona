@@ -18,16 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-type launcherInventoryMemoKey struct{}
-
-type launcherInventoryReply struct {
-	Devices []assistantwire.Device `json:"devices"`
-}
-
 type launcherInventoryHost struct {
 	Host
 	device assistantwire.Device
-	cache  *devicelist.Cache[launcherInventoryReply]
+	cache  *devicelist.Cache[devicelist.InventoryReply]
 	reads  int
 	calls  []bool
 	mux    *http.ServeMux
@@ -40,26 +34,13 @@ func newLauncherInventoryHost() *launcherInventoryHost {
 	now := time.Now()
 	return &launcherInventoryHost{
 		device: assistantwire.Device{ID: "server", Online: true, ExternalInventory: true},
-		cache:  devicelist.New[launcherInventoryReply](func() time.Time { return now }),
+		cache:  devicelist.New[devicelist.InventoryReply](func() time.Time { return now }),
 		mux:    http.NewServeMux(),
 	}
 }
 
-func (h *launcherInventoryHost) WithRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(ctx, launcherInventoryMemoKey{}, new(devicelist.Memo[launcherInventoryReply]))
-}
-
-func (h *launcherInventoryHost) WithoutRequestDeviceMemo(ctx context.Context) context.Context {
-	return context.WithValue(ctx, launcherInventoryMemoKey{}, nil)
-}
-
-func (h *launcherInventoryHost) InRequestDeviceMemo(ctx context.Context) bool {
-	return ctx.Value(launcherInventoryMemoKey{}) != nil
-}
-
 func (h *launcherInventoryHost) Store() platform.Store                 { return nil }
 func (h *launcherInventoryHost) DeviceLayer() DeviceLayer              { return nil }
-func (h *launcherInventoryHost) Canonical(machine string) string       { return machine }
 func (h *launcherInventoryHost) Lang(context.Context) i18n.Lang        { return i18n.En }
 func (h *launcherInventoryHost) RequestLang(*http.Request) i18n.Lang   { return i18n.En }
 func (h *launcherInventoryHost) Settings(context.Context) SettingsView { return SettingsView{} }
@@ -81,23 +62,19 @@ func (h *launcherInventoryHost) Device(ctx context.Context, id string) (assistan
 }
 
 func (h *launcherInventoryHost) DeviceList(ctx context.Context) []assistantwire.Device {
-	fetch := func(ctx context.Context) (launcherInventoryReply, error) {
-		var reply launcherInventoryReply
+	fetch := func(ctx context.Context) (devicelist.InventoryReply, error) {
+		var reply devicelist.InventoryReply
 		err := h.Call(ctx, assistantwire.DeviceAll, assistantwire.DeviceDevicesList, nil, &reply)
 		return reply, err
 	}
-	if memo, ok := ctx.Value(launcherInventoryMemoKey{}).(*devicelist.Memo[launcherInventoryReply]); ok {
-		reply, _ := memo.Read(ctx, h.cache, fetch)
-		return reply.Devices
-	}
-	reply, _ := h.cache.Read(ctx, fetch)
+	reply, _ := devicelist.ReadWithMemo(ctx, h.cache, fetch)
 	return reply.Devices
 }
 
 func (h *launcherInventoryHost) Call(_ context.Context, device string, method string, params, out any) error {
 	if device == assistantwire.DeviceAll && method == assistantwire.DeviceDevicesList {
 		h.reads++
-		out.(*launcherInventoryReply).Devices = []assistantwire.Device{h.device}
+		out.(*devicelist.InventoryReply).Devices = []assistantwire.Device{h.device}
 		return nil
 	}
 	p, ok := params.(map[string]any)
@@ -155,13 +132,13 @@ func TestExternalDirectorySyncReadsInventoryOnce(t *testing.T) {
 	h := newLauncherInventoryHost()
 	c := New(h)
 	ctx := devicelist.WithCachedDevices(t.Context())
-	first := h.WithRequestDeviceMemo(ctx)
+	first := WithRequestDeviceMemo(ctx)
 	d, _ := h.Device(first, "server")
 	if err := c.SyncExternalDirectory(first, d, true); err != nil || h.reads != 1 || !slices.Equal(h.calls, []bool{true}) {
 		t.Fatalf("cold directory sync: %v after %d inventory reads, external calls %v", err, h.reads, h.calls)
 	}
 
-	warm := h.WithRequestDeviceMemo(ctx)
+	warm := WithRequestDeviceMemo(ctx)
 	d, _ = h.Device(warm, "server")
 	h.device.ExternalInventory = false
 	var failure *rpc.Error
@@ -183,7 +160,7 @@ func TestExternalTargetColdRetryReusesLiveInventory(t *testing.T) {
 	h.device.Online = false
 	_, _ = h.Device(ctx, "server")
 	h.device.Online = true
-	ctx = h.WithRequestDeviceMemo(ctx)
+	ctx = WithRequestDeviceMemo(ctx)
 	_, _ = h.Device(ctx, "server")
 	name := proto.ExternalLauncherName("adapter", "target")
 	if agent, err := c.externalLauncherAgent(ctx, "server", name); err != nil || agent != "claude" {

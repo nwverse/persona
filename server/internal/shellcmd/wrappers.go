@@ -1,8 +1,8 @@
 package shellcmd
 
 // WrapperPrograms run the program named after them (with options of their own first, which are skipped). Both the
-// 1Password gate (node op_gate.go) and the Cua Driver gate (computer-use nodecua) follow shell wrapper chains the same
-// way, so the classification lives in this neutral shell leaf rather than in either feature.
+// 1Password gate (node/secgate/secrets op_gate.go) and the Cua Driver gate (computer-use nodecua) follow shell wrapper
+// chains the same way, so the classification lives in this neutral shell leaf rather than in either feature.
 var WrapperPrograms = map[string]bool{
 	"env": true, "sudo": true, "exec": true, "nohup": true, "time": true, "command": true, "nice": true,
 	"timeout": true, "stdbuf": true,

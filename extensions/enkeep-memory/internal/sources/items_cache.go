@@ -336,6 +336,7 @@ func (c *ItemsCache) Read(ctx context.Context, hub hubapi.Hub, q ItemsRead) (Ite
 
 func readItems(ctx context.Context, hub hubapi.Hub, q ItemsRead, hq hubapi.ItemsQuery, stats *ItemsStats) (hubapi.ItemsPage, error) {
 	ctx = hubapi.WithItemsOrigin(ctx, q.Origin)
+	ctx = hubapi.WithItemsUpdated(ctx, q.Updated)
 	var p hubapi.ItemsPage
 	var err error
 	if ph, ok := hub.(hubapi.ItemsPagedHub); ok {

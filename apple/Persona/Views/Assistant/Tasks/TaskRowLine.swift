@@ -23,12 +23,17 @@ struct TaskRowLine<Mark: View, Below: View>: View {
     var hugsDetail = false
     /// The mark and the trail on the title's line (a digest's rows, as the web's), not in the middle of the row.
     var marksTitleLine = false
+    /// Width of the leading mark column (`Theme.Size.markM` by default; `Theme.Size.wellXS` for 28pt `CodingAgentAvatar`
+    /// rows in the bottom In Progress tray, matching Web's `TaskRowFrame.markClass`).
+    var markWidth: CGFloat = Theme.Size.markM
+    /// Compact Agent metadata line rendered directly under the title (engine/role chip + device + active time).
+    var agentMeta: ProgressAgentMeta? = nil
     @ViewBuilder var mark: () -> Mark
     @ViewBuilder var below: () -> Below
 
     var body: some View {
         HStack(alignment: marksTitleLine ? .top : .center, spacing: Theme.Space.s) {
-            titleLine { mark() }.scaledFrame(width: Theme.Size.markM)
+            titleLine { mark() }.scaledFrame(width: markWidth)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 HStack(spacing: Theme.Space.s) {
                     Text(title).font(Theme.Font.body).lineLimit(1)
@@ -46,6 +51,9 @@ struct TaskRowLine<Mark: View, Below: View>: View {
                             .layoutPriority(1)
                             .foregroundStyle(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
                     }
+                }
+                if let agentMeta, !agentMeta.isEmpty {
+                    ProgressAgentMetaLine(meta: agentMeta, idPrefix: "action-tray")
                 }
                 if let subtitle {
                     Text(subtitle).font(Theme.Font.caption).lineLimit(subtitleLines)
@@ -94,9 +102,11 @@ extension TaskRowLine where Below == EmptyView {
     init(title: String, detail: String, tint: Color? = nil, subtitle: String? = nil, subtitleTint: Color? = nil,
          subtitleLines: Int? = 1, subtitleID: String = "action-tray.subtitle", trail: TaskRowTrail = .open,
          activity: AssistantTrayActivity = .init(), hugsDetail: Bool = false, marksTitleLine: Bool = false,
+         markWidth: CGFloat = Theme.Size.markM, agentMeta: ProgressAgentMeta? = nil,
          @ViewBuilder mark: @escaping () -> Mark) {
         self.init(title: title, detail: detail, tint: tint, subtitle: subtitle, subtitleTint: subtitleTint,
                   subtitleLines: subtitleLines, subtitleID: subtitleID, trail: trail, activity: activity,
-                  hugsDetail: hugsDetail, marksTitleLine: marksTitleLine, mark: mark, below: { EmptyView() })
+                  hugsDetail: hugsDetail, marksTitleLine: marksTitleLine, markWidth: markWidth, agentMeta: agentMeta,
+                  mark: mark, below: { EmptyView() })
     }
 }

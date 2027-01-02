@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -21,7 +20,7 @@ const (
 
 // ConclusionRelayHost reads schedule conclusion relay settings and builds conversation links beyond Host.
 type ConclusionRelayHost interface {
-	ScheduleConclusionRelay(ctx context.Context) (policy string, stored *bool)
+	ScheduleConclusionRelay(ctx context.Context) bool
 	ConversationLink(ctx context.Context, machine, sid string) (label, web string)
 	KeepConclusionLater(to, src, title, text, onceID string) (int, bool)
 }
@@ -73,7 +72,7 @@ func (c *Component) exclusiveRun(items []proto.Item, run ScheduleRun, key string
 func (c *Component) evaluateDetachedConclusion(ctx context.Context, t Task, run ScheduleRun, machine string, sess proto.Session, verifiedItems []proto.Item, main string, known bool) scheduledrun.DetachedEval {
 	items, itemsOK := verifiedItems, len(verifiedItems) > 0
 	if !itemsOK {
-		items, itemsOK = c.host.LastTurnItems(ctx, machine, run.SessionID)
+		items, itemsOK = c.lastTurnItems(ctx, machine, run.SessionID)
 	}
 	var cur proto.Session
 	var curOK bool
@@ -82,9 +81,11 @@ func (c *Component) evaluateDetachedConclusion(ctx context.Context, t Task, run 
 	}
 	targetsMain := !known || main == "" || t.SessionID == main || run.SessionID == main ||
 		(run.NoticeOriginSet && run.NoticeOrigin.SessionID == main) || run.OriginSessionID == main
+	// An overtaken run's turn is history: no later turn can change it, and the session row describes that later turn.
+	fresh := run.overtaken || scheduledrun.SessionFresh(sess, cur, curOK, quietRunSession)
 	hasVeto := scheduledrun.HasDetachedConclusionVeto(items, turnAPIError(items) != "", personaTool, LaunchedIn, schedulewatch.IsToolResultMedia)
 	return scheduledrun.EvaluateDetachedConclusion(
-		items, itemsOK, itemsOK && scheduledrun.SessionFresh(sess, cur, curOK, quietRunSession), c.exclusiveRun(items, run, t.StateRunKey), hasVeto,
+		items, itemsOK, itemsOK && fresh, c.exclusiveRun(items, run, t.StateRunKey), hasVeto,
 		run.Push == PushAsked && t.Push == PushAsked, t.Facts || t.Report || run.Briefing, run.Manual, targetsMain,
 		TurnDurationKind, schedulewatch.IsToolResultMedia,
 	)
@@ -95,7 +96,7 @@ func (c *Component) prepareDetachedConclusionSummary(ctx context.Context, t Task
 	if t.PageID != "" || run.ID == "" || run.SessionID == "" || c.host.Store() == nil || !ok || !dh.MainBackgroundToNotifications(ctx) {
 		return "", false
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	ev := c.evaluateDetachedConclusion(ctx, t, run, machine, sess, verifiedItems, main, known)
 	return ev.Clipped(), ev.Eligible()
 }
@@ -109,13 +110,12 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 	h, hasRelayHost := c.host.(ConclusionRelayHost)
 	relayEnabled := false
 	if hasRelayHost {
-		policy, stored := h.ScheduleConclusionRelay(ctx)
-		relayEnabled = autonomy.ScheduleConclusionRelaySetting(policy, stored)
+		relayEnabled = h.ScheduleConclusionRelay(ctx)
 	}
 	if !relayEnabled && !(detached && failure == "") {
 		return true
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	if failure == "" && known && main != "" && run.SessionID != "" && run.SessionID == main {
 		return true
 	}
@@ -138,7 +138,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 				rawConclusion = scheduledrun.ConclusionText(verifiedItems, true, "")
 			}
 		} else {
-			items, itemsOK := c.host.LastTurnItems(ctx, machine, run.SessionID)
+			items, itemsOK := c.lastTurnItems(ctx, machine, run.SessionID)
 			if requireProvenance {
 				if itemsOK && c.exclusiveRun(items, run, t.StateRunKey) {
 					rawConclusion = scheduledrun.ConclusionText(items, true, "")
@@ -159,7 +159,7 @@ func (c *Component) relayConclusionVerified(ctx context.Context, t Task, run Sch
 	}
 	if failure != "" {
 		if slices.Contains(failureCovered, true) {
-			if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok && to == main {
+			if to, ok := c.scheduleFailureTarget(ctx, t); ok && to == main {
 				if c.host.Store() != nil {
 					_ = c.syncRunConclusionRelayed(ctx, run, true)
 				}

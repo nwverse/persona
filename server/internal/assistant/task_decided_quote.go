@@ -9,26 +9,29 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 type chatTerminationRoundKey struct{}
 
-func terminationRoundCurrent(t Todo, askedAt time.Time) bool {
+func terminationRoundCurrent(t todobook.Todo, askedAt time.Time) bool {
 	r := triageLatestReview(t.Supervision)
-	return t.DoneAt == nil && t.Supervision.state(t) == reviewNeedsUser &&
-		r != nil && r.Verdict == reviewNeedsUser && !r.At.After(askedAt) &&
+	return t.DoneAt == nil && t.Supervision.StateOf(t) == todobook.ReviewNeedsUser &&
+		r != nil && r.Verdict == todobook.ReviewNeedsUser && !r.At.After(askedAt) &&
 		(t.ReopenedAt == nil || !askedAt.Before(*t.ReopenedAt))
 }
 
-func (s *Service) cancelFromChatDecision(ctx context.Context, t Todo, a acceptance.Ask, machine, self, choice, said string) (string, error) {
+func (s *Service) cancelFromChatDecision(ctx context.Context, t todobook.Todo, a acceptance.Ask, machine, self, choice, said string) (string, error) {
 	source := strings.TrimPrefix(ownerChatDecisionProof(ctx).SourceMessage, ownerChatDecisionPrefix)
 	quote, err := s.resolveQuote(ctx, self, cmp.Or(source, said))
 	if err != nil || quote == nil || quote.Part || quote.Truncated || !decisionformat.EndsTask(quote.Text) || quote.At.Before(a.AskedAt.Truncate(time.Microsecond)) {
 		return "", errors.New("task cancellation requires verified words from the owner")
 	}
-	args, err := json.Marshal(taskReviewArgs{TodoID: t.ID, Verdict: reviewCancelled, Note: said})
+	args, err := json.Marshal(taskReviewArgs{TodoID: t.ID, Verdict: todobook.ReviewCancelled, Note: said})
 	if err != nil {
 		return "", err
 	}
@@ -55,15 +58,15 @@ func ownerChatDecisionProof(ctx context.Context) db.TodoDecisionRow {
 
 // verifiedChatCancellation never treats a relayed reason as owner input. New
 // decisions name a hub-verified quote; old relays must reread the actual source.
-func (s *Service) verifiedChatCancellation(ctx context.Context, t Todo, d db.TodoDecisionRow) bool {
+func (s *Service) verifiedChatCancellation(ctx context.Context, t todobook.Todo, d db.TodoDecisionRow) bool {
 	if d.Source != db.DecisionManual || d.SourceMachine == "" || d.SourceSession == "" || strings.TrimSpace(d.Reason) == "" {
 		return false
 	}
-	supervisor := cmp.Or(supervisorOf(t), t.Origin)
+	supervisor := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 	if d.SourceSession != supervisor && !s.isMain(ctx, d.SourceSession) {
 		return false
 	}
-	var quote *relayRequest
+	var quote *quoteverify.Request
 	if strings.HasPrefix(d.SourceMessage, ownerChatDecisionPrefix) {
 		quote = s.verifiedQuote(ctx, d.SourceSession, strings.TrimPrefix(d.SourceMessage, ownerChatDecisionPrefix))
 	} else if d.SourceMessage == "" {
@@ -79,13 +82,8 @@ func (s *Service) verifiedChatCancellation(ctx context.Context, t Todo, d db.Tod
 		quote.At.Truncate(time.Microsecond).After(d.CreatedAt.Truncate(time.Microsecond)) ||
 		quote.At.Before(t.CreatedAt.Truncate(time.Microsecond)) ||
 		t.ReopenedAt != nil && quote.At.Before(t.ReopenedAt.Truncate(time.Microsecond)) ||
-		quoteExcerpt(quote.Text, oneLine(d.Reason)) == "" {
+		relayfold.QuoteExcerpt(quote.Text, oneLine(d.Reason)) == "" {
 		return false
-	}
-	for _, received := range s.investigationReceivedFindings(t.ID) {
-		if quote.At.Before(received.Finding.ReportedAt.Truncate(time.Microsecond)) {
-			return false
-		}
 	}
 	s.logf("task %s: verified owner cancellation decision %s from conversation %s message %s", t.ID, d.ID, quote.Conversation, quote.MessageID)
 	return true

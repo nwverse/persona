@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -73,7 +74,7 @@ func (c *Component) SignedOutPinMoved(ctx context.Context, sid, signedOut, fallb
 // root's logicalUpdatePick makes on a switched conversation's segment.
 func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid string, in proto.ModelPick) error {
 	if row, ok := c.unswitchedRow(ctx, machine, sid); ok && c.LeavesPrivateProfile(ctx, ModelPick{Launcher: row.Launcher}, ModelPick{Launcher: in.Launcher, Runtime: in.Runtime, Channel: in.Channel}) {
-		return c.host.LogicalRefusal(ctx, "explicit_switch_required")
+		return conversationhistory.LogicalRefusal(ctx, "explicit_switch_required")
 	}
 	return nil
 }
@@ -85,7 +86,7 @@ func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (pro
 	if !known || !c.keepsProfile(ctx, row.Launcher) {
 		return proto.Session{}, false
 	}
-	switched, err := c.host.LogicalPickConversation(ctx, machine, sid)
+	switched, err := c.logicalPickConversation(ctx, machine, sid)
 	return row, err == nil && switched == nil
 }
 
@@ -175,7 +176,11 @@ func (c *Component) SignedOutFallback(ctx context.Context, machine, target, ran 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	raw, err := c.host.PhysicalDeviceLayer().CallNode(ctx, machine, assistantwire.DeviceClaudeAuthStatus, params)
+	phys := c.physicalDeviceLayer()
+	if phys == nil {
+		return false
+	}
+	raw, err := phys.CallNode(ctx, machine, assistantwire.DeviceClaudeAuthStatus, params)
 	var st proto.ClaudeAuthStatus
 	return err == nil && json.Unmarshal(raw, &st) == nil && st.State == proto.ClaudeNotLoggedIn
 }

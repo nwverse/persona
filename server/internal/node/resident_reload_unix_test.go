@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/link"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"golang.org/x/sys/unix"
 )
@@ -32,7 +33,7 @@ func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	_ = transport.sockets.binding(transport.config.AttachPath).Close()
+	_ = transport.sockets.Binding(transport.config.AttachPath).Close()
 	// The original accept loop has ended, but the retained descriptor still accepts connections into its backlog.
 	client, err := net.DialTimeout("unix", AttachSocketPath(), time.Second)
 	if err != nil {
@@ -62,7 +63,7 @@ func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 	if err != nil || !os.SameFile(before, after) {
 		t.Fatal("socket was replaced instead of handed over")
 	}
-	binding := next.sockets.binding(next.config.AttachPath)
+	binding := next.sockets.Binding(next.config.AttachPath)
 	_ = binding.ln.SetDeadline(time.Now().Add(time.Second))
 	if _, err := fmt.Fprintln(client, queuedAttach); err != nil {
 		t.Fatal(err)
@@ -93,7 +94,7 @@ func TestResidentListenerHandoverRepairsReplacedAttachSocket(t *testing.T) {
 	transport.Close()
 
 	next := openTestResident(t)
-	binding := next.sockets.binding(path)
+	binding := next.sockets.Binding(path)
 	if binding == nil || !binding.matchesPath() {
 		t.Fatal("resident attach binding does not match its path after handover")
 	}
@@ -136,7 +137,7 @@ func TestResidentListenerHandoverKeepsBacklogWhenAttachRepairFails(t *testing.T)
 	transport.Close()
 
 	next := openTestResident(t)
-	binding := next.sockets.binding(path)
+	binding := next.sockets.Binding(path)
 	if binding == nil || binding.boundFileInfo != nil || binding.matchesPath() {
 		t.Fatal("handover recorded an attach path identity after failed repair")
 	}
@@ -156,12 +157,11 @@ func TestResidentReloadReapsIdleProcessesBeforeTransportEnds(t *testing.T) {
 	shortenKeeperStop(t, 200*time.Millisecond, time.Second)
 	n := assistantNode(t)
 	stubborn, polite, spare := connectionEndProcs(t, n)
-	for _, proc := range []*assistantProc{stubborn, polite, spare} {
-		proc.mu.Lock()
-		proc.busy, proc.compacting, proc.tasks = false, false, nil
-		proc.mu.Unlock()
-		liveAssistants.Store(proc, struct{}{})
-		t.Cleanup(func() { liveAssistants.Delete(proc) })
+	for _, proc := range []*nodeassistant.Process{stubborn, polite, spare} {
+		proc.ReleaseTurn()
+		proc.CompactionNotSent()
+		proc.Lives()
+		t.Cleanup(func() { proc.Gone() })
 	}
 	transport, err := OpenResidentTransport(t.Context(), DefaultLocalConfig())
 	if err != nil {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,36 +25,28 @@ func TestCodexDesktopQueueOnlyUnarchivedStateDBThreadWithoutThreadSource(t *test
 		t.Fatal(err)
 	}
 	writeGlobalStateSQLite(t, home, map[string]any{
-		"local-projects": map[string]codexAppProject{},
+		"local-projects": map[string]appdb.CodexAppProject{},
 	})
 	projectSQL(t, home, codexAppSchema+
 		codexAppRow(threadID, rollout, cwd, "Queue-only desktop chat", now, 0, "Codex Desktop"))
-	codexAppDBs.Lock()
-	clear(codexAppDBs.byHome)
-	codexAppDBs.Unlock()
+	appdb.StateRows.Reset()
 
 	cli := fakeNativeQueueCLI(t, home, "", "", false)
 	withCodexQueueWriter(t, home, "")
 	wantHome := realPath(home)
-	prevCLI := codexDesktopQueueCLI
-	codexDesktopQueueCLI = func(h string) string {
+	useCodexQueueCLI(t, func(h string) string {
 		if realPath(h) == wantHome {
 			return cli
 		}
 		return ""
-	}
-	t.Cleanup(func() { codexDesktopQueueCLI = prevCLI })
+	})
 
 	n := remoteTestNode(t)
 	n.home = filepath.Dir(home)
-	n.configureCodex(proto.CodexConfig{})
-	id := n.registerCodex(home, threadID, rollout)
-	n.codices.mu.Lock()
-	if n.codices.liveRollouts == nil {
-		n.codices.liveRollouts = map[string]string{}
-	}
-	n.codices.liveRollouts[id] = "app-server"
-	n.codices.mu.Unlock()
+	n.codexPool.Configure(proto.CodexConfig{})
+	id := n.codexPool.Register(home, threadID, rollout)
+
+	fixtureHolder(n, id, "app-server")
 
 	rows := rowsByThread(n.codexSessions(map[string]bool{}))
 	row, ok := rows[threadID]

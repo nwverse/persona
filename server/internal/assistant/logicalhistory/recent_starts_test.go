@@ -65,7 +65,7 @@ func (s *recentStartStubDevices) Request(ctx context.Context, method string, raw
 }
 
 type recentStartWiring struct {
-	WritePort
+	DeviceServices
 	devLayer ports.Devices
 }
 
@@ -90,9 +90,9 @@ func TestLogicalDevicesObservesAssistantStartUntilNodeListsIt(t *testing.T) {
 		},
 	}
 	base := platformtest.NewBase(t)
-	c := New(fakeHost{base}, nil)
+	c := New(fakeHost{base})
 	ld := NewLogicalDevices(devs, c)
-	c.w = recentStartWiring{devLayer: ld}
+	c.devices = recentStartWiring{devLayer: ld}
 
 	reqRaw, _ := json.Marshal(map[string]any{
 		"cwd":      "/home/user/.persona/assistant",
@@ -163,8 +163,8 @@ func TestLogicalDevicesObservesWorkSessionStartAndClose(t *testing.T) {
 				},
 			}
 			base := platformtest.NewBase(t)
-			c := New(fakeHost{base}, nil)
-			c.w = recentStartWiring{}
+			c := New(fakeHost{base})
+			c.devices = recentStartWiring{}
 			ld := NewLogicalDevices(devs, c)
 
 			if _, err := ld.CallNode(context.Background(), "devbox", startMethod, json.RawMessage(`{"cwd":"/workspace/repo"}`)); err != nil {
@@ -265,9 +265,9 @@ func TestLogicalDevicesRequestObservesStartStopRetireAndConversationDeleted(t *t
 		},
 	}
 	base := platformtest.NewBase(t)
-	c := New(fakeHost{base}, nil)
+	c := New(fakeHost{base})
 	ld := NewLogicalDevices(devs, c)
-	c.w = recentStartWiring{devLayer: ld}
+	c.devices = recentStartWiring{devLayer: ld}
 
 	callReq := func(rpcMethod, nodeMethod string, params any) {
 		t.Helper()

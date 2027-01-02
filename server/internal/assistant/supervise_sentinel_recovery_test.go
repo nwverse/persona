@@ -11,13 +11,15 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // newSentinelService builds a supervised service backed by an in-memory store that also keeps task plans, so the
 // fixture's task plan and the durable recovery budget document both persist across the classify → watch steps.
-func newSentinelService(t *testing.T) (*Service, *fakeHub, Todo) {
+func newSentinelService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	st := &sentinelPlanStore{planMemStore: &planMemStore{memStore: memStoreOf(map[string][]byte{}), plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
@@ -199,8 +201,8 @@ func TestSentinelRecoveryEligibility(t *testing.T) {
 	s, f, todo := newSentinelService(t)
 	ctx := context.Background()
 
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewPending
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -248,20 +250,17 @@ func TestSentinelRecoveryDropsStaleArmedNudge(t *testing.T) {
 	ctx := context.Background()
 	oldWork := time.Now().Add(-time.Hour).UTC()
 	newWork := time.Now().UTC()
-	// Seed the turn ledger with a newer turn that was judged as a normal (non-sentinel) outcome. Mark the ledger
-	// loaded so turnOf reads this in-memory seed instead of reloading the (empty) store document.
-	b := &s.tasks.turns
-	b.mu.Lock()
-	b.loaded = true
-	if b.doc.Turns == nil {
-		b.doc.Turns = map[string]taskTurn{}
-	}
-	b.doc.Turns[todo.ID] = taskTurn{
-		State:  turnDone,
-		Work:   newWork,
-		Judged: &turnJudged{Check: taskDoneCheck{Verdict: verdictNotDone}},
-	}
-	b.mu.Unlock()
+	// Seed the stored ledger with a newer turn judged as a normal (non-sentinel) outcome; the next lookup loads it.
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		if doc.Turns == nil {
+			doc.Turns = map[string]turns.TaskTurn{}
+		}
+		doc.Turns[todo.ID] = turns.TaskTurn{
+			State:  turns.Done,
+			Work:   newWork,
+			Judged: &turns.TurnJudged{Check: turns.TaskDoneCheck{Verdict: verdictNotDone}},
+		}
+	})
 	doc := sentinelRecoveryDoc{todo.ID: sentinelEpisode{
 		EpisodeKey: oldWork.Format(time.RFC3339Nano), WorkKey: oldWork.Format(time.RFC3339Nano), Pending: true,
 	}}
@@ -896,7 +895,7 @@ func TestSentinelRecoveryClosingStateClearsEpisodeWithoutNudge(t *testing.T) {
 	withSentinelGap(t, 0)
 	s, f, todo := newSentinelService(t)
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = reviewClosing
 		return true
 	}); err != nil {

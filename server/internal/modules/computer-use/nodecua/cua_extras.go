@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var (
@@ -102,24 +104,24 @@ var cuaDaemonArgs = func(ctx context.Context) (string, bool) {
 // setCursor (computer.cursor): Cua Driver draws the agent's cursor, or not. The overlay is the daemon's, set when it
 // starts, so a running daemon the other way is stopped and started again (interrupting whatever it was doing); one
 // that does not run starts the right way when next needed (startCua).
-func setCursor(ctx context.Context, params json.RawMessage) (any, error) {
+func setCursor(ctx context.Context, params json.RawMessage) (proto.ComputerCursorResult, error) {
 	var p struct {
 		On bool `json:"on"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, err
+		return proto.ComputerCursorResult{}, err
 	}
 	if p.On && !cursorOff.Load() {
-		return map[string]any{"restarted": false}, nil // never turned off here
+		return proto.ComputerCursorResult{Restarted: false}, nil // never turned off here
 	}
 	cursorOff.Store(!p.On)
 	bin := cuaBin()
 	if installOS != "darwin" || bin == "" {
-		return map[string]any{"restarted": false}, nil
+		return proto.ComputerCursorResult{Restarted: false}, nil
 	}
 	args, running := cuaDaemonArgs(ctx)
 	if !running || strings.Contains(args, "--no-overlay") == !p.On {
-		return map[string]any{"restarted": false}, nil
+		return proto.ComputerCursorResult{Restarted: false}, nil
 	}
 	InvalidateCua(bin)
 	_, _ = cuaRun(ctx, bin, "stop")
@@ -129,10 +131,10 @@ func setCursor(ctx context.Context, params json.RawMessage) (any, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return proto.ComputerCursorResult{}, ctx.Err()
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
 	startCua(ctx, bin)
-	return map[string]any{"restarted": true}, nil
+	return proto.ComputerCursorResult{Restarted: true}, nil
 }

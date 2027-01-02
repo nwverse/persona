@@ -106,7 +106,7 @@ extension AppModel {
 
     /// Nothing kept about this device's credentials outside the registry any more (the registry goes with `unpair`).
     func forgetDeviceCredentials() {
-        UserDefaults.standard.removeObject(forKey: HubStore.legacyDeviceIDKey)
+        UserDefaults.standard.removePref(.legacyDeviceID)
     }
 }
 
@@ -244,6 +244,16 @@ nonisolated enum DeviceCredentialTrade {
         guard hub.deviceID != nil, pairing.token != hub.config.token else { return false }
         if let token = traded[pairing.token] { return hub.config.token == token }
         return hub.tradedPairing == fingerprint(pairing.token) // traded at an earlier launch
+    }
+}
+
+extension AppModel {
+    /// This device's pairing with `group`'s hub, as what it keeps for that hub alone is filed under.
+    func phoneAccount(in group: String) -> String? {
+        if link(group)?.isDemo == true { return NavigationCounts.demo }
+        guard let pairing = registry.primary(group) else { return nil }
+        // Retain the account through a pairing-to-device credential trade, not a replacement pairing.
+        return pairing.id + "-" + (pairing.tradedPairing ?? DeviceCredentialTrade.fingerprint(pairing.config.token))
     }
 }
 

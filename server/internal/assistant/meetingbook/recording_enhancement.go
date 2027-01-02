@@ -9,7 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
-// CandidateEnhancementTransport is the selected candidate's private speaker/regeneration boundary. extmgr installs
+// CandidateEnhancementTransport is the candidate's private speaker/regeneration boundary. extmgr installs
 // the generation-bound implementation after the process is verified.
 type CandidateEnhancementTransport interface {
 	ImportSpeakerTurns(rawID string, req any, now time.Time) (bool, error)
@@ -19,7 +19,7 @@ type CandidateEnhancementTransport interface {
 type candidateNoProvider struct{ recordingwire.NoProvider }
 
 // CandidateEnhancement keeps Core audio and summary work local and forwards only candidate-owned business operations.
-// Every method enters the runtime for its complete call, so freeze/drain cannot race a provider request.
+// Every method asks the runtime first: nothing is served while no run of the program may write.
 type CandidateEnhancement struct {
 	candidateNoProvider
 	engine    *kb.Engine
@@ -34,26 +34,16 @@ func NewCandidateEnhancement(engine *kb.Engine, runtime *RecordingRuntime) *Cand
 	return &CandidateEnhancement{engine: engine, runtime: runtime}
 }
 
-// SetEnhancementTransport installs the current verified candidate transport.
-func (r *RecordingRuntime) SetEnhancementTransport(transport CandidateEnhancementTransport) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	r.enhancement = transport
-	r.mu.Unlock()
-}
-
 // Supplied reports whether something supplies recording now (kb's recordingSupplied): the knowledge base may open before
 // the extension manager has loaded the package.
 func (p *CandidateEnhancement) Supplied() bool { return p.runtime == nil || p.runtime.Enabled() }
 
-func (p *CandidateEnhancement) enter() (func(), error) {
+func (p *CandidateEnhancement) enter() error {
 	if p == nil || p.runtime == nil {
-		return func() {}, nil
+		return nil
 	}
-	_, _, release, err := p.runtime.Enter(context.Background())
-	return release, err
+	_, _, err := p.runtime.Enter(context.Background())
+	return err
 }
 
 func (p *CandidateEnhancement) transportNow() (CandidateEnhancementTransport, error) {
@@ -70,20 +60,16 @@ func (p *CandidateEnhancement) transportNow() (CandidateEnhancementTransport, er
 }
 
 func (p *CandidateEnhancement) SummarizeRecordings(ctx context.Context, max int) int {
-	release, err := p.enter()
-	if err != nil || p.engine == nil {
+	if err := p.enter(); err != nil || p.engine == nil {
 		return 0
 	}
-	defer release()
 	return p.engine.SummarizeRecordings(ctx, max)
 }
 
 func (p *CandidateEnhancement) ImportSpeakerTurns(rawID string, req recordingwire.SpeakerTurnsImportRequest, now time.Time) (bool, error) {
-	release, err := p.enter()
-	if err != nil {
+	if err := p.enter(); err != nil {
 		return false, err
 	}
-	defer release()
 	transport, err := p.transportNow()
 	if err != nil {
 		return false, err
@@ -92,11 +78,9 @@ func (p *CandidateEnhancement) ImportSpeakerTurns(rawID string, req recordingwir
 }
 
 func (p *CandidateEnhancement) AudioHeld(rawID string) ([][2]float64, error) {
-	release, err := p.enter()
-	if err != nil {
+	if err := p.enter(); err != nil {
 		return nil, err
 	}
-	defer release()
 	state, err := p.engine.Store.AudioState(rawID)
 	if err != nil {
 		return nil, err
@@ -118,11 +102,9 @@ func (p *CandidateEnhancement) dayAudio() (kb.DayAudioStateCore, error) {
 }
 
 func (p *CandidateEnhancement) AudioStaging(rawID string) (recordingwire.AudioStagingMeta, error) {
-	release, err := p.enter()
-	if err != nil {
+	if err := p.enter(); err != nil {
 		return recordingwire.AudioStagingMeta{}, err
 	}
-	defer release()
 	core, err := p.dayAudio()
 	if err != nil {
 		return recordingwire.AudioStagingMeta{}, err
@@ -131,11 +113,9 @@ func (p *CandidateEnhancement) AudioStaging(rawID string) (recordingwire.AudioSt
 }
 
 func (p *CandidateEnhancement) AudioRead(rawID string, fromSeconds float64, dst []byte) (int, error) {
-	release, err := p.enter()
-	if err != nil {
+	if err := p.enter(); err != nil {
 		return 0, err
 	}
-	defer release()
 	if p.engine == nil || p.engine.Store == nil || len(dst) == 0 {
 		return 0, errors.New("audio range reader is unavailable")
 	}
@@ -148,11 +128,9 @@ func (p *CandidateEnhancement) AudioRead(rawID string, fromSeconds float64, dst 
 }
 
 func (p *CandidateEnhancement) AckRecordingAudio(rawID string, held [][2]float64) error {
-	release, err := p.enter()
-	if err != nil {
+	if err := p.enter(); err != nil {
 		return err
 	}
-	defer release()
 	core, err := p.dayAudio()
 	if err != nil {
 		return err
@@ -169,11 +147,9 @@ func (p *CandidateEnhancement) AskMinutesSilent(rawID string, silent bool) error
 }
 
 func (p *CandidateEnhancement) arm(rawID string, silent bool) error {
-	release, err := p.enter()
-	if err != nil {
+	if err := p.enter(); err != nil {
 		return err
 	}
-	defer release()
 	transport, err := p.transportNow()
 	if err != nil {
 		return err

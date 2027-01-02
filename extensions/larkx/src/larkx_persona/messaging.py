@@ -6,6 +6,7 @@ import os
 import re
 import socketserver
 import threading
+import time
 import uuid
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -14,6 +15,7 @@ from . import docs, outbound
 from .connector import ARCHIVE_MEDIA_MOST, _title, media_mime, rfc3339
 from .emoji import EMOJI
 from .real import _safe_http_url
+from .wire import RpcError
 
 PREFIX = "/api/v1/messaging/larkx/"
 LARK_PREFIX = "/api/v1/lark/"
@@ -530,14 +532,47 @@ def dispatch(c, method, path, q, body):
                 raise Problem()
             verify_destination(c, row["chat"])
             args = {"chat": row["chat"], "message_id": mid, "key": change["key"], "active": not change.get("remove")}
-            c._reaction_target(args)
+            try:
+                c._reaction_target(args)
+            except RpcError:
+                raise Problem() from None
             try:
                 c.actions_do({"name": "larkx_react", "args": args, "request_id": "messaging-" + uuid.uuid4().hex})
             except Exception:
                 raise Problem(502, "result_unknown") from None
             c._dirty.set()
             return {}
+    match = re.fullmatch(r"users/([^/]+)/chat", path)
+    if match and method == "POST":
+        return open_direct_chat(c, match.group(1), body)
     raise Problem(501, "unsupported")
+
+
+def open_direct_chat(c, user_id, body):
+    """Open or find the 1:1 Feishu direct chat with user_id (POST users/{id}/chat)."""
+    if body:
+        payload(body)
+    uid = (user_id or "").strip()
+    if not uid or len(uid) > 128 or not re.fullmatch(r"[A-Za-z0-9._-]+", uid):
+        raise Problem(400, "invalid_params")
+    try:
+        chat_id = str(c.backend.create_chat(uid) or "").strip()
+    except Exception:
+        raise Problem(502, "unavailable") from None
+    if not chat_id or len(chat_id) > 200:
+        raise Problem(502, "unavailable")
+    if not c.store.chat(chat_id):
+        c.store.touch_chat(chat_id, "dm", time.time())
+        name = c.store.name(uid)
+        if not name and hasattr(c.backend, "user_name"):
+            try:
+                name = str(c.backend.user_name(uid, chat_id) or "").strip()
+            except Exception:
+                name = ""
+        if name:
+            c.store.name_chat(chat_id, name)
+    c._dirty.set()
+    return {"conversation_id": chat_id}
 
 
 def verify_destination(c, chat):

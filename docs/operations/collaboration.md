@@ -202,15 +202,15 @@ gh pr create --title "${pr_title:?}" --body-file "${pr_body:?}"
 
 ## Screenshots in PRs
 
-Screenshots taken to review a change (light and dark, before and after, UI test captures) belong to the PR, not to the repository:
-once the PR merges nobody opens them again, yet every checkout would carry them. Docs don't link to new screenshots either; describe
-the behavior in words and point to the PR when a picture helps.
+Follow [UI acceptance by platform](../review/ux-invariants.md#ui-acceptance-by-platform-p1) for every affected client,
+OS and form factor. Record the real OS/device result for each. Headless Linux cannot replace it. If verification or
+screenshots are missing, block merge (P1) until a contributor or maintainer supplies them on the PR.
 
-- **In the browser**: drag the images into the PR description or a comment; GitHub hosts them.
-- **From the command line** (`gh` cannot upload images): commit them on the PR's own branch in a `pr-assets/<issue>/` directory,
-  delete them in the very next commit, and link
-  `https://github.com/<owner>/<repo>/raw/<sha of the adding commit>/pr-assets/<issue>/<file>.png` from the PR body. The squash
-  merge leaves nothing on `main`, and the PR keeps the commit reachable.
+- Inspect light and dark screenshots for each target. Include before and after for existing UI and both CJK and Latin
+  for typography, spacing or copy changes. Use demo data and remove private details before uploading.
+- Label each set by client, OS and device or browser. Drag the images directly into the PR body or a review comment.
+  Never commit review screenshots or UI test captures, even temporarily on the PR branch. In docs, describe the
+  behavior and point to the PR when a picture helps.
 - **Never on a branch of their own** (`artifacts/*`, `pr-assets/*` or any other name): a default clone fetches every branch, so a
   branch that holds only pictures costs everyone, long after its PR is closed. On 2026-11-22 the remote had 299 of them (266
   `artifacts/*`, 33 `pr-assets/*`), and in one clone the objects only they reach took about 940 MiB of the 1.6 GiB all branches
@@ -218,9 +218,10 @@ the behavior in words and point to the PR when a picture helps.
   refuses pushing a branch under `artifacts/` or `pr-assets/` (deleting one goes through), but hooks run only where
   `core.hooksPath` is set, so the rule is what counts.
 
-Only generated README and store images (`docs/assets/`, from `scripts/assets/`) and app resources are committed.
-`scripts/test/test_no_committed_screenshots.py` fails on any other image under `docs/` or under a `screenshots` / `shots` directory.
-The screenshots older docs still link to are listed in `scripts/test/committed_screenshots_baseline.txt` (`merge-pr.sh` refuses an addition).
+No images or videos are committed under `docs/`; only app resources and website assets under
+`site/public/` live in Git. `scripts/test/test_no_committed_screenshots.py` fails on any image or video under `docs/` or
+under a `screenshots` / `shots` directory. The screenshots older docs still link to are listed in
+`scripts/test/committed_screenshots_baseline.txt` (`merge-pr.sh` refuses an addition).
 
 ### A clone without screenshot branches
 

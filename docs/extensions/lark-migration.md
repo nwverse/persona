@@ -115,8 +115,9 @@ Claude / Codex, host connections and the terminal keep using the Persona archite
 
 This is the plan for moving the built-in Lark module out into an extension of its own (#38391). The takeover is not
 built. Today `server/extensions/lark` holds a candidate that says it is not enabled. It can trade the app's tokens for the
-host ([token providers](lark-token-providers.md#the-lark-extension-as-a-provider)) and read documents, chats and minutes
-([the sync in the extension](#the-sync-in-the-extension)), but no host asks it or gives it an account.
+host ([token providers](lark-token-providers.md#the-lark-extension-as-a-provider)), read documents, chats and minutes
+([the sync in the extension](#the-sync-in-the-extension)) and collect the Inbox
+([the Inbox in the extension](#the-inbox-in-the-extension)), but no host runs it.
 File owners and steps are in the [migration inventory](lark-migration-inventory.md).
 
 ### What is decided
@@ -165,10 +166,11 @@ The new extension's own ID is `lark`. A same-ID package from the official market
 | ID | Held today by | At the switch | On rollback |
 | --- | --- | --- | --- |
 | Extension `lark` | Nobody in this repository. An owner may have installed another package under it. | Register it as described above. The switch is refused while another package holds the ID. | The slot returns to the built-in with the same settings. |
-| Channel `feishu` | The hub. `channel.Reserved` refuses it to every extension. | Keep it reserved. The host lets only the verified successor of the built-in serve it, as `HostManagedTool` does for reserved tool names. | The host serves it again. Conversations, bindings and `feishu-` message IDs never changed. |
+| Channel `feishu` | The hub. Extensions cannot take it. | The registry lets only the verified successor declare it (source rule below), on install, when a stored row loads and never for an attached program. The host calls it only while `lark.bot`'s saved owner is the extension. What its program sends counts as the owner generation that program was started under. The host puts it on the call (`owner_generation`), and what a message, a button or a typed answer saves is checked against the owner's row in the same transaction. Whatever is not saved in the database (a card's final answer, the channel's state, a visitor who is refused) is preceded by a short check of its own, so what a program from before a handover still says changes nothing. The row is never held while something else is waited for. A visitor's question is kept by its ids in the bot's settings (`guest_sources`, the built-in's own rules in `extmgr/botguard`) before it is acknowledged, and the words are kept nowhere. | The host serves it again. Conversations, bindings and `feishu-` message IDs never changed. |
 | API prefix `lark` | The hub for `GET /api/v1/lark/raw/documents/read`, or larkx when it runs. larkx also holds the API contribution ID `lark`. | Do not claim it. The host keeps the document route and calls the active implementation. | Nothing to undo. |
 | Connector `larkcli` | The hub. Extensions cannot take it. | Make it transferable, but only to the verified successor. The hub's connector leaves the registry first, and the Inbox source, mutes and archive names stay the same. | `restoreOwnConnector` puts the hub's connector back. |
 | Connector `larksync` | The hub. Extensions cannot take it. | The registry lets only the verified successor declare it (source rule below); the connector is registered on the extension side only while `lark.sync`'s saved owner is the extension. | The hub's connector is restored when the extension side is stopped, disabled or removed; the copy back completes first ([Rolling back the sync](#rolling-back-the-sync)). |
+| Connector `larkinbox` | Nobody. The candidate names it. | Reserved for the verified successor, which declares it as feeding `larkcli`. It is never registered. The host's `larkcli` connector stays and takes the extension's things under its own ID, so no item, mute or archive changes its name. | `larkcli` goes back to its own collector. |
 | Connector `feishu` | feishu-sidebar | Never claim it. | Nothing to undo. |
 | Connector `lark` | A Lark gateway extension, when one is installed | Never claim it. | Nothing to undo. |
 
@@ -176,7 +178,7 @@ Adding `larkcli` and `larksync` to `MigratableConnectors` is not enough, because
 It also changes how the Inbox reads the source (`isMigrated`), so check that path before the switch.
 
 The reserved-claim rule is one generic registry callback, `HostClaim`, shared by host-managed tools and successor
-connectors: the composition declares the successor extension and connector, and the registry passes the package's
+contributions: the composition declares the successor extension, connector and channel, and the registry passes the package's
 install source. Only a package compiled into Persona (`builtin`) or an official-market package whose signature was
 verified at preview may claim a reserved connector. A same-id package installed from a local directory, upload,
 remote socket, HTTPS download or a private market is refused in both preview and the install plan. The declaration
@@ -239,9 +241,11 @@ nothing while the built-in is the owner: v0.28.0, which does not know the column
 An empty ID is refused by the code that writes it, not by a constraint, which would be new to a released table
 ([N-1 rules](../operations/n1-compatibility.md#1-migration-gap-rules)).
 
-Only the sync, `lark.sync`, has an owner today. `HandOver` and `TakeBack` of the sync service change it
-(`service_switch.go`). Nothing calls them, and they refuse unless the host has a verified successor, which it does not
-have while the candidate is not registered.
+The sync is `lark.sync`, the Inbox `lark.inbox` and the bot `lark.bot`. `HandOver` and `TakeBack` of the sync service
+(`service_switch.go`), `Manager.SwitchInbox` and `Manager.SwitchBot` change their owners. The bot and sync use separate
+capability rows and share the transaction that locks and compares each row; the bot change has no public entry point and
+the sync service keeps its own switch. Nothing calls them, and they refuse unless the host has a verified successor,
+which it does not have while the candidate is not registered.
 
 Every write to the sync's tables names the owner and generation its run began under. The database compares them in the
 same transaction and holds the row, so a change of owner waits for a commit under way, and a later one is refused. A run
@@ -262,6 +266,54 @@ The steps below are for one capability. The others go on as they were.
 
 A send with an unknown outcome is never sent again, by either writer. The new writer sees it as unknown and tells the
 owner, who can check the chat and decide.
+
+### Moving the bot in isolation
+
+The candidate is unregistered. Its program opens the socket only when initialization explicitly activates the
+channel and its private storage contains the host's current app, pairing and generation. The installed program
+must be verified and enabled. Its app, domain, token provider and chat storage grant must match. Probe identity
+and endpoint discovery before stopping the old connection.
+
+Installing this candidate also declares the Inbox connector delivered by the separate Lark inbox migration. Its
+successor admission therefore depends on that migration's signed-feed exemption in `extmgr/syncsucc` (`Rule.FeedsInbox`),
+which recognizes the verified inbox-supplying successor. Builds without that change reject the package with
+`400 invalid_plugin (triage_rules)` until the inbox change is present. A usable message-sorting model is also required
+by the existing Inbox setup gate; do not add placeholder `triage_rules` to this package to bypass that requirement.
+
+The manager stops admitting bot work, waits for the connection to close and drains the package. The host holds
+the channel book and native chat locks while the existing capability transaction checks the owner generation,
+locks the settings and writes the replacement. Nothing calls the platform in this transaction. A pending delivery,
+meeting, unsupported route, conflicting binding or full receipt window refuses the change. The current writer
+continues with its original state. A failed read leaves the owner unknown.
+
+Private replies, group topics, reply roots, targets, feature selections and seen message IDs move together.
+An answer-only group without a space keeps its topic reply anchors even though it has no topic-session binding.
+Handback reads the current channel bindings and receipts. The inactive native record preserves titles, agent
+kinds and older reply roots. The transaction discards obsolete button locations in both directions. Questions
+that were already posted in the chat but remain unanswered are not posted there again during the switch. Their
+old card buttons stop working because the switch clears the button records; this is handover behavior, not a
+behavior of v0.30.0, which has no handover. The questions themselves are not lost: answer them in the Persona App.
+Existing approvals and uncertain delivery receipts remain with the host. The bot change leaves the sync and Inbox
+owners alone.
+
+If the extension holds the bot, downgrading directly to an older formal release leaves the bot offline. The records
+are not lost and come back after upgrading to a release that can read them. Before returning to the older formal
+release, hand the bot back to the built-in implementation, then fill in the App Secret again in the built-in's bot
+settings; the host no longer keeps a copy after the secret moves to the extension.
+
+### Rehearsing the bot handover
+
+Run the manager's `TestBotRehearsal` in the `syncsucc` package with an isolated test database. The test
+uses the actual candidate program and a local HTTP and WebSocket service. The host keeps the pairing and
+the approval state. A test turn ends at the assistant queue without calling a model. Compare the owner and
+generation on each side of the change, the number of connected sockets and the receipts after handback.
+
+Run `bash scripts/ci/verify_lark_removal.sh` from a committed checkout with a test database. It exports the
+commit to a temporary directory, removes the native module and both composition files there, and builds
+the four commands in the default and core editions. Dependency checks keep both implementations out of
+the binaries. A second rehearsal opens a database already assigned to the installed program, restarts it
+and checks the send receipt again. The reserved channel belongs to the host even if the native package is
+absent. The reservation neither installs an extension nor authorizes it.
 
 ### When something fails
 
@@ -366,9 +418,93 @@ The host-side `Successor` is wired behind the module port: it starts and stops t
 runtime and `specOf` sandbox, binds its storage to a process or host run, and moves the connector `larksync` between the
 two. The extension candidate itself is still not registered in a production build (`TestLarkCandidateIsNotRegistered`
 and `test_lark_candidate_unpublished.py` stay as they are), so until registration ships `SyncSuccessor` returns "no
-verified extension can take it over". The owner transaction and the source/connector rule live in `db/lark_sync_switch.go`,
+verified extension can take it over". The owner transaction and the source/connector rule live in `botport/syncstore/switch.go`,
 `internal/extension` and `internal/extmgr/syncsucc`; the later inbox and bot handovers reuse the same owner and verified-
 source rule rather than a second implementation.
+
+### The Inbox in the extension
+
+Code: `server/extensions/lark/inboxjob` and, shared with the built-in connector, `inboxread` and the reads in `larkcli`.
+
+- **The same rules.** Both sides run `inboxread.Collector`: the search window, seen IDs, topics, grouping, item threads,
+  comment revisions, visibility and limits exist once. Each side brings its own runner and store. Sign-in, sending, recall
+  and the check of a reply's chat stay in the host.
+- **The host decides.** It writes one record, `config`, into the extension's collection `inbox`: the path of lark-cli, the
+  profile, which source has the Inbox, the visibility controls and the connector's options. It is there only while the
+  extension has the Inbox and the connector is on. Without it the extension runs no command and stores nothing.
+- **Changed settings.** The config's revision is checked before every command, in every commit and at the end of a round.
+  Once it changed or is gone, the round stops, saves nothing, and what was handed over before is withdrawn at once. New
+  settings make a new collector. As after a restart, it reads the open comments again and hands them over under the same
+  IDs.
+- **Named chats.** A search of one chat answers with its messages. Both sides therefore settle whether the chat may be
+  read before they search it, for an exact replay and for the owner's promises. While direct chats are left out, the
+  chat's own record has to say that it is a group.
+- **Accounts.** What is kept belongs to one sign-in: the cloud, its app and the user (`inboxjob.Account`). A round asks who
+  is signed in when it starts and before each commit. Another account gets a collector and records of its own, and finds
+  nothing of the one before.
+- **Storage.** The things and the progress are the built-in's two settings as JSON, in the records `things/<account>` and
+  `progress/<account>`, cut into parts. The things are written first. A process that ends between the two reads the
+  messages again and makes the same items. Comment progress is in memory only, as in the built-in.
+- **Handing over.** The extension polls in its own loop and tells the host when something changed. `inbox.collect` answers
+  from memory.
+- **The sign-in.** The extension runs the lark-cli on this computer under the profile the host names, with the sign-in that
+  is already there. A sandbox that hides lark-cli or its files makes the read fail. It is not worked around: no credential
+  is copied and the host does not read for the extension.
+- **Tags in message text.** The extension does not know the host's context tags and hands text over as it is. The `larkcli`
+  connector escapes them where items leave it for the hub (`handOn`), whoever collected them.
+- **Admission.** An extension with an Inbox has to bring the user's sorting rules and needs a model that sorts. Neither is
+  asked of a package whose every Inbox connector is declared to feed a hub connector, from a verified local source
+  (`Rule.FeedsInbox`): its items are `larkcli`'s, with that connector's rules. An installed package attached to a remote
+  program (`Record.Remote`) does not keep this exemption or successor readiness: its market origin and signature remain
+  on the row, but the running program is not the verified local package. The same package from a directory, upload,
+  download or private market keeps both rules, and so does a verified one that has another Inbox besides.
+- **Known chats.** The built-in uses its collected threads to name a chat and to find a message's chat only while it
+  collects. Otherwise it looks both up in Lark.
+
+`TestInboxReadParityRapid` runs the built-in connector and the extension's job over the same made-up account and compares
+their reads, items and saved progress.
+
+### Switching the Inbox
+
+Code: `inbox_owner.go` and `inbox_switch.go` of the `larkcli` connector, `inboxjob/handover.go` for the extension's records,
+and the rule and the program in `extmgr/syncsucc`, as for the sync.
+
+- **One owner collects.** The connector reads the saved owner before it collects, before it hands items on, and in the
+  transaction of every save. The built-in's round is refused once the owner changed. The extension's program is stopped and its
+  storage bound to a host run before the owner changes, so an earlier process cannot store anything.
+- **The old side ends first.** A switch ends the round under way, waits for it and keeps the next one from starting.
+- **What moves.** Things, progress and whose they are. They are copied into the extension's records first, where nobody reads
+  them without a config. The transaction that saves the owner compares the settings with the copy, and refuses the switch if a
+  round was saved in between. On the way back the settings are written in the transaction that saves the owner. The read
+  position in documents' comments is in memory only, so the new side reads the open comments again under the same IDs.
+- **Accounts.** The built-in notes the account with its progress (`connector.larkcli.inbox.account`). Its data goes under that
+  account, also when somebody else is signed in by then. Data from an earlier version, without the note, goes under the account
+  signed in now, as the built-in's next round would have it. On the way back the built-in gets the records of the account that
+  is signed in, or of the last one collected for while nobody is. Other accounts' records stay with the extension. Any
+  other failure to read the sign-in stops the way back before the extension is stopped or copied: it is not evidence
+  that nobody is signed in, and the owner and the running program stay as they are.
+- **The settings hold escaped text.** On the way back text is escaped before it is saved, because a version from before the
+  switch hands on what the settings have.
+- **It goes on by itself.** The connector follows the saved owner. A hub that ends anywhere in a switch goes on with the side the
+  database names. With the extension the owner, the connector keeps its program running, writes the config and asks for items,
+  which has the extension look at its config at once. It does not wait for the minute between two looks. The first immediate
+  collection is retried until it succeeds, and only then counts as delivered. A newly started extension process does not begin
+  its timed rounds from a config left in its records: it first has to be asked for its things by this run of the hub connector.
+  That keeps a program restarted for its other abilities from collecting after the hub connector stopped following it.
+- **When the extension is down** the hub keeps the items it has and says that it is behind. The built-in does not start by
+  itself. While the package is disabled its storage cannot be bound for the host, so the way back is refused; enable the
+  extension first, then take the Inbox back. An extension that is merely stopped or unavailable can still be handed back.
+- **Settings and visibility.** Changed options, profile or visibility reach the extension as a new config. Until then the
+  connector leaves out items of chats that may not be read now.
+- **Replaying named messages** stays with the connector. It changes no progress, and knows the topics as of the switch.
+- **An older version** does not know this owner: v0.30.0 and every older official release that does not know `lark.inbox`
+  collects by itself from the settings as of the switch. Before going back to any of them, take the Inbox back to the
+  built-in successfully; without that, the old release can freeze a separate progress position and later writes can be
+  lost after an upgrade again.
+
+`TestInboxSwitchParityRapid` compares a hub that switches at random with one that never does. `TestInboxSwitchSurvivesKills`
+ends a manager that runs the candidate's program with SIGKILL in three places of each direction, one of them inside the
+transaction.
 
 ### Order of work
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 func syntheticWaterNotification() assistantwire.Notification {
@@ -16,15 +17,15 @@ func syntheticWaterNotification() assistantwire.Notification {
 
 func TestHealthWaterHeldForBriefingWithoutRelatedKey(t *testing.T) {
 	h, f := gradingHub(t)
-	if err := h.push.setPushGrading(context.Background(), true); err != nil {
+	if err := h.push.SetGrading(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	attempts := gradingAttempts(h)
 	out, err := h.deliverPushFrom(assistantwire.AssistantID, syntheticWaterNotification())
-	if err != nil || out.held != interceptReasonP1 || *attempts != 0 || len(f.calls(t, 0)) != 0 {
+	if err != nil || out.Held != interceptReasonP1 || *attempts != 0 || len(f.calls(t, 0)) != 0 {
 		t.Fatalf("not held: %+v %v", out, err)
 	}
-	view := h.push.heldPushesView("", 0)
+	view := heldPushes(t, h)
 	if len(view) != 1 || view[0].Level != assistantwire.LevelP1 || view[0].RelatedKey != "" {
 		t.Fatalf("briefing: %+v", view)
 	}
@@ -33,13 +34,13 @@ func TestHealthWaterHeldForBriefingWithoutRelatedKey(t *testing.T) {
 func TestHealthWaterWSPreferences(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		prefs NotifyPrefs
+		prefs push.NotifyPrefs
 		want  bool
 	}{
-		{"input on", NotifyPrefs{Input: true, Done: DoneOff}, true},
-		{"input off", NotifyPrefs{Input: false, Done: DoneAlways}, false},
-		{"muted manager", NotifyPrefs{Input: true, MutedManagers: []string{assistantwire.AssistantID}}, false},
-		{"phone muted while desktop present", NotifyPrefs{Input: true, MuteWhileDesktop: true}, false},
+		{"input on", push.NotifyPrefs{Input: true, Done: push.DoneOff}, true},
+		{"input off", push.NotifyPrefs{Input: false, Done: push.DoneAlways}, false},
+		{"muted manager", push.NotifyPrefs{Input: true, MutedManagers: []string{assistantwire.AssistantID}}, false},
+		{"phone muted while desktop present", push.NotifyPrefs{Input: true, MuteWhileDesktop: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
@@ -51,7 +52,7 @@ func TestHealthWaterWSPreferences(t *testing.T) {
 			}
 			h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 			<-c.out
-			if err := h.push.setPrefs(c.device, tc.prefs); err != nil {
+			if err := setPrefs(h.push, c.device, tc.prefs); err != nil {
 				t.Fatal(err)
 			}
 			out, err := h.deliverPushFrom(assistantwire.AssistantID, syntheticWaterNotification())
@@ -95,7 +96,7 @@ func TestHealthWaterGateFollowsModuleSwitch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, f := gradingHub(t)
 			disablePushGradingForTest(t, h.push)
-			if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+			if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 				t.Fatal(err)
 			}
 			if tc.connect {
@@ -106,7 +107,7 @@ func TestHealthWaterGateFollowsModuleSwitch(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.wantDropped {
-				if out == nil || out.dropped == "" || len(f.calls(t, 0)) != 0 {
+				if out == nil || out.Dropped == "" || len(f.calls(t, 0)) != 0 {
 					t.Fatalf("health off must drop without a push: %+v calls=%d", out, len(f.calls(t, 0)))
 				}
 				return

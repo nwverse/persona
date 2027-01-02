@@ -68,7 +68,7 @@ type participants struct {
 	err   error
 }
 
-func (p *participants) A2AWaitingParticipants(_ context.Context, refs []db.A2AParticipant) ([]db.A2AParticipant, error) {
+func (p *participants) A2AWaitingParticipants(_ context.Context, refs []assistantwire.A2AParticipant) ([]assistantwire.A2AParticipant, error) {
 	p.calls++
 	return refs, p.err
 }
@@ -80,9 +80,9 @@ func TestParticipantBatch(t *testing.T) {
 	for _, failure := range []error{nil, context.DeadlineExceeded} {
 		reader := &participants{err: failure}
 		p := Read(t.Context(), scan(func(p *Projection) {
-			ReadParticipants(t.Context(), p, reader, refs, func(i int) db.A2AParticipant {
+			ReadParticipants(t.Context(), p, reader, refs, func(i int) assistantwire.A2AParticipant {
 				id := strconv.Itoa(i)
-				return db.A2AParticipant{Owner: "owner" + id, Machine: "node", Session: id}
+				return assistantwire.A2AParticipant{Owner: "owner" + id, Machine: "node", Session: id}
 			})
 		}))
 		if p.Complete() != (failure == nil) || reader.calls != 1 || failure == nil && len(p.ids) != 100 {

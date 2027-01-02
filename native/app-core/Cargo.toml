@@ -12,8 +12,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-persona-core = { path = "crates/persona-core" }
-persona-core-domain = { path = "crates/persona-core", package = "persona-core" }
+# Wrappers opt into the local replay. Android Release needs neither its code nor its parser.
+persona-core = { path = "crates/persona-core", default-features = false }
+persona-core-domain = { path = "crates/persona-core", package = "persona-core", default-features = false }
 persona-core-runtime = { path = "crates/persona-core-runtime" }
 comrak = { version = "1.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }

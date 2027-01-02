@@ -165,10 +165,12 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 			if p.ApprovalProtocol == "" {
 				grant = nil
 			}
-			return DescribeResult{Action: act, Summary: summary, Preview: act.Preview, AutoConfirm: grant}, err
+			return DescribeResult{Action: act, Summary: summary, Preview: act.Preview, AutoConfirm: grant,
+				OutboundReviewState: act.OutboundReviewState}, err
 		}
 		act, summary, err := a.Describe(p.context(ctx), p.Name, p.Args)
-		return DescribeResult{Action: act, Summary: summary, Preview: act.Preview}, err
+		return DescribeResult{Action: act, Summary: summary, Preview: act.Preview,
+			OutboundReviewState: act.OutboundReviewState}, err
 	case MThread:
 		th, ok := connector.As[connector.Threads](c)
 		if !ok {
@@ -277,7 +279,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return DocTitleResult{Title: is.ItemSource().DocTitle(ctx, p.URL)}, nil
+		return DocTitleResult{Title: kbwire.DocTitle(ctx, is.ItemSource(), p.URL, p.Account)}, nil
 	case MArchiveMedia:
 		am, ok := c.(connector.ArchiveMedia)
 		if _, archive := connector.As[connector.Archive](c); !ok || !archive {

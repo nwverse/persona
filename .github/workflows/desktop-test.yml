@@ -4,7 +4,17 @@ on:
   # Signing belongs only to the administrator-gated release workflow. Development and pull-request checks build
   # unsigned artifacts, so this workflow never receives a certificate or a notarization key.
   workflow_call:
+    inputs:
+      linux_only:
+        description: 'Run only the self-hosted Linux job and skip macOS, Windows, and multi-OS update matrix jobs'
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      linux_only:
+        description: 'Run only the self-hosted Linux job and skip macOS, Windows, and multi-OS update matrix jobs'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,7 +22,7 @@ permissions:
 jobs:
   linux:
     name: Linux tests
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-heavy
     # desktop.sh now allows the full-tree privacy scan up to 900s (issue #39447).
     timeout-minutes: 45
     steps:
@@ -23,25 +33,65 @@ jobs:
         with:
           node-version-file: web/.nvmrc
           cache: npm
-          cache-dependency-path: desktop/package-lock.json
-      - uses: actions/setup-go@v5
+          cache-dependency-path: |
+            desktop/package-lock.json
+            web/package-lock.json
+      - id: go
+        uses: actions/setup-go@v5
         with:
           go-version-file: server/go.mod
-          cache-dependency-path: server/go.sum
+          cache: false
+      # Reuse the shared Go module cache populated by server-test.yml (read-only restore) so pake:build
+      # avoids cold module downloads without creating a separate cache entry.
+      - name: Restore Go module cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/go/pkg/mod
+          key: server-go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}
+          restore-keys: |
+            server-go-mod-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+      # Reuse the shared web/node_modules cache populated by web-test.yml on main (read-only restore).
+      - name: Restore Web node_modules cache
+        id: web-node-modules
+        uses: actions/cache/restore@v4
+        with:
+          path: web/node_modules
+          key: web-node-modules-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/.nvmrc', 'web/package-lock.json') }}
       - name: Desktop checks
         run: scripts/ci/desktop.sh
       # The acceptance smoke loads the built web client the way the hub serves it. It is built once here (its sign-in
       # module needs Go) and handed to the macOS and Windows jobs, which need neither Go nor the web's dependencies.
+      # Kept sequential after Desktop checks so timing-sensitive process-group tests in desktop/scripts/link-real-common.test.mjs
+      # never contend for CPU with Vite's production build.
       - name: Build the web client for the desktop smoke
+        env:
+          CI_WEB_NODE_MODULES_READY: ${{ steps.web-node-modules.outputs.cache-hit == 'true' && '1' || '0' }}
         run: scripts/ci/desktop-web.sh
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.linux_only }}
         with:
           name: persona-desktop-web-dist
           path: web/dist
           if-no-files-found: error
           retention-days: 1
+      # desktop.sh runs `npm ci --ignore-scripts`, so restore the Electron download cache (zip verified against
+      # electron's bundled checksums.json) and extract locally without network requests on cache hit. Only main writes
+      # this entry; PR branches restore read-only.
+      - name: Restore Electron binary cache
+        id: electron-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/electron
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Linux Electron acceptance smoke (headless)
+        id: desktop-smoke
         run: scripts/ci/desktop-smoke.sh
+      - name: Save Electron binary cache
+        if: success() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -54,8 +104,8 @@ jobs:
     name: macOS universal package
     needs: linux
     # Runs even when the Linux smoke failed, so each platform reports its own verdict; without the web client its
-    # download step fails.
-    if: ${{ !cancelled() }}
+    # download step fails. Skipped when linux_only is true (automatic Linux-only CI runs).
+    if: ${{ !cancelled() && !inputs.linux_only }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -67,6 +117,12 @@ jobs:
           node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Restore Electron binary cache
+        id: electron-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/electron
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Desktop checks
         run: scripts/ci/desktop.sh
       - uses: actions/download-artifact@v4
@@ -74,12 +130,20 @@ jobs:
           name: persona-desktop-web-dist
           path: web/dist
       - name: macOS Electron acceptance smoke
+        id: desktop-smoke
         run: scripts/ci/desktop-smoke.sh
       - name: Build universal macOS packages
+        id: desktop-package
         if: ${{ !cancelled() }} # the package and the smoke report separately
         env:
           PERSONA_DESKTOP_APP_ID: com.example.persona.desktop
         run: scripts/ci/desktop-package.sh mac
+      - name: Save Electron binary cache
+        if: always() && !cancelled() && steps.desktop-package.outcome == 'success' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/electron
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -101,7 +165,7 @@ jobs:
   windows:
     name: Windows package and smoke test
     needs: linux
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !inputs.linux_only }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -113,6 +177,12 @@ jobs:
           node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Restore Electron binary cache
+        id: electron-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Desktop checks
         shell: bash
         run: scripts/ci/desktop.sh
@@ -121,14 +191,22 @@ jobs:
           name: persona-desktop-web-dist
           path: web/dist
       - name: Windows Electron acceptance smoke
+        id: desktop-smoke
         shell: bash
         run: scripts/ci/desktop-smoke.sh
       - name: Build Windows NSIS
+        id: desktop-package
         if: ${{ !cancelled() }}
         shell: bash
         env:
           PERSONA_DESKTOP_APP_ID: com.example.persona.desktop
         run: scripts/ci/desktop-package.sh win
+      - name: Save Electron binary cache
+        if: always() && !cancelled() && (steps.desktop-smoke.outcome == 'success' || steps.desktop-package.outcome == 'success') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -150,16 +228,20 @@ jobs:
   # verifies a new one from a feed served on the runner (desktop/scripts/update-test.mjs).
   update:
     name: Update from a local feed (${{ matrix.name }})
+    if: ${{ !inputs.linux_only }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Windows
             os: windows-latest
+            electron_cache: ~/AppData/Local/electron/Cache
           - name: macOS
             os: macos-latest
+            electron_cache: ~/Library/Caches/electron
           - name: Linux
-            os: ubuntu-latest
+            os: persona-linux-heavy
+            electron_cache: ~/.cache/electron
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
     steps:
@@ -171,6 +253,11 @@ jobs:
           node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Restore Electron binary cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ matrix.electron_cache }}
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Install desktop dependencies
         shell: bash
         run: npm --prefix desktop ci --ignore-scripts

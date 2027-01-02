@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -87,11 +88,11 @@ func TestAgentToolsAndSupervisionResolveAgyPlaceholderAlias(t *testing.T) {
 	}
 
 	// 3. A todo linked to the placeholder id finds its real agent in taskAgents, taskDoneReplies, and outcomeAgents.
-	todo := Todo{
+	todo := todobook.Todo{
 		ID:     "todo_test_agy_alias",
 		Title:  "Fix agy placeholder",
 		Origin: "conv1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: placeholder, Cwd: "/code/app", Agent: "agy"}},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: placeholder, Cwd: "/code/app", Agent: "agy"}},
 	}
 	putTodo(s, todo)
 

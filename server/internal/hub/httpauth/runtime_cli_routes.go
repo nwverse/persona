@@ -6,14 +6,16 @@ import (
 	"errors"
 	"net/http"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The runtime CLI over the hub (docs/operations/runtime-cli.md "Reaching a real device through the hub"): a DEBUG
 // build of the app, started with the CLI over the hub turned on, lists phone_runtime_cli with its tools in
 // register_phone. It is not one of the phone's tools: the app's screen holds mail, messages and health data, so it is
 // never offered to an agent, only to POST /api/v1/phone/runtime-cli from a full device credential, and every call
-// is logged without its arguments or its answer. The root owns the connected-phone selection and the bus tool call;
-// this file owns registration, body validation, the typed request record, timeout clamping, the audit line and the
+// is logged without its arguments or its answer. The route owns phone selection,
+// body validation, timeout clamping, the audit line and the
 // status/body write.
 
 // runtimeCLIMaxTimeout caps how long one command may run on the phone (a settle or wait asks for its own timeout).
@@ -29,12 +31,12 @@ type runtimeCLIRequest struct {
 type RuntimeCLIDeps = runtimeCLIDeps
 
 type runtimeCLIDeps struct {
-	// FullDevice reports whether the request principal is a signed-in full device (roleFull).
-	FullDevice func(r *http.Request) bool
+	Role func(r *http.Request) string
 	// Actor is the credential id the audit log records (an empty id becomes "pairing-token").
-	Actor func(r *http.Request) string
-	// Call runs the command on the selected phone and returns its HTTP status and JSON answer bytes.
-	Call func(ctx context.Context, cmd string, args json.RawMessage, timeout time.Duration) (int, []byte)
+	Actor  func(r *http.Request) string
+	Phones func(visit func(offers, simulator bool, registered time.Time, send func(any)))
+	NewID  func() string
+	Begin  func(id string) (<-chan proto.ToolResult, func())
 	// Logf writes the hub audit line after the call.
 	Logf func(format string, args ...any)
 }
@@ -52,7 +54,7 @@ func RegisterRuntimeCLIRoutes(mux *http.ServeMux, d RuntimeCLIDeps) {
 // no phone offers the runtime CLI (it is not woken), 504 when it does not answer in time, 502 when the app says the
 // call itself failed.
 func RuntimeCLI(w http.ResponseWriter, r *http.Request, d RuntimeCLIDeps) {
-	if !d.FullDevice(r) {
+	if d.Role(r) != RoleFull {
 		writeErr(w, http.StatusForbidden, errors.New("only a full device credential can drive the app"))
 		return
 	}
@@ -73,11 +75,72 @@ func RuntimeCLI(w http.ResponseWriter, r *http.Request, d RuntimeCLIDeps) {
 		caller = "pairing-token"
 	}
 	started := time.Now()
-	status, body := d.Call(r.Context(), req.Cmd, req.Args, timeout)
+	status, body := d.call(r.Context(), req.Cmd, req.Args, timeout)
 	// The audit line: when (the logger's time), what, who, how it went; never the arguments (text typed into the
 	// app) or the answer (screenshots, what is on the screen).
 	d.Logf("runtime-cli: cmd=%s device=%s status=%d %d ms", req.Cmd, caller, status, time.Since(started).Milliseconds())
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
+}
+
+const RuntimeCLITool = "phone_runtime_cli"
+
+// SplitRuntimeCLI takes the runtime CLI out of the tools a phone registers: the rest are the phone's tools.
+func SplitRuntimeCLI(tools []proto.Tool) ([]proto.Tool, bool) {
+	out := make([]proto.Tool, 0, len(tools))
+	has := false
+	for _, t := range tools {
+		if t.Name == RuntimeCLITool {
+			has = true
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, has
+}
+
+func (d runtimeCLIDeps) call(ctx context.Context, cmd string, args json.RawMessage, timeout time.Duration) (int, []byte) {
+	fail := func(status int, msg string) (int, []byte) {
+		b, _ := json.Marshal(map[string]any{"ok": false, "error": msg})
+		return status, b
+	}
+	// Prefer real phones, then the most recently registered app in the same class.
+	// Only choose a sender during the snapshot. Delivery begins after the hub unlocks.
+	var send func(any)
+	var simulator bool
+	var registered time.Time
+	d.Phones(func(offers, sim bool, since time.Time, deliver func(any)) {
+		if offers && (send == nil || simulator && !sim || simulator == sim && since.After(registered)) {
+			send, simulator, registered = deliver, sim, since
+		}
+	})
+	if send == nil {
+		return fail(http.StatusServiceUnavailable, "phone_offline")
+	}
+	input, _ := json.Marshal(map[string]any{"cmd": cmd, "args": args})
+	id := d.NewID()
+	ch, finish := d.Begin(id)
+	defer finish()
+	send(map[string]any{"type": "tool_call", "call_id": id, "name": RuntimeCLITool, "args": json.RawMessage(input)})
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case res := <-ch:
+		text := ""
+		for _, part := range res.Content {
+			if part.Type == "text" {
+				text += part.Text
+			}
+		}
+		if res.IsError {
+			return fail(http.StatusBadGateway, text)
+		}
+		if !json.Valid([]byte(text)) {
+			return fail(http.StatusBadGateway, "the app's answer is not JSON")
+		}
+		return http.StatusOK, []byte(text)
+	case <-ctx.Done():
+		return fail(http.StatusGatewayTimeout, "the app did not answer in time")
+	}
 }

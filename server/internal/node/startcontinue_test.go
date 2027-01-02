@@ -2,13 +2,13 @@ package node
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,10 +26,10 @@ func stuckAsyncStart(t *testing.T, n *Node, f *fakeHerdr, home, question string)
 		"launcher": "claude", "async": true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n.sessionLaunch.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
-	_, s := n.starts.failed(startID)
+	s, _ := n.sessionLaunch.Session(startID)
 	return s
 }
 
@@ -78,6 +78,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	s := stuckAsyncStart(t, n, f, home, omzQuestion)
 	args := s.StartErrorArgs
 	if s.StartErrorCode != proto.CodeShellWaiting || args["line"] != omzQuestion || args["pane"] != "w1:p2" ||
@@ -101,7 +102,7 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 		t.Errorf("answered %+v", got)
 	}
 	waited := make(chan error, 1)
-	go func() { waited <- n.starts.wait(context.Background(), startID) }() // a message's turn (sendsafe.go)
+	go func() { waited <- n.sessionLaunch.Wait(context.Background(), startID) }() // a message's turn (sendsafe.go)
 	select {
 	case err := <-waited:
 		if err != nil {
@@ -121,12 +122,12 @@ func TestStartContinueAnswersInTheKeptTab(t *testing.T) {
 	}
 	n.mu.Lock()
 	bound := n.panes.View().Session("w1:p2")
-	_, kept := n.keptStarts["w1:p2"]
+	kept := n.sessionLaunch.Kept("w1:p2")
 	n.mu.Unlock()
 	if bound != startID || kept {
 		t.Errorf("pane bound to %q, still kept %v", bound, kept)
 	}
-	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); rpcCode(err) != "start_not_waiting" {
+	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); runtimeextras.RPCCode(err) != "start_not_waiting" {
 		t.Errorf("a second answer: %v", err)
 	}
 }
@@ -147,23 +148,22 @@ func TestStartContinueRefusals(t *testing.T) {
 		{"text", startID, "yes", "choice_not_offered"},
 		{"another session", "0e000000-0000-4000-8000-0000000000bb", "n", "start_not_waiting"},
 	} {
-		if _, err := request(t, n, "start.continue", map[string]any{"session_id": tc.session, "choice": tc.choice}); rpcCode(err) != tc.code {
+		if _, err := request(t, n, "start.continue", map[string]any{"session_id": tc.session, "choice": tc.choice}); runtimeextras.RPCCode(err) != tc.code {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
 	n.mu.Lock()
-	k := n.keptStarts["w1:p2"]
-	k.until = time.Now().Add(-time.Second)
-	n.keptStarts["w1:p2"] = k
+	until, _, _, _ := n.sessionLaunch.Reservation("w1:p2")
 	n.mu.Unlock()
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Expire("w1:p2", until)
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" ")
-	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); rpcCode(err) != "start_tab_gone" {
+	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); runtimeextras.RPCCode(err) != "start_tab_gone" {
 		t.Errorf("an expired tab: %v", err)
 	}
 	if got := f.trace("pane.send_keys", "pane.send_text", "pane.send_input"); len(got) != 0 {
 		t.Errorf("typed %v", got)
 	}
-	if _, s := n.starts.failed(startID); s.StartErrorCode != proto.CodeShellWaiting {
+	if s, _ := n.sessionLaunch.Session(startID); s.StartErrorCode != proto.CodeShellWaiting {
 		t.Errorf("a refused answer changed the start: %+v", s)
 	}
 }
@@ -177,6 +177,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	stuckAsyncStart(t, n, f, home, omzQuestion)
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" \n% ") // answered on the computer: the prompt is back
 	claudeUpOnStart(t, f, "w1:p2")
@@ -189,7 +190,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 		t.Errorf("answered %+v", got)
 	}
 	waited := make(chan error, 1)
-	go func() { waited <- n.starts.wait(context.Background(), startID) }()
+	go func() { waited <- n.sessionLaunch.Wait(context.Background(), startID) }()
 	select {
 	case err := <-waited:
 		if err != nil {
@@ -210,6 +211,7 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 
 	n2, f2, home2 := herdrNode(t)
 	withStartWaits(n2, 10*time.Second, 10*time.Second)
+	n2.readyPoll = 20 * time.Millisecond
 	stuckAsyncStart(t, n2, f2, home2, omzQuestion)
 	const other = "Proceed with the upgrade? [y/N]:"
 	f2.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" \n"+other+" ")
@@ -217,10 +219,10 @@ func TestStartContinueAfterAnAnswerAtTheComputer(t *testing.T) {
 	if _, err := request(t, n2, "start.continue", map[string]any{"session_id": startID, "choice": "y"}); err != nil {
 		t.Fatalf("an answer to a question gone: %v", err)
 	}
-	if err := n2.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n2.sessionLaunch.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("the start again: %v", err)
 	}
-	if _, s := n2.starts.failed(startID); s.StartErrorArgs["line"] != other || s.StartErrorArgs["choices"] != "y,n,enter" {
+	if s, _ := n2.sessionLaunch.Session(startID); s.StartErrorArgs["line"] != other || s.StartErrorArgs["choices"] != "y,n,enter" {
 		t.Errorf("listed %v", s.StartErrorArgs)
 	}
 	if got := f2.trace("pane.send_keys", "pane.send_text", "pane.send_input"); len(got) != 0 {
@@ -235,6 +237,7 @@ func TestStartContinueSingleKeyGetsNoEnterAfterItsEcho(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	const compinit = "Ignore insecure directories and continue [y] or abort compinit [n]?"
 	stuckAsyncStart(t, n, f, home, compinit)
 	f.after(func(c herdrCall) {
@@ -247,7 +250,7 @@ func TestStartContinueSingleKeyGetsNoEnterAfterItsEcho(t *testing.T) {
 	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "y"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.wait(t.Context(), startID); err != nil {
+	if err := n.sessionLaunch.Wait(t.Context(), startID); err != nil {
 		t.Fatalf("the start again: %v", err)
 	}
 	if got := keysInto(f, "w1:p2"); !slices.Equal(got, []string{"y"}) {
@@ -262,28 +265,25 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Second, time.Second)
-	n.secrets, n.keeperState = newSecretStage(), newAssistantKeeper()
-	staged, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
-	if err != nil {
-		t.Fatal(err)
-	}
+	joinTestResident(n, newResidentShare())
+	ticket := stagedTicket(t, n)
 	watchShell(n)
 	n.shellAsk, n.shellQuiet = 300*time.Millisecond, 200*time.Millisecond
 	newShellTab(f, "zsh")
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" ")
 	if _, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": home, "workspace_id": "w1",
-		"launcher": "claude", "async": true, "secret_ticket": staged.Ticket}); err != nil {
+		"launcher": "claude", "async": true, "secret_ticket": ticket}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {
+	if err := n.sessionLaunch.Wait(t.Context(), startID); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
-	_, s := n.starts.failed(startID)
+	s, _ := n.sessionLaunch.Session(startID)
 	if args := s.StartErrorArgs; args["line"] != omzQuestion || args["pane"] != "w1:p2" || args["choices"] != "" {
 		t.Errorf("listed %v", args)
 	}
 	f.reset()
-	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); rpcCode(err) != proto.CodeSecretEnvGone {
+	if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": "n"}); runtimeextras.RPCCode(err) != proto.CodeSecretEnvGone {
 		t.Errorf("an answer: %v", err)
 	}
 	if got := f.trace("pane.send_keys", "pane.send_text", "pane.send_input"); len(got) != 0 {
@@ -304,7 +304,7 @@ func TestStartContinueNeverTypesIntoASecretPrompt(t *testing.T) {
 	}
 	f.reset()
 	for _, choice := range []string{"y", "enter", "yes", "no"} {
-		if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": choice}); rpcCode(err) != "choice_not_offered" {
+		if _, err := request(t, n, "start.continue", map[string]any{"session_id": startID, "choice": choice}); runtimeextras.RPCCode(err) != "choice_not_offered" {
 			t.Errorf("%s: %v", choice, err)
 		}
 	}
@@ -354,49 +354,6 @@ func TestStartContinueLineModeAddsEnter(t *testing.T) {
 
 // A failed async start's record is swapped for a starting one under the same id in one step: messages wait for the
 // new start again, and its outcome is theirs. Only the failed record itself can be swapped, once.
-func TestFailedAsyncStartCanRestartUnderItsID(t *testing.T) {
-	var l startLog
-	t.Cleanup(l.close)
-	failed := &startRec{done: make(chan struct{}), session: proto.Session{SessionID: startID, Starting: true}}
-	if err := l.add(startID, failed); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.restart(startID, failed, &startRec{done: make(chan struct{})}); !errors.Is(err, errStartNotWaiting) {
-		t.Errorf("restarted a start still running: %v", err)
-	}
-	l.finish(startID, refusal(proto.CodeShellWaiting, "waiting", map[string]any{"line": "q?"}))
-	if err := l.wait(context.Background(), startID); rpcCode(err) != proto.CodeShellWaiting {
-		t.Fatalf("wait: %v", err)
-	}
-	if err := l.add(startID, &startRec{done: make(chan struct{})}); err == nil || !strings.Contains(err.Error(), "already starting") {
-		t.Errorf("add over a failed start: %v", err)
-	}
-	again := &startRec{done: make(chan struct{}), session: proto.Session{SessionID: startID, Starting: true}}
-	if err := l.restart(startID, failed, again); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.restart(startID, failed, &startRec{done: make(chan struct{})}); !errors.Is(err, errStartNotWaiting) {
-		t.Errorf("restarted twice: %v", err)
-	}
-	if r, _ := l.failed(startID); r != nil {
-		t.Error("listed as failed while starting again")
-	}
-	if got := l.listed(nil); len(got) != 1 || !got[0].Starting || got[0].StartErrorCode != "" {
-		t.Errorf("listed %+v", got)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	if err := l.wait(ctx, startID); err == nil || rpcCode(err) != "" {
-		t.Errorf("a message did not wait for the new start: %v", err)
-	}
-	l.finish(startID, nil)
-	if err := l.wait(context.Background(), startID); err != nil {
-		t.Errorf("after the new start: %v", err)
-	}
-}
-
-// A Retry named to the kept tab (in_pane) whose question is still open fails at once with the question, its answers
-// and a renewed kept_until, rather than wait out the question again; no new tab is opened and nothing is typed.
 func TestKeptTabStartFailsFastOnAnOpenQuestion(t *testing.T) {
 	useSignedInClaudeProbe(t)
 	withPaneShell(t, "/bin/zsh")
@@ -404,12 +361,12 @@ func TestKeptTabStartFailsFastOnAnOpenQuestion(t *testing.T) {
 	withStartWaits(n, time.Minute, time.Minute)
 	keptByAQuestion(t, n, f, home)
 	n.mu.Lock()
-	first := n.keptStarts["w1:p2"].until
+	first, _, _, _ := n.sessionLaunch.Reservation("w1:p2")
 	n.mu.Unlock()
 	n.shellAsk = 30 * time.Second // what a new tab's question would be waited for
 	began := time.Now()
 	_, err := request(t, n, "session.start", map[string]any{"cwd": home, "workspace_id": "w1", "launcher": "claude", "in_pane": "w1:p2"})
-	if rpcCode(err) != proto.CodeShellWaiting {
+	if runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("start: %v", err)
 	}
 	if d := time.Since(began); d > 3*time.Second {
@@ -426,7 +383,7 @@ func TestKeptTabStartFailsFastOnAnOpenQuestion(t *testing.T) {
 	if got := sent(f, "w1:p2"); len(got) != 0 {
 		t.Errorf("typed %q", got)
 	}
-	if _, ok := n.keptStartTab("w1:p2"); !ok {
+	if _, ok := n.sessionLaunch.Tabs(&n.mu, &n.panes).Available("w1:p2"); !ok {
 		t.Error("the tab is not kept again")
 	}
 }
@@ -441,6 +398,7 @@ func TestStartAnswerAnswersAKeptTabByItsPane(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	keptByAQuestion(t, n, f, home)
 	n.shellAsk = 10 * time.Second
 	f.after(func(c herdrCall) {
@@ -472,7 +430,7 @@ func TestStartAnswerAnswersAKeptTabByItsPane(t *testing.T) {
 	if got := sent(f, "w1:p2"); len(got) != 1 {
 		t.Errorf("typed %q into the kept tab", got)
 	}
-	if _, ok := n.keptStartTab("w1:p2"); ok {
+	if _, ok := n.sessionLaunch.Tabs(&n.mu, &n.panes).Available("w1:p2"); ok {
 		t.Error("still kept once an agent runs there")
 	}
 }
@@ -485,6 +443,7 @@ func TestStartKeysThenRetryWaitsOutTheAnsweredQuestion(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, 10*time.Second, 10*time.Second)
+	n.readyPoll = 20 * time.Millisecond
 	keptByAQuestion(t, n, f, home)
 	n.shellAsk = 10 * time.Second
 	f.after(func(c herdrCall) {
@@ -539,7 +498,7 @@ func TestStartAnswerRefusals(t *testing.T) {
 		{"a password", "w1:p2", passphrase, "enter", "choice_not_offered"},
 		{"a password's yes", "w1:p2", passphrase, "y", "choice_not_offered"},
 	} {
-		if err := answer(tc.pane, tc.line, tc.choice); rpcCode(err) != tc.code {
+		if err := answer(tc.pane, tc.line, tc.choice); runtimeextras.RPCCode(err) != tc.code {
 			t.Errorf("%s: %v", tc.name, err)
 		}
 	}
@@ -562,7 +521,7 @@ func TestStartAnswerRefusals(t *testing.T) {
 		t.Errorf("replies %v", replies)
 	}
 	n.mu.Lock()
-	typed := n.keptStarts["w1:p2"].typed
+	_, _, typed, _ := n.sessionLaunch.Reservation("w1:p2")
 	n.mu.Unlock()
 	if typed {
 		t.Error("marked typed with nothing typed")
@@ -581,11 +540,10 @@ func TestStartAnswerRefusals(t *testing.T) {
 		t.Errorf("typed %v", got)
 	}
 	n.mu.Lock()
-	k := n.keptStarts["w1:p2"]
-	k.until = time.Now().Add(-time.Second)
-	n.keptStarts["w1:p2"] = k
+	until, _, _, _ := n.sessionLaunch.Reservation("w1:p2")
 	n.mu.Unlock()
-	if err := answer("w1:p2", passphrase, "cancel"); rpcCode(err) != "start_tab_gone" {
+	n.sessionLaunch.Tabs(&n.mu, &n.panes).Expire("w1:p2", until)
+	if err := answer("w1:p2", passphrase, "cancel"); runtimeextras.RPCCode(err) != "start_tab_gone" {
 		t.Errorf("an expired tab: %v", err)
 	}
 }

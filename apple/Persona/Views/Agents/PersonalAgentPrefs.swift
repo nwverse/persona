@@ -17,8 +17,25 @@ nonisolated enum AgentSortBy: String, Codable, CaseIterable, Sendable {
 }
 
 nonisolated enum AgentShow: String, Codable, CaseIterable, Sendable {
-    case all, unread, sendable
-    var label: String { switch self { case .all: String(localized: "All"); case .unread: String(localized: "Unread Only"); case .sendable: String(localized: "Sendable Only") } }
+    /// `needsYou` is the bots that wait for the user (`PersonalAgentBot.waits`), read or not (#50237).
+    case all, needsYou = "needs_you", unread, sendable
+    var label: String {
+        switch self {
+        case .all: String(localized: "All")
+        case .needsYou: StateName.needsYou.text
+        case .unread: String(localized: "Unread Only")
+        case .sendable: String(localized: "Sendable Only")
+        }
+    }
+
+    func includes(_ s: PersonalAgentSession) -> Bool {
+        switch self {
+        case .all: true
+        case .needsYou: s.bot?.waits == true
+        case .unread: s.unreadCount > 0
+        case .sendable: s.canSend
+        }
+    }
 }
 
 nonisolated struct PersonalAgentView: Codable, Hashable, Sendable {
@@ -83,7 +100,7 @@ nonisolated struct PersonalAgentPrefs: Codable, Hashable, Sendable {
 }
 
 nonisolated struct PersonalAgentGroup: Identifiable, Hashable, Sendable {
-    var id: String // pinned, sec:<id>, p:<provider>, d:<bucket>, all
+    var id: String // waiting, pinned, sec:<id>, p:<provider>, d:<bucket>, all
     var label: String
     var sessions: [PersonalAgentSession]
     var unread: Int { sessions.reduce(0) { $0 + $1.unreadCount } }
@@ -119,26 +136,44 @@ nonisolated enum PersonalAgentArrange {
         return ("older", String(localized: "Earlier"), 4)
     }
 
-    /// Same order as the web's arrangeSessions: filter, Pinned (pin order), custom sections, then the grouping.
+    /// The bots that wait for the user, whatever the view groups or sorts by: pinned ones first, then the newest, then by
+    /// id, so a row moves only when it starts or stops waiting (#50237).
+    static func waiting(_ list: [PersonalAgentSession], prefs: PersonalAgentPrefs) -> [PersonalAgentSession] {
+        let pins = Set(prefs.pins)
+        return list.filter { $0.bot?.waits == true }.sorted { a, b in
+            let first = pins.contains(a.id), second = pins.contains(b.id)
+            return first != second ? first : newer(a, b)
+        }
+    }
+
+    /// Newest first, then by id, as the hub pages them: rows of one moment keep their order.
+    static func newer(_ a: PersonalAgentSession, _ b: PersonalAgentSession) -> Bool {
+        a.rankTimeMs != b.rankTimeMs ? a.rankTimeMs > b.rankTimeMs : a.id < b.id
+    }
+
+    /// Filter, Needs You (`waiting`), Pinned (pin order), custom sections, then the grouping.
     static func arrange(_ list: [PersonalAgentSession], prefs: PersonalAgentPrefs, query: String = "", now: Date = Date()) -> [PersonalAgentGroup] {
         let v = prefs.view
         let q = query.trimmingCharacters(in: .whitespaces)
         let keep = list.filter { s in
             (q.isEmpty || s.title.localizedCaseInsensitiveContains(q) || s.provider.localizedCaseInsensitiveContains(q)
                 || providerLabel(s.provider).localizedCaseInsensitiveContains(q))
-                && (v.showMode != .unread || s.unreadCount > 0) && (v.showMode != .sendable || s.canSend)
+                && v.showMode.includes(s)
                 && (v.providerFilter.isEmpty || v.providerFilter.contains(s.provider))
         }
         let byID = Dictionary(keep.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var out: [PersonalAgentGroup] = []
-        let pinned = prefs.pins.compactMap { byID[$0] }
-        var used = Set(pinned.map(\.id))
+        let asking = waiting(keep, prefs: prefs)
+        var used = Set(asking.map(\.id))
+        if !asking.isEmpty { out.append(PersonalAgentGroup(id: "waiting", label: StateName.needsYou.text, sessions: asking)) }
+        let pinned = prefs.pins.compactMap { byID[$0] }.filter { !used.contains($0.id) }
+        used.formUnion(pinned.map(\.id))
         if !pinned.isEmpty { out.append(PersonalAgentGroup(id: "pinned", label: String(localized: "Pinned [Personal Agent List View fb47db]"), sessions: pinned)) }
         let cmp: (PersonalAgentSession, PersonalAgentSession) -> Bool = { a, b in
             switch v.sortBy {
-            case .unread: a.unreadCount != b.unreadCount ? a.unreadCount > b.unreadCount : a.rankTimeMs > b.rankTimeMs
-            case .name: a.title != b.title ? a.title.localizedStandardCompare(b.title) == .orderedAscending : a.rankTimeMs > b.rankTimeMs
-            case .updated: a.rankTimeMs > b.rankTimeMs
+            case .unread: a.unreadCount != b.unreadCount ? a.unreadCount > b.unreadCount : newer(a, b)
+            case .name: a.title != b.title ? a.title.localizedStandardCompare(b.title) == .orderedAscending : newer(a, b)
+            case .updated: newer(a, b)
             }
         }
         for sec in prefs.sections {
@@ -159,7 +194,7 @@ nonisolated enum PersonalAgentArrange {
             }
             var gs = order.map { PersonalAgentGroup(id: "p:\($0)", label: providerLabel($0), sessions: by[$0]!) }
             if v.sortBy == .name { gs.sort { $0.label.localizedStandardCompare($1.label) == .orderedAscending } }
-            else { gs.sort { ($0.sessions.map(\.rankTimeMs).max() ?? 0) > ($1.sessions.map(\.rankTimeMs).max() ?? 0) } }
+            else { gs.sort { (-($0.sessions.map(\.rankTimeMs).max() ?? 0), $0.id) < (-($1.sessions.map(\.rankTimeMs).max() ?? 0), $1.id) } }
             out += gs
         case .date:
             var by: [String: (label: String, order: Int, ss: [PersonalAgentSession])] = [:]

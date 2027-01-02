@@ -7,25 +7,132 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
+	"github.com/nwverse/persona/server/internal/stoploss/stoplossstore"
+	"github.com/nwverse/persona/server/internal/subscriptions/substore"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
+	"github.com/nwverse/persona/server/internal/workspaceboard/boardstore"
 )
+
+type repoListSnapshot struct {
+	seq      string
+	rowCount int64
+	rowHash  int64
+	byTodo   map[string][]repository.TaskRepository
+}
+
+type bgJobStore = jobstore.Store
+type workspaceBoardStore = boardstore.Store
+type kbEventStore = eventstore.Store
+type usageStore = usagestore.Store
+type workflowBudgetStore = budgetstore.Store
+type sentStore = sentstore.Store
+type subStore = substore.Store
+type a2aStore = a2astore.Store
+type approvalStore = approvalstore.Store
+type provenanceStore = provenancestore.Store
+type outlineStore = outlinestore.Store
+type spaceDocStore = spacedocstore.Store
+type stopLossStore = stoplossstore.Store
+type startOpStore = startopstore.Store
 
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
 type Store struct {
 	*db.DB
 	*externalsourcestore.Store
+	*bgJobStore
+	*workspaceBoardStore
+	*kbEventStore
+	*usageStore
+	*workflowBudgetStore
+	*sentStore
+	*subStore
+	*a2aStore
+	*approvalStore
+	*provenanceStore
+	*outlineStore
+	*spaceDocStore
+	*stopLossStore
+	*startOpStore
+	mailAccounts *accountstore.Store
+
+	repoListGen atomic.Uint64
+	repoListMu  sync.RWMutex
+	repoList    *repoListSnapshot
+}
+
+func (d *Store) invalidateRepoListCache() {
+	d.repoListGen.Add(1)
+	d.repoListMu.Lock()
+	d.repoList = nil
+	d.repoListMu.Unlock()
+}
+
+func cloneTaskRepositories(src []repository.TaskRepository) []repository.TaskRepository {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]repository.TaskRepository, len(src))
+	for i, r := range src {
+		if len(r.Links) > 0 {
+			r.Links = slices.Clone(r.Links)
+		}
+		out[i] = r
+	}
+	return out
+}
+
+func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []string) map[string][]repository.TaskRepository {
+	out := make(map[string][]repository.TaskRepository, min(len(byTodo), len(ids)))
+	for _, id := range ids {
+		if rows, ok := byTodo[id]; ok && len(rows) > 0 {
+			out[id] = cloneTaskRepositories(rows)
+		}
+	}
+	return out
 }
 
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), a2aStore: a2astore.NewFromDB(database), approvalStore: approvalstore.NewFromDB(database), provenanceStore: provenancestore.NewFromDB(database), outlineStore: outlinestore.NewFromDB(database), spaceDocStore: spacedocstore.NewFromDB(database), stopLossStore: stoplossstore.NewFromDB(database), startOpStore: startopstore.NewFromDB(database), mailAccounts: accountstore.NewFromDB(database)}
+}
+
+// StartOpStoreHandle exposes the domain-owned start-op receipt store directly
+// so startopstore.StoreOf / Resolve avoid reflection on *repositorystore.Store.
+func (d *Store) StartOpStoreHandle() *startopstore.Store {
+	if d == nil {
+		return nil
+	}
+	return d.startOpStore
+}
+
+// MailAccountStore exposes the domain-owned Mail account store without shadowing
+// (*db.DB).Setting / (*db.DB).PutSetting on repositorystore.Store.
+func (d *Store) MailAccountStore() *accountstore.Store {
+	if d == nil {
+		return nil
+	}
+	return d.mailAccounts
 }
 
 // The database carries binding and link provenance alongside the existing wire fields.
@@ -83,11 +190,21 @@ func (d *Store) TodoRepositories(ctx context.Context, id string) (repository.Tas
 }
 
 // ListTodoRepositories loads saved repository associations for the named to-dos in one query.
+// Bulk list reads reuse a TodoListSourceVersion-validated full-table snapshot, revalidated with a
+// lightweight MVCC aggregate across open-todo writes so unchanged repository bindings skip JSONB decoding.
 func (d *Store) ListTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
-	out := make(map[string][]repository.TaskRepository, len(ids))
 	if len(ids) == 0 {
-		return out, nil
+		return make(map[string][]repository.TaskRepository), nil
 	}
+	const bulkThreshold = 8
+	if len(ids) > bulkThreshold {
+		if out, ok, err := d.listTodoRepositoriesCached(ctx, ids); err != nil {
+			return nil, err
+		} else if ok {
+			return out, nil
+		}
+	}
+	out := make(map[string][]repository.TaskRepository, len(ids))
 	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT todo_id, repositories FROM todo_repository_sets WHERE todo_id = ANY($1)`, ids)
 		if err != nil {
@@ -111,6 +228,84 @@ func (d *Store) ListTodoRepositories(ctx context.Context, ids []string) (map[str
 		return rows.Err()
 	})
 	return out, err
+}
+
+func (d *Store) listTodoRepositoriesCached(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, bool, error) {
+	seq, err := d.TodoListSourceVersion(ctx)
+	if err != nil {
+		return nil, false, nil
+	}
+	genBefore := d.repoListGen.Load()
+	d.repoListMu.RLock()
+	snap := d.repoList
+	d.repoListMu.RUnlock()
+	if snap != nil && snap.seq == seq {
+		return selectRepoSnapshot(snap.byTodo, ids), true, nil
+	}
+
+	var rowCount, rowHash int64
+	if snap != nil {
+		if err := d.Transaction(ctx, func(tx pgx.Tx) error {
+			return tx.QueryRow(ctx, `SELECT count(*), COALESCE(bit_xor(hashtextextended(todo_id || ':' || revision::text || ':' || xmin::text, 0)), 0) FROM todo_repository_sets`).Scan(&rowCount, &rowHash)
+		}); err == nil && rowCount == snap.rowCount && rowHash == snap.rowHash {
+			if d.repoListGen.Load() == genBefore {
+				d.repoListMu.Lock()
+				if d.repoList == snap && d.repoListGen.Load() == genBefore {
+					d.repoList = &repoListSnapshot{
+						seq:      seq,
+						rowCount: rowCount,
+						rowHash:  rowHash,
+						byTodo:   snap.byTodo,
+					}
+				}
+				d.repoListMu.Unlock()
+			}
+			return selectRepoSnapshot(snap.byTodo, ids), true, nil
+		}
+	}
+
+	byTodo := make(map[string][]repository.TaskRepository)
+	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(bit_xor(hashtextextended(todo_id || ':' || revision::text || ':' || xmin::text, 0)), 0) FROM todo_repository_sets`).Scan(&rowCount, &rowHash); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT todo_id, repositories FROM todo_repository_sets`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var todoID string
+			var raw []byte
+			if err := rows.Scan(&todoID, &raw); err != nil {
+				return err
+			}
+			set, err := decodeTodoRepositories(todoID, 0, raw)
+			if err != nil {
+				return err
+			}
+			if len(set.Repositories) > 0 {
+				byTodo[todoID] = set.Repositories
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if afterSeq, afterErr := d.TodoListSourceVersion(ctx); afterErr == nil && afterSeq == seq && d.repoListGen.Load() == genBefore {
+		d.repoListMu.Lock()
+		if d.repoListGen.Load() == genBefore {
+			d.repoList = &repoListSnapshot{
+				seq:      seq,
+				rowCount: rowCount,
+				rowHash:  rowHash,
+				byTodo:   byTodo,
+			}
+		}
+		d.repoListMu.Unlock()
+	}
+	return selectRepoSnapshot(byTodo, ids), true, nil
 }
 
 // ReadTodoRepositoriesTx locks the Todo, including an empty association set. Preparation
@@ -172,9 +367,13 @@ func writeTodoRepositoriesTx(ctx context.Context, tx pgx.Tx, set repository.Task
 }
 
 func (d *Store) CreateTodoWithRepositories(ctx context.Context, t db.TodoRow, in repository.CreateBindings) error {
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
 		return CreateTodoWithRepositoriesTx(ctx, tx, t, in)
 	})
+	if err == nil {
+		d.invalidateRepoListCache()
+	}
+	return err
 }
 
 // CreateTodoWithRepositoriesTx creates a to-do and its repository bindings in the caller's transaction.
@@ -256,6 +455,9 @@ func (d *Store) SetTodoRepositories(ctx context.Context, id string, in repositor
 		out = cur
 		return writeTodoRepositoriesTx(ctx, tx, cur)
 	})
+	if err == nil {
+		d.invalidateRepoListCache()
+	}
 	return out, err
 }
 
@@ -290,6 +492,9 @@ func (d *Store) SetTodoRepositoryLinks(ctx context.Context, id, repoID string, i
 		}
 		return repository.Problem("not_found")
 	})
+	if err == nil {
+		d.invalidateRepoListCache()
+	}
 	return out, err
 }
 
@@ -346,6 +551,9 @@ func (d *Store) updateTodoRepositoryLink(ctx context.Context, id, canonicalURL s
 		out = cur
 		return writeTodoRepositoriesTx(ctx, tx, cur)
 	})
+	if err == nil {
+		d.invalidateRepoListCache()
+	}
 	return out, err
 }
 
@@ -440,6 +648,9 @@ func (d *Store) ImportTodoRepositoryLinkDetails(ctx context.Context, id string, 
 		out, changed, err = ImportTodoRepositoryLinkDetailsTx(ctx, tx, id, input, source)
 		return err
 	})
+	if err == nil && changed {
+		d.invalidateRepoListCache()
+	}
 	return out, changed && err == nil, err
 }
 

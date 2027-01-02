@@ -285,7 +285,7 @@ export function PublishedPages({
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="truncate text-base font-semibold text-ink">{t("artifacts.page_title")}</h1>
+          <h1 className="truncate text-card-title font-semibold text-ink">{t("artifacts.page_title")}</h1>
           {config?.enabled && config.public_origin && (
             <span className="hidden truncate rounded-full bg-field px-2.5 py-0.5 font-mono text-submeta text-ink-2 md:inline-block">
               {config.public_origin}

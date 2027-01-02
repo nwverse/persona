@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -433,7 +434,7 @@ func TestChatRulesSurviveARestart(t *testing.T) {
 			}
 			return lk.Rules
 		}
-		lark := db.SentAsUser{ID: 4, Connector: "lark", Action: "POST /conversations/oc_1/messages", Target: json.RawMessage(`{"command":"feed","conversation":"oc_1"}`)}
+		lark := connectorwire.SentAsUser{ID: 4, Connector: "lark", Action: "POST /conversations/oc_1/messages", Target: json.RawMessage(`{"command":"feed","conversation":"oc_1"}`)}
 
 		h1, gh1 := start()
 		if !chatWrite(t, h1, gh1, "github_comment", chatIssue12) {

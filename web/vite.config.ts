@@ -19,6 +19,8 @@ import { earlyEntryIds, holdLazyImports } from "./hold-lazy-imports";
 import { pageTokensPlugin } from "./page-tokens";
 import { thirdPartyLicenses } from "./third-party-licenses";
 import { compatBootstrap } from "./compat-bootstrap";
+import { testFilesReadOnce } from "./test-first-reads";
+import { testModulesInMemory } from "./test-pool";
 import { testCompileCacheEnv, testWorkerLimit } from "./test-scheduling";
 import { CORE_ONLY, coreOnly } from "./core-only";
 import { configDefaults } from "vitest/config";
@@ -513,7 +515,7 @@ const SHARED_PROTECTED_DYNAMIC_ROOTS = [
 
 export default defineConfig({
   // Under Vitest the catalogs reach the tests' module runner as files it reads (web/i18n-catalogs.ts, the file form).
-  plugins: [coreOnly(), testWorkerLimit(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
+  plugins: [coreOnly(), testWorkerLimit(), testModulesInMemory(), katexFonts, environment.VITEST ? i18nTestCatalogs : i18nCatalogs, testFilesReadOnce(), pageTokensPlugin, react(), tailwindcss(), adminFallback, showcaseImages, startupPreload(IDLE_PAGES), holdLazyImports, classicWorker, buildStamp, thirdPartyLicenses, browserExtensionAsset(),
     compatBootstrap(fileURLToPath(new URL("./public/compatibility-bootstrap.js", import.meta.url))), lazyPreloads.plugin, sourceOffsets()],
   // Text size (src/lib/text-scale.ts): font sizes become calc(size * var(--text-scale, 1)), after Tailwind wrote them.
   // Group-has selectors in a shape Chrome can narrow (src/lib/has-selectors.ts).
@@ -539,11 +541,17 @@ export default defineConfig({
   // A node_modules that isn't what package-lock.json pins stops the run before any test (scripts/installed-deps.mjs, #4776).
   // The core-only lane (web/core-only.ts, #13932) leaves the modules' own tests out: their code is not in that build.
   // Each test file's worker reuses the code V8 compiled for jsdom, React and Vitest in earlier ones (src/test-compile-cache.ts).
+  // Every test file waits for already-started dynamic imports to settle before teardown (src/test-dynamic-imports.ts).
   test: {
     globalSetup: ["scripts/installed-deps.mjs"],
-    setupFiles: ["src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts", "src/views/inbox/draft-cache.test-setup.ts"],
+    setupFiles: ["src/test-dynamic-imports.ts", "src/i18n/test-setup.ts", "src/test-compile-cache.ts", "src/ui/icon-library/test-setup.ts", "src/views/inbox/draft-cache.test-setup.ts"],
     env: testCompileCacheEnv(),
     execArgv: ["--no-experimental-webstorage"],
+    // Cold `beforeAll(() => loadPages())` hooks transform ~150 lazy modules on fresh workers; under parallel CI load
+    // that occasionally crosses Vitest's 10s default hookTimeout, and cold dynamic imports inside test bodies can
+    // occasionally cross the 5s default testTimeout.
+    hookTimeout: 30_000,
+    testTimeout: 15_000,
     // A late console line (a React act warning from a lazy chunk that settles as the file ends) is forwarded to the
     // runner over the worker's RPC; if the worker is already closing, Vitest fails the whole run with
     // EnvironmentTeardownError even though every test passed. Writing straight to the worker's stdio has no RPC to race.

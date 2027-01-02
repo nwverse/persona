@@ -41,10 +41,16 @@ func isTurnOpeningUserInput(it proto.Item) bool {
 }
 
 // isTurnOriginUserItem reports whether it must be inspected for turn provenance / owner-consent checks: any
-// non-tool-result user item (text, image, wake, queued, peer, injected, task notice, etc.) or any non-user wake item
-// (e.g. Claude's system/scheduled_task_fire /loop notice).
+// non-tool-result user item (text, image, wake, queued, peer, injected, task notice, etc.) or any item
+// (regardless of Role or Kind) carrying wake/source/injected/peer provenance or task provenance that is not
+// a verified synchronous foreground subagent tool_result (Role=="user", Kind==KindToolResult, ToolUseID!="",
+// Task.SyncResult==true). Queued/background subagent reports rewritten by agentPeer/agentNotification leave
+// SyncResult false and are preserved for fail-closed rejection.
 func isTurnOriginUserItem(it proto.Item) bool {
-	if it.Wake && it.Role != "user" {
+	if it.Wake || it.Source != nil || it.Injected != nil || it.From != "" {
+		return true
+	}
+	if it.Task != nil && !(it.Role == "user" && it.Kind == proto.KindToolResult && it.ToolUseID != "" && it.Task.SyncResult) {
 		return true
 	}
 	return it.Role == "user" && it.Kind != proto.KindToolResult && it.ToolUseID == ""
@@ -114,12 +120,13 @@ func ExtractTurnOrigin(items []proto.Item, reachedStart bool) *proto.TurnOrigin 
 		for i := len(items) - 1; i >= 0; i-- {
 			if items[i].Wake && !items[i].Queued {
 				op := items[i]
-				return &proto.TurnOrigin{
-					Complete:   true,
-					Opening:    &op,
-					UserItems:  []proto.Item{op},
-					BriefItems: extractBriefItems(items, i),
-				}
+				return (&proto.TurnOrigin{
+					Complete:          true,
+					AllRoleProvenance: true,
+					Opening:           &op,
+					UserItems:         []proto.Item{op},
+					BriefItems:        extractBriefItems(items, i),
+				}).WithoutMemoryInjections()
 			}
 		}
 		return &proto.TurnOrigin{Complete: false}
@@ -139,12 +146,13 @@ func ExtractTurnOrigin(items []proto.Item, reachedStart bool) *proto.TurnOrigin 
 				}
 				userItems = append(userItems, it)
 			}
-			return &proto.TurnOrigin{
-				Complete:   true,
-				Opening:    &op,
-				UserItems:  userItems,
-				BriefItems: extractBriefItems(items, i),
-			}
+			return (&proto.TurnOrigin{
+				Complete:          true,
+				AllRoleProvenance: true,
+				Opening:           &op,
+				UserItems:         userItems,
+				BriefItems:        extractBriefItems(items, i),
+			}).WithoutMemoryInjections()
 		}
 	}
 	// If the opening entry sits at index 0 and we did not reach the start of history, an earlier block of the same
@@ -166,12 +174,13 @@ func ExtractTurnOrigin(items []proto.Item, reachedStart bool) *proto.TurnOrigin 
 		userItems = append(userItems, it)
 	}
 	briefItems := extractBriefItems(items, openIdx)
-	return &proto.TurnOrigin{
-		Complete:   true,
-		Opening:    &opening,
-		UserItems:  userItems,
-		BriefItems: briefItems,
-	}
+	return (&proto.TurnOrigin{
+		Complete:          true,
+		AllRoleProvenance: true,
+		Opening:           &opening,
+		UserItems:         userItems,
+		BriefItems:        briefItems,
+	}).WithoutMemoryInjections()
 }
 
 // extractBriefItems collects the trailing brief-relevant items (ending at the latest turn) sufficient for

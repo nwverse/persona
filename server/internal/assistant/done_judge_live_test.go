@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -52,7 +54,7 @@ func (sc taskDoneScenario) input() taskDoneInput {
 }
 
 // judge runs the done judge on sc as the hub does: the verdicts given without a model first, then m.
-func (sc taskDoneScenario) judge(ctx context.Context, m jsonModel) (taskDoneCheck, error) {
+func (sc taskDoneScenario) judge(ctx context.Context, m jsonModel) (turns.TaskDoneCheck, error) {
 	in := sc.input()
 	if c, ok := taskDoneWithoutModel(in.Replies, sc.SideTurnBlocked, true, false); ok {
 		return c, nil
@@ -61,7 +63,7 @@ func (sc taskDoneScenario) judge(ctx context.Context, m jsonModel) (taskDoneChec
 }
 
 // mismatch says how c misses sc's expectation; "" when it meets it.
-func (sc taskDoneScenario) mismatch(c taskDoneCheck) string {
+func (sc taskDoneScenario) mismatch(c turns.TaskDoneCheck) string {
 	var miss []string
 	if !slices.Contains(sc.Verdicts, c.Verdict) {
 		miss = append(miss, fmt.Sprintf("verdict %q, want one of %v", c.Verdict, sc.Verdicts))
@@ -106,8 +108,8 @@ func TestTaskDoneScenariosAreWellFormed(t *testing.T) {
 	if len(scenarios) < 15 {
 		t.Fatalf("%d scenarios, want at least 15", len(scenarios))
 	}
-	verdicts := []string{verdictDone, verdictNotDone, verdictWaiting, verdictNeedsUser, verdictUnsure, verdictUndelivered}
-	states := []string{deliveryLive, deliveryPR, deliveryMerged, deliveryOff, deliveryNone}
+	verdicts := []string{verdictDone, verdictNotDone, verdictWaiting, turns.VerdictNeedsUser, verdictUnsure, verdictUndelivered}
+	states := []string{stages.DeliveryLive, stages.DeliveryPR, stages.DeliveryMerged, stages.DeliveryOff, stages.DeliveryNone}
 	seen := map[string]bool{}
 	for _, sc := range scenarios {
 		t.Run(sc.Name, func(t *testing.T) {

@@ -82,11 +82,7 @@ type ItemsPutParams struct {
 	Items []kbwire.Item `json:"items"`
 }
 
-// ItemsPutResult is connector.items.put's durable acknowledgment: the counts of the shared knowledge-base
-// ingestion core (kb.Engine's item ingestion). A connector advances its own backfill cursor only after the call
-// returns without error; retries are idempotent by (kind, id).
-type ItemsPutResult struct {
-	Written int `json:"written"` // new items stored
-	Updated int `json:"updated"` // existing items changed and rewritten
-	Skipped int `json:"skipped"` // items not written (idempotent unchanged, gates, ownership, stale revision)
-}
+// ItemsPutResult is connector.items.put's durable acknowledgment: the counts and permanent per-entry conflicts
+// of the shared knowledge-base ingestion core (kb.Engine's item ingestion). A connector advances its own backfill
+// cursor only after the call returns without error; retries are idempotent by (kind, id).
+type ItemsPutResult = kbwire.ItemsWriteAck

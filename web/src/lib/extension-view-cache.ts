@@ -13,7 +13,7 @@ export const VIEW_MAX_ENTRIES = 24;
 export const STATE_MAX_BYTES = 16 * 1024;
 export const STATE_MAX_ENTRIES = 48;
 /** The UI version a page drawn over the app socket asks for (views/settings/NativeExtensionUI.tsx). */
-export const NATIVE_UI_VERSION = 18;
+export const NATIVE_UI_VERSION = 19;
 
 /** Which page: an extension's page (`ui`) opened with its first state, drawn in a language. */
 export interface KeptPage {
@@ -221,7 +221,7 @@ export function keepState(key: KeptStateKey, state: string, scope = feedCacheSco
 }
 
 function forgetPage<Key extends KeptStateKey>(
-  page: KeptPage, scope: string | null, keys: Key[],
+  page: Pick<KeptPage, "extension" | "ui">, scope: string | null, keys: Key[],
   saveIndex: (scope: string | null, kept: Key[], gone: Key[]) => void,
 ) {
   const matches = (key: Key) => key.extension === page.extension && key.ui === page.ui;
@@ -230,6 +230,11 @@ function forgetPage<Key extends KeptStateKey>(
   try {
     saveIndex(scope, keys.filter((key) => !matches(key)), gone);
   } catch { return; }
+}
+
+export function forgetExtensionView(page: Pick<KeptPage, "extension" | "ui">, scope = feedCacheScope()) {
+  forgetPage(page, scope, index(scope), save);
+  forgetPage(page, scope, stateIndex(scope), saveStates);
 }
 
 /** Returns true if any action in the view carries a sensitive clipboard copy payload. */
@@ -242,8 +247,7 @@ function hasSensitiveCopy(value: unknown): boolean {
 /** Keep a drawing and optionally its active state under the captured sign-in scope. */
 export function keepView(page: DrawnPage, view: UIView, scope = feedCacheScope(), rememberState = false): boolean {
   if (view.no_cache || hasSensitiveCopy(view)) {
-    forgetPage(page, scope, index(scope), save);
-    forgetPage(page, scope, stateIndex(scope), saveStates);
+    forgetExtensionView(page, scope);
     return false;
   }
   const { extension, ui, manager } = page;

@@ -138,6 +138,7 @@ func TestJudgeCountsConcreteLauncher(t *testing.T) {
 	st := &judgeTestStore{usageStoreL3: &usageStoreL3{memStoreL3: newMemStoreL3()}}
 	h.SetStore(st)
 	c.host = &syncJudgeHost{h}
+	c.startEventWriteFn = func(fn func()) { fn() }
 	cfg := ai.Config{ViaMachine: "server", RunLauncher: "claude", Model: "test-judge-launcher", ReasoningEffort: "low"}
 	client := c.CountedClient("inbox.judge", "done_auto", "launcher.claude", cfg)
 	h.devs = &scriptedRunDevs{answers: []proto.ModelRunAnswer{{Text: "{", Truncated: true}, {Text: "{}"}}}

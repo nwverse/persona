@@ -8,8 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -20,15 +18,20 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 func clearTestDevices(announced bool) *devsOver {
@@ -72,7 +75,7 @@ func clearTestFixture(t *testing.T, status string, announced bool) (*Service, *d
 		case "assistant.segment.interrupt":
 			return map[string]any{"settled": true, "status": proto.StatusIdle}, nil
 		case "assistant.segment.check":
-			return segmentTarget{Registered: true, Engine: "codex", SupervisionPolicy: true, Prepare: true}, nil
+			return devicewire.SegmentTarget{Registered: true, Engine: "codex", SupervisionPolicy: true, Prepare: true}, nil
 		case "assistant.segment.prepare":
 			return map[string]any{"session_id": "empty-chat", "prepared": true}, nil
 		case "assistant.prepare":
@@ -136,15 +139,15 @@ func TestDirectionClearHTTP(t *testing.T) {
 			t.Fatalf("clear used ordinary stop: %s", calls)
 		}
 	})
-	t.Run("old node rejects the direction and ordinary chats are ineligible", func(t *testing.T) {
+	t.Run("old node rejects eligible conversations and ineligible chats are refused", func(t *testing.T) {
 		s, _, devices := clearTestFixture(t, proto.StatusIdle, false)
-		status, out := clearTestPost(t, s, "lead-chat", "")
-		if status != http.StatusConflict || out["code"] != "segment_clear_unsupported" {
-			t.Fatalf("old-node HTTP %d: %v", status, out)
+		for _, id := range []string{"lead-chat", "side-chat"} {
+			if status, out := clearTestPost(t, s, id, ""); status != http.StatusConflict || out["code"] != "segment_clear_unsupported" {
+				t.Fatalf("old-node %s HTTP %d: %v", id, status, out)
+			}
 		}
-		status, out = clearTestPost(t, s, "side-chat", "")
-		if status != http.StatusConflict || out["code"] != "segment_clear_ineligible" {
-			t.Fatalf("ordinary conversation HTTP %d: %v", status, out)
+		if status, out := clearTestPost(t, s, "missing-chat", ""); status != http.StatusConflict || out["code"] != "segment_clear_ineligible" {
+			t.Fatalf("ineligible conversation HTTP %d: %v", status, out)
 		}
 		if calls := devices.callsTo("server", "assistant.segment.turn"); len(calls) != 0 {
 			t.Fatalf("ineligible requests reached the Node: %s", calls)
@@ -378,7 +381,7 @@ func TestDirectionClearPreservesConversationRelay(t *testing.T) {
 	if calls := devices.callsTo("server", DeviceAssistantSend); len(calls) != 0 {
 		t.Fatalf("relay reached the old physical session: %s", calls)
 	}
-	if n := s.queuedFor("lead-chat"); n != 1 {
+	if n := s.relays.QueueCount("lead-chat"); n != 1 {
 		t.Fatalf("relay did not remain pending in the public conversation: queued=%d", n)
 	}
 	pending, err := d.ConversationInputPending(ctx, "server", "lead-chat")
@@ -390,7 +393,7 @@ func TestDirectionClearPreservesConversationRelay(t *testing.T) {
 		t.Fatalf("clear did not activate: %d %v", status, out)
 	}
 	waitFor(t, "relay to reach the new segment", func() bool {
-		s.logicalSweep(ctx)
+		s.logicalHistory().LogicalSweep(ctx)
 		calls := devices.callsTo("server", DeviceAssistantSend)
 		if len(calls) > 1 {
 			t.Fatalf("relay duplicated: %s", calls)
@@ -456,7 +459,7 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	}
 	// Drive the ordinary supervision digest while the clear still has no target receipt.
 	s.sendDigest(ctx)
-	if n := s.queuedFor("lead-chat"); n != 1 || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
+	if n := s.relays.QueueCount("lead-chat"); n != 1 || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
 		t.Fatalf("supervision report is not held in the relay queue: queued=%d sends=%s", n, devices.callsTo("server", DeviceAssistantSend))
 	}
 	pending, err := d.ConversationInputPending(ctx, "server", "lead-chat")
@@ -468,16 +471,16 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 		t.Fatalf("clear did not activate: %d %v", status, body)
 	}
 	waitFor(t, "worker report to reach the new segment", func() bool {
-		s.logicalSweep(ctx)
+		s.logicalHistory().LogicalSweep(ctx)
 		item := received.Load()
 		return item != nil && strings.Contains(item.Text, report)
 	})
 	// A queued send is confirmed only by its transcript item, at the ordinary relay retry interval.
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	deadline := time.NewTimer(relayLookGap + 5*time.Second)
+	deadline := time.NewTimer(relay.LookGap + 5*time.Second)
 	defer deadline.Stop()
-	for s.queuedFor("lead-chat") != 0 {
+	for s.relays.QueueCount("lead-chat") != 0 {
 		select {
 		case <-deadline.C:
 			t.Fatal("supervision did not acknowledge the delivered transcript item")
@@ -489,7 +492,7 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	if len(calls) != 1 || !strings.Contains(string(calls[0]), `"session_id":"empty-chat"`) {
 		t.Fatalf("report was not delivered exactly once to the new segment: %s", calls)
 	}
-	stored, ok := s.todoNow(todo.ID)
+	stored, ok := s.book().Now(todo.ID)
 	if !ok || stored.DoneAt != nil || stored.Supervision == nil || stored.Supervision.Supervisor != "lead-chat" || stored.Origin != "lead-chat" {
 		t.Fatalf("report or clear changed task ownership: %+v", stored)
 	}
@@ -726,7 +729,7 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if out.Recovery != "" {
 		t.Fatalf("first context included compaction recovery: %+v", out)
 	}
-	if stored, found := s.todoNow(todo.ID); !found || stored.Origin != "lead-chat" {
+	if stored, found := s.book().Now(todo.ID); !found || stored.Origin != "lead-chat" {
 		t.Fatalf("clear moved direction work: %+v", stored)
 	}
 }
@@ -790,7 +793,7 @@ func newProfileRig(t *testing.T, rows ...string) *profileRig {
 		_ = json.Unmarshal(raw, &p)
 		switch {
 		case method == "assistant.segment.check":
-			return segmentTarget{Registered: true, Engine: "claude", SupervisionPolicy: true, Prepare: true}, nil
+			return devicewire.SegmentTarget{Registered: true, Engine: "claude", SupervisionPolicy: true, Prepare: true}, nil
 		case method == "claude.auth_status":
 			return proto.ClaudeAuthStatus{State: r.signedIn}, nil
 		case method == "assistant.segment.prepare" && (p.Launcher == "claude" || p.Launcher == "gw-oauth"):
@@ -822,7 +825,7 @@ func (r *profileRig) deliver(t *testing.T, sid string, params map[string]any) (m
 		err = r.s.call(t.Context(), "server", DeviceAssistantSend, p, &json.RawMessage{})
 	}
 	if c, _ := r.d.LogicalConversation(t.Context(), "server", sid); err == nil && c != nil && c.Epoch > 1 {
-		err = r.s.drainLogicalInput(t.Context(), r.d, c)
+		err = r.s.logicalHistory().DrainLogicalInput(t.Context(), r.d, c)
 	}
 	if err == nil && r.refused != before {
 		err = errors.New("the node refused the send")
@@ -845,7 +848,7 @@ func (r *profileRig) clear(t *testing.T, sid, op string, lang i18n.Lang) (int, m
 		waitFor(t, "the clear to settle", func() bool { // reconciled as the history loop's sweep does after a lock conflict
 			c, _ := r.d.LogicalConversation(t.Context(), "server", sid)
 			if c != nil && c.Switch != nil {
-				r.s.logicalSweep(t.Context())
+				r.s.logicalHistory().LogicalSweep(t.Context())
 			}
 			return c != nil && c.Switch == nil
 		})
@@ -951,7 +954,7 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 func TestPerMessageLauncherStaysInTheManagedProfile(t *testing.T) {
 	ctx := t.Context()
 	r := newProfileRig(t, "side-nopick:gw-key", "side-withpick:gw-key", "lark-chat:gw-key")
-	r.s.originSet(ctx, "server", "lark-chat", OriginLarkAgent, "lark-ext", "lark-ext")
+	r.s.originSet(ctx, "server", "lark-chat", conversationhistory.OriginLarkAgent, "lark-ext", "lark-ext")
 	if res := putPick(t, r.s, "side-withpick", `{"launcher":"gw-key","effort":"high"}`); res.Code != http.StatusOK {
 		t.Fatalf("a pick on gw-key: %d %s", res.Code, res.Body.String())
 	}
@@ -974,8 +977,8 @@ func TestPerMessageLauncherStaysInTheManagedProfile(t *testing.T) {
 func TestLarkConversationKeepsItsManagedProfile(t *testing.T) {
 	ctx := t.Context()
 	r := newProfileRig(t, "lark-orig:gw-key", "larkx-chat:gw-key")
-	r.s.originSet(ctx, "server", "lark-orig", OriginLarkAgent, "lark-ext", "lark-ext")
-	r.s.originSet(ctx, "server", "larkx-chat", OriginChannel, "larkx", "larkx")
+	r.s.originSet(ctx, "server", "lark-orig", conversationhistory.OriginLarkAgent, "lark-ext", "lark-ext")
+	r.s.originSet(ctx, "server", "larkx-chat", conversationhistory.OriginChannel, "larkx", "larkx")
 	setModel(t, r.s, models.PurposeLarkAgent, ModelBinding{Provider: "launcher.claude"})
 	for _, sid := range []string{"lark-orig", "larkx-chat"} {
 		if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": sid}); err != nil || p["launcher"] != "gw-key" {
@@ -1035,7 +1038,7 @@ func TestRelaysKeepTheManagedProfile(t *testing.T) {
 				if wake := map[string]any{"text": "wake"}; r.s.a2aHop.A2AAssistantWakeModel(ctx, "server", sid, wake) != nil || wake["launcher"] != nil && wake["launcher"] != "gw-key" {
 					t.Errorf("%s's wake runs on %v, want what it ran", sid, wake["launcher"])
 				}
-				if _, _, err := r.s.sendRelay(ctx, "server", sid, relayMsg{Tool: noticeTool, Text: "Task completed", At: time.Now()}); err != nil {
+				if _, _, err := r.s.sendRelay(ctx, "server", sid, relay.Message{Tool: relay.NoticeTool, Text: "Task completed", At: time.Now()}); err != nil {
 					t.Errorf("a notice relayed to %s: %s", sid, rpcCode(err))
 				}
 				if leave == "no row" {
@@ -1054,7 +1057,7 @@ func TestRelaysKeepTheManagedProfile(t *testing.T) {
 // (claude) for the next one configured (gw-b), named in the note; with only claude configured nothing is sent (R3-2).
 func TestRecoverySubstituteKeepsTheManagedProfile(t *testing.T) {
 	r := newProfileRig(t, "side-chat:gw-key", "larkx-chat:gw-key")
-	r.s.originSet(t.Context(), "server", "larkx-chat", OriginChannel, "larkx", "larkx")
+	r.s.originSet(t.Context(), "server", "larkx-chat", conversationhistory.OriginChannel, "larkx", "larkx")
 	putLaunchers(t, r.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://gw-key.example", APIKey: profileSecretKey, OwnService: proto.OwnServiceSkip}},
 		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-b", Agent: "claude", BaseURL: "https://gw-b.example", APIKey: "example-key"}})
 	f := r.s.hub.(*fakeHub)
@@ -1123,7 +1126,7 @@ func TestManagedProfileBoundaryMatrix(t *testing.T) {
 	r := newProfileRig(t, "main-chat:gw-key", "lead-chat:gw-key", "task-chat:gw-key", "side-chat:gw-key", "native-main:claude", "oauth-side:gw-oauth", "switched-side:gw-key")
 	s := r.s
 	setSettings(t, s, func(v *Settings) { v.Main = "main-chat" })
-	s.originSet(ctx, "server", "task-chat", OriginTask, "task-1", "")
+	s.originSet(ctx, "server", "task-chat", conversationhistory.OriginTask, "task-1", "")
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
 	for _, sid := range []string{"main-chat", "lead-chat", "task-chat"} {
 		if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": "default-" + sid}); err != nil || p["launcher"] != "gw-key" {
@@ -1189,7 +1192,7 @@ func TestManagedProfileBoundaryMatrix(t *testing.T) {
 			t.Fatalf("switch %s: HTTP %d %s", op, code, raw)
 		}
 		c, _ := r.d.LogicalConversation(ctx, "server", "switched-side")
-		if err := s.advanceLogicalSwitch(ctx, r.d, c, nil); err != nil {
+		if err := s.logicalHistory().AdvanceLogicalSwitch(ctx, r.d, c, nil); err != nil {
 			t.Fatalf("switch %s: %v", op, err)
 		}
 	}
@@ -1257,7 +1260,7 @@ func TestDirectionClearOpensRefusedConversation(t *testing.T) {
 	}
 	clearTestPost(t, s, "lead-chat", "")
 	waitFor(t, "the message to go into the new segment", func() bool {
-		s.logicalSweep(t.Context())
+		s.logicalHistory().LogicalSweep(t.Context())
 		list, _ := s.devs.Sessions("server")
 		s.drainRelays("server", list)
 		calls := devices.callsTo("server", DeviceAssistantSend)

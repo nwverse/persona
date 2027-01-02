@@ -31,6 +31,6 @@ This is a public turn. Do not reveal private context from other chats, sessions,
 {{end}}{{.Text}}{{if .Files}}{{if not (blank .Text)}}
 
 {{end}}{{if eq .Language "English"}}Attachments (saved on this computer):{{else if eq .Language "日本語"}}添付ファイル（このコンピューターに保存済み）：{{else}}附件（已存到这台电脑上）：{{end}}{{range .Files}}
-{{.}}{{end}}{{end}}{{if .Unsupported}}{{if or (not (blank .Text)) .Files}}
+{{ctx .}}{{end}}{{end}}{{if .Unsupported}}{{if or (not (blank .Text)) .Files}}
 
-{{end}}（{{if eq .Language "English"}}{{.Name}} also sent these, which the channel cannot forward: {{range $i, $u := .Unsupported}}{{if $i}}, {{end}}{{$u}}{{end}}{{else if eq .Language "日本語"}}{{.Name}} でも以下が送信されましたが、チャンネル経由では渡せません：{{range $i, $u := .Unsupported}}{{if $i}}、{{end}}{{$u}}{{end}}{{else}}{{.Name}}里还发来了这些，机器人还不能转交：{{range $i, $u := .Unsupported}}{{if $i}}、{{end}}{{$u}}{{end}}{{end}}）{{end}}
+{{end}}（{{if eq .Language "English"}}{{ctx .Name}} also sent these, which the channel cannot forward: {{ctx (join .Unsupported ", ")}}{{else if eq .Language "日本語"}}{{ctx .Name}} でも以下が送信されましたが、チャンネル経由では渡せません：{{ctx (join .Unsupported "、")}}{{else}}{{ctx .Name}}里还发来了这些，机器人还不能转交：{{ctx (join .Unsupported "、")}}{{end}}）{{end}}

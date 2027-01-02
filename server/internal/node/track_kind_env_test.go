@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
 )
 
 // An assistant process learns its track's kind (#13472): the kind the manager named for its directory on
@@ -38,7 +40,7 @@ func TestAssistantProcessKnowsItsTrackKind(t *testing.T) {
 	}
 	envOfDir := func(cwd string) []string {
 		t.Helper()
-		env, release := n.assistantLarkEnv(cwd, "")
+		env, release := n.commandLaunch().Process(cwd, "")
 		release()
 		return env
 	}
@@ -55,12 +57,12 @@ func TestAssistantProcessKnowsItsTrackKind(t *testing.T) {
 	for _, kind := range []any{nil, "Bad Kind", "qa\nX=1", ""} {
 		cwd := prepare(".persona/assistant", kind)
 		for _, kv := range envOfDir(cwd) {
-			if strings.HasPrefix(kv, trackKindEnv+"=") {
+			if strings.HasPrefix(kv, approval.TrackKindEnv+"=") {
 				t.Errorf("track_kind %q: %s in the environment", kind, kv)
 			}
 		}
 	}
-	if !slices.Contains(assistantOnlyEnvNames(), trackKindEnv) {
+	if !slices.Contains(assistantOnlyEnvNames(), approval.TrackKindEnv) {
 		t.Error("an Agent would take PERSONA_TRACK_KIND over from the assistant's pane")
 	}
 }

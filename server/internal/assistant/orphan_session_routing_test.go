@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -104,14 +105,14 @@ func TestOrphanSessionInDedicatedTaskWorkspaceRoutesToSupervisorAndIsAnswerable(
 	if err := e.s.savePlan(context.Background(), plan); err != nil {
 		t.Fatal(err)
 	}
-	putTodo(e.s, Todo{
+	putTodo(e.s, todobook.Todo{
 		ID:        "todo_orphan_route",
 		Title:     "dedicated worktree task",
 		Origin:    "lead1",
 		PlanID:    plan.ID,
 		CreatedAt: now,
 		UpdatedAt: now,
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Supervisor:       "lead1",
 			SupervisorSource: "plan",
 		},
@@ -245,14 +246,11 @@ func TestSupersededWorkspaceOrphanSuppressesTriageCardAndAllowsPostCloseControl(
 
 	// Mark the todo as completed/closed with primary as its linked agent (mirrors Case 1 after PR merge).
 	closedAt := now
-	closedTodo, ok := s.todoNow(todo.ID)
-	if !ok {
-		t.Fatalf("todo %s missing from todoBook", todo.ID)
-	}
+	closedTodo := mustNow(t, s, todo.ID)
 	closedTodo.StartError = ""
 	closedTodo.DoneAt = &closedAt
 	closedTodo.DoneBy = "review"
-	closedTodo.Agents = []TodoAgent{{MachineID: "box", SessionID: primary.SessionID, Cwd: wsCwd, Agent: "claude"}}
+	closedTodo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: primary.SessionID, Cwd: wsCwd, Agent: "claude"}}
 	putTodo(s, closedTodo)
 
 	if !s.isSupersededWorkspaceOrphan(context.Background(), "box", orphan) {
@@ -320,7 +318,7 @@ func putFailedStart(t *testing.T, s *Service, task PlanTask) {
 	}
 	plan := &TaskPlan{ID: "plan_" + task.TodoID, Conversation: "conv1", State: planStarted, CreatedAt: now, Tasks: []PlanTask{task}}
 	mustDo(t, s.savePlan(t.Context(), plan))
-	putTodo(s, Todo{ID: task.TodoID, Title: task.Title, Origin: "conv1", PlanID: plan.ID, StartError: failure,
+	putTodo(s, todobook.Todo{ID: task.TodoID, Title: task.Title, Origin: "conv1", PlanID: plan.ID, StartError: failure,
 		DoneAt: &now, CreatedAt: now, UpdatedAt: now})
 }
 
@@ -356,7 +354,7 @@ func TestManualRetryLauncherSwitchAndSharedWorkspaceCreationIDReconcile(t *testi
 		t.Fatalf("retryTaskWith(claude): %v", err)
 	}
 	waitFor(t, "switched launcher retry to link session", func() bool {
-		cur, ok := s.todoNow(todo.ID)
+		cur, ok := s.book().Now(todo.ID)
 		return ok && cur.DoneAt == nil && len(cur.Agents) == 1
 	})
 	if len(ops) != 2 || ops[1] == "" || ops[1] == firstOp {
@@ -376,7 +374,7 @@ func TestManualRetryLauncherSwitchAndSharedWorkspaceCreationIDReconcile(t *testi
 		t.Fatalf("retryTask(shared): %v", err)
 	}
 	waitFor(t, "shared workspace late session adopted by creation_id", func() bool {
-		cur, ok := s.todoNow("todo_shared_reconcile")
+		cur, ok := s.book().Now("todo_shared_reconcile")
 		return ok && cur.DoneAt == nil && len(cur.Agents) == 1 && cur.Agents[0].SessionID == "agy-shared-late"
 	})
 	if afterStarts := startCount(f); afterStarts != beforeStarts {

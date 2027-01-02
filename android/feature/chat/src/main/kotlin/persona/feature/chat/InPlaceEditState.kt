@@ -371,13 +371,15 @@ internal class BranchHistoryController(
         activeItems: List<Item>,
         activeFeed: List<FeedItem>,
         tailBranches: List<TailBranch>,
-    ): BranchViewState = BranchView.resolve(
-        activeItems = activeItems,
-        activeFeed = activeFeed,
-        tailBranches = tailBranches,
-        branchPayloads = payloads,
-        selectedBranch = selected,
-    )
+    ): BranchViewState {
+        val loaded = payloads
+        val selection = selected
+        val view = BranchView.resolve(activeItems, activeFeed, tailBranches, loaded, selection)
+        if (persona.core.data.ProjectionAdapters.enabled) {
+            persona.core.data.ProjectionAdapters.branchView(activeItems, activeFeed, tailBranches, loaded, selection, view)
+        }
+        return view
+    }
 
     fun step(groupId: String, currentIndex: Int, delta: Int) {
         step(currentActiveItems(), groupId, currentIndex, delta)
@@ -599,6 +601,9 @@ internal fun rememberChatPageRewindEdit(
             streamingItemIds = if (branchView.viewingHistory) emptySet() else snapshot.streamingItemIds,
             canonicalItemIds = if (branchView.viewingHistory) emptyMap() else snapshot.canonicalItemIds,
             hasOlder = if (branchView.viewingHistory) false else snapshot.hasOlder,
+            clearFloorSeq = if (branchView.viewingHistory) null else snapshot.clearFloorSeq,
+            showingBeforeClear = if (branchView.viewingHistory) false else snapshot.showingBeforeClear,
+            beforeClearNextSeq = if (branchView.viewingHistory) null else snapshot.beforeClearNextSeq,
         )
     }
     val eligibilityOf: (MessageTarget) -> RewindEligibility? = remember(
@@ -635,6 +640,10 @@ internal fun rememberChatPageRewindEdit(
                     hasImages = target.hasImages,
                     imageOnly = target.imageOnly,
                 )
+                if (persona.core.data.ProjectionAdapters.enabled && session != null) {
+                    persona.core.data.ProjectionAdapters.editEligibility(session, item, readOnly, localSending, localQueued,
+                        assistant, target.hasImages, target.imageOnly, base)
+                }
                 if (actionsService == null && base.canEditInPlace) {
                     base.copy(
                         actionLabel = persona.core.domain.rewind.EditActionLabel.EditAsNew,

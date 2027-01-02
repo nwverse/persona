@@ -4,7 +4,7 @@ import "github.com/nwverse/persona/server/internal/wireids"
 
 // CapabilityExternalQuietMessages: the manager accepts quiet external bookkeeping notes on
 // POST /api/v1/assistant/conversations/{id}/quiet-messages and over node.sock (conversation.quiet_send),
-// keeping them in relayState.Later without waking the receiver. The hub lists quiet_external_messages only
+// keeping them in relay.state.Later without waking the receiver. The hub lists quiet_external_messages only
 // while the default manager names this capability.
 const CapabilityExternalQuietMessages = "quiet_external_messages"
 

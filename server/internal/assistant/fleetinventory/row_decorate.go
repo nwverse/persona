@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // CollectPendingCards aggregates per-session pending card counts, cards-to-read locks,
@@ -43,7 +43,7 @@ func CollectPendingCards(
 		if stale {
 			continue
 		}
-		if cur, ok := asking[ix.SessionID]; !ok || cur.ToolName == assistantwire.WorkCardTool {
+		if cur, ok := asking[ix.SessionID]; !ok || toolcaps.ForQuestion(cur.ToolName).Work() {
 			asking[ix.SessionID] = ix
 		}
 	}

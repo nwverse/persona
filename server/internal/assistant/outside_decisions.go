@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -59,7 +60,7 @@ func outsideErr(status int, code string, err error) error {
 
 var errOutsideDecisionPending = i18n.Err("assistant-todos.outside_decision_pending")
 
-func outsideView(rec *acceptance.OutsideDecision) assistantwire.OutsideDecision {
+func outsideView(rec *acceptance.OutsideDecision, waits bool) assistantwire.OutsideDecision {
 	a := &rec.Ask
 	out := assistantwire.OutsideDecision{
 		ID: assistantwire.OutsideDecisionID(rec.ID), TodoID: wireids.TodoID(rec.TodoID),
@@ -71,7 +72,7 @@ func outsideView(rec *acceptance.OutsideDecision) assistantwire.OutsideDecision 
 	for i, o := range a.Options {
 		out.Options = append(out.Options, assistantwire.OutsideDecisionOption{ID: assistantwire.OutsideDecisionOptionID(o.ID), Label: o.Label, LeadsTo: fullOptionLeadsTo(a, i)})
 	}
-	if a.DefaultAllowed && a.Reversible && !acceptance.NeverDefault(a.WhyOwner) && !a.Deadline.IsZero() && (a.DueAt.IsZero() || a.ByDefault) {
+	if a.DefaultAllowed && a.Reversible && !acceptance.NeverDefault(a.WhyOwner) && !a.Deadline.IsZero() && (a.DueAt.IsZero() && !waits || a.ByDefault) {
 		out.Default = defaultTaken
 		out.Deadline = a.Deadline
 	}
@@ -88,8 +89,8 @@ func outsideView(rec *acceptance.OutsideDecision) assistantwire.OutsideDecision 
 	return out
 }
 
-func outsideReply(rec *acceptance.OutsideDecision, inserted bool) assistantwire.OutsideDecisionReply {
-	view := outsideView(rec)
+func (s *Service) outsideReply(ctx context.Context, rec *acceptance.OutsideDecision, inserted bool) assistantwire.OutsideDecisionReply {
+	view := outsideView(rec, s.directionDecisionWaits(ctx, rec.Ask.WhyOwner))
 	if rec.Action != nil {
 		receipt := rec.Action.Receipt
 		view = assistantwire.OutsideDecision{ID: view.ID, AskTodoID: view.AskTodoID, State: view.State, CreatedAt: view.CreatedAt}
@@ -153,9 +154,9 @@ func normalizeOutsideDecision(in assistantwire.OutsideDecisionRequest) (reviewDe
 			}
 		}
 	}
-	options := make([]DecisionOption, 0, len(in.Options))
+	options := make([]todobook.DecisionOption, 0, len(in.Options))
 	for _, o := range in.Options {
-		options = append(options, DecisionOption{ID: assistantwire.TodoDecisionOptionID(o.ID), Label: o.Label, LeadsTo: o.LeadsTo})
+		options = append(options, todobook.DecisionOption{ID: assistantwire.TodoDecisionOptionID(o.ID), Label: o.Label, LeadsTo: o.LeadsTo})
 	}
 	d, err := readDecision(in.WhyOwner, in.Title, in.Recommend, in.CostOfWaiting, options)
 	if err != nil {
@@ -267,7 +268,7 @@ func (o *outsideRaise) Open(ctx context.Context) (none acceptance.OutsideDecisio
 	todoID := strings.TrimSpace(string(in.TodoID))
 	origin := ""
 	if todoID != "" {
-		parent, ok := s.todoNow(todoID)
+		parent, ok := s.book().Now(todoID)
 		switch {
 		case !ok:
 			return none, outsideErr(http.StatusNotFound, "todo_not_found", db.ErrTodoNotFound)
@@ -299,7 +300,7 @@ func (o *outsideRaise) Open(ctx context.Context) (none acceptance.OutsideDecisio
 		CostOfWaiting: d.CostOfWaiting, CostOfWaitingFull: d.CostOfWaitingFull,
 		Reversible: *in.Reversible, OutsideID: id, OutsideSource: caller.name, OutsideKind: string(caller.kind),
 		OutsideBackground: background, DefaultAllowed: allowDefault, From: &assistantwire.TodoDecisionOrigin{At: now, ByAssistant: true}}
-	if allowDefault && a.Reversible && !acceptance.NeverDefault(a.WhyOwner) {
+	if allowDefault && a.Reversible && !acceptance.NeverDefault(a.WhyOwner) && !s.directionDecisionWaits(ctx, a.WhyOwner) {
 		a.Deadline = now.Add(decisionDefaultAfter)
 	}
 	if action != nil {
@@ -358,7 +359,7 @@ func (s *Service) answerOutside(ctx context.Context, id, asked string, answer as
 	}
 	s.askChanged(ctx)
 	s.updateAskCards(ctx, id, cp)
-	if answer.Response != respondExplainFirst {
+	if answer.Response != todobook.RespondExplainFirst {
 		s.todoPushOver(id)
 		s.recordOutsideDecision(ctx, id, &cp)
 		s.closeOutsideBacking(ctx, id)
@@ -425,21 +426,18 @@ func (s *Service) withdrawOutsideForOwnerBacking(ctx context.Context, id string)
 }
 
 func (s *Service) closeOutsideBacking(ctx context.Context, id string) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok || t.DoneAt != nil {
 		return
 	}
 	now := time.Now().UTC()
-	done := true
-	_, err := s.markTodo(ctx, id, func(st todoStore) (*db.TodoRow, error) {
-		return st.UpdateTodo(ctx, id, nil, nil, &done, now)
-	}, func(row *db.TodoRow) error {
-		row.DoneAt, row.UpdatedAt = &now, now
-		row.StateRevision++
-		return nil
-	})
+	effects, applied, err := s.book().CloseOutsideBacking(ctx, id, now)
 	if err != nil && !errors.Is(err, db.ErrTodoNotFound) {
 		s.logf("outside decision backing to-do %s: close: %v", id, err)
+		return
+	}
+	if applied {
+		_, _ = s.publishMark(ctx, effects, true)
 	}
 }
 
@@ -481,7 +479,7 @@ func (s *Service) outsideDecisionRoutes() {
 			if err != nil {
 				return nil, err
 			}
-			return outsideReply(&rec, inserted), nil
+			return s.outsideReply(r.Context(), &rec, inserted), nil
 		},
 		func(w http.ResponseWriter) {
 			writeTypedNothing(w, http.StatusBadRequest, "invalid_decision", errActionRequest)
@@ -498,7 +496,7 @@ func (s *Service) outsideDecisionRoutes() {
 			if err != nil {
 				return nil, err
 			}
-			return outsideReply(&rec, false), nil
+			return s.outsideReply(r.Context(), &rec, false), nil
 		}, writeOutsideError)
 	}
 	s.handle("GET /api/v1/decisions/{id}", byID(s.outsideForCaller))

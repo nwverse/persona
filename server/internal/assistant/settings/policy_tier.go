@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,10 +24,17 @@ const (
 
 const standingAuthorizationsKey = "assistant.standing_authorizations"
 
+// InboxReconcileOverrideKey controls evidence-backed closure despite outstanding replies or suggestions.
+const InboxReconcileOverrideKey = "inbox.reconcile_override"
+
+// MachineIDKey is the assistant's default primary computer (profile machine_id).
+const MachineIDKey = "assistant.machine_id"
+
 // AlwaysOwnersSettings are the red-line settings the owner confirms every change of, in autonomous mode too and whatever
-// the turn holds: how much may be spent, what Agents may do for good without asking, and which names are the owner's.
+// the turn holds: how much may be spent, what Agents may do for good without asking, which names are the owner's,
+// whether to override Inbox reply and suggestion checks, and which computer is the assistant's default primary host.
 func AlwaysOwnersSettings() []string {
-	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey}
+	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey, InboxReconcileOverrideKey, MachineIDKey}
 }
 
 // AlwaysOwners reports whether a change of setting key is one the owner always confirms. Of the standing authorizations a
@@ -35,21 +42,6 @@ func AlwaysOwnersSettings() []string {
 func AlwaysOwners(key string, narrows bool) bool {
 	group := BatchConflictGroup(strings.ToLower(strings.TrimSpace(key)))
 	return slices.Contains(AlwaysOwnersSettings(), group) && !(narrows && group == standingAuthorizationsKey)
-}
-
-// KeepsPermissionTier reports whether changing setting key by action to value is a change of the orchestration policy after
-// which the overall permission tier (dispatchcap.ResolveGlobalTier) is what it was before. tier, mode and policy are the
-// values the settings have now, defaults included. With a stored tier, leaving autonomous mode moves it down
-// (ReconcileOrchestrationPolicyWrite).
-func KeepsPermissionTier(key, action string, value json.RawMessage, tier, mode, policy string) bool {
-	var next string
-	if !strings.EqualFold(strings.TrimSpace(key), OrchestrationPolicyKey) || !strings.EqualFold(action, "set") || json.Unmarshal(value, &next) != nil {
-		return false
-	}
-	before := dispatchcap.ResolveGlobalTier(tier, mode, policy)
-	var reversible, watch *bool
-	ReconcileOrchestrationPolicyWrite(NormalizeOrchestrationPolicy(next), &tier, &mode, &policy, &reversible, &watch)
-	return dispatchcap.ResolveGlobalTier(tier, mode, policy) == before
 }
 
 // NarrowsStandingAuthorizations reports whether setting key to value only takes standing authorizations away. One that
@@ -77,7 +69,7 @@ func NarrowsStandingAuthorizations(key, action string, value json.RawMessage) bo
 // RedLineSettings are the settings of Tier3HardRedLine beside those SensitiveKey tells, as BatchConflictGroup names them.
 func RedLineSettings() []string {
 	return append(AlwaysOwnersSettings(),
-		DeliveryGateKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey, PermissionTierKey, RelayMaxHopsKey,
+		DeliveryGateKey, ParkWatchAutoApproveKey, permissions.OrchestrationPolicyKey, permissions.PermissionTierKey, permissions.PermissionPolicyKey, RelayMaxHopsKey,
 		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", OutboundUserConfirmKey, "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
 		"assistant.modules", db.ModulesSettingKey,
@@ -149,14 +141,14 @@ func SensitiveKey(key string) bool {
 	return false
 }
 
-// Keep automatic approval explicit even when the shared UI catalog grows. HideDispatchedAgentsKey is not here: it takes
-// Agents out of the owner's list, so it is theirs to decide (autonomy.evaluatePersonaSettingsCard).
+// Display settings are reversible list/layout preferences: the assistant may change them directly and the
+// decision history offers undo.
 func displaySetting(key string) bool {
 	switch key {
-	case UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
+	case HideDispatchedAgentsKey, UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
-		"labs.kb_topic_tree", "labs.side_workspace", "labs.session_insights", "labs.selection_menu",
+		"labs.kb_topic_tree", "labs.side_workspace", "labs.extension_conversation", "labs.session_insights", "labs.selection_menu",
 		"labs.main_context_menu", "labs.main_tray_exclude_directions", "labs.hide_leader_view_bar", "labs.sidebar_derived_click_popover", "labs.timeline_highlights",
 		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1",
 		"labs.readable_work_rows", "labs.covered_by_task", "labs.health_strength_atlas":
@@ -207,21 +199,22 @@ func fleetSetting(key string) bool {
 		"assistant.fold_routine_relay_replies",
 		"assistant.main_background_to_notifications",
 		"assistant.prompt_runtime_slim",
-		PromptWorkerSlimKey,
+		"assistant.prompt_worker_slim",
 		"assistant.prompt_context_dedup",
-		PromptDirectKey,
+		"assistant.prompt_direct",
 		"assistant.interject_background",
 		"assistant.task_workspace_preference",
 		"assistant.close_ended_terminals",
 		"assistant.load_all_tools",
 		"assistant.tool_folding",
-		ToolStartupBudgetBytesKey,
-		ToolDiscoveryBudgetBytesKey,
-		PinnedSkillSummaryBytesKey,
-		PinnedSkillSummaryItemBytesKey,
+		"assistant.tool_startup_budget_bytes",
+		"assistant.tool_discovery_budget_bytes",
+		"assistant.pinned_skill_summary_bytes",
+		"assistant.pinned_skill_summary_item_bytes",
 		"assistant.main_handoff_skips_background",
 		"assistant.background_supervisor_keeps_context",
 		"assistant.auto_review_focus_prompt",
+		"assistant.review_slot_gate",
 		"assistant.max_rework_rounds",
 		"assistant.review_sample_percent",
 		"assistant.agent_tasks",
@@ -279,5 +272,5 @@ func ReversibleSource(key string, display, fleet bool) string {
 	if fleet && InternalFleetAutoApproved(key) {
 		return InternalFleetAutonomyKey
 	}
-	return OrchestrationPolicyKey
+	return permissions.OrchestrationPolicyKey
 }

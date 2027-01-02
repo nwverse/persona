@@ -6,6 +6,7 @@ import (
 
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // The exported name is an alias so the domain-layer rule sees an unexported record (the same pattern as
@@ -17,7 +18,7 @@ type Record = record
 // format and must stay byte-compatible with older stores; wrote is the in-memory archive write stamp and never
 // serialized.
 type record struct {
-	Session       proto.Session `json:"session"`
+	Session       storedSession `json:"session"`
 	Archived      bool          `json:"archived"`
 	ReadOnlyCodex bool          `json:"read_only_codex,omitempty"`
 	ChangedAt     time.Time     `json:"changed_at"`
@@ -26,6 +27,9 @@ type record struct {
 	ClosedAt time.Time `json:"closed_at,omitempty"`
 	// Source records who or what last changed this archive state.
 	Source *proto.ArchiveSource `json:"source,omitempty"`
+	// Orca: the chat was kept from Orca at first, which Session no longer says: it is as the session was listed when the record was last
+	// written, and its computer may list it from its transcript by then (OfOrca).
+	Orca bool `json:"orca,omitempty"`
 	// wrote is the archive's write that last changed the record (the archive book's writes), kept in memory only: 0
 	// for a record as loaded, written before anything this process read.
 	wrote uint64
@@ -67,7 +71,22 @@ func (r record) Active(s proto.Session, mark uint64) bool {
 	if r.wrote > mark {
 		return false
 	}
-	return s.UpdatedAt.After(r.ActiveAfter()) || ArchiveBusy(s) && (r.ClosedAt.IsZero() || s.Status != proto.StatusBlocked)
+	return s.UpdatedAt.After(r.ActiveAfter()) || ArchiveBusy(s) && (r.ClosedAt.IsZero() || !r.staleClosedWait(s))
+}
+
+// staleClosedWait reports whether s is a stale pre-close wait snapshot that must not undo a close fence or completed
+// close: a blocked confirmation row, or a non-working Codex row force-archived while its pending cxq_ question card is
+// being cleared. Any actual running work (working, starting, or background tasks) still restores the session.
+func (r record) staleClosedWait(s proto.Session) bool {
+	if s.Starting || s.Status == proto.StatusWorking || s.State == proto.StateWorking ||
+		s.BackgroundWorking || s.BackgroundWaiting || todoruntime.BackgroundRunning(s) {
+		return false
+	}
+	if s.Status == proto.StatusBlocked {
+		return true
+	}
+	return r.Source != nil && r.Source.Action == proto.ArchiveActionForceArchive &&
+		s.Agent == "codex" && (s.Status == proto.StatusIdle || s.Status == proto.StatusDone)
 }
 
 // PersonaOnly reports an automatic archive Persona owns alone: the tool that owns the session is not asked to archive
@@ -81,7 +100,7 @@ func (r record) PersonaOnly() bool {
 func ReadOnlyCodexWait(s proto.Session) bool {
 	caps := s.Capabilities
 	return s.SourceKind == "codex_app_server" && strings.HasPrefix(s.SourceInstanceID, "discovered-") &&
-		s.Status == proto.StatusBlocked && s.PendingInteractions == 0 && len(s.Queued) == 0 && s.PaneID == "" &&
+		s.Status == proto.StatusBlocked && s.PendingInteractions == 0 && !proto.HasQueuedInput(s) && s.PaneID == "" &&
 		caps != nil && caps.Read && !caps.Send && !caps.Interrupt && !caps.Approve && !caps.AnswerQuestions &&
 		!caps.Terminal && !caps.Attach && !caps.PluginInput && (caps.Close == nil || !*caps.Close)
 }
@@ -101,6 +120,41 @@ func ArchiveBusy(s proto.Session) bool {
 		return !s.IsUnanswerableExternalClaude() && !ReadOnlyCodexWait(s)
 	}
 	return false
+}
+
+// OfBot reports whether the record says that its session is a bot's chat.
+func (r record) OfBot() bool { return r.Session.Hierarchy != nil && r.Session.Hierarchy.Bot != nil }
+
+// OfOrca: the chat was kept from Orca, by this record or one that it took the place of.
+func (r record) OfOrca() bool {
+	return r.Orca || r.Session.SourceKind == proto.SourceRuntime && r.Session.SourceInstanceID == proto.EngineOrca
+}
+
+// NamesNoApp: the record does not say where the session ran. One from Orca is so too when an earlier version wrote it again while the chat was
+// listed from its transcript, before records kept that (Orca).
+func (r record) NamesNoApp() bool { return !r.Orca && !proto.NamesItsApp(r.Session.SourceKind) }
+
+// Replaces has r, which takes the place of old, still say whose chat it is and that it is from Orca, where the row that it was made of
+// does not.
+func (r *record) Replaces(old record) {
+	r.Orca = r.Orca || old.OfOrca() && !r.OfOrca()
+	if old.OfBot() && !r.OfBot() {
+		session := r.Session.Expand()
+		session.SetBot(keptBot(old.Session.Expand()))
+		r.Session = KeepSession(session)
+	}
+}
+
+// Continues is r, made of machine's row and written under row's own key, as it takes over what the record says that row goes by (RowRecord):
+// that one may be under an id that the conversation went by before. A row that another app lists as its own has that of itself: its session
+// went on from the chat, or was forked from it, and is no chat of Orca's or of the bot's. One that its agent's own files or daemon list, a
+// Codex rollout's too, says nothing of that.
+func (r record) Continues(machine string, row proto.Session, records map[string]Record) Record {
+	elsewhere := proto.NamesItsApp(row.SourceKind) || row.AgentSurface == transcript.SurfaceDesktop || row.AgentSurface == transcript.SurfaceT3Code
+	if old, ok := RowRecord(machine, &row, records, nil); ok && !elsewhere {
+		r.Replaces(old)
+	}
+	return r
 }
 
 // SplitTail splits keys by their records' Archived flag, preserving key order: restored first, archived second.

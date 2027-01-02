@@ -25,9 +25,14 @@ func (e *setupEnv) setupServiceEnv(cfg *Config) setupservice.SetupServiceEnv {
 		PortFree: e.portFree, Exe: e.exe, Getenv: e.getenv, InspectPID: e.inspectPID,
 
 		RestartHub: e.restartHub, RestartWhy: e.restartWhy,
-		SetHubRestart: func(fn func(context.Context) error) { e.hubRestart = fn },
+		SetHubRestart: func(fn func(context.Context) error) {
+			e.hubRestart = fn
+			if e.manager != nil {
+				e.manager.HubRestart = fn
+			}
+		},
 
-		UserSystemd: e.userSystemd, HubJSON: e.hubJSON,
+		UserSystemd: func(ctx context.Context) bool { return e.setupManager().UserSystemd(ctx) }, HubJSON: e.hubJSON,
 		Report: e.report, ErrText: e.errText, Fail: e.fail,
 		WriteFailed: e.writeFailed, Sep: e.sep,
 	}
@@ -141,3 +146,49 @@ func resolvedPath(p string) string { return updateprogram.ResolvePath(p) }
 type plistJob = updateprogram.PlistJob
 
 func launchdJob(b []byte) (plistJob, bool) { return updateprogram.ParseLaunchdJob(b) }
+
+// setupManager binds one setupEnv and setup run to setupservice.Manager. The switch/rollback state lives in that
+// instance; config() discards it at the start of each run and setup() uses the same value for the manager step.
+func (e *setupEnv) setupManager() *setupservice.Manager {
+	if e.manager == nil {
+		e.manager = e.newSetupManager()
+	}
+	return e.manager
+}
+
+func (e *setupEnv) newSetupManager() *setupservice.Manager {
+	return setupservice.NewManager(setupservice.ManagerDeps{
+		SetupServiceEnv: e.setupServiceEnv(nil),
+		IsContainer:     e.isInsideContainer,
+		Sleep:           e.sleep,
+		Wait:            e.managerWait,
+		Code: func(ctx context.Context) (string, error) {
+			if e.builtinCode != nil {
+				return e.builtinCode(ctx, e.managerConfig)
+			}
+			code, _, err := builtinCode(ctx, e.managerConfig)
+			return code, err
+		},
+		VoidCode: func(ctx context.Context, code string) error {
+			if e.voidCode != nil {
+				return e.voidCode(ctx, e.managerConfig, code)
+			}
+			return voidBuiltinCode(ctx, e.managerConfig, code)
+		},
+	})
+}
+
+func setupManagerConfig(cfg *Config) setupservice.ManagerConfig {
+	return setupservice.ManagerConfig{
+		Listen: cfg.Listen, Token: cfg.Token,
+		AssistantExternal: cfg.Assistant.External, AssistantMode: cfg.Assistant.Mode,
+	}
+}
+
+func (e *setupEnv) builtinManager(ctx context.Context, cfg *setupConfig) error {
+	e.managerConfig = cfg.Config
+	manager := e.setupManager()
+	manager.HubRestart = e.hubRestart
+	manager.Wait, manager.Sleep = e.managerWait, e.sleep
+	return manager.RunBuiltinManager(ctx, setupManagerConfig(cfg.Config))
+}

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -36,6 +37,9 @@ func QueryCodexSkills(stdin io.Writer, stdout io.Reader, cwd string, params map[
 			}
 			return nil
 		}
+		if err := reader.Err(); err != nil {
+			return fmt.Errorf("read runtime skill catalog: %w", err)
+		}
 		return errors.New("runtime skill catalog connection ended")
 	}
 	if err := call(1, "initialize", map[string]any{"clientInfo": map[string]string{"name": "persona", "version": "1"},
@@ -48,7 +52,7 @@ func QueryCodexSkills(stdin io.Writer, stdout io.Reader, cwd string, params map[
 	if cwd != "" {
 		root := filepath.Join(cwd, ".claude", "skills")
 		if st, err := os.Stat(root); err == nil && st.IsDir() {
-			// Match codexConn.start: Persona supplies the assistant's installed connector/built-in skills here.
+			// Match the assistant's own start: Persona supplies the assistant's installed connector/built-in skills here.
 			if err := call(2, "skills/extraRoots/set", map[string]any{"extraRoots": []string{root}}, nil); err != nil {
 				return err
 			}

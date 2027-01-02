@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // Exercise the scheduled reminder entry and inspect the whole outgoing payload, including card metadata.
@@ -24,14 +26,11 @@ func TestFeishuTodoReminderCardPrivacyAtReminderEntry(t *testing.T) {
 				f, s, posts := todoReminderHub(t)
 				now := time.Now().UTC()
 				at := now.Add(-time.Minute)
-				todo := Todo{ID: "todo_synthetic_" + name, Title: "Synthetic reminder title", Notes: "Synthetic reminder notes", RemindAt: &at}
+				todo := todobook.Todo{ID: "todo_synthetic_" + name, Title: "Synthetic reminder title", Notes: "Synthetic reminder notes", RemindAt: &at}
 				if health {
 					todo.Origin = "health1"
 				}
-				s.todos.mu.Lock()
-				s.todos.todos = map[string]*Todo{todo.ID: &todo}
-				s.todos.loaded = true
-				s.todos.mu.Unlock()
+				seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &todo})
 				s.remind(context.Background(), todo.ID, at, now)
 				synctest.Wait()
 				if len(*posts) != 1 {

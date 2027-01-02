@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,15 +12,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// codexThread registers a Codex CLI rollout in n's own Codex home, the home whose threads are listed by their bare thread
+// CodexThread registers a Codex CLI rollout in n's own Codex home, the home whose threads are listed by their bare thread
 // id, as a node that scanned ~/.codex has it.
-func codexThread(t *testing.T, n *Node, thread string) {
+func CodexThread(t *testing.T, n *Node, thread string) {
 	t.Helper()
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	n.dir = filepath.Join(n.home, ".persona")
 	home := canonicalCodexHome(t.TempDir(), n.home)
-	n.configureCodex(proto.CodexConfig{LegacyHome: home})
+	n.codexPool.Configure(proto.CodexConfig{LegacyHome: home})
 	raw, err := json.Marshal(map[string]any{"type": "session_meta", "payload": map[string]any{"id": thread, "originator": "codex-tui", "cwd": "/w/app"}})
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +29,7 @@ func codexThread(t *testing.T, n *Node, thread string) {
 	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if id := n.registerCodex(home, thread, path); id != thread {
+	if id := n.codexPool.Register(home, thread, path); id != thread {
 		t.Fatalf("the thread is registered as %q, want its own id", id)
 	}
 }
@@ -39,13 +40,13 @@ func codexThread(t *testing.T, n *Node, thread string) {
 func TestRuntimeListedCodexSessionAnswersStopRenameAndClose(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000b1"
 	n, _ := runtimeNode(t)
-	codexThread(t, n, thread)
+	CodexThread(t, n, thread)
 	host := dialRuntime(t, n, paseoHello())
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": thread, "agent": "codex", "title": "Hosted CLI", "cwd": "/w/app", "status": "working"}}})
 	// The node's own Codex inventory lists the thread already: wait for the runtime's listing to take it, not for the
 	// thread to show up.
-	waitFor(t, "listed by the runtime", func() bool { h, _, _ := n.runtimes.belongs(thread); return h != nil })
+	waitFor(t, "listed by the runtime", func() bool { h, _, _ := n.runtimes.Belongs(thread); return h != nil })
 
 	for method, params := range map[string]map[string]any{
 		"session.interrupt": {"session_id": thread},
@@ -64,7 +65,7 @@ func TestRuntimeListedCodexSessionAnswersStopRenameAndClose(t *testing.T) {
 func TestCodexSessionNoRuntimeListsStaysReadOnly(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000b2"
 	n, _ := runtimeNode(t)
-	codexThread(t, n, thread)
+	CodexThread(t, n, thread)
 	host := dialRuntime(t, n, paseoHello())
 	_, err := nodeCall(t, n, "session.rename", map[string]any{"session_id": thread, "title": "New name"})
 	if code, _ := refusalOf(t, err); code != "codex_read_only" {

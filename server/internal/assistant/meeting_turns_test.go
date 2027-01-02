@@ -3,11 +3,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"maps"
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -153,7 +155,7 @@ func TestMeetingTurnIsSideExchange(t *testing.T) {
 // A turn started by a meeting's batch is a side exchange to the task's completion: it never hands the task over.
 func TestTaskTurnSourceMeeting(t *testing.T) {
 	text := "<persona-context kind=\"message-source\" title=\"\">\n{\"kind\":\"meeting\",\"title\":\"Design review\"}\n</persona-context>\nNew lines"
-	_, source := taskTurnSource(Todo{}, []proto.Item{{Role: "user", Kind: proto.KindText, Text: text}})
+	_, source := taskTurnSource(todobook.Todo{}, []proto.Item{{Role: "user", Kind: proto.KindText, Text: text}})
 	if source != "meeting" {
 		t.Fatalf("source %q", source)
 	}

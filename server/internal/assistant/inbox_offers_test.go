@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxoffer/inboxoffertest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -70,7 +71,7 @@ func TestListedItemsSayWhatTheyOffer(t *testing.T) {
 		}, reply: true, wantSuggestions: []assistantwire.InboxSuggestionAction{"confirm", "edit", "reject", "instruct", "later"}},
 		{name: "a conclusion waits", it: func() *record.InboxItem {
 			it := lark()
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "Nothing to do"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestConclusion, Text: "Nothing to do"}
 			return it
 		}, reply: true, draft: true, wantSuggestions: []assistantwire.InboxSuggestionAction{"confirm", "reject", "instruct", "later"}},
 		{name: "quarantined", it: func() *record.InboxItem {
@@ -175,7 +176,7 @@ func TestInboxConversationOffersBelongToTheItemsManager(t *testing.T) {
 		h.Service.devs = d
 	}
 	conversation := func(h *inboxHub, id string, minutes int) proto.Session {
-		m, _ := h.Service.fleetMachine("server")
+		m, _ := h.Service.fleetMachineByID("server", false)
 		return proto.Session{SessionID: id, Title: id, Cwd: m.AssistantCwd(), Status: proto.StatusIdle, UpdatedAt: now.Add(time.Duration(minutes) * time.Minute)}
 	}
 	if _, err := owner.Service.updateSettings(t.Context(), func(cfg *Settings) error {
@@ -184,7 +185,7 @@ func TestInboxConversationOffersBelongToTheItemsManager(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	owner.Service.originSet(t.Context(), "server", "internal", OriginInbox, "github:another-item", "")
+	owner.Service.originSet(t.Context(), "server", "internal", conversationhistory.OriginInbox, "github:another-item", "")
 	mustDo(t, owner.Service.archive().SaveBeside(t.Context(), archive.NewEntry("server", "archived", now, titleByUser), nil, func(map[string]any) error { return nil }))
 	if err := owner.Service.guestSet(t.Context(), "server", "guest", []string{"example"}); err != nil {
 		t.Fatal(err)

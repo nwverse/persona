@@ -222,7 +222,6 @@ type TodoStoryDecision struct {
 	InEffect      bool                  `json:"in_effect"`
 	GrantsExecute bool                  `json:"grants_execute,omitempty"`
 	ExecutionMode string                `json:"execution_mode,omitempty"`
-	DropsFindings []string              `json:"drops_findings,omitempty"`
 	CreatedAt     time.Time             `json:"created_at,omitzero"`
 	Verification  TodoStoryVerification `json:"verification"`
 	Evidence      []TodoStoryEvidence   `json:"evidence"`

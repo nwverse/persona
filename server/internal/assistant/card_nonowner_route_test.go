@@ -5,17 +5,20 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestAgentPermissionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
@@ -182,7 +185,7 @@ func TestConnectorGateOutwardWritePushesToOwnerAndCountsAsCategory3(t *testing.T
 	mainOutward := proto.Interaction{
 		ID: "ix_gate_main", MachineID: "server", SessionID: "conv1", SessionTitle: "Main",
 		Kind: proto.IxPermission, ToolName: "Feishu", Summary: "Send chat message",
-		OutwardWrite: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		OutwardWrite: true, CreatedAt: now, ExpiresAt: now.Add(time.Hour), RequiresReview: true, EditableText: strings.Repeat("x", 300),
 		GatedCommand: &proto.GatedCommandSummary{Risk: proto.GatedCommandWrite, LineCount: 1},
 	}
 	mainDone := raiseNode(mainOutward)
@@ -209,8 +212,8 @@ func TestConnectorGateOutwardWritePushesToOwnerAndCountsAsCategory3(t *testing.T
 	if got := e.lastShown(spoofedQuestion.ID); got.OutwardWrite || got.GatedCommand != nil {
 		t.Fatalf("nodeInteraction did not strip permission metadata on question card: %+v", got)
 	}
-	if got := e.lastShown(mainOutward.ID).GatedCommand; got == nil || got.Risk != proto.GatedCommandWrite || got.LineCount != 1 {
-		t.Fatalf("nodeInteraction did not preserve gated command facts on permission card: %+v", got)
+	if got := e.lastShown(mainOutward.ID); got.GatedCommand == nil || got.GatedCommand.Risk != proto.GatedCommandWrite || got.GatedCommand.LineCount != 1 || !got.RequiresReview {
+		t.Fatalf("nodeInteraction did not preserve gated command facts or review flag: %+v", got)
 	}
 	failSupervisionIf(t, hasRelayFrom(e.s, "conv1", cardOutboundWrite, "interaction_id="+agentOutward.ID), "connector gate outward write was diverted from owner")
 	waitFor(t, "outbound_write ledger recorded", func() bool {
@@ -316,13 +319,13 @@ func releasedAtHold(t *testing.T, e *routeEnv, q proto.Interaction, reviewer str
 	until := routedAt.Add(min(askHoldFor, q.ExpiresAt.Sub(routedAt)/2))
 	wake := routedCardRelay(q, cardAgentQuestion, routedAt, prompts.RoutedCard{})
 	for _, at := range []time.Time{routedAt, until.Add(-time.Nanosecond)} {
-		if to, _, live := e.s.fleet.cards.LiveRung(wake.wake(""), at); to != reviewer || !live || !until.Before(q.ExpiresAt) {
+		if to, _, live := e.s.fleet.cards.LiveRung(cardWakeOf(wake, ""), at); to != reviewer || !live || !until.Before(q.ExpiresAt) {
 			t.Fatalf("%s with %q (wake live %v at %v) held until %v, expires %v", q.ID, to, live, at, until, q.ExpiresAt)
 		}
 	}
 	e.s.askTick(until)
 	for _, m := range append(append(laterFor(e.s, reviewer), queuedRelays(e.s, reviewer)...), wake) {
-		if _, _, live := e.s.fleet.cards.LiveRung(m.wake(""), until); m.Card == q.ID && live {
+		if _, _, live := e.s.fleet.cards.LiveRung(cardWakeOf(m, ""), until); m.Card == q.ID && live {
 			t.Fatalf("released %s still wakes %s: %+v", q.ID, reviewer, m)
 		}
 	}
@@ -347,7 +350,7 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	}
 	releasedAtHold(t, e, q, "conv1")
 	// A supervised task waiting for the user, with no assigned supervisor, sends its questions here rather than up its ladder.
-	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(context.Background(), e.todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true })))
+	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(context.Background(), e.todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
 	tq := askQuestion("ix_q_task_needs_user", "worker-1")
 	tqDone := e.raise(tq)
 	waitFor(t, "task question routed to its supervisor", func() bool {
@@ -366,9 +369,7 @@ func TestAgentQuestionNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	trust := dialog("scr_trust_folder", "standalone-trust", "Quick safety check: Is this a project you trust?", "Yes, I trust this folder", "No, exit")
 	trustDone := e.raise(trust)
 	waitFor(t, "folder trust screen pushed to owner", func() bool { return e.pushesOf(trust.ID) == 1 })
-	e.s.fleet.mu.Lock()
-	e.s.fleet.clients.Elicitation = true
-	e.s.fleet.mu.Unlock()
+	e.s.fleet.list.ObserveClients(assistantwire.Clients{Elicitation: true})
 	elicit := proto.Interaction{
 		ID: "ix_elicit", MachineID: "mac", SessionID: "standalone-elicit",
 		Kind: proto.IxElicitation, Summary: "Sign in form",
@@ -447,7 +448,7 @@ func TestCloseUnavailableInternalReviewerFailsClosed(t *testing.T) {
 			e := newRouteEnv(t, nil, true)
 			ix := askQuestion("ix_unavailable_reviewer", "standalone-q")
 			ix.ToolName = "AskUserQuestion"
-			e.s.record(ix)
+			e.s.Record(ix)
 			done := cardbooktest.AnswersTo(t, &e.s.fleet.cards, pendCard(e.s, cardbooktest.Card{Ix: ix}))
 			failSupervisionIf(t, !e.s.closeUnavailableInternalReviewer(ix, cardAgentQuestion, tc.to, tc.home), "unavailable reviewer was not recognized")
 			select {
@@ -593,12 +594,6 @@ func ownerQuestionScreenCard(id, session, question string) proto.Interaction {
 		},
 	}
 }
-func (e *routeEnv) announcedQuestion(ix proto.Interaction) bool {
-	c := &e.s.chans
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.mem.AnnouncedAt(ix.ID).Equal(ix.CreatedAt)
-}
 func TestOwnerTurnQuestionStaysClassifiedAndPushesOnce(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	withTurn(t, e, ownerInput())
@@ -627,12 +622,12 @@ func TestOwnerTurnQuestionStaysClassifiedAndPushesOnce(t *testing.T) {
 	q := ownerTurnAsk("ix_owner_q", session, "toolu_1", ask)
 	done := e.raise(q)
 	waitFor(t, "the hook took the open ask", func() bool {
-		return e.announcedQuestion(q) && e.pushesOf(screenCard.ID, q.ID) == 1
+		return announcedSince(e.s, q) && e.pushesOf(screenCard.ID, q.ID) == 1
 	})
 	again := ownerTurnAsk("ix_owner_q_again", session, "toolu_1", "A different wording of the same call")
 	e.raise(again)
 	waitFor(t, "the duplicate hook did not ring", func() bool {
-		return e.announcedQuestion(again) && e.pushesOf(screenCard.ID, q.ID, again.ID) == 1
+		return announcedSince(e.s, again) && e.pushesOf(screenCard.ID, q.ID, again.ID) == 1
 	})
 	if c := cardsToday(t, e.s)[cardOwnerTurnQuestion]; c.N != 1 || c.Category != cardCatOwnerKnows {
 		t.Fatalf("owner_turn_question ledger = %+v, want kind 2 once", c)
@@ -806,7 +801,7 @@ func TestHandNonOwnerCardInDoubtDefersHoldAndRecoversOnSilentFinish(t *testing.T
 		Route: cardbooktest.ReviewedBy("", "server", "conv1", 0, now),
 	})
 	msg := routedCardRelay(ix, cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
-	onceID := relayMsgID("conv1", msg)
+	onceID := relay.MessageID("conv1", msg)
 	landedText := prompts.RelayMessageText(msg.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, onceID)
 	e.f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
 		return nil, context.DeadlineExceeded
@@ -840,7 +835,7 @@ func TestHandNonOwnerCardQueuedDefersHoldAndRecoversAfterPriorTurnEnds(t *testin
 		Route: cardbooktest.ReviewedBy("", "server", "conv1", 0, now),
 	})
 	msg := routedCardRelay(ix, cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
-	onceID := relayMsgID("conv1", msg)
+	onceID := relay.MessageID("conv1", msg)
 	landedText := prompts.RelayMessageText(msg.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, onceID)
 	if _, err := e.s.queueRelayDurable("conv1", msg); err != nil {
 		t.Fatalf("queueRelayDurable: %v", err)
@@ -850,9 +845,9 @@ func TestHandNonOwnerCardQueuedDefersHoldAndRecoversAfterPriorTurnEnds(t *testin
 		return map[string]any{"session_id": "conv1", "queued": true}, nil
 	})
 	head := queuedRelays(e.s, "conv1")[0]
-	updated, wait, err := e.s.tryQueuedRelayText(ctx, "server", "conv1", &head, head)
+	updated, wait, err := e.s.TryQueuedRelayText(ctx, "server", "conv1", &head, head)
 	if err != nil || wait <= 0 || !updated.DeliveryQueued {
-		t.Fatalf("tryQueuedRelayText(queued=true) = (queued=%v, wait=%v, err=%v), want DeliveryQueued=true wait>0 err=nil", updated.DeliveryQueued, wait, err)
+		t.Fatalf("TryQueuedRelayText(queued=true) = (queued=%v, wait=%v, err=%v), want DeliveryQueued=true wait>0 err=nil", updated.DeliveryQueued, wait, err)
 	}
 	e.s.supervise.mu.Lock()
 	activeHold := e.s.supervise.holds["conv1"]
@@ -934,12 +929,12 @@ func TestRelayChainCardAgentPlanHoldsSupervisionAndAllowsSilentFinish(t *testing
 	e.s.askTick(now.Add(askHoldFor + time.Minute))
 	e.noticeWith("conv1", "interaction_id="+ix.ID)
 	waitFor(t, "climbed chain IxPlan card delivered to conv1, with an active supervisionHold", func() bool {
-		return cardbooktest.RungOf(&e.s.fleet.cards, ix.ID) == "conv1" && e.s.queuedFor("conv1") == 0 && e.s.supervising("conv1")
+		return cardbooktest.RungOf(&e.s.fleet.cards, ix.ID) == "conv1" && e.s.relays.QueueCount("conv1") == 0 && e.s.supervising("conv1")
 	})
 	msg := routedCardRelay(ix, cardAgentPlan, now, prompts.RoutedCard{Language: "zh-Hans"})
-	failSupervisionIf(t, !msg.standalonePermission() || !msg.holdsSupervisionTurn(), "cardAgentPlan relayMsg not recognized by standalonePermission / holdsSupervisionTurn")
+	failSupervisionIf(t, !msg.StandalonePermission() || !msg.HoldsSupervisionTurn(), "cardAgentPlan relay.Message not recognized by standalonePermission / holdsSupervisionTurn")
 	retryBody := prompts.RenderCardWakeRetry(prompts.CardWakeRetry{Language: "zh-Hans", Original: msg.Text})
-	retryWire := prompts.RelayMessageText(retryBody, msg.source(), "relay-plan-retry")
+	retryWire := prompts.RelayMessageText(retryBody, msg.Source(), "relay-plan-retry")
 	if in := prompts.ParseInjected(retryWire); in == nil || in.State != "supervise" || in.Level != "triage" || in.Title != cardAgentPlan {
 		t.Fatalf("ParseInjected(card_wake_retry IxPlan) = %+v, want state=supervise title=%q", in, cardAgentPlan)
 	}
@@ -956,8 +951,8 @@ func TestSupervisionHoldInterleavedQueuedDeferPreservesBothPendingWithoutResurre
 	now := time.Now().UTC()
 	msgA := routedCardRelay(askPermission("ix_interleave_a", "agent-a"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 	msgB := routedCardRelay(askPermission("ix_interleave_b", "agent-b"), cardAgentPermission, now.Add(time.Second), prompts.RoutedCard{Language: "zh-Hans"})
-	relayA := relayMsgID("conv1", msgA)
-	relayB := relayMsgID("conv1", msgB)
+	relayA := relay.MessageID("conv1", msgA)
+	relayB := relay.MessageID("conv1", msgB)
 	leaseA, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayA})
 	failSupervisionIf(t, err != nil, "install leaseA: %v", err)
 	leaseB, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayB})
@@ -1027,7 +1022,7 @@ func TestSupervisionFinishPendingRecoveryDoesNotOverwriteConcurrentHold(t *testi
 	ctx := context.Background()
 	now := time.Now().UTC()
 	msgOld := routedCardRelay(askPermission("ix_old_pend", "agent-old"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
-	relayOld := relayMsgID("conv1", msgOld)
+	relayOld := relay.MessageID("conv1", msgOld)
 	landedOld := prompts.RelayMessageText(msgOld.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayOld)
 	leaseOld, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayOld})
 	requireSupervisionOK(t, err)
@@ -1065,8 +1060,8 @@ func TestSupervisionPromoteActiveAndPendingCoexistTargetsRunningRelay(t *testing
 	now := time.Now().UTC()
 	msgA := routedCardRelay(askPermission("ix_coexist_a", "agent-a"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 	msgB := routedCardRelay(askPermission("ix_coexist_b", "agent-b"), cardAgentPermission, now.Add(time.Second), prompts.RoutedCard{Language: "zh-Hans"})
-	relayA := relayMsgID("conv1", msgA)
-	relayB := relayMsgID("conv1", msgB)
+	relayA := relay.MessageID("conv1", msgA)
+	relayB := relay.MessageID("conv1", msgB)
 	landedA := prompts.RelayMessageText(msgA.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayA)
 	landedB := prompts.RelayMessageText(msgB.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayB)
 	leaseA, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayA})
@@ -1116,8 +1111,8 @@ func TestSupervisionCoexistRelayLookupFailureFailsVisibleAndClosed(t *testing.T)
 		e := newRouteEnv(t, nil, true)
 		msgA := routedCardRelay(askPermission("ix_failvis_a", "agent-a"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 		msgB := routedCardRelay(askPermission("ix_failvis_b", "agent-b"), cardAgentPermission, now.Add(time.Second), prompts.RoutedCard{Language: "zh-Hans"})
-		relayA := relayMsgID("conv1", msgA)
-		relayB := relayMsgID("conv1", msgB)
+		relayA := relay.MessageID("conv1", msgA)
+		relayB := relay.MessageID("conv1", msgB)
 		leaseA, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayA})
 		failSupervisionIf(t, err != nil, "install leaseA: %v", err)
 		e.s.deferSupervisionHoldLease("conv1", leaseA, true)
@@ -1140,8 +1135,8 @@ func TestSupervisionCoexistRelayLookupFailureFailsVisibleAndClosed(t *testing.T)
 		e := newRouteEnv(t, nil, true)
 		msgA := routedCardRelay(askPermission("ix_failcls_a", "agent-a"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 		msgB := routedCardRelay(askPermission("ix_failcls_b", "agent-b"), cardAgentPermission, now.Add(time.Second), prompts.RoutedCard{Language: "zh-Hans"})
-		relayA := relayMsgID("conv1", msgA)
-		relayB := relayMsgID("conv1", msgB)
+		relayA := relay.MessageID("conv1", msgA)
+		relayB := relay.MessageID("conv1", msgB)
 		landedA := prompts.RelayMessageText(msgA.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayA)
 		leaseA, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayA})
 		failSupervisionIf(t, err != nil, "install leaseA: %v", err)
@@ -1210,7 +1205,7 @@ func TestSupervisionHoldRollbackPreservesEarlierActiveUnpromotedLease(t *testing
 	e.f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
 		return nil, &rpc.Error{Code: "session_not_found", Message: "transient failure on B"}
 	})
-	if err := e.s.deliverRelay(ctx, "server", "conv1", relayMsg{Tool: superviseTool, Text: "Later dispatch B", At: time.Now().UTC()}); err == nil {
+	if err := e.s.deliverRelay(ctx, "server", "conv1", relay.Message{Tool: relay.SuperviseTool, Text: "Later dispatch B", At: time.Now().UTC()}); err == nil {
 		t.Fatal("expected dispatch B to fail")
 	}
 	e.s.supervise.mu.Lock()
@@ -1236,8 +1231,8 @@ func TestSupervisionFinishCoexistFailClosedOnUncertainOrMismatchedTranscript(t *
 			e := newRouteEnv(t, nil, true)
 			msgA := routedCardRelay(askPermission("ix_fc_a_"+tc, "agent-a"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 			msgB := routedCardRelay(askPermission("ix_fc_b_"+tc, "agent-b"), cardAgentPermission, now.Add(time.Second), prompts.RoutedCard{Language: "zh-Hans"})
-			relayA := relayMsgID("conv1", msgA)
-			relayB := relayMsgID("conv1", msgB)
+			relayA := relay.MessageID("conv1", msgA)
+			relayB := relay.MessageID("conv1", msgB)
 			landedA := prompts.RelayMessageText(msgA.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayA)
 			leaseA, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayA})
 			failSupervisionIf(t, err != nil, "install leaseA: %v", err)
@@ -1278,8 +1273,8 @@ func TestSupervisionFinishMultiLeasePartialPushReleasedChecksTranscript(t *testi
 	now := time.Now().UTC()
 	msgA := routedCardRelay(askPermission("ix_pr_a", "agent-a"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
 	msgB := routedCardRelay(askPermission("ix_pr_b", "agent-b"), cardAgentPermission, now.Add(time.Second), prompts.RoutedCard{Language: "zh-Hans"})
-	relayA := relayMsgID("conv1", msgA)
-	relayB := relayMsgID("conv1", msgB)
+	relayA := relay.MessageID("conv1", msgA)
+	relayB := relay.MessageID("conv1", msgB)
 	landedA := prompts.RelayMessageText(msgA.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayA)
 	if _, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayA}); err != nil {
 		t.Fatalf("install leaseA: %v", err)
@@ -1316,7 +1311,7 @@ func TestSupervisionHoldDeferNeverResurrectsClearedLeaseAndPreservesLiveState(t 
 	t.Run("cleared before late queued defer", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
 		msg := routedCardRelay(askPermission("ix_clear_defer", "agent-c"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
-		relayID := relayMsgID("conv1", msg)
+		relayID := relay.MessageID("conv1", msg)
 		lease, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayID})
 		failSupervisionIf(t, err != nil, "install lease: %v", err)
 		if _, err := e.s.clearSupervisionHold(ctx, "conv1", time.Now().UTC().Add(time.Second)); err != nil {
@@ -1331,7 +1326,7 @@ func TestSupervisionHoldDeferNeverResurrectsClearedLeaseAndPreservesLiveState(t 
 	t.Run("live promote and release preserved across queued defer", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
 		msg := routedCardRelay(askPermission("ix_live_defer", "agent-d"), cardAgentPermission, now, prompts.RoutedCard{Language: "zh-Hans"})
-		relayID := relayMsgID("conv1", msg)
+		relayID := relay.MessageID("conv1", msg)
 		landed := prompts.RelayMessageText(msg.Text, &proto.MessageSource{Kind: proto.SourceSupervision}, relayID)
 		lease, err := e.s.holdPushesForLease(ctx, "conv1", supervisionHold{Machine: "server", RelayID: relayID})
 		failSupervisionIf(t, err != nil, "install lease: %v", err)

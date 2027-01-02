@@ -6,7 +6,9 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/outboundhookwire"
 )
 
@@ -72,8 +74,8 @@ func (p *outboundProvider) ID() string { return p.id }
 
 func (p *outboundProvider) Prepare(ctx context.Context, req outboundhookwire.PrepareRequest) (outboundhookwire.PrepareResult, error) {
 	params := toWireOutboundPrepare(req)
-	var raw json.RawMessage
-	if err := p.caller.Call(ctx, "outbound.prepare", params, &raw); err != nil {
+	raw, err := buswire.Call(ctx, p.caller, extwire.OutboundPrepareRawMethod, params)
+	if err != nil {
 		return outboundhookwire.PrepareResult{}, err
 	}
 	// The schema owns the bounds (text length, annotation/guard counts and
@@ -92,14 +94,14 @@ func (p *outboundProvider) Prepare(ctx context.Context, req outboundhookwire.Pre
 func (p *outboundProvider) Observe(ctx context.Context, ev outboundhookwire.ObserveEvent) error {
 	params := wire.OutboundObserveParams{
 		Surface:     string(ev.Surface),
-		Kind:        string(ev.Kind),
+		Kind:        wire.OutboundObserveKind(ev.Kind),
 		Channel:     string(ev.Channel),
 		AccountHash: ev.AccountHash,
 		DocRef:      ev.DocRef,
 		Timestamp:   ev.Timestamp,
 	}
-	var raw json.RawMessage
-	return p.caller.Call(ctx, "outbound.observe", params, &raw)
+	_, err := buswire.Call(ctx, p.caller, extwire.OutboundObserveRawMethod, params)
+	return err
 }
 
 func toWireOutboundPrepare(req outboundhookwire.PrepareRequest) wire.OutboundPrepareParams {
@@ -120,8 +122,8 @@ func toWireOutboundPrepare(req outboundhookwire.PrepareRequest) wire.OutboundPre
 	}
 	for _, slot := range req.Slots {
 		p.Slots = append(p.Slots, wire.OutboundSlot{
-			ID:    string(slot.ID),
-			Kind:  string(slot.Kind),
+			ID:    wire.OutboundSlotID(slot.ID),
+			Kind:  wire.OutboundSlotKind(slot.Kind),
 			Label: slot.Label,
 		})
 	}

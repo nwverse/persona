@@ -20,6 +20,16 @@ type MemoryInstallation struct {
 	PermissionDigest string    `json:"permissions_digest"`
 }
 
+// MemoryStandingInstallation adds process-local standing-prefix readiness to
+// the extension detail's memory_installation object.
+type MemoryStandingInstallation struct {
+	MemoryInstallation
+	StandingReady      bool  `json:"standing_ready"`
+	StandingEntries    int   `json:"standing_entries"`
+	StandingAgeMS      int64 `json:"standing_age_ms"`
+	StandingRefreshing bool  `json:"standing_refreshing"`
+}
+
 // MemoryOwnerID identifies the owner namespace granted to a dataset writer.
 type MemoryOwnerID string
 
@@ -57,6 +67,10 @@ const (
 
 // MemoryReadBounds bound a complete read of one memory_sources contribution.
 type MemoryReadBounds struct {
+	// Local fallback for a worker read against a peer without all_shared_projects.
+	WorkerFallbackProject string `json:"-"`
+	// EngineTimeout, when longer, replaces a configured engine's timeout_ms for this read. The caller's deadline still applies.
+	EngineTimeout time.Duration `json:"-"`
 	// PageLimit is the limit each call asks for. MaxPages (when > 0), ReadTimeout and TotalMost bound the complete read, never a prefix.
 	PageLimit   int
 	MaxPages    int

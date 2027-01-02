@@ -5,6 +5,7 @@
  */
 
 import { canonicalPersonaLink } from './WireCompatibility.ts';
+import { projectedExtensionTarget } from './DeepLinksProjection.ts';
 
 export type ExtensionOpenTarget =
   | {
@@ -64,6 +65,10 @@ function hasLoneSurrogate(value: string): boolean {
  * matching `sdk/go/wire/assistantview.go:CheckExtensionOpen`.
  */
 export function parseExtensionOpenTarget(raw: string): ExtensionOpenTarget | undefined {
+  return projectedExtensionTarget(raw, () => parseExtensionOpenTargetTS(raw));
+}
+
+function parseExtensionOpenTargetTS(raw: string): ExtensionOpenTarget | undefined {
   if (!raw || raw.length > 4096 || hasControlChar(raw) || raw.includes('\\') || raw.includes('?') || raw.includes('#')) {
     return undefined;
   }
@@ -115,7 +120,7 @@ function decodeQueryComponent(raw: string): string | undefined {
 
 /**
  * Validate `persona://compose?prompt=<id>&text=<encoded>` (and compatibility scheme alias).
- * Matching `server/internal/extmgr/compose_link.go` and `web/src/lib/extension-ui.ts:composeText`:
+ * Matching `server/internal/extension/compose_link.go` and `web/src/lib/extension-ui.ts:composeText`:
  * - case-insensitive `compose` host
  * - empty or `/` path, no userinfo/port, no `#` fragment
  * - exact 2 query parameters: `prompt` and `text`

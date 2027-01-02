@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,9 +27,9 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	if pr := principalOf(r.Context()); pr.Role == roleExtension { // extension_modes.go
-		if why := h.extensionModeRefused(pr, m.cfg.ID, r.PathValue("sid"), p); why != "" {
+		if why := h.modeAccess().ExtensionModeRefused(pr.facts(), m.cfg.ID, r.PathValue("sid"), p); why != "" {
 			mode, _ := p["permission_mode"].(string)
-			h.refuseExtensionMode(w, r, pr, m.cfg.ID, r.PathValue("sid"), mode, why)
+			h.modeAccess().RefuseExtensionMode(w, r, pr.facts(), m.cfg.ID, r.PathValue("sid"), mode, why)
 			return
 		}
 	}
@@ -38,8 +39,8 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 			return
 		}
 	}
-	if restrictedAgentData(r) && !h.publicSessionForControl(m, r.PathValue("sid")) {
-		writeErr(w, http.StatusNotFound, errDeleteUnknown)
+	if principalOf(r.Context()).facts().Restricted() && !h.privateSessions().CanControl(m, r.PathValue("sid")) {
+		writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 		return
 	}
 	queue, cancelQueue := false, false
@@ -91,7 +92,7 @@ func (h *Hub) sessionModes(w http.ResponseWriter, r *http.Request, m *Machine) {
 			delete(p, field.http)
 		}
 	}
-	// A switch to another launcher (#5035), carried out by the user's next message (node/launcher_switch.go); from is
+	// A switch to another launcher (#5035), carried out by the user's next message (node/sessionexec/switchflow/launcher.go); from is
 	// the launcher the client saw the session on. An older node would drop launcher and switch the model on the
 	// launcher the Agent runs on.
 	for _, field := range []string{"launcher", "from"} {

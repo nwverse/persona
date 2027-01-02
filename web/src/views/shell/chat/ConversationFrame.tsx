@@ -1,10 +1,11 @@
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy } from "../../LazyPart";
+import { Suspense, type ReactNode } from "react";
 import { useSidebarDerivedNav } from "../../../lib/labs";
 import type { AssistantInfo, Session } from "../../../lib/types";
 import type { ProjectedConversationChrome } from "../../chat/conversation-chrome-placements";
 import { ConversationTopicsSlot, type ConversationTopicsSlotProps } from "../../chat/ConversationTopicsSlot";
 
-const SessionRelationBar = lazy(() => import("../../chat/SessionRelationBar").then((m) => ({ default: m.SessionRelationBar })));
+const SessionRelationBar = lazy(() => import("../../chat/SessionRelationBar").then((m) => m.SessionRelationBar));
 
 /** The header and the embedded chat share the same projected chrome. Background folding is the default in the stream. */
 export function ConversationFrame({
@@ -19,7 +20,8 @@ export function ConversationFrame({
   topics: ConversationTopicsSlotProps | false;
   children: ReactNode;
 }) {
-  const derivedNav = useSidebarDerivedNav();
+  // Labs' derived navigation; or a bot's chat, where the bar only says that the bot has a new Home Chat (#50239)
+  const derivedNav = useSidebarDerivedNav() || Boolean(session?.bot);
   const relation = chromePlacements.showRelationBar && derivedNav && !embedded && !isMain && !notFound && session && (
     <Suspense fallback={null}>
       <SessionRelationBar session={session} assistant={assistantInfo} />

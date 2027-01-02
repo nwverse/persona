@@ -39,13 +39,13 @@ func TestCodexHelperParentSurvivesAppServerAndHistory(t *testing.T) {
 				if err := os.WriteFile(path, append(line, '\n'), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				n.registerCodex(home, id, path)
+				n.codexPool.Register(home, id, path)
 			}
-			parentID := n.registerCodex(home, remoteRaw, "")
-			childID := n.registerCodex(home, remoteOther, "")
+			parentID := n.codexPool.Register(home, remoteRaw, "")
+			childID := n.codexPool.Register(home, remoteOther, "")
 			f, c := connectRemoteFixture(t, n, home, "helpers", remoteRaw, remoteOther)
-			f.mu.Lock()
-			f.response = func(method string, params map[string]any) (any, bool) {
+			f.Mu.Lock()
+			f.Response = func(method string, params map[string]any) (any, bool) {
 				if method != "thread/read" {
 					return nil, false
 				}
@@ -57,18 +57,18 @@ func TestCodexHelperParentSurvivesAppServerAndHistory(t *testing.T) {
 				}
 				return map[string]any{"thread": thread}, true
 			}
-			f.mu.Unlock()
-			if err := c.refresh(); err != nil {
+			f.Mu.Unlock()
+			if err := fixtureRefresh(c); err != nil {
 				t.Fatal(err)
 			}
 
 			for _, source := range []string{"codex_app_server", "codex_history"} {
 				t.Run(source, func(t *testing.T) {
 					if source == "codex_history" {
-						f.mu.Lock()
-						f.threads = nil
-						f.mu.Unlock()
-						if err := c.refresh(); err != nil {
+						f.Mu.Lock()
+						f.Threads = nil
+						f.Mu.Unlock()
+						if err := fixtureRefresh(c); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -91,7 +91,7 @@ func TestCodexHelperParentSurvivesAppServerAndHistory(t *testing.T) {
 					}
 				})
 			}
-			if f.count("thread/resume") != 0 || f.count("turn/start") != 0 {
+			if f.Count("thread/resume") != 0 || f.Count("turn/start") != 0 {
 				t.Fatal("listing a helper must not resume it or start a turn")
 			}
 		})

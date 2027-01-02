@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -39,7 +40,7 @@ func (s *Service) delegable(ix proto.Interaction) (forget func()) {
 	if !hello.Agents.Delegate.On() {
 		return nil
 	}
-	if s.agentCardsToOwner(ctx) && s.ownerKeepsAgentCard(ctx, ix) {
+	if effectiveCardsToOwner(ctx, s) && s.ownerKeepsAgentCard(ctx, ix) {
 		return nil // the owner answers their Agents' questions themselves (ask_owner.go, #20354)
 	}
 	if ownerAuthLinkQuestion(ix) {
@@ -53,7 +54,7 @@ func (s *Service) delegable(ix proto.Interaction) (forget func()) {
 	if s.delegatePolicyBlocked(ctx, ix, sessionPtr) {
 		return nil
 	}
-	if (ix.ToolName == "ask_user" || hasSession && c.Assistant) && !delegateRulesConfigured(hello) {
+	if (toolcaps.ForQuestion(ix.ToolName).Ask() || hasSession && c.Assistant) && !delegateRulesConfigured(hello) {
 		return nil
 	}
 	forget, ok := s.claimDelegate(ctx, ix)
@@ -64,30 +65,8 @@ func (s *Service) delegable(ix proto.Interaction) (forget func()) {
 	return forget
 }
 
-// asksForInput: ix really asks something. An agent's own question (AskUserQuestion, a Codex request) waits for input
-// by itself. A card the manager made from a stopped turn's text (workCardTool) asks only when one of its questions
-// does: it has a question mark, or options of its own to pick from. A turn that ended on a statement ("waiting for the
-// runner and the release") gets the card with only "OK, do as you said" / "Not now" on it: answering that for the user only
-// sends the agent its own statement back, and it says the same again.
 func asksForInput(ix proto.Interaction) bool {
-	if ix.ToolName != workCardTool {
-		return true
-	}
-	for _, q := range ix.Questions {
-		if strings.ContainsAny(q.Question, "?？") {
-			return true
-		}
-		own := 0
-		for _, o := range q.Options {
-			if _, canned := answerKeys[canonicalAnswer(o.Label)]; !canned {
-				own++
-			}
-		}
-		if own >= 2 {
-			return true
-		}
-	}
-	return false
+	return cardpolicy.AsksForInput(ix, func(label string) bool { _, ok := answerKeys[canonicalAnswer(label)]; return ok })
 }
 
 // delegatedAsk is a question the assistant answered (or is deciding on) for the user: its text as cardpolicy.AskText has it,
@@ -207,7 +186,7 @@ func (s *Service) delegateSince(ix proto.Interaction, forget func(), since time.
 	s.fleet.cards.Delegate(ix.ID)
 	shown := ix
 	shown.Delegating = true
-	s.show(shown)
+	s.ShowCard(shown)
 	go s.delegateNow(ix, forget, since)
 }
 

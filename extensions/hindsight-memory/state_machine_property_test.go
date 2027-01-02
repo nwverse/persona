@@ -14,7 +14,6 @@ type smSource struct {
 	present     bool
 	uncommitted bool
 	purged      bool
-	invalidated bool
 	revision    uint64
 	text        string
 }
@@ -32,11 +31,8 @@ type smCounters struct {
 	asyncSubmits int
 	polls        int
 	replays      int
-	edits        int
-	invalidates  int
 	purges       int
 	purgeReplays int
-	reflects     int
 	restarts     int
 	readChecks   int
 	visibleSeen  int
@@ -51,7 +47,7 @@ func smCalls(f *fakeHindsight) int {
 func smVisible(sources []*smSource, project string) int {
 	count := 0
 	for _, src := range sources {
-		if src.project == project && src.present && !src.uncommitted && !src.purged && !src.invalidated {
+		if src.project == project && src.present && !src.uncommitted && !src.purged {
 			count++
 		}
 	}
@@ -74,7 +70,7 @@ func smExpected(reader string, sources []*smSource, globalShared, globalPrivate 
 		out[globalPrivate] = true
 	}
 	for _, src := range sources {
-		if !src.present || src.uncommitted || src.purged || src.invalidated {
+		if !src.present || src.uncommitted || src.purged {
 			continue
 		}
 		if reader == "owner" || src.project == reader {
@@ -167,33 +163,6 @@ func smKeys(set map[string]bool) []string {
 	return keys
 }
 
-func smUnitForDoc(t *testing.T, f *fakeHindsight, e *engine, docID string) (string, providerMemory, bankState, documentRecord) {
-	t.Helper()
-	part := fixturePartition("default")
-	state := loadStateFor(t, e, part)
-	doc, ok := state.Documents[docID]
-	if !ok {
-		t.Fatalf("ledger missing document %s", docID)
-	}
-	bankID, err := e.bankID(part)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fbank := f.banks[bankID]
-	if fbank == nil {
-		t.Fatal("fake bank missing")
-	}
-	for id, m := range fbank.units {
-		if m.DocumentID == docID {
-			return id, m, state, doc
-		}
-	}
-	t.Fatalf("provider unit missing for %s", docID)
-	return "", providerMemory{}, bankState{}, documentRecord{}
-}
-
 func smAssertLedger(t *testing.T, e *engine, sources []*smSource, pending []smPending, lastGeneration *uint64) {
 	t.Helper()
 	part := fixturePartition("default")
@@ -241,7 +210,7 @@ func smAssertLedger(t *testing.T, e *engine, sources []*smSource, pending []smPe
 func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 	seeds := []uint64{11, 23, 37, 41, 53, 67, 71, 83, 97, 101, 113, 127, 139, 149, 157, 163}
 	const stepsPerSeed = 20
-	actionBag := []string{"retain", "async", "poll", "replay", "edit", "invalidate", "purge", "reflect", "restart", "read"}
+	actionBag := []string{"retain", "async", "poll", "replay", "purge", "restart", "read"}
 	counters := smCounters{}
 
 	for _, seed := range seeds {
@@ -271,7 +240,6 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 				completedReqs = append(completedReqs, req)
 			}
 			var pending []smPending
-			modelRevision := uint64(0)
 			var lastGeneration uint64
 			lastGeneration = loadStateFor(t, e, part).Generation
 
@@ -317,7 +285,7 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 					if r.DocumentID != req.Source.documentID() || r.Revision != rev || !slices.Contains(r.Verified, "document_readback") {
 						t.Fatalf("retain receipt: %+v", r)
 					}
-					src.present, src.uncommitted, src.purged, src.invalidated = true, false, false, false
+					src.present, src.uncommitted, src.purged = true, false, false
 					src.revision, src.text = rev, text
 					completedReqs = append(completedReqs, req)
 					counters.retains++
@@ -361,7 +329,7 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 						if err != nil || r.Status != "submitted" || r.ProviderOperation == "" || r.DocumentID != req.Source.documentID() {
 							t.Fatalf("async submit: %+v %v", r, err)
 						}
-						src.present, src.uncommitted, src.purged, src.invalidated = true, true, false, false
+						src.present, src.uncommitted, src.purged = true, true, false
 						src.revision, src.text = rev, text
 						pending = append(pending, smPending{source: picked, request: req, revision: rev, text: text})
 						counters.asyncSubmits++
@@ -378,7 +346,7 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 							t.Fatalf("poll receipt: %+v", r)
 						}
 						src.uncommitted = false
-						src.present, src.purged, src.invalidated = true, false, false
+						src.present, src.purged = true, false
 						src.revision, src.text = item.revision, item.text
 						completedReqs = append(completedReqs, item.request)
 						counters.polls++
@@ -414,66 +382,13 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 						t.Fatal("no replayable retain request")
 					}
 
-				case "edit":
-					start := rng.IntN(len(sources))
-					picked := -1
-					for offset := 0; offset < len(sources); offset++ {
-						idx := (start + offset) % len(sources)
-						src := sources[idx]
-						if src.present && !src.uncommitted && !src.purged && !src.invalidated {
-							picked = idx
-							break
-						}
-					}
-					if picked >= 0 {
-						src := sources[picked]
-						docID := sourceRef{ID: src.id}.documentID()
-						unitID, memory, state, doc := smUnitForDoc(t, f, e, docID)
-						expected := revisionFor(state, memory, doc)
-						text := fmt.Sprintf("SM-EDIT-%d-%d-%s", seed, step, src.id)
-						req := mutateRequest{access: fixtureAccess("default", src.project), OperationID: fmt.Sprintf("sm-edit-%d-%d-%s", seed, step, src.id), ID: unitID, Expected: expected, Action: "edit", Text: text}
-						r, err := e.mutate(t.Context(), req)
-						mustComplete(t, r, err)
-						if r.DocumentID != docID || r.Revision != src.revision {
-							t.Fatalf("edit receipt: %+v", r)
-						}
-						src.text = text
-						counters.edits++
-					}
-
-				case "invalidate":
-					start := rng.IntN(len(sources))
-					picked := -1
-					for offset := 0; offset < len(sources); offset++ {
-						idx := (start + offset) % len(sources)
-						src := sources[idx]
-						if src.present && !src.uncommitted && !src.purged && !src.invalidated {
-							picked = idx
-							break
-						}
-					}
-					if picked >= 0 {
-						src := sources[picked]
-						docID := sourceRef{ID: src.id}.documentID()
-						unitID, memory, state, doc := smUnitForDoc(t, f, e, docID)
-						expected := revisionFor(state, memory, doc)
-						req := mutateRequest{access: fixtureAccess("default", src.project), OperationID: fmt.Sprintf("sm-invalidate-%d-%d-%s", seed, step, src.id), ID: unitID, Expected: expected, Action: "invalidate", Reason: "property"}
-						r, err := e.mutate(t.Context(), req)
-						mustComplete(t, r, err)
-						if r.DocumentID != docID || r.Revision != src.revision {
-							t.Fatalf("invalidate receipt: %+v", r)
-						}
-						src.invalidated = true
-						counters.invalidates++
-					}
-
 				case "purge":
 					start := rng.IntN(len(sources))
 					picked := -1
 					for offset := 0; offset < len(sources); offset++ {
 						idx := (start + offset) % len(sources)
 						src := sources[idx]
-						if src.present && !src.uncommitted && !src.purged && !src.invalidated && smVisible(sources, src.project) >= 2 {
+						if src.present && !src.uncommitted && !src.purged && smVisible(sources, src.project) >= 2 {
 							picked = idx
 							break
 						}
@@ -494,9 +409,6 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 							t.Fatalf("purge receipt: %+v", r)
 						}
 						src.purged = true
-						if src.project == "atlas" {
-							modelRevision = 0
-						}
 						counters.purges++
 						before := smCalls(f)
 						replayed, err := e.purge(t.Context(), req)
@@ -509,27 +421,6 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 						}
 						counters.purgeReplays++
 					}
-
-				case "reflect":
-					req := reflectRequest{
-						partition:   part,
-						OperationID: fmt.Sprintf("sm-reflect-%d-%d", seed, step),
-						ModelID:     fmt.Sprintf("sm-model-%d", seed),
-						Scope:       scope{"project", "atlas"},
-						Visibility:  "shared_with_workers",
-						Revision:    modelRevision + 1,
-						Expected:    modelRevision,
-						Name:        "State model",
-						Query:       "STATE",
-					}
-					r, err := e.reflect(t.Context(), req)
-					mustComplete(t, r, err)
-					wantModel := "model-" + digest(req.ModelID)
-					if r.ModelID != wantModel || r.Revision != modelRevision+1 || !slices.Contains(r.Verified, "model_readback") {
-						t.Fatalf("reflect receipt: %+v", r)
-					}
-					modelRevision++
-					counters.reflects++
 
 				case "restart":
 					e = &engine{cfg: e.cfg, client: e.client, dir: e.dir, changed: e.changed}
@@ -566,11 +457,8 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 		"async":        len(seeds),
 		"polls":        len(seeds),
 		"replays":      len(seeds) * 2,
-		"edits":        len(seeds) * 2,
-		"invalidates":  len(seeds) * 2,
 		"purges":       len(seeds),
 		"purgeReplays": len(seeds),
-		"reflects":     len(seeds) * 2,
 		"restarts":     len(seeds) * 2,
 		"readChecks":   len(seeds) * 4,
 		"visibleSeen":  len(seeds) * 12,
@@ -580,11 +468,8 @@ func TestBoundedMemoryStateMachineProperty(t *testing.T) {
 		"async":        counters.asyncSubmits,
 		"polls":        counters.polls,
 		"replays":      counters.replays,
-		"edits":        counters.edits,
-		"invalidates":  counters.invalidates,
 		"purges":       counters.purges,
 		"purgeReplays": counters.purgeReplays,
-		"reflects":     counters.reflects,
 		"restarts":     counters.restarts,
 		"readChecks":   counters.readChecks,
 		"visibleSeen":  counters.visibleSeen,

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../i18n";
+import { normalizeSpaceSupervisors } from "./space-supervisors";
 import type { Session } from "./types";
 
 import { directionTaskNode } from "./direction-agent-tree";
@@ -72,6 +73,21 @@ describe("direction tree", () => {
     const planned = normalizeTree({ directions: [{ id: "c", counts: { planned: 2 }, tasks: [{ id: "p", title: "P", state: "planned" }] }] }).directions[0];
     expect(planned.tasks?.[0].state).toBe("planned");
     expect(planned.counts).toEqual(counts(0, 0, 0, 0, 2));
+    // Can wait (#U8 listed-not-counted): counts.can_wait and deferred_tasks are additive; an older hub omits them
+    const deferred = normalizeTree({
+      directions: [{
+        id: "cw",
+        counts: { working: 0, needs_you: 0, can_wait: 2, stuck: 0, review: 0, planned: 0 },
+        running: false,
+        tasks: [],
+        deferred_tasks: [{ id: "t1", title: "Held decision" }, { id: "t2" }, { title: "no id" }, null],
+      }],
+    }).directions[0];
+    expect(deferred.counts.can_wait).toBe(2);
+    expect(deferred.deferred_tasks).toEqual([{ id: "t1", title: "Held decision" }, { id: "t2", title: "" }]);
+    const oldHub = normalizeTree({ directions: [{ id: "old", counts: { working: 0, needs_you: 0, stuck: 0, review: 0, planned: 0 }, tasks: [] }] }).directions[0];
+    expect(oldHub.counts).not.toHaveProperty("can_wait");
+    expect(oldHub).not.toHaveProperty("deferred_tasks");
     // responsible (#12712) is preserved when valid and omitted when malformed or absent
     const withResp = normalizeTree({
       directions: [{
@@ -415,22 +431,24 @@ describe("space supervisor projection compatibility", () => {
     expect(tree.directions).toEqual(normalizeTree(TREE).directions);
     expect(leaderDirections(tree).map((d) => d.id)).toEqual(["lead-a", "lead-b"]);
     expect(conversationDirections(tree)).toEqual([]);
-    expect(tree.space_supervisors?.[0]).toMatchObject({ id: "lead-space-1", space_slug: "travel-space", scope: "space", counts: row.counts, running: true, progress: row.progress });
-    expect(tree.space_supervisors?.[0].tasks[0].state).toBe("queued");
+    const spaces = normalizeSpaceSupervisors(tree.space_supervisors);
+    expect(spaces[0]).toMatchObject({ id: "lead-space-1", space_slug: "travel-space", scope: "space", counts: row.counts, running: true, progress: row.progress });
+    expect(spaces[0].tasks[0].state).toBe("queued");
   });
 
   it("accepts legacy absent/empty fields, rejects malformed rows and never guesses spaces from directions", () => {
     expect(normalizeTree(TREE)).not.toHaveProperty("space_supervisors");
     expect(normalizeTree({ ...TREE, space_supervisors: [] })).not.toHaveProperty("space_supervisors");
     const tree = normalizeTree({ directions: [], space_supervisors: [null, {}, { ...row, scope: "direction" }, { ...row, id: "" }, { ...row, space_slug: 42 }, row] });
-    expect(tree.space_supervisors).toHaveLength(1);
+    expect(normalizeSpaceSupervisors(tree.space_supervisors)).toHaveLength(1);
     expect(leaderDirections(tree)).toEqual([]);
   });
 
   it("drops private names, task titles, agents and progress while preserving authoritative counts/state", () => {
-    const tree = normalizeTree({ directions: [], space_supervisors: [{ ...row, private: true }] });
-    expect(tree.space_supervisors?.[0]).toMatchObject({ name: "", tasks: [], counts: row.counts, running: true });
-    expect(tree.space_supervisors?.[0].progress).toBeUndefined();
+    const tree = normalizeTree({ directions: [], space_supervisors: [{ ...row, private: true, executing: false }] });
+    const spaces = normalizeSpaceSupervisors(tree.space_supervisors);
+    expect(spaces[0]).toMatchObject({ name: "", tasks: [], counts: row.counts, running: true, executing: false });
+    expect(spaces[0].progress).toBeUndefined();
     expect(JSON.stringify(tree)).not.toContain("Book train");
     expect(JSON.stringify(tree)).not.toContain("Comparing routes");
   });
