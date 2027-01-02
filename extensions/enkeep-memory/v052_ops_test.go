@@ -137,9 +137,14 @@ func TestPauseBackgroundAndEmptySchedule(t *testing.T) {
 		}
 		vb, _ := json.Marshal(v)
 		page := string(vb)
-		for _, want := range []string{"后台定时调度已暂停", "运行内存与存储健康", "VmRSS", "热态 state.json", "活跃 events.jsonl"} {
+		for _, want := range []string{"自动整理现在暂停着", "整理记录", "自动整理与使用范围"} {
 			if !strings.Contains(page, want) {
 				t.Errorf("health page missing %q while paused: %s", want, page)
+			}
+		}
+		for _, gone := range []string{"运行内存与存储健康", "VmRSS", "state.json", "events.jsonl"} {
+			if strings.Contains(page, gone) {
+				t.Errorf("health page still exposes runtime metric %q: %s", gone, page)
 			}
 		}
 		if strings.Contains(page, "整理中") {

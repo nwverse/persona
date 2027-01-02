@@ -167,31 +167,34 @@ func TestV4PagesBothLanguages(t *testing.T) {
 	}
 	// Sources and delivery diagnostics remain reachable on the manage page.
 	_, manageZH := render(t, a, page{Tab: tabStart, Open: "manage"}, "zh-Hans")
-	for _, want := range []string{"等 hub（H2）", "没授权", "助手电脑离线", "等 hub（H1）", "本周读了多少、挖了几段", "来源", "送到助手那里了没有"} {
+	for _, want := range []string{"暂时还不能自动读取", "没授权", "助手电脑离线", "新版本就绪后可用", "本周读了多少、挖了几段", "来源", "送到助手那里了没有"} {
 		if !strings.Contains(manageZH, want) {
 			t.Errorf("the manage page does not say %q", want)
 		}
 	}
 	_, manageEN := render(t, a, page{Tab: tabStart, Open: "manage"}, "en")
-	for _, want := range []string{"waiting for the hub (H2)", "not granted", "the assistant's computer is offline"} {
+	for _, want := range []string{"not available automatically yet", "not granted", "the assistant's computer is offline"} {
 		if !strings.Contains(manageEN, want) {
 			t.Errorf("the English manage page does not say %q", want)
 		}
 	}
-	// The topics overview carries the chart, the mode switch and exact counts/cards.
+	// The topics overview carries exact counts/cards, not the old chart or numbering.
 	_, topicsZH := render(t, a, page{Tab: tabFacets}, "zh-Hans")
-	for _, want := range []string{"六类记忆分布", "已确定", "仍在观察", "按分类查看", "①"} {
+	for _, want := range []string{"已确定", "按分类查看", "人和项目"} {
 		if !strings.Contains(topicsZH, want) {
 			t.Errorf("the topics overview does not say %q", want)
 		}
 	}
+	if strings.ContainsAny(topicsZH, "①②③④⑤⑥") || strings.Contains(topicsZH, "六类记忆分布") {
+		t.Errorf("the topics overview still carries the chart or numeric facet prefixes")
+	}
 	_, topicsEN := render(t, a, page{Tab: tabFacets}, "en")
-	if !strings.Contains(topicsEN, "Memory across six topics") || !strings.Contains(topicsEN, "Established") {
+	if !strings.Contains(topicsEN, "Browse by topic") || !strings.Contains(topicsEN, "Established") {
 		t.Errorf("the English topics overview is incomplete: %s", topicsEN)
 	}
 	// The per-facet list still carries the detailed notes and the old wording.
 	_, facetZH := render(t, a, page{Tab: tabFacets, Facet: string(entry.Interaction)}, "zh-Hans")
-	for _, want := range []string{"没有 Agent 会话"} {
+	for _, want := range []string{"没有编程与任务会话"} {
 		if !strings.Contains(facetZH, want) {
 			t.Errorf("the facet list does not say %q", want)
 		}

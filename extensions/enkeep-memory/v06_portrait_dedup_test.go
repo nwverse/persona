@@ -17,8 +17,6 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
-	"github.com/nwverse/persona/sdk/go/ext"
-	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // All fixtures in this file are strictly synthetic neutral English placeholders.
@@ -587,108 +585,5 @@ func TestFourBidirectionalWritebackPathsAndCacheInvalidation(t *testing.T) {
 	}
 	if a.ledgerSnapshot().Rules["lr-path-d-rb"].Status != ledger.StatusActive {
 		t.Fatalf("managed rulebook event unexpectedly retired local rule: %+v", a.ledgerSnapshot().Rules["lr-path-d-rb"])
-	}
-}
-
-// TestHealthPageTombstoneCollateralObservability verifies tombstone collateral observability on the health page:
-//   - 0 collateral hits -> positive badge "正常 (连坐 0)" and no [ALERT] line.
-//   - >0 collateral hits (shared EvidenceID hitting a non-origin rule & claim) -> danger badge
-//     "告警 · 连坐 N" and [ALERT] warning naming the collateral IDs, passing wire.CheckView.
-func TestHealthPageTombstoneCollateralObservability(t *testing.T) {
-	a := newV06PR2App(t)
-
-	a.c.St.Lock()
-	a.c.St.S.ActiveDays = []string{"2026-12-01"}
-	a.c.Publish()
-	a.c.St.Unlock()
-	a.DrainPublish()
-
-	// Case 1: 1-to-1 origin tombstone (0 collateral).
-	if err := a.led.Update(func(ls *ledger.State) (bool, error) {
-		ls.Rules["lg-origin"] = &ledger.LedgerRule{
-			ID: "lg-origin", Kind: ledger.KindGuardrail, Scope: "global",
-			Text: "Origin rule text", Status: ledger.StatusActive,
-			EvidenceIDs: []string{"i-ev-shared"}, FirstSeen: "2026-12-01", LastEvidenceAt: "2026-12-01",
-		}
-		ls.RetireByLineage("lg-origin", []string{"i-ev-shared"}, "Origin rule text", "ledger_retire", "2026-12-02", "retired")
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	pt := portrait.New("zh-Hans")
-	pt.DataThrough = "2026-12-01"
-	if sec, ok := pt.Section(entry.PortraitDimGuardrails); ok {
-		sec.Claims = append(sec.Claims, portrait.PortraitClaim{
-			ID: "pt-origin", Dimension: entry.PortraitDimGuardrails, Text: "Origin rule text",
-			Status: entry.PortraitStatusConfirmed, LedgerRef: "lg-origin",
-			EvidenceIDs: []string{"lg-origin", "i-ev-shared"},
-		})
-	}
-	pt.RejectByLineage("lg-origin", []string{"i-ev-shared"}, "Origin rule text", "ledger_retire", "2026-12-02", "retired")
-	a.setPortrait(pt)
-
-	hvClean, err := a.health(context.Background(), &ext.UIRequest{})
-	if err != nil {
-		t.Fatalf("health (clean): %v", err)
-	}
-	if err := wire.CheckView(hvClean); err != nil {
-		t.Fatalf("health view (clean) failed CheckView: %v", err)
-	}
-	bClean, _ := json.Marshal(hvClean)
-	sClean := string(bClean)
-	if !strings.Contains(sClean, "共享血缘墓碑状态") || !strings.Contains(sClean, "正常 (连坐 0)") {
-		t.Fatalf("clean health view missing normal tombstone status: %s", sClean)
-	}
-	if strings.Contains(sClean, "[ALERT]") {
-		t.Fatalf("clean health view unexpectedly contained [ALERT]: %s", sClean)
-	}
-
-	// Case 2: Add non-origin ledger rule lr-collat AND non-origin portrait claim pt-collat sharing i-ev-shared -> collateral = 2.
-	if err := a.led.Update(func(ls *ledger.State) (bool, error) {
-		ls.Rules["lr-collat"] = &ledger.LedgerRule{
-			ID: "lr-collat", Kind: ledger.KindRule, Scope: "global",
-			Text: "Distinct rule sharing evidence", Status: ledger.StatusRetired,
-			EvidenceIDs: []string{"i-ev-shared", "i-ev-other"}, FirstSeen: "2026-12-01", LastEvidenceAt: "2026-12-01",
-		}
-		return true, nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Build a fresh Portrait snapshot instead of mutating the already-published pt
-	// in place, upholding portraitSnap's copy-on-write immutability contract while
-	// background warmMemoryPoolForSnapshot readers may still inspect pt.
-	pt2 := portrait.New("zh-Hans")
-	pt2.DataThrough = "2026-12-01"
-	if sec, ok := pt2.Section(entry.PortraitDimGuardrails); ok {
-		sec.Claims = append(sec.Claims, portrait.PortraitClaim{
-			ID: "pt-origin", Dimension: entry.PortraitDimGuardrails, Text: "Origin rule text",
-			Status: entry.PortraitStatusConfirmed, LedgerRef: "lg-origin",
-			EvidenceIDs: []string{"lg-origin", "i-ev-shared"},
-		})
-	}
-	pt2.RejectByLineage("lg-origin", []string{"i-ev-shared"}, "Origin rule text", "ledger_retire", "2026-12-02", "retired")
-	if sec, ok := pt2.Section(entry.PortraitDimValuesBeliefs); ok {
-		sec.Claims = append(sec.Claims, portrait.PortraitClaim{
-			ID: "pt-collat", Dimension: entry.PortraitDimValuesBeliefs,
-			Text: "Distinct belief sharing evidence", Status: entry.PortraitStatusRejected,
-			EvidenceIDs: []string{"i-ev-shared"},
-		})
-	}
-	pt2.Normalize()
-	a.setPortrait(pt2)
-
-	hvAlert, err := a.health(context.Background(), &ext.UIRequest{})
-	if err != nil {
-		t.Fatalf("health (alert): %v", err)
-	}
-	if err := wire.CheckView(hvAlert); err != nil {
-		t.Fatalf("health view (alert) failed CheckView: %v", err)
-	}
-	bAlert, _ := json.Marshal(hvAlert)
-	sAlert := string(bAlert)
-	for _, want := range []string{"共享血缘墓碑状态", "告警 · 连坐 2", "[ALERT]", "lr-collat", "pt-collat"} {
-		if !strings.Contains(sAlert, want) {
-			t.Errorf("alert health view missing %q: %s", want, sAlert)
-		}
 	}
 }

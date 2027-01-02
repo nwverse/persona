@@ -227,7 +227,7 @@ func (a *app) sourcesSection(ctx context.Context, t tr, st *store.State) []wire.
 		var badge *wire.Badge
 		switch {
 		case s.Available && s.Waiting != "":
-			badge = &wire.Badge{Text: t.f("有 · 部分等 hub（%s）", "partly · waiting for the hub (%s)", s.Waiting), Tone: wire.ToneCaution}
+			badge = &wire.Badge{Text: t.s("有 · 部分暂时不能自动读取", "partly unavailable automatically"), Tone: wire.ToneCaution}
 		case s.Available || s.Units > 0:
 			badge = &wire.Badge{Text: t.s("有", "on"), Tone: wire.TonePositive}
 		default:
@@ -239,7 +239,7 @@ func (a *app) sourcesSection(ctx context.Context, t tr, st *store.State) []wire.
 			}
 			badge = &wire.Badge{Text: t.missingLabel(s), Tone: tone}
 		}
-		sub := t.f("读了 %d 段、%d 行、%s", "read %d units, %d lines, %s", s.Units, s.Lines, kb(s.Bytes))
+		sub := t.f("读了 %d 段、%d 行", "read %d units, %d lines", s.Units, s.Lines)
 		if s.LastRead != "" && len(s.LastRead) >= 10 {
 			sub += t.f(" · 最近 %s", " · last %s", s.LastRead[:10])
 		}
@@ -264,7 +264,7 @@ func (a *app) sourcesSection(ctx context.Context, t tr, st *store.State) []wire.
 			if !curate.LearnPeople(st, s.Name) {
 				why := s.Note
 				if why == "" {
-					why = t.s("开关 K16 关着", "switch K16 is off")
+					why = t.s("已关闭闲聊学人物", "learning people from chit-chat is off")
 				}
 				sub += t.s(" · 已停学闲聊里的人物和关系：", " · not learning people from chit-chat: ") + why
 			}
@@ -289,10 +289,10 @@ func (a *app) sourcesSection(ctx context.Context, t tr, st *store.State) []wire.
 			{Label: t.s("由此记下的条目", "Entries from them"), Value: fmt.Sprint(v.Entries)},
 		}}}
 		if v.FoldsUnknown > 0 {
-			items = append(items, secondary(t.f("%d 页折叠摘要没有报错数和工具名（等 hub H3）：不当作「没报错」。", "%d folded pages came without error counts and tool names (waiting for hub H3): not read as \"no errors\".", v.FoldsUnknown)))
+			items = append(items, secondary(t.f("%d 页过程摘要没有报错数和工具名，不能当作「没报错」。", "%d folded pages came without error counts and tool names; this is not read as \"no errors\".", v.FoldsUnknown)))
 		}
 		out = append(out, wire.Section{Title: t.s("本周读了多少、挖了几段", "Read this week, segments dug"),
-			Footer: t.s("工具调用不全量读：只读折叠摘要，被不顺信号触发的那一段才展开。", "Tool calls are never read in bulk: only folded pages, and a segment is opened only when a friction signal points at it."), Items: items})
+			Footer: t.s("工具调用不全量读：只读过程摘要，被不顺信号触发的那一段才展开。", "Tool calls are never read in bulk: only folded pages, and a segment is opened only when a friction signal points at it."), Items: items})
 	}
 	if hint := a.ownerHint(ctx, t); hint != "" {
 		out[0].Items = append(out[0].Items, toned(hint, wire.ToneCaution))
@@ -328,7 +328,7 @@ func lastDays(now time.Time, n int) []string {
 
 // facetCount is one facet's row on the start card: what is settled, what is being watched, and how many of those
 // were seen more than once.
-type facetCount struct{ Settled, Watching, SeenTwice int }
+type facetCount struct{ Settled, Watching, SeenTwice, Listed int }
 
 // facetCounts counts each facet's live entries for the start card. A concrete action under a class is the class's
 // evidence, not an entry of its own here (the facet page lists it under its class), and dormant or shifting entries
@@ -336,6 +336,11 @@ type facetCount struct{ Settled, Watching, SeenTwice int }
 func facetCounts(st *store.State) map[entry.Facet]facetCount {
 	out := map[entry.Facet]facetCount{}
 	for _, e := range st.Entries {
+		if browsableHotEntry(e) {
+			c := out[e.Facet]
+			c.Listed++
+			out[e.Facet] = c
+		}
 		if !e.Live() || e.Grain == entry.Action && e.Parent != "" {
 			continue
 		}
@@ -436,12 +441,12 @@ func missingFor(t tr, st *store.State, f entry.Facet) string {
 	s3 := have(st, entry.SrcAgent)
 	var parts []string
 	if !s1 {
-		parts = append(parts, t.s("还没读到 Persona 助手对话（每个方面的起点）", "no Persona assistant chats read yet (where every facet starts)"))
+		parts = append(parts, t.s("还没读到助手对话（每个方面的起点）", "no Assistant chats read yet (where every facet starts)"))
 	}
 	switch f {
 	case entry.Interaction, entry.Tools:
 		if !s3 {
-			parts = append(parts, t.s("没有 Agent 会话：只从助手对话里学", "no agent sessions: learning from the assistant chats only"))
+			parts = append(parts, t.s("没有编程与任务会话：只从助手对话里学", "no agent sessions: learning from the assistant chats only"))
 		}
 	case entry.Judgement:
 		if !s3 && !s8 {
@@ -457,7 +462,7 @@ func missingFor(t tr, st *store.State, f entry.Facet) string {
 		}
 	case entry.People:
 		if !s8 {
-			parts = append(parts, t.s("没接消息来源：只有你在助手对话里提到的人，卡上没有推断侧写；接一个消息来源后交集名单和画像卡才能攒起来", "no message source: only people you named to the assistant, with no inferred profile; a message source fills the list and the cards"))
+			parts = append(parts, t.s("没接消息来源：只有你在助手对话里提到的人，卡上没有整理出的印象；接一个消息来源后交集名单和画像卡才能攒起来", "no message source: only people you named to the assistant, with no organized impressions; a message source fills the list and the cards"))
 		}
 	case entry.Persona:
 		if !s7 {
@@ -526,7 +531,7 @@ func (a *app) exitsSection(ctx context.Context, t tr, st *store.State) wire.Sect
 		sub := ""
 		if x == "C" {
 			sub = t.s("经「待确认」里的提议写回知识库，每处都能撤销", "written back to the knowledge base as proposals under \"To confirm\", each undoable")
-			badge = &wire.Badge{Text: t.s("不用等 hub", "no hub change needed"), Tone: wire.TonePositive}
+			badge = &wire.Badge{Text: t.s("已可使用", "Available"), Tone: wire.TonePositive}
 			rows = append(rows, row(t.exitLabel(x), sub, badge, nil))
 			continue
 		}
@@ -540,22 +545,22 @@ func (a *app) exitsSection(ctx context.Context, t tr, st *store.State) wire.Sect
 		}
 		switch ad, took := ex.Adopted[x]; {
 		case ex.Waiting[x] != "":
-			badge = &wire.Badge{Text: t.f("等 hub（%s）", "waiting for the hub (%s)", ex.Waiting[x]), Tone: wire.ToneCaution}
+			badge = &wire.Badge{Text: t.s("新版本就绪后可用", "Available after a service update"), Tone: wire.ToneCaution}
 		case took && ad.Reason != "":
 			badge = &wire.Badge{Text: t.s("没被采纳", "not taken"), Tone: wire.ToneDanger}
 			sub += " · " + ad.Reason
 		case took && hashes[x] != "" && ad.Hash != hashes[x]:
-			badge = &wire.Badge{Text: t.s("hub 还在用旧版本", "the hub has an older version"), Tone: wire.ToneCaution}
+			badge = &wire.Badge{Text: t.s("助手服务版本较旧", "Older assistant service"), Tone: wire.ToneCaution}
 			if len(ad.Earliest) >= 16 {
 				sub += t.f(" · 最早 %s 采纳新版本", " · the new one is taken at the earliest %s", strings.Replace(ad.Earliest[:16], "T", " ", 1))
 			}
 		case took:
 			badge = &wire.Badge{Text: t.s("已送到", "delivered"), Tone: wire.TonePositive}
 			if len(ad.At) >= 16 {
-				sub += t.f(" · hub 采纳于 %s", " · taken by the hub %s", strings.Replace(ad.At[:16], "T", " ", 1))
+				sub += t.f(" · 助手读取于 %s", " · read by the assistant %s", strings.Replace(ad.At[:16], "T", " ", 1))
 			}
 			if ad.Truncated {
-				sub += t.s(" · 被 hub 截断", " · cut by the hub")
+				sub += t.s(" · 长度被服务截断", " · cut by the service")
 			}
 		default:
 			badge = &wire.Badge{Text: t.s("还没采纳", "pending"), Tone: wire.ToneNeutral}
@@ -566,73 +571,26 @@ func (a *app) exitsSection(ctx context.Context, t tr, st *store.State) wire.Sect
 		rows = append(rows, row(t.exitLabel(x), sub, badge, nil))
 	}
 	if len(ex.Waiting) > 0 {
-		rows = append(rows, wire.Component{Type: wire.ComponentText, Style: wire.TextStyleCaption, Text: t.s("标「等 hub」的出口：文件已经写好，hub 上线对应改动后助手才读得到；不算出错。", "Exits marked waiting for the hub: the files are written, and the assistant reads them once the hub has that change; not an error.")})
+		rows = append(rows, wire.Component{Type: wire.ComponentText, Style: wire.TextStyleCaption, Text: t.s("标「新版本就绪后可用」的出口：文件已经写好，助手服务更新后才会读取；不算出错。", "Exits marked available after a service update: the files are written, and the assistant reads them after the service updates; not an error.")})
 	}
 	for _, w := range ex.Warnings {
 		rows = append(rows, toned(t.s("告警：", "Warning: ")+w, wire.ToneDanger))
 	}
 	rows = append(rows, toned(a.runtimeLine(ctx, t, st), wire.ToneNeutral))
 	return wire.Section{Title: t.s("送到助手那里了没有", "What reached the assistant"), Items: rows,
-		Footer: t.s("请示时附「按以往会选」是每轮说明块里的一行说明，随每轮说明块生效。界面和周报不用等 hub。", "\"You would usually pick…\" on questions is a line in the per-turn block and goes with it. The page and weekly report need no hub change.")}
+		Footer: t.s("请示时附「按以往会选」是每轮说明块里的一行说明，随每轮说明块生效；页面和周报不需要等新版本。", "\"You would usually pick…\" on questions is a line in the per-turn block and goes with it. The page and weekly report need no service update.")}
 }
 
 // runtimeLine is "your assistant runs on X; the per-turn block takes effect at Y" (6.2), honest about what is not
 // known and about the hub change it still waits for.
 func (a *app) runtimeLine(ctx context.Context, t tr, st *store.State) string {
-	rt := a.assistantRuntime(ctx)
 	waiting := st.Exits != nil && st.Exits.Waiting["A"] != ""
-	var when string
-	switch {
-	case strings.Contains(strings.ToLower(rt), "claude"):
-		when = t.s("说明块变了以后，助手的下一条消息就用上", "a changed block is used from the assistant's next message")
-	case strings.Contains(strings.ToLower(rt), "codex"):
-		when = t.s("说明块变了以后，要新开会话或重启助手才用上（Codex 会话中途不重读说明）", "a changed block is used once a new session starts or the assistant restarts (Codex does not reread its instructions mid-session)")
-	case rt != "":
-		when = t.s("要看这个运行时读不读 CLAUDE.md / AGENTS.md 和技能目录", "depends on whether this runtime reads CLAUDE.md / AGENTS.md and the skills folder")
-	}
-	var s string
-	if rt == "" {
-		s = t.s("还不知道你的助手用哪种运行时。Claude：说明块下一条消息生效；Codex 等：新开会话或重启后生效。", "Not known yet which runtime your assistant uses. Claude: the block takes effect from the next message; Codex and others: from a new session or a restart.")
-	} else {
-		s = t.f("你的助手现在用 %s 运行；%s。", "Your assistant runs on %s; %s.", rt, when)
-	}
+	s := t.s("说明块改变后，通常新开会话或重启助手就会用上。", "A changed block is normally used from a new session or after restarting the assistant.")
 	if waiting {
-		s += t.s("现在 hub 还不能采纳说明块（等 H1），所以助手暂时读不到。", " The hub cannot take the block yet (waiting for H1), so the assistant does not read it for now.")
+		s += t.s(" 这一项要等助手服务更新后才能自动生效，现在不用处理。", " This part needs a newer assistant service before it can take effect; nothing to do now.")
 	}
 	return s
 }
-
-// assistantRuntime is the runtime of the assistant's own session (hub sessions, Assistant true), cached for ten
-// minutes; "" when it cannot be told (no agents.read, no hub API).
-func (a *app) assistantRuntime(ctx context.Context) string {
-	a.mu.Lock()
-	if time.Since(a.rtAt) < 10*time.Minute {
-		rt := a.rt
-		a.mu.Unlock()
-		return rt
-	}
-	h := a.hubAPI
-	a.mu.Unlock()
-	rt := ""
-	if h != nil {
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if ss, err := h.Sessions(ctx, time.Now().AddDate(0, 0, -14)); err == nil {
-			var at time.Time
-			for _, s := range ss {
-				if s.Assistant && s.Agent != "" && s.Updated.After(at) {
-					rt, at = s.Agent, s.Updated
-				}
-			}
-		}
-	}
-	a.mu.Lock()
-	a.rt, a.rtAt = rt, time.Now()
-	a.mu.Unlock()
-	return rt
-}
-
-// ---- the first-run questions (4.3) --------------------------------------------------------------------------------
 
 func (a *app) onboardingPage(t tr, st *store.State) *wire.View {
 	ob := st.Onboarding
