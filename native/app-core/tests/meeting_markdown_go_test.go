@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/docwriter"
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/minutesalgo"
 )
 
@@ -35,6 +36,11 @@ func TestNativeMeetingMarkdown(t *testing.T) {
 		}
 		words := minuteLabelTable[langCode(m.Language)]
 		opts := minutesRenderOptions(m.Language, clock, escape, func(p minutesalgo.StoredPosition) string {
+			// An empty roster still resolves sure claims to localized numbers.
+			// The who-only corpus uses the original layout's escaping.
+			if p.Speaker != "" || len(p.Also) != 0 {
+				return positionWho(p, &docwriter.Speakers{}, words)
+			}
 			if p.Who == "" {
 				return ""
 			}

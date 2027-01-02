@@ -118,6 +118,25 @@ function materialDocument(i) {
   return m;
 }
 
+// The mock has no speaker timeline. Exercise the Web position reader and the Go writer
+// separately, with the first position in each language/layout group as a who-only control.
+function attributedDocuments() {
+  const docs = [];
+  const card = { groups: [{ title: '', topics: [{ title: 'T', bullets: [{ text: 'Plan', at: 1 }] }] }] };
+  const holders = [{}, { speaker: 's1' }, { speaker: 's2', speaker_unsure: true }, { speaker: 's01', speaker_unsure: true }];
+  const supporters = [undefined, [null, { at: -1 }, { at: 0 }], [{ at: 2, speaker: 's3', speaker_unsure: true }],
+    [{ at: 4, speaker: 's4' }, { at: 5, speaker: 's4', speaker_unsure: false }]];
+  for (const language of languages) for (const overview of [undefined, card]) {
+    for (const holder of holders) for (const also of supporters) {
+      docs.push({ title: 'Review', language, when: 'Now', start: '2026-01-01T00:00:00Z', overview,
+        debates: [{ question: 'Q', at: 1, positions: [
+          { stance: 'A', at: 1, who: 'Fallback', ...holder, also }, { stance: 'B', at: 2 },
+        ] }] });
+    }
+  }
+  return docs;
+}
+
 function malformed(i) {
   const m = document(i);
   const line = () => ({ text: pick('A é *🌱* 2', '  ', odd()), strong: pick([odd(), 'é', 'A', '*', '2'], odd()),
@@ -177,11 +196,12 @@ test('seeded live meeting differential', async t => {
   const docs = many(2400, document);
   const invalid = many(2000, malformed);
   const materials = many(6 * 32 * 8, materialDocument);
+  const attributed = attributedDocuments();
   const put = (name, input) => writeFileSync(join(dir, name), JSON.stringify(input));
   const read = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
   put('speakers.json', speakers);
   put('documents.json', docs);
-  put('materials.json', materials);
+  put('materials.json', materials.concat(attributed));
   put('malformed.json', invalid);
   oracle(dir, 'server', 'internal/recordingspeakers/recordingspeakersadapt', 'meeting_inputs', 'TestNativeMeetingInputs');
   oracle(dir, 'extensions/recording', 'internal/recording/summarywriter', 'meeting_markdown', 'TestNativeMeetingMarkdown');
@@ -191,8 +211,8 @@ test('seeded live meeting differential', async t => {
   const rendered = read('rendered.json');
   const mock = read('mock.json');
   assert.equal(go.length, speakers.length);
-  assert.equal(wire.length, docs.length + materials.length);
-  assert.equal(rendered.length, docs.length + materials.length);
+  assert.equal(wire.length, docs.length + materials.length + attributed.length);
+  assert.equal(rendered.length, wire.length);
   assert.equal(mock.length, docs.length + invalid.length);
   const vite = await createServer({ root: web, configFile: false, logLevel: 'error', optimizeDeps: { noDiscovery: true },
     server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
@@ -282,6 +302,28 @@ test('seeded live meeting differential', async t => {
     const minutes = { overview: { conclusions: [line], groups: [{ topics: [{ title: 'T', bullets: [line] }] }] } };
     await checkCitations(minutes, `boundary ${i}`);
   }
+  const controls = new Map();
+  let withheld = 0;
+  for (const [i, minutes] of attributed.entries()) {
+    const card = await host.projection('minutes_overview', { minutes });
+    const view = await host.projection('minutes_debates', { minutes });
+    const [debate] = minutesDebates(minutes.debates);
+    assert.deepEqual(view.debates[0].positions, debate.positions.map(p => ({ who: null, ...p })), `Web attribution ${i}`);
+    const layout = minutes.overview ? 'overview' : 'legacy';
+    assert.equal(card.layout, layout);
+    const key = `${minutes.language}/${layout}`;
+    const written = rendered[docs.length + materials.length + i];
+    if (!controls.has(key)) controls.set(key, written);
+    // Only speaker metadata varies within a group. A changed suffix even with no names
+    // proves that a who-only string cannot reproduce the writer's result.
+    const expected = written === controls.get(key) ? written : null;
+    if (expected === null) withheld++;
+    assert.equal(view.markdown, expected, `Go attribution ${i}`);
+    assert.equal(card.markdown, expected, `shared attribution ${i}`);
+  }
+  assert.equal(controls.size, 6);
+  assert.equal(withheld, 42);
+  t.diagnostic(`${attributed.length} Web position and Go speaker-label checks (${withheld} exports withheld in both layouts)`);
   await host.end();
   t.diagnostic(`${docs.length} trilingual documents (Go wire, Go renderer and mock Markdown); ${invalid.length} malformed documents; ${mock.length * 2} Web + mock minutes views`);
   t.diagnostic(`${materials.length} additional Go material documents (${combined} with citations, references and truncation; all six language/layout pairs); ${materials.length * 2} exact Markdown comparisons; ${ids.length} additional Web + ArkTS boundaries`);

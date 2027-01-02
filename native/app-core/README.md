@@ -1390,8 +1390,13 @@ write an edit or change the production readers. Android Release omits the featur
   `{debates, markdown}` respectively. Both read the same cleaned document and use the timestamp's supplied offset,
   never the local time zone. They return the client view even when a pruned card, invalid citation or missing header
   makes the writer's Markdown unavailable (`null`). The 25 comparable documents include the exact last byte;
-  five more cases pin `null`. A newer debate status has no status word or outcome. Photos and shared materials
-  use positive whole numbers; a decision index starts at zero. A missing or invalid `artifact` is omitted from the
+  five more cases pin `null`. A newer debate status has no status word or outcome. Positions keep valid `speaker`,
+  `speaker_unsure` and ordered `also` citations for the display reader. A supporting line needs a valid speaker or
+  a nonnegative time. A sure speaker on a kept position or supporting line needs the separate roster for its
+  Markdown label. Neither view guesses that label: both return `markdown: null`. With only unsure speakers the
+  writer still falls back to `who` and escapes literal stars in the attribution label in both layouts.
+  Photos and shared materials use positive whole numbers; a decision index starts at zero.
+  A missing or invalid `artifact` is omitted from the
   line. Adjacent bold matches form one display run, but each retains its Markdown delimiters.
   The last nonempty title for a material number names its inline citations. The reference section keeps the
   original order and duplicates. Only link labels escape square brackets; the target remains unchanged. The

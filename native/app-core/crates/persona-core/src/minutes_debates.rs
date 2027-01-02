@@ -12,11 +12,65 @@ pub(super) enum Resolution {
     Settled,
 }
 
+// A retained client ID is an opaque s-prefixed decimal, not a roster edit operand.
+// Keep its spelling even when the digits would overflow a machine integer.
+#[derive(Serialize)]
+struct CitedSpeakerId<'a>(&'a str);
+
+#[derive(Serialize)]
+struct CitedSpeaker<'a> {
+    speaker: CitedSpeakerId<'a>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    speaker_unsure: bool,
+}
+
+fn cited_speaker(row: &Value) -> Option<CitedSpeaker<'_>> {
+    let speaker = row["speaker"].as_str()?;
+    let [b's', b'1'..=b'9', rest @ ..] = speaker.as_bytes() else {
+        return None;
+    };
+    rest.iter().all(u8::is_ascii_digit).then(|| CitedSpeaker {
+        speaker: CitedSpeakerId(speaker),
+        speaker_unsure: row["speaker_unsure"] == true,
+    })
+}
+
+#[derive(Serialize)]
+struct Supporter<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<&'a Number>,
+    #[serde(flatten)]
+    attribution: Option<CitedSpeaker<'a>>,
+}
+
+fn supporter(row: &Value) -> Option<Supporter<'_>> {
+    let at = time(&row["at"]);
+    let attribution = cited_speaker(row);
+    (at.is_some() || attribution.is_some()).then_some(Supporter { at, attribution })
+}
+
 #[derive(Serialize)]
 pub(super) struct Position<'a> {
     pub stance: &'a str,
     pub at: Option<&'a Number>,
     pub who: Option<&'a str>,
+    #[serde(flatten)]
+    attribution: Option<CitedSpeaker<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    also: Vec<Supporter<'a>>,
+}
+
+impl Position<'_> {
+    pub(super) fn has_attribution(&self) -> bool {
+        self.attribution.is_some() || !self.also.is_empty()
+    }
+
+    pub(super) fn needs_roster(&self) -> bool {
+        self.attribution
+            .iter()
+            .chain(self.also.iter().filter_map(|line| line.attribution.as_ref()))
+            .any(|claim| !claim.speaker_unsure)
+    }
 }
 
 #[derive(Serialize)]
@@ -49,6 +103,8 @@ fn clean_one<'a>(
                 stance: label(&p["stance"])?,
                 at: time(&p["at"]),
                 who: label(&p["who"]),
+                attribution: cited_speaker(p),
+                also: array(&p["also"]).iter().filter_map(supporter).collect(),
             })
         })
         .collect();

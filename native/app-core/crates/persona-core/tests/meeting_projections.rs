@@ -274,6 +274,129 @@ fn debate_labels_only_withhold_markdown_when_the_writer_would_render_different_t
 }
 
 #[test]
+fn retained_positions_keep_client_attribution_without_inferring_names_or_merges() {
+    let input = json!({"minutes":{"debates":[{"question":"Q","positions":[
+        {"stance":"A","at":1,"speaker":"s1","speaker_unsure":false,"who":"Fallback","also":[
+            null, [], false, 1, {"speaker":"s01","speaker_unsure":true}, {"at":-1}, {"at":true},
+            {"speaker":"s3","at":0,"speaker_unsure":false,"said_by":"s2"},
+            {"speaker":"s4","speaker_unsure":true,"at":"2"},
+            {"at":2.5,"speaker":"bad","speaker_unsure":true}, {"speaker":"s3","speaker_unsure":1}
+        ]},
+        {"stance":"B","speaker":"s2","speaker_unsure":true,"also":"bad"},
+        {"stance":"C","speaker":"s0","speaker_unsure":true,"also":[{"speaker":"s-2","at":-1}]}
+    ]}]}});
+    let result = project(minutes_debates::project_json, &input);
+    let positions = &result["debates"][0]["positions"];
+    assert_eq!(
+        positions,
+        &json!([
+            {"stance":"A","at":1,"who":"Fallback","speaker":"s1","also":[
+                {"speaker":"s3","at":0}, {"speaker":"s4","speaker_unsure":true}, {"at":2.5}, {"speaker":"s3"}
+            ]},
+            {"stance":"B","at":null,"who":null,"speaker":"s2","speaker_unsure":true},
+            {"stance":"C","at":null,"who":null}
+        ])
+    );
+    let labels = project(
+        speakers_names::project_json,
+        &json!({"kind":"display","input":{
+            "people":[{"id":"s1","name":"Lead"},{"id":"s3","merged_into":"s5"},{"id":"s5","name":"Peer"}],
+            "position":positions[0]
+        }}),
+    );
+    assert_eq!(
+        labels["displays"],
+        json!([{"kind":"name","value":"Lead"},{"kind":"name","value":"Peer"}])
+    );
+}
+
+#[test]
+fn only_sure_speakers_in_kept_positions_need_a_roster_for_markdown() {
+    let mut input = json!({"minutes":{"title":"Review","when":"Now","start":"2026-01-01T00:00:00Z",
+        "debates":[{"question":"Q","positions":[{"stance":"A","at":1},{"stance":"B","at":2,"who":"Fallback"}]}]}});
+    for card in [false, true] {
+        if card {
+            input["minutes"]["overview"] =
+                json!({"groups":[{"title":"","topics":[{"title":"T","bullets":[{"text":"Plan","at":3}]}]}]});
+        }
+        for language in ["en", "zh-Hans", "ja"] {
+            input["minutes"]["language"] = json!(language);
+            let baseline = project(minutes_debates::project_json, &input);
+            assert!(baseline["markdown"].as_str().unwrap().contains("Fallback"));
+            for (extra, needs_roster) in [
+                (json!({"speaker":"s3"}), true),
+                (json!({"speaker":"s3","speaker_unsure":"true"}), true),
+                (json!({"also":[{"at":5,"speaker":"s4"}]}), true),
+                (
+                    json!({"speaker":"s3","speaker_unsure":true,"also":[{"speaker":"s4"}]}),
+                    true,
+                ),
+                (
+                    json!({"speaker":"s3","speaker_unsure":true,"also":[{"speaker":"s4","speaker_unsure":true}]}),
+                    false,
+                ),
+                (
+                    json!({"speaker":"s01","also":[{"at":0},{"at":3,"speaker":"S2"}]}),
+                    false,
+                ),
+            ] {
+                let mut request = input.clone();
+                let positions = request["minutes"]["debates"][0]["positions"].as_array_mut().unwrap();
+                positions[1]
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                positions.push(json!({"stance":" ","speaker":"s9"}));
+                request["minutes"]["debates"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"question":"Dropped","positions":[{"stance":"A","speaker":"s9"}]}));
+                let view = project(minutes_debates::project_json, &request);
+                let overview = project(minutes_overview::project_json, &request);
+                assert_eq!(view["debates"].as_array().unwrap().len(), 1);
+                assert_eq!(view["debates"][0]["positions"].as_array().unwrap().len(), 2);
+                assert_eq!(overview["layout"], if card { "overview" } else { "legacy" });
+                assert_eq!(view["markdown"], overview["markdown"]);
+                if needs_roster {
+                    assert_eq!(view["markdown"], Value::Null, "{extra}");
+                } else {
+                    assert_eq!(view["markdown"], baseline["markdown"], "{extra}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn attributed_fallback_escapes_stars_once_even_in_legacy_minutes() {
+    let mut input = json!({"minutes":{"title":"Review","when":"Now","start":"2026-01-01T00:00:00Z","language":"en",
+        "debates":[{"question":"Q","positions":[{"stance":"A","at":1,"who":"Team*"},{"stance":"B","at":2}]}]}});
+    for (extra, expected) in [
+        (json!({}), " (Team*)"),
+        (json!({"speaker":"s2","speaker_unsure":true}), r" (Team\*)"),
+        (json!({"also":[{"at":0}]}), r" (Team\*)"),
+        (
+            json!({"also":[{"at":1,"speaker":"s2","speaker_unsure":true}]}),
+            r" (Team\*)",
+        ),
+    ] {
+        let mut request = input.clone();
+        request["minutes"]["debates"][0]["positions"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let result = project(minutes_debates::project_json, &request);
+        assert!(result["markdown"].as_str().unwrap().contains(expected));
+        assert_eq!(result["debates"][0]["positions"][0]["who"], "Team*");
+    }
+    input["minutes"]["overview"] =
+        json!({"groups":[{"title":"","topics":[{"title":"T","bullets":[{"text":"Plan","at":3}]}]}]});
+    input["minutes"]["debates"][0]["positions"][0]["also"] = json!([{"at":0}]);
+    let card = project(minutes_overview::project_json, &input);
+    assert!(card["markdown"].as_str().unwrap().contains(r" (Team\*)"));
+}
+
+#[test]
 fn lossy_cards_keep_the_client_view_but_never_fabricate_markdown() {
     let input = json!({"minutes":{"title":"Sync","when":"now","start":"2026-01-01T00:00:00Z","language":"en",
         "overview":{"headline":"Ready","conclusions":[{"text":"C","at":0}],"groups":[{"title":"","topics":[

@@ -53,17 +53,17 @@ struct Writer<'a> {
     titles: BTreeMap<u64, &'a str>,
 }
 
-impl Writer<'_> {
-    fn escaped<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
-        if self.escape && text.contains('*') {
-            text.replace('*', "\\*").into()
-        } else {
-            text.into()
-        }
+fn escaped(text: &str, escape: bool) -> std::borrow::Cow<'_, str> {
+    if escape && text.contains('*') {
+        text.replace('*', "\\*").into()
+    } else {
+        text.into()
     }
+}
 
+impl Writer<'_> {
     fn literal(&mut self, text: &str) {
-        self.out.push_str(&self.escaped(text));
+        self.out.push_str(&escaped(text, self.escape));
     }
 
     fn heading(&mut self, title: &str) {
@@ -73,9 +73,13 @@ impl Writer<'_> {
     }
 
     fn parens(&mut self, value: Option<&str>) {
+        self.label(value, self.escape);
+    }
+
+    fn label(&mut self, value: Option<&str>, escape: bool) {
         if let Some(s) = value.filter(|s| !s.is_empty()) {
             self.out.push_str(self.words.left);
-            self.literal(s);
+            self.out.push_str(&escaped(s, escape));
             self.out.push_str(self.words.right);
         }
     }
@@ -131,7 +135,7 @@ impl Writer<'_> {
             if !entry.url.is_empty() {
                 // Escape the visible label in both layouts. Never rewrite the link destination.
                 let label = if entry.title.is_empty() { entry.url } else { entry.title };
-                let label = self.escaped(label).replace('[', "\\[").replace(']', "\\]");
+                let label = escaped(label, self.escape).replace('[', "\\[").replace(']', "\\]");
                 write!(self.out, "[{label}]({})", entry.url).ok()?;
             } else if !entry.title.is_empty() {
                 self.literal(entry.title);
@@ -242,9 +246,15 @@ impl Writer<'_> {
             }));
             self.out.push('\n');
             for p in &debate.positions {
+                // The hub replaces who for a sure speaker and appends sure supporters.
+                // This request has no roster, so the final labels cannot be reconstructed.
+                if p.needs_roster() {
+                    return None;
+                }
                 self.begin(p.at)?;
                 self.literal(p.stance);
-                self.parens(p.who);
+                // The speaker-aware callback also escapes the fallback name in legacy minutes.
+                self.label(p.who, self.escape || p.has_attribution());
                 self.out.push('\n');
             }
             if let Some(outcome) = &debate.outcome {
