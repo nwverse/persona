@@ -611,7 +611,11 @@ internal fun InteractionForm(
                     if (onTerminal != null) RequestExpiry.terminalLabel.text() else stringResource(R.string.chat_request_terminal_help),
                     { password = ""; if (onTerminal != null) onTerminal() else terminalHelp = true },
                 )
-                if (!interaction.noHandBack && ApprovalPolicy.actions(AnswerEntry.Conversation, interaction.kind, false).any { it.id == ApprovalAction.Dismiss }) {
+                if (!interaction.noHandBack && ApprovalPolicy.actions(AnswerEntry.Conversation, interaction.kind, false).also {
+                    if (persona.core.data.ProjectionAdapters.enabled) {
+                        persona.core.data.ProjectionAdapters.approvalPolicy(AnswerEntry.Conversation, interaction.kind, false, it)
+                    }
+                }.any { it.id == ApprovalAction.Dismiss }) {
                     LeaveToComputerButton(
                         enabled = enabled(AnswerAction.Dismiss),
                         onClick = { act(AnswerAction.Dismiss) },
