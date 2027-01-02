@@ -163,7 +163,7 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 		}
 	}
 	// An overdue wait can be restored before the first work tick has loaded the conversation's pending wake.
-	if !s.host.LoadWork(rctx) {
+	if !s.loadWork(rctx) {
 		return Task{}, false, errors.New("session work unavailable")
 	}
 	if s.hasPendingTransientWake(failed.MachineID, failed.SessionID) {

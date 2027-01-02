@@ -82,7 +82,7 @@ func TestTraexAssistantLauncherScope(t *testing.T) {
 	} {
 		p := models.ModelPurpose{ID: tc.id, Kind: "launcher", MachineID: "server"}
 		l := assistantwire.ConfiguredLauncher{Launcher: proto.Launcher{Name: "traex", Agent: "traex", Source: "zshrc", Assistant: tc.capable}}
-		if got := s.host.Models().ModelLauncherCompatible(p, l, nil); got != tc.want {
+		if got := s.modelsComp().ModelLauncherCompatible(p, l, nil); got != tc.want {
 			t.Errorf("%s capable=%v: got %v", tc.id, tc.capable, got)
 		}
 	}
@@ -146,7 +146,7 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 			t.Fatalf("start tier %q: %+v, %v", tier, host.started, err)
 		}
 		params := TaskResumeParams(task, "Summarize", ex)
-		err = c.host.Models().FinishModel(ctx, "task."+task.ID, params, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort})
+		err = c.modelsComp().FinishModel(ctx, "task."+task.ID, params, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort})
 		if err != nil || params["model"] != "sample-medium" || params["effort"] != nil {
 			t.Fatalf("resume tier %q: %+v, %v", tier, params, err)
 		}
@@ -199,7 +199,7 @@ func TestTaskModelPreflightAllowsConcurrentWriter(t *testing.T) {
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
 		// A competing save must be able to finish before discovery returns.
 		done := make(chan error, 1)
-		go func() { done <- c.host.Models().SaveModel(ctx, "task.example", models.ModelRecord{Binding: newer}) }()
+		go func() { done <- c.modelsComp().SaveModel(ctx, "task.example", models.ModelRecord{Binding: newer}) }()
 		select {
 		case err := <-done:
 			if err != nil {

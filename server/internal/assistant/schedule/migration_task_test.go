@@ -249,7 +249,7 @@ func TestMigrationRebindRestoreRoundTripAndIdempotency(t *testing.T) {
 	if !ok || restoredTask.MachineID != task.MachineID || restoredTask.SessionID != task.SessionID {
 		t.Fatalf("task was not restored: %+v, found=%v", restoredTask, ok)
 	}
-	restoredRecord, err := c.host.Models().ModelRecord(ctx, "task."+task.ID)
+	restoredRecord, err := c.modelsComp().ModelRecord(ctx, "task."+task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
