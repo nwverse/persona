@@ -203,7 +203,10 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 	if _, ok := params["hub_features"]; !ok {
 		params["hub_features"] = []string{}
 	}
-	return m.configureWithPersonaSessionFilter(bgCtx, peer, params)
+	told := m.tellsNode(params)
+	err := m.configureWithPersonaSessionFilter(bgCtx, peer, params)
+	told(err)
+	return err
 }
 
 // callAfterNodeConfigure sends the hub's retained echoes and the owning manager's launchers after configuration.
@@ -371,7 +374,7 @@ func (m *Machine) reconfigureClaudeDirs(ctx context.Context) {
 	// must not be the node's first word on it (an older hub's, node/hostbotmux_bridge.go useBotmux).
 	dirs, configured := m.claudeDirsParams(ctx)
 	if err := m.call(ctx, "node.configure", map[string]any{"claude_dirs": dirs, "claude_config_dirs": configured,
-		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": m.blockedAgentDirsParam(ctx),
+		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": nil, // those of when it goes (withRulesOfNow)
 		"herdr_sessions_blocked": m.blockedHerdrSessionsParam(ctx),
 		"botmux":                 m.botmux(ctx)}, nil); err != nil {
 		m.d.logf("[%s] configure claude dirs: %v", m.cfg.ID, err)

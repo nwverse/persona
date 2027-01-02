@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // blockingNode is a node around the bridge whose folder rules can block what works in a folder.
@@ -443,6 +444,18 @@ func TestBlocksChats(t *testing.T) {
 		}
 		if some = true; blocks(tc.session, tc.folder) != tc.with {
 			t.Errorf("%q in %q, some folder blocked: want %t", tc.session, tc.folder, tc.with)
+		}
+	}
+}
+
+// The manager takes a Home Chat that a roster names for the word that its bot is not blocked, where the bot is not said to be (devices.freeBot).
+// So one of a bot that nobody can find is withheld as that of a blocked one is, while any rule holds.
+func TestTheHomeChatIsNamedOfABotThatCanBeFound(t *testing.T) {
+	blocks := orcahost.BlocksChats(func(_, folder string) bool { return folder == "/private" }, func(string) string { return "" }, func() bool { return true })
+	for folder, want := range map[string]proto.OrcaRef{"": proto.OrcaHomeWithheld, "/private": proto.OrcaHomeWithheld, "/work": "orca-home"} {
+		got := agents.WithoutBlockedChats(proto.OrcaBot{BotID: "b1", HomeSessionID: "orca-home"}, folder, func(session wireids.SessionID, folder string) bool { return blocks(session.String(), folder) })
+		if got.HomeSessionID != want {
+			t.Errorf("a bot that lives in %q: its Home Chat is %q, want %q", folder, got.HomeSessionID, want)
 		}
 	}
 }

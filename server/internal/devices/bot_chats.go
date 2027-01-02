@@ -18,7 +18,8 @@ import (
 
 // Which sessions of a computer are chats of a bot's, and where they and the bots work: what the folder rules are held against for a
 // chat that no list has now (bot_blocked.go). The computer's lists say it, and it is kept, since a manager that starts while a bot is
-// blocked gets no list with its chats. Of a session from before this was kept the computer is asked (LearnBotChats). It may say that one is
+// blocked gets no list with its chats. Where a bot lives its roster says too (noteRoster): no list has the Home Chat of one that moved into
+// a blocked folder. Of a session from before this was kept the computer is asked (LearnBotChats). It may say that one is
 // no bot's, which is kept too, or that it has listed one from Orca and cannot say whose it is (Orcas). What it does not know, or has not
 // answered, is not known: that is no word that a session is nobody's or that it is Orca's, and while a folder is blocked nobody is given
 // what an archive has of such a chat of Orca's there (UnknownOwners). Nothing here goes by a title, a name or a folder alone.
@@ -42,16 +43,18 @@ type botChat struct {
 }
 
 // botChatBook is what is kept: the chats by Persona session, where each bot's Home Chat works, the sessions that the computer has seen to be
-// no bot's, and those that it has listed from Orca without a word on whose they are, with when it said so.
+// no bot's, and those that it has listed from Orca without a word on whose they are, with when it said so. Blocked are the bots that the
+// computer said are blocked when its roster did not have a folder that tells why, each with the rules that may be the reason (heardOf).
 type botChatBook struct {
-	Chats   map[string]botChat     `json:"chats"`
-	Homes   map[proto.BotID]string `json:"homes,omitempty"`
-	Nobodys map[string]time.Time   `json:"nobodys,omitempty"`
-	Orcas   map[string]time.Time   `json:"orcas,omitempty"`
+	Chats   map[string]botChat       `json:"chats"`
+	Homes   map[proto.BotID]string   `json:"homes,omitempty"`
+	Nobodys map[string]time.Time     `json:"nobodys,omitempty"`
+	Orcas   map[string]time.Time     `json:"orcas,omitempty"`
+	Blocked map[proto.BotID][]string `json:"blocked,omitempty"`
 }
 
 func (b botChatBook) clone() botChatBook {
-	return botChatBook{maps.Clone(b.Chats), maps.Clone(b.Homes), maps.Clone(b.Nobodys), maps.Clone(b.Orcas)}
+	return botChatBook{maps.Clone(b.Chats), maps.Clone(b.Homes), maps.Clone(b.Nobodys), maps.Clone(b.Orcas), maps.Clone(b.Blocked)}
 }
 
 // botChats is a computer's book, as read and as its lists have changed it since.
@@ -75,15 +78,19 @@ type botChats struct {
 	peer          *rpc.Peer
 	answered      map[string]bool
 	asking, again bool
+	// rosters counts the bots' rosters that were asked for, and heard is the last of them that said something (asksRoster).
+	rosters, heard int
+	// rules are the patterns of the blocking rules that the computer goes by, keeps the sessions that it goes on listing whatever those say
+	// (tellsNode).
+	rules, keeps toldList
+	// early is what rosters said before what was kept could be read, in order (hears).
+	early []rosterWord
 }
 
 // put notes chat for session, and home as its bot's folder; one with neither anything new nor long unseen changes nothing. c.mu is held.
 func (c *botChats) put(session string, chat botChat, home string) {
 	if c.book.Chats == nil {
 		c.book.Chats = map[string]botChat{}
-	}
-	if c.book.Homes == nil {
-		c.book.Homes = map[proto.BotID]string{}
 	}
 	was, known := c.book.Chats[session]
 	if chat.Folder == "" {
@@ -96,13 +103,23 @@ func (c *botChats) put(session string, chat botChat, home string) {
 		delete(c.book.Nobodys, session)
 		c.changed = true
 	}
-	if home != "" && c.book.Homes[chat.Bot.ID] != home {
-		c.book.Homes[chat.Bot.ID], c.changed = home, true
-	}
+	c.lives(chat.Bot.ID, home)
 	if len(c.book.Chats) > botChatsKept {
 		old := slices.MinFunc(slices.Collect(maps.Keys(c.book.Chats)), func(a, b string) int { return c.book.Chats[a].Seen.Compare(c.book.Chats[b].Seen) })
 		delete(c.book.Chats, old)
 	}
+}
+
+// lives notes that bot lives in home, and reports whether that is new. With "" nobody has said where, and what was known stands. c.mu is held.
+func (c *botChats) lives(bot proto.BotID, home string) bool {
+	if home == "" || c.book.Homes[bot] == home {
+		return false
+	}
+	if c.book.Homes == nil {
+		c.book.Homes = map[proto.BotID]string{}
+	}
+	c.book.Homes[bot], c.changed = home, true
+	return true
 }
 
 // putNobodys notes that the computer has seen session to be no bot's. What it said of a bot's chat before stands. c.mu is held.
@@ -143,13 +160,13 @@ func (c *botChats) folders(session string) []string {
 	return []string{chat.Folder, c.book.Homes[chat.Bot.ID]}
 }
 
-// each tells f every chat with its folders.
-func (c *botChats) each(f func(session string, folders ...string)) {
+// each tells f every chat with its bot and its folders.
+func (c *botChats) each(f func(session string, bot proto.BotID, folders ...string)) {
 	c.mu.Lock()
 	chats, homes := maps.Clone(c.book.Chats), maps.Clone(c.book.Homes)
 	c.mu.Unlock()
 	for session, chat := range chats {
-		f(session, chat.Folder, homes[chat.Bot.ID])
+		f(session, chat.Bot.ID, chat.Folder, homes[chat.Bot.ID])
 	}
 }
 
@@ -182,8 +199,8 @@ func (m *Machine) noteBotChats(list []proto.Session) {
 	}
 }
 
-// knownBotChats is the computer's book with what was kept of it. What a list has said since stands. A store that does not answer leaves
-// what the lists have said.
+// knownBotChats is the computer's book with what was kept of it. What a list or a roster has said since stands. A store that does not answer
+// leaves what those have said.
 func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	c := &m.botChats
 	c.mu.Lock()
@@ -203,6 +220,10 @@ func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	}
 	since := c.book
 	c.book, c.read = kept, true
+	for _, word := range c.early { // before the lists, which may have had a home after it
+		c.hears(word)
+	}
+	c.early = nil
 	for session, chat := range since.Chats {
 		c.put(session, chat, since.Homes[chat.Bot.ID])
 	}
@@ -211,6 +232,9 @@ func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	}
 	for session, at := range since.Orcas {
 		c.said(&c.book.Orcas, session, at)
+	}
+	if c.changed {
+		go m.keepBotChats() // whoever changed it could not write it down while what was kept was not read
 	}
 	return c
 }
