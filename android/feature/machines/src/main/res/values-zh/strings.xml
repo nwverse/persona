@@ -208,6 +208,26 @@
     <string name="machines_browser_analytics_off">已关闭 ego 使用统计</string>
     <string name="machines_browser_switch_failed_on">打开失败：%1$s</string>
     <string name="machines_browser_switch_failed_off">关掉失败：%1$s</string>
+    <string name="machines_browser_switch_detail_linux">经本地 Chromium 浏览器打开网页、点按、填表、截图</string>
+    <string name="machines_browser_switch_detail_unknown">在这台电脑的浏览器里打开网页、点按、填表、截图</string>
+    <string name="machines_browser_missing_windows">这台 Windows 电脑尚未安装 ego lite</string>
+    <string name="machines_browser_missing_unknown">这台电脑尚未安装 ego lite</string>
+    <string name="machines_browser_install_note_windows">winget 可用时会用它安装 ego lite。如果 winget 不可用或安装失败，请从 https://lite.ego.app/ 手动安装 ego lite，做完首次设置后重新检查。</string>
+    <string name="machines_browser_install_note_unknown">在这台电脑上安装 ego lite。如果自动安装不成功，请从 https://lite.ego.app/ 手动安装 ego lite，做完首次设置后重新检查。</string>
+    <string name="machines_browser_opened_windows">那台 Windows 电脑上打开了 ego lite，按下面的步骤做完首次设置</string>
+    <string name="machines_browser_opened_unknown">那台电脑上打开了 ego lite，按下面的步骤做完首次设置</string>
+    <string name="machines_browser_step_open_windows">点「打开 ego lite」，它会在那台 Windows 电脑的桌面上打开，在那台电脑上做设置。请保持那台电脑已解锁并已登录</string>
+    <string name="machines_browser_step_open_unknown">点「打开 ego lite」，它会在那台电脑上打开，在那台电脑上做设置</string>
+    <string name="machines_browser_step_import_generic">首次设置里选从 Chrome（或别的浏览器）导入数据：网站的登录状态会一起带过来。不想导入可以跳过</string>
+    <string name="machines_browser_not_ready_linux">本地 Chromium CDP 浏览器尚未就绪</string>
+    <string name="machines_browser_not_ready_unknown">浏览器尚未就绪</string>
+    <string name="machines_browser_linux_guidance">Linux 电脑不使用 ego lite，而是通过 Chrome DevTools Protocol（CDP）连接本地 Chromium 浏览器。请用 --remote-debugging-port=&lt;port&gt; --remote-debugging-address=127.0.0.1 启动 Chromium，或在那台电脑上设置 PERSONA_BROWSER_CDP_PORT 或 PERSONA_BROWSER_CDP_URL，然后点「重新检查」。需要接管登录时，请直接在那台电脑的 Chromium 浏览器里登录要用的网站。</string>
+    <string name="machines_browser_windows_unready_hint">ego lite 运行时，请保持那台 Windows 电脑已解锁并已登录，然后点「重新检查」。</string>
+    <string name="machines_browser_ready_linux">就绪 · 助手能用这台 Linux 电脑的浏览器</string>
+    <string name="machines_browser_ready_version_linux">就绪 · 助手能用这台 Linux 电脑的浏览器 · %1$s</string>
+    <string name="machines_browser_ready_linux_cdp">已连接本地 Chromium CDP 浏览器</string>
+    <string name="machines_browser_analytics_on_windows">关掉 ego 的使用统计：在那台 Windows 电脑的 ego lite 里打开「设置 › 同步和服务」，关掉「Automatically sends usage statistics and crash reports to Citro Labs」</string>
+    <string name="machines_browser_analytics_on_unknown">关掉 ego 的使用统计：在那台电脑的 ego lite 里打开「设置 › 同步和服务」，关掉「Automatically sends usage statistics and crash reports to Citro Labs」</string>
     <string name="machines_usage_title">订阅额度</string>
     <string name="machines_usage_scale_used">已用</string>
     <string name="machines_usage_scale_remaining">剩余</string>

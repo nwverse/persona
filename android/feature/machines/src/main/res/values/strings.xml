@@ -222,6 +222,26 @@
     <string name="machines_browser_analytics_off">ego\'s usage statistics are off</string>
     <string name="machines_browser_switch_failed_on">Couldn\'t turn it on: %1$s</string>
     <string name="machines_browser_switch_failed_off">Couldn\'t turn it off: %1$s</string>
+    <string name="machines_browser_switch_detail_linux">Opens pages, taps, fills forms and takes screenshots through the local Chromium browser</string>
+    <string name="machines_browser_switch_detail_unknown">Opens pages, taps, fills forms and takes screenshots in the browser on this computer</string>
+    <string name="machines_browser_missing_windows">ego lite isn\'t installed on this Windows computer yet</string>
+    <string name="machines_browser_missing_unknown">ego lite isn\'t installed on this computer yet</string>
+    <string name="machines_browser_install_note_windows">Installs ego lite with winget when it is available. If winget is missing or fails, install ego lite manually from https://lite.ego.app/, finish its first-run setup, and check again.</string>
+    <string name="machines_browser_install_note_unknown">Installs ego lite on this computer. If the install does not work, install ego lite manually from https://lite.ego.app/, finish its first-run setup, and check again.</string>
+    <string name="machines_browser_opened_windows">ego lite is open on that Windows computer. Finish its first-run setup with the steps below</string>
+    <string name="machines_browser_opened_unknown">ego lite is open on that computer. Finish its first-run setup with the steps below</string>
+    <string name="machines_browser_step_open_windows">Tap Open ego lite. It opens on that Windows desktop, where you do the setup. Keep that computer unlocked and signed in</string>
+    <string name="machines_browser_step_open_unknown">Tap Open ego lite. It opens on that computer, where you do the setup</string>
+    <string name="machines_browser_step_import_generic">In the first-run setup, choose to import data from Chrome (or another browser): your sign-ins on websites come along. You can skip importing</string>
+    <string name="machines_browser_not_ready_linux">The local Chromium CDP browser isn\'t ready yet</string>
+    <string name="machines_browser_not_ready_unknown">The browser isn\'t working yet</string>
+    <string name="machines_browser_linux_guidance">Linux computers use a local Chromium browser over the Chrome DevTools Protocol (CDP) instead of ego lite. Start Chromium with --remote-debugging-port=&lt;port&gt; --remote-debugging-address=127.0.0.1, or set PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL on that computer, then tap Check again. To take over a sign-in, sign in to the sites you need directly in that Chromium browser on the computer.</string>
+    <string name="machines_browser_windows_unready_hint">Keep that Windows computer unlocked and signed in while ego lite runs, then tap Check again.</string>
+    <string name="machines_browser_ready_linux">Ready · the assistant can use this Linux computer\'s browser</string>
+    <string name="machines_browser_ready_version_linux">Ready · the assistant can use this Linux computer\'s browser · %1$s</string>
+    <string name="machines_browser_ready_linux_cdp">Local Chromium CDP browser is connected</string>
+    <string name="machines_browser_analytics_on_windows">Turn off ego\'s usage statistics: in ego lite on that Windows computer, open Settings › Sync and services and turn off “Automatically sends usage statistics and crash reports to Citro Labs”</string>
+    <string name="machines_browser_analytics_on_unknown">Turn off ego\'s usage statistics: in ego lite on that computer, open Settings › Sync and services and turn off “Automatically sends usage statistics and crash reports to Citro Labs”</string>
     <string name="machines_usage_title">Subscription limits</string>
     <string name="machines_usage_scale_used">Used</string>
     <string name="machines_usage_scale_remaining">Remaining</string>
