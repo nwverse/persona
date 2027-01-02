@@ -1779,6 +1779,7 @@ func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 
 // EntryAllDefiniteAI and BackingAllDefiniteAI report whether hot work-method/persona entries are 100% definite AI.
 func (s *State) EntryAllDefiniteAI(e *entry.Entry) bool { return s.entryAllDefiniteAI(e, 0) }
+
 func (s *State) BackingAllDefiniteAI(idGroups ...[]string) bool { return s.allDefiniteAIIDs(0, idGroups...) }
 
 func (s *State) allDefiniteAIIDs(depth int, idGroups ...[]string) bool {
