@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -437,22 +438,20 @@ func spawnManagedBrowser(ctx context.Context, launch managedLaunch) (*managedBro
 	return nil, errors.New("managed Chromium did not start")
 }
 
-// managedProcessIdentityLive reports whether pid is still the exact process instance. With a known start identity a
-// reused pid is not mistaken for the recorded browser, and the check also waits for the process to be reaped.
+// managedProcessIdentityLive reports whether pid is still the exact process instance. A known start identity is
+// required; without one the process is never treated as safe to stop or wait on.
 func managedProcessIdentityLive(pid int, id osproc.ProcIdentity) bool {
-	if pid <= 1 {
+	canonical := id.Canonical()
+	if pid <= 1 || canonical.Start == "" {
 		return false
 	}
-	if id.Canonical().Start != "" {
-		return id.StillIs(pid) && osproc.AliveMine(pid)
-	}
-	return osproc.AliveMine(pid)
+	return canonical.StillIs(pid) && osproc.AliveMine(pid)
 }
 
 func writeManagedProcessMarker(profileDir string, pid int) error {
 	start := osproc.Identify(pid).Canonical().Start
 	if start == "" {
-		start = "-"
+		return fmt.Errorf("managed browser process %d has no verifiable start identity", pid)
 	}
 	path := filepath.Join(profileDir, managedProcessMarker)
 	tmp := path + ".tmp"
@@ -466,24 +465,27 @@ func writeManagedProcessMarker(profileDir string, pid int) error {
 	return nil
 }
 
-func readManagedProcessMarker(profileDir string) (int, osproc.ProcIdentity, bool) {
-	data, err := os.ReadFile(filepath.Join(profileDir, managedProcessMarker))
+func readManagedProcessMarker(profileDir string) (int, osproc.ProcIdentity, bool, error) {
+	path := filepath.Join(profileDir, managedProcessMarker)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, osproc.ProcIdentity{}, false, nil
+	}
 	if err != nil {
-		return 0, osproc.ProcIdentity{}, false
+		return 0, osproc.ProcIdentity{}, true, err
 	}
 	fields := strings.Fields(string(data))
 	if len(fields) != 2 {
-		return 0, osproc.ProcIdentity{}, false
+		return 0, osproc.ProcIdentity{}, true, fmt.Errorf("invalid managed browser process marker")
 	}
 	pid, err := strconv.Atoi(fields[0])
 	if err != nil || pid <= 1 {
-		return 0, osproc.ProcIdentity{}, false
+		return 0, osproc.ProcIdentity{}, true, fmt.Errorf("invalid managed browser process marker pid %q", fields[0])
 	}
-	var id osproc.ProcIdentity
-	if fields[1] != "-" {
-		id = osproc.ProcIdentity{Start: fields[1]}.Canonical()
+	if fields[1] == "-" {
+		return pid, osproc.ProcIdentity{}, true, nil
 	}
-	return pid, id, true
+	return pid, osproc.ProcIdentity{Start: fields[1]}.Canonical(), true, nil
 }
 
 func removeManagedProcessMarker(profileDir string) {
@@ -512,18 +514,96 @@ func managedChromiumLockPID(profileDir string) (int, bool) {
 	return pid, true
 }
 
-func managedChromiumExecutable(pid int) bool {
-	path, err := osproc.ProcessExecPath(pid)
-	if err != nil {
-		return false
+// managedReadProcessCmdline reads a process command line as separate arguments. Tests replace the seam on platforms
+// without /proc; production Linux reads the exact NUL-separated /proc/<pid>/cmdline entries.
+var managedProcessCmdline = func(pid int) ([]string, error) {
+	if runtime.GOOS != "linux" {
+		return nil, fmt.Errorf("process command line is unavailable on %s", runtime.GOOS)
 	}
-	base := strings.ToLower(filepath.Base(path))
-	for _, name := range []string{"chrome", "chromium", "edge", "brave"} {
-		if strings.Contains(base, name) {
-			return true
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return nil, err
+	}
+	trimmed := strings.TrimSuffix(string(data), "\x00")
+	if trimmed == "" {
+		return nil, errors.New("empty process command line")
+	}
+	args := strings.Split(trimmed, "\x00")
+	if args[0] == "" {
+		return nil, errors.New("empty process command line")
+	}
+	return args, nil
+}
+
+// managedCmdlineOwnsProfile reports whether the last --user-data-dir switch in args names exactly profileDir. Both
+// Chromium's "--user-data-dir=<dir>" and "--user-data-dir", "<dir>" forms are accepted.
+func managedCmdlineOwnsProfile(args []string, profileDir string) bool {
+	want := filepath.Clean(profileDir)
+	value := ""
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--user-data-dir":
+			if i+1 >= len(args) {
+				return false
+			}
+			value = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--user-data-dir="):
+			value = strings.TrimPrefix(args[i], "--user-data-dir=")
 		}
 	}
-	return false
+	return value != "" && filepath.Clean(value) == want
+}
+
+func managedProcessOwnsProfile(pid int, profileDir string) error {
+	args, err := managedProcessCmdline(pid)
+	if err != nil {
+		return fmt.Errorf("read process command line: %w", err)
+	}
+	if !managedCmdlineOwnsProfile(args, profileDir) {
+		return fmt.Errorf("process command line does not own profile %s", filepath.Clean(profileDir))
+	}
+	return nil
+}
+
+// managedProcessPGID reads a process group id. Tests replace the seam to exercise group guards on every platform.
+var managedProcessPGID = func(pid int) (int, bool) {
+	if pid <= 1 || runtime.GOOS == "windows" {
+		return 0, false
+	}
+	if runtime.GOOS == "linux" {
+		if data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat")); err == nil {
+			if pgid, ok := managedProcStatPGID(string(data)); ok {
+				return pgid, true
+			}
+		}
+	}
+	out, err := exec.Command("ps", "-o", "pgid=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0, false
+	}
+	pgid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || pgid <= 1 {
+		return 0, false
+	}
+	return pgid, true
+}
+
+func managedProcStatPGID(stat string) (int, bool) {
+	closeParen := strings.LastIndexByte(stat, ')')
+	if closeParen < 0 || closeParen+1 >= len(stat) {
+		return 0, false
+	}
+	fields := strings.Fields(stat[closeParen+1:])
+	// After the command name: state, ppid, pgrp.
+	if len(fields) < 3 {
+		return 0, false
+	}
+	pgid, err := strconv.Atoi(fields[2])
+	if err != nil || pgid <= 1 {
+		return 0, false
+	}
+	return pgid, true
 }
 
 func managedProfileLockLive(profileDir string) (bool, error) {
@@ -551,7 +631,7 @@ func managedProfileLockLive(profileDir string) (bool, error) {
 	if err != nil || local == "" || host != local {
 		return true, nil
 	}
-	return osproc.AliveMine(pid), nil
+	return osproc.Alive(pid), nil
 }
 
 func waitManagedProcessExit(pid int, id osproc.ProcIdentity, within time.Duration) bool {
@@ -574,54 +654,111 @@ func waitManagedProcessExit(pid int, id osproc.ProcIdentity, within time.Duratio
 	}
 }
 
-func stopManagedOrphanProcessGroup(pid int, id osproc.ProcIdentity) error {
+// validateManagedSignalTarget refuses to signal the node itself, its process group, or any process whose exact start
+// identity cannot be verified. Every check runs before a signal is sent.
+func validateManagedSignalTarget(pid int, id osproc.ProcIdentity) error {
 	if pid <= 1 {
 		return fmt.Errorf("invalid managed browser process id %d", pid)
+	}
+	selfPID := os.Getpid()
+	if pid == selfPID {
+		return fmt.Errorf("refusing to signal the node's own process %d", pid)
+	}
+	selfPGID, ok := managedProcessPGID(selfPID)
+	if !ok || selfPGID <= 1 {
+		return fmt.Errorf("cannot determine the node's own process group; refusing to signal process %d", pid)
+	}
+	if pid == selfPGID {
+		return fmt.Errorf("refusing to signal pid %d which is the node's own process group", pid)
+	}
+	targetPGID, ok := managedProcessPGID(pid)
+	if !ok || targetPGID <= 1 {
+		return fmt.Errorf("cannot determine process group of %d; refusing to signal it", pid)
+	}
+	if targetPGID == selfPGID {
+		return fmt.Errorf("refusing to signal process %d in the node's own process group %d", pid, selfPGID)
+	}
+	canonical := id.Canonical()
+	if canonical.Start == "" {
+		return fmt.Errorf("cannot verify managed browser process %d: process start identity unavailable; refusing to signal it", pid)
+	}
+	if !canonical.StillIs(pid) {
+		return fmt.Errorf("cannot verify managed browser process %d: process start identity does not match; refusing to signal it", pid)
+	}
+	if !osproc.AliveMine(pid) {
+		return fmt.Errorf("cannot verify managed browser process %d belongs to this user; refusing to signal it", pid)
+	}
+	return nil
+}
+
+func stopManagedOrphanProcessGroup(pid int, id osproc.ProcIdentity) error {
+	if err := validateManagedSignalTarget(pid, id); err != nil {
+		return err
 	}
 	if !managedProcessIdentityLive(pid, id) {
 		return nil
 	}
 	_ = osproc.StopGroup(pid, false)
 	if waitManagedProcessExit(pid, id, 2*time.Second) {
-		_ = osproc.SweepGroup(pid, 2*time.Second)
 		return nil
 	}
 	if !managedProcessIdentityLive(pid, id) {
-		_ = osproc.SweepGroup(pid, 2*time.Second)
 		return nil
+	}
+	if err := validateManagedSignalTarget(pid, id); err != nil {
+		return err
 	}
 	_ = osproc.StopGroup(pid, true)
 	if waitManagedProcessExit(pid, id, 2*time.Second) {
-		_ = osproc.SweepGroup(pid, 2*time.Second)
+		return nil
+	}
+	if !managedProcessIdentityLive(pid, id) {
 		return nil
 	}
 	return fmt.Errorf("could not stop orphaned managed browser process %d", pid)
 }
 
 // recoverManagedProfile stops a managed Chromium left running on this profile by an abnormal node exit, and only then
-// clears the stale port and singleton lock files before a new browser starts. The recorded process group or the
-// profile singleton lock identifies the live browser; an unprovable live lock fails closed rather than deleting the
-// port file and launching a browser that cannot acquire the profile.
+// clears the stale port and singleton lock files before a new browser starts. A recorded marker and a profile
+// singleton lock are accepted only with a verified process-start identity and, for the lock, exact proof that the
+// process command line uses this profile directory. Any unprovable live owner fails closed and leaves the profile
+// files untouched.
 func recoverManagedProfile(ctx context.Context, profileDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	stoppedPID := 0
-	lockPID, lockKnown := managedChromiumLockPID(profileDir)
-	if pid, id, ok := readManagedProcessMarker(profileDir); ok {
-		if managedProcessIdentityLive(pid, id) {
-			if err := stopManagedOrphanProcessGroup(pid, id); err != nil {
+	markerPresent := false
+	pid, id, present, err := readManagedProcessMarker(profileDir)
+	if err != nil {
+		return fmt.Errorf("managed browser profile %s process marker: %w", profileDir, err)
+	}
+	if present {
+		markerPresent = true
+		canonical := id.Canonical()
+		if canonical.Start == "" {
+			return fmt.Errorf("managed browser profile %s process marker pid %d has no verified process start identity; refusing to stop or replace it", profileDir, pid)
+		}
+		if canonical.StillIs(pid) {
+			if err := stopManagedOrphanProcessGroup(pid, canonical); err != nil {
 				return err
 			}
 			stoppedPID = pid
 		}
-		removeManagedProcessMarker(profileDir)
 	}
-	if lockKnown && lockPID != stoppedPID && osproc.AliveMine(lockPID) && managedChromiumExecutable(lockPID) {
-		id := osproc.Identify(lockPID)
-		if err := stopManagedOrphanProcessGroup(lockPID, id); err != nil {
+	lockPID, lockKnown := managedChromiumLockPID(profileDir)
+	if lockKnown && lockPID != stoppedPID && osproc.Alive(lockPID) {
+		canonical := osproc.Identify(lockPID).Canonical()
+		if canonical.Start == "" || !canonical.StillIs(lockPID) {
+			return fmt.Errorf("managed browser profile %s singleton lock pid %d has no verified process start identity; refusing to stop or replace it", profileDir, lockPID)
+		}
+		if err := managedProcessOwnsProfile(lockPID, profileDir); err != nil {
+			return fmt.Errorf("managed browser profile %s singleton lock pid %d: %w; refusing to stop or replace it", profileDir, lockPID, err)
+		}
+		if err := stopManagedOrphanProcessGroup(lockPID, canonical); err != nil {
 			return fmt.Errorf("managed browser profile %s is held by live Chromium process %d: %w", profileDir, lockPID, err)
 		}
+		stoppedPID = lockPID
 	}
 	live, err := managedProfileLockLive(profileDir)
 	if err != nil {
@@ -632,6 +769,9 @@ func recoverManagedProfile(ctx context.Context, profileDir string) error {
 	}
 	if live {
 		return fmt.Errorf("managed browser profile %s is still locked by a live Chromium process", profileDir)
+	}
+	if markerPresent {
+		removeManagedProcessMarker(profileDir)
 	}
 	for _, name := range append([]string{"DevToolsActivePort"}, managedProfileLockEntries...) {
 		if err := os.Remove(filepath.Join(profileDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {

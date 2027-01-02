@@ -659,6 +659,247 @@ func TestManagedLinuxCDPRecoversLiveProfileOrphan(t *testing.T) {
 	assertProfileClear()
 }
 
+func startManagedSleepFixture(t *testing.T, ownGroup bool) (int, <-chan struct{}) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix process fixture")
+	}
+	cmd := exec.Command("sleep", "30")
+	if ownGroup {
+		cmd.SysProcAttr = osproc.GroupAttr()
+	}
+	if err := cmd.Start(); err != nil {
+		t.Skipf("sleep fixture unavailable: %v", err)
+	}
+	pid := cmd.Process.Pid
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		if ownGroup {
+			_ = osproc.StopGroup(pid, true)
+		} else {
+			_ = osproc.Kill(pid)
+		}
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	})
+	return pid, done
+}
+
+func writeManagedLockAndPort(t *testing.T, dir string, host string, pid int) (string, string) {
+	t.Helper()
+	lock := filepath.Join(dir, "SingletonLock")
+	if err := os.Symlink(fmt.Sprintf("%s-%d", host, pid), lock); err != nil {
+		t.Fatal(err)
+	}
+	port := filepath.Join(dir, "DevToolsActivePort")
+	if err := os.WriteFile(port, []byte(fmt.Sprintf("%d\n/devtools/browser/legacy\n", closedLoopbackPort(t))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return lock, port
+}
+
+func closedLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func assertManagedProfileEntriesPresent(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("profile entry %s should be preserved: %v", name, err)
+		}
+	}
+}
+
+func TestManagedLinuxCDPRecoveryRejectsSelfPID(t *testing.T) {
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := os.Getpid()
+	if err := writeManagedProcessMarker(dir, self); err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, self)
+	if err := recoverManagedProfile(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "own process") {
+		t.Fatalf("self-pid recovery error = %v, want fail-closed own-process refusal", err)
+	}
+	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
+}
+
+func TestManagedLinuxCDPRecoveryRejectsOwnProcessGroup(t *testing.T) {
+	pid, _ := startManagedSleepFixture(t, false)
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedProcessMarker(dir, pid); err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, pid)
+	err = recoverManagedProfile(context.Background(), dir)
+	if err == nil || !strings.Contains(err.Error(), "own process group") {
+		t.Fatalf("same-group recovery error = %v, want fail-closed process-group refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("same-group process was signaled despite guard")
+	}
+	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
+
+	// pid == selfPGID is rejected before any signal even when the target is in another group.
+	ownPID, _ := startManagedSleepFixture(t, true)
+	oldPGID := managedProcessPGID
+	defer func() { managedProcessPGID = oldPGID }()
+	managedProcessPGID = func(p int) (int, bool) {
+		switch p {
+		case os.Getpid():
+			return ownPID, true
+		case ownPID:
+			return ownPID + 100000, true
+		default:
+			return 0, false
+		}
+	}
+	id := osproc.Identify(ownPID).Canonical()
+	if id.Start == "" {
+		t.Fatal("sleep fixture has no start identity")
+	}
+	if err := stopManagedOrphanProcessGroup(ownPID, id); err == nil || !strings.Contains(err.Error(), "own process group") {
+		t.Fatalf("pid == selfPGID error = %v, want refusal", err)
+	}
+	if !osproc.AliveMine(ownPID) {
+		t.Fatal("pid == selfPGID fixture was signaled")
+	}
+}
+
+func TestManagedLinuxCDPRecoveryRejectsUnverifiedIdentity(t *testing.T) {
+	pid, _ := startManagedSleepFixture(t, true)
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, managedProcessMarker), []byte(fmt.Sprintf("%d -\n", pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, pid)
+	err = recoverManagedProfile(context.Background(), dir)
+	if err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("empty-identity recovery error = %v, want fail-closed identity refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("unverified process was signaled")
+	}
+	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
+	if err := stopManagedOrphanProcessGroup(pid, osproc.ProcIdentity{}); err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("empty-identity stop error = %v, want refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("unverified process was signaled by direct stop")
+	}
+}
+
+func TestManagedLinuxCDPRecoveryLockRequiresProfileOwnership(t *testing.T) {
+	pid, done := startManagedSleepFixture(t, true)
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, pid)
+	oldCmdline := managedProcessCmdline
+	defer func() { managedProcessCmdline = oldCmdline }()
+
+	managedProcessCmdline = func(int) ([]string, error) {
+		return nil, errors.New("permission denied")
+	}
+	if err := recoverManagedProfile(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "command line") {
+		t.Fatalf("unreadable cmdline error = %v, want fail-closed refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("process with unreadable cmdline was signaled")
+	}
+	assertManagedProfileEntriesPresent(t, dir, filepath.Base(lock), filepath.Base(port))
+
+	managedProcessCmdline = func(int) ([]string, error) {
+		return []string{"/opt/chromium", "--user-data-dir=" + filepath.Join(dir, "another-profile")}, nil
+	}
+	if err := recoverManagedProfile(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "does not own profile") {
+		t.Fatalf("different-profile lock error = %v, want fail-closed refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("process with a different user-data-dir was signaled")
+	}
+	assertManagedProfileEntriesPresent(t, dir, filepath.Base(lock), filepath.Base(port))
+
+	managedProcessCmdline = func(int) ([]string, error) {
+		return []string{"/opt/chromium", "--no-sandbox", "--user-data-dir=" + dir}, nil
+	}
+	if err := recoverManagedProfile(context.Background(), dir); err != nil {
+		t.Fatalf("matching-profile recovery: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("matching-profile orphan still running")
+	}
+	for _, name := range []string{filepath.Base(lock), filepath.Base(port)} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("matching-profile recovery left %s (%v)", name, err)
+		}
+	}
+}
+
+func TestManagedCmdlineOwnsProfile(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"equals form", []string{"chromium", "--user-data-dir=" + dir}, true},
+		{"separate form", []string{"chromium", "--user-data-dir", dir}, true},
+		{"another dir", []string{"chromium", "--user-data-dir=" + other}, false},
+		{"separate another dir", []string{"chromium", "--user-data-dir", other}, false},
+		{"missing value", []string{"chromium", "--user-data-dir"}, false},
+		{"last matching", []string{"chromium", "--user-data-dir=" + other, "--user-data-dir=" + dir}, true},
+		{"last different", []string{"chromium", "--user-data-dir=" + dir, "--user-data-dir=" + other}, false},
+		{"no flag", []string{"chromium", "--headless=new"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := managedCmdlineOwnsProfile(tc.args, dir); got != tc.want {
+				t.Fatalf("managedCmdlineOwnsProfile(%q, %q) = %v, want %v", tc.args, dir, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestManagedProcStatPGID(t *testing.T) {
+	pgid, ok := managedProcStatPGID("1234 (chrome (renderer)) S 1 5678 5678 0 -1")
+	if !ok || pgid != 5678 {
+		t.Fatalf("managedProcStatPGID = (%d, %v), want (5678, true)", pgid, ok)
+	}
+	if _, ok := managedProcStatPGID("malformed"); ok {
+		t.Fatal("managedProcStatPGID accepted malformed stat")
+	}
+}
+
 func TestManagedLinuxCDPOpSecretFillGuidance(t *testing.T) {
 	withLinuxBrowser(t)
 	_, err := Call(context.Background(), json.RawMessage(`{"session":"s","script":"return 1","secrets":{}}`))
