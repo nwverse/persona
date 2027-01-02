@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,11 +57,9 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	if planErr == nil && planIndex >= 0 && planIndex < len(plan.Tasks) {
 		parentAssignment = plan.Tasks[planIndex].Prompt
 	}
-	// Refuse a verbatim copy of the caller's persisted assignment: the child must get a bounded subtask, not the
-	// whole parent assignment. Exact trimmed equality only; scope narrowing with background kept still passes.
-	if strings.TrimSpace(parentAssignment) == a.Prompt {
-		return "", errors.New("task_spawn refuses a prompt identical to the parent assignment: give the child a bounded subtask with its scope, what not to do, and the evidence to return rather than copying the whole assignment; ask your supervisor if the whole task must be re-run. Nothing was started")
-	}
+	// An identical prompt is a hint, not a refusal: the child still starts, and the receipt flags that it copies the
+	// parent assignment so the supervisor can correct it. Exact trimmed equality only; scope narrowing passes.
+	identicalPrompt := taskapp.IdenticalParentPrompt(parentAssignment, a.Prompt)
 	parent, ok := s.session(ctx, machine, session)
 	if !ok || parent.Assistant || parent.Cwd == "" || parent.Launcher == "" {
 		return "", errors.New("Persona cannot verify this Agent's directory and launcher; ask your supervisor, nothing was started")
@@ -179,6 +177,9 @@ func (s *Service) taskSpawn(ctx context.Context, machine, session string, args j
 	}
 	receipt := map[string]any{"machine_id": mid, "session_id": sid, "todo_id": t.ID,
 		"supervisor": t.Supervision.Supervisor, "parent": machine + "/" + session}
+	if identicalPrompt {
+		receipt["notice"] = taskapp.IdenticalParentPromptNotice()
+	}
 	if child.Resolved != nil {
 		receipt["launch"] = child.Resolved
 		receipt["permissions"] = dispatchcap.LaunchReceipt(*child.Resolved, child.NativePermission)

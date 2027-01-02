@@ -966,9 +966,22 @@ func ContinuationPermissionAllowed(source, target string, predPlanReadonly, targ
 	return false
 }
 
-// SessionUnresolvedApproval reports whether c has an unresolved approval or pending interaction.
+// SessionUnresolvedApproval reports whether c has a real pending approval or owner interaction. A terminal stopped
+// at an ordinary dialog reports StatusBlocked without any pending card; that dialog does not block a manual switch,
+// mode change or continuation, so the status alone is not consulted here.
 func SessionUnresolvedApproval(c proto.Session, pending []proto.Interaction) bool {
-	if c.PendingInteractions > 0 || c.Status == proto.StatusBlocked {
+	return sessionHasPendingInteraction(c, pending)
+}
+
+// SessionBlockedAwaitingCard is the unattended/automatic variant: while a blocked terminal's approval card may not
+// have been generated yet (the usage-limit question race), keep the automatic decision waiting instead of racing the
+// card. Manual owner/supervisor actions use SessionUnresolvedApproval and do not consult the status.
+func SessionBlockedAwaitingCard(c proto.Session, pending []proto.Interaction) bool {
+	return sessionHasPendingInteraction(c, pending) || c.Status == proto.StatusBlocked
+}
+
+func sessionHasPendingInteraction(c proto.Session, pending []proto.Interaction) bool {
+	if c.PendingInteractions > 0 {
 		return true
 	}
 	if c.MachineID != "" && c.SessionID != "" {
@@ -1040,4 +1053,57 @@ func PredecessorPermission(hasSess bool, sess proto.Session, planPerm string, pl
 		return "plan"
 	}
 	return ""
+}
+
+// DirectModeChangeAllowed reports whether a permission-mode change may be applied without an owner card: the caller
+// carries no source restriction, its verified ceiling covers the requested mode, and the change either does not raise
+// the target's mode or lands on a task from a trusted source. An unknown current mode counts as raising it.
+func DirectModeChangeAllowed(callerRestricted bool, ceiling, currentMode, requestedMode string, trustedSource bool) bool {
+	if callerRestricted || !dispatchcap.ModeWithinCeiling(requestedMode, ceiling) {
+		return false
+	}
+	requested, _ := dispatchcap.PermissionModeRank(requestedMode)
+	current, known := dispatchcap.PermissionModeRank(currentMode)
+	return known && requested <= current || trustedSource
+}
+
+// WorkEventModeWithinCeiling is the audit-event key for a mode change the assistant applied without an owner card
+// because it stayed within the calling supervisor's verified ceiling.
+const WorkEventModeWithinCeiling = "agent_mode_within_ceiling"
+
+// WithinCeilingEventPayload is the work-event payload recorded for a card-less, ceiling-admitted mode change.
+func WithinCeilingEventPayload(tool, machine, sessionID, from, to, ceiling string) map[string]any {
+	return map[string]any{
+		"tool": tool, "machine": machine, "session_id": sessionID,
+		"from": from, "to": to, "ceiling": ceiling,
+	}
+}
+
+// PermissionModeCard builds the owner permission interaction for an agent_modes change. A bypass request uses the
+// bypass card copy; every other mode uses the standard card. The id and timestamp are supplied by the caller.
+func PermissionModeCard(lang i18n.Lang, id, machineID, sessionID, toMode, agentLabel, machineName, changes, cwd string,
+	input json.RawMessage, now time.Time) proto.Interaction {
+	key := "assistant-tools.agent_modes_card"
+	if toMode == proto.ModeBypass {
+		key = "assistant-tools.agent_modes_bypass_card"
+	}
+	return proto.Interaction{
+		ID:            id,
+		MachineID:     machineID,
+		SessionID:     sessionID,
+		Kind:          proto.IxPermission,
+		ToolName:      "agent_modes",
+		OwnerProposal: true,
+		Reason:        "only_owner_knows: approve changing a coding Agent's permission mode",
+		Summary: i18n.T(lang, key, i18n.Args{
+			"agent":   agentLabel,
+			"machine": machineName,
+			"changes": changes,
+		}),
+		ToolInput:    input,
+		SessionTitle: "Persona",
+		Cwd:          cwd,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(15 * time.Minute),
+	}
 }

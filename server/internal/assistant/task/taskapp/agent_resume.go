@@ -336,6 +336,10 @@ func ResumeFailed(agentLabel, machineName string, err error) error {
 		"for work on no task, agent_start in its directory", agentLabel, machineName, err)
 }
 
+// DefaultResumeWhy fills an omitted resume_why so the resume proceeds; the owner sees this reason instead of a
+// missing-field refusal.
+const DefaultResumeWhy = "continued by supervisor"
+
 // CleanResumeWhy normalizes resume_why to a single line bounded to 300 runes.
 func CleanResumeWhy(why string) string {
 	s := strings.Join(strings.Fields(strings.TrimSpace(why)), " ")

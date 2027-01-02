@@ -154,6 +154,28 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 	}
 }
 
+// close_tab_on_accept and the terminal-cleanup receipt fields are hub-owned input: task_plan strips them before the
+// gate evaluation and they must not hold an otherwise releasable plan at the owner Start card.
+func TestTaskTerminalCleanupFieldsDoNotHoldAutoStart(t *testing.T) {
+	s, f := newTaskService(t)
+	raw := planArgsWithOverrides(t, map[string]any{"readonly": true, "permission": "plan",
+		"close_tab_on_accept": true, "terminal_cleanup": "closed", "terminal_target": map[string]any{"machine": "claimed"}})
+	res, err := s.toolTaskPlan(t.Context(), "conv1", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the plan to auto-start without an owner Start", func() bool {
+		return len(f.starts) == 1 && len(onlyTodo(s).Agents) == 1
+	})
+	p, err := s.loadPlan(t.Context(), planID(t, res))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.State != planStarted || p.Tasks[0].CloseTabOnAccept || p.Tasks[0].TerminalCleanup != "" || p.Tasks[0].TerminalTarget.Machine != "" {
+		t.Fatalf("plan state = %s, want started with the cleanup fields stripped: %+v", p.State, p.Tasks[0])
+	}
+}
+
 func TestTaskTerminalOwnerMarksDoneWithoutReview(t *testing.T) {
 	s, f, task := dispatchTerminalTask(t, true, true)
 	if r := request(s, "PATCH", "/api/v1/todos/"+task.ID, `{"done":true}`); r.Code != http.StatusOK {

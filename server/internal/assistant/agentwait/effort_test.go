@@ -86,6 +86,29 @@ func TestValidateSendEffortGuards(t *testing.T) {
 	}
 }
 
+func TestUnsupportedEffort(t *testing.T) {
+	c := proto.Session{
+		SessionID: "s1",
+		Status:    proto.StatusIdle,
+		Efforts:   []string{"low", "high"},
+		Capabilities: &proto.SessionCapabilities{
+			Send:  true,
+			Modes: proto.CanModes(true),
+			Model: proto.Bool(true),
+		},
+	}
+	if got := UnsupportedEffort(c, "Codex", "Studio", ""); got != "" {
+		t.Fatalf("empty effort = %q, want empty", got)
+	}
+	got := UnsupportedEffort(c, "Codex", "Studio", "xhigh")
+	if got == "" || !strings.Contains(got, "does not support effort") || !strings.Contains(got, "supported: low, high") {
+		t.Fatalf("unsupported effort refusal = %q", got)
+	}
+	if got := UnsupportedEffort(c, "Codex", "Studio", "high"); got != "" {
+		t.Fatalf("advertised effort = %q, want empty", got)
+	}
+}
+
 func TestNeedsApplyAndCompensateSendEffort(t *testing.T) {
 	sess := proto.Session{SessionID: "s1", Status: proto.StatusIdle, Effort: "high"}
 	if NeedsEffortApply(sess, "") {
@@ -158,11 +181,11 @@ func TestNeedsApplyAndCompensateSendEffort(t *testing.T) {
 		t.Fatalf("deferred resume apply = (mutated=%v, queued=%v, err=%v), want fail-closed error", mutated, queued, err)
 	}
 
-	// 5. Node error fails closed with "nothing was sent".
+	// 5. A node error is returned without claiming anything about the message, which the caller still sends.
 	_, mutated, queued, err = ApplySendEffort(context.Background(), func(_ context.Context, _ map[string]any, _ any) error {
 		return errors.New("unsupported runtime")
 	}, sess, "Codex", "Studio", "low")
-	if err == nil || mutated || queued || !strings.Contains(err.Error(), "nothing was sent") {
+	if err == nil || mutated || queued || strings.Contains(err.Error(), "nothing was sent") {
 		t.Fatalf("expected fail-closed error, got mutated=%v queued=%v err=%v", mutated, queued, err)
 	}
 

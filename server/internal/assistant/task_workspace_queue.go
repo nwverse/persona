@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,29 +47,13 @@ func (e *workspaceBusyQueueError) Error() string {
 	return fmt.Sprintf("workspace %s on %s is occupied by task %s (%s); queued", e.path, e.machine, e.ownerID, e.ownerTitle)
 }
 
-// shouldQueueExistingWorkspace reports whether task t should enter the serial workspace queue rather than failing
-// immediately when its existing workspace is occupied by owner.
+// shouldQueueExistingWorkspace delegates the queue-or-refuse decision to task/gates.
 func (s *Service) shouldQueueExistingWorkspace(t PlanTask, ownerID string) bool {
-	if t.RequestGate != "" || t.Workspace == nil || t.Workspace.Mode != workspaceExisting {
-		return false
+	mode, queue := "", false
+	if t.Workspace != nil {
+		mode, queue = t.Workspace.Mode, t.Workspace.Queue
 	}
-	if t.Workspace.Queue {
-		return true
-	}
-	if t.WorkspaceInferred {
-		return false
-	}
-	return s.taskWaitsAfter(t, ownerID)
-}
-
-// taskWaitsAfter reports whether task t (or its bound to-do) directly or transitively lists targetID in its after
-// prerequisites.
-func (s *Service) taskWaitsAfter(t PlanTask, targetID string) bool {
-	targetID = strings.TrimSpace(targetID)
-	if targetID == "" {
-		return false
-	}
-	return s.book().WaitsAfter(firstNonEmpty(t.TodoID, t.ReuseTodo), t.After, targetID)
+	return gates.ShouldQueueExistingWorkspace(t.RequestGate, mode, queue, t.WorkspaceInferred, t.TodoID, ownerID)
 }
 
 func (s *Service) workspaceWaitReason(ctx context.Context, machine, cwd, ownerID, ownerTitle string) string {
@@ -305,10 +290,10 @@ func (w *workspaceQueueCandidate) Ready(ctx context.Context, machine string) boo
 	if len(readiness.after) == 0 {
 		q := s.blockerWaitQueue(ctx, blockers)
 		q.Retry = pt.Queue.Retry
-		s.replaceTaskQueue(ctx, pt, q, queueCAS)
+		s.replaceTaskQueue(ctx, pt, q, gates.QueueCAS())
 	} else if pt.Queue.Workspace.OwnerID != "" || !slices.Equal(pt.Queue.Blockers, blockers) {
 		updated := s.workspaceAfterWaitEntry(ctx, machine, pt.Queue.Workspace.Path, blockers, pt.Queue)
-		s.replaceTaskQueue(ctx, pt, &updated, queueCAS)
+		s.replaceTaskQueue(ctx, pt, &updated, gates.QueueCAS())
 	}
 	return false
 }
@@ -319,7 +304,7 @@ func (w *workspaceQueueCandidate) SaveClaim(ctx context.Context) bool {
 	claimed.Claimed = true
 	claimed.Blockers = nil
 	claimed.NextAt = time.Now().UTC()
-	if !w.s.replaceTaskQueue(ctx, w.task, &claimed, queueCAS) {
+	if !w.s.replaceTaskQueue(ctx, w.task, &claimed, gates.QueueCAS()) {
 		return false
 	}
 	w.prevQueue = &prev
@@ -331,7 +316,7 @@ func (w *workspaceQueueCandidate) ShowOwner(ctx context.Context, machine, id, ti
 	q := w.task.Queue
 	updated := w.s.workspaceQueueEntry(ctx, machine, q.Workspace.Path, id, title, q.Retry, q)
 	updated.Attempt = q.Attempt // Display refresh is not a new refusal attempt.
-	w.s.replaceTaskQueue(ctx, w.task, &updated, queueCAS)
+	w.s.replaceTaskQueue(ctx, w.task, &updated, gates.QueueCAS())
 }
 
 func (w *workspaceQueueCandidate) Start(ctx context.Context, machine string, finished func()) {

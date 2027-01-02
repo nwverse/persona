@@ -612,6 +612,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		a.Task = givenTask(a.RawTask)
+		effortUnsupportedNote := ""
 		markBasis := s.book().CanTakeUp(strings.TrimSpace(string(a.ResumeTodoID)))
 		var review todobook.ResumeReview
 		if a.Resume && self != "" && s.ensureTodosLoaded(ctx) == nil {
@@ -668,8 +669,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if self != "" && !s.custodyAuthorize(ctx, machine, self, am.ID, c.SessionID, runSpace(c), custody.ActionModes()).Allows() {
 				return "", errors.New("effort on agent_send requires main, space lead, or supervisor custody; use agent_modes instead")
 			}
-			if err := agentwait.ValidateSendEffort(c, agentLabel(c), am.Name, a.Effort, a.Resume, stoppedAgent(c), exitText(a.Text)); err != nil {
+			note, clear, err := agentwait.CheckSendEffort(c, agentLabel(c), am.Name, a.Effort, a.Resume, stoppedAgent(c), exitText(a.Text))
+			if err != nil {
 				return "", err
+			}
+			if clear {
+				effortUnsupportedNote = note
+				a.Effort = ""
 			}
 		}
 		var handoff *todobook.PreparedHandoff
@@ -712,8 +718,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", taskapp.StoppedRefusal(agentLabel(c))
 			}
 			resume = cleanWhy(a.ResumeWhy)
-			if resume == "" && s.autonomousOrchestration(ctx) {
-				resume = "continued by supervisor"
+			if resume == "" {
+				// The reason is the supervisor's note to the owner and must never block a resume; fill a neutral one.
+				resume = taskapp.DefaultResumeWhy
 			}
 			if a.Task != nil && strings.TrimSpace(string(a.ResumeTodoID)) != "" {
 				return "", errors.New("task and todo_id are alternatives: task adopts the agent as a new task, todo_id resumes it onto its existing to-do")
@@ -873,9 +880,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				rollbackResume()
 				return "", errors.New("the Agent's custody changed while permission was pending; nothing was sent")
 			}
-			if err := agentwait.ValidateSendEffort(c, agentLabel(c), am.Name, a.Effort, a.Resume, stoppedAgent(c), exitText(a.Text)); err != nil {
+			note, clear, checkErr := agentwait.CheckSendEffort(c, agentLabel(c), am.Name, a.Effort, a.Resume, stoppedAgent(c), exitText(a.Text))
+			if checkErr != nil {
 				rollbackResume()
-				return "", err
+				return "", checkErr
+			}
+			if clear {
+				effortUnsupportedNote = note
+				a.Effort = ""
 			}
 		}
 		if source.InboxItem != "" {
@@ -970,7 +982,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return rpc.NotSent(recipient.CheckAssignment(now.ID, task.todo.ID))
 		}
 		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)
-		effortNote, effortMutated, effortQueued := "", false, false
+		effortNote, effortMutated, effortQueued := effortUnsupportedNote, false, false
 		pollEffortTarget := func(pctx context.Context) (proto.Session, error) {
 			_, cur, perr := s.findAgentFor(pctx, machine, self, am.ID, c.SessionID, custody.ActionSend())
 			return cur, perr
@@ -994,6 +1006,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return checkRecipient(rctx)
 		}
+		requestedEffort := a.Effort // a.Effort is cleared once the send no longer waits for it
 		compensateEffort := func(sendErr error, unknown bool) error {
 			if !effortMutated || sendErr == nil {
 				return sendErr
@@ -1004,32 +1017,32 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return agentwait.CompensateSendEffort(ctx, func(callCtx context.Context, p map[string]any, out any) error {
 				return s.call(callCtx, am.ID, DeviceSessionModes, p, out)
-			}, latest, priorEffort, priorPending, a.Effort, effortQueued, stoppedAgent(latest), sendErr, unknown)
+			}, latest, priorEffort, priorPending, requestedEffort, effortQueued, stoppedAgent(latest), sendErr, unknown)
 		}
 		if agentwait.NeedsEffortApply(c, a.Effort) {
 			mctx, mcancel := context.WithTimeout(ctx, agentModesWait)
-			effortNote, effortMutated, effortQueued, err = agentwait.ApplySendEffort(mctx, func(callCtx context.Context, p map[string]any, out any) error {
+			note, mutated, queued, applyErr := agentwait.ApplySendEffort(mctx, func(callCtx context.Context, p map[string]any, out any) error {
 				return s.call(callCtx, am.ID, DeviceSessionModes, p, out)
 			}, c, agentLabel(c), am.Name, a.Effort)
 			mcancel()
-			if err != nil {
-				rollbackResume()
-				return "", task.sendFailed(ctx, s, err)
-			}
-			if effortMutated {
-				s.logf("agent_send %s on %s: effort %s (from %s)", short(c.SessionID), am.ID, a.Effort, short(self))
-				if effortQueued {
-					settled, werr := agentwait.WaitPendingEffort(ctx, pollEffortTarget, stoppedAgent, a.Effort, agentwait.EffortPendingWait, agentwait.EffortPendingPoll)
-					if werr == nil {
-						effortQueued = false
-						werr = agentwait.CheckSettledEffort(settled, a.Effort)
+			if applyErr != nil {
+				// The effort could not be changed; that is advisory, never a reason to withhold the message.
+				effortNote = agentwait.ApplyEffortFailedNote(a.Effort, applyErr)
+				a.Effort = ""
+			} else {
+				effortNote, effortMutated, effortQueued = note, mutated, queued
+				if effortMutated {
+					s.logf("agent_send %s on %s: effort %s (from %s)", short(c.SessionID), am.ID, a.Effort, short(self))
+					if effortQueued {
+						var clearEffort bool
+						effortNote, effortQueued, clearEffort = agentwait.WaitQueuedEffortResult(ctx, pollEffortTarget, stoppedAgent, a.Effort)
+						if clearEffort {
+							a.Effort = ""
+						}
 					}
-					if werr != nil {
-						rollbackResume()
-						return "", task.sendFailed(ctx, s, compensateEffort(werr, false))
-					}
-					effortNote = fmt.Sprintf(" Effort set to %s.", a.Effort)
 				}
+			}
+			if effortMutated || applyErr != nil { // the call may have taken long: the target is checked again either way
 				if err = revalidateEffortTarget(ctx); err != nil {
 					rollbackResume()
 					return "", task.sendFailed(ctx, s, compensateEffort(err, false))
@@ -2881,7 +2894,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		}
 		if c.Archived {
 			b.WriteString(" · archived")
-			if by := formatArchiveSourceText(c.ArchiveSource()); by != "" {
+			if by := textfmt.ArchiveSourceLine(c.ArchiveSource()); by != "" {
 				fmt.Fprintf(&b, " (%s)", by)
 			}
 			if c.ArchiveChangedAt != nil && !c.ArchiveChangedAt.IsZero() {
@@ -3012,7 +3025,7 @@ func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, mac
 	head := fmt.Sprintf("%s on %s (%s, %s)", agentLabel(c), m.Name, state, c.Cwd)
 	if c.Archived {
 		head += " · archived"
-		if by := formatArchiveSourceText(c.ArchiveSource()); by != "" {
+		if by := textfmt.ArchiveSourceLine(c.ArchiveSource()); by != "" {
 			head += " (" + by + ")"
 		}
 		if c.ArchiveChangedAt != nil && !c.ArchiveChangedAt.IsZero() {
@@ -3022,55 +3035,8 @@ func (s *Service) toolAgentReadFor(ctx context.Context, callerMachine, self, mac
 	return readTranscriptText(ctx, head, sessionLink(s.webBase(ctx), m.ID, c.SessionID, false), res.Items, opts), nil
 }
 
-// formatArchiveSourceText renders a concise, machine- and model-readable provenance summary for archived sessions.
-func formatArchiveSourceText(src *proto.ArchiveSource) string {
-	if src.Empty() {
-		return ""
-	}
-	var parts []string
-	if src.Kind != "" {
-		parts = append(parts, "by="+string(src.Kind))
-	}
-	if src.Action != "" && string(src.Action) != string(src.Kind) {
-		parts = append(parts, "action="+string(src.Action))
-	}
-	if src.Client != "" {
-		parts = append(parts, "client="+src.Client)
-	}
-	if src.Device != "" {
-		parts = append(parts, "device="+oneLine(src.Device))
-	}
-	if src.Tool != "" {
-		parts = append(parts, "tool="+src.Tool)
-	}
-	if src.Extension != "" {
-		parts = append(parts, "extension="+src.Extension)
-	}
-	if src.SessionID != "" {
-		parts = append(parts, "from="+string(src.SessionID))
-	}
-	if src.TodoID != "" {
-		parts = append(parts, "todo="+string(src.TodoID))
-	}
-	if src.Reason != "" {
-		parts = append(parts, "reason="+clip(oneLine(src.Reason), 120))
-	}
-	return strings.Join(parts, " ")
-}
-
-// questionSummary is every question of an interaction with its options, so agents_list carries what answering one
-// (interaction_answer) needs without a second call: "Send? (Send / Don't send)".
-func questionSummary(ix proto.Interaction) string {
-	parts := make([]string, 0, len(ix.Questions))
-	for _, q := range ix.Questions {
-		part := q.Question
-		if len(q.Options) > 0 {
-			part += "（" + optionLabels(q) + "）"
-		}
-		parts = append(parts, part)
-	}
-	return strings.Join(parts, " / ")
-}
+// questionSummary delegates to cardpolicy so the wait callback and agents_list share one rendering.
+func questionSummary(ix proto.Interaction) string { return cardpolicy.QuestionSummary(ix) }
 
 // sendParams are an agent_send's session.send parameters.
 func sendParams(session, text string, dismissNotice bool) map[string]any {

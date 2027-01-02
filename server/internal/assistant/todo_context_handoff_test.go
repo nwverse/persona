@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -412,9 +413,9 @@ func TestTodoContextHandoffSafetyRefusalApprovalPermissionAndQuiescence(t *testi
 
 		// agent_switch also refuses when an approval is pending.
 		ft, _ := switchRig(t)
-		pendingRow := agentRow("s1wait0001", "sub", proto.StatusBlocked)
-		pendingRow.PendingInteractions = 1
-		ft.sessions("mac", pendingRow)
+		pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: "perm1", MachineID: "mac", SessionID: "s1wait0001", Kind: proto.IxPermission,
+			ToolName: "Bash", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}})
+		ft.sessions("mac", agentRow("s1wait0001", "sub", proto.StatusBlocked))
 		if _, err := switchTool(ft, map[string]any{"machine": "mac", "session_id": "s1wait0001", "launcher": "work", "text": "go on"}); err == nil || !strings.Contains(err.Error(), "unresolved approval") {
 			t.Fatalf("agent_switch did not block unresolved approval: %v", err)
 		}
@@ -975,7 +976,8 @@ func TestTodoContextHandoffOwnerValidationBeforeStoppingPredecessor(t *testing.T
 	}{
 		{"missing_launcher", todoHandoffPostRequest{Launcher: "codex-typo"}, 409, "", false},
 		{"unhealthy_launcher", todoHandoffPostRequest{Launcher: "codex"}, 409, "launcher_unhealthy", false},
-		{"unsupported_permission", todoHandoffPostRequest{Launcher: "traex", Permission: "default"}, 400, "", false},
+		{"unsupported_permission", todoHandoffPostRequest{Launcher: "traex", Permission: "default"}, 200, "", false},
+		{"advertised_permission", todoHandoffPostRequest{Launcher: "pi-modes", Permission: "default"}, 200, "", false},
 		{"unsupported_effort", todoHandoffPostRequest{Launcher: "omp", Effort: "high"}, 400, "", false},
 		{"readonly_predecessor", todoHandoffPostRequest{Launcher: "pi"}, 409, "readonly_unsupported", false},
 		{"limited", todoHandoffPostRequest{Launcher: "agy", Model: "carbon"}, 409, "launcher_unhealthy", false},
@@ -995,7 +997,7 @@ func TestTodoContextHandoffOwnerValidationBeforeStoppingPredecessor(t *testing.T
 				SessionID: "agent01", Status: proto.StatusWorking, State: proto.StateWorking,
 			})
 			e.f.launcherList = append(e.f.launcherList, proto.Launcher{Name: "agy", Agent: "agy", Source: "antigravity"},
-				proto.Launcher{Name: "traex", Agent: "traex"}, proto.Launcher{Name: "omp", Agent: "omp"}, proto.Launcher{Name: "pi", Agent: "pi"})
+				proto.Launcher{Name: "traex", Agent: "traex"}, proto.Launcher{Name: "omp", Agent: "omp"}, proto.Launcher{Name: "pi", Agent: "pi"}, proto.Launcher{Name: "pi-modes", Agent: "pi", PermissionModes: proto.PermissionModeSetOf("default", "bypassPermissions")})
 			e.s.models().CacheLauncherModelRows(t.Context(), "box", "agy", []proto.AgentModel{{ID: "carbon", Aliases: []string{"fast"}}, {ID: "neon"}})
 			at := time.Now()
 			if tc.stale {
@@ -1040,8 +1042,15 @@ func TestTodoContextHandoffOwnerValidationBeforeStoppingPredecessor(t *testing.T
 				}
 			} else if len(e.f.starts) != 1 || len(records) != 1 || records[0].DeliveryStatus != handoffDeliveryAccepted ||
 				(tc.req.Tier != "" && (records[0].TargetLauncher != "codex" || records[0].TargetTier != tc.req.Tier)) ||
-				(tc.req.Model != "" && e.f.starts[0]["model"] != tc.req.Model) {
+				(tc.req.Model != "" && e.f.starts[0]["model"] != tc.req.Model) ||
+				(tc.req.Permission != "" && (e.f.starts[0]["permission_mode"] != nil) != (tc.name == "advertised_permission")) {
 				t.Fatalf("unexpected handoff: %+v starts=%v", records, e.f.starts)
+			}
+			if dropped := tc.name == "unsupported_permission"; dropped || tc.name == "advertised_permission" { // only a dropped mode is noted, once
+				launch, _ := e.s.resolvedLaunchFor(t.Context(), "box", "s1")
+				if n := launch.Notices; dropped != (len(n) == 1) || dropped && (n[0].Original != tc.req.Permission || !strings.Contains(n[0].Text, "traex")) {
+					t.Fatalf("launch record notices: %s", mustMarshal(n))
+				}
 			}
 			if tc.stale && !tc.req.Preview {
 				if len(e.f.checkParams) != 1 || e.f.checkParams[0]["model"] != "carbon" {

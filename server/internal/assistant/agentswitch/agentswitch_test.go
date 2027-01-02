@@ -404,6 +404,7 @@ func TestAgentsSwitchPreviewPlansEachAgentByItsState(t *testing.T) {
 	persona.StartedByPersona = true
 	stranger := agent("s5gone", "sub", proto.StatusOffline)
 	waiting := agent("s6wait", "sub", proto.StatusBlocked)
+	h.cards = []proto.Interaction{{ID: "ix6", MachineID: "mac", SessionID: "s6wait", Kind: proto.IxPermission}}
 	assistantRow := agent("s7chat", "sub", proto.StatusIdle)
 	assistantRow.Assistant = true
 	looping := agent("sxloop", "sub", proto.StatusIdle)
@@ -566,6 +567,7 @@ func TestQueueRunsAtTheEndOfATurnAndDropsWhatNoLongerApplies(t *testing.T) {
 		old := now.Add(-25 * time.Hour)
 		moved := agent("s4moved", "kimi", proto.StatusIdle)
 		waiting := agent("s6wait", "sub", proto.StatusBlocked)
+		h.cards = []proto.Interaction{{ID: "ix6", MachineID: "mac", SessionID: "s6wait", Kind: proto.IxPermission}}
 		h.SetSessions("mac", agent("s1done", "sub", proto.StatusIdle), agent("s2busy", "sub", proto.StatusWorking),
 			agent("s3gone", "sub", proto.StatusOffline), moved, agent("s5there", "work", proto.StatusIdle), waiting,
 			agent("s7old", "sub", proto.StatusIdle), agent("s8other", "sub", proto.StatusIdle))

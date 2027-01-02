@@ -209,13 +209,13 @@ func TestTaskWorkspaceExistingAdmissionFollowsOverlapAndLifecycle(t *testing.T) 
 		_, err := s.startPlan(ctx, p.ID, nil, false)
 		synctest.Wait()
 		saved, _ := s.loadPlan(ctx, p.ID)
-		reason := saved.Tasks[0].Error
-		if err != nil {
+		reason := workspaceQueueReason(t, saved)
+		if reason == "" && err != nil {
 			reason = err.Error()
 		}
 		return reason, len(f.starts)
 	}
-	t.Run("child of a busy folder is refused", func(t *testing.T) {
+	t.Run("child of a busy folder is queued", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s, f := workspaceTaskService(t)
 			owner := occupancyWriter(t, s, "/code/app")
@@ -225,7 +225,7 @@ func TestTaskWorkspaceExistingAdmissionFollowsOverlapAndLifecycle(t *testing.T) 
 			}
 		})
 	})
-	t.Run("parent of a busy folder is refused", func(t *testing.T) {
+	t.Run("parent of a busy folder is queued", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s, f := workspaceTaskService(t)
 			owner := occupancyWriter(t, s, "/code/app/reports")

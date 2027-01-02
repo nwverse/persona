@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -282,6 +283,11 @@ func (s *Service) resolveProposedTaskMachine(ctx context.Context, conv string, t
 		if err := models.StartModesRefused(cmp.Or(task.Launcher, resolved.LegacyLauncher, resolved.Runtime), fit.Agent, "", task.Effort); err != nil {
 			return err
 		}
+	}
+	if fitOK && !models.StartTakesEffort(fit.Agent) && task.Effort != "" {
+		warning := dispatchcap.StartOptionDroppedWarning(s.lang(ctx), dispatchcap.NoticeStartEffortDroppedKey, cmp.Or(task.Launcher, resolved.LegacyLauncher, resolved.Runtime), task.Effort)
+		addPlacementWarning(ctx, warning)
+		task.Effort = ""
 	}
 	if task.Permission == "" && (!fitOK || fit.TakesModes()) {
 		task.Permission = s.taskPermission(ctx, task.Machine, map[string]string{})

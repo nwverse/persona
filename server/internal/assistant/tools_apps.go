@@ -442,7 +442,6 @@ var (
 	interactionAnswers = cardpolicy.Answers
 	interactionEnded   = cardpolicy.InteractionEnded
 	checkOptions       = cardpolicy.CheckOptions
-	optionLabels       = cardpolicy.OptionLabels
 	screenPick         = cardpolicy.ScreenPick
 )
 

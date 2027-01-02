@@ -156,7 +156,7 @@ func TestAssistantResumesAStoppedAgentOnItsOwnTask(t *testing.T) {
 	}
 }
 
-// A resume is refused before anything is asked, started or sent when it has no reason, would leave the agent
+// A resume is refused before anything is asked, started or sent when it would leave the agent
 // unsupervised (no task given and none of its own), would take another conversation's or the user's task, its
 // computer is offline, or the agent's context is nearly full on a runtime Persona cannot compact (#11137: Claude Code
 // and Codex are compacted instead); each refusal says why, and the last two suggest a new agent.
@@ -171,7 +171,6 @@ func TestAssistantResumeRefusals(t *testing.T) {
 		offline        bool
 		want           []string
 	}{
-		{"no reason", "free0001", "", true, false, []string{"resume_why is required"}},
 		{"unsupervised", "free0001", "needs its context", false, false, []string{"on no open task of yours", "Give task", `"task": {"title": "…", "done_when": ["…"]}`}},
 		{"another conversation's task", "peer0001", "needs its context", false, false, []string{"of another conversation", "not yours to resume"}},
 		{"the user's own todo", "user0001", "needs its context", false, false, []string{"user's own todo", "not yours to resume"}},

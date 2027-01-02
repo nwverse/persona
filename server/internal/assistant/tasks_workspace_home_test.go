@@ -85,12 +85,11 @@ func TestTaskWorkspaceExistingBusyUnderTheOtherHomeSpelling(t *testing.T) {
 		_, err := s.startPlan(ctx, p.ID, nil, false)
 		synctest.Wait()
 		saved, _ := s.loadPlan(ctx, p.ID)
-		reason := saved.Tasks[0].Error
-		if err != nil {
-			reason = err.Error()
+		if len(f.starts) != 0 {
+			t.Fatalf("busy folder started: starts=%v", f.starts)
 		}
-		if len(f.starts) != 0 || !strings.Contains(reason, owner.ID) {
-			t.Fatalf("busy folder not refused: err=%v plan=%+v starts=%v", err, saved, f.starts)
+		if reason := workspaceQueueReason(t, saved); !strings.Contains(reason, owner.ID) {
+			t.Fatalf("busy folder not queued: err=%v reason=%q", err, reason)
 		}
 	})
 }

@@ -644,10 +644,10 @@ func TestGoldenAgentModesResults(t *testing.T) {
 	}{
 		{"permission restart approved", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": proto.ModeBypass, "effort": "high"}, map[string]any{"ok": true, "changed": true, "applied": "restart"}, proto.Resolution{Allow: &yes}, nil},
 		{"permission queued approved", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, map[string]any{"ok": true, "changed": true, "applied": "queued"}, proto.Resolution{Allow: &yes}, nil},
-		{"permission declined", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "plan"}, nil, proto.Resolution{Allow: &no}, nil},
+		{"permission declined", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &no}, nil},
 		{"permission card answered by assistant", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, nil},
-		{"permission card expired", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "plan"}, nil, proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, nil},
-		{"permission card closed without choice", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "plan"}, nil, proto.Resolution{Dismiss: true}, nil},
+		{"permission card expired", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, nil},
+		{"permission card closed without choice", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Dismiss: true}, nil},
 		{"health space model declined", "health-chat", map[string]any{"machine": "mac", "session_id": healthAgent.SessionID, "model": "opus"}, nil, proto.Resolution{Allow: &no}, nil},
 		{"permission already matched after confirmation", "conv1", map[string]any{"machine": "mac", "session_id": base.SessionID, "permission_mode": "acceptEdits"}, nil, proto.Resolution{Allow: &yes}, func() {
 			m := base

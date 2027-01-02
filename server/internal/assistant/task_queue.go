@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -85,7 +86,7 @@ func (s *Service) queueAdmissionRefusal(planID string, i int, t PlanTask, err er
 		// A peer can finish the task and clear this claim during the start's
 		// preflight. Only the exact claim may become an ordinary resource wait.
 		q = admissionQueueEntry(now, reason, key, retry, before)
-		if !s.replaceTaskQueue(ctx, t, &q, queueQuotaStart) {
+		if !s.replaceTaskQueue(ctx, t, &q, gates.QueueQuotaStart()) {
 			return
 		}
 	} else if err := s.patchPlanTask(ctx, planID, i, func(pt *PlanTask) {
@@ -252,7 +253,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 						return s.reconcileAdmissionStart(ctx, p, pt, true)
 					}
 					if !ok || closed || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) && !pt.sentAdmission() || s.planRequestGate(pt) != "" {
-						return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, nil, queueCAS))
+						return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, nil, gates.QueueCAS()))
 					}
 					if pt.startAttempt == nil && (pt.reconnectQueued() || pt.StartOpID != "" || q.ReconnectMachine != "") {
 						return s.reconcileAdmissionStart(ctx, p, pt, false)
@@ -260,7 +261,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 					released := *q
 					released.Claimed = false
 					released.NextAt = startfailure.ReleasedDeadline(q.NextAt, time.Now().UTC(), admissionQueueInterval, pt.reconnectQueued(), q.Key == blockerWaitQueueKey)
-					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, &released, queueCAS))
+					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, &released, gates.QueueCAS()))
 				})
 			}
 		}
@@ -491,7 +492,7 @@ func (s *Service) retryQueuedStart(ctx context.Context, p *TaskPlan, i int, pt P
 	// late completion cannot compare equal after a release and a new claim.
 	next.NextAt = time.Now().UTC()
 	pt.startClaim = s.tasks.starts.TrackAdmission(pt.TodoID)
-	if !s.replaceTaskQueue(ctx, pt, &next, queueDispatch) {
+	if !s.replaceTaskQueue(ctx, pt, &next, gates.QueueDispatch()) {
 		s.tasks.starts.Finish(pt.startClaim, proto.Session{}, false)
 		return
 	}
@@ -516,13 +517,13 @@ func releaseOrphanedQueueClaim(s *Service, pt PlanTask, prev TaskQueue, launchAt
 	if todo, ok := s.book().Now(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
 		pt.hasOtherAgent(todo) ||
 		s.planRequestGate(pt) != "" {
-		s.replaceTaskQueue(ctx, pt, nil, queueCAS)
+		s.replaceTaskQueue(ctx, pt, nil, gates.QueueCAS())
 		return
 	}
 	released := prev
 	released.Claimed = false
 	released.NextAt = time.Now().UTC().Add(admissionQueueInterval)
-	s.replaceTaskQueue(ctx, pt, &released, queueCAS)
+	s.replaceTaskQueue(ctx, pt, &released, gates.QueueCAS())
 }
 
 // clearAdmissionQueue drops a task's queue marker once a retry got past the gate: its agent started for good, or its
@@ -566,7 +567,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 		if errors.Is(err, db.ErrTodoRunChanged) {
 			pt.planID, pt.planIndex = p.ID, i
 			pt.run = observed
-			s.replaceTaskQueue(ctx, pt, nil, queueCAS)
+			s.replaceTaskQueue(ctx, pt, nil, gates.QueueCAS())
 		}
 		s.logf("task %s: admission queue: fail: %v", pt.TodoID, err)
 		return false

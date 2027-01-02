@@ -99,6 +99,24 @@ func TestRapidCheckSendTaskPreconditions(t *testing.T) {
 	})
 }
 
+func TestOtherWorkNote(t *testing.T) {
+	const label, id, title = "Agent sec00001", "todo_1", "周报"
+
+	if got := OtherWorkNote(label, id, title, "周报", "周报"); got != "" {
+		t.Fatalf("matching titles note = %q, want empty", got)
+	}
+	// An empty requested title is not a mismatch, so no advisory is appended.
+	if got := OtherWorkNote(label, id, title, "", "周报"); got != "" {
+		t.Fatalf("empty requested title note = %q, want empty", got)
+	}
+
+	got := OtherWorkNote(label, id, title, "另一件事", "周报")
+	want := ` Note: Agent sec00001 is already working on your task todo_1 ("周报"); your message was routed under that task.`
+	if got != want {
+		t.Fatalf("OtherWorkNote = %q, want %q", got, want)
+	}
+}
+
 // Regression cases recorded from #44570 / #44671: node startup rows carry StatusIdle with Starting=true
 // (server/internal/node/starting.go), and blocked sessions can carry StatusBlocked without a derived StateNeedsYou.
 func TestCheckSendTaskPreconditionsStartingAndBlockedRegressions(t *testing.T) {

@@ -264,6 +264,12 @@ func (s *Component) switchAwaitsOwner(c proto.Session) bool {
 	return permconfirm.SessionUnresolvedApproval(c, pending) && !limitQuestionOnlyIn(c, pending)
 }
 
+// blockedAwaitingCard is the unattended queue variant of the approval check: a blocked terminal whose card may not
+// have been generated yet keeps the queued switch waiting.
+func (s *Component) blockedAwaitingCard(c proto.Session) bool {
+	return permconfirm.SessionBlockedAwaitingCard(c, s.host.PendingInteractions())
+}
+
 // limitQuestionOnly: blocked agent c waits on Claude Code's usage-limit question with "Stop and wait for limit to
 // reset" selected (its screen card, read as the node reads it) and on nothing else. Another choice selected, any
 // other dialog, or another card beside it: false.
@@ -562,7 +568,7 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 			drop = "it runs there already"
 		case cmp.Or(c.Launcher, "claude") != w.From:
 			drop = "it moved to another launcher meanwhile"
-		case s.switchAwaitsOwner(c):
+		case s.switchAwaitsOwner(c) || (s.blockedAwaitingCard(c) && !s.limitQuestionOnly(c)):
 			drop = "has an unresolved approval or question"
 		case stoppedSession(c): // stopped meanwhile: its Resume is pointed there instead
 		case !onLimit && switchWaits(c):

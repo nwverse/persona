@@ -86,3 +86,20 @@ func (s *Service) holdToPlan(ctx context.Context, t todobook.Todo, task *PlanTas
 	}
 	return rolepipeline.HoldToPlan(fit, firstNonEmpty(r.LegacyLauncher, r.Runtime), params)
 }
+
+// trustsSessionTask is trustsReviews for the open to-do of Agent session on machine and, for a task leader's worker, for
+// the leader's to-do too: a worker's own origin names only the leader's Agent. Without a known source, or while it is
+// PlanOnly, a to-do is not trusted.
+func (s *Service) trustsSessionTask(ctx context.Context, machine, session string) bool {
+	trusts := func(t todobook.Todo) bool {
+		return t.Origin != "" && !s.planOnlyTodo(ctx, t) && s.trustsReviews(ctx, t.Origin, t.InboxItem, false)
+	}
+	todo, ok := s.taskOf(ctx, machine, session)
+	for _, a := range todo.Agents {
+		if ok && a.Source == sourceWorker {
+			lead, found := s.book().Now(a.Via)
+			ok = found && trusts(lead)
+		}
+	}
+	return ok && trusts(todo)
+}

@@ -153,13 +153,20 @@ func TestAgentSendTaskAgainKeepsOneTask(t *testing.T) {
 	if got := feedKinds(s, "conv1"); got != "task,routed,routed" {
 		t.Fatalf("feed: %s", got)
 	}
-	_, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "顺便订个会议室",
+	// A differently titled message is sent under the existing task with a routing note instead of being refused.
+	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "顺便订个会议室",
 		"task": map[string]any{"title": "订会议室"}})
-	if err == nil || !strings.Contains(err.Error(), id) || !strings.Contains(err.Error(), "nothing was sent") {
-		t.Fatalf("other work: %v", err)
+	if err != nil {
+		t.Fatalf("other work must be sent with a note: %v", err)
 	}
-	if n := len(sentToAgent(f)); n != 2 || len(s.book().ConversationHistory(t.Context(), "*")) != 1 {
+	if !strings.Contains(res, `no new task was made, done_when "表格链接贴回来; 有上周对比列". Note: 秘书 is already working on your task `+id+` ("拉周报数据"); your message was routed under that task.`) {
+		t.Fatalf("routing note missing: %s", res)
+	}
+	if n := len(sentToAgent(f)); n != 3 || len(s.book().ConversationHistory(t.Context(), "*")) != 1 {
 		t.Fatalf("other work: sent %d, %d todos", n, len(s.book().ConversationHistory(t.Context(), "*")))
+	}
+	if got := feedKinds(s, "conv1"); !strings.HasSuffix(got, ",routed") {
+		t.Fatalf("feed: %s, want a routed entry", got)
 	}
 }
 

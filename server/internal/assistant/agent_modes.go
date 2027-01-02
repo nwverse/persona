@@ -13,13 +13,21 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // agent_modes adjusts a running coding Agent's model, effort, or permission_mode via DeviceSessionModes (#17863, #10297).
 
 const agentModesWait = 90 * time.Second
+
+// directModeChange reports whether permission mode may be written to c without the owner's card, and the caller's
+// ceiling that admits it.
+func (s *Service) directModeChange(ctx context.Context, callerMachine, self, targetMachine string, c proto.Session, mode string) (string, bool) {
+	restricted := s.callerRestrictions(ctx, s.canonical(callerMachine), self) != (callerRestrictions{})
+	ceiling, _ := s.callerCapabilityCeiling(ctx, callerMachine, self, true)
+	return ceiling, permconfirm.DirectModeChangeAllowed(restricted, ceiling, c.PermissionMode, mode, s.trustsSessionTask(ctx, targetMachine, c.SessionID))
+}
 
 type agentModesArgs struct{ Machine, SessionID, Model, Effort, PermissionMode string }
 
@@ -48,7 +56,11 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 	}
 
 	changesSummary := agentwait.FormatAgentModesChanges(approvedFrom, a.Model, a.Effort, effPerm)
+	callerCeiling, direct := "", false
 	if effPerm != "" {
+		callerCeiling, direct = s.directModeChange(ctx, machine, self, am.ID, c, effPerm)
+	}
+	if effPerm != "" && !direct {
 		resText, allowed, err := s.confirmAgentPermissionMode(ctx, machine, self, am, c, approvedFrom, effPerm, changesSummary, approvalInput)
 		if err != nil {
 			return "", err
@@ -80,6 +92,11 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 	if noop {
 		return fmt.Sprintf("%s on %s is already in permission_mode %s: nothing changed.", agentLabel(c), am.Name, c.PermissionMode), nil
 	}
+	if direct && effPerm != "" {
+		if callerCeiling, direct = s.directModeChange(ctx, machine, self, am.ID, c, effPerm); !direct {
+			return "", fmt.Errorf("setting permission_mode %s on %s now needs the owner's confirmation: this conversation's source or ceiling, the Agent's mode or its task's source changed meanwhile. Nothing changed; call agent_modes again to ask the owner", effPerm, agentLabel(c))
+		}
+	}
 
 	params := map[string]any{"session_id": c.SessionID}
 	for _, kv := range [][2]string{{"model", a.Model}, {"effort", a.Effort}, {"permission_mode", effPerm}} {
@@ -102,6 +119,12 @@ func (s *Service) toolAgentModes(ctx context.Context, machine, self string, args
 
 	appliedChanges := agentwait.FormatAgentModesChanges(c.PermissionMode, a.Model, a.Effort, effPerm)
 	s.logf("agent_modes %s on %s: %s (from %s)", short(c.SessionID), am.ID, appliedChanges, short(self))
+	if direct && effPerm != "" {
+		// No owner card existed, so this event keeps the audit trail the owner-answered card path writes
+		// ("ask_supervisor_answered"). The node additionally records the session_mode_changes row with the assistant actor.
+		s.workEvent(machine, self, permconfirm.WorkEventModeWithinCeiling,
+			permconfirm.WithinCeilingEventPayload("agent_modes", am.ID, c.SessionID, c.PermissionMode, effPerm, callerCeiling))
+	}
 	if reply.Changed != nil && !*reply.Changed && reply.Applied != "restart" && reply.Applied != "queued" && reply.PendingEffort == "" && !reply.Queued {
 		return fmt.Sprintf("%s on %s already matched (%s): nothing changed.", agentLabel(c), am.Name, appliedChanges), nil
 	}
@@ -120,7 +143,7 @@ func (s *Service) validateAgentModesTarget(ctx context.Context, self string, am 
 	if c.Assistant {
 		return "", false, errors.New("that is an assistant conversation, not a coding agent: change its model or settings in Model settings or conversations_switch")
 	}
-	if (stoppedAgent(c) || c.Status == proto.StatusOffline) && !stoppedClaudeModesTarget(c) {
+	if (stoppedAgent(c) || c.Status == proto.StatusOffline) && !agentwait.StoppedClaudeModesTarget(c) {
 		return "", false, fmt.Errorf("%s on %s has stopped or is offline: session.modes only adjusts running Agents or stopped Claude Code terminal sessions. Nothing changed", label, am.Name)
 	}
 	if err := s.externalSessionRefusal(ctx, self, am, c); err != nil {
@@ -151,11 +174,6 @@ func (s *Service) validateAgentModesTarget(ctx context.Context, self string, am 
 	return effPerm, false, nil
 }
 
-// stoppedClaudeModesTarget reports whether a stopped session is a Claude Code terminal session that can save modes for next start.
-func stoppedClaudeModesTarget(c proto.Session) bool {
-	return !c.Assistant && c.SourceKind == "" && c.AgentSurface != "desktop" && (c.Agent == "" || c.Agent == "claude")
-}
-
 // isReadonlyTaskSession reports an open read-only started-plan task; store errors fail closed against permission changes.
 func (s *Service) isReadonlyTaskSession(ctx context.Context, machine, sid string) (bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -180,33 +198,12 @@ func (s *Service) isReadonlyTaskSession(ctx context.Context, machine, sid string
 }
 
 func (s *Service) confirmAgentPermissionMode(ctx context.Context, machine, self string, am Device, c proto.Session, fromMode, toMode, changes string, input json.RawMessage) (string, bool, error) {
-	l := s.lang(ctx)
-	key := "assistant-tools.agent_modes_card"
-	if toMode == proto.ModeBypass {
-		key = "assistant-tools.agent_modes_bypass_card"
-	}
 	now := time.Now().UTC()
-	ix := proto.Interaction{
-		ID:            "ix_" + randomHex(6),
-		MachineID:     machine,
-		SessionID:     self,
-		Kind:          proto.IxPermission,
-		ToolName:      "agent_modes",
-		OwnerProposal: true,
-		Reason:        "only_owner_knows: approve changing a coding Agent's permission mode",
-		Summary: i18n.T(l, key, i18n.Args{
-			"agent":   agentLabel(c),
-			"machine": am.Name,
-			"changes": changes,
-		}),
-		ToolInput:    input,
-		SessionTitle: "Persona",
-		CreatedAt:    now,
-		ExpiresAt:    now.Add(15 * time.Minute),
-	}
+	cwd := ""
 	if conv, ok := s.session(ctx, machine, self); ok {
-		ix.Cwd = conv.Cwd
+		cwd = conv.Cwd
 	}
+	ix := permconfirm.PermissionModeCard(s.lang(ctx), "ix_"+randomHex(6), machine, self, toMode, agentLabel(c), am.Name, changes, cwd, input, now)
 	r, err := s.Ask(withCard(ctx, cardSecretForm), ix)
 	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed.", false, nil

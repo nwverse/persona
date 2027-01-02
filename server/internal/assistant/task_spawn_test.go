@@ -244,14 +244,14 @@ func TestTaskSpawnRefusesASpawnedCaller(t *testing.T) {
 	}
 }
 
-// The candidate prompt must not copy the caller's persisted assignment verbatim (#11999). Exact trimmed equality
-// is the only refusal rule; a bounded narrowing with background kept still starts.
-func TestTaskSpawnRefusesVerbatimParentPrompt(t *testing.T) {
+// An identical prompt is a hint, not a refusal: it starts with a notice. Exact trimmed equality is the only
+// match rule; a bounded narrowing with background kept starts without the notice.
+func TestTaskSpawnIdenticalParentPromptWarnsAndStarts(t *testing.T) {
 	parentPrompt := "把登录改造拆成几块交给 worker 做"
 	cases := []struct {
-		name   string
-		prompt string
-		want   bool // true = refused
+		name      string
+		prompt    string
+		identical bool
 	}{
 		{"identical", parentPrompt, true},
 		{"only surrounding whitespace differs", "  \n" + parentPrompt + "\t ", true},
@@ -270,15 +270,14 @@ func TestTaskSpawnRefusesVerbatimParentPrompt(t *testing.T) {
 			n := len(f.starts)
 			args := json.RawMessage(`{"title":"bounded part","prompt":` + mustJSONString(t, tc.prompt) + `}`)
 			res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false)
-			if tc.want {
-				if !res.IsError || len(f.starts) != n || len(onlyTodo(s).Agents) != 1 {
-					t.Fatalf("verbatim prompt accepted: %+v starts=%d agents=%d", res, len(f.starts), len(onlyTodo(s).Agents))
-				}
-				if !strings.Contains(res.Content[0].Text, "identical to the parent assignment") {
-					t.Fatalf("refusal should explain the verbatim rule: %s", res.Content[0].Text)
-				}
-			} else if res.IsError || len(f.starts) != n+1 {
-				t.Fatalf("bounded prompt refused or not started: %+v starts=%d", res, len(f.starts))
+			if res.IsError || len(f.starts) != n+1 {
+				t.Fatalf("prompt refused or not started: %+v starts=%d", res, len(f.starts))
+			}
+			if tc.identical && !strings.Contains(res.Content[0].Text, "identical to the parent assignment") {
+				t.Fatalf("start receipt should warn about the identical prompt: %s", res.Content[0].Text)
+			}
+			if !tc.identical && strings.Contains(res.Content[0].Text, "identical to the parent assignment") {
+				t.Fatalf("narrowed prompt should not carry the identical warning: %s", res.Content[0].Text)
 			}
 		})
 	}
@@ -294,12 +293,15 @@ func TestTaskSpawnComparesTodoNotesWithoutPlan(t *testing.T) {
 	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Notes = "legacy notes: investigate the flaky queue" })
 	n := len(f.starts)
 	args := json.RawMessage(`{"title":"x","prompt":"  legacy notes: investigate the flaky queue  "}`)
-	if res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false); !res.IsError || len(f.starts) != n {
-		t.Fatalf("identical Notes prompt accepted: %+v starts=%d", res, len(f.starts))
+	if res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false); res.IsError || len(f.starts) != n+1 {
+		t.Fatalf("identical Notes prompt should start with a warning: %+v starts=%d", res, len(f.starts))
+	} else if !strings.Contains(res.Content[0].Text, "identical to the parent assignment") {
+		t.Fatalf("missing identical-prompt warning: %s", res.Content[0].Text)
 	}
 	// A narrowed prompt passes even when Notes and the candidate share background wording.
+	narrowed := len(f.starts)
 	args = json.RawMessage(`{"title":"x","prompt":"legacy notes: investigate the flaky queue; only inspect the retry path and return the root cause"}`)
-	if res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false); res.IsError || len(f.starts) != n+1 {
+	if res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false); res.IsError || len(f.starts) != narrowed+1 {
 		t.Fatalf("narrowed Notes prompt refused: %+v", res)
 	}
 }

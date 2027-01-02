@@ -127,13 +127,16 @@ func TestNonClaudeTaskRefusesAskedModeOrEffort(t *testing.T) {
 	for _, agent := range []string{"traex", "omp", "pi"} {
 		refuses := !proto.IsWorkAgentType(agent)
 		for _, tc := range []struct {
-			name, permission, effort, want string
-			readonly                       bool
+			name, permission, effort string
+			readonly                 bool
+			wantModeNotice           bool
+			wantEffortNotice         bool
+			effortKept               bool
 		}{
-			{"writable permission", "acceptEdits", "", "takes no permission mode", false},
-			{"writable effort", "", "high", "takes no effort", false},
-			{"read-only effort", "", "high", "takes no effort", true},
-			{"read-only permission", "bypassPermissions", "", "", true},
+			{"writable permission", "acceptEdits", "", false, refuses, false, false},
+			{"writable effort", "", "high", false, false, agent != "traex", agent == "traex"},
+			{"read-only effort", "", "high", true, false, agent != "traex", agent == "traex"},
+			{"read-only permission", "bypassPermissions", "", true, false, false, false},
 		} {
 			t.Run(agent+"/"+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -142,9 +145,10 @@ func TestNonClaudeTaskRefusesAskedModeOrEffort(t *testing.T) {
 					task := readonlyTestTask(tc.permission)
 					task.Readonly, task.Launcher, task.Effort = tc.readonly, agent, tc.effort
 					task.DoneWhen, task.ExpectMinutes = []string{"the login flow is fixed"}, 30
-					_, err := s.toolTaskPlan(context.Background(), "chat", readonlyTaskArgs(t, task))
+					res, err := s.toolTaskPlan(context.Background(), "chat", readonlyTaskArgs(t, task))
 					synctest.Wait()
 					if tc.readonly && !refuses {
+						// #52418 removed enforced read-only dispatch; this work-agent case is covered separately.
 						var re *rpc.Error
 						if !errors.As(err, &re) || re.Code != "readonly_unsupported" {
 							t.Fatalf("read-only %s task: error = %v, want readonly_unsupported", agent, err)
@@ -156,42 +160,39 @@ func TestNonClaudeTaskRefusesAskedModeOrEffort(t *testing.T) {
 						}
 						return
 					}
-					traexEffort := agent == "traex" && tc.effort != ""
-					if tc.want == "" || !refuses || traexEffort {
-						if err != nil {
-							t.Fatalf("task refused: %v", err)
-						}
-						saved := readonlyFeedPlan(t, s, "chat").Tasks[0]
-						wantEffort := ""
-						if traexEffort {
-							wantEffort = tc.effort
-						}
-						if saved.Effort != wantEffort || (!tc.readonly && saved.Permission != "") {
-							t.Fatalf("unexpected card: permission %q, effort %q", saved.Permission, saved.Effort)
-						}
-						if tc.readonly { // started at once; a writable one waits for Start
-							f.mu.Lock()
-							defer f.mu.Unlock()
-							if len(f.starts) != 1 || f.starts[0]["launcher"] != agent {
-								t.Fatalf("starts = %v", f.starts)
-							}
-							if traexEffort {
-								if f.starts[0]["effort"] != wantEffort || f.starts[0]["permission_mode"] != nil {
-									t.Fatalf("TRAE CLI read-only start: %v", f.starts[0])
-								}
-							} else {
-								noModesStart(t, f.starts[0])
-							}
-						}
-						return
+					if err != nil {
+						t.Fatalf("unsupported option must not refuse the plan: %v", err)
 					}
-					f.mu.Lock()
-					defer f.mu.Unlock()
-					if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), agent) {
-						t.Fatalf("error = %v, want one saying %q", err, tc.want)
+					if tc.wantModeNotice && !strings.Contains(res, tc.permission) {
+						t.Fatalf("missing mode drop notice for %q: %s", tc.permission, res)
 					}
-					if len(f.starts) != 0 {
-						t.Fatalf("a refused task started: %v", f.starts)
+					if tc.wantEffortNotice && !strings.Contains(res, tc.effort) {
+						t.Fatalf("missing effort drop notice for %q: %s", tc.effort, res)
+					}
+					saved := readonlyFeedPlan(t, s, "chat").Tasks[0]
+					if tc.effortKept {
+						if saved.Effort != tc.effort {
+							t.Fatalf("supported effort %q dropped: %q", tc.effort, saved.Effort)
+						}
+					} else if tc.effort != "" && saved.Effort != "" {
+						t.Fatalf("unsupported effort kept: %q", saved.Effort)
+					}
+					if !tc.readonly && saved.Permission != "" {
+						t.Fatalf("unsupported mode kept: %q", saved.Permission)
+					}
+					if tc.readonly { // started at once; a writable one waits for Start
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						if len(f.starts) != 1 || f.starts[0]["launcher"] != agent {
+							t.Fatalf("starts = %v", f.starts)
+						}
+						if tc.effortKept {
+							if f.starts[0]["effort"] != tc.effort || f.starts[0]["permission_mode"] != nil {
+								t.Fatalf("TRAE CLI read-only start: %v", f.starts[0])
+							}
+						} else {
+							noModesStart(t, f.starts[0])
+						}
 					}
 				})
 			})

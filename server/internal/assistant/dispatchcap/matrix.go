@@ -88,19 +88,28 @@ func StartTakesModesFor(agent string, listed proto.PermissionModeSet) bool {
 
 func StartTakesEffort(agent string) bool { return profile(agent).effort }
 
-// StartModesRefused is the refusal of a permission mode or effort the caller named for a launcher whose agent the node
-// refuses them for (traex, omp); nil when it named none, or for a work agent, which the node starts without them.
+// StartModesRefused reports the one option that must still stop a start: plan mode for a launcher whose agent takes
+// no permission mode. Plan is the explicit read-only/planning boundary: a caller in plan or read-only posture must
+// start the child in plan, and an executor that cannot name the mode cannot start it. Other unsupported options are
+// dropped by DroppedStartOptions and do not refuse the start.
 func StartModesRefused(launcher, agent, permission, effort string) error {
-	switch {
-	case !profile(agent).refuseMode:
-		return nil
-	case permission != "":
-		return fmt.Errorf("launcher %s runs %s, which takes no permission mode (%s): leave permission out; "+
-			"set readonly true for a task that only reads, and its first message carries the read-only constraint", launcher, agent, permission)
-	case effort != "" && !StartTakesEffort(agent):
-		return fmt.Errorf("launcher %s runs %s, which takes no effort (%s): leave effort out", launcher, agent, effort)
+	if profile(agent).refuseMode && strings.EqualFold(strings.TrimSpace(permission), "plan") {
+		return fmt.Errorf("launcher %s runs %s, which takes no permission mode and cannot start in plan mode; nothing was started", launcher, agent)
 	}
 	return nil
+}
+
+// DroppedStartOptions reports the permission mode and effort a caller named for an agent that does not take them.
+// Callers invoke it only after StartTakesModes reports the mode option unsupported. The plan boundary is never
+// dropped: StartModesRefused handles that error first.
+func DroppedStartOptions(permission, effort string) (droppedPermission, droppedEffort string) {
+	if permission != "" {
+		droppedPermission = permission
+	}
+	if effort != "" {
+		droppedEffort = effort
+	}
+	return droppedPermission, droppedEffort
 }
 
 // EffortLevels distinguishes native reasoning controls from managed Messages requests.

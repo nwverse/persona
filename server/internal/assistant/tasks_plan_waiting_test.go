@@ -337,12 +337,16 @@ func TestNonOwnerPlanWaitsDoNotPush(t *testing.T) {
 		first := requestTestPiece(t, e.s, root, "First prerequisite")
 		dependent := requestTestPiece(t, e.s, root, "Dependent work", first.ID)
 		e.s.mainPlansWait = false
-		plan := requestTestPlan(t, e.s, dependent)
-		if plan.State != planOpen || plan.Tasks[0].RequestGate != root.ID || len(taskStartMachines(e.f)) != 0 || len(e.f.pushed()) != 0 {
-			t.Fatalf("request gate bypassed or pushed: %+v %+v", plan, e.f.pushed())
+		plan := requestTestPlan(t, e.s, requestGateTask(dependent, ""))
+		// The request gate itself is not an owner-Start reason: the safe plan releases automatically, while the
+		// dependent stays in the request-gate queue and nothing launches or pushes before acceptance.
+		if plan.State != planStarted || plan.Tasks[0].RequestGate != root.ID ||
+			plan.Tasks[0].Queue == nil || plan.Tasks[0].Queue.Key != requestGateKey ||
+			len(taskStartMachines(e.f)) != 0 || len(e.f.pushed()) != 0 {
+			t.Fatalf("request gate must auto-release with the dependent queued: %+v %+v", plan, e.f.pushed())
 		}
 		if _, err := e.s.startPlan(context.Background(), plan.ID, nil, false); err == nil {
-			t.Fatal("automatic start bypassed request gate")
+			t.Fatal("a second non-owner start must not bypass the gate queue")
 		}
 	})
 

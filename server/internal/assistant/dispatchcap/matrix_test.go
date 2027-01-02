@@ -39,8 +39,20 @@ func TestLauncherMatrix(t *testing.T) {
 			if !PermissionModeSupported(tc.agent, listed, "plan") || PermissionModeSupported(tc.agent, listed, "default") != tc.fixed {
 				t.Error("wrong advertised mode precedence")
 			}
-			if (StartModesRefused("test", tc.agent, "default", "") != nil) != tc.refuse || (StartModesRefused("test", tc.agent, "", "high") != nil) != (tc.refuse && !tc.effort) {
-				t.Error("wrong explicit option refusal")
+			// Unsupported non-plan options are dropped by the start caller; only plan mode is a hard boundary.
+			if err := StartModesRefused("test", tc.agent, "default", "high"); err != nil {
+				t.Errorf("default/high refused for %q: %v", tc.agent, err)
+			}
+			if tc.refuse {
+				if err := StartModesRefused("test", tc.agent, "plan", ""); err == nil {
+					t.Errorf("plan mode must be refused for %q", tc.agent)
+				}
+			} else if err := StartModesRefused("test", tc.agent, "plan", ""); err != nil {
+				t.Errorf("plan refused for a mode-capable agent %q: %v", tc.agent, err)
+			}
+			mode, effort := DroppedStartOptions("default", "high")
+			if mode != "default" || effort != "high" {
+				t.Errorf("dropped options = %q/%q", mode, effort)
 			}
 		})
 	}

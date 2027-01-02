@@ -83,12 +83,22 @@ func CheckSendTaskOpenPartOf(label, taskPartOf, openPartOf string, withNoSent bo
 	return fmt.Errorf("%s already works on an open task with a different part_of", label)
 }
 
-// OtherWorkRefusal refuses a differently titled agent_send task on the caller's own active task in guided mode.
-func OtherWorkRefusal(label, openID, openTitle, wantClipped, openClipped string) error {
+// OtherWorkNote returns the advisory for a differently titled agent_send task on the Agent's current task, or ""
+// when the titles match. Both orchestration tiers send the message under the existing task with this note, which continues the receipt.
+func OtherWorkNote(label, openID, openTitle, wantClipped, openClipped string) string {
 	if wantClipped != "" && wantClipped != openClipped {
-		return fmt.Errorf("%s already works for your task %s (%q), not %q; nothing was sent. More of that task: send it with that "+
-			"title, or without task. Other work: close that task first (task_review), or hand the work to another agent",
-			label, openID, openTitle, wantClipped)
+		return fmt.Sprintf(" Note: %s is already working on your task %s (%q); your message was routed under that task.", label, openID, openTitle)
 	}
-	return nil
+	return ""
+}
+
+// IdenticalParentPrompt reports whether a spawn's prompt is exactly the trimmed parent assignment. Exact trimmed
+// equality only: a bounded subtask or scope narrowing changes the text and starts without the advisory.
+func IdenticalParentPrompt(parentAssignment, prompt string) bool {
+	return strings.TrimSpace(parentAssignment) == prompt
+}
+
+// IdenticalParentPromptNotice is the receipt note for a child prompt that copies the parent assignment verbatim.
+func IdenticalParentPromptNotice() string {
+	return "The child prompt is identical to the parent assignment; it was started as given, but give future spawns a bounded subtask with scope and evidence to return."
 }

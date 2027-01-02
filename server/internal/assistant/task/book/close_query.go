@@ -161,32 +161,6 @@ func SpawnedAgentEligible(rows map[string]*Todo, link AgentLink) bool {
 	})
 }
 
-// WaitsAfter reports whether target is reachable through After edges.
-func WaitsAfter(rows map[string]*Todo, todoID string, initialAfter []string, targetID string) bool {
-	queue := cleanIDs(initialAfter)
-	if todoID != "" {
-		if row := rows[todoID]; row != nil {
-			queue = cleanIDs(slices.Concat(queue, row.After))
-		}
-	}
-	seen := map[string]bool{}
-	for len(queue) > 0 {
-		id := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		if id == targetID {
-			return true
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		if row := rows[id]; row != nil {
-			queue = append(queue, row.After...)
-		}
-	}
-	return false
-}
-
 // cleanIDs is ids trimmed, without empty ones or repeats, in their order; never nil.
 func cleanIDs(ids []string) []string {
 	out := make([]string, 0, len(ids))

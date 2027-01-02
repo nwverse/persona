@@ -95,7 +95,7 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 }
 
 func (s *Service) handleDuplicateQueuedStart(ctx context.Context, t *PlanTask, dup *errDuplicateQueuedStart) {
-	s.replaceTaskQueue(ctx, *t, nil, queueCAS)
+	s.replaceTaskQueue(ctx, *t, nil, gates.QueueCAS())
 	s.signal(supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigCheck, Report: checkErrorReport,
 		Key: dup.key, Machine: t.Machine, Detail: dup.detail})
 }
@@ -314,7 +314,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 		task.RequestGate = s.planRequestGate(*task)
 		if task.RequestGate != "" {
-			if !ownerStarts(ctx) {
+			if !gates.RequestGateStartAllowed(ownerStarts(ctx), automatic != nil) {
 				return nil, planInvalid{i18n.Err("assistant-tasks.request_owner_start")}
 			}
 			if task.Continues != "" {
@@ -1298,12 +1298,12 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 	}
 	q := s.blockerWaitQueue(ctx, blocked.refs)
 	q.Retry = retry
-	policy := queueCAS
+	policy := gates.QueueCAS()
 	switch {
 	case t.RequestGate != "" && t.Queue != nil:
-		policy = queueOwnerStart
+		policy = gates.RequestWaitPolicy(t.OwnerStarted)
 	case t.claimedGatewayStart():
-		policy = queueQuotaStart
+		policy = gates.QueueQuotaStart()
 	}
 	if t.Queue != nil && (blocked.err != nil || blocked.after && t.Queue.Workspace != nil) {
 		*q = *t.Queue
@@ -1426,7 +1426,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if t.Queue != nil && (errors.Is(err, db.ErrTodoRunChanged) || errors.Is(err, db.ErrTodoPutOff) ||
 			(errors.Is(err, db.ErrTodoStateConflict) && t.Queue.Key != requestGateKey && t.Queue.Key != blockerWaitQueueKey && t.run != nil) ||
 			errors.Is(s.checkClaimedGatewayStart(ctx, t), errGatewayTaskHandled)) {
-			s.replaceTaskQueue(ctx, t, nil, queueCAS)
+			s.replaceTaskQueue(ctx, t, nil, gates.QueueCAS())
 		}
 		s.logf("task %s: dispatch round: %v", t.TodoID, err)
 		if t.Queue == nil { // a transient pre-launch failure on a queue is still pending
@@ -1446,7 +1446,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			return
 		}
 		if !proceed {
-			if cancelTodo && s.replaceTaskQueue(ctx, t, nil, queueCAS) {
+			if cancelTodo && s.replaceTaskQueue(ctx, t, nil, gates.QueueCAS()) {
 				if _, err := s.failTodoIf(ctx, t.TodoID, i18n.T(s.lang(ctx), "assistant-tasks.request_new_plan"), unstartedTodo, t.run); err != nil {
 					s.logf("task %s: settle cancelled role start: %v", t.TodoID, err)
 				}
@@ -1590,7 +1590,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	}
 	if errors.Is(err, errGatewayTaskHandled) || errors.Is(err, db.ErrTodoPutOff) {
-		s.replaceTaskQueue(ctx, t, nil, queueCAS)
+		s.replaceTaskQueue(ctx, t, nil, gates.QueueCAS())
 		return
 	}
 	var quotaState *gatewayQueueStateError

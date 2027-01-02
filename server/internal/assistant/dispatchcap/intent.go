@@ -189,6 +189,27 @@ func ModeRequiredCeiling(mode string) string {
 	return "workspace"
 }
 
+// ModeCeilingLevel is the authority a running-session mode change needs. Unlike launch semantics, plan is the
+// lowest posture and needs only a readonly ceiling: lowering the target to plan never escalates.
+func ModeCeilingLevel(mode string) string {
+	switch strings.TrimSpace(mode) {
+	case "bypassPermissions":
+		return "full"
+	case "plan":
+		return "readonly"
+	default:
+		return "workspace"
+	}
+}
+
+// ModeWithinCeiling reports whether mode does not exceed ceiling. Unknown modes fail closed.
+func ModeWithinCeiling(mode, ceiling string) bool {
+	if _, known := PermissionModeRank(mode); !known {
+		return false
+	}
+	return Covers(ceiling, ModeCeilingLevel(mode))
+}
+
 // DisplayCapability renders the capability a receipt should name. A workspace launch that starts in plan mode is the
 // explicit plan posture to the caller, even though its canonical authority remains workspace. A readonly launch keeps
 // "readonly" (and usually also reports permission_mode=plan).
