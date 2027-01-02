@@ -958,9 +958,6 @@ type Supervise struct {
 	Fresh bool
 }
 
-// LateSupervisor is who has not reviewed a finished task in time. ID is empty when the reader may not know (a private space).
-type LateSupervisor struct{ ID string }
-
 // SuperviseEntry is one task in it, with what happened (Kind: review, idle, needs_you, stalled, interrupted, failed,
 // started, escalated, ask, inbox…).
 type SuperviseEntry struct {
