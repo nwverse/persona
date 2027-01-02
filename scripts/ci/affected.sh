@@ -7,7 +7,8 @@
 #
 # The Go packages the change reaches run against a disposable Postgres, as a server shard does, with the repo-wide
 # guard tests; vet for the current Go target and windows/amd64 and check-fast's plan for everything else in the same diff run
-# beside them. A change to what selects or runs the checks runs full.sh instead.
+# beside them. Changed Go source other than tests then builds the deploy programs for all six targets, with the lane
+# hosted CI runs (server.sh build-deploy). A change to what selects or runs the checks runs full.sh instead.
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -41,11 +42,11 @@ fi
 if ! python3 scripts/ci/affected.py plan --base "$base" --json > "$work/plan.json"; then
   run_full "the JSON path plan failed"
 fi
-if ! python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(int(p["full"]), int(not p["changed"]), int(bool(p["go_guards"])))' \
+if ! python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(int(p["full"]), int(not p["changed"]), int(bool(p["go_guards"])), int(bool(p["deploy_build"])))' \
     "$work/plan.json" > "$work/state.txt"; then
   run_full "the plan state cannot be read"
 fi
-read -r full nothing need_guards < "$work/state.txt"
+read -r full nothing need_guards deploy_build < "$work/state.txt"
 if [ "$full" = 1 ]; then
   run_full "the change cannot be safely narrowed"
 elif [ "$full" != 0 ]; then
@@ -65,6 +66,7 @@ if [ "$need_guards" = 1 ]; then
 elif [ "$need_guards" != 0 ]; then
   run_full "the plan's guard state is invalid"
 fi
+case "$deploy_build" in 0|1) ;; *) run_full "the plan's deploy build state is invalid" ;; esac
 if ! python3 -c 'import json,sys; b=json.load(open(sys.argv[1]))["budgets"]; print(int(b["test_seconds"]), int(b["vet_seconds"]), int(b["vet_workers"]))' \
     "$work/plan.json" > "$work/budgets.txt"; then
   run_full "the outer budget policy is missing from the plan"
@@ -141,4 +143,6 @@ if [ "$fast_rc" -eq 2 ]; then
 fi
 if [ "$server_rc" -ne 0 ]; then exit "$server_rc"; fi
 if [ "$vet_rc" -ne 0 ]; then exit "$vet_rc"; fi
-exit "$fast_rc"
+if [ "$fast_rc" -ne 0 ]; then exit "$fast_rc"; fi
+# Last, so that six cross-builds do not compete for CPUs with tests that measure their own deadlines.
+if [ "$deploy_build" = 1 ]; then bash scripts/ci/server.sh build-deploy; fi

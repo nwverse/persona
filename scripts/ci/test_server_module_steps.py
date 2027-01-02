@@ -153,7 +153,9 @@ ci_run_step() {
                         self.assertEqual(where[f"Windows node vet ({idx}/6)"], f"build-windows-vet-{idx}")
                     self.assertEqual(where["Server programs with build-tags.txt"], "build-tags")
                     self.assertEqual(where["Tunnel tests with build-tags.txt"], "build-tags")
-                    self.assertEqual(where["Server programs with build-tags.txt (darwin/arm64)"], "build-tags-darwin")
+                    for goos in ("linux", "darwin", "windows"):
+                        for goarch in ("amd64", "arm64"):
+                            self.assertEqual(where[f"Deploy programs ({goos}/{goarch})"], f"build-deploy-{goos}")
                     self.assertEqual(where["Core-only sample extension"], "build-core-sample")
                     self.assertEqual(where["Scheduled job sample"], "build-schedule-sample")
                     self.assertEqual(where["N-1 compatibility"], "build-n1")

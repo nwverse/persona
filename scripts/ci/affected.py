@@ -11,7 +11,8 @@ works the change out from the diff against the merge base:
   tests read a changed file outside the module (a fixture, schema, doc or client source) come from check-fast's plan
   (scripts/test/check-fast.sh: its "server go test ./<group>/..." lines), as does whether the repo-wide guard tests
   run. These packages are tested against Postgres the way scripts/ci/server-shards.py tests a shard (the partitioned
-  packages in their partitions), and vetted for the current Go target and, where buildable, windows/amd64.
+  packages in their partitions), and vetted for the current Go target and, where buildable, windows/amd64. Changed
+  Go source other than tests also builds the deploy programs for all six targets (server.sh build-deploy).
 - Everything else (privacy scan, the scripts suites a path selects, web tests vitest related picks, site, sdk/ts,
   integrations, the ratchets) is check-fast's own plan for the same diff, run by check-fast with --no-server-go.
 - A change to what decides or runs the checks themselves (FULL: the CI scripts, the workflows, go.mod, the test
@@ -270,7 +271,7 @@ def server_shards_module():
 
 def make_plan(changed, root=ROOT, graph=None, fast=None):
     plan = {"changed": changed, "full": False, "reason": "", "go_packages": [], "go_guards": False,
-            "check_fast": [], "lanes": [], "budgets": {}}
+            "deploy_build": False, "check_fast": [], "lanes": [], "budgets": {}}
     if not changed:
         plan["reason"] = "no change against the base"
         return plan
@@ -310,6 +311,9 @@ def make_plan(changed, root=ROOT, graph=None, fast=None):
     packages = affected_packages(owned, graph) | expand_groups(groups, graph)
     plan["go_packages"] = sorted(packages)
     plan["go_guards"] = guards
+    # By path, not by go_packages: the host's package graph leaves out an import only another target's files have.
+    plan["deploy_build"] = any(path.startswith(("server/", "sdk/go/")) and path.endswith(".go")
+                               and not path.endswith("_test.go") for path in changed)
     try:
         plan["budgets"] = server_shards_module().affected_budgets(packages, guards)
     except (ImportError, OSError, AttributeError) as error:
@@ -399,6 +403,8 @@ def main():
               + (" (heavy run: partitioned/large/guards)" if budgets["heavy"] else ""))
     for package in plan["go_packages"]:
         print(f"    {package}")
+    if plan["deploy_build"]:
+        print("  deploy programs: linux, darwin and windows on amd64 and arm64 (scripts/ci/server.sh build-deploy)")
     print("  check-fast (with --no-server-go):")
     for line in plan["check_fast"]:
         if "server go" not in line and "repo-wide guards" not in line:
