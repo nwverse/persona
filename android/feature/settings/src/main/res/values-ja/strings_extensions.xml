@@ -515,4 +515,11 @@
     <string name="settings_ext_effort_unsupported_option">%1$s（非対応）</string>
     <string name="settings_ext_effort_not_supported_warning">このモデルは思考の強さ「%1$s」に対応していません。</string>
     <string name="settings_ext_effort_model_no_levels">このモデルは思考の強さの設定に対応していません。</string>
+    <string name="settings_ext_implied_events_stop">停止</string>
+    <string name="settings_ext_implied_events_stop_title">「%1$s」へのこれらのイベントを停止しますか？</string>
+    <string name="settings_ext_implied_events_stop_body">この拡張機能は以前から引き継いでいたイベントを受信しなくなります。ほかの権限はそのまま維持され、権限を求めるアップデートを承認しない限り再び受信することはありません。</string>
+    <string name="settings_ext_implied_events_stopped">引き継ぎイベントを停止しました</string>
+    <string name="settings_ext_implied_events_stop_failed">イベントを停止できませんでした：%1$s</string>
+    <string name="settings_ext_implied_events_stop_forbidden">これらのイベントを停止できるのは、フル権限を持つデバイスのみです。</string>
+    <string name="settings_ext_implied_events_stop_unsupported">このハブは引き継ぎイベントの直接停止に対応していません。ハブを更新するか、拡張機能のイベント機能をオフにしてください。</string>
 </resources>

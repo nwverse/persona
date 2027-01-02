@@ -804,4 +804,99 @@ class HttpExtensionManagementTest {
         assertTrue(gatewayFailure is ExtensionUiUnsupported)
         assertEquals(null, (gatewayFailure as ExtensionUiUnsupported).clientMessage)
     }
+
+    @Test fun revokesImpliedEventsWithOptionalTopicAndEncodesParams(): Unit = withHub { server, api ->
+        val afterRevoke = """{"id":"example-notes","name":"Example Notes","kind":"connectors","status":"running","source":"installed","enabled":true,"permissions":[{"key":"network","title":"Network access","detail":"api.example.com"}]}"""
+
+        server.enqueue(MockResponse().setBody(afterRevoke))
+        val revokedAll = api.revokeImpliedEvents("example-notes")
+        server.takeRequest().let {
+            assertEquals("DELETE", it.method)
+            assertEquals("/api/v1/extensions/example-notes/-/implied-events?entry_lists=1&object_lists=1", it.path)
+        }
+        assertEquals(listOf("network"), revokedAll.permissions.map { it.key })
+
+        server.enqueue(MockResponse().setBody(afterRevoke))
+        api.revokeImpliedEvents("example-notes", "inbox.changed")
+        server.takeRequest().let {
+            assertEquals("DELETE", it.method)
+            assertEquals("/api/v1/extensions/example-notes/-/implied-events?entry_lists=1&object_lists=1&topic=inbox.changed", it.path)
+        }
+
+        server.enqueue(MockResponse().setBody(afterRevoke))
+        api.revokeImpliedEvents("example-notes", "a b/c&d=1")
+        server.takeRequest().let {
+            assertEquals("DELETE", it.method)
+            val parsed = it.requestUrl!!
+            assertEquals("/api/v1/extensions/example-notes/-/implied-events", parsed.encodedPath)
+            assertEquals("1", parsed.queryParameter("entry_lists"))
+            assertEquals("1", parsed.queryParameter("object_lists"))
+            assertEquals("a b/c&d=1", parsed.queryParameter("topic"))
+        }
+
+        // Blank topic is treated as revoking all implied event grants.
+        server.enqueue(MockResponse().setBody(afterRevoke))
+        api.revokeImpliedEvents("example-notes", "   ")
+        server.takeRequest().let {
+            assertEquals("DELETE", it.method)
+            assertEquals("/api/v1/extensions/example-notes/-/implied-events?entry_lists=1&object_lists=1", it.path)
+        }
+
+        // Path traversal / invalid extension IDs are rejected before issuing a request.
+        assertTrue(runCatching { api.revokeImpliedEvents("../bad") }.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(4, server.requestCount)
+
+        // 403 and 404 propagate as HubFailure with status and code intact.
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"code":"forbidden","error":"read-only device"}"""))
+        val forbidden = runCatching { api.revokeImpliedEvents("example-notes") }.exceptionOrNull() as HubFailure
+        assertEquals(403, forbidden.status)
+        assertEquals("forbidden", forbidden.code)
+        assertEquals("read-only device", forbidden.message)
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(404).setBody("404 page not found\n"))
+        val olderHub = runCatching { api.revokeImpliedEvents("example-notes") }.exceptionOrNull() as HubFailure
+        assertEquals(404, olderHub.status)
+        assertNull(olderHub.code)
+    }
+
+    @Test fun checksFullDeviceRightsFailClosed(): Unit = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{"tokens":[{"id":"d1","role":"full"},{"id":"d2","role":"readonly"}],"current":"d1"}"""))
+        assertTrue(api.hasFullDeviceRights())
+        server.takeRequest().let {
+            assertEquals("GET", it.method)
+            assertEquals("/api/v1/auth/tokens", it.path)
+        }
+
+        // Hub master token reports an empty current device id.
+        server.enqueue(MockResponse().setBody("""{"tokens":[],"current":""}"""))
+        assertTrue(api.hasFullDeviceRights())
+        server.takeRequest()
+
+        // Non-full roles fail closed.
+        for (role in listOf("readonly", "answer", "scoped")) {
+            server.enqueue(MockResponse().setBody("""{"tokens":[{"id":"d2","role":"$role"}],"current":"d2"}"""))
+            assertFalse("role=$role must not have full rights", api.hasFullDeviceRights())
+            server.takeRequest()
+        }
+
+        // Missing current id in tokens list fails closed.
+        server.enqueue(MockResponse().setBody("""{"tokens":[{"id":"d1","role":"full"}],"current":"d9"}"""))
+        assertFalse(api.hasFullDeviceRights())
+        server.takeRequest()
+
+        // 403 (with or without code) and malformed responses fail closed without throwing.
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"error":"full device access required"}"""))
+        assertFalse(api.hasFullDeviceRights())
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setResponseCode(403).setBody("""{"code":"readonly_forbidden","error":"read-only device"}"""))
+        assertFalse(api.hasFullDeviceRights())
+        server.takeRequest()
+
+        server.enqueue(MockResponse().setBody("not-json"))
+        assertFalse(api.hasFullDeviceRights())
+        server.takeRequest()
+        Unit
+    }
 }

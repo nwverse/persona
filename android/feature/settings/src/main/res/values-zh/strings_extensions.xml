@@ -515,4 +515,11 @@
     <string name="settings_ext_effort_unsupported_option">%1$s（不支持）</string>
     <string name="settings_ext_effort_not_supported_warning">当前模型不支持思考强度「%1$s」。</string>
     <string name="settings_ext_effort_model_no_levels">该模型不支持设置思考强度。</string>
+    <string name="settings_ext_implied_events_stop">停止</string>
+    <string name="settings_ext_implied_events_stop_title">停止向「%1$s」发送这些事件？</string>
+    <string name="settings_ext_implied_events_stop_body">此扩展将不再收到之前沿用的这些事件。其他权限不受影响；本次安装之后不会再自动获得这些事件，除非后续更新明确申请权限并经你同意。</string>
+    <string name="settings_ext_implied_events_stopped">已停止沿用的事件权限</string>
+    <string name="settings_ext_implied_events_stop_failed">无法停止事件：%1$s</string>
+    <string name="settings_ext_implied_events_stop_forbidden">仅拥有完整权限的设备可以停止这些事件。</string>
+    <string name="settings_ext_implied_events_stop_unsupported">当前 Hub 暂不支持直接停止沿用的事件权限。请升级 Hub 或关闭该扩展的事件贡献。</string>
 </resources>

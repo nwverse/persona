@@ -40,6 +40,7 @@ import persona.core.contracts.api.ModelConfiguration
 import persona.core.contracts.api.ExtensionDetail
 import persona.core.contracts.api.ExtensionField
 import persona.core.contracts.api.ExtensionManagement
+import persona.core.contracts.api.ExtensionPermission
 import persona.core.contracts.api.ExtensionSecret
 import persona.core.contracts.api.ExtensionSecretUser
 import persona.core.contracts.api.HandoffRule
@@ -251,6 +252,7 @@ fun ExtensionPage(
     var sheetRequest by remember { mutableStateOf<ExtensionFieldSheetRequest?>(null) }
     var removing by remember { mutableStateOf(false) }
     var removingRule by remember { mutableStateOf<HandoffRule?>(null) }
+    var confirmingStopImpliedEvents by remember(extensionId) { mutableStateOf(false) }
     // Only what a machine's row shows: live metrics would redraw the page every few seconds.
     val machineList by remember(machines) {
         (machines ?: flowOf(emptyList())).map { list -> list.map { ExtensionMachine(it.id, it.displayName, it.os, it.online, it.computer) } }.distinctUntilChanged()
@@ -438,7 +440,12 @@ fun ExtensionPage(
                 schedules(detail, res)
                 sandbox(detail.extension.sandbox, detail.extension.name.ifBlank { extensionId },
                     onAllow = api.adminNetworkUrl(extensionId)?.let { url -> { uri.openUri(url) } })
-                permissions(detail)
+                permissions(
+                    detail = detail,
+                    canStopImpliedEvents = state.canRevokeImpliedEvents,
+                    stopBusy = stopImpliedEventsRowBusy(state),
+                    onStopImpliedEvents = { confirmingStopImpliedEvents = true },
+                )
                 if (manager == null && trustAccess != null) extensionInfoAccess(trustAccess,
                     editable = !detail.readOnly && detail.extension.source !in listOf("dev", "hub.json"))
             }
@@ -520,6 +527,51 @@ fun ExtensionPage(
                 scope.launch { if (model.removeHandoffRule(rule)) feedback?.notice(res.getString(R.string.settings_ext_rule_removed)) }
             })
     }
+    if (confirmingStopImpliedEvents && current != null) {
+        StopImpliedEventsConfirmDialog(
+            extensionName = current.extension.name.ifBlank { current.extension.id },
+            state = state,
+            onDismiss = { if (!state.revokingImpliedEvents) confirmingStopImpliedEvents = false },
+            onConfirm = {
+                if (canConfirmStopImpliedEvents(state)) {
+                    scope.launch {
+                        val stopped = model.revokeImpliedEvents()
+                        confirmingStopImpliedEvents = false
+                        if (stopped) {
+                            feedback?.notice(res.getString(R.string.settings_ext_implied_events_stopped))
+                        } else {
+                            model.state.value.error?.let { feedback?.notice(it) }
+                        }
+                    }
+                }
+            },
+        )
+    }
+}
+
+internal fun stopImpliedEventsRowBusy(state: ExtensionState): Boolean =
+    state.busy || state.saving || state.loading || state.updates.checking || state.revokingImpliedEvents
+
+internal fun canConfirmStopImpliedEvents(state: ExtensionState): Boolean =
+    !stopImpliedEventsRowBusy(state) && state.canRevokeImpliedEvents
+
+@Composable
+internal fun StopImpliedEventsConfirmDialog(
+    extensionName: String,
+    state: ExtensionState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    JDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.settings_ext_implied_events_stop_title, extensionName),
+        text = stringResource(R.string.settings_ext_implied_events_stop_body),
+        destructive = true,
+        confirmEnabled = canConfirmStopImpliedEvents(state),
+        confirmLoading = state.revokingImpliedEvents,
+        dismissEnabled = !state.revokingImpliedEvents,
+        confirm = stringResource(R.string.settings_ext_implied_events_stop) to onConfirm,
+    )
 }
 
 @Composable
@@ -1025,12 +1077,34 @@ private fun LazyListScope.schedules(detail: ExtensionDetail, res: Resources) {
     item("schedules-note") { Note(stringResource(R.string.settings_ext_schedules_footer)) }
 }
 
-private fun LazyListScope.permissions(detail: ExtensionDetail) {
+private fun LazyListScope.permissions(
+    detail: ExtensionDetail,
+    canStopImpliedEvents: Boolean,
+    stopBusy: Boolean,
+    onStopImpliedEvents: () -> Unit,
+) {
     if (detail.permissions.isEmpty()) return
     item("permissions-title") { JSectionHeader(stringResource(R.string.settings_ext_it_can)) }
     itemsIndexed(detail.permissions, key = { _, it -> "permission-${it.key}" }) { index, permission ->
+        val isImpliedEvents = permission.key == ExtensionPermission.KEY_IMPLIED_EVENTS
+        val showStop = isImpliedEvents && canStopImpliedEvents
         JGroupItem(GroupPosition.of(index, detail.permissions.size)) {
-            JRow(permission.title, subtitle = permission.detail?.takeIf { it.isNotBlank() }, subtitleLines = 4)
+            JRow(
+                permission.title,
+                Modifier.testTag("permission-${permission.key}"),
+                subtitle = permission.detail?.takeIf { it.isNotBlank() },
+                subtitleLines = if (isImpliedEvents) Int.MAX_VALUE else 4,
+                titleLines = if (isImpliedEvents) 2 else 1,
+                chevron = false,
+                trailing = if (showStop) ({
+                    JTextButton(
+                        stringResource(R.string.settings_ext_implied_events_stop),
+                        onStopImpliedEvents,
+                        Modifier.testTag("permission-implied-events-stop"),
+                        enabled = !stopBusy,
+                    )
+                }) else null,
+            )
         }
     }
     item("permissions-note") { Note(stringResource(R.string.settings_ext_permissions_note)) }

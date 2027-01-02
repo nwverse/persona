@@ -137,6 +137,20 @@ interface ExtensionManagement : ExtensionUi, ExtensionMarkets {
     suspend fun removeHandoffRule(id: String, rule: String): ExtensionDetail =
         throw UnsupportedOperationException("Hand-off rules unsupported by this hub")
 
+    /**
+     * Whether the paired device holds full rights (`role == "full"` or hub master token) and may perform owner-only
+     * extension permission writes such as revoking kept-from-before event grants (#19652). Defaults to false
+     * (fail-closed) so read-only and restricted devices never expose executable revoke controls.
+     */
+    suspend fun hasFullDeviceRights(): Boolean = false
+
+    /**
+     * `DELETE /api/v1/extensions/{id}/-/implied-events[?topic=…]`: revokes kept-from-before event grants for [id]
+     * (all of them when [topic] is null or blank, or one topic) and returns the refreshed detail (#19652).
+     */
+    suspend fun revokeImpliedEvents(id: String, topic: String? = null): ExtensionDetail =
+        throw UnsupportedOperationException("Revoking implied events unsupported by this hub")
+
     /** `PUT /api/v1/extensions/{id}/-/auto-upgrade`: a market extension's own auto-upgrade switch (docs/extensions/extensions.md "Auto-upgrade"). */
     suspend fun setAutoUpgrade(id: String, auto: Boolean): ExtensionDetail =
         throw UnsupportedOperationException("Auto-upgrades unsupported by this hub")
@@ -348,7 +362,12 @@ data class HandoffRule(
 
 /** A line of what an extension may do (`permissions`). */
 @Serializable
-data class ExtensionPermission(val key: String = "", val title: String = "", val detail: String? = null)
+data class ExtensionPermission(val key: String = "", val title: String = "", val detail: String? = null) {
+    companion object {
+        /** Permission line key for legacy implied event grants revocable via `DELETE …/-/implied-events` (#19652). */
+        const val KEY_IMPLIED_EVENTS = "implied_events"
+    }
+}
 
 /** `GET /api/v1/extensions/{id}/-/`: the extension with its form, settings, secrets and permissions. */
 data class ExtensionDetail(

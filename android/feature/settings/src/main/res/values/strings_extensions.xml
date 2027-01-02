@@ -533,4 +533,11 @@
     <string name="settings_ext_effort_unsupported_option">%1$s (unsupported)</string>
     <string name="settings_ext_effort_not_supported_warning">Reasoning effort “%1$s” is not supported by this model.</string>
     <string name="settings_ext_effort_model_no_levels">This model does not take a reasoning effort setting.</string>
+    <string name="settings_ext_implied_events_stop">Stop</string>
+    <string name="settings_ext_implied_events_stop_title">Stop these events for “%1$s”?</string>
+    <string name="settings_ext_implied_events_stop_body">This extension will stop receiving the events kept from before. Its other permissions stay unchanged, and this install won\'t get these events again without an update that asks for permission.</string>
+    <string name="settings_ext_implied_events_stopped">Stopped kept events</string>
+    <string name="settings_ext_implied_events_stop_failed">Couldn\'t stop events: %1$s</string>
+    <string name="settings_ext_implied_events_stop_forbidden">Only a device with full rights can stop these events.</string>
+    <string name="settings_ext_implied_events_stop_unsupported">This hub doesn\'t support stopping kept events directly. Update the hub or turn off the extension\'s events contribution.</string>
 </resources>
