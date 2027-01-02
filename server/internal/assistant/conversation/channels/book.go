@@ -115,6 +115,21 @@ func (p prefs) routing(v channel.View) channelroute.Routing {
 
 const recentKeep = 5
 
+// replyMessagesKeep bounds the outbound-message index per channel: the messages the channel answered with that the
+// owner may quote-reply to. FIFO, oldest dropped first.
+const replyMessagesKeep = 256
+
+// replyMessage is one delivered bot message's conversation, indexed by its provider message id.
+type replyMessage struct {
+	MachineID string `json:"machine_id"`
+	SessionID string `json:"session_id"`
+}
+
+type replyMessageEntry struct {
+	MessageID string `json:"message_id"`
+	replyMessage
+}
+
 type state struct {
 	WorkReceipts channelpace.WorkReceipts `json:"work_receipts,omitempty"`
 	Runs         []*channel.Run           `json:"runs,omitempty"`
@@ -122,6 +137,9 @@ type state struct {
 	// Seen are, by channel, the ids of the latest messages taken (the chat apps deliver some again).
 	Seen          map[string][]string `json:"seen,omitempty"`
 	ChannelAnchor channel.Anchors     `json:"channel_anchor,omitempty"`
+	// ReplyMessages maps a channel to its recent delivered bot messages (provider id -> conversation), newest last.
+	// The field is additive and omitempty, so older builds simply ignore it on rolling upgrade/downgrade.
+	ReplyMessages map[string][]replyMessageEntry `json:"reply_messages,omitempty"`
 }
 
 // Book is the channels' settings and state in memory.
@@ -416,6 +434,104 @@ func (b *Book) AnchorHolds(machine, session, id string, read assistantwire.Chann
 	defer b.mu.Unlock()
 	now, ok := b.st.ChannelAnchor.Resolve(machine, session, id)
 	return b.stLoaded && ok && now == read
+}
+
+// RememberReply indexes a bot message the channel delivered, so a later quote-reply to it can be routed back to the
+// same conversation. It is best-effort bookkeeping: a missing/empty id, an unsettled or unloaded state, or a failed
+// save only logs and never interrupts the answer delivery.
+func (b *Book) RememberReply(ctx context.Context, channelID, messageID, machine, session string) {
+	if channelID == "" || messageID == "" || machine == "" || session == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loadPrefsLocked(ctx)
+	b.loadStateLocked(ctx)
+	if !b.loaded || !b.stLoaded || b.settlement != nil {
+		return
+	}
+	b.rememberReplyLocked(channelID, messageID, machine, session)
+	if err := b.saveStateLocked(); err != nil {
+		b.host.Logf("channels: save reply index: %v", err)
+	}
+}
+
+// rememberReplyLocked appends one delivered message to the channel's bounded index; the caller holds b.mu.
+func (b *Book) rememberReplyLocked(channelID, messageID, machine, session string) {
+	entries := slices.DeleteFunc(slices.Clone(b.st.ReplyMessages[channelID]), func(e replyMessageEntry) bool {
+		return e.MessageID == messageID
+	})
+	entries = append(entries, replyMessageEntry{MessageID: messageID, replyMessage: replyMessage{MachineID: machine, SessionID: session}})
+	if len(entries) > replyMessagesKeep {
+		entries = entries[len(entries)-replyMessagesKeep:]
+	}
+	if b.st.ReplyMessages == nil {
+		b.st.ReplyMessages = map[string][]replyMessageEntry{}
+	}
+	b.st.ReplyMessages[channelID] = entries
+}
+
+// rememberRepliesLocked appends a batch of delivered message ids under the caller's book lock and saves once. It keeps
+// the same invariants as RememberReply; empty ids are skipped. A save failure is logged best-effort.
+func (b *Book) rememberRepliesLocked(ctx context.Context, channelID string, messageIDs []string, machine, session string) {
+	// SendPieces does not preload the book: load prefs/state here so a cold-start first send still records.
+	b.loadPrefsLocked(ctx)
+	b.loadStateLocked(ctx)
+	if channelID == "" || machine == "" || session == "" || !b.loaded || !b.stLoaded || b.settlement != nil {
+		return
+	}
+	entries := slices.Clone(b.st.ReplyMessages[channelID])
+	added := false
+	for _, messageID := range messageIDs {
+		if messageID == "" {
+			continue
+		}
+		entries = slices.DeleteFunc(entries, func(e replyMessageEntry) bool {
+			return e.MessageID == messageID
+		})
+		entries = append(entries, replyMessageEntry{MessageID: messageID, replyMessage: replyMessage{MachineID: machine, SessionID: session}})
+		added = true
+	}
+	if !added {
+		return // an all-empty batch must not trigger a write of the existing list
+	}
+	if len(entries) > replyMessagesKeep {
+		entries = entries[len(entries)-replyMessagesKeep:]
+	}
+	if b.st.ReplyMessages == nil {
+		b.st.ReplyMessages = map[string][]replyMessageEntry{}
+	}
+	b.st.ReplyMessages[channelID] = entries
+	if err := b.saveStateLocked(); err != nil {
+		b.host.Logf("channels: save reply index: %v", err)
+	}
+}
+
+// ReplyTarget resolves the conversation a quoted message belongs to: first a delivered bot message index (the common
+// reply-to-answer case), then the durable conversation anchor for a reply to the owner's own older message. found is
+// false when neither records one; the caller then keeps the current route.
+func (b *Book) ReplyTarget(ctx context.Context, channelID, chatID, replyTo string) (machine, session string, found bool) {
+	if channelID == "" || replyTo == "" {
+		return "", "", false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loadStateLocked(ctx)
+	if !b.stLoaded {
+		return "", "", false
+	}
+	return b.replyTargetLocked(channelID, chatID, replyTo, false)
+}
+
+// replyTargetLocked is ReplyTarget's lock-held body.
+func (b *Book) replyTargetLocked(channelID, chatID, replyTo string, private bool) (machine, session string, found bool) {
+	for i := len(b.st.ReplyMessages[channelID]) - 1; i >= 0; i-- {
+		e := b.st.ReplyMessages[channelID][i]
+		if e.MessageID == replyTo && e.MachineID != "" && e.SessionID != "" {
+			return e.MachineID, e.SessionID, true
+		}
+	}
+	return b.st.ChannelAnchor.ConversationForReply(channelID, chatID, replyTo, private)
 }
 
 // WithTransfer serializes a whole-channel migration with admission, delivery

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -427,7 +428,7 @@ func TestAWorkReceiptIsKeptUntilItsWorkIsOver(t *testing.T) {
 	answer := func(b *Book, ref string) {
 		t.Helper()
 		b.Report() // reads the state
-		if err := b.SendPieces(t.Context(), work, call, im, channel.SendParams{Ref: ref, Text: "On it.", Kind: channel.OutAnswer, ReplyTo: ref},
+		if err := b.SendPieces(t.Context(), work, call, im, "server", channel.SendParams{Ref: ref, Text: "On it.", Kind: channel.OutAnswer, ReplyTo: ref},
 			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob, []channel.Blob) { return text, nil, nil }, nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -486,5 +487,239 @@ func TestReceiptDeadlineRetriesAreThrottledAndBounded(t *testing.T) {
 	}
 	if turn.RetryReceiptDeadline(2) {
 		t.Fatal("retry budget must be exhausted after 2 attempts")
+	}
+}
+
+func TestRememberReplyIndexPersistsEvictsAndForgets(t *testing.T) {
+	ctx := t.Context()
+	st := &platformtest.ChannelStore{}
+	h := &host{ctx: ctx, store: st}
+	b := New(h, time.Now)
+
+	b.RememberReply(ctx, im, "msg-1", "server", "s1")
+	machine, session, ok := b.ReplyTarget(ctx, im, "", "msg-1")
+	if !ok || machine != "server" || session != "s1" {
+		t.Fatalf("index lookup %q %q %v", machine, session, ok)
+	}
+	// The index survives a restart from the same store.
+	if _, _, ok := New(h, time.Now).ReplyTarget(ctx, im, "", "msg-1"); !ok {
+		t.Fatal("reply index was not persisted")
+	}
+
+	// FIFO cap: the oldest id is evicted once more than replyMessagesKeep are recorded.
+	for i := 2; i <= replyMessagesKeep+1; i++ {
+		b.RememberReply(ctx, im, fmt.Sprintf("msg-%d", i), "server", "s1")
+	}
+	if _, _, ok := b.ReplyTarget(ctx, im, "", "msg-1"); ok {
+		t.Fatal("oldest reply was not evicted")
+	}
+	if _, _, ok := b.ReplyTarget(ctx, im, "", fmt.Sprintf("msg-%d", replyMessagesKeep+1)); !ok {
+		t.Fatal("newest reply missing after eviction")
+	}
+
+	// Unbinding the channel forgets its reply index.
+	if err := b.Unbound(im); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := b.ReplyTarget(ctx, im, "", fmt.Sprintf("msg-%d", replyMessagesKeep+1)); ok {
+		t.Fatal("reply index survived channel Forget")
+	}
+}
+
+func TestReplyTargetFallsBackToConversationAnchor(t *testing.T) {
+	ctx := t.Context()
+	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+	b.mu.Lock()
+	b.stLoaded = true
+	b.st.ChannelAnchor = channel.Anchors{}.With("server", "s9", assistantwire.ChannelAnchor{
+		Contribution: im, ReplyTo: "root-1", ChatID: "c1", Sequence: 1,
+	})
+	b.mu.Unlock()
+
+	machine, session, ok := b.ReplyTarget(ctx, im, "c1", "root-1")
+	if !ok || machine != "server" || session != "s9" {
+		t.Fatalf("anchor lookup %q %q %v", machine, session, ok)
+	}
+	if _, _, ok := b.ReplyTarget(ctx, im, "other-chat", "root-1"); ok {
+		t.Fatal("anchor from another chat must not match")
+	}
+}
+
+func TestMessageTargetReplyPrivateAnchorWithoutChatID(t *testing.T) {
+	ctx := t.Context()
+	view := channel.View{ID: im, Kind: channel.KindIM}
+	seed := func(anchor assistantwire.ChannelAnchor) *Book {
+		b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+		b.mu.Lock()
+		b.stLoaded = true
+		b.st.ChannelAnchor = channel.Anchors{}.With("server", "s9", anchor)
+		b.mu.Unlock()
+		return b
+	}
+	look := func(b *Book, m channel.Message) (channel.Target, bool, error) {
+		return b.MessageTarget(ctx, im, view, m, true)
+	}
+
+	// A private-only message (no chat id) matches the recorded private anchor that omits the chat id.
+	b := seed(assistantwire.ChannelAnchor{Contribution: im, ReplyTo: "root-1", Private: true, Sequence: 1})
+	target, ok, err := look(b, channel.Message{ReplyTo: "root-1"})
+	if err != nil || !ok || target.MachineID != "server" || target.SessionID != "s9" {
+		t.Fatalf("private anchor target=%+v ok=%v err=%v", target, ok, err)
+	}
+	// A classified group message is not private, even with the same empty incoming chat id.
+	b = seed(assistantwire.ChannelAnchor{Contribution: im, ReplyTo: "root-1", Private: true, Sequence: 1})
+	if _, ok, err := look(b, channel.Message{ReplyTo: "root-1", ChatKind: channel.ChatKindGroup}); err != nil || ok {
+		t.Fatalf("group message must not match a private anchor: ok=%v err=%v", ok, err)
+	}
+	// A legacy anchor without the Private marker fails closed.
+	b = seed(assistantwire.ChannelAnchor{Contribution: im, ReplyTo: "root-1", Sequence: 1})
+	if _, ok, err := look(b, channel.Message{ReplyTo: "root-1"}); err != nil || ok {
+		t.Fatalf("legacy anchor must not match: ok=%v err=%v", ok, err)
+	}
+	// An anchor naming a chat id cannot serve a private-only message with no chat id.
+	b = seed(assistantwire.ChannelAnchor{
+		Contribution: im, ReplyTo: "root-1", ChatID: "group-1", Private: true, Sequence: 1,
+	})
+	if _, ok, err := look(b, channel.Message{ReplyTo: "root-1"}); err != nil || ok {
+		t.Fatalf("identified anchor must not match an empty chat id: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMessageTargetReplyStateUnreadFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+	// An uncertain settlement keeps the state unreadable, as after an invalidated transfer.
+	b.settlement, b.stLoaded = &settlement{before: 1}, false
+	view := channel.View{ID: im, Kind: channel.KindIM}
+
+	target, ok, err := b.MessageTarget(ctx, im, view, channel.Message{ReplyTo: "om-1"}, true)
+	if !errors.Is(err, channelpace.ErrStateUnread) || ok || target.Kind != "" {
+		t.Fatalf("unread quote state: target=%+v ok=%v err=%v, want ErrStateUnread", target, ok, err)
+	}
+	// No quoted reply: the ordinary target path neither reads state nor errors.
+	if _, ok, err := b.MessageTarget(ctx, im, view, channel.Message{Text: "hi"}, true); err != nil || ok {
+		t.Fatalf("followReply without ReplyTo must use the normal path: ok=%v err=%v", ok, err)
+	}
+	// Ordinary routing (followReply false) does not read state and keeps the current-target semantics.
+	if _, ok, err := b.MessageTarget(ctx, im, view, channel.Message{ReplyTo: "om-1"}, false); err != nil || ok {
+		t.Fatalf("ordinary routing must ignore unread reply state: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestSetExtCardSentinelIsNotIndexed(t *testing.T) {
+	ctx := t.Context()
+	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+	b.RememberReply(ctx, im, "real-card", "server", "s1")
+
+	run := &channel.Run{ID: "run-card", Channel: im, MachineID: "server", SessionID: "s1"}
+	b.Start(run, nil)
+	// channelpace reports a failed card show as the noMessage sentinel "-"; it must not become a reply anchor.
+	b.SetExt(run, "card", "-")
+	if _, _, ok := b.ReplyTarget(ctx, im, "", "-"); ok {
+		t.Fatal(`the "-" noMessage sentinel was indexed`)
+	}
+	b.SetExt(run, "card", "real-card-2")
+	machine, session, ok := b.ReplyTarget(ctx, im, "", "real-card-2")
+	if !ok || machine != "server" || session != "s1" {
+		t.Fatalf("real card id not indexed: %q %q %v", machine, session, ok)
+	}
+}
+
+// A card reported by a run the book no longer keeps (its channel was unbound) must not re-create a reply anchor.
+func TestSetExtStaleCardAfterUnboundIsNotIndexed(t *testing.T) {
+	ctx := t.Context()
+	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+	run := &channel.Run{ID: "run-stale", Channel: im, MachineID: "server", SessionID: "s1"}
+	b.Start(run, nil)
+	if err := b.Unbound(im); err != nil {
+		t.Fatal(err)
+	}
+	b.SetExt(run, "card", "stale-card")
+	if _, _, ok := b.ReplyTarget(ctx, im, "", "stale-card"); ok {
+		t.Fatal("a stale card from an unbound run was indexed")
+	}
+}
+
+type failingCancelStore struct {
+	*platformtest.ChannelStore
+}
+
+func (s *failingCancelStore) CancelChannelAdmissions(context.Context, string, map[string]any) error {
+	return errors.New("database unavailable")
+}
+
+func TestForgetKeepsReplyIndexWhenPersistFails(t *testing.T) {
+	ctx := t.Context()
+	st := &failingCancelStore{ChannelStore: &platformtest.ChannelStore{}}
+	h := &host{ctx: ctx, store: st}
+	b := New(h, time.Now)
+	b.RememberReply(ctx, im, "msg-keep", "server", "s1")
+
+	if err := b.Unbound(im); err == nil {
+		t.Fatal("expected the failing cancel write to surface")
+	}
+	machine, session, ok := b.ReplyTarget(ctx, im, "", "msg-keep")
+	if !ok || machine != "server" || session != "s1" {
+		t.Fatalf("in-memory index mutated before a successful write: %q %q %v", machine, session, ok)
+	}
+}
+
+type countingStateStore struct {
+	*platformtest.ChannelStore
+	puts int
+}
+
+func (c *countingStateStore) PutSetting(ctx context.Context, key string, value any) error {
+	c.puts++
+	return c.ChannelStore.PutSetting(ctx, key, value)
+}
+
+func TestRememberRepliesBatchSavesOnce(t *testing.T) {
+	ctx := t.Context()
+	st := &countingStateStore{ChannelStore: &platformtest.ChannelStore{}}
+	b := New(&host{ctx: ctx, store: st}, time.Now)
+	b.RememberReply(ctx, im, "seed", "server", "s1") // loads and writes once
+	st.puts = 0
+
+	wf := workFlow{askSlots: askSlots{b: b}}
+	b.mu.Lock()
+	wf.RememberRepliesLocked(ctx, im, []string{"msg-a", "", "msg-b"}, "server", "s1")
+	b.mu.Unlock()
+
+	if st.puts != 1 {
+		t.Fatalf("batch must save the state exactly once, got %d", st.puts)
+	}
+	for _, id := range []string{"msg-a", "msg-b"} {
+		if _, _, ok := b.ReplyTarget(ctx, im, "", id); !ok {
+			t.Fatalf("batched id %s missing", id)
+		}
+	}
+}
+
+func TestRememberRepliesLockedColdStartLoadsOnceAndEmptyBatchSkipsSave(t *testing.T) {
+	ctx := t.Context()
+	st := &countingStateStore{ChannelStore: &platformtest.ChannelStore{}}
+	b := New(&host{ctx: ctx, store: st}, time.Now) // no prior RememberReply
+
+	wf := workFlow{askSlots: askSlots{b: b}}
+	b.mu.Lock()
+	wf.RememberRepliesLocked(ctx, im, []string{"msg-a", "msg-b"}, "server", "s1")
+	b.mu.Unlock()
+
+	if st.puts != 1 {
+		t.Fatalf("cold-start batch should load and save exactly once, got %d puts", st.puts)
+	}
+	for _, id := range []string{"msg-a", "msg-b"} {
+		if _, _, ok := b.ReplyTarget(ctx, im, "", id); !ok {
+			t.Fatalf("cold-start id %s missing", id)
+		}
+	}
+
+	// An all-empty batch must not write the existing list again.
+	b.mu.Lock()
+	wf.RememberRepliesLocked(ctx, im, []string{"", ""}, "server", "s1")
+	b.mu.Unlock()
+	if st.puts != 1 {
+		t.Fatalf("empty batch must not save, puts=%d", st.puts)
 	}
 }

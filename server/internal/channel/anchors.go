@@ -61,7 +61,20 @@ func (saved conversationAnchors) multipleDestinations() bool {
 // Contribution is the channel id. The latest anchor of each conversation and its previous destinations are
 // searched, matching ChatID and ReplyTo exactly. ChatID is required so an anchor from another chat cannot seed a topic.
 func (anchors Anchors) ConversationForRoot(contribution, chatID, rootID string) (machine, session string, found bool) {
-	if contribution == "" || chatID == "" || rootID == "" {
+	return anchors.conversationFor(contribution, chatID, rootID, false)
+}
+
+// ConversationForReply resolves a quoted reply for /agy's reply routing. With a non-empty chatID it keeps the exact
+// ConversationForRoot match. A private-only channel omits chatID (docs/extensions/channels.md:373): that lookup is
+// allowed only when the incoming route is verified private and the recorded anchor is itself private with an empty
+// ChatID. Legacy anchors without the Private marker, anchors naming a chat, and duplicate hits in two conversations
+// all fail closed.
+func (anchors Anchors) ConversationForReply(contribution, chatID, rootID string, private bool) (machine, session string, found bool) {
+	return anchors.conversationFor(contribution, chatID, rootID, private)
+}
+
+func (anchors Anchors) conversationFor(contribution, chatID, rootID string, private bool) (machine, session string, found bool) {
+	if contribution == "" || rootID == "" || (chatID == "" && !private) {
 		return "", "", false
 	}
 	var winnerKey, winnerMachine, winnerSession string
@@ -71,8 +84,13 @@ func (anchors Anchors) ConversationForRoot(contribution, chatID, rootID string) 
 			continue
 		}
 		matches := func(anchor assistantwire.ChannelAnchor) bool {
-			return anchor.Contribution == contribution && anchor.ChatID != "" && anchor.ReplyTo != "" &&
-				anchor.ChatID == assistantwire.ChannelChatID(chatID) && anchor.ReplyTo == rootID
+			if anchor.Contribution != contribution || anchor.ReplyTo == "" || anchor.ReplyTo != rootID {
+				return false
+			}
+			if chatID != "" {
+				return anchor.ChatID != "" && anchor.ChatID == assistantwire.ChannelChatID(chatID)
+			}
+			return private && anchor.Private && anchor.ChatID == ""
 		}
 		hit := matches(saved.ChannelAnchor)
 		if !hit {

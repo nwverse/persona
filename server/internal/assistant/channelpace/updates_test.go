@@ -144,7 +144,7 @@ func TestInstalledChannelProgressSettlement(t *testing.T) {
 	progress().Show(ctx, 2*time.Minute, nil, "Checking")
 	err := channelpace.AnswerSink(ctx, buttonChat, &run, "Started.", "", 3*time.Minute, false, run.Ext, progress(),
 		func(ctx context.Context, reply channel.SendParams, _ string, card proto.ToneCardRef, into func(map[string]any) bool) error {
-			return channelpace.SendPieces(ctx, b, call, buttonChat, reply, run.SessionID, card, nil, nil, into)
+			return channelpace.SendPieces(ctx, b, call, buttonChat, "server", reply, run.SessionID, card, nil, nil, into)
 		}, t.Logf)
 	if err != nil || sends != 1 || len(edits) != 2 || !strings.Contains(edits[0], "Checking") || !strings.HasPrefix(edits[1], "Finished") || len(b.receipts) != 1 {
 		t.Fatalf("answer err=%v sends=%d edits=%q receipts=%d", err, sends, edits, len(b.receipts))

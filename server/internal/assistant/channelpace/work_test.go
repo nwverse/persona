@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,7 +21,11 @@ type receiptBook struct {
 	receipts   channelpace.WorkReceipts
 	open       bool
 	generation uint64
+	replies    []replyRecord
+	batchCalls int
 }
+
+type replyRecord struct{ messageID, machine, session string }
 
 func (b *receiptBook) PluginView(_ context.Context, id string) (channel.View, bool, error) {
 	return channel.View{ID: id, Kind: channel.KindIM, Capabilities: channel.Capabilities{MaxText: 64}}, true, nil
@@ -30,6 +35,12 @@ func (b *receiptBook) WorkBookLocked() *channelpace.WorkReceipts { return &b.rec
 func (*receiptBook) SaveStateLocked(context.Context) error       { return nil }
 func (b *receiptBook) WorkPending(_ context.Context, session string) bool {
 	return session == "parent" && b.open
+}
+func (b *receiptBook) RememberRepliesLocked(_ context.Context, _ string, messageIDs []string, machine, session string) {
+	b.batchCalls++
+	for _, messageID := range messageIDs {
+		b.replies = append(b.replies, replyRecord{messageID, machine, session})
+	}
 }
 
 func TestSupervisedChannelReceipts(t *testing.T) {
@@ -64,7 +75,7 @@ func TestSupervisedChannelReceipts(t *testing.T) {
 		if local != "" {
 			t.Fatal("unexpected local file access")
 		}
-		return channelpace.SendPieces(ctx, book, call, id, reply, "parent", proto.ToneCardRef{}, nil, current, nil)
+		return channelpace.SendPieces(ctx, book, call, id, "server", reply, "parent", proto.ToneCardRef{}, nil, current, nil)
 	}
 	_, err := channelpace.SendChannelReply(anchors, "host", "parent", false, json.RawMessage(`{"text":"Started"}`),
 		func(string, string, string, assistantwire.ChannelAnchor) bool { return true }, send, func(string, string) {})
@@ -117,7 +128,7 @@ func TestWorkReceiptsRespectBindingAndLegacyChannels(t *testing.T) {
 				}
 				return nil
 			}
-			err := channelpace.SendPieces(t.Context(), b, call, "example", channel.SendParams{Text: "Update", ReplyTo: "msg", Kind: channel.OutAnswer}, "parent", proto.ToneCardRef{}, nil, func() bool { return tc != "stale anchor" }, nil)
+			err := channelpace.SendPieces(t.Context(), b, call, "example", "server", channel.SendParams{Text: "Update", ReplyTo: "msg", Kind: channel.OutAnswer}, "parent", proto.ToneCardRef{}, nil, func() bool { return tc != "stale anchor" }, nil)
 			if tc == "stale anchor" {
 				if !errors.Is(err, channelpace.ErrAdmissionChanged) || calls != 0 {
 					t.Fatalf("stale anchor: %v, calls=%d", err, calls)
@@ -157,7 +168,7 @@ func TestRapidWorkReceiptLifecycle(t *testing.T) {
 				}
 				out.(*channel.SendResult).WorkReceipt = id
 				return nil
-			}, "example", reply, "parent", proto.ToneCardRef{}, nil, nil, nil)
+			}, "example", "server", reply, "parent", proto.ToneCardRef{}, nil, nil, nil)
 			if err != nil {
 				rt.Fatal(err)
 			}
@@ -217,4 +228,84 @@ func TestRapidWorkReceiptLifecycle(t *testing.T) {
 		tick("tick")
 		tick("tick")
 	})
+}
+
+func TestSendPiecesRemembersDeliveredMessage(t *testing.T) {
+	book := &receiptBook{}
+	call := func(_ context.Context, method string, _ any, out any) error {
+		if method != assistantwire.ChannelsSend {
+			return nil
+		}
+		out.(*channel.SendResult).MessageID = "bot-msg-1"
+		return nil
+	}
+	reply := channel.SendParams{Ref: "r1", Text: "hello", Kind: channel.OutAnswer}
+	err := channelpace.SendPieces(t.Context(), book, call, "example", "machine-1", reply, "session-1", proto.ToneCardRef{}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := replyRecord{messageID: "bot-msg-1", machine: "machine-1", session: "session-1"}
+	if len(book.replies) != 1 || book.replies[0] != want {
+		t.Fatalf("remembered replies=%+v, want %+v", book.replies, want)
+	}
+}
+
+func TestSendPiecesBatchesPiecesInOneLockedWrite(t *testing.T) {
+	book := &receiptBook{}
+	var n int
+	call := func(_ context.Context, method string, _ any, out any) error {
+		if method != assistantwire.ChannelsSend {
+			return nil
+		}
+		n++
+		out.(*channel.SendResult).MessageID = "bot-" + strconv.Itoa(n)
+		return nil
+	}
+	// Longer than MaxText (64): the answer splits into two send frames.
+	reply := channel.SendParams{Ref: "r1", Kind: channel.OutAnswer, Text: stringsRepeat("abcdefghij", 12)}
+	err := channelpace.SendPieces(t.Context(), book, call, "example", "machine-1", reply, "session-1", proto.ToneCardRef{}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 2 {
+		t.Fatalf("sent frames=%d, want multiple pieces", n)
+	}
+	if book.batchCalls != 1 {
+		t.Fatalf("batch writes=%d, want exactly 1", book.batchCalls)
+	}
+	if len(book.replies) != n {
+		t.Fatalf("records=%d, want %d", len(book.replies), n)
+	}
+	for i, r := range book.replies {
+		if r.messageID != "bot-"+strconv.Itoa(i+1) || r.machine != "machine-1" || r.session != "session-1" {
+			t.Fatalf("record %d = %+v", i, r)
+		}
+	}
+}
+
+func TestSendPiecesSkipsIndexAfterGenerationChange(t *testing.T) {
+	book := &receiptBook{}
+	call := func(_ context.Context, method string, _ any, out any) error {
+		if method != assistantwire.ChannelsSend {
+			return nil
+		}
+		book.generation++ // channel generation changed while the pieces were being sent
+		out.(*channel.SendResult).MessageID = "bot-stale"
+		return nil
+	}
+	reply := channel.SendParams{Ref: "r1", Text: "hello", Kind: channel.OutAnswer}
+	if err := channelpace.SendPieces(t.Context(), book, call, "example", "machine-1", reply, "session-1", proto.ToneCardRef{}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if book.batchCalls != 0 || len(book.replies) != 0 {
+		t.Fatalf("stale generation must not write the index: calls=%d replies=%+v", book.batchCalls, book.replies)
+	}
+}
+
+func stringsRepeat(s string, n int) string {
+	var b strings.Builder
+	for range n {
+		b.WriteString(s)
+	}
+	return b.String()
 }

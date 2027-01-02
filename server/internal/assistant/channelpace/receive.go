@@ -105,7 +105,22 @@ func Receive(ctx context.Context, b ReceiveBook, data botcard.CommandData, bindi
 	}
 	if strings.HasPrefix(text, "/") && len(m.Images) == 0 && len(m.Files) == 0 {
 		cmd := &pluginMessage{p: b, binding: binding, message: m, hooks: hooks, plugin: func() (channel.View, error) { return plugin(), pluginErr }}
-		if name, arg, _ := botcard.ParseCommand(text); name == "/progress" {
+		name, arg, _ := botcard.ParseCommand(text)
+		if name == "/agy" {
+			// /agy starts a private-chat agent for every plugin, independent of the built-in channel hold. Reuse
+			// the canonical owner-only predicate: groups, topics, threaded non-direct chats and an unclassified
+			// chat that still names a chat/topic id are all unavailable.
+			v := plugin()
+			if pluginErr != nil {
+				return nil, false, NewRetry(pluginErr)
+			}
+			if v.Kind != channel.KindIM || (m.Thread != "" && m.ChatKind != channel.ChatKindDirect) ||
+				!channel.PrivateReply(m.PluginRunExt(v)) {
+				hooks.commandReply(i18n.T(b.BotLang(ctx), "http-status.unavailable"))
+				return nil, true, nil
+			}
+		}
+		if name == "/progress" {
 			v := plugin()
 			if pluginErr != nil {
 				return nil, false, NewRetry(pluginErr)

@@ -412,8 +412,8 @@ func (*unavailablePluginReceiveBook) BotLang(context.Context) i18n.Lang         
 func (*unavailablePluginReceiveBook) PluginView(context.Context, string) (channel.View, bool, error) {
 	return channel.View{}, false, nil
 }
-func (*unavailablePluginReceiveBook) PrefTarget(context.Context, string) (channel.Target, bool) {
-	return channel.Target{}, false
+func (*unavailablePluginReceiveBook) PrefTarget(context.Context, string, channel.View, channel.Message, bool) (channel.Target, bool, error) {
+	return channel.Target{}, false, nil
 }
 func (*unavailablePluginReceiveBook) MainTarget(context.Context) (channelpace.Target, error) {
 	return channelpace.NewTarget("mac", "Mac", "Main", proto.Session{MachineID: "mac", SessionID: "main"}, true, false), nil

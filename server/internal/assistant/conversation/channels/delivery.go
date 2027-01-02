@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -501,6 +502,12 @@ func (b *Book) forget(id string) (anchorGone bool, err error) {
 	st := b.st
 	st.Runs, st.Asks, st.ChannelAnchor, anchorGone = channelpace.ForgetPlan(b.st.Runs, b.st.Asks, b.st.ChannelAnchor, id)
 	st.WorkReceipts = st.WorkReceipts.Without(id)
+	// Copy-on-write: st is a shallow copy of b.st, so never delete from the shared map before the write succeeds.
+	if _, ok := b.st.ReplyMessages[id]; ok {
+		next := maps.Clone(b.st.ReplyMessages)
+		delete(next, id)
+		st.ReplyMessages = next
+	}
 	if store := b.host.ChannelStore(); store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), channelpace.ForgetTimeout)
 		defer cancel()

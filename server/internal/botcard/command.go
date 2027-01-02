@@ -33,6 +33,8 @@ type CommandData interface {
 	MainChat(ctx context.Context) (main, machine string)
 	SessionModelCatalog(context.Context, assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error)
 	SwitchSessionModel(context.Context, assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error)
+	// ApplyModel fills an agent start's model binding (the "agent.new" purpose); /agy verifies the pinned runtime survives.
+	ApplyModel(ctx context.Context, kind string, params map[string]any) error
 	StartAgent(ctx context.Context, machine string, params map[string]any) (proto.Session, error)
 	TasksOverview(ctx context.Context) (cards []*Card, fallbacks []string)
 }
@@ -81,6 +83,13 @@ type CommandHost interface {
 	TurnPending(machine, session string) bool
 	// Stop interrupts the turn, clears what the channel shows of it, and says how that went ("": nothing to say).
 	Stop(ctx context.Context, rt assistantwire.ChatResolved) (message string, err error)
+}
+
+// ReplyTargetHost is implemented by channels that can locate the conversation a command quotes (a reply to an older
+// bot message). found=true with an error is fail-closed: the quoted machine/session is gone and the channel must not
+// fall back to its current route. found=false lets the command use Target's current route.
+type ReplyTargetHost interface {
+	ReplyTarget(ctx context.Context) (target assistantwire.ChatTarget, resolved assistantwire.ChatResolved, found bool, err error)
 }
 
 // ErrCommandAborted: the message is to be taken again, or is no longer the channel's. Nothing is answered.
@@ -148,6 +157,12 @@ func RunCommand(ctx context.Context, l i18n.Lang, f assistantwire.FeishuFeatures
 			c.say(ctx, "agents_off")
 		} else if !h.Draw(ctx, "/start", rest) {
 			err = c.start(ctx, rest)
+		}
+	case "/agy":
+		if !f.Agents {
+			c.say(ctx, "agents_off")
+		} else {
+			err = c.agy(ctx, rest)
 		}
 	case "/stop", "/停止", "/停": // i18n-ignore: command aliases typed by the user
 		err = c.stop(ctx)

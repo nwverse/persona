@@ -34,6 +34,48 @@ func TestChannelAnchorLegacyStateAndEviction(t *testing.T) {
 		t.Fatalf("oldest retained anchor lost: %+v", got)
 	}
 }
+
+func TestConversationForReplyPrivateEmptyChatID(t *testing.T) {
+	private := Anchors{}.With("m", "s", assistantwire.ChannelAnchor{
+		Contribution: "chat", ReplyTo: "root-1", Private: true, Sequence: 1,
+	})
+	// A private-only route (empty chat id) matches a private anchor that also omits the chat id.
+	if m, s, ok := private.ConversationForReply("chat", "", "root-1", true); !ok || m != "m" || s != "s" {
+		t.Fatalf("private anchor lookup %q %q %v", m, s, ok)
+	}
+	// The same empty chat id is rejected on a non-private route.
+	if _, _, ok := private.ConversationForReply("chat", "", "root-1", false); ok {
+		t.Fatal("non-private route must not match an empty-chat-id anchor")
+	}
+	// A legacy anchor without the Private marker fails closed even on a verified private route.
+	legacy := Anchors{}.With("m", "s", assistantwire.ChannelAnchor{
+		Contribution: "chat", ReplyTo: "root-1", Sequence: 1,
+	})
+	if _, _, ok := legacy.ConversationForReply("chat", "", "root-1", true); ok {
+		t.Fatal("legacy anchor without Private marker must not match an empty chat id")
+	}
+	// An anchor naming a chat id cannot match a private message that carries none.
+	identified := Anchors{}.With("m", "s", assistantwire.ChannelAnchor{
+		Contribution: "chat", ReplyTo: "root-1", ChatID: "group-1", Private: true, Sequence: 1,
+	})
+	if _, _, ok := identified.ConversationForReply("chat", "", "root-1", true); ok {
+		t.Fatal("identified anchor must not match an empty chat id")
+	}
+	// Non-empty chat ids keep the exact match regardless of the private flag.
+	group := Anchors{}.With("m", "s", assistantwire.ChannelAnchor{
+		Contribution: "chat", ReplyTo: "root-2", ChatID: "group-1", Sequence: 1,
+	})
+	if _, _, ok := group.ConversationForReply("chat", "group-1", "root-2", false); !ok {
+		t.Fatal("exact chat id match must not require the private flag")
+	}
+	if _, _, ok := group.ConversationForReply("chat", "group-2", "root-2", false); ok {
+		t.Fatal("another chat id must not match")
+	}
+	// The root API keeps its chat-id requirement.
+	if _, _, ok := private.ConversationForRoot("chat", "", "root-1"); ok {
+		t.Fatal("ConversationForRoot must keep rejecting an empty chat id")
+	}
+}
 func TestRapidAnchorKeyAndIDNoCollisions(t *testing.T) {
 	part := rapid.OneOf(
 		rapid.String(),

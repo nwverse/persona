@@ -23,10 +23,14 @@ type workFlow struct {
 
 func (w workFlow) WorkBookLocked() *channelpace.WorkReceipts { return &w.b.st.WorkReceipts }
 
+func (w workFlow) RememberRepliesLocked(ctx context.Context, channelID string, messageIDs []string, machine, session string) {
+	w.b.rememberRepliesLocked(ctx, channelID, messageIDs, machine, session)
+}
+
 // SendPieces sends reply to channel id and keeps the receipt of a request whose work goes on (channelpace.SendPieces).
-func (b *Book) SendPieces(ctx context.Context, h WorkHost, call channelroute.ChannelsCall, id string, reply channel.SendParams, session string, card proto.ToneCardRef,
+func (b *Book) SendPieces(ctx context.Context, h WorkHost, call channelroute.ChannelsCall, id, machine string, reply channel.SendParams, session string, card proto.ToneCardRef,
 	collect func(channel.View, string) (string, []channel.Blob, []channel.Blob), current func() bool, into func(map[string]any) bool) error {
-	return channelpace.SendPieces(ctx, workFlow{askSlots{b: b}, h}, call, id, reply, session, card, collect, current, into)
+	return channelpace.SendPieces(ctx, workFlow{askSlots{b: b}, h}, call, id, machine, reply, session, card, collect, current, into)
 }
 
 // SettleWork tells the channels of the receipts kept whose conversation supervises nothing any more.
