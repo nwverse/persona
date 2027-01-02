@@ -6,7 +6,7 @@
 // while the page scrolls, and does not wait for Cua Driver, which the screen does not use. The screen is the screen-share
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
-import { ensureCloud, readBinding } from "../../lib/cloud-hosts";
+import { bindingOf, ensureCloud, readBinding, useCloudStore } from "../../lib/cloud-hosts";
 import { offlineManagerOf, useRoster } from "../../lib/managers";
 import { hostedManagersForMachine } from "../../lib/managers-admin";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -184,6 +184,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const online = m?.online ?? false;
   const timedOut = m && connectionTimedOut(m);
   useEffect(() => void ensureCloud(), []); // read ahead, so that Reconnect knows at once whether it is rented
+  const cloudLinked = !!bindingOf(useCloudStore(false), mid);
   const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel, while Management is open
   const managing = useRef(management);
   managing.current = management;
@@ -613,6 +614,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         </section>
       </>}
       {management && <>
+        <div className="flex flex-col gap-4">
         <section>
           <Heading title={t("machines-machinedetail.configuration")} />
           <PersonaSessionFilter key={`persona-filter-${m.id}`} machineID={m.id} manager={m.manager} />
@@ -648,9 +650,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
           )}
         </section>
 
-        <Suspense fallback={null}>
-          <CloudSection mid={mid} machineName={m.name} reveal={cloudShown} heading={(title, right) => <Heading title={title} right={right} />} />
-        </Suspense>
+        {/* a linked server comes first: whether it runs matters more than how its engines are set up */}
+        <div className={cx("empty:hidden", cloudLinked && "order-first")}>
+          <Suspense fallback={null}>
+            <CloudSection mid={mid} machineName={m.name} reveal={cloudShown} heading={(title, right) => <Heading title={title} right={right} />} />
+          </Suspense>
+        </div>
+        </div>
 
         {m.computer && <ComputerSection mid={mid} computer={m.computer} online={online} manager={m.manager} />}
         {m.browser && <BrowserSection mid={mid} browser={m.browser} online={online} remoteBrowserCookies={m.remote_browser_cookies === true} initialCookieProfile={signinsProfile} />}

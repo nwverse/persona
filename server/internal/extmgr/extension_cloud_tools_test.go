@@ -79,7 +79,7 @@ func TestCloudTools(t *testing.T) {
 		} `json:"hosts"`
 		Problems []map[string]any `json:"problems"`
 	}
-	if res.IsError || json.Unmarshal([]byte(text(res)), &hosts) != nil || len(hosts.Hosts) != 3 || len(hosts.Problems) != 1 {
+	if res.IsError || json.Unmarshal([]byte(text(res)), &hosts) != nil || len(hosts.Hosts) != 3 || len(hosts.Problems) != 2 {
 		t.Fatalf("cloud_hosts %+v", res)
 	}
 	named := map[string]string{}

@@ -1005,14 +1005,12 @@ printf '\n'
 func TestModelRunWaitsForASlot(t *testing.T) {
 	ran := filepath.Join(t.TempDir(), "ran")
 	fakeClaudeHome(t, "touch "+shellQuote(ran)+"\n")
-	for range cap(modelRunSlots) {
-		modelRunSlots <- struct{}{}
-	}
-	defer func() {
-		for range cap(modelRunSlots) {
-			<-modelRunSlots
+	for range proto.DefaultModelRunSlots {
+		if !modelRunSlots.Acquire(t.Context()) {
+			t.Fatal("no free slot")
 		}
-	}()
+		defer modelRunSlots.Release()
+	}
 	if _, err := runModel(t, proto.ModelRunParams{Launcher: "claude", Prompt: "ping", TimeoutMS: 200}); refusalCode(err) != proto.CodeModelRunTimeout {
 		t.Fatalf("busy: %v", err)
 	}

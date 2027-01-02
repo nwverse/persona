@@ -209,8 +209,15 @@ func specFor(machineType string) wire.CloudSpec {
 	} else if m := predefinedRe.FindStringSubmatch(machineType); m != nil {
 		cpu, _ := strconv.Atoi(m[1])
 		s.Cpu = float64(cpu)
+		s.MemoryMb = int64(cpu) * memoryPerCPU[m[0][:strings.LastIndexByte(m[0], '-')]]
 	}
 	return s
+}
+
+// memoryPerCPU is the memory of each vCPU, in MB, of the E2 types, whose size is a fixed multiple of it
+// (https://docs.cloud.google.com/compute/docs/general-purpose-machines). Other types show no memory.
+var memoryPerCPU = map[string]int64{
+	"e2-standard": 4096, "e2-highmem": 8192, "e2-highcpu": 1024,
 }
 
 // requestUUID is the requestId Compute Engine dedupes a write by: a UUID derived from the hub's request id, so a

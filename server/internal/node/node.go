@@ -330,6 +330,7 @@ type Node struct {
 	listPolicy          sessionlist.Book
 	localTranscripts    transcriptindex.LocalCache
 	transcriptMetaCache transcriptindex.MetaCache[metadata.Meta, *metadata.Scan]
+	modelRunSlotsSeen   int64 // the latest model_run_slots_seq of this connection (modelpool.RunSlots.Configure)
 	watchBook           transcriptindex.WatchBook[*stream.Watch[watchCLI]]
 	deltaOrder          transcriptindex.DeltaOrder
 	boxDrafts           inputbox.DraftMemory     // pane -> the draft the box probe last found there (boxprobe.go)
@@ -3417,7 +3418,7 @@ var sleepCtx = hooks.SleepContext
 
 // nodeConfigure is node.configure. The fields apply in the order below, one the call does not carry leaves its setting as
 // it is, and a failure stops the rest with the earlier ones applied.
-func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, error) {
+func (n *Node) nodeConfigure(ctx context.Context, params json.RawMessage) (any, error) {
 	var c struct {
 		// HubFeatures comes from the hub at handoff or when a live module changes. A full handoff without
 		// it means an older hub, and other partial configuration updates leave it alone.
@@ -3477,7 +3478,8 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		LiveReplies *map[string]bool `json:"live_replies"`
 		// OpGuard: the sessions Persona starts get the 1Password CLI guard (Settings › Machines, secgate/op_guard.go,
 		// #25340); nil (an older hub) leaves the owner's last choice as it is, on at first.
-		OpGuard *bool `json:"op_guard"`
+		OpGuard                   *bool `json:"op_guard"`
+		proto.ModelRunSlotsUpdate       // model.run calls at once (modelpool.RunSlots, #52264)
 		// ExtraPath: directories at the front of the node's PATH (hub.json machines[].extra_path, toolpath.go);
 		// nil (an older hub, a call that says nothing of it) leaves PATH as it is, [] takes them out.
 		ExtraPath *[]string `json:"extra_path"`
@@ -3653,6 +3655,7 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 			n.logf("op guard: keep the owner's choice (on=%t): %v", *c.OpGuard, err)
 		}
 	}
+	modelRunSlots.Configure(ctx, c.ModelRunSlotsUpdate, &n.modelRunSlotsSeen)
 	if c.AgyIdleCompaction != nil {
 		n.setAgyIdleCompaction(*c.AgyIdleCompaction)
 	}
