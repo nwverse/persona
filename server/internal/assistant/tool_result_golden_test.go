@@ -565,9 +565,11 @@ func TestGoldenAgentModesResults(t *testing.T) {
 	healthChat := proto.Session{SessionID: "health-chat", MachineID: "server", Cwd: "/home/me/.persona/health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle, UpdatedAt: time.Now()}
 	healthAgent := base
 	healthAgent.SessionID, healthAgent.Space = "h1abcdef01", SpaceHealth
+	defaultAgent := base
+	defaultAgent.SessionID = "d1abcdef01"
 	legacy := proto.Session{SessionID: "s7abcdef01", MachineID: "mac", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()}
 	ft.sessions("server", healthChat)
-	ft.sessions("mac", base, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, legacy)
+	ft.sessions("mac", base, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, defaultAgent, legacy)
 	todo := todobook.Todo{ID: "todo_ro_1", Origin: "conv1", Title: "Inspect code", CreatedAt: time.Now()}
 	seedTodoMap(ft.s, map[string]*todobook.Todo{todo.ID: &todo})
 	if err := ft.s.linkTodoAgentWithSource(t.Context(), todo.ID, "mac", roSess.SessionID, "", "", "", "", "manual", ""); err != nil {
@@ -626,12 +628,13 @@ func TestGoldenAgentModesResults(t *testing.T) {
 		{"effort unsupported by list", "conv1", map[string]any{"machine": "mac", "session_id": paseo.SessionID, "effort": "xhigh"}, nil, nil},
 		{"effort disabled", "conv1", map[string]any{"machine": "mac", "session_id": noModes.SessionID, "effort": "high"}, nil, nil},
 		{"privacy space isolation", "conv1", map[string]any{"machine": "mac", "session_id": healthAgent.SessionID, "model": "opus"}, nil, nil},
+		{"privacy space isolation, health to default", "health-chat", map[string]any{"machine": "mac", "session_id": defaultAgent.SessionID, "model": "opus"}, nil, nil},
 		{"node rpc error", "conv1", map[string]any{"machine": "mac", "session_id": legacy.SessionID, "model": "opus"}, nil, &rpc.Error{Code: proto.CodeModesOnComputer, Message: "change modes on the computer"}},
 	} {
 		r.run(tc.name, func(*testing.T) (string, error) { setNode(tc.reply, tc.rpcErr); return call(tc.conv, tc.args) })
 	}
 	reset := func() {
-		ft.sessions("mac", base, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, legacy)
+		ft.sessions("mac", base, asst, stoppedCodex, stoppedClaude, ext, noModes, paseo, planSess, roSess, waitSess, healthAgent, defaultAgent, legacy)
 	}
 	for _, tc := range []struct {
 		name, conv string

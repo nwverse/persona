@@ -67,6 +67,9 @@ app on mac does not support changing effort via session.modes (desktop app). Not
 ## privacy space isolation [error]
 no agent h1abcdef01 (use agents_list)
 
+## privacy space isolation, health to default [error]
+no agent d1abcdef01 (use agents_list)
+
 ## node rpc error [error]
 app on mac: change modes on the computer
 
