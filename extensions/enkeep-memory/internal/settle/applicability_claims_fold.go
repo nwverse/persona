@@ -418,8 +418,6 @@ func CheckFoldNoSend(r ClaimsReading, corrections []ClaimsCorrection, hubReinclu
 		return true, NoGroupUserRejected
 	case NoGroupExpired:
 		return true, NoGroupExpired
-	case NoGroupMemberExcluded:
-		return true, FoldNoSendExcludedEverywhere
 	case NoGroupUnstated:
 		if len(r.Groups) == 0 {
 			r.Groups = []ClaimGroupReading{syntheticUnstatedGroup(ClaimsContext{ID: r.ID, Corrections: corrections})}

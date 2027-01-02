@@ -2102,13 +2102,10 @@ func applicabilityResident(cands []Candidate, total int, asOfDay string, wantTra
 // isExcludedEverywhereReading reports whether r folds to NoSend with
 // FoldNoSendExcludedEverywhere (all groups explicitly excluded everywhere).
 func isExcludedEverywhereReading(r *settle.ClaimsReading, _ []settle.ClaimsCorrection, _ string) bool {
-	if r == nil {
+	if r == nil || len(r.Groups) == 0 {
 		return false
 	}
-	if r.NoGroupReason == settle.NoGroupMemberExcluded {
-		return true
-	}
-	if len(r.Groups) == 0 || r.NoGroupReason == settle.NoGroupUserRejected || r.NoGroupReason == settle.NoGroupExpired {
+	if r.NoGroupReason == settle.NoGroupUserRejected || r.NoGroupReason == settle.NoGroupExpired {
 		return false
 	}
 	for _, gr := range r.Groups {

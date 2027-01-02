@@ -244,15 +244,6 @@ func ClaimsReadingFoldHash(r ClaimsReading) [32]byte {
 	for i := range r.Groups {
 		w.writeClaimGroupReading(&r.Groups[i])
 	}
-	if r.memberExclMask != 0 {
-		w.writeInt(int(r.memberExclMask))
-	}
-	if len(r.memberExclRawGroups) > 0 {
-		w.writeInt(len(r.memberExclRawGroups))
-		for i := range r.memberExclRawGroups {
-			w.writeClaimGroupReading(&r.memberExclRawGroups[i])
-		}
-	}
 	w.flush()
 	var sum [32]byte
 	w.h.Sum(sum[:0])
@@ -460,8 +451,6 @@ func hashClaimGroupReading(g ClaimGroupReading) uint64 {
 	// Input fields consumed by claims reading and folding.
 	f.writeBool(g.Input.PersonFact)
 	f.writeStrings(g.Input.MainSpaceNames)
-	f.writeBool(g.ownerVerified)
-	f.writeInt(int(g.memberUserExcl))
 	return f.h
 }
 
@@ -560,8 +549,6 @@ func claimGroupReadingsEqual(a, b ClaimGroupReading) bool {
 
 	// Input fields consumed by claims reading and folding.
 	return a.Input.PersonFact == b.Input.PersonFact &&
-		a.ownerVerified == b.ownerVerified &&
-		a.memberUserExcl == b.memberUserExcl &&
 		slices.Equal(a.Input.MainSpaceNames, b.Input.MainSpaceNames)
 }
 

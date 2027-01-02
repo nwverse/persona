@@ -1015,12 +1015,9 @@ func TestClaimsMemberLogStaysItsOwn(t *testing.T) {
 		{Event: ApplicabilityCorrection{ID: "k1", At: "2026-12-02T00:00:00Z", Type: ApplicabilityNotHere, Place: projectPlace("project-gamma")}},
 		{Event: ApplicabilityCorrection{ID: "k2", At: "2026-12-04T00:00:00Z", Type: ApplicabilityRevoke, Revokes: "k1"}},
 	}
-	r := readRawClaimsMembers(memberX, ClaimsContext{ID: "synth-ml", Corrections: entryLog})
+	r := ReadClaimsMembers(memberX, ClaimsContext{ID: "synth-ml", Corrections: entryLog})
 	expectMatch(t, "entry revoke stays in its log", r, beta, want{shown: false})
 	expectMatch(t, "entry revoke still revokes its own", r, sessProject("project-gamma", now15), want{shown: true, cite: false})
-	if eff := ReadClaimsMembers(memberX, ClaimsContext{ID: "synth-ml", Corrections: entryLog}); eff.NoGroupReason != NoGroupMemberExcluded {
-		t.Fatalf("sole restricted member effective reading must block with NoGroupMemberExcluded, got %q", eff.NoGroupReason)
-	}
 }
 
 // A member whose store version is unknown is read through the legacy
@@ -1516,13 +1513,10 @@ func TestClaimsMemberMergeUntimedEvents(t *testing.T) {
 		{Event: ApplicabilityCorrection{ID: "e1", Type: ApplicabilityNotHere, Place: projectPlace("project-gamma")}},
 		{Event: ApplicabilityCorrection{ID: "e2", At: "2026-12-01T00:00:00Z", Type: ApplicabilityHereToo, Place: projectPlace("project-alpha")}},
 	}
-	r := readRawClaimsMembers(members, ClaimsContext{ID: "synth-mu", Corrections: own})
+	r := ReadClaimsMembers(members, ClaimsContext{ID: "synth-mu", Corrections: own})
 	expectMatch(t, "alpha: the newer member exclusion holds", r, sessProject("project-alpha", now15), want{shown: false})
 	expectMatch(t, "gamma: the entry exclusion holds", r, sessProject("project-gamma", now15), want{shown: false})
 	expectMatch(t, "beta", r, sessProject("project-beta", now15), want{shown: true, cite: false})
-	if eff := ReadClaimsMembers(members, ClaimsContext{ID: "synth-mu", Corrections: own}); eff.NoGroupReason != NoGroupMemberExcluded {
-		t.Fatalf("sole restricted member effective reading must block with NoGroupMemberExcluded, got %q", eff.NoGroupReason)
-	}
 }
 
 // A member's "applies here too" only lifts the member's own exclusion: it
@@ -1534,15 +1528,12 @@ func TestClaimsMemberWidenStaysInRange(t *testing.T) {
 		{Event: ApplicabilityCorrection{ID: "m1", At: "2026-12-01T00:00:00Z", Type: ApplicabilityNotHere, Place: &Place{System: SystemPersona, Space: "space-work"}}},
 		{Event: ApplicabilityCorrection{ID: "m2", At: "2026-12-02T00:00:00Z", Type: ApplicabilityHereToo, Place: workAlpha}},
 	}}}
-	r := readRawClaimsMembers(reopen, ClaimsContext{ID: "synth-mw"})
+	r := ReadClaimsMembers(reopen, ClaimsContext{ID: "synth-mw"})
 	if shownAt(r, sessAt(*workAlpha, ActorWorker, now15)) {
 		t.Fatalf("the member widening must not carry the gamma group to work/alpha")
 	}
 	if !shownAt(r, sessProject("project-gamma", now15)) {
 		t.Fatalf("the gamma group still counts at gamma")
-	}
-	if eff := ReadClaimsMembers(reopen, ClaimsContext{ID: "synth-mw"}); eff.NoGroupReason != NoGroupMemberExcluded {
-		t.Fatalf("sole restricted member effective reading must block with NoGroupMemberExcluded, got %q", eff.NoGroupReason)
 	}
 	// Excluded everywhere, then reopened outside the group's range: nowhere.
 	nowhere := []ClaimsMember{{Claims: gamma, Corrections: []ClaimsCorrection{

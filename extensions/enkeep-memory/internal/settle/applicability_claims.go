@@ -118,28 +118,20 @@ func ctxEntryEvidenceCount(ctx ClaimsContext, e *entry.Entry) int {
 	return len(e.Evidence)
 }
 
-const (
-	memberExclWhere uint8 = 1 << iota
-	memberExclActor
-)
-
 // ClaimGroupReading is one group with its computed readings.
 type ClaimGroupReading struct {
-	Group          entry.ClaimGroup
-	Input          ApplicabilityInput
-	App            Applicability
-	ownerVerified  bool
-	memberUserExcl uint8
+	Group entry.ClaimGroup
+	Input ApplicabilityInput
+	App   Applicability
 }
 
 // NoGroupReason values explain why a claims reading produced no stored or
 // member applicability groups before synthesis or blocking.
 const (
-	NoGroupNone           = ""
-	NoGroupUnstated       = "no_group_unstated"        // live leaves/containers carry no structured applicability -> synthesize 1 unstated group
-	NoGroupUserRejected   = "no_group_user_rejected"   // any member marked wrong or deleted by user -> block (HideUserRejected / NoSend)
-	NoGroupExpired        = "no_group_expired"         // no user rejection, all dead members expired by valid-time -> HideExpired
-	NoGroupMemberExcluded = "no_group_member_excluded" // restricted member groups stripped with no verified owner group left -> block
+	NoGroupNone         = ""
+	NoGroupUnstated     = "no_group_unstated"      // live leaves/containers carry no structured applicability -> synthesize 1 unstated group
+	NoGroupUserRejected = "no_group_user_rejected" // any member marked wrong or deleted by user -> block (HideUserRejected / NoSend)
+	NoGroupExpired      = "no_group_expired"       // no user rejection, all dead members expired by valid-time -> HideExpired
 )
 
 // DeadCause values classify why a dead ClaimsMember is not live.
@@ -182,8 +174,6 @@ type ClaimsReading struct {
 	// the member still excludes, or one whose lift is already folded into the
 	// member's exclusions (for the exit audit's shadow comparison).
 	MemberWidensDropped []string
-	memberExclMask      uint8
-	memberExclRawGroups []ClaimGroupReading
 	supersede           bool
 }
 
@@ -521,73 +511,7 @@ func ensureClaimsContextSets(ctx *ClaimsContext) {
 	}
 }
 
-func isVerifiedOwnerEv(ev entry.Evidence) bool {
-	return entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true)
-}
-
-func claimGroupOwnerVerified(g entry.ClaimGroup, evs []entry.Evidence) bool {
-	if g.K.B == entry.ClaimBornAboutMe || g.K.B == entry.ClaimBornOnboarding {
-		return true
-	}
-	if len(g.P) == 0 {
-		return false
-	}
-	if len(evs) > 0 {
-		return slices.ContainsFunc(evs, func(ev entry.Evidence) bool {
-			ref := strings.TrimSpace(ev.Ref)
-			return ref != "" && slices.ContainsFunc(g.U, func(u entry.ClaimUnit) bool { return strings.TrimSpace(u.R) == ref }) && isVerifiedOwnerEv(ev)
-		})
-	}
-	for _, p := range g.P {
-		if !claimCoordCountsForPlace(p) {
-			continue
-		}
-		ref := claimCoordRef(p)
-		if ref == "" && p.RK != "" {
-			ref = p.RK + "/"
-		}
-		if ref != "" && isVerifiedOwnerEv(entry.Evidence{Source: p.S, Ref: ref, Space: p.Sp, Workspace: p.Ws, SessionClass: entry.SessionClass(p.Cls), Authority: entry.SpeakerAuthority(p.Au), Role: p.Ro, Era: p.Era, Who: entry.WhoSelf}) {
-			return true
-		}
-	}
-	return false
-}
-
-func stripRestrictedMemberGroups(r ClaimsReading) ClaimsReading {
-	var mask uint8
-	for _, g := range r.Groups {
-		mask |= g.memberUserExcl
-	}
-	if mask == 0 {
-		return r
-	}
-	kept := make([]ClaimGroupReading, 0, len(r.Groups))
-	anyOwner := false
-	for _, g := range r.Groups {
-		if g.memberUserExcl != 0 {
-			continue
-		}
-		kept = append(kept, g)
-		if g.ownerVerified && claimGroupLive(g) {
-			anyOwner = true
-		}
-	}
-	if !anyOwner {
-		r.memberExclRawGroups = r.Groups
-		r.Groups = nil
-		r.NoGroupReason = NoGroupMemberExcluded
-		r.memberExclMask = mask
-		return r
-	}
-	r.Groups = kept
-	return r
-}
-
 func readClaims(c *entry.Claims, ctx ClaimsContext, supersede bool) ClaimsReading {
-	return readClaimsWithEvidence(c, nil, ctx, supersede)
-}
-
-func readClaimsWithEvidence(c *entry.Claims, evs []entry.Evidence, ctx ClaimsContext, supersede bool) ClaimsReading {
 	r := ClaimsReading{ID: ctx.ID, supersede: supersede}
 	if c == nil {
 		return r
@@ -595,7 +519,7 @@ func readClaimsWithEvidence(c *entry.Claims, evs []entry.Evidence, ctx ClaimsCon
 	ensureClaimsContextSets(&ctx)
 	for _, g := range c.G {
 		in := ClaimGroupInput(g, ctx)
-		r.Groups = append(r.Groups, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in), ownerVerified: claimGroupOwnerVerified(g, evs)})
+		r.Groups = append(r.Groups, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in)})
 	}
 	return r
 }
@@ -700,7 +624,7 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 		ok, why = c.ReadableFor(ev)
 	}
 	if ok {
-		r = readClaimsWithEvidence(c, ev, ctx, supersede)
+		r = readClaims(c, ctx, supersede)
 	} else {
 		evEntry := e
 		if e != nil && ctx.EntryEvidence != nil {
@@ -708,7 +632,6 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 				cp := *e
 				cp.Evidence = full
 				evEntry = &cp
-				ev = full
 			}
 		}
 		lc, err := entry.LegacyClaims(evEntry, born)
@@ -722,9 +645,9 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 			in.MainSpaceNames = ctx.MainSpaceNames
 			in.MainSpaceNameSet = ctx.MainSpaceNameSet
 			r = ClaimsReading{ID: ctx.ID, supersede: supersede, Fallback: ClaimsFallbackEntryFields}
-			r.Groups = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in), ownerVerified: slices.ContainsFunc(ev, isVerifiedOwnerEv)}}
+			r.Groups = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in)}}
 		} else {
-			r = readClaimsWithEvidence(lc, ev, ctx, supersede)
+			r = readClaims(lc, ctx, supersede)
 			r.Fallback = why
 		}
 	}
@@ -738,11 +661,75 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 // refused (a key value out of the domain): it is read from its own fields.
 const ClaimsFallbackEntryFields = "legacy_freeze_refused"
 
+type memberGroupMeta struct {
+	subRestricted bool
+	memberID      string
+	srcEntry      *entry.Entry
+}
+
 type memberCollectStats struct {
-	anyUserRejected bool
-	anyExpired      bool
-	anyDeadOther    bool
-	anyLiveUnstated bool
+	anyUserRejected      bool
+	anyExpired           bool
+	anyDeadOther         bool
+	anyLiveUnstated      bool
+	bailToMain           bool
+	anySubMemberUserExcl bool
+	topLevelIDs          []string
+	groupMeta            []memberGroupMeta
+}
+
+func claimGroupOwnerVerified(g ClaimGroupReading, evs []entry.Evidence) bool {
+	if g.Group.K.B == entry.ClaimBornAboutMe || g.Group.K.B == entry.ClaimBornOnboarding {
+		return true
+	}
+	if len(evs) == 0 {
+		return false
+	}
+	fallbackEntryFields := g.Group.ID == "" && len(g.Group.P) == 0 && len(g.Group.U) == 0 && len(g.Input.Evidence) > 0
+	for _, ev := range evs {
+		ref := strings.TrimSpace(ev.Ref)
+		if ref == "" || !entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
+			continue
+		}
+		if fallbackEntryFields || slices.ContainsFunc(g.Group.U, func(u entry.ClaimUnit) bool { return strings.TrimSpace(u.R) == ref }) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripRestrictedSubMemberGroups drops user-excluded leaf sub-members (depth>=2)
+// only when no root/top-level/intermediate node has user-grade corrections, no
+// stripped ID also sits at depth 1, and a surviving live group has in-hand owner evidence.
+func stripRestrictedSubMemberGroups(r *ClaimsReading, entryOwn []ClaimsCorrection, stats *memberCollectStats, ctx ClaimsContext) {
+	if !stats.anySubMemberUserExcl || stats.bailToMain || len(gradeEvents(entryOwn, false)) > 0 {
+		return
+	}
+	kept := make([]ClaimGroupReading, 0, len(r.Groups))
+	anyOwner := false
+	for i, g := range r.Groups {
+		meta := stats.groupMeta[i]
+		if meta.subRestricted {
+			if meta.memberID != "" && slices.Contains(stats.topLevelIDs, meta.memberID) {
+				return
+			}
+			continue
+		}
+		kept = append(kept, g)
+		if !anyOwner && claimGroupLive(g) {
+			var evs []entry.Evidence
+			if meta.srcEntry != nil {
+				evs = meta.srcEntry.Evidence
+				if len(evs) == 0 && ctx.EntryEvidence != nil {
+					evs = ctx.EntryEvidence(meta.srcEntry)
+				}
+			}
+			anyOwner = claimGroupOwnerVerified(g, evs)
+		}
+	}
+	if anyOwner {
+		r.Groups = kept
+	}
 }
 
 // ReadClaimsMembers reads a class or abstract entry from its live members:
@@ -971,15 +958,6 @@ func ClaimsReadingFoldDigest(r ClaimsReading) string {
 	for _, g := range r.Groups {
 		writeClaimGroupReadingKey(&b, g)
 	}
-	if r.memberExclMask != 0 {
-		writeKeyInt(&b, int(r.memberExclMask))
-	}
-	if len(r.memberExclRawGroups) > 0 {
-		writeKeyInt(&b, len(r.memberExclRawGroups))
-		for _, g := range r.memberExclRawGroups {
-			writeClaimGroupReadingKey(&b, g)
-		}
-	}
 	return b.String()
 }
 
@@ -999,10 +977,6 @@ func visitedPathContains(path []string, id string) bool {
 }
 
 func ReadClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReading {
-	return stripRestrictedMemberGroups(readRawClaimsMembers(members, ctx))
-}
-
-func readRawClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReading {
 	ensureClaimsContextSets(&ctx)
 	r := ClaimsReading{ID: ctx.ID, supersede: ClaimsSupersession}
 	var stats memberCollectStats
@@ -1011,6 +985,7 @@ func readRawClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReadi
 	var memo map[memberMemoKey]*memberMemoEntry
 	var seenDropped map[string]bool
 	collectMembers(&r, members, ctx, entryOwn, nil, 1, visitedBuf[:0], &stats, &memo, &seenDropped)
+	stripRestrictedSubMemberGroups(&r, entryOwn, &stats, ctx)
 	if len(r.Groups) > 1 {
 		r.Groups = dedupClaimGroupReadings(r.Groups)
 	}
@@ -1100,6 +1075,13 @@ func collectMembers(
 		// entry's own (the entry's own go after on a tie).
 		kept, dropped := memberExclusions(m.Corrections)
 		own := mergeCorrectionsByAt(kept, inherited)
+		hasSub := len(m.Members) > 0
+		if depth == 1 && mid != "" {
+			stats.topLevelIDs = append(stats.topLevelIDs, mid)
+		}
+		if (depth == 1 || hasSub) && len(gradeEvents(claimResolve(m.Corrections), false)) > 0 {
+			stats.bailToMain = true
+		}
 		if len(dropped) > 0 {
 			seenDropped := *seenDroppedPtr
 			if seenDropped == nil {
@@ -1116,7 +1098,6 @@ func collectMembers(
 
 		var mkey memberMemoKey
 		canMemo := mid != ""
-		hasSub := len(m.Members) > 0
 		if canMemo {
 			memoDepth := 0
 			var mPtr *ClaimsMember
@@ -1176,38 +1157,16 @@ func collectMembers(
 		baseCtx := mctx
 		baseCtx.Corrections = entryOwn
 		groups := readMember(m, mctx, r.supersede)
-		if len(own) == 0 {
-			r.Groups = append(r.Groups, groups...)
-		} else {
-			mst := replayApplicabilityCorrections(gradeEvents(own, false))
-			full := mst
-			if len(entryOwn) > 0 {
-				full = replayApplicabilityCorrections(gradeEvents(mctx.Corrections, false))
-			}
-			var mask uint8
-			if (mst.placeExcludeAll || len(mst.placeExcluded) > 0) && full.placeExcludeAll {
-				mask |= memberExclWhere
-			}
-			for k := range mst.placeExcluded {
-				if _, ok := full.placeExcluded[k]; ok {
-					mask |= memberExclWhere
-					break
-				}
-			}
-			if (mst.actorExcludeAll || len(mst.actorExcluded) > 0) && full.actorExcludeAll {
-				mask |= memberExclActor
-			}
-			for role := range mst.actorExcluded {
-				if full.actorExcluded[role] {
-					mask |= memberExclActor
-					break
-				}
-			}
-			for _, g := range groups {
+		subRestricted := depth >= 2 && !hasSub && len(own) > 0
+		if subRestricted && len(groups) > 0 {
+			stats.anySubMemberUserExcl = true
+		}
+		for _, g := range groups {
+			if len(own) > 0 {
 				g = memberWidenWithinRange(g, baseCtx, own)
-				g.memberUserExcl |= mask
-				r.Groups = append(r.Groups, g)
 			}
+			r.Groups = append(r.Groups, g)
+			stats.groupMeta = append(stats.groupMeta, memberGroupMeta{subRestricted: subRestricted, memberID: mid, srcEntry: m.Entry})
 		}
 		if len(groups) == 0 {
 			stats.anyLiveUnstated = true
@@ -1302,13 +1261,13 @@ func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede
 			MainSpaceNameSet:    ctx.MainSpaceNameSet,
 			Corrections:         allEvents(ctx.Corrections),
 		}
-		out = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in), ownerVerified: slices.ContainsFunc(cm.Fallback.Evidence, isVerifiedOwnerEv)}}
+		out = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in)}}
 	} else if len(cm.Groups) > 0 {
 		ensureClaimsContextSets(&ctx)
 		out = make([]ClaimGroupReading, 0, len(cm.Groups))
 		for _, g := range cm.Groups {
 			in := ClaimGroupInput(g, ctx)
-			out = append(out, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in), ownerVerified: claimGroupOwnerVerified(g, nil)})
+			out = append(out, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in)})
 		}
 	}
 	if useCache {
@@ -1785,12 +1744,6 @@ func MatchClaims(r ClaimsReading, f SessionFacts) MatchResult {
 		return MatchResult{Shown: false, Reason: HideUserRejected, Detail: "supporting members were marked wrong or deleted by user", Citations: []Citation{}}
 	case NoGroupExpired:
 		return MatchResult{Shown: false, Reason: HideExpired, Detail: "supporting members expired", Citations: []Citation{}}
-	case NoGroupMemberExcluded:
-		reason := HidePlaceCorrected
-		if r.memberExclMask&memberExclWhere == 0 && r.memberExclMask&memberExclActor != 0 {
-			reason = HideActorCorrected
-		}
-		return MatchResult{Shown: false, Reason: reason, Detail: "remaining groups lack verified owner evidence after member exclusion", Citations: []Citation{}}
 	case NoGroupUnstated:
 		if len(r.Groups) == 0 {
 			r.Groups = []ClaimGroupReading{syntheticUnstatedGroup(ClaimsContext{ID: r.ID})}
@@ -2408,10 +2361,6 @@ func foldForWire(r ClaimsReading, corrections []ClaimsCorrection, now string, hu
 	case NoGroupExpired:
 		w.NoSend = true
 		w.NoSendReason = NoGroupExpired
-		return w
-	case NoGroupMemberExcluded:
-		w.NoSend = true
-		w.NoSendReason = FoldNoSendExcludedEverywhere
 		return w
 	case NoGroupUnstated:
 		if len(r.Groups) == 0 {

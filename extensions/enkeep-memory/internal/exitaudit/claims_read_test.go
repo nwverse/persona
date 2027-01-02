@@ -348,8 +348,8 @@ func TestExitAuditMultiEntryOwnExclusionMatchesSend(t *testing.T) {
 	}
 	a := newAuditor(in)
 	r := a.membersReading(eRoot.ID, []*entry.Entry{eRoot, eOther})
-	if r.NoGroupReason == settle.NoGroupMemberExcluded {
-		t.Fatalf("exitaudit membersReading treated own exclusion as member exclusion: %+v", r)
+	if len(r.Groups) == 0 {
+		t.Fatalf("exitaudit membersReading dropped own groups: %+v", r)
 	}
 	mainSess := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona}, MainConversation: true, Actor: settle.ActorMain, Now: auditToday}
 	if m := settle.MatchClaims(r, mainSess); !m.Shown {

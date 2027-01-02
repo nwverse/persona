@@ -721,8 +721,8 @@ func TestClaimsReadCache_TrimsInputFieldsAndPreservesOutputParity(t *testing.T) 
 		Status: entry.Stable, Origin: entry.SelfReport, Text: "Synthetic superseded rule",
 		MergedInto: "missing-survivor", First: "2026-10-01", Last: "2026-10-02", Count: 1,
 	}
-	rrMixed := ReadingFromEntriesResolved(src, "synth-trim-mixed", []*entry.Entry{eFact, dead}, settle.ClaimsContext{})
-	checkTrimmed("live-plus-dead-members", rrMixed, true)
+	rrMixed := ReadingFromEntriesResolved(src, "synth-trim-mixed", []*entry.Entry{eRule, dead}, settle.ClaimsContext{})
+	checkTrimmed("live-plus-dead-members", rrMixed, false)
 
 	rrDeadOnly := ReadingFromEntriesResolved(&srcNoCache, dead.ID, []*entry.Entry{dead}, settle.ClaimsContext{})
 	if len(rrDeadOnly.Reading.Groups) != 0 {

@@ -3689,8 +3689,8 @@ func TestWireMemberInheritedExclusionEndToEnd(t *testing.T) {
 		}
 
 		rrNonOwner := exitline.ReadingFromEntriesResolved(src, cNonOwner.ID, []*entry.Entry{cNonOwner}, settle.ClaimsContext{})
-		if drop := claimsDropReasonWithSource(src, rrNonOwner, now, &sessGH, false, nil, cNonOwner.ID); drop == "" {
-			t.Fatal("session recall leaked non-owner-backed restricted container")
+		if drop := claimsDropReasonWithSource(src, rrNonOwner, now, nil, true, nil, cNonOwner.ID); drop == "" {
+			t.Fatal("sessionless standing gate leaked non-owner-backed restricted container")
 		}
 
 		rrSole := exitline.ReadingFromEntriesResolved(src, cSole.ID, []*entry.Entry{cSole}, settle.ClaimsContext{})
