@@ -20,11 +20,13 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// fakeHost is the component's Host for its tests. It records every call it gets, and every call of the stores it hands
-// out, in one ordered list, each with all of its arguments. Values are recorded as they are. Arguments a test cannot
-// print are recorded as what they lost of the caller's: each context (lost), SpacesWriter's writer and request
-// (theRequest). Handle's handler is recorded by its function's name.
+// fakeHost is the component's Host for its tests. It embeds platform.Base for the unused base methods and overrides
+// Handle, Store, Logf and Publish so it records every call it gets, and every call of the stores it hands out, in one
+// ordered list, each with all of its arguments. Values are recorded as they are. Arguments a test cannot print are
+// recorded as what they lost of the caller's: each context (lost), SpacesWriter's writer and request (theRequest).
+// Handle's handler is recorded by its function's name.
 type fakeHost struct {
+	platform.Base
 	store  platform.Store
 	calls  []string
 	spaces map[string]string   // a conversation's space; a conversation not in it has none ("", false)
@@ -34,6 +36,14 @@ type fakeHost struct {
 	mux    *http.ServeMux
 	w      http.ResponseWriter // the writer and the request serve is serving
 	r      *http.Request
+}
+
+func (h *fakeHost) options() []Option {
+	return []Option{
+		WithSpaceLookup(h.conversationSpace, h.trackFloor),
+		WithCategories(h.normalCategories),
+		WithAccessGates(h.extensionHides, h.spacesWriter),
+	}
 }
 
 // readerKey is the reader the root's gate puts into a request's context. Every caller's context in these tests carries
@@ -111,13 +121,13 @@ func (h *fakeHost) Publish(ctx context.Context) {
 	h.record("Publish(err=%v)%s", ctx.Err(), lost(ctx, true))
 }
 
-func (h *fakeHost) ConversationSpace(ctx context.Context, id string) (string, bool) {
+func (h *fakeHost) conversationSpace(ctx context.Context, id string) (string, bool) {
 	h.record("ConversationSpace(%q)%s", id, lost(ctx, false))
 	space, ok := h.spaces[id]
 	return space, ok
 }
 
-func (h *fakeHost) TrackFloor(ctx context.Context, space string) ([]string, bool) {
+func (h *fakeHost) trackFloor(ctx context.Context, space string) ([]string, bool) {
 	h.record("TrackFloor(%q)%s", space, lost(ctx, false))
 	floor, ok := h.floors[space]
 	return slices.Clone(floor), ok || space == ""
@@ -126,17 +136,17 @@ func (h *fakeHost) TrackFloor(ctx context.Context, space string) ([]string, bool
 // testCategories are the categories the fake knows, as the root's catalog would.
 var testCategories = []string{"finance", "health", "legal_id"}
 
-func (h *fakeHost) NormalCategories(cats []string) ([]string, bool) {
+func (h *fakeHost) normalCategories(cats []string) ([]string, bool) {
 	h.record("NormalCategories(%q)", cats)
 	return infotagcap.Normalize(cats, testCategories)
 }
 
-func (h *fakeHost) ExtensionHides(ctx context.Context, space string) bool {
+func (h *fakeHost) extensionHides(ctx context.Context, space string) bool {
 	h.record("ExtensionHides(%q)%s", space, lost(ctx, false))
 	return h.hides[space]
 }
 
-func (h *fakeHost) SpacesWriter(w http.ResponseWriter, r *http.Request) bool {
+func (h *fakeHost) spacesWriter(w http.ResponseWriter, r *http.Request) bool {
 	h.record("SpacesWriter()%s", h.theRequest(w, r))
 	if !h.writer {
 		apierr.Write(w, http.StatusForbidden, errors.New("spaces writers only"))
@@ -241,7 +251,7 @@ type (
 func newTest(t *testing.T) (*Component, *fakeHost) {
 	t.Helper()
 	h := &fakeHost{mux: http.NewServeMux(), writer: true}
-	c := New(h, &OwnerCache{})
+	c := New(h, &OwnerCache{}, h.options()...)
 	c.Routes()
 	h.calls = nil
 	return c, h

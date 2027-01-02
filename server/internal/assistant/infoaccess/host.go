@@ -13,49 +13,141 @@ package infoaccess
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"reflect"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 // Host is what the extension trust's routes take from the rest of the assistant (docs/server/architecture.md "The
-// assistant root package"): the routes, the platform.Base methods they use (Store, Logf, Publish), named here rather
-// than embedding the whole base, a conversation's space and a track's own categories, the categories' rule, the read
-// gate and the spaces' writer rule. The root's extension_trust.go implements it.
+// assistant root package"): the shared platform base and HTTP route mux. The root *Service satisfies Host directly;
+// space, category, and access-gate callbacks are wired at construction time via Options.
 type Host interface {
-	// Handle binds an HTTP route on the assistant's mux.
-	Handle(pattern string, fn http.HandlerFunc)
-	// Store is the assistant's durable state; nil when it runs without a database (platform.Base's).
-	Store() platform.Store
-	// Logf writes to the assistant's log (platform.Base's).
-	Logf(format string, args ...any)
-	// Publish reports the assistant's whole snapshot to the hub after a change (platform.Base's), the profile's
-	// extension owners among it.
-	Publish(ctx context.Context)
-
-	// ConversationSpace is the space of conversation id ("" the assistant's own, as for no conversation), and whether
-	// it could be told.
-	ConversationSpace(ctx context.Context, id string) (string, bool)
-	// TrackFloor is what everything from track space carries at least: its default categories (none for the main
-	// space), and whether the track is one the registry knows.
-	TrackFloor(ctx context.Context, space string) ([]string, bool)
-	// NormalCategories are cats as the assistant keeps them: known ones only, each once, in order. ok is false when one
-	// was not a known category (it is left out).
-	NormalCategories(cats []string) (out []string, ok bool)
-	// ExtensionHides is whether the extension reading in ctx is not shown what comes from track space (the root's
-	// read gate, by the reader's grant and the track's default categories).
-	ExtensionHides(ctx context.Context, space string) bool
-	// SpacesWriter is whether r may change the spaces (the user, or an extension granted the spaces scope); it answers
-	// 403 when not.
-	SpacesWriter(w http.ResponseWriter, r *http.Request) bool
+	platform.Base
+	platform.Routes
 }
 
-// Component is the extension trust's routes on a Host. Its only state is the owners cache, which the Service holds,
-// so the root makes one on each use.
+// Option configures construction-time collaborators on a Component.
+type Option func(*Component)
+
+// WithSpaceLookup wires the conversation-space and track-floor lookup callbacks.
+// Omitting it or passing nil callbacks fails closed: ConversationSpace returns ("", false)
+// and TrackFloor returns (nil, false), and category routes treat an unwired space/floor lookup
+// as hidden from extension readers (404) and refuse category removals (409).
+func WithSpaceLookup(
+	conversationSpace func(ctx context.Context, id string) (string, bool),
+	trackFloor func(ctx context.Context, space string) ([]string, bool),
+) Option {
+	return func(c *Component) {
+		c.conversationSpaceFn = conversationSpace
+		c.trackFloorFn = trackFloor
+	}
+}
+
+// WithCategories wires the category-catalog normalizer callback.
+// Omitting it or passing a nil callback fails closed: NormalCategories returns (nil, false).
+func WithCategories(normalCategories func(cats []string) ([]string, bool)) Option {
+	return func(c *Component) {
+		c.normalCategoriesFn = normalCategories
+	}
+}
+
+// WithAccessGates wires the extension read-gate and spaces-writer authorization callbacks.
+// Omitting it or passing nil callbacks fails closed: ExtensionHides returns true (conservatively hiding
+// track information) and SpacesWriter writes 403 Forbidden (when w != nil) and returns false.
+func WithAccessGates(
+	extensionHides func(ctx context.Context, space string) bool,
+	spacesWriter func(w http.ResponseWriter, r *http.Request) bool,
+) Option {
+	return func(c *Component) {
+		c.extensionHidesFn = extensionHides
+		c.spacesWriterFn = spacesWriter
+	}
+}
+
+// Component is the extension trust's routes on a Host. Its only durable state is the owners cache, which the Service
+// holds, so the root makes one on each use.
 type Component struct {
-	host   Host
-	owners *OwnerCache
+	host                Host
+	owners              *OwnerCache
+	conversationSpaceFn func(ctx context.Context, id string) (string, bool)
+	trackFloorFn        func(ctx context.Context, space string) ([]string, bool)
+	normalCategoriesFn  func(cats []string) ([]string, bool)
+	extensionHidesFn    func(ctx context.Context, space string) bool
+	spacesWriterFn      func(w http.ResponseWriter, r *http.Request) bool
 }
 
 // New is the extension trust's routes on h, the owners kept between writes in owners.
-func New(h Host, owners *OwnerCache) *Component { return &Component{host: h, owners: owners} }
+func New(h Host, owners *OwnerCache, opts ...Option) *Component {
+	if isNilHost(h) {
+		h = nil
+	}
+	c := &Component{host: h, owners: owners}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func isNilHost(h Host) bool {
+	if h == nil {
+		return true
+	}
+	v := reflect.ValueOf(h)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
+func (c *Component) readyHost() Host {
+	if c == nil || isNilHost(c.host) {
+		return nil
+	}
+	return c.host
+}
+
+func (c *Component) conversationSpace(ctx context.Context, id string) (string, bool) {
+	if c == nil || c.conversationSpaceFn == nil {
+		return "", false
+	}
+	return c.conversationSpaceFn(ctx, id)
+}
+
+func (c *Component) trackFloor(ctx context.Context, space string) ([]string, bool) {
+	if c == nil || c.trackFloorFn == nil {
+		return nil, false
+	}
+	return c.trackFloorFn(ctx, space)
+}
+
+func (c *Component) normalCategories(cats []string) ([]string, bool) {
+	if c == nil || c.normalCategoriesFn == nil {
+		return nil, false
+	}
+	return c.normalCategoriesFn(cats)
+}
+
+func (c *Component) extensionHides(ctx context.Context, space string) bool {
+	if c == nil || c.extensionHidesFn == nil {
+		return true
+	}
+	return c.extensionHidesFn(ctx, space)
+}
+
+func (c *Component) spacesWriter(w http.ResponseWriter, r *http.Request) bool {
+	if c == nil || c.spacesWriterFn == nil {
+		if w != nil {
+			apierr.Write(w, http.StatusForbidden, errors.New("only the user or an extension granted "+extwire.ScopeSpaces+" changes this"))
+		}
+		return false
+	}
+	return c.spacesWriterFn(w, r)
+}
