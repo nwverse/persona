@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"pgregory.net/rapid"
 )
 
@@ -67,8 +68,8 @@ func TestRapidHeldFindAllowedMarksExactlyOne(t *testing.T) {
 			}
 			h := &heldBook{rows: map[string][]*heldRow{}}
 			for _, row := range ordered {
-				h.rows[row.machine] = append(h.rows[row.machine], &heldRow{HeldOperation: db.HeldOperation{
-					Seq: row.seq, MachineID: row.machine, SessionID: row.session, OpID: row.op, State: db.HeldFailed,
+				h.rows[row.machine] = append(h.rows[row.machine], &heldRow{HeldOperation: heldstore.HeldOperation{
+					Seq: row.seq, MachineID: row.machine, SessionID: row.session, OpID: row.op, State: heldstore.HeldFailed,
 				}})
 			}
 			got, err := h.heldFindAllowed(allowed, msg, deleting)
@@ -133,8 +134,8 @@ func TestRapidHeldOwnerLookupDoesNotCrossRoots(t *testing.T) {
 		for i := 0; i < rapid.IntRange(1, 5).Draw(rt, "rows"); i++ {
 			machine := machines[rapid.IntRange(0, len(machines)-1).Draw(rt, "rowMachine")]
 			session := sessions[rapid.IntRange(0, len(sessions)-1).Draw(rt, "rowSession")]
-			d.held.rows[machine] = append(d.held.rows[machine], &heldRow{HeldOperation: db.HeldOperation{
-				Seq: int64(i + 1), MachineID: machine, SessionID: session, OpID: "op-a", State: db.HeldFailed,
+			d.held.rows[machine] = append(d.held.rows[machine], &heldRow{HeldOperation: heldstore.HeldOperation{
+				Seq: int64(i + 1), MachineID: machine, SessionID: session, OpID: "op-a", State: heldstore.HeldFailed,
 			}})
 		}
 		sid := sessions[rapid.IntRange(0, len(sessions)-1).Draw(rt, "querySession")]
@@ -203,7 +204,7 @@ func TestRapidHeldRouteIndexConservation(t *testing.T) {
 	machines := []string{"server", "mobile", "linux"}
 	rapid.Check(t, func(rt *rapid.T) {
 		h := &heldBook{rows: map[string][]*heldRow{}}
-		row := &heldRow{HeldOperation: db.HeldOperation{Seq: 7, MachineID: "mobile", SessionID: "mobile-chat"}}
+		row := &heldRow{HeldOperation: heldstore.HeldOperation{Seq: 7, MachineID: "mobile", SessionID: "mobile-chat"}}
 		h.rows["mobile"] = []*heldRow{row}
 		source := heldSessionKey{"mobile", "mobile-chat"}
 		for step := 0; step < 5; step++ {

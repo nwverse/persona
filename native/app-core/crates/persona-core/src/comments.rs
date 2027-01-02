@@ -8,6 +8,7 @@ mod write;
 
 use crate::projection_input::{Record, optional_record, record, replay_request, web_whitespace};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 const INVALID: &str = "comments: invalid input";
 
@@ -20,29 +21,34 @@ enum Operation {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Draft {
-    comments: Vec<Record<Comment>>,
-    text: String,
+struct Draft<'a> {
+    #[serde(borrow)]
+    comments: Vec<Record<Comment<'a>>>,
+    #[serde(borrow)]
+    text: Cow<'a, str>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Message {
-    message: String,
+struct Message<'a> {
+    #[serde(borrow)]
+    message: Cow<'a, str>,
 }
 
 #[derive(Serialize)]
 struct Split<'a> {
     quote: Option<String>,
-    comments: Vec<Comment>,
+    comments: Vec<Comment<'static>>,
     rest: &'a str,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Comment {
-    quoted: String,
-    note: String,
+struct Comment<'a> {
+    #[serde(borrow)]
+    quoted: Cow<'a, str>,
+    #[serde(borrow)]
+    note: Cow<'a, str>,
     #[serde(
         default,
         deserialize_with = "optional_record",
@@ -163,7 +169,12 @@ fn trim(text: &str) -> &str {
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     let (operation, raw) = replay_request(json).ok_or(INVALID)?;
     match operation {
-        Operation::Write => serde_json::to_string(&write::message(record(raw).ok_or(INVALID)?)?),
+        Operation::Write => {
+            let message = write::message(record(raw).ok_or(INVALID)?)?;
+            let mut bytes = Vec::with_capacity(16 + message.message.len() + message.message.len() / 4);
+            serde_json::to_writer(&mut bytes, &message).map_err(|_| INVALID)?;
+            return String::from_utf8(bytes).map_err(|_| INVALID);
+        }
         Operation::Read => {
             let message: Message = record(raw).ok_or(INVALID)?;
             serde_json::to_string(&read::split(&message.message))

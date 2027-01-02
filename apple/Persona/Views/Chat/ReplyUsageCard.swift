@@ -9,7 +9,7 @@ import SwiftUI
 // Persona conversation's footer itself stays plain (super rules 0 and 4).
 
 /// The four kinds of tokens, in the bar's order (the web's `KINDS`).
-enum ReplyTokenKind: CaseIterable {
+nonisolated enum ReplyTokenKind: CaseIterable {
     case cacheRead, cacheWrite, input, output
 }
 
@@ -34,8 +34,8 @@ extension ReplyTokenKind {
     }
 }
 
-/// What the card draws: built with the footer's label (`ReplyUsageText.views`), never in a body.
-struct ReplyUsageDetail: Equatable {
+/// What the card draws: built with the footer's label (`ReplyUsageText.render`), never in a body.
+nonisolated struct ReplyUsageDetail: Equatable, Sendable {
     /// The value ("$0.12"); nil when the exchange has no price, and the card says why.
     var value: String?
     /// A Persona reply: its value is an estimate at list prices, and says so; an Agent's is the turn's token value.
