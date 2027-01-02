@@ -139,6 +139,35 @@ public enum UIPlacementsReleasedGen {
                 ]
             ),
         ],
+        "core/conversation.front-lane-receipt": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/conversation.front-lane-receipt",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.front-lane-lead-chat", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.front-lane-take-back", visibility: .more),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/conversation.front-lane-receipt",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.front-lane-lead-chat", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.front-lane-take-back", visibility: .more),
+                ]
+            ),
+            "macos:regular": UIPlacementReleasedRegion(
+                regionId: "core/conversation.front-lane-receipt",
+                scope: "macos:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.front-lane-lead-chat", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.front-lane-take-back", visibility: .more),
+                ]
+            ),
+        ],
         "core/model.agy-accounts": [
             "ios:compact": UIPlacementReleasedRegion(
                 regionId: "core/model.agy-accounts",

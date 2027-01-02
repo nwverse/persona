@@ -12,6 +12,7 @@ struct UIPlacementsReleasedParityTests {
     private static let expectedCountRule: [String: UIPlacementCountRule] = [
         "core/conversation.header": .overflow,
         "core/model.agy-accounts": .none,
+        "core/conversation.front-lane-receipt": .none,
         "core/message.footer": .overflow,
         "core/message.process-blocks": .none,
         "core/composer.actions": .overflow,

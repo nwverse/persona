@@ -248,6 +248,7 @@ struct FrontLaneTests {
         let body = try #require(try bodies(hub).first)
         #expect(body["front_lane_follows"] as? String == first.id.uuidString)
         #expect(body["client_msg_id"] as? String == second.id.uuidString)
+        #expect(hub.sent("POST", path).first?.headers["X-Persona-Features"] == "front_lane", "the restored message still declares it")
         // Sent again as a new message, it was not written right after anything.
         restored.renewAfterRefusal()
         #expect(restored.frontLaneFollows == nil && restored.frontLane == true)
@@ -357,6 +358,25 @@ struct FrontLaneTests {
         #expect(app.toast?.message == String(localized: "The lead may have it already, so it stays there"))
         #expect(app.chat(key).pending.isEmpty, "its words stay with the lead: no bubble, no retry")
         #expect(hub.sent("POST", path).count == 1)
+    }
+
+    @Test func theReceiptLeavesItsWordsToTheOutgoingBubbleUntilThatBubbleGoes() async throws {
+        // One visible copy: while the take-back waits in the outbox its bubble has the words, and the receipt draws
+        // them again once that bubble went without the main conversation taking the message.
+        let (app, _) = try fixture()
+        let receipt = waiting()
+        #expect(!app.isTakingBack(receipt, in: key))
+        #expect(app.takeBackFromLead(receipt, in: key))
+        #expect(app.isTakingBack(receipt, in: key))
+        let queued = try #require(app.chat(key).pending.first)
+        #expect(await app.sendPending(key, queued) == .taken, "the lead keeps it")
+        #expect(!app.isTakingBack(receipt, in: key))
+
+        // A try the owner deleted gives the words back too.
+        #expect(app.takeBackFromLead(receipt, in: key))
+        #expect(app.isTakingBack(receipt, in: key))
+        app.chat(key).pending.removeAll()
+        #expect(!app.isTakingBack(receipt, in: key))
     }
 
     @Test(arguments: [FrontLaneReceipt.Lead.State?.some(.handed), .some(.answered), .some(.returned), .some(.refused), nil])

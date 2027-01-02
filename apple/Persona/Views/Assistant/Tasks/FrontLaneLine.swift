@@ -1,15 +1,23 @@
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 
 /// What the owner wrote while Persona was working, and the answer it got beside that work, or the direction lead that has
 /// it (#52083, docs/assistant/assistant.md "Front lane"; the web's `FrontLaneLine`). The message is in no transcript: this
 /// line is its one copy. `conversation` is the chat it was written in.
+///
+/// While Send to Persona instead is on its way, or failed and waits for Retry, the outgoing bubble below has the same
+/// words, so this line leaves them out: the owner sees each message once. They are back when that bubble goes without
+/// the main conversation having taken the message (the lead keeps it, or the owner deleted a failed try).
 struct FrontLaneLine: View {
     var receipt: FrontLaneReceipt
     var conversation: String
     var group: String
 
     var body: some View {
+        let model = AppModel.shared
+        let here = model.assistantConversationKey(conversation, group: group)
+        let takingBack = here.map { model.isTakingBack(receipt, in: $0) } ?? false
         if let lead = receipt.lead, lead.state == .returned {
             // The message itself is further down, as the main conversation got it.
             Text("Taken back from \(lead.title) and sent to Persona")
@@ -21,17 +29,19 @@ struct FrontLaneLine: View {
                 .accessibilityIdentifier("frontLane.returned")
         } else {
             VStack(alignment: .leading, spacing: Theme.Space.s) {
-                Text(receipt.said)
-                    .font(Theme.Font.body)
-                    .foregroundStyle(Theme.userBubbleText)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.s)
-                    .background(Theme.userBubbleFill, in: .rect(cornerRadius: Theme.Radius.bubble, style: .continuous))
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.leading, Theme.Space.xxl)
-                    .accessibilityIdentifier("frontLane.said")
+                if !takingBack {
+                    Text(receipt.said)
+                        .font(Theme.Font.body)
+                        .foregroundStyle(Theme.userBubbleText)
+                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.vertical, Theme.Space.s)
+                        .background(Theme.userBubbleFill, in: .rect(cornerRadius: Theme.Radius.bubble, style: .continuous))
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.leading, Theme.Space.xxl)
+                        .accessibilityIdentifier("frontLane.said")
+                }
                 if let lead = receipt.lead {
-                    FrontLaneLeadRow(receipt: receipt, lead: lead, conversation: conversation, group: group)
+                    FrontLaneLeadRow(receipt: receipt, lead: lead, here: here, group: group, takingBack: takingBack)
                 } else {
                     answer
                 }
@@ -56,19 +66,23 @@ struct FrontLaneLine: View {
 }
 
 /// "Handed to <lead> · <what it is doing with it>": the lead's name opens its conversation, and while the lead has not
-/// taken the message, Send to Persona instead gives it to the main conversation.
+/// taken the message, Send to Persona instead gives it to the main conversation. Both are entries of the region
+/// `core/conversation.front-lane-receipt` (`FrontLaneReceiptPlacement`): each shows unless this device's layout hides it.
 struct FrontLaneLeadRow: View {
     var receipt: FrontLaneReceipt
     var lead: FrontLaneReceipt.Lead
-    var conversation: String
+    /// The conversation the message was written in, while the app lists it.
+    var here: SessionKey?
     var group: String
+    /// Send to Persona instead is on its way or waits for Retry: it is not offered a second time.
+    var takingBack: Bool
 
     var body: some View {
         let model = AppModel.shared
+        let placement = model.link(group)?.uiPlacementProjection(in: FrontLaneReceiptPlacement.region.id)
         let leadChat = model.assistantConversationKey(lead.id, group: group)
-        let here = model.assistantConversationKey(conversation, group: group)
         VStack(alignment: .leading, spacing: Theme.Space.flush) {
-            if let leadChat {
+            if FrontLaneReceiptPlacement.leadChat.shows(in: placement), let leadChat {
                 Button { model.openAssistantConversation(leadChat) } label: { line(tint: Theme.accent) }
                     .buttonStyle(.plain)
                     .accessibilityHint(Text("Opens its conversation"))
@@ -77,17 +91,15 @@ struct FrontLaneLeadRow: View {
                 line(tint: .secondary)
                     .accessibilityIdentifier("frontLane.lead")
             }
-            if receipt.canTakeBack, let here {
-                let taking = model.isTakingBack(receipt, in: here)
+            if FrontLaneReceiptPlacement.takeBack.shows(in: placement), receipt.canTakeBack, !takingBack, let here {
                 Button { model.takeBackFromLead(receipt, in: here) } label: {
                     Text("Send to Persona instead")
                         .font(Theme.Font.captionMedium)
-                        .foregroundStyle(taking ? Color.secondary : Theme.accent)
+                        .foregroundStyle(Theme.accent)
                         .tapTargetHeight(alignment: .leading)
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .disabled(taking)
                 .accessibilityIdentifier("frontLane.takeBack")
             }
         }

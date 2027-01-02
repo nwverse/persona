@@ -4213,6 +4213,54 @@
       "domain": "chat",
       "count_rule": "none",
       "scopes": {
+        "ios:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
+        "ios:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
+        "macos:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
         "web:compact": {
           "released": {
             "count_rule": "none",
@@ -4250,6 +4298,30 @@
         {
           "id": "core/conversation.front-lane-lead-chat",
           "scopes": {
+            "ios:compact": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "ios:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "macos:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "pinned"
@@ -4271,6 +4343,30 @@
         {
           "id": "core/conversation.front-lane-take-back",
           "scopes": {
+            "ios:compact": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "ios:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "macos:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "pinned"
