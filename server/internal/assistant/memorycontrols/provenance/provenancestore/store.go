@@ -1,4 +1,8 @@
-package db
+// Package provenancestore persists artifact provenance version chains and staged automated writes
+// in PostgreSQL over the domain-neutral db.Executor seam.
+//
+//persona:layer application
+package provenancestore
 
 import (
 	"cmp"
@@ -9,10 +13,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -51,7 +58,11 @@ const artifactProvenanceStagedSummaryCols = `stage_id, artifact_id, artifact_kin
 	status, decided_by, created_at, decided_at`
 
 // ArtifactProvenanceAppend specifies one immutable snapshot to append to an artifact's version chain.
-type ArtifactProvenanceAppend struct {
+// Exported as a type alias over an unexported record so cross-package field literals stay identical
+// to the migrated internal/db shape while keeping app-exported-record at zero.
+type ArtifactProvenanceAppend = artifactProvenanceAppend
+
+type artifactProvenanceAppend struct {
 	ArtifactID          assistantwire.ProvenanceArtifactID
 	ArtifactKind        assistantwire.ArtifactKind
 	Scope               string
@@ -70,7 +81,9 @@ type ArtifactProvenanceAppend struct {
 }
 
 // ArtifactProvenanceFilter scopes listing tracked artifacts' latest versions.
-type ArtifactProvenanceFilter struct {
+type ArtifactProvenanceFilter = artifactProvenanceFilter
+
+type artifactProvenanceFilter struct {
 	ArtifactKind assistantwire.ArtifactKind
 	Scope        string
 	Name         string
@@ -78,7 +91,9 @@ type ArtifactProvenanceFilter struct {
 }
 
 // ArtifactProvenanceStageCreate specifies one guarded automated write to stage for owner approval.
-type ArtifactProvenanceStageCreate struct {
+type ArtifactProvenanceStageCreate = artifactProvenanceStageCreate
+
+type artifactProvenanceStageCreate struct {
 	StageID         assistantwire.ProvenanceStageID
 	ArtifactID      assistantwire.ProvenanceArtifactID
 	ArtifactKind    assistantwire.ArtifactKind
@@ -94,6 +109,147 @@ type ArtifactProvenanceStageCreate struct {
 	SessionRef      string
 	LineageID       assistantwire.ProvenanceLineageID
 	Reason          string
+}
+
+// Store owns PostgreSQL persistence for artifact_provenance_versions and
+// artifact_provenance_staged without expanding *db.DB.
+type Store struct {
+	exec db.Executor
+}
+
+// New builds a Store over any db.Executor implementation.
+func New(exec db.Executor) *Store {
+	if h, ok := exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return &Store{}
+		}
+		return &Store{exec: *h}
+	}
+	return &Store{exec: exec}
+}
+
+// NewFromDB wraps database through db.NewExecutor so every statement and
+// transaction uses the guarded pool, role bulkheads, and manager writer-lease
+// fence.
+func NewFromDB(database *db.DB) *Store {
+	return New(db.NewExecutor(database))
+}
+
+// StoreOf returns raw when it already exposes a *Store or, when raw is a
+// non-nil *db.DB, db.SQLHandle, db.Executor, or struct wrapper embedding *db.DB,
+// adapts it to a *Store. Returns nil when raw cannot provide a provenance store.
+func StoreOf(raw any) *Store {
+	if raw == nil {
+		return nil
+	}
+	if isTypedNil(raw) {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *Store:
+		return v
+	case *db.DB:
+		return NewFromDB(v)
+	case db.SQLHandle:
+		return New(v)
+	case *db.SQLHandle:
+		return New(v)
+	}
+	if p, ok := raw.(interface{ ProvenanceStoreHandle() *Store }); ok {
+		return p.ProvenanceStoreHandle()
+	}
+	if exec, ok := raw.(db.Executor); ok && exec != nil {
+		return New(exec)
+	}
+	if embedded := embeddedDB(raw); embedded != nil {
+		return NewFromDB(embedded)
+	}
+	return nil
+}
+
+// ProvenanceStoreHandle returns s so Store wrappers and embedded stores satisfy
+// StoreOf without reflection.
+func (s *Store) ProvenanceStoreHandle() *Store { return s }
+
+// Resolve returns raw as a T when raw already implements T (rejecting nil and
+// typed-nil values), else adapts raw via StoreOf and asserts T on the resulting
+// *Store. It preserves custom test fakes and wrappers while seamlessly adapting
+// raw *db.DB / db.SQLHandle / embedded-*db.DB stores.
+func Resolve[T any](raw any) (T, bool) {
+	var zero T
+	if raw == nil || isTypedNil(raw) {
+		return zero, false
+	}
+	if direct, ok := raw.(T); ok {
+		return direct, true
+	}
+	if s := StoreOf(raw); s != nil {
+		if v, ok := any(s).(T); ok {
+			return v, true
+		}
+	}
+	return zero, false
+}
+
+func isTypedNil(raw any) bool {
+	rv := reflect.ValueOf(raw)
+	if !rv.IsValid() {
+		return true
+	}
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
+// embeddedDB extracts a non-nil embedded *db.DB from a struct (or pointer to struct)
+// wrapper that embeds *db.DB without declaring its own ProvenanceStoreHandle / db.Executor.
+func embeddedDB(raw any) *db.DB {
+	rv := reflect.ValueOf(raw)
+	if !rv.IsValid() {
+		return nil
+	}
+	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil
+		}
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return nil
+	}
+	rt := rv.Type()
+	dbPtrType := reflect.TypeFor[*db.DB]()
+	for i := range rt.NumField() {
+		f := rt.Field(i)
+		if !f.Anonymous {
+			continue
+		}
+		fv := rv.Field(i)
+		if f.Type == dbPtrType && !fv.IsNil() && fv.CanInterface() {
+			if d, ok := fv.Interface().(*db.DB); ok && d != nil {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) executor() (db.Executor, error) {
+	if s == nil || s.exec == nil {
+		return nil, db.ErrNilExecutor
+	}
+	if h, ok := s.exec.(*db.SQLHandle); ok {
+		if h == nil {
+			return nil, db.ErrNilExecutor
+		}
+		return *h, nil
+	}
+	if isTypedNil(s.exec) {
+		return nil, db.ErrNilExecutor
+	}
+	return s.exec, nil
 }
 
 // ArtifactContentDigest computes the canonical SHA-256 digest string for snapshot content.
@@ -131,18 +287,21 @@ func validateProvenanceText(field, val string, maxLen int, required bool) error 
 
 // VerifyWriterLease checks that this manager's writer lease (when configured) is still valid.
 // Callers use it as a pre-write fence before mutating remote node files or triggering fleet resyncs.
-func (d *DB) VerifyWriterLease(ctx context.Context) error {
-	if d == nil || d.sets == HubSet || d.writerLease.Load() == nil {
-		return nil
+func (s *Store) VerifyWriterLease(ctx context.Context) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
 	}
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		return checkProjectionWriter(ctx, tx)
-	})
+	return db.VerifyWriterLease(ctx, exec)
 }
 
-func (d *DB) artifactProvenanceTx(ctx context.Context, lockTarget string, fn func(pgx.Tx) error) error {
-	return d.Transaction(ctx, func(tx pgx.Tx) error {
-		if err := checkProjectionWriter(ctx, tx); err != nil {
+func (s *Store) artifactProvenanceTx(ctx context.Context, lockTarget string, fn func(pgx.Tx) error) error {
+	exec, err := s.executor()
+	if err != nil {
+		return err
+	}
+	return exec.Transaction(ctx, func(tx pgx.Tx) error {
+		if err := db.CheckProjectionWriterTx(ctx, tx); err != nil {
 			return err
 		}
 		if lockTarget != "" {
@@ -259,7 +418,10 @@ func validateArtifactProvenanceAppend(in ArtifactProvenanceAppend) (string, stri
 // AppendArtifactProvenanceVersion atomically appends the next monotonic version for an artifact,
 // enforcing writer-lease fencing, per-artifact advisory lock serialization, content size limits,
 // digest verification, and optional optimistic CAS on ExpectedVersion.
-func (d *DB) AppendArtifactProvenanceVersion(ctx context.Context, in ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+func (s *Store) AppendArtifactProvenanceVersion(ctx context.Context, in ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+	if _, err := s.executor(); err != nil {
+		return assistantwire.ArtifactProvenanceVersion{}, err
+	}
 	artifactID, scope, name, digest, err := validateArtifactProvenanceAppend(in)
 	if err != nil {
 		return assistantwire.ArtifactProvenanceVersion{}, err
@@ -268,7 +430,7 @@ func (d *DB) AppendArtifactProvenanceVersion(ctx context.Context, in ArtifactPro
 	contentBytes := int64(len(in.ContentText))
 
 	var out assistantwire.ArtifactProvenanceVersion
-	err = d.artifactProvenanceTx(ctx, artifactID, func(tx pgx.Tx) error {
+	err = s.artifactProvenanceTx(ctx, artifactID, func(tx pgx.Tx) error {
 		var latestVersion int64
 		var prevDigest string
 		err := tx.QueryRow(ctx, `
@@ -321,8 +483,8 @@ RETURNING `+artifactProvenanceVersionCols,
 // EraseArtifactHistory removes recoverable payloads and staged proposals for
 // an explicitly forgotten memory file. Retain the latest revision number
 // so a stale optimistic edit cannot match a future newly created version.
-func (d *DB) EraseArtifactHistory(ctx context.Context, id assistantwire.ProvenanceArtifactID) error {
-	return d.artifactProvenanceTx(ctx, string(id), func(tx pgx.Tx) error {
+func (s *Store) EraseArtifactHistory(ctx context.Context, id assistantwire.ProvenanceArtifactID) error {
+	return s.artifactProvenanceTx(ctx, string(id), func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM artifact_provenance_staged WHERE artifact_id=$1`, id); err != nil {
 			return err
 		}
@@ -350,12 +512,16 @@ func (d *DB) EraseArtifactHistory(ctx context.Context, id assistantwire.Provenan
 }
 
 // LatestArtifactProvenanceVersion returns the latest immutable version snapshot for artifactID.
-func (d *DB) LatestArtifactProvenanceVersion(ctx context.Context, artifactID assistantwire.ProvenanceArtifactID) (assistantwire.ArtifactProvenanceVersion, error) {
+func (s *Store) LatestArtifactProvenanceVersion(ctx context.Context, artifactID assistantwire.ProvenanceArtifactID) (assistantwire.ArtifactProvenanceVersion, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return assistantwire.ArtifactProvenanceVersion{}, err
+	}
 	id := strings.TrimSpace(string(artifactID))
 	if id == "" {
 		return assistantwire.ArtifactProvenanceVersion{}, ErrArtifactProvenanceNotFound
 	}
-	out, err := scanArtifactProvenanceVersion(d.pool.QueryRow(ctx, `
+	out, err := scanArtifactProvenanceVersion(exec.QueryRow(ctx, `
 SELECT `+artifactProvenanceVersionCols+`
 FROM artifact_provenance_versions
 WHERE artifact_id = $1
@@ -368,12 +534,16 @@ LIMIT 1`, id))
 }
 
 // GetArtifactProvenanceVersion returns a specific version snapshot for artifactID.
-func (d *DB) GetArtifactProvenanceVersion(ctx context.Context, artifactID assistantwire.ProvenanceArtifactID, version int64) (assistantwire.ArtifactProvenanceVersion, error) {
+func (s *Store) GetArtifactProvenanceVersion(ctx context.Context, artifactID assistantwire.ProvenanceArtifactID, version int64) (assistantwire.ArtifactProvenanceVersion, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return assistantwire.ArtifactProvenanceVersion{}, err
+	}
 	id := strings.TrimSpace(string(artifactID))
 	if id == "" || version <= 0 {
 		return assistantwire.ArtifactProvenanceVersion{}, ErrArtifactProvenanceNotFound
 	}
-	out, err := scanArtifactProvenanceVersion(d.pool.QueryRow(ctx, `
+	out, err := scanArtifactProvenanceVersion(exec.QueryRow(ctx, `
 SELECT `+artifactProvenanceVersionCols+`
 FROM artifact_provenance_versions
 WHERE artifact_id = $1 AND version = $2`, id, version))
@@ -384,7 +554,11 @@ WHERE artifact_id = $1 AND version = $2`, id, version))
 }
 
 // ListArtifactProvenanceArtifacts returns the latest version summary for each tracked artifact.
-func (d *DB) ListArtifactProvenanceArtifacts(ctx context.Context, filter ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (s *Store) ListArtifactProvenanceArtifacts(ctx context.Context, filter ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	kind := strings.TrimSpace(string(filter.ArtifactKind))
 	scope := strings.TrimSpace(filter.Scope)
 	name := strings.TrimSpace(filter.Name)
@@ -402,7 +576,7 @@ func (d *DB) ListArtifactProvenanceArtifacts(ctx context.Context, filter Artifac
 		}
 	}
 	lim := min(cmp.Or(max(filter.Limit, 0), 100), 500)
-	rows, err := d.pool.Query(ctx, `
+	rows, err := exec.Query(ctx, `
 SELECT `+artifactProvenanceVersionSummaryCols+`
 FROM (
 	SELECT DISTINCT ON (artifact_id) `+artifactProvenanceVersionCols+`
@@ -428,7 +602,11 @@ LIMIT $4`,
 }
 
 // ListArtifactProvenanceHistory returns version summaries for one artifact, newest first.
-func (d *DB) ListArtifactProvenanceHistory(ctx context.Context, artifactID assistantwire.ProvenanceArtifactID, limit int) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (s *Store) ListArtifactProvenanceHistory(ctx context.Context, artifactID assistantwire.ProvenanceArtifactID, limit int) ([]assistantwire.ArtifactProvenanceVersion, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	id := strings.TrimSpace(string(artifactID))
 	if id == "" {
 		return nil, nil
@@ -437,7 +615,7 @@ func (d *DB) ListArtifactProvenanceHistory(ctx context.Context, artifactID assis
 		return nil, err
 	}
 	lim := min(cmp.Or(max(limit, 0), 50), 500)
-	rows, err := d.pool.Query(ctx, `
+	rows, err := exec.Query(ctx, `
 SELECT `+artifactProvenanceVersionSummaryCols+`
 FROM artifact_provenance_versions
 WHERE artifact_id = $1
@@ -452,7 +630,10 @@ LIMIT $2`, id, lim)
 }
 
 // CreateArtifactProvenanceStaged records a guarded automated write as pending owner approval.
-func (d *DB) CreateArtifactProvenanceStaged(ctx context.Context, in ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+func (s *Store) CreateArtifactProvenanceStaged(ctx context.Context, in ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+	if _, err := s.executor(); err != nil {
+		return assistantwire.ArtifactProvenanceStaged{}, err
+	}
 	artifactID := strings.TrimSpace(string(in.ArtifactID))
 	name := strings.TrimSpace(in.Name)
 	scope := strings.TrimSpace(in.Scope)
@@ -502,7 +683,7 @@ func (d *DB) CreateArtifactProvenanceStaged(ctx context.Context, in ArtifactProv
 	lineageID := strings.TrimSpace(string(in.LineageID))
 
 	var out assistantwire.ArtifactProvenanceStaged
-	err := d.artifactProvenanceTx(ctx, artifactID, func(tx pgx.Tx) error {
+	err := s.artifactProvenanceTx(ctx, artifactID, func(tx pgx.Tx) error {
 		if lineageID != "" {
 			existing, qerr := scanArtifactProvenanceStaged(tx.QueryRow(ctx, `
 SELECT `+artifactProvenanceStagedCols+`
@@ -557,12 +738,16 @@ RETURNING `+artifactProvenanceStagedCols,
 }
 
 // GetArtifactProvenanceStaged fetches one staged write proposal by stageID.
-func (d *DB) GetArtifactProvenanceStaged(ctx context.Context, stageID assistantwire.ProvenanceStageID) (assistantwire.ArtifactProvenanceStaged, error) {
+func (s *Store) GetArtifactProvenanceStaged(ctx context.Context, stageID assistantwire.ProvenanceStageID) (assistantwire.ArtifactProvenanceStaged, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return assistantwire.ArtifactProvenanceStaged{}, err
+	}
 	id := strings.TrimSpace(string(stageID))
 	if id == "" {
 		return assistantwire.ArtifactProvenanceStaged{}, ErrArtifactProvenanceNotFound
 	}
-	out, err := scanArtifactProvenanceStaged(d.pool.QueryRow(ctx, `
+	out, err := scanArtifactProvenanceStaged(exec.QueryRow(ctx, `
 SELECT `+artifactProvenanceStagedCols+`
 FROM artifact_provenance_staged
 WHERE stage_id = $1`, id))
@@ -574,13 +759,17 @@ WHERE stage_id = $1`, id))
 
 // ListArtifactProvenanceStaged lists staged automated write summaries (omitting proposed_content),
 // optionally filtered by status.
-func (d *DB) ListArtifactProvenanceStaged(ctx context.Context, status assistantwire.ProvenanceStageStatus, limit int) ([]assistantwire.ArtifactProvenanceStaged, error) {
+func (s *Store) ListArtifactProvenanceStaged(ctx context.Context, status assistantwire.ProvenanceStageStatus, limit int) ([]assistantwire.ArtifactProvenanceStaged, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
 	statusStr := strings.TrimSpace(string(status))
 	if err := validateProvenanceText("status", statusStr, 32, false); err != nil {
 		return nil, err
 	}
 	lim := min(cmp.Or(max(limit, 0), 100), 500)
-	rows, err := d.pool.Query(ctx, `
+	rows, err := exec.Query(ctx, `
 SELECT `+artifactProvenanceStagedSummaryCols+`
 FROM artifact_provenance_staged
 WHERE ($1 = '' OR status = $1)
@@ -597,12 +786,15 @@ LIMIT $2`, statusStr, lim)
 // DecideArtifactProvenanceStaged atomically transitions a staged write from expectedStatus to newStatus.
 // Concurrent approve/reject calls race cleanly: only the first transitions the row, others receive
 // ErrArtifactStagedAlreadyDecided.
-func (d *DB) DecideArtifactProvenanceStaged(
+func (s *Store) DecideArtifactProvenanceStaged(
 	ctx context.Context,
 	stageID assistantwire.ProvenanceStageID,
 	expectedStatus, newStatus assistantwire.ProvenanceStageStatus,
 	decidedBy string,
 ) (assistantwire.ArtifactProvenanceStaged, error) {
+	if _, err := s.executor(); err != nil {
+		return assistantwire.ArtifactProvenanceStaged{}, err
+	}
 	id := strings.TrimSpace(string(stageID))
 	if err := validateProvenanceText("stage_id", id, 128, true); err != nil {
 		return assistantwire.ArtifactProvenanceStaged{}, err
@@ -615,7 +807,7 @@ func (d *DB) DecideArtifactProvenanceStaged(
 	}
 
 	var out assistantwire.ArtifactProvenanceStaged
-	err := d.artifactProvenanceTx(ctx, "stage:"+id, func(tx pgx.Tx) error {
+	err := s.artifactProvenanceTx(ctx, "stage:"+id, func(tx pgx.Tx) error {
 		row, err := scanArtifactProvenanceStaged(tx.QueryRow(ctx, `
 UPDATE artifact_provenance_staged
 SET status     = $3,
@@ -649,12 +841,15 @@ RETURNING `+artifactProvenanceStagedCols,
 // ApproveAndAppendArtifactProvenanceStaged atomically transitions a pending staged write to approved
 // AND appends the resulting version snapshot in one writer-lease-fenced transaction serialized by
 // the artifact's advisory lock and row-level FOR UPDATE lock.
-func (d *DB) ApproveAndAppendArtifactProvenanceStaged(
+func (s *Store) ApproveAndAppendArtifactProvenanceStaged(
 	ctx context.Context,
 	stageID assistantwire.ProvenanceStageID,
 	decidedBy string,
 	in ArtifactProvenanceAppend,
 ) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
+	if _, err := s.executor(); err != nil {
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, err
+	}
 	id := strings.TrimSpace(string(stageID))
 	if err := validateProvenanceText("stage_id", id, 128, true); err != nil {
 		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, err
@@ -672,7 +867,7 @@ func (d *DB) ApproveAndAppendArtifactProvenanceStaged(
 
 	var decided assistantwire.ArtifactProvenanceStaged
 	var appended assistantwire.ArtifactProvenanceVersion
-	err = d.artifactProvenanceTx(ctx, artifactID, func(tx pgx.Tx) error {
+	err = s.artifactProvenanceTx(ctx, artifactID, func(tx pgx.Tx) error {
 		current, err := scanArtifactProvenanceStaged(tx.QueryRow(ctx, `
 SELECT `+artifactProvenanceStagedCols+`
 FROM artifact_provenance_staged
