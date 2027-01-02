@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
@@ -22,33 +23,6 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-func facetChoice(t tr, f entry.Facet) string {
-	switch f {
-	case entry.Interaction:
-		return t.s("① 和 AI 交互", "① With the AI")
-	case entry.Tools:
-		return t.s("② AI 和工具", "② Tools")
-	case entry.Judgement:
-		return t.s("③ 默认判断", "③ Judgements")
-	case entry.Workflow:
-		return t.s("④ 处理方式", "④ Ways of work")
-	case entry.World:
-		return t.s("⑤ 人和事", "⑤ World")
-	case entry.Persona:
-		return t.s("⑥ 关于你", "⑥ About you")
-	}
-	return t.facetLabel(f)
-}
-
-func exitLabels(t tr, xs []string) []string {
-	out := make([]string, 0, len(xs))
-	for _, x := range xs {
-		out = append(out, t.exitLabel(x))
-	}
-	return out
-}
-
-// entrySub is an entry's one-line facts in a list.
 func entrySub(t tr, e *entry.Entry, exits []string) string {
 	parts := []string{}
 	if selfReported(e) {
@@ -60,13 +34,9 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 	if e.ValidTo != "" {
 		parts = append(parts, t.s("已失效", "no longer valid"))
 	}
-	parts = append(parts, t.grainLabel(e.Grain))
+	parts = append(parts, t.f("%d 次", "%d×", e.Count))
 	if typ := t.fieldLabel(e.Type); typ != "" {
 		parts = append(parts, typ)
-	}
-	parts = append(parts, t.f("%d 次", "%d×", e.Count))
-	if len(e.Kinds) > 0 {
-		parts = append(parts, t.f("%d 种来源", "%d kinds of source", len(e.Kinds)))
 	}
 	if len(e.Counters) > 0 {
 		parts = append(parts, t.f("反例 %d", "%d against", len(e.Counters)))
@@ -78,13 +48,13 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 		parts = append(parts, t.s("只来自转述", "reported only"))
 	}
 	if e.SingleSource {
-		parts = append(parts, t.s("单一来源", "single source"))
+		parts = append(parts, t.s("只有 1 个独立来源", "one independent source"))
 	}
 	if cs := e.Cats(); len(cs) > 0 {
 		parts = append(parts, t.s("分类：", "categories: ")+t.categoryLabels(cs))
 	}
 	if len(exits) > 0 {
-		parts = append(parts, t.s("在出口 ", "in exit ")+strings.Join(exitLabels(t, exits), "、"))
+		parts = append(parts, t.s("已放进助手资料", "written for the assistant"))
 	}
 	if e.User != nil {
 		parts = append(parts, t.s("你改过", "edited by you"))
@@ -105,11 +75,11 @@ func entryBadge(t tr, e *entry.Entry) *wire.Badge {
 	if e.Pinned {
 		return &wire.Badge{Text: t.s("钉住", "pinned"), Tone: wire.TonePositive}
 	}
+	if e.Status == entry.Stable {
+		return nil // “稳定” is the ordinary state and needs no badge.
+	}
 	tone := wire.ToneNeutral
-	switch e.Status {
-	case entry.Stable:
-		tone = wire.TonePositive
-	case entry.Shifting:
+	if e.Status == entry.Shifting {
 		tone = wire.ToneCaution
 	}
 	return &wire.Badge{Text: t.statusLabel(e.Status), Tone: tone}
@@ -165,13 +135,21 @@ func (a *app) facetPage(t tr, st *store.State, s page) ([]wire.Section, *wire.Fi
 	}
 	var choices []wire.Choice
 	for _, x := range facetsShown {
-		choices = append(choices, wire.Choice{Value: string(x), Title: facetChoice(t, x)})
+		choices = append(choices, wire.Choice{Value: string(x), Title: t.facetLabel(x)})
 	}
 	filter := &wire.Filter{Name: "facet", Title: t.s("方面", "Facet"), Choices: choices, Value: string(f), Action: wire.Action{ID: "facet"}}
 	exits := exitIndex(a.exitsDir())
 	back := s
 	var out []wire.Section
-	head := []wire.Component{}
+	head := []wire.Component{secondary(a.curationStatus(t, st)), {
+		Type: wire.ComponentSegmented, Name: "state", Value: firstNonEmptyStr(s.Show, "all"),
+		Action: &wire.Action{ID: "facet:state"},
+		Choices: []wire.Choice{
+			{Value: "all", Title: t.s("全部", "All")},
+			{Value: "invalid", Title: t.s("已失效", "Invalid")},
+			{Value: "wrong", Title: t.s("标过不对", "Wrong")},
+		},
+	}}
 	var typeRow *wire.Component
 	if m := missingFor(t, st, f); m != "" {
 		head = append(head, secondary(m))
@@ -210,16 +188,19 @@ func (a *app) facetPage(t tr, st *store.State, s page) ([]wire.Section, *wire.Fi
 
 	var list []*entry.Entry
 	for _, e := range st.Entries {
-		if e.Facet == f && browsableHotEntry(e) && entryMatchesQuery(e, s.Query) {
+		if e.Facet == f && browsableHotEntry(e) && entryMatchesState(e, s.Show) && entryMatchesQuery(e, s.Query) {
 			list = append(list, e)
 		}
 	}
 	title := t.f("全部记忆（%d）", "All memories (%d)", len(list))
+	if s.Show == "invalid" || s.Show == "wrong" {
+		title = t.f("筛选结果（%d）", "Matching memories (%d)", len(list))
+	}
 	out = append(out, pagedEntrySections(t, list, s, back, exits, title, "facet", pageSize)...)
 	if typeRow != nil {
 		out = append(out, wire.Section{Items: []wire.Component{*typeRow}})
 	}
-	if n := st.ColdPageable(); n > 0 && strings.TrimSpace(s.Query) == "" {
+	if n := st.ColdPageable(); n > 0 && strings.TrimSpace(s.Query) == "" && s.Show == "" {
 		out = append(out, wire.Section{Items: []wire.Component{secondary(t.f(
 			"所有分类合计另有 %d 条是很久没再出现或一直没被采用的，没列在这里",
 			"Across all topics, %d more have not appeared for a long time or were never adopted; they are not listed here", n))}})
@@ -229,6 +210,22 @@ func (a *app) facetPage(t tr, st *store.State, s page) ([]wire.Section, *wire.Fi
 
 func browsableHotEntry(e *entry.Entry) bool {
 	return e != nil && !e.Deleted && e.MergedInto == ""
+}
+
+func entryInvalid(e *entry.Entry) bool {
+	return e != nil && !e.Deleted && e.MergedInto == "" && !markedWrong(lastMark(e.Verdicts)) &&
+		(e.ValidTo != "" || supersededByID(e) != "" || e.Status == entry.Retired)
+}
+
+func entryMatchesState(e *entry.Entry, state string) bool {
+	switch state {
+	case "wrong":
+		return markedWrong(lastMark(e.Verdicts))
+	case "invalid":
+		return entryInvalid(e)
+	default:
+		return true
+	}
 }
 
 func entryMatchesQuery(e *entry.Entry, q string) bool {
@@ -384,8 +381,19 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		return &wire.View{Title: t.s("不见了", "Gone"), Sections: []wire.Section{{Items: []wire.Component{empty(t.s("这一条不见了", "This entry is gone"))}}}}
 	}
 	exits := exitIndex(a.exitsDir())[e.ID]
-	info := []wire.Component{
-		{Type: wire.ComponentField, Name: "text", Label: t.facetLabel(e.Facet), Kind: wire.FieldKindMultiline, Value: short(e.Shown(), 1950)},
+	ev := entryEvidence(st, e)
+	superseded := supersededByID(e)
+	invalid := entryInvalid(e)
+	info := []wire.Component{}
+	for _, part := range chunks(e.Shown(), 1900) {
+		info = append(info, text(part))
+	}
+	editable := utf8.RuneCountInString(e.Shown()) <= 2000
+	if !editable {
+		info = append(info, secondary(t.s("这条太长，不能在这里改；不对可以标「不对」", "This entry is too long to edit here. If it is wrong, mark it “Wrong”.")))
+	}
+	if state.Edit && editable {
+		info = append(info, wire.Component{Type: wire.ComponentField, Name: "text", Label: t.s("修改正文", "Edit text"), Kind: wire.FieldKindMultiline, Value: e.Shown()})
 	}
 	if e.User != nil {
 		note := t.s("这是你改过的版本，整理不会覆盖它。", "This is your own wording; curation never overwrites it.")
@@ -394,17 +402,11 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		}
 		info = append(info, secondary(note))
 	}
-	facts := []string{t.grainLabel(e.Grain), t.statusLabel(e.Status)}
-	if typ := t.fieldLabel(e.Type); typ != "" {
-		facts = append(facts, typ)
+	facts := []string{}
+	if e.First != "" {
+		facts = append(facts, e.First+" → "+firstNonEmptyStr(e.Last, e.First))
 	}
 	facts = append(facts, t.f("%d 次", "seen %d times", e.Count))
-	if e.Chances > 0 {
-		facts = append(facts, t.f("同类情境出现 %d 次", "the situation came up %d times", e.Chances))
-	}
-	if len(e.ActiveDays) > 0 {
-		facts = append(facts, t.f("%d 个活跃天", "%d active days", len(e.ActiveDays)))
-	}
 	var kinds []string
 	for _, k := range e.Kinds {
 		kinds = append(kinds, t.sourceLabel(k, ""))
@@ -412,55 +414,34 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	if len(kinds) > 0 {
 		facts = append(facts, t.s("来源：", "sources: ")+strings.Join(kinds, "、"))
 	}
-	if e.First != "" {
-		facts = append(facts, e.First+" → "+e.Last)
-	}
-	switch e.Origin {
-	case entry.FromOnboarding:
-		facts = append(facts, t.s("你在首次引导里说的", "from your first-run answers"))
-	case entry.SelfReport:
-		facts = append(facts, t.s("你在「关于我」里写的", "from your \"About me\""))
-	case entry.Handwritten, entry.OriginAssistantNote:
-		facts = append(facts, t.s("助手笔记线索", "assistant note clue"))
-	}
-	info = append(info, secondary(strings.Join(facts, " · ")))
-	var flags []string
-	if e.Inferred {
-		flags = append(flags, t.s("推断：不是你明说的", "inferred: not said outright"))
-	}
-	if e.ReportedOnly {
-		flags = append(flags, t.s("只来自别人的转述", "rests only on what others said"))
-	}
-	if e.SingleSource {
-		flags = append(flags, t.s("目前只有一个来源", "one source so far"))
-	}
-	if cs := e.Cats(); len(cs) > 0 {
-		flags = append(flags, t.f("分类「%s」：按场景用，查询点名这一类才给；你在开关页允许分类进入常驻出口之前，它不进常驻出口", "categories (%s): used by scene, given to a look-up that names them; out of the resident exits until you allow this category in settings", t.categoryLabels(cs)))
-	}
-	if e.OriginSpace != "" {
-		flags = append(flags, t.f("来自空间「%s」", "from the space %s", e.OriginSpace))
-	}
-	if e.Domain == entry.Life {
-		flags = append(flags, t.s("生活类", "personal life"))
-	}
-	if len(flags) > 0 {
-		info = append(info, toned(strings.Join(flags, " · "), wire.ToneCaution))
-	}
-	if len(exits) > 0 {
-		var xs []string
-		for _, x := range exits {
-			xs = append(xs, t.exitLabel(x))
+	facts = append(facts, entryOwnerSummary(t, st, e, ev))
+	info = append(info, secondary(strings.Join(nonEmpty(facts...), " · ")))
+	if invalid {
+		why := t.s("这条已失效", "This entry is invalid")
+		if e.ValidTo != "" {
+			why = t.f("这条已失效，从 %s 起不再有效", "Invalid from %s", e.ValidTo)
+		} else if superseded == "" {
+			why = t.s("这条已停用，没有记录失效日期。", "This entry is retired; no invalidation date was recorded.")
 		}
-		info = append(info, secondary(t.s("在出口：", "In exits: ")+strings.Join(xs, "、")))
-	} else {
-		info = append(info, secondary(t.s("不在任何出口里（只在这个页面上）", "In no exit (only on this page)")))
+		if superseded != "" {
+			why += t.s("，已被另一条替代。", "; a newer entry replaced it.")
+		}
+		info = append(info, toned(why, wire.ToneCaution))
+		if superseded != "" && st.Entries[superseded] != nil {
+			open := pushFrom(page{Tab: state.Tab, Facet: state.Facet}, state)
+			open.Open = "e:" + superseded
+			b := button(t.s("看看替代它的那条", "See the replacement"), "", "")
+			b.Action = ext.Open("open:"+superseded, "", open, t.s("替代条目", "Replacement"))
+			info = append(info, b)
+		}
 	}
-	if e.Export != nil && e.Export.Text != "" {
-		info = append(info, secondary(short(t.s("写给助手的说法：", "As written for the assistant: ")+e.Export.Text, 1950)))
+	usage := t.s("只在这里能看到", "Only visible on this page")
+	if slices.Contains(exits, "A") {
+		usage = t.s("已放进给助手每次对话看的内容里", "Written to what the assistant reads in every conversation")
+	} else if len(exits) > 0 {
+		usage = t.s("已放进助手能查到的资料里", "Written to what the assistant can look up")
 	}
-	if e.Impact.Action != "" {
-		info = append(info, secondary(short(t.f("会让助手在「%s」时：%s", "Changes what the assistant does at %s: %s", e.Impact.Moment, e.Impact.Action), 1950)))
-	}
+	info = append(info, secondary(usage))
 	var detail []string
 	add := func(zh, en, v string) {
 		if v != "" {
@@ -504,7 +485,12 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		}
 		v.Sections = append(v.Sections, wire.Section{Items: items})
 	}
-	acts := []wire.Component{{Type: wire.ComponentButton, Title: t.s("按上面改过的保存", "Save the edited text"), Action: &wire.Action{ID: "act:edit:" + e.ID, Submit: true}}}
+	acts := []wire.Component{}
+	if state.Edit && editable {
+		acts = append(acts, wire.Component{Type: wire.ComponentButton, Title: t.s("保存", "Save"), Action: &wire.Action{ID: "act:edit:" + e.ID, Submit: true}})
+	} else if !state.Edit && editable {
+		acts = append(acts, button(t.s("修改", "Edit"), "entry:edit", ""))
+	}
 	if e.Pinned {
 		acts = append(acts, button(t.s("取消钉住", "Unpin"), "act:unpin:"+e.ID, ""))
 	} else {
@@ -527,7 +513,7 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		wire.Section{Title: t.s("分类", "Categories"), Footer: t.s("带分类的条目按场景用；只有你能去掉分类。", "Entries in a category are used by scene; only you can take a category off."), Items: cats},
 		wire.Section{Title: t.s("对不对", "Is it right?"), Footer: t.s("点「不对」立刻撤出出口，记成反例。", "\"Wrong\" withdraws it from every exit at once and keeps it as a counter-example."),
 			Items: []wire.Component{verdictSeg(t, "m:"+e.ID, lastMark(e.Verdicts), false)}})
-	v.Sections = append(v.Sections, evidenceSections(t, st, entryEvidence(st, e), evidenceOffset, t.s("出处", "Evidence"))...)
+	v.Sections = append(v.Sections, evidenceSections(t, st, ev, evidenceOffset, t.s("出处", "Evidence"))...)
 	for _, group := range []struct {
 		ids          []string
 		scope, title string
@@ -551,6 +537,36 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	return v
 }
 
+func supersededByID(e *entry.Entry) string {
+	for _, f := range e.Flags {
+		if id, ok := strings.CutPrefix(f, "superseded_by:"); ok {
+			return id
+		}
+	}
+	return ""
+}
+
+func entryOwnerSummary(t tr, st *store.State, e *entry.Entry, ev []entry.Evidence) string {
+	if e.User != nil || e.Origin == entry.FromOnboarding || e.Origin == entry.SelfReport {
+		return t.s("你亲自写下的", "written by you")
+	}
+	if entry.IsAssistantNote(e.Origin) {
+		return t.s("助手笔记，不是你的原话", "assistant note, not your words")
+	}
+	for _, x := range ev {
+		if ownerQuoteClass(st, x) == entry.OwnerQuoteDirect {
+			return t.s("出处里有你的原话", "your own words are among the sources")
+		}
+	}
+	if e.ReportedOnly {
+		return t.s("只来自别人的转述", "only what others reported")
+	}
+	if e.Inferred {
+		return t.s("从行为归纳，不是你明说的", "inferred from behaviour, not said outright")
+	}
+	return t.s("没有可确认的你的原话", "no confirmed words of yours")
+}
+
 type evidenceRow struct {
 	ev      entry.Evidence
 	speaker string // optional precomputed visible label; never encoded into ev.Role
@@ -567,6 +583,12 @@ func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title str
 
 func evidenceRowSections(t tr, st *store.State, rows []evidenceRow, sub, title string) []wire.Section {
 	rows = append([]evidenceRow(nil), rows...)
+	deletedSessions := map[string]bool{}
+	for _, issue := range st.S3ReadIssues() {
+		if deletionConfirmedReadErr(issue.ReadErr) {
+			deletedSessions[issue.ID] = true
+		}
+	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		if rows[i].rank != rows[j].rank {
 			return rows[i].rank < rows[j].rank
@@ -596,7 +618,9 @@ func evidenceRowSections(t tr, st *store.State, rows []evidenceRow, sub, title s
 			quote = st.QuoteOf(x)
 		}
 		items = append(items, text("「"+short(quote, 1900)+"」"), secondary(short(meta, 1000)))
-		if linkLabel != "" {
+		if deletedSessions[store.SeenSessionKeyFromRef(x.Ref)] {
+			items = append(items, secondary(t.s("原会话已删除", "The original session was deleted")))
+		} else if linkLabel != "" {
 			b := button(linkLabel, "source:open", "")
 			b.Action.Open = target
 			items = append(items, b)
@@ -654,6 +678,22 @@ func evidenceSpeaker(t tr, st *store.State, x entry.Evidence) string {
 		return x.Speaker
 	}
 	return t.s("认不出说话人", "speaker unknown")
+}
+
+// deletionConfirmedReadErr accepts only the platform's authoritative deletion
+// code already persisted on the seen session. 404, 403, timeouts and hidden
+// sessions stay unknown and keep their existing link.
+func deletionConfirmedReadErr(readErr string) bool {
+	e := strings.ToLower(readErr)
+	if strings.Contains(e, "conversation_deleted") {
+		return true
+	}
+	for _, marker := range []string{"http 410", "status 410", "code 410", "hub 410"} {
+		if strings.Contains(e, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // evidenceOpenTarget is the only place that maps a provenance ref to a runnable page link.
@@ -723,7 +763,7 @@ func nonEmpty(xs ...string) []string {
 	return out
 }
 
-// personName is a person's display name: the list's, else the card's, else the id.
+// personName is a person's display name, never an internal account or contact ID.
 func personName(st *store.State, who string, t tr) string {
 	if who == entry.WhoSelf {
 		return t.s("你", "you")
@@ -731,7 +771,14 @@ func personName(st *store.State, who string, t tr) string {
 	if c := st.Contacts[who]; c != nil && c.Name != "" {
 		return c.Name
 	}
-	return strings.TrimPrefix(who, "person:")
+	name := strings.TrimPrefix(who, "person:")
+	lower := strings.ToLower(name)
+	if name != "" && !strings.ContainsAny(name, ":/@") &&
+		!strings.HasPrefix(lower, "github-") && !strings.HasPrefix(lower, "gh-") &&
+		!strings.HasPrefix(lower, "lark-") && !strings.HasPrefix(lower, "ou_") {
+		return name
+	}
+	return t.s("未命名联系人", "Unnamed person")
 }
 
 // ---- people (5.7) ---------------------------------------------------------------------------------------------------
@@ -763,7 +810,7 @@ const fewEvidence = 3
 
 // peopleCardInput builds a read-only people.Input from the current snapshot state.
 // Extension UI intentionally leaves ClaimsSource nil so the user always views all of their own data.
-func (a *app) peopleCardInput(st *store.State, today string) people.Input {
+func (a *app) peopleCardInput(st *store.State, today string, t tr) people.Input {
 	graphMerges := graph.PersonMergesFromGraph(st)
 	if len(graphMerges) == 0 && st != nil && st.Graph == nil {
 		if gh := st.GraphHotIndex(); gh != nil {
@@ -783,10 +830,7 @@ func (a *app) peopleCardInput(st *store.State, today string) people.Input {
 		QuoteHint:       st.QuoteHintLookup(),
 		Today:           today,
 		Names: func(p string) string {
-			if ct := st.Contacts[p]; ct != nil && ct.Name != "" {
-				return ct.Name
-			}
-			return strings.TrimPrefix(p, "person:")
+			return personName(st, p, t)
 		},
 		Due:           map[string]bool{},
 		Overdue:       map[string]bool{},
@@ -901,7 +945,7 @@ func cardDeliveryBadge(t tr, st *store.State, card *people.Card) (*wire.Badge, s
 }
 
 func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Search) {
-	var out []wire.Section
+	out := []wire.Section{{Items: []wire.Component{secondary(a.curationStatus(t, st))}}}
 	today := latestActiveDay(st)
 	if today == "" && a.c != nil {
 		today = a.localDay()
@@ -921,7 +965,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 	}
 
 	// Intentionally unfiltered under claims_read=on: extension UI displays the user's own data.
-	in := a.peopleCardInput(st, today)
+	in := a.peopleCardInput(st, today, t)
 	if loader := st.NewColdPersonLoader(); loader != nil {
 		defer loader.Close()
 		in.ColdForPerson = loader.ForPerson
@@ -964,13 +1008,13 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 
 	// Top honest status bar & quick actions.
 	autoState := onOff(t, map[bool]string{true: "on", false: "off"}[autoEnabled && !tripped])
-	statusLine := t.f("重点画像 %d 人 · 已写入知识库人物页 %d 人 · 待确认 %d 人 · 自动写回：%s",
-		"%d focus · %d written to KB person pages · %d pending · auto-writeback: %s",
+	statusLine := t.f("重点画像 %d 人 · 已写入知识库人物页 %d 人 · 待确认 %d 人 · 自动同步：%s",
+		"%d focus · %d written to KB person pages · %d pending · auto-sync: %s",
 		len(focusItems), writtenCount, pendingCount, autoState)
 	head := []wire.Component{
 		text(statusLine),
 		secondary(t.s(
-			"客观事实与承诺供通用召回；人物综合画像与原话评价只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏。",
+			"客观事实与承诺供通用查找；人物综合画像与原话评价只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏。",
 			"Objective facts and commitments serve general recall; comprehensive portraits and your words use the relationships scene-gated channel and never leak into outbound drafts, dispatch, or lockscreen.")),
 		button(t.s("立即同步人物页", "Sync person pages now"), "people:sync", ""),
 		{Type: wire.ComponentButton, Title: t.s("添加人物 / 绑定别名", "Add person / bind alias"),
@@ -983,7 +1027,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 		head = append(head, toned(t.s("画像卡整块已关：只留在这里，不写进知识库和收件箱。", "People cards are off: kept here only, not written to the knowledge base or the inbox."), wire.ToneCaution))
 	}
 	if !entry.On(st.Switches, entry.K15Inferred) {
-		head = append(head, toned(t.s("推断侧写已关：卡上只留事实、你说过的评价和承诺。", "Inferred profiles are off: cards keep facts, what you said and commitments only."), wire.ToneCaution))
+		head = append(head, toned(t.s("整理出的印象已关：卡上只留事实、你说过的评价和承诺。", "Inferred profiles are off: cards keep facts, what you said and commitments only."), wire.ToneCaution))
 	}
 	out = append(out, wire.Section{Items: head})
 
@@ -1181,7 +1225,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 	}
 	search := &wire.Search{
 		Value:       s.Query,
-		Placeholder: t.s("搜索姓名、别名或人物 ID", "Search name, alias, or person ID"),
+		Placeholder: t.s("搜索姓名或别名", "Search name or alias"),
 		Action:      wire.Action{ID: "people:search"},
 	}
 	return out, search
@@ -1212,7 +1256,7 @@ func (a *app) peopleManagePage(t tr, st *store.State) *wire.View {
 		}
 		label := ct.Name
 		if label == "" {
-			label = strings.TrimPrefix(ct.Person, "person:")
+			label = personName(st, ct.Person, t)
 		}
 		choices = append(choices, wire.Choice{Value: ct.Person, Title: label})
 	}
@@ -1320,7 +1364,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 		today = a.localDay()
 	}
 	// Intentionally unfiltered under claims_read=on: extension UI displays the user's own data.
-	in := a.peopleCardInput(st, today)
+	in := a.peopleCardInput(st, today, t)
 	card := people.BuildCard(in, who)
 	persons := []string{who}
 	m := mergeOf(st, who)
@@ -1493,7 +1537,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 		{Value: entry.PartCommitment, Title: t.s("承诺", "Commitments")}, {Value: "reported", Title: t.s("转述", "Reported")},
 	}}
 	if !entry.On(st.Switches, entry.K15Inferred) {
-		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(t.s("推断侧写已关；已有条目仍可在这里找到。", "Inferred profiles are off; existing entries remain findable here."))}})
+		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(t.s("整理出的印象已关；已有条目仍可在这里找到。", "Inferred profiles are off; existing entries remain findable here."))}})
 	}
 
 	return v
@@ -1543,24 +1587,24 @@ func (a *app) profileNotice(t tr, st *store.State) []wire.Component {
 		}
 	}
 	// Two things gate what reaches people pages: the hub taking profiles at all (probed), and the hub's privacy filter
-	// that gives the inbox and the Lark agent only facts and commitments (curate.ProfileViewsWritten). Without the
+	// that gives the inbox and the Lark assistant only facts and commitments (curate.ProfileViewsWritten). Without the
 	// filter only facts and commitments are written; evaluations and inferences stay here, never in the pinned facts.
-	held := toned(t.s("你的评价和推断的侧写目前只在插件页能看：hub 还没有让收件箱和飞书 agent 只读到事实和承诺的隐私过滤，在那之前不写进人物页，助手查人物页时也拿不到。",
-		"Your evaluations and the inferred profile are on the plugin page only: until the hub has the privacy filter that gives the inbox and the Lark agent only facts and commitments, they are not written to people pages, and the assistant does not get them when it looks a person up."), wire.ToneCaution)
+	held := toned(t.s("你的评价和整理出的印象目前只在插件页能看：助手服务还没有让收件箱和飞书助手 只读到事实和承诺的隐私过滤，在那之前不写进人物页，助手查人物页时也拿不到。",
+		"Your evaluations and the organized impressions are on the plugin page only: until the assistant service has the privacy filter that gives the inbox and the Lark assistant only facts and commitments, they are not written to people pages, and the assistant does not get them when it looks a person up."), wire.ToneCaution)
 	views := curate.ProfileViewsWritten()
 	switch {
 	case !released:
-		return []wire.Component{toned(t.s("目前写进知识库人物页的只有卡上的事实（等 hub 支持分区块的人物画像）；你的评价和推断的侧写只在插件页能看，助手查人物页时还拿不到。",
-			"For now only a card's facts are written to the knowledge base's people pages (waiting for the hub to take sectioned people profiles); your evaluations and the inferred profile can be seen only on the plugin page, and the assistant does not get them when it looks a person up."), wire.ToneCaution)}
+		return []wire.Component{toned(t.s("目前写进知识库人物页的只有卡上的事实（等助手服务支持分区块的人物画像）；你的评价和整理出的印象只在插件页能看，助手查人物页时还拿不到。",
+			"For now only a card's facts are written to the knowledge base's people pages (waiting for the assistant service to take sectioned people profiles); your evaluations and the organized impressions can be seen only on the plugin page, and the assistant does not get them when it looks a person up."), wire.ToneCaution)}
 	case failed > 0:
-		return []wire.Component{toned(t.f("这个 hub 收了 %d 份人物画像却回读不到，当作还不支持，第二天再试；评价和侧写仍只在插件页能看。",
-			"This hub took %d people profiles and does not show them when read back, so it is taken as not supporting them; tried again the next day. Evaluations and the inferred profile stay on the plugin page.", failed), wire.ToneCaution)}
+		return []wire.Component{toned(t.f("助手服务收了 %d 份人物画像却回读不到，当作还不支持，第二天再试；评价和侧写仍只在插件页能看。",
+			"The assistant service took %d people profiles and does not show them when read back, so it is taken as not supporting them; tried again the next day. Evaluations and the organized impressions stay on the plugin page.", failed), wire.ToneCaution)}
 	case !views:
-		return []wire.Component{secondary(t.s("hub 已支持人物画像：卡上的事实和承诺按提议流程写进人物页，每条带出处。",
-			"The hub takes people profiles: a card's facts and commitments are written to people pages through the proposals, each with where it comes from.")), held}
+		return []wire.Component{secondary(t.s("助手服务已支持人物画像：卡上的事实和承诺按提议流程写进人物页，每条带出处。",
+			"The assistant service takes people profiles: a card's facts and commitments are written to people pages through the proposals, each with where it comes from.")), held}
 	case written == 0:
-		return []wire.Component{secondary(t.s("hub 已支持人物画像：卡会按提议流程分四部分（事实、你的原话、推断、承诺）写进人物页，写进去并回读到之后这句说明就不再显示。",
-			"The hub takes people profiles now: cards are written to people pages in four parts (facts, your words, inferences, commitments) through the proposals; this note goes once one is written and read back."))}
+		return []wire.Component{secondary(t.s("助手服务已支持人物画像：卡会按提议流程分四部分（事实、你的原话、推断、承诺）写进人物页，写进去并回读到之后这句说明就不再显示。",
+			"The assistant service takes people profiles now: cards are written to people pages in four parts (facts, your words, inferences, commitments) through the proposals; this note goes once one is written and read back."))}
 	}
 	return []wire.Component{secondary(t.s("画像卡分四部分（事实、你的原话、推断、承诺）写进人物页，每条带出处；推断标「仅供参考」。",
 		"Cards are written to people pages in four parts (facts, your words, inferences, commitments), each line with where it comes from; inferences are marked as reference only."))}
@@ -1576,11 +1620,11 @@ func profileDeliveryLine(t tr, st *store.State, person string, named bool) wire.
 	case "written":
 		text, tone = t.f("已写进人物页并回读确认（%s，%s）", "Written to the person page and read back (%s, %s)", d.Day, d.Applied), ""
 	case "blocked":
-		text = t.s("还没写进人物页：等 hub 支持人物画像，评价和侧写目前只在插件页能看", "Not on the person page yet: waiting for the hub to take people profiles; evaluations and the inferred profile are on the plugin page only")
+		text = t.s("还没写进人物页：等助手服务支持人物画像，评价和侧写目前只在插件页能看", "Not on the person page yet: waiting for the assistant service to take people profiles; evaluations and the organized impressions are on the plugin page only")
 	case "readback_failed":
-		text = t.s("写过但 hub 回读不到，当作还不支持，等 hub 升级再试", "Written, but the hub does not show it when read back: taken as not supported, tried again after a hub upgrade")
+		text = t.s("写过但 助手服务回读不到，当作还不支持，等助手服务升级再试", "Written, but the assistant service does not show it when read back: taken as not supported, tried again after an assistant service upgrade")
 	case "shadow":
-		text = t.s("影子期：只提议，不写进人物页", "Shadow period: proposed only, not written")
+		text = t.s("试运行期：只提议，不写进人物页", "Trial period: proposed only, not written")
 	case "pending":
 		text = t.s("等你在提议里确认后写进人物页", "Waiting for you to accept the proposal")
 	case "undone":

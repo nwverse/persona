@@ -20,14 +20,6 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// proposalPriority is the small set worth a person's attention on the home page and the
-// overview card. It is the union of the four high-leverage kinds and high-risk proposals,
-// so a proposal is counted once even when both hold. Later (shelved) proposals never join.
-// It is the Priority group of the shared review classification.
-func (a *app) proposalPriority(st *store.State) []*store.Proposal {
-	return a.reviewGroupsClassify(st).Priority
-}
-
 // lastDailyDay skips previews and unfinished runs, as Curator.Publish does.
 func lastDailyDay(st *store.State) string {
 	if st == nil {
@@ -81,14 +73,28 @@ func (a *app) curationStatus(t tr, st *store.State) string {
 			now = now.In(a.c.Loc)
 		}
 	}
-	return curationStatusAt(t, st, dailyAt, paused, a.curationRunning(), now)
+	return curationStatusAt(t, st, dailyAt, paused, a.curationRunning(), now, a.pendingUnfinishedDay(now))
 }
 
-func curationStatusAt(t tr, st *store.State, dailyAt string, paused, running bool, now time.Time) string {
+// pendingUnfinishedDay returns the latest interrupted day newer than the last
+// completed daily run. Existing checkpoint files are the only state used.
+func (a *app) pendingUnfinishedDay(now time.Time) string {
+	days := a.pendingUnfinishedDailyDays(now)
+	if len(days) == 0 {
+		return ""
+	}
+	return days[len(days)-1]
+}
+
+func curationStatusAt(t tr, st *store.State, dailyAt string, paused, running bool, now time.Time, pendingDay ...string) string {
 	day := lastDailyDay(st)
 	finished := lastDailyFinished(st)
 	expected := expectedDailyPeriod(now, dailyAt)
 	behind := day == "" || (expected != "" && day < expected)
+	interrupted := ""
+	if len(pendingDay) > 0 {
+		interrupted = pendingDay[0]
+	}
 	state := t.s("自动整理开着", "automatic curation is on")
 	switch {
 	case running:
@@ -99,6 +105,14 @@ func curationStatusAt(t tr, st *store.State, dailyAt string, paused, running boo
 		state = t.s("自动整理现在关着", "automatic curation is off")
 	case modelPauseActive(st):
 		state = t.s("自动整理在等模型恢复", "automatic curation is waiting for the model")
+	case interrupted > day && interrupted != "":
+		date := interrupted
+		if !t.en {
+			if d, err := time.Parse("2006-01-02", interrupted); err == nil {
+				date = fmt.Sprintf("%d月%d日", d.Month(), d.Day())
+			}
+		}
+		return t.f("%s整理到一半，稍后接着", "%s is only partly organized; it will resume shortly", date)
 	case day == "":
 		state = t.s("还没整理过，等下一次自动整理", "no daily run yet; waiting for the next automatic run")
 	case now.Sub(finished) > 36*time.Hour:
@@ -195,19 +209,20 @@ func (a *app) homeEntryGrid(t tr, st *store.State) wire.Component {
 	}}
 }
 
-// prioritySection is the single "review first" reminder. It disappears when there is
-// nothing high-impact, so a quiet state does not manufacture an alert.
+// prioritySection is the single home reminder for everything the person can decide.
+// Its badge and the review page's All tab use the same shared count.
 func (a *app) prioritySection(t tr, st *store.State) wire.Section {
-	n := len(a.proposalPriority(st))
+	g := a.reviewGroupsClassify(st)
+	n := len(g.All)
 	if n == 0 {
 		return wire.Section{}
 	}
-	return wire.Section{Title: t.s("建议先看", "Review first"), Items: []wire.Component{
+	return wire.Section{Title: t.s("待确认", "Review"), Items: []wire.Component{
 		row(
-			t.f("有 %d 条变化可能影响今后的回答", "%d changes may affect future answers", n),
-			t.s("查看依据后逐条决定", "Review the evidence and decide one by one"),
+			t.f("有 %d 条记忆等你决定", "%d memories to review", n),
+			t.f("优先 %d · 常规 %d · 稍后 %d", "%d priority · %d normal · %d later", len(g.Priority), len(g.Normal), len(g.Later)),
 			&wire.Badge{Text: fmt.Sprint(n), Tone: wire.ToneCaution},
-			ext.Open("open:review", "", page{Tab: tabReview, Show: reviewPriority}, t.s("建议先看", "Review first")),
+			ext.Open("open:review", "", page{Tab: tabReview, Show: reviewGroupAll}, t.s("待确认", "Review")),
 		),
 	}}
 }
@@ -280,7 +295,7 @@ func (a *app) homeSections(ctx context.Context, t tr, st *store.State) []wire.Se
 // sections and twelve components, so the whole card stays at one header plus one stat grid
 // and an optional open entry.
 func (a *app) todayCard(t tr, st *store.State, version int) *wire.View {
-	priority := len(a.proposalPriority(st))
+	review := len(a.reviewGroupsClassify(st).All)
 	updated := lastDailyDay(st)
 	if updated == "" {
 		updated = t.s("还没运行", "not run yet")
@@ -288,7 +303,7 @@ func (a *app) todayCard(t tr, st *store.State, version int) *wire.View {
 	head := wire.Component{Type: wire.ComponentHeader, Title: t.s("enkeep 记忆", "enkeep memory"),
 		Subtitle: a.curationStatus(t, st)}
 	stats := []wire.Stat{
-		{Label: t.s("建议先看", "Review first"), Value: fmt.Sprint(priority), Tone: toneForCount(priority)},
+		{Label: t.s("待确认", "Review"), Value: fmt.Sprint(review), Tone: toneForCount(review)},
 		{Label: t.s("最近整理", "Updated"), Value: updated},
 	}
 	items := []wire.Component{{Type: wire.ComponentStatGrid, Stats: stats}}

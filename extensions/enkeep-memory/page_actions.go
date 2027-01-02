@@ -580,7 +580,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				}
 			} else {
 				a.scheduleLiveDeltaDrain()
-				toast = t.s("已立即恢复；后台整理结束后同步写入主库", "Restored immediately via LiveDelta; primary state will persist after the active pass")
+				toast = t.s("已立即恢复；后台整理结束后同步写入主库", "Restored immediately in the background; primary state will persist after the active pass")
 			}
 			break
 		}
@@ -588,10 +588,12 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 			return verb == curate.ActDelete || verb == curate.ActCatAdd || verb == curate.ActCatRemove, c.UserAct(id, verb, value)
 		})
 		if err == nil {
+			if verb == curate.ActEdit {
+				s.Edit = false
+			}
 			toast = map[string]string{curate.ActEdit: t.s("改好了：以后整理不会覆盖你的版本", "Saved: curation never overwrites your wording"),
 				curate.ActPin: t.s("钉住了", "Pinned"), curate.ActUnpin: t.s("取消钉住了", "Unpinned"),
 				curate.ActDelete:    t.s("删掉了，也撤出了出口；可以恢复", "Deleted and withdrawn from the exits; it can be restored"),
-				curate.ActRestore:   t.s("恢复了；下一次整理后回到出口", "Restored; back in the exits after the next run"),
 				curate.ActCatAdd:    t.s("加上分类了：按分类和场景用", "Category added: used by category and scene"),
 				curate.ActCatRemove: t.s("去掉分类了：以后整理不会再自动加回来", "Category removed: curation will not add it back")}[verb]
 		}
@@ -648,7 +650,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 					return "", true, aerr
 				}
 				a.scheduleLiveDeltaDrain()
-				// The verdict is durably queued via LiveDelta; mirror the
+				// The verdict is durably queued in the background; mirror the
 				// double-key correction events from the current entries (slot,
 				// value and evidence coordinates are unchanged by the verdict).
 				// Finish the correction-log writes before announcing the change so a hub reread sees them.
@@ -657,9 +659,9 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				a.syncCorrectionVerdictIDs(rightIDs, curate.ActRight)
 				a.invalidateMemoryCaches("delta")
 				if len(wrongIDs)+len(wrongUnsupIDs) > 0 {
-					toast = t.s("记成不对：已立即撤出本地出口，后台整理结束后同步主库", "Marked wrong: suppressed immediately via LiveDelta; primary state will persist after the active pass")
+					toast = t.s("记成不对：已立即撤出本地出口，后台整理结束后同步主库", "Marked wrong: suppressed immediately in the background; primary state will persist after the active pass")
 				} else {
-					toast = t.s("记下了：已立即生效，后台整理结束后同步主库", "Noted immediately via LiveDelta; primary state will persist after the active pass")
+					toast = t.s("记下了：已立即生效，后台整理结束后同步主库", "Noted immediately in the background; primary state will persist after the active pass")
 				}
 				break
 			} else {

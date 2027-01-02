@@ -412,7 +412,7 @@ func TestRulebookNavInvariantEntriesAndDeepLinks(t *testing.T) {
 	if !foundLedgerPush {
 		t.Fatalf("ledger page missing push action to Open:%s", tabRulebooks)
 	}
-	for _, want := range []string{"Managed rulebooks (Hub ledger)", "Shared Operations Policy", "Project Alpha Rules"} {
+	for _, want := range []string{"Managed rulebooks (assistant service ledger)", "Shared Operations Policy", "Project Alpha Rules"} {
 		if !strings.Contains(ledgerEN, want) {
 			t.Errorf("ledger page missing %q", want)
 		}
@@ -869,7 +869,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		renderStrict(t, aWait, p, "zh-Hans")
 	}
 	_, waitList := renderStrict(t, aWait, page{Tab: tabStart, Open: "rulebooks"}, "en")
-	if !strings.Contains(waitList, "Waiting for Hub managed-rulebook RPC upgrade") {
+	if !strings.Contains(waitList, "Waiting for the assistant service managed-rulebook RPC upgrade") {
 		t.Fatalf("expected ErrWaitingHub degradation card: %s", waitList)
 	}
 
@@ -882,8 +882,8 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		t.Fatalf("expected read-only fallback rulebooks list: %s", fbList)
 	}
 	_, fbDetail := renderStrict(t, aFallback, page{Tab: tabStart, Open: "rb:ops-policy"}, "en")
-	if !strings.Contains(fbDetail, "release.review") || !strings.Contains(fbDetail, "waiting for Hub") {
-		t.Fatalf("expected read-only fallback detail with waiting-for-Hub write label: %s", fbDetail)
+	if !strings.Contains(fbDetail, "release.review") || !strings.Contains(fbDetail, "Waiting for the assistant service") {
+		t.Fatalf("expected the rule key and plain read-only fallback label: %s", fbDetail)
 	}
 	renderStrict(t, aFallback, page{Tab: tabStart, Open: "rb:ops-policy:preview"}, "en")
 	renderStrict(t, aFallback, page{Tab: tabStart, Open: "rb:ops-policy:history"}, "en")
@@ -906,7 +906,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		"oui-noscope-1",
 		"en",
 	)
-	if !strings.Contains(noScopeCreate, "assistant.entries.write not granted") {
+	if !strings.Contains(noScopeCreate, "rulebook write access not granted") {
 		t.Fatalf("expected ErrNoScope write feedback card on create: %s", noScopeCreate)
 	}
 
@@ -917,7 +917,7 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		"oui-noscope-2",
 		"en",
 	)
-	if !strings.Contains(noScopeRetire, "assistant.entries.write not granted") {
+	if !strings.Contains(noScopeRetire, "rulebook write access not granted") {
 		t.Fatalf("expected ErrNoScope write feedback card on retire: %s", noScopeRetire)
 	}
 

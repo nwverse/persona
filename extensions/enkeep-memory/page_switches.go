@@ -45,7 +45,7 @@ var switchTable = []switchInfo{
 	{entry.K12Onboarding, "首次引导（只出现一次，可跳过）", "First-run questions (once, skippable)", "", ""},
 	{entry.K14People, "画像卡整块", "People cards as a whole",
 		"画像卡「对」<70%，或两周删卡比例 >30%，只留在这个页面上", "Kept on this page only when under 70% right or over 30% deleted in two weeks"},
-	{entry.K15Inferred, "画像卡里的推断侧写", "Inferred profiles on the cards",
+	{entry.K15Inferred, "画像卡里的整理出的印象", "Inferred profiles on the cards",
 		"推断被改或删的比例 >30%，关掉，只留事实、你的原话和承诺", "Off when over 30% of inferred lines are edited or deleted"},
 	{entry.K18NamesIndex, "说明块里列来往最多的人和项目的名字（细节靠 decisions_query 查）", "Names of the people and projects you deal with most in the block (details through decisions_query)", "", ""},
 	{entry.K19ProjectGeneral, "Agent 项目背景开头带上通用的打交道规矩", "Agent project context starts with the general rules for working with you", "", ""},
@@ -102,7 +102,7 @@ func switchRow(t tr, set map[string]entry.SwitchSetting, key, title, note string
 		def = entry.Defaults[base]
 	}
 	sub := t.f("当前：%s · 默认：%s", "now: %s · default: %s", onOff(t, cur), onOff(t, def))
-	out := []wire.Component{{Type: wire.ComponentRow, Key: "k:" + key, Title: key + " " + title, Subtitle: sub,
+	out := []wire.Component{{Type: wire.ComponentRow, Key: "k:" + key, Title: title, Subtitle: sub,
 		Control: &wire.RowControl{Kind: "switch", Name: "sw:" + key, On: cur == "on", Action: wire.Action{ID: "switch"}}}}
 	for _, c := range []string{whoSet(t, set, key), note} {
 		if c != "" {
@@ -209,7 +209,7 @@ func (a *app) switchesPage(t tr, st *store.State) []wire.Section {
 	if len(k16) == 0 {
 		k16 = append(k16, secondary(t.s("还没有消息来源", "No message source yet")))
 	}
-	out = append(out, wire.Section{Title: "K16 " + t.s("从闲聊里学人物和关系（按来源）", "Learning people and relations from chit-chat (by source)"),
+	out = append(out, wire.Section{Title: t.s("按来源学人物和关系", "Learning people and relations by source"),
 		Footer: t.s("该来源说话人归属准确率 <95%，或有 1 句别人的话被算成你说的，自动关；下一轮抽检达标自动开。你设过的以你为准。", "Off by itself when a source's attribution is under 95% or one line of someone else's was put on you; back on when a later check passes. Your own setting wins."),
 		Items:  k16})
 	return out

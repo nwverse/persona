@@ -28,7 +28,6 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
@@ -4300,13 +4299,6 @@ type lineageSpec struct {
 	OriginID    string
 }
 
-type tombstoneHealthSummary struct {
-	TombstoneCount     int
-	CollateralCount    int
-	CollateralRuleIDs  []string
-	CollateralClaimIDs []string
-}
-
 func stripMemoryIDPrefix(id string) string {
 	id = strings.TrimSpace(id)
 	for _, pre := range []string{"memory-extension:", "id:", "pt:", "led:", "st:", "ov:", "graph:", "ledger:", "portrait:"} {
@@ -4721,123 +4713,6 @@ func (a *app) handleHubMarkWrong(ctx context.Context, eventID, recordID, text, r
 	if notifyPrimaryCommit {
 		a.invalidateMemoryCaches("mark_wrong")
 	}
-}
-
-// tombstoneHealthSummary computes lock-free shared tombstone counts and non-origin collateral hits
-// across both ledger-state.json and portrait.json for display on the health page.
-func (a *app) tombstoneHealthSummary() tombstoneHealthSummary {
-	var out tombstoneHealthSummary
-	if a == nil {
-		return out
-	}
-	ls := a.ledgerSnapshot()
-	pt := a.portraitLoadedSnapshot()
-
-	// Collect unique canonical tombstones across ledger & portrait.
-	seenTS := map[string]bool{}
-	var allTS []entry.LineageTombstone
-	addTS := func(raw entry.LineageTombstone) {
-		c := raw.Canonical()
-		if c.TextFingerprint != "" {
-			c.TextFingerprint = norm.Q(c.TextFingerprint)
-		}
-		if c.Empty() {
-			return
-		}
-		k := c.LedgerRef + "|" + strings.Join(c.EvidenceIDs, ",") + "|" + c.TextFingerprint
-		if seenTS[k] {
-			return
-		}
-		seenTS[k] = true
-		allTS = append(allTS, c)
-	}
-	if ls != nil {
-		for _, ts := range ls.RejectedLineages {
-			addTS(ts)
-		}
-	}
-	if pt != nil {
-		for _, ts := range pt.RejectedLineages {
-			addTS(ts)
-		}
-	}
-	out.TombstoneCount = len(allTS)
-	if len(allTS) == 0 {
-		return out
-	}
-
-	// 1. Collateral ledger rules matched solely via shared EvidenceIDs (non-origin rules).
-	if ls != nil && len(ls.Rules) > 0 {
-		isExplicitRuleOrigin := func(r *ledger.LedgerRule) bool {
-			rq := norm.Q(r.Text)
-			for _, ts := range allTS {
-				if ts.LedgerRef != "" && ts.LedgerRef == r.ID {
-					return true
-				}
-				if ts.TextFingerprint != "" && rq != "" && rq == ts.TextFingerprint {
-					return true
-				}
-			}
-			return false
-		}
-		collRules := map[string]bool{}
-		for _, ts := range allTS {
-			if len(ts.EvidenceIDs) == 0 {
-				continue
-			}
-			var evHits []*ledger.LedgerRule
-			for _, r := range ls.Rules {
-				if r == nil || r.MergedInto != "" {
-					continue
-				}
-				baseIDs := r.BaseEvidenceIDs()
-				hit := false
-				for _, id := range baseIDs {
-					if slices.Contains(ts.EvidenceIDs, id) {
-						hit = true
-						break
-					}
-				}
-				if hit {
-					evHits = append(evHits, r)
-				}
-			}
-			if len(evHits) == 0 {
-				continue
-			}
-			if ts.LedgerRef != "" || ts.TextFingerprint != "" {
-				for _, r := range evHits {
-					if isExplicitRuleOrigin(r) {
-						continue
-					}
-					// A 1-to-1 sole ledger rule synced from a portrait_reject tombstone without a LedgerRef
-					// represents the same underlying guardrail rather than collateral damage.
-					if len(evHits) == 1 && ts.LedgerRef == "" && ts.MarkedBy == "portrait_reject" {
-						continue
-					}
-					collRules[r.ID] = true
-				}
-			} else if len(evHits) >= 2 {
-				sort.Slice(evHits, func(i, j int) bool { return evHits[i].ID < evHits[j].ID })
-				for _, r := range evHits[1:] {
-					if !isExplicitRuleOrigin(r) {
-						collRules[r.ID] = true
-					}
-				}
-			}
-		}
-		for id := range collRules {
-			out.CollateralRuleIDs = append(out.CollateralRuleIDs, id)
-		}
-		sort.Strings(out.CollateralRuleIDs)
-	}
-
-	// 2. Collateral portrait claims matched solely via shared EvidenceIDs.
-	if pt != nil {
-		out.CollateralClaimIDs = pt.ComputeCollateralClaimIDs(allTS)
-	}
-	out.CollateralCount = len(out.CollateralRuleIDs) + len(out.CollateralClaimIDs)
-	return out
 }
 
 func buildServeGraphHotIndex(st *store.State) *store.GraphHotIndex {

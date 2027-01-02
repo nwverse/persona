@@ -104,9 +104,8 @@ type reviewConfirmTicket struct {
 }
 
 // reviewGroups is the single classification shared by home, the overview card and
-// the review page. The groups are mutually exclusive and cover every proposal that
-// can appear in the queue: Priority+Normal are pending decisions, Later is shelved,
-// Record holds blocked/held/unread-auto items.
+// the review page. All contains only what the person can decide now, ordered
+// priority, normal, later; Record holds blocked/held/unread-auto items separately.
 type reviewGroups struct {
 	All      []*store.Proposal
 	Priority []*store.Proposal
@@ -141,7 +140,6 @@ func (a *app) reviewGroupsClassify(st *store.State) reviewGroups {
 		if !activeProposal(p) || archive.Proposal(p) {
 			continue
 		}
-		g.All = append(g.All, p)
 		switch {
 		case p.Status == "pending" && (curate.IsHighLeverageKind(p.Kind) || p.Risk == "high"):
 			g.Priority = append(g.Priority, p)
@@ -153,6 +151,11 @@ func (a *app) reviewGroupsClassify(st *store.State) reviewGroups {
 			g.Record = append(g.Record, p)
 		}
 	}
+	// "All" means what the person can decide now, in priority order. Records stay
+	// available in their own group and never occupy the first screen or its count.
+	g.All = append(g.All, g.Priority...)
+	g.All = append(g.All, g.Normal...)
+	g.All = append(g.All, g.Later...)
 	return g
 }
 
@@ -239,7 +242,7 @@ func proposalDirection(t tr, p *store.Proposal) string {
 	case "project_pause":
 		return t.s("暂停项目", "Pause project")
 	case "not_a_person":
-		return t.s("移出焦点名单", "Exclude from Focus Roster")
+		return t.s("移出重点人物", "Remove from key people")
 	case "owner_as_person":
 		return t.s("标记为本人", "Mark as owner")
 	case "mail_downgrade":
@@ -336,9 +339,20 @@ func batchChoiceLabel(t tr, p *store.Proposal) string {
 	return clipRunes(label, 160)
 }
 
+func proposalKindTitle(t tr, kind string) string {
+	if title := curate.ProposalKinds[kind].Title; title != "" {
+		return title
+	}
+	return t.s("记忆建议", "Memory suggestion")
+}
+
 // batchConfirmSub is the full detail line on a confirmation row.
 func batchConfirmSub(t tr, p *store.Proposal) string {
-	parts := []string{curate.ProposalKinds[p.Kind].Title, p.ID}
+	parts := []string{}
+	if title := short(p.Title, 160); title != "" {
+		parts = append(parts, title)
+	}
+	parts = append(parts, proposalKindTitle(t, p.Kind))
 	if target := strings.TrimSpace(proposalWriteTarget(p)); target != "" {
 		parts = append(parts, target)
 	}
@@ -681,10 +695,7 @@ func (a *app) reviewStatusHead(t tr, st *store.State) wire.Section {
 	head := wire.Section{}
 	c := a.c
 	if cfg := c.Config(); cfg.Shadow(st.Installed, time.Now()) {
-		head.Items = append(head.Items, secondary(fmt.Sprintf("影子期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
-	}
-	if p, ok := c.Live.Progress(); ok {
-		head.Items = append(head.Items, wire.Component{Type: wire.ComponentText, Text: progressText(p, time.Now()) + "。下面是上次整理完的结果，跑完会更新。", Tone: wire.ToneCaution})
+		head.Items = append(head.Items, secondary(fmt.Sprintf("试运行期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
 	}
 	a.mu.Lock()
 	if a.running != "" && !strings.HasPrefix(a.running, "daily") && !strings.HasPrefix(a.running, "weekly") {
@@ -712,9 +723,9 @@ func (a *app) reviewGroupSections(t tr, g reviewGroups, group string, s page, ve
 	for _, p := range pageItems {
 		title := short(p.Title, 60)
 		if title == "" {
-			title = p.ID
+			title = proposalKindTitle(t, p.Kind)
 		}
-		label := curate.ProposalKinds[p.Kind].Title
+		label := proposalKindTitle(t, p.Kind)
 		status := statusLabel[p.Status]
 		if group == reviewPriority {
 			status = t.s("待确认", "Pending")
@@ -724,8 +735,8 @@ func (a *app) reviewGroupSections(t tr, g reviewGroups, group string, s page, ve
 			}
 		}
 		dst := page{Tab: tabReview, Open: p.ID, Show: group, Sub: s.Sub}
-		rows = append(rows, row(title, label+" · "+p.ID, &wire.Badge{Text: status, Tone: riskTone[p.Risk]},
-			ext.Open("open:"+p.ID, "", dst, p.ID)))
+		rows = append(rows, row(title, label, &wire.Badge{Text: status, Tone: riskTone[p.Risk]},
+			ext.Open("open:"+p.ID, "", dst, title)))
 		if p.Shown == "" {
 			shown = append(shown, p.ID)
 		}
@@ -792,7 +803,6 @@ func reviewGroupSwitch(t tr, g reviewGroups, group string, version int) wire.Sec
 
 // reviewGroupSummary states the group's meaning and keeps the raw totals checkable.
 func reviewGroupSummary(t tr, g reviewGroups, group string) wire.Section {
-	decidable := len(g.Priority) + len(g.Normal) + len(g.Later)
 	var text string
 	switch group {
 	case reviewPriority:
@@ -808,9 +818,9 @@ func reviewGroupSummary(t tr, g reviewGroups, group string) wire.Section {
 		text = t.f("记录 %d 条：已自动处理、暂时受阻或被保护的提议，不计入待决定。",
 			"%d records: auto-applied, blocked or held proposals; not part of the pending count.", len(g.Record))
 	default:
-		text = t.f("待决定和稍后处理共 %d 条（优先 %d · 常规 %d · 稍后 %d）；另有记录 %d 条，队列总计 %d 条。",
-			"%d to decide or shelved (priority %d · normal %d · later %d); %d records, %d in the queue overall.",
-			decidable, len(g.Priority), len(g.Normal), len(g.Later), len(g.Record), len(g.All))
+		text = t.f("待决定和稍后处理共 %d 条（优先 %d · 常规 %d · 稍后 %d）；另有记录 %d 条。",
+			"%d to decide or shelved (priority %d · normal %d · later %d); %d records.",
+			len(g.All), len(g.Priority), len(g.Normal), len(g.Later), len(g.Record))
 	}
 	return wire.Section{Items: []wire.Component{secondary(text)}}
 }
@@ -1007,7 +1017,7 @@ func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Sectio
 		if reason := batchExcludedReason(p); reason != "" {
 			switch {
 			case reason == "shadow":
-				rows = append(rows, confirmRow{p: p, state: "shadow", reason: t.s("影子期请单独判断对错", "Review shadow proposals individually")})
+				rows = append(rows, confirmRow{p: p, state: "shadow", reason: t.s("试运行期请单独判断对错", "Review shadow proposals individually")})
 			case p.Needs != "":
 				rows = append(rows, confirmRow{p: p, state: "blocked", reason: p.Needs})
 			default:
@@ -1070,7 +1080,7 @@ func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Sectio
 		case "blocked":
 			badge.Text = t.s("需逐条/受阻", "One by one/blocked")
 		case "shadow":
-			badge.Text = t.s("影子期", "Shadow")
+			badge.Text = t.s("试运行期", "Shadow")
 		case "gone":
 			badge.Text = t.s("已失效", "Stale")
 		}
@@ -1098,7 +1108,7 @@ func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Sectio
 	}
 	secs := []wire.Section{
 		{Title: t.s("再次核对", "Review again"),
-			Footer: t.f("共选 %d 条，其中 %d 条可以%s；失效、变化、影子期或需逐条处理的不会执行。",
+			Footer: t.f("共选 %d 条，其中 %d 条可以%s；失效、变化、试运行期或需逐条处理的不会执行。",
 				"%d selected, %d can be %s; stale, changed, shadow or one-by-one items are not executed.", len(rows), ready, verb),
 			Items: append(headItems, lines...)},
 	}

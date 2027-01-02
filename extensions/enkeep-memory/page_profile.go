@@ -78,7 +78,7 @@ func (a *app) profilePage(t tr, st *store.State, sum *profile.Summary) *wire.Vie
 	if len(ovItems) > 0 {
 		v.Sections = append(v.Sections, wire.Section{
 			Title: t.s("协作偏好总览", "Collaboration overview"),
-			Footer: t.s("汇总六面非敏感稳定条目并同步给助手按需召回；「我是谁」与防误读边界请见「我的画像」。",
+			Footer: t.s("汇总六面非敏感稳定条目并同步给助手按需召回；「我是谁」与易误解边界请见「我的画像」。",
 				"Summarizes non-sensitive settled entries across six facets for memory.entries recall; see \"My portrait\" for who you are and anti-misread guardrails."),
 			Items: ovItems,
 		})

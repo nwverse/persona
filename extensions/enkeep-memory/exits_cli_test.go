@@ -656,8 +656,4 @@ func TestNucleus4KExitTracesMatchesServeStandingIDs(t *testing.T) {
 	if status := a.overviewStatus(); !strings.Contains(status, "Nucleus standing: count=") {
 		t.Fatalf("overview status missing Nucleus standing summary:\n%s", status)
 	}
-	health, ok := a.healthV05Section(a.c.Live.Snapshot().State)
-	if !ok || !strings.Contains(fmt.Sprint(health), "Nucleus 常驻") {
-		t.Fatalf("health section missing Nucleus standing summary: ok=%v %+v", ok, health)
-	}
 }

@@ -24,6 +24,7 @@ type manageTile struct {
 // was removed from the old start page.
 func (a *app) managePage(ctx context.Context, t tr, st *store.State) *wire.View {
 	v := &wire.View{Title: t.s("管理记忆", "Manage memory")}
+	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(a.curationStatus(t, st))}})
 	tiles := a.manageTiles(ctx, t, st)
 	grid := wire.Component{Type: wire.ComponentGrid, MaxColumns: 3, Tiles: make([]wire.Tile, 0, len(tiles))}
 	for _, x := range tiles {
@@ -35,7 +36,7 @@ func (a *app) managePage(ctx context.Context, t tr, st *store.State) *wire.View 
 	more := []wire.Component{
 		row(t.s("已删除的记忆", "Deleted memories"), t.s("搜索并恢复删掉的条目", "Find and restore deleted entries"), nil,
 			ext.Open("open:deleted", "", page{Tab: tabFacets, Show: "deleted"}, t.s("已删除的记忆", "Deleted memories"))),
-		row(t.s("整理记录", "Run history"), t.s("每次日跑和周跑的报告", "Daily and weekly run reports"), nil,
+		row(t.s("整理记录", "Run history"), t.s("每天和每周整理的报告", "Daily and weekly run reports"), nil,
 			ext.Open("open:tab:reports", "", page{Tab: tabReports}, t.s("整理记录", "Run history"))),
 		row(t.s("旧版记忆", "Older pages"), t.s("旧版整理结果，仅供查看", "Earlier curation results, for reference"), nil,
 			ext.Open("open:tab:older", "", page{Tab: tabOlder}, t.s("旧版记忆", "Older pages"))),

@@ -37,7 +37,7 @@ func (a *app) portraitPage(t tr, st *store.State) *wire.View {
 	if pt.Mode == portrait.ModeModel {
 		modeLabel = t.s("模型综述", "synthesized")
 	}
-	meta := a.curationStatus(t, st) + " · " + t.f("已确认 %d 条 · 防误读边界 %d 条 · 私人维度 %d 条 · %s",
+	meta := a.curationStatus(t, st) + " · " + t.f("已确认 %d 条 · 易误解边界 %d 条 · 私人维度 %d 条 · %s",
 		"%d confirmed · %d guardrails · %d private · %s",
 		pt.ConfirmedCount, pt.GuardrailCount, pt.SensitiveCount, modeLabel)
 	v.Sections = append(v.Sections, wire.Section{
@@ -202,7 +202,7 @@ func (a *app) portraitGuardrailsSection(t tr, pt *portrait.Portrait) wire.Sectio
 		}
 		for _, cl := range live {
 			if shown >= portraitGuardrailsCap {
-				items = append(items, secondary(t.f("还有 %d 条防误读边界", "%d more guardrails", len(live)-shown)))
+				items = append(items, secondary(t.f("还有 %d 条易误解边界", "%d more guardrails", len(live)-shown)))
 				break
 			}
 			shown++
@@ -226,11 +226,11 @@ func (a *app) portraitGuardrailsSection(t tr, pt *portrait.Portrait) wire.Sectio
 		}
 	}
 	if len(items) == 0 {
-		items = append(items, secondary(t.s("还没有防误读边界：当你纠正 AI 对你措辞、语气或沟通方式的误读时，边界会置顶记在这里并优先保底常驻。",
+		items = append(items, secondary(t.s("还没有易误解边界：当你纠正 AI 对你措辞、语气或沟通方式的误读时，边界会置顶记在这里并优先保底常驻。",
 			"No anti-misread guardrails yet: when you correct how the AI misreads your tone or phrasing, guardrails are pinned here and reserved in standing memory.")))
 	}
 	return wire.Section{
-		Title: t.s("防误读边界（置顶）", "Anti-misread guardrails (pinned)"),
+		Title: t.s("易误解边界（置顶）", "Anti-misread guardrails (pinned)"),
 		Footer: t.s("纯沟通边界不因讨论压力/情绪词被敏感误杀，已确认项优先进入常驻 [界] 保底槽；点开可看原话出处、编辑、确认或移出。",
 			"Pure interaction guardrails are exempt from sensitive-word eviction and prioritized in the standing guardrail slot; open any item to inspect quotes, edit, confirm, or remove."),
 		Items: items,

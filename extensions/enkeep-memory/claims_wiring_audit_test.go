@@ -1841,7 +1841,7 @@ func TestUIPeopleCardInputUnfilteredUnderClaimsReadOn(t *testing.T) {
 		Now: func() time.Time { return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC) },
 	}
 
-	in := a.peopleCardInput(st.S, today)
+	in := a.peopleCardInput(st.S, today, tr{})
 	if in.ClaimsSource != nil {
 		t.Fatalf("UI peopleCardInput must remain unfiltered (ClaimsSource == nil) under claims_read=on, got %+v", in.ClaimsSource)
 	}

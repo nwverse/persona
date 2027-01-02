@@ -209,10 +209,6 @@ func TestMigrateSourcesOnStart(t *testing.T) {
 	if sc2, err := migrateSources(context.Background(), again, fx, time.Now()); sc2 != nil || err != nil {
 		t.Errorf("a second start cleaned again: %v %v", sc2, err)
 	}
-	sec := sourceCleanSection(sc)
-	if !strings.Contains(sec.Title, "2026-11-09") || len(sec.Items) != 2 {
-		t.Errorf("health section: %+v", sec)
-	}
 }
 
 func TestMigrateSourcesForgetScrubsBackups(t *testing.T) {

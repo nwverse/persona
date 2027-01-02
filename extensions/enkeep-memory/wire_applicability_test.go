@@ -345,7 +345,7 @@ func TestAppWireApplicabilityCapabilityGatingPerEntryExclusionsAndStatus(t *test
 		a := newApp()
 		a.readOnly = true
 		a.wireReader = perEntryReader
-		a.wireReaderKey = "cap-test-per-entry"
+		a.wireReaderKey = "cap-test-per-entry-" + t.TempDir()
 		t.Cleanup(a.Close)
 		initParams := &ext.Init{
 			InitializeParams: wire.InitializeParams{

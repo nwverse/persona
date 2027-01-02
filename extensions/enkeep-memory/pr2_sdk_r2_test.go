@@ -191,6 +191,10 @@ func TestPR2R2SDKMatrixFiveVersionsFromHome(t *testing.T) {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			a := v4App(t)
 			pr2SeedBatch(t, a, 25, "K-mx")
+			a.c.St.Lock()
+			a.c.St.S.Proposal("K-mx00").Title = "First cross-page synthetic change"
+			a.c.St.S.Proposal("K-mx20").Title = "Second cross-page synthetic change"
+			a.c.St.Unlock()
 			m := pr2MatrixHost(t, a, version)
 			review, rs := m.enterReviewFromHome()
 			if rs.Tab != tabReview || rs.Show != "" {
@@ -221,8 +225,8 @@ func TestPR2R2SDKMatrixFiveVersionsFromHome(t *testing.T) {
 				t.Fatalf("wrong ticket: %+v", tk)
 			}
 			body := string(mustJSON(confirmed.View))
-			if !strings.Contains(body, "K-mx00") || !strings.Contains(body, "K-mx20") {
-				t.Fatal("confirmation missing cross-page selection")
+			if !strings.Contains(body, "First cross-page synthetic change") || !strings.Contains(body, "Second cross-page synthetic change") {
+				t.Fatal("confirmation is missing one of the two cross-page selected changes")
 			}
 			applied := m.click(confirmed.View, reviewBatchApply, nil)
 			if !strings.Contains(applied.Toast, "Applied 2; skipped 0; blocked 0; failed 0") {

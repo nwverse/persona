@@ -53,7 +53,7 @@ func TestJudgementTab(t *testing.T) {
 		return within(t, "the judgement tab", func() (any, error) { return a.home(ctx, uiReq(p, "")) })
 	}
 	list := home(page{Tab: "memory"})
-	for _, want := range []string{"整片果园减产时先按地块分开看", "3 次", "稳定"} {
+	for _, want := range []string{"整片果园减产时先按地块分开看", "3 次"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("the tab does not show %q: %s", want, list)
 		}
@@ -65,7 +65,7 @@ func TestJudgementTab(t *testing.T) {
 		}
 	}
 	page1 := home(page{Tab: "memory", Open: "e:" + pid})
-	for _, want := range []string{"先看分地块的收成，分开没问题再全园补肥", "整片果园减产时先分地块查看", "同类情境出现 3 次", "3 个活跃天"} {
+	for _, want := range []string{"先看分地块的收成，分开没问题再全园补肥", "整片果园减产时先分地块查看", "2026-10-28 → 2026-11-05", "没有可确认的你的原话"} {
 		if !strings.Contains(page1, want) {
 			t.Errorf("the entry page does not show %q: %s", want, page1)
 		}

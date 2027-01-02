@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -125,8 +126,8 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 		if r.CounterCount > 0 {
 			subParts = append(subParts, t.f("反例 %d", "counter %d", r.CounterCount))
 		}
-		if r.Scope != "" && r.Scope != "global" {
-			subParts = append(subParts, r.Scope)
+		if scope := exitline.HumanScopeLabel(r.Scope); scope != "" {
+			subParts = append(subParts, scope)
 		}
 		if ti, ok := traceByID[r.ID]; ok {
 			slotText := t.exitDispLabel(ti.Disposition)
@@ -152,8 +153,8 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 		))
 	}
 	if len(ruleRows) == 0 {
-		ruleRows = append(ruleRows, empty(t.s("账本里还没有规则：随着日常纠正、防误读边界沉淀或导入种子，规则会按 Clock A 自动入账。",
-			"No rules in the ledger yet: corrections, anti-misread guardrails, and seeds accumulate here on Clock A.")))
+		ruleRows = append(ruleRows, empty(t.s("账本里还没有规则：随着日常纠正、易误解边界沉淀或导入种子，规则会按固定规则自动入账。",
+			"No rules in the ledger yet: corrections, anti-misread guardrails, and seeds accumulate here under the normal rules.")))
 	}
 	v.Sections = append(v.Sections, wire.Section{
 		Title: t.f("规则与边界账本（%d）", "Rules & guardrails (%d)", len(rules)),
@@ -196,16 +197,9 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 	topExcl := memsrc.TopExcludedTraces(traces, 20)
 	var traceRows []wire.Component
 	for _, ti := range topExcl {
-		subParts := []string{
-			ti.ID,
-			ti.Kind,
-			t.exitDispLabel(ti.Disposition),
-		}
+		subParts := []string{t.exitDispLabel(ti.Disposition)}
 		if ti.ExcludeReason != "" {
 			subParts = append(subParts, t.exitReasonLabel(ti.ExcludeReason))
-		}
-		if ti.CoveredBy != "" {
-			subParts = append(subParts, t.s("覆盖项：", "covered by ")+ti.CoveredBy)
 		}
 		var act *wire.Action
 		if ls.Rules[ti.ID] != nil {
@@ -216,7 +210,7 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 		}
 		title := short(ti.Text, 96)
 		if title == "" {
-			title = ti.ID
+			title = t.s("记忆条目", "Memory entry")
 		}
 		traceRows = append(traceRows, row(
 			title,
@@ -272,7 +266,7 @@ func (a *app) ledgerRulePage(t tr, st *store.State, id string, states ...page) *
 	if r == nil {
 		return &wire.View{Title: t.s("不见了", "Gone"), Sections: []wire.Section{{Items: []wire.Component{empty(t.s("这条账本规则不见了", "This ledger rule is gone"))}}}}
 	}
-	v := &wire.View{Title: fmt.Sprintf("%s %s", t.ledgerRuleTag(r), r.ID)}
+	v := &wire.View{Title: t.ledgerRuleTag(r)}
 
 	info := []wire.Component{
 		{Type: wire.ComponentField, Name: "text", Label: t.ledgerKindLabel(r.Kind), Kind: wire.FieldKindMultiline, Value: short(r.Text, 1900)},
@@ -283,13 +277,16 @@ func (a *app) ledgerRulePage(t tr, st *store.State, id string, states ...page) *
 	facts := []string{
 		t.ledgerKindLabel(r.Kind),
 		t.ledgerStatusLabel(r.Status),
-		t.s("范围 ", "scope ") + r.Scope,
 		t.f("累计证据 %d（%d 天）", "evidence %d (%d days)", r.EvidenceCount, len(r.DistinctDays)),
 		t.f("不符合 %d（近14天 %d）", "mismatches %d (14d %d)", r.ViolationCount, r.RecentViol14d),
 		t.f("反例 %d", "counters %d", r.CounterCount),
 	}
-	if r.Polarity != "" {
-		facts = append(facts, t.s("极性 ", "polarity ")+r.Polarity)
+	scope := exitline.HumanScopeLabel(r.Scope)
+	if strings.EqualFold(strings.TrimSpace(r.Scope), "global") {
+		scope = t.s("所有项目", "all projects")
+	}
+	if scope != "" {
+		facts = append(facts, t.s("范围 ", "scope ")+scope)
 	}
 	if r.FirstSeen != "" {
 		facts = append(facts, r.FirstSeen+" → "+r.LastEvidenceAt)
@@ -320,13 +317,10 @@ func (a *app) ledgerRulePage(t tr, st *store.State, id string, states ...page) *
 		if ti.ID == r.ID {
 			line := t.s("常驻落点：", "Exit placement: ") + t.exitDispLabel(ti.Disposition)
 			if ti.Slot != "" {
-				line += " (" + ti.Slot + ")"
+				line += " · " + t.s("按场景使用", "used in its scene")
 			}
 			if ti.ExcludeReason != "" {
 				line += " · " + t.exitReasonLabel(ti.ExcludeReason)
-			}
-			if ti.CoveredBy != "" {
-				line += " · " + t.s("覆盖项：", "covered by ") + ti.CoveredBy
 			}
 			info = append(info, secondary(line))
 			break

@@ -1,8 +1,8 @@
 package main
 
 // The check page (design 9.3, 9.5): U1–U6 at most ten entries of each facet (at least two abstract ones when there
-// are), U7 the cards of the ten people dealt with most, line by line, U8 thirty attributed lines a source ("is this
-// by X?"), and F1 thirty facts against the words they cite. "Wrong" withdraws an entry from the exits at once.
+// are), the cards of the ten people dealt with most, line by line, thirty attributed lines a source ("is this
+// by X?"), and thirty facts against the words they cite. "Wrong" withdraws an entry from the exits at once.
 
 import (
 	"encoding/json"
@@ -167,10 +167,10 @@ func tally(t tr, marks []string) string {
 func checkChoices(t tr) []wire.Choice {
 	out := []wire.Choice{}
 	for _, k := range []string{"u1", "u2", "u3", "u4", "u5", "u6"} {
-		out = append(out, wire.Choice{Value: k, Title: strings.ToUpper(k) + " " + facetShort(uFacets[k])})
+		out = append(out, wire.Choice{Value: k, Title: t.facetLabel(uFacets[k])})
 	}
-	return append(out, wire.Choice{Value: "u7", Title: t.s("U7 画像卡", "U7 cards")}, wire.Choice{Value: "u8", Title: t.s("U8 谁说的", "U8 speakers")},
-		wire.Choice{Value: "f1", Title: t.s("F1 事实", "F1 facts")})
+	return append(out, wire.Choice{Value: "u7", Title: t.s("画像卡", "cards")}, wire.Choice{Value: "u8", Title: t.s("谁说的", "speakers")},
+		wire.Choice{Value: "f1", Title: t.s("事实", "facts")})
 }
 
 func (a *app) checkPage(t tr, st *store.State, s page) ([]wire.Section, *wire.Filter) {
@@ -236,7 +236,7 @@ func (a *app) checkFacet(t tr, st *store.State, part string) []wire.Section {
 func (a *app) checkCards(t tr, st *store.State, s page) []wire.Section {
 	cards := pickCards(st)
 	if len(cards) == 0 {
-		return []wire.Section{{Title: t.s("U7 画像卡", "U7 people cards"), Items: []wire.Component{empty(t.s("还没攒出来", "Nothing collected yet"))}}}
+		return []wire.Section{{Title: t.s("画像卡", "people cards"), Items: []wire.Component{empty(t.s("还没攒出来", "Nothing collected yet"))}}}
 	}
 	if s.Sub != "" {
 		for _, persons := range cards {
@@ -302,14 +302,14 @@ func (a *app) checkCards(t tr, st *store.State, s page) []wire.Section {
 			sum = append(sum, t.partLabel(p)+"："+tally(t, parts[p]))
 		}
 	}
-	return []wire.Section{{Title: t.f("U7 来往最多的 %d 个人的画像卡", "U7 cards of the %d people you deal with most", len(cards)),
+	return []wire.Section{{Title: t.f("来往最多的 %d 个人的画像卡", "cards of the %d people you deal with most", len(cards)),
 		Footer: strings.Join(sum, "\n") + t.s("\n推断「对」≥70%、事实「对」≥90% 算过。", "\nPasses at 70% right for inferred lines and 90% for facts."), Items: rows}}
 }
 
 func (a *app) checkSpeakers(t tr, st *store.State, s page) []wire.Section {
 	names, by := speakerSources(st)
 	if len(names) == 0 {
-		return []wire.Section{{Title: t.s("U8 说话人归属", "U8 who said it"), Items: []wire.Component{empty(t.s(
+		return []wire.Section{{Title: t.s("说话人归属", "who said it"), Items: []wire.Component{empty(t.s(
 			"还没攒出来：接了消息来源、整理过一天后，每个来源会抽 30 句", "Nothing collected yet: after a day with a message source, 30 lines a source are drawn"))}}}
 	}
 	src := s.Sub
@@ -333,8 +333,8 @@ func (a *app) checkSpeakers(t tr, st *store.State, s page) []wire.Section {
 			}
 			rows = append(rows, row(t.sourceLabel(entry.SrcChat, n), sub, nil, ext.Open("open:u8:"+hashKey(n), "", page{Tab: tabCheck, Check: "u8", Sub: n}, n)))
 		}
-		return []wire.Section{{Title: t.s("U8 说话人归属：每个来源 30 句", "U8 who said it: 30 lines a source"),
-			Footer: t.s("≥95% 算过；不过的来源先不从闲聊里学人物和关系（K16），有一句别人的话被算成你说的也不过。", "Passes at 95%; a source that fails stops teaching people and relations from chit-chat (K16), and so does one where someone else's line was put on you."), Items: rows}}
+		return []wire.Section{{Title: t.s("说话人归属：每个来源 30 句", "who said it: 30 lines a source"),
+			Footer: t.s("≥95% 算过；不过的来源先不从闲聊里学人物和关系，有一句别人的话被算成你说的也不过。", "Passes at 95%; a source that fails stops teaching people and relations from chit-chat, and so does one where someone else's line was put on you."), Items: rows}}
 	}
 	var items []wire.Component
 	var marks []string
@@ -345,7 +345,7 @@ func (a *app) checkSpeakers(t tr, st *store.State, s page) []wire.Section {
 			who = t.s("你", "you")
 		}
 		if who == "" {
-			who = strings.TrimPrefix(c.Who, "person:")
+			who = personName(st, c.Who, t)
 		}
 		items = append(items, row("「"+short(c.Quote, 140)+"」", t.f("这句话是不是 %s 说的？ · %s", "Is this by %s? · %s", who, c.Day), nil, nil))
 		if p, ok := pj.Speakers[fmt.Sprintf("%s@%s#%d", c.Ref, c.Day, c.N)]; ok {
@@ -364,7 +364,7 @@ func (a *app) checkSpeakers(t tr, st *store.State, s page) []wire.Section {
 func (a *app) checkFacts(t tr, st *store.State) []wire.Section {
 	es := pickFacts(st, time.Now().In(a.c.Loc).Format("2006-01-02"))
 	if len(es) == 0 {
-		return []wire.Section{{Title: t.s("F1 事实核对", "F1 facts"), Items: []wire.Component{empty(t.s("还没攒出来", "Nothing collected yet"))}}}
+		return []wire.Section{{Title: t.s("事实核对", "facts"), Items: []wire.Component{empty(t.s("还没攒出来", "Nothing collected yet"))}}}
 	}
 	var items []wire.Component
 	var marks []string
@@ -378,11 +378,11 @@ func (a *app) checkFacts(t tr, st *store.State) []wire.Section {
 		items = append(items, it...)
 		marks = append(marks, lastMark(e.Verdicts))
 	}
-	return []wire.Section{{Title: t.f("F1 事实核对：%d 条，对照出处原文", "F1 facts: %d, against the words they cite", len(es)),
+	return []wire.Section{{Title: t.f("事实核对：%d 条，对照出处原文", "facts: %d, against the words they cite", len(es)),
 		Footer: tally(t, marks) + t.s("。≥90% 算过；「出处不支持」算错。", ". Passes at 90%; \"unsupported\" counts as wrong."), Items: items}}
 }
 
-// prejudge is the model's first call on the F1 facts and the U8 lines (accept -save writes it beside the state).
+// prejudge is the model's first call on the facts and the lines (accept -save writes it beside the state).
 type prejudge struct {
 	Facts    map[string]prejudgeCall `json:"facts"`
 	Speakers map[string]prejudgeCall `json:"speakers"` // "<ref>@<day>#<n>"
