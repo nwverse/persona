@@ -31,6 +31,7 @@
         "all_shared_projects": {"type": "boolean", "description": "Negotiated v2 only. Explicit main-space worker search across shared projects. Requires shared visibility and no project filters."},
         "projects": {"type": "array", "items": {"type": "string"}},
         "layers": {"type": "array", "items": {"type": "string", "enum": ["interaction_rule", "domain_principle", "stance", "portrait", "fact"]}},
+        "include_owner_main": {"type": "boolean"},
         "caller_scene": {"$ref": "#/$defs/MemoryCallerScene", "description": "The authoritative platform caller scene for scene-scoped reads; omitted for unfiltered full-pool sync."},
         "authorized_tiers": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["life", "health"]}, "description": "Optional explicit privacy tiers granted when caller_scene is third_party_ext; ignored for other scenes."},
         "after": {"type": "string", "maxLength": 512, "description": "The previous page's after, to read on; empty for the first page."}

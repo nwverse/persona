@@ -245,6 +245,10 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	default:
 		return nil
 	}
+	return c.startLookup(ctx, in)
+}
+
+func (c *conversations) startLookup(ctx context.Context, in conversationInput) <-chan []labeledEntry {
 	ch := make(chan []labeledEntry, 1)
 	go func() {
 		defer close(ch)

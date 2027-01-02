@@ -106,3 +106,35 @@ func TestConversationRevokedConversationCannotReturnOnPageTwo(t *testing.T) {
 		t.Fatalf("fresh read lost live entry: %v", err)
 	}
 }
+
+func TestWorkerMainDuringRead(t *testing.T) {
+	for _, revoke := range []bool{false, true} {
+		f, e := newFake(t)
+		e.mu = &sync.RWMutex{}
+		seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
+		c := &conversations{input: conversationInput{Projects: []string{"atlas"}}}
+		c.run = func(_ context.Context, v conversationInput) ([]labeledEntry, error) {
+			if v.Query == "" || !slices.Equal(v.Worker, []string{""}) {
+				return nil, nil
+			}
+			h := conversationFixture{rows: []wire.AssistantConversation{{Origin: "user", ID: "root", Main: true}}}
+			if !revoke {
+				h.messages = []wire.AssistantMessage{{Role: "user", Text: "first"}, {Role: "user", Text: "second"}}
+			}
+			if err := c.sync(t.Context(), h); err != nil {
+				t.Error(err)
+			}
+			return []labeledEntry{{MemoryEntry: wire.MemoryEntry{ID: "conversation-root", Text: "blue", SourceRef: "conversation:root"}, entryLabels: entryLabels{"main", "", "shared"}}}, nil
+		}
+		e.cfg.conversations = c
+		e.cfg.ConversationEnabled = true
+		p := entriesV2Params("", []string{"atlas"}, "question")
+		p.Project, p.Scope, p.Visibility, p.CallerScene = "atlas", "worker", "shared", "work_space"
+		p.IncludeOwnerMain = true
+		res, err := e.answerEntries(t.Context(), p)
+		found := slices.ContainsFunc(res.Entries, func(m wire.MemoryEntry) bool { return m.SourceRef == "conversation:root" })
+		if found == revoke || (!revoke && err != nil) {
+			t.Fatalf("revoked=%v found=%v err=%v", revoke, found, err)
+		}
+	}
+}

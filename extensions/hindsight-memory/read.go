@@ -173,6 +173,7 @@ type recallResult struct {
 
 type recallResponse struct {
 	extra   []labeledEntry
+	main    []labeledEntry
 	Results []providerMemory          `json:"results"`
 	Facts   map[string]providerMemory `json:"source_facts"`
 }
@@ -467,7 +468,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	ctx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), timeout)
 	defer cancel()
-	var extra <-chan []labeledEntry
+	var extra, main <-chan []labeledEntry
 	var revocation uint64
 	deadline, _ := ctx.Deadline()
 	extraCtx, stop := context.WithTimeout(ctx, min(2400*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
@@ -475,6 +476,11 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if spaceID == "main" && cfg.conversations != nil {
 		revocation = cfg.conversations.revocation.Load()
 		extra = cfg.conversations.lookup(extraCtx, env)
+		if p.IncludeOwnerMain && p.After == "" && v2 && env.Scope == "worker" && env.Visibility == "shared" && p.CallerScene == "work_space" && !env.IncludeAssistantOnly && env.Topic == "" {
+			in := cfg.conversations.input
+			in.Query, in.Worker = env.Query, []string{""}
+			main = cfg.conversations.startLookup(extraCtx, in)
+		}
 	}
 	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
 	// again. The fingerprint still rejects a different result.
@@ -489,15 +495,20 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
-	if extra != nil {
+	collect := func(extra <-chan []labeledEntry, dst *[]labeledEntry) {
+		if extra == nil {
+			return
+		}
 		select {
-		case res.response.extra = <-extra:
+		case *dst = <-extra:
 		case <-extraCtx.Done():
 			if len(extra) > 0 { // Only this reader can drain a buffered result.
-				res.response.extra = <-extra
+				*dst = <-extra
 			}
 		}
 	}
+	collect(extra, &res.response.extra)
+	collect(main, &res.response.main)
 	for _, row := range res.response.extra {
 		entries = append(entries, row.MemoryEntry)
 		labels = append(labels, row.entryLabels)
@@ -538,18 +549,22 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 			labels = append(labels, entryLabels{spaceID, c.Project, canonicalVisibility(c.Visibility)})
 		}
 	}
+	for _, row := range res.response.main {
+		entries = append(entries, row.MemoryEntry)
+		labels = append(labels, row.entryLabels)
+	}
 	for i := range entries {
 		entries[i].Rank = 1000 - i
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore, revocation})
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore, p.IncludeOwnerMain, revocation})
 	if p.AllSharedProjects {
 		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
 	}
-	if p.After != "" {
+	revoked := cfg.conversations != nil && spaceID == "main" && revocation != cfg.conversations.revocation.Load()
+	if p.After != "" || revoked {
 		n, err := strconv.Atoi(offset)
-		if err != nil || version != fingerprint || n < 1 || n >= len(entries) ||
-			(cfg.conversations != nil && spaceID == "main" && revocation != cfg.conversations.revocation.Load()) {
+		if revoked || err != nil || version != fingerprint || n < 1 || n >= len(entries) {
 			return out, invalid("Memory cursor is invalid or stale.")
 		}
 		start = n

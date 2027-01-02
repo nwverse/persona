@@ -104,3 +104,22 @@ func TestProfileWithOneBadMemberKeepsTheRest(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerMainWorkerSetting(t *testing.T) {
+	store := &platformtest.MemStore{}
+	store.SetRaw("assistant", []byte(`{"machine_id":"server","launcher":"claude"}`))
+	service := newBatchService(t, newBatchTestHub("en", false), store)
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{{"", false}, {`{"agent_memory_owner_main":true}`, true}, {"", true}, {`{"agent_memory_owner_main":false}`, false}, {"", false}} {
+		method := http.MethodGet
+		if tc.body != "" {
+			method = http.MethodPut
+		}
+		response := assistantHTTPRequest(t, service, method, "/api/v1/assistant", "assistant", "full", tc.body)
+		if response.Code != http.StatusOK || members(t, response.Body.Bytes())["agent_memory_owner_main"] != tc.want {
+			t.Fatalf("setting round trip %s %d want %v", method, response.Code, tc.want)
+		}
+	}
+}
