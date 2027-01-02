@@ -933,44 +933,22 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 		same := func(a, b string) bool { return a == b }
 		full := ConvSwitchPorts{
 			AccessibleConversationOnMachine: func(context.Context, string, string, string) (proto.Session, error) { return proto.Session{}, nil },
-			AutoFresh:                       func() convswitch.RotationPolicy { return nil },
-			ConversationSwitch:              func() convswitch.ConversationSwitch { return nil },
-			ConfirmOutbound: func(context.Context, string, string, string, string, string, json.RawMessage) (bool, string, error) {
-				return true, "", nil
-			},
-			ConversationSwitchBlocked: func(string, string, proto.Session, bool) (bool, bool) { return false, false },
-			DirectionMachine:          func(context.Context, string) string { return "m1" },
-			HistoryWake:               func() {},
-			KnownSpace:                func(context.Context, string) (string, error) { return "", nil },
+			DirectionMachine:                func(context.Context, string) string { return "m1" },
+			KnownSpace:                      func(context.Context, string) (string, error) { return "", nil },
 			LimitFallbackStatus: func(context.Context, convswitch.ConversationSwitchItem, proto.Session, convswitch.ConversationSwitchFallback) (bool, bool) {
 				return false, false
 			},
-			LimitRestoreNodeOffline: func(context.Context, string) bool { return false },
-			LinkDown:                func(error) bool { return false },
-			LogicalChanged:          func() {},
-			MachineID:               func(context.Context) string { return "m1" },
-			Models:                  func() convswitch.SwitchModels { return nil },
-			Refusal:                 func(context.Context, string) error { return nil },
+			MachineID: func(context.Context) string { return "m1" },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewConvSwitch(nil, nonNilRoutes, same, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewConvSwitch(nonNilBase, nil, same, full) })
 		assertMissingPortPanic(t, "SameMachine", func() { NewConvSwitch(nonNilBase, nonNilRoutes, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ConvSwitchPorts]{
 			{"AccessibleConversationOnMachine", func(p *ConvSwitchPorts) { p.AccessibleConversationOnMachine = nil }},
-			{"AutoFresh", func(p *ConvSwitchPorts) { p.AutoFresh = nil }},
-			{"ConversationSwitch", func(p *ConvSwitchPorts) { p.ConversationSwitch = nil }},
-			{"ConfirmOutbound", func(p *ConvSwitchPorts) { p.ConfirmOutbound = nil }},
-			{"ConversationSwitchBlocked", func(p *ConvSwitchPorts) { p.ConversationSwitchBlocked = nil }},
 			{"DirectionMachine", func(p *ConvSwitchPorts) { p.DirectionMachine = nil }},
-			{"HistoryWake", func(p *ConvSwitchPorts) { p.HistoryWake = nil }},
 			{"KnownSpace", func(p *ConvSwitchPorts) { p.KnownSpace = nil }},
 			{"LimitFallbackStatus", func(p *ConvSwitchPorts) { p.LimitFallbackStatus = nil }},
-			{"LimitRestoreNodeOffline", func(p *ConvSwitchPorts) { p.LimitRestoreNodeOffline = nil }},
-			{"LinkDown", func(p *ConvSwitchPorts) { p.LinkDown = nil }},
-			{"LogicalChanged", func(p *ConvSwitchPorts) { p.LogicalChanged = nil }},
 			{"MachineID", func(p *ConvSwitchPorts) { p.MachineID = nil }},
-			{"Models", func(p *ConvSwitchPorts) { p.Models = nil }},
-			{"Refusal", func(p *ConvSwitchPorts) { p.Refusal = nil }},
 		}, func(p ConvSwitchPorts) { NewConvSwitch(nonNilBase, nonNilRoutes, same, p) })
 		if NewConvSwitch(nonNilBase, nonNilRoutes, same, full) == nil {
 			t.Fatal("NewConvSwitch returned nil")
