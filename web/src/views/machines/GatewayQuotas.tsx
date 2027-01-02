@@ -112,7 +112,7 @@ export function GatewayQuotas() {
                   <QuotaReport q={g.quota} />
                 </div>
               ) : (
-                <p className="rs-gateway-error">{g.error}</p>
+                <p className="rs-gateway-error">{g.error ? <UsageAccountText text={g.error} hidden={accountsHidden} /> : null}</p>
               )}
             </div>
           );

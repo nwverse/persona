@@ -187,8 +187,8 @@ export function LauncherColumn({
         )}
         {quota && (
           <span
-            title={poolText || t("ui-modelpanel.weekly_left", { label: quota.window.label, percent: quota.remaining })}
-            aria-label={poolText || t("ui-modelpanel.weekly_left", { label: quota.window.label, percent: quota.remaining })}
+            title={poolText || t("ui-modelpanel.weekly_left", { label: maskUsageAccountText(quota.window.label, accountsHidden), percent: quota.remaining })}
+            aria-label={poolText || t("ui-modelpanel.weekly_left", { label: maskUsageAccountText(quota.window.label, accountsHidden), percent: quota.remaining })}
             className={cx("shrink-0 text-submeta tabular-nums", quota.tone === "red" ? "text-red" : quota.tone === "orange" ? "text-orange" : "text-ink-3")}
           >
             {quota.remaining}%

@@ -138,12 +138,12 @@ export function LauncherQuota({ name }: { name: string }) {
             {t("settings-launcherquota.loading")}
           </p>
         ) : !q ? (
-          <p className="py-2 text-[12px] text-ink-3">{activeAnswer.error || t("settings-launcherquota.unavailable")}</p>
+          <p className="py-2 text-[12px] text-ink-3">{activeAnswer.error ? <UsageAccountText text={activeAnswer.error} hidden={accountsHidden} /> : t("settings-launcherquota.unavailable")}</p>
         ) : (
           <QuotaReport q={q} />
         )}
       </div>
-      {footer && <p className="mt-1 text-[11px] leading-relaxed text-ink-3">{footer}</p>}
+      {footer && <p className="mt-1 text-[11px] leading-relaxed text-ink-3"><UsageAccountText text={footer} hidden={accountsHidden} /></p>}
     </div>
   );
 }

@@ -17,7 +17,7 @@ const placementsState = vi.hoisted(() => ({
   value: undefined as PublicPlacements | undefined,
   usageAccounts: [] as UsageAccount[],
   launcherQuotaAnswer: null as LauncherQuotaAnswer | null,
-  gatewayQuotas: [] as { launchers: { name: string; display_name?: string }[]; checked_at: string; quota?: LauncherQuotaAnswer["quota"] }[],
+  gatewayQuotas: [] as { launchers: { name: string; display_name?: string }[]; checked_at: string; quota?: LauncherQuotaAnswer["quota"]; error?: string }[],
 }));
 
 vi.hoisted(() => {
@@ -89,6 +89,7 @@ import type { LauncherQuotaAnswer } from "../lib/quota";
 import { setUsageAccountsHidden, USAGE_HIDE_ACCOUNTS_KEY } from "../lib/usage-account-mask";
 import { togglePinnedUsageAccount, usageWindowPinId, type UsageAccount } from "../lib/usage-windows";
 import { LauncherColumn } from "../ui/model-panel/Columns";
+import { LauncherRow } from "../ui/model-panel/LauncherRow";
 import { ComposerQuotaRing } from "./chat/ComposerQuotaRing";
 import { QuotaLine } from "./chat/UltracodeControls";
 import { GatewayQuotas } from "./machines/GatewayQuotas";
@@ -705,7 +706,10 @@ describe("usage account email masking across all quota surfaces", () => {
     const E_MODEL = "modelwin@example.com";
     const E_NOTE = "notewin@example.com";
     const E_MODEL_2 = "modeltwo@example.com";
-    const ALL_EMAILS = [E_NAME, E_LABEL, E_PLAN, E_HEADLINE, E_NOTICE, E_TITLE, E_GROUP, E_MODEL, E_NOTE, E_MODEL_2];
+    const E_KEY = "keyacct@example.com";
+    const E_WEEKLY = "weeklywin@example.com";
+    const E_ERROR = "erroracct@example.com";
+    const ALL_EMAILS = [E_NAME, E_LABEL, E_PLAN, E_HEADLINE, E_NOTICE, E_TITLE, E_GROUP, E_MODEL, E_NOTE, E_MODEL_2, E_KEY, E_WEEKLY, E_ERROR];
 
     const fullAccount: UsageAccount = {
       id: `ext:${E_NAME}`,
@@ -759,10 +763,12 @@ describe("usage account email masking across all quota surfaces", () => {
 
     placementsState.usageAccounts = [fullAccount];
     placementsState.launcherQuotaAnswer = {
+      machine: "m1",
       checked_at: fullAccount.sampled_at,
       quota: {
         gateway: "claude",
         gateway_name: E_NAME,
+        key_name: E_KEY,
         note: `Gateway note for ${E_NOTE}`,
         budget: localQuota?.quota?.budget,
         pools: [
@@ -773,6 +779,14 @@ describe("usage account email masking across all quota surfaces", () => {
             models: [{ model: `Model ${E_MODEL}`, windows: [{ label: "5h", used_ratio: 0.45 }] }],
           },
         ],
+      },
+    };
+    const weeklyLabelQuota: LauncherQuotaAnswer = {
+      checked_at: fullAccount.sampled_at,
+      quota: {
+        gateway: "claude",
+        gateway_name: E_NAME,
+        budget: [{ label: `Weekly (${E_WEEKLY})`, used_ratio: 0.35 }],
       },
     };
     placementsState.gatewayQuotas = [
@@ -786,6 +800,11 @@ describe("usage account email masking across all quota surfaces", () => {
           note: `Gateway note for ${E_NOTE}`,
           budget: localQuota?.quota?.budget,
         },
+      },
+      {
+        launchers: [{ name: "codex", display_name: "Codex" }],
+        checked_at: fullAccount.sampled_at,
+        error: `Gateway rejected ${E_ERROR}`,
       },
     ];
 
@@ -811,13 +830,27 @@ describe("usage account email masking across all quota surfaces", () => {
             <LauncherQuota name="claude" />
             <GatewayQuotas />
             <LauncherColumn
-              providers={[{ id: "antigravity-custom", name: "Antigravity", engine: "agy", models: [] }]}
+              providers={[
+                { id: "antigravity-custom", name: "Antigravity", engine: "agy", models: [] },
+                { id: "claude-custom", name: "Claude", engine: "claude", models: [] },
+              ]}
               state={{ current: null, recommended: [] }}
-              quotas={agyQuota ? { "antigravity-custom": agyQuota } : undefined}
+              quotas={{
+                ...(agyQuota ? { "antigravity-custom": agyQuota } : {}),
+                "claude-custom": weeklyLabelQuota,
+              }}
               side="antigravity-custom"
               saved={false}
               frozen={false}
               onSide={() => {}}
+            />
+            <LauncherRow
+              provider={{ id: "claude-custom", name: "Claude", engine: "claude", models: [] }}
+              state={{ current: null, recommended: [] }}
+              quota={weeklyLabelQuota}
+              expanded={false}
+              frozen={false}
+              onToggle={() => {}}
             />
             <QuotaLine
               quota={{
@@ -837,9 +870,10 @@ describe("usage account email masking across all quota surfaces", () => {
 
     try {
       await renderAll();
-      // Expand timeline sections, ComposerQuotaRing popover, and LauncherColumn pool summary hover
+      // Expand timeline sections, ComposerQuotaRing popover, QuotaReport by_model rows, and LauncherColumn pool summary hover
       await act(async () => {
         host.querySelectorAll<HTMLButtonElement>("[data-usage-timeline-toggle]").forEach((btn) => btn.click());
+        host.querySelectorAll<HTMLButtonElement>('[data-testid="launcher-quota"] button[aria-expanded="false"]').forEach((btn) => btn.click());
         host.querySelector<HTMLButtonElement>('[data-ui-placement="core/composer.quota-ring"]')?.click();
         host.querySelector<HTMLButtonElement>('[data-panel-side="antigravity-custom"]')?.focus();
       });
