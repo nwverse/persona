@@ -342,6 +342,7 @@ object MachineManagementModule {
         override suspend fun setSecretReference(id: String, name: String, reference: String) = api().setSecretReference(id, name, reference)
         override suspend fun clearSecret(id: String, name: String) = api().clearSecret(id, name)
         override suspend fun removeHandoffRule(id: String, rule: String) = api().removeHandoffRule(id, rule)
+        override suspend fun revokeImpliedEvents(id: String, topic: String?) = changed { api().revokeImpliedEvents(id, topic) }
         override suspend fun listing() = api().listing()
         override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?) = api(richPages).uiPlaces(placement, launcher, machine)
         override suspend fun renderUi(extension: String, ui: String, context: ExtensionUiContext?, state: String?) =

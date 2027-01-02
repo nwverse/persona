@@ -197,6 +197,33 @@ class HttpExtensionManagement internal constructor(
     override suspend fun removeHandoffRule(id: String, rule: String) =
         detail(call(withEntryLists(path(id, "-", "handoff-rules", this@HttpExtensionManagement.id(rule))), "DELETE"))
 
+    override suspend fun revokeImpliedEvents(id: String, topic: String?): ExtensionDetail {
+        require(id.matches(ExtensionId)) { "Invalid extension id" }
+        val trimmedTopic = topic?.trim()?.takeIf { it.isNotEmpty() }
+        val url = HttpUrl.Builder()
+            .scheme("https")
+            .host("example.com")
+            .addPathSegments(base)
+            .addPathSegment(id)
+            .addPathSegment("-")
+            .addPathSegment("implied-events")
+            .addQueryParameter("entry_lists", "1")
+            .addQueryParameter("object_lists", "1")
+            .apply { trimmedTopic?.let { addQueryParameter("topic", it) } }
+            .build()
+        val route = url.encodedPath + (url.encodedQuery?.let { "?$it" } ?: "")
+        val body = streamConnection?.let { conn ->
+            try {
+                conn.requestPreservingRestricted403(route, "DELETE", null).use { response ->
+                    response.body?.string().orEmpty()
+                }
+            } catch (failure: HubFailure) {
+                throw rejected(failure) ?: failure
+            }
+        } ?: call(route, "DELETE")
+        return detail(body)
+    }
+
     // ---- declarative UI (docs/extensions/extensions.md "Declarative UI")
 
     override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?): List<ExtensionUiPlace> {

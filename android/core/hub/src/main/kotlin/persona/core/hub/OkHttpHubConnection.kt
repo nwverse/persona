@@ -778,6 +778,26 @@ class OkHttpHubConnection(
         return checkedResponse(call.awaitResponse(buffered), owner, sharingFence, allowNotModified)
     }
 
+    /**
+     * Executes a full-rights-only API call where a 403 refusal (even without an error `code` field, as returned by
+     * `extmgr`'s `full()` guard) indicates insufficient device rights rather than an expired pairing. Only 401 or
+     * terminal incompatibility triggers [recordRequestFailure].
+     */
+    internal suspend fun requestPreservingRestricted403(
+        path: String,
+        method: String,
+        body: RequestBody? = null,
+    ): Response {
+        val (call, owner) = prepareRequest(path, method, body, emptyMap(), null, null, null)
+        val response = call.awaitResponse(buffered = true)
+        if (!response.isSuccessful) {
+            val error = response.use { HubFailure.from(it) }
+            if (error.status != 403) recordRequestFailure(error, owner)
+            throw error
+        }
+        return response
+    }
+
     /** The call owns its body through validation and consumption, including cancellation after its headers. */
     internal suspend fun <T> consumeStream(path: String, headers: Map<String, String>, consume: (Response) -> T): T =
         consumeStream(path, headers, "GET", null, consume)

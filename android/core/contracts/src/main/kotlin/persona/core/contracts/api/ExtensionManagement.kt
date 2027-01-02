@@ -137,6 +137,13 @@ interface ExtensionManagement : ExtensionUi, ExtensionMarkets {
     suspend fun removeHandoffRule(id: String, rule: String): ExtensionDetail =
         throw UnsupportedOperationException("Hand-off rules unsupported by this hub")
 
+    /**
+     * `DELETE /api/v1/extensions/{id}/-/implied-events[?topic=…]`: revokes kept-from-before event grants for [id]
+     * (all of them when [topic] is null or blank, or one topic) and returns the refreshed detail (#19652).
+     */
+    suspend fun revokeImpliedEvents(id: String, topic: String? = null): ExtensionDetail =
+        throw UnsupportedOperationException("Revoking implied events unsupported by this hub")
+
     /** `PUT /api/v1/extensions/{id}/-/auto-upgrade`: a market extension's own auto-upgrade switch (docs/extensions/extensions.md "Auto-upgrade"). */
     suspend fun setAutoUpgrade(id: String, auto: Boolean): ExtensionDetail =
         throw UnsupportedOperationException("Auto-upgrades unsupported by this hub")
@@ -348,7 +355,12 @@ data class HandoffRule(
 
 /** A line of what an extension may do (`permissions`). */
 @Serializable
-data class ExtensionPermission(val key: String = "", val title: String = "", val detail: String? = null)
+data class ExtensionPermission(val key: String = "", val title: String = "", val detail: String? = null) {
+    companion object {
+        /** Permission line key for legacy implied event grants revocable via `DELETE …/-/implied-events` (#19652). */
+        const val KEY_IMPLIED_EVENTS = "implied_events"
+    }
+}
 
 /** `GET /api/v1/extensions/{id}/-/`: the extension with its form, settings, secrets and permissions. */
 data class ExtensionDetail(
@@ -365,6 +377,11 @@ data class ExtensionDetail(
     val revision: String? = null,
     val secrets: List<ExtensionSecret> = emptyList(),
     val permissions: List<ExtensionPermission> = emptyList(),
+    /**
+     * Server-computed affordance matching `DELETE /api/v1/extensions/{id}/-/implied-events` (#19652):
+     * true when this caller may revoke the extension's legacy implied event grants. Older hubs omit it (false).
+     */
+    val canRevokeImpliedEvents: Boolean = false,
     /** The pages it draws: its `extension_page` and `nav_page` UI (both whole pages, opened from its settings too). */
     val ui: List<ExtensionUiPlace> = emptyList(),
     val contributions: List<ExtensionContribution>? = null,
@@ -409,6 +426,7 @@ data class ExtensionDetail(
         val revision: String? = null,
         val secrets: List<ExtensionSecret> = emptyList(),
         val permissions: List<ExtensionPermission> = emptyList(),
+        @SerialName("can_revoke_implied_events") val canRevokeImpliedEvents: Boolean = false,
         val ui: List<ExtensionUiPlace> = emptyList(),
         val contributions: List<ExtensionContribution>? = null,
         @SerialName("node_machines") val nodeMachines: String? = null,
@@ -434,6 +452,7 @@ data class ExtensionDetail(
             return ExtensionDetail(
                 extension, extra.publisher, extra.homepage, extra.origin, extra.previousVersion, extra.readOnly,
                 extra.form?.fields.orEmpty(), extra.config ?: JsonObject(emptyMap()), extra.revision?.takeIf { it.isNotBlank() }, extra.secrets, extra.permissions,
+                extra.canRevokeImpliedEvents,
                 extra.ui.filter { it.placement.isEmpty() || it.placement == "extension_page" || it.placement == "plugin_page" || it.placement == "nav_page" },
                 extra.contributions, extra.nodeMachines?.takeIf { it.isNotBlank() },
                 extra.depends, extra.extensionPack, extra.packMembersFollow, extra.packOn, extra.packOff,

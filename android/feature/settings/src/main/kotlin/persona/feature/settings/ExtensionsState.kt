@@ -797,6 +797,8 @@ internal data class ExtensionState(
     val saving: Boolean = false,
     /** A switch or secret call is on its way. */
     val busy: Boolean = false,
+    /** A `DELETE …/-/implied-events` call is in flight (#19652). */
+    val revokingImpliedEvents: Boolean = false,
     val error: String? = null,
     /** The hub would switch others off with it (409 `has_dependents`): asked before going on with `cascade`. */
     val cascade: ExtensionCascade? = null,
@@ -810,6 +812,12 @@ internal data class ExtensionState(
     val modelCatalogs: Map<String, ModelCatalogEntry> = emptyMap(),
 ) {
     val editable: Boolean get() = detail?.readOnly == false
+    /**
+     * Authoritative server-computed affordance for revoking legacy implied event grants (#19652).
+     * Blocked while the last canonical read failed; older hubs omit the field so it defaults to false.
+     */
+    val canRevokeImpliedEvents: Boolean
+        get() = detail?.canRevokeImpliedEvents == true && !loadFailed
     val requiredEntryLists: Set<String>
         get() = ExtensionDraft.keepEmptyArrayFields(detail?.form.orEmpty())
     val dirty: Boolean
@@ -1515,6 +1523,55 @@ internal class ExtensionModel(
     suspend fun removeHandoffRule(rule: persona.core.contracts.api.HandoffRule): Boolean =
         busy { run { api.removeHandoffRule(id, rule.id) } }
 
+    /**
+     * Revokes legacy implied event grants (`DELETE /api/v1/extensions/{id}/-/implied-events[?topic=…]`) on a
+     * full-rights device (#19652). Refreshes [ExtensionState.detail] while preserving unsaved configuration drafts.
+     */
+    suspend fun revokeImpliedEvents(topic: String? = null): Boolean {
+        val current = state.value
+        if (!current.canRevokeImpliedEvents || current.revokingImpliedEvents ||
+            current.busy || current.saving || current.loading || current.loadFailed || current.updates.checking) {
+            return false
+        }
+        mutable.update { it.copy(busy = true, revokingImpliedEvents = true, error = null) }
+        return try {
+            val updated = api.revokeImpliedEvents(id, topic)
+            applyDetail(updated)
+            ExtensionChanges.changed(api)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val status = hubFailureOf(error)?.status
+            val message = revokeImpliedEventsFailureText(error)
+            mutable.update {
+                it.copy(
+                    detail = if (status == 403) it.detail?.copy(canRevokeImpliedEvents = false) else it.detail,
+                    error = message,
+                )
+            }
+            false
+        } finally {
+            mutable.update { it.copy(busy = false, revokingImpliedEvents = false) }
+        }
+    }
+
+    private fun revokeImpliedEventsFailureText(error: Throwable): String {
+        val failure = hubFailureOf(error)
+        val reason = when {
+            error is UnsupportedOperationException -> res.getString(R.string.settings_ext_implied_events_stop_unsupported)
+            failure?.status == 403 -> {
+                failure.userMessage?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: failure.message.trim().takeIf { it.isNotEmpty() && !it.startsWith("HTTP ") }
+                    ?: res.getString(R.string.settings_ext_implied_events_stop_forbidden)
+            }
+            failure?.status == 404 && failure.code != "not_found" ->
+                res.getString(R.string.settings_ext_implied_events_stop_unsupported)
+            else -> failureReasonText(error).resolve(res)
+        }
+        return res.getString(R.string.settings_ext_implied_events_stop_failed, reason)
+    }
+
     /** A market extension's own auto-upgrade switch (docs/extensions/extensions.md "Auto-upgrade"). */
     suspend fun setAutoUpgrade(on: Boolean): Boolean = busy {
         run(failed = if (on) R.string.settings_ext_auto_upgrade_on_failed else R.string.settings_ext_auto_upgrade_off_failed) { api.setAutoUpgrade(id, on) }
@@ -1613,13 +1670,7 @@ internal class ExtensionModel(
         return try { block().also { if (it) ExtensionChanges.changed(api) } } finally { mutable.update { it.copy(busy = false) } }
     }
 
-    /**
-     * Puts the hub's answer in. The draft follows it after a save, or while it holds no edit; an edit the user has
-     * not saved survives switching the extension or setting a secret. [failed] words a failure of its own (one argument,
-     * the reason) in place of the generic one.
-     */
-    private suspend fun run(saved: Boolean = false, failed: Int? = null, call: suspend () -> ExtensionDetail): Boolean = try {
-        val detail = call()
+    private fun applyDetail(detail: ExtensionDetail, saved: Boolean = false) {
         var resetPending = false
         mutable.update {
             val follow = saved || (!it.dirty && it.configConflict == null)
@@ -1650,6 +1701,15 @@ internal class ExtensionModel(
             )
         }
         if (resetPending) pendingCascades.clear()
+    }
+
+    /**
+     * Puts the hub's answer in. The draft follows it after a save, or while it holds no edit; an edit the user has
+     * not saved survives switching the extension or setting a secret. [failed] words a failure of its own (one argument,
+     * the reason) in place of the generic one.
+     */
+    private suspend fun run(saved: Boolean = false, failed: Int? = null, call: suspend () -> ExtensionDetail): Boolean = try {
+        applyDetail(call(), saved = saved)
         true
     } catch (cancelled: CancellationException) { throw cancelled }
     catch (moved: ExtensionSettingsMoved) {
