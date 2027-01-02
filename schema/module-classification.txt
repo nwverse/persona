@@ -601,6 +601,7 @@ go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/spaceprofileadapt/spacetest core
 go server/internal/assistant/spacestore core
+go server/internal/assistant/spacestore/spacedocstore core
 go server/internal/assistant/spacework core
 go server/internal/assistant/spacework/spaceretain core
 go server/internal/assistant/stallpolicy core

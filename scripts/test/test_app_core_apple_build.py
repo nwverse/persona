@@ -135,6 +135,9 @@ class Harness(unittest.TestCase):
         (core / 'crates/persona-core-ffi/include').mkdir()
         (core / 'crates/persona-core-ffi/include/persona_core.h').write_text('int persona_core(void);\n')
         (root / 'apple/Packages/PersonaCore').mkdir(parents=True)
+        policy = root / 'server/internal/node/preview/local/handoff_custom_schemes.txt'
+        policy.parent.mkdir(parents=True)
+        policy.write_text('example\n')
         return root
 
     def run_script(self, root, *args, bash=None, **env):
@@ -248,6 +251,13 @@ class AppleCoreBuildTests(Harness):
         self.assertIn('notes', self.entries())
         self.assertNotIn(old[0], self.entries(), 'the oldest key is pruned')
         self.assertIn(self.framework(first)[1][0], self.entries())
+
+    def test_embedded_preview_scheme_table_is_part_of_the_key(self):
+        first = self.checkout('first')
+        self.build(first, '--simulator')
+        (first / 'server/internal/node/preview/local/handoff_custom_schemes.txt').write_text('other\n')
+        self.build(first, '--simulator')
+        self.assertEqual(self.built(), [SIM_TARGET, SIM_TARGET])
 
     def test_the_environment_that_changes_the_output_is_part_of_the_key(self):
         first = self.checkout('first')

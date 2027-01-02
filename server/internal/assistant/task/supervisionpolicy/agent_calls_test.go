@@ -14,18 +14,25 @@ import (
 	"pgregory.net/rapid"
 )
 
-type fakeAgentCallHost struct {
-	target     AgentCallTarget
-	found      bool
-	err        error
-	gotMachine string
-	gotSession string
+func newAgentCallFake(target AgentCallTarget, found bool, err error) *fake {
+	f := newFake()
+	f.agentTarget, f.agentFound, f.agentErr = target, found, err
+	return f
 }
 
-func (h *fakeAgentCallHost) AgentCallTarget(_ context.Context, _, _, machine, session string) (AgentCallTarget, bool, error) {
-	h.gotMachine, h.gotSession = machine, session
-	return h.target, h.found, h.err
+type fakeCallParams struct {
+	sessionID string
+	name      string
+	args      json.RawMessage
+	assistant bool
+	guest     bool
 }
+
+func (p fakeCallParams) SessionID() string     { return p.sessionID }
+func (p fakeCallParams) Name() string          { return p.name }
+func (p fakeCallParams) Args() json.RawMessage { return p.args }
+func (p fakeCallParams) Assistant() bool       { return p.assistant }
+func (p fakeCallParams) Guest() bool           { return p.guest }
 
 func agentCallArgs(t *testing.T, machine, session string) json.RawMessage {
 	t.Helper()
@@ -49,7 +56,7 @@ func TestAgentCallRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		call        AgentCall
-		host        *fakeAgentCallHost
+		host        *fake
 		wantDeny    string // substring; "" means allowed
 		wantMachine string // target args the gate must hand the host
 		wantSession string
@@ -66,67 +73,67 @@ func TestAgentCallRefusal(t *testing.T) {
 		{
 			name:     "target unresolved or no task binding",
 			call:     AgentCall{session: "side", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: false},
+			host:     newAgentCallFake(AgentCallTarget{}, false, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "ledger read failure fails closed",
 			call:     AgentCall{session: "leader", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{err: errors.New("simulated ledger read failure")},
+			host:     newAgentCallFake(AgentCallTarget{}, false, errors.New("simulated ledger read failure")),
 			wantDeny: "ledger is temporarily unavailable",
 		},
 		{
 			name:     "main keeps access",
 			call:     AgentCall{session: "conv1", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: openTask, main: true}},
+			host:     newAgentCallFake(AgentCallTarget{task: openTask, main: true}, true, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "task without supervision block",
 			call:     AgentCall{session: "side", name: "agent_send", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: AgentTask{id: "t1", open: true}}},
+			host:     newAgentCallFake(AgentCallTarget{task: AgentTask{id: "t1", open: true}}, true, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "current supervisor while open",
 			call:     AgentCall{session: "leader", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: openTask}},
+			host:     newAgentCallFake(AgentCallTarget{task: openTask}, true, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "former supervisor denied while open",
 			call:     AgentCall{session: "side", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: openTask}},
+			host:     newAgentCallFake(AgentCallTarget{task: openTask}, true, nil),
 			wantDeny: openMsg,
 		},
 		{
 			name:     "background supervisor allowed",
 			call:     AgentCall{session: "bg", name: "agent_send", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: openTask, background: true}},
+			host:     newAgentCallFake(AgentCallTarget{task: openTask, background: true}, true, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "space governor allowed",
 			call:     AgentCall{session: "space", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: openTask, governsSpace: true}},
+			host:     newAgentCallFake(AgentCallTarget{task: openTask, governsSpace: true}, true, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "leader above task allowed",
 			call:     AgentCall{session: "lead", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: openTask, supervisorAbove: "lead"}},
+			host:     newAgentCallFake(AgentCallTarget{task: openTask, supervisorAbove: "lead"}, true, nil),
 			wantDeny: "",
 		},
 		{
 			name:     "closed task denies its former supervisor",
 			call:     AgentCall{session: "leader", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			host:     newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil),
 			wantDeny: closedMsg,
 		},
 		{
 			name:        "deprecated id alias is normalized before authorization",
 			call:        AgentCall{session: "leader", name: "agent_read", assistant: true, args: json.RawMessage(`{"machine":"box","id":"a1"}`)},
-			host:        &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			host:        newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil),
 			wantDeny:    closedMsg,
 			wantMachine: "box",
 			wantSession: "a1",
@@ -134,7 +141,7 @@ func TestAgentCallRefusal(t *testing.T) {
 		{
 			name:        "case-insensitive agent_read keys are normalized before authorization",
 			call:        AgentCall{session: "leader", name: "agent_read", assistant: true, args: json.RawMessage(`{"MACHINE":"box","Session_ID":"a1"}`)},
-			host:        &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			host:        newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil),
 			wantDeny:    closedMsg,
 			wantMachine: "box",
 			wantSession: "a1",
@@ -142,7 +149,7 @@ func TestAgentCallRefusal(t *testing.T) {
 		{
 			name:        "case-insensitive agent_send keys are normalized before authorization",
 			call:        AgentCall{session: "leader", name: "agent_send", assistant: true, args: json.RawMessage(`{"Machine":"box","SESSION_ID":"a1","text":"continue"}`)},
-			host:        &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			host:        newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil),
 			wantDeny:    closedMsg,
 			wantMachine: "box",
 			wantSession: "a1",
@@ -150,7 +157,7 @@ func TestAgentCallRefusal(t *testing.T) {
 		{
 			name:     "conflicting id and session_id is rejected by the tool decoder, not authorized blind",
 			call:     AgentCall{session: "leader", name: "agent_read", assistant: true, args: json.RawMessage(`{"machine":"box","id":"a1","session_id":"a2"}`)},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			host:     newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil),
 			wantDeny: "",
 		},
 		{
@@ -158,7 +165,7 @@ func TestAgentCallRefusal(t *testing.T) {
 			// last-key-wins target is "closed-agent". The gate must judge that same target, not "unbound-agent" (#41795).
 			name:        "duplicate case keys reordered by tail fold resolve to the handler winner and are denied",
 			call:        AgentCall{session: "leader", name: "agent_read", assistant: true, args: json.RawMessage(`{"machine":"box","session_id":"closed-agent","SESSION_ID":"unbound-agent","tail":1}`)},
-			host:        &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}},
+			host:        newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil),
 			wantDeny:    closedMsg,
 			wantMachine: "box",
 			wantSession: "closed-agent",
@@ -166,19 +173,19 @@ func TestAgentCallRefusal(t *testing.T) {
 		{
 			name:     "closed task still allows main",
 			call:     AgentCall{session: "conv1", name: "agent_read", assistant: true, args: agentCallArgs(t, "box", "a1")},
-			host:     &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask, main: true}},
+			host:     newAgentCallFake(AgentCallTarget{task: closedTask, main: true}, true, nil),
 			wantDeny: "",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			host := tc.host
 			if host == nil {
-				host = &fakeAgentCallHost{}
+				host = newFake()
 			}
 			got := AgentCallRefusal(t.Context(), host, tc.call)
 			if tc.wantMachine != "" || tc.wantSession != "" {
-				if host.gotMachine != tc.wantMachine || host.gotSession != tc.wantSession {
-					t.Fatalf("host resolved target %q/%q, want %q/%q", host.gotMachine, host.gotSession, tc.wantMachine, tc.wantSession)
+				if host.gotAgentMachine != tc.wantMachine || host.gotAgentSession != tc.wantSession {
+					t.Fatalf("host resolved target %q/%q, want %q/%q", host.gotAgentMachine, host.gotAgentSession, tc.wantMachine, tc.wantSession)
 				}
 			}
 			if tc.wantDeny == "" {
@@ -191,6 +198,28 @@ func TestAgentCallRefusal(t *testing.T) {
 				t.Fatalf("want refusal containing %q, got %q", tc.wantDeny, got)
 			}
 		})
+	}
+}
+
+func TestComponentCallRefusalUsesUnifiedHostAndFailsClosedOnNilHost(t *testing.T) {
+	closedTask := AgentTask{id: "t1", open: false, hasSupervision: true, supervisor: "leader"}
+	p := fakeCallParams{sessionID: "leader", name: "agent_read", args: agentCallArgs(t, "box", "a1"), assistant: true}
+
+	host := newAgentCallFake(AgentCallTarget{task: closedTask}, true, nil)
+	if got := New(host).CallRefusal(t.Context(), "caller-box", p); !strings.Contains(got, "task this agent ran for has ended") {
+		t.Fatalf("CallRefusal on closed task = %q, want closed refusal", got)
+	}
+	if host.gotAgentMachine != "box" || host.gotAgentSession != "a1" {
+		t.Fatalf("CallRefusal resolved %q/%q, want box/a1", host.gotAgentMachine, host.gotAgentSession)
+	}
+
+	errHost := newAgentCallFake(AgentCallTarget{}, false, errors.New("ledger down"))
+	if got := New(errHost).CallRefusal(t.Context(), "caller-box", p); !strings.Contains(got, "ledger is temporarily unavailable") {
+		t.Fatalf("CallRefusal on ledger error = %q, want fail-closed refusal", got)
+	}
+
+	if got := New(nil).CallRefusal(t.Context(), "caller-box", p); !strings.Contains(got, "ledger is temporarily unavailable") {
+		t.Fatalf("CallRefusal on nil host = %q, want fail-closed refusal", got)
 	}
 }
 
@@ -286,7 +315,7 @@ func randomAgentCallArgs(t *rapid.T, keys []string) json.RawMessage {
 	}
 }
 
-func agentCallFor(name string, raw json.RawMessage, host *fakeAgentCallHost) string {
+func agentCallFor(name string, raw json.RawMessage, host *fake) string {
 	return AgentCallRefusal(context.Background(), host, AgentCall{
 		machine: "caller-box", session: "caller-side", name: name, assistant: true, args: raw,
 	})
@@ -304,11 +333,11 @@ func TestRapidAgentReadGateTargetMatchesHandler(t *testing.T) {
 		if strings.TrimSpace(handler.SessionID) == "" {
 			return
 		}
-		host := &fakeAgentCallHost{found: false}
+		host := newAgentCallFake(AgentCallTarget{}, false, nil)
 		_ = agentCallFor("agent_read", raw, host)
-		if host.gotMachine != handler.Machine || host.gotSession != handler.SessionID {
+		if host.gotAgentMachine != handler.Machine || host.gotAgentSession != handler.SessionID {
 			rt.Fatalf("gate target %q/%q != handler %q/%q for %s",
-				host.gotMachine, host.gotSession, handler.Machine, handler.SessionID, raw)
+				host.gotAgentMachine, host.gotAgentSession, handler.Machine, handler.SessionID, raw)
 		}
 	})
 }
@@ -325,11 +354,11 @@ func TestRapidAgentSendGateTargetMatchesHandler(t *testing.T) {
 		if strings.TrimSpace(string(handler.SessionID)) == "" {
 			return
 		}
-		host := &fakeAgentCallHost{found: false}
+		host := newAgentCallFake(AgentCallTarget{}, false, nil)
 		_ = agentCallFor("agent_send", raw, host)
-		if host.gotMachine != handler.Machine || host.gotSession != string(handler.SessionID) {
+		if host.gotAgentMachine != handler.Machine || host.gotAgentSession != string(handler.SessionID) {
 			rt.Fatalf("gate target %q/%q != handler %q/%q for %s",
-				host.gotMachine, host.gotSession, handler.Machine, handler.SessionID, raw)
+				host.gotAgentMachine, host.gotAgentSession, handler.Machine, handler.SessionID, raw)
 		}
 	})
 }

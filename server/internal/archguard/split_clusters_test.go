@@ -584,6 +584,14 @@ var movedClusters = []struct {
 		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
 		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
 	}},
+	// Space document persistence (#34788, #53283): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
+		"SpaceDoc", "ErrSpaceDocChanged", "ErrSpaceDocProvisional",
+		"InitSpaceDoc", "ChangeSpaceDoc", "MergeSpaceDoc",
+		"MarkSpaceSynced", "SpaceNodeSync", "SpaceDocHistory",
+		"ProvisionalSpaces", "RotateSpaceEpoch",
+	}},
 	// Phone write queue persistence (#34788, #53461): extracted out of internal/db onto db.Executor /
 	// db.NewExecutor(d) and removed from hub.Store.
 	{"db", "hub/phonewrite/phonewritestore", []string{"phone_write_queue.go"}, []string{
