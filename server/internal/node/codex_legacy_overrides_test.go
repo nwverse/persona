@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
@@ -43,12 +46,12 @@ func TestCodexLegacyOverrides(t *testing.T) {
 			model_providers.persona-launcher.wire_api model_providers.persona-launcher.env_key
 			model_providers.persona-launcher.model_catalog_url model_providers.persona-launcher.env_http_headers`},
 		{"source", sourced, `model_providers.custom.http_headers model_providers.custom.env_http_headers`},
-		{"read-only", codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(), `
+		{"read-only", codex.SpecFor(codex.CapabilityReadOnly).CLIReadOnlyArgs(), `
 			sandbox_mode default_permissions permissions.persona_readonly_network.extends
 			permissions.persona_readonly_network.network.enabled`},
 		{"task", codexTaskArgs([]string{"codex"}, "Keep scope."), "developer_instructions"},
 		{"resume", strings.Fields(codexTaskFlags("scope", func(text string) string { return text })), "developer_instructions"},
-		{"terminal", codexExecutionArgs([]string{"codex"}, modelExecution{Effort: "low", ServiceTier: "priority"}),
+		{"terminal", codexterminal.ExecutionArgs([]string{"codex"}, modelswitch.Execution{Effort: "low", ServiceTier: "priority"}),
 			"model_reasoning_effort service_tier"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

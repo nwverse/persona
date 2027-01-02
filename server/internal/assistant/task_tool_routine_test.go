@@ -18,11 +18,9 @@ import (
 
 func TestSavedRoutinesKeepLegacyTodoTools(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		hasGrant bool
+		name string
 	}{
 		{name: "saved routine"},
-		{name: "saved routine with start grant", hasGrant: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, st := topologyPostgres(t)
@@ -42,9 +40,6 @@ func TestSavedRoutinesKeepLegacyTodoTools(t *testing.T) {
 				ID: "saved-audit", Title: "Audit routine", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, CreatedBy: "assistant",
 				Prompt: "Use todo_list to find the request, then use todo_create with part_of " + parent.ID,
 			}
-			if tc.hasGrant {
-				routine.StartGrant = &schedule.StartGrant{Kinds: []string{"server|/work|edit"}, Basis: routine.GrantBasis(), GrantedAt: time.Now()}
-			}
 			if err := st.PutSetting(ctx, schedule.TasksKey, []schedule.Task{routine}); err != nil {
 				t.Fatal(err)
 			}
@@ -52,16 +47,13 @@ func TestSavedRoutinesKeepLegacyTodoTools(t *testing.T) {
 			attachTaskMCPNode(t, restarted, e.f)
 			enableCoreTaskReads(t, restarted)
 			saved, ok := taskByID(restarted, routine.ID)
-			if !ok || saved.Prompt != routine.Prompt || (saved.StartGrant != nil) != tc.hasGrant {
+			if !ok || saved.Prompt != routine.Prompt {
 				t.Fatalf("persisted routine: %+v", saved)
 			}
 			now := time.Now()
 			session, err := restarted.schedule().RunTask(saved, now, now, true, false)
 			if err != nil {
 				t.Fatal(err)
-			}
-			if restarted.schedule().CleanRoundSession(session.SessionID) != tc.hasGrant {
-				t.Fatalf("unexpected clean-round state for %s", session.SessionID)
 			}
 			query, err := json.Marshal(map[string]any{"assistant": true, "session_id": session.SessionID})
 			if err != nil {

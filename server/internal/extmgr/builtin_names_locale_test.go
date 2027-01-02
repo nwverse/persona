@@ -47,7 +47,7 @@ func builtinListNames(t *testing.T, h *Manager, l i18n.Lang) (map[string]string,
 // hard-coded Chinese names are registered with translations, so the list API projects the name and description in the
 // request language. Simplified Chinese keeps the exact original wording; English and Japanese get their own text.
 func TestBuiltinExtensionNamesFollowUILanguage(t *testing.T) {
-	h, _ := extensionTestHub(t)
+	h := legacyIMessageMarketHub(t)
 
 	wantNames := map[i18n.Lang]map[string]string{
 		i18n.En: {
@@ -72,8 +72,8 @@ func TestBuiltinExtensionNamesFollowUILanguage(t *testing.T) {
 			iphoneExtensionID:   "iPhone操作",
 		},
 	}
-	// The four G19 extensions are the strict assertions; the others guard the established translated pattern.
-	strict := []string{cuaExtensionID, egoExtensionID}
+	// The legacy fixture always provides Messages alongside the computer and browser programs.
+	strict := []string{cuaExtensionID, egoExtensionID, imessageExtensionID}
 	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		names, descs := builtinListNames(t, h, l)
 		for _, id := range strict {
@@ -86,13 +86,13 @@ func TestBuiltinExtensionNamesFollowUILanguage(t *testing.T) {
 		}
 		for id, want := range wantNames[l] {
 			if _, listed := names[id]; !listed {
-				continue // module-gated built-in (voice/imessage/volc) absent in this build
+				continue // module-gated built-in (voice/volc) absent in this build
 			}
 			if names[id] != want {
 				t.Errorf("%s %s name = %q, want %q", l, id, names[id], want)
 			}
 		}
-		// English must not surface the old hard-coded Chinese names for the strict four.
+		// English must not surface the old hard-coded Chinese names for these programs.
 		if l == i18n.En {
 			for _, id := range strict {
 				for _, r := range names[id] {
@@ -135,7 +135,7 @@ func TestVoiceOwnerNamePreservedThroughRegistration(t *testing.T) {
 // TestBuiltinConfigFormsFollowUILanguage covers the four built-ins' settings-form schemas (review finding 8): the
 // canonical manifest form is English and the zh-Hans L10n projection restores the original Chinese field titles.
 func TestBuiltinConfigFormsFollowUILanguage(t *testing.T) {
-	h, _ := extensionTestHub(t)
+	h := legacyIMessageMarketHub(t)
 	cases := []struct {
 		id      string
 		enTitle string
@@ -147,30 +147,35 @@ func TestBuiltinConfigFormsFollowUILanguage(t *testing.T) {
 		{voiceExtensionID, "Service address", "服务地址"},
 	}
 	for _, c := range cases {
-		p := h.extensions.reg.Get(c.id)
-		if p == nil {
-			t.Skipf("%s not registered in this build", c.id)
-		}
-		for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans} {
-			raw, err := json.Marshal(p.L10n.Schema(l, p.Schema))
-			if err != nil {
-				t.Fatalf("%s %s marshal schema: %v", c.id, l, err)
+		t.Run(c.id, func(t *testing.T) {
+			p := h.extensions.reg.Get(c.id)
+			if p == nil && c.id == voiceExtensionID {
+				t.Skipf("%s not registered in this build", c.id)
 			}
-			want := c.enTitle
-			if l == i18n.ZhHans {
-				want = c.zhTitle
+			if p == nil {
+				t.Fatalf("missing %s in the legacy fixture", c.id)
 			}
-			if !strings.Contains(string(raw), want) {
-				t.Errorf("%s config form (%s) missing title %q; schema=%s", c.id, l, want, string(raw))
+			for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans} {
+				raw, err := json.Marshal(p.L10n.Schema(l, p.Schema))
+				if err != nil {
+					t.Fatalf("%s %s marshal schema: %v", c.id, l, err)
+				}
+				want := c.enTitle
+				if l == i18n.ZhHans {
+					want = c.zhTitle
+				}
+				if !strings.Contains(string(raw), want) {
+					t.Errorf("%s config form (%s) missing title %q; schema=%s", c.id, l, want, string(raw))
+				}
 			}
-		}
+		})
 	}
 }
 
 // TestBuiltinConfigFormTranslationsComplete guards the richer FieldText maps (Japanese titles, enum choice
 // labels, x-confirm text and secret descriptions) so a partial translation map cannot silently drop form text.
 func TestBuiltinConfigFormTranslationsComplete(t *testing.T) {
-	h, _ := extensionTestHub(t)
+	h := legacyIMessageMarketHub(t)
 	// id -> (Japanese title probe, zh-Hans choice/confirm/secret probes that must appear in the localized schema)
 	cases := []struct {
 		id       string
@@ -183,26 +188,31 @@ func TestBuiltinConfigFormTranslationsComplete(t *testing.T) {
 		{voiceExtensionID, "サービスアドレス", []string{"OpenAI Realtime（gpt-realtime）"}},
 	}
 	for _, c := range cases {
-		p := h.extensions.reg.Get(c.id)
-		if p == nil {
-			t.Skipf("%s not registered in this build", c.id)
-		}
-		jaRaw, err := json.Marshal(p.L10n.Schema(i18n.Ja, p.Schema))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(string(jaRaw), c.jaTitle) {
-			t.Errorf("%s Japanese form missing title %q", c.id, c.jaTitle)
-		}
-		zhRaw, err := json.Marshal(p.L10n.Schema(i18n.ZhHans, p.Schema))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, probe := range c.zhProbes {
-			if !strings.Contains(string(zhRaw), probe) {
-				t.Errorf("%s zh-Hans form missing %q", c.id, probe)
+		t.Run(c.id, func(t *testing.T) {
+			p := h.extensions.reg.Get(c.id)
+			if p == nil && c.id == voiceExtensionID {
+				t.Skipf("%s not registered in this build", c.id)
 			}
-		}
+			if p == nil {
+				t.Fatalf("missing %s in the legacy fixture", c.id)
+			}
+			jaRaw, err := json.Marshal(p.L10n.Schema(i18n.Ja, p.Schema))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(jaRaw), c.jaTitle) {
+				t.Errorf("%s Japanese form missing title %q", c.id, c.jaTitle)
+			}
+			zhRaw, err := json.Marshal(p.L10n.Schema(i18n.ZhHans, p.Schema))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, probe := range c.zhProbes {
+				if !strings.Contains(string(zhRaw), probe) {
+					t.Errorf("%s zh-Hans form missing %q", c.id, probe)
+				}
+			}
+		})
 	}
 
 	// The voice extension's API-key secret description is localized through the separate Secrets L10n map (the

@@ -16,7 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -90,25 +90,25 @@ func TestOwnerStyleSamplesSelfPollutionAndBoundedLookback(t *testing.T) {
 	recalledAt := dayAt(1, 11, 2)
 	ledger.addSent(
 		// Exact ref matches (including one where archived text differs from ledger text!)
-		db.SentAsUser{ID: 1, At: dayAt(2, 10, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "好的，我已经帮您确认了相关事项，稍后同步。", MessageRef: "agent_ref_1"}, // i18n-ignore: test fixture
-		db.SentAsUser{ID: 2, At: dayAt(2, 10, 5), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，这边已经处理完毕，请查收。", MessageRef: "agent_ref_2"},      // i18n-ignore: test fixture
-		db.SentAsUser{ID: 3, At: dayAt(2, 11, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "收到，感谢您的反馈，我会尽快跟进。", MessageRef: "agent_ref_3"},     // i18n-ignore: test fixture
-		db.SentAsUser{ID: 4, At: dayAt(2, 12, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "已为您更新状态，如有问题请随时告知。", MessageRef: "agent_ref_4"},    // i18n-ignore: test fixture
-		db.SentAsUser{ID: 5, At: dayAt(1, 9, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，请问有什么可以帮您？", MessageRef: "agent_ref_5"},          // i18n-ignore: test fixture
-		db.SentAsUser{ID: 6, At: dayAt(1, 9, 10), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "好的，我这边马上安排处理。", MessageRef: "agent_ref_6"},         // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 1, At: dayAt(2, 10, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "好的，我已经帮您确认了相关事项，稍后同步。", MessageRef: "agent_ref_1"}, // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 2, At: dayAt(2, 10, 5), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，这边已经处理完毕，请查收。", MessageRef: "agent_ref_2"},      // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 3, At: dayAt(2, 11, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "收到，感谢您的反馈，我会尽快跟进。", MessageRef: "agent_ref_3"},     // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 4, At: dayAt(2, 12, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "已为您更新状态，如有问题请随时告知。", MessageRef: "agent_ref_4"},    // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 5, At: dayAt(1, 9, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，请问有什么可以帮您？", MessageRef: "agent_ref_5"},          // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 6, At: dayAt(1, 9, 10), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "好的，我这边马上安排处理。", MessageRef: "agent_ref_6"},         // i18n-ignore: test fixture
 		// Missing message_ref -> text/timestamp fallback match!
-		db.SentAsUser{ID: 7, At: dayAt(1, 10, 0).Add(30 * time.Second), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "非常感谢，已经同步给团队了。"}, // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 7, At: dayAt(1, 10, 0).Add(30 * time.Second), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "非常感谢，已经同步给团队了。"}, // i18n-ignore: test fixture
 		// Recalled row -> still excluded!
-		db.SentAsUser{ID: 8, At: dayAt(1, 11, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "撤回的机器人草稿内容。", MessageRef: "agent_recalled_8", RecalledAt: &recalledAt}, // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 8, At: dayAt(1, 11, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "撤回的机器人草稿内容。", MessageRef: "agent_recalled_8", RecalledAt: &recalledAt}, // i18n-ignore: test fixture
 		// Exact ref with same-text human sibling (human_diff_ref must survive!)
-		db.SentAsUser{ID: 9, At: dayAt(1, 15, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "没问题，晚点对一下", MessageRef: "agent_ref_same_text"}, // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 9, At: dayAt(1, 15, 0), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "没问题，晚点对一下", MessageRef: "agent_ref_same_text"}, // i18n-ignore: test fixture
 		// Exact ref beats text mismatch:
-		db.SentAsUser{ID: 10, At: dayAt(0, 9, 10), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "completely different ledger text", MessageRef: "agent_ref_9"},
+		connectorwire.SentAsUser{ID: 10, At: dayAt(0, 9, 10), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "completely different ledger text", MessageRef: "agent_ref_9"},
 		// Cross-connector larkcli (oc_ chat, om_ ref) -> archived in lark gateway (f_team):
-		db.SentAsUser{ID: 11, At: dayAt(0, 9, 20).Add(15 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"user"}`), Text: "好的，我这边已通过 CLI 通道同步进展。", MessageRef: "om_cli_10"},                                                                  // i18n-ignore: test fixture
-		db.SentAsUser{ID: 12, At: dayAt(0, 9, 30), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，请查收最新排期表。", MessageRef: "agent_ref_11"},                                                                                                                          // i18n-ignore: test fixture
-		db.SentAsUser{ID: 13, At: dayAt(0, 9, 40), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "已确认完成，欢迎随时沟通。", MessageRef: "agent_ref_12"},                                                                                                                         // i18n-ignore: test fixture
-		db.SentAsUser{ID: 14, At: dayAt(1, 14, 0).Add(10 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"bot"}`), LetThrough: json.RawMessage(`{"kind":"card","selected_sender":"larkcli:bot","edited_from":"draft"}`), Text: "嗯嗯，这周先这样定吧"}, // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 11, At: dayAt(0, 9, 20).Add(15 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"user"}`), Text: "好的，我这边已通过 CLI 通道同步进展。", MessageRef: "om_cli_10"},                                                                  // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 12, At: dayAt(0, 9, 30), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "您好，请查收最新排期表。", MessageRef: "agent_ref_11"},                                                                                                                          // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 13, At: dayAt(0, 9, 40), Connector: "lark", Target: json.RawMessage(`{"chat":"f_team"}`), Text: "已确认完成，欢迎随时沟通。", MessageRef: "agent_ref_12"},                                                                                                                         // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 14, At: dayAt(1, 14, 0).Add(10 * time.Second), Connector: "larkcli", Target: json.RawMessage(`{"chat":"oc_team_alias","identity":"bot"}`), LetThrough: json.RawMessage(`{"kind":"card","selected_sender":"larkcli:bot","edited_from":"draft"}`), Text: "嗯嗯，这周先这样定吧"}, // i18n-ignore: test fixture
 	)
 
 	got := h.Service.ownerstyle().StyleSamplesIn(ctx, "lark", "f_team")
@@ -182,7 +182,7 @@ func TestOwnerStyleSamplesCapsAndBounds(t *testing.T) {
 			ref := fmt.Sprintf("ag_%d", d)
 			text := fmt.Sprintf("Automated status update day %d.", d)
 			batchMsgs = append(batchMsgs, kb.SourceMessage{ID: ref, At: at, Text: text, Mine: true})
-			ledger2.addSent(db.SentAsUser{
+			ledger2.addSent(connectorwire.SentAsUser{
 				ID: int64(d + 1), At: at, Connector: "telegram",
 				Target: json.RawMessage(`{"chat":"c_batch2"}`), Text: text, MessageRef: ref,
 			})
@@ -439,9 +439,9 @@ func TestOwnerStyleColdStartFallbackThresholds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ledger.addSent(
-		db.SentAsUser{ID: 1, At: now.Add(-45 * time.Minute), Connector: "lark", Target: json.RawMessage(`{"chat":"f_thresh"}`), Text: "您好，我这边已经为您记录。", MessageRef: "a1"},    // i18n-ignore: test fixture
-		db.SentAsUser{ID: 2, At: now.Add(-44 * time.Minute), Connector: "lark", Target: json.RawMessage(`{"chat":"f_thresh"}`), Text: "好的，请问还有其他需要协助的吗？", MessageRef: "a2"}, // i18n-ignore: test fixture
-		db.SentAsUser{ID: 3, At: now.Add(-43 * time.Minute), Connector: "lark", Target: json.RawMessage(`{"chat":"f_thresh"}`), Text: "感谢反馈，稍后同步您最新进展。", MessageRef: "a3"},  // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 1, At: now.Add(-45 * time.Minute), Connector: "lark", Target: json.RawMessage(`{"chat":"f_thresh"}`), Text: "您好，我这边已经为您记录。", MessageRef: "a1"},    // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 2, At: now.Add(-44 * time.Minute), Connector: "lark", Target: json.RawMessage(`{"chat":"f_thresh"}`), Text: "好的，请问还有其他需要协助的吗？", MessageRef: "a2"}, // i18n-ignore: test fixture
+		connectorwire.SentAsUser{ID: 3, At: now.Add(-43 * time.Minute), Connector: "lark", Target: json.RawMessage(`{"chat":"f_thresh"}`), Text: "感谢反馈，稍后同步您最新进展。", MessageRef: "a3"},  // i18n-ignore: test fixture
 	)
 	g1 := h.Service.ownerstyle().StyleGuidanceIn(ctx, "lark", "f_thresh")
 	if len(g1.Samples) != 1 || g1.Profile != "本会话偏简短确认，不加敬语" { // i18n-ignore: test fixture

@@ -208,11 +208,6 @@ type handoverFailSeen struct {
 	At time.Time
 	To string
 }
-type handoverWakeRec struct {
-	Key string
-	At  time.Time
-	Seq uint64
-}
 type handoverSuperviseMem struct {
 	Batch, Told, TodoTold map[string]time.Time
 	Sent, Asks            map[string]string
@@ -221,7 +216,6 @@ type handoverSuperviseMem struct {
 	EndedHolds            map[string]handoverHold
 	PendingMeta           map[string]handoverPendingMeta
 	FailSeen              map[string]handoverFailSeen
-	Wakes                 map[string]handoverWakeRec
 }
 type handoverOwnerTurn struct {
 	Msg                      string
@@ -277,7 +271,7 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 			Batch: writerlease.PruneTimeMap(b.batch, cut, lim), Told: writerlease.PruneTimeMap(b.told, cut, lim), TodoTold: writerlease.PruneTimeMap(b.todoTold, cut, lim),
 			Sent: writerlease.CapMap(b.sent, lim), Asks: writerlease.CapMap(b.asks, lim),
 			Interval: b.batchInterval, Last: b.last.UTC(), Outage: b.lastOutageSince.UTC(),
-			EndedHolds: map[string]handoverHold{}, PendingMeta: pendingMeta, FailSeen: map[string]handoverFailSeen{}, Wakes: map[string]handoverWakeRec{},
+			EndedHolds: map[string]handoverHold{}, PendingMeta: pendingMeta, FailSeen: map[string]handoverFailSeen{},
 		}
 		for k, h := range b.endedUncertainHolds {
 			if h.active(now) {
@@ -298,14 +292,9 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 				d.FailSeen[k] = handoverFailSeen{fs.at.UTC(), fs.to}
 			}
 		}
-		for k, iw := range b.investigationWakes {
-			if !iw.at.Before(cut) {
-				d.Wakes[k] = handoverWakeRec{iw.key, iw.at.UTC(), iw.seq}
-			}
-		}
 		b.mu.Unlock()
 		d.EndedHolds, d.PendingMeta = writerlease.CapMap(d.EndedHolds, lim), writerlease.CapMap(d.PendingMeta, lim)
-		d.FailSeen, d.Wakes = writerlease.CapMap(d.FailSeen, lim), writerlease.CapMap(d.Wakes, lim)
+		d.FailSeen = writerlease.CapMap(d.FailSeen, lim)
 		raw, err := writerlease.MarshalHandoverJSON(d)
 		return 1, raw, err
 	}, func(_ context.Context, ver int, raw []byte) error {
@@ -351,11 +340,6 @@ func registerHandoverParticipants(s *Service, reg *writerlease.HandoverRegistry)
 		for k, fs := range d.FailSeen {
 			if !fs.At.Before(cut) {
 				b.failSeen[k] = failSeen{fs.At, fs.To}
-			}
-		}
-		for k, iw := range d.Wakes {
-			if !iw.At.Before(cut) {
-				writerlease.SetMapEntry(&b.investigationWakes, k, investigationWakeRecord{iw.Key, iw.At, iw.Seq})
 			}
 		}
 		b.mu.Unlock()

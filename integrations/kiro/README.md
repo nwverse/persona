@@ -13,7 +13,7 @@ Use Node.js 22+ and Kiro CLI 3.8.1 or newer. Sign in with `kiro-cli login` and c
 When the node finds `kiro-cli` (`PERSONA_KIRO_BIN`, `KIRO_BIN`, `PATH`, `~/.local/bin`, or the standard install
 directories) and no other Kiro companion is connected, it writes out its embedded `persona-kiro-runtime` package to
 `~/.persona/runtime-packages/persona-kiro-runtime/<sha256>/` and runs `kiro/companion.mjs` itself
-(`server/internal/node/kirobridge.go`). The node passes its runtime endpoint (the named pipe on Windows), the
+(`server/internal/node/runtimehost/companions/kiro.go`). The node passes its runtime endpoint (the named pipe on Windows), the
 `kiro-cli` path and the companion's instance, so nothing has to be configured by hand on any platform.
 
 - When the companion exits, the node starts it again after a wait that starts at 1 second and doubles, at most a

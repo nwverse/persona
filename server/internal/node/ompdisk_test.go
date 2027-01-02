@@ -57,7 +57,7 @@ func TestOmpOfflineRowAndCalls(t *testing.T) {
 		t.Fatalf("the disk row carries words: %+v", s)
 	}
 	// A live row of the same id hides the disk one.
-	if hidden := n.ompOfflineRows(map[string]bool{id: true}); len(hidden) != 0 {
+	if hidden := (piCLI{plainCLI{n}}).OmpOfflineRows(map[string]bool{id: true}); len(hidden) != 0 {
 		t.Fatalf("a live id was listed from disk: %+v", hidden)
 	}
 

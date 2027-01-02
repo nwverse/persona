@@ -147,15 +147,20 @@ func terminalSpeedRefusal(before, shown string) string {
 	return ""
 }
 
-// ClaudeSpeedDeps supplies the live node seams the /fast toggle confirmation
-// loop needs. The node owns transcript metadata, pane reading/typing, delivery
-// classification and the RPC error vocabulary; the core owns the ordered
-// stat→type→poll state machine and the pure record/screen decisions.
-type ClaudeSpeedDeps interface {
-	TranscriptPath(id string) string
-	// TierAllowed reports whether tier is an offered choice for the session's
-	// current model/version at the observed transcript state.
-	TierAllowed(id, path string, st os.FileInfo, tier string) bool
+// SpeedTiming configures the confirmation wait and poll cadence for SetClaudeSpeed.
+type SpeedTiming struct {
+	waitTimeout  time.Duration
+	pollInterval time.Duration
+}
+
+// NewSpeedTiming builds a SpeedTiming value from a confirmation deadline and poll cadence.
+func NewSpeedTiming(waitTimeout, pollInterval time.Duration) SpeedTiming {
+	return SpeedTiming{waitTimeout: waitTimeout, pollInterval: pollInterval}
+}
+
+// ClaudeSpeedPane supplies the terminal pane checks, reads, typing, and delivery
+// error mapping needed by SetClaudeSpeed.
+type ClaudeSpeedPane interface {
 	// CheckPaneReady runs the pre-type pane/box checks (checkPaneFor).
 	CheckPaneReady(ctx context.Context, pane string) error
 	// PlainDraftRefusal returns the input-draft refusal when a plain screen's
@@ -166,10 +171,17 @@ type ClaudeSpeedDeps interface {
 	DeliveryRefusal(err error) error
 	Uncertain(err error) error
 	Typed(pane, cmd string)
+}
+
+// ClaudeSpeedSession supplies the session transcript metadata and notification callbacks
+// needed by SetClaudeSpeed.
+type ClaudeSpeedSession interface {
+	TranscriptPath(id string) string
+	// TierAllowed reports whether tier is an offered choice for the session's
+	// current model/version at the observed transcript state.
+	TierAllowed(id, path string, st os.FileInfo, tier string) bool
 	RefreshMeta(path string, st os.FileInfo)
 	NotifySessionsSoon()
-	WaitTimeout() time.Duration
-	PollInterval() time.Duration
 }
 
 // SetClaudeSpeed types /fast on|off into the Claude pane and confirms the
@@ -177,22 +189,22 @@ type ClaudeSpeedDeps interface {
 // ErrSpeedUnsupported for a tier the model does not offer, ErrSpeedUnconfirmed
 // when the wait expires without confirmation, or *SpeedRefused for the
 // terminal's refusal line; other seam errors propagate unchanged.
-func SetClaudeSpeed(d ClaudeSpeedDeps, ctx context.Context, id, pane, tier string) error {
-	path := d.TranscriptPath(id)
+func SetClaudeSpeed(ctx context.Context, panePort ClaudeSpeedPane, session ClaudeSpeedSession, timing SpeedTiming, id, pane, tier string) error {
+	path := session.TranscriptPath(id)
 	st, err := os.Stat(path)
 	if err != nil {
 		return ErrSpeedUnsupported
 	}
-	if !d.TierAllowed(id, path, st, tier) {
+	if !session.TierAllowed(id, path, st, tier) {
 		return ErrSpeedUnsupported
 	}
-	if err := d.CheckPaneReady(ctx, pane); err != nil {
+	if err := panePort.CheckPaneReady(ctx, pane); err != nil {
 		return err
 	}
-	if err := d.PlainDraftRefusal(ctx, pane); err != nil {
+	if err := panePort.PlainDraftRefusal(ctx, pane); err != nil {
 		return err
 	}
-	before, err := d.ReadPane(ctx, pane)
+	before, err := panePort.ReadPane(ctx, pane)
 	if err != nil {
 		return err
 	}
@@ -201,16 +213,16 @@ func SetClaudeSpeed(d ClaudeSpeedDeps, ctx context.Context, id, pane, tier strin
 		cmd = "/fast on"
 	}
 	started := time.Now()
-	if err := d.Prompt(ctx, pane, cmd); err != nil {
-		if r := d.DeliveryRefusal(err); r != nil {
+	if err := panePort.Prompt(ctx, pane, cmd); err != nil {
+		if r := panePort.DeliveryRefusal(err); r != nil {
 			return r
 		}
-		return d.Uncertain(err)
+		return panePort.Uncertain(err)
 	}
-	d.Typed(pane, cmd)
-	wait, cancel := context.WithTimeout(ctx, d.WaitTimeout())
+	panePort.Typed(pane, cmd)
+	wait, cancel := context.WithTimeout(ctx, timing.waitTimeout)
 	defer cancel()
-	poll := d.PollInterval()
+	poll := timing.pollInterval
 	if poll <= 0 {
 		poll = 50 * time.Millisecond
 	}
@@ -220,12 +232,12 @@ func SetClaudeSpeed(d ClaudeSpeedDeps, ctx context.Context, id, pane, tier strin
 		if now, err := os.Stat(path); err == nil && (now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime())) {
 			st = now
 			if speedRecorded(path, st.Size(), tier, started) {
-				d.RefreshMeta(path, st)
-				d.NotifySessionsSoon()
+				session.RefreshMeta(path, st)
+				session.NotifySessionsSoon()
 				return nil
 			}
 		}
-		if shown, err := d.ReadPane(wait, pane); err == nil {
+		if shown, err := panePort.ReadPane(wait, pane); err == nil {
 			if reason := terminalSpeedRefusal(before, shown); reason != "" {
 				return newSpeedRefused(reason)
 			}

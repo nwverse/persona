@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,81 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
-
-func creationFailureReason(err error) string {
-	if err == nil {
-		return ""
-	}
-	var re *rpc.Error
-	code := ""
-	if errors.As(err, &re) {
-		code = re.Code
-	}
-	return devicewire.ClassifyCreationFailureCode(
-		code,
-		errors.Is(err, context.DeadlineExceeded),
-		errors.Is(err, context.Canceled),
-		errors.Is(err, rpc.ErrClosed) || errors.Is(err, rpc.ErrDropped),
-	)
-}
-
-// creationResultWithTodo persists an opaque sharing creation receipt and/or an
-// assistant to-do correlation ID in one atomic state update. It covers synchronous
-// terminal, async registration, launcher runtimes and engine runtimes. Resume never
-// establishes new ownership or to-do correlation.
-func (n *Node) creationResultWithTodo(s *proto.Session, err error, resume, creation, incarnation, todoCreationID string, spaces ...*taskSpace) (any, error) {
-	if err == nil && s != nil && !s.Starting && s.PaneID != "" && !s.Assistant {
-		n.recordRunning(s.SessionID)
-	}
-	out := map[string]any{"session": s}
-	if len(spaces) > 0 {
-		withTaskSpaceReply(out, spaces[0])
-	}
-	result, id := "start_failed", ""
-	if s != nil {
-		id = s.SessionID
-	}
-	wantReceipt := creation != "" && incarnation != ""
-	wantTodo := todoCreationID != ""
-	if err != nil || s == nil || resume != "" || (!wantReceipt && !wantTodo) {
-		if err == nil && s != nil {
-			result = "identity_missing"
-			switch {
-			case resume != "":
-				result = "resume_skipped"
-			case creation == "" && incarnation == "":
-				result = "receipt_not_requested"
-			}
-		}
-		devicewire.ShareCreationLogWithReason(n.logf, id, "node_receipt", result, creationFailureReason(err))
-		return out, err
-	}
-	shown, persistAvailable, agreed := n.state.ConfirmCreation(s, n.resolveAlias, creation, incarnation, todoCreationID)
-	if !agreed {
-		devicewire.ShareCreationLog(n.logf, id, "node_receipt", "identity_conflict")
-		return out, err
-	}
-	s.SetCreationID(shown)
-	if !wantReceipt {
-		result = "identity_missing"
-		if creation == "" && incarnation == "" {
-			result = "receipt_not_requested"
-		}
-		devicewire.ShareCreationLogWithReason(n.logf, id, "node_receipt", result, "")
-		return out, nil
-	}
-	result = "state_updated"
-	if !persistAvailable {
-		result = "persist_unavailable"
-	}
-	devicewire.ShareCreationLog(n.logf, id, "node_receipt", result)
-	out["creation_id"], out["incarnation"] = creation, incarnation
-	return out, nil
-}
 
 func (n *Node) isAssistantShareSession(sessionID, runtimeTranscript, path string) bool {
 	if n.isAssistantSession(sessionID) || n.ownedAssistantSource(sessionID) {

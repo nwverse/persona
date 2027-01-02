@@ -335,7 +335,7 @@ func (s *Service) sweepKeptRelays(ctx context.Context, now time.Time) {
 	}
 	title := func(to string) string {
 		if c, ok := s.session(ctx, s.directionMachine(ctx, st, to), to); ok {
-			return conversationName(c, st.Main)
+			return s.conversationDisplayName(ctx, c, st)
 		}
 		return ""
 	}
@@ -398,12 +398,10 @@ func (s *Service) keptMessages() *undelivered.Component {
 		return c
 	}
 	s.undelivered.component.CompareAndSwap(nil, assembly.NewUndelivered(s, s, &s.undelivered.mu, assembly.UndeliveredPorts{
-		AppLang: s.appLang,
 		ClaimSupervisorSettleLocked: func(k keptMessage) func(context.Context) {
 			p, ok := s.claimKeptSupervisorSettleLocked(k)
 			return func(ctx context.Context) { s.settleKeptSupervisorChoice(ctx, k, p, ok) }
 		},
-		Computers:             func() Devices { return s.devs },
 		ConversationAvailable: s.conversationAvailable,
 		ConversationDisabled:  s.healthWriteDisabled,
 		DrainQueued: func(machine, id string) {
@@ -411,19 +409,9 @@ func (s *Service) keptMessages() *undelivered.Component {
 				go s.drainConversations(machine, []string{id})
 			}
 		},
-		ForgetOwnerRelayLater: func(ctx context.Context, sid, mid string) { s.relays.ForgetOwner(ctx, sid, mid) },
-		Hub:                   func() Hub { return s.hub },
-		LogicalOwnerAction: func(w http.ResponseWriter, r *http.Request, sid, mid string, retry bool) bool {
-			return s.logicalHistory().LogicalOwnerAction(w, r, sid, mid, retry)
-		},
-		LogicalInputConversation: s.logicalHistory().LogicalInputConversation,
-		LogicalSwitchUnderWay:    s.logicalSwitchUnderWay,
 		MarkSupervisorSettleKept: s.markSupervisorSettleKept,
 		MessageParams:            s.messageParams,
 		ReapSupervisorSettles:    s.reapSupervisorSettles,
-		RelayLaterOwnerOutcome: func(ctx context.Context, sid, mid string, delivered bool) {
-			s.relays.OwnerOutcome(ctx, sid, mid, delivered)
-		},
 		SettleReaction: func(ctx context.Context, r ConversationSent) {
 			s.reactions().Settle(ctx, r)
 			channelpace.ApplyKeptOutcome(r,
@@ -434,11 +422,15 @@ func (s *Service) keptMessages() *undelivered.Component {
 				},
 				s.recallChannelRun)
 		},
-		VoidHumanSend: func(session, id string) {
-			s.humanSent.voidSend(session, id)
-		},
 		WithOwnerRelayLater: s.withOwnerRelayLater,
-	}))
+	}, undelivered.WithCollaborators(
+		func() Devices { return s.devs },
+		func() Hub { return s.hub },
+		func() *relay.Ledger { return s.relays },
+		&s.humanSent.book,
+		&s.humanSent.share,
+		s.logicalHistory,
+	)))
 	return s.undelivered.component.Load()
 }
 

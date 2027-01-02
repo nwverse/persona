@@ -48,7 +48,7 @@ func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at 
 		return
 	}
 	views := make([]ownerwords.SupervisorCandidate, 0, len(candidates))
-	var matched []Todo
+	var matched []todobook.Todo
 	for _, t := range candidates {
 		a, ok := s.accept.Ask(t.ID)
 		if ok && supervisorOptionLabel(text, a.Options) != "" {
@@ -84,8 +84,8 @@ func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at 
 // supervises and whose decide ask is still waiting, as the caller's snapshot reads them. A
 // supervisor conversation is never an active worker session, so ActiveTodoOf cannot find these;
 // the Supervision.Supervisor relationship is the reverse index.
-func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
-	todos := s.todos.decisionCandidates(supervisorID)
+func (s *Service) supervisedDecisionCandidates(supervisorID string) []todobook.Todo {
+	todos := s.book().DecisionCandidates(supervisorID)
 	out := todos[:0]
 	for _, t := range todos {
 		a, ok := s.accept.Ask(t.ID)
@@ -96,25 +96,16 @@ func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
 			ownerDecisionReturned(t.Supervision) {
 			continue
 		}
-		if a.IsFindingDrop() {
-			continue
-		}
 		out = append(out, t)
 	}
 	return out
-}
-
-func (b *todoBook) decisionCandidates(supervisorID string) []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.DecisionCandidates(b.todos, supervisorID)
 }
 
 // supervisorOptionLabel matches a full option label only, never a lone letter. The Agent-chat
 // path accepts letters because that session is scoped to one task; the supervisor conversation
 // carries every conversation the owner has, so an isolated "A" there usually answers something
 // else and must not settle a card irreversibly.
-func supervisorOptionLabel(text string, options []DecisionOption) string {
+func supervisorOptionLabel(text string, options []todobook.DecisionOption) string {
 	return matchDecisionOption(text, options, false)
 }
 
@@ -149,7 +140,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	defer s.endSupervisorSettle(key) // runs first: the entry goes under the action lock
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		return
 	}
@@ -161,7 +152,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	}
 	a, ok := s.accept.Ask(id)
 	if !ok || a.Held() || !a.Open(taskFacts(cur)) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
-		a.IsFindingDrop() || !p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
+		!p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
 		return
 	}
 	label := supervisorOptionLabel(p.text, a.Options)
@@ -179,7 +170,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 // handBackSupervisorReplies pauses each candidate's default and emits a decision_reply signal
 // that routes back to this conversation's supervisor digest. No option is inferred: the
 // supervisor reads the owner's words and confirms with task_decided or clarifies.
-func (s *Service) handBackSupervisorReplies(ctx context.Context, r SessionRef, at time.Time, todos []Todo, text string) {
+func (s *Service) handBackSupervisorReplies(ctx context.Context, r SessionRef, at time.Time, todos []todobook.Todo, text string) {
 	for _, t := range todos {
 		s.handBackOneSupervisorReply(ctx, r, at, t.ID, text)
 	}
@@ -188,7 +179,7 @@ func (s *Service) handBackSupervisorReplies(ctx context.Context, r SessionRef, a
 func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, at time.Time, id, text string) {
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		return
 	}
@@ -334,7 +325,7 @@ func (b *supervisorSettleBook) pruneLocked(now time.Time, room int) {
 func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, clientMsgID, id string, at time.Time, text string) {
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		return
 	}
@@ -346,7 +337,7 @@ func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, client
 	}
 	a, ok := s.accept.Ask(id)
 	if !ok || a.Held() || !a.Open(taskFacts(cur)) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
-		a.IsFindingDrop() || !at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
+		!at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
 		return
 	}
 	s.deferSupervisorSettle(ctx, r, clientMsgID, id, a.AskedAt, at, text)

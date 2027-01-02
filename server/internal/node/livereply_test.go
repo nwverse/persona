@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/livereply"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -120,7 +121,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 	path := filepath.Join(dir, liveSession+".jsonl")
 	writeFile(t, path, livePromptLine("Write six lines about the sea, list the folder, then six about mountains.")+"\n")
 	n.localTranscripts.Paths().SetNow(liveSession, path)
-	f, err := n.file(liveSession)
+	f, err := n.files().Open(liveSession)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +129,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 		t.Fatal(err)
 	}
 	if watched {
-		n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
+		n.watchBook.SetActive(liveSession, stream.NewWatch[watchCLI](nil, nil, func() {}, ""))
 	}
 	return n, f, path, withLiveHub(t, n)
 }
@@ -205,7 +206,7 @@ func TestLiveReplyStreamsUntilTheTranscriptHasIt(t *testing.T) {
 
 	// The tool runs: nothing comes, the live text stays. Then the text, the call and its result land together.
 	appendLines(t, path, liveTextLine("ab922be1-0000-4000-8000-000000000001", "msg_01first", first), liveToolLines())
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	got = ev.wait(t, 5)
 	if got[3] != "items:"+first || got[4] != "delta:" {
 		t.Fatalf("after the transcript: %q, want the items, then the live text cleared", got[3:])
@@ -218,7 +219,7 @@ func TestLiveReplyStreamsUntilTheTranscriptHasIt(t *testing.T) {
 		t.Fatalf("the message after the tool: %q", got[5:])
 	}
 	appendLines(t, path, liveTextLine("57662874-0000-4000-8000-000000000004", "msg_01second", "Mountain 1: peaks.\nMountain 2: snow."))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	turnHook(n, "Stop")
 	got = ev.wait(t, 9)
 	if got[7] != "items:Mountain 1: peaks.\nMountain 2: snow." || got[8] != "delta:" || len(got) != 9 {
@@ -256,7 +257,7 @@ func TestLiveReplyNeverShowsWhatTheTranscriptHas(t *testing.T) {
 	n, f, path, ev := replyNode(t, true)
 	whole := "Mountain 1: peaks.\nMountain 2: snow.\nMountain 3: pines."
 	appendLines(t, path, liveTextLine("57662874-0000-4000-8000-000000000004", "msg_01second", whole))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	n.displayHook(batch(liveSecond, 0, false, "Mountain 1: peaks.\n"))
 	n.displayHook(batch(liveSecond, 1, true, "Mountain 2: snow.\nMountain 3: pines."))
 	if got := ev.wait(t, 1); len(got) != 1 || got[0] != "items:"+whole {
@@ -301,7 +302,7 @@ func TestLiveReplyOnlyWhileWatched(t *testing.T) {
 	if got := ev.all(); len(got) != 0 {
 		t.Fatalf("an unwatched session was told: %q", got)
 	}
-	n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
+	n.watchBook.SetActive(liveSession, stream.NewWatch[watchCLI](nil, nil, func() {}, ""))
 	n.displayHook(batch(liveFirst, 1, false, "Sea 2: tides.\n"))
 	ev.wait(t, 1)
 	n.unwatch(liveSession)
@@ -331,7 +332,7 @@ func TestDisplayHookIsAnsweredAtOnce(t *testing.T) {
 	n, _, _, ev := replyNode(t, true)
 	mine, theirs := net.Pipe()
 	defer mine.Close()
-	mu := n.pushLock(liveSession)
+	mu := n.output().Lock(liveSession)
 	mu.Lock() // a transcript read under way: the batch waits for it, the hook does not
 	go n.serveSock(context.Background(), theirs)
 	line, _ := json.Marshal(map[string]any{"kind": "hook.display", "input": json.RawMessage(batch(liveFirst, 0, false, "Sea 1: waves.\n"))})
@@ -359,7 +360,7 @@ func TestLiveReplyEndsWhenTheTranscriptEndsTheTurn(t *testing.T) {
 			n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 			ev.wait(t, 1)
 			appendLines(t, path, endLine(end))
-			n.refresh(liveSession, f)
+			n.output().Refresh(liveSession, f)
 			got := ev.wait(t, 3)
 			if len(got) != 3 || got[2] != "delta:" {
 				t.Fatalf("after the turn ended: %q", got)
@@ -398,7 +399,7 @@ func TestLiveReplyOutlivesTheTurnBefore(t *testing.T) {
 	appendLines(t, path, endLineAt("interrupt", -2*time.Second))
 	n.displayHook(batch(liveFirst, 0, false, "Sea 1: waves.\n"))
 	ev.wait(t, 1)
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	n.displayHook(batch(liveFirst, 1, false, "Sea 2: tides.\n"))
 	if got := ev.wait(t, 3); got[2] != "delta:Sea 1: waves.\nSea 2: tides.\n" {
 		t.Fatalf("got %q", got)
@@ -428,13 +429,13 @@ func TestLiveReplyDoneOnceLandedWhole(t *testing.T) {
 	n.displayHook(batch(liveFirst, 1, true, "Sea 2: tides."))
 	ev.wait(t, 2)
 	appendLines(t, path, liveTextLine("ab922be1-0000-4000-8000-000000000001", "msg_01first", whole))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	ev.wait(t, 4)
 	// the Stop of a turn the batches do not name (a wake's), then the wake
 	raw, _ := json.Marshal(hookwire.Input{SessionID: liveSession, PromptID: "0965f16d-0000-4000-8000-00000000000a", HookEventName: "Stop"})
 	_, _ = n.hookRequest(context.Background(), sockRequest{Kind: "hook", Input: raw}, nil, nil)
 	appendLines(t, path, endLine("wake"))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	got := ev.wait(t, 5)
 	if len(got) != 5 || got[3] != "delta:" || !strings.HasPrefix(got[4], "items:") {
 		t.Fatalf("got %q, want the reply once, then only the wake's items", got)
@@ -450,7 +451,7 @@ func TestLiveReplyNextMessageBeginsAlike(t *testing.T) {
 	n.displayHook(batch(liveFirst, 1, true, "Then I'll run the tests."))
 	ev.wait(t, 2)
 	appendLines(t, path, liveTextLine("ab922be1-0000-4000-8000-000000000001", "msg_01first", first), liveToolLines())
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	ev.wait(t, 4)
 	n.displayHook(batch(liveSecond, 0, false, "I'll update the names.\n"))
 	got := ev.wait(t, 5)
@@ -461,7 +462,7 @@ func TestLiveReplyNextMessageBeginsAlike(t *testing.T) {
 	n.displayHook(batch(liveSecond, 1, true, "The tests pass."))
 	ev.wait(t, 6)
 	appendLines(t, path, liveTextLine("57662874-0000-4000-8000-000000000004", "msg_01second", second))
-	n.refresh(liveSession, f)
+	n.output().Refresh(liveSession, f)
 	if got := ev.wait(t, 8); got[6] != "items:"+second || got[7] != "delta:" {
 		t.Fatalf("after it landed: %q", got[6:])
 	}
@@ -469,16 +470,16 @@ func TestLiveReplyNextMessageBeginsAlike(t *testing.T) {
 
 // rewatch is a watch starting again (watchFor): the transcript read, then the live text checked against it.
 func rewatch(n *Node) {
-	mu := n.pushLock(liveSession)
+	mu := n.output().Lock(liveSession)
 	mu.Lock()
 	defer mu.Unlock()
 	if f := n.localTranscripts.Files().Get(liveSession); f != nil {
 		_, _ = f.Refresh()
 	}
 	n.mu.Lock()
-	n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
+	n.watchBook.SetActive(liveSession, stream.NewWatch[watchCLI](nil, nil, func() {}, ""))
 	n.mu.Unlock()
-	n.liveRecheck(liveSession)
+	n.LiveRecheck(liveSession)
 }
 
 // (async, a short timeout), in exec form so no shell starts for each batch. No other plugin or settings file has it:

@@ -2,7 +2,9 @@ package assistant
 
 import (
 	"context"
+
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -88,32 +90,29 @@ func (s *Service) agentTaskSupervisor(ctx context.Context, conversation string) 
 // opened it), with no done_when: the todo with its ledger, false when it stays unsupervised. A reporting
 // conversation's task stays unsupervised so its ordinary quiet notices are unchanged; superviseOpenTodoOf routes its
 // Agent's report through the reporter's own delivery path instead.
-func (s *Service) ensureSupervisor(ctx context.Context, id string) (Todo, bool) {
-	t, ok := s.todoNow(id)
+func (s *Service) ensureSupervisor(ctx context.Context, id string) (todobook.Todo, bool) {
+	t, ok := s.book().Now(id)
 	if !ok || t.DoneAt != nil {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
 	if t.Supervision != nil && t.Supervision.Supervisor != "" {
 		return t, true
 	}
 	supervisor, ok := s.agentTaskSupervisor(ctx, t.Origin)
 	if !ok {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
 	if _, reports := s.reporterOf(ctx, t.Origin); reports {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	v, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		if v.Supervisor != "" {
-			return false
-		}
-		v.Supervisor = supervisor
-		return true
-	})
+	out, _, err := s.book().EnsureSupervisor(ctx, id, supervisor, s.supervisionDB(), s.todoDB() != nil)
 	if err != nil {
 		s.logf("task %s: supervision: %v", id, err)
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
+	s.ledgerCommitEffects(ctx, id, out)
+	s.notifyLedgerProgress(out.Progress())
+	v := out.Ledger()
 	t.Supervision = &v
 	s.logf("task %s: supervised by %s (agent tasks)", id, short(supervisor))
 	return t, true
@@ -125,7 +124,7 @@ func (s *Service) superviseLinkedTodo(ctx context.Context, id string) {
 	if !s.agentTasks(ctx) {
 		return
 	}
-	if t, ok := s.todoNow(id); ok && t.Origin == "" {
+	if t, ok := s.book().Now(id); ok && t.Origin == "" {
 		s.ensureSupervisor(ctx, id)
 	}
 }
@@ -134,16 +133,16 @@ func (s *Service) superviseLinkedTodo(ctx context.Context, id string) {
 // report. An active reporting conversation's todo keeps its stored state unsupervised: only the returned copy names
 // that conversation, and reportNow delivers through the reporter's existing notice path. Other unsupervised todos get
 // a ledger (ensureSupervisor). false: it is on no open todo, or that todo stays unsupervised.
-func (s *Service) superviseOpenTodoOf(ctx context.Context, machine, session string) (Todo, bool) {
+func (s *Service) superviseOpenTodoOf(ctx context.Context, machine, session string) (todobook.Todo, bool) {
 	if !s.agentTasks(ctx) {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	t, ok := s.todos.activeTodo([2]string{machine, session})
+	t, ok := s.book().ActiveTodo([2]string{machine, session})
 	if !ok {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
 	if _, reports := s.reporterOf(ctx, t.Origin); reports && !s.reporterStopped(ctx, t.Origin) {
-		t.Supervision = &Supervision{Supervisor: t.Origin}
+		t.Supervision = &todobook.Supervision{Supervisor: t.Origin}
 		return t, true
 	}
 	return s.ensureSupervisor(ctx, t.ID)

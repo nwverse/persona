@@ -1,6 +1,5 @@
-// Package book owns the to-do row value types and the read projections over the rows the assistant keeps. The row
-// lock and the in-memory index stay with the root todoBook until the container move; operations here are pure
-// functions of the rows, so the root owner takes the lock and calls them inside it, and every result is a snapshot.
+// Package book owns the to-do rows, their history and indexes, and the write, review and plan-approval boundaries.
+// Every operation returns detached values; the root assistant never receives the live rows, maps or locks.
 //
-//persona:layer application
+//persona:layer library
 package book

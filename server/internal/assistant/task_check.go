@@ -30,17 +30,17 @@ const (
 	doneReasonFallback     = "assistant-tasks.done" // a done verdict with no reason
 )
 
-func checkOf(l i18n.Lang, c turns.TaskDoneCheck, work, at time.Time) TodoCheck {
+func checkOf(l i18n.Lang, c turns.TaskDoneCheck, work, at time.Time) todobook.TodoCheck {
 	reason := c.Reason
 	if c.ReasonKey != "" {
 		reason = i18n.T(l, c.ReasonKey)
 	} else if reason == "" && c.Verdict == verdictDone {
 		reason = i18n.T(l, doneReasonFallback)
 	}
-	return TodoCheck{Verdict: c.Verdict, Reason: reason, At: at, WorkSince: work, DeliveryVerification: c.DeliveryVerification}
+	return todobook.TodoCheck{Verdict: c.Verdict, Reason: reason, At: at, WorkSince: work, DeliveryVerification: c.DeliveryVerification}
 }
 
-func doneReportOf(v *Supervision, since time.Time) (string, string) {
+func doneReportOf(v *todobook.Supervision, since time.Time) (string, string) {
 	if v == nil || v.Progress == nil {
 		return "", ""
 	}
@@ -51,7 +51,7 @@ func doneReportOf(v *Supervision, since time.Time) (string, string) {
 	return deliveryverify.DoneReportContext(v.Progress.Kind == supervisequeue.UpReportDone, v.Progress.Text, v.Progress.Detail, v.Progress.Evidence, v.Progress.At, since, lastReview)
 }
 
-func verifyDeliveryForTodo(ctx context.Context, s *Service, t Todo, primary string, current, previous []string, freshGate bool) *assistantwire.DeliveryVerification {
+func verifyDeliveryForTodo(ctx context.Context, s *Service, t todobook.Todo, primary string, current, previous []string, freshGate bool) *assistantwire.DeliveryVerification {
 	linked, err := s.todoDeliveryPRs(ctx, t)
 	primary, prs := deliveryverify.ResolveTargetPRs(primary, t.PRURL, t.PRs, linked, err)
 	if !deliveryverify.HasTargetSources(primary, prs, current, previous) {
@@ -62,7 +62,7 @@ func verifyDeliveryForTodo(ctx context.Context, s *Service, t Todo, primary stri
 	return deliveryverify.CheckSourcesPtr(ctx, call, s.codeHostFor, primary, prs, current, previous, s.taskAgents(ctx, t), now)
 }
 
-func verifyTaskDoneDelivery(ctx context.Context, s *Service, t Todo, c turns.TaskDoneCheck, since time.Time) *assistantwire.DeliveryVerification {
+func verifyTaskDoneDelivery(ctx context.Context, s *Service, t todobook.Todo, c turns.TaskDoneCheck, since time.Time) *assistantwire.DeliveryVerification {
 	current := slices.Clone(c.ClaimCurrent)
 	if extra, _ := doneReportOf(t.Supervision, since); extra != "" {
 		current = append([]string{extra}, current...)
@@ -82,7 +82,7 @@ func collectReplyClaims(replies []taskDoneReply) (current, previous []string) {
 	return current, previous
 }
 
-func todoDeliveryVerification(t Todo) *assistantwire.DeliveryVerification {
+func todoDeliveryVerification(t todobook.Todo) *assistantwire.DeliveryVerification {
 	if t.Check == nil {
 		return nil
 	}
@@ -90,9 +90,9 @@ func todoDeliveryVerification(t Todo) *assistantwire.DeliveryVerification {
 }
 
 // ensureDeliveryEvidence returns t's cached evidence for binding, or computes and keeps a fresh report for the current round.
-func ensureDeliveryEvidence(ctx context.Context, s *Service, t Todo, binding, extraCurrent, primary string) *assistantwire.DeliveryVerification {
+func ensureDeliveryEvidence(ctx context.Context, s *Service, t todobook.Todo, binding, extraCurrent, primary string) *assistantwire.DeliveryVerification {
 	if s != nil && t.ID != "" {
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			t = cur
 		}
 	}
@@ -109,7 +109,7 @@ func ensureDeliveryEvidence(ctx context.Context, s *Service, t Todo, binding, ex
 	}
 	report := deliveryverify.Bind(verifyDeliveryForTodo(ctx, s, t, primary, current, previous, false), binding)
 	if report != nil && s != nil && t.ID != "" {
-		if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil && cur.Supervision != nil {
+		if cur, ok := s.book().Now(t.ID); ok && cur.DoneAt == nil && cur.Supervision != nil {
 			_, reportBind := doneReportOf(cur.Supervision, time.Time{})
 			if deliveryverify.BindingCurrent(binding, reviewKey(cur.Supervision), reportBind) {
 				saveDeliveryEvidence(ctx, s, t.ID, report)
@@ -120,8 +120,8 @@ func ensureDeliveryEvidence(ctx context.Context, s *Service, t Todo, binding, ex
 }
 
 // reviewDeliveryEvidence returns t's cached round evidence, computing and keeping a fresh report only when keep is true.
-func reviewDeliveryEvidence(ctx context.Context, s *Service, t Todo, keep bool) *assistantwire.DeliveryVerification {
-	if cur, ok := s.todoNow(t.ID); ok {
+func reviewDeliveryEvidence(ctx context.Context, s *Service, t todobook.Todo, keep bool) *assistantwire.DeliveryVerification {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t = cur
 	}
 	if t.Supervision == nil {
@@ -150,11 +150,11 @@ func saveDeliveryEvidence(ctx context.Context, s *Service, id string, report *as
 		return
 	}
 	if check, kept := s.stages().VerifyDelivery(ctx, id, report); kept {
-		s.showOnTodo(id, func(t *Todo) { t.Check = check })
+		s.book().ShowCheck(id, check)
 	}
 }
 
-func keepTaskCheckLocked(ctx context.Context, s *Service, t Todo, work time.Time, c turns.TaskDoneCheck) {
+func keepTaskCheckLocked(ctx context.Context, s *Service, t todobook.Todo, work time.Time, c turns.TaskDoneCheck) {
 	if !s.taskWorkCurrent(t.ID, work) {
 		return
 	}
@@ -164,7 +164,7 @@ func keepTaskCheckLocked(ctx context.Context, s *Service, t Todo, work time.Time
 	}
 }
 
-func (s *Service) keepTaskCheck(ctx context.Context, t Todo, work time.Time, c turns.TaskDoneCheck) {
+func (s *Service) keepTaskCheck(ctx context.Context, t todobook.Todo, work time.Time, c turns.TaskDoneCheck) {
 	s.tasks.completionMu.Lock()
 	defer s.tasks.completionMu.Unlock()
 	keepTaskCheckLocked(ctx, s, t, work, c)
@@ -176,21 +176,12 @@ func (s *Service) clearTaskCheck(ctx context.Context, id string) {
 	}
 }
 
-func (s *Service) storeTaskCheck(ctx context.Context, id string, check *TodoCheck) bool {
+func (s *Service) storeTaskCheck(ctx context.Context, id string, check *todobook.TodoCheck) bool {
 	kept := s.stages().SetCheck(ctx, id, check)
 	if kept {
-		s.showOnTodo(id, func(t *Todo) { t.Check = check })
+		s.book().ShowCheck(id, check)
 	}
 	return kept
-}
-
-// showOnTodo has task id show what its stage keeps now, when it is on the list.
-func (s *Service) showOnTodo(id string, show func(*Todo)) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	if t := s.todos.todos[id]; t != nil {
-		show(t)
-	}
 }
 
 func (s *Service) dropReopenedCheck(id string) {

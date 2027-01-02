@@ -20,9 +20,7 @@ func TestDeferredUnsupervisedTurnRetriesWithoutInventory(t *testing.T) {
 			ctx := context.Background()
 			clock := &fakeClock{now: time.Now()}
 			s.taskActivity.now = clock.Now
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].Supervision = nil
-			s.todos.mu.Unlock()
+			bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision = nil })
 			todo = todoNow(s, todo.ID)
 			items := turnPage("held-turn", "The change is finished and verified.", true)
 			f.setItems(items...)
@@ -44,14 +42,10 @@ func TestDeferredUnsupervisedTurnRetriesWithoutInventory(t *testing.T) {
 			case "open turn":
 				f.setItems(turnPage("later-turn", "More work is running.", false)...)
 			case "released":
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].Agents[0].ReleasedAt = &work
-				s.todos.mu.Unlock()
+				bookReleaseFirstAgent(s, todo.ID)
 			case "reopened":
-				s.todos.mu.Lock()
 				reopened := work.Add(time.Second)
-				s.todos.todos[todo.ID].ReopenedAt = &reopened
-				s.todos.mu.Unlock()
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.ReopenedAt = &reopened })
 			case "another agent working":
 				if err := s.linkTodoAgent(ctx, todo.ID, "box", "s2", "Another Agent", "/code", "claude"); err != nil {
 					t.Fatal(err)

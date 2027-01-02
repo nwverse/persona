@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -180,10 +182,10 @@ func (n *Node) beginUsageCodexScan() orchestrator.CodexScan {
 }
 
 func (s *usageCodexScan) Rollouts(home string) []orchestrator.CodexRolloutFile {
-	list, _ := rolloutsIn(home, s.facts)
+	list, _ := codexhistory.RolloutsIn(home, s.facts.reads())
 	out := make([]orchestrator.CodexRolloutFile, 0, len(list))
 	for _, r := range list {
-		out = append(out, orchestrator.NewCodexRolloutFile(r.path, r.mtime))
+		out = append(out, orchestrator.NewCodexRolloutFile(r.Path, r.Mtime))
 	}
 	return out
 }

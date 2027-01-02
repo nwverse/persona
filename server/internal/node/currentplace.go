@@ -23,8 +23,8 @@ func (n *Node) currentCwdForRow(s *proto.Session, a host.Agent, pass *listRound)
 	}
 	transcriptCwd := ""
 	if p := n.transcriptPathIn(s.SessionID, pass); p != "" {
-		if st, err := pass.files().stat(p); err == nil {
-			transcriptCwd = n.meta(p, st).cwd
+		if st, err := pass.files().Stat(p); err == nil {
+			transcriptCwd = n.metadata().Read(p, st).Tail().Cwd
 		}
 	}
 	return currentCwdChoice(a.Agent, a.ForegroundCwd, transcriptCwd)

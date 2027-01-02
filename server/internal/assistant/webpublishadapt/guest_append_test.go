@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -39,7 +38,7 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 		hub := newFakeHubClient()
 		hub.guestRes = assistantwire.ArtifactGuestAppendSetResult{Status: assistantwire.ArtifactStateStatusApplied, ArtifactID: "art_g", Limits: guestLimits}
 		host := newFakeHost(hub)
-		res, err := webpublishadapt.NewPort(host).Execute(context.Background(), caller, req(assistantwire.WebPublishSwitchOff))
+		res, err := newTestPort(host).Execute(context.Background(), caller, req(assistantwire.WebPublishSwitchOff))
 		if err != nil || res.Status != assistantwire.WebPublishOutcomeGuestAppendOff || res.GuestLimits == nil || res.GuestLimits.MaxEntries != 1000 {
 			t.Fatalf("off = %+v %v", res, err)
 		}
@@ -55,7 +54,7 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 			PendingID: "st_g1", ArtifactTitle: "Guestbook", Limits: guestLimits,
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 		var card proto.Interaction
 		host.askFn = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
 			card = ix
@@ -90,7 +89,7 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 		hub := newFakeHubClient()
 		hub.guestRes = assistantwire.ArtifactGuestAppendSetResult{Status: assistantwire.ArtifactStateStatusPendingConfirmation, ArtifactID: "art_g", Enabled: true, PendingID: "st_g2", Limits: guestLimits}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 		host.askFn = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
 			p.OnStateSettled(assistantwire.ArtifactStateSettledEvent{PendingID: "st_g2", InteractionID: wireids.InteractionID(ix.ID), Status: assistantwire.ArtifactStateSettledDeclined})
 			return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: ix.Questions[0].Options[1].Label}}, nil
@@ -111,7 +110,7 @@ func TestPortGuestAppendSwitch(t *testing.T) {
 	t.Run("input checks", func(t *testing.T) {
 		hub := newFakeHubClient()
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 		if _, err := p.Execute(context.Background(), caller, req(assistantwire.WebPublishSwitchUnset)); err == nil || !strings.Contains(err.Error(), "enabled") {
 			t.Fatalf("missing enabled = %v", err)
 		}
@@ -129,7 +128,7 @@ func TestPortGuestAppendStateActions(t *testing.T) {
 	caller := assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}
 	hub := newFakeHubClient()
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	scope := assistantwire.ArtifactStateScopeGuestAppend
 
 	// The assistant never writes an entry.

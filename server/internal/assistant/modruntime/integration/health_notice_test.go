@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/healthhost"
 )
 
@@ -24,16 +25,25 @@ func (h *noticeHub) NotifyRequest(_ context.Context, r assistantwire.NotifyReque
 	return assistantwire.NotifyResult{OK: true}, nil
 }
 
-type noticeStore struct{ *platformtest.MemStore }
+type noticeStore struct {
+	*platformtest.MemStore
+	markets []extension.MarketRecord
+}
 
 func (noticeStore) HealthAuthorityState(context.Context) (string, int64, error) {
 	return healthhost.AuthorityLegacy, 1, nil
 }
 func (noticeStore) HasLegacyHealthRecords(context.Context) (bool, error) { return true, nil }
+func (s noticeStore) ExtensionMarkets(context.Context) ([]extension.MarketRecord, error) {
+	return s.markets, nil
+}
 
 // An upgraded manager pushes the notice when it starts, once: the next start says nothing.
 func TestUpgradedManagerTellsOwnerToClaimHealthOnce(t *testing.T) {
-	st := noticeStore{&platformtest.MemStore{}}
+	st := noticeStore{
+		MemStore: &platformtest.MemStore{},
+		markets:  []extension.MarketRecord{{ID: "4d009a497c", Spec: "github:nwverse/persona-extensions"}},
+	}
 	start := func() []assistantwire.Notification {
 		t.Helper()
 		hub := &noticeHub{pushed: make(chan assistantwire.Notification, 16)}
@@ -62,7 +72,8 @@ func TestUpgradedManagerTellsOwnerToClaimHealthOnce(t *testing.T) {
 	if len(first) != 1 {
 		t.Fatalf("first start pushed %d notices", len(first))
 	}
-	if n := first[0]; n.Kind != assistantwire.NotifyPush || n.GateClass != assistantwire.PushGateSubscribed || n.Link != healthtell.ClaimNoticeLink() ||
+	if n := first[0]; n.Kind != assistantwire.NotifyPush || n.GateClass != assistantwire.PushGateSubscribed ||
+		n.Link != "/settings/integrations/-market/4d009a497c/health" ||
 		n.Title == "" || !strings.Contains(n.Body, "Health") {
 		t.Fatalf("notice = %+v", n)
 	}

@@ -3,7 +3,10 @@ package node
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
 )
@@ -27,10 +30,12 @@ func (h tuiRecoveryHost) RememberDeliveryUnknown(session, message string, p *nod
 	if lookupCurrent && p == nil {
 		p = h.n.localSessionProc(session)
 	}
-	h.n.rememberAssistantExitError(session, message, "delivery_unknown", p)
+	h.n.rememberAssistantExitError(session, message, "delivery_unknown", p, false)
 }
 
-func (h tuiRecoveryHost) WaitReady(ctx context.Context) error { return h.n.stopLoss.WaitReady(ctx) }
+func (h tuiRecoveryHost) WaitReady(ctx context.Context) error {
+	return h.n.processes.StopLoss().WaitReady(ctx)
+}
 
 // RestartForPendingInput runs the hub model decision, origin/category attestation, admission and local-process
 // lookup for a pending-input restart, preserving the order and gates of the former recoverTUIInputs.
@@ -68,9 +73,9 @@ func (n *Node) tuiOwner() *tui.Owner {
 // (`personad assistant-tui`), which cannot import the node root. It returns the dialog name, the keys to send and
 // whether it is the Bypass Permissions confirmation.
 func MatchClaudeStartDialog(plain string, acceptBypass bool) (string, []string, bool) {
-	d, keys := matchStartDialog(claudeStartDialogs, plain, startDialogPolicy{AcceptBypass: acceptBypass})
+	d, keys := claude.MatchDialog(plain, inputwire.DialogPolicy{AcceptBypass: acceptBypass})
 	if d == nil {
 		return "", nil, false
 	}
-	return d.Name, keys, d.Name == startDialogBypass
+	return d.Name, keys, d.Name == claude.DialogBypass
 }

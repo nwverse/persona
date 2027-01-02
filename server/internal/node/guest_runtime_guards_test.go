@@ -800,7 +800,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 
 	// P0-1: guardAgentDirectory blocks .persona/guest and .persona/guest-meeting/<uuid> (and nested subdirs).
 	for _, d := range []string{guestDir, filepath.Join(guestDir, "sub"), roomDir, filepath.Join(roomDir, "sub")} {
-		if err := n.guardAgentDirectory(context.Background(), d); err == nil {
+		if err := n.agentDirectory().GuardAgentDirectory(context.Background(), d); err == nil {
 			t.Fatalf("guardAgentDirectory(%q) = nil, want refusal", d)
 		}
 	}
@@ -893,7 +893,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	if _, err := rh.a2aMCPToken(h, mustHistoryJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
 		t.Fatal("a2aMCPToken minted A2A token for guest session")
 	}
-	if _, ok := n.sessionAllowsMemoryTools(corruptGuestID); ok {
+	if _, ok := nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, corruptGuestID); ok {
 		t.Fatal("sessionAllowsMemoryTools returned true for corrupted guest")
 	}
 	if got := n.memoryOwner().ConversationDir(corruptGuestID, ownerDir); got != "" {
@@ -1091,10 +1091,10 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 		if !n.guestPaths(nil).Room(roomUpper) {
 			t.Errorf("roomCwd(%q) = false, want true", roomUpper)
 		}
-		if err := n.guardAgentDirectory(context.Background(), guestUpper); err == nil {
+		if err := n.agentDirectory().GuardAgentDirectory(context.Background(), guestUpper); err == nil {
 			t.Errorf("guardAgentDirectory(%q) = nil, want refusal", guestUpper)
 		}
-		if err := n.guardAgentDirectory(context.Background(), roomUpper); err == nil {
+		if err := n.agentDirectory().GuardAgentDirectory(context.Background(), roomUpper); err == nil {
 			t.Errorf("guardAgentDirectory(%q) = nil, want refusal", roomUpper)
 		}
 		upperTranscript := filepath.Join(home, ".claude", "projects", sessionassistant.ClaudeProjectName(roomUpper), "11111111-1111-1111-1111-111111111111.jsonl")
@@ -1680,9 +1680,7 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 	// ignores revokedGuests.
 	t.Run("P1-3 fresh attestation epoch/abort fences and revoked provisional room guard", func(t *testing.T) {
 		n, _ := runtimeNode(t)
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "inst-r13"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "inst-r13", 0, "")
 		h := linkAgy(t, n.runtimes, os.Getppid(), "inst-r13", "builtin inbox guest")
 
 		// reserveGuestRoom must refuse writing a provisional room for a revoked guest.
@@ -2015,9 +2013,7 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 		w1 := child.Process.Pid
 		w2 := os.Getpid()
 
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "inst-r13"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "inst-r13", 0, "")
 		h := linkAgy(t, n.runtimes, os.Getppid(), "inst-r13", "builtin env guest")
 		attestWorker(t, n.runtimes, h, guestID, w1)
 		n.runtimes.SetAssistantPIDs(h, map[string]int{guestID: w2}, anySession)
@@ -2141,9 +2137,7 @@ func TestGuestRuntimeGuardsRound14Regressions(t *testing.T) {
 		guestID := "agy-r14-room-1"
 		guestCwd := filepath.Join(n.home, ".persona", "guest-meeting", "r14-room-1")
 		recordtest.Put(n.state, guestID, recordtest.Row{Cwd: guestCwd, Launcher: "runtime", RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting, GuestRoomID: "room-r14-1"})
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "inst-r14"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "inst-r14", 0, "")
 		h1 := linkAgy(t, n.runtimes, os.Getppid(), "inst-r14", "builtin env guest")
 		third := runtimewire.Hello{Runtime: "third-party-rt", Agent: "custom"}
 		third.Caps.Assistant, third.Caps.AssistantEnvironment = true, true
@@ -2253,9 +2247,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		guestID := "agy-r15-room-1"
 		recordtest.Put(n.state, guestID, recordtest.Row{Cwd: roomDir, Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting, GuestRoomID: "room-r15-1"})
 
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "inst-r15-1"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "inst-r15-1", 0, "")
 		hBuiltin := linkAgy(t, n.runtimes, os.Getppid(), "inst-r15-1", "builtin env guest")
 		hExt := linkAgy(t, n.runtimes, os.Getppid(), "", "env guest")
 		codex := runtimewire.Hello{Runtime: "codex-ext", Agent: "codex"}
@@ -2327,9 +2319,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 			return nil, nil, false
 		}
 
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "inst-r15-2"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "inst-r15-2", 0, "")
 		rh := n.runtimeHost
 		hBuiltin := linkAgy(t, n.runtimes, 0, "inst-r15-2", "builtin env guest")
 		hOther := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "other-rt", Agent: "other"})
@@ -2446,9 +2436,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		roomDir := assistantguest.AssistantDirOf(n.dir, n.home, filepath.Join(".persona", "guest-meeting", roomUUID))
 		recordtest.Put(n.state, guestID, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true, Cwd: roomDir, Guest: []string{"meeting_lines"}, GuestKind: sessionassistant.GuestMeeting, GuestRoomID: roomUUID})
 		hBuiltin := linkAgy(t, n.runtimes, 0, "inst-r16-p11", "builtin env guest")
-		rh.agy().mu.Lock()
-		rh.agy().instance = "inst-r16-p11"
-		rh.agy().mu.Unlock()
+		stageAgy(t, rh, "inst-r16-p11", 0, "")
 		n.runtimes.SetSessions(hBuiltin, []proto.Session{{SessionID: guestID, Cwd: roomDir}})
 
 		callSock := func(req map[string]any) map[string]any {
@@ -2555,9 +2543,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		hBuiltin := linkAgy(t, n.runtimes, rtPID, "inst-r16-p12", "builtin env guest")
 		attestWorker(t, n.runtimes, hBuiltin, guestID, workerPID)
 		hOther := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "other-rt", Agent: "other"})
-		rh.agy().mu.Lock()
-		rh.agy().instance = "inst-r16-p12"
-		rh.agy().mu.Unlock()
+		stageAgy(t, rh, "inst-r16-p12", 0, "")
 		n.runtimes.SetSessions(hBuiltin, []proto.Session{
 			{SessionID: ownerID, Cwd: ownerCwd},
 			{SessionID: guestID, Cwd: roomDir},
@@ -2575,11 +2561,9 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 			t.Fatalf("Trigger A (ownership lost) escalated to owner via runtimeMayName: got (%q, true)", id)
 		}
 
-		// Trigger B: restore ownership to hBuiltin, then rotate rh.agy().instance so runtimeSupportsGuest becomes false.
+		// Trigger B: restore ownership to hBuiltin, then rotate the inherited companion instance so runtimeSupportsGuest becomes false.
 		n.runtimes.SetSessions(hOther, nil)
-		rh.agy().mu.Lock()
-		rh.agy().instance = "inst-r16-p12-rotated"
-		rh.agy().mu.Unlock()
+		stageAgy(t, rh, "inst-r16-p12-rotated", 0, "")
 		if id, _, ok := n.assistantCallers().MCPAssistantOf(childPID, nil, parent, ownerID); ok {
 			t.Fatalf("Trigger B (instance rotated) escalated to owner via runtimeMayName: got (%q, true)", id)
 		}
@@ -2614,9 +2598,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		}
 
 		hBuiltin := linkAgy(t, n.runtimes, 0, "inst-r16-p13", "builtin env guest")
-		rh.agy().mu.Lock()
-		rh.agy().instance = "inst-r16-p13"
-		rh.agy().mu.Unlock()
+		stageAgy(t, rh, "inst-r16-p13", 0, "")
 
 		// runtime.sock mcp.call naming revoked roomUUID must be denied without hitting Hub.
 		resRT, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
@@ -2705,9 +2687,7 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		attestWorker(t, n.runtimes, hBuiltin, ownerID, outerPID)
 		attestWorker(t, n.runtimes, hBuiltin, guestID, innerPID)
 		hOther := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "other-rt", Agent: "other"})
-		rh.agy().mu.Lock()
-		rh.agy().instance = "inst-r17-p11"
-		rh.agy().mu.Unlock()
+		stageAgy(t, rh, "inst-r17-p11", 0, "")
 		n.runtimes.SetSessions(hBuiltin, []proto.Session{
 			{SessionID: ownerID, Cwd: ownerCwd},
 			{SessionID: guestID, Cwd: roomDir},
@@ -2793,9 +2773,7 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		roomDir := assistantguest.AssistantDirOf(n.dir, n.home, filepath.Join(".persona", "guest-meeting", "r17-p13"))
 		recordtest.Put(n.state, claudeGuestUUID, recordtest.Row{Launcher: "claude", Cwd: roomDir, Guest: []string{"lark_agent_reply", "meeting_say"}, GuestKind: sessionassistant.GuestMeeting})
 		hBuiltin := linkAgy(t, n.runtimes, 0, "inst-r17-p13", "builtin env guest")
-		rh.agy().mu.Lock()
-		rh.agy().instance = "inst-r17-p13"
-		rh.agy().mu.Unlock()
+		stageAgy(t, rh, "inst-r17-p13", 0, "")
 		n.runtimes.TakeSessionList(hBuiltin, runtimeowner.NewListPush([]proto.Session{
 			{SessionID: unattestedAgyID, Cwd: roomDir},
 			{SessionID: claudeGuestUUID, Cwd: roomDir},

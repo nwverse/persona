@@ -101,7 +101,7 @@ func (s *Service) recheckInboxTask(ctx context.Context, id string) (inboxTaskLin
 			return out, http.StatusOK, nil
 		}
 	}
-	if t, ok := s.todoNow(chosen); !ok || t.DoneAt != nil || t.Cancelled() {
+	if t, ok := s.book().Now(chosen); !ok || t.DoneAt != nil || t.Cancelled() {
 		out.Status = "task_closed"
 		return out, http.StatusConflict, nil
 	}

@@ -21,12 +21,10 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"golang.org/x/net/proxy"
 
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
-	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -106,21 +104,11 @@ func connectorTransport(fp, proxyURL string) (*http.Transport, error) {
 	base := &net.Dialer{Timeout: connectorDialTimeout, KeepAlive: 30 * time.Second}
 	dial := base.DialContext
 	if proxyURL != "" {
-		u, err := url.Parse(proxyURL)
-		addr, aerr := netproxy.DialAddress(u)
-		if err != nil || aerr != nil || u.Port() == "" || u.Scheme != "socks5" && u.Scheme != "socks5h" {
-			return nil, errors.New("proxy 要写成 socks5://主机:端口")
-		}
-		var auth *proxy.Auth
-		if u.User != nil {
-			pw, _ := u.User.Password()
-			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
-		}
-		d, err := proxy.SOCKS5("tcp", addr, auth, base)
+		d, err := connectorProxyDialer(base, proxyURL)
 		if err != nil {
 			return nil, err
 		}
-		dial = d.(proxy.ContextDialer).DialContext
+		dial = d
 	}
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {

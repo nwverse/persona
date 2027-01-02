@@ -45,8 +45,8 @@ func TestTaskScopeInvalidatesTerminalReview(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				prior := TaskReview{At: time.Now().Add(-time.Hour), Verdict: state, Note: "The earlier scope was reviewed"}
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				prior := todobook.TaskReview{At: time.Now().Add(-time.Hour), Verdict: state, Note: "The earlier scope was reviewed"}
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State, v.Round = state, c.round
 					v.Reviews = append(v.Reviews, prior)
 					v.Criteria[0].State, v.Criteria[0].Evidence = "met", "Earlier evidence"
@@ -124,9 +124,9 @@ func TestTaskScopePersistsInvalidatedReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prior := TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Earlier report accepted"}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State, v.Reviews = todobook.ReviewAccepted, []TaskReview{prior}
+	prior := todobook.TaskReview{At: time.Now().Add(-time.Hour), Verdict: todobook.ReviewAccepted, Note: "Earlier report accepted"}
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		v.State, v.Reviews = todobook.ReviewAccepted, []todobook.TaskReview{prior}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -194,7 +194,7 @@ func TestAgentSendRescopeRestoresMainSupervision(t *testing.T) {
 	waitFor(t, "the original review message", func() bool { return len(f.noticesTo("conv1")) == 1 })
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{
 		"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "note": "The original work is accepted",
-		"checks": []ReviewCheck{{
+		"checks": []todobook.ReviewCheck{{
 			Criterion: "The investigation report is delivered", Met: true,
 			Evidence: "The investigation report is complete",
 		}},

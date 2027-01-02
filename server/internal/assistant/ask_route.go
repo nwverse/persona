@@ -6,6 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
@@ -26,10 +31,6 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/shellread"
 	"github.com/nwverse/persona/server/internal/toolcaps"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
 )
 
 // Asks go to the supervisor first (docs/assistant/unified-entry.md "Asks go to the supervisor first"). A supervised
@@ -149,9 +150,9 @@ func (s *Service) screenDecisionClassFor(ctx context.Context, sess proto.Session
 }
 
 // dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
-func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (Todo, bool) {
+func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (todobook.Todo, bool) {
 	if ix.MachineID == "" || ix.SessionID == "" {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
 	cwd := strings.TrimSpace(ix.Cwd)
 	if cwd == "" {
@@ -160,13 +161,13 @@ func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Inter
 		}
 	}
 	if cwd == "" {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
 	return s.dedicatedTaskWorkspaceTodo(ctx, ix.MachineID, cwd)
 }
 
 // cardTask uses the worker's recorded task for a native child. The existing dedicated-workspace fallback still
-func (s *Service) cardTask(ctx context.Context, ix proto.Interaction) (Todo, bool) {
+func (s *Service) cardTask(ctx context.Context, ix proto.Interaction) (todobook.Todo, bool) {
 	machine := s.canonical(ix.MachineID)
 	if t, ok := s.taskOf(ctx, machine, ix.SessionID); ok {
 		return t, true
@@ -344,7 +345,7 @@ func ladderRoutable(ix proto.Interaction) bool {
 }
 
 // sideAskSupervisor reports whether lead is a side conversation that can supervise non-screen interaction cards
-func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, lead string) bool {
+func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t todobook.Todo, lead string) bool {
 	machine := s.directionMachine(ctx, cfg, lead)
 	if machine == "" || !s.sideSupervisor(ctx, lead) || isFormerMain(cfg, lead) {
 		return false
@@ -450,9 +451,10 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	if !routable(ix) {
 		s.rememberDelegated(ix) // a restart keeps the statement as the supervisor's, so its repeat still goes to the owner
 	}
-	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed && !v.JustNoticed() {
 		s.noteCardBurstCoalesced(ix, v, "supervisor_route")
 	} else {
+		s.NoteCardBurstTripped(ix, v) // no-op unless the threshold verdict just tripped
 		s.signalAsk(todo, ladder[0], ix, 0)
 	}
 	return true
@@ -652,7 +654,7 @@ func (s *Service) tellRungAsks(list []proto.Interaction, explicit bool, maybeTol
 }
 
 // waitingCards are the pending cards of task t's agents the user has not been told of: held by a supervisor, or put
-func (s *Service) waitingCards(t Todo, terminalOnly bool) []string {
+func (s *Service) waitingCards(t todobook.Todo, terminalOnly bool) []string {
 	agents := map[[2]string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil {
@@ -681,7 +683,7 @@ type askEscalateArgs struct {
 	TodoID, InteractionID     string
 	Reason, Recommend         string
 	PriorDecision, NewContext string
-	Links                     []visualLink
+	Links                     []todobook.VisualLink
 	WhyOwner                  string
 	P0                        bool
 }
@@ -689,16 +691,16 @@ type askEscalateArgs struct {
 // parseAskEscalateArgs checks exactly one of todo_id and interaction_id, a known why_owner and a reason; the judgment evaluation reads calls with it too.
 func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
 	var a struct {
-		Link          string       `json:"link"`
-		Links         []visualLink `json:"links"`
-		TodoID        string       `json:"todo_id"`
-		InteractionID string       `json:"interaction_id"`
-		Reason        string       `json:"reason"`
-		Recommend     string       `json:"recommend"`
-		PriorDecision string       `json:"prior_decision"`
-		NewContext    string       `json:"new_context"`
-		WhyOwner      string       `json:"why_owner"`
-		P0            bool         `json:"p0"`
+		Link          string                `json:"link"`
+		Links         []todobook.VisualLink `json:"links"`
+		TodoID        string                `json:"todo_id"`
+		InteractionID string                `json:"interaction_id"`
+		Reason        string                `json:"reason"`
+		Recommend     string                `json:"recommend"`
+		PriorDecision string                `json:"prior_decision"`
+		NewContext    string                `json:"new_context"`
+		WhyOwner      string                `json:"why_owner"`
+		P0            bool                  `json:"p0"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return askEscalateArgs{}, fmt.Errorf("arguments: %w", err)
@@ -742,7 +744,7 @@ func (s *Service) toolAskEscalate(ctx context.Context, self string, args json.Ra
 	if s.ensureTodosLoaded(ctx) != nil {
 		return "", errTodosUnavailable
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok || t.DoneAt != nil || t.Supervision == nil {
 		return "", fmt.Errorf("no open supervised task %s", p.RawTodoID)
 	}

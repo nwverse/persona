@@ -143,7 +143,7 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 			folder, ok := folders[session]
 			return proto.Session{SessionID: session, Cwd: folder}, ok, true
 		}})
-	h = extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{}, Devices: d})
+	h = extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{}, Devices: d, BlocksAgentFolder: d.BlocksAgentFolder})
 	var machines []json.RawMessage
 	for id := range nodes {
 		raw, _ := json.Marshal(devices.MachineConfig{ID: id, Name: id, Kind: "local"})

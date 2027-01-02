@@ -74,7 +74,7 @@ func (s *Service) confirmationLines(l i18n.Lang, c briefConfirmations) []string 
 	var out []string
 	for _, row := range c.Sources {
 		source := row.SessionTitle
-		if t, ok := s.todoNow(row.TodoID); ok && t.Title != "" {
+		if t, ok := s.book().Now(row.TodoID); ok && t.Title != "" {
 			source = t.Title
 		}
 		if source == "" {

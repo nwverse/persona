@@ -439,7 +439,7 @@
   "done_close": "Stop completed Agents after",
   "done_close_hint": "A done Agent with no running work stops; its transcript stays and can be resumed. Waiting on you or running work still protects it. 0 turns it off.",
   "done_close_unit": "minutes",
-  "advanced_automation": "Advanced automation",
+  "advanced_automation": "Supervision & Orchestration",
   "advanced_automation_customized": "Customized",
   "cache_keepalive": "Keep idle chats ready",
   "cache_keepalive_current": "{state} · every {minutes} min · at most {max} refreshes",

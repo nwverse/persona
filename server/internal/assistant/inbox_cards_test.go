@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -170,7 +171,7 @@ func TestMessageCardsFromSourceReplyAreFiled(t *testing.T) {
 		t.Fatal("source reply did not file the item")
 	}
 	code, out := inboxCall(t, h.routes(), "GET", "/api/v1/inbox/example:1", "")
-	if code != http.StatusOK || out["done_by"] != "source_replied" || out["now"] != NowDoneReplied {
+	if code != http.StatusOK || out["done_by"] != "source_replied" || out["now"] != record.NowDoneReplied {
 		t.Fatalf("inbox detail: %d %v", code, out)
 	}
 	for _, card := range cards(t, h, time.Time{}) {
@@ -189,7 +190,7 @@ func TestMessageCardsKeepDoneStateAfterInboxEviction(t *testing.T) {
 	s, _ := newTaskServiceOn(t, database)
 	h := &inboxHub{Service: s}
 	at := time.Now().UTC().Add(-ledger.ForgetAfter - time.Hour)
-	for id, event := range map[string]string{"example:source-reply": record.ChainSelfReplied, "example:send": ChainSent} {
+	for id, event := range map[string]string{"example:source-reply": record.ChainSelfReplied, "example:send": record.ChainSent} {
 		it := record.InboxItem{ID: id, Source: "example", UpdatedAt: at, Chain: []record.InboxChainEntry{{Kind: event, At: at}}}
 		it.Done(at, "replied")
 		raw, err := json.Marshal(it)
@@ -357,8 +358,8 @@ func TestMessageCardOfAnItemFiledWhileAnotherReplyIsOutSendsNothing(t *testing.T
 		if len(list) != 1 {
 			t.Fatalf("filed by %s: feed = %+v", by, list)
 		}
-		r, _ := h.Service.inbox.replies.LoadOrStore(it.ID, &inboxReply{})
-		other := r.(*inboxReply)
+		r, _ := h.Service.inbox.leases.LoadOrStore(it.ID, inboxsend.NewLease(nil))
+		other := r
 		reached := make(chan struct{})
 		other.SetBeforeLock(sync.OnceFunc(func() { close(reached) }))
 		other.Lock() // the other reply is out

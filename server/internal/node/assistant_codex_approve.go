@@ -6,6 +6,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/nodeclient"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -17,12 +20,7 @@ import (
 func (n *Node) detachAssistantForRestart(p *nodeassistant.Process, tasksRevision *uint64, recovering bool) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.processes.DetachForRestart(p, tasksRevision, recovering) {
-		return false
-	}
-	p.KeepLaunch(n.commands.Policy())
-	n.seat().Forget(p, true) // replacement: retire session only, keep the chain for the successor rebind (#33387 P1)
-	return true
+	return n.seat().DetachForReplacement(p, tasksRevision, recovering, n.commands.Policy())
 }
 
 func (n *Node) codexDecider(c *nodeassistant.CodexConn) nodeassistant.CodexDecider {
@@ -44,7 +42,7 @@ func codexInteractionID(session, method, item, approval, server string) string {
 func (n *Node) assistantTitle(id, cwd string) string {
 	if p := n.TranscriptPath(id); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			if t := n.meta(p, st).title; t != "" {
+			if t := n.metadata().Read(p, st).Tail().Title; t != "" {
 				return t
 			}
 		}
@@ -91,4 +89,8 @@ func (g codexApprovals) MemoryRefusal(id, origin string, paths []string, grantRo
 }
 func (g codexApprovals) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	return g.n.askCodexOwner(ctx, g.c, ix)
+}
+
+func (n *Node) codexBoundaryCommand(key string) string {
+	return codexhooks.CommandLineFor(n.dir, n.bin, nodeclient.CodexBoundaryCommand) + " " + key
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -66,9 +67,9 @@ func (s *Service) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.Ca
 	}
 	if p.VerifiedOwnerButton {
 		ctx = botcard.WithVerifiedOwnerProof(ctx)
-	}
-	if p.VerifiedOwnerButton && a.Str("a") == "accept" && a.Context.MessageID != "" && a.Str("asked_at") == "" {
-		ctx = withOwnerFindingDrop(ctx)
+		if a.Str("a") == "accept" && a.Context.MessageID != "" && a.Str("asked_at") == "" {
+			ctx = context.WithValue(ctx, ownerDecisionCardKey{}, true)
+		}
 	}
 	resp := s.larkModule().Action(ctx, &a, p.Action)
 	if resp != nil && resp.Card != nil {
@@ -225,7 +226,12 @@ func (h larkHost) Hello(ctx context.Context) Hello { return h.s.hello(ctx) }
 func (h larkHost) NoReplyCommand(text string) bool { return noReplyCommand(text) }
 
 func (h larkHost) ReminderTodo(ctx context.Context, todoID string) *prompts.BotTodo {
-	todo, ok, err := h.s.todo(ctx, todoID)
+	todo, ok, err := func() (todobook.Todo, bool, error) {
+		if err := h.s.ensureTodosLoaded(ctx); err != nil {
+			return todobook.Todo{}, false, err
+		}
+		return h.s.book().Detail(ctx, todoID)
+	}()
 	if err != nil {
 		h.s.logf("bots: reminder reply: todo %s: %v", todoID, err)
 		return nil
@@ -349,9 +355,6 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	}
 	currentCard := hasAsk && (card == "" || card == ask.MessageID || slices.Contains(ask.Messages, card))
 	answerCtx := decisionformat.WithConfirmInAppOnly(withOwnerDecisionAnswer(ctx))
-	if ownerFindingDropRequested(ctx) && card != "" && at == "" {
-		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
-	}
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
 		if currentCard {
 			result.taken, err = s.ownerCannotAnswer(ctx, id, cardRound, resp)
@@ -377,7 +380,7 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before pressing again
 		return "error", note
 	}
-	if errors.Is(err, errFindingDropOwnerRequired) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
+	if errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 		return "error", i18n.Localize(err, l)
 	}
 	if errors.Is(err, acceptance.ErrRoundOver) {
@@ -466,7 +469,7 @@ func (h larkHost) ApprovalNudgeDeadline(ix proto.Interaction) (time.Time, bool) 
 func (h larkHost) EnsureTodosLoaded(ctx context.Context) error { return h.s.ensureTodosLoaded(ctx) }
 
 func (h larkHost) TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo, bool) {
-	t, ok := h.s.todos.todoInThread(TodoThread{Channel: channel.Feishu, ChatID: chatID, ThreadID: threadID})
+	t, ok := h.s.book().TodoInThread(db.TodoThread{Channel: channel.Feishu, ChatID: chatID, ThreadID: threadID})
 	if !ok {
 		return assistantwire.ChatTodo{}, false
 	}
@@ -480,9 +483,9 @@ func (h larkHost) TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo,
 
 // ThreadNoReply records the owner's choice to stop reporting back, then replies in the to-do's topic.
 func (h larkHost) ThreadNoReply(ctx context.Context, messageID, todoID string, to assistantwire.ChannelTarget) {
-	t, ok := h.s.todoNow(todoID)
+	t, ok := h.s.book().Now(todoID)
 	if !ok {
-		t = Todo{ID: todoID}
+		t = todobook.Todo{ID: todoID}
 	}
 	h.s.stopReportOf(ctx, messageID, t, to, "thread_question", db.DecisionThread)
 }
@@ -510,13 +513,13 @@ func (h larkHost) TopicDecision(ctx context.Context, todoID, question, text, mes
 }
 
 func (h larkHost) TopicWake(ctx context.Context, todoID, label, text, key string) {
-	if t, ok := h.s.todoNow(todoID); ok && needsUserWakeEligible(t) {
+	if t, ok := h.s.book().Now(todoID); ok && needsUserWakeEligible(t) {
 		h.s.emitNeedsUserExternalInfo(ctx, t, label, text, key)
 	}
 }
 
 func (h larkHost) AskTodoTopicAnswer(ctx context.Context, todoID, text string) (string, bool) {
-	t, ok := h.s.todoNow(todoID)
+	t, ok := h.s.book().Now(todoID)
 	if !ok {
 		return "", false
 	}
@@ -556,8 +559,8 @@ func (h larkHost) OpenTodo(ctx context.Context, o assistantwire.ChatOpenTodo) (s
 		return "", err
 	}
 	if o.Topic {
-		var th TodoThread
-		if th, err = cleanThread(TodoThread{Channel: channel.Feishu, ChatID: o.ChatID, ThreadID: o.ThreadID, Title: o.Title}); err == nil {
+		var th db.TodoThread
+		if th, err = cleanThread(db.TodoThread{Channel: channel.Feishu, ChatID: o.ChatID, ThreadID: o.ThreadID, Title: o.Title}); err == nil {
 			_, err = s.bindThread(ctx, todo.ID, th, nil)
 		}
 	}

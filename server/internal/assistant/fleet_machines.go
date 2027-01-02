@@ -4,9 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -87,21 +88,21 @@ func (s *Service) readiness() *readiness.Component {
 		return c
 	}
 	s.readinessComponent.CompareAndSwap(nil, assembly.NewReadiness(s, s, assembly.ReadinessPorts{
-		HistoryTimeout:  func() time.Duration { return historyTimeout },
-		LatestTurnError: func(sess proto.Session) (string, string) { return models.LatestTurnError(sess) },
 		MainChat: func(ctx context.Context) (string, string, bool) {
 			v := s.settings(ctx)
 			return v.MachineID, v.Main, len(v.Former) > 0
 		},
-		MainLauncherNow:         s.mainLauncherNow,
 		MainSession:             s.readinessMain,
-		Models:                  s.models,
-		NodeAnnounced:           s.nodeAnnounced,
 		PendingAssistantMachine: s.pendingAssistantMachine,
 		SendModel:               s.sendModel,
-		SessionTurnErrorCode:    func(sess proto.Session) string { return models.SessionTurnErrorCode(sess) },
-		TurnErrorCode:           func(text string) string { return models.TurnErrorCode(text) },
-	}))
+	}, readiness.WithCollaborators(
+		s.models,
+		func() time.Duration { return historyTimeout },
+		func() readiness.NodeAnnouncer {
+			n, _ := s.logicalHistory().PhysicalDevices().(readiness.NodeAnnouncer)
+			return n
+		},
+	)))
 	return s.readinessComponent.Load()
 }
 

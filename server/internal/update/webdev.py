@@ -21,6 +21,7 @@ from pathlib import Path, PurePosixPath
 import queue
 import re
 import ntpath
+import select
 import shutil
 import shlex
 import signal
@@ -71,7 +72,7 @@ PROTOCOL_CONST_LINE = re.compile(
     r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(" + PROTOCOL_INT_LITERAL + r")"
     r"\s*(?://[^\n]*|/\*.*?\*/)?\s*$"
 )
-BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "integrations", "scripts",
+BUILD_PATHS = ("web", "browser-extension", "server", "sdk/go", "extensions/imessage", "integrations", "scripts",
                "schema/extension", "schema/configuration", "spec/fixtures")
 PROGRESS_INTERVAL = 0.75
 # Web development builds overlap at most two Go targets. The Node heap cap keeps
@@ -104,6 +105,32 @@ ZSTD = ("zstd", "-q", "-1", "-T6", "-c")
 DUMP_ZSTD = "--compress=zstd:1"
 # Stream mode copies its pending buffer on each tar header and file chunk.
 TAR_BUFFER = 128 * 1024
+COPY_WORKERS = 8
+# A file changed this recently could change again within the same timestamp tick.
+SETTLED_NS = 2_000_000_000
+FICLONE = 0x40049409  # Linux ioctl: share the blocks of two files until either one is written.
+# A dump queued behind a session that waits for an exclusive lock can never start:
+# that session waits for the pinned transaction, which waits for the dump.
+DUMP_LOCK_TIMEOUT_MS = 10_000
+PIN_TIMEOUT = 30
+# One transaction holds both the exported point and the table locks. Without the
+# locks, a TRUNCATE or ALTER TABLE could run before pg_dump takes its own.
+PIN_DATABASE = f"""BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+DO $pin$
+DECLARE target text;
+BEGIN
+  PERFORM set_config(name, '0', true) FROM pg_settings
+    WHERE name IN ('idle_in_transaction_session_timeout', 'statement_timeout', 'transaction_timeout');
+  PERFORM set_config('lock_timeout', '{DUMP_LOCK_TIMEOUT_MS}', true);
+  FOR target IN SELECT format('%I.%I', n.nspname, c.relname) FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p') AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' ORDER BY 1
+  LOOP
+    EXECUTE 'LOCK TABLE ' || target || ' IN ACCESS SHARE MODE';
+  END LOOP;
+END $pin$;
+SELECT pg_catalog.pg_export_snapshot();
+"""
 SNAPSHOT_FILE_SPEC = RuntimePathSpec("stage1-snapshot.json.gz", "excluded", False, False, "snapshot_file",
                                      "The compressed snapshot is omitted while rollback files are kept.")
 PREVIOUS_WEB = "web.prev/"
@@ -305,8 +332,8 @@ class Progress:
         self.phase = phase
         self.steps = {
             "building": ("fetch", "npm_install", "web_build", "runtime_packages", "go_build", "manifest"),
-            "backing_up": ("preflight", "quiesce", "database_dump", "archive_files",
-                           "resume_writers", "archive_programs", "verify_snapshot"),
+            "backing_up": ("preflight", "archive_files", "quiesce", "resume_writers",
+                           "database_dump", "archive_programs", "verify_snapshot"),
             "applying_backup": ("verify_snapshot", "prepare_artifacts"),
         }[phase]
         self.send = send
@@ -898,6 +925,12 @@ class BackupValidationError(ValueError):
         self.reason = reason
 
 
+class BackupSpaceError(BackupValidationError):
+    def __init__(self, need, free):
+        super().__init__("space", f"the backup folder needs {need} bytes free and has {free}")
+        self.need, self.free = need, free
+
+
 def backup_failure_reason(exc):
     if isinstance(exc, BackupValidationError):
         return exc.reason
@@ -1353,25 +1386,10 @@ def history_members(archive, roots):
 def zstd_pipe(argv, stdin):
     # The main thread owns the child, even when a worker is blocked feeding
     # its pipe. Kill it before joining workers on cancellation or a failed dump.
-    process = None
-    with contextlib.ExitStack() as stack:
-        try:
-            with defer_cancellation() as pending:
-                try:
-                    process = stack.enter_context(subprocess.Popen(
-                        argv, stdin=stdin, stdout=subprocess.PIPE, start_new_session=True))
-                except FileNotFoundError as exc:
-                    raise MissingProgram("zstd") from exc
-            if pending:
-                signal.raise_signal(pending[0])
-            yield process
-            if process.wait():
-                raise subprocess.CalledProcessError(process.returncode, argv)
-        except BaseException:
-            if process is not None and process.returncode is None:
-                with defer_cancellation(), contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            raise
+    with owned_process(argv, stdin=stdin, stdout=subprocess.PIPE) as process:
+        yield process
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, argv)
 
 
 @contextlib.contextmanager
@@ -1832,7 +1850,7 @@ def compression_options(env):
     return compression, history
 
 
-def dump_database(target, env, progress, before, compression, check_archive):
+def dump_database(target, env, point, progress, before, compression, check_archive):
     def report_size():
         check_archive()
         try:
@@ -1843,7 +1861,8 @@ def dump_database(target, env, progress, before, compression, check_archive):
 
     # pg_dump writes directly to disk. Sample the file while it runs without
     # reading its output or relying on a database size or compression estimate.
-    run(["pg_dump", "--format=custom", compression, "--no-owner", "--no-acl", "--file", str(target)],
+    run(["pg_dump", "--format=custom", compression, "--no-owner", "--no-acl", f"--snapshot={point}",
+         f"--lock-wait-timeout={DUMP_LOCK_TIMEOUT_MS}", "--file", str(target)],
         env=env, on_tick=report_size)
     size = target.stat().st_size
     progress.update(bytes_done=before + size)
@@ -1852,6 +1871,47 @@ def dump_database(target, env, progress, before, compression, check_archive):
             raise BackupValidationError("dump", "database dump is incomplete")
     run(["pg_restore", "--list", str(target)], output=True, on_tick=check_archive)
     return size
+
+
+@contextlib.contextmanager
+def owned_process(argv, **kwargs):
+    # Like run(), a cancellation during Popen must still reach this cleanup.
+    process = None
+    with contextlib.ExitStack() as stack:
+        try:
+            with defer_cancellation() as pending:
+                try:
+                    process = stack.enter_context(subprocess.Popen(argv, start_new_session=True, **kwargs))
+                except FileNotFoundError as exc:
+                    raise MissingProgram(argv[0]) from exc
+            if pending:
+                signal.raise_signal(pending[0])
+            yield process
+        except BaseException:
+            if process is not None and process.returncode is None:
+                with defer_cancellation(), contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
+@contextlib.contextmanager
+def pinned_database(env):
+    # Writers can resume once this yields: every dumped table is locked against
+    # TRUNCATE and ALTER, and pg_dump reads the exported point. A lost session
+    # makes pg_dump refuse the point instead of reading a later one.
+    argv = ["psql", "--no-psqlrc", "--quiet", "--no-align", "--tuples-only", "--no-password", "--set=ON_ERROR_STOP=1"]
+    with owned_process(argv, env=env, bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as session:
+        with contextlib.suppress(BrokenPipeError):  # Its exit status says why it could not connect.
+            session.stdin.write(PIN_DATABASE.encode())
+        ready, _, _ = select.select([session.stdout], [], [], PIN_TIMEOUT)
+        if not ready:
+            raise subprocess.TimeoutExpired(argv[0], PIN_TIMEOUT)
+        point = session.stdout.readline().decode().strip()
+        if not point:
+            raise subprocess.CalledProcessError(session.wait(timeout=PIN_TIMEOUT), argv[0])
+        yield point
+        session.stdin.close()  # psql ends its transaction at the end of input.
+        session.wait(timeout=PIN_TIMEOUT)
 
 
 def exclusion_patterns(scope):
@@ -1888,8 +1948,12 @@ def declared_runtime_paths(runtime):
             for path in match_runtime_paths(runtime, spec.path.removesuffix("/"))}
 
 
-def history_entries(scope, excluded, declared):
+def history_entries(scope, excluded, *, live=False):
+    # While writers run, an entry can disappear between its listing and its
+    # stat. The pass during the pause decides what the snapshot contains.
+    vanished = (FileNotFoundError, NotADirectoryError) if live else ()
     runtime = scope.runtime
+    declared = declared_runtime_paths(runtime) if runtime is not None else {}
     selected = dict(declared)
     if runtime is not None:
         requested = (*scope.configured_roots, scope.web_target)
@@ -1919,7 +1983,10 @@ def history_entries(scope, excluded, declared):
             if (len(path.parts) > depth and path.parents[depth - 1] in scope.knowledge_roots and
                     matches_any(path.parts[-depth:], rules)):
                 return
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except vanished:
+            return
         if path.name == SNAPSHOT_FILE_SPEC.path and not stat.S_ISDIR(info.st_mode):
             return
         if path in ancestors and not stat.S_ISDIR(info.st_mode):
@@ -1928,8 +1995,11 @@ def history_entries(scope, excluded, declared):
             return
         yield path, name, info
         if stat.S_ISDIR(info.st_mode):
-            children = path.iterdir() if recursive else ancestors.get(path, ())
-            for child in sorted(children):
+            try:
+                children = sorted(path.iterdir() if recursive else ancestors.get(path, ()))
+            except vanished:
+                return
+            for child in children:
                 child_parts = None if runtime_parts is None else (*runtime_parts, child.name)
                 yield from walk(child, name + "/" + child.name, recursive, child_parts)
 
@@ -2309,86 +2379,220 @@ def write_history_symlinks(archive, links, by_name):
         archive.addfile(info)
 
 
-def archive_history(scope, excluded, stream, progress, stop):
-    # The metadata-only pass skips the same subtrees as the archive pass.
+def history_link(scope, path, name):
+    # Resolve the link while writers are paused, so its text and target agree.
+    info = tarfile.TarInfo(name)
+    info.type, info.linkname = tarfile.SYMTYPE, os.readlink(path)
+    status = path.lstat()
+    info.mode, info.mtime = status.st_mode, status.st_mtime
+    root = name.split("/")[0]
+    prefix = str(scope.roots[int(root.removeprefix("root-"))]).rstrip("/") + "/"
+    if info.linkname.startswith("/"):
+        # The root prefix comes from the resolved runtime (inventory() resolves
+        # the request runtime), while an absolute link's text may still spell an
+        # unresolved prefix whose parent path is a symlink (macOS /var -> /private/var,
+        # or a TMPDIR reached through a link). Resolve the target before the
+        # containment check so a link that stays inside the root after normalization
+        # is accepted through such a prefix. The archive keeps its canonical-spelling
+        # invariant: a traversal cancelled by ".." in the link text is rejected even
+        # when normalization would land inside the root (see symlink_target).
+        if ".." in PurePosixPath(info.linkname).parts:
+            raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target uses a non-canonical '..' spelling")
+        root_path = Path(prefix.rstrip("/"))
+        try:
+            target_path = Path(info.linkname).resolve(strict=False)
+            target_relative = target_path.relative_to(root_path)
+        except (ValueError, OSError, RuntimeError):
+            raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target is outside its history root")
+        relative = archive_path(target_relative.as_posix(), name)
+        info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
+    if scope.web_target is not None and path == scope.runtime / "web":
+        # The active bundle can be reached through a release alias
+        # in web.prev. Save the direct link to the selected subtree.
+        previous = (scope.runtime / PREVIOUS_WEB).relative_to(prefix)
+        if PurePosixPath(symlink_target(info)).is_relative_to(f"{root}/{previous}"):
+            if path.resolve() != scope.web_target:
+                raise BackupValidationError("archive_link", f"{name!r}: Web override changed during backup")
+            relative = scope.web_target.relative_to(prefix)
+            info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
+    return info
+
+
+def file_state(info):
+    # The change time catches a rewrite that restores the size and modification time.
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class FrozenHistory(NamedTuple):
+    entries: list  # (archive name, status) of each directory and regular file
+    links: dict    # archive name -> symbolic link member
+
+
+class StagedHistory:
+    """Private copies of the selected regular files, keyed by inode.
+
+    copy_ahead runs while writers work. freeze runs during their pause and copies
+    only what changed since, so the copies and the returned list share one point.
+    """
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.copies = {}  # (device, inode) -> (file_state, copy)
+        self.created = 0
+        self.clone = sys.platform == "linux"
+        self.stop = threading.Event()
+        folder.mkdir(mode=0o700)
+
+    def copy(self, path, target, live):
+        # Returns the status the copy was read in, or None when there is no copy.
+        started = time.time_ns()
+        try:
+            source = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO):
+                return None  # Gone, or no longer a regular file.
+            raise
+        with open(source, "rb", buffering=0) as src, target.open("xb", buffering=0) as dst:
+            before = os.fstat(source)
+            if not stat.S_ISREG(before.st_mode):
+                return None
+            if not self.cloned(dst, source):
+                while chunk := src.read(1024 * 1024):
+                    if self.stop.is_set():
+                        raise Cancelled()
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[dst.write(view):]
+            after = os.fstat(source)
+            size = os.fstat(dst.fileno()).st_size
+        if live and (file_state(before) != file_state(after) or after.st_ctime_ns > started - SETTLED_NS):
+            target.unlink()
+            return None  # Still being written. The pause copies it.
+        self.copies[after.st_dev, after.st_ino] = (size, *file_state(after)[1:]), target
+        return after
+
+    def cloned(self, dst, source):
+        if not self.clone:
+            return False
+        try:
+            fcntl.ioctl(dst, FICLONE, source)
+            return True
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                raise
+            # A root on another volume can still need a copy, so only an
+            # unsupported file system settles the question for every file.
+            self.clone = exc.errno in (errno.EXDEV, errno.EINVAL)
+            return False
+
+    def refresh(self, entries, live, progress=None, reserve=None):
+        # Returns what each copied inode turned out to be, by its listed inode.
+        # Free the copies of deleted and replaced files before copying new ones,
+        # so that the two never have to fit together.
+        # A new folder can reuse the inode of a deleted file.
+        listed = {(info.st_dev, info.st_ino) for _, _, info in entries if stat.S_ISREG(info.st_mode)}
+        for key in self.copies.keys() - listed:
+            self.copies.pop(key)[1].unlink()
+        changed = {}
+        for path, _, info in entries:
+            key = info.st_dev, info.st_ino
+            if stat.S_ISREG(info.st_mode) and key not in changed:
+                copied = self.copies.get(key)
+                if copied is None or copied[0] != file_state(info):
+                    if copied is not None:
+                        del self.copies[key]
+                        copied[1].unlink()
+                    changed[key] = path, info.st_size
+        if reserve is not None:
+            # Packing removes each copy, so the copies and the archive that
+            # replaces them need no more than the original size together.
+            need, free = sum(size for _, size in changed.values()) + reserve, shutil.disk_usage(self.folder).free
+            if need > free:
+                raise BackupSpaceError(need, free)
+        if progress is not None:
+            progress.update(force=True, bytes_done=0, bytes_total=sum(size for _, size in changed.values()),
+                            item_done=0, item_total=len(changed))
+        # On Linux a thread has its own priority, and its disk priority follows.
+        # Elsewhere this would also slow the pause, so keep the normal one.
+        slow = live and sys.platform == "linux"
+        workers = ThreadPoolExecutor(COPY_WORKERS, initializer=lower_priority if slow else None)
+        try:
+            jobs = []
+            for path, _ in changed.values():
+                if self.created % 1024 == 0:
+                    (self.folder / str(self.created // 1024)).mkdir(mode=0o700)
+                target = self.folder / str(self.created // 1024) / str(self.created)
+                self.created += 1
+                jobs.append(workers.submit(self.copy, path, target, live))
+            results = {}
+            for done, (job, (key, (_, size))) in enumerate(zip(jobs, changed.items()), 1):
+                results[key] = job.result()
+                if progress is not None:
+                    progress.update(item_done=done, bytes_done=progress.fields["bytes_done"] + size)
+        except BaseException:
+            self.stop.set()
+            raise
+        finally:
+            workers.shutdown(cancel_futures=True)
+        return results
+
+    def copy_ahead(self, scope, excluded, reserve, progress):
+        self.refresh(list(history_entries(scope, excluded, live=True)), True, progress, reserve)
+        # Most files written during the long first pass have settled by now.
+        # Check the space again, since others were added or grew meanwhile.
+        self.refresh(list(history_entries(scope, excluded, live=True)), True, reserve=reserve)
+        progress.emit(force=True)
+
+    def freeze(self, scope, excluded):
+        entries = list(history_entries(scope, excluded))
+        copied = self.refresh(entries, False)
+        frozen, links = [], {}
+        for path, name, info in entries:
+            if stat.S_ISREG(info.st_mode):
+                # A file replaced since it was listed is saved as it was copied.
+                info = copied.get((info.st_dev, info.st_ino), info)
+                if info is not None:
+                    frozen.append((name, info))
+            elif stat.S_ISDIR(info.st_mode):
+                frozen.append((name, info))
+            elif stat.S_ISLNK(info.st_mode):
+                links[name] = history_link(scope, path, name)
+        return FrozenHistory(frozen, links)  # Sockets, pipes and devices are not history.
+
+
+def archive_history(history, staged, stream, progress, stop):
     # Counters track regular files and uncompressed bytes entering the archive.
-    declared = declared_runtime_paths(scope.runtime) if scope.runtime is not None else {}
-    size = count = 0
-    linked_inodes = set()
-    for _, _, info in history_entries(scope, excluded, declared):
-        if stop.is_set():
-            raise Cancelled()
-        if stat.S_ISREG(info.st_mode):
-            if info.st_nlink > 1:
-                inode = (info.st_dev, info.st_ino)
-                if inode in linked_inodes:
-                    continue
-                linked_inodes.add(inode)
-            size += info.st_size
-            count += 1
-    progress.update(force=True, bytes_done=0, bytes_total=size, item_done=0, item_total=count)
-    written = 0
-    by_name = {}
-    links = {}
-    root_paths = {f"root-{i}": str(root).rstrip("/") + "/" for i, root in enumerate(scope.roots)}
+    files = {(info.st_dev, info.st_ino) for _, info in history.entries if stat.S_ISREG(info.st_mode)}
+    progress.update(force=True, bytes_done=0, bytes_total=sum(staged.copies[key][0][0] for key in files),
+                    item_done=0, item_total=len(files))
+    by_name, first_names = {}, {}
     with tarfile.open(fileobj=stream, mode="w|", bufsize=TAR_BUFFER, dereference=False,
                       copybufsize=TAR_BUFFER) as archive:
-        for path, name, _ in history_entries(scope, excluded, declared):
+        for name, status in history.entries:
             if stop.is_set():
                 raise Cancelled()
-            info = archive.gettarinfo(str(path), name)
-            if info is None:
-                continue
-            archive_path(info.name)
-            info.uid = info.gid = 0
-            info.uname = info.gname = ""
-            if info.issym():
-                root = name.split("/")[0]
-                prefix = root_paths[root]
-                if info.linkname.startswith("/"):
-                    # The root prefix comes from the resolved runtime (inventory() resolves
-                    # the request runtime), while an absolute link's text may still spell an
-                    # unresolved prefix whose parent path is a symlink (macOS /var -> /private/var,
-                    # or a TMPDIR reached through a link). Resolve the target before the
-                    # containment check so a link that stays inside the root after normalization
-                    # is accepted through such a prefix. The archive keeps its canonical-spelling
-                    # invariant: a traversal cancelled by ".." in the link text is rejected even
-                    # when normalization would land inside the root (see symlink_target).
-                    if ".." in PurePosixPath(info.linkname).parts:
-                        raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target uses a non-canonical '..' spelling")
-                    root_path = Path(prefix.rstrip("/"))
-                    try:
-                        target_path = Path(info.linkname).resolve(strict=False)
-                        target_relative = target_path.relative_to(root_path)
-                    except (ValueError, OSError, RuntimeError):
-                        raise BackupValidationError("archive_link", f"{name!r}: absolute symlink target is outside its history root")
-                    relative = archive_path(target_relative.as_posix(), name)
-                    info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
-                if scope.web_target is not None and path == scope.runtime / "web":
-                    # The active bundle can be reached through a release alias
-                    # in web.prev. Save the direct link to the selected subtree.
-                    previous = (scope.runtime / PREVIOUS_WEB).relative_to(prefix)
-                    if PurePosixPath(symlink_target(info)).is_relative_to(f"{root}/{previous}"):
-                        if path.resolve() != scope.web_target:
-                            raise BackupValidationError("archive_link", f"{name!r}: Web override changed during backup")
-                        relative = scope.web_target.relative_to(prefix)
-                        info.linkname = posixpath.relpath(f"{root}/{relative}", posixpath.dirname(name))
-                links[name] = info
-                continue
-            if info.islnk():
-                validate_hardlink(info, by_name)
-            elif not (info.isfile() or info.isdir()):
-                continue
-            if info.isfile():
-                with path.open("rb") as source:
-                    archive.addfile(info, HistoryReader(source, progress, stop))
-                written += 1
-                progress.update(item_done=written)
-            else:
+            archive_path(name)
+            info = tarfile.TarInfo(name)
+            info.mode, info.mtime = status.st_mode, status.st_mtime
+            key = status.st_dev, status.st_ino
+            if stat.S_ISDIR(status.st_mode):
+                info.type = tarfile.DIRTYPE
                 archive.addfile(info)
+            elif key in first_names:
+                info.type, info.linkname = tarfile.LNKTYPE, first_names[key]
+                validate_hardlink(info, by_name)
+                archive.addfile(info)
+            else:
+                state, copy = staged.copies[key]
+                info.size = state[0]
+                with copy.open("rb") as source:
+                    archive.addfile(info, HistoryReader(source, progress, stop))
+                copy.unlink()
+                first_names[key] = name
+                progress.update(item_done=len(first_names))
             by_name[name] = info
-        write_history_symlinks(archive, links, by_name)
-    if written == 0:
+        write_history_symlinks(archive, history.links, by_name)
+    if not first_names:
         raise ValueError("no history or configuration files found")
     progress.emit(force=True)
 
@@ -2430,6 +2634,8 @@ def backup_preflight(request):
             if stat.S_ISDIR(stale.lstat().st_mode):
                 shutil.rmtree(stale)
                 print("development backup: removed an incomplete snapshot from an earlier attempt", flush=True)
+        if not shutil.which("psql"):
+            raise MissingProgram("psql")  # Say so before a build, not inside the writer pause.
         yield scope, databases, database_envs, store, resolved_store, retain
 
 
@@ -2510,27 +2716,27 @@ def archive_programs(sources, temporary, manifest):
         manifest[field][name] = entry
 
 
-def capture(scope, excluded, temporary, database_envs, expected_dump_bytes, options, progress):
+def capture(history, staged, temporary, database_envs, points, expected_dump_bytes, options, progress):
+    # Writers are running again. Both jobs read only the point fixed in the pause.
     compression, name = options
     stop = threading.Event()
     show_files = threading.Event()
 
-    # Preserve the existing ordered progress contract. While dumps run the
-    # archive tracks its own counters, then reports its actual head start.
+    # The steps stay ordered: the databases first, then what is left of the archive.
     def report_files(event):
         if show_files.is_set() and progress.send is not None:
             progress.send(event)
 
     files = Progress("backing_up", report_files)
     files.started = progress.started
-    files.step("archive_files")
+    files.step("archive_programs")
     dump_total = {"bytes_total": expected_dump_bytes} if expected_dump_bytes else {}
     progress.step("database_dump", item_done=0, item_total=len(database_envs), bytes_done=0, **dump_total)
 
     def pack():
         with (compressor.stdin if compressor else gzip.GzipFile(fileobj=output, mode="wb",
                                                                compresslevel=zlib.Z_BEST_SPEED)) as stream:
-            archive_history(scope, excluded, stream, files, stop)
+            archive_history(history, staged, stream, files, stop)
 
     def drain():
         with compressor.stdout as stream:
@@ -2544,8 +2750,8 @@ def capture(scope, excluded, temporary, database_envs, expected_dump_bytes, opti
                 if job.done():
                     job.result()
         except Exception:
-            if not show_files.is_set():
-                progress.step("archive_files")
+            # Name the history files, not the step that was on display.
+            progress.step("archive_files")
             raise
 
     codec = zstd_pipe(ZSTD, subprocess.PIPE) if name == HISTORY_ZSTD else contextlib.nullcontext()
@@ -2556,16 +2762,17 @@ def capture(scope, excluded, temporary, database_envs, expected_dump_bytes, opti
             jobs = [workers.submit(drain)] if compressor else []
             jobs.append(workers.submit(pack))
             dumped = 0
-            for i, database_env in enumerate(database_envs):
+            for i, (database_env, (point, release)) in enumerate(zip(database_envs, points)):
                 check_archive()
                 print(f"development backup: database {i}", flush=True)
                 # Parsed libpq fields go in the environment, never argv or the receipt.
                 path = temporary / f"database-{i}.dump"
-                dumped += dump_database(path, database_env, progress, dumped, compression, check_archive)
+                dumped += dump_database(path, database_env, point, progress, dumped, compression, check_archive)
+                release()  # Do not hold up schema changes longer than this dump needs.
                 if i + 1 < len(database_envs):
                     progress.update(item_done=i + 1)
             progress.update(force=True, item_done=len(database_envs), bytes_done=dumped, bytes_total=dumped)
-            progress.step("archive_files")
+            progress.step("archive_programs")
             show_files.set()
             wait(jobs, return_when=FIRST_EXCEPTION)
             check_archive()
@@ -2573,6 +2780,14 @@ def capture(scope, excluded, temporary, database_envs, expected_dump_bytes, opti
         finally:
             stop.set()
     return name, output.hash.hexdigest()
+
+
+def ask_hub(request, message, refusal):
+    # A reliable request/acknowledgement pair. A hub that refuses closes its end.
+    if "writers_fd" in request:
+        os.write(request["writers_fd"], message)
+        if os.read(request["writers_ack_fd"], 1) != message:
+            raise ValueError(refusal)
 
 
 def snapshot(request, progress=None):
@@ -2601,36 +2816,39 @@ def snapshot(request, progress=None):
         with tempfile.TemporaryDirectory(prefix=".incomplete-", dir=store) as staging, contextlib.ExitStack() as handles:
             temporary = Path(staging) / ident
             temporary.mkdir(mode=0o700)
+            excluded = {store, resolved_store}
+            progress.step("archive_files")
+            staged = StagedHistory(Path(staging) / "files")
+            with timed("copy before pause"):
+                staged.copy_ahead(scope, excluded, expected_dump_bytes or 0, progress)
             progress.step("quiesce")
             if not builtin:
                 write_json(coordination, {"owner": OWNER, "snapshot": ident, "phase": "quiescing"})
                 sync_dir(store)
             snapshot_error = None
             try:
-                if builtin:
-                    print("development backup: writers paused by the hub", flush=True)
-                else:
-                    print("development backup: pausing writers", flush=True)
+                print("development backup: pausing writers", flush=True)
+                if not builtin:
                     run(backup["quiesce"], timeout=60)
-                    if "quiesced_fd" in request:
-                        os.write(request["quiesced_fd"], b"Q")
-                        if os.read(request["quiesced_ack_fd"], 1) != b"Q":
-                            raise ValueError("hub did not acknowledge external writer quiesce")
-                    # A writer could have changed a configured root since preflight.
-                    # Decide exclusions against the configuration we actually archive.
-                    paused_scope, paused_databases = inventory(request)
-                    if paused_scope.roots != scope.roots or list(paused_databases) != databases:
-                        raise ValueError("backup inventory changed while pausing writers")
-                    scope = paused_scope
-                    refuse_store_around_roots(scope, resolved_store)
+                # The Hub pauses its own writers here, or moves files that
+                # only it may move once the configured hook has paused them.
+                ask_hub(request, b"Q", "the hub did not pause writers")
+                # A writer could have changed a configured root since preflight.
+                # Decide exclusions against the configuration we actually archive.
+                paused_scope, paused_databases = inventory(request)
+                if paused_scope.roots != scope.roots or list(paused_databases) != databases:
+                    raise ValueError("backup inventory changed while pausing writers")
+                scope = paused_scope
+                refuse_store_around_roots(scope, resolved_store)
                 # Hooks must stop every DB/file writer in this snapshot's scope,
                 # including independent managers, before returning successfully.
-                name, checksum = capture(scope, {store, resolved_store}, temporary, database_envs,
-                                         expected_dump_bytes, options, progress)
-                manifest["files"][name] = checksum
-                # Effective environment overrides can differ from hub.json. Keep
-                # restore DSNs only in this private backup, never in its manifest/API.
-                write_json(temporary / "effective-databases.json", databases)
+                with timed("copy during pause"):
+                    history = staged.freeze(scope, excluded)
+                with timed("pin databases"):
+                    points = []
+                    for database_env in database_envs:
+                        pin = handles.enter_context(contextlib.ExitStack())
+                        points.append((pin.enter_context(pinned_database(database_env)), pin.close))
                 # Pin the selected version across atomic package replacements on resume.
                 sources = []
                 for field, name, path in recovery_program_paths(request):
@@ -2641,19 +2859,19 @@ def snapshot(request, progress=None):
                 print("development backup: snapshot failed: " + failure_detail(exc), file=sys.stderr, flush=True)
                 raise
             finally:
+                # Release writers first. Removing a large staging copy takes time.
+                if snapshot_error is None:
+                    progress.step("resume_writers")
                 if builtin:
-                    if snapshot_error is None:
-                        progress.step("resume_writers")
-                        if "capture_fd" in request:
-                            os.write(request["capture_fd"], b"R")
-                            if os.read(request["resumed_fd"], 1) != b"R":
-                                raise ValueError("hub did not acknowledge writer resume")
+                    try:
+                        ask_hub(request, b"R", "the hub did not acknowledge writer resume")
+                    except (OSError, ValueError):
+                        if snapshot_error is None:
+                            raise
                 else:
                     # Even partially failed quiesce hooks can have stopped a writer.
                     # A failed resume preserves its marker and blocks adoption/retry.
                     with defer_cancellation() as cancelled:
-                        if snapshot_error is None:
-                            progress.step("resume_writers")
                         print("development backup: resuming writers", flush=True)
                         try:
                             run(backup["resume"], timeout=60)
@@ -2669,6 +2887,13 @@ def snapshot(request, progress=None):
                     if cancelled and snapshot_error is None:
                         raise Cancelled()
             lower_priority()
+            # Effective environment overrides can differ from hub.json. Keep
+            # restore DSNs only in this private backup, never in its manifest/API.
+            write_json(temporary / "effective-databases.json", databases)
+            with timed("export and compress"):
+                name, checksum = capture(history, staged, temporary, database_envs, points,
+                                         expected_dump_bytes, options, progress)
+            manifest["files"][name] = checksum
             progress.step("archive_programs")
             archive_programs(sources, temporary, manifest)
             handles.close()
@@ -2742,6 +2967,8 @@ def main():
             failure = {"reason": backup_failure_reason(exc)}
             if isinstance(exc, subprocess.CalledProcessError):
                 failure["exit_code"] = exc.returncode
+            if isinstance(exc, BackupSpaceError):
+                failure.update(need_bytes=exc.need, free_bytes=exc.free)
             write_json(Path(request["result"]).with_name("failure.json"), failure)
         raise
     write_json(Path(request["result"]), result)

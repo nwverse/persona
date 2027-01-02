@@ -8,6 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/sdk/go/wire"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -23,14 +32,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit"
-	"net/http"
-	"net/http/httptest"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 func clearTestDevices(announced bool) *devsOver {
@@ -491,7 +492,7 @@ func TestDirectionClearPreservesSupervisionReport(t *testing.T) {
 	if len(calls) != 1 || !strings.Contains(string(calls[0]), `"session_id":"empty-chat"`) {
 		t.Fatalf("report was not delivered exactly once to the new segment: %s", calls)
 	}
-	stored, ok := s.todoNow(todo.ID)
+	stored, ok := s.book().Now(todo.ID)
 	if !ok || stored.DoneAt != nil || stored.Supervision == nil || stored.Supervision.Supervisor != "lead-chat" || stored.Origin != "lead-chat" {
 		t.Fatalf("report or clear changed task ownership: %+v", stored)
 	}
@@ -728,7 +729,7 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if out.Recovery != "" {
 		t.Fatalf("first context included compaction recovery: %+v", out)
 	}
-	if stored, found := s.todoNow(todo.ID); !found || stored.Origin != "lead-chat" {
+	if stored, found := s.book().Now(todo.ID); !found || stored.Origin != "lead-chat" {
 		t.Fatalf("clear moved direction work: %+v", stored)
 	}
 }

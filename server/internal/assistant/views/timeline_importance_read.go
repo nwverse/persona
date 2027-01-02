@@ -80,7 +80,7 @@ func (c *Component) readTimelineImportanceItems(ctx context.Context, machine, si
 			}
 		}
 	}
-	if st := c.host.TimelineHistory(ctx); st != nil {
+	if st := c.timelineHistory(ctx); st != nil {
 		if h, err := st.ConversationHistory(ctx, machine, sid); err == nil && h != nil && h.History != "" && h.TailSeq != nil && *h.TailSeq > 0 {
 			if wantHistory != "" && h.History != wantHistory {
 				return "", nil, false
@@ -115,7 +115,7 @@ func (c *Component) readLogicalTailItems(ctx context.Context, conv *db.LogicalCo
 	var before *int
 	turnsSeen := 0
 	for pageIdx := 0; pageIdx < timelineImportanceReadPages; pageIdx++ {
-		pageItems, hasMore, err := c.host.LogicalTimelinePage(ctx, conv, before, timelineImportanceReadLimit)
+		pageItems, hasMore, err := c.logicalTimelinePage(ctx, conv, before, timelineImportanceReadLimit)
 		if err != nil || len(pageItems) == 0 {
 			break
 		}
@@ -196,11 +196,11 @@ func countGenuineUserTurns(items []proto.Item) int {
 // timelineImportanceFingerprint asks the models owner for the timeline purpose binding fingerprint that judgments
 // are cached by.
 func (c *Component) timelineImportanceFingerprint(ctx context.Context) (string, error) {
-	return c.host.TimelineModels().ModelFingerprint(ctx, models.PurposeTimelineImportance)
+	return c.timelineModels().ModelFingerprint(ctx, models.PurposeTimelineImportance)
 }
 
 func (c *Component) loadHighlightItemMeta(ctx context.Context, machine, session, history string, inputs []proto.UserInputPosition, stars []saved.Star) map[string]db.ConversationItemSummary {
-	st := c.host.TimelineHistory(ctx)
+	st := c.timelineHistory(ctx)
 	if st == nil {
 		return nil
 	}

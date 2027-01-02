@@ -16,10 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func mutateAnswerTodo(e *todoEnv, fn func(*Todo)) {
-	e.s.todos.mu.Lock()
-	defer e.s.todos.mu.Unlock()
-	fn(e.s.todos.todos["task"])
+func mutateAnswerTodo(e *todoEnv, fn func(*todobook.Todo)) {
+	bookEditFull(e.s, "task", fn)
 }
 func dismissalAnswerEnv(t *testing.T) (*todoEnv, *memStore, acceptancetest.Dismissal) {
 	t.Helper()
@@ -28,8 +26,8 @@ func dismissalAnswerEnv(t *testing.T) (*todoEnv, *memStore, acceptancetest.Dismi
 	e := dismissalEnv(t, st, at, true)
 	feed := &planMemStore{memStore: st}
 	e.s.setStore(func() Store { return feed })
-	mutateAnswerTodo(e, func(t *Todo) { t.Origin = "conversation" })
-	mutateAnswerTodo(e, func(t *Todo) { t.Agents = []TodoAgent{{MachineID: "server", SessionID: "worker"}} })
+	mutateAnswerTodo(e, func(t *todobook.Todo) { t.Origin = "conversation" })
+	mutateAnswerTodo(e, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "server", SessionID: "worker"}} })
 	e.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "worker", Status: proto.StatusIdle}}
 	dismissReview(t, e, at)
 	return e, st, acceptancetest.StoredDismissal(t, e.s.store(), "task")
@@ -54,12 +52,12 @@ func TestTaskReviewDismissalInvalidAcceptanceKeepsIt(t *testing.T) {
 				acceptancetest.Edit(e.s.accept, "task", func(a *acceptance.Ask) { a.Recommend = "" })
 			case "reopened":
 				at := askOf(e.s, "task").AskedAt.Add(time.Second)
-				mutateAnswerTodo(e, func(t *Todo) { t.ReopenedAt = &at })
+				mutateAnswerTodo(e, func(t *todobook.Todo) { t.ReopenedAt = &at })
 			case "closed":
 				at := time.Now()
-				mutateAnswerTodo(e, func(t *Todo) { t.DoneAt = &at })
+				mutateAnswerTodo(e, func(t *todobook.Todo) { t.DoneAt = &at })
 			case "ended review":
-				mutateAnswerTodo(e, func(t *Todo) { t.Supervision.State = todobook.ReviewRework })
+				mutateAnswerTodo(e, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewRework })
 			case "ask read failure":
 				rereadAsks(e.s)
 				st.FailKey(acceptancetest.Key, errors.New("ask read failed"))
@@ -82,14 +80,14 @@ func TestTaskReviewDismissalInvalidAnswersKeepIt(t *testing.T) {
 			t.Run(entry+"/"+kind, func(t *testing.T) {
 				e, _, before := dismissalAnswerEnv(t)
 				a := askOf(e.s, "task")
-				asked, label, response := a.AskedAt.Format(timeKeyLayout), "Option B", respondExplainFirst
+				asked, label, response := a.AskedAt.Format(timeKeyLayout), "Option B", todobook.RespondExplainFirst
 				switch kind {
 				case "invalid value":
 					label, response = "Not an option", "Not a response"
 				case "stale ask":
 					if entry == "already told" {
 						at := a.AskedAt.Add(time.Second)
-						mutateAnswerTodo(e, func(t *Todo) { t.ReopenedAt = &at })
+						mutateAnswerTodo(e, func(t *todobook.Todo) { t.ReopenedAt = &at })
 					} else {
 						asked = a.AskedAt.Add(-time.Second).Format(timeKeyLayout)
 					}
@@ -97,9 +95,9 @@ func TestTaskReviewDismissalInvalidAnswersKeepIt(t *testing.T) {
 					acceptancetest.Edit(e.s.accept, "task", func(a *acceptance.Ask) { a.AcceptedAt = time.Now() })
 				case "closed":
 					at := time.Now()
-					mutateAnswerTodo(e, func(t *Todo) { t.DoneAt = &at })
+					mutateAnswerTodo(e, func(t *todobook.Todo) { t.DoneAt = &at })
 				case "ended review":
-					mutateAnswerTodo(e, func(t *Todo) { t.Supervision.State = todobook.ReviewRework })
+					mutateAnswerTodo(e, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewRework })
 				}
 				var ok bool
 				var err error

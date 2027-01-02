@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,7 +17,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -28,12 +32,12 @@ import (
 // the first configure, still equals that home in Homes later under a linked ancestor (macOS's /var, a linked /home).
 func canonicalCodexHome(home, base string) string { return canonicalCodexHomeIn(home, base, nil) }
 
-func canonicalCodexHomeIn(home, base string, pass *listFS) string {
-	return codexhome.CanonicalHome(home, base, pass.realPath)
+func canonicalCodexHomeIn(home, base string, pass *sessionlist.Files) string {
+	return codexhome.CanonicalHome(home, base, pass.RealPath)
 }
 
 func (n *Node) externalCodex(id string) bool {
-	if n.codexBlocked(id) {
+	if n.CodexBlocked(id) {
 		return true
 	}
 	if n.isAssistantSession(id) {
@@ -51,8 +55,8 @@ func (n *Node) externalCodex(id string) bool {
 
 // registerRollouts registers the home index run's rollouts, with home resolved once for all of them.
 func (n *Node) registerRollouts(home string, run *codexhome.ScanRun) {
-	snap, ok := scanRolloutsSnapshot(home, nil, run)
-	if !ok || snap == nil || len(snap.rollouts) == 0 {
+	snap, ok := codexhistory.ScanRolloutsSnapshot(home, nil, run)
+	if !ok || snap == nil || len(snap.Rollouts) == 0 {
 		return
 	}
 	n.codexPool.RegisterRollouts(home, snap)
@@ -73,39 +77,34 @@ const codexHeldIdle = 24 * time.Hour
 const codexHeldWorkingStale = 20 * time.Minute
 
 // heldRecently: the rollout at path was written within codexHeldIdle (its last line's time or its mtime, the later).
-func heldRecently(m quickMeta, path string, pass *listFS) bool {
-	st, err := pass.stat(path)
-	return err == nil && codexhome.HeldRecently(st.ModTime(), m.activity, time.Now(), codexHeldIdle)
+func heldRecently(m metadata.Meta, path string, pass *sessionlist.Files) bool {
+	st, err := pass.Stat(path)
+	return err == nil && codexhome.HeldRecently(st.ModTime(), m.Tail().Activity, time.Now(), codexHeldIdle)
 }
 
 // heldTurnStalled reports whether a held rollout's open turn has gone without new writes or activity for at least
 // codexHeldWorkingStale.
-func heldTurnStalled(m quickMeta, path string, pass *listFS) bool {
+func heldTurnStalled(m metadata.Meta, path string, pass *sessionlist.Files) bool {
 	var at time.Time
-	if st, err := pass.stat(path); err == nil {
+	if st, err := pass.Stat(path); err == nil {
 		at = st.ModTime()
 	}
-	return codexhome.TurnStalled(at, m.turnActivityAt, m.contentAt, time.Now(), codexHeldWorkingStale)
+	return codexhome.TurnStalled(at, m.Tail().TurnActivityAt, m.Tail().ContentAt, time.Now(), codexHeldWorkingStale)
 }
 
 // rolloutRound is what one list rebuild looked up of the homes that keep threads as Codex does, and the ones it could
 // not read. Codex and TRAE share it.
 type rolloutRound struct {
-	fs    *listFS
-	index *codexhome.HomeIndex
-	logf  func(string, ...any)
-	// unavailableHomes is the home whose index or filesystem reads were unavailable, and why.
-	unavailableHomes map[string]string
-	// refreshingHomes are homes where a rollout lookup may have used a completed snapshot.
-	refreshingHomes map[string]bool
-	// rolloutSnapshots are completed rollouts pinned during a home index scan or cache contention.
-	rolloutSnapshots map[string]*rolloutSnapshot
-	// paginated is codexPaginatedThreads by home; each call globs and stats the home's App databases (#5970).
+	*codexhistory.Pass
+	fs        *sessionlist.Files
 	paginated map[string]map[string]appdb.Thread
-	// looks is the missLook by home that rolloutPathIn checks each thread with no rollout against.
-	looks map[string]*missLook
-	// titles pins the published title snapshot for each home used by this rebuild.
-	titles map[string]*codexhistory.TitleSnapshot
+}
+
+func (p *rolloutRound) reads() *codexhistory.Pass {
+	if p == nil {
+		return nil
+	}
+	return p.Pass
 }
 
 // codexRound is what one list rebuild knows of Codex alone: its App, history and writer locks, the archives, and the
@@ -126,10 +125,9 @@ type codexRound struct {
 	apps map[string]*codexdesktop.Sidebar
 	// checkedRolloutPaths records homes checked before following an already known rollout path.
 	checkedRolloutPaths map[string]bool
-	writerLockDirs      map[string]writerLockDirEntry
 	historyTurns        map[string]map[string]string
-	// writerLocks memoizes codexWriterLockHeldIn per (home, thread) so lock files are probed at most once.
-	writerLocks map[codexWriterLockKey]bool
+	// writerLocks caches directory entries and holder checks per (home, thread) so lock files are probed at most once.
+	writerLocks codexhandoff.LockCache
 	// archivedDB caches archived-id maps per home, avoiding per-row global DB locks.
 	archivedDB       map[string][2]map[string]bool
 	questionArchives codexask.ArchiveCheck
@@ -144,7 +142,7 @@ func (p *codexRound) rolloutFacts() *rolloutRound {
 	return p.rollouts
 }
 
-func (p *rolloutRound) files() *listFS {
+func (p *rolloutRound) files() *sessionlist.Files {
 	if p == nil {
 		return nil
 	}
@@ -154,8 +152,8 @@ func (p *rolloutRound) files() *listFS {
 // readHomesOf has the rebuild read homes through n's index, when n keeps one.
 func (p *rolloutRound) readHomesOf(n *Node) {
 	if p != nil && n.codexPool != nil {
-		p.index = n.codexPool.Index()
-		p.logf = n.logf
+		p.Index = n.codexPool.Index()
+		p.Logf = terminalPaneHost{n}
 	}
 }
 
@@ -182,49 +180,11 @@ func (p *codexRound) keepLiveRow(row proto.Session) {
 }
 
 // missingHomes counts the homes whose threads the list lacks.
-func (p *codexRound) missingHomes() int { return p.coverage.Missing(p.rollouts.unavailableHomes) }
+func (p *codexRound) missingHomes() int { return p.coverage.Missing(p.rollouts.UnavailableHomes) }
 
 // unsettled says something of Codex in the rebuild came from an earlier reading, or from none.
 func (p *codexRound) unsettled() bool {
-	return len(p.rollouts.refreshingHomes)+len(p.unavailable)+len(p.rollouts.unavailableHomes) > 0
-}
-
-type codexWriterLockKey struct {
-	home   string
-	thread string
-}
-
-type writerLockDirEntry struct {
-	names map[string]bool
-	ok    bool
-}
-
-func (p *codexRound) writerLockNames(home string) (map[string]bool, bool) {
-	if p == nil || home == "" {
-		return nil, false
-	}
-	if entry, seen := p.writerLockDirs[home]; seen {
-		return entry.names, entry.ok
-	}
-	lockDir := filepath.Join(home, "thread-writer-locks")
-	names, err := p.rolloutFacts().files().dirNames(lockDir)
-	switch {
-	case err == nil:
-		set := make(map[string]bool, len(names))
-		for _, name := range names {
-			set[name] = true
-		}
-		p.writerLockDirs[home] = writerLockDirEntry{names: set, ok: true}
-		return set, true
-	case errors.Is(err, os.ErrNotExist):
-		// A missing lock directory means no lock files exist in this pass.
-		p.writerLockDirs[home] = writerLockDirEntry{ok: true}
-		return nil, true
-	default:
-		// Permission or I/O error: fall back to direct os.Open probes (which fail closed as held).
-		p.writerLockDirs[home] = writerLockDirEntry{ok: false}
-		return nil, false
-	}
+	return len(p.rollouts.RefreshingHomes)+len(p.unavailable)+len(p.rollouts.UnavailableHomes) > 0
 }
 
 func (p *codexRound) archivedInDB(home, thread string) bool {
@@ -245,67 +205,20 @@ func (p *codexRound) archivedInDB(home, thread string) bool {
 	return maps[0][thread] || maps[1][thread]
 }
 
-func (p *rolloutRound) markHomeUnavailable(home string, failure codexhome.HomeFailure) {
-	if p == nil || home == "" || p.homeUnavailable(home) {
-		return
-	}
-	p.unavailableHomes[home] = failure.Reason()
-	logCodexHomeUnavailable(p.logf, p.index, home, failure)
-}
-
-func (p *rolloutRound) homeUnavailable(home string) bool {
-	if p == nil || home == "" {
-		return false
-	}
-	_, unavailable := p.unavailableHomes[home]
-	return unavailable
-}
-
-func (p *rolloutRound) useRolloutRefresh(home string, refresh *rolloutRefresh) codexhome.HomeFailure {
-	if p == nil || refresh == nil {
-		return codexhome.NewHomeFailure(codexhome.ReasonCacheBusy)
-	}
-	previousRows := -1
-	if refresh.previous != nil {
-		previousRows = len(refresh.previous.rollouts)
-	}
-	if failure := p.index.RolloutSnapshotFailure(home, refresh.started, previousRows, refresh.indexRun); failure.Reason() != "" {
-		return failure
-	}
-	p.markRefreshingRollouts(home, refresh.titles)
-	return codexhome.HomeFailure{}
-}
-
-func (p *rolloutRound) pinRolloutSnapshot(home string, snapshot *rolloutSnapshot, titles *codexhistory.TitleSnapshot) {
-	p.rolloutSnapshots[home] = snapshot
-	p.markRefreshingRollouts(home, titles)
-}
-
-func (p *rolloutRound) markRefreshingRollouts(home string, titles *codexhistory.TitleSnapshot) {
-	p.refreshingHomes[home] = true
-	if _, ok := p.titles[home]; !ok {
-		p.titles[home] = titles
-	}
-}
-
-func (p *rolloutRound) refreshingRollouts(home string) bool {
-	return p != nil && p.refreshingHomes[home]
-}
-
 // rolloutReadReady checks list readers that already have a rollout path and can skip the index lookup.
 func (p *codexRound) rolloutReadReady(home string) bool {
 	if p == nil {
 		return true
 	}
-	if p.rolloutFacts().homeUnavailable(home) {
+	if p.rolloutFacts().reads().HomeUnavailable(home) {
 		return false
 	}
 	if p.checkedRolloutPaths[home] {
 		return true
 	}
-	locked, snapshot := rolloutCacheFor(home).tryLockRolloutCache(home, p.rolloutFacts(), "rolloutReadReady")
+	locked, snapshot := codexhistory.CacheFor(home).AcquireSnapshot(home, p.rolloutFacts().reads(), "rolloutReadReady")
 	if locked != nil {
-		locked.unlock()
+		locked.Release()
 	} else if snapshot == nil {
 		return false
 	}
@@ -313,7 +226,7 @@ func (p *codexRound) rolloutReadReady(home string) bool {
 	return true
 }
 
-func (p *codexRound) desktopBusAvailable(home string) bool {
+func (p *codexRound) Bus(home string) bool {
 	if p == nil {
 		return codexdesktop.CodexDesktopBusAvailable(home)
 	}
@@ -341,22 +254,23 @@ func (p *codexRound) desktopQueueAvailable(src codexdaemon.Source) bool {
 	cli := p.desktopQueueCLI(src.Home())
 	if runtime.GOOS == "windows" {
 		// The pass already checked the profile and GUI once for this home.
-		return cli != "" && rolloutUUID(src.Thread())
+		return cli != "" && codexrewrite.IsUUID(src.Thread())
 	}
 	canonical := func(home, user string) string { return canonicalCodexHomeIn(home, user, p.rolloutFacts().files()) }
 	return cli != "" && (codexdesktop.QueueCanOpen(cli, src.Home(), canonical) || codexdesktop.CodexQueueDesktopWriter(context.Background(), "", src.Desktop()))
 }
 
-func (p *codexRound) desktopAvailable(home string) bool {
-	if p.desktopBusAvailable(home) {
+func (p *codexRound) Available(home string) bool {
+	if p.Bus(home) {
 		return true
 	}
 	return p.desktopQueueCLI(home) != ""
 }
 
 // desktopRunning reports whether the Codex App bus is live or discoverCodex saw a desktop App process for home.
-func (p *codexRound) desktopRunning(n *Node, home string) bool {
-	if p.desktopAvailable(home) {
+func (s sidebarView) Running(home string) bool {
+	p, n := s.codexRound, s.n
+	if p.Available(home) {
 		return true
 	}
 	if n == nil || n.codexPool == nil {
@@ -379,7 +293,7 @@ func (p *codexRound) historyLastTurns(home string) map[string]string {
 	if p == nil {
 		return codexHistoryLastTurnsIn(home, nil)
 	}
-	if p.rolloutFacts().homeUnavailable(home) {
+	if p.rolloutFacts().reads().HomeUnavailable(home) {
 		return nil
 	}
 	if p.historyTurns == nil {
@@ -389,7 +303,7 @@ func (p *codexRound) historyLastTurns(home string) map[string]string {
 		return m
 	}
 	var m map[string]string
-	if p.rolloutFacts().refreshingRollouts(home) {
+	if p.rolloutFacts().reads().RefreshingRollouts(home) {
 		m = codexHistoryLastTurnsCache.Cached(home)
 	} else {
 		m = codexHistoryLastTurnsIn(home, p.rolloutFacts().files())
@@ -403,12 +317,12 @@ func (p *codexRound) appState(home string) *codexdesktop.Sidebar {
 	if p == nil {
 		return codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
 	}
-	if p.rolloutFacts().homeUnavailable(home) {
+	if p.rolloutFacts().reads().HomeUnavailable(home) {
 		return nil
 	}
 	app, ok := p.apps[home]
 	if !ok {
-		if p.rolloutFacts().refreshingRollouts(home) {
+		if p.rolloutFacts().reads().RefreshingRollouts(home) {
 			app = codexdesktop.CachedSidebar(home)
 		} else {
 			app = codexdesktop.LoadSidebar(home, codexDesktopProjectSnapshot)
@@ -419,36 +333,10 @@ func (p *codexRound) appState(home string) *codexdesktop.Sidebar {
 }
 
 func (p *rolloutRound) appThreads(home string) map[string]appdb.Thread {
-	if p.refreshingRollouts(home) {
+	if p.reads().RefreshingRollouts(home) {
 		return appdb.StateRows.Snapshot(home)
 	}
 	return codexAppThreads(home)
-}
-
-// missLook is newMissLookIn with each home's look taken once per pass, and again once it is a second old or a listing of
-// every directory began after it (keepMiss keeps nothing for such a look): a long pass, the first after the node
-// starts, still keeps the misses it finds.
-func (p *rolloutRound) missLook(home string) *missLook {
-	if p == nil {
-		return newMissLookIn(home, nil, false)
-	}
-	if p.homeUnavailable(home) {
-		return nil
-	}
-	look := p.looks[home]
-	relisted := false
-	if look != nil && time.Since(look.at) <= time.Second {
-		var ok bool
-		relisted, ok = relistedSinceIn(home, look.at, p)
-		if !ok {
-			return nil
-		}
-	}
-	if look == nil || time.Since(look.at) > time.Second || relisted {
-		look = newMissLookIn(home, p, look != nil)
-		p.looks[home] = look
-	}
-	return look
 }
 
 // paginatedThreadOf is codexPaginatedThreadOf with each home's paginated threads looked up once per pass.
@@ -458,7 +346,7 @@ func (p *rolloutRound) paginatedThreadOf(src codexdaemon.Source) (appdb.Thread, 
 	}
 	threads, ok := p.paginated[src.Home()]
 	if !ok {
-		if p.refreshingRollouts(src.Home()) {
+		if p.reads().RefreshingRollouts(src.Home()) {
 			threads = cachedCodexPaginatedThreads(src.Home())
 		} else {
 			threads = codexPaginatedThreads(src.Home())
@@ -471,13 +359,14 @@ func (p *rolloutRound) paginatedThreadOf(src codexdaemon.Source) (appdb.Thread, 
 
 func (n *Node) codexSessions(seen map[string]bool) []proto.Session {
 	pass := newListRound()
-	out := n.codexSessionsIn(seen, pass)
+	out := (codexCLI{plainCLI{n}}).CodexSessionsIn(seen, pass)
 	n.linkCodexSidesIn(out, pass.rolloutFacts())
 	return out
 }
 
-// codexSessionsIn lists the Codex threads as offline rows, looking up through pass (nil: each time).
-func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Session {
+// CodexSessionsIn lists the Codex threads as offline rows, looking up through pass (nil: each time).
+func (source codexCLI) CodexSessionsIn(seen map[string]bool, pass *listRound) []proto.Session {
+	n := source.n
 	if n.codexPool == nil {
 		return nil
 	}
@@ -491,12 +380,12 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	cdx.questionArchives = n.codexPool.Archives().Begin(time.Now(), n.pendingIxSessions.Load())
 	deadline := time.Now().Add(n.CodexHomeListBudget())
 	for _, home := range cfg.Homes {
-		if n.codexPool.DirBlocked(home, pass.files().realPath) {
+		if n.codexPool.DirBlocked(home, pass.files().RealPath) {
 			continue
 		}
 		if ok, absent, failure := n.codexListHomeStatus(home, deadline, cdx.rolloutFacts()); !ok {
-			cdx.rolloutFacts().markHomeUnavailable(home, failure)
-		} else if !absent && cdx.questionArchives.Watching() && !cdx.rolloutFacts().refreshingRollouts(home) {
+			cdx.rolloutFacts().reads().MarkHomeUnavailable(home, failure)
+		} else if !absent && cdx.questionArchives.Watching() && !cdx.rolloutFacts().reads().RefreshingRollouts(home) {
 			cdx.questionArchives.Database(seen, func() map[string]time.Time {
 				if a, ok := appdb.StateRows.Extra(home).(*codexdesktop.QuestionArchives); ok && a != nil {
 					return a.Current(home == cfg.LegacyHome)
@@ -538,10 +427,10 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 				last, ok = proto.Session{SessionID: id, Agent: "codex", AgentName: filepath.Base(src.Home()), SourceThreadID: src.Thread()}, true
 			}
 		}
-		if ok && !seen[id] && !pass.runtimeOf(src.Thread()).Live &&
+		if ok && !seen[id] && !pass.round().RuntimeOf(src.Thread()).Live &&
 			(!n.listPolicy.Filtered(n.home, "codex", src.Path()) || n.listPolicy.KeepHas(id)) {
 			seen[id] = true
-			if last.Status == proto.StatusOffline && cdx.coverage.Carries(src.Home(), cdx.rollouts.unavailableHomes[src.Home()]) {
+			if last.Status == proto.StatusOffline && cdx.coverage.Carries(src.Home(), cdx.rollouts.UnavailableHomes[src.Home()]) {
 				out = append(out, last) // nothing runs in the home: its last row still holds
 				return
 			}
@@ -559,7 +448,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	}
 	runtimePlans := map[string]runtimePlanSource{}
 	noteRuntimePlan := func(session, id string, src codexdaemon.Source) {
-		if pass.runtimeRows[session] == nil {
+		if pass.round().RuntimeRow(session) == nil {
 			return
 		}
 		if _, duplicate := runtimePlans[session]; duplicate {
@@ -568,10 +457,10 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		runtimePlans[session] = runtimePlanSource{id, src}
 	}
 	for id, src := range sources {
-		if n.codexPool.DirBlocked(src.Home(), pass.files().realPath) {
+		if n.codexPool.DirBlocked(src.Home(), pass.files().RealPath) {
 			continue
 		}
-		if cdx.rolloutFacts().homeUnavailable(src.Home()) {
+		if cdx.rolloutFacts().reads().HomeUnavailable(src.Home()) {
 			emitUnavailable(id, src)
 			continue // decorating it from the filesystem would wait on the same home
 		}
@@ -582,19 +471,19 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		// Guardian approval-review threads are never listed as agents (#5486, #8191).
 		// codexThreadOriginIn always uses the App DB row when present, so skipping known DB guardians
 		// before listedCodexSource/isAssistantSessionIn avoids per-row filesystem and assistant checks.
-		claim := pass.runtimeOf(src.Thread())
+		claim := pass.round().RuntimeOf(src.Thread())
 		if !claim.Live {
 			if t, ok := codexAppThreadOfIn(src, cdx.rolloutFacts()); ok && codexdesktop.AppRowOrigin(t).Guardian() {
 				continue
 			}
 		}
-		observation := n.codexHook(id)
+		observation := n.hookBook.Get(id)
 		src, visible := n.listedCodexSource(id, src, cdx)
-		if cdx.rolloutFacts().homeUnavailable(src.Home()) {
+		if cdx.rolloutFacts().reads().HomeUnavailable(src.Home()) {
 			emitUnavailable(id, src)
 			continue
 		}
-		observed := src.Path() == "" && observation.fresh() && observation.status != "" && !n.codexSourceArchived(id, src, cdx)
+		observed := src.Path() == "" && observation.Fresh() && observation.Status != "" && !n.codexSourceArchived(id, src, cdx)
 		if !visible && !observed || n.isAssistantSessionIn(id, pass) || n.ownedAssistantSource(src.Thread()) {
 			continue
 		}
@@ -625,7 +514,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		}
 		s := proto.Session{SessionID: id, Agent: "codex", SourceKind: "codex_history", SourceThreadID: src.Thread(), Status: proto.StatusOffline,
 			Capabilities: &proto.SessionCapabilities{Read: true}, ReadOnlyReason: "仅查看：未发现可共享的 app-server 入口，请在电脑上打开会话"}
-		var m quickMeta
+		var m metadata.Meta
 		readPath := src.Path()
 		if p := n.codexAppHistoryPath(src, cdx.rolloutFacts()); p != "" {
 			readPath = p
@@ -634,31 +523,31 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			var st os.FileInfo
 			var err error
 			if readPath == src.Path() && liveRollouts[id] == "" {
-				st, err = pass.files().archiveStat(readPath)
+				st, err = pass.files().ArchiveStat(readPath)
 			} else {
-				st, err = pass.files().stat(readPath)
+				st, err = pass.files().Stat(readPath)
 			}
 			if err == nil {
-				m = n.meta(readPath, st)
-				if !n.codexAgentEligible(id, src.Path(), m.cwd, n.listPolicy.KeepSnapshot(), allowAssistantChild) {
+				m = n.metadata().Read(readPath, st)
+				if !n.codexAgentEligible(id, src.Path(), m.Tail().Cwd, n.listPolicy.KeepSnapshot(), allowAssistantChild) {
 					continue
 				}
-				s.Cwd, s.Model, s.LastText, s.UpdatedAt, s.Rev = m.cwd, m.model, snippet(m.lastText), lastUsed(m, st), st.Size()
-				if m.codex && m.lastText != "" {
-					s.Asks, s.AsksRead = m.asks, true
+				s.Cwd, s.Model, s.LastText, s.UpdatedAt, s.Rev = m.Tail().Cwd, m.Tail().Model, metadata.Snippet(m.Tail().LastText), metadata.LastUsed(m, st), st.Size()
+				if m.Tail().Codex && m.Tail().LastText != "" {
+					s.Asks, s.AsksRead = m.Tail().Asks, true
 				}
-				s.AgentSurface = m.surface
-				s.Effort = m.effort
-				m.turnErr.set(&s)
+				s.AgentSurface = m.Tail().Surface
+				s.Effort = m.Tail().Effort
+				m.Failure().Set(&s)
 				setContext(&s, m)
-				s.Goal, s.Plan = m.goal, m.plan
-				title, ok := threadTitleIn(src.Home(), src.Thread(), cdx.rolloutFacts())
+				s.Goal, s.Plan = m.Goal(), m.Plan()
+				title, ok := codexhistory.ThreadTitleIn(src.Home(), src.Thread(), cdx.rolloutFacts().reads())
 				if !ok {
 					emitUnavailable(id, src)
 					continue
 				}
 				s.Title = title
-				untitled(&s, m)
+				metadata.Untitled(&s, m)
 			}
 			if readPath != src.Path() && !s.UpdatedAt.IsZero() {
 				// Persona's copy of an App chat's history is written when its transcript is read, never by the list: the
@@ -685,13 +574,13 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			// Bound open-turn Working by inactivity so a stalled or prompt-blocked external CLI does not climb forever.
 			s.Status = proto.StatusUnknown
 			stalled := false
-			if m.turnOpen {
+			if m.Tail().TurnOpen {
 				if heldTurnStalled(m, src.Path(), pass.files()) {
 					stalled = true
 				} else {
 					s.Status = proto.StatusWorking
 				}
-			} else if m.turnClosed {
+			} else if m.Tail().TurnClosed {
 				s.Status = proto.StatusDone // as a loaded idle thread on an app-server (codex_remote.go)
 			}
 			if ep := liveEndpoints[id]; ep != "" {
@@ -701,14 +590,14 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			} else {
 				s.ReadOnlyReason = holder + " 正在运行，但未提供共享入口；只能同步本地历史"
 			}
-		} else if m.turnOpen && !m.turnClosed && !m.turnActivityAt.IsZero() && time.Since(m.turnActivityAt) < codexFreshWorking && time.Since(m.turnActivityAt) >= -5*time.Minute {
+		} else if m.Tail().TurnOpen && !m.Tail().TurnClosed && !m.Tail().TurnActivityAt.IsZero() && time.Since(m.Tail().TurnActivityAt) < codexFreshWorking && time.Since(m.Tail().TurnActivityAt) >= -5*time.Minute {
 			// liveRollouts refreshes every 30s; when a rollout is actively writing an open turn between scans or on
 			// hosts where lsof misses it, keep StatusWorking instead of misreporting it as stopped (#12389).
 			s.Status = proto.StatusWorking
 		}
-		observation.apply(&s, m)
+		observation.Apply(&s, m.Tail().TurnActivityAt, m.Tail().CodexClosedTurnID)
 		if c, t, err := n.codexPool.Owner(id); err == nil {
-			t.Checklist().Apply(&s, m.codexPlanAt)
+			t.Checklist().Apply(&s, m.CodexPlanAt())
 			elsewhere = true
 			exitedIdle := n.codexPool.ExitedIdle(id, t)
 			status := t.Status()
@@ -721,13 +610,13 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 				s.Capabilities.QueueSendNow = proto.Bool(true)
 			}
 			if t.Failure() != "" { // turn/completed said it failed: before the rollout read has it
-				reported(t.Failure(), t.FailureKind(), m.turnErr).set(&s)
+				metadata.Reported(t.Failure(), t.FailureKind(), m.Failure()).Set(&s)
 			}
 			if c.Spec().Name != "" {
 				s.AgentName = c.Spec().Name
 			}
 			s.IsSubagent = t.Parent() != ""
-			if rolloutUUID(t.Parent()) {
+			if codexrewrite.IsUUID(t.Parent()) {
 				s.ParentThreadID = t.Parent()
 			} else {
 				s.ParentThreadID = readCodexOriginIn(src.Path(), cdx).Parent()
@@ -783,7 +672,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 						s.Model = summary.Model()
 					}
 					s.IsSubagent = summary.Parent() != ""
-					if rolloutUUID(summary.Parent()) && s.ParentThreadID == "" {
+					if codexrewrite.IsUUID(summary.Parent()) && s.ParentThreadID == "" {
 						s.ParentThreadID = summary.Parent()
 					}
 					if (summary.Status() == proto.StatusWorking || summary.Status() == proto.StatusBlocked) && summary.ExternalTurn() {
@@ -796,7 +685,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			// Retain App identity and grouping when an update removes its bus, including database-only chats.
 			s.AgentName, s.AgentSurface = "Codex App", transcript.SurfaceDesktop
 			s.Capabilities.QueueEdit, s.Capabilities.QueueSendNow = proto.Bool(false), proto.Bool(false)
-			busUp := cdx.desktopBusAvailable(src.Home())
+			busUp := cdx.Bus(src.Home())
 			queueUp := !busUp && cdx.desktopQueueAvailable(src)
 			paused := queueUp && n.codexDesktopQueuePausedIn(src, cdx)
 			s.Capabilities.Send = busUp || (queueUp && !paused)
@@ -815,7 +704,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 				s.Capabilities.AnswerQuestions = true
 				s.ReadOnlyReason = ""
 				if busUp {
-					n.codexApp.Decorate(&s, src.Home(), m.desktopObservation(src, cdx))
+					n.codexApp.Decorate(&s, src.Home(), desktopObservation(m, src, cdx))
 				} else if s.Model == "" {
 					if app := cdx.rolloutFacts().appThreads(src.Home())[src.Thread()]; app.Model != "" {
 						s.Model = app.Model
@@ -838,7 +727,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			s.AgentName, s.AgentSurface = "T3 Code", transcript.SurfaceT3Code
 		}
 		if !nativeQueueRead[src.Home()] {
-			if !cdx.rolloutFacts().refreshingRollouts(src.Home()) {
+			if !cdx.rolloutFacts().reads().RefreshingRollouts(src.Home()) {
 				if texts, cids, internal, hasDB, err := codexNativeQueueItemsIn(src.Home(), pass.files()); err == nil {
 					nativeQueues[src.Home()] = texts
 					nativeQueueIDs[src.Home()] = cids
@@ -869,8 +758,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			own[src.Thread()] = true
 		}
 		n.decorateCodexSessionIn(&s, src, cfg.LegacyHome, projects, cdx)
-		if s.IsSubagent && len(pass.runtimes) > 0 {
-			if root := origin.Root(); pass.runtimeOf(s.ParentThreadID).Session != "" || pass.runtimeOf(root).Session != "" {
+		if s.IsSubagent && pass.round().HasThreads() {
+			if root := origin.Root(); pass.round().RuntimeOf(s.ParentThreadID).Session != "" || pass.round().RuntimeOf(root).Session != "" {
 				adopted = append(adopted, adoption{len(out), s.ParentThreadID, root})
 			}
 		}
@@ -878,13 +767,13 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			// A shared stamp corroborated by the App sidebar uses the same takeover safeguards.
 			if origin.OfApp() || desktopViewOnly && origin.SharedStamp() && cdx.appState(src.Home()).Listed(src.Thread()) {
 				liveWriter := liveRollouts[id] != "" || s.Status == proto.StatusWorking || n.codexPool.Connecting(src.Home())
-				if !liveWriter && !cdx.desktopAvailable(src.Home()) {
-					resumable := n.codexResumableIn(context.Background(), id, pass)
+				if !liveWriter && !cdx.Available(src.Home()) {
+					resumable := n.handoff().Resumable(context.Background(), id, n.inspectList(pass))
 					if resumable {
 						s.Capabilities.Terminal = true
 						s.Capabilities.StopCause = n.codexHistoryStopCause(id, src, m, true)
 					}
-					if takeover := n.codexTakeoverRowIn(id, src, m, false, cdx); takeover != nil {
+					if takeover := n.handoff().Row(id, src, turnFacts(m), false, n.inspectRound(cdx)); takeover != nil {
 						s.Capabilities.Takeover = takeover
 						if takeover.CanResume || resumable {
 							s.ReadOnlyReason = i18n.T(i18n.Default, codexDesktopRecoverableKey)
@@ -896,19 +785,19 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 					}
 				}
 			} else if !desktopViewOnly {
-				if s.Status == proto.StatusOffline && n.codexResumableIn(context.Background(), id, pass) {
+				if s.Status == proto.StatusOffline && n.handoff().Resumable(context.Background(), id, n.inspectList(pass)) {
 					// Nothing has it open: a stopped agent, read-only like any (stopped.go, #4754); its terminal page's Resume
 					// brings it back in a new tab (session.start, codex_resume.go).
 					s.Capabilities.Terminal = true
-					s.ReadOnlyReason = stoppedReason
+					s.ReadOnlyReason = startflow.StoppedReason
 					s.Capabilities.StopCause = n.stopCause(id)
 				}
-				if !cdx.rolloutFacts().homeUnavailable(src.Home()) {
-					s.Capabilities.Takeover = n.codexTakeoverRowIn(id, src, m, liveRollouts[id] != "" || s.Status == proto.StatusWorking, cdx)
+				if !cdx.rolloutFacts().reads().HomeUnavailable(src.Home()) {
+					s.Capabilities.Takeover = n.handoff().Row(id, src, turnFacts(m), liveRollouts[id] != "" || s.Status == proto.StatusWorking, n.inspectRound(cdx))
 				}
 			}
 		}
-		if cdx.rolloutFacts().homeUnavailable(src.Home()) {
+		if cdx.rolloutFacts().reads().HomeUnavailable(src.Home()) {
 			emitUnavailable(id, src)
 			continue
 		}
@@ -929,16 +818,16 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	}
 	for session, source := range runtimePlans {
 		if source.id != "" {
-			n.runtimeCodexChecklist(pass.runtimeRows[session], source.id, source.src, cdx.rolloutFacts())
+			n.runtimeCodexChecklist(pass.round().RuntimeRow(session), source.id, source.src, cdx.rolloutFacts())
 		}
 	}
 	// A subagent of a thread a runtime's session is (codex_thread): that session is its parent and its root, in place
 	// of the thread's own row, which is not listed.
 	for _, a := range adopted {
-		if c := pass.runtimeOf(a.parent); c.Session != "" && !own[a.parent] {
+		if c := pass.round().RuntimeOf(a.parent); c.Session != "" && !own[a.parent] {
 			out[a.row].ParentSessionID = c.Session
 		}
-		if c := pass.runtimeOf(a.root); c.Session != "" && !own[a.root] {
+		if c := pass.round().RuntimeOf(a.root); c.Session != "" && !own[a.root] {
 			out[a.row].RootSessionID = c.Session
 		}
 	}
@@ -948,12 +837,12 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	codexhierarchy.ClearSpacesFor(out, n.codexPool.Exits().IsExited)
 	saved := make(map[string]proto.Session, len(out)+len(suppressed))
 	for id, last := range previous {
-		if cdx.rolloutFacts().homeUnavailable(sources[id].Home()) || cdx.rowUnavailable(id) || suppressed[id] {
+		if cdx.rolloutFacts().reads().HomeUnavailable(sources[id].Home()) || cdx.rowUnavailable(id) || suppressed[id] {
 			saved[id] = last // keep observed metadata across stalls and live/runtime ownership
 		}
 	}
 	for id, row := range cdx.liveRows {
-		if !cdx.rowUnavailable(id) && !cdx.rolloutFacts().homeUnavailable(sources[id].Home()) {
+		if !cdx.rowUnavailable(id) && !cdx.rolloutFacts().reads().HomeUnavailable(sources[id].Home()) {
 			if src, known := sources[id]; known {
 				saved[id] = codexhome.LiveRow(row, previous[id], src.Thread())
 			}
@@ -979,6 +868,6 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			}
 		}
 	}
-	n.codexPool.PublishList(seq, cdx.coverage, cdx.questionArchives, cdx.unavailable, cdx.rolloutFacts().unavailableHomes, cdx.rolloutFacts().refreshingHomes, saved, desktopAsks)
+	n.codexPool.PublishList(seq, cdx.coverage, cdx.questionArchives, cdx.unavailable, cdx.rolloutFacts().UnavailableHomes, cdx.rolloutFacts().RefreshingHomes, saved, desktopAsks)
 	return out
 }

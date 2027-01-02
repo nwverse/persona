@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
@@ -484,7 +483,7 @@ func TestHerdrCoreSkipsANestedHerdr(t *testing.T) {
 func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 	n, _, hc, home := hcNode(t)
 	const shellPID, wrapperPID, agentPID = 255517, 260927, 261033
-	wrapped := func(cmd string) *herdr.CoreHost {
+	wrapped := func(cmd string) *termherdr.CoreHost {
 		procs := map[int]proc{
 			shellPID: {cmd: "bash"}, wrapperPID: {ppid: shellPID, cmd: "bash"},
 			wrapperPID + 1: {ppid: wrapperPID, cmd: "bwrap"},
@@ -497,7 +496,7 @@ func TestHerdrCoreHostBindsWrappedClaudeSession(t *testing.T) {
 			}
 			return out, nil
 		}
-		return herdr.NewCoreHost(&herdrcore.Client{Socket: hc.sock}, herdr.WithProcLister(lister))
+		return termherdr.NewCoreHost(&herdrcore.Client{Socket: hc.sock}, termherdr.WithProcLister(lister))
 	}
 	hch := wrapped("claude")
 	n.hosts = host.NewRegistry(hch)

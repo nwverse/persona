@@ -12,7 +12,7 @@ Searching the assistant's chats does not find what people remember: what they as
 
 - **Finding a chat**: web ⌘K and the sidebar's "Search chats", web "All chats", the iOS sidebar (and the iPhone Duo's
   full-window search) and the Android drawer match only the title and `last_text`. That is the first 200 characters of
-  the assistant's **last** reply (`snippet` in `server/internal/node/sessions.go`). The user's own messages, earlier
+  the assistant's **last** reply (`snippet` in `server/internal/node/transcriptindex/metadata/summary.go`). The user's own messages, earlier
   replies and older history are never found. Every client filters the list it was pushed; neither the hub nor the
   managers search conversations (`GET /api/v1/kb-search` is the knowledge base).
 - **Search in chat** (web and Android; iOS has none) searches what is loaded, and:

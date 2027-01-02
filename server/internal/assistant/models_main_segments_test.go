@@ -5,6 +5,9 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
@@ -13,8 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"strings"
-	"testing"
 )
 
 func TestMainOverrideDoesNotRebindAnExplicitLogicalSegment(t *testing.T) {

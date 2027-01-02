@@ -1,8 +1,9 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -48,7 +49,7 @@ func (n *Node) assistantCodexParent(home, parent string, pass *listRound) bool {
 }
 
 // A legacy id shared with another product must not redirect old outbox entries to that product.
-func (n *Node) codexBlocked(id string) bool {
+func (n *Node) CodexBlocked(id string) bool {
 	return n.codexBlockedIn(id, nil)
 }
 

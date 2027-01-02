@@ -15,8 +15,34 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/nwverse/persona/server/internal/larkmeetingwire"
+	"github.com/nwverse/persona/server/internal/mailwire"
+	"github.com/nwverse/persona/server/internal/meetingwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
+
+// TestSealedSettingsLiteralParity locks the literal entries in sealedSettings against the wire contract
+// packages decoupled from non-test internal/db imports (mailwire, larkmeetingwire, meetingwire).
+func TestSealedSettingsLiteralParity(t *testing.T) {
+	for _, tc := range []struct {
+		key    string
+		list   bool
+		fields []string
+	}{
+		{mailwire.MicrosoftClientSetting, false, []string{mailwire.MicrosoftClientSealedField}},
+		{larkmeetingwire.SettingMeetingJoins, true, larkmeetingwire.SealedMeetingJoinFields},
+		{meetingwire.SettingBookings, true, meetingwire.SealedBookingFields},
+	} {
+		i := slices.IndexFunc(SealedSettings(), func(s SealedSetting) bool { return s.Key == tc.key })
+		if i < 0 || SealedSettings()[i].List != tc.list {
+			t.Errorf("%s is not in db.SealedSettings with list=%v", tc.key, tc.list)
+			continue
+		}
+		if !slices.Equal(SealedSettings()[i].Fields, tc.fields) {
+			t.Errorf("%s fields in db.SealedSettings = %v, want %v", tc.key, SealedSettings()[i].Fields, tc.fields)
+		}
+	}
+}
 
 // Every column of the manager set that looks sealed (its name says so) is one the key rotation re-seals: a new sealed
 // column goes into sealedTables, or the rotation would leave it sealed with a key it then deletes.
@@ -56,13 +82,47 @@ func TestSealedColumnsAreListed(t *testing.T) {
 	}
 }
 
+// Every column of the hub set that looks sealed, or is named just token as the hub names a credential it must read
+// back, is one a backup without the hub's secret.key looks at; and the scan finds each of those, so none is listed for
+// nothing or hides behind another name.
+func TestHubSealedColumnsAreListed(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("migrations", "hub", "*.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("migrations: %v %v", files, err)
+	}
+	var found, listed []string
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found = append(found, columnsNamed(string(b), regexp.MustCompile(sealedName+`|(?i)^token$`))...)
+	}
+	for _, c := range hubSealedColumns {
+		listed = append(listed, c.table+"."+c.column)
+	}
+	slices.Sort(found)
+	slices.Sort(listed)
+	if found = slices.Compact(found); !slices.Equal(found, listed) {
+		t.Fatalf("the hub's migrations have the sealed columns %v, hubSealedColumns lists %v: list a new one there, or a backup "+
+			"without the hub's secret.key passes although nothing can open what it holds", found, listed)
+	}
+}
+
 // sealedLooking are the table.column of the text, bytea, json and varchar columns in sql whose name says they hold a
 // sealed value.
 func sealedLooking(sql string) []string {
+	return columnsNamed(sql, regexp.MustCompile(sealedName))
+}
+
+// sealedName matches the name of a column that says it holds a sealed value.
+const sealedName = `(?i)(sealed|_enc$|^enc$|cipher)`
+
+// columnsNamed are the table.column of the text, bytea, json and varchar columns in sql whose name matches.
+func columnsNamed(sql string, name *regexp.Regexp) []string {
 	create := regexp.MustCompile(`(?is)CREATE TABLE(?: IF NOT EXISTS)?\s+(\w+)\s*\((.*)\)`)
 	alter := regexp.MustCompile(`(?is)ALTER TABLE(?: IF EXISTS)?\s+(\w+)\s+(.*)`)
 	column := regexp.MustCompile(`(?im)^\s*(?:ADD COLUMN(?: IF NOT EXISTS)?\s+)?(\w+)\s+(?:text|bytea|jsonb?|varchar|character varying)\b`)
-	sealedName := regexp.MustCompile(`(?i)(sealed|_enc$|^enc$|cipher)`)
 	comment := regexp.MustCompile(`--[^\n]*`)
 	var out []string
 	for _, stmt := range strings.Split(comment.ReplaceAllString(sql, ""), ";") {
@@ -75,7 +135,7 @@ func sealedLooking(sql string) []string {
 			continue
 		}
 		for _, c := range column.FindAllStringSubmatch(body, -1) {
-			if sealedName.MatchString(c[1]) {
+			if name.MatchString(c[1]) {
 				out = append(out, table+"."+c[1])
 			}
 		}

@@ -30,7 +30,7 @@ func (c *Component) pageFromCard(ctx context.Context, pages PageStore, views Vie
 		return nil, nil, errors.New("from_view: provide the id from view_show and the positive version of the card to copy")
 	}
 	row, err := views.AssistantView(ctx, caller.session, source.ID)
-	if errors.Is(err, db.ErrAssistantViewNotFound) || err == nil && (row == nil || !c.host.SameMachine(row.MachineID, caller.machine)) {
+	if errors.Is(err, db.ErrAssistantViewNotFound) || err == nil && (row == nil || !c.sameMachine(row.MachineID, caller.machine)) {
 		return nil, nil, errors.New("not_found: no such live card in this conversation on this machine")
 	}
 	if err != nil {
@@ -64,7 +64,7 @@ func (c *Component) ReadViewHTML(ctx context.Context, machine, conversation, id 
 		return "", "", err
 	}
 	row, err := st.AssistantView(ctx, conversation, id)
-	if errors.Is(err, db.ErrAssistantViewNotFound) || (err == nil && (row == nil || !c.host.SameMachine(row.MachineID, machine))) {
+	if errors.Is(err, db.ErrAssistantViewNotFound) || (err == nil && (row == nil || !c.sameMachine(row.MachineID, machine))) {
 		return "", "", errors.New("not_found: no such live card in this conversation on this machine")
 	}
 	if err != nil {

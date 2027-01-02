@@ -1,0 +1,21 @@
+// No new dependency between the Rust binding, hub and feature modules. Mount the
+// two local test adapters only for an explicit cross-reader run.
+gradle.beforeProject { p ->
+    def suite = [':core:hub': 'session', ':feature:inbox': 'inbox'][p.path]
+    if (!suite) return
+    def dir = p.file(p.providers.gradleProperty('personaContractTrace').get())
+    def src = p.rootProject.file("../native/app-core/tests/android-readers/${suite}")
+    if (suite == 'session') {
+        p.pluginManager.withPlugin('org.jetbrains.kotlin.jvm') {
+            p.kotlin.sourceSets.getByName('test').kotlin.srcDir(src)
+        }
+    } else {
+        p.pluginManager.withPlugin('com.android.library') {
+            p.android.sourceSets.getByName('test').kotlin.srcDir(src)
+        }
+    }
+    p.tasks.withType(Test).configureEach { test ->
+        test.inputs.file(new File(dir, 'requests.json'))
+        test.systemProperty('persona.contract.trace', dir.absolutePath)
+    }
+}

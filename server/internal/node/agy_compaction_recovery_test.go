@@ -90,10 +90,10 @@ func TestAgyNativeCompactionRecoversNextInput(t *testing.T) {
 	refreshAgyRecoveryRow(t, n, host, row)
 	st, _ := recordtest.Get(n.state, id)
 	n.mu.Lock()
-	_, hasBaseline := n.ctxSent[id]
+	hasBaseline, _ := n.processes.TurnContextBaseline(id)
 	n.mu.Unlock()
-	if st.RecoveryPending == "" || hasBaseline {
-		t.Fatalf("row refresh after CHECKPOINT left recovery pending = %t, snapshot baseline = %t", st.RecoveryPending != "", hasBaseline)
+	if st.RecoveryPending == "" || hasBaseline != nil {
+		t.Fatalf("row refresh after CHECKPOINT left recovery pending = %t, snapshot baseline = %t", st.RecoveryPending != "", hasBaseline != nil)
 	}
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": id, "text": "Follow up"}); err != nil {
 		t.Fatal(err)
@@ -180,10 +180,10 @@ func TestAgyExplicitCompactionRecoversOnce(t *testing.T) {
 			refreshAgyRecoveryRow(t, n, host, row)
 			st, _ := recordtest.Get(n.state, id)
 			n.mu.Lock()
-			_, hasBaseline := n.ctxSent[id]
+			hasBaseline, _ := n.processes.TurnContextBaseline(id)
 			n.mu.Unlock()
-			if st.RecoveryPending != "" || !hasBaseline {
-				t.Fatalf("late explicit checkpoint left recovery pending = %t, snapshot baseline = %t", st.RecoveryPending != "", hasBaseline)
+			if st.RecoveryPending != "" || hasBaseline == nil {
+				t.Fatalf("late explicit checkpoint left recovery pending = %t, snapshot baseline = %t", st.RecoveryPending != "", hasBaseline != nil)
 			}
 
 			agyTestAppend(t, file, `{"step_index":5,"type":"CHECKPOINT","source":"SYSTEM","created_at":"2026-11-21T10:00:05Z"}`+"\n")

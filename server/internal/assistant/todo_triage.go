@@ -2,11 +2,12 @@ package assistant
 
 import (
 	"cmp"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"slices"
 	"strings"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -80,8 +81,8 @@ type todoTriage struct {
 type triageLookup func(machine, session string) (proto.Session, bool)
 
 // triageAgents are the agents the apps see on a to-do: dismissed ones are not sent (formatTodo).
-func triageAgents(t Todo) []TodoAgent {
-	out := make([]TodoAgent, 0, len(t.Agents))
+func triageAgents(t todobook.Todo) []todobook.TodoAgent {
+	out := make([]todobook.TodoAgent, 0, len(t.Agents))
 	for _, a := range t.Agents {
 		if a.DismissedAt == nil {
 			out = append(out, a)
@@ -125,14 +126,14 @@ func triageInterrupted(s proto.Session, now time.Time) bool {
 
 // triageStatus is the to-do's status as the apps work it out (the web's todoStatus): failed, done, needs_you,
 // interrupted, usage_limit, unread, working, waiting, follow_up, not_started.
-func triageStatus(t Todo, look triageLookup, now time.Time) string {
+func triageStatus(t todobook.Todo, look triageLookup, now time.Time) string {
 	if t.StartError != "" {
 		return "failed"
 	}
 	if t.DoneAt != nil {
 		return "done"
 	}
-	var active []TodoAgent
+	var active []todobook.TodoAgent
 	for _, a := range triageAgents(t) {
 		if a.ReleasedAt == nil {
 			active = append(active, a)
@@ -197,7 +198,7 @@ func triageStatus(t Todo, look triageLookup, now time.Time) string {
 }
 
 // triageLatestReview is the latest review, if any.
-func triageLatestReview(v *Supervision) *TaskReview {
+func triageLatestReview(v *todobook.Supervision) *todobook.TaskReview {
 	if v == nil || len(v.Reviews) == 0 {
 		return nil
 	}
@@ -206,14 +207,14 @@ func triageLatestReview(v *Supervision) *TaskReview {
 
 // acceptanceStands: the latest review accepted it and none came since, even when the hub reopened it (the web's
 // acceptanceStands, the SOP's "Accepted tasks").
-func acceptanceStands(t Todo) bool {
+func acceptanceStands(t todobook.Todo) bool {
 	r := triageLatestReview(t.Supervision)
 	return t.Supervision != nil && t.Supervision.State == todobook.ReviewAccepted && r != nil && r.Verdict == todobook.ReviewAccepted
 }
 
 // triageReviewState is the current review for the task list. A decision from before reopening stays in history;
 // an accepted task stays accepted while its acceptance stands.
-func triageReviewState(t Todo) string {
+func triageReviewState(t todobook.Todo) string {
 	if t.Supervision == nil {
 		return ""
 	}
@@ -293,7 +294,7 @@ func triageNormalizePRURL(raw string) string { return taskapp.NormalizePRURL(raw
 
 // triageOpenPRs are t's PRs with a fresh observation saying open and non-draft: its current PR first, then its earlier
 // ones newest first (#7935). Stale, absent or mismatched facts count for nothing.
-func triageOpenPRs(t Todo, now time.Time) []stages.TodoPRStatus {
+func triageOpenPRs(t todobook.Todo, now time.Time) []stages.TodoPRStatus {
 	fresh := func(f stages.TodoPRStatus) bool {
 		age := now.Sub(f.CheckedAt)
 		return f.State == "open" && !f.Draft && !f.CheckedAt.IsZero() && age >= 0 && age <= triagePRStatusFreshFor
@@ -381,7 +382,7 @@ func triageWaitingForMerge(t listedTodo, status string, now time.Time) bool {
 }
 
 // triageDueBy is the moment a to-do is due by: its due_at, or the end of its due day in loc; false without either.
-func triageDueBy(t Todo, loc *time.Location) (time.Time, bool) {
+func triageDueBy(t todobook.Todo, loc *time.Location) (time.Time, bool) {
 	if t.DueAt != nil {
 		return *t.DueAt, true
 	}
@@ -400,7 +401,7 @@ func triageDueBy(t Todo, loc *time.Location) (time.Time, bool) {
 // Working while an agent of it runs, else in Other open (triageTodo keeps it out of Done too). The web has the same rule
 // and shared fixtures; iOS and Android follow in their own PRs. triageRelatedRoots also keeps an open concern in a row
 // of its own; a closed concern groups like any closed to-do.
-func triageShelvable(t Todo, now time.Time, loc *time.Location) bool {
+func triageShelvable(t todobook.Todo, now time.Time, loc *time.Location) bool {
 	if t.Kind == db.KindConcern {
 		return false
 	}
@@ -415,7 +416,7 @@ func triageShelvable(t Todo, now time.Time, loc *time.Location) bool {
 // or unaccepted delivery stays awaiting review (#5732).
 // restoredAt is a restore from Shelved (zero on the hub: restores are kept on each device); loc is the user's zone, for
 // a due day; superseded: a failed start whose row's work really finished (triageSupersededFailedStarts, #3713).
-func triageExecuting(t Todo, look triageLookup) bool {
+func triageExecuting(t todobook.Todo, look triageLookup) bool {
 	if look == nil {
 		return false
 	}
@@ -508,7 +509,7 @@ func cond[T any](c bool, a, b T) T {
 
 // triageCountsAsOpen: the header's open count takes it (the web's countsAsOpen): not closed, not accepted or deployed,
 // not shelved; a failed start counts while it waits on the owner.
-func triageCountsAsOpen(t Todo, tr todoTriage) bool {
+func triageCountsAsOpen(t todobook.Todo, tr todoTriage) bool {
 	if tr.Rule == ruleFailedStart {
 		return tr.Section == triageWaiting
 	}
@@ -521,7 +522,7 @@ func triageCountsAsOpen(t Todo, tr todoTriage) bool {
 // ---- related to-dos ----
 
 // triageRelatedKeys are the keys that make two to-dos the same piece of work (delegated to projection.RelatedKeys).
-func triageRelatedKeys(t Todo) []string {
+func triageRelatedKeys(t todobook.Todo) []string {
 	return projection.RelatedKeys(projection.Facts{Title: t.Title, PlanID: t.PlanID, PRURL: t.PRURL})
 }
 
@@ -578,13 +579,13 @@ func triageRelatedRoots(list []listedTodo) func(string) string {
 	return find
 }
 
-func projectionAgents(agents []TodoAgent) []projection.Agent {
-	return projection.MapAgents(agents, func(a TodoAgent) projection.Agent {
+func projectionAgents(agents []todobook.TodoAgent) []projection.Agent {
+	return projection.MapAgents(agents, func(a todobook.TodoAgent) projection.Agent {
 		return projection.Agent{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: &a.LinkedAt, ReleasedAt: a.ReleasedAt, Title: a.Title, StartError: a.StartError, DismissedAt: a.DismissedAt}
 	})
 }
 
-func supersededFacts(t Todo) projection.Facts {
+func supersededFacts(t todobook.Todo) projection.Facts {
 	return projection.Facts{
 		ID: t.ID, Title: t.Title, PRURL: t.PRURL, PlanID: t.PlanID, Kind: t.Kind,
 		DoneAt: t.DoneAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError, SomedayUntil: t.SomedayUntil,

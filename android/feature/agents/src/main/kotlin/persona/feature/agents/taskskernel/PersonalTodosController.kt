@@ -1,5 +1,6 @@
 package persona.feature.agents.taskskernel
 
+import java.time.Instant
 import java.time.LocalDate
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
@@ -17,7 +18,9 @@ import persona.core.contracts.api.PersonalTodosApi
 import persona.core.contracts.api.TaskAddress
 import persona.core.contracts.generated.TaskManagerID
 import persona.core.contracts.generated.TodoID
+import persona.core.data.ProjectionAdapters
 import persona.core.domain.tasks.CalendarMode
+import persona.core.domain.tasks.TaskLoadState
 import persona.core.domain.tasks.PersonalTodosStore
 
 /**
@@ -35,6 +38,10 @@ class PersonalTodosController(
 
     suspend fun refreshList() {
         store.refresh()
+        if (ProjectionAdapters.enabled) {
+            val result = store.list.value.load
+            if (result is TaskLoadState.Loaded) ProjectionAdapters.dueWait(result.value.due?.nextBoundary, Instant.now())
+        }
     }
 
     suspend fun openDetail(id: TodoID) {

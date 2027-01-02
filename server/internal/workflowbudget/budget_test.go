@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 type memDigestStore struct {
@@ -120,14 +121,15 @@ func TestControllerEndToEndWithRealPostgres(t *testing.T) {
 		t.Skip("PERSONA_TEST_DATABASE_URL not set")
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, url, db.AllSets)
+	database, err := db.Open(ctx, url, db.AllSets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(store.Close)
-	if err := store.TruncateForTest(ctx); err != nil {
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
+	store := budgetstore.NewFromDB(database)
 
 	t0 := time.Now().UTC()
 	// 1) Shadow mode: non-blocking across all 6 dimensions, StateDegraded in breakerreg, 0 digest entries.
@@ -448,8 +450,8 @@ func TestDigestBackwardClockAndConcurrentSameTimestampRecord(t *testing.T) {
 
 type fakeBreakerStore struct{}
 
-func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{
+func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{
 		Allowed: true, ShadowBreached: true, BreachedDimension: assistantwire.BudgetDimTokens,
 		Snapshot: assistantwire.WorkflowBudgetSnapshot{
 			WorkflowID: p.Scope.WorkflowID, State: assistantwire.BudgetStateActive,
@@ -457,11 +459,11 @@ func (fakeBreakerStore) ReserveWorkflowBudget(_ context.Context, p db.WorkflowBu
 		},
 	}, nil
 }
-func (fakeBreakerStore) RecordWorkflowUsage(context.Context, db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+func (fakeBreakerStore) RecordWorkflowUsage(context.Context, budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
-func (fakeBreakerStore) ReconcileWorkflowSessionUsage(context.Context, db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+func (fakeBreakerStore) ReconcileWorkflowSessionUsage(context.Context, budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
 func (fakeBreakerStore) ReleaseWorkflowReservation(context.Context, assistantwire.WorkflowID, int64) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
 	return assistantwire.WorkflowBudgetSnapshot{}, false, nil

@@ -12,13 +12,10 @@ package local
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/browserhost"
 )
 
 // remoteIdle: how long the remote browser stays after its last tab closed.
@@ -31,8 +28,8 @@ const remoteTabsMax = 4
 // strict and private-allowed browser instances from fighting over Chromium's single-instance profile lock, and keep
 // one policy's cookies, sign-ins and caches apart from the other's.
 const (
-	remoteProfileStrict         = "strict"
-	remoteProfilePrivateAllowed = "private-allowed"
+	remoteProfileStrict         = browserhost.ProfileStrict
+	remoteProfilePrivateAllowed = browserhost.ProfilePrivateAllowed
 )
 
 // remoteProfile is the remote browser's resolved profile folder for one private-network policy and whether that
@@ -48,38 +45,11 @@ type remoteProfile struct {
 // this user, private (0700), and not symlinks. It returns whether the folder is ephemeral (`ephemeral_profile`) so
 // callers can surface that fallback instead of hiding it.
 func remoteProfileFor(allowPrivate bool) (remoteProfile, error) {
-	base, ephemeral, err := localpath.PrivateStateDirInfo("remote-browser")
+	p, err := browserhost.EnsureProfile("remote-browser", allowPrivate, migrateLegacyRemoteProfile)
 	if err != nil {
 		return remoteProfile{}, err
 	}
-	// PrivateStateDirInfo already checked base; re-check the parent chain and the policy folder by Lstat so a symlink
-	// planted at either level cannot redirect the profile. The ephemeral fallback lives under the system temp folder,
-	// whose parent may itself be a symlink (macOS /tmp -> /private/tmp), so only its own folders are checked there.
-	if !ephemeral {
-		if st, err := os.Lstat(filepath.Dir(base)); err != nil || !st.IsDir() {
-			return remoteProfile{}, fmt.Errorf("%s is not a directory", filepath.Dir(base))
-		}
-	}
-	if err := checkRemotePrivateDir(base); err != nil {
-		return remoteProfile{}, err
-	}
-	sub := remoteProfileStrict
-	if allowPrivate {
-		sub = remoteProfilePrivateAllowed
-	}
-	dir := filepath.Join(base, sub)
-	if !ephemeral {
-		if err := migrateLegacyRemoteProfile(sub, base, dir); err != nil {
-			return remoteProfile{}, err
-		}
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
-		return remoteProfile{}, err
-	}
-	if err := checkRemotePrivateDir(dir); err != nil {
-		return remoteProfile{}, err
-	}
-	return remoteProfile{Dir: dir, Ephemeral: ephemeral}, nil
+	return remoteProfile{Dir: p.Dir(), Ephemeral: p.Ephemeral()}, nil
 }
 
 // remoteProfileDir is the remote browser's own profile folder for one private-network policy.
@@ -90,17 +60,7 @@ var remoteProfileDir = func(allowPrivate bool) (string, error) {
 
 // checkRemotePrivateDir refuses a path that is not a real directory owned by this user and readable only by them.
 func checkRemotePrivateDir(dir string) error {
-	st, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !st.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
-	}
-	if osproc.PosixFileMode && (st.Mode().Perm()&0o077 != 0 || !osproc.OwnedByMe(st)) {
-		return fmt.Errorf("%s is not private to this user (mode %v)", dir, st.Mode().Perm())
-	}
-	return nil
+	return browserhost.CheckPrivateDir(dir)
 }
 
 // startRemoteBrowserFn launches the remote browser for a Host; tests swap it.
@@ -134,13 +94,7 @@ func remoteBrowserArgs(profile, proxyAddr string) []string {
 		base = base[:len(base)-1]
 	}
 	out := append([]string{}, base...)
-	out = append(out,
-		"--proxy-server=http://"+proxyAddr,
-		"--proxy-bypass-list=<-loopback>",
-		"--disable-quic",
-		"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-		"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-	)
+	out = append(out, browserhost.ProxyFlags(proxyAddr)...)
 	return append(out, "about:blank")
 }
 

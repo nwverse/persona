@@ -292,12 +292,12 @@ func (h *Hub) forgetIdentities() {
 func (h *Hub) ownersChanged() {
 	c := &h.owners
 	c.mu.Lock()
-	c.def, c.lastDef, c.errUntil = "", "", time.Time{}
-	c.refreshing = false
+	c.def, c.lastDef, c.errUntil, c.refreshing = "", "", time.Time{}, false
 	c.refreshID++
 	c.idents, c.identsFrom = nil, nil
 	c.gen++
 	c.mu.Unlock()
+	h.bus.initialHello.Changed()
 	h.listReads.RosterChanged()
 }
 

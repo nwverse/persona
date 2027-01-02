@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var pbcopyPath, pbpastePath = "/usr/bin/pbcopy", "/usr/bin/pbpaste"
@@ -23,13 +25,12 @@ func clipboardEnv() []string {
 	return append(os.Environ(), "LANG=en_US.UTF-8", "LC_ALL=en_US.UTF-8", "LC_CTYPE=en_US.UTF-8")
 }
 
-// clipboardMost is the most text that goes either way.
-const clipboardMost = 1 << 20
+const clipboardMost = 1 << 20 // the most text that goes either way
 
-// macClipboard is computer.clipboard: {"set": text} puts text on the clipboard; {} reads it ({"text": …}).
-func macClipboard(ctx context.Context, params json.RawMessage) (any, error) {
+// macClipboard is computer.clipboard: {"set": text} puts text on the clipboard ({"ok": true}); {} reads it ({"text": …}).
+func macClipboard(ctx context.Context, params json.RawMessage) (proto.ComputerClipboardResult, error) {
 	if installOS != "darwin" {
-		return nil, errors.New("只有 Mac 有这个剪贴板")
+		return proto.ComputerClipboardResult{}, errors.New("只有 Mac 有这个剪贴板")
 	}
 	var p struct {
 		Set *string `json:"set"`
@@ -39,21 +40,20 @@ func macClipboard(ctx context.Context, params json.RawMessage) (any, error) {
 	defer cancel()
 	if p.Set != nil {
 		if len(*p.Set) > clipboardMost {
-			return nil, errors.New("太长了")
+			return proto.ComputerClipboardResult{}, errors.New("太长了")
 		}
 		cmd := exec.CommandContext(ctx, pbcopyPath)
-		cmd.Env = clipboardEnv()
-		cmd.Stdin = strings.NewReader(*p.Set)
+		cmd.Env, cmd.Stdin = clipboardEnv(), strings.NewReader(*p.Set)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, errors.New("没放进剪贴板：" + strings.TrimSpace(string(out)))
+			return proto.ComputerClipboardResult{}, errors.New("没放进剪贴板：" + strings.TrimSpace(string(out)))
 		}
-		return map[string]any{"ok": true}, nil
+		return proto.ComputerClipboardSet(), nil
 	}
 	paste := exec.CommandContext(ctx, pbpastePath)
 	paste.Env = clipboardEnv()
 	out, err := paste.Output()
 	if err != nil {
-		return nil, errors.New("读不了剪贴板")
+		return proto.ComputerClipboardResult{}, errors.New("读不了剪贴板")
 	}
 	if len(out) > clipboardMost {
 		cut := clipboardMost
@@ -62,5 +62,5 @@ func macClipboard(ctx context.Context, params json.RawMessage) (any, error) {
 		}
 		out = out[:cut]
 	}
-	return map[string]any{"text": string(out)}, nil
+	return proto.ComputerClipboardText(string(out)), nil
 }

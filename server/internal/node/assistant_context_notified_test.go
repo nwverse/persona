@@ -99,9 +99,7 @@ func TestRecentlyNotifiedLineGoesInTheNextMessageAndNothingElseMoves(t *testing.
 	if strings.Contains(msgs[2], "Deploy finished") {
 		t.Errorf("the third message repeats the line, unchanged:\n%s", msgs[2])
 	}
-	n.mu.Lock()
-	same, rev := n.processes.Session(testThread) == p, n.ctxRev[testThread]
-	n.mu.Unlock()
+	same, rev := n.processes.Session(testThread) == p, n.processes.TurnRevision(testThread)
 	if !same || nowOf(p).Cmd == nil || rev != 300 {
 		t.Errorf("process replaced (%v) or the last revision %d is not 300", !same, rev)
 	}
@@ -146,27 +144,8 @@ func TestAnOlderContextAnswerArrivingLateIsNotSent(t *testing.T) {
 	if got := reads(); got != 4 {
 		t.Errorf("%d reads, want 4 (the stale one asked again)", got)
 	}
-	n.mu.Lock()
-	rev := n.ctxRev[testThread]
-	n.mu.Unlock()
+	rev := n.processes.TurnRevision(testThread)
 	if rev != 300 {
 		t.Errorf("revision %d, want 300", rev)
-	}
-}
-
-// An answer with no revision (an older hub) is never held back, and an equal or newer one goes as it is.
-func TestContextOlder(t *testing.T) {
-	n := assistantNode(t)
-	n.ctxRev = map[string]int64{"c": 100}
-	for _, tc := range []struct {
-		rev  int64
-		want bool
-	}{{0, false}, {99, true}, {100, false}, {101, false}} {
-		if got := n.contextOlder("c", contextAnswer{Revision: tc.rev}); got != tc.want {
-			t.Errorf("revision %d: older = %v, want %v", tc.rev, got, tc.want)
-		}
-	}
-	if n.contextOlder("other", contextAnswer{Revision: 1}) {
-		t.Error("a conversation that has been sent nothing has no newer snapshot")
 	}
 }

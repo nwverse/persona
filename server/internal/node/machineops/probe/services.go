@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -31,24 +32,28 @@ const (
 // so unit tests can exercise Linux systemd, macOS launchd, Docker, truncation,
 // and self-protection without touching host services.
 type machineServiceRunner struct {
-	goos     string
-	home     string
-	now      func() time.Time
-	lookPath func(string) (string, error)
-	run      func(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, bool, error)
-	readFile func(string) ([]byte, error)
-	readDir  func(string) ([]os.DirEntry, error)
+	goos           string
+	home           string
+	dataDir        string
+	now            func() time.Time
+	lookPath       func(string) (string, error)
+	run            func(ctx context.Context, maxBytes int, name string, args ...string) ([]byte, bool, error)
+	readFile       func(string) ([]byte, error)
+	readDir        func(string) ([]os.DirEntry, error)
+	openBuiltinLog func(rootDir string, parts ...string) (*os.File, error)
 }
 
 func (n *Local) servicesRunner() *machineServiceRunner {
 	return &machineServiceRunner{
-		goos:     runtime.GOOS,
-		home:     n.home,
-		now:      time.Now,
-		lookPath: exec.LookPath,
-		run:      runBoundedCommand,
-		readFile: os.ReadFile,
-		readDir:  os.ReadDir,
+		goos:           runtime.GOOS,
+		home:           n.home,
+		dataDir:        n.dir,
+		now:            time.Now,
+		lookPath:       exec.LookPath,
+		run:            runBoundedCommand,
+		readFile:       os.ReadFile,
+		readDir:        os.ReadDir,
+		openBuiltinLog: openRegularInRootNoFollow,
 	}
 }
 
@@ -268,12 +273,95 @@ func normalizeSystemdState(active, sub string) proto.ServiceState {
 	}
 }
 
+func (r *machineServiceRunner) builtinManagerDataDir() string {
+	if r.dataDir != "" {
+		return r.dataDir
+	}
+	if r.home == "" {
+		return ""
+	}
+	return filepath.Join(r.home, ".persona")
+}
+
+func (r *machineServiceRunner) builtinManagerUsesLogFile(ctx context.Context, unit proto.ServiceID) (string, bool) {
+	unitFile, ok := managerconf.BuiltinSystemdUnitFile(unit.String())
+	if !ok || r.lookPath == nil || r.run == nil {
+		return "", false
+	}
+	dataDir := r.builtinManagerDataDir()
+	if dataDir == "" {
+		return "", false
+	}
+	if _, err := r.lookPath("systemctl"); err != nil {
+		return "", false
+	}
+	expectedLog := managerconf.BuiltinLogPath(dataDir)
+	run := func(cctx context.Context, maxBytes int, args ...string) ([]byte, bool, error) {
+		return r.run(cctx, maxBytes, "systemctl", args...)
+	}
+	usesFile, _ := managerconf.BuiltinSystemdUnitUsesLogFile(ctx, unitFile, expectedLog, run)
+	if !usesFile {
+		return "", false
+	}
+	return dataDir, true
+}
+
+// readRegularTailFromFile verifies that an already-opened handle refers to a regular file
+// and reads at most maxBytes from its tail.
+func readRegularTailFromFile(f *os.File, maxBytes int64) ([]byte, bool, error) {
+	defer f.Close()
+	if maxBytes <= 0 {
+		return nil, false, errors.New("maxBytes must be positive")
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, false, errors.New("not a regular file")
+	}
+	truncated := false
+	size := st.Size()
+	if size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+		truncated = true
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		data = data[len(data)-int(maxBytes):]
+		truncated = true
+	}
+	return data, truncated, nil
+}
+
 func (r *machineServiceRunner) systemdLogs(ctx context.Context, unit proto.ServiceID, lines int) (proto.MachineServiceLogsResult, error) {
 	res := proto.MachineServiceLogsResult{
 		Kind:   proto.ServiceKindSystemd,
 		ID:     unit,
 		Lines:  lines,
 		Source: "journalctl",
+	}
+	// Only the Persona built-in assistant service reads its fixed manager.log inside the trusted
+	// Persona data directory when systemd reports that exact file target; all other units and
+	// fallback cases (pre-240 journald, error/non-regular/missing file) keep using journalctl.
+	if dataDir, ok := r.builtinManagerUsesLogFile(ctx, unit); ok {
+		openFn := r.openBuiltinLog
+		if openFn == nil {
+			openFn = openRegularInRootNoFollow
+		}
+		if f, err := openFn(dataDir, managerconf.BuiltinLogRelParts()...); err == nil {
+			if data, trunc, rerr := readRegularTailFromFile(f, proto.ServiceLogsMaxBytes); rerr == nil {
+				res.Source = "file"
+				content, byteTrimmed := trimLogBytes(data, trunc)
+				res.Content, res.Truncated = trimLogLines(content, lines, byteTrimmed)
+				return res, nil
+			}
+		}
 	}
 	if _, err := r.lookPath("journalctl"); err != nil {
 		res.Note = "journalctl not found"

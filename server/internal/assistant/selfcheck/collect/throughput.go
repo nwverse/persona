@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
@@ -59,7 +60,7 @@ var workerEventKinds = []string{
 }
 
 type selfCheckUsageSpanStore interface {
-	UsageSpans(ctx context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error)
+	UsageSpans(ctx context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error)
 }
 
 type selfCheckWorkEventStore interface {
@@ -153,6 +154,11 @@ func (c *Component) collectUsageThroughput(
 	}
 	uStore, ok := h.Store().(selfCheckUsageSpanStore)
 	if !ok {
+		if resolved := usagestore.StoreOf(h.Store()); resolved != nil {
+			uStore, ok = resolved, true
+		}
+	}
+	if !ok {
 		return false, false
 	}
 	bounds := buildThroughputUsageBoundsForWindow(win7dStart, win24hStart, until, loc, nightWin)
@@ -161,7 +167,7 @@ func (c *Component) collectUsageThroughput(
 	}
 	spanCount := len(bounds) - 1
 
-	machineSpans, err := uStore.UsageSpans(ctx, bounds, db.UsageByMachine)
+	machineSpans, err := uStore.UsageSpans(ctx, bounds, usagestore.UsageByMachine)
 	if err != nil {
 		h.Logf("self_check: throughput usage by machine: %v", err)
 		return false, false
@@ -205,7 +211,7 @@ func (c *Component) collectUsageThroughput(
 			}
 		}
 
-		machineKey := selfcheck.NormalizeMachineID(sp.Machine)
+		machineKey := selfcheck.NormalizeMachineID(string(sp.Machine))
 		entry := byMachine[machineKey]
 		if entry == nil {
 			machineName := ""
@@ -251,7 +257,7 @@ func (c *Component) collectUsageThroughput(
 	if ctx.Err() != nil {
 		return true, false
 	}
-	agentSpans, err := uStore.UsageSpans(ctx, bounds, db.UsageByAgent)
+	agentSpans, err := uStore.UsageSpans(ctx, bounds, usagestore.UsageByAgent)
 	if err != nil {
 		h.Logf("self_check: throughput usage by engine: %v", err)
 		return true, false
@@ -570,7 +576,7 @@ func buildThroughputUsageBoundsForWindow(win7dStart, win24hStart, until time.Tim
 	return autopull.BuildThroughputUsageBounds(win7dStart, win24hStart, until, loc, start, end)
 }
 
-func spanTotalTokens(sp db.UsageSpan) int64 {
+func spanTotalTokens(sp usagestore.UsageSpan) int64 {
 	return max(sp.Input, 0) + max(sp.CacheWrite, 0) + max(sp.CacheRead, 0) + max(sp.Output, 0)
 }
 

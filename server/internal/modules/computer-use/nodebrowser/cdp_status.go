@@ -119,10 +119,10 @@ func probeCDP(ctx context.Context, cfg cdpConfig) (bool, cdpVersionInfo, string)
 }
 
 // cdpStatus answers browser.status on Linux nodes.
-// When neither PERSONA_BROWSER_CDP_URL nor PERSONA_BROWSER_CDP_PORT is set, it returns a zero proto.Browser immediately
-// without opening any sockets.
+// When neither explicit CDP env nor managed mode is configured, it returns a zero proto.Browser immediately without
+// opening any sockets or starting a browser.
 func cdpStatus(ctx context.Context) proto.Browser {
-	cfg, configured, err := loadCDPConfig()
+	ep, configured, err := loadCDPEndpoint()
 	if !configured {
 		return proto.Browser{}
 	}
@@ -136,6 +136,10 @@ func cdpStatus(ctx context.Context) proto.Browser {
 			Note:      "Invalid Linux Chromium CDP configuration: " + err.Error(),
 		}
 	}
+	if ep.managed {
+		return managedCDPStatus(ctx)
+	}
+	cfg := ep.cfg
 	ok, info, note := probeCDP(ctx, cfg)
 	return proto.Browser{
 		Backend:   cdpBackendName,

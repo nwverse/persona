@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -40,7 +42,7 @@ func TestCodexAssistantStartTiming(t *testing.T) {
 	codexapptest.CheckStartTiming(t, func(t *testing.T) (*log.Logger, string, func(context.Context) error) {
 		n, trace := offlineCodexProcessTest(t, testThread)
 		n.codexPool.Configure(proto.CodexConfig{})
-		t.Setenv("CODEX_HOME", n.legacyCodexHome())
+		t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 		cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 		return n.logger, trace, func(ctx context.Context) error {
 			_, err := n.admitAssistant(sessionexec.WithSendTrace(ctx, "timing-test"), assistantMessage{cwd: cwd, launcher: "codex", text: "First test input."})
@@ -71,7 +73,7 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 		}
 	})
 	recordtest.Load(n.state, map[string]recordtest.Row{id: {Launcher: "codex", OriginKnown: true}})
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("initial list = %+v", rows)
 	}
 	var saved recordtest.Row
@@ -81,7 +83,7 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 	n.state = newRecords()
 	recordtest.Load(n.state, map[string]recordtest.Row{id: saved})
 	clearOfflineCodexSources(n)
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("list with persisted Cwd and cold registry = %+v", rows)
 	}
 	clearOfflineCodexSources(n)
@@ -192,7 +194,7 @@ func TestOfflineCodexAssistantColdArchivedLegacyHome(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if path := writeOfflineAssistantHeader(t, profileB, testThread, t.TempDir(), nil); rolloutThreadID(homeB, path) != testThread {
+			if path := writeOfflineAssistantHeader(t, profileB, testThread, t.TempDir(), nil); codexhistory.RolloutThreadID(homeB, path) != testThread {
 				t.Fatal("alternate home fixture has no colliding raw ID")
 			}
 			recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
@@ -256,7 +258,7 @@ func TestOfflineCodexAssistantNewAlternateHomeColdResume(t *testing.T) {
 	home := nodeassistant.ScopePath(filepath.Join(t.TempDir(), "profile"))
 	n.codexPool.Configure(proto.CodexConfig{})
 	t.Setenv("CODEX_HOME", home)
-	wantID := codexhome.SourceID(home, testThread, n.legacyCodexHome())
+	wantID := codexhome.SourceID(home, testThread, n.identityReader().LegacyHome())
 	cwd := identity.HealthDir(n.home)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
@@ -270,14 +272,14 @@ func TestOfflineCodexAssistantNewAlternateHomeColdResume(t *testing.T) {
 	if !ok || source.Home() != home || source.Thread() != testThread || !fileExists(source.Path()) {
 		t.Fatalf("new source = %+v, present=%t", source, ok)
 	}
-	p := n.takeAssistant(wantID)
+	p := n.seat().Take(wantID)
 	if p == nil {
 		t.Fatal("the public ID did not own the new process")
 	}
-	stopAndWait([]*nodeassistant.Process{p})
+	nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait)
 	clearOfflineCodexSources(n)
 	codexapptest.ClearTrace(t, trace)
-	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 	if _, err := requestCtx(t, ctx, n, "session.send", map[string]any{"session_id": wantID, "text": "continue in alternate home"}); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +351,7 @@ func TestOfflineCodexAssistantColdOperationsRejectUnownedCwd(t *testing.T) {
 	n.codexPool.Configure(proto.CodexConfig{})
 	cwd := filepath.Join(n.dir, identity.HealthDirName("m-abcdef"))
 	path := writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
-	if n.codexPool.Register(n.legacyCodexHome(), testThread, path) != testThread {
+	if n.codexPool.Register(n.identityReader().LegacyHome(), testThread, path) != testThread {
 		t.Fatal("failed to register the inaccessible rollout")
 	}
 	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", OriginKnown: true})
@@ -392,7 +394,7 @@ func TestOfflineCodexAssistantColdCompactAfterList(t *testing.T) {
 	cwd := identity.HealthDir(n.home)
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
 	recordtest.Put(n.state, testThread, recordtest.Row{OriginKnown: true})
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
 		t.Fatalf("list = %+v", rows)
 	}
 	if st, _ := recordtest.Get(n.state, testThread); st.Cwd != cwd || st.Launcher != "" {
@@ -410,7 +412,7 @@ func TestOfflineCodexAssistantColdCompactAfterList(t *testing.T) {
 func TestScheduledCodexFirstTurnAfterCatalogChange(t *testing.T) {
 	n, trace, hub := offlineCodexWithHub(t, testThread)
 	n.codexPool.Configure(proto.CodexConfig{})
-	t.Setenv("CODEX_HOME", n.legacyCodexHome())
+	t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 	t.Setenv("PERSONA_FAKE_CODEX_LAZY", "1")
 	hub.setCatalog("initial", nil)
 	cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
@@ -451,7 +453,7 @@ func TestEmptyCodexStartPersistence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, trace := offlineCodexProcessTest(t, testThread)
 			n.codexPool.Configure(proto.CodexConfig{})
-			t.Setenv("CODEX_HOME", n.legacyCodexHome())
+			t.Setenv("CODEX_HOME", n.identityReader().LegacyHome())
 			t.Setenv("PERSONA_FAKE_CODEX_LAZY", "1")
 			cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 			ex := modelExecution{OriginKnown: true}

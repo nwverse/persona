@@ -196,15 +196,8 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 			row, _, ok := n.runtimes.RowOf(id)
 			return row, ok
 		},
-		Restarting: n.switching().UnderWay,
-		StartEnded: func(id string) (time.Time, bool) {
-			r := n.starts.get(id)
-			if r == nil {
-				return time.Time{}, false
-			}
-			return r.ended, true
-		},
-
+		Restarting:        n.switching().UnderWay,
+		StartEnded:        n.sessionLaunch.Ended,
 		CodeAgyInTerminal: codeAgyInTerminal,
 		CodeNotFound:      codeNotFound,
 		NoTerminal:        termflow.NoTerminal,

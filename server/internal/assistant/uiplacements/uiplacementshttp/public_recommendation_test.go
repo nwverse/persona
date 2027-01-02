@@ -221,6 +221,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			// visibility hidden with an android pre_adoption mount, while the binding hosts grow to include android.
 			androidExpanded := map[assistantwire.UIPlacementID][]string{
 				"core/navigation.conversation-row-direction-badge": {"web", "android", "harmony", "ios", "macos"},
+				"core/navigation.conversation-row-origin":          {"web", "android"},
 				"core/conversation.attach-live":                    {"web", "android"},
 				"core/conversation.side-sessions":                  {"web", "android"},
 				"core/conversation.resume-terminal":                {"web", "android"},

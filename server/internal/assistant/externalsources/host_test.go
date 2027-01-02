@@ -3,6 +3,7 @@ package externalsources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"slices"
 	"strings"
@@ -10,36 +11,77 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fakeHost is the component's Host in its tests: the platform's fake, with no main conversation, no direction book,
-// no to-dos and no tracks behind it, unless a test sets the field that says otherwise.
+type fakeDirections struct {
+	directions map[string]string
+	unloaded   bool
+}
+
+func (f *fakeDirections) Snapshot(_ context.Context, id string) (direction.Direction, bool, bool) {
+	if f.unloaded {
+		return direction.Direction{}, false, false
+	}
+	name, ok := f.directions[id]
+	return direction.Direction{Name: name}, ok, true
+}
+
+type fakePageRoutine struct{ isRoutine bool }
+
+func (f fakePageRoutine) IsConversation(context.Context, string, string) bool { return f.isRoutine }
+
+type fakePreparedWaiter struct {
+	wait func(context.Context, proto.Interaction, approval.Operation) (approval.Outcome, error)
+}
+
+func (f fakePreparedWaiter) Wait(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+	if f.wait != nil {
+		return f.wait(ctx, ix, op)
+	}
+	return approval.Outcome{}, nil
+}
+
+type fakeOwnerTurns struct {
+	fn func(context.Context, string, string) ([]string, bool)
+}
+
+func (f fakeOwnerTurns) VerifiedOwnerTurnTexts(ctx context.Context, machine, session string) ([]string, bool) {
+	if f.fn == nil {
+		return nil, false
+	}
+	return f.fn(ctx, machine, session)
+}
+
+func emptyGuestPort(t *testing.T) *meetingbook.Port {
+	t.Helper()
+	st := &platformtest.MemStore{}
+	svc := meetingbook.New(meetingbook.NewDeps(st, time.Now, func(m string) string { return m }, func(a, b string) bool { return a == b }, func(error) {}))
+	p := meetingbook.NewPort(func() *meetingsessionapp.Service { return svc }, nil)
+	return &p
+}
+
+// fakeHost is the component's Host in its tests: the platform's fake, with no main conversation, no to-dos and no
+// tracks behind it, unless a test sets the field that says otherwise.
 type fakeHost struct {
 	*platformtest.FakeBase
 	main       [2]string // the main conversation's machine and session
 	directions map[string]string
 	unloaded   bool // the direction book cannot be read
 	leaders    []string
-	named      []string // the tool names ToolsNamed was asked for
 }
 
 func (*fakeHost) AuditFleetAutonomy(context.Context, string, string, string, string, string, string, json.RawMessage, json.RawMessage, string, json.RawMessage, proto.DecisionClass, func(context.Context) error) error {
 	return nil
-}
-
-func (*fakeHost) CardWait() time.Duration { return time.Minute }
-
-func (h *fakeHost) Direction(_ context.Context, id string) (string, bool, bool) {
-	if h.unloaded {
-		return "", false, false
-	}
-	name, ok := h.directions[id]
-	return name, ok, true
 }
 
 func (*fakeHost) DispatchScheduleGuard(context.Context, string, string) error { return nil }
@@ -48,48 +90,33 @@ func (*fakeHost) EnsureTodosLoaded(context.Context) error { return nil }
 
 func (*fakeHost) InternalFleetAutonomyCallerOK(context.Context, string, string) bool { return false }
 
-func (*fakeHost) IsGuest(context.Context, string, string) bool { return false }
-
-func (*fakeHost) IsPageRoutineConversation(context.Context, string, string) bool { return false }
-
 func (*fakeHost) KnownSpace(context.Context, string) (string, error) { return "", nil }
 
-func (h *fakeHost) Leaders(context.Context) ([]string, bool) { return h.leaders, true }
-
-func (h *fakeHost) MainOn(_ context.Context, machine, session string) bool {
-	return h.main == [2]string{machine, session}
-}
-
-func (*fakeHost) OwnerTurnTexts(context.Context, string, string) ([]string, bool) { return nil, false }
-
-func (*fakeHost) TodoTitle(string) (string, bool) { return "", false }
-
-func (*fakeHost) TodosChanged(context.Context) {}
-
-func (h *fakeHost) ToolsNamed(_ context.Context, names ...string) []proto.Tool {
-	h.named = append(h.named, names...)
-	tools := make([]proto.Tool, 0, len(names))
-	for _, n := range names {
-		tools = append(tools, proto.Tool{Name: n})
-	}
-	return tools
-}
-
-func (*fakeHost) TrackTitle(context.Context, string) (string, bool) { return "", false }
-
-func (*fakeHost) WaitPreparedCard(context.Context, proto.Interaction, approval.Operation) (approval.Outcome, error) {
-	return approval.Outcome{}, nil
-}
-
-func (*fakeHost) WatchesChanged(context.Context) {}
-
 var _ Host = (*fakeHost)(nil)
+
+func (h *fakeHost) testOptions(t *testing.T) []Option {
+	t.Helper()
+	guests := emptyGuestPort(t)
+	return []Option{
+		WithCardWait(func() time.Duration { return time.Minute }),
+		WithDirections(func() DirectionSnapshotter {
+			return &fakeDirections{directions: h.directions, unloaded: h.unloaded}
+		}),
+		WithGuests(func() *meetingbook.Port { return guests }),
+		WithPageRoutine(func() PageRoutineChecker { return fakePageRoutine{} }),
+		WithPreparedCard(func() PreparedCardWaiter { return fakePreparedWaiter{} }),
+		WithMainOn(func(_ context.Context, machine, session string) bool {
+			return h.main == [2]string{machine, session}
+		}),
+		WithSavedLeaders(func(context.Context) ([]string, bool) { return h.leaders, true }),
+	}
+}
 
 // The component is made from a Host alone: it keeps the Host it was given, names its two route modules as the root
 // registered them, and offers the external source tools to the main conversation on its machine alone.
 func TestNewTakesNoService(t *testing.T) {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), main: [2]string{"server", "main"}}
-	c := New(h)
+	c := New(h, h.testOptions(t)...)
 	if c.host.Store() == nil {
 		t.Fatal("the component's Host hands it no store")
 	}
@@ -99,6 +126,7 @@ func TestNewTakesNoService(t *testing.T) {
 	if got, want := c.WatchRoutes().Name(), seam.NewModuleName("external-watches"); got != want {
 		t.Fatalf("watch routes module %v, want %v", got, want)
 	}
+	var offered []string
 	for _, tc := range []struct {
 		machine, session string
 		want             bool
@@ -106,12 +134,16 @@ func TestNewTakesNoService(t *testing.T) {
 		if got := c.ToolCaller(t.Context(), tc.machine, tc.session); got != tc.want {
 			t.Errorf("ToolCaller(%q, %q) = %v, want %v", tc.machine, tc.session, got, tc.want)
 		}
-		if got := len(c.SourceTools(t.Context(), tc.machine, tc.session)) == 2; got != tc.want {
+		tools := c.SourceTools(t.Context(), tc.machine, tc.session)
+		if got := len(tools) == 2; got != tc.want {
 			t.Errorf("SourceTools(%q, %q) offered: %v, want %v", tc.machine, tc.session, got, tc.want)
 		}
+		for _, tool := range tools {
+			offered = append(offered, tool.Name)
+		}
 	}
-	if !slices.Equal(h.named, []string{ReadTool, WriteTool}) {
-		t.Fatalf("tools asked of the Host: %v", h.named)
+	if !slices.Equal(offered, []string{ReadTool, WriteTool}) {
+		t.Fatalf("tools offered: %v", offered)
 	}
 	if !IsSourceTool(ReadTool) || !IsSourceTool(WriteTool) || IsSourceTool(WatchTool) || !IsWatchTool(WatchTool) || IsWatchTool(ReadTool) {
 		t.Fatal("the tool predicates do not match the tools' names")
@@ -126,7 +158,7 @@ func TestNewTakesNoService(t *testing.T) {
 // an unreadable book is an error, not a missing direction.
 func TestDirectionExistsReadsTheBookThenTheLeaders(t *testing.T) {
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), directions: map[string]string{"dir_a": "Release"}, leaders: []string{"dir_b"}}
-	c := New(h)
+	c := New(h, h.testOptions(t)...)
 	for id, want := range map[assistantwire.ExternalTargetID]bool{"dir_a": true, "dir_b": true, "dir_c": false} {
 		if got, err := c.DirectionExists(t.Context(), id); err != nil || got != want {
 			t.Errorf("DirectionExists(%s) = %v, %v; want %v", id, got, err, want)
@@ -135,6 +167,152 @@ func TestDirectionExistsReadsTheBookThenTheLeaders(t *testing.T) {
 	h.unloaded = true
 	if _, err := c.DirectionExists(t.Context(), "dir_a"); err == nil {
 		t.Fatal("an unreadable direction book reads as a direction that exists or not")
+	}
+}
+
+// Missing collaborators fail closed on every security and authority boundary.
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	store := newWatchFakeStore()
+	base := platformtest.NewBase(t)
+	base.SetStore(store)
+	h := &fakeHost{FakeBase: base, main: [2]string{"server", "main"}, leaders: []string{"dir_a"}}
+	c := New(h) // zero collaborators wired
+	ctx := t.Context()
+
+	if _, err := c.DirectionExists(ctx, "dir_a"); err == nil {
+		t.Fatal("nil directions collaborator must fail closed with an error")
+	}
+	if c.watchOwnerConsentVerified(ctx, "server", "main", true, false, "", "Rule") {
+		t.Fatal("nil owner-turns collaborator must fail closed")
+	}
+	if tools := c.WatchTools(ctx, "server", "main"); tools != nil {
+		t.Fatalf("nil guest/page-routine collaborators must deny WatchTools, got %+v", tools)
+	}
+	res := c.RunWatchTool(ctx, assistantwire.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "main"}, json.RawMessage(`{"action":"list"}`))
+	if !res.IsError {
+		t.Fatalf("nil guest/page-routine collaborators must deny RunWatchTool, got %+v", res)
+	}
+	// With only guests wired and page-routine still nil, watch access stays denied.
+	guests := emptyGuestPort(t)
+	cNoPR := New(h, WithGuests(func() *meetingbook.Port { return guests }))
+	if tools := cNoPR.WatchTools(ctx, "server", "main"); tools != nil {
+		t.Fatalf("nil page-routine collaborator must deny WatchTools, got %+v", tools)
+	}
+	// With only page-routine wired and guests still nil, watch access stays denied.
+	cNoGuest := New(h, WithPageRoutine(func() PageRoutineChecker { return fakePageRoutine{} }))
+	if tools := cNoGuest.WatchTools(ctx, "server", "main"); tools != nil {
+		t.Fatalf("nil guests collaborator must deny WatchTools, got %+v", tools)
+	}
+	// Nil prepared card waiter fails closed with approval.ErrNotApplied.
+	if _, err := c.waitPreparedCard(ctx, proto.Interaction{}, approval.Operation{}); !errors.Is(err, approval.ErrNotApplied) {
+		t.Fatalf("nil prepared-card collaborator err = %v, want approval.ErrNotApplied", err)
+	}
+	// Nil watches-changed notifier is a safe no-op; wired notifier is invoked.
+	c.watchesChanged(ctx)
+	notified := 0
+	New(h, WithWatchesChanged(func(context.Context) { notified++ })).watchesChanged(ctx)
+	if notified != 1 {
+		t.Fatalf("watchesChanged invoked %d times, want 1", notified)
+	}
+	// Nil todos-changed notifier is a safe no-op; wired notifier is invoked.
+	c.todosChanged(ctx)
+	todosNotified := 0
+	New(h, WithTodosChanged(func(context.Context) { todosNotified++ })).todosChanged(ctx)
+	if todosNotified != 1 {
+		t.Fatalf("todosChanged invoked %d times, want 1", todosNotified)
+	}
+	// Nil MainOn fails closed (no write/read tool access).
+	if c.ToolCaller(ctx, "server", "main") || c.ReadToolCaller(ctx, "server", "main") {
+		t.Fatal("nil mainOn collaborator must fail closed")
+	}
+	if tools := c.SourceTools(ctx, "server", "main"); len(tools) != 0 {
+		t.Fatalf("nil mainOn collaborator must deny SourceTools, got %+v", tools)
+	}
+	// Nil SavedLeaders fails closed with an error when the direction book does not already contain the id.
+	cNoLeaders := New(h, WithDirections(func() DirectionSnapshotter {
+		return &fakeDirections{directions: map[string]string{"dir_known": "Known"}}
+	}))
+	if exists, err := cNoLeaders.DirectionExists(ctx, "dir_known"); err != nil || !exists {
+		t.Fatalf("DirectionExists(dir_known) = %v, %v; want true, nil", exists, err)
+	}
+	if _, err := cNoLeaders.DirectionExists(ctx, "dir_a"); err == nil {
+		t.Fatal("nil savedLeaders collaborator must fail closed with an error")
+	}
+	// Nil TodoBook or nil-returning getter fails closed ("", false) and refuses todo target checks.
+	for _, tc := range []struct {
+		name string
+		comp *Component
+	}{
+		{"omitted", c},
+		{"nil_fn", New(h, WithTodoBook(nil))},
+		{"nil_book", New(h, WithTodoBook(func() *todobook.Book { return nil }))},
+	} {
+		if title, ok := tc.comp.todoTitle("todo_1"); ok || title != "" {
+			t.Fatalf("%s todoTitle = (%q, %v), want (\"\", false)", tc.name, title, ok)
+		}
+		if err := tc.comp.checkExternalTarget(ctx, assistantwire.ExternalTargetTodo, "todo_1"); !errors.Is(err, db.ErrTodoNotFound) {
+			t.Fatalf("%s checkExternalTarget(todo) err = %v, want db.ErrTodoNotFound", tc.name, err)
+		}
+	}
+	// Nil TrackTitle fails closed ("", false) and falls back to humanizing the slug in watch views.
+	if title, ok := c.trackTitle(ctx, "release_ops"); ok || title != "" {
+		t.Fatalf("nil trackTitle = (%q, %v), want (\"\", false)", title, ok)
+	}
+	if label := c.externalWatchSpaceLabel(ctx, i18n.Lang("en"), "release_ops"); label != "Release ops" {
+		t.Fatalf("nil trackTitle space label = %q, want %q", label, "Release ops")
+	}
+}
+
+func TestDirectCollaboratorWiring(t *testing.T) {
+	ctx := t.Context()
+	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	book := todobook.New(todobook.NewConfig())
+	if _, err := book.LoadInventory(ctx, todobook.NewInventoryDeps()); err != nil {
+		t.Fatal(err)
+	}
+	book.AddRow(ctx, db.TodoRow{ID: "todo_42", Title: "Ship release"})
+
+	c := New(h,
+		WithTodoBook(func() *todobook.Book { return book }),
+		WithTrackTitle(func(_ context.Context, slug string) (string, bool) {
+			if slug == "ops" {
+				return "Operations", true
+			}
+			return "", false
+		}),
+		WithMainOn(func(_ context.Context, machine, session string) bool {
+			return machine == "box" && session == "main"
+		}),
+		WithSavedLeaders(func(context.Context) ([]string, bool) {
+			return []string{"dir_saved"}, true
+		}),
+		WithDirections(func() DirectionSnapshotter {
+			return &fakeDirections{directions: map[string]string{"dir_book": "Book"}}
+		}),
+	)
+
+	if err := c.checkExternalTarget(ctx, assistantwire.ExternalTargetTodo, "todo_42"); err != nil {
+		t.Fatalf("checkExternalTarget(existing todo) = %v, want nil", err)
+	}
+	if err := c.checkExternalTarget(ctx, assistantwire.ExternalTargetTodo, "todo_missing"); !errors.Is(err, db.ErrTodoNotFound) {
+		t.Fatalf("checkExternalTarget(missing todo) = %v, want db.ErrTodoNotFound", err)
+	}
+	label := c.externalBindingLabel(ctx, assistantwire.ExternalBindingInput{
+		ExternalRef: assistantwire.ExternalRef{Provider: "lark"},
+		TargetKind:  assistantwire.ExternalTargetTodo,
+		TargetID:    "todo_42",
+	})
+	if !strings.Contains(label, "Ship release") {
+		t.Fatalf("externalBindingLabel = %q, want to contain %q", label, "Ship release")
+	}
+	if got := c.externalWatchSpaceLabel(ctx, i18n.Lang("en"), "ops"); got != "Operations" {
+		t.Fatalf("externalWatchSpaceLabel(ops) = %q, want Operations", got)
+	}
+	if !c.ToolCaller(ctx, "box", "main") || c.ToolCaller(ctx, "box", "other") {
+		t.Fatal("WithMainOn did not govern ToolCaller")
+	}
+	if ok, err := c.DirectionExists(ctx, "dir_saved"); err != nil || !ok {
+		t.Fatalf("DirectionExists(dir_saved) = %v, %v; want true, nil", ok, err)
 	}
 }
 
@@ -214,7 +392,7 @@ func TestDirectionLeaderReadOnlyExternalSourcesAccess(t *testing.T) {
 		main:       [2]string{"server", "main"},
 		directions: map[string]string{"dir_alpha": "Alpha Direction"},
 	}
-	c := New(h).WithLeaderCaller(func(_ context.Context, machine, session string) bool {
+	c := New(h, h.testOptions(t)...).WithLeaderCaller(func(_ context.Context, machine, session string) bool {
 		return machine == "server" && session == "dir_alpha"
 	})
 	ctx := t.Context()

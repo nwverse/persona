@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -15,22 +14,23 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func (n *Node) terminalSpeedPane(id, pane string) bool {
-	if pane == "" || host.ParsePane(pane).Kind == host.Botmux || n.codexBlocked(id) || len(n.alsoOpenIn(id)) != 0 {
+	if pane == "" || host.ParsePane(pane).Kind == host.Botmux || n.CodexBlocked(id) || len(n.owners.AlsoOpenIn(id)) != 0 {
 		return false
 	}
 	h, _ := n.hosts.Pane(pane)
 	return h != nil && termflow.DrivesScreen(h)
 }
 
-func (n *Node) claudeTerminalSpeedChoices(id string, m quickMeta) []proto.ServiceTier {
+func (n *Node) claudeTerminalSpeedChoices(id string, m metadata.Meta) []proto.ServiceTier {
 	env, _ := n.claudeDirsOwner().SessionEnv(id)
-	if m.surface != transcript.SurfaceDesktop && termhost.FastModel(n.shownModel(id, m.model), m.version, env.FastUnavailable, env.Vertex) {
+	if m.Tail().Surface != transcript.SurfaceDesktop && termhost.FastModel(n.shownModel(id, m.Tail().Model), m.Tail().Version, env.FastUnavailable, env.Vertex) {
 		return []proto.ServiceTier{{ID: "default", Name: "Standard"}, {ID: "priority", Name: "Fast"}}
 	}
 	return nil
@@ -42,14 +42,14 @@ func (n *Node) terminalSpeedAvailable(s *proto.Session) bool {
 		n.terminalSpeedPane(s.SessionID, s.PaneID)
 }
 
-func (n *Node) claudeTerminalSpeedRow(s *proto.Session, m quickMeta) {
+func (n *Node) claudeTerminalSpeedRow(s *proto.Session, m metadata.Meta) {
 	if !n.terminalSpeedAvailable(s) {
 		return
 	}
 	if tiers := n.claudeTerminalSpeedChoices(s.SessionID, m); len(tiers) > 0 {
 		s.ServiceTiers = tiers
-		if m.speed.Tier != "" {
-			s.ServiceTier = m.speed.Tier
+		if m.Tail().Speed.Tier != "" {
+			s.ServiceTier = m.Tail().Speed.Tier
 		}
 	}
 }
@@ -83,7 +83,8 @@ func (n *Node) setTerminalSpeed(ctx context.Context, id, tier string) error {
 }
 
 func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string) error {
-	err := termhost.SetClaudeSpeed(claudeSpeedDeps{n: n}, ctx, id, pane, tier)
+	d := claudeSpeedDeps{n: n}
+	err := termhost.SetClaudeSpeed(ctx, d, d, termhost.NewSpeedTiming(nodeassistant.CodexEffortTimeout, modelLook), id, pane, tier)
 	switch {
 	case errors.Is(err, termhost.ErrSpeedUnsupported):
 		return speedUnsupported()
@@ -101,12 +102,10 @@ func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string
 // claudeSpeedDeps adapts the Node seams to the termhost /fast confirmation state machine.
 type claudeSpeedDeps struct{ n *Node }
 
-var _ termhost.ClaudeSpeedDeps = claudeSpeedDeps{}
-
 func (d claudeSpeedDeps) TranscriptPath(id string) string { return d.n.TranscriptPath(id) }
 
 func (d claudeSpeedDeps) TierAllowed(id, path string, st os.FileInfo, tier string) bool {
-	m := d.n.metaNow(path, st)
+	m := d.n.metadata().Fresh(path, st)
 	return slices.ContainsFunc(d.n.claudeTerminalSpeedChoices(id, m), func(choice proto.ServiceTier) bool {
 		return choice.ID == tier
 	})
@@ -142,7 +141,5 @@ func (d claudeSpeedDeps) DeliveryRefusal(err error) error {
 }
 func (d claudeSpeedDeps) Uncertain(err error) error               { return sessionexec.Uncertain(err) }
 func (d claudeSpeedDeps) Typed(pane, cmd string)                  { d.n.execution().Input().Typed(pane, cmd) }
-func (d claudeSpeedDeps) RefreshMeta(path string, st os.FileInfo) { d.n.metaNow(path, st) }
+func (d claudeSpeedDeps) RefreshMeta(path string, st os.FileInfo) { d.n.metadata().Fresh(path, st) }
 func (d claudeSpeedDeps) NotifySessionsSoon()                     { d.n.notifySessionsSoon() }
-func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return nodeassistant.CodexEffortTimeout }
-func (d claudeSpeedDeps) PollInterval() time.Duration             { return modelLook }

@@ -6,11 +6,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -34,7 +38,7 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f := stalledCodexNode(t)
-			codexStartWait = time.Second
+			codexterminal.StartWait = time.Second
 			resetCodexPool(n)
 			n.codexPool.Configure(proto.CodexConfig{})
 			cwd := filepath.Join(n.home, "proj")
@@ -69,7 +73,7 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 				discover()
 			}
 
-			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
+			s, err := n.codexStarter().Launch(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,7 +81,7 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 			if s.SessionID != want || n.panes.View().Session("w1:p2") != want {
 				t.Fatalf("start returned %q, bound %q, want %q", s.SessionID, n.panes.View().Session("w1:p2"), want)
 			}
-			gotHome, thread, ok := n.codexThread(s.SessionID)
+			gotHome, thread, ok := n.CodexThread(s.SessionID)
 			if !ok || gotHome != home || thread != rawID {
 				t.Fatalf("start routes to (%q, %q), want (%q, %q)", gotHome, thread, home, rawID)
 			}
@@ -91,7 +95,7 @@ func TestCodexStartsInSameDirectoryRunConcurrently(t *testing.T) {
 	for _, cleanupFails := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cleanupFails=%v", cleanupFails), func(t *testing.T) {
 			n, f := stalledCodexNode(t)
-			codexStartWait = time.Minute
+			codexterminal.StartWait = time.Minute
 			zshInFront(f) // neither shell has taken its start line yet
 			f.reply("session.snapshot", snapshot(nil, nil, nil, []any{
 				shellPane("w1:p1", "w1:t1", "w1", n.home, "agent"), shellPane("w1:p2", "w1:t2", "w1", n.home, "agent")}))
@@ -125,7 +129,7 @@ func TestCodexStartsInSameDirectoryRunConcurrently(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_, err := n.startCodex(ctx, launch, cwd, "codex", []string{"codex"}, modelExecution{}, fmt.Sprintf("subtask %d", i), "w1", "", "")
+					_, err := n.codexStarter().Launch(ctx, launch, cwd, "codex", []string{"codex"}, modelExecution{}, fmt.Sprintf("subtask %d", i), "w1", "", "")
 					results <- err
 				}()
 				select {
@@ -160,7 +164,7 @@ func TestCodexStartsInSameDirectoryRunConcurrently(t *testing.T) {
 			}
 			key := cwd + "\x00codex"
 			n.mu.Lock()
-			pending := len(n.codexAbandoned[key])
+			pending := n.failedStarts.Pending(key)
 			n.mu.Unlock()
 			want := 0
 			if cleanupFails {
@@ -171,10 +175,10 @@ func TestCodexStartsInSameDirectoryRunConcurrently(t *testing.T) {
 			}
 			if cleanupFails {
 				f.reply("tab.close", map[string]any{})
-				if err := n.closeAbandonedCodex(context.Background(), key); err != nil {
+				if err := n.startCleanup().Retry(context.Background(), key); err != nil {
 					t.Fatal(err)
 				}
-				if len(n.codexAbandoned) != 0 {
+				if n.failedStarts.Pending("") != 0 {
 					t.Fatal("retry did not clean both abandoned panes")
 				}
 			}
@@ -184,7 +188,7 @@ func TestCodexStartsInSameDirectoryRunConcurrently(t *testing.T) {
 
 func TestCodexSamePromptStartsClaimDistinctThreads(t *testing.T) {
 	n, f := stalledCodexNode(t)
-	codexStartWait = time.Minute
+	codexterminal.StartWait = time.Minute
 	next := 0
 	f.handle("tab.create", func(map[string]any) any {
 		next++
@@ -213,7 +217,7 @@ func TestCodexSamePromptStartsClaimDistinctThreads(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s, err := n.startCodex(ctx, launch, cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
+			s, err := n.codexStarter().Launch(ctx, launch, cwd, "codex", []string{"codex"}, modelExecution{}, prompt, "w1", "", "")
 			if err != nil {
 				results <- err
 				return
@@ -231,7 +235,7 @@ func TestCodexSamePromptStartsClaimDistinctThreads(t *testing.T) {
 
 	firstID := "aaaaaaaa-0000-4000-8000-000000000001"
 	writeThread(t, n.home, firstID, cwd, prompt)
-	expireRollouts(n.codexHome(), false) // as for the second: the cache would hide it for up to its 5 s, the wait's whole bound
+	codexhistory.Expire(n.codexHome(), false) // as for the second: the cache would hide it for up to its 5 s, the wait's whole bound
 	var first string
 	select {
 	case first = <-ids:
@@ -249,7 +253,7 @@ func TestCodexSamePromptStartsClaimDistinctThreads(t *testing.T) {
 	}
 	secondID := "bbbbbbbb-0000-4000-8000-000000000002"
 	writeThread(t, n.home, secondID, cwd, prompt)
-	expireRollouts(n.codexHome(), false) // make the just-published second rollout visible to the next poll
+	codexhistory.Expire(n.codexHome(), false) // make the just-published second rollout visible to the next poll
 	var second string
 	select {
 	case second = <-ids:

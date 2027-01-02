@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -49,27 +51,27 @@ func writeLines(t *testing.T, path string, lines []string) os.FileInfo {
 func TestQuickMetaClaudeUsageLimit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.jsonl")
 	lines := []string{claudeLimitPrompt, claudeLimitWork, claudeLimitLine, claudeLimitNotice, claudeLimitEnd}
-	m := readQuickMeta(path, writeLines(t, path, lines))
-	want := turnFailure{text: "You've hit your session limit · resets 4:20pm (UTC)", kind: proto.TurnErrorUsageLimit,
-		resetsAt: claudeLimitReset, resumes: true, afterWork: true}
-	if m.turnErr != want {
-		t.Fatalf("the limit: %+v, want %+v", m.turnErr, want)
+	m := metadata.Read(path, writeLines(t, path, lines))
+	want := metadata.Failure{Text: "You've hit your session limit · resets 4:20pm (UTC)", Kind: proto.TurnErrorUsageLimit,
+		ResetsAt: claudeLimitReset, Resumes: true, AfterWork: true}
+	if m.Failure() != want {
+		t.Fatalf("the limit: %+v, want %+v", m.Failure(), want)
 	}
 	big := strings.Repeat("x", 9<<10)
 	lines = append(lines, `{"type":"user","uuid":"w1","parentUuid":"d1","isSidechain":false,"timestamp":"2026-01-01T12:15:00Z","origin":{"kind":"task-notification"},`+
 		`"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<result>`+big+`</result>\n</task-notification>"}}`)
-	if m := readQuickMeta(path, writeLines(t, path, lines)); m.turnErr != (turnFailure{resumes: true}) {
-		t.Fatalf("a big wake: %+v", m.turnErr)
+	if m := metadata.Read(path, writeLines(t, path, lines)); m.Failure() != (metadata.Failure{Resumes: true}) {
+		t.Fatalf("a big wake: %+v", m.Failure())
 	}
 	lines = append(lines, strings.Replace(claudeLimitLine, `"uuid":"e1","parentUuid":"a1"`, `"uuid":"e2","parentUuid":"w1"`, 1))
 	again := want
-	again.afterWork = false
-	if m := readQuickMeta(path, writeLines(t, path, lines)); m.turnErr != again {
-		t.Fatalf("refused again: %+v, want %+v", m.turnErr, again)
+	again.AfterWork = false
+	if m := metadata.Read(path, writeLines(t, path, lines)); m.Failure() != again {
+		t.Fatalf("refused again: %+v, want %+v", m.Failure(), again)
 	}
 	lines = append(lines, `{"type":"user","uuid":"u2","parentUuid":"e2","isSidechain":false,"timestamp":"2026-01-01T12:16:00Z","message":{"role":"user","content":"go on `+big+`"}}`)
-	if m := readQuickMeta(path, writeLines(t, path, lines)); m.turnErr != (turnFailure{}) {
-		t.Fatalf("a long message: %+v", m.turnErr)
+	if m := metadata.Read(path, writeLines(t, path, lines)); m.Failure() != (metadata.Failure{}) {
+		t.Fatalf("a long message: %+v", m.Failure())
 	}
 }
 
@@ -86,10 +88,10 @@ func TestClaudePaneUsageLimitRow(t *testing.T) {
 	n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 	n.transcriptMetaCache.ClearMetaAndScans()
 	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
-	n.watchBook.ReplaceActive(map[string]*watch{})
+	n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 	row := func() proto.Session {
 		t.Helper()
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s
 			}
@@ -131,17 +133,17 @@ func TestCodexPaneUsageLimit(t *testing.T) {
 // What an app-server says of a failed turn comes before the rollout read has it; the reset and the work come from the
 // rollout when it already has that failure.
 func TestReportedTurnFailure(t *testing.T) {
-	rollout := turnFailure{text: "You've hit your usage limit.", kind: proto.TurnErrorUsageLimit, resetsAt: claudeLimitReset, afterWork: true}
+	rollout := metadata.Failure{Text: "You've hit your usage limit.", Kind: proto.TurnErrorUsageLimit, ResetsAt: claudeLimitReset, AfterWork: true}
 	var s proto.Session
-	reported("You've hit your usage limit.", proto.TurnErrorUsageLimit, rollout).set(&s)
+	metadata.Reported("You've hit your usage limit.", proto.TurnErrorUsageLimit, rollout).Set(&s)
 	if s.TurnErrorKind != proto.TurnErrorUsageLimit || s.TurnErrorResetsAt == nil || !s.TurnErrorResetsAt.Equal(claudeLimitReset) || !s.TurnErrorAfterWork {
 		t.Fatalf("with the rollout's: %+v", s)
 	}
-	reported("unexpected status 503", proto.TurnErrorTransient, rollout).set(&s)
+	metadata.Reported("unexpected status 503", proto.TurnErrorTransient, rollout).Set(&s)
 	if s.TurnError != "unexpected status 503" || s.TurnErrorResetsAt != nil || s.TurnErrorAfterWork {
 		t.Fatalf("another failure: %+v", s)
 	}
-	reported("You've hit your usage limit.", proto.TurnErrorUsageLimit, turnFailure{}).set(&s)
+	metadata.Reported("You've hit your usage limit.", proto.TurnErrorUsageLimit, metadata.Failure{}).Set(&s)
 	if s.TurnErrorResetsAt != nil {
 		t.Fatalf("the rollout has not got it yet: %+v", s.TurnErrorResetsAt)
 	}
@@ -171,41 +173,41 @@ func TestQuickMetaSuccessfulTurnRetiresOldErrorPreview(t *testing.T) {
 		failure("e1", "u1", "2026-01-01T12:00:01Z", firstError),
 		end("d1", "e1", "2026-01-01T12:00:02Z"),
 	}
-	row := func(m quickMeta) proto.Session {
-		s := proto.Session{LastText: snippet(m.lastText)}
-		m.turnErr.set(&s)
+	row := func(m metadata.Meta) proto.Session {
+		s := proto.Session{LastText: metadata.Snippet(m.Tail().LastText)}
+		m.Failure().Set(&s)
 		return s
 	}
-	m := readQuickMeta(path, writeLines(t, path, lines))
+	m := metadata.Read(path, writeLines(t, path, lines))
 	if got := row(m); got.TurnError != firstError || got.LastText != firstError {
 		t.Fatalf("the current failure: %+v", got)
 	}
 
 	lines = append(lines,
-		`{"type":"api-request-blob","content":"`+strings.Repeat("x", quickTail)+`"}`,
+		`{"type":"api-request-blob","content":"`+strings.Repeat("x", metadata.QuickTail)+`"}`,
 		prompt("u2", "d1", "2026-01-01T12:01:00Z"))
-	m = readQuickMeta(path, writeLines(t, path, lines))
-	if got := row(m); got.LastText != firstError || !m.claudeTurn || m.turnClosed {
+	m = metadata.Read(path, writeLines(t, path, lines))
+	if got := row(m); got.LastText != firstError || !m.Tail().ClaudeTurn || m.Tail().TurnClosed {
 		t.Fatalf("a turn still running became a success: row %+v, meta %+v", got, m)
 	}
 
 	lines = append(lines, `{"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-01-01T12:01:01Z","message":{"id":"m-a2","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"BOTMUX_NOTHING_TO_SEND"}]}}`)
-	m = readQuickMeta(path, writeLines(t, path, lines))
-	if got := row(m); got.LastText != firstError || !m.claudeTurn || m.turnClosed {
+	m = metadata.Read(path, writeLines(t, path, lines))
+	if got := row(m); got.LastText != firstError || !m.Tail().ClaudeTurn || m.Tail().TurnClosed {
 		t.Fatalf("an unclosed reply became a success: row %+v, meta %+v", got, m)
 	}
 
 	lines = append(lines,
-		`{"type":"api-request-blob","content":"`+strings.Repeat("x", quickTail)+`"}`,
+		`{"type":"api-request-blob","content":"`+strings.Repeat("x", metadata.QuickTail)+`"}`,
 		end("d2", "a2", "2026-01-01T12:01:02Z"))
 	st := writeLines(t, path, lines)
 	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m = readQuickMeta(path, st)
-	if got := row(m); got.TurnError != "" || got.LastText != "" || m.answer != "" {
-		t.Fatalf("the successful turn kept the old failure: row %+v, answer %q, meta %+v", got, m.answer, m)
+	m = metadata.Read(path, st)
+	if got := row(m); got.TurnError != "" || got.LastText != "" || m.Tail().Answer != "" {
+		t.Fatalf("the successful turn kept the old failure: row %+v, answer %q, meta %+v", got, m.Tail().Answer, m)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -215,15 +217,15 @@ func TestQuickMetaSuccessfulTurnRetiresOldErrorPreview(t *testing.T) {
 		t.Fatal("reading the successful turn rewrote the historical error")
 	}
 
-	lines = append(lines, `{"type":"api-request-blob","content":"`+strings.Repeat("x", quickTail)+`"}`)
-	m = readQuickMeta(path, writeLines(t, path, lines))
+	lines = append(lines, `{"type":"api-request-blob","content":"`+strings.Repeat("x", metadata.QuickTail)+`"}`)
+	m = metadata.Read(path, writeLines(t, path, lines))
 	if got := row(m); got.TurnError != "" || got.LastText != "" {
 		t.Fatalf("a later read recovered the retired failure beyond the tail: %+v", got)
 	}
 
 	lines = append(lines, `{"type":"user","uuid":"u-large","parentUuid":"d2","timestamp":"2026-01-01T12:01:30Z","message":{"role":"user","content":"`+strings.Repeat("p", 9<<10)+`"}}`)
-	m = readQuickMeta(path, writeLines(t, path, lines))
-	if got := row(m); got.LastText != firstError || !m.claudeTurn || m.turnClosed {
+	m = metadata.Read(path, writeLines(t, path, lines))
+	if got := row(m); got.LastText != firstError || !m.Tail().ClaudeTurn || m.Tail().TurnClosed {
 		t.Fatalf("a large unclosed prompt became a success: row %+v, meta %+v", got, m)
 	}
 
@@ -231,7 +233,7 @@ func TestQuickMetaSuccessfulTurnRetiresOldErrorPreview(t *testing.T) {
 		prompt("u3", "u-large", "2026-01-01T12:02:00Z"),
 		failure("e3", "u3", "2026-01-01T12:02:01Z", newError),
 		end("d3", "e3", "2026-01-01T12:02:02Z"))
-	m = readQuickMeta(path, writeLines(t, path, lines))
+	m = metadata.Read(path, writeLines(t, path, lines))
 	if got := row(m); got.TurnError != newError || got.LastText != newError {
 		t.Fatalf("the newer failure did not replace the old one: %+v", got)
 	}
@@ -244,17 +246,17 @@ func TestQuickMetaSuccessfulTurnKeepsOrdinaryReply(t *testing.T) {
 		`{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-01-01T12:00:01Z","message":{"id":"m-a1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"Recovered normally"}]}}`,
 		`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"a1","timestamp":"2026-01-01T12:00:02Z","durationMs":10}`,
 	}
-	assertReply := func(t *testing.T, m quickMeta) {
+	assertReply := func(t *testing.T, m metadata.Meta) {
 		t.Helper()
-		if m.lastText != "Recovered normally" || nodeassistant.AnswerText(m.answer, m.lastText) != "Recovered normally" {
-			t.Fatalf("the ordinary reply was not kept: last %q, answer %q", m.lastText, nodeassistant.AnswerText(m.answer, m.lastText))
+		if m.Tail().LastText != "Recovered normally" || nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText) != "Recovered normally" {
+			t.Fatalf("the ordinary reply was not kept: last %q, answer %q", m.Tail().LastText, nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText))
 		}
 	}
-	m := readQuickMeta(path, writeLines(t, path, lines))
+	m := metadata.Read(path, writeLines(t, path, lines))
 	assertReply(t, m)
 
-	lines = append(lines, `{"type":"api-request-blob","content":"`+strings.Repeat("x", quickTail)+`"}`)
-	m = readQuickMeta(path, writeLines(t, path, lines))
+	lines = append(lines, `{"type":"api-request-blob","content":"`+strings.Repeat("x", metadata.QuickTail)+`"}`)
+	m = metadata.Read(path, writeLines(t, path, lines))
 	assertReply(t, m)
 }
 
@@ -278,30 +280,30 @@ func TestQuickMetaSinceSuccessfulTurnRetiresKeptErrorPreview(t *testing.T) {
 				prompt("u1"),
 				`{"type":"assistant","uuid":"e1","parentUuid":"u1","timestamp":"2026-01-01T12:00:01Z","isApiErrorMessage":true,"error":"server_error","message":{"id":"m-e1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"` + firstError + `"}]}}`,
 				`{"type":"system","subtype":"turn_duration","uuid":"d1","parentUuid":"e1","timestamp":"2026-01-01T12:00:02Z","durationMs":10}`,
-				`{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail) + `"}`,
+				`{"type":"api-request-blob","content":"` + strings.Repeat("x", metadata.QuickTail) + `"}`,
 			}
-			prev := readQuickMetaSince(path, writeLines(t, path, lines), quickMeta{})
-			if prev.lastText != firstError {
-				t.Fatalf("setup lost the failure preview: %q", prev.lastText)
+			prev := metadata.ReadSince(path, writeLines(t, path, lines), metadata.Meta{})
+			if prev.Tail().LastText != firstError {
+				t.Fatalf("setup lost the failure preview: %q", prev.Tail().LastText)
 			}
 
 			lines = append(lines, prompt("u2"))
 			if c.reply {
 				lines = append(lines, `{"type":"assistant","uuid":"a2","parentUuid":"u2","timestamp":"2026-01-01T12:01:01Z","message":{"id":"m-a2","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"BOTMUX_NOTHING_TO_SEND"}]}}`)
 			}
-			lines = append(lines, `{"type":"api-request-blob","content":"`+strings.Repeat("x", quickTail)+`"}`)
-			prev = readQuickMetaSince(path, writeLines(t, path, lines), prev)
-			if prev.lastText != firstError || prev.turnClosed {
-				t.Fatalf("the unclosed turn changed the failure: last %q, closed %v", prev.lastText, prev.turnClosed)
+			lines = append(lines, `{"type":"api-request-blob","content":"`+strings.Repeat("x", metadata.QuickTail)+`"}`)
+			prev = metadata.ReadSince(path, writeLines(t, path, lines), prev)
+			if prev.Tail().LastText != firstError || prev.Tail().TurnClosed {
+				t.Fatalf("the unclosed turn changed the failure: last %q, closed %v", prev.Tail().LastText, prev.Tail().TurnClosed)
 			}
 
 			lines = append(lines, end)
-			got := readQuickMetaSince(path, writeLines(t, path, lines), prev)
-			if c.success && (got.lastText != "" || got.answer != "") {
-				t.Fatalf("the incremental close kept the old failure: last %q, answer %q", got.lastText, got.answer)
+			got := metadata.ReadSince(path, writeLines(t, path, lines), prev)
+			if c.success && (got.Tail().LastText != "" || got.Tail().Answer != "") {
+				t.Fatalf("the incremental close kept the old failure: last %q, answer %q", got.Tail().LastText, got.Tail().Answer)
 			}
-			if !c.success && got.lastText != firstError {
-				t.Fatalf("a close without a model reply retired the failure: %q", got.lastText)
+			if !c.success && got.Tail().LastText != firstError {
+				t.Fatalf("a close without a model reply retired the failure: %q", got.Tail().LastText)
 			}
 		})
 	}
@@ -310,39 +312,39 @@ func TestQuickMetaSinceSuccessfulTurnRetiresKeptErrorPreview(t *testing.T) {
 func TestQuickMetaKeepsTheResumeNoticeOutOfTheTail(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.jsonl")
 	lines := []string{claudeLimitPrompt, claudeLimitWork, claudeLimitLine, claudeLimitNotice, claudeLimitEnd}
-	m := readQuickMetaSince(path, writeLines(t, path, lines), quickMeta{})
-	if !m.turnErr.resumes {
-		t.Fatalf("the notice: %+v", m.turnErr)
+	m := metadata.ReadSince(path, writeLines(t, path, lines), metadata.Meta{})
+	if !m.Failure().Resumes {
+		t.Fatalf("the notice: %+v", m.Failure())
 	}
-	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail) + `"}`
+	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", metadata.QuickTail) + `"}`
 	wake := `{"type":"user","uuid":"w1","parentUuid":"d1","isSidechain":false,"timestamp":"2026-01-01T12:15:00Z","origin":{"kind":"task-notification"},` +
 		`"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<tool-use-id>toolu_1</tool-use-id>\n<status>completed</status>\n` +
 		`<summary>Background command \"make check\" completed (exit code 0)</summary>\n</task-notification>"}}`
 	refused := strings.Replace(claudeLimitLine, `"uuid":"e1","parentUuid":"a1"`, `"uuid":"e2","parentUuid":"w1"`, 1)
 	lines = append(lines, blob, wake, refused)
-	if m = readQuickMetaSince(path, writeLines(t, path, lines), m); m.turnErr.kind != proto.TurnErrorUsageLimit || !m.turnErr.resumes {
-		t.Fatalf("the notice out of the tail: %+v", m.turnErr)
+	if m = metadata.ReadSince(path, writeLines(t, path, lines), m); m.Failure().Kind != proto.TurnErrorUsageLimit || !m.Failure().Resumes {
+		t.Fatalf("the notice out of the tail: %+v", m.Failure())
 	}
-	if fresh := readQuickMetaSince(path, writeLines(t, path, lines), quickMeta{}); fresh.turnErr.resumes {
-		t.Fatalf("no earlier read, yet resumes: %+v", fresh.turnErr) // nothing to go by: Persona may continue it
+	if fresh := metadata.ReadSince(path, writeLines(t, path, lines), metadata.Meta{}); fresh.Failure().Resumes {
+		t.Fatalf("no earlier read, yet resumes: %+v", fresh.Failure()) // nothing to go by: Persona may continue it
 	}
 	typed := `{"type":"user","uuid":"u2","parentUuid":"e2","isSidechain":false,"timestamp":"2026-01-01T12:16:00Z","message":{"role":"user","content":"go on"}}`
 	again := strings.Replace(claudeLimitLine, `"uuid":"e1","parentUuid":"a1"`, `"uuid":"e3","parentUuid":"u2"`, 1)
 	lines = append(lines, typed, again)
-	if m = readQuickMetaSince(path, writeLines(t, path, lines), m); m.turnErr.kind != proto.TurnErrorUsageLimit || m.turnErr.resumes {
-		t.Fatalf("a message typed cancels it: %+v", m.turnErr)
+	if m = metadata.ReadSince(path, writeLines(t, path, lines), m); m.Failure().Kind != proto.TurnErrorUsageLimit || m.Failure().Resumes {
+		t.Fatalf("a message typed cancels it: %+v", m.Failure())
 	}
 }
 
 func TestUpstreamUnavailableStreakAndReported(t *testing.T) {
 	// Single plain 503 via reported() must not double-count or set upstream_unavailable; explicit pool exhaustion sets it at once.
 	var s proto.Session
-	reported("unexpected status 503 Service Unavailable", proto.TurnErrorTransient,
-		turnFailure{text: "unexpected status 503 Service Unavailable", kind: proto.TurnErrorTransient}).set(&s)
+	metadata.Reported("unexpected status 503 Service Unavailable", proto.TurnErrorTransient,
+		metadata.Failure{Text: "unexpected status 503 Service Unavailable", Kind: proto.TurnErrorTransient}).Set(&s)
 	if s.TurnErrorCode != "" {
 		t.Fatalf("single reported 503 got code %q", s.TurnErrorCode)
 	}
-	reported("unexpected status 503: no eligible upstream account", proto.TurnErrorTransient, turnFailure{}).set(&s)
+	metadata.Reported("unexpected status 503: no eligible upstream account", proto.TurnErrorTransient, metadata.Failure{}).Set(&s)
 	if s.TurnErrorCode != proto.TurnErrorUpstreamUnavailable {
 		t.Fatalf("reported pool exhaustion got code %q", s.TurnErrorCode)
 	}
@@ -361,49 +363,49 @@ func TestUpstreamUnavailableStreakAndReported(t *testing.T) {
 	}
 	lines := []string{prompt("u1"), fail503("e1"), end("d1", "e1")}
 	st := writeLines(t, path, lines)
-	if m := n.metaNow(path, st); m.turnErr.code != "" {
-		t.Fatalf("turn 1 code = %q, want empty", m.turnErr.code)
+	if m := n.metadata().Fresh(path, st); m.Failure().Code != "" {
+		t.Fatalf("turn 1 code = %q, want empty", m.Failure().Code)
 	}
 	lines = append(lines,
-		`{"type":"api-request-blob","content":"`+strings.Repeat("x", quickTail)+`"}`,
+		`{"type":"api-request-blob","content":"`+strings.Repeat("x", metadata.QuickTail)+`"}`,
 		prompt("u2"), fail503("e2"), end("d2", "e2"))
 	st = writeLines(t, path, lines)
-	if m := n.metaNow(path, st); m.turnErr.code != proto.TurnErrorUpstreamUnavailable {
-		t.Fatalf("turn 2 across large blob: code = %q, want %q", m.turnErr.code, proto.TurnErrorUpstreamUnavailable)
+	if m := n.metadata().Fresh(path, st); m.Failure().Code != proto.TurnErrorUpstreamUnavailable {
+		t.Fatalf("turn 2 across large blob: code = %q, want %q", m.Failure().Code, proto.TurnErrorUpstreamUnavailable)
 	}
 
 	// Appending trailing lines on a >quickTail Codex rollout or legacy cut-off transcript must not re-count the same single 503 turn.
 	cxPath := filepath.Join(t.TempDir(), "rollout.jsonl")
 	cxLines := []string{
 		`{"timestamp":"2026-01-01T12:00:00Z","type":"session_meta","payload":{"id":"cx1","cwd":"/work"}}`,
-		`{"timestamp":"2026-01-01T12:00:00Z","type":"padding","blob":"` + strings.Repeat("p", quickTail) + `"}`,
+		`{"timestamp":"2026-01-01T12:00:00Z","type":"padding","blob":"` + strings.Repeat("p", metadata.QuickTail) + `"}`,
 		`{"timestamp":"2026-01-01T12:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
 		`{"timestamp":"2026-01-01T12:00:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","error":{"message":"unexpected status 503 Service Unavailable","codex_error_info":"other"}}}`,
 	}
-	m1 := readQuickMetaSince(cxPath, writeLines(t, cxPath, cxLines), quickMeta{})
-	if m1.turnErr.streak != 1 || m1.turnErr.code != "" {
-		t.Fatalf("codex single 503 read 1: %+v", m1.turnErr)
+	m1 := metadata.ReadSince(cxPath, writeLines(t, cxPath, cxLines), metadata.Meta{})
+	if m1.Failure().Streak != 1 || m1.Failure().Code != "" {
+		t.Fatalf("codex single 503 read 1: %+v", m1.Failure())
 	}
 	cxLines = append(cxLines, `{"timestamp":"2026-01-01T12:00:03Z","type":"event_msg","payload":{"type":"token_count","info":null}}`)
-	m2 := readQuickMetaSince(cxPath, writeLines(t, cxPath, cxLines), m1)
-	if m2.turnErr.streak != 1 || m2.turnErr.code != "" {
-		t.Fatalf("codex single 503 after token_count append: %+v", m2.turnErr)
+	m2 := metadata.ReadSince(cxPath, writeLines(t, cxPath, cxLines), m1)
+	if m2.Failure().Streak != 1 || m2.Failure().Code != "" {
+		t.Fatalf("codex single 503 after token_count append: %+v", m2.Failure())
 	}
 
 	legPath := filepath.Join(t.TempDir(), "legacy.jsonl")
 	legLines := []string{
-		`{"type":"api-request-blob","content":"` + strings.Repeat("q", quickTail) + `"}`,
+		`{"type":"api-request-blob","content":"` + strings.Repeat("q", metadata.QuickTail) + `"}`,
 		prompt("ul1"),
 		`{"type":"assistant","uuid":"le1","timestamp":"2026-01-01T12:00:01Z","message":{"id":"m-le1","model":"claude-opus-5-5","role":"assistant","content":[{"type":"text","text":"API Error: 503 Service Unavailable"}]}}`,
 		end("ld1", "le1"),
 	}
-	lm1 := readQuickMetaSince(legPath, writeLines(t, legPath, legLines), quickMeta{})
-	if lm1.turnErr.streak != 1 || lm1.turnErr.code != "" {
-		t.Fatalf("legacy cut-off read 1: %+v", lm1.turnErr)
+	lm1 := metadata.ReadSince(legPath, writeLines(t, legPath, legLines), metadata.Meta{})
+	if lm1.Failure().Streak != 1 || lm1.Failure().Code != "" {
+		t.Fatalf("legacy cut-off read 1: %+v", lm1.Failure())
 	}
 	legLines = append(legLines, `{"type":"custom-title","customTitle":"renamed"}`)
-	lm2 := readQuickMetaSince(legPath, writeLines(t, legPath, legLines), lm1)
-	if lm2.turnErr.streak != 1 || lm2.turnErr.code != "" {
-		t.Fatalf("legacy cut-off after metadata append: %+v", lm2.turnErr)
+	lm2 := metadata.ReadSince(legPath, writeLines(t, legPath, legLines), lm1)
+	if lm2.Failure().Streak != 1 || lm2.Failure().Code != "" {
+		t.Fatalf("legacy cut-off after metadata append: %+v", lm2.Failure())
 	}
 }

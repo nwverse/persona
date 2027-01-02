@@ -51,7 +51,7 @@ func TestPlainClaudeStartWhenOmittedFromLaunchersList(t *testing.T) {
 		t.Fatal("knownLauncher(claude) = false when launchers.list omits plain claude")
 	}
 	if !n.launcherListed(ctx, "claude") {
-		t.Fatal("launcherListed(claude) = false when launchers.list omits plain claude")
+		t.Fatal("LauncherListed(claude) = false when launchers.list omits plain claude")
 	}
 	if cmd := n.launcherConfig().LauncherCommand("claude"); cmd != "claude" {
 		t.Fatalf("launcherCommand(claude) = %q, want claude", cmd)

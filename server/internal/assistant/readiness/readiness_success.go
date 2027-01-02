@@ -20,11 +20,15 @@ type readinessSuccess struct {
 }
 
 func (c *Component) readinessModelScope(ctx context.Context, launcher string) (assistantwire.ModelBinding, string) {
-	binding, err := c.host.Models().ResolveModel(ctx, models.PurposeMain)
+	m := c.modelsComp()
+	if m == nil {
+		return assistantwire.ModelBinding{}, ""
+	}
+	binding, err := m.ResolveModel(ctx, models.PurposeMain)
 	if err != nil || binding.Provider != models.LauncherProvider(launcher) {
 		return assistantwire.ModelBinding{}, ""
 	}
-	return binding, c.host.Models().ModelBindingFingerprint(ctx, binding)
+	return binding, m.ModelBindingFingerprint(ctx, binding)
 }
 
 func (c *Component) readinessSucceeded(sess proto.Session, binding assistantwire.ModelBinding, fingerprint string, previous *readinessSuccess) bool {
@@ -34,7 +38,7 @@ func (c *Component) readinessSucceeded(sess proto.Session, binding assistantwire
 	if sess.Status != "" && sess.Status != proto.StatusDone && sess.Status != proto.StatusIdle {
 		return false
 	}
-	if err, _ := c.host.LatestTurnError(sess); err != "" || c.host.SessionTurnErrorCode(sess) != "" {
+	if err, _ := models.LatestTurnError(sess); err != "" || models.SessionTurnErrorCode(sess) != "" {
 		return false
 	}
 	if previous != nil && previous.Fingerprint != fingerprint && !sess.UpdatedAt.After(previous.At) {
@@ -55,7 +59,11 @@ func (c *Component) readinessReplySucceeded(ctx context.Context, machine, launch
 	if sess.Model == "" {
 		return true
 	}
-	aliases, defaultModel := c.host.Models().LauncherModelResolution(models.WithLauncherPurpose(ctx, "assistant"), machine, launcher)
+	m := c.modelsComp()
+	if m == nil {
+		return false
+	}
+	aliases, defaultModel := m.LauncherModelResolution(models.WithLauncherPurpose(ctx, "assistant"), machine, launcher)
 	want := binding.Model
 	if want == "" {
 		if defaultModel == "" {
@@ -85,7 +93,7 @@ func (c *Component) RememberMainSuccess(ctx context.Context, machine string, ses
 	if machine != mainMachine || sess.SessionID == "" || sess.SessionID != main {
 		return
 	}
-	launcher := c.host.MainLauncherNow(ctx)
+	launcher := c.mainLauncherNow(ctx)
 	binding, fingerprint := c.readinessModelScope(ctx, launcher)
 	if c.readinessReplySucceeded(ctx, machine, launcher, sess, binding, fingerprint, c.RecordNow(ctx).Success) {
 		c.keepReadinessSuccess(ctx, readinessSuccess{Machine: machine, Launcher: launcher,
@@ -119,7 +127,7 @@ func (c *Component) keepReadinessSuccess(ctx context.Context, success readinessS
 		next.AnsweredAt = &at
 	}
 	if st != nil {
-		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 		err := st.PutSetting(wctx, readinessKey, next)
 		cancel()
 		if err != nil {

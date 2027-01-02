@@ -4,32 +4,25 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 )
 
 // Terminal rewind detection lives in node/agentexec/termhost (rewind.go); this file adapts the Node's dialog cache,
 // pane reader and transcript push lock to termhost.RewindDeps (#5396).
 
-func (n *Node) seeTerminalRewind(id, pane, plain string, p *paneDialog) {
-	termhost.DetectTerminalRewind(rewindDeps{n: n, p: p}, id, pane, plain)
+func (n *Node) seeTerminalRewind(id, pane, plain string, p *sessionlist.Dialog) {
+	termhost.DetectTerminalRewind(rewindDeps{n: n, Dialog: p}, id, pane, plain)
 }
 
 type rewindDeps struct {
 	n *Node
-	p *paneDialog
+	*sessionlist.Dialog
 }
 
 var _ termhost.RewindDeps = rewindDeps{}
 
 func (d rewindDeps) PlainScreen(pane string) bool    { return d.n.plainScreen(pane) }
 func (d rewindDeps) TranscriptPath(id string) string { return d.n.TranscriptPath(id) }
-
-func (d rewindDeps) MarkLooked(key string) bool {
-	d.n.dialogs.mu.Lock()
-	seen := d.p.rewindLooked == key
-	d.p.rewindLooked = key
-	d.n.dialogs.mu.Unlock()
-	return seen
-}
 
 func (d rewindDeps) ReadPaneANSI(ctx context.Context, pane string, lines int) (string, error) {
 	return d.n.ReadPaneANSI(ctx, pane, "visible", lines)
@@ -40,11 +33,11 @@ func (d rewindDeps) ReadPaneRecent(ctx context.Context, pane string, lines int) 
 }
 
 func (d rewindDeps) LastPrompt(id string) (termhost.RewindPrompt, bool) {
-	f, err := d.n.file(id)
+	f, err := d.n.files().Open(id)
 	if err != nil {
 		return termhost.RewindPrompt{}, false
 	}
-	d.n.refresh(id, f)
+	d.n.output().Refresh(id, f)
 	last, ok := f.LastPrompt()
 	if !ok {
 		return termhost.RewindPrompt{}, false
@@ -53,11 +46,11 @@ func (d rewindDeps) LastPrompt(id string) (termhost.RewindPrompt, bool) {
 }
 
 func (d rewindDeps) ApplyRewind(id, promptUUID string) {
-	f, err := d.n.file(id)
+	f, err := d.n.files().Open(id)
 	if err != nil {
 		return
 	}
-	mu := d.n.pushLock(id)
+	mu := d.n.output().Lock(id)
 	mu.Lock()
 	span, ok := f.RewoundAt(promptUUID)
 	if ok {

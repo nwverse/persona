@@ -31,7 +31,7 @@ func TestDevelopmentCompatibility(t *testing.T) {
 			saved := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "v0.9.0", Build: 202611010001, Commit: commit}
 			var builds, resolutions, backups, notices int
 			updater.Notify = func(string, string) { notices++ }
-			updater.DevRun = func(ctx context.Context, config *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, resume func(), report func(update.DevelopmentProgress)) error {
+			updater.DevRun = func(ctx context.Context, config *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, pause update.DevelopmentPause, report func(update.DevelopmentProgress)) error {
 				var response any
 				switch operation {
 				case "resolve":

@@ -236,11 +236,9 @@ func TestInboxTodoForwardSkipsClosedTodosAndSelfAuthor(t *testing.T) {
 	openTodo := agentTask(t, s, f)
 	closedTodo := supervisedTodo(t, s, "Closed PR task")
 	now := time.Now()
-	s.todos.mu.Lock()
-	s.todos.todos[openTodo.ID].PRURL = "https://github.com/example/repo/pull/77"
-	s.todos.todos[closedTodo.ID].PRURL = "https://github.com/example/repo/pull/88"
-	s.todos.todos[closedTodo.ID].DoneAt = &now
-	s.todos.mu.Unlock()
+	bookEditFull(s, openTodo.ID, func(t *todobook.Todo) { t.PRURL = "https://github.com/example/repo/pull/77" })
+	bookEditFull(s, closedTodo.ID, func(t *todobook.Todo) { t.PRURL = "https://github.com/example/repo/pull/88" })
+	bookEditFull(s, closedTodo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 
 	// 1. Closed to-do must be skipped.
 	closedItem := &record.InboxItem{
@@ -493,9 +491,7 @@ func TestInboxTodoForwardReadonlyPRStaysVisibleWithoutSupervisor(t *testing.T) {
 			if tc.facts != nil {
 				facts := *tc.facts
 				facts.URL, facts.HeadOID, facts.CheckedAt = url, "head-a", time.Now()
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].PRStatus = &facts
-				s.todos.mu.Unlock()
+				bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.PRStatus = &facts })
 			}
 			it := &record.InboxItem{ID: "github:pr410-" + tc.kind, Source: "github", Kind: tc.kind, Title: "PR #410",
 				Sender: "reviewer", Preview: tc.preview, Last: "c1", UpdatedAt: time.Now(),
@@ -581,7 +577,7 @@ func (f *flakyLedger) store() *memOver {
 	}}
 }
 
-func newLedgerFailureForward(t *testing.T, prURL string) (context.Context, *Service, *fakeHub, *fakeInbox, *flakyLedger, Todo) {
+func newLedgerFailureForward(t *testing.T, prURL string) (context.Context, *Service, *fakeHub, *fakeInbox, *flakyLedger, todobook.Todo) {
 	t.Helper()
 	ctx := context.Background()
 	ledger := &flakyLedger{failPut: true}
@@ -758,10 +754,8 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		})
 
 		todo := supervisedTodo(t, s, "Owner-waiting PR task")
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PRURL = "https://github.com/example/repo/pull/503"
-		s.todos.todos[todo.ID].Supervision.State = todobook.ReviewNeedsUser
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.PRURL = "https://github.com/example/repo/pull/503" })
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewNeedsUser })
 
 		it := &record.InboxItem{
 			ID: "github:pr503", Source: "github", Kind: KindMention, Title: "PR #503 review", Sender: "reviewer",
@@ -781,7 +775,7 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 			t.Fatalf("fallback destination/identity = %v/%v, want conv1/%s", send["session_id"], send["once_id"], wantID)
 		}
 		if _, ok := pendingInbox(s, todo.ID); ok {
-			t.Fatal("mandatory fallback must not reuse setting-gated sigInbox")
+			t.Fatal("mandatory fallback must not reuse setting-gated supervisequeue.SigInbox")
 		}
 	})
 
@@ -796,11 +790,11 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 		})
 		leadTodo := supervisedTodo(t, s, "Leader task")
 		workerTodo := supervisedTodo(t, s, "Worker PR task")
-		s.todos.mu.Lock()
-		s.todos.todos[leadTodo.ID].Agents = []TodoAgent{{MachineID: "box", SessionID: "lead0001", LinkedAt: time.Now()}}
-		s.todos.todos[workerTodo.ID].PRURL = "https://github.com/example/repo/pull/504"
-		s.todos.todos[workerTodo.ID].Supervision.Supervisor = leaderRef("box", "lead0001")
-		s.todos.mu.Unlock()
+		bookEditFull(s, leadTodo.ID, func(t *todobook.Todo) {
+			t.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "lead0001", LinkedAt: time.Now()}}
+		})
+		bookEditFull(s, workerTodo.ID, func(t *todobook.Todo) { t.PRURL = "https://github.com/example/repo/pull/504" })
+		bookEditFull(s, workerTodo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = leaderRef("box", "lead0001") })
 
 		it := &record.InboxItem{
 			ID: "github:pr504", Source: "github", Kind: "review_conflict", Title: "PR #504", Sender: "reviewer",
@@ -994,12 +988,12 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 			s, f, _, task := prForwardHub(t, nil)
 			it := artifactInboxItem(s, "github:review", url)
 			store, changed := s.store().(*fakeTodoRepoStore), false
-			edit := func(fn func(*Todo)) { s.todos.mu.Lock(); fn(s.todos.todos[task.ID]); s.todos.mu.Unlock() }
+			edit := func(fn func(*todobook.Todo)) { bookEditFull(s, task.ID, fn) }
 			file := func() { s.inbox.Hold(); it.Done(time.Now(), "user"); s.inbox.Release() }
 			switch change {
 			case "supervisor":
 				f.setSessions("box")
-				edit(func(t *Todo) { t.Supervision, t.Origin = nil, "conv1" })
+				edit(func(t *todobook.Todo) { t.Supervision, t.Origin = nil, "conv1" })
 			case "repository":
 				setTodoPRURL(s, "", task)
 				link := repository.TaskLink{Kind: "pull_request", Number: "777", CanonicalURL: url}
@@ -1014,9 +1008,9 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 			afterIntent := map[string]func(){
 				"park during write": func() {
 					changed = true
-					parked := []TaskReview{{At: time.Now(), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}
-					edit(func(t *Todo) {
-						t.Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: parked}
+					parked := []todobook.TaskReview{{At: time.Now(), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}
+					edit(func(t *todobook.Todo) {
+						t.Supervision = &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: parked}
 					})
 				},
 				"supervisor": func() {
@@ -1027,7 +1021,7 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 				},
 				"completed": func() { f.afterList = map[string]func(){"box": func() { changed = true; file() }} },
 				"muted": func() {
-					f.afterList = map[string]func(){"box": func() { changed = true; s.inbox.Hold(); it.Done(time.Now(), DoneByMuted); s.inbox.Release() }}
+					f.afterList = map[string]func(){"box": func() { changed = true; s.inbox.Hold(); it.Done(time.Now(), record.DoneByMuted); s.inbox.Release() }}
 				},
 			}[change]
 			store.onPut = func(key string, _ any) {
@@ -1062,7 +1056,7 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			s, f, _, task := prForwardHub(t, nil)
 			it := artifactInboxItem(s, "github:review", "https://github.com/example/repo/pull/777")
 			setSend := func(err error) { f.mu.Lock(); f.failSend = err; f.mu.Unlock() }
-			edit := func(fn func(*Todo)) { s.todos.mu.Lock(); fn(s.todos.todos[task.ID]); s.todos.mu.Unlock() }
+			edit := func(fn func(*todobook.Todo)) { bookEditFull(s, task.ID, fn) }
 			setSend(context.DeadlineExceeded)
 			s.forwardInboxToTodos(t.Context())
 			_, _, intent := s.inbox.forwards.State(it.ID, task.ID)
@@ -1072,11 +1066,11 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			setSend(nil)
 			at := time.Now()
 			if change == "release" {
-				edit(func(t *Todo) { t.Agents[0].ReleasedAt = &at })
+				edit(func(t *todobook.Todo) { t.Agents[0].ReleasedAt = &at })
 			} else {
-				parked := []TaskReview{{At: at, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}
-				edit(func(t *Todo) {
-					t.Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: parked}
+				parked := []todobook.TaskReview{{At: at, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}
+				edit(func(t *todobook.Todo) {
+					t.Supervision = &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: parked}
 				})
 			}
 			before := len(sentToAgent(f))
@@ -1086,7 +1080,7 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			s.forwardInboxToTodos(t.Context())
 			for _, conv := range []string{"conv1", "conv2"} {
 				if conv == "conv2" && change == "release" {
-					other := Todo{ID: "other", Origin: conv}
+					other := todobook.Todo{ID: "other", Origin: conv}
 					for range 2 {
 						s.noticeUnconfirmedForward(t.Context(), other, it, intent, "", func() bool { return true })
 					}
@@ -1106,7 +1100,7 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 					t.Fatalf("verification notices for %s after %s: %d", conv, change, notices)
 				}
 			}
-			edit(func(t *Todo) { t.Supervision, t.Agents[0].ReleasedAt = task.Supervision, nil })
+			edit(func(t *todobook.Todo) { t.Supervision, t.Agents[0].ReleasedAt = task.Supervision, nil })
 			s.forwardInboxToTodos(t.Context())
 			if len(sentToAgent(f)) != before+1 || it.TodoForward == nil || it.TodoForward.SessionID != intent.SessionID.String() {
 				t.Fatal("original destination did not recover")
@@ -1171,7 +1165,7 @@ func TestInboxTodoForwardLedgerFailureWakesNeedsUserSupervisor(t *testing.T) {
 	for _, bound := range []bool{true, false} {
 		t.Run(map[bool]string{true: "bound", false: "unbound-then-linked"}[bound], func(t *testing.T) {
 			ctx, s, f, _, ledger, todo := newLedgerFailureForward(t, linkedPRURL)
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewNeedsUser
 				return true
 			}); err != nil {

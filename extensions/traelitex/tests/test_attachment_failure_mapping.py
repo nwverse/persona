@@ -143,6 +143,38 @@ class AttachmentFailureMappingTest(unittest.TestCase):
             att._read_cached(os.path.join(self.dir, "missing.bin"), 10)
         self.assertEqual(cm.exception.code, "cache_error")
 
+    def test_download_closes_raw_fd_when_fchmod_or_fdopen_fails(self):
+        import errno
+
+        for target in ("fchmod", "fdopen"):
+            with self.subTest(target=target):
+                captured = []
+                real_mkstemp = tempfile.mkstemp
+
+                def spy_mkstemp(*args, **kwargs):
+                    fd, path = real_mkstemp(*args, **kwargs)
+                    captured.append(fd)
+                    return fd, path
+
+                try:
+                    with mock.patch.object(att.tempfile, "mkstemp", side_effect=spy_mkstemp), \
+                            mock.patch.object(att.os, target, side_effect=OSError(f"{target} failed")):
+                        with self.assertRaises(att.AttachmentError) as cm:
+                            self._download(_Opener(response=_BodyResponse(body=b"hello")))
+                    self.assertEqual(cm.exception.code, "cache_error")
+                    self.assertEqual(len(captured), 1)
+                    with self.assertRaises(OSError) as stat_cm:
+                        os.fstat(captured[0])
+                    self.assertEqual(stat_cm.exception.errno, errno.EBADF)
+                finally:
+                    for fd in captured:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                directory = att.cache_dir_for(self.store.path)
+                self.assertEqual([n for n in os.listdir(directory) if n.startswith(".part-")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

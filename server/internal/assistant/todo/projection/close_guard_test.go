@@ -35,49 +35,13 @@ func TestCloseGuardProjection(t *testing.T) {
 			wantCode: assistantwire.TodoCloseGuardCodeOutsideDecisionPending,
 		},
 		{
-			name: "investigation_review_required",
+			name: "priority keeps the outside guard",
 			facts: Facts{
-				ID:                          "todo_inv_review",
-				Title:                       "Unconfirmed findings",
-				CreatedAt:                   now,
-				UpdatedAt:                   now,
-				InvestigationReviewRequired: true,
-			},
-			wantCode: assistantwire.TodoCloseGuardCodeInvestigationReviewRequired,
-		},
-		{
-			name: "investigation_findings_open",
-			facts: Facts{
-				ID:                        "todo_inv_open",
-				Title:                     "Undisposed findings",
-				CreatedAt:                 now,
-				UpdatedAt:                 now,
-				InvestigationFindingsOpen: true,
-			},
-			wantCode: assistantwire.TodoCloseGuardCodeInvestigationFindingsOpen,
-		},
-		{
-			name: "investigation_handoff_open",
-			facts: Facts{
-				ID:                       "todo_inv_handoff",
-				Title:                    "Received finding follow-up",
-				CreatedAt:                now,
-				UpdatedAt:                now,
-				InvestigationHandoffOpen: true,
-			},
-			wantCode: assistantwire.TodoCloseGuardCodeInvestigationHandoffOpen,
-		},
-		{
-			name: "priority follows PATCH guard order",
-			facts: Facts{
-				ID:                          "todo_multi",
-				Title:                       "Multiple guards",
-				CreatedAt:                   now,
-				UpdatedAt:                   now,
-				OutsideDecisionPending:      true,
-				InvestigationReviewRequired: true,
-				InvestigationFindingsOpen:   true,
-				InvestigationHandoffOpen:    true,
+				ID:                     "todo_multi",
+				Title:                  "Outside decision",
+				CreatedAt:              now,
+				UpdatedAt:              now,
+				OutsideDecisionPending: true,
 			},
 			wantCode: assistantwire.TodoCloseGuardCodeOutsideDecisionPending,
 		},
@@ -93,22 +57,19 @@ func TestCloseGuardProjection(t *testing.T) {
 					ExecutionState: "idle",
 					Section:        "todo",
 				},
-				InvestigationHandoffOpen: true,
+				OutsideDecisionPending: true,
 			},
-			wantCode: assistantwire.TodoCloseGuardCodeInvestigationHandoffOpen,
+			wantCode: assistantwire.TodoCloseGuardCodeOutsideDecisionPending,
 		},
 		{
 			name: "closed todo suppresses close guard",
 			facts: Facts{
-				ID:                          "todo_closed",
-				Title:                       "Already closed",
-				CreatedAt:                   now.Add(-2 * time.Hour),
-				UpdatedAt:                   closedAt,
-				DoneAt:                      &closedAt,
-				OutsideDecisionPending:      true,
-				InvestigationReviewRequired: true,
-				InvestigationFindingsOpen:   true,
-				InvestigationHandoffOpen:    true,
+				ID:                     "todo_closed",
+				Title:                  "Already closed",
+				CreatedAt:              now.Add(-2 * time.Hour),
+				UpdatedAt:              closedAt,
+				DoneAt:                 &closedAt,
+				OutsideDecisionPending: true,
 			},
 			wantCode: "",
 		},
@@ -142,47 +103,20 @@ func TestCloseGuardDoesNotLeakFromStepToParent(t *testing.T) {
 	list := []Facts{
 		{ID: "parent", Title: "Parent goal", CreatedAt: now.Add(-time.Hour), UpdatedAt: now},
 		{
-			ID:                       "child",
-			Title:                    "Blocked follow-up step",
-			PartOf:                   "parent",
-			CreatedAt:                now.Add(-30 * time.Minute),
-			UpdatedAt:                now,
-			InvestigationHandoffOpen: true,
-			Supervision:              &Supervision{State: reviewNeedsUser, UpdatedAt: now},
+			ID:                     "child",
+			Title:                  "Blocked follow-up step",
+			PartOf:                 "parent",
+			CreatedAt:              now.Add(-30 * time.Minute),
+			UpdatedAt:              now,
+			OutsideDecisionPending: true,
+			Supervision:            &Supervision{State: reviewNeedsUser, UpdatedAt: now},
 		},
 	}
 	views := Views(list, now)
 	if views[0].CloseGuard != nil {
 		t.Fatalf("parent inherited child's close_guard: %+v", views[0].CloseGuard)
 	}
-	if views[1].CloseGuard == nil || views[1].CloseGuard.Code != assistantwire.TodoCloseGuardCodeInvestigationHandoffOpen {
+	if views[1].CloseGuard == nil || views[1].CloseGuard.Code != assistantwire.TodoCloseGuardCodeOutsideDecisionPending {
 		t.Fatalf("child missing expected close_guard: %+v", views[1].CloseGuard)
-	}
-}
-
-func TestMarkInvestigationCloseGuard(t *testing.T) {
-	for _, tc := range []struct {
-		key      string
-		wantCode string
-	}{
-		{"assistant-tasks.investigation_review_required", assistantwire.TodoCloseGuardCodeInvestigationReviewRequired},
-		{"assistant-tasks.investigation_review_required_by_supervisor", assistantwire.TodoCloseGuardCodeInvestigationReviewRequired},
-		{"assistant-tasks.investigation_findings_open", assistantwire.TodoCloseGuardCodeInvestigationFindingsOpen},
-		{"assistant-tasks.investigation_findings_open_by_supervisor", assistantwire.TodoCloseGuardCodeInvestigationFindingsOpen},
-		{"assistant-tasks.investigation_handoff_open", assistantwire.TodoCloseGuardCodeInvestigationHandoffOpen},
-		{"assistant-tasks.unknown_key", ""},
-	} {
-		var f Facts
-		f.MarkInvestigationCloseGuard(tc.key)
-		got := closeGuard(&f)
-		if tc.wantCode == "" {
-			if got != nil {
-				t.Fatalf("key %q: got %+v, want nil", tc.key, got)
-			}
-			continue
-		}
-		if got == nil || got.Code != tc.wantCode {
-			t.Fatalf("key %q: got %+v, want %q", tc.key, got, tc.wantCode)
-		}
 	}
 }

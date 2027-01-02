@@ -7,7 +7,7 @@ Each computer's OS, current load and curves for the past 24 hours. The node coll
 | Collection (parsing /proc, vm_stat, iostat, sw_vers, Win32 responses, etc.) | `server/internal/sysmon/` (`sysmon.go`, `winparse.go` pure parsing; `linux.go` / `darwin.go` / `windows.go` read the OS) |
 | Node sending | `server/internal/node/metrics.go` |
 | Manager storage, downsampling, cleanup, API (hub forwards `devicewire.MetricsRoutes`) | `server/internal/devices/metrics.go`, `server/internal/db/metrics.go`, migration `0051_machine_metrics.sql` |
-| Token usage: node metering, manager storage, API (see "Token usage" below) | `server/internal/tokenuse/`, `server/internal/node/usage.go`, `server/internal/node/usage_adapters.go`, `server/internal/usagemeter/local/`, `server/internal/devices/usage.go`, `server/internal/devices/usage_projects.go`, `server/internal/db/usage.go`, migration `manager/0421_machine_usage.sql` |
+| Token usage: node metering, manager storage, API (see "Token usage" below) | `server/internal/tokenuse/`, `server/internal/node/usage.go`, `server/internal/node/usage_adapters.go`, `server/internal/usagemeter/local/`, `server/internal/devices/usage.go`, `server/internal/devices/usage_projects.go`, `server/internal/devices/usagestore/store.go`, migration `manager/0421_machine_usage.sql` |
 | App | `apple/Persona/Views/Machines/` (`MachinesView`, `MachineDetailView`, `MetricCharts`, `OSBadge`), model `apple/Packages/PersonaWire/Sources/PersonaWire/MachineMetrics.swift` |
 | Inspect local samples / overhead | `personad sysmon [n]`: prints system info and n+1 samples (one every 10 seconds, n ≤ 8640, one day); final line gives actual sample count, collection duration and personad CPU (Ctrl-C stops immediately); each sample also carries its machine problems ("Health problems" below), read every sample here, and a last line gives that read's own time |
 
@@ -325,11 +325,11 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   (`data.time.completed`; a compaction once completed or failed), its `reasoning` added to its output, which leaves it out. Antigravity's terminal `PLANNER_RESPONSE` and `CHECKPOINT` steps
   count with `input_tokens` exclusive of `cache_read_tokens` (`CHECKPOINT` inherits the session's latest model when omitted). Reasoning is output for every agent.
   Cache hit rate = cache read / (input + cache write + cache read).
-- **Storage** (`devices/usage.go`, `db/usage.go`): the manager keeps the last 26 hours in memory (the island, the cards) and writes every notification to `machine_usage` in order, from one goroutine.
-  Each node reports on a 10-second tick of its own, so while another machine has written in the last 25 seconds, the notifications that come within 5 seconds of one go in one transaction with it (`db.PutUsages`, in order; if Postgres rejects one, each goes under a savepoint of its own); a single busy machine's are written at once.
+- **Storage** (`devices/usage.go`, `devices/usagestore/store.go`): the manager keeps the last 26 hours in memory (the island, the cards) and writes every notification to `machine_usage` in order, from one goroutine.
+  Each node reports on a 10-second tick of its own, so while another machine has written in the last 25 seconds, the notifications that come within 5 seconds of one go in one transaction with it (`usagestore.PutUsages`, in order; if Postgres rejects one, each goes under a savepoint of its own); a single busy machine's are written at once.
   A bucket is its minute's whole total, so a later one replaces it; a node's whole window (`full`, after it connects) first deletes only the file-metered agents' minute rows (and legacy unknown-agent rows) of that window, so what the node
   counts now is the record (an older node's rows without a launcher do not stay next to the new ones). Each minute the minute rows older than 27 hours are summed into one row per 10 minutes
-  (`step = 600`), the 10-minute rows older than 7 days and an hour into one row per hour (`step = 3600`, `db.RollupUsageHours`), and rows older than 53 weeks and a day are deleted.
+  (`step = 600`), the 10-minute rows older than 7 days and an hour into one row per hour (`step = 3600`, `usagestore.RollupUsageHours`), and rows older than 53 weeks and a day are deleted.
   About 1 to 3 rows a machine and minute (one per model, launcher and agent in use), 10,000 to 30,000 rows a machine for the week, then 24 to 72 a machine and day for the year (about 9,000 to 27,000).
   Rows keep their agent through the rollups (`machine_usage.agent`, migration `manager/0551_usage_by_agent.sql`); rows stored before agents were kept apart, and an older node's, have `''`.
   They keep their directory the same way (`machine_usage.dir`, "Token usage by project" below).
@@ -349,7 +349,7 @@ so a day's number is the same sum as today's tokens on the Machines page.
 - **Today's pace** (`pace` on the hours, #21788; the web's Resources page): today so far (`today`) against the 7 days before it in the user's zone: their average up to this time of day
   (`usual_by_now`), whole (`usual_day`) and in each hour on the clock (`usual_hours`, 24; an hour a clock change repeats adds to its hour), and `projected`, today's plus their average after
   this time of day. One sum splits each of the 7 days at today's time of day; a row counts on the side its start is on. No `pace` without Postgres or with nothing used in the 7 days.
-- **Sums** (`db.UsageSpans`): Go works out the day or hour starts in the zone and Postgres sums the rows into them (`width_bucket` over the starts), every machine's together or each machine's or agent's apart,
+- **Sums** (`usagestore.UsageSpans`): Go works out the day or hour starts in the zone and Postgres sums the rows into them (`width_bucket` over the starts), every machine's together or each machine's or agent's apart,
   through the `machine_usage_ts` index. A row counts in the span its start is in: the minute and 10-minute rows of the last week fall exactly, while the hour rows split a day at the hour
   in a zone whose clock is not a whole hour from UTC.
 - Without Postgres (`stored: false`) both come from the buckets in memory, the last 26 hours.
@@ -361,7 +361,7 @@ The Overview's look at yesterday in one request (`GET /api/v1/usage/day?date=YYY
 (yesterday without `date`; any of the calendar's 371 days, today included), with every machine's tokens (`total`, the
 same sum as that day in **Days** above) and each machine's and each model's part, largest first.
 
-- **Sums**: one read of the rows by directory with their detail (`db.UsageDirSpans`, as a project's breakdown reads
+- **Sums**: one read of the rows by directory with their detail (`usagestore.UsageDirSpans`, as a project's breakdown reads
   them, "Token usage by project" below), which name the machine and the model of every row; Go adds them up both ways.
   Without Postgres they come from memory, so only the last 26 hours have any.
 - **No cost**: the nodes meter tokens from the Agents' transcripts, and no amount a gateway or provider reported is
@@ -456,7 +456,7 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   credentials, URL or query can be stored even from a broken node; `temp` carries no name, host or place, so the apps
   never show a temporary folder's (random) name. A refused resolution is logged by count only. A directory resolved
   to `temp` is summed with `:temp` into the one `temp` project and shows no place.
-- **Sums** (`db.UsageDirSpans`): every machine's rows summed into the calendar's day bounds (and today's hours for a
+- **Sums** (`usagestore.UsageDirSpans`): every machine's rows summed into the calendar's day bounds (and today's hours for a
   breakdown) by machine and directory, and for a breakdown by agent, model and launcher too; Go maps each machine's
   directory to its project. A directory no node resolved is `unknown`. So a range's projects and its not-split part add
   up to exactly the calendar's total for the same days. Without Postgres both come from memory (the last 26 hours).
@@ -467,7 +467,7 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
 - **Breakdown**: by computer, Agent, model, launcher and place (each working tree or folder on each computer, worktrees
   marked), the last 7 days by day and today by the hour, its share of every project's tokens, and its cache hit rate.
 - **By model** (#23284, `devices/usage_models.go`): each range also carries `models`, the same total by model, largest
-  first, with each model's tokens, requests and share of the range (`db.UsageSpans` split by model, from memory without
+  first, with each model's tokens, requests and share of the range (`usagestore.UsageSpans` split by model, from memory without
   Postgres), so a range's models add up to the calendar's total for the same days. A model's ids are folded into one
   key by the web's `bareModel` rules (a gateway's vendor path, Bedrock's prefix and version suffix, Vertex's `@date`
   and a trailing `-YYYYMMDD` go; a context size such as `[1m]` stays); `""` is usage that named no model. The five
@@ -479,7 +479,7 @@ machines, and one project's breakdown (`devices/usage_projects.go`, `devicewire/
   for one no longer here) and `agents` (the agent as `key`, `""` for usage stored before agents were kept apart), the
   same total split each way, largest first, so the web's one range picker (Today / 3 days / 7 days) splits the same
   count by project, model, machine or agent. Machines come from the same rows by directory as the projects; agents
-  from `db.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
+  from `usagestore.UsageSpans` split by agent, as `GET /api/v1/usage/hours` reads its agents. Both are left out when empty; an
   older manager sends neither, and the web then has the last 7 days' machines and agents from the hours alone.
 - **Rolling upgrades**: the node splits by directory only after the manager answers `usage.features` with `dirs: true`;
   an older manager answers `unknown method`, and the node sends its buckets summed as before (there, several buckets of
@@ -567,7 +567,7 @@ The history starts the day the manager began keeping it; the days before are onl
   first line is before its end (#9616: a computer with recent transcripts only spent its first hour on empty weeks, looking for each week's start in every
   large file). Each file's first line is read once a run (64 KB); those reads and the searches for a week's start count against the rate as well.
 - **Gently**: the reads are limited to 4 MB a second for all transcripts together, at most 256 KB at a time, and the scan ends with the connection.
-- **Stored once** (`db.PutUsageBackfill`, table `usage_backfill`): the node sends each week's hours oldest first, whole hours a request (about 2,000 buckets), the week's last request saying it is read through its last hour. The manager stores an hour
+- **Stored once** (`usagestore.PutUsageBackfill`, table `usage_backfill`): the node sends each week's hours oldest first, whole hours a request (about 2,000 buckets), the week's last request saying it is read through its last hour. The manager stores an hour
   (as hour rows, `step = 3600`) only when the machine had no row in it before the request, so the live meter's count of an hour always stays; in the same transaction it records
   the last hour sent and, with the last request, when the scan finished. A scan cut off (a restart, a dropped connection) asks again on the next connection and reads from the
   hour after the last stored; a request sent twice adds nothing. Once finished, the node is not asked again.
@@ -669,14 +669,14 @@ The web Machines page has **What this computer can do** (modeled on Moshi's Doct
 iOS / Mac machine detail (#3018, `apple/Persona/Views/Machines/NodeHealthSection.swift`, grouping in `NodeHealthModel.swift`'s `NodeHealth`) places it after Engine. Grouping, states and copy match web; changing one requires updating the other.
 The retired native Mac app showed this section through the shared iOS view and received no Mac-only changes for it ([mac.md](../archive/apple/mac.md)).
 
-- **Fetch**: hub routes `GET /api/v1/machines/{mid}/doctor` (read-only) and `POST …/doctor/fix` (rewrite Persona-generated files, recheck and return a new report) are **`full` devices only** (reports contain paths and user hook commands; fix writes files). Node RPC: `node.doctor` (read-only unless `{"fix":true}`), `node.doctor.fix` (`node/doctor_wiring.go`); checks run in node with CLI `RunDoctor`, same `DoctorReport` JSON. Hub GET never passes `fix` to node.
+- **Fetch**: hub routes `GET /api/v1/machines/{mid}/doctor` (read-only) and `POST …/doctor/fix` (rewrite Persona-generated files, recheck and return a new report) are **`full` devices only** (reports contain paths and user hook commands; fix writes files). Node RPC: `node.doctor` (read-only unless `{"fix":true}`), `node.doctor.fix` (`node/doctor_wiring.go`), which run the checks inside the node. They share `doctor.Run` with the `personad node doctor` command and return the same `Report` shape as its `--json` (`server/internal/node/machineops/doctor/doctor.go`). Hub GET never passes `fix` to node.
 - **Report language**: current clients send `Accept-Language`, which the hub forwards as the RPC's optional `locale`; a new node then words `detail`, `hint` and human `items` in the page's language without changing the report shape or grouping fields. A header-less request and the assistant's direct readiness call keep canonical zh-Hans. A new node with an old hub therefore keeps today's report, and an old node with a new hub ignores `locale` and has its Chinese report relayed unchanged. The command's human text instead uses `i18n.Terminal`; its `--json` always retains canonical zh-Hans bytes.
 - **Group by feature** (`FEATURES` in `web/src/lib/node-health.ts`): phone approval cards (`node.sock`, claude / assistant settings and hooks, `command-paths`), state and notifications (`node.sock`, `command-paths`), terminal and engine (`herdr` where herdr is in the computer's engine set, `orca` where Orca is, #17037; `herdr` for any other set), MCP tools (`node.sock`, `mcp.json`, `command-paths`), skills (`agent-plugin`, `claude-version`), runtime integrations (`runtime.sock`).
   Each feature takes its worst check: any `fail` → **Has issues**, any `warn` → **Partly available**, all normal → **Ready**. Terminal/engine and runtime integration are optional: warn-only means **Not enabled** (in **Not set up: …**, not counted as needing attention),
   except when this computer uses herdr (including herdr + Herdr App, and no selection defaults to herdr) or Orca, where an unreachable herdr or a stopped or incompatible Orca means **Has issues**. The node reports the `orca` check only where Orca is installed, so an Orca computer whose node does not report it (an older node) has no terminal feature rather than one that is off. Unmapped extra checks reported by node go to **Other checks** if abnormal, never hidden.
   `global-permission-hooks` (user's synchronous PermissionRequest hooks) is not a feature; displayed as an informational line below features, read-only, when not ok. Hooks of extensions installed on that computer alone are ok, so they show no line (#11973).
   `launchd-process-type` (Mac) and `path-access` (#5944) are in no feature either: when not fine they show under **Other checks** with the node's hint. Their state is empty, so **Fix** doesn't offer them: reloading the LaunchAgent from inside the node would stop it, and only `personad node doctor --fix` on that Mac does it.
-  `session-routes` (#12604, `server/internal/node/session_routes.go`) appears with status `ok` (and empty `state`, never offered to **Fix**) only when at least one session on the computer has more than one Persona-side route (connected runtimes, Codex app-server instances, or terminal hosts), listing each session and its candidate routes in `items`. When `node.doctor` runs through the devices manager and a write lease is active (`server/internal/devices/route_leases.go`), the manager appends `[holder=<kind>:<id> epoch=<epoch>]` (and `pin_unavailable=<kind>:<id>` when an owner pin is unavailable) to each leased session's item; epochs are scoped to the manager's process start and fenced on nodes announcing `session_route_fencing_v1`. Computers with single-route sessions omit it.
+  `session-routes` (#12604, `server/internal/node/resident/sessionlist/routes.go`) appears with status `ok` (and empty `state`, never offered to **Fix**) only when at least one session on the computer has more than one Persona-side route (connected runtimes, Codex app-server instances, or terminal hosts), listing each session and its candidate routes in `items`. When `node.doctor` runs through the devices manager and a write lease is active (`server/internal/devices/route_leases.go`), the manager appends `[holder=<kind>:<id> epoch=<epoch>]` (and `pin_unavailable=<kind>:<id>` when an owner pin is unavailable) to each leased session's item; epochs are scoped to the manager's process start and fenced on nodes announcing `session_route_fencing_v1`. Computers with single-route sessions omit it.
   `execution-channels` (`server/internal/devices/doctor.go`, `server/internal/assistant/models/execution_doctor.go`) is appended by the manager on `node.doctor` and `node.doctor.fix` (skipped on internal `preflight: false` readiness probes) with empty `state` (never offered as a file-regeneration fix). It compares the computer's selectable non-external picker launchers against the execution catalog: `ok` when every selectable launcher has a ready channel (shared managed gateways whose runtime CLI is not installed on that computer are allowed), and `warn` (shown under **Other checks** with the affected launcher names, blocking reasons, and an actionable hint to refresh launchers or check sync/sign-in) when any picker launcher lacks a ready execution channel. On `node.doctor.fix`, the manager refreshes that computer's launcher snapshot before running the check so stale-snapshot gaps clear automatically.
 - **UI**: **Everything works** or **N feature(s) need attention** at top (Moshi wording), then **Not set up: …**; **View all checks (N)** expands individual state, name, finding, remedy and differing files; **Check again**;
   **Fix** appears for generated files marked `stale` / `missing`, with confirmation listing files to rewrite and stating that user Claude Code settings won't change. Check once on opening, no polling.

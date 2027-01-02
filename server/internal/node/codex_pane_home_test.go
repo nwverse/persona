@@ -4,7 +4,6 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -28,7 +29,7 @@ func TestHerdrWaitsForPaneHomeForDuplicateThreadOrTitle(t *testing.T) {
 	for _, root := range []string{n.home, otherRoot} {
 		writeThread(t, root, remoteRaw, n.home, "same UUID in two homes")
 		home := canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
-		n.codexPool.Register(home, remoteRaw, rolloutPath(home, remoteRaw))
+		n.codexPool.Register(home, remoteRaw, codexhistory.RolloutPath(home, remoteRaw))
 		if err := os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(`{"id":"`+remoteRaw+`","thread_name":"Same title"}`+"\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +54,7 @@ func TestHerdrRecognizesArchivedThreadInObservedHome(t *testing.T) {
 	root := t.TempDir()
 	home := canonicalCodexHome(filepath.Join(root, ".codex"), n.home)
 	writeThread(t, root, remoteRaw, n.home, "archived")
-	path := rolloutPath(home, remoteRaw)
+	path := codexhistory.RolloutPath(home, remoteRaw)
 	archive := filepath.Join(home, "archived_sessions", filepath.Base(path))
 	if err := os.MkdirAll(filepath.Dir(archive), 0700); err != nil {
 		t.Fatal(err)
@@ -93,7 +94,7 @@ func TestColdHerdrUUIDWaitsForItsRolloutHome(t *testing.T) {
 		t.Fatal("unknown pane manufactured a default-home source")
 	}
 	writeThread(t, root, remoteRaw, n.home, "from the other home")
-	path := rolloutPath(other, remoteRaw)
+	path := codexhistory.RolloutPath(other, remoteRaw)
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{other}})
 	id := n.codexPool.Register(other, remoteRaw, path)
 	if id == remoteRaw {
@@ -112,7 +113,7 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	writeThread(t, slowRoot, remoteRaw, n.home, "slow")
 	writeThread(t, fastRoot, healthyID, n.home, "fast")
 	slow, fast := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home), canonicalCodexHome(filepath.Join(fastRoot, ".codex"), n.home)
-	slowPath, fastPath := rolloutPath(slow, remoteRaw), rolloutPath(fast, healthyID)
+	slowPath, fastPath := codexhistory.RolloutPath(slow, remoteRaw), codexhistory.RolloutPath(fast, healthyID)
 	n.codexPool.Configure(proto.CodexConfig{Homes: []string{slow, fast}})
 	raw := func(pane, id string) host.Agent {
 		return host.Agent{Agent: "codex", PaneID: pane, Cwd: n.home, AgentStatus: proto.StatusIdle, AgentSession: &host.AgentSession{Kind: "id", Value: id}}
@@ -128,17 +129,17 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	if _, ok := n.agent(slowID); !ok {
 		t.Fatal("expected the first host pass to see the slow pane while healthy")
 	}
-	lock := rolloutCacheFor(slow)
-	lock.lock("test-block-pane-rollout")
+	lock := codexhistory.CacheFor(slow)
+	lock.Acquire("test-block-pane-rollout")
 	var once sync.Once
-	release := func() { once.Do(lock.unlock) }
+	release := func() { once.Do(lock.Release) }
 	defer func() {
 		release()
 		n.IndexCodexHome(slow, time.Now().Add(5*time.Second))
 	}()
 	n.IndexCodexHome(slow, time.Time{})
 	done := make(chan []proto.Session, 1)
-	go func() { done <- n.sessionList(context.Background(), false) }()
+	go func() { done <- n.listing().List(context.Background(), false) }()
 	select {
 	case rows := <-done:
 		if !slices.ContainsFunc(rows, func(s proto.Session) bool {
@@ -151,7 +152,10 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 		<-done
 		t.Fatal("list between host refreshes waited for the blocked rollout")
 	}
-	go func() { n.setAgentsAt([]host.Agent{a, b}, 0, nil); done <- n.sessionList(context.Background(), false) }()
+	go func() {
+		n.setAgentsAt([]host.Agent{a, b}, 0, nil)
+		done <- n.listing().List(context.Background(), false)
+	}()
 	select {
 	case ss := <-done:
 		for _, id := range []string{fastID, "runtime-healthy"} {
@@ -187,152 +191,12 @@ func TestVerifiedHerdrPaneDoesNotNeedAHistoryScanSlot(t *testing.T) {
 	defer fillHomeScanSlotsForTest()()
 	n.setAgentsAt([]host.Agent{a}, 0, nil)
 	id := codexhome.SourceID(home, remoteRaw, n.codexPool.Inventory().LegacyHome)
-	for _, row := range n.sessionList(context.Background(), false) {
+	for _, row := range n.listing().List(context.Background(), false) {
 		if row.SessionID == id && row.PaneID == a.PaneID && row.Status != proto.StatusUnknown {
 			return
 		}
 	}
 	t.Fatal("the healthy pane lost its live row when unrelated history scans exhausted the slots")
-}
-
-// A timed-out pane lookup is superseded after codexPaneReadRetry so a recovered filesystem or updated owner can
-// restore the live pane without waiting forever on an earlier wedged syscall, while per-pane inflight capping keeps
-// one permanently wedged mount from starving healthy panes.
-func TestCodexPaneIdentitySupersedesTimedOutReadAfterCooldown(t *testing.T) {
-	const retry = 40 * time.Millisecond
-
-	t.Run("supersedes wedged lookup after cooldown once home switches", func(t *testing.T) {
-		n := remoteTestNode(t)
-		n.codexPaneReads.retry = retry
-		slowRoot, fastRoot := t.TempDir(), t.TempDir()
-		const fastID = "f6000000-0000-4000-8000-000000000002"
-		writeThread(t, slowRoot, remoteRaw, n.home, "slow")
-		writeThread(t, fastRoot, fastID, n.home, "fast")
-		slow := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
-		fast := canonicalCodexHome(filepath.Join(fastRoot, ".codex"), n.home)
-		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slow, fast}})
-		a := host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle,
-			AgentSession: &host.AgentSession{Kind: "id", Value: remoteRaw}}
-		n.codexPool.BindPane(a.PaneID, slow)
-
-		slowLock := rolloutCacheFor(slow)
-		slowLock.lock("test-block-pane-retry")
-		var once sync.Once
-		release := func() { once.Do(slowLock.unlock) }
-		defer release()
-
-		// 1. First lookup blocks on slow home and times out.
-		if _, ok := n.codexPaneIdentity(a, "", false, nil, time.Now().Add(20*time.Millisecond)); ok {
-			t.Fatal("blocked lookup reported ok")
-		}
-		// 2. Immediate retry before cooldown does not spawn a second worker.
-		if _, ok := n.codexPaneIdentity(a, "", false, nil, time.Now().Add(5*time.Millisecond)); ok {
-			t.Fatal("retry before cooldown reported ok")
-		}
-		n.codexPaneReads.Lock()
-		beforeCooldown := n.codexPaneReads.inflight[a.PaneID]
-		n.codexPaneReads.Unlock()
-		if beforeCooldown != 1 {
-			t.Fatalf("inflight before cooldown = %d, want 1", beforeCooldown)
-		}
-
-		// 3. After cooldown, the pane's owner points to the healthy home while the old syscall is still wedged.
-		waitFor(t, "pane lookup retry cooldown", func() bool {
-			n.codexPaneReads.Lock()
-			defer n.codexPaneReads.Unlock()
-			for _, read := range n.codexPaneReads.pending {
-				return time.Since(read.started) >= retry
-			}
-			return false
-		})
-		a.AgentSession = &host.AgentSession{Kind: "id", Value: fastID}
-
-		n.codexPool.BindPane(a.PaneID, fast)
-
-		want := codexhome.SourceID(fast, fastID, n.codexPool.Inventory().LegacyHome)
-		match, ok := n.codexPaneIdentity(a, "", false, nil, time.Now().Add(time.Second))
-		if !ok || match.id != want {
-			t.Fatalf("after cooldown supersede: match=%+v ok=%v, want id=%s", match, ok, want)
-		}
-
-		// Release the wedged worker and verify inflight count drains cleanly.
-		release()
-		waitFor(t, "wedged pane worker drains", func() bool {
-			n.codexPaneReads.Lock()
-			defer n.codexPaneReads.Unlock()
-			return n.codexPaneReads.inflight[a.PaneID] == 0
-		})
-	})
-
-	t.Run("per-pane cap prevents a permanently wedged mount from starving healthy panes", func(t *testing.T) {
-		n := remoteTestNode(t)
-		n.codexPaneReads.retry = retry
-		slowRoot, fastRoot := t.TempDir(), t.TempDir()
-		const fastID = "f7000000-0000-4000-8000-000000000002"
-		writeThread(t, slowRoot, remoteRaw, n.home, "slow")
-		writeThread(t, fastRoot, fastID, n.home, "fast")
-		slow := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
-		fast := canonicalCodexHome(filepath.Join(fastRoot, ".codex"), n.home)
-		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slow, fast}})
-		a := host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle,
-			AgentSession: &host.AgentSession{Kind: "id", Value: remoteRaw}}
-		b := host.Agent{Agent: "codex", PaneID: "w1:p2", Cwd: n.home, AgentStatus: proto.StatusIdle,
-			AgentSession: &host.AgentSession{Kind: "id", Value: fastID}}
-		n.codexPool.BindPane(a.PaneID, slow)
-		n.codexPool.BindPane(b.PaneID, fast)
-
-		slowLock := rolloutCacheFor(slow)
-		slowLock.lock("test-block-pane-cap")
-		var once sync.Once
-		release := func() { once.Do(slowLock.unlock) }
-		defer release()
-
-		for range 5 {
-			n.codexPaneIdentity(a, "", false, nil, time.Now().Add(5*time.Millisecond))
-			waitFor(t, "next pane retry", func() bool {
-				n.codexPaneReads.Lock()
-				defer n.codexPaneReads.Unlock()
-				for _, read := range n.codexPaneReads.pending {
-					return time.Since(read.started) >= retry
-				}
-				return false
-			})
-		}
-		n.codexPaneReads.Lock()
-		inflight := n.codexPaneReads.inflight[a.PaneID]
-		n.codexPaneReads.Unlock()
-		if inflight > codexPaneMaxInflight {
-			t.Fatalf("wedged pane consumed %d workers, want at most %d", inflight, codexPaneMaxInflight)
-		}
-		want := codexhome.SourceID(fast, fastID, n.codexPool.Inventory().LegacyHome)
-		if match, ok := n.codexPaneIdentity(b, "", false, nil, time.Now().Add(time.Second)); !ok || match.id != want {
-			t.Fatalf("healthy pane starved by wedged pane: match=%+v ok=%v", match, ok)
-		}
-		release()
-		waitFor(t, "wedged workers drain", func() bool {
-			n.codexPaneReads.Lock()
-			defer n.codexPaneReads.Unlock()
-			return n.codexPaneReads.inflight[a.PaneID] == 0
-		})
-	})
-}
-
-// A lookup that finishes after the pane went on to another session is not the new session's answer.
-func TestCodexPaneIdentityDropsAnEarlierOccupantsRead(t *testing.T) {
-	n, done := remoteTestNode(t), make(chan struct{})
-	const nextID = "f9000000-0000-4000-8000-000000000002"
-	a := host.Agent{Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentSession: &host.AgentSession{Kind: "id", Value: nextID}}
-	n.codexPool.BindPane(a.PaneID, n.codexHome())
-	close(done)
-	n.codexPaneReads.pending = map[string]*codexPaneRead{a.PaneID: {done: done, result: codexPaneMatch{id: remoteRaw},
-		query: codexPaneQuery{home: n.codexHome(), reported: remoteRaw}}}
-	want := codexhome.SourceID(n.codexHome(), nextID, n.codexPool.Inventory().LegacyHome)
-	if match, ok := n.codexPaneIdentity(a, "", false, nil, time.Now().Add(5*time.Second)); !ok || match.id != want {
-		t.Fatalf("pane identity = %+v, %v, want %s", match, ok, want)
-	}
-	if s, ok := n.codexPool.Source(want); !ok || s.Home() != n.codexHome() || s.Thread() != nextID { // its rollout is not written yet
-		t.Fatalf("source of the listed pane = %+v, %v", s, ok)
-	}
 }
 
 func TestHerdrFollowsCodexInPlaceRewriteAndLegacyHookBinary(t *testing.T) {
@@ -342,13 +206,13 @@ func TestHerdrFollowsCodexInPlaceRewriteAndLegacyHookBinary(t *testing.T) {
 	n, childID := remoteTestNode(t), "f8000000-0000-4000-8000-000000000002"
 	writeThread(t, n.home, remoteRaw, n.home, "original")
 	home := n.codexHome()
-	childPath := filepath.Join(filepath.Dir(rolloutPath(home, remoteRaw)), "rollout-2026-12-15T17-16-37-"+childID+".jsonl")
+	childPath := filepath.Join(filepath.Dir(codexhistory.RolloutPath(home, remoteRaw)), "rollout-2026-12-15T17-16-37-"+childID+".jsonl")
 	meta := `{"timestamp":"2026-12-15T17:16:37Z","type":"session_meta","payload":{"id":"` + childID + `","forked_from_id":"` + remoteRaw + `","cwd":` + strconv.Quote(n.home) + `,"source":"cli","thread_source":"user"}}` + "\n"
 	idx := `{"id":"` + remoteRaw + `","thread_name":"Shared Title"}` + "\n" + `{"id":"` + childID + `","thread_name":"Shared Title"}` + "\n"
 	if os.WriteFile(childPath, []byte(meta), 0o600) != nil || os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(idx), 0o600) != nil {
 		t.Fatal("write fixture failed")
 	}
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 	if f, err := os.Open(childPath); err != nil {
 		t.Fatal(err)
 	} else {
@@ -374,7 +238,7 @@ func TestCodexPaneStillBoundToAClaudeSessionIsNotItsThread(t *testing.T) {
 		n.localTranscripts.Paths().Replace(map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}, nil)
 		n.mu.Unlock()
 		n.setAgentsAt([]host.Agent{{Agent: "codex", PaneID: pane, Cwd: n.home, AgentStatus: proto.StatusIdle}}, 0, nil)
-		if _, listed := n.agent(claudeID); listed || n.codexBlocked(claudeID) {
+		if _, listed := n.agent(claudeID); listed || n.CodexBlocked(claudeID) {
 			t.Fatalf("pane %s: the Claude session it is still bound to became its Codex thread (listed %v) and a blocked id", pane, listed)
 		}
 		if _, known := n.codexPool.Source(claudeID); known {

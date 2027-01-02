@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -85,7 +86,7 @@ func TestTodoContextHandoffClaudeToCodexAndProfileSwitch(t *testing.T) {
 
 func TestTodoContextHandoffSameLauncherChanges(t *testing.T) {
 	pred := todoPredecessorInfo{
-		agent: TodoAgent{MachineID: "box"}, tier: "fast", hasSess: true,
+		agent: todobook.TodoAgent{MachineID: "box"}, tier: "fast", hasSess: true,
 		session: proto.Session{Agent: "runtime", Launcher: "local", Model: "small"},
 	}
 	if got := pred.switchTo("box", "local", "runtime", "small", "fast"); got.any() {
@@ -128,9 +129,7 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 		},
 	}
 	mustDo(t, e.s.savePlan(t.Context(), plan))
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[todo.ID].PlanID = plan.ID
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, todo.ID, func(t *todobook.Todo) { t.PlanID = plan.ID })
 	role := todoHandoffHTTPReq(t, e.s, http.MethodPut, "/api/v1/model-roles/verify",
 		`{"revision":0,"launcher":"codex","prompt":"Run the focused tests before the full suite."}`, "")
 	if role.Code != http.StatusOK {
@@ -1144,9 +1143,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 			}},
 		}
 		mustDo(t, e2.s.savePlan(ctx, roPlan))
-		e2.s.todos.mu.Lock()
-		e2.s.todos.todos[todo2.ID].PlanID = roPlan.ID
-		e2.s.todos.mu.Unlock()
+		bookEditFull(e2.s, todo2.ID, func(t *todobook.Todo) { t.PlanID = roPlan.ID })
 		todo2 = todoNow(e2.s, todo2.ID)
 
 		w2 := todoHandoffHTTPReq(t, e2.s, "POST", "/api/v1/todos/"+todo2.ID+"/handoff",
@@ -1161,7 +1158,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 			SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle,
 		})
 		e.s.supervise.mu.Lock()
-		roundBefore := e.s.supervise.roundEpochs[todo.ID]
+		roundBefore := e.s.book().ContinuationSnapshots([]string{todo.ID}).Epochs[todo.ID]
 		e.s.supervise.mu.Unlock()
 		e.f.failStart = &rpc.Error{Code: proto.CodeLauncherMissing, Message: "launcher codex is missing"}
 
@@ -1175,7 +1172,7 @@ func TestTodoContextHandoffReviewRegressions(t *testing.T) {
 			t.Fatalf("target_start_rejected released predecessor link (orphaning to-do): %+v", cur.Agents)
 		}
 		e.s.supervise.mu.Lock()
-		roundAfter := e.s.supervise.roundEpochs[todo.ID]
+		roundAfter := e.s.book().ContinuationSnapshots([]string{todo.ID}).Epochs[todo.ID]
 		e.s.supervise.mu.Unlock()
 		if roundAfter != roundBefore {
 			t.Fatalf("target_start_rejected bumped supervision round from %d to %d", roundBefore, roundAfter)
@@ -1550,7 +1547,7 @@ func TestTodoContextHandoffAuthorizedLauncherSwitches(t *testing.T) {
 	}
 }
 
-func qualityHandoffFixture(t *testing.T) (*db.DB, *threadEnv, Todo, briefs.TaskBrief, func(context.Context) (*TodoContextHandoff, error)) {
+func qualityHandoffFixture(t *testing.T) (*db.DB, *threadEnv, todobook.Todo, briefs.TaskBrief, func(context.Context) (*TodoContextHandoff, error)) {
 	t.Helper()
 	database := taskRecoveryDatabase(t)
 	e, todo, brief := setupHandoffFixture(t, database, "claude", "claude", "default", proto.Session{SessionID: "agent01", Status: proto.StatusDone, State: proto.StateIdle})

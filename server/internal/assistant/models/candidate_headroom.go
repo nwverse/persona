@@ -394,29 +394,44 @@ func (c *Component) machineUsageMatchers(ctx context.Context, machine string) (i
 
 func isQuotaProvider(p string) bool { return headroom.IsQuotaProvider(p) }
 
+// gatewaySourcesForURLReader is the devices optional read that preserves multi-source URL conflicts.
+type gatewaySourcesForURLReader interface {
+	UsageGatewaySourcesForURL(baseURL string) []string
+}
+
 // GatewayPoolFor resolves launcher's gateway quota pool on machine: an explicit admission-group or channel-alias
 // binding first (gatewayPool), else an unambiguous gateway match by the launcher's custom BaseURL (such as
 // ANTHROPIC_BASE_URL in launchers.zshrc or a managed launcher) against configured channels, admission-group
 // launchers, or enabled usage gateway sources. Official Anthropic endpoints never match a third-party gateway pool.
 func (s *Component) GatewayPoolFor(ctx context.Context, machine, launcher string) (GatewayQuotaPool, bool) {
-	if pool, ok := s.host.GatewayPool(ctx, launcher); ok {
-		return pool, true
+	pool, ok, _ := s.resolveGatewayPoolFor(ctx, machine, launcher)
+	return pool, ok
+}
+
+func (s *Component) resolveGatewayPoolFor(ctx context.Context, machine, launcher string) (pool GatewayQuotaPool, bound bool, conflict bool) {
+	if p, ok := s.GatewayPool(ctx, launcher); ok {
+		return p, true, false
 	}
 	view, _ := s.managedLaunchersView(ctx)
 	var zshrc zshrcLookupCache
 	baseURL, endpoint := s.launcherBaseURLWith(ctx, view, &zshrc, machine, launcher)
-	return s.gatewayPoolForBaseURL(ctx, view, &zshrc, machine, baseURL, endpoint)
+	return s.resolveGatewayPoolForBaseURL(ctx, view, &zshrc, machine, baseURL, endpoint)
 }
 
 func (s *Component) gatewayPoolForBaseURL(ctx context.Context, view managedLaunchersView, zshrc *zshrcLookupCache, machine, baseURL, want string) (GatewayQuotaPool, bool) {
+	pool, ok, _ := s.resolveGatewayPoolForBaseURL(ctx, view, zshrc, machine, baseURL, want)
+	return pool, ok
+}
+
+func (s *Component) resolveGatewayPoolForBaseURL(ctx context.Context, view managedLaunchersView, zshrc *zshrcLookupCache, machine, baseURL, want string) (GatewayQuotaPool, bool, bool) {
 	if baseURL == "" || proto.AnthropicAPI(baseURL) {
-		return GatewayQuotaPool{}, false
+		return GatewayQuotaPool{}, false, false
 	}
 	if want == "" {
 		want = NormalGatewayEndpoint(baseURL)
 	}
 	if want == "" {
-		return GatewayQuotaPool{}, false
+		return GatewayQuotaPool{}, false, false
 	}
 	var (
 		matched  GatewayQuotaPool
@@ -482,20 +497,33 @@ func (s *Component) gatewayPoolForBaseURL(ctx context.Context, view managedLaunc
 		}
 	}
 	if conflict {
-		return GatewayQuotaPool{}, false
+		return GatewayQuotaPool{}, false, true
 	}
 	if found {
-		return matched, true
+		return matched, true, false
+	}
+	if r, ok := s.host.PhysicalDeviceLayer().(gatewaySourcesForURLReader); ok {
+		srcs := r.UsageGatewaySourcesForURL(baseURL)
+		if len(srcs) > 1 {
+			return GatewayQuotaPool{}, false, true
+		}
+		if len(srcs) == 1 {
+			pool := GatewayQuotaPool{Source: srcs[0], Provider: "auto"}
+			if pool.Valid() {
+				return pool, true, false
+			}
+		}
+		return GatewayQuotaPool{}, false, false
 	}
 	if s.host.DeviceLayer() != nil {
 		if src, ok := s.host.DeviceLayer().UsageGatewaySourceForURL(baseURL); ok {
 			pool := GatewayQuotaPool{Source: src, Provider: "auto"}
 			if pool.Valid() {
-				return pool, true
+				return pool, true, false
 			}
 		}
 	}
-	return GatewayQuotaPool{}, false
+	return GatewayQuotaPool{}, false, false
 }
 
 // resolvePoolProvider splits multi-provider gateway readings (Claude vs Codex vs Antigravity) by resolving

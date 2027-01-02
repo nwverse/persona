@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"sync"
 	"time"
@@ -11,6 +12,30 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+type assistantRecoveryContextKey struct{}
+
+type assistantRecoveryCall struct {
+	recovery *Recovery
+	restart  bool
+}
+
+func WithRecovery(ctx context.Context, recovery *Recovery, restart bool) context.Context {
+	return context.WithValue(ctx, assistantRecoveryContextKey{}, assistantRecoveryCall{recovery: recovery, restart: restart})
+}
+
+func RecoveryOf(ctx context.Context) (*Recovery, bool) {
+	call, _ := ctx.Value(assistantRecoveryContextKey{}).(assistantRecoveryCall)
+	return call.recovery, call.restart
+}
+
+// FollowReplacement keeps the recovery tied to its replacement process while
+// the conversation moves between connections.
+func (o *Owner) FollowReplacement(ctx context.Context, p *Process) {
+	if r, _ := RecoveryOf(ctx); r != nil && p != nil {
+		o.Recoveries().Follows(r, p)
+	}
+}
 
 // Recovery is the chain of attempts a failed turn goes through before its failure is final: once more on the same model,
 // then on others. Its budget is the conversation's, not a process's: another model means another process. Outside this
@@ -110,6 +135,19 @@ func (rs *Recoveries) AskedFor(id string) (modelswitch.Execution, bool) {
 func (rs *Recoveries) Standing() map[string]*Process {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	return rs.standingLocked()
+}
+
+// closeAndSnapshot excludes cancellation between closing a generation and
+// remembering which conversations still need a write barrier.
+func (rs *Recoveries) closeAndSnapshot(owner *Owner) map[string]*Process {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	owner.CloseRecovery()
+	return rs.standingLocked()
+}
+
+func (rs *Recoveries) standingLocked() map[string]*Process {
 	out := make(map[string]*Process, len(rs.byID))
 	for id, r := range rs.byID {
 		out[id] = nil
@@ -181,26 +219,21 @@ func (rs *Recoveries) DropOf(id string, p *Process) {
 	}
 }
 
-// Over ends conversation id's chain on a result that needs none. With moved, the chain had switched the conversation on
-// launcher away from from, so it is to stay on the model that answered.
-func (rs *Recoveries) Over(id, launcher string) (r *Recovery, from modelswitch.Execution, moved bool) {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	r = rs.byID[id]
-	delete(rs.byID, id)
+// finishLocked consumes a result only on the generation that ran it.
+// During a gap the adopting seat still needs the chain to reconcile its busy flag.
+func (rs *Recoveries) finishLocked(o *Owner, id string, p *Process) *Recovery {
+	r := rs.byID[id]
 	if r == nil {
-		return nil, modelswitch.Execution{}, false
+		return nil
 	}
-	return r, r.from, r.switched && r.launcher == launcher
-}
-
-// OverBetween notes that p's turn ended between two connections and needs no chain: the next one leaves it out.
-func (rs *Recoveries) OverBetween(id string, p *Process) {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if r := rs.byID[id]; r != nil && (r.proc == nil || r.proc == p) {
-		r.finished = true
+	if o.bySession[id] != p {
+		if o.recoveryClosed && (r.proc == nil || r.proc == p) {
+			r.finished = true
+		}
+		return nil
 	}
+	delete(rs.byID, id)
+	return r
 }
 
 // ChainEnd is what a chain that is over for good leaves to say.

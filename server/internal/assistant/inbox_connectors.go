@@ -27,8 +27,8 @@ type InboxConnector = assistantwire.InboxConnector
 // replyConnectorItem sends the user's reply to a connector's item, to its thread through the connector (the hub's);
 // the same text on an item already replied to went out already.
 func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (already bool, err error) {
-	c := r.item
-	if s.repeatedReply(ctx, r, r.text) {
+	c := r.Item()
+	if s.inbox.replyFlow.Repeated(ctx, r, r.Text()) {
 		return true, nil
 	}
 	if !c.Connector.CanReply {
@@ -41,12 +41,12 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	// A transport duplicate may be this manager's first delivered receipt.
 	// Only the local repeat above can skip sent/waiting bookkeeping.
 	if err = s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
-		_, err := s.ConnectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text, Mentions: r.mentions}, r.sendID)
+		_, err := s.ConnectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.Text(), Mentions: r.Mentions()}, r.SendID())
 		return err
 	}); err != nil {
 		return false, err
 	}
-	r.once.SetClientID(r.text)
+	r.Once().SetClientID(r.Text())
 	return false, nil
 }
 

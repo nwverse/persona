@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/shareproof"
 )
 
@@ -29,20 +29,20 @@ func (boundaryReviewGateway) WakeDigest()                       {}
 
 type boundaryReviewPublicStore struct {
 	publicshare.Store
-	snap   *db.ReviewSnapshot
-	invite *db.ReviewSnapshotInvite
+	snap   *reviewstore.ReviewSnapshot
+	invite *reviewstore.ReviewSnapshotInvite
 }
 
-func (s boundaryReviewPublicStore) ReviewSnapshotByTokenHash(context.Context, string) (*db.ReviewSnapshot, error) {
+func (s boundaryReviewPublicStore) ReviewSnapshotByTokenHash(context.Context, string) (*reviewstore.ReviewSnapshot, error) {
 	if s.snap == nil {
-		return nil, db.ErrReviewNotFound
+		return nil, reviewstore.ErrReviewNotFound
 	}
 	return s.snap, nil
 }
 
-func (s boundaryReviewPublicStore) ReviewInviteByID(context.Context, string, string) (*db.ReviewSnapshotInvite, error) {
+func (s boundaryReviewPublicStore) ReviewInviteByID(context.Context, string, string) (*reviewstore.ReviewSnapshotInvite, error) {
 	if s.invite == nil {
-		return nil, db.ErrReviewNotFound
+		return nil, reviewstore.ErrReviewNotFound
 	}
 	return s.invite, nil
 }
@@ -133,7 +133,7 @@ func TestReviewSharesOwnerAndPublicPermissionBoundaries(t *testing.T) {
 			},
 		}
 		storeRevoked := boundaryReviewPublicStore{
-			snap: &db.ReviewSnapshot{ID: "snap-1", RevokedAt: &past},
+			snap: &reviewstore.ReviewSnapshot{ID: "snap-1", RevokedAt: &past},
 		}
 		recRev := httptest.NewRecorder()
 		ServePublicAPI(false, &access, recRev, httptest.NewRequest(http.MethodGet, publicshare.Prefix+rawTok, nil), storeRevoked, gwAck)
@@ -143,7 +143,7 @@ func TestReviewSharesOwnerAndPublicPermissionBoundaries(t *testing.T) {
 
 		// Expired snapshot returns 410 expired.
 		storeExpired := boundaryReviewPublicStore{
-			snap: &db.ReviewSnapshot{ID: "snap-2", ExpiresAt: &past},
+			snap: &reviewstore.ReviewSnapshot{ID: "snap-2", ExpiresAt: &past},
 		}
 		recExp := httptest.NewRecorder()
 		ServePublicAPI(false, &access, recExp, httptest.NewRequest(http.MethodGet, publicshare.Prefix+rawTok, nil), storeExpired, gwAck)
@@ -155,15 +155,15 @@ func TestReviewSharesOwnerAndPublicPermissionBoundaries(t *testing.T) {
 		signed := publicshare.SignInvite(key, "snap-3", "inv-1", "Reviewer")
 		for _, tc := range []struct {
 			name   string
-			invite *db.ReviewSnapshotInvite
+			invite *reviewstore.ReviewSnapshotInvite
 			want   string
 		}{
-			{"revoked invite", &db.ReviewSnapshotInvite{ID: "inv-1", SnapshotID: "snap-3", ReviewerLabel: "Reviewer", RevokedAt: &past}, "invite_revoked"},
-			{"expired invite", &db.ReviewSnapshotInvite{ID: "inv-1", SnapshotID: "snap-3", ReviewerLabel: "Reviewer", ExpiresAt: &past}, "invite_expired"},
+			{"revoked invite", &reviewstore.ReviewSnapshotInvite{ID: "inv-1", SnapshotID: "snap-3", ReviewerLabel: "Reviewer", RevokedAt: &past}, "invite_revoked"},
+			{"expired invite", &reviewstore.ReviewSnapshotInvite{ID: "inv-1", SnapshotID: "snap-3", ReviewerLabel: "Reviewer", ExpiresAt: &past}, "invite_expired"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				st := boundaryReviewPublicStore{
-					snap:   &db.ReviewSnapshot{ID: "snap-3"},
+					snap:   &reviewstore.ReviewSnapshot{ID: "snap-3"},
 					invite: tc.invite,
 				}
 				r := httptest.NewRequest(http.MethodGet, publicshare.Prefix+rawTok, nil)

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,7 +18,7 @@ func TestCodexFailedStartWritesEvidenceBundle(t *testing.T) {
 		t.Fatal("expected the stalled fixture start to fail")
 	}
 
-	root := filepath.Join(n.dir, startEvidenceDir)
+	root := filepath.Join(n.dir, startflow.EvidenceDir)
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		t.Fatalf("start-evidence dir was not created at %s: %v", root, err)

@@ -12,11 +12,13 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,19 +48,22 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 	var rt *runtimeowner.Conn
 	return codexapptest.StopVetoEnv{
 		ID: id, Home: n.home, ExtHome: extHome, RawThread: runtimeThread, ServerHome: serverHome,
-		Archived: archived, ProbeMaxAge: sessionProbeInventoryMaxAge,
+		Archived: archived, ProbeMaxAge: sessionexec.SessionProbeInventoryMaxAge,
 		State: n.state, Inventory: &n.inventory, Panes: &n.panes, PaneGrants: readonlyreport.NewPaneGrants(&n.reportGrants),
 		Pool: func() *codexdaemon.Registry { return n.codexPool }, Exec: n.execution(), Handle: n.handle, SessionInfo: n.sessionInfo,
 		RPCCode: runtimeextras.RPCCode, NotFound: notFoundReason,
 		SetWriter: func(mode string) {
-			n.takeovers.writers = nil
+			n.writerSystem = nil
 			if mode == "arrive" {
-				n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { n.execution().Input().Arrive(id)(); return nil, nil }
+				n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) {
+					n.execution().Input().Arrive(id)()
+					return nil, nil
+				}}
 			} else if mode == "active" {
-				n.takeovers.writers = func(codexdaemon.Source) ([]codexWriter, error) { return []codexWriter{{}}, nil }
+				n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return []codexhandoff.Writer{{}}, nil }}
 			}
 		},
-		StartsBegun: func() func() { return n.startsBegun.begin(id, n.startWait()) },
+		StartsBegun: func() func() { return n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait()) },
 		LiveAgent: func(on bool) {
 			if on {
 				seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
@@ -67,9 +72,9 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 			deleteLiveAgent(n, id)
 		},
 		LockHeld: func(on bool) {
-			n.takeovers.lockHeld = nil
+			n.writerSystem = nil
 			if on {
-				n.takeovers.lockHeld = func(codexdaemon.Source) bool { return true }
+				n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { return true }}
 			}
 		},
 		ExternalStart: func() func() { _, finish := n.processes.BeginExternalStart(t.Context(), id); return finish },
@@ -113,7 +118,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 		SetProcs: func(mode string) {
 			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
 				if mode == "arrive" {
-					n.startsBegun.begin(id, n.startWait())
+					n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait())
 				}
 				return nil, mode != "incomplete"
 			})
@@ -151,14 +156,14 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 	for _, ext := range []string{".jsonl", ".jsonl.zst", ""} {
 		t.Run("history"+ext, func(t *testing.T) {
 			n, _ := stoppedCodexFixture(t, ext)
-			codexapptest.CheckStopVetoes(t, stopVetoEnv(t, n, remoteRaw, "", remoteRaw, n.legacyCodexHome(), ext != ""), true, true)
+			codexapptest.CheckStopVetoes(t, stopVetoEnv(t, n, remoteRaw, "", remoteRaw, n.identityReader().LegacyHome(), ext != ""), true, true)
 		})
 	}
 }
 
 func TestSessionInfoChecksUnlistedAppServerThreads(t *testing.T) {
 	n, check := stoppedCodexFixture(t, ".jsonl")
-	f, _ := connectRemoteFixture(t, n, n.legacyCodexHome(), "peer", "aaaa1111")
+	f, _ := connectRemoteFixture(t, n, n.identityReader().LegacyHome(), "peer", "aaaa1111")
 	check(true)
 	f.Mu.Lock()
 	f.Threads = append(f.Threads, remoteRaw)
@@ -180,7 +185,7 @@ func TestSessionInfoCheckStoppedUnregisteredOpaqueCodex(t *testing.T) {
 			n.codexPool.Handed()
 			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 			if opaqueID == "" {
-				opaqueID = codexhome.SourceID(extHome, remoteRaw, n.legacyCodexHome())
+				opaqueID = codexhome.SourceID(extHome, remoteRaw, n.identityReader().LegacyHome())
 			}
 			if saved {
 				codexapptest.SeedSavedCodexLaunch(n.state, opaqueID, n.home)
@@ -188,7 +193,7 @@ func TestSessionInfoCheckStoppedUnregisteredOpaqueCodex(t *testing.T) {
 			if _, listed := byID(listSessions(t, n))[opaqueID]; listed {
 				t.Fatal("unregistered opaque session was listed")
 			}
-			return stopVetoEnv(t, n, opaqueID, extHome, remoteRaw, extHome, false), n.legacyCodexHome(), extHome
+			return stopVetoEnv(t, n, opaqueID, extHome, remoteRaw, extHome, false), n.identityReader().LegacyHome(), extHome
 		}
 		env, legacy, extHome := newNode(proto.CodexConfig{}, "", "")
 		env.Reconnect = func() codexapptest.StopVetoEnv {

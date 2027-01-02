@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -34,7 +35,7 @@ func (w *taskCloseWork) stillRunning() *assistantwire.TodoStillRunning {
 
 // taskCloseWorkSnapshot reads only live node inventory and the manager's work snapshot.
 // It is also called at the close transaction's commit boundary.
-func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
+func (s *Service) taskCloseWorkSnapshot(t todobook.Todo, now time.Time) *taskCloseWork {
 	if t.DoneAt != nil || s.devs == nil {
 		return nil
 	}
@@ -143,7 +144,7 @@ type ownerCloseConfirmation struct {
 
 type ownerCloseKey struct{}
 
-func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWork {
+func (s *Service) unconfirmedTaskClose(ctx context.Context, t todobook.Todo) *taskCloseWork {
 	work := s.taskCloseWorkSnapshot(t, time.Now())
 	if work == nil {
 		return nil
@@ -162,7 +163,7 @@ func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWo
 func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acceptResult, error) {
 	var work *taskCloseWork
 	if nextCtx := ownerPassContext(s, ctx, id, "", askedAt); nextCtx != ctx {
-		if t, ok := s.todoNow(id); ok {
+		if t, ok := s.book().Now(id); ok {
 			work = s.taskCloseWorkSnapshot(t, time.Now())
 		}
 		ctx = nextCtx
@@ -175,7 +176,7 @@ func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acc
 // ownerPassContext records ownerPressedClose when an owner presses or replies Pass on an active
 // verification round, matching acceptTryFromApp for Feishu cards, briefing buttons, and card text replies.
 func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string) context.Context {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	a, found := s.accept.Ask(id)
 	if !ok || !found || !acceptlanding.ShouldConfirmOwnerPass(
 		t.DoneAt != nil, todobook.UserCheckAsked(t), a.AcceptedAt.IsZero(), a.Stale(taskFacts(t)),
@@ -188,6 +189,6 @@ func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string)
 
 // ownerPressedClose is the proof that the owner pressed Done or Pass on task t in an app (#25811, replacing a permission
 // card in the main chat and a 45 s wait): it closes t's current round whatever its Agent runs; private to this request.
-func ownerPressedClose(ctx context.Context, t Todo) context.Context {
+func ownerPressedClose(ctx context.Context, t todobook.Todo) context.Context {
 	return context.WithValue(ctx, ownerCloseKey{}, ownerCloseConfirmation{todo: t.ID, reopened: t.ReopenedAt, pressed: true})
 }

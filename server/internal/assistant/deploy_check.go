@@ -5,14 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
-	"github.com/nwverse/persona/server/internal/identity"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/identity"
 
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/githubdiag"
@@ -324,7 +325,7 @@ func (r deployResult) mergeKnown(previouslyMerged bool) bool {
 	return r.Merge != "" || r.State == stages.DeployOut || previouslyMerged && r.State != stages.DeployUnmerged && !r.NotMerged
 }
 
-func (s *Service) knownDeployMerge(ctx context.Context, t Todo, pr string) bool {
+func (s *Service) knownDeployMerge(ctx context.Context, t todobook.Todo, pr string) bool {
 	if facts := todobook.PrFacts(t, pr); facts != nil && facts.State == "merged" {
 		return true
 	}
@@ -336,7 +337,7 @@ func (s *Service) knownDeployMerge(ctx context.Context, t Todo, pr string) bool 
 // gateDeployStage is a task turn's stage once checked: a stage at deploy or past it, for a task whose PR (pr, else
 // the one it had) the check holds, comes back to merge (or review: not merged) with the delivery that says so, and a
 // watch that moves it on once the deploy lands. live: the stage stands (checked, or nothing to check it against).
-func (s *Service) gateDeployStage(ctx context.Context, t Todo, stage, pr, machine, session, reply string) (string, bool) {
+func (s *Service) gateDeployStage(ctx context.Context, t todobook.Todo, stage, pr, machine, session, reply string) (string, bool) {
 	if taskview.StageIndex(stage) < taskview.StageIndex("deploy") {
 		return stage, false
 	}
@@ -369,7 +370,7 @@ func (s *Service) gateDeployStage(ctx context.Context, t Todo, stage, pr, machin
 
 // gateDelivery checks a judged delivery against the running hub using an owned or saved PR.
 // A reply naming another PR needs independent confirmation before it can count as merged or deployed.
-func (s *Service) gateDelivery(ctx context.Context, t Todo, d stages.TodoDelivery, pr string, otherPR bool) stages.TodoDelivery {
+func (s *Service) gateDelivery(ctx context.Context, t todobook.Todo, d stages.TodoDelivery, pr string, otherPR bool) stages.TodoDelivery {
 	if pr == "" {
 		pr = t.PRURL
 	}
@@ -433,7 +434,7 @@ func (s *Service) sweepDeploys(now time.Time) {
 			continue
 		}
 		w := *stage.Deploy
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if ok && t.DoneAt == nil && t.HasTaskRuntime() {
 			continue // sweepPRs records observations for structured tasks
 		}
@@ -481,7 +482,11 @@ func (s *Service) sweepPRs(ctx context.Context, now time.Time, hub string, watch
 	if hub == "" {
 		return
 	}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && !t.Cancelled() }) {
+	var activeTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		activeTasks = s.book().ActiveTracked(ctx, "")
+	}
+	for _, t := range activeTasks {
 		structured := t.HasTaskRuntime()
 		urls := []string{t.PRURL}
 		if structured {
@@ -508,7 +513,7 @@ func (s *Service) sweepPRs(ctx context.Context, now time.Time, hub string, watch
 	}
 }
 
-func (s *Service) sweepDeliveryPR(ctx context.Context, t Todo, pr, hub string, now time.Time) {
+func (s *Service) sweepDeliveryPR(ctx context.Context, t todobook.Todo, pr, hub string, now time.Time) {
 	key := t.ID
 	if pr != t.PRURL {
 		key += "|" + pr
@@ -555,7 +560,7 @@ func (s *Service) sweepDeliveryPR(ctx context.Context, t Todo, pr, hub string, n
 
 // applyRuntimeDeploy keeps a checked build and its projected task state in one
 // write. A result for a replaced reference or from an older pass cannot win.
-func (s *Service) applyRuntimeDeploy(ctx context.Context, t Todo, pr string, r deployResult, at time.Time) error {
+func (s *Service) applyRuntimeDeploy(ctx context.Context, t todobook.Todo, pr string, r deployResult, at time.Time) error {
 	switch r.State {
 	case stages.DeployIn, stages.DeployOut, stages.DeployNotIn, stages.DeployUnmerged:
 	default:
@@ -569,7 +574,7 @@ func (s *Service) applyRuntimeDeploy(ctx context.Context, t Todo, pr string, r d
 	if err != nil || in.Excludes(pr) {
 		return err
 	}
-	_, err = s.changeTaskRuntime(ctx, t.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+	_, err = s.changeTaskRuntime(ctx, t.ID, func(_ *todobook.Todo, f stages.Follower) (bool, error) {
 		return s.stages().DeployChecked(ctx, t.ID, stages.NewDeployment(pr, r.State, r.Hub, reason, r.mergeKnown, at), in, f)
 	})
 	return err

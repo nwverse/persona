@@ -33,6 +33,7 @@ func TestRapidKeptDeliveryTargetUsesTheRoot(t *testing.T) {
 		}
 		host := &segmentResolverHost{fakeHost: &fakeHost{}, conv: conv}
 		c := New(host, nil)
+		c.host.logicalResolveFn = host.LogicalInputConversation
 		stored := KeptMessage{Machine: "mobile", Session: "mobile-chat"}
 		machine, session := c.deliveryTarget(t.Context(), stored)
 		if conv.Deleted {

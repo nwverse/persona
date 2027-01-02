@@ -1,0 +1,75 @@
+{
+  "outcome": [
+    "message_taken",
+    "message_no_agent",
+    "message_not_this_conversation",
+    "message_refused",
+    "message_not_sent",
+    "message_in_doubt",
+    "message_node_not_sure",
+    "message_start_in_doubt",
+    "message_start_refused",
+    "message_typed_then_not_kept",
+    "message_typed_then_deleted",
+    "message_start_then_not_kept",
+    "answer_words_taken",
+    "answer_words_no_agent",
+    "answer_words_in_doubt",
+    "answer_words_start_in_doubt",
+    "answer_words_typed_then_gone",
+    "answer_words_typed_then_not_kept",
+    "answer_words_refused",
+    "answer_option_in_doubt",
+    "answer_recommendation_in_doubt",
+    "answer_option_not_sent",
+    "answer_round_over",
+    "answer_no_such_todo"
+  ],
+  "settle": [
+    "pending_then_delivered",
+    "pending_then_handed_to_supervisor",
+    "pending_then_refused"
+  ],
+  "write": [
+    "write_code_comment",
+    "write_old_side_diff_truncated",
+    "write_fence_longer_than_code",
+    "write_selected_text",
+    "write_element",
+    "write_element_source_truncated",
+    "write_review_with_summary",
+    "write_note_trimmed"
+  ],
+  "read": [
+    "read_review",
+    "read_each_kind",
+    "read_plain_quote_first",
+    "read_second_plain_block_stays_text",
+    "read_note_starting_with_quote_mark",
+    "read_no_quote"
+  ],
+  "descriptor": [
+    "no_map_tiles_section_is_amaps_tiles",
+    "amaps_attribution_is_in_the_callers_language",
+    "an_own_source_is_wgs84_from_zoom_0_to_18_unless_it_says",
+    "an_own_source_with_its_zooms_and_coordinates",
+    "an_empty_url_switches_the_base_map_off",
+    "an_http_url_is_no_base_map",
+    "a_url_without_y_is_no_base_map",
+    "unknown_coordinates_are_no_base_map",
+    "zooms_out_of_order_are_no_base_map"
+  ],
+  "gcj02": [
+    "shanghai_is_shifted",
+    "hangzhou_is_shifted",
+    "guangzhou_is_shifted",
+    "hong_kong_is_shifted",
+    "taipei_is_shifted",
+    "urumqi_is_shifted",
+    "hanoi_is_cut_out",
+    "ulaanbaatar_is_outside",
+    "vladivostok_is_cut_out",
+    "tokyo_is_outside",
+    "london_is_outside"
+  ]
+}

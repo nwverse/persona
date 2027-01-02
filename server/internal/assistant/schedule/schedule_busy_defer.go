@@ -3,6 +3,7 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -19,15 +20,41 @@ import (
 // send or the node explicitly refused it. The caller owns the durable release and retry.
 var errScheduledBusyDeferred = errors.New("scheduled dispatch busy deferred")
 
+// permissionRerunRecord is the durable record of the single conversation switch allowed while an unanswered permission
+// card blocks the previous run (#51797). It is stored as raw JSON on Task.permission_rerun (unexported record type to
+// keep the application-layer exported-record ratchet stable).
+type permissionRerunRecord struct {
+	OldMachineID string    `json:"old_machine_id,omitempty"`
+	OldSessionID string    `json:"old_session_id,omitempty"`
+	NewSessionID string    `json:"new_session_id,omitempty"`
+	At           time.Time `json:"at"`
+}
+
+func (t Task) permissionRerun() (permissionRerunRecord, bool) {
+	if len(t.PermissionRerun) == 0 {
+		return permissionRerunRecord{}, false
+	}
+	var rec permissionRerunRecord
+	if json.Unmarshal(t.PermissionRerun, &rec) != nil || rec.OldSessionID == "" {
+		return permissionRerunRecord{}, false
+	}
+	return rec, true
+}
+
+func encodePermissionRerun(rec permissionRerunRecord) json.RawMessage {
+	raw, _ := json.Marshal(rec)
+	return raw
+}
+
 // skipOwnSessionBusy preserves the existing semantics for a recurring task whose own dedicated conversation
 // (RunSessionID) is still on its previous round or waiting on the user: record one RunSkipped(ErrTaskBusy) so the
 // task does not stack a second run in the same conversation, and tell the waiting owner once. A manual "Run now"
-// is answered busy_wait in the app and does not push.
-func (c *Component) skipOwnSessionBusy(ctx context.Context, t Task, run ScheduleRun, m assistantwire.Device, manual bool) (proto.Session, error) {
+// is answered busy_wait in the app and does not push. silent suppresses the notice for a bounded second-card skip.
+func (c *Component) skipOwnSessionBusy(ctx context.Context, t Task, run ScheduleRun, m assistantwire.Device, manual, silent bool) (proto.Session, error) {
 	c.host.Logf("task %s: its conversation %s is still on the last run; skipped", t.ID, textfmt.Short(t.RunSessionID))
 	run.MachineID, run.SessionID = t.RunMachineID, t.RunSessionID
 	runID, err := c.SkipRunID(run, ErrTaskBusy)
-	if !manual {
+	if !manual && !silent {
 		// Attach the notice to this RunSkipped occurrence itself: the log's session/time inference excludes skipped
 		// runs and would otherwise bind the notice to the previous run.
 		c.TellWaitingSkipRun(ctx, t, m, runID)
@@ -173,6 +200,112 @@ func (c *Component) runWaits(ctx context.Context, machine, id string, due bool) 
 		return c.conversationWaits.DirectionClearInProgress(ctx, machine, id)
 	}
 	return c.conversationWaits.RefusalStops(ctx, machine, id)
+}
+
+// permissionCardWaiter is the optional CardWaits capability that names pending permission cards. Test fakes that
+// only implement WaitFacts keep the generic waiting skip.
+type permissionCardWaiter interface {
+	PermissionWaiting(machine, session string) bool
+}
+
+// permissionCardHolds reports whether the task's own conversation is stopped on an unanswered permission card rather
+// than still working or waiting on a question. The turn that raised the card is not over, so a node reports the
+// conversation as working for as long as the card waits: what tells the two apart is the state, needs_you. Manager-only
+// cards are already removed by ownSession.
+func (c *Component) permissionCardHolds(ctx context.Context, machine, session string) bool {
+	if session == "" {
+		return false
+	}
+	sess, ok := c.ownSession(ctx, machine, session)
+	return ok && sess.State == proto.StateNeedsYou && c.permissionCardWaiting(machine, session)
+}
+
+// permissionCardWaiting reports whether the named conversation currently has an unanswered permission card. It does
+// not require the conversation to still be the task's own: after one rerun switch the old conversation keeps its card.
+func (c *Component) permissionCardWaiting(machine, session string) bool {
+	waiter, ok := c.cards.(permissionCardWaiter)
+	return ok && waiter.PermissionWaiting(machine, session)
+}
+
+// permissionRerunExhausted reports whether the single allowed switch has already happened and both conversations
+// still wait on unanswered permission cards. It clears a stale marker (new conversation changed, or the old card was
+// answered), which lets a later wait start its own one-switch cycle.
+func (c *Component) permissionRerunExhausted(ctx context.Context, t Task, machine, current string) bool {
+	marker, ok := t.permissionRerun()
+	if !ok {
+		return false
+	}
+	if marker.NewSessionID != "" && marker.NewSessionID != current {
+		c.clearPermissionRerun(t.ID)
+		return false
+	}
+	oldMachine := cmp.Or(marker.OldMachineID, machine)
+	if c.permissionCardWaiting(oldMachine, marker.OldSessionID) {
+		return true
+	}
+	c.clearPermissionRerun(t.ID)
+	return false
+}
+
+// clearPermissionRerunForCurrent forgets the switch marker when the run conversation is no longer stopped on a
+// permission card (the card was answered and the turn is working, or the task moved elsewhere).
+func (c *Component) clearPermissionRerunForCurrent(taskID, current string) {
+	sc, err := c.LockedSchedule(context.Background())
+	if err != nil {
+		return
+	}
+	defer sc.Mu.Unlock()
+	i := sc.IndexLocked(taskID)
+	if i < 0 {
+		return
+	}
+	marker, ok := sc.Tasks[i].permissionRerun()
+	if !ok {
+		return
+	}
+	if current == "" || marker.NewSessionID == "" ||
+		marker.NewSessionID == current || marker.OldSessionID == current {
+		sc.Tasks[i].PermissionRerun = nil
+		_ = c.SaveLocked(sc, sc.Tasks)
+	}
+}
+
+func (c *Component) clearPermissionRerun(taskID string) {
+	sc, err := c.LockedSchedule(context.Background())
+	if err != nil {
+		return
+	}
+	defer sc.Mu.Unlock()
+	i := sc.IndexLocked(taskID)
+	if i < 0 {
+		return
+	}
+	if _, ok := sc.Tasks[i].permissionRerun(); !ok {
+		return
+	}
+	sc.Tasks[i].PermissionRerun = nil
+	_ = c.SaveLocked(sc, sc.Tasks)
+}
+
+// notePermissionRerun persists the one switch after the new conversation was adopted, so the bound survives a
+// manager restart.
+func (c *Component) notePermissionRerun(taskID, machine, oldSession, newSession string) {
+	if taskID == "" || oldSession == "" || newSession == "" || oldSession == newSession {
+		return
+	}
+	sc, err := c.LockedSchedule(context.Background())
+	if err != nil {
+		return
+	}
+	defer sc.Mu.Unlock()
+	i := sc.IndexLocked(taskID)
+	if i < 0 {
+		return
+	}
+	sc.Tasks[i].PermissionRerun = encodePermissionRerun(permissionRerunRecord{
+		OldMachineID: machine, OldSessionID: oldSession, NewSessionID: newSession, At: c.scheduleNow(),
+	})
+	_ = c.SaveLocked(sc, sc.Tasks)
 }
 
 func (c *Component) addBusyHold(key [2]string, taskID string) {

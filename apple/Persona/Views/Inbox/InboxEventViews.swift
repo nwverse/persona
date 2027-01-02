@@ -1262,10 +1262,10 @@ struct InboxEventPage: View {
         return [source, it.title].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// Draft Reply is offered when the item can be answered from here and no suggested reply is there already.
+    /// Draft Reply is offered when the item's manager says so (`can_draft`), else when the item can be answered from
+    /// here and no suggested reply is there already; an older hub sends none of it.
     private var canDraft: Bool {
         // A mail's reply goes out through the hub's mail module: not offered while it is off (#15995).
-        let canReply = (item.connector.map { $0.canReply == true } ?? true) && MailModule.access.offersReply(to: item)
-        return canReply && item.currentSuggestion?.kind != "reply" && !item.isDone
+        item.offersDraft && MailModule.access.offersReply(to: item)
     }
 }

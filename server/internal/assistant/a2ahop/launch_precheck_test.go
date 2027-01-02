@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,7 +100,7 @@ func (d *launchPrecheckDeps) StartResolved(context.Context, assistantwire.Resolv
 func makePendingLaunchTask(t *testing.T, st *admissionMemStore, id, machine string) *a2aTask {
 	t.Helper()
 	task := &a2aTask{
-		A2ARow: db.A2ARow{
+		A2ARow: assistantwire.A2ARow{
 			ID:            id,
 			Owner:         "session:mac/parent-1",
 			Request:       "req-" + id,
@@ -286,7 +285,7 @@ func TestA2ALaunchExpiresAfterRestartEvenWhenTargetRecoversOnline(t *testing.T) 
 	eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return now }}, &inturn.Book[inTurnNote]{})
 
 	task := &a2aTask{
-		A2ARow: db.A2ARow{
+		A2ARow: assistantwire.A2ARow{
 			ID:            "task-expired-restart",
 			Owner:         "session:mac/parent-1",
 			Request:       "req-expired-restart",
@@ -403,7 +402,7 @@ func TestA2AExpireDeliveryPreservesLaunchedSubagentOnFollowUpTimeout(t *testing.
 			eng := New(deps, &a2aWakeBook{NowFn: func() time.Time { return time.Now().UTC() }}, &inturn.Book[inTurnNote]{})
 
 			task := &a2aTask{
-				A2ARow: db.A2ARow{
+				A2ARow: assistantwire.A2ARow{
 					ID:            "task-launched-subagent",
 					Owner:         "session:mac/parent-1",
 					Request:       "req-launched-subagent",
@@ -503,7 +502,7 @@ type notifyA2AStore struct {
 	updated chan struct{}
 }
 
-func (n *notifyA2AStore) A2AUpdate(ctx context.Context, row *db.A2ARow, status time.Time, next *time.Time) (bool, error) {
+func (n *notifyA2AStore) A2AUpdate(ctx context.Context, row *assistantwire.A2ARow, status time.Time, next *time.Time) (bool, error) {
 	ok, err := n.admissionMemStore.A2AUpdate(ctx, row, status, next)
 	if ok && err == nil {
 		select {

@@ -9652,7 +9652,8 @@
               "core/files.preview-history",
               "core/files.preview-port",
               "core/files.archive-entry-download",
-              "core/files.archive-filter"
+              "core/files.archive-filter",
+              "core/files.preview-signins"
             ]
           },
           "recommended": {
@@ -9666,7 +9667,8 @@
               "core/files.preview-history",
               "core/files.preview-port",
               "core/files.archive-entry-download",
-              "core/files.archive-filter"
+              "core/files.archive-filter",
+              "core/files.preview-signins"
             ]
           }
         },
@@ -9682,7 +9684,8 @@
               "core/files.preview-history",
               "core/files.preview-port",
               "core/files.archive-entry-download",
-              "core/files.archive-filter"
+              "core/files.archive-filter",
+              "core/files.preview-signins"
             ]
           },
           "recommended": {
@@ -9696,7 +9699,8 @@
               "core/files.preview-history",
               "core/files.preview-port",
               "core/files.archive-entry-download",
-              "core/files.archive-filter"
+              "core/files.archive-filter",
+              "core/files.preview-signins"
             ]
           }
         }
@@ -10140,6 +10144,27 @@
           }
         },
         {
+          "id": "core/files.preview-signins",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            }
+          }
+        },
+        {
           "id": "core/files.preview-share",
           "scopes": {
             "android:compact": {
@@ -10443,6 +10468,7 @@
           "released": {
             "count_rule": "content",
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           },
@@ -10450,6 +10476,7 @@
             "count_rule": "content",
             "limit": 5,
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           }
@@ -10458,6 +10485,7 @@
           "released": {
             "count_rule": "content",
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           },
@@ -10465,6 +10493,7 @@
             "count_rule": "content",
             "limit": 5,
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           }
@@ -10930,6 +10959,22 @@
         {
           "id": "core/navigation.conversation-row-origin",
           "scopes": {
+            "android:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "android:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "hidden"

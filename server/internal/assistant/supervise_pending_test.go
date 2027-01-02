@@ -6,9 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"slices"
 	"strings"
@@ -16,11 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func pendingService(t *testing.T) (*Service, *fakeHub, Todo) {
+func pendingService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, newOutagePlanStore())
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -29,7 +30,7 @@ func pendingService(t *testing.T) (*Service, *fakeHub, Todo) {
 
 func setPendingReview(t *testing.T, s *Service, id, state string) {
 	t.Helper()
-	_, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool { v.State = state; return true })
+	_, _, err := s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool { v.State = state; return true })
 	requireSupervisionOK(t, err)
 }
 
@@ -294,7 +295,7 @@ func TestTaskLeaderDeliveryAcknowledgesPending(t *testing.T) {
 	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "worker-stall", At: time.Now()}
 	s.signal(g)
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking})
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	failSupervisionIf(t, !s.deliverToLeaderAgent(context.Background(), lead, []supervisequeue.Signal{g}, testWeb, time.Now(), time.Time{}), "the online task leader did not accept its worker signal")
 	requireEmptyOutbox(t, s)
 }
@@ -313,7 +314,7 @@ func TestOfflineTaskLeaderAcknowledgesOnlyAfterSend(t *testing.T) {
 		<-release
 		return map[string]any{"ok": true}, nil
 	})
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	failSupervisionIf(t, s.deliverToLeaderAgent(context.Background(), lead, []supervisequeue.Signal{g}, testWeb, time.Now(), time.Time{}), "an offline resume is not synchronous delivery")
 	<-started
 	requireStoredStretch(t, s, g)
@@ -348,7 +349,7 @@ func TestOfflineLeaderSecondBatchDoesNotAcknowledgeInflightSignal(t *testing.T) 
 	requireSupervisionOK(t, err)
 	// The first offline send is still in flight. A second online digest carries only the new signal; its synchronous
 	// success must leave the first signal's pending entry and receipt for the first delivery callback.
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking})
 	failSupervisionIf(t, !s.deliverToLeaderAgent(ctx, lead, []supervisequeue.Signal{first, newer}, testWeb, time.Now(), time.Time{}), "the second online batch did not deliver")
 	text := strings.Join(deliveredTo(f, "s1"), "\n")
@@ -383,8 +384,8 @@ func TestOfflineLeaderSuccessAcknowledgesFilteredBatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, todo := pendingService(t)
 			closedAt := time.Now().UTC()
-			closed := Todo{ID: "closed-before-leader-delivery", Title: "已关闭", Origin: "conv1", DoneAt: &closedAt,
-				Supervision: &Supervision{Supervisor: "box/s1", State: todobook.ReviewPending}}
+			closed := todobook.Todo{ID: "closed-before-leader-delivery", Title: "已关闭", Origin: "conv1", DoneAt: &closedAt,
+				Supervision: &todobook.Supervision{Supervisor: "box/s1", State: todobook.ReviewPending}}
 			putTodo(s, closed)
 			stale := supervisequeue.Signal{Todo: closed.ID, Kind: supervisequeue.SigReview, Key: "closed-before-delivery", At: time.Now()}
 			live := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "live-offline-batch", At: time.Now()}
@@ -402,7 +403,7 @@ func TestOfflineLeaderSuccessAcknowledgesFilteredBatch(t *testing.T) {
 			if tc.failResume {
 				s.leaderResume = time.Millisecond
 			}
-			lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+			lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 			list := []supervisequeue.Signal{stale, live}
 			failSupervisionIf(t, s.deliverToLeaderAgent(context.Background(), lead, list, testWeb, time.Now(), time.Time{}), "an offline resume is not synchronous delivery")
 			waitFor(t, "the live member's real-send acknowledgment", func() bool {
@@ -413,18 +414,18 @@ func TestOfflineLeaderSuccessAcknowledgesFilteredBatch(t *testing.T) {
 	}
 }
 
-func releasedLeader(t *testing.T, supervisor string, urgent time.Duration) (*Service, *fakeHub, Todo, Todo) {
+func releasedLeader(t *testing.T, supervisor string, urgent time.Duration) (*Service, *fakeHub, todobook.Todo, todobook.Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, newOutagePlanStore())
 	s.superviseTimes = superviseTimings{gather: 1, every: 1, urgent: urgent}
-	_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor = "box/s1"
 		return true
 	})
 	requireSupervisionOK(t, err)
 	released := time.Now()
-	leader := Todo{ID: "leader-task", Origin: "conv1", Supervision: &Supervision{Supervisor: supervisor},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s1", Source: sourceLeader, ReleasedAt: &released}}}
+	leader := todobook.Todo{ID: "leader-task", Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: supervisor},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Source: sourceLeader, ReleasedAt: &released}}}
 	putTodo(s, leader)
 	f.setSessions("box")
 	return s, f, todo, leader
@@ -459,7 +460,7 @@ func TestLeaderRetrySuccessAcknowledgesPending(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	})
 	s.leaderResume = time.Millisecond
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	s.escalateLeaderMessage(lead, []supervisequeue.Signal{g}, []supervisequeue.Signal{g}, []supervisequeue.Signal{g}, "worker supervision", false, nil)
 	waitFor(t, "the successful leader retry's acknowledgment", func() bool { return len(storedSupervisePending(t, s)) == 0 })
 	requireLeaderTurnToldAfterRestart(t, s, g)
@@ -518,7 +519,7 @@ func TestSupervisedWorkingForgetsDurableIdleBeforeRestore(t *testing.T) {
 	requireStoredStretch(t, s, old)
 	simulateSupervisionRestart(t, s)
 	resumed := todo
-	resumed.Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewRework, Round: 1}
+	resumed.Supervision = &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewRework, Round: 1}
 	s.supervisedWorking(ctx, resumed)
 	if got := storedSupervisePending(t, s)[old.ID()]; got.Key == old.Key {
 		t.Error("resumed work left the old idle stop in the durable outbox")
@@ -680,7 +681,7 @@ func TestOfflineLeaderDedupHitRetriesPending(t *testing.T) {
 	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "dedup-after-restart", At: time.Now()}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking})
 	s.signal(g)
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	failSupervisionIf(t, !s.deliverToLeaderAgent(context.Background(), lead, []supervisequeue.Signal{g}, testWeb, time.Now(), time.Time{}), "the initial real send failed")
 	keepPending(s, g) // ACK lost after that send
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusOffline})
@@ -714,7 +715,7 @@ func TestLeaderEmptyDeliveryMarksTurnToldAfterRestart(t *testing.T) {
 				closed.DoneAt = &now
 				putTodo(s, closed)
 			}
-			lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+			lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 			failSupervisionIf(t, s.deliverToLeaderAgent(ctx, lead, []supervisequeue.Signal{g}, testWeb, time.Now(), time.Time{}), "an empty dedup/moot batch must not report a new send")
 			requireLeaderTurnToldAfterRestart(t, s, g)
 		})
@@ -811,7 +812,7 @@ func TestTaskLeaderMixedDedupBatchDeliversEveryPending(t *testing.T) {
 	s.signal(old)
 	reserveUndelivered(t, s, old)
 	s.signal(newer)
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	failSupervisionIf(t, !s.deliverToLeaderAgent(context.Background(), lead, []supervisequeue.Signal{old, newer}, testWeb, time.Now(), time.Time{}), "the mixed leader batch was not delivered")
 	messages := deliveredTo(f, "s1")
 	failSupervisionIf(t, len(messages) == 0 || !strings.Contains(messages[len(messages)-1], old.Detail) || !strings.Contains(messages[len(messages)-1], newer.Detail), "the leader's mixed batch dropped a member: %q", messages)
@@ -824,7 +825,7 @@ func TestLeaderMixedDeliveryMarksDedupHitTurnTold(t *testing.T) {
 	s, f, todo := pendingService(t)
 	ctx := context.Background()
 	setPendingReview(t, s, todo.ID, todobook.ReviewPending)
-	other := Todo{ID: "other-worker", Title: "Other worker", Origin: "conv1", Supervision: &Supervision{Supervisor: "box/s1", State: todobook.ReviewPending}}
+	other := todobook.Todo{ID: "other-worker", Title: "Other worker", Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: "box/s1", State: todobook.ReviewPending}}
 	putTodo(s, other)
 	old := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "leader-mixed-acknowledged", At: time.Now()}
 	newer := supervisequeue.Signal{Todo: other.ID, Kind: supervisequeue.SigReview, Key: "leader-mixed-new-send", At: time.Now()}
@@ -835,7 +836,7 @@ func TestLeaderMixedDeliveryMarksDedupHitTurnTold(t *testing.T) {
 	s.signal(newer)
 	markLeaderTurnSignalled(t, s, newer)
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking})
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	failSupervisionIf(t, !s.deliverToLeaderAgent(ctx, lead, []supervisequeue.Signal{old, newer}, testWeb, time.Now(), time.Time{}), "the mixed leader batch's new member was not delivered")
 	requireLeaderTurnToldAfterRestart(t, s, old)
 	requireLeaderTurnToldAfterRestart(t, s, newer)

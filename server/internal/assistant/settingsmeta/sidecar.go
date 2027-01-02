@@ -159,6 +159,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:10080", "stale_todo_owner_after_minutes")
 	assistant(advanced, high, "int:0", "question_timeout_minutes")
 	assistant(basic, medium, "policy:main_chat_launcher_fallback", "launcher")
+	add(account, advanced, high, "policy:manager_default_computer", settings.MachineIDKey)
 	add(account, advanced, high, "policy:profile_binding_inheritance", "model_profiles.bindings")
 	add(account, advanced, high, "policy:live_role_defaults", "model_profiles.tiers")
 	add(device, advanced, high, off, settings.DiscoveredOptInKey)

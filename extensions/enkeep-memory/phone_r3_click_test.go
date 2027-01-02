@@ -252,6 +252,7 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 	if links["只剩冷层摘要且没有编号"] != "" {
 		t.Fatalf("quote without ref emitted link %q", links["只剩冷层摘要且没有编号"])
 	}
+	raw = withoutActionTargets(raw)
 	for _, internal := range []string{"chats/", "agents/"} {
 		if strings.Contains(raw, internal) {
 			t.Fatalf("portrait page leaked internal ref prefix %s", internal)

@@ -24,17 +24,11 @@ import (
 // id behind, which the readers skip and the next write of that list drops.
 //
 // Each writer checks a change first, to answer with what is wrong before asking or writing anything, and the write
-// itself checks it again while holding todoBook.writing (editTodo, insertTodo), against the to-dos as every earlier
+// itself checks it again while holding the book's writer (editTodo, insertTodo), against the to-dos as every earlier
 // write left them: two writes that each pass against the graph the other is about to change (A after B and B after A at
 // once) can't both be stored.
 //
 // Nothing here decides when work is split or started: that is the conversation's (its instructions, an extension).
-
-// pieceEdit is a change to a to-do's place in a request or to what it waits for; nil leaves that part as it is.
-type pieceEdit struct {
-	PartOf *string
-	After  *[]string
-}
 
 func (p pieceEdit) empty() bool { return p.PartOf == nil && p.After == nil }
 
@@ -63,12 +57,6 @@ func (s *Service) checkPieces(id string, p pieceEdit) (db.TodoEdit, error) {
 	return out, nil
 }
 
-func (b *todoBook) pieceRefs(id string, p pieceEdit) []string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PieceRefs(b.todos, id, p.PartOf, p.After)
-}
-
 // checkPiecesForExtension is checkPieces for an extension's PATCH /api/v1/todos/{id} (#12216 item 6): a target to-do
 // the extension is not shown is treated as unknown ("no to-do …"), indistinguishable from one that does not exist, and
 // errors never name a hidden parent, child or waiter. When a named target's verdict cannot be told yet (todoUntold), it
@@ -77,10 +65,10 @@ func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWr
 	if p.empty() {
 		return db.TodoEdit{}, nil, false
 	}
-	if err := s.todos.window.EnsureLinks(ctx, id, p.PartOf, p.After); err != nil {
+	if err := s.book().EnsureLinks(ctx, id, p.PartOf, p.After); err != nil {
 		return links, err, false
 	}
-	refs := s.todos.pieceRefs(id, p)
+	refs := s.book().PieceRefs(id, todobook.PieceEdit{PartOf: p.PartOf, After: p.After})
 
 	var verdicts map[string]todoVerdict
 	var storeErr error
@@ -103,7 +91,7 @@ func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWr
 
 func (s *Service) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]todoVerdict) (db.TodoEdit, error) {
 	var out db.TodoEdit
-	if err := s.todos.window.EnsureLinks(context.Background(), id, p.PartOf, p.After); err != nil {
+	if err := s.book().EnsureLinks(context.Background(), id, p.PartOf, p.After); err != nil {
 		return out, err
 	}
 	var extVerdictFacts map[string]uint8
@@ -113,13 +101,7 @@ func (s *Service) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]
 			extVerdictFacts[ref] = uint8(verdict)
 		}
 	}
-	return s.todos.checkPiecesNow(id, p, extVerdictFacts)
-}
-
-func (b *todoBook) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]uint8) (db.TodoEdit, error) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.CheckPiecesNow(b.todos, id, p.PartOf, p.After, extVerdicts)
+	return s.book().CheckPiecesNow(id, todobook.PieceEdit{PartOf: p.PartOf, After: p.After}, extVerdictFacts)
 }
 
 // cleanIDs is ids trimmed, without empty ones or repeats, in their order; never nil.
@@ -160,29 +142,15 @@ func pieceArgs(partOf, after json.RawMessage) (pieceEdit, error) {
 	return p, nil
 }
 
-// pieceEdit is task t's links as an edit of its to-do: what it gives, nothing for what it leaves out.
-func (t PlanTask) pieceEdit() pieceEdit {
-	var p pieceEdit
-	if strings.TrimSpace(t.PartOf) != "" {
-		partOf := t.PartOf
-		p.PartOf = &partOf
-	}
-	if len(cleanIDs(t.After)) > 0 {
-		after := slices.Clone(t.After)
-		p.After = &after
-	}
-	return p
-}
-
 // recheckPieces is checkPieces again for edit e of to-do id (id "" for a new to-do) as it is written, with
-// todoBook.writing held: every earlier link write is in the book by now, and no other can land before this one. It
+// the book's writer held: every earlier link write is in the book by now, and no other can land before this one. It
 // returns the links to write.
 func (s *Service) recheckPieces(id string, e db.TodoEdit) (db.TodoEdit, error) {
 	links, err := s.checkPieces(id, pieceEdit{PartOf: e.PartOf, After: e.After})
 	if err != nil {
 		return links, err
 	}
-	cur, _ := s.todoNow(id)
+	cur, _ := s.book().Now(id)
 	partOf, enforced := cur.PartOf, cur.RequireAcceptedAfter
 	if links.PartOf != nil {
 		partOf = *links.PartOf
@@ -219,7 +187,7 @@ func (s *Service) planPieces(t *PlanTask) error {
 
 // startPieces checks the current request graph and commits the task's links with its blockers.
 // An invalid link blocks an explicit wait from being approved with a different contract.
-func (s *Service) startPieces(ctx context.Context, t PlanTask, todo Todo) (Todo, error) {
+func (s *Service) startPieces(ctx context.Context, t PlanTask, todo todobook.Todo) (todobook.Todo, error) {
 	p := t.pieceEdit()
 	blockers := s.approvedTaskBlockerBindings(ctx, t)
 	explicitWait := blockers.needed(slices.Concat(t.After, todo.After))
@@ -247,7 +215,7 @@ func (s *Service) startPieces(ctx context.Context, t PlanTask, todo Todo) (Todo,
 
 // pieceLine is how todoLine shows a to-do's place in a request and what it waits for: " (piece of todo_x, starts after
 // todo_a, todo_b)"; "" for neither.
-func pieceLine(t Todo) string {
+func pieceLine(t todobook.Todo) string {
 	line := ""
 	if t.PartOf != "" {
 		line = ", piece of " + t.PartOf
@@ -259,4 +227,22 @@ func pieceLine(t Todo) string {
 		return ""
 	}
 	return " (" + line[2:] + ")"
+}
+func (t PlanTask) pieceEdit() pieceEdit {
+	var p pieceEdit
+	if strings.TrimSpace(t.PartOf) != "" {
+		partOf := t.PartOf
+		p.PartOf = &partOf
+	}
+	if len(cleanIDs(t.After)) > 0 {
+		after := slices.Clone(t.After)
+		p.After = &after
+	}
+	return p
+}
+
+// pieceEdit is a change to a to-do's place in a request or to what it waits for; nil leaves that part as it is.
+type pieceEdit struct {
+	PartOf *string
+	After  *[]string
 }

@@ -36,10 +36,6 @@ func (cursorInboxPolicy) LocalCommandAllowed(home, name string, args []string, c
 	return (&Node{home: home}).inboxReadOnlyLocalCommand(name, args, cwd, piped)
 }
 
-func (h nodeCursorBridgeHost) ReadonlyPolicy() cursor.ReadonlyPolicy {
-	return cursorInboxPolicy{}
-}
-
 func (n *Node) setCursorHistory(on bool) (waitHooks func()) {
 	waitHooks = func() {}
 	if !n.cursor.SetHistoryEnabled(on) {
@@ -57,7 +53,8 @@ func (n *Node) cursorSnapshot(id string) (*cursor.Snapshot, error) {
 	return n.cursor.Snapshot(n.home, id, botmux)
 }
 
-func (n *Node) cursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {
+func (source cursorCLI) CursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {
+	n := source.n
 	chats := n.cursor.HistoryChats(n.home, q.In, ownedOnly, runtimeIDs, n.listPolicy.KeepSnapshot(), n.sessionScopeAllows, n.restBlocked)
 	var out []sessionhistory.Item[historywire.Row]
 	for _, ch := range chats {
@@ -65,7 +62,7 @@ func (n *Node) cursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map
 		r.Session = cursor.Row(ch)
 		r.Source = sessionexec.HistorySourceCursor
 		r.ActiveAt = ch.Modified
-		out = append(out, n.historyItem(r))
+		out = append(out, n.publisher().HistoryItem(r))
 	}
 	return sessionhistory.Sorted(out)
 }
@@ -186,8 +183,8 @@ func (n *Node) cursorAnswer(ctx context.Context, session, id string, createdAt t
 		func(ctx context.Context, pane string) (string, error) {
 			return n.readPane(ctx, pane, "visible", 60)
 		}, n.execution().Writes(), n.paneIO(), &n.workSent,
-		func(session, id string) { n.cx.hold(session, id) },
-		func(session, id string) { n.cx.dismiss(session, id) })
+		func(session, id string) { n.questionBook.Hold(session, id) },
+		func(session, id string) { n.questionBook.Dismiss(session, id) })
 	if err == nil {
 		n.notifySessionsSoon()
 	}
@@ -207,7 +204,8 @@ func (r cursorPaneRow) merge() {
 }
 
 // linkedCursorPanes is, by the id Cursor's history lists a conversation under, the pane row running it.
-func linkedCursorPanes(rows []*listedPane) map[string]string {
+func (p *listedPanes) LinkedCursorPanes() map[string]string {
+	rows := p.rows
 	linked := map[string]string{}
 	for _, r := range rows {
 		if _, ok := r.steps.(cursorPaneRow); ok && r.covers != "" {

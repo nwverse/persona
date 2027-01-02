@@ -2,9 +2,10 @@ package assistant
 
 import (
 	"context"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/update"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -12,14 +13,7 @@ import (
 // A deploy's optional head_oid pins the checked commit, not the build's identity.
 // Missing historical pins remain unverified; a renamed build alone cannot invalidate proof.
 func (s *Service) observeCriterionDeployment(ctx context.Context, build, hub string, at time.Time) {
-	s.todos.mu.RLock()
-	tasks := make([]Todo, 0)
-	for _, task := range s.todos.todos {
-		if task.DoneAt == nil {
-			tasks = append(tasks, copyTodoLocked(task))
-		}
-	}
-	s.todos.mu.RUnlock()
+	tasks := s.book().OpenTodos()
 	paths := s.deploy.listPaths
 	if paths == nil {
 		paths = update.DeployedCommitPaths(identity.HomeDir())
@@ -28,7 +22,7 @@ func (s *Service) observeCriterionDeployment(ctx context.Context, build, hub str
 	states := map[string]assistantwire.CriterionObservedState{}
 	reads := 0
 	for _, task := range tasks {
-		for _, artifact := range registeredDeliverables(task) {
+		for _, artifact := range task.RegisteredDeliverables() {
 			if artifact.Kind != assistantwire.CriterionArtifactKindDeploy || artifact.URL != "" {
 				continue
 			}

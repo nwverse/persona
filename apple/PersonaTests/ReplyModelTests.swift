@@ -352,4 +352,32 @@ struct ReplyModelTests {
         #expect(afterSwitch[1].picked == "gateway/team-model-beta-cc")
         #expect(afterSwitch[1].off == true)
     }
+
+    @Test func hideMismatchPreferenceTurnsWarningIntoOrdinaryAttributionAndPreservesDetails() {
+        let off = ReplyModel(answered: Self.routed, picked: "seed-ultrafast[1m]", off: true)
+        #expect(ReplyModelText.effective(off, hideMismatch: false) == off)
+
+        let quieted = ReplyModelText.effective(off, hideMismatch: true)
+        #expect(!quieted.off)
+        #expect(quieted.answered == off.answered)
+        #expect(quieted.picked == off.picked)
+        #expect(quieted.pickedDetailID == off.pickedDetailID)
+        #expect(ReplyModelText.label(quieted) == "Seed Serving Dev Test")
+        #expect(ReplyModelText.shouldShow(model: quieted, hasCostCard: false, usagePending: false))
+        #expect(!ReplyModelText.shouldShow(model: quieted, hasCostCard: true, usagePending: false))
+        #expect(!ReplyModelText.shouldShow(model: quieted, hasCostCard: false, usagePending: true))
+
+        // Switch markers stay visible even when a mismatched reply also followed a model switch.
+        let switchedOff = ReplyModel(answered: Self.routed, picked: "seed-ultrafast[1m]", switched: "seed-ultrafast[1m]", off: true)
+        let quietedSwitch = ReplyModelText.effective(switchedOff, hideMismatch: true)
+        #expect(!quietedSwitch.off)
+        #expect(quietedSwitch.switched == "seed-ultrafast[1m]")
+        #expect(ReplyModelText.label(quietedSwitch).contains("Seed Ultrafast"))
+        #expect(ReplyModelText.shouldShow(model: quietedSwitch, hasCostCard: true, usagePending: false))
+
+        #if os(iOS)
+        #expect(!SettingsV2Registry.modifiedCategories(state: nil, device: .init()).contains(.appearance))
+        #expect(SettingsV2Registry.modifiedCategories(state: nil, device: .init(hideReplyModelMismatch: true)).contains(.appearance))
+        #endif
+    }
 }

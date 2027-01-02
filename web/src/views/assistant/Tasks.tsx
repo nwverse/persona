@@ -251,7 +251,6 @@ const PLAN_REMEMBER_CLASS = "text-[12.5px]";
 
 export function PlanCard({ plan }: { plan: TaskPlan }) {
   const [remember, setRemember] = useState(false);
-  const [scheduleGrant, setScheduleGrant] = useState(false);
   const [editing, setEditing] = useState(false);
   const [ultraChoice, setUltraChoice] = useState<Record<number, boolean>>({});
   const [workspaceChoice, setWorkspaceChoice] = useState<Record<number, TaskWorkspace>>({});
@@ -259,12 +258,10 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
     <AssistantPlanCard
       plan={plan}
       remember={remember}
-      scheduleGrant={scheduleGrant}
       editing={editing}
       ultraChoice={ultraChoice}
       workspaceChoice={workspaceChoice}
       setRemember={setRemember}
-      setScheduleGrant={setScheduleGrant}
       setEditing={setEditing}
       setUltraChoice={setUltraChoice}
       setWorkspaceChoice={setWorkspaceChoice}

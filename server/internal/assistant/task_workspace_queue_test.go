@@ -408,28 +408,7 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 			}
 			mustSaveTestPlan(t, restarted, &cloned)
 		}
-		s.todos.mu.RLock()
-		restarted.todos.mu.Lock()
-		if restarted.todos.todos == nil {
-			restarted.todos.todos = map[string]*Todo{}
-		}
-		if restarted.todos.activeBySession == nil {
-			restarted.todos.activeBySession = map[[2]string]string{}
-		}
-		for id, td := range s.todos.todos {
-			cp := copyTodoLocked(td)
-			restarted.todos.todos[id] = &cp
-			if cp.DoneAt == nil {
-				for _, a := range cp.Agents {
-					if a.Active() {
-						restarted.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = cp.ID
-					}
-				}
-			}
-		}
-		restarted.todos.loaded = true
-		restarted.todos.mu.Unlock()
-		s.todos.mu.RUnlock()
+		replaceTodoRowsForTest(restarted, todoRowsForTest(s))
 		setSettings(t, restarted, func(v *Settings) { v.Main = "conv1" })
 
 		if err := restarted.recoverTaskStarts(ctx, time.Now().UTC().Add(time.Second)); err != nil {
@@ -445,9 +424,7 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 		// Owner finished during downtime (mark done directly, then trigger recovery sweeps concurrently):
 		// Q1 must start strictly once and Q2 must remain queued.
 		now := time.Now().UTC()
-		restarted.todos.mu.Lock()
-		restarted.todos.todos[owner.ID].DoneAt = &now
-		restarted.todos.mu.Unlock()
+		setDoneAtForTest(restarted, owner.ID, now)
 		var wg sync.WaitGroup
 		for range 6 {
 			wg.Go(func() { restarted.sweepAdmissionQueue(ctx) })

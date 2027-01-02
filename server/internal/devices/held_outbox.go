@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -135,9 +135,9 @@ func heldOutboxState(r *heldRow) string {
 		return devicewire.HeldOutboxChecking
 	}
 	switch r.State {
-	case db.HeldSending:
+	case heldstore.HeldSending:
 		return devicewire.HeldOutboxSending
-	case db.HeldFailed:
+	case heldstore.HeldFailed:
 		return devicewire.HeldOutboxFailed
 	default:
 		return devicewire.HeldOutboxWaiting
@@ -149,7 +149,7 @@ func (r outboxRow) message(lang i18n.Lang, computer string) devicewire.HeldOutbo
 	state := heldOutboxState(&row)
 	var detail string
 	switch {
-	case row.Failure == db.HeldRefused && state == devicewire.HeldOutboxFailed:
+	case row.Failure == heldstore.HeldRefused && state == devicewire.HeldOutboxFailed:
 		// An Agent's raw refusal can quote message data. The inventory only shows its category.
 		detail = i18n.T(lang, "outbox.refused")
 	case state == devicewire.HeldOutboxChecking:
@@ -163,7 +163,7 @@ func (r outboxRow) message(lang i18n.Lang, computer string) devicewire.HeldOutbo
 	return devicewire.HeldOutboxMessage{
 		ID: row.OpID, SessionID: row.SessionID, SentAt: row.SentAt, HeldAt: row.HeldAt,
 		State: state, Failure: row.Failure, Detail: detail,
-		CanRetry:   state == devicewire.HeldOutboxFailed && canDiscard && !r.revoked && row.Failure != db.HeldSignedOut,
+		CanRetry:   state == devicewire.HeldOutboxFailed && canDiscard && !r.revoked && row.Failure != heldstore.HeldSignedOut,
 		CanDiscard: canDiscard,
 	}
 }

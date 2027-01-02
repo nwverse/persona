@@ -23,7 +23,14 @@ final class ChatStore {
     /// from `items` in its body redrew on every item.
     var images: [ImagePayload] = []
     /// Background tasks and their calls (`TaskIndex`), rebuilt with `blocks`.
-    var tasks = TaskIndex()
+    var tasks = TaskIndex() {
+        didSet {
+            if tasks.started != oldValue.started || tasks.notes.keys != oldValue.notes.keys { backgroundCallsRevision &+= 1 }
+        }
+    }
+    /// Moves when a call is first known to run in the background: such a call has a row of its own
+    /// (`ChatView.foldsIntoRun`), also in a chat whose lines are not keyed by `version`.
+    private(set) var backgroundCallsRevision = 0
     /// Latest computer tool call in the trailing window, derived in `blocks` pipeline so `ChatView.body` never scans `items`.
     var latestComputerCall: ChatComputerCall?
     /// Fold items and present tool-use IDs, derived incrementally in `blocks` pipeline for workflow-call unfolding.
@@ -414,10 +421,17 @@ final class ChatStore {
     /// what is here (`span.from <= covered`) — one that does not reveals a hole, which `fill` fetches; its items are
     /// kept meanwhile. A page counted back from the end that does not reach what is here replaces it (an old disk
     /// cache, several exchanges behind). Without a span (an older hub) batches are trusted, as before.
+    /// Subscribe backlogs from the tail omit `span.from`, except on cleared conversations where the server includes
+    /// `from_seq` (the tail window's start) alongside `has_more` and `clear_floor_seq`.
+    nonisolated static func isLatestTailBacklog(backlog: Bool, hasMore: Bool?, span: ItemSpan) -> Bool {
+        backlog && (span.from == nil || (hasMore != nil && span.clearFloorSeq != nil))
+    }
+
     @discardableResult
     func apply(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
                fallback: Bool = false, authoritativeTail: Bool? = nil, batchMore: Bool = false) -> Gap {
-        let kind: NativeContinuityInput.Kind = (authoritativeTail ?? (backlog && span.from == nil)) ? .latest : .pushed
+        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+        let kind: NativeContinuityInput.Kind = (authoritativeTail ?? isLatestTail) ? .latest : .pushed
         return apply(.batch(kind, items: new, span: span,
                             backlog: backlog, hasMore: hasMore, moreAfter: moreAfter,
                             fallback: fallback, batchMore: batchMore)) ?? .none
@@ -644,7 +658,9 @@ final class ChatStore {
     func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
                      fallback: Bool = false, authoritativeTail: Bool = false, batchMore: Bool = false) -> Gap {
         guard acceptsClearBoundary(span) else { return .none }
-        if warmingCachedTail, items.isEmpty, (span.from == 0 || span.from == nil) { cancelCachedFullHistoryLoad() }
+        let isTailPage = span.from == nil || (hasMore != nil && span.clearFloorSeq != nil)
+        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+        if warmingCachedTail, items.isEmpty, (span.from == 0 || isTailPage) { cancelCachedFullHistoryLoad() }
         adoptClearBoundary(span)
         let new = new.publicRefusals()
         if let floor = span.clearFloorSeq, let to = span.to, to == floor,
@@ -660,7 +676,7 @@ final class ChatStore {
             if let h = span.history, h != pending {
                 // Another history change arrived before the reload finished; re-target below.
                 clearPendingReload()
-            } else if span.history == pending, span.from == nil, !moreAfter, hasMore != nil || backlog {
+            } else if span.history == pending, isTailPage, !moreAfter, hasMore != nil || backlog {
                 let nextFrom = reloadingPrefixNextFrom
                 clearPendingReload()
                 replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: fallback)
@@ -710,11 +726,13 @@ final class ChatStore {
             }
             scheduleRebuild()
         }
-        if !fallback, span.from == 0 || (span.from == nil && (backlog || span.to != nil)) { awaitsCacheBaseline = false }
+        if !fallback, span.from == 0 || (span.from == nil && (backlog || span.to != nil)) || isLatestTail {
+            awaitsCacheBaseline = false
+        }
         if let h = span.history { history = h }
         let endOfStream = !moreAfter && !batchMore
         guard let to = span.to else {
-            if span.from == nil, authoritativeTail, !fallback, endOfStream, hasFallbackItems || (partial && !anchored) {
+            if isTailPage, authoritativeTail, !fallback, endOfStream, hasFallbackItems || (partial && !anchored) {
                 replaceNative(with: new, hasMore: hasMore ?? true, span: span, fallback: false)
                 if backlog { loadedOnce = true }
                 return .none
@@ -729,7 +747,7 @@ final class ChatStore {
             }
             return moreAfter ? .reload : .none
         }
-        if let from = span.from, !(backlog && hasMore != nil && span.clearFloorSeq != nil) {
+        if let from = span.from, !isLatestTail {
             func shouldReloadShrunkReplay(fromActivePrefixReplay: Bool) -> Bool {
                 guard !fallback, endOfStream, let prevCommitted = committedToSeq, to < covered else { return false }
                 return from <= prevCommitted || rereadThrough == from || fromActivePrefixReplay
@@ -1079,9 +1097,12 @@ final class ChatStore {
             withdrawn = withdrawn.filter { seen.insert($0.uppercased()).inserted }
         }
         // "Nothing older" only counts from a page that reaches our oldest item: a catch-up batch (newer items only)
-        // saying so had the list stop at its oldest loaded message with no way further up.
+        // saying so had the list stop at its oldest loaded message with no way further up. Conversely, a backlog page
+        // reaching our oldest item with `hasMore == true` must still restore upward paging even after `loadedOnce`
+        // when the live transcript has more items than the folded tail page.
         let reachesStart = new.map(\.seq).min().map { $0 <= (items.first?.seq ?? .max) } ?? false
-        if let hasMore, backlog, !loadedOnce || items.count <= new.count, hasMore || reachesStart {
+        if let hasMore, backlog,
+           (!loadedOnce || items.count <= new.count) ? (hasMore || reachesStart) : (hasMore && reachesStart) {
             if fallback {
                 // Never lock upward paging on a degraded fallback snapshot.
                 self.hasMore = self.hasMore || hasMore
@@ -1271,7 +1292,7 @@ final class ChatStore {
 
     func invalidateSettled() {
         settled = nil
-        prefixRevision = rebuildRevision + 1
+        prefixRevision &+= 1 // a count of its own: two edits with no rebuild between them are two revisions (#53195)
     }
 
     @ObservationIgnored var settled: SettledRows?
@@ -1679,7 +1700,18 @@ final class ChatStore {
         self.hasMore = hasMore
         hasAuthoritativeStart = true
         if older.isEmpty {
-            if changed { scheduleSave() }
+            if changed {
+                if !rebuildScheduled {
+                    blocksWindow = makeBlocksWindow(
+                        items: self.items,
+                        hasMore: self.hasMore,
+                        loadedOnce: self.loadedOnce,
+                        anchored: self.anchored,
+                        partial: self.partial
+                    )
+                }
+                scheduleSave()
+            }
             return
         }
         mergeNative(older)

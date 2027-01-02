@@ -65,7 +65,7 @@ func TestDevelopmentCheckManifestKeepsHubEdition(t *testing.T) {
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			addTestClient(h, &client{device: "old", role: roleFull, meta: clientMeta{Platform: "ios-app", Version: "1.0+2", ClientProtocol: proto.MinClientProtocol, MinHubProtocol: proto.Protocol}})
 			candidate := &update.DevelopmentCandidate{Branch: "main", Commit: strings.Repeat("b", 40), Protocol: proto.Protocol + 1, MinClientProtocol: proto.MinClientProtocol + 1}
-			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 				*result.(*update.DevelopmentCandidate) = *candidate
 				return nil
 			}
@@ -95,7 +95,7 @@ func TestDevelopmentBackupManifestKeepsHubEdition(t *testing.T) {
 			chosen := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "web-dev-backup", Build: 202611010001,
 				Commit: strings.Repeat("b", 40), UpdatedAt: "2026-11-01T10:00:00Z"}
 			started, unblock := make(chan struct{}), make(chan struct{})
-			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 				if operation == "prepare_backup" {
 					close(started)
 					<-unblock
@@ -179,7 +179,7 @@ func TestDevelopmentProgressStatusAndCleanup(t *testing.T) {
 			p := update.DevelopmentStep(c.operation, c.step)
 			done, total := int64(0), int64(3)
 			p.ItemDone, p.ItemTotal, p.ElapsedSeconds = &done, &total, 29
-			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), report func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ update.DevelopmentPause, report func(update.DevelopmentProgress)) error {
 				late = report
 				report(p)
 				v, raw := getUpdate(t, u)
@@ -224,7 +224,7 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 			version := update.DevelopmentVersion{ID: "snapshot-fixture", Version: "web-dev-older", Build: 202611010001, Commit: strings.Repeat("b", 40), UpdatedAt: "2026-11-01T10:00:00Z"}
 			prepared := filepath.Join(u.Dir, "development", "prepare_backup-fixture", "artifacts")
 			phases := make(chan string, 8)
-			u.DevRun = func(ctx context.Context, cfg *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), report func(update.DevelopmentProgress)) error {
+			u.DevRun = func(ctx context.Context, cfg *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ update.DevelopmentPause, report func(update.DevelopmentProgress)) error {
 				phases <- operation
 				var response any
 				switch operation {
@@ -371,8 +371,8 @@ func TestDevelopmentAppliesOlderProgramBackupThroughSharedInstaller(t *testing.T
 
 // savedVersionHelper answers the development helper's phases for installing the saved version, whose snapshot was made
 // under backup policy version policy.
-func savedVersionHelper(t *testing.T, u *updater, saved update.DevelopmentVersion, policy int) func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, func(), func(update.DevelopmentProgress)) error {
-	return func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+func savedVersionHelper(t *testing.T, u *updater, saved update.DevelopmentVersion, policy int) func(context.Context, *update.DevelopmentConfig, string, string, map[string]any, any, update.DevelopmentPause, func(update.DevelopmentProgress)) error {
+	return func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, result any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 		var response any
 		switch operation {
 		case "backups":
@@ -415,7 +415,7 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 			u := h.upd
 			u.Client = newUpdater(h).Client
 			u.Loaded, u.Settings.Source, h.build.Commit = true, "web-dev", strings.Repeat("a", 40)
-			u.ManualIdle = 30 * time.Second // the waits below end by themselves, also on a busy machine
+			u.IdleGrace = 30 * time.Second // the waits below end by themselves, also on a busy machine
 			h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 			t.Setenv("PERSONA_NODE_BINARIES", t.TempDir())
 			var mu sync.Mutex
@@ -467,7 +467,8 @@ func TestSavedVersionAsksBeforeTheAssistantStops(t *testing.T) {
 			answers(box, runs.Load, &boxBusy)
 			answers(other, func() bool { return true }, &otherBusy)
 
-			idle, release := u.FrontWait.Watch(u.CanHandoverIdle), u.FrontWait.Watch(func() error { return h.verifyIdleRoster(true) })
+			idle := u.FrontWait.Watch(func() error { return u.CanHandoverIdle(false) })
+			release := u.FrontWait.Watch(func() error { return u.CanHandoverIdle(true) })
 			u.Handover = func(context.Context, string, int64) error {
 				say("switch")
 				if name == "the switch fails" {
@@ -731,7 +732,7 @@ func TestDevelopmentBackupsAPIDistinguishesFailureFromEmptyList(t *testing.T) {
 	u.Loaded, u.Settings.Source = true, "web-dev"
 	h.cfg.Update.Development = &update.DevelopmentConfig{Backup: update.DevelopmentBackupConfig{Quiesce: []string{"pause"}, Resume: []string{"resume"}}}
 	failed := true
-	u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+	u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, _ any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 		if failed {
 			return errors.New("fixture unavailable backup directory")
 		}
@@ -810,7 +811,7 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 		"second": {presence: busPresence{ID: "second", Role: bus.RoleManager, OS: "darwin", Arch: "amd64"}},
 	}
 	var request map[string]any
-	h.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, input map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+	h.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, input map[string]any, _ any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 		if operation == "preflight" {
 			return nil
 		}
@@ -834,7 +835,7 @@ func TestDevelopmentPlatformsFollowRegisteredMachines(t *testing.T) {
 func TestDevelopmentBuildStopsOnManagerRosterError(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
-	h.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, _ any, _ func(), _ func(update.DevelopmentProgress)) error {
+	h.upd.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, operation string, _ map[string]any, _ any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 		requireThat(t, operation == "preflight", "started a build without the manager roster")
 		return nil
 	}
@@ -935,7 +936,7 @@ func TestDevelopmentRepeatedCheckDoesNotMutatePublishedCandidate(t *testing.T) {
 			published := &update.Published{Manifest: &update.Manifest{Version: "frozen", Build: 202611130001}, Development: candidate}
 			u.Release, u.Running = published, active
 			u.Settings.History = []updateRecord{{Source: "web-dev", Commit: candidate.Commit, Result: "rolled_back", ToBuild: 202611120001, ToVersion: "previous-attempt"}}
-			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(_ context.Context, _ *update.DevelopmentConfig, _, _ string, _ map[string]any, result any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 				*result.(*update.DevelopmentCandidate) = *candidate
 				return nil
 			}
@@ -1016,7 +1017,7 @@ func TestDevelopmentUsesSharedInstallAndPreservesRecovery(t *testing.T) {
 				os.Mkdir(program+".prev", 0700)
 			}
 			var phases []string
-			u.DevRun = func(ctx context.Context, c *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ func(), _ func(update.DevelopmentProgress)) error {
+			u.DevRun = func(ctx context.Context, c *update.DevelopmentConfig, dir, operation string, input map[string]any, result any, _ update.DevelopmentPause, _ func(update.DevelopmentProgress)) error {
 				phases = append(phases, operation)
 				if operation == "preflight" && failure == "preflight" {
 					// Run the embedded helper against a synthetic installation.

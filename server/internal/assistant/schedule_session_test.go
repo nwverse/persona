@@ -445,7 +445,7 @@ func TestTaskTurnEndingInAnErrorFailsAndRetriesOnce(t *testing.T) {
 				t.Fatalf("the failure is pushed: %+v", p)
 			}
 			waitFor(t, "the retry, marked as such", func() bool { return n.sent() >= 2 && retried(h) })
-			endRetryTurn(t, n)
+			endRetryTurn(t, n, "s1")
 		})
 	}
 }
@@ -498,12 +498,12 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 		t.Fatalf("save: %d %s (%v)", got.Code, got.Body, err)
 	}
 
-	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
-		Cwd: "/home/me/.persona/assistant"})
 	from := n.callCount()
-	if _, err := runNow(t, h, saved.Task.ID); err != nil {
+	started, err := runNow(t, h, saved.Task.ID)
+	if err != nil {
 		t.Fatal(err)
 	}
+	n.setSessions("server", proto.Session{SessionID: started.SessionID, Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true, Cwd: "/home/me/.persona/assistant"})
 	sent, _ := n.lastSend(t)["text"].(string)
 	if !strings.Contains(sent, "早报") || selected && !strings.Contains(sent, reviewSelection) ||
 		!selected && !strings.Contains(sent, prompt) {
@@ -512,7 +512,7 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 	n.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: sent},
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText}, turnDurationItem())
 	// The turn ends after the first poll saw it working.
-	waitFor(t, "the watcher to read the turn working", func() bool { return n.watcherReadAfter(from, "s1") != "" })
+	waitFor(t, "the watcher to read the turn working", func() bool { return n.watcherReadAfter(from, started.SessionID) != "" })
 	n.mu.Lock()
 	for i := range n.sessions["server"] {
 		n.sessions["server"][i].Status, n.sessions["server"][i].State = proto.StatusOffline, proto.StateIdle
@@ -524,24 +524,24 @@ func testTaskSilentTurnFailsAndRetriesOnce(t *testing.T, prompt string, selected
 			return r.RefID == saved.Task.ID && r.Status == schedule.RunFailed && r.Error == want
 		})
 	})
-	if p := n.pushedBy(time.Now().Add(15 * time.Second)); len(p) == 0 || p[0].Title != "定时任务失败：早报" || p[0].SessionID != "s1" {
+	if p := n.pushedBy(time.Now().Add(15 * time.Second)); len(p) == 0 || p[0].Title != "定时任务失败：早报" || p[0].SessionID != started.SessionID {
 		t.Fatalf("the failure is pushed: %+v", p)
 	}
 	h.fleet.done.Working("held", time.Now())
-	if v, _ := h.fleet.done.SettleTurn("held", "s1", h.fleet.done.Ended("held", time.Now(), false), proto.Session{Status: proto.StatusDone}, false, false, time.Now(), time.Hour); v != donealert.FinishDrop {
+	if v, _ := h.fleet.done.SettleTurn("held", started.SessionID, h.fleet.done.Ended("held", time.Now(), false), proto.Session{Status: proto.StatusDone}, false, false, time.Now(), time.Hour); v != donealert.FinishDrop {
 		t.Fatal("the turn's own 「早报 · 完成了」 push is held back (the failure was pushed instead)")
 	}
 	waitFor(t, "the silent run retried", func() bool {
 		return n.sent() >= 2 && slices.ContainsFunc(scheduleRuns(h), func(r schedule.ScheduleRun) bool { return r.RefID == saved.Task.ID && r.Retried })
 	})
 	if prompt == reviewSelection {
-		verifyReferenceOnlyRetryStops(t, h, n, saved.Task.ID, sent, want)
+		verifyReferenceOnlyRetryStops(t, h, n, started.SessionID, saved.Task.ID, sent, want)
 	} else {
-		endRetryTurn(t, n)
+		endRetryTurn(t, n, started.SessionID)
 	}
 }
 
-func verifyReferenceOnlyRetryStops(t *testing.T, h *Service, n *fakeHub, taskID, first, want string) {
+func verifyReferenceOnlyRetryStops(t *testing.T, h *Service, n *fakeHub, sid, taskID, first, want string) {
 	t.Helper()
 	retry := n.lastSend(t)["text"].(string)
 	source := func(text string) *proto.MessageSource {
@@ -551,15 +551,15 @@ func verifyReferenceOnlyRetryStops(t *testing.T, h *Service, n *fakeHub, taskID,
 	if initial == nil || repeated == nil || initial.ScheduleRunID == "" || repeated.ScheduleRunID == "" || initial.ScheduleRunID == repeated.ScheduleRunID {
 		t.Fatalf("scheduled retry did not have a new identity: initial %+v, retry %+v", initial, repeated)
 	}
-	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
+	n.setSessions("server", proto.Session{SessionID: sid, Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
 	n.setItems(proto.Item{ID: "u2", Role: "user", Kind: proto.KindText, Text: retry},
 		proto.Item{ID: "a2", Role: "assistant", Kind: proto.KindText}, turnDurationItem())
 	// The retry's watcher must see its turn working before it ends (waitTurnEnd), or the end reads as a start that
 	// failed at once: wait for its poll after the change.
 	from := n.callCount()
-	waitFor(t, "the retry's watcher to read its turn working", func() bool { return n.watcherReadAfter(from, "s1") != "" })
-	n.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusOffline, State: proto.StateIdle, Assistant: true,
+	waitFor(t, "the retry's watcher to read its turn working", func() bool { return n.watcherReadAfter(from, sid) != "" })
+	n.setSessions("server", proto.Session{SessionID: sid, Status: proto.StatusOffline, State: proto.StateIdle, Assistant: true,
 		Cwd: "/home/me/.persona/assistant"})
 	waitFor(t, "the retry's silent failure", func() bool {
 		sc := h.schedule().LoadSchedule(t.Context())
@@ -571,7 +571,7 @@ func verifyReferenceOnlyRetryStops(t *testing.T, h *Service, n *fakeHub, taskID,
 	})
 	// A failed retry is not tried again: its watcher returns where it would otherwise wait runRetry and send the next
 	// prompt itself (watchScheduledRun). Once that goroutine has ended, no prompt can follow.
-	waitFor(t, "the retry's watcher to end", func() bool { return goroutineGone(n.watcherReadAfter(from, "s1")) })
+	waitFor(t, "the retry's watcher to end", func() bool { return goroutineGone(n.watcherReadAfter(from, sid)) })
 	if n.sent() != 2 {
 		t.Fatalf("two silent completed attempts sent %d prompts", n.sent())
 	}
@@ -579,16 +579,16 @@ func verifyReferenceOnlyRetryStops(t *testing.T, h *Service, n *fakeHub, taskID,
 
 // endRetryTurn ends the turn of the retry the run's watcher sent, whose watcher would read n every turn poll for
 // RunWatchTimeout after the test: it reads the turn working, then idle, and returns (a retry is not retried again).
-func endRetryTurn(t *testing.T, n *fakeHub) {
+func endRetryTurn(t *testing.T, n *fakeHub, sid string) {
 	t.Helper()
-	waitFor(t, "the run's watcher to return", func() bool { return goroutineGone(n.watcherReadAfter(0, "s1")) })
-	s1 := proto.Session{SessionID: "s1", Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true, Cwd: "/home/me/.persona/assistant"}
+	waitFor(t, "the run's watcher to return", func() bool { return goroutineGone(n.watcherReadAfter(0, sid)) })
+	s1 := proto.Session{SessionID: sid, Status: proto.StatusWorking, State: proto.StateWorking, Assistant: true, Cwd: "/home/me/.persona/assistant"}
 	n.setSessions("server", s1)
 	from := n.callCount()
-	waitFor(t, "the retry's watcher to read its turn working", func() bool { return n.watcherReadAfter(from, "s1") != "" })
+	waitFor(t, "the retry's watcher to read its turn working", func() bool { return n.watcherReadAfter(from, sid) != "" })
 	s1.Status, s1.State = proto.StatusOffline, proto.StateIdle
 	n.setSessions("server", s1)
-	waitFor(t, "the retry's watcher to return", func() bool { return goroutineGone(n.watcherReadAfter(from, "s1")) })
+	waitFor(t, "the retry's watcher to return", func() bool { return goroutineGone(n.watcherReadAfter(from, sid)) })
 }
 
 // The session's state lags: it is never seen working, and the last item changed only because the prompt landed. The
@@ -809,4 +809,11 @@ func goroutineGone(id string) bool {
 		}
 		buf = make([]byte, 2*len(buf))
 	}
+}
+
+func scheduleRuns(s *Service) []schedule.ScheduleRun {
+	sc := s.schedule().LoadSchedule(context.Background())
+	sc.Mu.Lock()
+	defer sc.Mu.Unlock()
+	return append([]schedule.ScheduleRun(nil), sc.Runs...)
 }

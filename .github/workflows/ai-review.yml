@@ -1,0 +1,95 @@
+# Read-only AI code review powered by Ark Managed Agents and the personaside-bot GitHub App (#52660, #53167).
+#
+# Security boundary:
+# - Uses pull_request_target + workflow_dispatch so secrets are never exposed to untrusted PR code.
+#   On this public repository, pull_request_target is authorized exclusively for `.github/workflows/ai-review.yml`
+#   by a targeted repository Actions event policy (no other workflow is permitted to use pull_request_target).
+# - Checks out ONLY the repository's trusted default branch to execute scripts/ci/ai_review.py.
+# - Never checks out or executes PR code on the runner; zero GitHub write tokens enter the MA sandbox.
+# - Automatic pull_request_target runs require either repo variable AI_REVIEW_AUTO_ENABLED == 'true'
+#   or the 'ai-review' label on the PR; workflow_dispatch runs on demand from the default branch for any PR number.
+name: AI Review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Pull request number to review'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  review:
+    name: MA Review
+    if: >-
+      (
+        github.event_name == 'workflow_dispatch'
+        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
+      || (
+        github.event_name == 'pull_request_target'
+        && github.event.pull_request.draft != true
+        && !contains(github.event.pull_request.labels.*.name, 'ma-skip')
+        && vars.PERSONASIDE_BOT_APP_ID != ''
+        && vars.MA_REVIEW_ARK_BASE_URL != ''
+        && vars.MA_REVIEW_ENVIRONMENT_ID != ''
+        && (
+          (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+          || (github.event.action == 'labeled' && github.event.label.name == 'ai-review')
+          || (github.event.action == 'unlabeled' && github.event.label.name == 'ma-skip')
+        )
+        && (
+          vars.AI_REVIEW_AUTO_ENABLED == 'true'
+          || contains(github.event.pull_request.labels.*.name, 'ai-review')
+        )
+      )
+    concurrency:
+      group: ai-review-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: persona-linux-fast
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      # checkout@v4 writes non-cone patterns directly into .git/info, absent on minimal runners.
+      - name: Prepare Git's sparse checkout directory
+        run: mkdir -p "$RUNNER_TEMP/checkout-template/info"
+
+      - name: Checkout trusted default branch script
+        uses: actions/checkout@v4
+        env:
+          GIT_TEMPLATE_DIR: ${{ runner.temp }}/checkout-template
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            /scripts/ci/ai_review.py
+          sparse-checkout-cone-mode: false
+
+      - name: Run read-only MA PR review
+        shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+          PERSONASIDE_BOT_APP_ID: ${{ vars.PERSONASIDE_BOT_APP_ID }}
+          PERSONASIDE_BOT_PRIVATE_KEY: ${{ secrets.PERSONASIDE_BOT_PRIVATE_KEY }}
+          MA_REVIEW_ARK_API_KEY: ${{ secrets.MA_REVIEW_ARK_API_KEY }}
+          MA_REVIEW_BYOK_MODEL_KEY: ${{ secrets.MA_REVIEW_BYOK_MODEL_KEY }}
+          MA_REVIEW_ARK_BASE_URL: ${{ vars.MA_REVIEW_ARK_BASE_URL }}
+          MA_REVIEW_ENVIRONMENT_ID: ${{ vars.MA_REVIEW_ENVIRONMENT_ID }}
+          MA_REVIEW_AGENT_BYOK: ${{ vars.MA_REVIEW_AGENT_BYOK }}
+          MA_REVIEW_AGENT_DEEPSEEK: ${{ vars.MA_REVIEW_AGENT_DEEPSEEK }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid PR_NUMBER: must be a positive integer" >&2
+            exit 2
+          fi
+          python3 -I -B scripts/ci/ai_review.py --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER"

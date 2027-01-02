@@ -61,6 +61,7 @@ func (b *inboxBook) forgetSources(s *Service) {
 	sh := sourceHost{Base: &platformtest.FakeBase{}, s: s, b: b}
 	b.sources = source.NewDesk(b.Book, sh, nil).WithFacts(sh.inboxConfig, sh.entityReconContext)
 	b.sorter = assist.NewSorter(b.Book, b.sources, &b.pace)
+	b.bindModelFlows(s)
 }
 
 // newRuled is New with the Inbox rules lark-cli's connector supplies, which these tests have no extension manager to ask.
