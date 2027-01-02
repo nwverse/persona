@@ -1919,11 +1919,13 @@ export function checkSocket() {
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
-    // What the hidden tab held back from its views; its derived passes already ran. A pending fallback tells them itself.
+    // What the hidden tab held back from its views, told once. Its derived passes already ran; running them here
+    // (notify()) sends an automatic `seen` ahead of the page's own visibility handling (store-seen.test.ts model). A
+    // pending fallback, under NOTIFY_FALLBACK_MS away, tells the views itself, so the held call is dropped for it.
     if (heldTimer !== undefined) {
       clearTimeout(heldTimer);
       heldTimer = undefined;
-      listeners.forEach((l) => l());
+      if (notifyTimer === undefined) listeners.forEach((l) => l());
     }
     // A card may have ended while this tab was hidden (another device answered it, a review superseded it). The
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner

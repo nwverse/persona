@@ -80,3 +80,34 @@ it("tells a shown tab's views within the fallback, not the hidden wait", () => {
   expect(told).toHaveBeenCalledTimes(1);
   off();
 });
+
+it("tells the views once when the tab is shown with a held call and a newer frame both pending", () => {
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  const told = vi.fn();
+  const off = subscribe(told);
+  FakeSocket.last!.push(machine("held"));
+  vi.advanceTimersByTime(100); // the held call waits
+  FakeSocket.last!.push(machine("newer")); // a newer frame's fallback is pending too
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  vi.advanceTimersByTime(HIDDEN_NOTIFY_MS * 2);
+  expect(told).toHaveBeenCalledTimes(1);
+  expect(getState().machines?.[0]?.name).toBe("newer");
+  off();
+});
+
+it("tells the views within the fallback when the tab is shown with only a newer frame pending", () => {
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  const told = vi.fn();
+  const off = subscribe(told);
+  FakeSocket.last!.push(machine("newer"));
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  vi.advanceTimersByTime(100);
+  expect(told).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(HIDDEN_NOTIFY_MS * 2);
+  expect(told).toHaveBeenCalledTimes(1);
+  off();
+});
