@@ -89,8 +89,7 @@ func (n *discussionChat) idle(t *testing.T, p *Process) {
 	command := n.paths.IdleSummary(t.Context(), id, st, n, n.locate)
 	now := time.Now().UTC()
 	if command == "" {
-		if n.processes.ReleaseIdle(id, p, now, false, false, true).LetGo() {
-			n.processes.Take(id)
+		if standaloneSeat(&n.processes).ReleaseIdle(id, p, now, false, false, true).LetGo() {
 			p.Stop()
 		}
 		return

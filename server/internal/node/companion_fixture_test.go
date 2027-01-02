@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/bridgehub"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/sessionhost"
@@ -106,7 +107,7 @@ func stageProcess(t testing.TB, rh *RuntimeHost, instance string, pid int, bin, 
 		t.Fatal(err)
 	}
 	rh.mu.Lock()
-	rh.runners = pendingAgy{companionRunners{rh.dataDir}, sessionhost.Hosted{Conv: "agyc-fixture", Runtime: agy.CompanionRuntime, AdapterBlob: raw, ChildPID: pid, ChildStart: start}}
+	rh.runners = pendingAgy{companionRunners{hosted.NewRunners(rh.dataDir, runnerHandoverPossible)}, sessionhost.Hosted{Conv: "agyc-fixture", Runtime: agy.CompanionRuntime, AdapterBlob: raw, ChildPID: pid, ChildStart: start}}
 	rh.mu.Unlock()
 	enableAgy(rh, true)
 	t.Cleanup(func() { enableAgy(rh, false) })

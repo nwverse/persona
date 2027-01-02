@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,10 +23,10 @@ const releaseWait = `{"phase":"blocked","on":"external","line":"等质检","wait
 func TestTaskAuthorizedWaitIsNoCard(t *testing.T) {
 	for _, supervised := range []bool{true, false} {
 		s, f := workService(t)
-		td := Todo{ID: "todo_release", Title: "名单创建文档合码上线", Notes: releaseTask,
-			Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+		td := todobook.Todo{ID: "todo_release", Title: "名单创建文档合码上线", Notes: releaseTask,
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}}
 		if supervised {
-			td.Supervision = &Supervision{Supervisor: "conv-main", DoneWhen: []string{"已上线"}}
+			td.Supervision = &todobook.Supervision{Supervisor: "conv-main", DoneWhen: []string{"已上线"}}
 		}
 		putTodo(s, td)
 		f.triage = releaseWait
@@ -75,8 +76,8 @@ func TestUnauthorizedWaitIsNoCardNoWake(t *testing.T) {
 	} {
 		s, f := workService(t)
 		if c.notes != "" {
-			putTodo(s, Todo{ID: "todo_x", Title: "任务", Notes: c.notes, Supervision: &Supervision{Supervisor: "conv-main"},
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_x", Title: "任务", Notes: c.notes, Supervision: &todobook.Supervision{Supervisor: "conv-main"},
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 		}
 		f.triage = c.reply
 		f.setSessions("box", stopped("s1", "等着"))

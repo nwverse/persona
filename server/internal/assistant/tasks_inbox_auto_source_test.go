@@ -4,10 +4,11 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 )
 
 func TestTaskPlanInboxExplicitSourcePersistsAndKeepsItsExactHandoff(t *testing.T) {
@@ -32,7 +33,7 @@ func TestTaskPlanInboxExplicitSourcePersistsAndKeepsItsExactHandoff(t *testing.T
 	}
 	id := started.Tasks[0].TodoID
 	waitFor(t, "the task's Agent", func() bool {
-		todo, _ := reloaded.todoNow(id)
+		todo, _ := reloaded.book().Now(id)
 		return len(todo.Agents) == 1
 	})
 	if len(f.started()) != 1 {
@@ -45,7 +46,7 @@ func TestTaskPlanInboxExplicitSourcePersistsAndKeepsItsExactHandoff(t *testing.T
 	if err := again.inboxReady(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	todo, ok := again.todoNow(id)
+	todo, ok := again.book().Now(id)
 	if !ok || todo.InboxItem != it.ID || len(todo.Agents) != 1 {
 		t.Fatalf("reload lost the to-do's source or Agent: %+v", todo)
 	}
@@ -161,7 +162,7 @@ func TestTaskPlanInboxExplicitSourceRespectsHandoffPolicy(t *testing.T) {
 					t.Fatalf("eligible or unlinked work could not start: %+v, %v", started, err)
 				}
 				waitFor(t, "work after filtering ineligible handoffs", func() bool { return len(f.started()) == 1 })
-				todo, _ := s.todoNow(started.Tasks[0].TodoID)
+				todo, _ := s.book().Now(started.Tasks[0].TodoID)
 				if todo.InboxItem != want {
 					t.Fatalf("admission changed the chosen source: %+v", todo)
 				}

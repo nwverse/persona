@@ -302,24 +302,23 @@ func (h *rbProvHost) NodeCall(_ context.Context, _ string, method string, params
 	}
 	return nil
 }
-func (h *rbProvHost) Running() bool                                                 { return false }
-func (h *rbProvHost) StoreInstalled() bool                                          { return true }
-func (h *rbProvHost) SavedRulebooks(context.Context) []assistantwire.RulebookConfig { return h.books }
-func (h *rbProvHost) SavedFactbooks(context.Context) []assistantwire.FactbookConfig { return nil }
+func (h *rbProvHost) Settings(context.Context) SettingsSnapshot {
+	return NewSettingsSnapshot(h.books, nil, "box-1", "main")
+}
 func (h *rbProvHost) SaveRulebooks(context.Context, []assistantwire.RulebookConfig) error {
 	return nil
 }
 func (h *rbProvHost) SaveFactbooks(context.Context, []assistantwire.FactbookConfig) error {
 	return nil
 }
-func (h *rbProvHost) SettingsChanged(context.Context)                            {}
-func (h *rbProvHost) OwnMachine(context.Context) string                          { return "box-1" }
-func (h *rbProvHost) MainConversation(context.Context) string                    { return "main" }
-func (h *rbProvHost) OwnerReader(context.Context, string, string) bool           { return true }
-func (h *rbProvHost) IsLeader(context.Context, string) bool                      { return false }
-func (h *rbProvHost) DirectionProject(context.Context, string) (string, bool)    { return "", false }
-func (h *rbProvHost) EntriesReadAccess(string) (bool, bool)                      { return true, true }
-func (h *rbProvHost) EntriesChanged(assistantwire.AssistantEntriesChanged) error { return nil }
+func (h *rbProvHost) IsLeader(context.Context, string) bool { return false }
+
+func (h *rbProvHost) newComponent() *Component {
+	return New(h,
+		withTestInstalled(func() bool { return true }),
+		withTestOwnerReader(func(context.Context, string, string) bool { return true }),
+	)
+}
 
 type rbNoopRoutes struct{}
 
@@ -360,7 +359,7 @@ func TestRulebookRealLedgerStagingApprovalAndViewLoopRollback(t *testing.T) {
 		},
 	}
 	h := &rbProvHost{FakeBase: base, store: platStore, books: []assistantwire.RulebookConfig{cfg}}
-	c := New(h)
+	c := h.newComponent()
 	provSvc := provenance.New(provenance.NewHost(h, rbNoopRoutes{}, nil, nil, nil, c.RestoreSnapshot, nil))
 
 	ownerCtx := assistantwire.WithEntriesWriter(t.Context(), "ext-ui", true)
@@ -588,7 +587,7 @@ func TestRulebookEnforceIdempotentPendingStageReuse(t *testing.T) {
 		},
 	}
 	h := &rbProvHost{FakeBase: base, store: platStore, books: []assistantwire.RulebookConfig{cfg}}
-	c := New(h)
+	c := h.newComponent()
 
 	ownerCtx := assistantwire.WithEntriesWriter(t.Context(), "ext-ui", true)
 	agentCtx := assistantwire.WithEntriesWriter(t.Context(), "ext-bot", false)
@@ -682,7 +681,7 @@ func TestRulebookApproveCrossRulebookIdempotencyConflict(t *testing.T) {
 		{Slug: "rb-b", Title: "Rulebook B", Writers: assistantwire.RulebookWriters{AppUI: true, Roles: []string{"main"}}},
 	}
 	h := &rbProvHost{FakeBase: base, store: platStore, books: books}
-	c := New(h)
+	c := h.newComponent()
 	provSvc := provenance.New(provenance.NewHost(h, rbNoopRoutes{}, nil, nil, nil, c.RestoreSnapshot, nil))
 
 	ownerCtx := assistantwire.WithEntriesWriter(t.Context(), "ext-ui", true)

@@ -84,7 +84,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 		id := notesMatch.String()
 		now := e.s.viewBook.Now()
 		ask := &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Choose a layout"}
-		if _, _, err := e.s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		if _, _, err := e.s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool {
 			v.State = todobook.ReviewNeedsUser
 			return true
 		}); err != nil {
@@ -263,7 +263,7 @@ func TestCoreTaskMCPPersistsGatesLinksDecisionsAndRuns(t *testing.T) {
 	if err != nil || persisted.TaskID != id || persisted.ExternalRef != "guide" || persisted.Role != db.TaskLinkReference() {
 		t.Fatalf("stored reference: %+v (%v)", persisted, err)
 	}
-	if result := call("task_links", `"action":"add","link":{"kind":"`+personalTodoLinkKind+`","external_ref":"unrelated"}`); !result.IsError {
+	if result := call("task_links", `"action":"add","link":{"kind":"`+db.PersonalTodoLinkKind+`","external_ref":"unrelated"}`); !result.IsError {
 		t.Fatal("generic link created a personal delegation")
 	}
 	updated := taskMCPReply[assistantwire.TaskLinkReply](t, call("task_links",

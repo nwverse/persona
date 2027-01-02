@@ -95,7 +95,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 			const url = "https://github.com/example/repo/pull/303"
 			_, _, err := f.store.ImportTodoRepositoryLinkDetails(ctx, string(target.ID), []repository.LinkInput{{URL: url, Role: "delivery"}}, "explicit")
 			mustDo(t, err)
-			setTodoPRURL(f.Service, url, Todo{ID: string(target.ID)})
+			setTodoPRURL(f.Service, url, todobook.Todo{ID: string(target.ID)})
 			turnInboxTodoForwardOn(t, f.Service)
 			// An ordinary collection enables production external-source capture.
 			if tc.collected {
@@ -114,9 +114,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				if tc.newer == "changed" {
 					newer.HeadOID = "new"
 				}
-				s.todos.mu.Lock()
-				s.todos.todos[string(other.ID)].PRURL, s.todos.todos[string(other.ID)].PRStatus = url, &newer
-				s.todos.mu.Unlock()
+				bookEditFull(s, string(other.ID), func(t *todobook.Todo) { t.PRURL, t.PRStatus = url, &newer })
 				mustDo(t, s.publishReviewConflict(ctx, string(other.ID), newer))
 			}
 			mustDo(t, s.publishReviewConflict(ctx, string(target.ID), status))
@@ -137,9 +135,7 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				for range 2 {
 					status.CheckedAt = status.CheckedAt.Add(2 * time.Second)
 					obs := status
-					s.todos.mu.Lock()
-					s.todos.todos[string(target.ID)].PRStatus = &obs
-					s.todos.mu.Unlock()
+					bookEditFull(s, string(target.ID), func(t *todobook.Todo) { t.PRStatus = &obs })
 					mustDo(t, s.publishReviewConflict(ctx, string(target.ID), status))
 					f.sweep(t, time.Now().Add(time.Minute))
 				}
@@ -346,9 +342,9 @@ func TestParkedTaskSkipsResolvedReviewConflict(t *testing.T) {
 	}
 	st.HeadOID, st.Conflicts, st.CheckedAt = "new-head", false, at.Add(time.Second)
 	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), st))
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: []TaskReview{{At: at.Add(2 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}}
-	s.todos.mu.Unlock()
+	bookEditFull(s, task.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{At: at.Add(2 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent}}}
+	})
 	s.forwardInboxToTodos(ctx)
 	if hasFallbackDelivery(s, f, "conv1", id) {
 		t.Fatal("resolved conflict reached parked supervisor")
@@ -388,16 +384,15 @@ func TestDeploymentSkipOlderThanRecordedHead(t *testing.T) {
 			defer s.inbox.forwarding.Unlock()
 			s.deploy.hubBuild = (&runningHub{commit: strings.Repeat("c", 40)}).build
 			s.deploy.listPaths = []string{t.TempDir() + "/manifest"}
-			s.todos.mu.Lock()
-			td := s.todos.todos[task.ID]
-			td.PRStatus = &stages.TodoPRStatus{URL: url, State: state, HeadOID: strings.Repeat("b", 40), CheckedAt: now}
-			if state == "unbound" {
-				td.PRStatus.State = "open"
-			} else {
-				td.Supervision.State = todobook.ReviewParked
-				td.Supervision.Reviews = []TaskReview{{At: now.Add(-time.Minute), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Evidence: &ParkEvidence{Deploy: &parkDeployment{Environment: "local_hub", Repository: "nwverse/persona", Commit: head}}, AgentWait: &agentWaitState{ID: "wait", Machine: "box", Session: "worker"}}}
-			}
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(td *todobook.Todo) {
+				td.PRStatus = &stages.TodoPRStatus{URL: url, State: state, HeadOID: strings.Repeat("b", 40), CheckedAt: now}
+				if state == "unbound" {
+					td.PRStatus.State = "open"
+				} else {
+					td.Supervision.State = todobook.ReviewParked
+					td.Supervision.Reviews = []todobook.TaskReview{{At: now.Add(-time.Minute), Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Evidence: &todobook.ParkEvidence{Deploy: &todobook.ParkDeployment{Environment: "local_hub", Repository: "nwverse/persona", Commit: head}}, AgentWait: &todobook.AgentWaitState{ID: "wait", Machine: "box", Session: "worker"}}}
+				}
+			})
 			r := w.DeploymentFailure{Batch: "batch", Log: "example.log", Skip: &w.DeploymentSkip{CanonicalURL: url, Head: head, Reason: w.DeploymentMainConflict, ObservedAt: now.Add(-time.Second).Format(time.RFC3339Nano)}}
 			before := len(sentToAgent(f))
 			if result, err := s.publishDeploymentSkip(t.Context(), r, now); err != nil || result != "inbox_recorded" {
@@ -407,7 +402,7 @@ func TestDeploymentSkipOlderThanRecordedHead(t *testing.T) {
 			if len(sentToAgent(f)) != before {
 				t.Fatal("late skip woke the worker outside the exact wait")
 			}
-			if state != "unbound" && todobook.TodoParking(todoNow(s, task.ID)).AgentWait.Outcome != agentWaitOutcomeDeploySkipped {
+			if state != "unbound" && todobook.TodoParking(todoNow(s, task.ID)).AgentWait.Outcome != todobook.AgentWaitDeploySkipped {
 				t.Fatal("exact wait missed skip")
 			}
 		})

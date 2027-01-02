@@ -86,9 +86,7 @@ func TestLeaderOrderSetting(t *testing.T) {
 	if got, wantUnchanged := s.settings(ctx).Leaders, []string{"lead_c", "lead_a", "lead_b", "lead_d"}; !slices.Equal(got, wantUnchanged) {
 		t.Fatalf("empty reorder changed leaders = %v, want %v", got, wantUnchanged)
 	}
-	s.todos.mu.RLock()
-	sup := s.todos.todos[todo.ID].Supervision.Supervisor
-	s.todos.mu.RUnlock()
+	sup := todoNow(s, todo.ID).Supervision.Supervisor
 	if sup != "lead_a" {
 		t.Fatalf("supervised task moved to %q, want lead_a", sup)
 	}

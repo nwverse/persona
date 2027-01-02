@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +36,7 @@ type watchFakeStore struct {
 	claim    bool
 	claimErr error
 	claims   []string
-	audits   []db.SentAsUser
+	audits   []connectorwire.SentAsUser
 	auditErr error
 	results  []string
 	saveErr  error
@@ -130,7 +130,7 @@ func (s *watchFakeStore) ClaimExternalWatchAck(_ context.Context, id w.ExternalW
 	return s.claim, s.claimErr
 }
 
-func (s *watchFakeStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *watchFakeStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.note("record")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,6 +161,7 @@ func (s *watchFakeStore) SetSentAsUserResult(ctx context.Context, id int64, outc
 
 type watchHost struct {
 	*fakeHost
+	t           *testing.T
 	runCtx      context.Context
 	ownerTexts  []string
 	fleetOK     bool
@@ -176,11 +177,6 @@ func (h *watchHost) RunCtx() context.Context {
 	return h.fakeHost.RunCtx()
 }
 
-func (h *watchHost) OwnerTurnTexts(context.Context, string, string) ([]string, bool) {
-	h.ownerAsked++
-	return h.ownerTexts, len(h.ownerTexts) > 0
-}
-
 func (h *watchHost) InternalFleetAutonomyCallerOK(context.Context, string, string) bool {
 	return h.fleetOK
 }
@@ -190,16 +186,35 @@ func (h *watchHost) AuditFleetAutonomy(ctx context.Context, _, _, _, op, _, _ st
 	return save(ctx)
 }
 
-func (h *watchHost) WaitPreparedCard(_ context.Context, ix proto.Interaction, _ approval.Operation) (approval.Outcome, error) {
-	h.cards = append(h.cards, ix)
-	return approval.Outcome{Text: "waiting for the owner"}, nil
+func (h *watchHost) options() []Option {
+	guests := emptyGuestPort(h.t)
+	return []Option{
+		WithCardWait(func() time.Duration { return time.Minute }),
+		WithDirections(func() DirectionSnapshotter {
+			return &fakeDirections{directions: h.directions, unloaded: h.unloaded}
+		}),
+		WithOwnerTurns(func() OwnerTurnVerifier {
+			return fakeOwnerTurns{fn: func(context.Context, string, string) ([]string, bool) {
+				h.ownerAsked++
+				return h.ownerTexts, len(h.ownerTexts) > 0
+			}}
+		}),
+		WithGuests(func() *meetingbook.Port { return guests }),
+		WithPageRoutine(func() PageRoutineChecker { return fakePageRoutine{} }),
+		WithPreparedCard(func() PreparedCardWaiter {
+			return fakePreparedWaiter{wait: func(_ context.Context, ix proto.Interaction, _ approval.Operation) (approval.Outcome, error) {
+				h.cards = append(h.cards, ix)
+				return approval.Outcome{Text: "waiting for the owner"}, nil
+			}}
+		}),
+	}
 }
 
 func newWatchHost(t *testing.T, store *watchFakeStore) *watchHost {
 	base := platformtest.NewBase(t)
 	base.SetStore(store)
 	base.SetHello(w.Hello{Locale: "en"})
-	return &watchHost{fakeHost: &fakeHost{FakeBase: base}}
+	return &watchHost{fakeHost: &fakeHost{FakeBase: base}, t: t}
 }
 
 func runWatchTool(t *testing.T, h *watchHost, args string) proto.ToolResult {
@@ -833,7 +848,7 @@ func (s *outcomeOnlyStore) ClaimExternalWatchAck(ctx context.Context, id w.Exter
 	return s.inner.ClaimExternalWatchAck(ctx, id, threadKey, now)
 }
 
-func (s *outcomeOnlyStore) RecordSentAsUser(ctx context.Context, row db.SentAsUser) (int64, error) {
+func (s *outcomeOnlyStore) RecordSentAsUser(ctx context.Context, row connectorwire.SentAsUser) (int64, error) {
 	return s.inner.RecordSentAsUser(ctx, row)
 }
 
@@ -874,5 +889,9 @@ func TestWatchViewShowsTheAckText(t *testing.T) {
 }
 
 func newWatchAck(h Host) *Component {
-	return New(h).WithSourceSenderIdentity(func(source string) bool { return source == "larkcli" })
+	var opts []Option
+	if wh, ok := h.(*watchHost); ok {
+		opts = wh.options()
+	}
+	return New(h, opts...).WithSourceSenderIdentity(func(source string) bool { return source == "larkcli" })
 }

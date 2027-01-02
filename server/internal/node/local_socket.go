@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -26,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -80,7 +83,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		return
 	}
 	sent := req // as it came: what the spool keeps of a hook event the connection could not send (hook_outbox.go)
-	req.SessionID = n.resolveAssistantKey(req.SessionID)
+	req.SessionID = n.processes.ResolveKey(req.SessionID)
 	req.Pane = n.ownPane(req.Pane)
 	// The caller going away (hook killed because the user answered in the terminal) cancels the request.
 	ctx, cancel := context.WithCancel(hooks.WithCall(ctx, sent))
@@ -233,7 +236,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			resp = n.secretEnvFor(req)
 		case "mcp.tools":
-			if webBundleSessionReserved(req.SessionID) {
+			if startflow.Reserved(req.SessionID) {
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
@@ -357,7 +360,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				visitor := n.sessionFlags().Visitor(session)
 				nativeCodexGate := rt == nil && assistant && n.assistantOrigin(session) != originInbox && n.processes.NativeCodexGate(session, true) != nil
 				if res.Tools != nil && (rt != nil || nativeCodexGate) && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
-					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
+					res.Tools = append(res.Tools, visibility.Filter(nodeassistant.GateTools(gateCatalogDeps{n}), compat.MCPToolIdentity)...)
 				}
 				if res.Tools != nil && detectedGuest {
 					if sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil {
@@ -384,8 +387,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 			resp = n.toolCLI().Call(ctx, c, req)
 		case "mcp.call":
-			if webBundleSessionReserved(req.SessionID) {
-				resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
+			if startflow.Reserved(req.SessionID) {
+				resp = proto.TextResult(startflow.ErrReserved.Error(), true)
 				break
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
@@ -519,7 +522,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = toolgate.Denied()
 				break
 			}
-			if !detectedGuest && n.guestCaller(c) || req.CodeWriteHash != "" && (!req.CodeWriteSessionAllowed(sid, assistant, guest) || req.Name == toolMailSaveAttachment || n.gateTool(req.Name) != nil) {
+			if !detectedGuest && n.guestCaller(c) || req.CodeWriteHash != "" && (!req.CodeWriteSessionAllowed(sid, assistant, guest) || req.Name == toolMailSaveAttachment || nodeassistant.GateTool(gateCatalogDeps{n}, req.Name) != nil) {
 				resp = toolgate.Denied()
 				break
 			}
@@ -532,12 +535,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			runtimeGate := rt != nil && n.assistantCallers().RuntimeAssistantChat(rt, sid) && n.assistantCallers().RuntimeWorkerCaller(c, rt, sid)
 			nativeCodexGate := rt == nil && assistant && n.assistantOrigin(sid) != originInbox && n.processes.NativeCodexGate(sid, false) != nil
 			if !guest && !n.sessionFlags().Visitor(sid) && req.ToolSet == "" && (runtimeGate || nativeCodexGate) {
-				if g := n.gateTool(req.Name); g != nil {
+				if g := nodeassistant.GateTool(gateCatalogDeps{n}, req.Name); g != nil {
 					if !n.catalog().Visible(ctx, sid, req.Name) {
 						resp = toolgate.Denied()
 						break
 					}
-					resp = n.assistantGateTool(ctx, g, sid, req.Args)
+					resp = nodeassistant.AssistantGateTool(ctx, gateExecDeps{gateCatalogDeps{n}}, g, sid, req.Args)
 					break
 				}
 			}

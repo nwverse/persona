@@ -88,10 +88,10 @@ func TestTaskWorkspaceStartResultWindowsPaths(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFor(t, "workspace start result", func() bool {
-				todo, ok := h.s.todoNow(id)
+				todo, ok := h.s.book().Now(id)
 				return ok && (len(todo.Agents) > 0 || todo.StartError != "")
 			})
-			todo, _ := h.s.todoNow(id)
+			todo, _ := h.s.book().Now(id)
 			if tc.wantError != "" {
 				if !strings.Contains(todo.StartError, tc.wantError) || len(todo.Agents) != 0 {
 					t.Fatalf("expected failed start %q: error=%q agents=%+v", tc.wantError, todo.StartError, todo.Agents)
@@ -107,10 +107,10 @@ func TestTaskWorkspaceStartResultWindowsPaths(t *testing.T) {
 					t.Fatal(err)
 				}
 				waitFor(t, "legacy failure adopts running Agent", func() bool {
-					todo, _ := h.s.todoNow(id)
+					todo, _ := h.s.book().Now(id)
 					return todo.DoneAt == nil && todo.StartError == "" && len(todo.Agents) == 1
 				})
-				todo, _ = h.s.todoNow(id)
+				todo, _ = h.s.book().Now(id)
 			}
 			if todo.StartError != "" || todo.DoneAt != nil || len(todo.Agents) != 1 {
 				t.Fatalf("running Agent marked failed: error=%q done=%v agents=%+v", todo.StartError, todo.DoneAt, todo.Agents)

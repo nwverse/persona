@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 
 	"os"
 	"path/filepath"
@@ -203,7 +204,7 @@ func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	if !ok {
 		t.Fatalf("ordinary agent %s missing from sessionList", agent)
 	}
-	if agentRow.Capabilities == nil || agentRow.Capabilities.Send || !agentRow.Capabilities.Terminal || agentRow.ReadOnlyReason != stoppedReason {
+	if agentRow.Capabilities == nil || agentRow.Capabilities.Send || !agentRow.Capabilities.Terminal || agentRow.ReadOnlyReason != startflow.StoppedReason {
 		t.Errorf("ordinary stopped agent must stay read-only: caps=%+v reason=%q", agentRow.Capabilities, agentRow.ReadOnlyReason)
 	}
 }

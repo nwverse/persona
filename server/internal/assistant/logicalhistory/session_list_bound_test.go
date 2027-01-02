@@ -2,10 +2,11 @@ package logicalhistory
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/proto"
 	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // turnWatch follows one machine's projected lists as the assistant does: a session that worked in the list before and

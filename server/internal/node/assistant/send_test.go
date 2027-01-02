@@ -141,9 +141,9 @@ func TestAMessageDoesNotGoToAnotherProcess(t *testing.T) {
 		q := newProcess(agentexec.ProcessStart{ID: "conv", Agent: "claude", Stdin: theirs})
 		o.Register("conv", "", p)
 		target := boundTarget(t, &o, "conv")
-		target.ThroughClaude(records, "", modelswitch.Execution{}, nil, false, agentexec.ProcessInput{Text: "hi", Content: agentexec.MessageContent("[]")}, false, "", StartTries{})
+		target.ThroughClaude(records, "", modelswitch.Execution{}, nil, false, agentexec.ProcessInput{Text: "hi", Content: agentexec.MessageContent("[]")}, false, "")
 		target.Tries(false, nil)
-		if o.Take("conv"); replaced {
+		if standaloneSeat(&o).Take("conv"); replaced {
 			o.Register("conv", "", q)
 		}
 		_, err := target.Send(t.Context(), target.Binding(), agentexec.SendRequest{})
@@ -174,7 +174,7 @@ func TestAnUrgentMessageThatDoesNotGoInLeavesTheProcess(t *testing.T) {
 		q.p.HoldTurn()
 		target := boundTarget(t, &Owner{}, "conv")
 		target.WentOnWith("conv", q.p)
-		target.ThroughClaude(records, "", modelswitch.Execution{}, nil, false, agentexec.ProcessInput{Text: "U", Content: tagged("U")}, true, "", StartTries{})
+		target.ThroughClaude(records, "", modelswitch.Execution{}, nil, false, agentexec.ProcessInput{Text: "U", Content: tagged("U")}, true, "")
 		target.Tries(false, nil)
 		_, err := target.Send(t.Context(), target.Binding(), agentexec.SendRequest{})
 		if refused := tc.want.went == 0; UrgentUnplaced(err) != refused || (err != nil) != refused || errors.Is(err, context.DeadlineExceeded) != refused || *records != tc.want || q.p.Stopped() || !q.p.Turning() {
@@ -190,9 +190,12 @@ func TestAnUnconfirmedStartGetsNothing(t *testing.T) {
 	pipe, records := &written{}, &claudeRecords{}
 	p := newProcess(agentexec.ProcessStart{ID: "conv", Agent: "claude", Stdin: pipe})
 	o.Register("conv", "", p)
-	target := boundTarget(t, &o, "conv")
+	target, err := o.Bind("conv", NewSendInput(nil, NewStartTries(1, time.Second)))
+	if err != nil {
+		t.Fatal(err)
+	}
 	in := agentexec.ProcessInput{Text: "hi", Content: agentexec.MessageContent("[]"), Turn: agentexec.TurnInput{HeldID: "held-1"}}
-	target.ThroughClaude(records, "", modelswitch.Execution{}, nil, false, in, false, "", NewStartTries(1, time.Second))
+	target.ThroughClaude(records, "", modelswitch.Execution{}, nil, false, in, false, "")
 	for try := 1; try <= 2; try++ {
 		target.Tries(true, &ControlTimeoutError{stage: "start", wait: time.Second})
 		if _, err := target.Send(t.Context(), target.Binding(), agentexec.SendRequest{}); err == nil || len(pipe.lines) != 0 || records.went != 0 {

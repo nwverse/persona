@@ -3,21 +3,22 @@
 package assistant
 
 import (
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func goalParkedTodo(t *testing.T, s *Service, id string) Todo {
+func goalParkedTodo(t *testing.T, s *Service, id string) todobook.Todo {
 	t.Helper()
 	at := time.Now().UTC().Add(-time.Minute)
-	if _, _, err := s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(t.Context(), id, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: at, Until: at.Add(time.Hour), Verdict: todobook.ReviewParked, Parks: 1})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: at, Until: at.Add(time.Hour), Verdict: todobook.ReviewParked, Parks: 1})
 		return true
 	}); err != nil {
 		t.Fatal(err)

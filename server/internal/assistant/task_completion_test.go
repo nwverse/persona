@@ -5,12 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -197,8 +198,8 @@ func TestTaskCompletionDoneReportFreshness(t *testing.T) {
 	for _, name := range []string{"wrapped report", "canonical tool namespace", "legacy tool namespace", "missing tool time", "missing turn boundary", "before side request", "before reopen", "before criteria update", "progress only", "untrusted tool namespace", "report is not a verdict"} {
 		t.Run(name, func(t *testing.T) {
 			work := at.Add(-time.Second)
-			todo := Todo{Title: "Fix login", CreatedAt: at.Add(-time.Hour), Supervision: &Supervision{
-				DoneWhen: []string{"Login test passes"}, Progress: &TaskProgress{Kind: supervisequeue.UpReportDone, Text: "Fix login complete", At: at.Add(time.Second)},
+			todo := todobook.Todo{Title: "Fix login", CreatedAt: at.Add(-time.Hour), Supervision: &todobook.Supervision{
+				DoneWhen: []string{"Login test passes"}, Progress: &todobook.TaskProgress{Kind: supervisequeue.UpReportDone, Text: "Fix login complete", At: at.Add(time.Second)},
 			}}
 			items := []proto.Item{
 				{Kind: proto.KindText, Role: "user", From: "peer", TS: at},
@@ -255,7 +256,7 @@ func TestTaskCompletionRejectsChangedAcceptanceCriteria(t *testing.T) {
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Login test passes"})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone})
 	f.hookReads(receiptHooks{after: func(int) {
-		_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			v.DoneWhen = []string{"Login test passes", "Deployment verified"}
 			return true
 		})
@@ -273,7 +274,7 @@ func TestTaskCompletionRejectsChangedAcceptanceCriteria(t *testing.T) {
 }
 
 func TestTaskCompletionRequiresEveryAgentToSettle(t *testing.T) {
-	todo := Todo{Agents: []TodoAgent{{MachineID: "computer", SessionID: "agent"}}}
+	todo := todobook.Todo{Agents: []todobook.TodoAgent{{MachineID: "computer", SessionID: "agent"}}}
 	for _, tc := range []struct {
 		name   string
 		agents []proto.Session
@@ -425,31 +426,31 @@ func TestTaskCompletionReconcilesAnAnswerArrivingDuringTheRead(t *testing.T) {
 func TestAutoDoneSkipRecognizesCancellation(t *testing.T) {
 	now := time.Now()
 	// Hand-made todo
-	hand := Todo{}
+	hand := todobook.Todo{}
 	if got := autoDoneSkip(hand, now, true); got != "not_a_task" {
 		t.Fatalf("hand-made todo: got %q, want not_a_task", got)
 	}
 
 	// Normal task
-	task := Todo{Origin: "conv1"}
+	task := todobook.Todo{Origin: "conv1"}
 	if got := autoDoneSkip(task, now, true); got != "" {
 		t.Fatalf("normal task: got %q, want empty", got)
 	}
 
 	// Cancelled by DoneBy
-	cancelled := Todo{Origin: "conv1", DoneBy: db.DoneByCancelled}
+	cancelled := todobook.Todo{Origin: "conv1", DoneBy: db.DoneByCancelled}
 	if got := autoDoneSkip(cancelled, now, true); got != "cancelled" {
 		t.Fatalf("cancelled task by DoneBy: got %q, want cancelled", got)
 	}
 
 	// Cancelled by CancelledAt
-	cancelledAt := Todo{Origin: "conv1", CancelledAt: &now}
+	cancelledAt := todobook.Todo{Origin: "conv1", CancelledAt: &now}
 	if got := autoDoneSkip(cancelledAt, now, true); got != "cancelled" {
 		t.Fatalf("cancelled task by CancelledAt: got %q, want cancelled", got)
 	}
 
 	// Normal done task
-	done := Todo{Origin: "conv1", DoneAt: &now, DoneBy: db.DoneByAuto}
+	done := todobook.Todo{Origin: "conv1", DoneAt: &now, DoneBy: db.DoneByAuto}
 	if got := autoDoneSkip(done, now, true); got != "done" {
 		t.Fatalf("done task: got %q, want done", got)
 	}
@@ -463,14 +464,12 @@ func TestCancelledTaskSettledAgentDoesNotIssueDoneReceipt(t *testing.T) {
 	f.judge = `{"verdict":"done","reason":"Delivery verified"}`
 
 	// Cancel the task
-	s.todos.writing.Lock()
 	now := time.Now().UTC()
 	row := db.TodoRow{
 		ID: todo.ID, Title: todo.Title, Notes: todo.Notes, CreatedAt: todo.CreatedAt, Origin: todo.Origin,
 		PlanID: todo.PlanID, DoneAt: &now, DoneBy: db.DoneByCancelled, DoneReason: "User cancelled", UpdatedAt: now,
 	}
 	s.setTodoRow(todo.ID, row, nil)
-	s.todos.writing.Unlock()
 
 	beforeFeed, beforeNotices := feedKinds(s, "conv1"), len(f.notices())
 
@@ -503,21 +502,19 @@ func TestReassignedAbortedAgentSettledDoesNotCompleteTask(t *testing.T) {
 
 	// Reassign task: link a new agent on box/s2, releasing box/s1
 	now := time.Now().UTC()
-	s.todos.writing.Lock()
-	tptr := s.todos.todos[todo.ID]
-	for i := range tptr.Agents {
-		if tptr.Agents[i].MachineID == "box" && tptr.Agents[i].SessionID == "s1" {
-			tptr.Agents[i].ReleasedAt = &now
+	editInventoryForTest(s, func(rows map[string]*todobook.Todo, active map[[2]string]string) {
+		tptr := rows[todo.ID]
+		for i := range tptr.Agents {
+			if tptr.Agents[i].MachineID == "box" && tptr.Agents[i].SessionID == "s1" {
+				tptr.Agents[i].ReleasedAt = &now
+			}
 		}
-	}
-	tptr.Agents = append(tptr.Agents, TodoAgent{
-		MachineID: "box", SessionID: "s2", LinkedAt: now, Title: todo.Title,
+		tptr.Agents = append(tptr.Agents, todobook.TodoAgent{
+			MachineID: "box", SessionID: "s2", LinkedAt: now, Title: todo.Title,
+		})
+		delete(active, [2]string{"box", "s1"})
+		active[[2]string{"box", "s2"}] = todo.ID
 	})
-	s.todos.mu.Lock()
-	delete(s.todos.activeBySession, [2]string{"box", "s1"})
-	s.todos.activeBySession[[2]string{"box", "s2"}] = todo.ID
-	s.todos.mu.Unlock()
-	s.todos.writing.Unlock()
 
 	beforeFeed := feedKinds(s, "conv1")
 

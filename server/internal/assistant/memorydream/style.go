@@ -13,7 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 var styleProgressFallbackMu sync.Mutex
@@ -24,24 +25,24 @@ const (
 )
 
 type StyleSentStore interface {
-	SentAsUsers(ctx context.Context, before int64, limit int, connector string) ([]db.SentAsUser, int64, error)
+	SentAsUsers(ctx context.Context, before int64, limit int, connector string) ([]connectorwire.SentAsUser, int64, error)
 }
 
-var _ StyleSentStore = (*db.DB)(nil)
+var _ StyleSentStore = (*sentstore.Store)(nil)
 
 type StyleEntityProgress = assistantwire.MemoryDreamStyleEntityCheckpoint
 type StyleProgress = assistantwire.MemoryDreamStyleCheckpoint
 
-func ScanStyleSentRows(ctx context.Context, ledger StyleSentStore, cutoff time.Time) ([]db.SentAsUser, bool) {
+func ScanStyleSentRows(ctx context.Context, ledger StyleSentStore, cutoff time.Time) ([]connectorwire.SentAsUser, bool) {
 	var (
 		before int64
-		out    []db.SentAsUser
+		out    []connectorwire.SentAsUser
 	)
 	for range StyleMaxPages {
 		if ctx.Err() != nil {
 			return nil, false
 		}
-		page, next, err := ledger.SentAsUsers(ctx, before, db.SentAsUserMost, "")
+		page, next, err := ledger.SentAsUsers(ctx, before, sentstore.SentAsUserMost, "")
 		if err != nil {
 			return nil, false
 		}

@@ -72,7 +72,7 @@ func (s *messagingOutboundTestStore) SettleSend(_ context.Context, id, state str
 	return nil
 }
 
-func (s *messagingOutboundTestStore) RecordSentAsUser(ctx context.Context, r db.SentAsUser) (int64, error) {
+func (s *messagingOutboundTestStore) RecordSentAsUser(ctx context.Context, r connectorwire.SentAsUser) (int64, error) {
 	if s.recordErr != nil {
 		return 0, s.recordErr
 	}

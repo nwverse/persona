@@ -4,8 +4,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -13,22 +11,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/noderunner"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
 func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 	for name, want := range map[string]bool{
 		runnerRuntimeClaude:               true,
-		externalRuntime("acme"):           true,
-		externalRuntimePrefix:             false,
-		agy.CompanionRuntime:              false, // a companion is restored by companionRestorers, not as a conversation
+		startflow.ExternalRuntime("acme"): true,
+		startflow.ExternalRuntime(""):     false,
+		agy.CompanionRuntime:              false, // a companion is restored by its bridge
 		"codex-not-registered-for-runner": false,
 	} {
 		rt := runnerRuntimeOf(name)
@@ -38,85 +36,6 @@ func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 		if _, external := rt.(externalRunner); external != (want && name != runnerRuntimeClaude) {
 			t.Errorf("runnerRuntimeOf(%q) = %T", name, rt)
 		}
-	}
-}
-
-func TestExternalAdapterStateRoundTripsAndRefusesOthers(t *testing.T) {
-	record, err := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	target := externalAdapterTarget{protocol: proto.ExternalAdapterProtocol, adapter: "acme", target: "fast", revision: "r7"}
-	blob, err := encodeExternalAdapterState(target, record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, inner, err := decodeExternalAdapterState(blob)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != target || string(inner) != string(record) {
-		t.Fatalf("decoded %+v %s", got, inner)
-	}
-	var wire map[string]any
-	if err := json.Unmarshal(blob, &wire); err != nil {
-		t.Fatal(err)
-	}
-	if wire["schema"] != externalAdapterStateSchema || wire["adapter_id"] != "acme" || wire["target_id"] != "fast" ||
-		wire["revision"] != "r7" || wire["protocol"] != float64(proto.ExternalAdapterProtocol) {
-		t.Fatalf("wire %v", wire)
-	}
-
-	other, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "slow")})
-	edit := func(f func(*externalAdapterState)) []byte {
-		s := externalAdapterState{Schema: externalAdapterStateSchema, Protocol: proto.ExternalAdapterProtocol,
-			Adapter: "acme", Target: "fast", Revision: "r7", Record: record}
-		f(&s)
-		b, err := json.Marshal(s)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
-	}
-	for name, blob := range map[string][]byte{
-		"not json":         []byte("{"),
-		"another schema":   edit(func(s *externalAdapterState) { s.Schema = "persona.external-adapter/v0" }),
-		"another protocol": edit(func(s *externalAdapterState) { s.Protocol = proto.ExternalAdapterProtocol + 1 }),
-		"no adapter":       edit(func(s *externalAdapterState) { s.Adapter = "" }),
-		"no target":        edit(func(s *externalAdapterState) { s.Target = "" }),
-		"another launcher": edit(func(s *externalAdapterState) { s.Record = other }),
-		"no record":        edit(func(s *externalAdapterState) { s.Record = json.RawMessage(`"x"`) }),
-	} {
-		if _, _, err := decodeExternalAdapterState(blob); err == nil {
-			t.Errorf("%s: decoded", name)
-		}
-	}
-}
-
-// An external adapter conversation is handed over only with the target it was started on, and restored only by the
-// runtime of the same adapter.
-func TestExternalRunnerRefusesWithoutItsTarget(t *testing.T) {
-	if _, err := (externalRunner{}).handOff(t.TempDir(), testProc(agentexec.ProcessStart{ID: "external-no-target"}), 0); err == nil {
-		t.Fatal("handed over without a recorded target")
-	}
-	record, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
-	blob, err := encodeExternalAdapterState(externalAdapterTarget{protocol: proto.ExternalAdapterProtocol, adapter: "acme",
-		target: "fast"}, record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry := sessionhost.Hosted{Conv: "c1", Runtime: externalRuntime("other"), AdapterBlob: blob}
-	if _, err := (externalRunner{}).restore(t.Context(), &Node{}, entry, nil); err == nil {
-		t.Fatal("restored under another adapter's runtime")
-	}
-}
-
-func TestStartExternalHostedRefusesAnUnknownAdapter(t *testing.T) {
-	n := &Node{}
-	_, err := n.hostExternal(t.Context(), nodeassistant.NewRunner("c1", "", nil), "c1", proto.ExternalLauncherName("acme", "fast"))
-	var wire *rpc.Error
-	if !errors.As(err, &wire) || wire.Code != "adapter_unavailable" {
-		t.Fatalf("hostExternal = %v, want adapter_unavailable", err)
 	}
 }
 
@@ -150,9 +69,9 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	var conv string
 	waitFor(t, "the companion supervised", func() bool {
 		pid := host.companions.AgyStatus().PID()
-		liveCompanions.Range(func(k, v any) bool {
-			if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID == pid && pid > 0 {
-				conv = k.(string)
+		hosted.Range(func(k string, c *hosted.Companion) bool {
+			if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID == pid && pid > 0 {
+				conv = k
 				return false
 			}
 			return true
@@ -169,7 +88,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	for _, h := range listed {
 		onDisk[h.Conv] = h
 	}
-	entries, release := handOffCompanions()(onDisk)
+	entries, release := hosted.HandOffCompanions()(onDisk)
 	if len(release) != 0 || len(entries) != 1 {
 		t.Fatalf("handed over %v, released %v", entries, release)
 	}
@@ -224,14 +143,14 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := &Node{runtimeHost: next}
-	if err := restoreAgyCompanion(t.Context(), n, e, &runnerHostStream{client: client, meta: meta}); err != nil {
+	if err := n.runtimeHost.RestoreAgyCompanion(t.Context(), e, hosted.NewStream(client, meta)); err != nil {
 		t.Fatal(err)
 	}
 	runnerHandover.Lock()
 	runnerHandover.adopting = false
 	runnerHandover.Unlock()
 	waitFor(t, "the bridge supervises the companion taken over", func() bool {
-		_, ok := liveCompanions.Load(conv)
+		_, ok := hosted.Live(conv)
 		return ok
 	})
 	gotInstance, gotPID, gotExpected := next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID(), next.companions.AgyStatus().Expected()
@@ -250,7 +169,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	// Without a successor, its bridge stopping releases it.
 	enableAgy(next, false)
 	waitFor(t, "the companion released", func() bool { return slices.Equal(starts(marks), []string{"start", "stopped"}) })
-	if _, ok := liveCompanions.Load(conv); ok {
+	if _, ok := hosted.Live(conv); ok {
 		t.Fatal("a released companion is still listed for the next hot exit")
 	}
 }
@@ -262,16 +181,16 @@ func TestRestoreAgyCompanionWithoutABridgeFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := sessionhost.Hosted{Conv: "agyc-00000000", Runtime: agy.CompanionRuntime, Companion: true, AdapterBlob: blob}
-	if err := restoreAgyCompanion(t.Context(), &Node{}, e, nil); err == nil {
+	if err := (*RuntimeHost)(nil).RestoreAgyCompanion(t.Context(), e, nil); err == nil {
 		t.Fatal("restored without a runtime host")
 	}
 	host := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
 	host.autoCompanions = true
-	if err := restoreAgyCompanion(t.Context(), &Node{runtimeHost: host}, e, &runnerHostStream{}); err == nil || err.Error() != "the Antigravity bridge is not running" {
+	if err := host.RestoreAgyCompanion(t.Context(), e, &hosted.Stream{}); err == nil || err.Error() != "the Antigravity bridge is not running" {
 		t.Fatalf("restore without a running bridge: %v", err)
 	}
 	e.AdapterBlob = []byte(`{"schema":"persona.agy-companion/v1"}`)
-	if err := restoreAgyCompanion(t.Context(), &Node{runtimeHost: host}, e, nil); err == nil {
+	if err := host.RestoreAgyCompanion(t.Context(), e, nil); err == nil {
 		t.Fatal("restored a companion state naming no instance")
 	}
 }

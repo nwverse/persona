@@ -1518,7 +1518,7 @@ export class ConversationMessages {
     if (!this.offersTranslation(message)) return false;
     const entry = this.translationEntry(message);
     if (entry && (entry.shown || entry.running || !!entry.error)) return true;
-    return offersReplyTranslation(message.textLang, this.model.replyTranslationTarget());
+    return offersReplyTranslation(message.textLang, this.model.replyTranslationTarget(), message.text);
   }
   renderedMessageText(message: ChatMessage): string {
     const entry = this.translationEntry(message);

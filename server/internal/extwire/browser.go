@@ -8,4 +8,7 @@ package extwire
 type BrowserSitePolicy struct {
 	Sites  []string
 	Legacy bool
+	// ReadOnly asks the built-in browser runtime to physically enforce a read-only operation
+	// allowlist for the wrapped script in addition to the Hub classification and policy gate.
+	ReadOnly bool
 }

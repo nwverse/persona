@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -21,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
-	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -52,7 +50,7 @@ func (s *Service) externalSessionRefusal(ctx context.Context, self string, am De
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return fmt.Errorf("cannot verify the open task assignment of %s on %s (external runtime session, source_kind=%s): %w. Use agent_read instead", agentLabel(c), am.Name, c.SourceKind, err)
 	}
-	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok && self != "" && (t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t)) {
+	if t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok && self != "" && (t.Origin == self || todobook.SupervisorOf(t) == self || s.backgroundSupervises(ctx, self, t)) {
 		return nil
 	}
 	if self != "" && s.sessionInOwnedTaskWorkspace(ctx, self, am.ID, c) {
@@ -62,28 +60,28 @@ func (s *Service) externalSessionRefusal(ctx context.Context, self string, am De
 }
 
 // dedicatedTaskWorkspaceTodo finds the Persona to-do that owns the dedicated
-func (s *Service) dedicatedTaskWorkspaceTodo(ctx context.Context, machineID, cwd string) (Todo, bool) {
+func (s *Service) dedicatedTaskWorkspaceTodo(ctx context.Context, machineID, cwd string) (todobook.Todo, bool) {
 	t, ok, _ := s.dedicatedTaskWorkspaceTodoScan(ctx, machineID, cwd, nil)
 	return t, ok
 }
 
 // dedicatedTaskWorkspaceTodoWithKey is dedicatedTaskWorkspaceTodo using an
-func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machineID, cwd string, dirKey func(string) string) (Todo, bool) {
+func (s *Service) dedicatedTaskWorkspaceTodoWithKey(ctx context.Context, machineID, cwd string, dirKey func(string) string) (todobook.Todo, bool) {
 	t, ok, _ := s.dedicatedTaskWorkspaceTodoScan(ctx, machineID, cwd, dirKey)
 	return t, ok
 }
 
 // dedicatedTaskWorkspaceTodoScan is the strict variant: a plan-query failure is returned so callers can fail Unknown
-func (s *Service) dedicatedTaskWorkspaceTodoScan(ctx context.Context, machineID, cwd string, dirKey func(string) string) (Todo, bool, error) {
+func (s *Service) dedicatedTaskWorkspaceTodoScan(ctx context.Context, machineID, cwd string, dirKey func(string) string) (todobook.Todo, bool, error) {
 	if strings.TrimSpace(machineID) == "" || strings.TrimSpace(cwd) == "" {
-		return Todo{}, false, nil
+		return todobook.Todo{}, false, nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
-	todos := trackedTodoHeaders(&s.todos, nil)
+	todos := s.book().TrackedHeaders(nil)
 	if len(todos) == 0 {
-		return Todo{}, false, nil
+		return todobook.Todo{}, false, nil
 	}
 	// A best match beats an unrelated candidate query error; the scan error matters only with no match.
 	best, ok, queryErr := pickDedicatedWorkspaceTodo(ctx, s, todos, machineID, cwd, dirKey)
@@ -104,7 +102,7 @@ func (s *Service) sessionInOwnedTaskWorkspace(ctx context.Context, self, machine
 	if !ok {
 		return false
 	}
-	return t.Origin == self || supervisorOf(t) == self || s.backgroundSupervises(ctx, self, t) || s.isMain(ctx, self)
+	return t.Origin == self || todobook.SupervisorOf(t) == self || s.backgroundSupervises(ctx, self, t) || s.isMain(ctx, self)
 }
 
 // isSupersededWorkspaceOrphan reports whether c is an unlinked non-assistant session running inside a Persona-allocated
@@ -388,18 +386,18 @@ func (s *Service) toolAgentSupervise(ctx context.Context, self string, args json
 	if !made {
 		return fmt.Sprintf("%s already works for your task %s (%q): you supervise it, done_when %s.", agentLabel(c), todo.ID, todo.Title, criteriaWords(nil, todo.Supervision)), nil
 	}
-	sup := cmp.Or(supervisorOf(todo), self)
+	sup := cmp.Or(todobook.SupervisorOf(todo), self)
 	return fmt.Sprintf("%s on %s is now your task %s (%q, its card is in the conversation): %s. done_when %s. The agent was not told: "+"if it should work to these criteria or report to its supervisor (report_to_supervisor), tell it with agent_send.", agentLabel(c), am.Name, todo.ID, todo.Title, s.followUpWords(ctx, self, sup, todo.ID), criteriaWords(nil, todo.Supervision)), nil
 }
 
 // Space authority follows the dispatching conversation even when its worker runs elsewhere.
-func (s *Service) governsSpaceTask(ctx context.Context, self string, t Todo) bool {
+func (s *Service) governsSpaceTask(ctx context.Context, self string, t todobook.Todo) bool {
 	seat, _ := s.activeSupervisor(ctx, self)
 	if !seat.IsSpace() || t.Origin == "" {
 		return false
 	}
 	// A transfer to an authoritative supervisor ends the dispatching space's claim.
-	sup := supervisorOf(t)
+	sup := todobook.SupervisorOf(t)
 	if sup != "" && sup != self && (s.supervises(ctx, sup) || s.isBackground(ctx, sup)) {
 		return false
 	}
@@ -412,8 +410,8 @@ func (s *Service) sideOwnsAgent(ctx context.Context, self, machineID, sessionID 
 	if self == "" || s.ensureTodosLoaded(ctx) != nil {
 		return false
 	}
-	if t, ok := s.todos.activeTodo([2]string{machineID, sessionID}); ok {
-		return s.canGovern(ctx, self, supervisionstore.NewTarget("", t.Origin, supervisorOf(t))) && cmp.Or(supervisorOf(t), t.Origin) == self
+	if t, ok := s.book().ActiveTodo([2]string{machineID, sessionID}); ok {
+		return s.canGovern(ctx, self, supervisionstore.NewTarget("", t.Origin, todobook.SupervisorOf(t))) && cmp.Or(todobook.SupervisorOf(t), t.Origin) == self
 	}
 	if prev, ok := s.closedTodoOfAgent(machineID, sessionID); ok {
 		return prev.Origin == self || prev.Supervision != nil && prev.Supervision.Supervisor == self
@@ -422,12 +420,12 @@ func (s *Service) sideOwnsAgent(ctx context.Context, self, machineID, sessionID 
 }
 
 // adoptAgent puts agent c of machine am under conversation self's supervision (agent_supervise, agent_send with a
-func (s *Service) adoptAgent(ctx context.Context, self string, am Device, c proto.Session, title, prompt, notes string, doneWhen []string, expect int, update bool) (Todo, bool, error) {
+func (s *Service) adoptAgent(ctx context.Context, self string, am Device, c proto.Session, title, prompt, notes string, doneWhen []string, expect int, update bool) (todobook.Todo, bool, error) {
 	return s.adoptAgentAs(ctx, self, am, c, title, prompt, notes, doneWhen, expect, update, false)
 }
 
 // adoptAgentAs is adoptAgent; with quiet the todo it makes is quiet whatever self's own tasks are (an agent that became
-func (s *Service) adoptAgentAs(ctx context.Context, self string, am Device, c proto.Session, title, prompt, notes string, doneWhen []string, expect int, update, quiet bool) (Todo, bool, error) {
+func (s *Service) adoptAgentAs(ctx context.Context, self string, am Device, c proto.Session, title, prompt, notes string, doneWhen []string, expect int, update, quiet bool) (todobook.Todo, bool, error) {
 	return s.adoptAgentFor(ctx, self, self, am, c, title, prompt, notes, doneWhen, expect, adoptionOptions{update: update, quiet: quiet})
 }
 
@@ -442,12 +440,12 @@ type adoptionOptions struct {
 }
 
 // adoptAgentFor is adoptAgentAs with the todo's origin and supervisor kept separate (#5732). A side conversation
-func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am Device, c proto.Session, title, prompt, notes string, doneWhen []string, expect int, opts adoptionOptions) (Todo, bool, error) {
+func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am Device, c proto.Session, title, prompt, notes string, doneWhen []string, expect int, opts adoptionOptions) (todobook.Todo, bool, error) {
 	if s.assistantsConversation(ctx, am.ID, c) {
-		return Todo{}, false, errors.New("that is an assistant conversation, not a coding agent")
+		return todobook.Todo{}, false, errors.New("that is an assistant conversation, not a coding agent")
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	if seat, _ := s.activeSupervisor(ctx, self); opts.govern && seat.IsSpace() {
 		s.supervise.routingMu.Lock()
@@ -461,46 +459,46 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 	doneWhen, expect = cleanDoneWhen(doneWhen), max(0, min(expect, 24*60))
 	// A follow-up must not turn into a new assignment while waiting for approval or the lock.
 	if err := opts.recipient.Check(ctx, am, c); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
-	t, open := s.todos.activeTodo([2]string{am.ID, c.SessionID})
+	t, open := s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 	if err := opts.recipient.CheckTask(t.ID); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	if opts.createOnly {
 		if err := taskapp.CheckSendTaskPreconditions(agentLabel(c), c, stoppedAgent(c), open, true, false); err != nil {
-			return Todo{}, false, err
+			return todobook.Todo{}, false, err
 		}
 	}
 	if open {
-		take := opts.govern && supervisorOf(t) != self
+		take := opts.govern && todobook.SupervisorOf(t) != self
 		if take && !s.governsSpaceTask(ctx, self, t) {
-			return Todo{}, false, errors.New("the task is outside this supervisor's authority")
+			return todobook.Todo{}, false, errors.New("the task is outside this supervisor's authority")
 		}
-		if err := othersTask(c, t, self); err != nil && !take {
-			return Todo{}, false, err
+		if err := todobook.OthersTask(c, t, self); err != nil && !take {
+			return todobook.Todo{}, false, err
 		}
 		if err := taskapp.CheckSendTaskOpenPartOf(agentLabel(c), opts.partOf, t.PartOf, false); err != nil {
-			return Todo{}, false, err
+			return todobook.Todo{}, false, err
 		}
 		if opts.role == roleLeader {
 			if _, _, leads := s.leaderTask(ctx, am.ID, c.SessionID); !leads {
-				return Todo{}, false, fmt.Errorf("the Agent already works on open task %s as a worker; the leader role is assigned when adopting an Agent on no open task", t.ID)
+				return todobook.Todo{}, false, fmt.Errorf("the Agent already works on open task %s as a worker; the leader role is assigned when adopting an Agent on no open task", t.ID)
 			}
 		}
 		if opts.contract != nil {
 			brief, _ := s.tbriefs.OfTodo(s, t.ID)
 			if opts.contract.ChangesFrom(brief) != (briefs.TaskContract{}) {
-				return Todo{}, false, errors.New("this to-do already has a task contract. Use task_scope to change work_mode or completion_mode")
+				return todobook.Todo{}, false, errors.New("this to-do already has a task contract. Use task_scope to change work_mode or completion_mode")
 			}
 		}
 		if take {
-			moved, blocked, err := s.transferTaskLocked(ctx, t, self, cmp.Or(supervisorOf(t), t.Origin))
+			moved, blocked, err := s.transferTaskLocked(ctx, t, self, cmp.Or(todobook.SupervisorOf(t), t.Origin))
 			if err != nil {
-				return Todo{}, false, err
+				return todobook.Todo{}, false, err
 			}
 			if blocked != "" {
-				return Todo{}, false, s.transferRefused(ctx, c, t, blocked)
+				return todobook.Todo{}, false, s.transferRefused(ctx, c, t, blocked)
 			}
 			t = moved
 		}
@@ -510,7 +508,7 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 		// Its criteria change only through the brief's log (task_brief_scope.go): the same rules as task_scope.
 		v, err := s.rescope(ctx, t, self, supervisor, "agent_supervise", doneWhen, expect)
 		if err != nil {
-			return Todo{}, false, err
+			return todobook.Todo{}, false, err
 		}
 		t.Supervision = &v
 		s.restage(ctx, t.ID, stages.Mark{}) // by its new criteria; a read-only start still holds
@@ -518,24 +516,24 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 	}
 	// Adoption does not start the Agent with a read-only constraint.
 	if opts.role == roleLeader && len(doneWhen) == 0 {
-		return Todo{}, false, errors.New("a writable task leader needs done_when with at least one checkable result")
+		return todobook.Todo{}, false, errors.New("a writable task leader needs done_when with at least one checkable result")
 	}
 	previous, continuing := s.closedTodoOfAgent(am.ID, c.SessionID)
 	// Only an explicit adoption/takeover continues the closed card's brief. A newly titled agent_send task is new work,
 	continuing = continuing && opts.update
 	if continuing {
 		if succ, ok := s.openSuccessor(previous.ID); ok {
-			return Todo{}, false, errContinued(previous.ID, succ)
+			return todobook.Todo{}, false, errContinued(previous.ID, succ)
 		}
 		if opts.contract != nil {
 			brief, _ := s.tbriefs.OfTodo(s, previous.ID)
 			if opts.contract.ChangesFrom(brief) != (briefs.TaskContract{}) {
-				return Todo{}, false, errors.New("a takeover keeps the previous task contract. Adopt the Agent first, then use task_scope to change work_mode or completion_mode")
+				return todobook.Todo{}, false, errors.New("a takeover keeps the previous task contract. Adopt the Agent first, then use task_scope to change work_mode or completion_mode")
 			}
 		}
 	} else if opts.contract != nil {
 		if err := taskapp.ValidateDeliveryMode(s.deliveryGate(ctx), "", opts.contract.CompletionMode); err != nil {
-			return Todo{}, false, err
+			return todobook.Todo{}, false, err
 		}
 	}
 	title, retitle := s.adoptedTitle(ctx, c, title, prompt)
@@ -547,31 +545,34 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 	}
 	todo, err := s.insertTodo(ctx, row)
 	if err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	if retitle {
 		s.nameTodoLater(ctx, todo.ID, title, cmp.Or(strings.TrimSpace(prompt), title))
 	}
-	var v Supervision
-	var rollback *continuationRollback
+	var v todobook.Supervision
+	var rollback *todobook.ContinuationRollback
 	if continuing {
 		// A takeover inherits the brief and changes its scope before any ledger or Agent link is committed. A rejected
 		v, rollback, err = s.continueBriefFor(ctx, self, supervisor, previous, todo, notes, doneWhen, expect)
 		if err != nil {
 			s.dropContinuation(ctx, todo.ID, rollback, err)
-			return Todo{}, false, fmt.Errorf("continue the previous task: %w", err)
+			return todobook.Todo{}, false, fmt.Errorf("continue the previous task: %w", err)
 		}
 	} else {
-		v, _, err = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-			v.Supervisor, v.DoneWhen, v.ExpectMinutes = supervisor, doneWhen, expect
-			if s.supervisionRoleOf(ctx, supervisor).IsLeader() || s.liveSideSupervisor(ctx, supervisor) {
-				v.SupervisorSource = "plan"
-			}
-			return true
-		})
+		source := ""
+		if s.supervisionRoleOf(ctx, supervisor).IsLeader() || s.liveSideSupervisor(ctx, supervisor) {
+			source = "plan"
+		}
+		out, _, err := s.book().AdoptAgentFor(ctx, todo.ID, supervisor, source, doneWhen, expect, s.supervisionDB(), s.todoDB() != nil)
+		if err == nil {
+			s.ledgerCommitEffects(ctx, todo.ID, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
+		v = out.Ledger()
 		if err != nil {
 			s.dropAdoption(ctx, todo.ID, err)
-			return Todo{}, false, fmt.Errorf("supervise it: %w", err)
+			return todobook.Todo{}, false, fmt.Errorf("supervise it: %w", err)
 		}
 		origin := s.callerOrigin(ctx, self)
 		if opts.contract != nil {
@@ -579,7 +580,7 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 		}
 		if err := s.briefFor(ctx, origin, todo, doneWhen, expect); err != nil && opts.contract != nil {
 			s.dropAdoption(ctx, todo.ID, err)
-			return Todo{}, false, fmt.Errorf("keep the task contract: %w", err)
+			return todobook.Todo{}, false, fmt.Errorf("keep the task contract: %w", err)
 		}
 	}
 	s.restage(ctx, todo.ID, stages.Mark{})
@@ -591,21 +592,10 @@ func (s *Service) adoptAgentFor(ctx context.Context, self, supervisor string, am
 		} else {
 			s.dropAdoption(ctx, todo.ID, err)
 		}
-		return Todo{}, false, fmt.Errorf("link the agent: %w", err)
+		return todobook.Todo{}, false, fmt.Errorf("link the agent: %w", err)
 	}
 	s.logf("adopt %s on %s → task %s", short(c.SessionID), am.ID, todo.ID)
 	return todo, true, nil
-}
-
-// othersTask refuses an open todo t of agent c that is not conversation self's to supervise: the user's own todo, or
-func othersTask(c proto.Session, t Todo, self string) error {
-	switch {
-	case t.Origin == "":
-		return fmt.Errorf("%s is on the user's own todo %q (%s): it stays theirs", agentLabel(c), t.Title, t.ID)
-	case t.Origin != self && (t.Supervision == nil || t.Supervision.Supervisor != self):
-		return fmt.Errorf("%s works for task %q (%s) of another conversation: it stays that conversation's", agentLabel(c), t.Title, t.ID)
-	}
-	return nil
 }
 
 // leadTakeAllowed is the boundary within which conversation self, a direction's lead, takes agent c of machine am
@@ -619,11 +609,11 @@ func (s *Service) leadTakeAllowed(ctx context.Context, self string, am Device, c
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
+	if t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID}); ok {
 		if t.Origin == "" {
-			return othersTask(c, t, self)
+			return todobook.OthersTask(c, t, self)
 		}
-		if sup := cmp.Or(supervisorOf(t), t.Origin); sup != self && t.Origin != self && !s.governsSpaceTask(ctx, self, t) {
+		if sup := cmp.Or(todobook.SupervisorOf(t), t.Origin); sup != self && t.Origin != self && !s.governsSpaceTask(ctx, self, t) {
 			return fmt.Errorf("%s works for task %q (%s), supervised by %s: it stays theirs until that task is closed or "+"its supervisor hands it over", agentLabel(c), t.Title, t.ID, s.conversationWords(ctx, sup))
 		}
 		return nil
@@ -666,7 +656,7 @@ func givenTask(raw json.RawMessage) *sendTask {
 }
 
 type handedTask struct {
-	todo          Todo
+	todo          todobook.Todo
 	made          bool
 	self          string
 	supervisor    string
@@ -683,7 +673,7 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID})
+	t, ok := s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 	if err := taskapp.CheckSendTaskPreconditions(agentLabel(c), c, stoppedAgent(c), ok, task.CreateOnly, true); err != nil {
 		return err
 	}
@@ -700,7 +690,7 @@ func (s *Service) sendTaskAllowed(ctx context.Context, self string, am Device, c
 	if !ok {
 		return nil
 	}
-	if err := othersTask(c, t, self); err != nil && !s.governsSpaceTask(ctx, self, t) {
+	if err := todobook.OthersTask(c, t, self); err != nil && !s.governsSpaceTask(ctx, self, t) {
 		return fmt.Errorf("%w; nothing was sent (send it without task to only send it)", err)
 	}
 	if err := taskapp.CheckSendTaskOpenPartOf(agentLabel(c), task.PartOf, t.PartOf, true); err != nil {
@@ -719,9 +709,9 @@ func exitText(text string) bool {
 }
 
 // supervisedElsewhere is the task agent c works for when a conversation other than self supervises it: a reply to it
-func (s *Service) supervisedElsewhere(ctx context.Context, self string, am Device, c proto.Session) (Todo, bool, error) {
+func (s *Service) supervisedElsewhere(ctx context.Context, self string, am Device, c proto.Session) (todobook.Todo, bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	t, ok := s.taskOf(ctx, am.ID, c.SessionID)
 	return t, ok && t.Supervision != nil && t.Supervision.Supervisor != self && !s.backgroundSupervises(ctx, self, t), nil
@@ -740,14 +730,14 @@ func (s *Service) exitAllowed(ctx context.Context, self string, am Device, c pro
 }
 
 // exitRefused is exitAllowed's answer once c is known to work for t, a task another conversation supervises: the
-func exitRefused(c proto.Session, t Todo, text string, attachments int) error {
+func exitRefused(c proto.Session, t todobook.Todo, text string, attachments int) error {
 	if !exitText(text) || attachments > 0 {
 		return nil
 	}
 	return fmt.Errorf("%s works for task %q (%s) of another conversation: %s asks to close the agent that task runs on, which is "+"not this conversation's to do; nothing was sent or stopped. The user can close it in the app, or with agent_archive "+"and close once it is idle and they confirm on the phone", agentLabel(c), t.Title, t.ID, strings.TrimSpace(text))
 }
 
-func otherWork(c proto.Session, t Todo, task sendTask) error {
+func otherWork(c proto.Session, t todobook.Todo, task sendTask) error {
 	return taskapp.OtherWorkRefusal(agentLabel(c), t.ID, t.Title, clip(oneLine(task.Title), 40), clip(oneLine(t.Title), 40))
 }
 
@@ -797,7 +787,7 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 	refused := ""
 	if h.made {
 		s.taskCard(ctx, h.self, h.todo.ID, h.wake)
-		if sup := supervisorOf(h.todo); sup != "" && sup != h.self {
+		if sup := todobook.SupervisorOf(h.todo); sup != "" && sup != h.self {
 			s.taskCard(ctx, sup, h.todo.ID, h.wake)
 		}
 	} else {
@@ -818,7 +808,7 @@ func (h *handedTask) sent(ctx context.Context, s *Service, text string) string {
 	if !h.made {
 		return fmt.Sprintf(" It already works for your task %s (%q): no new task was made, done_when %s.", h.todo.ID, h.todo.Title, criteriaWords(nil, h.todo.Supervision)) + refused + h.otherWorkNote
 	}
-	sup := cmp.Or(supervisorOf(h.todo), h.supervisor)
+	sup := cmp.Or(todobook.SupervisorOf(h.todo), h.supervisor)
 	return fmt.Sprintf(" It is now your task %s (%q, its card is in the conversation): %s. done_when %s.", h.todo.ID, h.todo.Title, s.followUpWords(ctx, h.self, sup, h.todo.ID), criteriaWords(nil, h.todo.Supervision))
 }
 
@@ -862,44 +852,39 @@ const (
 type taskCardBody = assistantwire.TaskCardBody
 
 // dropContinuation closes an aborted takeover and removes only its own brief link and scope event. Every current or
-func (s *Service) dropContinuation(ctx context.Context, id string, rollback *continuationRollback, why error) {
+func (s *Service) dropContinuation(ctx context.Context, id string, rollback *todobook.ContinuationRollback, why error) {
 	ctx = context.WithoutCancel(ctx) // the caller may have left exactly when its Agent link failed; cleanup still has to commit
 	if rollback == nil {
 		s.dropAdoption(ctx, id, why)
 		return
 	}
-	if err := s.tbriefs.Unlink(ctx, s, id, rollback.eventID); err != nil {
+	if err := s.tbriefs.Unlink(ctx, s, id, rollback.EventID()); err != nil {
 		why = errors.Join(why, fmt.Errorf("take back the continuation: %w", err))
 	}
 	// A member added after the before snapshot is included too. A member without a ledger still gets none: its later
 	targets := map[string]bool{}
-	for todoID := range rollback.before {
+	for _, todoID := range rollback.BeforeIDs() {
 		targets[todoID] = true
 	}
-	for _, todoID := range s.tbriefs.Todos(rollback.brief) {
+	for _, todoID := range s.tbriefs.Todos(rollback.Brief()) {
 		targets[todoID] = true
 	}
 	for todoID := range targets {
 		for {
-			brief, revision, ok := s.tbriefs.Snapshot(s, rollback.brief)
+			brief, revision, ok := s.tbriefs.Snapshot(s, rollback.Brief())
 			if !ok {
 				break
 			}
-			_, _, err := s.updateSupervisionGuarded(ctx, todoID, func(t Todo) bool {
-				return t.DoneAt == nil && t.Supervision != nil
-			}, func(v *Supervision) bool {
-				desired := rollback.restoredLedger(todoID, v, brief, s.supervise.roundEpochs[todoID])
-				if reflect.DeepEqual(v, desired) {
-					return false
-				}
-				*v = *desired
-				return true
-			})
+			out, _, err := s.book().RevertContinuation(ctx, todoID, rollback, brief, s.supervisionDB(), s.todoDB() != nil)
+			if err == nil {
+				s.ledgerCommitEffects(ctx, todoID, out)
+				s.notifyLedgerProgress(out.Progress())
+			}
 			if err != nil {
 				why = errors.Join(why, fmt.Errorf("restore task %s after the continuation: %w", todoID, err))
 				break
 			}
-			_, currentRevision, ok := s.tbriefs.Snapshot(s, rollback.brief)
+			_, currentRevision, ok := s.tbriefs.Snapshot(s, rollback.Brief())
 			if !ok || currentRevision == revision {
 				break
 			}
@@ -918,21 +903,17 @@ func (s *Service) dropAdoption(ctx context.Context, id string, why error) {
 
 // The single-Agent handoff stops every active predecessor of a to-do. A batch selection authorizes moving only
 // the Agent named by that row, so a missing, closed or newly shared binding requires a fresh choice.
-func machineHandoffOwnsAgent(todo Todo, machine, session string) bool {
+func machineHandoffOwnsAgent(todo todobook.Todo, machine, session string) bool {
 	return dc.OwnsAgent(todo.DoneAt != nil, settledTodoView(todo).Agents(), machine, session)
 }
 
 // closedTodoOfAgent is the latest assistant task this agent carried before its new card. It supplies the source of a
-func (s *Service) closedTodoOfAgent(mid, sid string) (Todo, bool) {
-	defer s.todos.window.Pin()()
-	if s.todos.window.EnsureSession(s.runCtx(), mid, sid) != nil {
-		return Todo{}, false
-	}
-	return s.todos.lastClosedTask([2]string{mid, sid})
+func (s *Service) closedTodoOfAgent(mid, sid string) (todobook.Todo, bool) {
+	return s.book().ClosedAgentTask(mid, sid)
 }
 
 // criteriaWords is done_when as the tool's answer says it: the new list, else the ledger's, else that there is none.
-func criteriaWords(list []string, v *Supervision) string {
+func criteriaWords(list []string, v *todobook.Supervision) string {
 	if len(list) == 0 && v != nil {
 		list = v.DoneWhen
 	}
@@ -1165,7 +1146,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", err
 	}
-	var findings []investigationFinding
+	var findings []todobook.InvestigationFinding
 	if a.Findings != nil {
 		if err := supervisequeue.AdmitInvestigationOptIn(a, readonly, t.Supervision != nil && t.Supervision.Investigation != nil); err != nil {
 			return "", reject(err)
@@ -1223,28 +1204,12 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	// Apply the bounded quiet declaration after validation/rate-limit. An expired or
 	// unparseable value is ignored (Apply=false), never rejecting the replayed report.
 	if a.QuietUntil != nil && t.Supervision != nil {
-		if _, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-			cur := stallpolicy.QuietFromPointers(v.QuietUntil, v.QuietSince)
-			r := stallpolicy.ApplyReport(stallpolicy.NewReportInput(true, *a.QuietUntil, quietNow, cur))
-			if !r.Apply() {
-				return false
-			}
-			if r.Clear() {
-				// Empty declaration ends the window but keeps QuietSince; only a new round clears it.
-				if v.QuietUntil == nil {
-					return false
-				}
-				v.QuietUntil = nil
-				return true
-			}
-			st := r.State()
-			if v.QuietUntil != nil && v.QuietUntil.Equal(st.Until()) && v.QuietSince != nil && v.QuietSince.Equal(st.Since()) {
-				return false
-			}
-			u, sc := st.Until(), st.Since()
-			v.QuietUntil, v.QuietSince = &u, &sc
-			return true
-		}); err != nil {
+		out, changed, err := s.book().ApplyReportQuiet(ctx, t.ID, *a.QuietUntil, quietNow, s.supervisionDB(), s.todoDB() != nil)
+		if err == nil && changed {
+			s.ledgerCommitEffects(ctx, t.ID, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
+		if err != nil {
 			return "", err
 		}
 	}
@@ -1387,7 +1352,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 }
 
 // reportLater keeps a question the agent said can wait without waking its supervisor. An active reporting conversation
-func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, text string, evidence []string, byMode bool, now time.Time) (answer string, queued bool) {
+func (s *Service) reportLater(ctx context.Context, t todobook.Todo, machine, session, text string, evidence []string, byMode bool, now time.Time) (answer string, queued bool) {
 	// notKept is the prefix when the question could not be kept: it goes as an urgent one after all.
 	notKept := func(why string) string {
 		if byMode {
@@ -1432,20 +1397,20 @@ func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, tex
 }
 
 // A spawned worker's completion counts as progress while another primary is active.
-func (s *Service) isSpawnedSubagentWithActivePrimary(t Todo, machine, session string) bool {
+func (s *Service) isSpawnedSubagentWithActivePrimary(t todobook.Todo, machine, session string) bool {
 	machine = s.canonical(machine)
-	return spawnedCaller(t, machine, session) && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+	return todobook.SpawnedCaller(t, machine, session) && slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
 		return a.Active() && a.Source != sourceSpawned && (a.SessionID != session || a.MachineID != machine)
 	})
 }
 
 // reportNow sends a report to the supervisor of task t as a signal, and shows it in its conversation.
-func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
+func (s *Service) reportNow(ctx context.Context, t todobook.Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
 	return s.reportNowSignal(ctx, t, machine, session, kind, text, text, evidence, step, steps, now, immediate)
 }
 
-func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session, kind, text, signalText string, evidence []string, step, steps int, now time.Time, immediate bool, associationPR ...string) (string, error) {
-	current, _ := s.todoNow(t.ID)
+func (s *Service) reportNowSignal(ctx context.Context, t todobook.Todo, machine, session, kind, text, signalText string, evidence []string, step, steps int, now time.Time, immediate bool, associationPR ...string) (string, error) {
+	current, _ := s.book().Now(t.ID)
 	subagentDone := kind == supervisequeue.UpReportDone && s.isSpawnedSubagentWithActivePrimary(t, machine, session)
 	effectiveKind := kind
 	if subagentDone {
@@ -1454,19 +1419,12 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	done := effectiveKind == supervisequeue.UpReportDone && (current.Phase != assistantwire.TaskPhaseWaiting || current.WaitState == nil)
 	// A goal continuation can retain the previous wait at turn start. Retire it before waking the supervisor.
 	if done && current.Supervision != nil && current.Supervision.Waits != nil {
-		if _, _, err := s.updateSupervisionGuardedAt(ctx, t.ID, taskapp.MaxTime(now, current.Supervision.UpdatedAt), func(cur Todo) bool {
-			return cur.Phase != assistantwire.TaskPhaseWaiting && !todobook.TaskRepositoryAgentLinkedAt(cur, machine, session).IsZero() &&
-				!spawnedCaller(cur, machine, session) && !s.accept.DecisionPending(cur.ID, taskFacts(cur)) &&
-				!taskapp.PendingOwnerQuestion(cur.ID, s.pendingQuestions())
-		}, func(v *Supervision) bool {
-			w, work := v.Waits, v.OwnerSessionWork(machine, session)
-			if w == nil || work == nil || v.UpdatedAt.After(current.Supervision.UpdatedAt) ||
-				!taskapp.DoneSupersedesOwnerWait(v.State, w.InteractionID, w.At, work.AssignedAt, v.FollowedUpAt, now) {
-				return false
-			}
-			v.Waits = nil
-			return true
-		}); err != nil {
+		out, changed, err := s.book().RecordReportSignal(ctx, t.ID, machine, session, current, now, reportSignalHost{s}, s.supervisionDB(), s.todoDB() != nil)
+		if err == nil && changed {
+			s.ledgerCommitEffects(ctx, t.ID, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
+		if err != nil {
 			return "", err
 		}
 	}
@@ -1505,7 +1463,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	}
 	// Publish the worker and report time before the wake can reach a supervisor
 	// that immediately checks whether this turn is settled enough to park.
-	progress := TaskProgress{Evidence: append([]string(nil), evidence...), Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(), Machine: s.canonical(machine), Session: session}
+	progress := todobook.TaskProgress{Evidence: append([]string(nil), evidence...), Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(), Machine: s.canonical(machine), Session: session}
 	if text != progress.Text {
 		progress.Detail = text
 	}
@@ -1574,7 +1532,7 @@ func (s *Service) reportsMidTurn(ctx context.Context, machine, session string) b
 }
 
 // deliverReportingReport sends g to an active reporting conversation through the same notice path as its quiet tasks:
-func (s *Service) deliverReportingReport(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
+func (s *Service) deliverReportingReport(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) bool {
 	machine, reporting := s.reporterOf(ctx, t.Origin)
 	if !reporting || t.Supervision == nil || t.Supervision.Supervisor != t.Origin {
 		return false
@@ -1630,3 +1588,13 @@ func (s *Service) deliverReportingReport(ctx context.Context, t Todo, g supervis
 }
 
 func stoppedAgent(c proto.Session) bool { return outboundonce.StoppedAgent(c) }
+
+type reportSignalHost struct{ s *Service }
+
+func (h reportSignalHost) ReportDecisionPending(id string, t todobook.Todo) bool {
+	return h.s.accept.DecisionPending(id, taskFacts(t))
+}
+
+func (h reportSignalHost) ReportOwnerQuestionPending(id string) bool {
+	return taskapp.PendingOwnerQuestion(id, h.s.pendingQuestions())
+}

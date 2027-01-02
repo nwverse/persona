@@ -79,10 +79,18 @@ object ForwardMessage {
     }
 
     /** The block a message's text holds, read back (the new-agent form's card); null when it holds no forward. */
-    fun read(text: String): ChatLinkContext? = ChatLinkContext.parse(text).first.firstOrNull { it.isForward }
+    fun read(text: String): ChatLinkContext? {
+        val parsed = ChatLinkContext.parse(text)
+        if (persona.core.data.ProjectionAdapters.enabled) observeForwardRead(text, parsed)
+        return parsed.first.firstOrNull { it.isForward }
+    }
 
     /** All forwarded messages in wire order. */
-    fun readAll(text: String): List<ChatLinkContext> = ChatLinkContext.parse(text).first.filter(ChatLinkContext::isForward)
+    fun readAll(text: String): List<ChatLinkContext> {
+        val parsed = ChatLinkContext.parse(text)
+        if (persona.core.data.ProjectionAdapters.enabled) observeForwardRead(text, parsed)
+        return parsed.first.filter(ChatLinkContext::isForward)
+    }
 
     fun split(text: String): Pair<ChatLinkContext?, String> {
         val (all, note) = splitAll(text)

@@ -10,13 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"sync/atomic"
+
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
-	"sync/atomic"
 )
 
 type memEntry struct {

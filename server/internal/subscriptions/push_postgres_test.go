@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/subscriptions/substore"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
@@ -175,9 +176,10 @@ func TestPushSourceCreationAcrossServicesPostgres(t *testing.T) {
 	t.Cleanup(barrier.gate.release)
 	delivered := &pushDeliveryCounter{}
 	actor := Actor{ID: "device:push-create-race", Name: "Test Phone"}
+	firstSub, secondSub := substore.NewFromDB(first), substore.NewFromDB(second)
 	services := []*Service{
-		newPushRaceService(&pushRaceStore{Store: NewDBStore(first), listBarrier: barrier}, clock, delivered),
-		newPushRaceService(&pushRaceStore{Store: NewDBStore(second), listBarrier: barrier}, clock, delivered),
+		newPushRaceService(&pushRaceStore{Store: NewDBStore(firstSub), listBarrier: barrier}, clock, delivered),
+		newPushRaceService(&pushRaceStore{Store: NewDBStore(secondSub), listBarrier: barrier}, clock, delivered),
 	}
 	outcomes := make(chan pushOutcome, 2)
 	for _, svc := range services {
@@ -192,7 +194,7 @@ func TestPushSourceCreationAcrossServicesPostgres(t *testing.T) {
 	if one.Subscription.ID != two.Subscription.ID {
 		t.Fatalf("services made different push sources: %s and %s", one.Subscription.ID, two.Subscription.ID)
 	}
-	rows, err := first.Subscriptions(ctx)
+	rows, err := firstSub.Subscriptions(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +213,8 @@ func TestPushFreshnessAcrossServicesPostgres(t *testing.T) {
 	ctx, first, second := openPushRacePostgres(t)
 	clock := &fakeClock{t: time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)}
 	actor := Actor{ID: "device:push-commit-race", Name: "Test Phone"}
-	setup := newPushRaceService(NewDBStore(first), clock, &pushDeliveryCounter{})
+	firstSub, secondSub := substore.NewFromDB(first), substore.NewFromDB(second)
+	setup := newPushRaceService(NewDBStore(firstSub), clock, &pushDeliveryCounter{})
 	created, err := setup.Push(ctx, actor, PushRequest{})
 	if err != nil {
 		t.Fatal(err)
@@ -226,8 +229,8 @@ func TestPushFreshnessAcrossServicesPostgres(t *testing.T) {
 	t.Cleanup(reads.gate.release)
 	t.Cleanup(secondCommit.release)
 	delivered := &pushDeliveryCounter{}
-	firstService := newPushRaceService(&pushRaceStore{Store: NewDBStore(first), seenBarrier: reads}, clock, delivered)
-	secondService := newPushRaceService(&pushRaceStore{Store: NewDBStore(second), seenBarrier: reads, commitGate: secondCommit}, clock, delivered)
+	firstService := newPushRaceService(&pushRaceStore{Store: NewDBStore(firstSub), seenBarrier: reads}, clock, delivered)
+	secondService := newPushRaceService(&pushRaceStore{Store: NewDBStore(secondSub), seenBarrier: reads, commitGate: secondCommit}, clock, delivered)
 	item := PushItem{Key: "shared", Title: "One notification", Body: "Deliver this once", App: "Example"}
 	firstOutcome := make(chan pushOutcome, 1)
 	secondOutcome := make(chan pushOutcome, 1)
@@ -248,7 +251,7 @@ func TestPushFreshnessAcrossServicesPostgres(t *testing.T) {
 	if one.New != 1 || one.Count != 1 {
 		t.Fatalf("first push = new %d count %d, want 1 and 1", one.New, one.Count)
 	}
-	items, err := first.SubscriptionItems(ctx, sub.ID, db.SubscriptionItemsQuery{})
+	items, err := firstSub.SubscriptionItems(ctx, sub.ID, substore.SubscriptionItemsQuery{})
 	if err != nil || len(items) != 1 {
 		t.Fatalf("after first push: %d items, %v", len(items), err)
 	}
@@ -265,7 +268,7 @@ func TestPushFreshnessAcrossServicesPostgres(t *testing.T) {
 	if two.New != 0 || two.Count != 1 {
 		t.Fatalf("competing push = new %d count %d, want 0 and 1", two.New, two.Count)
 	}
-	items, err = first.SubscriptionItems(ctx, sub.ID, db.SubscriptionItemsQuery{})
+	items, err = firstSub.SubscriptionItems(ctx, sub.ID, substore.SubscriptionItemsQuery{})
 	if err != nil || len(items) != 1 || items[0].UID != "push:shared" {
 		t.Fatalf("after competing push: %+v, %v", items, err)
 	}

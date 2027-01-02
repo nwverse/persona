@@ -96,11 +96,10 @@ func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 
 // scopedAgentBrowserMCP answers the read-only agent browser MCP surface for a verified ticket.
 func (n *Node) scopedAgentBrowserMCP(ctx context.Context, req sockRequest) any {
-	gate := agentbrowsermcp.GateFor(n.dir)
 	in := agentbrowsermcp.NewIncoming(req.Kind, req.SessionID, req.Guest, req.AgentBrowserToken, req.Name, req.Args)
-	return gate.Serve(ctx, in, agentbrowsermcp.NewHost(nil, n.runtimes,
+	return agentbrowsermcp.ServeNode(ctx, agentbrowsermcp.GateFor(n.dir), n.runtimes,
 		func(sessionID string) bool { guest, _, _, _, _ := n.guests(nil).Resolve(sessionID, ""); return guest },
-		n.awaitStateLoaded, n.peer, nil))
+		n.awaitStateLoaded, n.peer, in)
 }
 
 func (n *Node) allowRuntimeToken(h *runtimeowner.Conn, id string) error {

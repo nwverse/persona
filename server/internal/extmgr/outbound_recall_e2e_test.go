@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	cserve "github.com/nwverse/persona/server/internal/connector/serve"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 )
@@ -43,10 +43,10 @@ func (p *recallableOutboundPlugin) Recall(_ context.Context, m connector.SentMes
 type memoryRecallSettlementStore struct {
 	Store
 	mu   sync.Mutex
-	rows map[int64]db.SentAsUser
+	rows map[int64]connectorwire.SentAsUser
 }
 
-func (s *memoryRecallSettlementStore) SentAsUserByID(_ context.Context, id int64) (db.SentAsUser, bool, error) {
+func (s *memoryRecallSettlementStore) SentAsUserByID(_ context.Context, id int64) (connectorwire.SentAsUser, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, ok := s.rows[id]
@@ -90,7 +90,7 @@ func TestExtmgrOutboundPluginSendAndRecallEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := &memoryRecallSettlementStore{rows: map[int64]db.SentAsUser{}}
+	store := &memoryRecallSettlementStore{rows: map[int64]connectorwire.SentAsUser{}}
 	m := newTestManager(t)
 	m.connectors = reg
 	m.store = store
@@ -121,7 +121,7 @@ func TestExtmgrOutboundPluginSendAndRecallEndToEnd(t *testing.T) {
 		}
 	}
 	targetJSON, _ := json.Marshal(mergedTarget)
-	store.rows[1] = db.SentAsUser{
+	store.rows[1] = connectorwire.SentAsUser{
 		ID:         1,
 		At:         time.Now().UTC(),
 		Connector:  "plugrecall",
@@ -133,7 +133,7 @@ func TestExtmgrOutboundPluginSendAndRecallEndToEnd(t *testing.T) {
 	}
 
 	// 3. Recall through extmgr.RecallSent.
-	row, err := m.RecallSent(context.Background(), 1, func(context.Context, db.SentAsUser) error { return nil })
+	row, err := m.RecallSent(context.Background(), 1, func(context.Context, connectorwire.SentAsUser) error { return nil })
 	if err != nil {
 		t.Fatalf("RecallSent failed: %v", err)
 	}
@@ -292,7 +292,7 @@ func TestExtmgrOutboundProcServeRecallNotBeforeEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := &memoryRecallSettlementStore{rows: map[int64]db.SentAsUser{}}
+	store := &memoryRecallSettlementStore{rows: map[int64]connectorwire.SentAsUser{}}
 	m := newTestManager(t)
 	m.connectors = reg
 	m.store = store
@@ -342,7 +342,7 @@ func TestExtmgrOutboundProcServeRecallNotBeforeEndToEnd(t *testing.T) {
 		}
 	}
 	targetJSON, _ := json.Marshal(mergedTarget)
-	store.rows[10] = db.SentAsUser{
+	store.rows[10] = connectorwire.SentAsUser{
 		ID:         10,
 		At:         sentAt,
 		Connector:  "plugproc",
@@ -353,7 +353,7 @@ func TestExtmgrOutboundProcServeRecallNotBeforeEndToEnd(t *testing.T) {
 		LetThrough: json.RawMessage(`{"kind":"card","selected_sender":"plugproc:user","outcome":"sent"}`),
 	}
 	// Row sent BEFORE RecallNotBefore must be rejected without calling plugin Recall.
-	store.rows[11] = db.SentAsUser{
+	store.rows[11] = connectorwire.SentAsUser{
 		ID:         11,
 		At:         installedAt.Add(-time.Minute),
 		Connector:  "plugproc",
@@ -367,14 +367,14 @@ func TestExtmgrOutboundProcServeRecallNotBeforeEndToEnd(t *testing.T) {
 	sentLedgerNow = func() time.Time { return sentAt.Add(10 * time.Second) }
 	t.Cleanup(func() { sentLedgerNow = time.Now })
 
-	if _, err := m.RecallSent(ctx, 11, func(context.Context, db.SentAsUser) error {
+	if _, err := m.RecallSent(ctx, 11, func(context.Context, connectorwire.SentAsUser) error {
 		t.Fatal("user must not be asked to confirm a pre-install recall")
 		return nil
 	}); codeOf(err) != RecallNotRecallable {
 		t.Fatalf("pre-RecallNotBefore RecallSent err = %v, want RecallNotRecallable", err)
 	}
 
-	row, err := m.RecallSent(ctx, 10, func(context.Context, db.SentAsUser) error { return nil })
+	row, err := m.RecallSent(ctx, 10, func(context.Context, connectorwire.SentAsUser) error { return nil })
 	if err != nil || row.RecalledAt == nil {
 		t.Fatalf("proc RecallSent = %+v, err=%v", row, err)
 	}

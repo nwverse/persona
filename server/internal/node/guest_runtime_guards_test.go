@@ -800,7 +800,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 
 	// P0-1: guardAgentDirectory blocks .persona/guest and .persona/guest-meeting/<uuid> (and nested subdirs).
 	for _, d := range []string{guestDir, filepath.Join(guestDir, "sub"), roomDir, filepath.Join(roomDir, "sub")} {
-		if err := n.guardAgentDirectory(context.Background(), d); err == nil {
+		if err := n.agentDirectory().GuardAgentDirectory(context.Background(), d); err == nil {
 			t.Fatalf("guardAgentDirectory(%q) = nil, want refusal", d)
 		}
 	}
@@ -893,7 +893,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	if _, err := rh.a2aMCPToken(h, mustHistoryJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
 		t.Fatal("a2aMCPToken minted A2A token for guest session")
 	}
-	if _, ok := n.sessionAllowsMemoryTools(corruptGuestID); ok {
+	if _, ok := nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, corruptGuestID); ok {
 		t.Fatal("sessionAllowsMemoryTools returned true for corrupted guest")
 	}
 	if got := n.memoryOwner().ConversationDir(corruptGuestID, ownerDir); got != "" {
@@ -1091,10 +1091,10 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 		if !n.guestPaths(nil).Room(roomUpper) {
 			t.Errorf("roomCwd(%q) = false, want true", roomUpper)
 		}
-		if err := n.guardAgentDirectory(context.Background(), guestUpper); err == nil {
+		if err := n.agentDirectory().GuardAgentDirectory(context.Background(), guestUpper); err == nil {
 			t.Errorf("guardAgentDirectory(%q) = nil, want refusal", guestUpper)
 		}
-		if err := n.guardAgentDirectory(context.Background(), roomUpper); err == nil {
+		if err := n.agentDirectory().GuardAgentDirectory(context.Background(), roomUpper); err == nil {
 			t.Errorf("guardAgentDirectory(%q) = nil, want refusal", roomUpper)
 		}
 		upperTranscript := filepath.Join(home, ".claude", "projects", sessionassistant.ClaudeProjectName(roomUpper), "11111111-1111-1111-1111-111111111111.jsonl")

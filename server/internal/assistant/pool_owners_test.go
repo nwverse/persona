@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,16 +52,8 @@ func sharedLauncherPools(t *testing.T) (*Service, *fleetNode) {
 // runOnM1 links a working session on m1's "claude" launcher to an open to-do, as an agent a start linked would be,
 // and lists it on the node and in the fleet snapshot admission reads.
 func runOnM1(s *Service, node *fleetNode, todoID, session string) {
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	s.todos.todos[todoID] = &Todo{ID: todoID, Agents: []TodoAgent{{MachineID: "m1", SessionID: session}}}
-	if s.todos.activeBySession == nil {
-		s.todos.activeBySession = map[[2]string]string{}
-	}
-	s.todos.activeBySession[[2]string{"m1", session}] = todoID
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: todoID, Agents: []todobook.TodoAgent{{MachineID: "m1", SessionID: session}}})
+	bookSetActiveSession(s, "m1", session, todoID)
 	addWorkingSession(s, node, session)
 }
 
@@ -181,14 +174,11 @@ func TestPoolOwnersRebuildFromThePlanAfterARestart(t *testing.T) {
 	if err := s.savePlan(ctx, plan); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	for _, id := range []string{"todo-planned", "todo-plain", "todo-noted"} {
-		s.todos.todos[id] = &Todo{ID: id, PlanID: "plan-1"}
-	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{
+		"todo-planned": {ID: "todo-planned", PlanID: "plan-1"},
+		"todo-plain":   {ID: "todo-plain", PlanID: "plan-1"},
+		"todo-noted":   {ID: "todo-noted", PlanID: "plan-1"},
+	})
 	s.notePoolTodo(ctx, "todo-noted", "deploy")
 
 	s.refreshPoolOwners(ctx)
@@ -199,9 +189,7 @@ func TestPoolOwnersRebuildFromThePlanAfterARestart(t *testing.T) {
 	}
 
 	now := time.Now()
-	s.todos.mu.Lock()
-	s.todos.todos["todo-planned"].DoneAt = &now
-	s.todos.mu.Unlock()
+	bookEditRow(s, "todo-planned", func(t *todobook.Todo) { t.DoneAt = &now })
 	s.refreshPoolOwners(ctx)
 	if got := s.todoPool("todo-planned"); got != "" {
 		t.Fatalf("a finished to-do kept its owner %q", got)

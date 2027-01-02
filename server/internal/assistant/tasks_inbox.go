@@ -17,7 +17,7 @@ func (s *Service) planInboxSource(ctx context.Context, machine, conversation str
 	if t.InboxItem == "" {
 		return nil
 	}
-	if todo, ok := s.todoNow(t.ReuseTodo); ok && todo.InboxItem != "" && todo.InboxItem != t.InboxItem {
+	if todo, ok := s.book().Now(t.ReuseTodo); ok && todo.InboxItem != "" && todo.InboxItem != t.InboxItem {
 		return fmt.Errorf("todo %s already belongs to another Inbox item", todo.ID)
 	}
 	if err := s.inboxReady(ctx); err != nil {
@@ -32,7 +32,7 @@ func (s *Service) checkPlannedInbox(ctx context.Context, conversation string, t 
 	if t.InboxItem == "" {
 		return nil
 	}
-	if todo, ok := s.todoNow(t.ReuseTodo); ok && todo.InboxItem != "" && todo.InboxItem != t.InboxItem {
+	if todo, ok := s.book().Now(t.ReuseTodo); ok && todo.InboxItem != "" && todo.InboxItem != t.InboxItem {
 		return fmt.Errorf("todo %s already belongs to another Inbox item", todo.ID)
 	}
 	if err := s.inboxReady(ctx); err != nil {

@@ -156,12 +156,7 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		doneAt := now
-		s.todos.todos[td.ID].DoneAt = &doneAt
-		s.todos.todos[td.ID].SeenAt = nil
-		s.todos.todos[td.ID].AutoSeenUndone = false
-		s.todos.mu.Unlock()
+		bookEditRow(s, td.ID, func(t *todobook.Todo) { t.DoneAt = &now; t.SeenAt = nil; t.AutoSeenUndone = false })
 		return td.ID
 	}
 
@@ -176,7 +171,7 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	}
 
 	autoSee := func(id string) {
-		completed, _ := s.todoNow(id)
+		completed, _ := s.book().Now(id)
 		s.autoSeeAcceptedTodo(ctx, completionOf(completed), acceptance.OutcomeDone, false)
 	}
 	parentID := makeDoneTodo("Parent goal", "", db.AudienceHuman)
@@ -187,10 +182,10 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	modeOffSub := makeDoneTodo("Mode off sub", parentID, db.AudienceAutonomous)
 	autoSee(modeOffTop)
 	autoSee(modeOffSub)
-	if cur, _ := s.todoNow(modeOffTop); cur.SeenAt != nil {
+	if cur, _ := s.book().Now(modeOffTop); cur.SeenAt != nil {
 		t.Fatalf("mode=off unexpectedly auto-saw top task")
 	}
-	if cur, _ := s.todoNow(modeOffSub); cur.SeenAt != nil {
+	if cur, _ := s.book().Now(modeOffSub); cur.SeenAt != nil {
 		t.Fatalf("mode=off unexpectedly auto-saw subtask")
 	}
 
@@ -202,13 +197,13 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	autoSee(subModeTop)
 	autoSee(subModeChild)
 	autoSee(subModeHumanChild)
-	if cur, _ := s.todoNow(subModeTop); cur.SeenAt != nil {
+	if cur, _ := s.book().Now(subModeTop); cur.SeenAt != nil {
 		t.Fatalf("mode=subtasks unexpectedly auto-saw top-level autonomous task")
 	}
-	if cur, _ := s.todoNow(subModeChild); cur.SeenAt == nil {
+	if cur, _ := s.book().Now(subModeChild); cur.SeenAt == nil {
 		t.Fatalf("mode=subtasks failed to auto-see autonomous subtask")
 	}
-	if cur, _ := s.todoNow(subModeHumanChild); cur.SeenAt != nil {
+	if cur, _ := s.book().Now(subModeHumanChild); cur.SeenAt != nil {
 		t.Fatalf("mode=subtasks unexpectedly auto-saw human subtask")
 	}
 
@@ -218,7 +213,7 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 		t.Fatalf("DELETE seen: code=%d body=%s", w.Code, w.Body.String())
 	}
 	autoSee(subModeChild)
-	if cur, _ := s.todoNow(subModeChild); cur.SeenAt != nil || !cur.AutoSeenUndone {
+	if cur, _ := s.book().Now(subModeChild); cur.SeenAt != nil || !cur.AutoSeenUndone {
 		t.Fatalf("mode=subtasks overrode AutoSeenUndone: seen_at=%v undone=%t", cur.SeenAt, cur.AutoSeenUndone)
 	}
 
@@ -230,13 +225,13 @@ func TestTodosV2AttentionPrefsAutoSeenModesAndUndo(t *testing.T) {
 	autoSee(allModeTop)
 	autoSee(allModeChild)
 	autoSee(subModeChild)
-	if cur, _ := s.todoNow(allModeTop); cur.SeenAt == nil {
+	if cur, _ := s.book().Now(allModeTop); cur.SeenAt == nil {
 		t.Fatalf("mode=all_autonomous failed to auto-see top-level autonomous task")
 	}
-	if cur, _ := s.todoNow(allModeChild); cur.SeenAt == nil {
+	if cur, _ := s.book().Now(allModeChild); cur.SeenAt == nil {
 		t.Fatalf("mode=all_autonomous failed to auto-see autonomous subtask")
 	}
-	if cur, _ := s.todoNow(subModeChild); cur.SeenAt != nil {
+	if cur, _ := s.book().Now(subModeChild); cur.SeenAt != nil {
 		t.Fatalf("mode=all_autonomous overrode AutoSeenUndone")
 	}
 }
@@ -249,14 +244,17 @@ func TestTodosV2AttentionPrefsPendingReviewSLA(t *testing.T) {
 		t.Fatal(err)
 	}
 	pendingAt := time.Now().UTC().Add(-15 * time.Hour).Truncate(time.Second)
-	s.todos.mu.Lock()
-	s.todos.todos[td.ID].Supervision = &Supervision{
+	_, _, seedErr := seedSupervisionValue(context.Background(), s, td.ID, todobook.Supervision{
 		State:        todobook.ReviewPending,
 		Supervisor:   "conv_sup",
 		PendingSince: &pendingAt,
 		UpdatedAt:    pendingAt,
+	})
+	if seedErr != nil {
+
+		t.Fatal(seedErr)
+
 	}
-	s.todos.mu.Unlock()
 
 	setSLA := func(hours int) {
 		t.Helper()
@@ -374,9 +372,7 @@ func TestTodosV2AttentionPrefsFoldChildrenWithSavedOptOut(t *testing.T) {
 		if !ok {
 			t.Fatal("missing Child Fold Blocked")
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[childBlocked.ID].StartError = "launch error"
-		s.todos.mu.Unlock()
+		bookEditRow(s, childBlocked.ID, func(t *todobook.Todo) { t.StartError = "launch error" })
 
 		// Save non-default preferences with a saved Labs opt-out.
 		w, _ := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", s.managerIdentity(), "full", `{"todos_v2_fold_children":false,"todos_v2_pending_review_sla_hours":12,"todos_v2_can_wait_sla_hours":24,"todos_v2_auto_seen":"off"}`)

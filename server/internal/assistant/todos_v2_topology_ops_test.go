@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -160,18 +161,12 @@ func TestTodosV2TopologySplit(t *testing.T) {
 			t.Fatalf("unexpected split response: %+v", res)
 		}
 
-		c0, ok := s.todoNow(res.Children[0].ID.String())
-		if !ok {
-			t.Fatalf("child 0 missing")
-		}
+		c0 := mustNow(t, s, res.Children[0].ID.String())
 		if c0.PartOf != src.ID || c0.DirectionID != dirID || c0.Project != proj || c0.ItemType != itemType || c0.Priority != "high" {
 			t.Fatalf("child 0 metadata mismatch: %+v", c0)
 		}
 
-		c1, ok := s.todoNow(res.Children[1].ID.String())
-		if !ok {
-			t.Fatalf("child 1 missing")
-		}
+		c1 := mustNow(t, s, res.Children[1].ID.String())
 		if c1.PartOf != src.ID || !slices.Equal(c1.After, []string{c0.ID}) {
 			t.Fatalf("child 1 after mismatch: part_of=%q after=%v", c1.PartOf, c1.After)
 		}
@@ -206,7 +201,7 @@ func TestTodosV2TopologySplit(t *testing.T) {
 		}
 
 		// Each split child records its source.
-		srcAfter, _ := s.todoNow(src.ID)
+		srcAfter, _ := s.book().Now(src.ID)
 		if srcAfter.Notes != src.Notes || c0.SplitFrom != src.ID || c1.SplitFrom != src.ID {
 			t.Fatalf("split provenance or source notes changed unexpectedly: %q, %q, %q", srcAfter.Notes, c0.SplitFrom, c1.SplitFrom)
 		}
@@ -240,10 +235,8 @@ func TestTodosV2TopologyMerge(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create downstream: %v", err)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[downstream.ID].After = []string{source.ID}
-		s.todos.mu.Unlock()
-		if err := bindLegacyAfter(ctx, st, downstream.ID, []string{source.ID}); err != nil {
+		bookEditFull(s, downstream.ID, func(t *todobook.Todo) { t.After = []string{source.ID} })
+		if err := todobook.BindLegacyAfter(ctx, st, downstream.ID, []string{source.ID}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -278,13 +271,13 @@ func TestTodosV2TopologyMerge(t *testing.T) {
 		}
 
 		// Verify child reparented.
-		childAfter, _ := s.todoNow(child.ID)
+		childAfter, _ := s.book().Now(child.ID)
 		if childAfter.PartOf != target.ID {
 			t.Fatalf("expected child PartOf=%q, got %q", target.ID, childAfter.PartOf)
 		}
 
 		// Verify downstream After rewritten from source -> target and mirrored blocker updated.
-		downAfter, _ := s.todoNow(downstream.ID)
+		downAfter, _ := s.book().Now(downstream.ID)
 		if !slices.Equal(downAfter.After, []string{target.ID}) {
 			t.Fatalf("expected downstream After=[%s], got %v", target.ID, downAfter.After)
 		}
@@ -303,7 +296,7 @@ func TestTodosV2TopologyMerge(t *testing.T) {
 		}
 
 		// Verify target has provenance notes and 2 repo links.
-		targetAfter, _ := s.todoNow(target.ID)
+		targetAfter, _ := s.book().Now(target.ID)
 		if targetAfter.Notes != target.Notes {
 			t.Fatalf("expected original target notes, got %q", targetAfter.Notes)
 		}
@@ -313,7 +306,7 @@ func TestTodosV2TopologyMerge(t *testing.T) {
 		}
 
 		// Verify source is cancelled with merge reason and has no active blockers.
-		sourceAfter, _ := s.todoNow(source.ID)
+		sourceAfter, _ := s.book().Now(source.ID)
 		if sourceAfter.DoneAt == nil || !sourceAfter.Cancelled() || sourceAfter.MergedInto != target.ID {
 			t.Fatalf("expected source cancelled with reason 'merged into %s', got done_at=%v done_by=%q reason=%q",
 				target.ID, sourceAfter.DoneAt, sourceAfter.DoneBy, sourceAfter.DoneReason)
@@ -330,17 +323,17 @@ func TestTodosV2TopologyMerge(t *testing.T) {
 		s, _ := newTopologyTestEnv(t, true)
 		target, _ := s.createPlainTodo(ctx, "Target", "", db.TodoEdit{}, nil)
 		source, _ := s.createPlainTodo(ctx, "Source with active agent", "", db.TodoEdit{}, nil)
-		s.todos.mu.Lock()
-		s.todos.todos[source.ID].Agents = []TodoAgent{{
-			MachineID: "m1", SessionID: "sess_live", LinkedAt: time.Now().UTC(),
-		}}
-		s.todos.mu.Unlock()
+		bookEditFull(s, source.ID, func(t *todobook.Todo) {
+			t.Agents = []todobook.TodoAgent{{
+				MachineID: "m1", SessionID: "sess_live", LinkedAt: time.Now().UTC(),
+			}}
+		})
 
 		_, err := s.mergeTodos(ctx, target.ID, todoMergeRequest{SourceID: source.ID})
 		if err == nil || !strings.Contains(err.Error(), "active agent") {
 			t.Fatalf("expected active agent refusal, got %v", err)
 		}
-		srcCheck, _ := s.todoNow(source.ID)
+		srcCheck, _ := s.book().Now(source.ID)
 		if srcCheck.DoneAt != nil {
 			t.Fatal("source should remain open after refused merge")
 		}
@@ -349,7 +342,7 @@ func TestTodosV2TopologyMerge(t *testing.T) {
 		if _, err := s.mergeTodos(ctx, target.ID, todoMergeRequest{SourceID: source.ID, ForceWithActiveAgent: true}); err != nil {
 			t.Fatalf("expected forced merge to succeed, got %v", err)
 		}
-		srcAfter, _ := s.todoNow(source.ID)
+		srcAfter, _ := s.book().Now(source.ID)
 		if srcAfter.DoneAt == nil || !srcAfter.Cancelled() {
 			t.Fatalf("expected source closed after forced merge, got %+v", srcAfter)
 		}

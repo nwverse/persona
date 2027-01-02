@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -109,9 +110,7 @@ func TestSameInboxDifferentTitlesBothDispatch(t *testing.T) {
 	}
 	f.setSessions("box", proto.Session{SessionID: "sess-inbox", MachineID: "box", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking})
 	item := taskInboxItem(t, s, "example:dispatch-simplify", "server", "conv1")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].InboxItem = item.ID
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.InboxItem = item.ID })
 	for _, title := range []string{"Triage the inbox report", "Fix the reported crash"} {
 		got, refused := tool(t, s, "task_plan", briefTask(map[string]any{
 			"title": title, "prompt": title, "inbox_item": item.ID, "owner_step": "outward",

@@ -9,12 +9,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
-	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -476,7 +477,7 @@ func (s *Service) supervisedTurn(machine, session string, start time.Time) bool 
 	if s.ensureTodosLoaded(context.Background()) != nil {
 		return false // the to-dos cannot be read: pushed as ever
 	}
-	return s.todos.turnSupervised([2]string{s.canonical(machine), session}, start)
+	return s.book().TurnSupervised([2]string{s.canonical(machine), session}, start)
 }
 
 // chatBridgeFinish: sess runs in a Lark chat bridge (sessionorigin.ChatBridge: its own pane, the Agents rows' "Lark

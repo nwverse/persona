@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/conformance/mailtest"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/mailwire"
@@ -203,7 +204,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	start := func(m *Manager) {
 		writeMailBinHint(t, m)
 		startHostedMail(m)
-		opts := m.subscriptionOptions(subscriptions.NewDBStore(store))
+		opts := m.subscriptionOptions(subscriptions.NewDBStoreOf(store))
 		opts.Clock = clock
 		m.subs.Use(subscriptions.New(opts))
 	}
@@ -413,7 +414,7 @@ func TestMailStandardHandoffPostgres(t *testing.T) {
 	must(err)
 	retired(prev)
 	check(extension.SourceBuiltin, "1.0.0")
-	ledger, err := store.SentAsUsersForInteractions(ctx, []string{card.ID}, card.CreatedAt.Add(-time.Second))
+	ledger, err := sentstore.NewFromDB(store).SentAsUsersForInteractions(ctx, []string{card.ID}, card.CreatedAt.Add(-time.Second))
 	must(err)
 	if len(ledger) != 1 || ledger[0].MessageRef == "" || !strings.Contains(sent, "<"+ledger[0].MessageRef+">") || attempts.Load() != 1 {
 		t.Fatal("lost send receipt or duplicate delivery")

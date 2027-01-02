@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -549,14 +550,8 @@ func TestA2AWakeFailurePreservesPiggybackedReportAndCards(t *testing.T) {
 		wh := wakeHubOn(t, s, baseHub, true, nil, busyWake())
 		ctx := t.Context()
 
-		todo := Todo{ID: "todo-wake-ask", Title: "Deploy check", Supervision: &Supervision{Round: 1}}
-		s.todos.mu.Lock()
-		s.todos.loaded = true
-		if s.todos.todos == nil {
-			s.todos.todos = map[string]*Todo{}
-		}
-		s.todos.todos[todo.ID] = &todo
-		s.todos.mu.Unlock()
+		todo := todobook.Todo{ID: "todo-wake-ask", Title: "Deploy check", Supervision: &todobook.Supervision{Round: 1}}
+		putTodo(s, todo)
 
 		heldAt := time.Now().Add(-time.Minute).UTC()
 		supIX := seedWakePermissionCard(s, "ix_sup_inflight", "child-agent", cardbooktest.HeldBy(todo.ID, "", []string{""}, []string{parent.Session}, heldAt))

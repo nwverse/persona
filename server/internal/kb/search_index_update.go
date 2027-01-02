@@ -712,7 +712,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 // Check under recFilesMu in both phases. A metadata-only replacement
 // between the look and the read can change how the transcript is rendered.
 func (s *Store) indexableTranscriptLocked(id string) bool {
-	meta, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+	meta, err := s.readFileOpened(s.path(KindRecording, id, "meta.json"))
 	return err == nil && dateOnlyRecording(meta) == nil
 }
 
@@ -738,7 +738,8 @@ func (u *indexUpdate) readLooked(d *dirEnt, st fileTime) (raw []byte, gone, ok b
 			return nil, false, false
 		}
 	}
-	f, err := os.Open(d.fullPath(u.e.Store.Dir))
+	fullPath := d.fullPath(u.e.Store.Dir)
+	f, err := os.Open(fullPath)
 	if err != nil {
 		return nil, errors.Is(err, fs.ErrNotExist), false
 	}
@@ -757,15 +758,19 @@ func (u *indexUpdate) readLooked(d *dirEnt, st fileTime) (raw []byte, gone, ok b
 	if openTime(f) != st {
 		return nil, false, false
 	}
+	data, err := u.e.Store.openFileIfSealed(fullPath, raw[:n])
+	if err != nil {
+		return nil, false, false
+	}
 	if recordingViewFile(d.rel) {
 		if !u.e.Store.cleanRecording(d.id) {
 			return nil, false, false
 		}
 		if d.name == "meta.json" {
-			return PromptMeta(KindRecording, raw[:n]), false, true
+			return PromptMeta(KindRecording, data), false, true
 		}
 	}
-	return raw[:n], false, true
+	return data, false, true
 }
 
 // name gives a new file of the index its name, one no file of the index had before: the count, for whoever reads

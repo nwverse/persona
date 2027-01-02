@@ -47,7 +47,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds, p.s.tasks.starts.InFlight)
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.book().Supervises(session, p.s.briefingHolds, p.s.tasks.starts.InFlight)
 }
 
 // extensionSink is a plugin's channel as the pipeline's sink: text, and progress or "typing" when it has them.

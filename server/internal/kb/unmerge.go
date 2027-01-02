@@ -110,6 +110,8 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (str
 		}
 		return "", errors.New("republish_summary applies to projects")
 	}
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if u.AckTimelineThrough != nil || u.AckTimelineHash != "" {
@@ -216,6 +218,8 @@ func (e *Engine) Unmerge(id string) (string, error) {
 	if e.Store.ReadOnly() {
 		return "", ErrReadOnly
 	}
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	return e.unmergeLocked(id, true)

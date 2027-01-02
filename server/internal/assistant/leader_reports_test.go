@@ -35,9 +35,7 @@ func TestLeaderReportsReachedAndDecisionOncePerReview(t *testing.T) {
 	a := e.leaderTask("Android sidebar groups", "conv_lead_a")
 	b := e.leaderTask("Fix push after redeploy", "conv_lead_a")
 	mainTask := e.leaderTask("A task of the main conversation", e.s.settings(context.Background()).Main)
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[a].PRURL = "https://example.com/pull/7"
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, a, func(t *todobook.Todo) { t.PRURL = "https://example.com/pull/7" })
 	e.review(a, todobook.ReviewAccepted, "")
 	e.review(b, todobook.ReviewNeedsUser, "Ship behind a flag, or wait for the SDK?")
 	e.review(mainTask, todobook.ReviewAccepted, "")
@@ -62,11 +60,9 @@ func TestLeaderReportsReachedAndDecisionOncePerReview(t *testing.T) {
 	e2 := directionEnv(t, st)
 	e2.leaders("conv_lead_a")
 	for _, id := range []string{a, b} { // the same ledger, as loaded again
-		tt, _ := e.s.todoNow(id)
-		e2.s.todos.mu.Lock()
+		tt, _ := e.s.book().Now(id)
 		cp := tt
-		e2.s.todos.todos[id] = &cp
-		e2.s.todos.mu.Unlock()
+		seedTodoMap(e2.s, map[string]*todobook.Todo{id: &cp})
 	}
 	e2.told()
 	if got = e2.reports(time.Now(), false); len(got) != 0 {
@@ -97,11 +93,9 @@ func TestLeaderReportsStuckOncePerDay(t *testing.T) {
 			idle := e.leaderTask("Stopped unfinished", "conv_lead_a")
 			running := e.leaderTask("Running for days", "conv_lead_a")
 			offline := e.leaderTask("On a machine that does not answer", "conv_lead_a")
-			e.s.todos.mu.Lock()
-			e.s.todos.todos[idle].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
-			e.s.todos.todos[running].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-run"}}
-			e.s.todos.todos[offline].Agents = []TodoAgent{{MachineID: "gone", SessionID: "s-x"}}
-			e.s.todos.mu.Unlock()
+			bookEditFull(e.s, idle, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-idle"}} })
+			bookEditFull(e.s, running, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-run"}} })
+			bookEditFull(e.s, offline, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "gone", SessionID: "s-x"}} })
 			start := time.Now()
 
 			if got := e.reports(start.Add(119*time.Minute), true); len(got) != 0 {
@@ -154,9 +148,7 @@ func TestLeaderStuckMasksPrivateDirection(t *testing.T) {
 			e.f.setSessions("server", rows...)
 			e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-idle", State: proto.StateIdle})
 			id := e.leaderTask("Secret stuck task", "conv_lead_a")
-			e.s.todos.mu.Lock()
-			e.s.todos.todos[id].Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-idle"}}
-			e.s.todos.mu.Unlock()
+			bookEditFull(e.s, id, func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-idle"}} })
 			got := e.reports(time.Now().Add(121*time.Minute), true)
 			if len(got) != 1 || got[0].Kind != "stuck" || strings.Contains(got[0].Text, "Secret stuck task") == tc.masked {
 				t.Fatalf("stuck report: %+v", got)
@@ -208,17 +200,17 @@ func TestTaskStuckEstimateBoundaries(t *testing.T) {
 	now := time.Now().UTC()
 	for _, tc := range []struct {
 		name        string
-		supervision *Supervision
+		supervision *todobook.Supervision
 		after       time.Duration
 	}{
 		{"no supervision", nil, 2 * time.Hour},
-		{"no estimate", &Supervision{}, 2 * time.Hour},
-		{"short estimate", &Supervision{ExpectMinutes: 30}, 2 * time.Hour},
-		{"long estimate", &Supervision{ExpectMinutes: 180}, 270 * time.Minute},
-		{"maximum estimate", &Supervision{ExpectMinutes: 1440}, 36 * time.Hour},
+		{"no estimate", &todobook.Supervision{}, 2 * time.Hour},
+		{"short estimate", &todobook.Supervision{ExpectMinutes: 30}, 2 * time.Hour},
+		{"long estimate", &todobook.Supervision{ExpectMinutes: 180}, 270 * time.Minute},
+		{"maximum estimate", &todobook.Supervision{ExpectMinutes: 1440}, 36 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			task := Todo{Supervision: tc.supervision, Agents: []TodoAgent{{SessionID: "worked"}}}
+			task := todobook.Todo{Supervision: tc.supervision, Agents: []todobook.TodoAgent{{SessionID: "worked"}}}
 			tr := todoTriage{Section: triageOther, Last: now.Add(-tc.after)}
 			if taskStuck(task, tr, true, now.Add(-time.Nanosecond)) {
 				t.Fatal("stuck before threshold")
@@ -252,8 +244,8 @@ func TestTaskStuckEstimateBoundaries(t *testing.T) {
 // top-level names round-robin, so adding a new name would reassign unrelated tests.
 func checkLeaderStuckSubDayWording(t *testing.T) {
 	now := time.Now().UTC()
-	task := Todo{Title: "Example task", Supervision: &Supervision{ExpectMinutes: 180},
-		Agents: []TodoAgent{{SessionID: "worked"}}}
+	task := todobook.Todo{Title: "Example task", Supervision: &todobook.Supervision{ExpectMinutes: 180},
+		Agents: []todobook.TodoAgent{{SessionID: "worked"}}}
 	last := now.Add(-270 * time.Minute)
 	for _, section := range []string{triageWaiting, triageOther} {
 		t.Run(section, func(t *testing.T) {
@@ -431,10 +423,10 @@ func TestDirectionIdleReceiptHintWiring(t *testing.T) {
 		e := directionEnv(t, &memStore{})
 		e.leaders("conv_lead_a")
 		e.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "running001", Assistant: true, Status: proto.StatusWorking})
-		e.task("Busy work", func(todo *Todo) {
+		e.task("Busy work", func(todo *todobook.Todo) {
 			todo.DirectionID, todo.Origin = "conv_lead_a", "conv_lead_a"
-			todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-			todo.Agents = []TodoAgent{{MachineID: "server", SessionID: "running001"}}
+			todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+			todo.Agents = []todobook.TodoAgent{{MachineID: "server", SessionID: "running001"}}
 		})
 		setTasks(e.s, schedule.Task{ID: "fu2", Title: "fu", Prompt: "p", Repeat: schedule.RepeatOnce, At: time.Now().Add(time.Hour), Enabled: true, SessionID: "conv_lead_a"})
 		receipt, err := runJSON(t, e.s, "conv_lead_a", "cancel_followup", map[string]any{"id": "fu2"})

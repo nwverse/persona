@@ -11,6 +11,7 @@ import (
 	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -22,7 +23,7 @@ type taskTerminalTarget struct {
 	devicewire.TaskTerminal
 }
 
-func (s *Service) taskTerminalPlan(ctx context.Context, t Todo) (PlanTask, int, error) {
+func (s *Service) taskTerminalPlan(ctx context.Context, t todobook.Todo) (PlanTask, int, error) {
 	if t.PlanID == "" {
 		return PlanTask{}, -1, nil
 	}
@@ -87,7 +88,7 @@ func (s *Service) taskTerminalRoute() {
 // goFinishTaskTerminal runs finishTaskTerminal for an acceptance the owner's Pass just recorded, off the Pass's path:
 // the owner's answer does not wait for the node (counted in tasks.terminalRuns; the tests wait on them). A terminal
 // that is busy, watched or no longer the task's alone at that moment is not closed (finishTaskTerminal's checks).
-func (s *Service) goFinishTaskTerminal(ctx context.Context, t Todo) {
+func (s *Service) goFinishTaskTerminal(ctx context.Context, t todobook.Todo) {
 	ctx = context.WithoutCancel(ctx)
 	s.tasks.terminalRuns.Add(1)
 	go func() {
@@ -106,7 +107,7 @@ func (s *Service) goFinishTaskTerminal(ctx context.Context, t Todo) {
 
 // finishTaskTerminal claims one close attempt in the plan before it can reach
 // the node. A lost reply leaves the outcome pending and cannot cause a resend.
-func (s *Service) finishTaskTerminal(ctx context.Context, t Todo, accepted bool) string {
+func (s *Service) finishTaskTerminal(ctx context.Context, t todobook.Todo, accepted bool) string {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentarchive.CloseTimeout)
 	defer cancel()
 	task, i, err := s.taskTerminalPlan(ctx, t)
@@ -123,7 +124,7 @@ func (s *Service) finishTaskTerminal(ctx context.Context, t Todo, accepted bool)
 		return terminalCleanupStatus(task)
 	}
 	target := task.TerminalTarget
-	cur, ok := s.todoNow(t.ID)
+	cur, ok := s.book().Now(t.ID)
 	eligible := accepted && ok && cur.DoneAt != nil && target.Machine != "" && s.taskTerminalIdle(ctx, target)
 	claimed := false
 	status := devicewire.TaskTerminalSkipped
@@ -182,7 +183,7 @@ func (s *Service) finishTaskTerminal(ctx context.Context, t Todo, accepted bool)
 // It consumes the authorization once, so withdrawal or reassignment that
 // wins before this write keeps the pane open.
 func (s *Service) authorizeTaskTerminal(ctx context.Context, machine string, req devicewire.TaskTerminalCloseRequest) bool {
-	t, ok := s.todoNow(req.TodoID)
+	t, ok := s.book().Now(req.TodoID)
 	if !ok || t.DoneAt == nil || !t.DoneAt.Equal(req.AcceptedAt) || t.DoneBy != db.DoneByReview {
 		return false
 	}
@@ -192,18 +193,21 @@ func (s *Service) authorizeTaskTerminal(ctx context.Context, machine string, req
 		pt.TerminalCleanup != devicewire.TaskTerminalPending || !s.taskTerminalIdle(ctx, target) {
 		return false
 	}
-	authorized := false
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	err = s.patchPlanTask(ctx, t.PlanID, i, func(pt *PlanTask) {
-		if pt.TodoID == t.ID && pt.CloseTabOnAccept && pt.TerminalCleanup == devicewire.TaskTerminalPending &&
-			pt.TerminalTarget == target && !pt.TerminalAuthorized && s.taskTerminalOwned(t.ID, req.AcceptedAt, target) &&
-			s.sessionActivitySnapshotReason(machine, target.SessionID, time.Now()) == "" {
-			pt.TerminalAuthorized = true
-			authorized = true
-		}
-	})
-	return err == nil && authorized
+	authorized := s.book().AuthorizeTerminal(ctx, todobook.NewTerminalAuthorizeRequest(todobook.WithTerminalAuthorizeRequestMachine(machine), todobook.WithTerminalAuthorizeRequestClose(req), todobook.WithTerminalAuthorizeRequestPlanID(t.PlanID), todobook.WithTerminalAuthorizeRequestIndex(i), todobook.WithTerminalAuthorizeRequestEditPlan(func(ctx context.Context, planID string, index int, authorize func(todobook.TerminalPlanTask) bool) error {
+		return s.patchPlanTask(ctx, planID, index, func(pt *PlanTask) {
+			if authorize(todobook.NewTerminalPlanTask(
+				pt.TodoID, pt.CloseTabOnAccept, pt.TerminalCleanup,
+				todobook.NewTerminalTarget(pt.TerminalTarget.Machine, pt.TerminalTarget.TaskTerminal),
+				pt.TerminalAuthorized,
+			)) {
+				pt.TerminalAuthorized = true
+			}
+		})
+	}), todobook.WithTerminalAuthorizeRequestActivityReason(func(machine, session string, now time.Time) string {
+		return s.sessionActivitySnapshotReason(machine, session, now)
+	})),
+	)
+	return authorized
 }
 
 func terminalCleanupStatus(t PlanTask) string {
@@ -238,31 +242,13 @@ func (s *Service) taskTerminalIdle(ctx context.Context, target taskTerminalTarge
 }
 
 func (s *Service) taskTerminalOwned(id string, acceptedAt time.Time, target taskTerminalTarget) bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[id]
-	if t == nil || t.DoneAt == nil || !t.DoneAt.Equal(acceptedAt) || t.DoneBy != db.DoneByReview ||
-		s.todos.activeBySession[[2]string{target.Machine, target.SessionID}] != "" {
-		return false
-	}
-	// A task that acquired more workers no longer has a single exclusive run.
-	var linked int
-	for _, a := range t.Agents {
-		if a.ReleasedAt != nil || a.DismissedAt != nil {
-			continue
-		}
-		if a.MachineID != target.Machine || a.SessionID != target.SessionID {
-			return false
-		}
-		linked++
-	}
-	return linked == 1
+	return s.book().TerminalOwned(id, acceptedAt, target.Machine, target.SessionID)
 }
 
 // closeRuntimeTaskOnAccept releases one idle, exclusive runtime-backed task session through the owner's close-on-end
 // path. It uses closeEndedTerminal (session.retire with close_terminal), never the runtime's raw session.close.
-func (s *Service) closeRuntimeTaskOnAccept(ctx context.Context, t Todo, planIndex int) string {
-	cur, ok := s.todoNow(t.ID)
+func (s *Service) closeRuntimeTaskOnAccept(ctx context.Context, t todobook.Todo, planIndex int) string {
+	cur, ok := s.book().Now(t.ID)
 	if !ok || cur.DoneAt == nil || cur.DoneBy != db.DoneByReview {
 		return devicewire.TaskTerminalSkipped
 	}

@@ -5,11 +5,12 @@ package assistant
 import (
 	"context"
 	"fmt"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
-	"testing"
-	"time"
 )
 
 func TestLimitFallbackRestoreKeepsOwnerSwitchBackToBackup(t *testing.T) {

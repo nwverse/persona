@@ -119,7 +119,7 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 34, 34),
+                                              ('android-test.yml', 'android', 37, 37),
                                               ('core-test.yml', 'core', 3, 3),
                                               ('scripts-tests.yml', 'scripts', 12, 12),
                                               ('runtimes-test.yml', 'runtimes', 9, 9)]:
@@ -146,20 +146,38 @@ class ConcurrencyTests(unittest.TestCase):
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):
         job = workflow('core-test.yml')['jobs']['core']
         self.assertEqual(job['strategy']['matrix']['lane'], ['host', 'harmony', 'release'])
+        self.assertEqual(job['env']['CARGO_INCREMENTAL'], '0')
         steps = job['steps']
         cargo_env = next(step for step in steps if step.get('id') == 'cargo-env')
         self.assertIn('${CARGO_HOME:-$HOME/.cargo}', cargo_env['run'])
-        restore = next(step for step in steps if step.get('name') == 'Restore Cargo caches')
-        save = next(step for step in steps if step.get('name') == 'Save Cargo caches')
+        restore_idx, restore = next((i, step) for i, step in enumerate(steps) if step.get('name') == 'Restore Cargo caches')
+        trim_idx, trim = next((i, step) for i, step in enumerate(steps) if step.get('name') == 'Trim Cargo target cache')
+        save_idx, save = next((i, step) for i, step in enumerate(steps) if step.get('name') == 'Save Cargo caches')
+        self.assertLess(restore_idx, trim_idx)
+        self.assertLess(trim_idx, save_idx)
+        expected_key = (
+            "core-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-"
+            "${{ hashFiles('native/app-core/Cargo.lock', 'native/app-core/rust-toolchain.toml') }}"
+        )
+        self.assertEqual(restore['with']['key'], expected_key)
+        self.assertNotIn('crates/**', restore['with']['key'])
+        self.assertEqual(
+            restore['with']['restore-keys'].strip(),
+            'core-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-',
+        )
+        self.assertIn('scripts/ci/trim-cargo-cache.py', trim['run'])
+        self.assertIn('--workspace native/app-core', trim['run'])
+        self.assertIn('--target-dir native/app-core/target', trim['run'])
         for step in (restore, save):
             self.assertIn('${{ steps.cargo-env.outputs.cargo_home }}/registry/index', step['with']['path'])
             self.assertIn('${{ steps.cargo-env.outputs.cargo_home }}/registry/cache', step['with']['path'])
             self.assertNotIn('~/.cargo', step['with']['path'])
-        cond = save['if']
-        self.assertIn("github.event_name == 'workflow_dispatch'", cond)
-        self.assertIn("github.event_name == 'push'", cond)
-        self.assertIn("github.ref == 'refs/heads/main'", cond)
-        self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", cond)
+        for step in (trim, save):
+            cond = step['if']
+            self.assertIn("github.event_name == 'workflow_dispatch'", cond)
+            self.assertIn("github.event_name == 'push'", cond)
+            self.assertIn("github.ref == 'refs/heads/main'", cond)
+            self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", cond)
 
     def test_core_sh_lanes_partition_all_checks_disjointly_and_harmony_host_concurrency(self):
         with tempfile.TemporaryDirectory(prefix='persona-core-sh-') as tmp:

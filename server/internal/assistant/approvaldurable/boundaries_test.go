@@ -14,6 +14,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -88,12 +89,12 @@ func TestSendFactFromRowMalformedLetThroughFailsClosed(t *testing.T) {
 
 type nonAtomicReconcileStore struct {
 	*platformtest.MemStore
-	rows       []db.SentAsUser
+	rows       []connectorwire.SentAsUser
 	sendState  error
 	settledIDs []int64
 }
 
-func (s *nonAtomicReconcileStore) PendingSentAsUsers(_ context.Context, _ int) ([]db.SentAsUser, error) {
+func (s *nonAtomicReconcileStore) PendingSentAsUsers(_ context.Context, _ int) ([]connectorwire.SentAsUser, error) {
 	return slices.Clone(s.rows), nil
 }
 
@@ -112,7 +113,7 @@ func TestReconcileInterruptedSendsSkipsRowWhenSendStateFails(t *testing.T) {
 	h := newFakeHost(t)
 	st := &nonAtomicReconcileStore{
 		MemStore: &platformtest.MemStore{},
-		rows: []db.SentAsUser{{
+		rows: []connectorwire.SentAsUser{{
 			ID:         7,
 			Connector:  "lark",
 			LetThrough: json.RawMessage(`{"outcome":"pending","boot_epoch":"prior-boot","claim_key":"inbox:k7"}`),
@@ -553,10 +554,10 @@ func (s *nonGuardedFinishStore) ScanPreparedApprovalsByState(context.Context, st
 
 type dirtyDefaultAliasStore struct {
 	*sendFactMemStore
-	rows []db.OutboundTargetAlias
+	rows []sentstore.OutboundTargetAlias
 }
 
-func (s *dirtyDefaultAliasStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, _ connectorwire.TargetKind, _, _, _ string) ([]db.OutboundTargetAlias, error) {
+func (s *dirtyDefaultAliasStore) ExpandOutboundTargetAliasesForDefaultAccount(_ context.Context, _ connectorwire.TargetKind, _, _, _ string) ([]sentstore.OutboundTargetAlias, error) {
 	return s.rows, nil
 }
 
@@ -569,16 +570,16 @@ func TestSymmetricAliasFilterWakeKeyCollisionAndNoticeUpdateEviction(t *testing.
 		h := newFakeHost(t)
 		h.SetStore(&dirtyDefaultAliasStore{
 			sendFactMemStore: newSendFactMemStore(),
-			rows: []db.OutboundTargetAlias{
+			rows: []sentstore.OutboundTargetAlias{
 				{
 					AccountScope: "acct_1", Kind: connectorwire.TargetKindUserP2P, Status: connectorwire.AliasStatusActive,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "u1"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "u1"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 				{
 					AccountScope: "acct_1", Kind: connectorwire.TargetKindGroup, Status: connectorwire.AliasStatusConflicted,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_bad"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_bad"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 			},
 		})
@@ -591,16 +592,16 @@ func TestSymmetricAliasFilterWakeKeyCollisionAndNoticeUpdateEviction(t *testing.
 		h2 := newFakeHost(t)
 		h2.SetStore(&dirtyDefaultAliasStore{
 			sendFactMemStore: newSendFactMemStore(),
-			rows: []db.OutboundTargetAlias{
+			rows: []sentstore.OutboundTargetAlias{
 				{
 					AccountScope: "acct_1", Kind: connectorwire.TargetKindGroup, Status: connectorwire.AliasStatusActive,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_1"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_1"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 				{
 					AccountScope: "acct_2", Kind: connectorwire.TargetKindGroup, Status: connectorwire.AliasStatusActive,
-					Left:  db.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_2"},
-					Right: db.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
+					Left:  sentstore.OutboundTargetAliasEndpoint{Connector: "lark", Target: "feed_2"},
+					Right: sentstore.OutboundTargetAliasEndpoint{Connector: "larkcli", Target: "oc_1"},
 				},
 			},
 		})

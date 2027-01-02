@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -44,7 +45,7 @@ type bindingTimeoutStore struct {
 }
 
 func (g *bindingTimeoutStore) PutTodoSupervision(c context.Context, r db.TodoSupervisionRow) error {
-	var reviews []assistant.TaskReview
+	var reviews []todobook.TaskReview
 	if err := json.Unmarshal(r.Reviews, &reviews); err != nil {
 		return err
 	}
@@ -78,7 +79,7 @@ func TestUserCheckReworkRetryAtRestartTime(t *testing.T) {
 		if msg, bad := reviewOfflineTask(t, s, "rework"); !bad {
 			t.Fatal(msg)
 		}
-		var reviews []assistant.TaskReview
+		var reviews []todobook.TaskReview
 		st.mu.Lock()
 		err := json.Unmarshal(st.supervision[0].Reviews, &reviews)
 		if err != nil || len(reviews) != 1 {

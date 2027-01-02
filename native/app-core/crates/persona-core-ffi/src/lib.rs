@@ -832,15 +832,33 @@ pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, lengt
     unsafe { replay_json(input, length, persona_core_domain::input_clip::project_json) }
 }
 
-/// Project edit eligibility, a rewind point or a branch view without changing the conversation.
-///
-/// # Safety
-/// Non-null `input` must be readable and immutable for `length` bytes during the call.
-#[cfg(not(feature = "release-android"))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn persona_core_project_rewind_edit(input: *const u8, length: usize) -> PersonaCoreBytes {
-    unsafe { replay_json(input, length, persona_core_domain::rewind_edit::project_json) }
+// Share the rewind replay's pointer and panic boundary; keep every export host/debug only.
+macro_rules! export_replay {
+    ($entry:ident, $domain:ident, $limit:expr) => {
+        /// # Safety
+        /// Non-null `input` must be readable and immutable for `length` bytes during the call.
+        #[cfg(not(feature = "release-android"))]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $entry(input: *const u8, length: usize) -> PersonaCoreBytes {
+            if input.is_null() || length > $limit {
+                return PersonaCoreBytes::empty();
+            }
+            unsafe { replay_json(input, length, persona_core_domain::$domain::project_json) }
+        }
+    };
 }
+
+#[cfg(not(feature = "release-android"))]
+use persona_core_domain::REPLAY_LIMIT;
+
+export_replay!(persona_core_project_rewind_edit, rewind_edit, isize::MAX as usize);
+export_replay!(persona_core_project_session_info, session_info, REPLAY_LIMIT);
+export_replay!(
+    persona_core_project_provider_import_link,
+    provider_import_link,
+    REPLAY_LIMIT
+);
+export_replay!(persona_core_project_inbox_sources, inbox_sources, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

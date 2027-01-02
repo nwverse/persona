@@ -75,7 +75,7 @@ func TestBranchOfAnOutsideSessionResumesOnItsLauncher(t *testing.T) {
 			t.Errorf("the branch's first message resumed it without %q: %s", want, line)
 		}
 	}
-	if n.freshFork(newID) {
+	if n.sessionLaunch.Branches(&n.mu, n.state).Pending(newID) {
 		t.Error("the branch is still fresh after it ran")
 	}
 }
@@ -109,7 +109,7 @@ func TestBranchThatCannotResumeSaysWhy(t *testing.T) {
 		"No conversation found with session ID: " + branch + "\n➜  project "
 	n, f, _, cwd := handTypedSession(t, "own", screen)
 	recordtest.Put(n.state, branch, recordtest.Row{Launcher: "own", Cwd: cwd})
-	n.freshForks = map[string]bool{branch: true}
+	n.sessionLaunch.BranchCreatedLocked(branch)
 	_, err := request(t, n, "session.send", map[string]any{"session_id": branch, "text": "go on"})
 	code, data := refusalOf(t, err)
 	if code != proto.CodeForkResumeFailed || data["delivered"] != sessionexec.DeliveredNone {
@@ -127,7 +127,7 @@ func TestBranchThatCannotResumeSaysWhy(t *testing.T) {
 			t.Fatalf("the message was typed: %v", c.Params)
 		}
 	}
-	if !n.freshFork(branch) {
+	if !n.sessionLaunch.Branches(&n.mu, n.state).Pending(branch) {
 		t.Error("a branch that never ran is no longer fresh: its next message would be refused as a stopped agent")
 	}
 }

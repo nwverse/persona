@@ -34,7 +34,7 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 	doneAt := now.Add(-10 * time.Second) // well inside passive 10m taskCloseIdle window
 	parkUntil := now.Add(time.Hour)
 
-	for _, td := range []Todo{
+	for _, td := range []todobook.Todo{
 		{
 			ID:        "todo_done",
 			Title:     "Finished job",
@@ -42,7 +42,7 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 			DoneAt:    &doneAt,
 			CreatedAt: doneAt,
 			UpdatedAt: doneAt,
-			Agents:    []TodoAgent{{MachineID: "busy", SessionID: "done-idle", LinkedAt: doneAt}},
+			Agents:    []todobook.TodoAgent{{MachineID: "busy", SessionID: "done-idle", LinkedAt: doneAt}},
 		},
 		{
 			ID:        "todo_parked",
@@ -50,12 +50,12 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 			Origin:    "conv1",
 			CreatedAt: now,
 			UpdatedAt: now,
-			Agents:    []TodoAgent{{MachineID: "busy", SessionID: "parked-idle", LinkedAt: now}},
-			Supervision: &Supervision{
+			Agents:    []todobook.TodoAgent{{MachineID: "busy", SessionID: "parked-idle", LinkedAt: now}},
+			Supervision: &todobook.Supervision{
 				Round:      1,
 				Supervisor: "conv1",
 				State:      todobook.ReviewParked,
-				Reviews:    []TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: parkUntil, Reason: "waiting"}},
+				Reviews:    []todobook.TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: parkUntil, Reason: "waiting"}},
 			},
 		},
 		{
@@ -64,8 +64,8 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 			Origin:    "conv1",
 			CreatedAt: now,
 			UpdatedAt: now,
-			Agents:    []TodoAgent{{MachineID: "busy", SessionID: "active-working", LinkedAt: now}},
-			Supervision: &Supervision{
+			Agents:    []todobook.TodoAgent{{MachineID: "busy", SessionID: "active-working", LinkedAt: now}},
+			Supervision: &todobook.Supervision{
 				Round:      1,
 				Supervisor: "conv1",
 			},
@@ -76,8 +76,8 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 			Origin:    "conv1",
 			CreatedAt: now,
 			UpdatedAt: now,
-			Agents:    []TodoAgent{{MachineID: "busy", SessionID: "user-check", LinkedAt: now}},
-			Supervision: &Supervision{
+			Agents:    []todobook.TodoAgent{{MachineID: "busy", SessionID: "user-check", LinkedAt: now}},
+			Supervision: &todobook.Supervision{
 				Round:      1,
 				Supervisor: "conv1",
 				State:      todobook.ReviewUserCheck,
@@ -86,9 +86,6 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 	} {
 		putTodo(s, td)
 	}
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.mu.Unlock()
 	s.taskActivity.mu.Lock()
 	s.taskActivity.loaded = true
 	s.taskActivity.mu.Unlock()
@@ -206,18 +203,16 @@ func TestAdmissionHostResourceLockSerialization(t *testing.T) {
 
 	// Linked open Todo holding ResourceLock also blocks the host until done.
 	now := time.Now().UTC()
-	putTodo(s, Todo{
+	putTodo(s, todobook.Todo{
 		ID:           "todo_lock",
 		ResourceLock: "docker-pg16",
-		Agents:       []TodoAgent{{MachineID: "busy", SessionID: "lock-worker", LinkedAt: now}},
+		Agents:       []todobook.TodoAgent{{MachineID: "busy", SessionID: "lock-worker", LinkedAt: now}},
 	})
 	if _, err := s.admitTaskStart(ctx, pgBusy2); !errors.As(err, &denied) || denied.reason.Key != admissionline.ResourceLockBusyKey {
 		t.Fatalf("expected active todo resource_lock denial, got %v", err)
 	}
 	doneAt := now
-	s.todos.mu.Lock()
-	s.todos.todos["todo_lock"].DoneAt = &doneAt
-	s.todos.mu.Unlock()
+	bookEditRow(s, "todo_lock", func(t *todobook.Todo) { t.DoneAt = &doneAt })
 	relAfterTodo, err := s.admitTaskStart(ctx, pgBusy2)
 	if err != nil {
 		t.Fatalf("admitTaskStart after todo finished: %v", err)
@@ -241,7 +236,7 @@ func TestPerTaskToolEnvIsolationAndContinuation(t *testing.T) {
 		}
 	}
 
-	prev := Todo{
+	prev := todobook.Todo{
 		ID:           "todo_env",
 		ResourceLock: "docker-pg16",
 		ToolEnv:      map[string]string{"YCT_DEVELOPER_BIN": "/opt/tools/yct-dev-v2/yct-developer", "BASE_FLAG": "1"},

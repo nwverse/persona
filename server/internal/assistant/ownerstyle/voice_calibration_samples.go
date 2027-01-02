@@ -92,8 +92,8 @@ func (c *Component) PureOwnerSamplesForCalibration(ctx context.Context, target T
 		}
 	}
 
-	ledger, okLedger := c.host.Store().(ownerStyleSentStore)
-	if !okLedger || ledger == nil {
+	ledger, okLedger := resolveOwnerStyleSentStore(c.host.Store())
+	if !okLedger {
 		return nil, false
 	}
 	windowDays, ledgerKeepDays, okWindow := c.ownerStyleWindowDays()

@@ -111,9 +111,9 @@ func (s *Service) briefDigest(ctx context.Context, now, since time.Time, loc *ti
 	var opens, dones []row
 	for _, id := range ids {
 		// The to-do that joined last carries the work (briefTip): open, the work goes on; done, it ended with it.
-		var carrier *Todo
+		var carrier *todobook.Todo
 		for _, todo := range slices.Backward(todos[id]) {
-			if t, ok := s.todoNow(todo); ok {
+			if t, ok := s.book().Now(todo); ok {
 				carrier = &t
 				break
 			}
@@ -207,7 +207,7 @@ func scopeDigestEntry(e briefs.BriefEvent) string {
 
 // briefStanding is where open task t stands in one line: what its latest agent's closeout says it did (with the
 // closeout's status), else its state as the snapshot words it.
-func (s *Service) briefStanding(ctx context.Context, t Todo) (line, status string) {
+func (s *Service) briefStanding(ctx context.Context, t todobook.Todo) (line, status string) {
 	agents := s.taskAgents(ctx, t)
 	var latest proto.Session
 	for _, c := range agents {
@@ -228,5 +228,5 @@ func (s *Service) briefStanding(ctx context.Context, t Todo) (line, status strin
 			return line, string(c.Status)
 		}
 	}
-	return taskStateLabel(taskState(t, agents)), ""
+	return taskStateLabel(t.TaskState(agents)), ""
 }

@@ -14,10 +14,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func artifactCreationProof(f *fakeHub, todo Todo, urls ...string) {
+func artifactCreationProof(f *fakeHub, todo todobook.Todo, urls ...string) {
 	f.setItems(artifactCreationItems(todo, urls...)...)
 }
 
@@ -117,17 +118,14 @@ func TestTaskRepositoryArtifactsStayOnCurrentTask(t *testing.T) {
 			case "retired":
 				work.Work.RetiredAt = now
 			default:
-				s.todos.mu.Lock()
-				row := s.todos.todos[todo.ID]
 				switch name {
 				case "released":
-					row.Agents[0].ReleasedAt = &now
+					bookReleaseFirstAgent(s, todo.ID)
 				case "dismissed":
-					row.Agents[0].DismissedAt = &now
+					bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].DismissedAt = &now })
 				case "closed":
-					row.DoneAt = &now
+					bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 				}
-				s.todos.mu.Unlock()
 			}
 			s.putWork(t.Context(), work)
 			if set, urls := savedArtifactURLs(t, st, todo.ID); set.Revision != 0 || len(urls) != 0 {
@@ -231,9 +229,7 @@ func TestInboxSavedRepositoryLinksRemainUnambiguousAndOpen(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "closed":
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].DoneAt = &now
-				s.todos.mu.Unlock()
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 			case "cancelled":
 				if err := s.failTodo(t.Context(), todo.ID, "Cancelled by the owner"); err != nil {
 					t.Fatal(err)

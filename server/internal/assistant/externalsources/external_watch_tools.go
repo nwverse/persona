@@ -40,10 +40,10 @@ func (c *Component) WatchTools(ctx context.Context, machine, session string) []p
 	if _, ok := c.host.Store().(WatchStore); !ok {
 		return nil
 	}
-	if c.host.IsPageRoutineConversation(ctx, machine, session) || c.host.IsGuest(ctx, machine, session) {
+	if c.isPageRoutineConversation(ctx, machine, session) || c.isGuest(ctx, machine, session) {
 		return nil
 	}
-	return c.host.ToolsNamed(ctx, WatchTool)
+	return c.toolsNamed(ctx, WatchTool)
 }
 
 type watchSourceInput struct {
@@ -75,7 +75,7 @@ type watchSourceInput struct {
 
 // RunWatchTool runs watch_source for call.
 func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.RawMessage) proto.ToolResult {
-	if c.host.IsPageRoutineConversation(ctx, call.MachineID, call.SessionID) || c.host.IsGuest(ctx, call.MachineID, call.SessionID) {
+	if c.isPageRoutineConversation(ctx, call.MachineID, call.SessionID) || c.isGuest(ctx, call.MachineID, call.SessionID) {
 		return proto.TextResult("watch_source is not available in this conversation.", true)
 	}
 	if err := c.host.DispatchScheduleGuard(ctx, call.MachineID, call.SessionID); err != nil {
@@ -141,7 +141,7 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"watch": saved})
 	case "resume":
 		text, err := c.resumeExternalWatchTool(ctx, call, store, space, in)
@@ -163,7 +163,7 @@ func (c *Component) RunWatchTool(ctx context.Context, call w.ToolCall, raw json.
 		if err := store.DeleteExternalWatch(ctx, in.WatchID); err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		return watchToolJSONResult(map[string]any{"deleted": true, "watch_id": in.WatchID})
 	default:
 		return proto.TextResult("action must be create, list, pause, resume, or delete", true)
@@ -237,7 +237,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		if err != nil {
 			return "", err
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
@@ -264,7 +264,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		return "", err
 	}
 	now := time.Now().UTC()
-	outcome, err := c.host.WaitPreparedCard(ctx, proto.Interaction{
+	outcome, err := c.waitPreparedCard(ctx, proto.Interaction{
 		ID:            "ix_" + randomHex(6),
 		MachineID:     call.MachineID,
 		SessionID:     call.SessionID,
@@ -276,7 +276,7 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 		DecisionClass: watchCardClass(normalized.AckText),
 		OutwardWrite:  autoReply,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(c.host.CardWait()),
+		ExpiresAt:     now.Add(c.cardWaitDuration()),
 	}, approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00watch\x00new\x00" + normalized.Title,
 		Denied:      i18n.T(l, "assistant-external_watches.declined"),
@@ -314,7 +314,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 			}
 			return "", err
 		}
-		c.host.WatchesChanged(ctx)
+		c.watchesChanged(ctx)
 		raw, err := json.Marshal(map[string]any{"watch": saved})
 		return string(raw), err
 	}
@@ -347,7 +347,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 		return "", err
 	}
 	now := time.Now().UTC()
-	outcome, err := c.host.WaitPreparedCard(ctx, proto.Interaction{
+	outcome, err := c.waitPreparedCard(ctx, proto.Interaction{
 		ID:            "ix_" + randomHex(6),
 		MachineID:     call.MachineID,
 		SessionID:     call.SessionID,
@@ -359,7 +359,7 @@ func (c *Component) resumeExternalWatchTool(ctx context.Context, call w.ToolCall
 		DecisionClass: watchCardClass(existing.AckText),
 		OutwardWrite:  autoReply,
 		CreatedAt:     now,
-		ExpiresAt:     now.Add(c.host.CardWait()),
+		ExpiresAt:     now.Add(c.cardWaitDuration()),
 	}, approvalops.Operation{
 		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00watch\x00" + string(existing.ID),
 		Denied:      i18n.T(l, "assistant-external_watches.declined"),
@@ -380,7 +380,7 @@ func (c *Component) watchOwnerConsentVerified(ctx context.Context, machine, sess
 	if !userRequested {
 		return false
 	}
-	texts, ok := c.host.OwnerTurnTexts(ctx, machine, session)
+	texts, ok := c.ownerTurnTexts(ctx, machine, session)
 	if !ok {
 		return false
 	}

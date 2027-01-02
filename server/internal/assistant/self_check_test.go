@@ -6,6 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -16,12 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 // selfCheckConfirmOnlyStore implements confirmationStore only (no northStarStore) to test the fallback path.
@@ -94,10 +95,10 @@ func (h *helloSwitchHub) hello(ctx context.Context) (Hello, error) {
 	return out, err
 }
 
-func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) db.SentAsUser {
+func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) connectorwire.SentAsUser {
 	target, _ := json.Marshal(map[string]string{"chat": chat, "identity": identity})
 	through, _ := json.Marshal(map[string]string{"kind": throughKind, "scenario": scenario, "outcome": outcome})
-	return db.SentAsUser{
+	return connectorwire.SentAsUser{
 		At:         at,
 		Connector:  connector,
 		Action:     action,
@@ -153,7 +154,7 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 		modelUsage: map[string]db.ModelUsage{
 			"agent.title": {Calls: 15, Failures: 4}, // 26.7%
 		},
-		sentAsUser: []db.SentAsUser{
+		sentAsUser: []connectorwire.SentAsUser{
 			// 3 manual bot-channel group approvals on oc_synthetic_bot_group without an existing rule -> MUST recommend!
 			makeSentRow(now.Add(-1*time.Hour), "larkcli", "message_send", "oc_synthetic_bot_group", "bot", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_synthetic_bot_group", "bot", "card", "assistant_message", "already_delivered"),
@@ -224,24 +225,22 @@ func TestSelfCheckSummaryAnswersAllThreeQuestionsAndLocales(t *testing.T) {
 	// Populate open supervised todos: 2 parked, 2 needs_user, 1 pending_review, 1 closed (excluded), 1 someday (excluded).
 	doneAt := now.Add(-time.Hour)
 	someday := now.Add(48 * time.Hour)
-	s.todos.mu.Lock()
-	s.todos.todos = map[string]*Todo{
+	seedTodoMap(s, map[string]*todobook.Todo{
 		"t-park-1": {ID: "t-park-1", Title: "Waiting on CI mirror", UpdatedAt: now.Add(-6 * time.Hour),
-			Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-6 * time.Hour)}},
+			Supervision: &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-6 * time.Hour)}},
 		"t-park-2": {ID: "t-park-2", Title: "Waiting on vendor reply", UpdatedAt: now.Add(-2 * time.Hour),
-			Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-2 * time.Hour)}},
+			Supervision: &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-2 * time.Hour)}},
 		"t-need-1": {ID: "t-need-1", Title: "Choose release window", UpdatedAt: now.Add(-10 * time.Hour),
-			Supervision: &Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-10 * time.Hour)}},
+			Supervision: &todobook.Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-10 * time.Hour)}},
 		"t-need-2": {ID: "t-need-2", Title: "Approve budget cap", UpdatedAt: now.Add(-4 * time.Hour),
-			Supervision: &Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-4 * time.Hour)}},
+			Supervision: &todobook.Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-4 * time.Hour)}},
 		"t-pend-1": {ID: "t-pend-1", Title: "Under review", UpdatedAt: now.Add(-1 * time.Hour),
-			Supervision: &Supervision{State: todobook.ReviewPending, UpdatedAt: now.Add(-1 * time.Hour)}},
+			Supervision: &todobook.Supervision{State: todobook.ReviewPending, UpdatedAt: now.Add(-1 * time.Hour)}},
 		"t-closed": {ID: "t-closed", Title: "Already done", DoneAt: &doneAt,
-			Supervision: &Supervision{State: todobook.ReviewParked}},
+			Supervision: &todobook.Supervision{State: todobook.ReviewParked}},
 		"t-later": {ID: "t-later", Title: "Deferred", SomedayUntil: &someday,
-			Supervision: &Supervision{State: todobook.ReviewParked}},
-	}
-	s.todos.mu.Unlock()
+			Supervision: &todobook.Supervision{State: todobook.ReviewParked}},
+	})
 
 	// Verify Q1, Q2, Q3 numbers and rendering across all 3 locales.
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
@@ -316,7 +315,7 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 	recalled2 := makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_recalled_group", "bot", "card", "assistant_message", "sent")
 	recalled2.RecalledAt = &recalledAt
 
-	makeReplyRow := func(at time.Time, chat, replyTo, replyInThread string) db.SentAsUser {
+	makeReplyRow := func(at time.Time, chat, replyTo, replyInThread string) connectorwire.SentAsUser {
 		row := makeSentRow(at, "larkcli", "message_send", chat, "bot", "card", "assistant_message", "sent")
 		meta := map[string]string{"chat": chat, "identity": "bot"}
 		if replyTo != "" {
@@ -331,7 +330,7 @@ func TestSelfCheckBotCandidateFailClosedChecksAndScenarioDifferentiation(t *test
 
 	st := &selfCheckTestStore{
 		memStore: &memStore{},
-		sentAsUser: []db.SentAsUser{
+		sentAsUser: []connectorwire.SentAsUser{
 			// 1:1 bot_dm -> MUST NOT recommend!
 			makeSentRow(now.Add(-1*time.Hour), "larkcli", "message_send", "oc_bot_dm_chat", "bot", "card", "assistant_message", "sent"),
 			makeSentRow(now.Add(-2*time.Hour), "larkcli", "message_send", "oc_bot_dm_chat", "bot", "card", "assistant_message", "sent"),
@@ -419,7 +418,7 @@ func TestSelfCheckLoadsTodosFromStoreAndMarksUnknownOnError(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 
-	// Subtest A: fresh service with s.todos.loaded == false loads parked/needs_user todos from store.
+	// Subtest A: fresh service with s.book().loaded == false loads parked/needs_user todos from store.
 	reloadSt := &selfCheckTodoReloadStore{
 		selfCheckTestStore: &selfCheckTestStore{memStore: &memStore{}},
 		todoRows: []db.TodoRow{
@@ -432,8 +431,8 @@ func TestSelfCheckLoadsTodosFromStoreAndMarksUnknownOnError(t *testing.T) {
 		},
 	}
 	s := newServiceOn(t, newFakeHub().withMachine(), reloadSt)
-	if s.todos.loaded {
-		t.Fatal("precondition: expected s.todos.loaded == false on fresh service")
+	if s.book().Loaded() {
+		t.Fatal("precondition: expected s.book().loaded == false on fresh service")
 	}
 	rep := s.selfCheck().At(ctx, now, time.UTC, i18n.En, 24)
 	if rep.Hotspots.StalledTasks.Unknown || rep.Hotspots.StalledTasks.Total != 2 ||
@@ -521,15 +520,10 @@ func TestSelfCheckHTTPRouteBriefingAndCardLedgerIntegration(t *testing.T) {
 	s, f := newQuietServiceOn(t, st)
 
 	// Add 1 stalled parked todo and 1 tripped background purpose.
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
-	}
-	s.todos.todos["t-stalled"] = &Todo{
+	putTodo(s, todobook.Todo{
 		ID: "t-stalled", Title: "Blocked migration", UpdatedAt: now.Add(-3 * time.Hour),
-		Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-3 * time.Hour)},
-	}
-	s.todos.mu.Unlock()
+		Supervision: &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: now.Add(-3 * time.Hour)},
+	})
 	kbKey := models.PurposeHealthKey{Purpose: "kb.project", Provider: "launcher.p1", Model: "m1"}
 	for range 7 {
 		s.models().PurposeHealthState().Record(kbKey, nil, false, 0, false, nil)
@@ -599,35 +593,32 @@ func TestSelfCheckAutoReviewBlockedAdvisoryAndLowNoise(t *testing.T) {
 	atUntil := now
 	doneAt := now.Add(-1 * time.Hour)
 
-	makeSvc := func(reviewCfg assistantwire.ReviewConfig, todos map[string]*Todo) *Service {
+	makeSvc := func(reviewCfg assistantwire.ReviewConfig, todos map[string]*todobook.Todo) *Service {
 		st := &selfCheckTestStore{memStore: &memStore{}}
 		f := newFakeHub().withMachine()
 		f.hello.Agents.Review = reviewCfg
 		s := newServiceOn(t, f, st)
-		s.todos.mu.Lock()
-		s.todos.todos = todos
-		s.todos.loaded = true
-		s.todos.mu.Unlock()
+		seedTodoMap(s, todos)
 		return s
 	}
 
 	// Positive: agents.review enabled on non-bypass mode with 2 fast-failed permission-blocked reviews in [since, until)
 	// (including one on an already-closed task); unrelated failures and out-of-window runs are ignored.
-	sPos := makeSvc(assistantwire.ReviewConfig{Launcher: "claude-review"}, map[string]*Todo{
-		"t-blk-open": {ID: "t-blk-open", Title: "Fix parser", Supervision: &Supervision{
-			AutoReview: &AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
+	sPos := makeSvc(assistantwire.ReviewConfig{Launcher: "claude-review"}, map[string]*todobook.Todo{
+		"t-blk-open": {ID: "t-blk-open", Title: "Fix parser", Supervision: &todobook.Supervision{
+			AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
 		}},
-		"t-blk-closed": {ID: "t-blk-closed", Title: "Fix router", DoneAt: &doneAt, Supervision: &Supervision{
-			AutoReview: &AutoReview{ID: "rv_2", State: autoFailed, Error: whyAutoDegradedStalled, EndedAt: &inWin2},
+		"t-blk-closed": {ID: "t-blk-closed", Title: "Fix router", DoneAt: &doneAt, Supervision: &todobook.Supervision{
+			AutoReview: &todobook.AutoReview{ID: "rv_2", State: autoFailed, Error: whyAutoDegradedStalled, EndedAt: &inWin2},
 		}},
-		"t-timeout": {ID: "t-timeout", Title: "Slow review", Supervision: &Supervision{
-			AutoReview: &AutoReview{ID: "rv_3", State: autoFailed, Error: whyTimeout, EndedAt: &inWin1},
+		"t-timeout": {ID: "t-timeout", Title: "Slow review", Supervision: &todobook.Supervision{
+			AutoReview: &todobook.AutoReview{ID: "rv_3", State: autoFailed, Error: whyTimeout, EndedAt: &inWin1},
 		}},
-		"t-old": {ID: "t-old", Title: "Old failure", Supervision: &Supervision{
-			AutoReview: &AutoReview{ID: "rv_4", State: autoFailed, Error: whyBlocked, EndedAt: &oldEnd},
+		"t-old": {ID: "t-old", Title: "Old failure", Supervision: &todobook.Supervision{
+			AutoReview: &todobook.AutoReview{ID: "rv_4", State: autoFailed, Error: whyBlocked, EndedAt: &oldEnd},
 		}},
-		"t-at-until": {ID: "t-at-until", Title: "Boundary excluded", Supervision: &Supervision{
-			AutoReview: &AutoReview{ID: "rv_5", State: autoFailed, Error: whyBlocked, EndedAt: &atUntil},
+		"t-at-until": {ID: "t-at-until", Title: "Boundary excluded", Supervision: &todobook.Supervision{
+			AutoReview: &todobook.AutoReview{ID: "rv_5", State: autoFailed, Error: whyBlocked, EndedAt: &atUntil},
 		}},
 	})
 
@@ -666,59 +657,59 @@ func TestSelfCheckAutoReviewBlockedAdvisoryAndLowNoise(t *testing.T) {
 	negCases := []struct {
 		name  string
 		cfg   assistantwire.ReviewConfig
-		todos map[string]*Todo
+		todos map[string]*todobook.Todo
 	}{
 		{
 			name: "already configured with bypassPermissions clears advisory",
 			cfg:  assistantwire.ReviewConfig{Launcher: "claude-review", Permission: proto.ModeBypass},
-			todos: map[string]*Todo{
-				"t-blk": {ID: "t-blk", Title: "Already fixed", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
+			todos: map[string]*todobook.Todo{
+				"t-blk": {ID: "t-blk", Title: "Already fixed", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
 				}},
 			},
 		},
 		{
 			name: "agents.review disabled emits no advisory",
 			cfg:  assistantwire.ReviewConfig{},
-			todos: map[string]*Todo{
-				"t-blk": {ID: "t-blk", Title: "Disabled now", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
+			todos: map[string]*todobook.Todo{
+				"t-blk": {ID: "t-blk", Title: "Disabled now", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
 				}},
 			},
 		},
 		{
 			name: "agents.review enabled on plan with no permission-blocked failures emits no advisory",
 			cfg:  assistantwire.ReviewConfig{Launcher: "claude-review"},
-			todos: map[string]*Todo{
-				"t-ok": {ID: "t-ok", Title: "Clean review", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_1", State: autoClean, EndedAt: &inWin1},
+			todos: map[string]*todobook.Todo{
+				"t-ok": {ID: "t-ok", Title: "Clean review", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoClean, EndedAt: &inWin1},
 				}},
-				"t-to": {ID: "t-to", Title: "Normal timeout", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_2", State: autoFailed, Error: whyTimeout, EndedAt: &inWin1},
+				"t-to": {ID: "t-to", Title: "Normal timeout", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_2", State: autoFailed, Error: whyTimeout, EndedAt: &inWin1},
 				}},
 			},
 		},
 		{
 			name: "newer autoClean review after blocked failure suppresses residual advisory",
 			cfg:  assistantwire.ReviewConfig{Launcher: "claude-review"},
-			todos: map[string]*Todo{
-				"t-blk-older": {ID: "t-blk-older", Title: "Earlier blocked review", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin2},
+			todos: map[string]*todobook.Todo{
+				"t-blk-older": {ID: "t-blk-older", Title: "Earlier blocked review", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin2},
 				}},
-				"t-clean-newer": {ID: "t-clean-newer", Title: "Later clean review", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_2", State: autoClean, EndedAt: &inWin1},
+				"t-clean-newer": {ID: "t-clean-newer", Title: "Later clean review", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_2", State: autoClean, EndedAt: &inWin1},
 				}},
 			},
 		},
 		{
 			name: "newer autoBlocking review after blocked failure suppresses residual advisory",
 			cfg:  assistantwire.ReviewConfig{Launcher: "claude-review"},
-			todos: map[string]*Todo{
-				"t-blk-older": {ID: "t-blk-older", Title: "Earlier blocked review", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_1", State: autoFailed, Error: whyAutoDegradedStalled, EndedAt: &inWin2},
+			todos: map[string]*todobook.Todo{
+				"t-blk-older": {ID: "t-blk-older", Title: "Earlier blocked review", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoFailed, Error: whyAutoDegradedStalled, EndedAt: &inWin2},
 				}},
-				"t-blocking-newer": {ID: "t-blocking-newer", Title: "Later blocking review", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_2", State: autoBlocking, EndedAt: &inWin1},
+				"t-blocking-newer": {ID: "t-blocking-newer", Title: "Later blocking review", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_2", State: todobook.AutoBlocking, EndedAt: &inWin1},
 				}},
 			},
 		},
@@ -740,12 +731,12 @@ func TestSelfCheckAutoReviewBlockedAdvisoryAndLowNoise(t *testing.T) {
 
 	// Older successful review BEFORE the latest blocked failure must NOT suppress the advisory.
 	t.Run("older success before newer blocked failure keeps advisory", func(t *testing.T) {
-		s := makeSvc(assistantwire.ReviewConfig{Launcher: "claude-review"}, map[string]*Todo{
-			"t-clean-older": {ID: "t-clean-older", Title: "Earlier clean review", Supervision: &Supervision{
-				AutoReview: &AutoReview{ID: "rv_1", State: autoClean, EndedAt: &inWin2},
+		s := makeSvc(assistantwire.ReviewConfig{Launcher: "claude-review"}, map[string]*todobook.Todo{
+			"t-clean-older": {ID: "t-clean-older", Title: "Earlier clean review", Supervision: &todobook.Supervision{
+				AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoClean, EndedAt: &inWin2},
 			}},
-			"t-blk-newer": {ID: "t-blk-newer", Title: "Newer blocked review", Supervision: &Supervision{
-				AutoReview: &AutoReview{ID: "rv_2", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
+			"t-blk-newer": {ID: "t-blk-newer", Title: "Newer blocked review", Supervision: &todobook.Supervision{
+				AutoReview: &todobook.AutoReview{ID: "rv_2", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
 			}},
 		})
 		rep := s.selfCheck().At(ctx, now, time.UTC, i18n.En, 24)
@@ -783,14 +774,11 @@ func TestSelfCheckAutoReviewBlockedAdvisoryAndLowNoise(t *testing.T) {
 				},
 			}
 			s := newServiceOnOpts(t, baseHub, st, Options{Hub: &hubOver{Hub: baseHub, hello: switchingHub.hello}})
-			s.todos.mu.Lock()
-			s.todos.todos = map[string]*Todo{
-				"t-blk": {ID: "t-blk", Title: "Blocked review", Supervision: &Supervision{
-					AutoReview: &AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
+			seedTodoMap(s, map[string]*todobook.Todo{
+				"t-blk": {ID: "t-blk", Title: "Blocked review", Supervision: &todobook.Supervision{
+					AutoReview: &todobook.AutoReview{ID: "rv_1", State: autoFailed, Error: whyBlocked, EndedAt: &inWin1},
 				}},
-			}
-			s.todos.loaded = true
-			s.todos.mu.Unlock()
+			})
 
 			brief := strings.Join(s.selfCheck().BriefLines(ctx, i18n.En, now, time.UTC), "\n")
 			if got := switchingHub.calls.Load(); got < 3 {

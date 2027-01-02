@@ -103,7 +103,7 @@ func TestClaudePluginWorktreeSettingsSurviveLaunchWrappers(t *testing.T) {
 	if sourced == path {
 		t.Fatal("model source did not generate settings")
 	}
-	fast, err := n.claudeFastModeSettings(ctx, launcher.Name, sourced, cwd)
+	fast, err := n.launcherConfig(ctx).ClaudeFastModeSettings(ctx, launcher.Name, sourced, cwd)
 	if err != nil {
 		t.Fatal(err)
 	}

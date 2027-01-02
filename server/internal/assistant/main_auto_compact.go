@@ -2,10 +2,13 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -154,7 +157,7 @@ func (h *autoCompactHost) AuditWaits(ctx context.Context, machine, sid, summary 
 	if !autoSupervisionOf(cfg) || (role != "main" && role != "leader") || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, Todo{}, false)
+	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, todobook.Todo{}, false)
 	if hidden == nil {
 		return
 	}

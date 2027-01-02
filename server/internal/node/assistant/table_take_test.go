@@ -168,11 +168,11 @@ func TestAProcessIsNotTakenFromItsTurn(t *testing.T) {
 	p := newProcess(agentexec.ProcessStart{ID: "conv"})
 	o.Register("conv", "", p)
 	p.HoldTurn()
-	if got, busy := o.TakeUnlessTurning("conv"); got != nil || !busy || o.Session("conv") != p {
+	if got, busy := standaloneSeat(&o).TakeUnlessTurning("conv", nil); got != nil || !busy || o.Session("conv") != p {
 		t.Fatalf("took %v from its turn (busy %v)", got, busy)
 	}
 	p.ReleaseTurn()
-	if got, busy := o.TakeUnlessTurning("conv"); got != p || busy || o.Has("conv") {
+	if got, busy := standaloneSeat(&o).TakeUnlessTurning("conv", nil); got != p || busy || o.Has("conv") {
 		t.Fatalf("took %v (busy %v)", got, busy)
 	}
 }

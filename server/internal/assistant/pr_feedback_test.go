@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestPRFeedbackFailureReportsAndExplicitOptOut(t *testing.T) {
@@ -58,7 +60,7 @@ func TestPRFeedbackFailureReportsAndExplicitOptOut(t *testing.T) {
 	}
 }
 
-func feedbackTestQueue(t *testing.T, s *Service, task Todo) prFeedbackQueue {
+func feedbackTestQueue(t *testing.T, s *Service, task todobook.Todo) prFeedbackQueue {
 	t.Helper()
 	q, err := readPRFeedbackQueue(t.Context(), s.store(), prFeedbackKey(task.ID, task.PRURL))
 	mustDo(t, err)
@@ -158,11 +160,7 @@ func TestPRFeedbackStaleFallbackSurvivesRestartAndReplaysOnce(t *testing.T) {
 	turnPREventsRouteOn(t, restarted)
 	restarted.deploy.forge = forge
 	mustDo(t, restarted.ensureTodosLoaded(ctx))
-	restored := todoNow(s, task.ID)
-	restarted.todos.mu.Lock()
-	restarted.todos.todos[restored.ID] = &restored
-	restarted.todos.activeBySession[[2]string{agent.MachineID, agent.SessionID}] = restored.ID
-	restarted.todos.mu.Unlock()
+	replaceTodoRowsForTest(restarted, todoRowsForTest(s))
 	restartedHub.setSessions(agent.MachineID, agent)
 	feedbackTestSendReceipt(restartedHub, agentSendReply{OK: true})
 	due := observedAt.Add(6 * time.Hour)

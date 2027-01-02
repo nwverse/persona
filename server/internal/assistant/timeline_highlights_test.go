@@ -388,15 +388,13 @@ func TestTimelineHighlightsBusOverlayDurableAndOldNodeCompat(t *testing.T) {
 	bOld.svc = s
 
 	// A supervisor pending_review todo on turn 2 waits for the supervisor, NOT the owner, so it must NOT mark needs_you.
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+	if todoRowsForTest(s) == nil {
+		replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 	}
-	s.todos.todos["todo_pr"] = &Todo{
+	putTodoAt(s, "todo_pr", todobook.Todo{
 		ID: "todo_pr", Title: "Review patch", Origin: "main-chat",
-		Supervision: &Supervision{State: todobook.ReviewPending, UpdatedAt: t0.Add(11 * time.Minute)},
-	}
-	s.todos.mu.Unlock()
+		Supervision: &todobook.Supervision{State: todobook.ReviewPending, UpdatedAt: t0.Add(11 * time.Minute)},
+	})
 
 	oldOut, err := bOld.request(ctx, devicewire.MethodReadCall, hiReq)
 	if err != nil {
@@ -763,14 +761,12 @@ func TestTimelineHighlightsStrictDecisionAndNeedsYouRules(t *testing.T) {
 	}
 
 	// Supervisor pending_review to-do on turn 23: must NOT mark needs_you.
-	s.todos.mu.Lock()
-	s.todos.todos = map[string]*Todo{
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{
 		"todo_sup_review": {
 			ID: "todo_sup_review", Title: "Verify PR", Origin: "main-sup",
-			Supervision: &Supervision{State: todobook.ReviewPending, UpdatedAt: t0.Add(230*time.Minute + 10*time.Second)},
+			Supervision: &todobook.Supervision{State: todobook.ReviewPending, UpdatedAt: t0.Add(230*time.Minute + 10*time.Second)},
 		},
-	}
-	s.todos.mu.Unlock()
+	})
 
 	// Pending interactions:
 	// - Turn 18: live owner-facing ask_user -> MUST mark needs_you.
@@ -992,15 +988,13 @@ func TestTimelineHighlightsDensityCap120TurnSupervisorFixture(t *testing.T) {
 	}})
 
 	// Add 8 supervisor pending_review to-dos: none may mark needs_you.
-	s.todos.mu.Lock()
-	s.todos.todos = map[string]*Todo{}
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
 	for k := 1; k <= 8; k++ {
-		s.todos.todos[fmt.Sprintf("todo_pr_%d", k)] = &Todo{
+		putTodoAt(s, fmt.Sprintf("todo_pr_%d", k), todobook.Todo{
 			ID: fmt.Sprintf("todo_pr_%d", k), Title: "Pending supervisor review", Origin: "sup-120",
-			Supervision: &Supervision{State: todobook.ReviewPending, UpdatedAt: t0.Add(time.Duration(k*12*5) * time.Minute)},
-		}
+			Supervision: &todobook.Supervision{State: todobook.ReviewPending, UpdatedAt: t0.Add(time.Duration(k*12*5) * time.Minute)},
+		})
 	}
-	s.todos.mu.Unlock()
 
 	if err := rich.PutConversationPage(ctx, db.ConversationPage{
 		MachineID: "server", SessionID: "sup-120", History: "h-120", Revision: 900,

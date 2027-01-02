@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -90,8 +91,8 @@ func TestBriefSortsDoneFailedAndSkipped(t *testing.T) {
 	e.closed("todo_nostart", "没开起来的", 2*time.Hour, "machine offline")
 	e.verify("todo_verify", "等验收的", time.Hour)
 	at := e.clk.Now().Add(-time.Hour)
-	e.s.todos.todos["todo_verify"].DoneAt, e.s.todos.todos["todo_verify"].DoneBy = &at, db.DoneByAuto // closed by the judge, the owner still verifies
-	e.s.todos.todos["todo_open"] = &Todo{ID: "todo_open", Title: "还在做的", Origin: "conv1"}
+	setTodoDoneAt(e.s, "todo_verify", at, db.DoneByAuto) // closed by the judge, the owner still verifies
+	putTodo(e.s, todobook.Todo{ID: "todo_open", Title: "还在做的", Origin: "conv1"})
 	sc := e.s.schedule().LoadSchedule(context.Background())
 	sc.Mu.Lock()
 	sc.Runs = []schedule.ScheduleRun{
