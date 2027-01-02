@@ -161,8 +161,8 @@ struct Star {
     seq: Option<u32>,
 }
 
-/// The legacy TypeScript card reader trims before stripping output headers and understands
-/// bracketed prefixes. Default to the manager's original order of operations.
+/// The legacy TypeScript card reader uses JSON.parse and trims before stripping headers
+/// and bracketed prefixes. Default to the manager's typed receipt decoder.
 #[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum ReceiptReader {

@@ -7,8 +7,8 @@ const ASK: &str = "mcp__persona__ask_user";
 
 pub(super) struct Case {
     pub input: Value,
-    hub: bool,
-    harmony: bool,
+    hub: Value,
+    harmony: Value,
 }
 
 fn case(tool: &str, text: &str, hub: bool, harmony: bool) -> Case {
@@ -17,7 +17,11 @@ fn case(tool: &str, text: &str, hub: bool, harmony: bool) -> Case {
         {"id":"q","role":"assistant","kind":"tool_use","seq":2,"tool_use_id":"call","tool_name":tool},
         {"id":"r","role":"user","kind":"tool_result","seq":3,"tool_use_id":"call","text":text,"is_error":false}
     ]});
-    Case { input, hub, harmony }
+    Case {
+        input,
+        hub: expected(hub),
+        harmony: expected(harmony),
+    }
 }
 
 pub(super) fn matrix() -> Vec<Case> {
@@ -100,7 +104,144 @@ pub(super) fn matrix() -> Vec<Case> {
     ] {
         rows.push(case(ASK, text, true, true));
     }
+    for key in ["reason", "status"] {
+        for (word, hub, harmony) in [
+            ("unreadable", false, true),
+            ("UnReAdAbLe", false, true),
+            ("open", false, false),
+            ("done", true, true),
+        ] {
+            rows.push(case(
+                ASK,
+                &format!(r#"{{"{key}":"ok","{key}":"{word}"}}"#),
+                hub,
+                harmony,
+            ));
+        }
+    }
+    for (text, hub, harmony) in [
+        (r#"{"by":"bot","answered_by":"helper","answered_by":""}"#, false, false),
+        (r#"{"status":"open","reason":"expired","reason":"ok"}"#, false, false),
+        (r#"{"reason":"withdrawn","status":"ok","status":""}"#, false, false),
+        (r#"{"action":"cancel","pending":false,"action":null}"#, false, true),
+        (r#"{"cancelled":true,"cancel":false,"cancelled":false}"#, true, true),
+        (r#"{"status":"open","status":"ok","pending":true}"#, false, false),
+        (r#"{"status":"done","Status":"dismissed","status":null}"#, false, true),
+        (r#"{"action":"cancel","Action":"confirm"}"#, true, false),
+    ] {
+        rows.push(case(ASK, text, hub, harmony));
+    }
+    supervised(&mut rows);
     rows
+}
+
+// A separate decision makes promotion observable; a star also distinguishes silence
+// from a finish with no visibility. Each pair is [without a star, with a star].
+fn supervised(rows: &mut Vec<Case>) {
+    let hidden = [false, false];
+    let promoted = [true, true];
+    let ordinary = [false, true];
+    for (tool, body, hub, harmony) in [
+        (
+            "supervision_finish",
+            r#"{"visibility":"user","visibility":"silent"}"#,
+            hidden,
+            hidden,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","visibility":"user"}"#,
+            promoted,
+            promoted,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","visibility":null}"#,
+            hidden,
+            ordinary,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","VISIBILITY":"user"}"#,
+            promoted,
+            hidden,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","noop":true,"noop":false}"#,
+            hidden,
+            hidden,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","noop":false,"noop":true}"#,
+            ordinary,
+            hidden,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","downgraded":false,"downgraded":true}"#,
+            ordinary,
+            hidden,
+        ),
+        (
+            "supervision_finish",
+            r#"{"visibility":"silent","pending":1,"pending":false}"#,
+            ordinary,
+            hidden,
+        ),
+        (
+            "task_review",
+            r#"{"background":true,"background":false}"#,
+            promoted,
+            promoted,
+        ),
+        (
+            "task_review",
+            r#"{"background":false,"background":true}"#,
+            ordinary,
+            ordinary,
+        ),
+        (
+            "task_review",
+            r#"{"background":true,"BACKGROUND":false}"#,
+            promoted,
+            ordinary,
+        ),
+        (
+            "task_review",
+            r#"{"background":true,"background":null}"#,
+            ordinary,
+            promoted,
+        ),
+    ] {
+        let args = if tool == "task_review" {
+            json!({"verdict":"accepted"})
+        } else {
+            json!({})
+        };
+        for (i, stars) in [vec![], vec!["r"]].iter().enumerate() {
+            let input = json!({"items":[
+                {"seq":1,"id":"u#0","role":"user","kind":"text","source":{"kind":"supervision"},"text":"Choose"},
+                {"seq":2,"id":"q","role":"assistant","tool_use_id":"q","kind":"tool_use","tool_name":"AskUserQuestion"},
+                {"seq":3,"id":"r","role":"user","kind":"tool_result","tool_use_id":"q","text":"The user answered: yes"},
+                {"seq":4,"id":"s","role":"assistant","tool_use_id":"s","kind":"tool_use","tool_name":format!("mcp__persona__{tool}"),"tool_input":args},
+                {"seq":5,"id":"f","role":"user","kind":"tool_result","tool_use_id":"s","text":body}],
+                "starred_item_ids":stars});
+            let marks = if stars.is_empty() {
+                vec!["decision"]
+            } else {
+                vec!["starred", "decision"]
+            };
+            let position = json!({"seq":1,"id":"u#0","origin":"supervision","marks":marks});
+            let result = |visible: bool| json!({"inputs":visible.then_some(&position).as_slice()});
+            rows.push(Case {
+                input,
+                hub: result(hub[i]),
+                harmony: result(harmony[i]),
+            });
+        }
+    }
 }
 
 fn expected(owner: bool) -> Value {
@@ -114,12 +255,12 @@ fn expected(owner: bool) -> Value {
 #[test]
 fn per_field_replacement_and_independent_dismissals() {
     let rows = matrix();
-    assert_eq!(rows.len(), 204);
+    assert_eq!(rows.len(), 244);
     for row in rows {
         let mut input = row.input;
-        assert_eq!(timeline(&input), expected(row.hub), "hub: {input}");
+        assert_eq!(timeline(&input), row.hub, "hub: {input}");
         input["receipt_reader"] = json!("harmony");
-        assert_eq!(timeline(&input), expected(row.harmony), "harmony: {input}");
+        assert_eq!(timeline(&input), row.harmony, "harmony: {input}");
     }
 }
 
@@ -129,8 +270,8 @@ pub(super) fn compare(results: &Value, offset: usize, rows: &[Case]) {
         let start = errors.len();
         for (i, row) in rows.iter().enumerate() {
             let reference = &results[key][offset + i];
-            let want = if reader == "hub" { row.hub } else { row.harmony };
-            assert_eq!(reference, &expected(want), "{reader} reference: {}", row.input);
+            let want = if reader == "hub" { &row.hub } else { &row.harmony };
+            assert_eq!(reference, want, "{reader} reference: {}", row.input);
             let mut input = row.input.clone();
             input["receipt_reader"] = json!(reader);
             let actual = timeline(&input);

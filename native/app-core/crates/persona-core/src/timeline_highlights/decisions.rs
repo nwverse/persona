@@ -33,54 +33,101 @@ struct Answer {
     background: bool,
     noop: bool,
     downgraded: bool,
-    unanswered: bool,
+    dismiss: bool,
+    cancel: bool,
+    cancelled: bool,
+    pending: bool,
+    remembered: bool,
+    auto_started: bool,
+    defaulted: bool,
+    has_by: bool,
+    has_answered_by: bool,
+    cancel_action: bool,
+    dismissed_reason: bool,
+    dismissed_status: bool,
 }
 
-fn dismissed(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "withdrawn"
-            | "cleared"
-            | "unreadable"
-            | "expired"
-            | "replied_in_chat"
-            | "cancelled"
-            | "canceled"
-            | "dismissed"
-            | "pending"
-            | "open"
-            | "defaulted"
-            | "auto_started"
-    )
+impl Answer {
+    // Each field can be overwritten independently. Combine the final predicates only
+    // after decoding: clearing `by` must not clear `answered_by`, for example.
+    fn unanswered(&self) -> bool {
+        self.dismiss
+            || self.cancel
+            || self.cancelled
+            || self.pending
+            || self.remembered
+            || self.auto_started
+            || self.defaulted
+            || self.has_by
+            || self.has_answered_by
+            || self.cancel_action
+            || self.dismissed_reason
+            || self.dismissed_status
+    }
 }
 
-fn receipt(body: &str) -> Option<Answer> {
+fn dismissed(value: &str, reader: ReceiptReader) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "unreadable" => reader == ReceiptReader::Hub,
+        "withdrawn" | "cleared" | "expired" | "replied_in_chat" | "cancelled" | "canceled" | "dismissed"
+        | "pending" | "open" | "defaulted" | "auto_started" => true,
+        _ => false,
+    }
+}
+
+fn receipt(body: &str, reader: ReceiptReader) -> Option<Answer> {
     let mut answer = Answer::default();
-    embedded_fields(body, |name, value| {
+    let mut assign = |name: &str, value: &Value| {
         if value.is_null() {
             return Some(());
         }
+        let flag = || match reader {
+            ReceiptReader::Hub => value.as_bool(),
+            ReceiptReader::Harmony => Some(value == true),
+        };
+        let text = || match reader {
+            ReceiptReader::Hub => value.as_str(),
+            ReceiptReader::Harmony => Some(value.as_str().unwrap_or_default()),
+        };
         match name {
             "visibility" => {
-                answer.visibility = match value.as_str()? {
+                answer.visibility = match text()? {
                     "user" => Visibility::User,
                     "silent" => Visibility::Silent,
                     _ => Visibility::Unknown,
                 }
             }
-            "noop" => answer.noop = value.as_bool()?,
-            "downgraded" => answer.downgraded = value.as_bool()?,
-            "background" => answer.background = value.as_bool()?,
-            "dismiss" | "cancel" | "cancelled" | "pending" | "remembered" | "auto_started" | "defaulted" => {
-                answer.unanswered |= value.as_bool()?;
-            }
-            "by" | "answered_by" => answer.unanswered |= !value.as_str()?.trim().is_empty(),
-            "action" => answer.unanswered |= value.as_str()?.trim().eq_ignore_ascii_case("cancel"),
-            "reason" | "status" => answer.unanswered |= dismissed(value.as_str()?),
+            // The older TypeScript finish reader considers only visibility.
+            "noop" if reader == ReceiptReader::Hub => answer.noop = flag()?,
+            "downgraded" if reader == ReceiptReader::Hub => answer.downgraded = flag()?,
+            "background" => answer.background = flag()?,
+            "dismiss" => answer.dismiss = flag()?,
+            "cancel" => answer.cancel = flag()?,
+            "cancelled" => answer.cancelled = flag()?,
+            "pending" => answer.pending = flag()?,
+            "remembered" => answer.remembered = flag()?,
+            "auto_started" => answer.auto_started = flag()?,
+            "defaulted" => answer.defaulted = flag()?,
+            "by" => answer.has_by = !text()?.trim().is_empty(),
+            "answered_by" => answer.has_answered_by = !text()?.trim().is_empty(),
+            "action" => answer.cancel_action = text()?.trim().eq_ignore_ascii_case("cancel"),
+            "reason" => answer.dismissed_reason = dismissed(text()?, reader),
+            "status" => answer.dismissed_status = dismissed(text()?, reader),
             _ => (),
         }
         Some(())
-    })?;
+    };
+    match reader {
+        // The Go struct sees every occurrence in order, even an earlier type error.
+        ReceiptReader::Hub => embedded_fields(body, assign)?,
+        // JSON.parse keeps only the last value of each exact key, including null.
+        ReceiptReader::Harmony => {
+            let fields: serde_json::Map<String, Value> = serde_json::from_str(body).ok()?;
+            for (name, value) in &fields {
+                assign(name, value)?;
+            }
+        }
+    }
     Some(answer)
 }
 
@@ -151,7 +198,11 @@ pub(super) fn evidence(call: &Block, result: &Block, reader: ReceiptReader) -> E
         input = arguments;
     }
     let body = body(&result.text, reader);
-    let parsed = if body.starts_with('{') { receipt(body) } else { None };
+    let parsed = if body.starts_with('{') {
+        receipt(body, reader)
+    } else {
+        None
+    };
     match name {
         "ask_user" | "notify_user" | "urgent_call" => out.promoted = true,
         "supervision_finish" | "interaction_answer" => {
@@ -178,6 +229,6 @@ pub(super) fn evidence(call: &Block, result: &Block, reader: ReceiptReader) -> E
         "AskUserQuestion" | "ExitPlanMode" if !folded => Card::QuestionOrPlan,
         _ => return out,
     };
-    out.decision = parsed.map_or_else(|| answered(body, card), |answer| !answer.unanswered);
+    out.decision = parsed.map_or_else(|| answered(body, card), |answer| !answer.unanswered());
     out
 }

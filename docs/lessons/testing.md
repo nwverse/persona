@@ -844,6 +844,11 @@ A result ending in `Output:` and a newline after a timestamp header is empty to 
 before removing that header leaves the word `Output:` in the older HarmonyOS decision reader. Pass the original
 bytes to each reader and pin both results for question and plan tools. Trimming in the test adapter hides the difference.
 
+Keep repeated receipt fields in the original result text. Parsing that text into a map before the Go comparison
+loses case-folded key order, nulls after a set value and earlier type errors. Compare both overwrite directions,
+then clear one field while a different dismissal is still set. The older TypeScript reader uses `JSON.parse`
+and can legitimately disagree with Go on the same bytes.
+
 For old supervision messages compare both the raw transcript and the hub-annotated items. The raw classifier can
 recover the source without recovering the user level. `transcripttext.Project` preserves both, so a decision-only
 round marked for the owner survives on the client. Replay the same text with an app ID, a restart ID and a logical

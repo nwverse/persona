@@ -1324,9 +1324,13 @@ Rust, the independent C11 client, host JNI and ArkTS compare every result in [ma
   accepts the host's already resolved `starred_item_ids`; only the cold overlay consumes raw star records.
   Stable star IDs match before sequence numbers. Positional IDs need a 32-hex proof with the same segment prefix and a sequence on a cold node.
   This is not the manager's durable fingerprint lookup, historical interaction lookup, model judgment or density cap.
-  `receipt_reader` defaults to `hub`. Use `harmony` only to reproduce the TypeScript decision reader's handling of
-  timestamp headers and bracketed prefixes. It trims before stripping headers, so a wrapped empty `Output:` can count
-  as an answer for a question or plan. The differential pins both answers instead of pre-trimming the source data.
+  `receipt_reader` defaults to `hub`. For repeated scalar keys it follows Go: match names case-insensitively,
+  keep the last non-null value per field and reject the JSON interpretation on any type error. Only then combine
+  the reasons an answer might not count. An `ask_user` card needs a valid receipt or an explicit owner-answer
+  prefix, while question and plan cards also accept plain text.
+  Use `harmony` to reproduce the older TypeScript decision reader. It uses the last value of each exact JSON key,
+  including null. It trims before stripping timestamp headers and bracketed prefixes, so a wrapped empty `Output:`
+  can count as an answer for a question or plan. The differential checks both readers against the original text.
 - `todo_wait` takes `{now, todo, sessions?, steps?}` (up to 4 MiB) and returns the reason itself or JSON `null`.
   It reads the waiting facts in the shared cases, not a complete list or board. The input `todo.phase` gates
   only `wait_state`, as in Go. It is a runtime report, not a filed phase. Independent live work, a park or a
