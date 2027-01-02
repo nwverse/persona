@@ -328,6 +328,133 @@ struct ChatLinesCacheTests {
                 "4 streaming updates must trigger at most 4 ChatLines cache misses, not double-project (got \(streamMisses))")
     }
 
+    // MARK: - Scrolling
+
+    /// A chat page in a window, its projections counted, and its list dragged by hand.
+    @MainActor private final class Page {
+        let key: SessionKey
+        let store: ChatStore
+        let window: UIWindow
+        private(set) var projections: [Int] = []
+        private(set) var lines = 0
+        private(set) var held = 0
+
+        init(_ name: String, style: ChatStyle, items: [Item]) async throws {
+            key = SessionKey(group: "\(name)-\(UUID().uuidString)", machineID: "box", sessionID: "\(name)-\(UUID().uuidString)")
+            let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "chat-\(name)-\(UUID().uuidString)"))
+            store = model.chat(key)
+            store.stopCaching()
+            store.merge(items, backlog: true, hasMore: false, authoritative: true)
+            for _ in 0..<80 where store.version == 0 { try await Task.sleep(for: .milliseconds(25)) }
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            ChatScratch.debugLinesCacheObserver = { [weak self] key, hit, count in
+                guard let self, key == self.key else { return }
+                self.lines = count
+                if !hit { self.projections.append(count) }
+            }
+            ChatScratch.debugLinesHeldObserver = { [weak self] key in if key == self?.key { self?.held += 1 } }
+            window.rootViewController = UIHostingController(rootView: NavigationStack { ChatView(key: key, style: style) }.environment(model))
+            window.isHidden = false
+            try await rest()
+            try await rest()
+        }
+
+        func close() {
+            ChatScratch.debugLinesCacheObserver = nil
+            ChatScratch.debugLinesHeldObserver = nil
+            window.isHidden = true
+        }
+
+        func rest() async throws {
+            try await Task.sleep(for: .milliseconds(300))
+            window.layoutIfNeeded()
+        }
+
+        /// Adds `item` as a live push does, and waits for its rows.
+        func receive(_ item: Item) async throws {
+            let version = store.version
+            store.merge([item], backlog: false, hasMore: false, authoritative: true)
+            for _ in 0..<80 where store.version == version { try await Task.sleep(for: .milliseconds(15)) }
+            try await rest()
+        }
+
+        func finger(down: Bool) async throws {
+            let list = try #require(Self.lists(in: window).max { $0.contentSize.height < $1.contentSize.height })
+            if down {
+                list.delegate?.scrollViewWillBeginDragging?(list)
+            } else {
+                list.delegate?.scrollViewDidEndDragging?(list, willDecelerate: false)
+            }
+            try await rest()
+        }
+
+        private static func lists(in view: UIView) -> [UIScrollView] {
+            ((view as? UIScrollView).map { [$0] } ?? []) + view.subviews.flatMap(lists)
+        }
+    }
+
+    private var conversation: [Item] {
+        (0..<12).flatMap { n in
+            [textItem(2 * n + 1, role: "user", text: "Question \(n)"),
+             textItem(2 * n + 2, text: "Answer \(n). " + String(repeating: "Some words to fill a few lines. ", count: 6))]
+        }
+    }
+
+    /// A finger on the list freezes the chat (`ChatView.Frozen`). Each drag of a chat where nothing had arrived used to
+    /// project the whole transcript as it went down and again as it came up (#53195).
+    @Test(arguments: [ChatStyle.assistant, .dev])
+    func draggingAChatWhereNothingArrivedProjectsNothing(style: ChatStyle) async throws {
+        let page = try await Page("drag", style: style, items: conversation)
+        defer { page.close() }
+        let before = page.projections.count, lines = page.lines
+        #expect(before >= 1 && lines > 0)
+        for drag in 1...3 {
+            try await page.finger(down: true)
+            #expect(page.held == drag, "the drag froze the chat with its lines up to date")
+            try await page.finger(down: false)
+        }
+        #expect(page.projections.count == before, "three drags projected \(page.projections.count - before) times")
+        #expect(page.lines == lines)
+    }
+
+    /// What arrives while the finger is down waits, and an Agent's frozen chat is not projected for it; let go at the newest
+    /// end, the chat is projected once and shows it.
+    @Test func whatArrivesDuringADragIsProjectedOnceAfterIt() async throws {
+        let page = try await Page("arrive", style: .dev, items: conversation)
+        defer { page.close() }
+        let before = page.projections.count, lines = page.lines
+        try await page.finger(down: true)
+        #expect(page.held == 1)
+        try await page.receive(textItem(101, role: "user", text: "One more"))
+        try await page.receive(textItem(102, text: "And its answer"))
+        #expect(page.projections.count == before && page.lines == lines, "the frozen chat stays as it was drawn")
+        try await page.finger(down: false)
+        #expect(page.projections.count == before + 1, "let go: \(page.projections.count - before) projections")
+        #expect(page.lines > lines, "what arrived shows")
+    }
+
+    /// `U7.LiveTimeline.project` moves the timeline's version on, which is part of the lines' key: read before the
+    /// projection only, every change of an Assistant conversation was projected twice (#53195).
+    @Test func anAssistantConversationProjectsEachChangeOnce() async throws {
+        TasksStore.shared.forget()
+        defer { TasksStore.shared.forget() }
+        let page = try await Page("once", style: .assistant, items: conversation)
+        defer { page.close() }
+        for n in 0..<4 {
+            let before = page.projections.count
+            let version = ChatTimelineU7Store.shared.timelineVersion(for: page.key.sessionID)
+            try await page.receive(textItem(201 + n, role: n % 2 == 0 ? "user" : "assistant", text: "Update \(n)"))
+            #expect(ChatTimelineU7Store.shared.timelineVersion(for: page.key.sessionID) > version, "the projection moved the timeline on")
+            #expect(page.projections.count == before + 1, "update \(n): \(page.projections.count - before) projections")
+        }
+        let before = page.projections.count
+        TasksStore.shared.received(noticeFeed("card", conversation: page.key.sessionID, at: 400), group: page.key.group)
+        try await page.rest()
+        #expect(page.projections.count == before + 1, "a card: \(page.projections.count - before) projections")
+    }
+
     @Test func chatFooterStackDoesNotRedrawOnUnrelatedStoreItemsAndShortCircuitsEarlyReturns() async throws {
         let key = SessionKey(group: "footer-obs-\(UUID().uuidString)", machineID: "box", sessionID: "s1")
         let dir = FileManager.default.temporaryDirectory

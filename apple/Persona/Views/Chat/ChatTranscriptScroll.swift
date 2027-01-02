@@ -1580,6 +1580,7 @@ extension ChatView {
         }
         .environment(\.chatLayout, layout)
         .modifier(ReplyUsageLoader(
+            store: store,
             items: store.items,
             lines: currentLines(),
             persona: style == .assistant,
@@ -2612,6 +2613,8 @@ extension ChatView {
         if phase != .idle { scratch.lastActivity = .now }
         SDKOperations.chatScroll(dragging: phase == .interacting, idle: phase == .idle, lines: scratch.lines.count,
                                  streaming: liveShown) // the person's drag, to its end (#40918)
+        // No formula or diagram is drawn in the frames of the user's scrolling (#53195).
+        MarkdownRenderer.shared.setScrolling(phase == .tracking || phase == .interacting || phase == .decelerating)
         #if DEBUG
         scratch.phase = "\(old)>\(phase)"
         #endif

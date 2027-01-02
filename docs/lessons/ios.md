@@ -2,6 +2,23 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## A cached projection must stay valid through the scroll that reads it (#53195)
+
+Production samples of `chat.scroll` showed `ChatView.currentLines` projecting the whole transcript in chats where nothing
+had arrived. Its cache compared the right inputs; the key was wrong in two ways.
+
+- **A key read before work that moves it on is stale when it is stored.** `LinesKey.feedU7Version` was read, then
+  `U7.LiveTimeline.project` took in the transcript and advanced that version, then the lines were kept under the old one: each
+  change was projected twice. Keep the result under the version the work left, and check that the same input projected again
+  gives the same result (`projectingTheSameInputAgainGivesTheSameOrder`).
+- **A state that means "keep what is drawn" is not a new input.** A finger on the list sets `frozen`, which is in the key,
+  so every drag projected twice to draw what was on screen. When the chat freezes with its lines up to date they are moved
+  to the frozen chat's key (`ChatScratch.holdDrawnLines`), and back when it lets go with nothing changed.
+
+Count projections, not hits, in a test that goes through the gesture (`draggingAChatWhereNothingArrivedProjectsNothing`).
+Read a profile's percentages against all main-thread samples: a frame timer shown at 6.9% was 6.9% of the named app
+symbols in the list, and 0.04% of the samples.
+
 ## What the Persona page read and landed while parked (#51159)
 
 A Core Task's to-do view is derived on the device (`CoreTaskViewBuilder`) and carries `next_change_at` over from an

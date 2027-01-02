@@ -430,6 +430,21 @@ extension ChatView {
         guard !Task.isCancelled else { return }
         scratch.finishPrewarm(pass, in: chat)
         askAhead(items, scope: scope)
+        warmFormulas(items, scope: scope)
+    }
+
+    /// Has the formulas of messages just read in drawn before their rows are scrolled to: a row that comes up without them
+    /// is laid out again when they arrive, in the middle of the scroll (#53195). After the first screen's own, as `askAhead`.
+    func warmFormulas(_ items: [Item], scope: String) {
+        Task { [scratch, key] in
+            let formulas = await Task.detached(priority: .utility) {
+                RowMemo.formulas(items, scope: scope, limit: MarkdownRenderer.mostAhead)
+            }.value
+            guard !formulas.isEmpty else { return }
+            try? await Task.sleep(for: .seconds(1))
+            guard scratch.presentationActive, RowMemo.scope(key) == scope else { return }
+            await MarkdownRenderer.shared.warm(formulas, points: RenderedText.points)
+        }
     }
 
     /// Asks about the files of messages just read in, before their rows are drawn: a row drawn with the answer never changes
@@ -1371,6 +1386,27 @@ final class ChatScratch {
     var lastActivity = Date.now
     var linesKey: LinesKey?
     var lines: [ChatLine] = []
+    /// The freeze (`ChatView.Frozen`) whose drawn lines were looked at already (`ChatView.holdDrawnLines`).
+    var heldFor: ChatView.Frozen?
+    /// The key `lines` had before the chat was frozen with them on screen, and the frozen chat's key they have since.
+    private var keyBeforeHold: (drawn: LinesKey, held: LinesKey)?
+
+    /// The chat froze with `lines` up to date: they are the frozen chat's lines too, under its key `held`.
+    func holdDrawnLines(under held: LinesKey) {
+        guard let drawn = linesKey else { return }
+        keyBeforeHold = (drawn, held)
+        linesKey = held
+    }
+
+    /// The chat is not frozen, its lines' key now `key`: when that is what it was before the hold, and the lines were not
+    /// projected again during it, they are up to date as they are.
+    func releaseDrawnLines(_ key: LinesKey) {
+        heldFor = nil
+        guard let kept = keyBeforeHold else { return }
+        keyBeforeHold = nil
+        if linesKey == kept.held, kept.drawn == key { linesKey = key }
+    }
+
     /// This page has projected its lines once: only its first projection may build just the newest blocks.
     var projectedOnce = false
     /// While `lines` holds only the newest blocks (`ChatTailFirst`): their key is not kept, so the next pass builds all.
@@ -1381,6 +1417,8 @@ final class ChatScratch {
     var linesCacheHits = 0
     var linesCacheMisses = 0
     @MainActor static var debugLinesCacheObserver: ((SessionKey, Bool, Int) -> Void)?
+    /// The lines on screen were kept for a chat that froze (`holdDrawnLines`).
+    @MainActor static var debugLinesHeldObserver: ((SessionKey) -> Void)?
     #endif
     /// Card reply adjacency and jump targets computed once per `lines` rebuild (`CardReplyPlacement`, #24998).
     var cardReplyPlaces: [String: CardReplyPlace] = [:]

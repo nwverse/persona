@@ -78,6 +78,47 @@ window.renderMath = async (tex, display, points) => {
   return display ? size(out) : [...size(out), ...line(out)];
 };
 
+// Several formulas for lines of text in one pass: each in a row of its own set as #out is for one (`renderMath`), the
+// rows under each other whole pixels apart, so every formula's pixels are what it has drawn alone. The answer has one
+// entry per source, in order: its box and line as `renderMath` gives them, or its source error.
+window.renderMathRows = async (sources, points) => {
+  await loadFonts();
+  const out = document.getElementById("out");
+  out.className = "inline";
+  out.style.fontSize = points + "px";
+  out.style.color = "#000";
+  out.innerHTML = "";
+  const rows = sources.map((tex) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    out.appendChild(row);
+    try {
+      katex.render(tex, row, { displayMode: false, throwOnError: true, output: "html", strict: "ignore", trust: false });
+    } catch (error) {
+      const parseError = window.katex?.ParseError;
+      if (!(parseError && error instanceof parseError)) throw error;
+      row.remove();
+      return { sourceError: error.message };
+    }
+    return row;
+  });
+  out.getBoundingClientRect(); // lay it out, so any font it still needs starts loading
+  await document.fonts.ready;
+  const boxes = rows.map((row) => row.sourceError ? null : [...size(row), ...line(row)]);
+  let next = null; // where the next row's box starts
+  const answers = rows.map((row, i) => {
+    if (row.sourceError) return { sourceError: row.sourceError };
+    const [x, y, width, height, baseline, top, bottom] = boxes[i];
+    if (!width || !height) return [0, 0, 0, 0]; // nothing to see, as `size` says it
+    const down = next === null ? 0 : next - y; // whole pixels: `size` rounds y and height
+    row.style.top = down + "px";
+    next = y + down + height + 16;
+    return [x, y + down, width, height, baseline + down, top + down, bottom + down];
+  });
+  await frame();
+  return answers;
+};
+
 // Mermaid (5.5 MB) is loaded on the first diagram, so a page that draws only formulas never parses it. A failed load
 // leaves the next request free to load the script again.
 let mermaidLoaded = null;
