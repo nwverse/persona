@@ -151,6 +151,7 @@ emulator results never fill the physical-device column.
 | `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
 | `meeting_echo` / `meeting_transcription_problems` / `capability_matrix` | [25 echo decisions](../../spec/fixtures/meeting-echo/README.md), [9 transcription problems](../../spec/fixtures/meeting-transcription-problems/README.md), [6 snapshots](../../spec/fixtures/capability-matrix/cases.json) and bounded matrices | All 40 under CheckJNI, test declarations only | All 40, independent C11 client | | All 40 through the helper and explicitly registered hooks | Compile and declaration checks only | Offline replay only (#53189) | No device run |
 | `people_lookup_bounds` / `main_chat_background` / `onboard_presets` | [30 lookup boundaries](../../spec/fixtures/people-lookup-bounds/README.md), [46 detachment decisions](../../spec/fixtures/main-chat-background/cases.json), [7 preset previews](../../spec/fixtures/onboard-presets/cases.json) and bounded matrices | All 83 under CheckJNI, test declarations only | All 83, independent C11 client | | All 83 through the helper and optional hooks | Generated callbacks on Linux via Node-API, not a device | Offline replay only (#53266) | No device run |
+| `preview_handoff` / `plan_continuation` / `persona_cards` | [36 offers](../../spec/fixtures/preview-handoff/README.md), [37 plan pages](../../spec/fixtures/plan-continuation/README.md), [four card lists](../../spec/fixtures/persona-cards/README.md) and bounded checks | All 77 under CheckJNI, host/debug only | All 77, independent C11 client | | All 77 through the helper and explicitly registered hooks | Linux Node-API replay and OHOS declaration checks | Offline only (#53351) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1371,6 +1372,49 @@ PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test te
 On Linux, `bash tests/snapshot_napi.sh` also exercises all 83 cases through the generated Node-API callbacks
 and the registry. Use the same host prerequisites as for speaker alignment above. No device library is loaded.
 
+## Preview handoffs, plan continuation and pending cards (#53351)
+
+For native maintainers replaying snapshots off the UI thread. The `handoff-replay` feature exposes three
+JSON readers via C11, host/debug JNI and HarmonyOS. Android Release disables this feature and exports none of
+these C or JNI functions. There is no production reader change. An invalid request or more than 512 KiB of
+UTF-8 yields empty C bytes, an empty JNI string or a NAPI error. A missing, throwing or rejected optional
+`CoreProjections.ts` hook falls back to the caller's reader once. The [manifest](tests/handoff_manifest.json)
+pins names and order, not answers.
+
+- [Preview handoff](../../spec/fixtures/preview-handoff/README.md): pass `{kind, url, allow_private}` and, for
+  `blocked`, `origin` (possibly empty). A recognized custom scheme can only offer the validated HTTP(S) origin,
+  never the payload. The node's scheme table is embedded at compile time and participates in native build cache
+  keys. Check the 8,192-byte limit, raw authority, escapes, IP literals and metadata without resolving a name.
+  `page` matches a complete redirector domain or subdomain against the lowercased hostname, not a substring.
+  These fields are the node's offer, not the Web parser's additional checks or permission to launch a browser.
+- [Plan continuation](../../spec/fixtures/plan-continuation/README.md): pass `{conversation, plans, todos}`.
+  Optional `now` is an RFC 3339 snapshot instant for deferred replacement work. Without it a positive deferral
+  stays deferred. Look up runs across conversations, but return only this conversation's plan IDs. Preserve
+  task order, empty lines and the original order of agents within the first two-minute wave. Compare links at
+  millisecond precision, including the plan's instant but excluding the next takeover. An unseen successor can
+  claim a live agent, not a released one. Only an omitted agent list permits the confirmed placement fallback.
+  A replacement needs to be open or finished. A nonterminal row with a start diagnostic and `done_at` can
+  connect related work, but cannot by itself cover another failed start.
+  Reject excessive fan-out: tasks times (tasks plus links plus plans) above 8,388,608 or more than 512 KiB of repeated
+  card IDs and agent names including 32 bytes per card.
+- [Pending cards](../../spec/fixtures/persona-cards/README.md): pass one manager's `{sessions, interactions, muted?}`.
+  Return `{card_ids}` in input order before count-view truncation. Use the asking session, not a fold host.
+  Exclude display copies and delegated decisions. A sessionless owner card also belongs to the main conversation;
+  a missing named asker has unknown visibility. A known zero returns an empty list, not a refusal.
+
+With the Web client's locked dependencies installed, cached Go dependencies and Node 24, run from `native/app-core`:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/handoff_differential.mjs
+bash tests/snapshot_napi.sh
+```
+
+The [offline differential](tests/handoff_differential.mjs) uses temporary `go test -overlay` files to call the
+node classifiers and the counts adapter, and Vite to load the Web event readers and `planHandoffs`. It checks
+all 77 cases and generated inputs without changing the reference packages. The last command additionally tests
+actual generated Node-API callbacks on Linux, not a device build.
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1954,6 +1998,8 @@ nine classifications, `persona_core_project_capability_matrix` for six readiness
 and `persona_core_project_todo_push` for eight decisions,
 `persona_core_project_people_lookup_bounds` for 30 queries, `persona_core_project_main_chat_background` for
 46 rounds and `persona_core_project_onboard_presets` for seven previews,
+`persona_core_project_preview_handoff` for 36 offers, `persona_core_project_plan_continuation` for 37 plan pages
+and `persona_core_project_persona_cards` for four pending-card lists,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -1995,7 +2041,8 @@ file kinds, link classification, permission titles, kept views, token counts, to
 injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, rewind/edit, forwarding, relative
 time, tool input clipping, session details, provider links, source choices, filed to-do counts, preference scope,
 raw file probes, extension checks, due groups, attention statistics and policy, pixel scrolls, echo decisions,
-transcription problems, capability snapshots, state and static-turn fixtures through the real JNI binding under CheckJNI.
+transcription problems, capability snapshots, preview offers, plan continuation, pending Persona cards, state and
+static-turn fixtures through the real JNI binding under CheckJNI.
 `StateBindingFixtureTest` (#9691) compares the
 complete expected objects for two `session_state` and eleven `hub_state` fixtures through `NativeBridge.projectState`.
 The pure fixture adapter in `persona_core::state` is shared with the ArkTS host helper; no second state machine,

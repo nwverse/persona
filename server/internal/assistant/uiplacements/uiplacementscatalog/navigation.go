@@ -202,14 +202,17 @@ func navigationRegionDecls() []regionDecl {
 				"web:compact": {
 					"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
 					"core/usage.pinned-bar", "core/usage.reset-timeline", "core/usage.unconnected",
+					"core/usage.hide-accounts",
 				},
 				"web:regular": {
 					"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
 					"core/usage.pinned-bar", "core/usage.reset-timeline", "core/usage.unconnected",
+					"core/usage.hide-accounts",
 				},
 			},
 			entries: []entryDecl{
 				webEntry("core/usage.refresh", pinned),
+				webEntry("core/usage.hide-accounts", hidden),
 				webEntry("core/usage.view-toggle", pinned),
 				webEntry("core/usage.scale-toggle", pinned),
 				webEntry("core/usage.pinned-bar", pinned),

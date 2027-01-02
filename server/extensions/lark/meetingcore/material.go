@@ -1,4 +1,4 @@
-package feishubot
+package meetingcore
 
 import (
 	"context"
@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
-	"github.com/nwverse/persona/server/internal/larkmeetingwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/sdk/go/textfmt"
 )
 
 const (
@@ -25,13 +25,13 @@ const (
 )
 
 var (
-	chatLinkRe  = lazyre.New(`https?://[A-Za-z0-9._~:/?#@!$&'*+,;=%-]+`)
-	scopeNameRe = lazyre.New(`[a-z][a-z0-9_]*:[a-z0-9_.:-]+`)
+	chatLinkRe  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`https?://[A-Za-z0-9._~:/?#@!$&'*+,;=%-]+`) })
+	scopeNameRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[a-z][a-z0-9_]*:[a-z0-9_.:-]+`) })
 )
 
 var feishuDocHosts = []string{"feishu.cn", "larksuite.com", "larkoffice.com"}
 
-var feishuPathObjTypes = map[string]larkmeetingwire.DocObjType{
+var feishuPathObjTypes = map[string]string{
 	"docx":      "docx",
 	"docs":      "doc",
 	"doc":       "doc",
@@ -48,7 +48,7 @@ var feishuPathObjTypes = map[string]larkmeetingwire.DocObjType{
 
 // ParseFeishuDocURL recognizes a Feishu / Lark cloud document URL (plus any extraHosts, such as a private
 // domain or test server host) and returns its canonical object type and token.
-func ParseFeishuDocURL(rawURL string, extraHosts ...string) (larkmeetingwire.DocObjType, larkmeetingwire.DocToken, bool) {
+func ParseFeishuDocURL(rawURL string, extraHosts ...string) (string, string, bool) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return "", "", false
@@ -91,7 +91,7 @@ func ParseFeishuDocURL(rawURL string, extraHosts ...string) (larkmeetingwire.Doc
 		if objType == "wiki" && (strings.EqualFold(tok, "space") || strings.EqualFold(tok, "settings")) {
 			return "", "", false
 		}
-		return objType, larkmeetingwire.DocToken(tok), true
+		return objType, tok, true
 	}
 	return "", "", false
 }
@@ -109,7 +109,7 @@ func leadingAlnumToken(s string) string {
 	return s[:end]
 }
 
-func normalizeChatMsgType(values ...string) larkmeetingwire.ChatMsgType {
+func normalizeChatMsgType(values ...string) string {
 	for _, v := range values {
 		s := strings.ToLower(strings.TrimSpace(v))
 		if s == "" {
@@ -127,26 +127,26 @@ func normalizeChatMsgType(values ...string) larkmeetingwire.ChatMsgType {
 		case "post", "rich_text":
 			return "post"
 		default:
-			return larkmeetingwire.ChatMsgType(s)
+			return s
 		}
 	}
 	return ""
 }
 
 type parsedMeetingChat struct {
-	msgType  larkmeetingwire.ChatMsgType
+	msgType  string
 	text     string
-	imageKey larkmeetingwire.ResourceKey
-	fileKey  larkmeetingwire.ResourceKey
+	imageKey string
+	fileKey  string
 	fileName string
 	links    []string
 }
 
-func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitURL string, msgType larkmeetingwire.ChatMsgType) parsedMeetingChat {
+func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitURL, msgType string) parsedMeetingChat {
 	out := parsedMeetingChat{
 		msgType:  msgType,
-		imageKey: larkmeetingwire.ResourceKey(strings.TrimSpace(imageKey)),
-		fileKey:  larkmeetingwire.ResourceKey(strings.TrimSpace(fileKey)),
+		imageKey: strings.TrimSpace(imageKey),
+		fileKey:  strings.TrimSpace(fileKey),
 		fileName: strings.TrimSpace(fileName),
 	}
 	addLink := func(raw string) {
@@ -168,24 +168,24 @@ func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitUR
 	rawContent = strings.TrimSpace(rawContent)
 	if rawContent != "" && strings.HasPrefix(rawContent, "{") {
 		var obj struct {
-			Text     string                      `json:"text"`
-			Title    string                      `json:"title"`
-			ImageKey larkmeetingwire.ResourceKey `json:"image_key"`
-			FileKey  larkmeetingwire.ResourceKey `json:"file_key"`
-			FileName string                      `json:"file_name"`
-			URL      string                      `json:"url"`
-			Href     string                      `json:"href"`
-			Content  [][]postNode                `json:"content"`
-			ZhCN     *postLangBody               `json:"zh_cn"`
-			EnUS     *postLangBody               `json:"en_us"`
-			JaJP     *postLangBody               `json:"ja_jp"`
+			Text     string        `json:"text"`
+			Title    string        `json:"title"`
+			ImageKey string        `json:"image_key"`
+			FileKey  string        `json:"file_key"`
+			FileName string        `json:"file_name"`
+			URL      string        `json:"url"`
+			Href     string        `json:"href"`
+			Content  [][]postNode  `json:"content"`
+			ZhCN     *postLangBody `json:"zh_cn"`
+			EnUS     *postLangBody `json:"en_us"`
+			JaJP     *postLangBody `json:"ja_jp"`
 		}
 		if json.Unmarshal([]byte(rawContent), &obj) == nil {
 			if out.imageKey == "" && obj.ImageKey != "" {
-				out.imageKey = larkmeetingwire.ResourceKey(strings.TrimSpace(string(obj.ImageKey)))
+				out.imageKey = strings.TrimSpace(obj.ImageKey)
 			}
 			if out.fileKey == "" && obj.FileKey != "" {
-				out.fileKey = larkmeetingwire.ResourceKey(strings.TrimSpace(string(obj.FileKey)))
+				out.fileKey = strings.TrimSpace(obj.FileKey)
 			}
 			if out.fileName == "" && obj.FileName != "" {
 				out.fileName = strings.TrimSpace(obj.FileName)
@@ -214,7 +214,7 @@ func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitUR
 							}
 						case "img":
 							if out.imageKey == "" && node.ImageKey != "" {
-								out.imageKey = larkmeetingwire.ResourceKey(strings.TrimSpace(string(node.ImageKey)))
+								out.imageKey = strings.TrimSpace(node.ImageKey)
 							}
 						case "text", "at":
 							if node.Text != "" {
@@ -248,7 +248,7 @@ func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitUR
 	}
 
 	if out.text != "" {
-		for _, m := range chatLinkRe.FindAllString(out.text, -1) {
+		for _, m := range chatLinkRe().FindAllString(out.text, -1) {
 			addLink(m)
 		}
 	}
@@ -266,10 +266,10 @@ func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitUR
 }
 
 type postNode struct {
-	Tag      string                      `json:"tag"`
-	Text     string                      `json:"text"`
-	Href     string                      `json:"href"`
-	ImageKey larkmeetingwire.ResourceKey `json:"image_key"`
+	Tag      string `json:"tag"`
+	Text     string `json:"text"`
+	Href     string `json:"href"`
+	ImageKey string `json:"image_key"`
 }
 
 type postLangBody struct {
@@ -277,12 +277,29 @@ type postLangBody struct {
 	Content [][]postNode `json:"content"`
 }
 
+// SharedDoc is the result of attempting to read a shared Feishu cloud document.
+type SharedDoc struct {
+	title            string
+	url              string
+	objType          string
+	token            string
+	content          string
+	unreadableReason string
+}
+
+func (d SharedDoc) Title() string            { return d.title }
+func (d SharedDoc) URL() string              { return d.url }
+func (d SharedDoc) ObjType() string          { return d.objType }
+func (d SharedDoc) Token() string            { return d.token }
+func (d SharedDoc) Content() string          { return d.content }
+func (d SharedDoc) UnreadableReason() string { return d.unreadableReason }
+
 type sharedDocGetFunc func(ctx context.Context, name, path string, out any) error
 
 // ReadSharedDoc attempts to read a shared Feishu / Lark cloud document using the bot's tenant token.
 // External (non-Feishu) URLs are never fetched. Missing scopes, document permission denials, and unsupported
 // document types degrade cleanly into SharedDoc.UnreadableReason with a nil error so a meeting is never disrupted.
-func (c *Client) ReadSharedDoc(ctx context.Context, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error) {
+func (c *Client) ReadSharedDoc(ctx context.Context, rawURL, objType, token string) (SharedDoc, error) {
 	return c.readSharedDocWith(ctx, func(ctx context.Context, name, path string, out any) error {
 		return c.call(ctx, name, http.MethodGet, path, nil, out)
 	}, rawURL, objType, token)
@@ -290,24 +307,23 @@ func (c *Client) ReadSharedDoc(ctx context.Context, rawURL string, objType larkm
 
 // ReadSharedDocAsUser is ReadSharedDoc using a user access token (read-only GET only) when the bot's app identity
 // lacks access to a shared document that the meeting owner can read. Never logs or embeds the token in errors.
-func (c *Client) ReadSharedDocAsUser(ctx context.Context, userToken, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error) {
+func (c *Client) ReadSharedDocAsUser(ctx context.Context, userToken, rawURL, objType, token string) (SharedDoc, error) {
 	userToken = strings.TrimSpace(userToken)
 	if userToken == "" {
-		return larkmeetingwire.SharedDoc{URL: strings.TrimSpace(rawURL), ObjType: objType, Token: token}, errors.New("feishu shared doc: user token is required")
+		return SharedDoc{url: strings.TrimSpace(rawURL), objType: objType, token: token}, errors.New("feishu shared doc: user token is required")
 	}
-	tokFn := func(context.Context, bool) (string, error) { return userToken, nil }
 	return c.readSharedDocWith(ctx, func(ctx context.Context, name, path string, out any) error {
-		return c.callBodyAs(ctx, tokFn, false, name, http.MethodGet, path, nil, "", out, true)
+		return c.callAsUser(ctx, userToken, name, http.MethodGet, path, nil, out)
 	}, rawURL, objType, token)
 }
 
-func (c *Client) readSharedDocWith(ctx context.Context, callGet sharedDocGetFunc, rawURL string, objType larkmeetingwire.DocObjType, token larkmeetingwire.DocToken) (larkmeetingwire.SharedDoc, error) {
+func (c *Client) readSharedDocWith(ctx context.Context, callGet sharedDocGetFunc, rawURL, objType, token string) (SharedDoc, error) {
 	rawURL = strings.TrimSpace(rawURL)
-	objType = larkmeetingwire.DocObjType(strings.ToLower(strings.TrimSpace(string(objType))))
-	token = larkmeetingwire.DocToken(strings.TrimSpace(string(token)))
+	objType = strings.ToLower(strings.TrimSpace(objType))
+	token = strings.TrimSpace(token)
 
 	if objType == "" || token == "" {
-		parsedType, parsedToken, ok := ParseFeishuDocURL(rawURL, hostOfURL(c.domain))
+		parsedType, parsedToken, ok := ParseFeishuDocURL(rawURL, c.extraDocHost)
 		if ok {
 			if objType == "" {
 				objType = parsedType
@@ -317,92 +333,100 @@ func (c *Client) readSharedDocWith(ctx context.Context, callGet sharedDocGetFunc
 			}
 		}
 	}
-	out := larkmeetingwire.SharedDoc{
-		URL:     rawURL,
-		ObjType: objType,
-		Token:   token,
+	out := SharedDoc{
+		url:     rawURL,
+		objType: objType,
+		token:   token,
 	}
 	if objType == "" || token == "" {
 		return out, nil
 	}
 
 	if objType == "wiki" {
-		nodeTitle, resolvedType, resolvedToken, err := readWikiNodeWith(ctx, callGet, string(token))
+		nodeTitle, resolvedType, resolvedToken, err := readWikiNodeWith(ctx, callGet, token)
 		if err != nil {
-			out.UnreadableReason = ClassifyMaterialError("wiki", err)
+			out.unreadableReason = c.classifyMaterialError("wiki", err)
 			return out, nil
 		}
 		if nodeTitle != "" {
-			out.Title = nodeTitle
+			out.title = nodeTitle
 		}
 		if resolvedType != "" {
 			objType = resolvedType
-			out.ObjType = resolvedType
+			out.objType = resolvedType
 		}
 		if resolvedToken != "" {
 			token = resolvedToken
-			out.Token = resolvedToken
+			out.token = resolvedToken
 		}
 	}
 
 	switch objType {
 	case "docx":
-		title, content, err := readDocxContentWith(ctx, callGet, string(token))
+		title, content, err := readDocxContentWith(ctx, callGet, token)
 		if title != "" {
-			out.Title = title
+			out.title = title
 		}
 		if err != nil {
-			out.UnreadableReason = ClassifyMaterialError("docx", err)
+			out.unreadableReason = c.classifyMaterialError("docx", err)
 			return out, nil
 		}
-		out.Content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
+		out.content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
 		return out, nil
 
 	case "sheet":
-		title, content, err := readSheetContentWith(ctx, callGet, string(token))
+		title, content, err := readSheetContentWith(ctx, callGet, token)
 		if title != "" {
-			out.Title = title
+			out.title = title
 		}
 		if err != nil {
-			out.UnreadableReason = ClassifyMaterialError("sheet", err)
+			out.unreadableReason = c.classifyMaterialError("sheet", err)
 			return out, nil
 		}
-		out.Content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
+		out.content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
 		return out, nil
 
 	case "bitable":
-		title, content, err := readBitableContentWith(ctx, callGet, string(token))
+		title, content, err := readBitableContentWith(ctx, callGet, token)
 		if title != "" {
-			out.Title = title
+			out.title = title
 		}
 		if err != nil {
-			out.UnreadableReason = ClassifyMaterialError("bitable", err)
+			out.unreadableReason = c.classifyMaterialError("bitable", err)
 			return out, nil
 		}
-		out.Content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
+		out.content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
 		return out, nil
 
 	case "doc":
-		content, err := readLegacyDocContentWith(ctx, callGet, string(token))
+		content, err := readLegacyDocContentWith(ctx, callGet, token)
 		if err != nil {
-			out.UnreadableReason = ClassifyMaterialError("doc", err)
+			out.unreadableReason = c.classifyMaterialError("doc", err)
 			return out, nil
 		}
-		out.Content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
+		out.content = textfmt.Clip(strings.TrimSpace(content), maxSharedDocRunes)
 		return out, nil
 
 	default:
-		out.UnreadableReason = fmt.Sprintf("Feishu %s content cannot be read via document text API", objType)
+		out.unreadableReason = fmt.Sprintf("Feishu %s content cannot be read via document text API", objType)
 		return out, nil
 	}
 }
 
-func readWikiNodeWith(ctx context.Context, callGet sharedDocGetFunc, nodeToken string) (title string, objType larkmeetingwire.DocObjType, objToken larkmeetingwire.DocToken, err error) {
+func (c *Client) classifyMaterialError(kind string, err error) string {
+	if err == nil {
+		return ""
+	}
+	code, msg, hasAPI, tooLarge := c.errInfo(err)
+	return ClassifyMaterialError(kind, code, hasAPI, msg, tooLarge)
+}
+
+func readWikiNodeWith(ctx context.Context, callGet sharedDocGetFunc, nodeToken string) (title, objType, objToken string, err error) {
 	var data struct {
 		Node struct {
-			Title    string                     `json:"title"`
-			ObjType  larkmeetingwire.DocObjType `json:"obj_type"`
-			ObjToken larkmeetingwire.DocToken   `json:"obj_token"`
+			Title    string `json:"title"`
+			ObjType  string `json:"obj_type"`
+			ObjToken string `json:"obj_token"`
 		} `json:"node"`
 	}
 	err = callGet(ctx, "wiki_node", "/open-apis/wiki/v2/spaces/get_node?token="+url.QueryEscape(nodeToken), &data)
@@ -410,8 +434,8 @@ func readWikiNodeWith(ctx context.Context, callGet sharedDocGetFunc, nodeToken s
 		return "", "", "", err
 	}
 	return strings.TrimSpace(data.Node.Title),
-		larkmeetingwire.DocObjType(strings.ToLower(strings.TrimSpace(string(data.Node.ObjType)))),
-		larkmeetingwire.DocToken(strings.TrimSpace(string(data.Node.ObjToken))),
+		strings.ToLower(strings.TrimSpace(data.Node.ObjType)),
+		strings.TrimSpace(data.Node.ObjToken),
 		nil
 }
 
@@ -458,9 +482,9 @@ func readSheetContentWith(ctx context.Context, callGet sharedDocGetFunc, token s
 
 	var list struct {
 		Sheets []struct {
-			SheetID      larkmeetingwire.DocToken   `json:"sheet_id"`
-			Title        string                     `json:"title"`
-			ResourceType larkmeetingwire.DocObjType `json:"resource_type"`
+			SheetID      string `json:"sheet_id"`
+			Title        string `json:"title"`
+			ResourceType string `json:"resource_type"`
 		} `json:"sheets"`
 	}
 	if err := callGet(ctx, "sheet_list", "/open-apis/sheets/v3/spreadsheets/"+url.PathEscape(token)+"/sheets/query", &list); err != nil {
@@ -481,14 +505,14 @@ func readSheetContentWith(ctx context.Context, callGet sharedDocGetFunc, token s
 				Values [][]any `json:"values"`
 			} `json:"valueRange"`
 		}
-		path := "/open-apis/sheets/v2/spreadsheets/" + url.PathEscape(token) + "/values/" + url.PathEscape(string(sh.SheetID)) + "!" + sharedSheetRange + "?valueRenderOption=ToString"
+		path := "/open-apis/sheets/v2/spreadsheets/" + url.PathEscape(token) + "/values/" + url.PathEscape(sh.SheetID) + "!" + sharedSheetRange + "?valueRenderOption=ToString"
 		if err := callGet(ctx, "sheet_values", path, &vals); err != nil {
 			return title, "", err
 		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
-		heading := firstNonEmptyString(sh.Title, string(sh.SheetID))
+		heading := firstNonEmptyString(sh.Title, sh.SheetID)
 		b.WriteString("## " + heading + "\n")
 		for _, row := range vals.ValueRange.Values {
 			cells := make([]string, 0, len(row))
@@ -522,8 +546,8 @@ func readBitableContentWith(ctx context.Context, callGet sharedDocGetFunc, token
 
 	var tables struct {
 		Items []struct {
-			TableID larkmeetingwire.DocToken `json:"table_id"`
-			Name    string                   `json:"name"`
+			TableID string `json:"table_id"`
+			Name    string `json:"name"`
 		} `json:"items"`
 	}
 	base := "/open-apis/bitable/v1/apps/" + url.PathEscape(token) + "/tables"
@@ -540,14 +564,14 @@ func readBitableContentWith(ctx context.Context, callGet sharedDocGetFunc, token
 				Fields map[string]json.RawMessage `json:"fields"`
 			} `json:"items"`
 		}
-		path := fmt.Sprintf("%s/%s/records?page_size=%d", base, url.PathEscape(string(tbl.TableID)), maxSharedRows)
+		path := fmt.Sprintf("%s/%s/records?page_size=%d", base, url.PathEscape(tbl.TableID), maxSharedRows)
 		if err := callGet(ctx, "bitable_records", path, &recs); err != nil {
 			return title, "", err
 		}
 		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
-		b.WriteString("## " + firstNonEmptyString(tbl.Name, string(tbl.TableID)) + "\n")
+		b.WriteString("## " + firstNonEmptyString(tbl.Name, tbl.TableID) + "\n")
 		for _, rec := range recs.Items {
 			keys := make([]string, 0, len(rec.Fields))
 			for k := range rec.Fields {
@@ -599,18 +623,14 @@ func formatCellValue(v any) string {
 
 // ClassifyMaterialError turns a Feishu document or resource API error into a concise, secret-free reason
 // explaining why the material could not be read.
-func ClassifyMaterialError(kind string, err error) string {
-	if err == nil {
-		return ""
-	}
-	if errors.Is(err, ErrTooLarge) {
+func ClassifyMaterialError(kind string, code int, hasAPI bool, msg string, tooLarge bool) string {
+	if tooLarge {
 		return "file exceeds size limit"
 	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		switch apiErr.Code {
-		case 99991672:
-			scope := extractScopeHint(apiErr.Msg, kind)
+	if hasAPI {
+		switch code {
+		case CodeAppScopeMissing:
+			scope := extractScopeHint(msg, kind)
 			if scope != "" {
 				return fmt.Sprintf("missing Feishu app permission (%s)", scope)
 			}
@@ -626,8 +646,8 @@ func ClassifyMaterialError(kind string, err error) string {
 			}
 			return "document not found or inaccessible"
 		default:
-			if apiErr.Code > 0 {
-				return fmt.Sprintf("could not read content (Feishu API code %d)", apiErr.Code)
+			if code > 0 {
+				return fmt.Sprintf("could not read content (Feishu API code %d)", code)
 			}
 		}
 	}
@@ -635,7 +655,7 @@ func ClassifyMaterialError(kind string, err error) string {
 }
 
 func extractScopeHint(msg, kind string) string {
-	if found := scopeNameRe.FindAllString(msg, 3); len(found) > 0 {
+	if found := scopeNameRe().FindAllString(msg, 3); len(found) > 0 {
 		var dedup []string
 		for _, s := range found {
 			if !slices.Contains(dedup, s) {
@@ -662,7 +682,8 @@ func extractScopeHint(msg, kind string) string {
 	}
 }
 
-func hostOfURL(raw string) string {
+// HostOfURL extracts the lowercased hostname from a URL string, or "" on parse failure.
+func HostOfURL(raw string) string {
 	p, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return ""

@@ -591,6 +591,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     const usagePopoverRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/usage.popover")!;
     expect(usagePopoverRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
       ["core/usage.refresh", "pinned"],
+      ["core/usage.hide-accounts", "hidden"],
       ["core/usage.view-toggle", "pinned"],
       ["core/usage.scale-toggle", "pinned"],
       ["core/usage.pinned-bar", "pinned"],
@@ -2705,7 +2706,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The hidden-by-default link routing picker controls (core/link-routing.choose-machine and
     // core/link-routing.remember-rule) add two opt-in hidden entries: 92 + 2 = 94.
     // The opt-in remote preview sign-ins shortcut (core/files.preview-signins) adds one: 94 + 1 = 95.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("95");
+    // The opt-in subscription usage account-masking button (core/usage.hide-accounts, #53108) adds one: 95 + 1 = 96.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("96");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
@@ -3359,6 +3361,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
             scope: uIPlacementScope("global"),
             entries: [
               webEntry("core/usage.refresh", "pinned"),
+              webEntry("core/usage.hide-accounts", "hidden"),
               webEntry("core/usage.view-toggle", "pinned"),
               webEntry("core/usage.scale-toggle", "pinned"),
               webEntry("core/usage.pinned-bar", "pinned"),

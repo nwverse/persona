@@ -33,7 +33,10 @@ func (d kindDevs) Summary(id string) (devices.Summary, bool) {
 func (d kindDevs) Canonical(id string) string   { return id }
 func (d kindDevs) Has(id string) bool           { _, ok := d.kinds[id]; return ok }
 func (d kindDevs) ConnectedAt(string) time.Time { return time.Time{} }
-func (d kindDevs) List() []devices.Summary      { return nil }
+func (d kindDevs) SessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, bool) {
+	return nil, false
+}
+func (d kindDevs) List() []devices.Summary { return nil }
 
 // tieredService is scopeService with "server" the hub's own computer and "mac" and "work" remote ones.
 func tieredService(t *testing.T) (*Component, *serviceHost) {

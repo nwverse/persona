@@ -65,7 +65,7 @@ func (s *Component) OtherKindPick(ctx context.Context, machine, sid, launcher st
 		}
 		return nil
 	}
-	machine = s.host.LogicalExecutionMachine(ctx, machine, sid)
+	machine = s.logicalExecutionMachine(ctx, machine, sid)
 	var picked string
 	if proto.IsExternalLauncher(launcher) {
 		agent, err := s.externalLauncherAgent(ctx, machine, launcher)

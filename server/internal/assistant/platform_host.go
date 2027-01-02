@@ -462,28 +462,20 @@ func (s *Service) models() *models.Component {
 			v, _ := s.settingsLastGood(ctx)
 			return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
 		},
-		ConversationMachine:     s.conversationMachine,
-		RootMachine:             func(sid, machine string) string { return s.rootMachine(machine, sid) },
-		SameConversationMachine: s.logicalHistory().SameConversationMachine,
-		DeviceLayer:             func() models.DeviceLayer { return s.devs },
+		ConversationMachine: s.conversationMachine,
+		DeviceLayer:         func() models.DeviceLayer { return s.devs },
 		ExternalScope: func(ctx context.Context, machine, sid string, pick models.ModelPick) (allowed, starting bool) {
 			return s.externalScope(ctx, machine, sid), s.externalStartScope(ctx, machine, sid, pick)
 		},
-		LogicalAdapterPick:      s.logicalHistory().LogicalAdapterPick,
-		LogicalExecutionMachine: s.logicalExecutionMachine,
-		LogicalIndex: func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-			return s.logicalHistory().LogicalIndex()
+		LogicalAdapterPick: s.logicalHistory().LogicalAdapterPick,
+		LogicalIndex: func(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+			return s.logicalHistory().ReadLogicalIndex(useLastGood)
 		},
-		LogicalLiveTarget:       func(machine string) (string, string, bool) { return s.logicalHistory().LogicalLiveTarget(machine) },
-		LogicalPickConversation: s.logicalHistory().LogicalPickConversation,
-		LogicalUpdatePick:       s.logicalHistory().LogicalUpdatePick,
-		MachinePending:          s.machinePending,
-		NameDesktopStart:        func(machine string, started StartedSession) { s.agentNaming().NameDesktopStart(machine, started) },
-		NewLinkedTodo:           s.newLinkedTodo,
-		NodeSessionsWhere:       s.nodeSessionsWhere,
-		PhysicalDeviceLayer:     func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
-		ProfileChanged:          s.ProfileChanged,
-		ModelPickChanged:        func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		LogicalUpdatePick:   s.logicalHistory().LogicalUpdatePick,
+		MachinePending:      s.machinePending,
+		PhysicalDeviceLayer: func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
+		ProfileChanged:      s.ProfileChanged,
+		ModelPickChanged:    func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		ReportedModelsChanged: func(context.Context, string) {
 			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
@@ -493,14 +485,8 @@ func (s *Service) models() *models.Component {
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		StartEventWrite:   s.startEventWrite,
-		StartResolvedFrom: s.startResolvedFrom,
-		TaskModelOn: func(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
-			return s.schedule().TaskModelOn(ctx, machine, inherited)
-		},
-		TaskTierCandidates: func(ctx context.Context, tier, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
-			return s.schedule().TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
-		},
+		StartEventWrite:       s.startEventWrite,
+		StartResolvedFrom:     s.startResolvedFrom,
 		TaskViews:             func(ctx context.Context) []TaskView { return s.schedule().TaskViews(ctx) },
 		IsVisitorConversation: s.isConfirmedVisitor,
 		SwitchAllConversation: func(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {

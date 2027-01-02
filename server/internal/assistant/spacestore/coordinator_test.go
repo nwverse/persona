@@ -3,6 +3,7 @@ package spacestore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -17,7 +19,7 @@ import (
 type drainStubRepo struct {
 	mu         sync.Mutex
 	roles      []db.PoolRole
-	onSpaceDoc func(ctx context.Context, slug string) (db.SpaceDoc, error)
+	onSpaceDoc func(ctx context.Context, slug string) (spacedocstore.SpaceDoc, error)
 }
 
 func (r *drainStubRepo) record(ctx context.Context) {
@@ -26,27 +28,27 @@ func (r *drainStubRepo) record(ctx context.Context) {
 	r.mu.Unlock()
 }
 
-func (r *drainStubRepo) SpaceDoc(ctx context.Context, slug string) (db.SpaceDoc, error) {
+func (r *drainStubRepo) SpaceDoc(ctx context.Context, slug string) (spacedocstore.SpaceDoc, error) {
 	r.record(ctx)
 	if r.onSpaceDoc != nil {
 		return r.onSpaceDoc(ctx, slug)
 	}
-	return db.SpaceDoc{Slug: slug, Revision: 1, Digest: "synthetic-digest"}, nil
+	return spacedocstore.SpaceDoc{Slug: slug, Revision: 1, Digest: "synthetic-digest"}, nil
 }
 
-func (r *drainStubRepo) InitSpaceDoc(context.Context, db.SpaceDoc) (db.SpaceDoc, error) {
-	return db.SpaceDoc{}, nil
+func (r *drainStubRepo) InitSpaceDoc(context.Context, spacedocstore.SpaceDoc) (spacedocstore.SpaceDoc, error) {
+	return spacedocstore.SpaceDoc{}, nil
 }
 
-func (r *drainStubRepo) ChangeSpaceDoc(context.Context, db.SpaceDoc, db.SpaceDoc, string, string) (db.SpaceDoc, error) {
-	return db.SpaceDoc{}, nil
+func (r *drainStubRepo) ChangeSpaceDoc(context.Context, spacedocstore.SpaceDoc, spacedocstore.SpaceDoc, string, string) (spacedocstore.SpaceDoc, error) {
+	return spacedocstore.SpaceDoc{}, nil
 }
 
-func (r *drainStubRepo) MergeSpaceDoc(context.Context, db.SpaceDoc, db.SpaceDoc, db.SpaceDoc) (db.SpaceDoc, error) {
-	return db.SpaceDoc{}, nil
+func (r *drainStubRepo) MergeSpaceDoc(context.Context, spacedocstore.SpaceDoc, spacedocstore.SpaceDoc, spacedocstore.SpaceDoc) (spacedocstore.SpaceDoc, error) {
+	return spacedocstore.SpaceDoc{}, nil
 }
 
-func (r *drainStubRepo) SpaceDocHistory(context.Context, string) ([]db.SpaceDoc, error) {
+func (r *drainStubRepo) SpaceDocHistory(context.Context, string) ([]spacedocstore.SpaceDoc, error) {
 	return nil, nil
 }
 
@@ -54,9 +56,11 @@ func (r *drainStubRepo) SpaceNodeSync(context.Context, string, string) (string, 
 	return "", nil
 }
 
-func (r *drainStubRepo) MarkSpaceSynced(context.Context, db.SpaceDoc, string) error { return nil }
-func (r *drainStubRepo) Setting(context.Context, string, any) (bool, error)         { return false, nil }
-func (r *drainStubRepo) PutSetting(context.Context, string, any) error              { return nil }
+func (r *drainStubRepo) MarkSpaceSynced(context.Context, spacedocstore.SpaceDoc, string) error {
+	return nil
+}
+func (r *drainStubRepo) Setting(context.Context, string, any) (bool, error) { return false, nil }
+func (r *drainStubRepo) PutSetting(context.Context, string, any) error      { return nil }
 func (r *drainStubRepo) UpdateSetting(_ context.Context, _ string, fn func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
 	return fn(nil)
 }
@@ -139,7 +143,7 @@ func TestDrainBoundsMultiSlugConcurrency(t *testing.T) {
 	var wrongRole atomic.Int32
 
 	repo := &drainStubRepo{
-		onSpaceDoc: func(ctx context.Context, slug string) (db.SpaceDoc, error) {
+		onSpaceDoc: func(ctx context.Context, slug string) (spacedocstore.SpaceDoc, error) {
 			if db.PoolRoleFromContext(ctx) != db.PoolBackground {
 				wrongRole.Add(1)
 			}
@@ -157,7 +161,7 @@ func TestDrainBoundsMultiSlugConcurrency(t *testing.T) {
 			}
 			inFlight.Add(-1)
 			completed.Add(1)
-			return db.SpaceDoc{Slug: slug, Revision: 1, Digest: "synthetic-digest"}, nil
+			return spacedocstore.SpaceDoc{Slug: slug, Revision: 1, Digest: "synthetic-digest"}, nil
 		},
 	}
 	fl := &drainStubFleet{}
@@ -221,14 +225,14 @@ func TestDrainCancelsCleanlyWhileWaitingForSlot(t *testing.T) {
 	started := make(chan string, 3)
 	release := make(chan struct{})
 	repo := &drainStubRepo{
-		onSpaceDoc: func(callCtx context.Context, slug string) (db.SpaceDoc, error) {
+		onSpaceDoc: func(callCtx context.Context, slug string) (spacedocstore.SpaceDoc, error) {
 			started <- slug
 			select {
 			case <-release:
 			case <-callCtx.Done():
-				return db.SpaceDoc{}, callCtx.Err()
+				return spacedocstore.SpaceDoc{}, callCtx.Err()
 			}
-			return db.SpaceDoc{Slug: slug, Revision: 1, Digest: "synthetic-digest"}, nil
+			return spacedocstore.SpaceDoc{Slug: slug, Revision: 1, Digest: "synthetic-digest"}, nil
 		},
 	}
 	s := New(ctx, repo, &drainStubFleet{}, t.Logf)
@@ -253,6 +257,62 @@ func TestDrainCancelsCleanlyWhileWaitingForSlot(t *testing.T) {
 	for _, sl := range slugs {
 		if err := s.Wait(waitCtx, sl); err != nil {
 			t.Fatalf("Wait(%s) after cancel: %v", sl, err)
+		}
+	}
+}
+
+type embeddedDBRepoWrapper struct {
+	*db.DB
+	over any
+}
+
+func TestResolveRepository(t *testing.T) {
+	if _, ok := ResolveRepository(nil); ok {
+		t.Fatal("ResolveRepository(nil) = true, want false")
+	}
+	var nilDB *db.DB
+	if _, ok := ResolveRepository(nilDB); ok {
+		t.Fatal("ResolveRepository((*db.DB)(nil)) = true, want false")
+	}
+	var nilStub *drainStubRepo
+	if _, ok := ResolveRepository(nilStub); ok {
+		t.Fatal("ResolveRepository((*drainStubRepo)(nil)) = true, want false")
+	}
+	var nilWrapper *embeddedDBRepoWrapper
+	if _, ok := ResolveRepository(nilWrapper); ok {
+		t.Fatal("ResolveRepository((*embeddedDBRepoWrapper)(nil)) = true, want false")
+	}
+	if _, ok := ResolveRepository(embeddedDBRepoWrapper{}); ok {
+		t.Fatal("ResolveRepository(embeddedDBRepoWrapper{DB: nil}) = true, want false")
+	}
+	if _, ok := ResolveRepository("unrelated"); ok {
+		t.Fatal("ResolveRepository(string) = true, want false")
+	}
+	if _, ok := ResolveRepository(spacedocstore.New(nil)); ok {
+		t.Fatal("ResolveRepository(docs-only *spacedocstore.Store) = true, want false")
+	}
+	stub := &drainStubRepo{}
+	gotStub, ok := ResolveRepository(stub)
+	if !ok || gotStub != stub {
+		t.Fatalf("ResolveRepository(stub) = (%v, %v), want (%p, true)", gotStub, ok, stub)
+	}
+	gotDB, ok := ResolveRepository(&db.DB{})
+	if !ok || gotDB == nil {
+		t.Fatalf("ResolveRepository(&db.DB{}) = (%v, %v), want composite Repository", gotDB, ok)
+	}
+	if _, err := gotDB.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
+		t.Fatalf("adapted detached *db.DB SpaceDoc err = %v, want db.ErrNilExecutor", err)
+	}
+	for name, raw := range map[string]any{
+		"value wrapper":   embeddedDBRepoWrapper{DB: &db.DB{}, over: struct{}{}},
+		"pointer wrapper": &embeddedDBRepoWrapper{DB: &db.DB{}, over: struct{}{}},
+	} {
+		gotWrap, ok := ResolveRepository(raw)
+		if !ok || gotWrap == nil {
+			t.Fatalf("ResolveRepository(%s) = (%v, %v), want composite Repository", name, gotWrap, ok)
+		}
+		if _, err := gotWrap.SpaceDoc(t.Context(), "qa-plain"); !errors.Is(err, db.ErrNilExecutor) {
+			t.Fatalf("adapted %s SpaceDoc err = %v, want db.ErrNilExecutor", name, err)
 		}
 	}
 }
