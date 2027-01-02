@@ -219,6 +219,7 @@ class FakeMaintenanceGitHubClient:
         check_runs_by_sha: dict[str, list[dict]] | None = None,
         comments_by_pr: dict[int, list[dict]] | None = None,
         reviews_by_pr: dict[int, list[dict]] | None = None,
+        commits_by_sha: dict[str, dict] | None = None,
         branch_tip_sha: str = BASE_SHA,
     ):
         self.repo = "example/repo"
@@ -227,6 +228,7 @@ class FakeMaintenanceGitHubClient:
         self.check_runs_by_sha = dict(check_runs_by_sha or {})
         self.comments_by_pr = dict(comments_by_pr or {})
         self.reviews_by_pr = dict(reviews_by_pr or {})
+        self.commits_by_sha = dict(commits_by_sha or {})
         self.branch_tip_sha = branch_tip_sha
         self.check_runs_by_sha.setdefault(
             branch_tip_sha,
@@ -245,6 +247,11 @@ class FakeMaintenanceGitHubClient:
 
     def get_branch_tip_sha(self, branch: str) -> str:
         return self.branch_tip_sha
+
+    def get_commit(self, sha: str) -> dict:
+        if sha in self.commits_by_sha:
+            return self.commits_by_sha[sha]
+        return {"sha": sha, "parents": [{"sha": "9" * 40}], "commit": {"committer": {"date": ""}}}
 
     def get_pull_request(self, pr_number: int) -> dict:
         self.get_pr_calls.append(pr_number)
@@ -1119,12 +1126,83 @@ class PRMaintenanceTests(unittest.TestCase):
         self.assertEqual(summary["stale"]["candidates"], [10, 12])
         self.assertEqual(summary["stale"]["closed"], [10])
         self.assertEqual(summary["stale"]["rechecked_active"], [12])
-        self.assertEqual(gh.get_pr_calls, [10, 12])
+        # PR #10 is re-read before writing AND immediately before closing (so 10 appears twice).
+        self.assertEqual(gh.get_pr_calls, [10, 10, 12])
         self.assertEqual(gh.ensured_labels, ["stale"])
         self.assertEqual(gh.added_labels, [(10, ["stale"])])
         self.assertEqual(gh.closed_prs, [10])
         self.assertEqual(len(gh.created_comments), 1)
         self.assertIn(pr_maintenance.STALE_CLOSE_MARKER, gh.created_comments[0][1])
+
+    def test_stale_cleanup_aborts_close_when_activity_arrives_after_notice_and_handles_continuation_titles(self):
+        now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(days=9)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_ts = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # PR #40 has a continuation referenced only in title ("Continuation of #40") -> exempt.
+        # PR #41 receives a new contributor comment during notice write -> final re-read aborts close.
+        open_prs = [
+            make_pr(number=40, updated_at=old_ts),
+            make_pr(number=41, updated_at=old_ts),
+            make_pr(number=42, title="Continuation of #40", body="", updated_at=fresh_ts),
+        ]
+
+        class RaceGH(FakeMaintenanceGitHubClient):
+            def create_issue_comment(self, pr_number: int, body: str) -> dict:
+                res = super().create_issue_comment(pr_number, body)
+                if pr_number == 41:
+                    # Simulate a contributor comment landing right after the stale notice.
+                    self.comments_by_pr.setdefault(41, []).append(
+                        {"id": 99, "body": "Working on this now!", "created_at": fresh_ts, "updated_at": fresh_ts}
+                    )
+                return res
+
+        gh = RaceGH(open_prs=open_prs)
+        cfg = pr_maintenance.MaintenanceConfig(
+            repo="example/repo",
+            token="ghs_tok",
+            root=ROOT,
+            stale_days=7,
+            max_dispatches=0,
+            dry_run=False,
+        )
+        summary = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh)
+        self.assertEqual(summary["stale"]["candidates"], [41])
+        self.assertEqual(summary["stale"]["closed"], [])
+        self.assertEqual(summary["stale"]["rechecked_active"], [41])
+        self.assertEqual(gh.closed_prs, [])
+
+    def test_main_ci_backfill_supplies_first_parent_base_and_comment_pagination_fails_closed(self):
+        tip = "e" * 40
+        parent = "d" * 40
+        gh = FakeMaintenanceGitHubClient(
+            open_prs=[],
+            branch_tip_sha=tip,
+            check_runs_by_sha={tip: []},
+            commits_by_sha={tip: {"sha": tip, "parents": [{"sha": parent}]}},
+        )
+        cfg = pr_maintenance.MaintenanceConfig(
+            repo="example/repo",
+            token="ghs_tok",
+            root=ROOT,
+            dry_run=False,
+        )
+        summary = pr_maintenance.run_maintenance(cfg, gh_factory=lambda *a, **kw: gh)
+        self.assertTrue(summary["main_ci"]["dispatched"])
+        self.assertEqual(
+            gh.dispatched,
+            [("ci.yml", "main", {"full": "false", "lanes": "auto", "base": parent})],
+        )
+
+        # list_issue_comments fails closed on truncation beyond max_pages*100.
+        def fake_req(method, url, **kwargs):
+            if "per_page=1&page=201" in url:
+                return 200, [{"id": 999}]
+            return 200, [{"id": i, "body": "hi"} for i in range(100)]
+
+        client = ai_review_merge.GitHubMergeClient("example/repo", "tok", request_fn=fake_req)
+        with self.assertRaisesRegex(ai_review_merge.MergeGateError, "exceed pagination limit"):
+            client.list_issue_comments(101, max_pages=2)
 
     def test_stale_cleanup_dry_run_makes_zero_writes(self):
         now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)

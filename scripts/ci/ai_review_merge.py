@@ -381,6 +381,9 @@ class GitHubMergeClient:
         statuses = resp.get("statuses") if isinstance(resp, dict) else None
         return [item for item in statuses if isinstance(item, dict)] if isinstance(statuses, list) else []
 
+    def get_commit(self, sha: str) -> dict[str, Any]:
+        return self.rest("GET", f"repos/{self.repo}/commits/{urllib.parse.quote(sha, safe='')}")
+
     def list_issue_comments(self, pr_number: int, *, max_pages: int = 10) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for page in range(1, max_pages + 1):
@@ -392,6 +395,13 @@ class GitHubMergeClient:
             out.extend(item for item in batch if isinstance(item, dict))
             if len(batch) < 100:
                 return out
+        probe = self.rest(
+            "GET", f"repos/{self.repo}/issues/{pr_number}/comments?per_page=1&page={max_pages * 100 + 1}"
+        )
+        if isinstance(probe, list) and probe:
+            raise MergeGateError(
+                f"PR #{pr_number} issue comments exceed pagination limit ({max_pages * 100}); failing closed"
+            )
         return out
 
     def create_issue_comment(self, pr_number: int, body: str) -> dict[str, Any]:
@@ -1222,20 +1232,32 @@ def _dispatch_post_merge_workflows(
         except MergeGateError as err:
             log(f"Warning: failed to dispatch post-merge {config.ci_workflow} on '{base_branch}': {err}")
     if config.extensions_publish_workflow and touches_extensions_publish_paths(changed_paths):
-        try:
-            gh.dispatch_workflow(
-                config.extensions_publish_workflow,
-                ref=base_branch,
-                inputs={
-                    "phase": "packages",
-                    "mode": "versions",
-                    "confirm_cutover": "true",
-                    "publish_catalog": "true",
-                },
+        last_err: MergeGateError | None = None
+        for attempt in range(3):
+            try:
+                gh.dispatch_workflow(
+                    config.extensions_publish_workflow,
+                    ref=base_branch,
+                    inputs={
+                        "phase": "packages",
+                        "mode": "versions",
+                        "confirm_cutover": "true",
+                        "publish_catalog": "true",
+                    },
+                )
+                dispatched.append(config.extensions_publish_workflow)
+                last_err = None
+                break
+            except MergeGateError as err:
+                last_err = err
+                if attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+        if last_err is not None:
+            # Fail visibly instead of exiting 0 silently when extension publication could not be dispatched.
+            raise MergeGateError(
+                f"PR #{config.pr_number} merged onto '{base_branch}' but failed to dispatch "
+                f"{config.extensions_publish_workflow} after retries: {last_err}"
             )
-            dispatched.append(config.extensions_publish_workflow)
-        except MergeGateError as err:
-            log(f"Warning: failed to dispatch {config.extensions_publish_workflow} after merge: {err}")
     return dispatched
 
 
