@@ -3838,11 +3838,12 @@ a real start and writes nothing — a draft policy in the body is only validated
   and code blocks intact; non-`agy` starts, empty prompts, and prompts already starting with a slash command receive no
   prefix (`agentprompt.ApplyAgyMode`). Safety guardrails are fail-closed: `origin:inbox` and guest conversations never
   allow `agy_mode` (neither via `start_defaults` nor via explicit task parameters), and `start_defaults` rules never
-  auto-enable `teamwork` or `swarm` on read-only tasks (`readonly: true`, `permission: "plan"`, `work_mode: "research"`,
-  reporting `teamwork_readonly_forbidden` / `swarm_readonly_forbidden`) or lightweight tasks (`workload: "light"`,
-  reporting `teamwork_lightweight_forbidden` / `swarm_lightweight_forbidden`). Explicit caller choices on non-inbox,
-  non-guest tasks still override `start_defaults`, and `boost` / `goal` remain eligible for read-only research tasks
-  outside `origin:inbox` and guest sessions.
+  auto-enable `teamwork` or `swarm` on read-only tasks (`readonly: true`, `capability: "readonly"`,
+  `permission: "plan"`, `work_mode: "research"`, reporting `teamwork_readonly_forbidden` / `swarm_readonly_forbidden`)
+  or lightweight tasks (`workload: "light"`, reporting `teamwork_lightweight_forbidden` /
+  `swarm_lightweight_forbidden`). Explicit caller choices on non-inbox, non-guest tasks still override
+  `start_defaults`, and `boost` / `goal` remain eligible for read-only research tasks outside `origin:inbox` and guest
+  sessions.
 - **The goal** is the task's `done_when` as one checkable sentence (`prompts/assistant/task_goal.md`), set by the node
   after the first message is in the transcript, as Claude Code's `/goal` or Codex's own `/goal`
   ([agent-goal.md](../integrations/agent-goal.md), "A goal set at the start"). When Codex's `/goal` cannot be set

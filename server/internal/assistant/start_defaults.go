@@ -280,7 +280,7 @@ func (s *Service) taskStartFacts(ctx context.Context, t *PlanTask) models.StartF
 	return models.StartFacts{
 		Machine:    t.Machine,
 		Role:       roleOf(t),
-		Readonly:   t.Readonly,
+		Readonly:   t.Readonly || strings.EqualFold(strings.TrimSpace(t.Capability), "readonly"),
 		Supervisor: s.taskSupervisorClass(ctx, t),
 		DoneWhen:   len(t.DoneWhen),
 		Origin:     origin,
@@ -360,7 +360,7 @@ func (s *Service) applyStartExtras(ctx context.Context, t *PlanTask, caller mode
 		if strings.TrimSpace(t.Permission) == "plan" || strings.TrimSpace(caller.Permission) == "plan" {
 			facts.Permission = "plan"
 		}
-		if eff, ignored := startdefaults.ResolveAgyMode(d.AgyMode, facts.Guest, facts.Origin, conversationhistory.OriginInbox, agent, facts.Readonly, facts.Permission, facts.WorkMode, facts.Workload); eff != "" {
+		if eff, ignored := startdefaults.ResolveAgyMode(d.AgyMode, facts.Guest, facts.Origin, conversationhistory.OriginInbox, agent, facts.Readonly || t.onlyReads() || t.Resolved != nil && strings.EqualFold(strings.TrimSpace(t.Resolved.Capability), "readonly"), facts.Permission, facts.WorkMode, facts.Workload); eff != "" {
 			mode := eff
 			t.AgyMode = &mode
 			t.startFilled.AgyMode = true

@@ -43,6 +43,7 @@ func agyDefaultsHub(t *testing.T) (*Service, *fakeHub) {
 		"plain":    {Launcher: "claude", Model: "claude-plain"},
 		"agy-std":  {Launcher: "agy", Model: "agy-default"},
 		"agy-plan": {Launcher: "agy", Model: "agy-default", PermissionMode: "plan"},
+		"agy-ro":   {Launcher: "agy", Model: "agy-default", Readonly: true},
 	})
 	return s, f
 }
@@ -233,6 +234,7 @@ func TestStartDefaultsPreviewReadonlyAgyFailsClosed(t *testing.T) {
 		{name: "readonly flag with explicit agy and swarm rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmReadonly},
 		{name: "permission plan with explicit agy", body: `{"task":{"machine":"box","permission":"plan"},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredReadonly},
 		{name: "caller tier agy-plan", body: `{"task":{"machine":"box"},"caller":{"tier":"agy-plan"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmReadonly},
+		{name: "caller tier agy-ro", body: `{"task":{"machine":"box"},"caller":{"tier":"agy-ro"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"swarm"}}]}}`, wantReason: startdefaults.AgyModeIgnoredSwarmReadonly},
 		{name: "rule candidate agy-plan", body: `{"task":{"machine":"box"},"start_defaults":{"rules":[{"when":{},"then":{"candidates":[{"name":"agy-plan"}],"agy_mode":"teamwork"}}]}}`, wantReason: startdefaults.AgyModeIgnoredReadonly},
 		{name: "readonly flag with boost rule", body: `{"task":{"machine":"box","readonly":true},"caller":{"launcher":"agy"},"start_defaults":{"rules":[{"when":{},"then":{"agy_mode":"boost"}}]}}`, wantMode: "boost"},
 	} {
@@ -842,6 +844,9 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				edit func(*PlanTask)
 			}{
 				{name: "readonly=true", edit: func(p *PlanTask) { p.Readonly = true; p.DoneWhen = nil }},
+				{name: "capability=readonly", edit: func(p *PlanTask) { p.Capability = "readonly"; p.DoneWhen = nil }},
+				{name: "capability=READONLY_with_default_permission", edit: func(p *PlanTask) { p.Capability = " READONLY "; p.Permission = "default"; p.DoneWhen = nil }},
+				{name: "tier=agy-ro", edit: func(p *PlanTask) { p.Tier = "agy-ro"; p.Launcher, p.Permission, p.DoneWhen = "", "", nil }},
 				{name: "permission=plan", edit: func(p *PlanTask) { p.Permission = "plan" }},
 				{name: "work_mode=research", edit: func(p *PlanTask) { p.Brief = &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeResearch} }},
 				{name: "workload=light", edit: func(p *PlanTask) { p.PlacementConstraints = &assistantwire.PlacementConstraints{Workload: "light"} }},
@@ -862,6 +867,38 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				})
 			}
 		}
+		t.Run("taskStartFacts treats capability=readonly as readonly while preserving plan parity", func(t *testing.T) {
+			s, _ := agyDefaultsHub(t)
+			if facts := s.taskStartFacts(ctx, &PlanTask{Machine: "box", Capability: "readonly"}); !facts.Readonly {
+				t.Fatalf("taskStartFacts(capability=readonly).Readonly = false, want true")
+			}
+			if facts := s.taskStartFacts(ctx, &PlanTask{Machine: "box", Permission: "plan"}); facts.Readonly || facts.Permission != "plan" {
+				t.Fatalf("taskStartFacts(permission=plan) = %+v, want Readonly=false Permission=plan for preview parity", facts)
+			}
+		})
+		t.Run("task_plan capability=readonly withholds start_defaults swarm", func(t *testing.T) {
+			s, f := agyDefaultsHub(t)
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{AgyMode: "swarm", By: "Policy"}, true
+			})
+			args, _ := json.Marshal(map[string]any{"tasks": []any{map[string]any{
+				"title": "Inspect", "prompt": "inspect code", "machine": "box", "cwd": "/Users/me/code/app",
+				"launcher": "agy", "capability": "readonly", "why": "box", "goal": "summarize findings",
+			}}})
+			res, err := s.toolTaskPlan(ctx, "conv1", args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(res, "nothing has started") {
+				if _, err := s.startPlan(ctx, planID(t, res), nil, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitFor(t, "capability=readonly start", func() bool { return len(startsOf(f)) == 1 })
+			if got, _ := startsOf(f)[0]["prompt"].(string); strings.HasPrefix(got, "/swarm") {
+				t.Fatalf("capability=readonly task auto-enabled /swarm: %q", got)
+			}
+		})
 		s, f := agyDefaultsHub(t)
 		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 			return models.StartDefaults{AgyMode: "boost", By: "Policy"}, true
