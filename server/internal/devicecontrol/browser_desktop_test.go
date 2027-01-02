@@ -3,12 +3,14 @@ package devicecontrol
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 func TestRefuseAwayBrowser(t *testing.T) {
@@ -304,4 +306,247 @@ func TestSecretFillRefusal(t *testing.T) {
 			t.Fatalf("Windows secret refusal carries other-platform guidance %q: %q", forbidden, windowsSecretFillRefusal)
 		}
 	}
+}
+
+func mixedBrowserOSCase(s string) string {
+	b := []byte(s)
+	for i := range b {
+		if i%2 == 0 {
+			b[i] -= 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+func drawBrowserOS(rt *rapid.T, label string) string {
+	base := rapid.SampledFrom([]string{"darwin", "linux", "windows", "freebsd", ""}).Draw(rt, label+"Base")
+	if base == "" {
+		return rapid.SampledFrom([]string{"", " ", "\t\n", " \n\t "}).Draw(rt, label+"Blank")
+	}
+	if rapid.Bool().Draw(rt, label+"Random") {
+		raw := rapid.StringMatching(`[A-Za-z0-9_ -]{0,16}`).Draw(rt, label+"Raw")
+		return rapid.SampledFrom([]string{"", " ", "\t"}).Draw(rt, label+"Prefix") +
+			raw + rapid.SampledFrom([]string{"", " ", "\n"}).Draw(rt, label+"Suffix")
+	}
+	variant := rapid.SampledFrom([]string{base, strings.ToUpper(base), mixedBrowserOSCase(base)}).Draw(rt, label+"Case")
+	return rapid.SampledFrom([]string{"", " ", "\t"}).Draw(rt, label+"Prefix") +
+		variant + rapid.SampledFrom([]string{"", " ", "\t\n"}).Draw(rt, label+"Suffix")
+}
+
+func drawBrowserForRapid(rt *rapid.T, label string) proto.Browser {
+	note := rapid.SampledFrom([]string{
+		"",
+		"ego-browser did not run successfully: exit status 1",
+		"machine mapping macro",
+		"Macro step completed",
+		"ego lite is not installed on this Mac; Touch ID and /Applications/ego lite.app",
+		"Open Screen Sharing on this Mac",
+		"Finish ego lite setup on macOS",
+		"\u89e6\u63a7 ID required",
+		"\u5c4f\u5e55\u5171\u4eab to this Mac",
+		"\u8fd9\u53f0 Mac needs setup",
+		"biometrickitd failed",
+		"deprecated ego lite.app bundle",
+		"check /Applications/ego lite.app",
+	}).Draw(rt, label+"Note")
+	return proto.Browser{
+		Backend:    rapid.SampledFrom([]string{"", "cdp", "ego", "windows"}).Draw(rt, label+"Backend"),
+		ScreenPath: rapid.SampledFrom([]string{"", "/screen/evil", "/screen/mid"}).Draw(rt, label+"ScreenPath"),
+		Desktop:    rapid.SampledFrom([]string{"", "active", "locked", "away", "spoofed"}).Draw(rt, label+"Desktop"),
+		Installed:  rapid.Bool().Draw(rt, label+"Installed"),
+		SetUp:      rapid.Bool().Draw(rt, label+"SetUp"),
+		Ready:      rapid.Bool().Draw(rt, label+"Ready"),
+		Note:       note,
+	}
+}
+
+func TestRapidBrowserPlatformGates(t *testing.T) {
+	capPool := append([]string{"other"}, nodeproto.Announced...)
+	rapid.Check(t, func(rt *rapid.T) {
+		goos := drawBrowserOS(rt, "goos")
+		norm := normalizeBrowserOS(goos)
+		caps := rapid.SliceOf(rapid.SampledFrom(capPool)).Draw(rt, "caps")
+		hasCap := func(c string) bool { return slices.Contains(caps, c) }
+
+		wantSupports := norm == "darwin" || norm == "linux" ||
+			(norm == "windows" && slices.Contains(caps, nodeproto.BrowserWindowsEgoV1))
+		if got := SupportsOS(goos, hasCap); got != wantSupports {
+			rt.Fatalf("SupportsOS(%q, caps=%v) = %v, want %v", goos, caps, got, wantSupports)
+		}
+		if got := SupportsOS(goos, nil); got != (norm == "darwin" || norm == "linux") {
+			rt.Fatalf("SupportsOS(%q, nil) = %v", goos, got)
+		}
+
+		wantProject := norm == "darwin" || norm == "linux"
+		if got := ProjectBrowserInMachineExtras(goos); got != wantProject {
+			rt.Fatalf("ProjectBrowserInMachineExtras(%q) = %v, want %v", goos, got, wantProject)
+		}
+
+		b := drawBrowserForRapid(rt, "b")
+		clamped := ClampStatus(goos, b)
+		if clamped.Backend != "" || clamped.ScreenPath != "" {
+			rt.Fatalf("ClampStatus(%q) left Backend/ScreenPath: %+v", goos, clamped)
+		}
+		if norm != "windows" {
+			if clamped.Desktop != b.Desktop || clamped.Note != b.Note ||
+				clamped.Installed != b.Installed || clamped.SetUp != b.SetUp || clamped.Ready != b.Ready {
+				rt.Fatalf("ClampStatus(%q) changed non-Windows status: in=%+v out=%+v", goos, b, clamped)
+			}
+		} else {
+			wantDesktop := b.Desktop
+			if wantDesktop != "active" && wantDesktop != "locked" && wantDesktop != "away" {
+				wantDesktop = ""
+			}
+			if clamped.Desktop != wantDesktop {
+				rt.Fatalf("ClampStatus(windows) desktop = %q, want %q", clamped.Desktop, wantDesktop)
+			}
+			if hasMacOnlyBrowserCopy(clamped.Note) {
+				rt.Fatalf("ClampStatus(windows) leaked macOS note markers: %q", clamped.Note)
+			}
+			if hasMacOnlyBrowserCopy(b.Note) && clamped.Note == b.Note {
+				rt.Fatalf("ClampStatus(windows) did not replace macOS note: %q", b.Note)
+			}
+			for _, marker := range []string{
+				"macOS", "Touch ID", "biometrickitd", "ego lite.app", "/Applications", "Screen Sharing",
+				"\u89e6\u63a7 ID", "\u5c4f\u5e55\u5171\u4eab", "\u8fd9\u53f0 Mac",
+			} {
+				if strings.Contains(clamped.Note, marker) {
+					rt.Fatalf("ClampStatus(windows) note contains %q: %q", marker, clamped.Note)
+				}
+			}
+		}
+
+		expectedSecret := func(cdp bool) string {
+			switch {
+			case cdp:
+				return linuxCDPSecretFillRefusal
+			case norm == "darwin":
+				return ""
+			case norm == "windows":
+				return windowsSecretFillRefusal
+			default:
+				return linuxCDPSecretFillRefusal
+			}
+		}
+		if got := SecretFillRefusal(goos, &b); got != expectedSecret(b.Backend == "cdp") {
+			rt.Fatalf("SecretFillRefusal(%q, %+v) = %q, want %q", goos, b, got, expectedSecret(b.Backend == "cdp"))
+		}
+		if got := SecretFillRefusal(goos, nil); got != expectedSecret(false) {
+			rt.Fatalf("SecretFillRefusal(%q, nil) = %q, want %q", goos, got, expectedSecret(false))
+		}
+		for _, forbidden := range []string{"Mac", "Screen Sharing", "VNC"} {
+			if strings.Contains(windowsSecretFillRefusal, forbidden) {
+				rt.Fatalf("Windows secret refusal carries %q: %q", forbidden, windowsSecretFillRefusal)
+			}
+		}
+	})
+}
+
+func expectedBrowserDesktopBlock(goos string, b *proto.Browser, c *proto.Computer) string {
+	switch normalizeBrowserOS(goos) {
+	case "darwin":
+		if b == nil || b.Backend == "cdp" {
+			return ""
+		}
+		state := b.Desktop
+		if state == "" && c != nil {
+			state = c.Desktop
+		}
+		if state == "away" {
+			return "away"
+		}
+	case "windows":
+		if b == nil || b.Backend == "cdp" {
+			return ""
+		}
+		state := b.Desktop
+		if state == "" && c != nil {
+			state = c.Desktop
+		}
+		if state == "locked" || state == "away" {
+			return state
+		}
+	}
+	return ""
+}
+
+func TestRapidRefuseAwayBrowserInvariants(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		goos := drawBrowserOS(rt, "goos")
+		norm := normalizeBrowserOS(goos)
+		var b *proto.Browser
+		if rapid.Bool().Draw(rt, "hasBrowser") {
+			bb := drawBrowserForRapid(rt, "b")
+			b = &bb
+		}
+		var c *proto.Computer
+		if rapid.Bool().Draw(rt, "hasComputer") {
+			c = &proto.Computer{
+				Enabled: rapid.Bool().Draw(rt, "cEnabled"),
+				Desktop: rapid.SampledFrom([]string{"", "active", "locked", "away", "spoofed"}).Draw(rt, "cDesktop"),
+			}
+		}
+		machine := rapid.SampledFrom([]string{"Studio PC", "Box", "Mac 1"}).Draw(rt, "machine")
+		block := expectedBrowserDesktopBlock(goos, b, c)
+		got := RefuseAwayBrowser(context.Background(), goos, machine, b, c, nil, nil)
+		if block == "" {
+			if got != "" {
+				rt.Fatalf("RefuseAwayBrowser(%q, %+v, %+v) = %q, want empty", goos, b, c, got)
+			}
+		} else {
+			if got == "" {
+				rt.Fatalf("RefuseAwayBrowser(%q, %+v, %+v) returned empty refusal", goos, b, c)
+			}
+			if !strings.Contains(got, machine) {
+				rt.Fatalf("refusal %q does not name machine %q", got, machine)
+			}
+			if norm == "windows" {
+				if !strings.Contains(got, "Windows desktop") || strings.Contains(got, "Mac") ||
+					strings.Contains(got, "Screen Sharing") || strings.Contains(got, "VNC") {
+					rt.Fatalf("Windows refusal for %q/%+v = %q", goos, c, got)
+				}
+			} else if !strings.Contains(got, "no one is logged in to this Mac's desktop (login window)") ||
+				!strings.Contains(got, "Screen Sharing") {
+				rt.Fatalf("macOS refusal for %q/%+v = %q", goos, c, got)
+			}
+		}
+
+		recover := rapid.Bool().Draw(rt, "recover")
+		browserRefreshes, computerRefreshes := 0, 0
+		gotRefresh := RefuseAwayBrowser(context.Background(), goos, machine, b, c,
+			func(context.Context) *proto.Browser {
+				browserRefreshes++
+				if recover {
+					return &proto.Browser{Desktop: "active"}
+				}
+				if b != nil {
+					clone := *b
+					return &clone
+				}
+				return &proto.Browser{Desktop: "locked"}
+			},
+			func(context.Context) *proto.Computer {
+				computerRefreshes++
+				if recover {
+					return &proto.Computer{Desktop: "active"}
+				}
+				if c != nil {
+					clone := *c
+					return &clone
+				}
+				return &proto.Computer{Desktop: "locked"}
+			})
+		refreshes := browserRefreshes + computerRefreshes
+		if block == "" {
+			if gotRefresh != "" || refreshes != 0 {
+				rt.Fatalf("unblocked RefuseAwayBrowser(%q, %+v, %+v) = %q with %d refreshes", goos, b, c, gotRefresh, refreshes)
+			}
+		} else if refreshes != 1 {
+			rt.Fatalf("blocked RefuseAwayBrowser(%q, %+v, %+v) used %d refreshes, want 1", goos, b, c, refreshes)
+		} else if recover && gotRefresh != "" {
+			rt.Fatalf("recovered RefuseAwayBrowser(%q, %+v, %+v) = %q, want empty", goos, b, c, gotRefresh)
+		} else if !recover && gotRefresh == "" {
+			rt.Fatalf("unrecovered RefuseAwayBrowser(%q, %+v, %+v) returned empty", goos, b, c)
+		}
+	})
 }

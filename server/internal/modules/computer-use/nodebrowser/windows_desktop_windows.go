@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -14,9 +15,16 @@ import (
 var (
 	user32Desktop = windows.NewLazySystemDLL("user32.dll")
 
-	procOpenInputDesktop = user32Desktop.NewProc("OpenInputDesktop")
-	procCloseDesktop     = user32Desktop.NewProc("CloseDesktop")
+	procOpenInputDesktop          = user32Desktop.NewProc("OpenInputDesktop")
+	procCloseDesktop              = user32Desktop.NewProc("CloseDesktop")
+	procGetThreadDesktop          = user32Desktop.NewProc("GetThreadDesktop")
+	procGetUserObjectInformationW = user32Desktop.NewProc("GetUserObjectInformationW")
+)
+
+const (
 	desktopReadObjects   = uintptr(0x0001)
+	desktopSwitchDesktop = uintptr(0x0100)
+	uoiName              = uintptr(2)
 )
 
 // platformWindowsDesktop reports the interactive desktop state of this process's Windows session: "active",
@@ -50,13 +58,42 @@ func platformWindowsDesktop(ctx context.Context) string {
 	if !found || !active {
 		return "away"
 	}
-	handle, _, callErr := procOpenInputDesktop.Call(0, 0, desktopReadObjects)
+	handle, _, callErr := procOpenInputDesktop.Call(0, 0, desktopReadObjects|desktopSwitchDesktop)
 	if handle == 0 {
 		if errors.Is(callErr, windows.ERROR_ACCESS_DENIED) {
 			return "locked"
 		}
 		return "away"
 	}
-	procCloseDesktop.Call(handle)
+	defer procCloseDesktop.Call(handle)
+	inputDesktop, ok := desktopObjectName(handle)
+	if !ok {
+		return "away"
+	}
+	threadDesktop, _, _ := procGetThreadDesktop.Call(uintptr(windows.GetCurrentThreadId()))
+	if threadDesktop == 0 {
+		return "away"
+	}
+	currentDesktop, ok := desktopObjectName(threadDesktop)
+	if !ok {
+		return "away"
+	}
+	if !strings.EqualFold(inputDesktop, currentDesktop) {
+		return "locked"
+	}
 	return "active"
+}
+
+func desktopObjectName(handle uintptr) (string, bool) {
+	var buf [128]uint16
+	var needed uint32
+	ok, _, _ := procGetUserObjectInformationW.Call(handle, uoiName, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf))*2, uintptr(unsafe.Pointer(&needed)))
+	if ok == 0 || needed > uint32(len(buf))*2 {
+		return "", false
+	}
+	name := windows.UTF16ToString(buf[:])
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }

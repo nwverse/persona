@@ -172,6 +172,18 @@ func ClampStatus(goos string, b proto.Browser) proto.Browser {
 	return b
 }
 
+// ProjectBrowserInMachineExtras reports whether Browser status may be projected into clients' machine list for a
+// computer with goos. Clients currently render macOS ego lite status and setup copy only; Windows and unknown systems
+// stay unprojected until Stage 5 adds Windows copy and install flow to every client.
+func ProjectBrowserInMachineExtras(goos string) bool {
+	switch normalizeBrowserOS(goos) {
+	case "darwin", "linux":
+		return true
+	default:
+		return false
+	}
+}
+
 // SecretFillRefusal returns the refusal for an op:// browser_run when the browser backend or platform cannot fill
 // secrets, or "" only for macOS without an active CDP backend. A Linux CDP browser keeps its established refusal;
 // Windows is refused with Windows-only recovery guidance and other non-macOS platforms fail closed.
