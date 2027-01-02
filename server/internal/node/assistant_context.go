@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -119,7 +118,7 @@ func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clie
 	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd())); dir != "" {
 		params["cwd"] = dir
 	}
-	if q := nodeassistant.CleanContextQuery(query); q != "" {
+	if q := assistant.CleanContextQuery(query); q != "" {
 		params["query"], _ = clipBytes(q, 4096)
 	}
 	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {
