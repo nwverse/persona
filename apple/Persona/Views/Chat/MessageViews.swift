@@ -447,6 +447,7 @@ struct UserBubble: View, Equatable {
                     let fold = BubbleFoldKey(id: item.id)
                     UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead, fold: fold)
                         .environment(\.pressesLinks, d.pressesLinks) // #26211
+                        .inlineCommentHighlights(itemID: item.id)
                         .messageLongPress(id: item.id, opens: { fold.openOnPress(scope: memoScope, pin: pin) }) {
                             UserBubbleBody(quotes: quotes, text: d.words, paths: d.pathRefs, comments: d.comments, lead: d.lead)
                         }
@@ -521,9 +522,11 @@ struct PeerMessage: View {
     var from: String
     @Environment(\.rowMemoScope) private var memoScope
     @Environment(\.subagentsByCall) private var agents
+    @Environment(\.inlineQuoteEnabled) private var inlineQuoteEnabled
 
     var body: some View {
         card
+            .inlineCommentHighlights(itemID: item.id)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
             .messageLongPress(id: item.id) { card }
@@ -555,7 +558,13 @@ struct PeerMessage: View {
     private var pinKey: String { "peer-" + item.id }
 
     private func words(_ d: AssistantRowText, key: String) -> some View {
-        Markdown(d.markdown)
+        Group {
+            if inlineQuoteEnabled {
+                LinkedMarkdown(plain: d.markdown, paths: d.paths, key: key, peopleCandidates: d.peopleCandidates)
+            } else {
+                Markdown(d.markdown)
+            }
+        }
             .markdownSoftBreakMode(.lineBreak)
             .markdownTheme(.persona)
             .readingContent()
@@ -1185,6 +1194,7 @@ struct AssistantText: View, Equatable {
         }
             // Inside the theme (applied first), or the theme's text style wins (docs/lessons/ios.md).
             .modifier(QuietMarkdown(on: quiet))
+            .environment(\.markdownQuiet, quiet)
             .markdownTheme(.persona)
             .readingContent()
             .environment(\.replyKey, key) // its quotes' folds, the lifted copy's too
@@ -1203,6 +1213,7 @@ struct AssistantText: View, Equatable {
             answer(d, key: key)
                 .environment(\.pressesLinks, d.pressesLinks) // a long press on a link shows its address (#26211)
                 .environment(\.drawsFormulas, d.drawsFormulas) // formulas on the baseline (#36057)
+                .inlineCommentHighlights(itemID: item.id)
                 .task(id: key) { await Self.preloadLinks(item) }
                 .contentShape(.rect)
                 // A boxed answer is lifted in its own box, a bare one on a card.
@@ -2227,10 +2238,15 @@ nonisolated enum MarkdownMemo {
 /// (`FilePresence.settled`).
 struct LinkedMarkdown: View {
     @Environment(AppModel.self) private var model: AppModel?
+    @Environment(MessageMenu.self) private var menu: MessageMenu?
     @Environment(\.fileScope) private var scope
     @Environment(\.chatPin) private var pin
     @Environment(\.answerFiles) private var answerFiles
     @Environment(\.replyStreaming) private var streaming
+    @Environment(\.liftCopy) private var liftCopy
+    @Environment(\.replyTranslationEntry) private var translationEntry
+    @Environment(\.markdownQuiet) private var quiet
+    @Environment(\.inlineQuoteEnabled) private var inlineQuoteEnabled
     var plain: MarkdownContent
     var paths: PathMarkdown
     /// The message's memo key: with the paths linked, the key of the linked Markdown.
@@ -2239,6 +2255,7 @@ struct LinkedMarkdown: View {
     var peopleCandidates: [String]? = nil
 
     private static let memo = TextMemo<MarkdownContent>(limit: 512)
+    private static let sourceMemo = TextMemo<String>(limit: 512)
     private static let candidatesMemo = TextMemo<[String]>(limit: 256)
 
     private var candidates: [String] {
@@ -2280,23 +2297,46 @@ struct LinkedMarkdown: View {
         let drawn = Self.settled(there, model: model, scope: scope, pin: pin)
         let personQueries = streaming ? [] : candidates
         let matchedPeople = personQueries.isEmpty ? [:] : (model?.peopleLookup.resolvedMap(for: personQueries) ?? [:])
+        let avatarVersion = matchedPeople.isEmpty ? 0 : PersonPillAvatarCache.shared.version
         let pillsContext: InlinePersonPillsContext? = matchedPeople.isEmpty
             ? nil
-            : InlinePersonPillsContext(people: matchedPeople, avatarVersion: PersonPillAvatarCache.shared.version)
+            : InlinePersonPillsContext(people: matchedPeople, avatarVersion: avatarVersion)
+        let folderSet = drawn.isEmpty ? Set<String>() : folders(in: drawn)
+
+        #if os(iOS)
+        let usesTextKit2 = inlineQuoteEnabled && menu != nil && !streaming && !liftCopy && translationEntry == nil
+        Group {
+            if usesTextKit2 {
+                HybridMarkdownView(
+                    markdownSource: resolvedSource(there, drawn: drawn, people: matchedPeople),
+                    quiet: quiet,
+                    folders: folderSet,
+                    people: matchedPeople,
+                    avatarVersion: avatarVersion,
+                    origin: model?.api
+                )
+            } else {
+                Markdown(content(there, drawn: drawn, people: matchedPeople))
+            }
+        }
+        .environment(\.fileIconFolders, drawn.isEmpty ? nil : folderSet)
+        .environment(\.inlinePersonPills, pillsContext)
+        .lookUpPeople(personQueries)
+        .transformEnvironment(\.pressesLinks) { $0 = $0 || !paths.asked.isEmpty } // a long press on one shows its whole path
+        #else
         Markdown(content(there, drawn: drawn, people: matchedPeople))
-            .environment(\.fileIconFolders, drawn.isEmpty ? nil : folders(in: drawn))
+            .environment(\.fileIconFolders, drawn.isEmpty ? nil : folderSet)
             .environment(\.inlinePersonPills, pillsContext)
             .lookUpPeople(personQueries)
             .transformEnvironment(\.pressesLinks) { $0 = $0 || !paths.asked.isEmpty } // a long press on one shows its whole path
+        #endif
     }
 
     private func kind(_ path: String) -> FilePresence.Kind? { scope.flatMap { model?.filePresence.kind(path, in: $0) } }
 
     private func folders(in drawn: Set<String>) -> Set<String> { drawn.filter { kind($0) == .dir } }
 
-    private func content(_ there: [String], drawn: Set<String>, people: [String: ResolvedPerson]) -> MarkdownContent {
-        // In a chat on the iPhone and iPad a tap on inline code copies it (#2984): its spans are links the chat's
-        // `openURL` answers (`CodeCopyMarkdown`), the ones linked to a file or person pill first.
+    private func resolvedSourceAndKey(_ there: [String], drawn: Set<String>, people: [String: ResolvedPerson]) -> (source: String, memoKey: String) {
         #if os(iOS)
         let copies = scope != nil
         #else
@@ -2306,20 +2346,38 @@ struct LinkedMarkdown: View {
         let peopleNames = people.mapValues(\.name)
         let peopleSig = people.isEmpty ? "" : people.keys.sorted().map { "\($0)\u{1F}\(peopleNames[$0] ?? "")" }.joined(separator: "\n")
         guard !there.isEmpty || !people.isEmpty else {
-            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(lines: CodeCopyMarkdown.linked(paths.source)) } : plain
+            let k = key + (copies ? "\u{1}" : "")
+            let src = copies ? Self.sourceMemo(k) { _ in CodeCopyMarkdown.linked(paths.source) } : paths.source
+            return (src, k)
         }
-        // A file reads as its name with its icon (#40074); a folder keeps its path. What each reads as is part of the key: the
-        // answers may change.
         let names = there.isEmpty ? [:] : Self.names(paths, among: answerFiles).filter { drawn.contains($0.key) && kind($0.key) == .file }
         let reads = there.map { $0 + "\u{1}" + (drawn.contains($0) ? "+" : "") + (names[$0] ?? "") }
         let memoKey = key + "\u{0}" + reads.joined(separator: "\n") + "\u{3}" + peopleSig + (copies ? "\u{1}" : "")
-        return Self.memo(memoKey) { _ in
+        let src = Self.sourceMemo(memoKey) { _ in
             let step1 = there.isEmpty
                 ? paths.source
                 : paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
             let step2 = peopleNames.isEmpty ? step1 : PersonMarkdown.linked(step1, resolved: peopleNames).markdown
-            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(step2) : step2)
+            return copies ? CodeCopyMarkdown.linked(step2) : step2
         }
+        return (src, memoKey)
+    }
+
+    private func resolvedSource(_ there: [String], drawn: Set<String>, people: [String: ResolvedPerson]) -> String {
+        resolvedSourceAndKey(there, drawn: drawn, people: people).source
+    }
+
+    private func content(_ there: [String], drawn: Set<String>, people: [String: ResolvedPerson]) -> MarkdownContent {
+        #if os(iOS)
+        let copies = scope != nil
+        #else
+        let copies = false
+        #endif
+        if there.isEmpty && people.isEmpty && !copies {
+            return plain
+        }
+        let (source, memoKey) = resolvedSourceAndKey(there, drawn: drawn, people: people)
+        return Self.memo(memoKey) { _ in MarkdownContent(lines: source) }
     }
 }
 

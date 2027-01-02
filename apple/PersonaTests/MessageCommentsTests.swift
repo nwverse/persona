@@ -197,6 +197,93 @@ struct MessageCommentsTests {
         #expect(found)
     }
 
+    @Test @MainActor func linkedMarkdownAndPathTextRespectLabsSwitchOffAndOn() {
+        let menu = MessageMenu()
+        let sample = "Hello **TextKit 2** world with `code`."
+        let row = AssistantRowText(sample)
+        let paths = row.paths
+        let plain = row.markdown
+
+        func mountAndCheck<V: View>(_ root: V) -> Bool {
+            let host = UIHostingController(rootView: root)
+            let window: UIWindow
+            if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                window = UIWindow(windowScene: scene)
+                window.frame = CGRect(x: 0, y: 0, width: 390, height: 200)
+            } else {
+                window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 200))
+            }
+            window.rootViewController = host
+            window.isHidden = false
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            host.view.frame = window.bounds
+            for _ in 0..<5 {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+                if Self.containsView(MarkdownTextBlockView.self, in: host.view) { return true }
+            }
+            return Self.containsView(MarkdownTextBlockView.self, in: host.view)
+        }
+
+        func renderLinked(enabled: Bool) -> Bool {
+            let root = LinkedMarkdown(plain: plain, paths: paths, key: "k-\(enabled)")
+                .environment(menu)
+                .environment(\.inlineQuoteEnabled, enabled)
+            return mountAndCheck(root)
+        }
+
+        func renderPathText(enabled: Bool) -> Bool {
+            let root = PathText(text: "Compact user bubble", refs: [], link: Theme.accent, ink: .primary, webLinks: true)
+                .environment(menu)
+                .environment(\.inlineQuoteEnabled, enabled)
+            return mountAndCheck(root)
+        }
+
+        // Labs OFF (default): 100% existing SwiftUI path, zero MarkdownTextBlockView mounted.
+        #expect(renderLinked(enabled: false) == false)
+        #expect(renderPathText(enabled: false) == false)
+
+        // Labs ON: pure TextKit 2 single-engine MarkdownTextBlockView mounts cleanly.
+        #expect(renderLinked(enabled: true) == true)
+        #expect(renderPathText(enabled: true) == true)
+    }
+
+    @Test @MainActor func commentCardRendersInlineQuoteAndDefaultCommentStyles() {
+        let quote = MessageComment(
+            quoted: "Selected passage",
+            note: "Explain this part",
+            anchor: TextAnchor(itemID: "m1", utf16Start: 0, utf16Length: 16, exact: "Selected passage")
+        )
+        #expect(quote.heading(1) == String(localized: "Quote \(1) [Inline Quote]"))
+        let codeComment = MessageComment(
+            quoted: "let x = 1",
+            note: "Check default",
+            code: .init(file: "App.swift", from: 1, to: 1, diff: nil, lang: "swift")
+        )
+        for inline in [true, false] {
+            let view = CommentCard(
+                comment: inline ? quote : codeComment,
+                number: 1,
+                compact: true,
+                inlineQuote: inline,
+                remove: {}
+            )
+            let host = UIHostingController(rootView: view)
+            host.view.frame = CGRect(x: 0, y: 0, width: 320, height: 80)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let renderer = UIGraphicsImageRenderer(size: host.view.bounds.size)
+            let img = renderer.image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: false)
+            }
+            #expect(img.size == host.view.bounds.size)
+        }
+    }
+
     @Test @MainActor func markdownTextBlockFingerprintIncludesAllRenderingInputsAndHybridCacheReusesSplit() {
         let traits = UITraitCollection(preferredContentSizeCategory: .large)
         let openURL = OpenURLAction { _ in .handled }

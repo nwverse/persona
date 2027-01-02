@@ -551,6 +551,28 @@
         }
       }
     },
+    "Off by default. Select text directly in chat messages to add quotes with persistent highlights. [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off by default. Select text directly in chat messages to add quotes with persistent highlights."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既定ではオフです。メッセージ本文から直接テキストを選択して引用を追加し、原文にハイライトを残せます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "默认关闭。开启后可在消息正文中直接划选文字添加引用，并在原文保留高亮标记。"
+          }
+        }
+      }
+    },
     "Out of scope [Direction OKR]": {
       "extractionState": "manual",
       "localizations": {
@@ -616,6 +638,50 @@
           "stringUnit": {
             "state": "translated",
             "value": "進捗記録"
+          }
+        }
+      }
+    },
+    "Quote %lld [Inline Quote]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用 %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "引用 %lld"
+          }
+        }
+      }
+    },
+    "Quote Selected Text [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quote Selected Text"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "テキスト選択で引用"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "划词引用"
           }
         }
       }
@@ -817,6 +883,28 @@
         "en": { "stringUnit": { "state": "translated", "value": "Already created" } },
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已创建" } },
         "ja": { "stringUnit": { "state": "translated", "value": "作成済み" } }
+      }
+    },
+    "Turn this off anytime to restore the default message renderer. Your staged quotes and drafts are kept. [Settings Labs]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn this off anytime to restore the default message renderer. Your staged quotes and drafts are kept."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "いつでもオフにして既定のメッセージ表示に戻せます。追加済みの引用と下書きは保持されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随时关闭即可恢复默认消息显示方式，已添加的引用与草稿均会保留。"
+          }
+        }
       }
     },
     "View original task [Plan Card]": {

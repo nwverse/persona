@@ -200,6 +200,7 @@ struct AssistantTextPart: View, Equatable {
             AnswerPartShown(item: item, text: text, key: key, message: message, index: index)
                 .environment(\.pressesLinks, text.pressesLinks) // #26211
                 .environment(\.drawsFormulas, text.drawsFormulas) // #36057
+                .inlineCommentHighlights(itemID: item.id, partIndex: index)
                 .modifier(AnswerPartBox(boxed: boxed, index: index, count: count, gap: resolvedGap))
                 .contentShape(.rect)
                 .messageLongPress(id: item.id, card: !boxed, part: index) {
