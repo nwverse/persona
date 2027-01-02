@@ -47,7 +47,7 @@ export interface CoreProjectionHooks {
   /** Display only. A successful empty label or false comparison is still JSON. */
   coreProjectModelNames?: (input: string) => string;
   coreProjectFileKinds?: (input: string) => string;
-  /** Optional replay only. Keep the existing view store in production. */
+  /** Repeat reads of a validated view or scoped badge. The client still owns the view store. */
   coreProjectCountsViews?: (input: string) => string;
   /** Validated binary64 labels for repeat reads. */
   coreProjectTokenCount?: (input: string) => string;
@@ -67,7 +67,7 @@ export interface CoreProjectionHooks {
   coreProjectInputClip?: (input: string) => string;
   /** Background decisions must agree with the original local readers. The hub still authorizes execution. */
   coreProjectRewindEdit?: (input: string) => string;
-  /** Optional off-thread replays only. A missing hook leaves the caller's pure TS reader in control. */
+  /** Optional off-thread replays. Only the minutes reader reuses the validated display line. */
   coreProjectGraphLayout?: (input: string) => string;
   coreProjectMinutesWait?: (input: string) => string;
   coreProjectPromptCache?: (input: string) => string;
@@ -320,8 +320,9 @@ export function projectFileKindsOrFallback<T>(input: string, decode: (json: stri
   return replayOrFallback(reader(cache, activeHooks.coreProjectFileKinds), input, decode, pureTS);
 }
 
-export function projectCountsViewsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectCountsViews, input, decode, pureTS);
+export function projectCountsViewsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectCountsViews), input, decode, pureTS);
 }
 
 export function projectTokenCountOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -361,8 +362,9 @@ export function projectGraphLayoutOrFallback<T>(input: string, decode: (json: st
   return replayOrFallback(activeHooks.coreProjectGraphLayout, input, decode, pureTS);
 }
 
-export function projectMinutesWaitOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectMinutesWait, input, decode, pureTS);
+export function projectMinutesWaitOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectMinutesWait), input, decode, pureTS);
 }
 
 export function projectPromptCacheOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -377,8 +379,9 @@ export function projectProviderImportLinkOrFallback<T>(input: string, decode: (j
   return replayOrFallback(activeHooks.coreProjectProviderImportLink, input, decode, pureTS);
 }
 
-export function projectInboxSourcesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectInboxSources, input, decode, pureTS);
+export function projectInboxSourcesOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectInboxSources), input, decode, pureTS);
 }
 
 export function projectBotSessionsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

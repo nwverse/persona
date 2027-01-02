@@ -18,7 +18,12 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.api.ChatActions
+import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
+import persona.core.contracts.generated.ExtensionGraphComponent
+import persona.core.contracts.generated.InboxStoredSources
+import persona.core.hub.OkHttpHubConnection
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.UsageAccount
 import persona.core.domain.StarPromptEvent
@@ -63,6 +68,18 @@ object ProjectionAdapters {
     private val rewind = ShadowRewindAdapter(worker)
     private val forward = ShadowForwardAdapter(worker)
     private val times = ShadowTimeRuleAdapter(worker)
+    private val graphs = ShadowGraphLayoutAdapter(worker)
+    private val sources = ShadowInboxSourcesAdapter(worker)
+    private val details = ShadowSessionInfoAdapter(worker)
+
+    fun graphLayout(graph: ExtensionGraphComponent, folded: Set<String>?, read: () -> ObservedGraphLayout) =
+        graphs.observe(graph, folded, read)
+    fun inboxSources(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?, lark: Boolean, mail: Boolean) =
+        sources.observe(larkOffered, mailOffered, stored, lark, mail)
+    fun sessionActions(delegate: ChatActions, connection: HubConnection): ChatActions =
+        if (connection is OkHttpHubConnection)
+            ShadowSessionActions(delegate, details, { connection.serverFeatures.value }, connection::request)
+        else delegate
 
     fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
         assistant: Boolean, hasImages: Boolean, imageOnly: Boolean, local: RewindEligibility) =

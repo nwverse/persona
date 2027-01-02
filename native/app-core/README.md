@@ -140,13 +140,13 @@ emulator results never fill the physical-device column.
 | `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares chat link classes and comparable title choices; HarmonyOS reuses validated title specs only (#52421, #52602) | No device run |
 | `injected` / `star_prompt` | [18 current notices or non-matches](../../spec/fixtures/injected/README.md) and [13 device steps](../../spec/fixtures/star-prompt/README.md), malformed inputs and bounded matrices | All 31, debug/test only | All 31, independent C11 client | | All 31 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52502) | No device run |
 | `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares model operations; HarmonyOS reuses validated model results only. File kinds remain replay-only (#52423, #52492) | No device run |
-| `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares kept views; HarmonyOS reuses validated token labels (#52479, #52602) | No device run |
+| `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares kept views; HarmonyOS reuses validated token labels, parsed views and scoped badges (#52479, #52602, #52981) | No device run |
 | `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares names, subjects, commands and arguments; HarmonyOS reuses validated names and labels (#52404, #52602) | No device run |
 | `reply_language` / `look_colors` | [22 replies](../../spec/fixtures/reply-language/README.md), [five PNGs](../../spec/fixtures/look-colors/README.md), malformed inputs and bounded matrices | All 27 and 66 Kotlin offers, debug/test only | All 27, independent C11 client | | All 27 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52572) | No device run |
 | `forward` / `time_rule` / `input_clip` | [12 forward operations](../../spec/fixtures/forward/README.md), [12 time forms](../../spec/fixtures/time-rule/README.md), [21 arguments per encoder](../../spec/fixtures/input-clip/README.md) and bounded matrices | All 66 under CheckJNI, debug/test only | All 66, independent C11 client | | All 66 through both the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52736) | No device run |
 | `rewind_edit` | [36 edit decisions, 26 rewind points and 8 branch views](../../spec/fixtures/rewind-edit/README.md), bounded matrices and malformed inputs | All 70 under CheckJNI, plus Kotlin edit and branch comparisons | All 70, independent C11 client | | All 70 through the helper, optional hook and TypeScript fallback | Compile and declaration checks only | No production reader switch (#52822) | No device run |
-| `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52893) | No device run |
-| `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52938) | No device run |
+| `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares layouts; HarmonyOS reuses validated wait lines (#52981) | No device run |
+| `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares session replies and Inbox presence; HarmonyOS reuses validated presence and choices (#52981) | No device run |
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
 | `speakers_names` / `minutes_overview` / `minutes_debates` | [20 roster cases](../../spec/fixtures/speakers-names/README.md), [15 summary cards](../../spec/fixtures/minutes-overview/README.md), [15 disagreements](../../spec/fixtures/minutes-debates/README.md), bounded properties and refusals | All 50 under CheckJNI, host/debug only | All 50, independent C11 client | | All 50 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#53026) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
@@ -1108,7 +1108,7 @@ The [manifest](tests/graph_layout_minutes_wait_prompt_cache_manifest.json) fixes
 
 C returns an empty buffer on failure. JNI returns a non-null empty string. Android Release exports none of these
 six symbols. An unavailable HarmonyOS hook, a failed call or a rejected decode invokes the supplied pure TypeScript
-reader once. No page uses these hooks.
+reader once. The minutes reader supplies a cache; no page calls a native hook directly.
 
 Run the [differential](tests/graph_layout_minutes_wait_prompt_cache_differential.mjs) from `native/app-core` with
 Node.js 24, the locked Web dependencies and Python 3. It compares Python, Web and HarmonyOS layouts, Web canvas
@@ -1126,7 +1126,7 @@ PERSONA_GRAPH_TRACE="$trace_dir/graphs.json" cargo test --locked -p persona-core
 For native maintainers checking existing contracts without a running hub. All three off-thread projections take
 `{operation, input}` (at most 512 KiB of UTF-8). A malformed request returns an empty C buffer, an empty JNI string
 or a NAPI error. The optional ArkTS hooks run the supplied TypeScript reader once on missing symbols, call failure
-or rejected results. No screen calls them. Android Release excludes all three pairs of C and JNI exports.
+or rejected results. Inbox readers consume only verified, completed results. Android Release excludes all three pairs of C and JNI exports.
 
 - `session_info` takes `target: {machine_id, session_id}` inside `input`. `detail` adds `lookup` and the original
   JSON `body`. Reject conflicting IDs before reading deletion markers, archives or capabilities. Fill a missing
@@ -1505,6 +1505,19 @@ inspect the callers, generated siblings and inert stubs before shrinking.
 [Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/RewindForwardTimeProjectionTest.kt)
 exercise host JNI, validation, disagreement and dropped work. Release removes the guarded calls before R8.
 
+### Graphs, session links and Inbox visibility (#52981)
+
+- Compare the graph returned to the renderer with the current folds, including an explicitly empty set.
+  Check both coordinates and the canvas within `1e-9` slots, then edges, reading order and depth, hidden
+  counts and frames. The worker maps the generated wire nodes and edges without titles, actions or links.
+- The hub jar has no Android variants. Debug wraps only link lookups, before group ID translation, using
+  the existing request constructor. Keep a bounded copy of the already buffered response per lookup.
+  The worker replays the internal classifiers and checks the actual returned row, permissions, fallback or
+  propagation. Distinguish list errors from `/info` errors. Never make another request for comparison.
+- Check both Inbox offers and the typed retained flags at the visibility decision. Unknown storage keeps
+  both channels visible. [Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/GraphSessionSourcesProjectionTest.kt)
+  cover competing lookups, response validation, closed diagnostics and queue overflow.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -1590,6 +1603,14 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   at most 576 bytes. It still checks the suffix and decodes text locally. An unknown MIME cannot choose
   either path. [Host tests](../../harmony/tests/core-host/rewind-language-file-consumers.test.mjs) cover
   all six slots, including subarray offsets, late completion and the original local fallback.
+- `resolveMinutesWait` (#52981) reuses up to eight display lines keyed by the published hints and minutes
+  state, never a hub publication or the transcript. Inbox uses eight presence keys and one ordered set of
+  source choices. Reconstruct fresh model entries and keep the first display label for each source key.
+- `parseCountsViewObject` checks the 16 KiB UTF-8 limit before looking up either of two validated views.
+  The shared reducer retains raw fields, so a local transformation such as an unknown held reason stays in
+  TypeScript. Six scoped badge keys include roster eligibility, manager selection and each selected metric's
+  value, not just the revision. A missing metric cannot produce a partial sum. [Host tests](../../harmony/tests/core-host/minutes-inbox-counts-consumers.test.mjs)
+  check all five slots, including malformed replies, cleared generations and hits that skip local work.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
