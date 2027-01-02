@@ -876,6 +876,7 @@ type cursorItemsParams struct {
 	UserInputs        bool     `json:"user_inputs"`
 	MetaOnly          bool     `json:"meta_only"`
 	Highlights        bool     `json:"highlights"`
+	IncludeEvents     bool     `json:"include_events"`
 	PendingToolUseIDs []string `json:"pending_tool_use_ids"`
 	StarredItemIDs    []string `json:"starred_item_ids"`
 	ItemID            string   `json:"item_id"`

@@ -132,7 +132,7 @@ type readOK struct {
 }
 
 // userInputs indexes the shared input page using the node's runtime-read coalescing and echo decoration.
-type userInputs func(ctx context.Context, id string, before int, metaOnly, highlights bool,
+type userInputs func(ctx context.Context, id string, before int, metaOnly, highlights, includeEvents bool,
 	pending, starred []string, read func(any) (json.RawMessage, error)) (proto.UserInputIndex, error)
 
 // navigate serves the shared InputPreviews/ItemsWindow paging and echo decoration.
@@ -150,7 +150,7 @@ func (c *Local) ReadCalls(ctx context.Context, method, id string, params json.Ra
 	switch method {
 	case "session.items":
 		if p.UserInputs {
-			res, err := userInputs(ctx, id, p.BeforeSeq, p.MetaOnly, p.Highlights, p.PendingToolUseIDs, p.StarredItemIDs, read)
+			res, err := userInputs(ctx, id, p.BeforeSeq, p.MetaOnly, p.Highlights, p.Highlights && p.IncludeEvents, p.PendingToolUseIDs, p.StarredItemIDs, read)
 			return res, err, true
 		}
 		s, err := snap()

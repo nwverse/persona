@@ -26,13 +26,38 @@ export const HIGHLIGHT_ORIGINS = [
 
 export type HighlightOrigin = (typeof HIGHLIGHT_ORIGINS)[number];
 
+export const HIGHLIGHT_SOURCE_KINDS = [
+  "mine",
+  "origin_supervision",
+  "origin_scheduled",
+  "origin_external",
+] as const;
+
+export type HighlightSourceFilter = (typeof HIGHLIGHT_SOURCE_KINDS)[number];
+
+const SOURCE_FILTER_LABEL_KEY: Record<HighlightSourceFilter, string> = {
+  mine: "filter_source_mine",
+  origin_supervision: "filter_source_supervision",
+  origin_scheduled: "filter_source_scheduled",
+  origin_external: "filter_source_external",
+};
+
+export function highlightSourceFilterLabelKey(filter: HighlightSourceFilter): string {
+  return SOURCE_FILTER_LABEL_KEY[filter];
+}
+
 export type HighlightFilter =
   | "all"
   | "important"
   | "needs_you"
   | "starred"
   | "decision"
-  | "conclusion";
+  | "conclusion"
+  | HighlightSourceFilter;
+
+export function isHighlightSourceFilter(filter: HighlightFilter): filter is HighlightSourceFilter {
+  return filter === "mine" || filter === "origin_supervision" || filter === "origin_scheduled" || filter === "origin_external";
+}
 
 export type HighlightShape = "diamond" | "star" | "diamond-open" | "square";
 export type HighlightTone = "orange" | "attention" | "accent" | "green";
@@ -103,8 +128,15 @@ export function normalizeHighlightOrigin(origin?: string): HighlightOrigin | nul
   return ORIGIN_SET.has(origin) ? (origin as HighlightOrigin) : null;
 }
 
-export function tickMatchesFilter(tick: Pick<NavRailTick, "marks">, filter: HighlightFilter): boolean {
+export function tickMatchesFilter(tick: Pick<NavRailTick, "marks" | "origin">, filter: HighlightFilter): boolean {
   if (filter === "all") return true;
+  if (filter === "mine") return normalizeHighlightOrigin(tick.origin) === null;
+  if (filter === "origin_supervision") return normalizeHighlightOrigin(tick.origin) === "supervision";
+  if (filter === "origin_scheduled") return normalizeHighlightOrigin(tick.origin) === "scheduled";
+  if (filter === "origin_external") {
+    const origin = normalizeHighlightOrigin(tick.origin);
+    return origin === "relay" || origin === "extension" || origin === "system";
+  }
   const marks = normalizeHighlightMarks(tick.marks);
   if (filter === "important") return marks.length > 0;
   return marks.includes(filter);
@@ -117,10 +149,14 @@ export interface HighlightCategoryCounts {
   starred: number;
   decision: number;
   conclusion: number;
+  mine: number;
+  origin_supervision: number;
+  origin_scheduled: number;
+  origin_external: number;
 }
 
 /** Single-pass category counts computed directly from the active UserInputIndex ticks. */
-export function countHighlightCategories(ticks: readonly Pick<NavRailTick, "marks">[]): HighlightCategoryCounts {
+export function countHighlightCategories(ticks: readonly Pick<NavRailTick, "marks" | "origin">[]): HighlightCategoryCounts {
   const counts: HighlightCategoryCounts = {
     all: ticks.length,
     important: 0,
@@ -128,8 +164,18 @@ export function countHighlightCategories(ticks: readonly Pick<NavRailTick, "mark
     starred: 0,
     decision: 0,
     conclusion: 0,
+    mine: 0,
+    origin_supervision: 0,
+    origin_scheduled: 0,
+    origin_external: 0,
   };
   for (const tick of ticks) {
+    const origin = normalizeHighlightOrigin(tick.origin);
+    if (!origin) counts.mine++;
+    else if (origin === "supervision") counts.origin_supervision++;
+    else if (origin === "scheduled") counts.origin_scheduled++;
+    else counts.origin_external++;
+
     const marks = normalizeHighlightMarks(tick.marks);
     if (marks.length === 0) continue;
     counts.important++;
@@ -171,12 +217,19 @@ export function navRailHighlightGeometry(
 ): HighlightTickGeometry {
   const primary = primaryHighlightMark(tick.marks);
   const spec = primary ? HIGHLIGHT_TIER_STYLE[primary] : null;
-  const dashed = Boolean(tick.origin && spec);
+  const dashed = Boolean(tick.origin);
+  const unmarkedEvent = Boolean(tick.origin && !spec);
   const baseWidth = spec
     ? (dashed ? Math.max(6, spec.width - 3) : spec.width)
-    : (follows ? 4 : M.tickWidth);
+    : unmarkedEvent
+      ? (follows ? 5 : 8)
+      : (follows ? 4 : M.tickWidth);
   const baseHeight = spec ? spec.height : M.tickHeight;
-  const baseOpacity = spec ? spec.opacity : (follows ? 0.38 : M.tailOpacity);
+  const baseOpacity = spec
+    ? spec.opacity
+    : unmarkedEvent
+      ? (follows ? 0.4 : 0.55)
+      : (follows ? 0.38 : M.tailOpacity);
   const isCurrent = index === current;
   const isPreview = index === preview;
   const starOverlay = hasHighlightStarOverlay(tick.marks);
@@ -186,7 +239,7 @@ export function navRailHighlightGeometry(
       return {
         state: "current",
         primary,
-        width: spec ? (dashed ? 15 : 18) : (follows ? 12 : M.currentWidth),
+        width: spec ? (dashed ? 15 : 18) : (unmarkedEvent ? 15 : follows ? 12 : M.currentWidth),
         height: spec ? Math.max(2.5, spec.height) : M.currentHeight,
         opacity: 1,
         dashed,
@@ -212,7 +265,7 @@ export function navRailHighlightGeometry(
   const targetPeak = isCurrent && isPreview
     ? M.currentHoverWidth
     : Math.max(M.hoverWidth, baseWidth + 6);
-  const idleOrCurrentWidth = isCurrent ? (spec ? (dashed ? 15 : 18) : M.currentWidth) : baseWidth;
+  const idleOrCurrentWidth = isCurrent ? (spec ? (dashed ? 15 : 18) : (unmarkedEvent ? 15 : M.currentWidth)) : baseWidth;
   const width = idleOrCurrentWidth + (targetPeak - idleOrCurrentWidth) * bell;
   const height = isCurrent
     ? (isPreview ? M.currentHoverHeight : Math.max(2.5, baseHeight))

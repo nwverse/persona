@@ -777,6 +777,9 @@ func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConve
 		}
 		if p.Highlights {
 			params["highlights"] = true
+			if p.IncludeEvents {
+				params["include_events"] = true
+			}
 			if len(p.PendingToolUseIDs) > 0 {
 				params["pending_tool_use_ids"] = p.PendingToolUseIDs
 			}

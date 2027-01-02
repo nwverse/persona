@@ -87,12 +87,9 @@ func (n *Node) publishCursorItems(id string, items []proto.Item, fromSeq, toSeq 
 		withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(items)}, transcript.Span{History: history, From: fromSeq, To: toSeq}, true))
 }
 
-func (n *Node) cursorUserInputs(ctx context.Context, id string, before int, metaOnly, highlights bool,
+func (n *Node) cursorUserInputs(ctx context.Context, id string, before int, metaOnly, highlights, includeEvents bool,
 	pending, starred []string, read func(any) (json.RawMessage, error)) (proto.UserInputIndex, error) {
-	if highlights {
-		return n.runtimeUserInputsWithHighlights(ctx, id, before, metaOnly, pending, starred, read)
-	}
-	return n.runtimeUserInputs(ctx, id, before, metaOnly, read)
+	return n.collectRuntimeUserInputsCoalesced(ctx, nil, 0, false, id, id, before, metaOnly, highlights, highlights && includeEvents, pending, starred, func(_ context.Context, req any) (json.RawMessage, error) { return read(req) }, nil)
 }
 
 func (n *Node) cursorNavigate(ctx context.Context, method string, params json.RawMessage, read func(any) (json.RawMessage, error)) (any, error) {

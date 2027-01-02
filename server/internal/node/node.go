@@ -1330,6 +1330,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		UserInputs              bool                           `json:"user_inputs"`
 		MetaOnly                bool                           `json:"meta_only"`
 		Highlights              bool                           `json:"highlights"`
+		IncludeEvents           bool                           `json:"include_events"`
 		PendingToolUseIDs       []string                       `json:"pending_tool_use_ids,omitempty"`
 		StarredItemIDs          []string                       `json:"starred_item_ids,omitempty"`
 		StrictRead              bool                           `json:"strict_read"`
@@ -2751,7 +2752,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			_ = n.output().RefreshForPage(p.SessionID, f) // not behind a catch-up's pushes (#13677)
 		}
 		if p.UserInputs {
-			return f.SessionUserInputs(ctx, p.BeforeSeq, p.MetaOnly, p.Highlights, p.PendingToolUseIDs, p.StarredItemIDs)
+			return f.SessionUserInputsWithEvents(ctx, p.BeforeSeq, p.MetaOnly, p.Highlights, p.Highlights && p.IncludeEvents, p.PendingToolUseIDs, p.StarredItemIDs)
 		}
 		// Items are kept without their image data; a caller that did not ask for lazy images (an older hub) gets it.
 		// Finished subagents' results carry what they used (agent_usage.go).

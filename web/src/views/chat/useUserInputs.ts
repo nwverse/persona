@@ -36,13 +36,14 @@ function timedOut(e: unknown): boolean {
 }
 
 /** Separate lightweight metadata from transcript loading; never fetch older bodies for a hover or a scroll frame. */
-export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void, replaceEpoch?: number, highlights = false, includeBeforeClear = false) {
+export function useUserInputs(mid: string, sid: string, history: string | undefined, newestInput: string | undefined, enabled: boolean, reload?: () => void, replaceEpoch?: number, highlights = false, includeBeforeClear = false, includeEvents = false) {
   // Hard scope resets clear stale indexes/previews on conversation or history rewrites.
   // Soft refreshes (timeline_highlights, assistant_starred, pending-card resolution) keep scope and
   // current index intact while revalidating so NavRail never unmounts or flashes.
   const [resetEpoch, resetScope] = useReducer((n: number) => n + 1, 0);
   const [refreshSeq, refresh] = useReducer((n: number) => n + 1, 0);
-  const scope = JSON.stringify([mid, sid, history, replaceEpoch, resetEpoch, highlights, includeBeforeClear]);
+  const withEvents = highlights && includeEvents;
+  const scope = JSON.stringify([mid, sid, history, replaceEpoch, resetEpoch, highlights, includeBeforeClear, withEvents]);
   const scopeNow = useRef<string | null>(null);
   scopeNow.current = enabled ? scope : null;
   const reloadNow = useRef(reload);
@@ -96,7 +97,7 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
       holding = true;
       trailing = false;
       const url = highlights
-        ? `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1&highlights=1`
+        ? `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1&highlights=1${withEvents ? "&include_events=1" : ""}`
         : `${sessionPath(mid, sid)}/items?user_inputs=1&meta_only=1`;
       let retry = false;
       let timeout = false;
@@ -142,7 +143,7 @@ export function useUserInputs(mid: string, sid: string, history: string | undefi
       ctl.abort();
       window.clearTimeout(timer);
     };
-  }, [mid, sid, history, enabled, scope, highlights, includeBeforeClear]);
+  }, [mid, sid, history, enabled, scope, highlights, includeBeforeClear, withEvents]);
   return {
     scope,
     index: enabled && state?.scope === scope ? state.index : null,

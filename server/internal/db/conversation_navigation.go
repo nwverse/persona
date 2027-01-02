@@ -119,6 +119,19 @@ func TruncatedNavigation(ctx context.Context) bool {
 	return ctx.Value(truncatedNavigationKey{}) != nil
 }
 
+type highlightEventsKey struct{}
+
+// WithHighlightEvents opts ConversationNavigationIndex and ConversationHighlights into preserving
+// visible non-silent activity turns (include_events=1) without adding a new *DB method.
+func WithHighlightEvents(ctx context.Context) context.Context {
+	return context.WithValue(ctx, highlightEventsKey{}, true)
+}
+
+// HighlightEvents reports whether ctx came from WithHighlightEvents.
+func HighlightEvents(ctx context.Context) bool {
+	return ctx.Value(highlightEventsKey{}) != nil
+}
+
 // ConversationNavigationIndex serves the user-input index (plain, meta-only, or highlights) from
 // the lightweight PostgreSQL projection without decoding stored message bodies. Covered=false
 // asks the caller to fall back to the full durable/source path; Backfill=true says the projection
@@ -169,9 +182,13 @@ func (d *DB) ConversationNavigationIndex(ctx context.Context, machine, session, 
 			return NavigationIndexResult{Backfill: backfill}, err
 		}
 		plainOnly := metaOnly && !highlights
+		includeEvents := highlights && HighlightEvents(ctx)
 		for _, row := range page {
 			if !TruncatedNavigation(ctx) && (plainOnly && !row.SafePlain || !plainOnly && !row.SafeHighlight) {
 				return NavigationIndexResult{}, ctx.Err()
+			}
+			if includeEvents && !transcript.NavigationHighlightPayloadCurrent([]byte(row.Highlight)) {
+				return NavigationIndexResult{Backfill: true}, ctx.Err()
 			}
 		}
 		all = append(all, page...)
@@ -182,7 +199,7 @@ func (d *DB) ConversationNavigationIndex(ctx context.Context, machine, session, 
 	if err := ctx.Err(); err != nil {
 		return NavigationIndexResult{}, err
 	}
-	index := transcript.NavigationUserInputs(all, history, metaOnly, highlights, pending, starred)
+	index := transcript.NavigationUserInputsWithEvents(all, history, metaOnly, highlights, highlights && HighlightEvents(ctx), pending, starred)
 	index.ClearFloorSeq = clearFloor
 	if err := ctx.Err(); err != nil {
 		return NavigationIndexResult{}, err
@@ -364,7 +381,15 @@ func (d *DB) backfillConversationNavigation(ctx context.Context, machine, sessio
 			done = false
 		}
 		if done {
-			return nil
+			stale, err := hasStaleNavigationHighlightTx(ctx, tx, machine, session, history, clearFloor)
+			if err != nil {
+				return err
+			}
+			if !stale {
+				return nil
+			}
+			afterSeq, afterPos, afterItem = 0, 0, ""
+			done = false
 		}
 		rows, err := tx.Query(ctx, `SELECT item_id,seq,position,payload,complete,source_bytes
 			FROM conversation_items
@@ -462,6 +487,30 @@ func (d *DB) backfillConversationNavigation(ctx context.Context, machine, sessio
 		return nil
 	})
 	return more, err
+}
+
+func hasStaleNavigationHighlightTx(ctx context.Context, tx pgx.Tx, machine, session, history string, clearFloor *int) (bool, error) {
+	floor := 0
+	if clearFloor != nil && *clearFloor > 0 {
+		floor = *clearFloor
+	}
+	rows, err := tx.Query(ctx, `SELECT highlight FROM conversation_navigation_items
+		WHERE machine_id=$1 AND session_id=$2 AND history=$3 AND seq>$4
+		ORDER BY seq,position,item_id`, machine, session, history, floor)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var highlight []byte
+		if err := rows.Scan(&highlight); err != nil {
+			return false, err
+		}
+		if !transcript.NavigationHighlightPayloadCurrent(highlight) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func queueNavigationUpsert(b *pgx.Batch, machine, session, history string, nav logwire.NavigationRow, incomingComplete bool) {

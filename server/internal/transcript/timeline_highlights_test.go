@@ -485,3 +485,117 @@ func TestCompactHighlightIndexMatchesFullScanAcrossBackwardPages(t *testing.T) {
 		t.Fatalf("zero-value CompactHighlightIndex mismatch:\ngot:  %+v\nwant: %+v", zeroIdx, wantZero)
 	}
 }
+
+func TestTimelineHighlightsIncludeEventsFilteringAndParity(t *testing.T) {
+	items := []proto.Item{
+		// 1. Owner turn
+		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Start work"},
+		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Started."},
+
+		// 2. Visible promoted supervision (supervision_finish visibility=user, no marks) -> included only when include_events=1
+		{ID: "sup-vis#0", Seq: 3, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceSupervision, Title: "Deploy check"}, Text: "Verify deploy"},
+		{ID: "sup-vis-u", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "sf_vis", ToolName: "mcp__persona__supervision_finish"},
+		{ID: "sup-vis-r", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "sf_vis", Text: `{"visibility":"user"}`},
+		{ID: "sup-vis-a", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Deploy is green."},
+
+		// 3. Silently folded supervision -> excluded even when include_events=1
+		{ID: "sup-silent#0", Seq: 7, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceSupervision, Title: "Silent ping"}, Text: "Check quietly"},
+		{ID: "sup-silent-u", Seq: 8, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "sf_silent", ToolName: "mcp__persona__supervision_finish"},
+		{ID: "sup-silent-r", Seq: 9, Role: "user", Kind: proto.KindToolResult, ToolUseID: "sf_silent", Text: `{"visibility":"silent"}`},
+
+		// 4. Internal background-only task_review(accepted) -> excluded even when include_events=1
+		{ID: "sup-internal#0", Seq: 10, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceSupervision, Title: "Auto review"}, Text: "Review worker"},
+		{ID: "sup-int-u", Seq: 11, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tr_int", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(`{"verdict":"accepted"}`)},
+		{ID: "sup-int-r", Seq: 12, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tr_int", Text: `{"background":true,"message":"Accepted."}`},
+
+		// 5. Quiet scheduled run via schedule_run_quiet -> excluded even when include_events=1
+		{ID: "sched-quiet#0", Seq: 13, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "Hourly patrol"}, Text: "Run hourly check"},
+		{ID: "sched-q-u", Seq: 14, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "sq_1", ToolName: "mcp__persona__schedule_run_quiet"},
+		{ID: "sched-q-r", Seq: 15, Role: "user", Kind: proto.KindToolResult, ToolUseID: "sq_1", Text: `{"quiet":true}`},
+
+		// 6. Quiet scheduled run promoted with notify_user -> included when include_events=1
+		{ID: "sched-prom#0", Seq: 16, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "Alert patrol"}, Text: "Run alert check"},
+		{ID: "sched-p-n-u", Seq: 17, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "nu_1", ToolName: "mcp__persona__notify_user"},
+		{ID: "sched-p-n-r", Seq: 18, Role: "user", Kind: proto.KindToolResult, ToolUseID: "nu_1", Text: `{"ok":true}`},
+		{ID: "sched-p-q-u", Seq: 19, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "sq_2", ToolName: "mcp__persona__schedule_run_quiet"},
+		{ID: "sched-p-q-r", Seq: 20, Role: "user", Kind: proto.KindToolResult, ToolUseID: "sq_2", Text: `{"quiet":true}`},
+
+		// 7. Visible scheduled run (no schedule_run_quiet) -> included when include_events=1
+		{ID: "sched-vis#0", Seq: 21, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "Daily digest"}, Text: "Prepare digest"},
+		{ID: "sched-vis-a", Seq: 22, Role: "assistant", Kind: proto.KindText, Text: "Digest ready."},
+
+		// 8. Contradictory/failed schedule_run_quiet -> fail-visible when include_events=1
+		{ID: "sched-badq#0", Seq: 23, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourcePatrol, Title: "Patrol with failed quiet"}, Text: "Check errors"},
+		{ID: "sched-bq-u1", Seq: 24, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "sq_ok", ToolName: "mcp__persona__schedule_run_quiet"},
+		{ID: "sched-bq-r1", Seq: 25, Role: "user", Kind: proto.KindToolResult, ToolUseID: "sq_ok", Text: `{"quiet":true}`},
+		{ID: "sched-bq-u2", Seq: 26, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "sq_fail", ToolName: "mcp__persona__schedule_run_quiet"},
+		{ID: "sched-bq-r2", Seq: 27, Role: "user", Kind: proto.KindToolResult, ToolUseID: "sq_fail", IsError: true, Text: "denied"},
+
+		// 9. External events (conversation relay with <persona-context>, extension, system) -> included when include_events=1
+		{ID: "relay#0", Seq: 28, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceConversation}, Text: "<persona-context kind=\"context\" title=\"Relay meta\">\ninternal\n</persona-context>\nPlease merge PR #12"},
+		{ID: "relay-a", Seq: 29, Role: "assistant", Kind: proto.KindText, Text: "Merged."},
+		{ID: "ext#0", Seq: 30, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceExtension, Title: "GitHub webhook"}, Text: "CI finished"},
+		{ID: "sys#0", Seq: 31, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceNotice, Title: "Node reconnected"}, Text: "Machine online"},
+	}
+
+	// Default highlights=1 (include_events=false): strictly preserves zero-regression behavior (only owner u1#0).
+	defaultPos := UserInputPositionsWithHighlights(items, true, nil, nil)
+	wantDefault := []proto.UserInputPosition{{ID: "u1#0", Seq: 1}}
+	if !reflect.DeepEqual(defaultPos, wantDefault) {
+		t.Fatalf("default highlights=1 regressed:\ngot:  %+v\nwant: %+v", defaultPos, wantDefault)
+	}
+
+	// Additive include_events=1: includes visible non-silent turns with origins, excludes silent/quiet/internal turns.
+	eventsPos := UserInputPositionsWithHighlightEvents(items, true, true, nil, nil)
+	wantEvents := []proto.UserInputPosition{
+		{ID: "u1#0", Seq: 1},
+		{ID: "sup-vis#0", Seq: 3, Origin: proto.OriginSupervision},
+		{ID: "sched-prom#0", Seq: 16, Origin: proto.OriginScheduledTask},
+		{ID: "sched-vis#0", Seq: 21, Origin: proto.OriginScheduledTask},
+		{ID: "sched-badq#0", Seq: 23, Origin: proto.OriginScheduledTask},
+		{ID: "relay#0", Seq: 28, Origin: proto.OriginConversation},
+		{ID: "ext#0", Seq: 30, Origin: proto.OriginExtension},
+		{ID: "sys#0", Seq: 31, Origin: proto.OriginSystem},
+	}
+	if !reflect.DeepEqual(eventsPos, wantEvents) {
+		t.Fatalf("include_events=1 mismatch:\ngot:  %+v\nwant: %+v", eventsPos, wantEvents)
+	}
+
+	// Parity across CompactHighlightIndex (backward paged) and NavigationUserInputsWithEvents.
+	compact := NewCompactHighlightIndexWithEvents(nil, nil, true)
+	for end := len(items); end > 0; end -= 4 {
+		compact.Add(items[max(0, end-4):end])
+	}
+	if got := compact.Index("h1").Inputs; !slices.EqualFunc(got, wantEvents, proto.UserInputPosition.Equal) {
+		t.Fatalf("CompactHighlightIndex include_events mismatch:\ngot:  %+v\nwant: %+v", got, wantEvents)
+	}
+	navIdx := NavigationUserInputsWithEvents(navigationTestRows(items), "h1", true, true, true, nil, nil)
+	if !slices.EqualFunc(navIdx.Inputs, wantEvents, proto.UserInputPosition.Equal) {
+		t.Fatalf("NavigationUserInputsWithEvents include_events mismatch:\ngot:  %+v\nwant: %+v", navIdx.Inputs, wantEvents)
+	}
+
+	// Verify lazy preview strips <persona-context> wrapper and prefers source titles.
+	previews := UserInputPreviewsForWithHighlights(items, []proto.UserInputRef{
+		{ID: "sup-vis#0", Seq: 3},
+		{ID: "relay#0", Seq: 28},
+		{ID: "ext#0", Seq: 30},
+	})
+	if len(previews) != 3 ||
+		previews[0].Preview != "Deploy check" ||
+		previews[1].Preview != "Please merge PR #12" ||
+		previews[2].Preview != "GitHub webhook" {
+		t.Fatalf("unexpected non-user previews: %+v", previews)
+	}
+
+	// Legacy projection payloads without "ver" (even those carrying uppercase "V") must be flagged stale.
+	if NavigationHighlightPayloadCurrent(nil) ||
+		NavigationHighlightPayloadCurrent([]byte(`{}`)) ||
+		NavigationHighlightPayloadCurrent([]byte(`{"g":"scheduled_task","V":"accepted"}`)) {
+		t.Fatal("legacy highlight projection payload must not be treated as current")
+	}
+	for _, row := range navigationTestRows(items) {
+		if !NavigationHighlightPayloadCurrent([]byte(row.Highlight)) {
+			t.Fatalf("fresh NavigationRow %s missing current highlight version: %s", row.ID, row.Highlight)
+		}
+	}
+}

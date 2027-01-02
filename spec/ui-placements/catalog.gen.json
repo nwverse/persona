@@ -4209,6 +4209,114 @@
       ]
     },
     {
+      "region_id": "core/conversation.nav-rail-events",
+      "domain": "chat",
+      "count_rule": "none",
+      "scopes": {
+        "web:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.nav-rail-source-filter",
+              "core/conversation.nav-rail-events-toggle",
+              "core/conversation.timeline-drawer-source-filter"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.nav-rail-source-filter",
+              "core/conversation.nav-rail-events-toggle",
+              "core/conversation.timeline-drawer-source-filter"
+            ]
+          }
+        },
+        "web:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.nav-rail-source-filter",
+              "core/conversation.nav-rail-events-toggle",
+              "core/conversation.timeline-drawer-source-filter"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.nav-rail-source-filter",
+              "core/conversation.nav-rail-events-toggle",
+              "core/conversation.timeline-drawer-source-filter"
+            ]
+          }
+        }
+      },
+      "entries": [
+        {
+          "id": "core/conversation.nav-rail-source-filter",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/conversation.nav-rail-events-toggle",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            }
+          }
+        },
+        {
+          "id": "core/conversation.timeline-drawer-source-filter",
+          "scopes": {
+            "web:compact": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            },
+            "web:regular": {
+              "released": {
+                "visibility": "pinned"
+              },
+              "recommended": {
+                "visibility": "pinned"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       "region_id": "core/conversation.checkpoint-fork",
       "domain": "chat",
       "count_rule": "none",

@@ -34,6 +34,29 @@ func TestReadPlanPreservesLegacyCursorAndHistoryPrecedence(t *testing.T) {
 	}
 }
 
+func TestReadPlanIncludeEventsKeyIsolation(t *testing.T) {
+	plainQ := url.Values{"user_inputs": {"1"}, "meta_only": {"1"}, "highlights": {"1"}}
+	eventsQ := url.Values{"user_inputs": {"1"}, "meta_only": {"1"}, "highlights": {"1"}, "include_events": {"1"}}
+	noHighlightsQ := url.Values{"user_inputs": {"1"}, "include_events": {"1"}}
+
+	plain := PlanItems("s", plainQ)
+	events := PlanItems("s", eventsQ)
+	noHl := PlanItems("s", noHighlightsQ)
+
+	if _, ok := plain.Params["include_events"]; ok {
+		t.Fatalf("plain highlights plan unexpectedly forwarded include_events: %#v", plain.Params)
+	}
+	if events.Params["include_events"] != true {
+		t.Fatalf("include_events=1 missing from plan params: %#v", events.Params)
+	}
+	if _, ok := noHl.Params["include_events"]; ok {
+		t.Fatalf("include_events without highlights must not be forwarded: %#v", noHl.Params)
+	}
+	if plain.Query == events.Query {
+		t.Fatalf("Query key collided between plain highlights and include_events: %+v", plain.Query)
+	}
+}
+
 func TestHistoryReadDoesNotGrantControlOrResume(t *testing.T) {
 	m := new(int)
 	book := DeletionBook{loaded: true}

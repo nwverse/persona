@@ -244,6 +244,14 @@
   border-radius: 1px;
 }
 
+.nav-hl-bar-dashed-event {
+  background: repeating-linear-gradient(
+    to right,
+    currentColor 0 2.5px,
+    transparent 2.5px 4.5px
+  ) !important;
+}
+
 .nav-hl-tone-orange {
   color: var(--orange);
   background-color: var(--orange);
@@ -398,6 +406,94 @@
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
   font-size: 0.6875rem;
+}
+
+.nav-hl-popover-section {
+  padding: 4px 8px 2px;
+  font-size: var(--text-submeta);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+
+.nav-hl-popover-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+.nav-hl-filter-swatch {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 9px;
+  height: 1.5px;
+  border-radius: 9999px;
+  background: currentColor;
+  opacity: 0.7;
+}
+
+.nav-hl-filter-swatch-dashed {
+  background: repeating-linear-gradient(
+    to right,
+    currentColor 0 3px,
+    transparent 3px 5px
+  );
+  border-radius: 0;
+}
+
+.nav-hl-popover-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--text-label);
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nav-hl-popover-toggle:hover,
+.nav-hl-popover-toggle:focus-visible {
+  background: var(--hover);
+  color: var(--ink);
+  outline: none;
+}
+
+.nav-hl-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--line);
+  transition: background-color 140ms ease;
+}
+
+.nav-hl-switch[data-checked="true"] {
+  background: var(--accent);
+}
+
+.nav-hl-switch-thumb {
+  position: absolute;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: var(--surface);
+  transition: transform 140ms ease;
+}
+
+.nav-hl-switch[data-checked="true"] .nav-hl-switch-thumb {
+  transform: translateX(12px);
 }
 
 /* Active filter dismissible chip beside rail */

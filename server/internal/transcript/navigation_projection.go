@@ -38,7 +38,10 @@ type navigationMetaPayload struct {
 	AnswerProse     string                 `json:"a,omitempty"`
 }
 
+const navigationHighlightVersion = 2
+
 type navigationHighlightPayload struct {
+	Version                int    `json:"ver,omitempty"`
 	ToolUseID              string `json:"t,omitempty"`
 	IsError                bool   `json:"e,omitempty"`
 	Queued                 bool   `json:"q,omitempty"`
@@ -60,6 +63,9 @@ type navigationHighlightPayload struct {
 	TaskReviewUserCheck    bool   `json:"C,omitempty"`
 	TaskReviewBackground   bool   `json:"B,omitempty"`
 	SupervisionFinishVis   string `json:"F,omitempty"`
+	ScheduleQuietCall      bool   `json:"Q,omitempty"`
+	ScheduleQuietBad       bool   `json:"X,omitempty"`
+	ScheduleQuietOK        bool   `json:"K,omitempty"`
 }
 
 // NavigationRowSafe reports whether a stored row retains the fields needed for navigation
@@ -165,6 +171,7 @@ func NavigationRow(row logwire.Item, position int) logwire.NavigationRow {
 	}
 	ev := extractHighlightEvent(it)
 	highlight := navigationHighlightPayload{
+		Version:                navigationHighlightVersion,
 		ToolUseID:              ev.toolUseID,
 		IsError:                ev.isError,
 		Queued:                 ev.queued,
@@ -186,6 +193,9 @@ func NavigationRow(row logwire.Item, position int) logwire.NavigationRow {
 		TaskReviewUserCheck:    ev.taskReviewUserCheck,
 		TaskReviewBackground:   ev.taskReviewBackground,
 		SupervisionFinishVis:   ev.supervisionFinishVis,
+		ScheduleQuietCall:      ev.scheduleQuietCall,
+		ScheduleQuietBad:       ev.scheduleQuietBad,
+		ScheduleQuietOK:        ev.scheduleQuietOK,
 	}
 	highlightBytes, _ := json.Marshal(highlight)
 	metaBytes, _ := json.Marshal(meta)
@@ -200,6 +210,19 @@ func decodeNavigationMeta(row logwire.NavigationRow) navigationMetaPayload {
 		_ = json.Unmarshal(row.Meta, &meta)
 	}
 	return meta
+}
+
+// NavigationHighlightPayloadCurrent reports whether a stored highlight projection payload
+// was written with the current schema (including schedule_run_quiet receipt fields needed
+// by include_events=1).
+func NavigationHighlightPayloadCurrent(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var header struct {
+		Version int `json:"ver"`
+	}
+	return json.Unmarshal(raw, &header) == nil && header.Version >= navigationHighlightVersion
 }
 
 func decodeNavigationHighlight(row logwire.NavigationRow) highlightEvent {
@@ -232,6 +255,9 @@ func decodeNavigationHighlight(row logwire.NavigationRow) highlightEvent {
 	ev.taskReviewUserCheck = p.TaskReviewUserCheck
 	ev.taskReviewBackground = p.TaskReviewBackground
 	ev.supervisionFinishVis = p.SupervisionFinishVis
+	ev.scheduleQuietCall = p.ScheduleQuietCall
+	ev.scheduleQuietBad = p.ScheduleQuietBad
+	ev.scheduleQuietOK = p.ScheduleQuietOK
 	return ev
 }
 
@@ -343,13 +369,18 @@ func projectInputPreviewsFromNavigation(rows []logwire.NavigationRow, selected p
 // grouping, excerpts and highlight classification as UserInputPositions/CompactInputIndex/
 // UserInputPositionsWithHighlights, without touching full message bodies.
 func NavigationUserInputs(rows []logwire.NavigationRow, history string, metaOnly, highlights bool, pending, starred []string) proto.UserInputIndex {
+	return NavigationUserInputsWithEvents(rows, history, metaOnly, highlights, false, pending, starred)
+}
+
+// NavigationUserInputsWithEvents extends NavigationUserInputs with additive includeEvents support.
+func NavigationUserInputsWithEvents(rows []logwire.NavigationRow, history string, metaOnly, highlights, includeEvents bool, pending, starred []string) proto.UserInputIndex {
 	switch {
 	case highlights:
 		events := make([]highlightEvent, len(rows))
 		for i, row := range rows {
 			events[i] = decodeNavigationHighlight(row)
 		}
-		positions := classifyHighlightEvents(events, pending, starred)
+		positions := classifyHighlightEventsWithOptions(events, pending, starred, includeEvents)
 		if !metaOnly {
 			refs := make([]proto.UserInputRef, len(positions))
 			for i, pos := range positions {

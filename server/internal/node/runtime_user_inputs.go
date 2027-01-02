@@ -13,15 +13,16 @@ import (
 )
 
 type runtimeUserInputsFlightKey struct {
-	conn       *runtimeowner.Conn
-	profileGen uint64
-	leased     bool
-	sessionID  string
-	beforeSeq  int
-	metaOnly   bool
-	highlights bool
-	pendingKey string
-	starredKey string
+	conn          *runtimeowner.Conn
+	profileGen    uint64
+	leased        bool
+	sessionID     string
+	beforeSeq     int
+	metaOnly      bool
+	highlights    bool
+	includeEvents bool
+	pendingKey    string
+	starredKey    string
 }
 
 type runtimeUserInputsFlightGroup struct {
@@ -83,7 +84,7 @@ func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeowner.Conn, 
 		}
 		return out, nil
 	}
-	res, err := n.collectRuntimeUserInputsCoalesced(ctx, h, expectGen, curDctx.Leased(), p.SessionID, echoKey, p.BeforeSeq, p.MetaOnly, p.Highlights, p.PendingToolUseIDs, p.StarredItemIDs, read, stillValid)
+	res, err := n.collectRuntimeUserInputsCoalesced(ctx, h, expectGen, curDctx.Leased(), p.SessionID, echoKey, p.BeforeSeq, p.MetaOnly, p.Highlights, p.Highlights && p.IncludeEvents, p.PendingToolUseIDs, p.StarredItemIDs, read, stillValid)
 	if verr := stillValid(ctx); verr != nil {
 		return proto.UserInputIndex{}, verr
 	}
@@ -98,25 +99,21 @@ func (n *Node) callRuntimeUserInputs(ctx context.Context, h *runtimeowner.Conn, 
 // runtimes ignore compact_events and fall back seamlessly on page 1 without an extra probe RPC.
 // The server reduces a complete, coherent read to the input index. A partial scan never supplies a total.
 func (n *Node) runtimeUserInputs(ctx context.Context, sid string, before int, metaOnly bool, read func(any) (json.RawMessage, error)) (proto.UserInputIndex, error) {
-	return n.collectRuntimeUserInputsCoalesced(ctx, nil, 0, false, sid, sid, before, metaOnly, false, nil, nil, func(_ context.Context, req any) (json.RawMessage, error) {
-		return read(req)
-	}, nil)
+	return n.collectRuntimeUserInputsCoalesced(ctx, nil, 0, false, sid, sid, before, metaOnly, false, false, nil, nil, func(_ context.Context, req any) (json.RawMessage, error) { return read(req) }, nil)
 }
 
 func (n *Node) runtimeUserInputsWithHighlights(ctx context.Context, sid string, before int, metaOnly bool, pendingToolUseIDs, starredItemIDs []string, read func(any) (json.RawMessage, error)) (proto.UserInputIndex, error) {
-	return n.collectRuntimeUserInputsCoalesced(ctx, nil, 0, false, sid, sid, before, metaOnly, true, pendingToolUseIDs, starredItemIDs, func(_ context.Context, req any) (json.RawMessage, error) {
-		return read(req)
-	}, nil)
+	return n.collectRuntimeUserInputsCoalesced(ctx, nil, 0, false, sid, sid, before, metaOnly, true, false, pendingToolUseIDs, starredItemIDs, func(_ context.Context, req any) (json.RawMessage, error) { return read(req) }, nil)
 }
 
-func (n *Node) collectRuntimeUserInputsCoalesced(ctx context.Context, conn *runtimeowner.Conn, profileGen uint64, leased bool, sid, echoKey string, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string, read func(context.Context, any) (json.RawMessage, error), validate func(context.Context) error) (proto.UserInputIndex, error) {
+func (n *Node) collectRuntimeUserInputsCoalesced(ctx context.Context, conn *runtimeowner.Conn, profileGen uint64, leased bool, sid, echoKey string, before int, metaOnly, highlights, includeEvents bool, pendingToolUseIDs, starredItemIDs []string, read func(context.Context, any) (json.RawMessage, error), validate func(context.Context) error) (proto.UserInputIndex, error) {
 	serial := 0
 	if conn != nil {
 		serial = conn.Serial()
 	}
 	run := func(runCtx context.Context) (proto.UserInputIndex, error) {
 		allow := func() bool { return validate == nil || validate(runCtx) == nil }
-		out, err := n.collectRuntimeUserInputs(runCtx, serial, profileGen, sid, echoKey, before, metaOnly, highlights, pendingToolUseIDs, starredItemIDs, read, allow)
+		out, err := n.collectRuntimeUserInputs(runCtx, serial, profileGen, sid, echoKey, before, metaOnly, highlights, includeEvents, pendingToolUseIDs, starredItemIDs, read, allow)
 		if validate != nil {
 			if verr := validate(runCtx); verr != nil {
 				return proto.UserInputIndex{}, verr
@@ -127,24 +124,15 @@ func (n *Node) collectRuntimeUserInputsCoalesced(ctx context.Context, conn *runt
 	if sid == "" {
 		return run(ctx)
 	}
-	key := runtimeUserInputsFlightKey{
-		conn:       conn,
-		profileGen: profileGen,
-		leased:     leased,
-		sessionID:  sid,
-		beforeSeq:  before,
-		metaOnly:   metaOnly,
-		highlights: highlights,
-	}
+	key := runtimeUserInputsFlightKey{conn: conn, profileGen: profileGen, leased: leased, sessionID: sid, beforeSeq: before, metaOnly: metaOnly, highlights: highlights, includeEvents: highlights && includeEvents}
 	if highlights {
-		key.pendingKey = transcriptindex.CanonicalIDSetKey(pendingToolUseIDs)
-		key.starredKey = transcriptindex.CanonicalIDSetKey(starredItemIDs)
+		key.pendingKey, key.starredKey = transcriptindex.CanonicalIDSetKey(pendingToolUseIDs), transcriptindex.CanonicalIDSetKey(starredItemIDs)
 	}
 	return n.runtimeUserInputsFlights.do(ctx, key, run)
 }
 
-func (n *Node) collectRuntimeUserInputs(ctx context.Context, serial int, gen uint64, sid, echoKey string, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string, read func(context.Context, any) (json.RawMessage, error), allowMutate func() bool) (proto.UserInputIndex, error) {
-	return transcriptindex.CollectRuntimeUserInputs(ctx, sid, before, metaOnly, highlights, pendingToolUseIDs, starredItemIDs, read,
+func (n *Node) collectRuntimeUserInputs(ctx context.Context, serial int, gen uint64, sid, echoKey string, before int, metaOnly, highlights, includeEvents bool, pendingToolUseIDs, starredItemIDs []string, read func(context.Context, any) (json.RawMessage, error), allowMutate func() bool) (proto.UserInputIndex, error) {
+	return transcriptindex.CollectRuntimeUserInputsWithEvents(ctx, sid, before, metaOnly, highlights, highlights && includeEvents, pendingToolUseIDs, starredItemIDs, read,
 		func(items []proto.Item) []proto.Item {
 			if allowMutate != nil && !allowMutate() {
 				return items

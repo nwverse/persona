@@ -652,6 +652,97 @@ func TestConversationNavigationBoundedBackfill(t *testing.T) {
 	}
 }
 
+func TestConversationNavigationLegacyHighlightPayloadReprojectsQuietSchedule(t *testing.T) {
+	d, _ := historyDB(t)
+	ctx := context.Background()
+	items := []proto.Item{
+		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "start patrol"},
+		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "ok"},
+		// Quiet scheduled run: must be hidden even when include_events=1.
+		{ID: "sq#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "patrol tick 1",
+			Source: &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "Hourly patrol"}},
+		{ID: "sq-tu#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__schedule_run_quiet", ToolUseID: "tu-quiet"},
+		{ID: "sq-tr#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu-quiet", Text: `{"quiet":true}`},
+		// Visible scheduled run: must stay visible when include_events=1.
+		{ID: "sv#0", Seq: 6, Role: "user", Kind: proto.KindText, Text: "patrol tick 2",
+			Source: &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "Daily digest"}},
+		{ID: "sv-a#0", Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "All checks passed"},
+	}
+	if err := d.PutConversationPage(ctx, ConversationPage{
+		MachineID: "box", SessionID: "upgrade-quiet", History: "h1", Revision: 1, ThroughSeq: 7, Tail: true, Items: items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate pre-upgrade projection rows: nav_backfill_done=true with full coverage, but
+	// highlight JSON lacks "ver", "Q", "X", and "K".
+	if _, err := d.pool.Exec(ctx, `UPDATE conversation_navigation_items
+		SET highlight = highlight - 'ver' - 'Q' - 'X' - 'K'
+		WHERE machine_id='box' AND session_id='upgrade-quiet' AND history='h1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.pool.Exec(ctx, `UPDATE conversation_histories SET nav_backfill_done=true
+		WHERE machine_id='box' AND session_id='upgrade-quiet'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default highlights=1 (without include_events) stays on the fast projection with zero backfill.
+	defRes, err := d.ConversationNavigationIndex(ctx, "box", "upgrade-quiet", "h1", 7, true, true, nil, nil)
+	if err != nil || !defRes.Covered || defRes.Backfill {
+		t.Fatalf("default highlights=1 should stay covered on legacy rows: %+v, %v", defRes, err)
+	}
+	if len(defRes.Index.Inputs) != 1 || defRes.Index.Inputs[0].ID != "u1#0" {
+		t.Fatalf("default highlights=1 unexpected inputs: %+v", defRes.Index.Inputs)
+	}
+
+	// include_events=1 detects stale highlight payloads and asks for backfill instead of leaking quiet runs.
+	evCtx := WithHighlightEvents(ctx)
+	evRes, err := d.ConversationNavigationIndex(evCtx, "box", "upgrade-quiet", "h1", 7, true, true, nil, nil)
+	if err != nil || evRes.Covered || !evRes.Backfill {
+		t.Fatalf("include_events=1 on legacy projection rows = %+v, %v; want Covered=false Backfill=true", evRes, err)
+	}
+
+	// Immediate fallback path (ConversationHighlights) hides the quiet run right away before backfill finishes.
+	fbIdx, err := d.ConversationHighlights(evCtx, "box", "upgrade-quiet", "h1", 7, nil, nil)
+	if err != nil {
+		t.Fatalf("ConversationHighlights fallback: %v", err)
+	}
+	if len(fbIdx.Inputs) != 2 || fbIdx.Inputs[0].ID != "u1#0" || fbIdx.Inputs[1].ID != "sv#0" {
+		t.Fatalf("fallback leaked quiet run or dropped visible run: %+v", fbIdx.Inputs)
+	}
+
+	// Bounded backfill re-projects stale rows even when nav_backfill_done was already true.
+	steps := 0
+	for {
+		more, err := d.BackfillConversationNavigation(ctx, "box", "upgrade-quiet", "h1", 2)
+		if err != nil {
+			t.Fatalf("backfill step %d: %v", steps, err)
+		}
+		steps++
+		if !more {
+			break
+		}
+		if steps > 10 {
+			t.Fatal("stale highlight backfill did not terminate")
+		}
+	}
+	if steps < 2 {
+		t.Fatalf("expected bounded multi-step re-projection, got %d step(s)", steps)
+	}
+	again, err := d.BackfillConversationNavigation(ctx, "box", "upgrade-quiet", "h1", 2)
+	if err != nil || again {
+		t.Fatalf("completed stale backfill still reports more=%v err=%v", again, err)
+	}
+
+	// After backfill, include_events=1 serves from the fast projection and hides the quiet scheduled run.
+	evRes, err = d.ConversationNavigationIndex(evCtx, "box", "upgrade-quiet", "h1", 7, true, true, nil, nil)
+	if err != nil || !evRes.Covered || evRes.Backfill {
+		t.Fatalf("post-backfill include_events=1 = %+v, %v; want Covered=true Backfill=false", evRes, err)
+	}
+	if len(evRes.Index.Inputs) != 2 || evRes.Index.Inputs[0].ID != "u1#0" || evRes.Index.Inputs[1].ID != "sv#0" {
+		t.Fatalf("post-backfill include_events=1 mismatch: %+v", evRes.Index.Inputs)
+	}
+}
+
 func TestConversationNavigationCoveredReadsDoNotTouchFullBodies(t *testing.T) {
 	d, _ := historyDB(t)
 	ctx := context.Background()

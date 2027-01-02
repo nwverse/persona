@@ -35,6 +35,7 @@ var loggedQueryValueNames = map[string]bool{
 	"highlights":              true,
 	"include_archived":        true,
 	"include_before_clear":    true,
+	"include_events":          true,
 	"include_hidden":          true,
 	"lazy_images":             true,
 	"limit":                   true,

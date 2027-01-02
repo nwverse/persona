@@ -4,15 +4,20 @@ import { t } from "../../i18n";
 import { withInputPreview, type NavRailTick } from "../../lib/nav-rail";
 import {
   countHighlightCategories,
+  HIGHLIGHT_SOURCE_KINDS,
   HIGHLIGHT_TIER_STYLE,
+  highlightSourceFilterLabelKey,
   tickMatchesFilter,
   type HighlightFilter,
   type HighlightMark,
 } from "../../lib/nav-rail-highlights";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import type { UserInputPosition } from "../../lib/user-input-index";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { NARROW_QUERY, useMedia } from "../../ui/overlay";
 import { HighlightMarkPills, HighlightShapeGlyph, highlightOriginLabel } from "./TimelineHighlightsShape";
+import { projectNavRailEvents, TIMELINE_DRAWER_SOURCE_FILTER } from "./nav-rail-events-placements";
 import type { TurnStarControl } from "./timeline-star";
 import "./nav-rail.css";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
@@ -40,6 +45,7 @@ export function TimelineHighlightsDrawer({
   onResetPreviews,
   reset,
   pending = false,
+  showEvents = true,
   turnStar,
 }: {
   open: boolean;
@@ -52,8 +58,15 @@ export function TimelineHighlightsDrawer({
   onResetPreviews?: () => void;
   reset?: string;
   pending?: boolean;
+  showEvents?: boolean;
   turnStar?: (tick: NavRailTick, nextTickSeq?: number) => TurnStarControl | undefined;
 }) {
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW_QUERY);
+  const eventsPlacements = useMemo(
+    () => projectNavRailEvents(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const [filter, setFilter] = useState<HighlightFilter>("important");
   const [localFailed, setLocalFailed] = useState<ReadonlySet<string>>(() => new Set());
   const chipsRow = useSidewaysRow({ chosen: filter });
@@ -264,6 +277,32 @@ export function TimelineHighlightsDrawer({
               >
                 {item.mark && <HighlightShapeGlyph shape={HIGHLIGHT_TIER_STYLE[item.mark].shape} size={8} />}
                 <span>{t(`chat-navrail.${item.labelKey}`)}</span>
+                <span className="nav-hl-filter-count">{count}</span>
+              </button>
+            );
+          })}
+          {eventsPlacements.drawerSourceFilter && HIGHLIGHT_SOURCE_KINDS.map((sourceId) => {
+            const count = counts[sourceId];
+            const hasAnyEvents = counts.origin_supervision + counts.origin_scheduled + counts.origin_external > 0;
+            const visible = sourceId === "mine"
+              ? (count > 0 && (hasAnyEvents || showEvents)) || filter === sourceId
+              : count > 0 || filter === sourceId;
+            if (!visible) return null;
+            return eventsPlacements.drawerSourceFilter && (
+              <button
+                key={sourceId}
+                type="button"
+                data-ui-placement={TIMELINE_DRAWER_SOURCE_FILTER}
+                data-drawer-filter={sourceId}
+                aria-pressed={filter === sourceId}
+                className="nav-hl-drawer-chip"
+                onClick={() => setFilter(sourceId)}
+              >
+                <span
+                  aria-hidden
+                  className={cx("nav-hl-filter-swatch", sourceId !== "mine" && "nav-hl-filter-swatch-dashed")}
+                />
+                <span>{t(`chat-navrail.${highlightSourceFilterLabelKey(sourceId)}`)}</span>
                 <span className="nav-hl-filter-count">{count}</span>
               </button>
             );

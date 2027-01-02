@@ -45,6 +45,9 @@ func PlanItems(sid string, q url.Values) ItemsRead {
 				params[key] = true
 			}
 		}
+		if q.Get("highlights") == "1" && q.Get("include_events") == "1" {
+			params["include_events"] = true
+		}
 	}
 	// An omitted or empty paging parameter differs from sequence zero on older runtimes.
 	for _, k := range []string{"before_seq", "limit", "turns"} {

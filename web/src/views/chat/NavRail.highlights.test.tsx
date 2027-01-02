@@ -1590,4 +1590,82 @@ describe("TimelineHighlightsDrawer preview failure, retry, and session isolation
     const expandRule = navRailCss.match(/\.nav-hl-bucket-expand\s*\{[^}]*\}/)?.[0] ?? "";
     expect(expandRule).not.toContain("position:");
   });
+
+  it("renders unmarked non-user event ticks as calm neutral dashed bars, filters by source, and resets source filter when activity events are toggled off", async () => {
+    const eventTicks: NavRailTick[] = [
+      { id: "seg:1", seq: 1, ordinal: 1, preview: "My first message" },
+      { id: "seg:2", seq: 3, ordinal: 2, preview: "Deploy check", origin: "supervision" },
+      { id: "seg:3", seq: 5, ordinal: 3, preview: "Daily digest", origin: "scheduled_task" },
+      { id: "seg:4", seq: 7, ordinal: 4, preview: "Webhook alert", origin: "extension" },
+      { id: "seg:5", seq: 9, ordinal: 5, preview: "Relay from Lead", origin: "conversation" },
+    ];
+    const scroller = scrollerWith(1000, 600);
+    let showEvents = true;
+    const renderRail = () => {
+      act(() => root.render(
+        <NavRail
+          ticks={eventTicks}
+          total={5}
+          scroller={scroller}
+          onJump={() => {}}
+          reset="events"
+          highlights
+          showEvents={showEvents}
+          onToggleShowEvents={(next) => {
+            showEvents = next;
+            renderRail();
+          }}
+        />,
+      ));
+    };
+    renderRail();
+    await settle();
+
+    // All 4 unmarked non-user ticks render as dashed event ticks without semantic shapes.
+    expect(host.querySelectorAll('[data-nav-dashed="true"]')).toHaveLength(4);
+    expect(host.querySelectorAll("[data-nav-shape]")).toHaveLength(0);
+
+    // Hovering an unmarked external tick still shows its granular origin badge.
+    const extBtn = host.querySelector<HTMLButtonElement>('[data-highlight-origin="extension"]')!;
+    act(() => extBtn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+    expect(host.querySelector("[data-nav-preview-origin]")?.textContent).toBe(t("chat-navrail.origin_extension"));
+
+    // Filter by External events -> groups conversation + extension (2 ticks) and shows active chip.
+    act(() => host.querySelector<HTMLButtonElement>("[data-nav-filter-btn]")!.click());
+    const extOpt = host.querySelector<HTMLButtonElement>('[data-nav-filter-option="origin_external"]')!;
+    expect(extOpt.textContent).toContain("2");
+    act(() => extOpt.click());
+    expect(host.querySelectorAll("button[data-tick]")).toHaveLength(2);
+    expect(host.querySelector("[data-nav-filter-chip]")?.textContent).toContain(t("chat-navrail.filter_source_external"));
+
+    // Reopen popover and toggle "Show activity events" off -> resets active source filter cleanly.
+    act(() => host.querySelector<HTMLButtonElement>("[data-nav-filter-btn]")!.click());
+    const toggle = host.querySelector<HTMLButtonElement>("[data-nav-events-toggle]")!;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    act(() => toggle.click());
+    expect(showEvents).toBe(false);
+    expect(host.querySelectorAll("button[data-tick]")).toHaveLength(5);
+    expect(host.querySelector("[data-nav-filter-chip]")).toBeNull();
+  });
+
+  it("shows matching source filter chips in TimelineHighlightsDrawer for supervision, scheduled, and external events", () => {
+    const drawerTicks: NavRailTick[] = [
+      { id: "seg:1", seq: 1, ordinal: 1, preview: "My message", marks: ["starred"] },
+      { id: "seg:2", seq: 3, ordinal: 2, preview: "Supervision update", origin: "supervision" },
+      { id: "seg:3", seq: 5, ordinal: 3, preview: "Hourly patrol", origin: "scheduled_task" },
+      { id: "seg:4", seq: 7, ordinal: 4, preview: "Relay from peer", origin: "conversation" },
+    ];
+    act(() => root.render(
+      <TimelineHighlightsDrawer open onClose={() => {}} ticks={drawerTicks} onJump={() => {}} />,
+    ));
+    expect(host.querySelector('[data-drawer-filter="origin_supervision"]')).not.toBeNull();
+    expect(host.querySelector('[data-drawer-filter="origin_scheduled"]')).not.toBeNull();
+    expect(host.querySelector('[data-drawer-filter="origin_external"]')).not.toBeNull();
+    expect(host.querySelector('[data-drawer-filter="mine"]')).not.toBeNull();
+
+    // Clicking Supervision filters drawer rows to the unmarked supervision event turn.
+    act(() => host.querySelector<HTMLButtonElement>('[data-drawer-filter="origin_supervision"]')!.click());
+    const rows = [...host.querySelectorAll<HTMLButtonElement>("[data-drawer-turn]")];
+    expect(rows.map((el) => el.getAttribute("data-drawer-turn"))).toEqual(["seg:2"]);
+  });
 });

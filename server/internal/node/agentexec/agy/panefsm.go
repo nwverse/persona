@@ -134,6 +134,7 @@ type panePageParams struct {
 	UserInputs        bool     `json:"user_inputs"`
 	MetaOnly          bool     `json:"meta_only"`
 	Highlights        bool     `json:"highlights"`
+	IncludeEvents     bool     `json:"include_events"`
 	PendingToolUseIDs []string `json:"pending_tool_use_ids,omitempty"`
 	StarredItemIDs    []string `json:"starred_item_ids,omitempty"`
 	FoldWork          bool     `json:"fold_work"`
@@ -286,7 +287,7 @@ func PaneHistoryPage(d paneFSMDeps, h agytranscript.AgyHistory, root *os.Root, p
 			items = items[:panebind.Index(items, p.BeforeSeq)]
 		}
 		if p.Highlights {
-			inputs := transcript.UserInputPositionsWithHighlights(items, p.MetaOnly, p.PendingToolUseIDs, p.StarredItemIDs)
+			inputs := transcript.UserInputPositionsWithHighlightEvents(items, p.MetaOnly, p.IncludeEvents, p.PendingToolUseIDs, p.StarredItemIDs)
 			return panePage{Result: proto.UserInputIndex{History: h.Token(), Inputs: inputs, Total: len(inputs)}}
 		}
 		if p.MetaOnly {

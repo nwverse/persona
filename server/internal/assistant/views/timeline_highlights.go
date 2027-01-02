@@ -16,9 +16,10 @@ import (
 )
 
 type HighlightRequestParams struct {
-	SessionID  string `json:"session_id"`
-	UserInputs bool   `json:"user_inputs"`
-	Highlights bool   `json:"highlights"`
+	SessionID     string `json:"session_id"`
+	UserInputs    bool   `json:"user_inputs"`
+	Highlights    bool   `json:"highlights"`
+	IncludeEvents bool   `json:"include_events,omitempty"`
 }
 
 func ParseHighlightRequest(raw json.RawMessage) (HighlightRequestParams, bool) {
@@ -119,6 +120,13 @@ type highlightInteractionsStore interface {
 // combined decision/conclusion density cap, strips legacy Phase 1 noise marks from older nodes
 // during rolling upgrades, and schedules non-blocking on-demand backfill for recent turns.
 func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, session string, raw json.RawMessage) json.RawMessage {
+	return c.OverlayTimelineHighlightsWithEvents(ctx, machine, session, raw, false)
+}
+
+// OverlayTimelineHighlightsWithEvents extends OverlayTimelineHighlights with the additive include_events
+// flag so visible non-user activity turns with zero importance marks are preserved when requested,
+// without inflating the <=10% decision/conclusion density cap or triggering LLM importance backfill.
+func (c *Component) OverlayTimelineHighlightsWithEvents(ctx context.Context, machine, session string, raw json.RawMessage, includeEvents bool) json.RawMessage {
 	var index proto.UserInputIndex
 	if json.Unmarshal(raw, &index) != nil || len(index.Inputs) == 0 {
 		return raw
@@ -357,18 +365,21 @@ func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, sess
 
 	// 4.5. Cap combined decision/conclusion density to <=10% (at least 1 on short conversations),
 	// keeping needs_you and starred completely exempt.
-	CapTimelineImportanceDensity(index.Inputs, ownerDecisionTurns)
+	capTimelineImportanceDensity(index.Inputs, ownerDecisionTurns, includeEvents)
 
-	// 5. Drop non-user turns whose legacy or pruned marks leave no current importance mark.
-	filtered := index.Inputs[:0]
-	for _, pos := range index.Inputs {
-		if pos.Origin != "" && len(pos.Marks) == 0 {
-			continue
+	// 5. Drop non-user turns whose legacy or pruned marks leave no current importance mark,
+	// unless include_events=1 explicitly asked to preserve visible non-silent activity turns.
+	if !includeEvents {
+		filtered := index.Inputs[:0]
+		for _, pos := range index.Inputs {
+			if pos.Origin != "" && len(pos.Marks) == 0 {
+				continue
+			}
+			filtered = append(filtered, pos)
 		}
-		filtered = append(filtered, pos)
+		index.Inputs = filtered
+		index.Total = len(index.Inputs)
 	}
-	index.Inputs = filtered
-	index.Total = len(index.Inputs)
 
 	encoded, err := json.Marshal(index)
 	if err != nil {
@@ -470,6 +481,10 @@ func stripDecisionAndConclusion(marks []string) []string {
 // the conversation (at least 1 turn on short conversations < 10 turns). needs_you and starred
 // are strictly exempt and never removed or counted against the budget.
 func CapTimelineImportanceDensity(inputs []proto.UserInputPosition, ownerDecisions map[int]bool) {
+	capTimelineImportanceDensity(inputs, ownerDecisions, false)
+}
+
+func capTimelineImportanceDensity(inputs []proto.UserInputPosition, ownerDecisions map[int]bool, includeEvents bool) {
 	if len(inputs) == 0 {
 		return
 	}
@@ -501,7 +516,15 @@ func CapTimelineImportanceDensity(inputs []proto.UserInputPosition, ownerDecisio
 		cands = append(cands, candidate{idx: i, tier: tier})
 	}
 	if baseTurns == 0 {
-		baseTurns = len(inputs)
+		if includeEvents {
+			for _, pos := range inputs {
+				if len(pos.Marks) > 0 {
+					baseTurns++
+				}
+			}
+		} else {
+			baseTurns = len(inputs)
+		}
 	}
 	limit := max(1, baseTurns/10)
 	if len(cands) <= limit {

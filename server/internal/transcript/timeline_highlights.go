@@ -48,6 +48,9 @@ type highlightEvent struct {
 	taskReviewUserCheck    bool
 	taskReviewBackground   bool
 	supervisionFinishVis   string
+	scheduleQuietCall      bool
+	scheduleQuietBad       bool
+	scheduleQuietOK        bool
 }
 
 var highlightDecisionTools = map[string]bool{
@@ -59,7 +62,7 @@ var highlightDecisionTools = map[string]bool{
 // HighlightToolNames includes dispatchers whose nested calls can affect a turn.
 // A durable reader can prefilter by suffix before resolving namespaces and arguments.
 func HighlightToolNames() []string {
-	names := append(slices.Clone(supervisionTools), compat.FoldCallTool, compat.FoldCallAlias)
+	names := append(slices.Clone(supervisionTools), compat.FoldCallTool, compat.FoldCallAlias, "schedule_run_quiet")
 	for name := range highlightDecisionTools {
 		names = append(names, name)
 	}
@@ -70,11 +73,17 @@ func HighlightToolNames() []string {
 // (needs_you, starred, substantive decision cards) and non-user origins.
 // pendingToolUseIDs and starredItemIDs are supplied per request so caches remain stateless.
 func UserInputPositionsWithHighlights(items []proto.Item, metaOnly bool, pendingToolUseIDs, starredItemIDs []string) []proto.UserInputPosition {
+	return UserInputPositionsWithHighlightEvents(items, metaOnly, false, pendingToolUseIDs, starredItemIDs)
+}
+
+// UserInputPositionsWithHighlightEvents extends UserInputPositionsWithHighlights with the additive
+// includeEvents flag so visible non-silent activity turns are kept even without importance marks.
+func UserInputPositionsWithHighlightEvents(items []proto.Item, metaOnly, includeEvents bool, pendingToolUseIDs, starredItemIDs []string) []proto.UserInputPosition {
 	events := make([]highlightEvent, 0, len(items))
 	for _, it := range items {
 		events = append(events, extractHighlightEvent(it))
 	}
-	out := classifyHighlightEvents(events, pendingToolUseIDs, starredItemIDs)
+	out := classifyHighlightEventsWithOptions(events, pendingToolUseIDs, starredItemIDs, includeEvents)
 	if metaOnly || len(out) == 0 {
 		return out
 	}
@@ -129,16 +138,27 @@ func nonUserTurnPreview(it proto.Item) string {
 	}
 	body, _ := inputIndexText(it.Text)
 	body, _ = inputIndexBody(body)
-	return inputIndexPreview(body)
+	if preview := inputIndexPreview(body); preview != "" {
+		return preview
+	}
+	if from := strings.TrimSpace(it.From); from != "" {
+		return inputIndexPreview(from)
+	}
+	return ""
 }
 
 // SessionUserInputs dispatches the session.items user_inputs variants (plain/compact, with/without highlights).
 func (f *File) SessionUserInputs(ctx context.Context, before int, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
+	return f.SessionUserInputsWithEvents(ctx, before, metaOnly, highlights, false, pendingToolUseIDs, starredItemIDs)
+}
+
+// SessionUserInputsWithEvents dispatches the session.items user_inputs variants with additive includeEvents support.
+func (f *File) SessionUserInputsWithEvents(ctx context.Context, before int, metaOnly, highlights, includeEvents bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
 	if highlights {
 		if metaOnly {
-			return f.CompactUserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+			return f.compactUserInputsWithHighlights(ctx, before, includeEvents, pendingToolUseIDs, starredItemIDs)
 		}
-		return f.UserInputsWithHighlights(ctx, before, pendingToolUseIDs, starredItemIDs)
+		return f.userInputsWithHighlights(ctx, before, includeEvents, pendingToolUseIDs, starredItemIDs)
 	}
 	if metaOnly {
 		return f.CompactUserInputs(ctx, before)
@@ -149,6 +169,10 @@ func (f *File) SessionUserInputs(ctx context.Context, before int, metaOnly, high
 // CompactUserInputsWithHighlights returns the compact index plus deterministic turn highlights,
 // scanning any cold prefix into a dedicated lightweight structure without loading old bodies into the page cache.
 func (f *File) CompactUserInputsWithHighlights(ctx context.Context, before int, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
+	return f.compactUserInputsWithHighlights(ctx, before, false, pendingToolUseIDs, starredItemIDs)
+}
+
+func (f *File) compactUserInputsWithHighlights(ctx context.Context, before int, includeEvents bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.ensureColdHighlightStructure(ctx); err != nil {
@@ -172,12 +196,16 @@ func (f *File) CompactUserInputsWithHighlights(ctx context.Context, before int, 
 	for _, it := range warm {
 		events = append(events, extractHighlightEvent(it))
 	}
-	positions := classifyHighlightEvents(events, pendingToolUseIDs, starredItemIDs)
+	positions := classifyHighlightEventsWithOptions(events, pendingToolUseIDs, starredItemIDs, includeEvents)
 	return proto.UserInputIndex{Total: len(positions), Inputs: positions, History: f.history()}, nil
 }
 
 // UserInputsWithHighlights reads complete history (including cold windows) and returns full excerpts plus highlights.
 func (f *File) UserInputsWithHighlights(ctx context.Context, before int, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
+	return f.userInputsWithHighlights(ctx, before, false, pendingToolUseIDs, starredItemIDs)
+}
+
+func (f *File) userInputsWithHighlights(ctx context.Context, before int, includeEvents bool, pendingToolUseIDs, starredItemIDs []string) (proto.UserInputIndex, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for f.base > 0 {
@@ -191,7 +219,7 @@ func (f *File) UserInputsWithHighlights(ctx context.Context, before int, pending
 	if err := ctx.Err(); err != nil {
 		return proto.UserInputIndex{}, err
 	}
-	positions := UserInputPositionsWithHighlights(f.items[:f.before(before)], false, pendingToolUseIDs, starredItemIDs)
+	positions := UserInputPositionsWithHighlightEvents(f.items[:f.before(before)], false, includeEvents, pendingToolUseIDs, starredItemIDs)
 	return proto.UserInputIndex{Total: len(positions), Inputs: positions, History: f.history()}, nil
 }
 
@@ -312,6 +340,16 @@ func extractToolUseHighlight(ev *highlightEvent, it proto.Item) {
 			ev.taskReviewUserCheck = review.UserCheck
 		}
 	}
+	incomplete := isIncompleteToolItem(it)
+	if compat.IsFoldMetaTool(it.ToolName) && (incomplete || bytes.Contains(it.ToolInput, []byte(`"zz_persona_clipped"`))) {
+		ev.scheduleQuietBad = true
+	}
+	if pName, _ := PersonaToolCall(it); pName == "schedule_run_quiet" {
+		ev.scheduleQuietCall = true
+		if it.ToolUseID == "" || incomplete {
+			ev.scheduleQuietBad = true
+		}
+	}
 }
 
 func extractToolResultHighlight(ev *highlightEvent, it proto.Item) {
@@ -325,6 +363,9 @@ func extractToolResultHighlight(ev *highlightEvent, it proto.Item) {
 		return
 	}
 	if strings.HasPrefix(cleaned, "{") {
+		if strings.Contains(cleaned, `"quiet"`) && ParseStrictQuietJSON(cleaned) {
+			ev.scheduleQuietOK = true
+		}
 		var obj struct {
 			Visibility  string `json:"visibility"`
 			Noop        bool   `json:"noop"`
@@ -501,6 +542,10 @@ type highlightGroup struct {
 }
 
 func classifyHighlightEvents(events []highlightEvent, pendingToolUseIDs, starredItemIDs []string) []proto.UserInputPosition {
+	return classifyHighlightEventsWithOptions(events, pendingToolUseIDs, starredItemIDs, false)
+}
+
+func classifyHighlightEventsWithOptions(events []highlightEvent, pendingToolUseIDs, starredItemIDs []string, includeEvents bool) []proto.UserInputPosition {
 	if len(events) == 0 {
 		return []proto.UserInputPosition{}
 	}
@@ -566,7 +611,7 @@ func classifyHighlightEvents(events []highlightEvent, pendingToolUseIDs, starred
 				origin = proto.OriginSystem
 			}
 		}
-		marks, include := evaluateTurnHighlights(turn, origin, pendingSet, starredSet)
+		marks, include := evaluateTurnHighlights(turn, origin, pendingSet, starredSet, includeEvents)
 		if genuine || include {
 			pos := g.position
 			if len(marks) > 0 {
@@ -583,23 +628,30 @@ func classifyHighlightEvents(events []highlightEvent, pendingToolUseIDs, starred
 	return out
 }
 
-func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, starredSet map[string]bool) (marks []string, includeNonUser bool) {
+func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, starredSet map[string]bool, includeEvents bool) (marks []string, includeNonUser bool) {
 	uses := make(map[string]highlightEvent)
 	results := make(map[string]highlightEvent)
+	useCounts := make(map[string]int)
+	resCounts := make(map[string]int)
 	for _, ev := range turn {
 		if ev.kind == proto.KindToolUse && ev.toolUseID != "" {
 			uses[ev.toolUseID] = ev
+			useCounts[ev.toolUseID]++
 		} else if ev.kind == proto.KindToolResult && ev.toolUseID != "" {
 			results[ev.toolUseID] = ev
+			resCounts[ev.toolUseID]++
 		}
 	}
 
 	var (
-		hasNeedsYou  bool
-		hasStarred   bool
-		hasDecision  bool
-		promoted     bool
-		silentFinish bool
+		hasNeedsYou        bool
+		hasStarred         bool
+		hasDecision        bool
+		promoted           bool
+		silentFinish       bool
+		internalTaskReview bool
+		sawQuiet           bool
+		quietInvalid       bool
 	)
 
 	for _, ev := range turn {
@@ -611,6 +663,17 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 		}
 		if ev.supervisionUser || ev.isSupervisionUserLevel {
 			promoted = true
+		}
+		if ev.scheduleQuietBad {
+			quietInvalid = true
+		}
+		if ev.kind == proto.KindToolUse && ev.scheduleQuietCall {
+			sawQuiet = true
+			if ev.toolUseID == "" || useCounts[ev.toolUseID] != 1 || resCounts[ev.toolUseID] != 1 {
+				quietInvalid = true
+			} else if res, ok := results[ev.toolUseID]; !ok || res.isError || !res.scheduleQuietOK {
+				quietInvalid = true
+			}
 		}
 	}
 
@@ -634,6 +697,9 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 			}
 		case "task_review":
 			internalAccepted := use.taskReviewVerdict == "accepted" && !use.taskReviewUserCheck && res.taskReviewBackground
+			if internalAccepted {
+				internalTaskReview = true
+			}
 			if !internalAccepted && (use.taskReviewVerdict == "accepted" || use.taskReviewVerdict == "needs_user") {
 				promoted = true
 			}
@@ -655,19 +721,45 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 	if origin == "" {
 		return marks, true
 	}
-	// Non-user turn visibility gate: exclude silently folded supervision rounds and turns with no highlight marks.
-	completedSilent := len(turn) > 0 && turn[0].isSupervisionSource && !promoted && silentFinish
-	if completedSilent || len(marks) == 0 {
-		return nil, false
-	}
-	if origin == proto.OriginSupervision {
-		includeNonUser = promoted || hasNeedsYou || hasStarred
+	if !includeEvents {
+		// Default highlights=1 visibility gate: exclude silently folded supervision rounds and turns with no highlight marks.
+		completedSilent := len(turn) > 0 && turn[0].isSupervisionSource && !promoted && silentFinish
+		if completedSilent || len(marks) == 0 {
+			return nil, false
+		}
+		if origin == proto.OriginSupervision {
+			includeNonUser = promoted || hasNeedsYou || hasStarred
+			if !includeNonUser {
+				return nil, false
+			}
+			return marks, true
+		}
+		includeNonUser = hasNeedsYou || hasStarred || hasDecision
 		if !includeNonUser {
 			return nil, false
 		}
 		return marks, true
 	}
-	includeNonUser = hasNeedsYou || hasStarred || hasDecision
+
+	// include_events=1 visibility gate: exclude silently folded supervision, quiet scheduled runs, and internal
+	// background-only task_review(accepted), while keeping visible non-silent turns even when len(marks) == 0.
+	completedSilent := len(turn) > 0 && (turn[0].isSupervisionSource || origin == proto.OriginSupervision) && !promoted && silentFinish
+	if completedSilent {
+		return nil, false
+	}
+	if internalTaskReview && !promoted && len(marks) == 0 {
+		return nil, false
+	}
+	quietRun := sawQuiet && !quietInvalid
+	switch origin {
+	case proto.OriginSupervision:
+		includeNonUser = promoted || hasNeedsYou || hasStarred || hasDecision
+	case proto.OriginScheduledTask:
+		includeNonUser = !quietRun || promoted || hasNeedsYou || hasStarred || hasDecision
+	default:
+		// conversation, extension, system: visible non-user exchange.
+		includeNonUser = true
+	}
 	if !includeNonUser {
 		return nil, false
 	}
@@ -682,6 +774,7 @@ func evaluateTurnHighlights(turn []highlightEvent, origin string, pendingSet, st
 type CompactHighlightIndex struct {
 	pendingIDs        []string
 	starredIDs        []string
+	includeEvents     bool
 	pendingSet        map[string]bool
 	starredSet        map[string]bool
 	events            []highlightEvent
@@ -693,9 +786,15 @@ type CompactHighlightIndex struct {
 
 // NewCompactHighlightIndex initializes a streaming highlight accumulator for meta_only=1&highlights=1.
 func NewCompactHighlightIndex(pendingToolUseIDs, starredItemIDs []string) *CompactHighlightIndex {
+	return NewCompactHighlightIndexWithEvents(pendingToolUseIDs, starredItemIDs, false)
+}
+
+// NewCompactHighlightIndexWithEvents initializes a streaming highlight accumulator with additive includeEvents support.
+func NewCompactHighlightIndexWithEvents(pendingToolUseIDs, starredItemIDs []string, includeEvents bool) *CompactHighlightIndex {
 	c := &CompactHighlightIndex{
 		pendingIDs:        slices.Clone(pendingToolUseIDs),
 		starredIDs:        slices.Clone(starredItemIDs),
+		includeEvents:     includeEvents,
 		relevantToolUses:  make(map[string]bool),
 		irrelevantToolUse: make(map[string]bool),
 	}
@@ -739,7 +838,7 @@ func (c *CompactHighlightIndex) pruneIndex(idx int) {
 }
 
 func isRelevantHighlightTool(ev highlightEvent) bool {
-	return ev.decisionTool != "" || slices.Contains(supervisionTools, ev.supervisionTool)
+	return ev.decisionTool != "" || ev.scheduleQuietCall || ev.scheduleQuietBad || slices.Contains(supervisionTools, ev.supervisionTool)
 }
 
 // Add ingests one page of items (in ascending Seq order) and immediately extracts compact
@@ -866,7 +965,7 @@ func (c *CompactHighlightIndex) Index(history string) proto.UserInputIndex {
 		}
 	}
 	sort.SliceStable(events, func(i, j int) bool { return events[i].seq < events[j].seq })
-	positions := classifyHighlightEvents(events, c.pendingIDs, c.starredIDs)
+	positions := classifyHighlightEventsWithOptions(events, c.pendingIDs, c.starredIDs, c.includeEvents)
 	if positions == nil {
 		positions = []proto.UserInputPosition{}
 	}

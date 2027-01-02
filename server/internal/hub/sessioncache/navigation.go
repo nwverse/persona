@@ -42,15 +42,19 @@ func ParseNavigationQuery(q url.Values, rawQuery string, queryErr error) Navigat
 	preview, around := q.Has("preview"), q.Has("around_seq")
 	badHighlights := q.Has("highlights") && (len(q["highlights"]) != 1 || q.Get("highlights") != "1" ||
 		(!preview && (len(q["user_inputs"]) != 1 || q.Get("user_inputs") != "1")))
+	badIncludeEvents := q.Has("include_events") && (len(q["include_events"]) != 1 || q.Get("include_events") != "1" ||
+		preview || around ||
+		len(q["user_inputs"]) != 1 || q.Get("user_inputs") != "1" ||
+		len(q["highlights"]) != 1 || q.Get("highlights") != "1")
 	if q.Has("meta_only") && (len(q["meta_only"]) != 1 || q.Get("meta_only") != "1" ||
 		len(q["user_inputs"]) != 1 || q.Get("user_inputs") != "1") ||
-		badHighlights || q.Has("radius") && !around || preview && around {
+		badHighlights || badIncludeEvents || q.Has("radius") && !around || preview && around {
 		return NavigationQuery{Phase: NavigationInvalid}
 	}
 	if !preview && !around {
 		return NavigationQuery{Phase: NavigationNone}
 	}
-	for _, key := range []string{"user_inputs", "meta_only", "before_seq", "after_seq", "from_seq", "through_seq", "limit", "turns", "strict", "fold_work", "fold_background", "timeline_meta", "fold_classes"} {
+	for _, key := range []string{"user_inputs", "meta_only", "include_events", "before_seq", "after_seq", "from_seq", "through_seq", "limit", "turns", "strict", "fold_work", "fold_background", "timeline_meta", "fold_classes"} {
 		if q.Has(key) {
 			return NavigationQuery{Phase: NavigationInvalid}
 		}
@@ -104,7 +108,7 @@ func HasNavigationQuery(raw string) bool {
 		key, _, _ := strings.Cut(part, "=")
 		key, _ = url.QueryUnescape(key)
 		switch key {
-		case "meta_only", "highlights", "preview", "around_seq", "radius":
+		case "meta_only", "highlights", "include_events", "preview", "around_seq", "radius":
 			return true
 		}
 	}

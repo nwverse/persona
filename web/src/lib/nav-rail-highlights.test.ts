@@ -84,7 +84,7 @@ describe("nav-rail-highlights", () => {
     expect(HIGHLIGHT_TIER_STYLE.conclusion.tone).toBe("green");
   });
 
-  it("counts categories from one index and filters cleanly across importance categories", () => {
+  it("counts categories from one index and filters cleanly across importance and source categories", () => {
     const ticks = [
       makeTick(0),
       makeTick(1, { marks: ["needs_you", "starred"] }),
@@ -95,10 +95,34 @@ describe("nav-rail-highlights", () => {
     ];
     expect(countHighlightCategories(ticks)).toEqual({
       all: 6, important: 4, needs_you: 1, starred: 1, decision: 2, conclusion: 2,
+      mine: 6, origin_supervision: 0, origin_scheduled: 0, origin_external: 0,
     });
     expect(ticks.filter((tk) => tickMatchesFilter(tk, "decision")).map((tk) => tk.ordinal)).toEqual([3, 5]);
     expect(ticks.filter((tk) => tickMatchesFilter(tk, "conclusion")).map((tk) => tk.ordinal)).toEqual([4, 5]);
     expect(ticks.filter((tk) => tickMatchesFilter(tk, "important")).map((tk) => tk.ordinal)).toEqual([2, 3, 4, 5]);
+
+    const sourcedTicks = [
+      makeTick(0),
+      makeTick(1, { origin: "supervision" }),
+      makeTick(2, { origin: "scheduled_task" }),
+      makeTick(3, { origin: "conversation" }),
+      makeTick(4, { origin: "extension" }),
+      makeTick(5, { origin: "system", marks: ["starred"] }),
+    ];
+    expect(countHighlightCategories(sourcedTicks)).toEqual({
+      all: 6, important: 1, needs_you: 0, starred: 1, decision: 0, conclusion: 0,
+      mine: 1, origin_supervision: 1, origin_scheduled: 1, origin_external: 3,
+    });
+    expect(sourcedTicks.filter((tk) => tickMatchesFilter(tk, "mine")).map((tk) => tk.ordinal)).toEqual([1]);
+    expect(sourcedTicks.filter((tk) => tickMatchesFilter(tk, "origin_supervision")).map((tk) => tk.ordinal)).toEqual([2]);
+    expect(sourcedTicks.filter((tk) => tickMatchesFilter(tk, "origin_scheduled")).map((tk) => tk.ordinal)).toEqual([3]);
+    expect(sourcedTicks.filter((tk) => tickMatchesFilter(tk, "origin_external")).map((tk) => tk.ordinal)).toEqual([4, 5, 6]);
+
+    // Unmarked non-user ticks render as calm neutral dashed ticks, expanding clearly when current.
+    const unmarkedEvent = navRailHighlightGeometry(1, 6, null, null, sourcedTicks[1]);
+    expect(unmarkedEvent).toMatchObject({ primary: null, dashed: true, width: 8, height: 1, opacity: 0.55 });
+    const activeUnmarkedEvent = navRailHighlightGeometry(1, 6, 1, null, sourcedTicks[1]);
+    expect(activeUnmarkedEvent).toMatchObject({ state: "current", primary: null, dashed: true, width: 15, opacity: 1, showActiveBar: true });
   });
 
   it("keeps <=120 turns uncompressed and compresses 1,000 turns in <10ms without dropping any important, active, or recent turns", () => {

@@ -1300,7 +1300,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				}
 				if err == nil {
 					if highlightOn {
-						out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+						out = s.viewsComp().OverlayTimelineHighlightsWithEvents(pre, machine, highlightReq.SessionID, out, highlightReq.IncludeEvents)
 					}
 					if p.Method == DeviceSessionItems {
 						out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
@@ -1349,7 +1349,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 					if raw, ok := out.(json.RawMessage); ok {
 						if p.Method == DeviceSessionItems {
 							if hp, ok := views.ParseHighlightRequest(p.Params); ok {
-								raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
+								raw = s.viewsComp().OverlayTimelineHighlightsWithEvents(ctx, d.Canonical(p.MachineID), hp.SessionID, raw, hp.IncludeEvents)
 							}
 							raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
 						}

@@ -98,6 +98,7 @@ import {
 } from "../views/chat/message-process-blocks-placements";
 import { projectRewind } from "../views/chat/rewind-placements";
 import { projectNavRailBucket } from "../views/chat/nav-rail-bucket-placements";
+import { projectNavRailEvents } from "../views/chat/nav-rail-events-placements";
 import { projectQueueWait } from "../views/chat/queue-wait-placements";
 import {
   releasedSelectionToolbarSpec,
@@ -871,6 +872,18 @@ describe("Web secondary placement projectors (placements = undefined) vs ui-plac
     assertObservedCountRule(gen.count_rule, lim.jump && lim.retry ? "none" : "truncate");
   });
 
+  // 32b2. core/conversation.nav-rail-events
+  checkSecondary("core/conversation.nav-rail-events", ({ formFactor, gen, limitProbe }) => {
+    const res = projectNavRailEvents(undefined, formFactor);
+    assertBooleanVisibility(gen, {
+      "core/conversation.nav-rail-source-filter": res.sourceFilter,
+      "core/conversation.nav-rail-events-toggle": res.eventsToggle,
+      "core/conversation.timeline-drawer-source-filter": res.drawerSourceFilter,
+    });
+    const lim = projectNavRailEvents(limitProbe, formFactor);
+    assertObservedCountRule(gen.count_rule, lim.sourceFilter && lim.eventsToggle && lim.drawerSourceFilter ? "none" : "truncate");
+  });
+
   // 32c. core/navigation.page-pin
   checkSecondary("core/navigation.page-pin", ({ formFactor, gen, limitProbe }) => {
     const res = projectPagePin(undefined, formFactor);
@@ -978,6 +991,7 @@ const SECONDARY_PROJECTORS: ReadonlyArray<
 > = [
   ["core/conversation.checkpoint-fork", projectCheckpointFork],
   ["core/conversation.nav-rail-bucket", projectNavRailBucket],
+  ["core/conversation.nav-rail-events", projectNavRailEvents],
   ["core/conversation.queue-wait", projectQueueWait],
   ["core/navigation.page-pin", projectPagePin],
   ["core/conversation.rewind", projectRewind],

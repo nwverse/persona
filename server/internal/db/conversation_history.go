@@ -608,7 +608,7 @@ func (d *DB) ConversationHighlights(ctx context.Context, machine, session, histo
 	}
 	// Legacy rows need a JSON filter. Use the background pool when available.
 	ctx = Background(ctx)
-	index := transcript.NewCompactHighlightIndex(pending, starred)
+	index := transcript.NewCompactHighlightIndexWithEvents(pending, starred, HighlightEvents(ctx))
 	var clearFloor *int
 	var version string
 	const batchLimit = 256

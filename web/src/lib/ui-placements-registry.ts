@@ -160,6 +160,15 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
     {
       ...items(
+        "core/conversation.nav-rail-events",
+        "core/conversation.nav-rail-source-filter",
+        "core/conversation.nav-rail-events-toggle",
+        "core/conversation.timeline-drawer-source-filter",
+      ),
+      migratedHosts: ["web/src/views/chat/NavRail.tsx", "web/src/views/chat/TimelineHighlightsDrawer.tsx"],
+    },
+    {
+      ...items(
         "core/conversation.checkpoint-fork",
         "core/conversation.checkpoint-fork-adopt",
         "core/conversation.checkpoint-fork-discard",

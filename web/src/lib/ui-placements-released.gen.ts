@@ -275,6 +275,28 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/conversation.nav-rail-events": {
+    "web:compact": {
+      region_id: "core/conversation.nav-rail-events",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.nav-rail-source-filter", visibility: "pinned" },
+        { id: "core/conversation.nav-rail-events-toggle", visibility: "pinned" },
+        { id: "core/conversation.timeline-drawer-source-filter", visibility: "pinned" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/conversation.nav-rail-events",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.nav-rail-source-filter", visibility: "pinned" },
+        { id: "core/conversation.nav-rail-events-toggle", visibility: "pinned" },
+        { id: "core/conversation.timeline-drawer-source-filter", visibility: "pinned" },
+      ],
+    },
+  },
   "core/conversation.checkpoint-fork": {
     "web:compact": {
       region_id: "core/conversation.checkpoint-fork",

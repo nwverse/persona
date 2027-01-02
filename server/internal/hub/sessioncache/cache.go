@@ -209,6 +209,8 @@ func (p Page) MarshalJSON() ([]byte, error) {
 type Query struct {
 	strict             bool
 	userInputs         bool
+	highlights         bool
+	includeEvents      bool
 	includeBeforeClear bool
 	foldRange          bool
 	after              bool
@@ -228,6 +230,8 @@ func QueryFrom(q url.Values) Query {
 	return Query{
 		strict:             q.Get("strict") == "1",
 		userInputs:         q.Get("user_inputs") == "1",
+		highlights:         q.Get("highlights") == "1",
+		includeEvents:      q.Get("include_events") == "1",
 		includeBeforeClear: q.Get("include_before_clear") == "1",
 		foldRange:          q.Has("through_seq") && atoi(q.Get("through_seq")) > 0,
 		after:              q.Has("after_seq"),

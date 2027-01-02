@@ -65,6 +65,20 @@ func CollectRuntimeUserInputs(
 	tagReadOnly func([]proto.Item) []proto.Item,
 	tagEchoed func([]proto.Item) []proto.Item,
 ) (proto.UserInputIndex, error) {
+	return CollectRuntimeUserInputsWithEvents(ctx, sid, before, metaOnly, highlights, false, pendingToolUseIDs, starredItemIDs, read, tagReadOnly, tagEchoed)
+}
+
+// CollectRuntimeUserInputsWithEvents extends CollectRuntimeUserInputs with additive includeEvents support.
+func CollectRuntimeUserInputsWithEvents(
+	ctx context.Context,
+	sid string,
+	before int,
+	metaOnly, highlights, includeEvents bool,
+	pendingToolUseIDs, starredItemIDs []string,
+	read func(context.Context, any) (json.RawMessage, error),
+	tagReadOnly func([]proto.Item) []proto.Item,
+	tagEchoed func([]proto.Item) []proto.Item,
+) (proto.UserInputIndex, error) {
 	var compact transcript.CompactInputIndex
 	var hlCompact *transcript.CompactHighlightIndex
 	var all []proto.Item
@@ -72,7 +86,7 @@ func CollectRuntimeUserInputs(
 	useCompact := metaOnly && !highlights
 	useCompactHighlights := metaOnly && highlights
 	if useCompactHighlights {
-		hlCompact = transcript.NewCompactHighlightIndex(pendingToolUseIDs, starredItemIDs)
+		hlCompact = transcript.NewCompactHighlightIndexWithEvents(pendingToolUseIDs, starredItemIDs, includeEvents)
 	}
 	firstPage := true
 	for {
@@ -89,6 +103,9 @@ func CollectRuntimeUserInputs(
 			params["meta_only"] = metaOnly
 			params["highlights"] = highlights
 			if highlights {
+				if includeEvents {
+					params["include_events"] = true
+				}
 				if len(pendingToolUseIDs) > 0 {
 					params["pending_tool_use_ids"] = pendingToolUseIDs
 				}
@@ -131,7 +148,7 @@ func CollectRuntimeUserInputs(
 			if tagReadOnly != nil {
 				visible = tagReadOnly(visible)
 			}
-			return BuildRuntimeUserInputIndex(visible, history, metaOnly, highlights, pendingToolUseIDs, starredItemIDs), nil
+			return BuildRuntimeUserInputIndexWithEvents(visible, history, metaOnly, highlights, includeEvents, pendingToolUseIDs, starredItemIDs), nil
 		}
 		firstPage = false
 		if tagEchoed != nil {
@@ -167,11 +184,16 @@ func CollectRuntimeUserInputs(
 		return hlCompact.Index(history), nil
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
-	return BuildRuntimeUserInputIndex(all, history, metaOnly, highlights, pendingToolUseIDs, starredItemIDs), nil
+	return BuildRuntimeUserInputIndexWithEvents(all, history, metaOnly, highlights, includeEvents, pendingToolUseIDs, starredItemIDs), nil
 }
 
 // BuildRuntimeUserInputIndex reduces a complete ordered slice of runtime items into a UserInputIndex.
 func BuildRuntimeUserInputIndex(items []proto.Item, history string, metaOnly, highlights bool, pendingToolUseIDs, starredItemIDs []string) proto.UserInputIndex {
+	return BuildRuntimeUserInputIndexWithEvents(items, history, metaOnly, highlights, false, pendingToolUseIDs, starredItemIDs)
+}
+
+// BuildRuntimeUserInputIndexWithEvents extends BuildRuntimeUserInputIndex with additive includeEvents support.
+func BuildRuntimeUserInputIndexWithEvents(items []proto.Item, history string, metaOnly, highlights, includeEvents bool, pendingToolUseIDs, starredItemIDs []string) proto.UserInputIndex {
 	if metaOnly && !highlights {
 		var compact transcript.CompactInputIndex
 		compact.Add(items)
@@ -179,7 +201,7 @@ func BuildRuntimeUserInputIndex(items []proto.Item, history string, metaOnly, hi
 	}
 	var positions []proto.UserInputPosition
 	if highlights {
-		positions = transcript.UserInputPositionsWithHighlights(items, metaOnly, pendingToolUseIDs, starredItemIDs)
+		positions = transcript.UserInputPositionsWithHighlightEvents(items, metaOnly, includeEvents, pendingToolUseIDs, starredItemIDs)
 	} else {
 		positions = transcript.UserInputPositions(items)
 	}

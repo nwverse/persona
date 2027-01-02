@@ -3,6 +3,7 @@ import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { filterInternalReviewInputs, indexedNavTicks, navRailTicks, overlayPinnedTicks } from "../../lib/nav-rail";
 import { overlayLocalHighlights } from "../../lib/nav-rail-highlights";
 import { useMessagePins } from "../../lib/message-pins";
+import { setNavRailShowEvents, useNavRailShowEvents } from "../../lib/nav-rail-events";
 import { useNavRailSide } from "../../lib/nav-rail-side";
 import type { QuestionMark } from "../../lib/question-states";
 import { useStarredHubWritable, useStarredRowsSnapshot } from "../../lib/starred-rows";
@@ -41,10 +42,12 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
   highlightsOn?: boolean; drawerOpen?: boolean; onCloseDrawer?: () => void;
 }) {
   const navRailSide = useNavRailSide();
+  const showEventsPref = useNavRailShowEvents();
+  const includeEvents = highlightsOn && showEventsPref;
   const hasItems = (retained ?? items).length > 0;
   const revision = useMemo(() => userInputRevision(retained ?? items), [retained, items]);
-  const { scope, index, invalidated, historyChanged, refresh } = useUserInputs(mid, sid, history, revision, !loading && (hasItems || includeBeforeClear === true), reload, replaceEpoch, highlightsOn, includeBeforeClear);
-  const railStableKey = `${mid}/${sid}/${replaceEpoch ?? 0}/${highlightsOn ? 1 : 0}/${includeBeforeClear ? 1 : 0}`;
+  const { scope, index, invalidated, historyChanged, refresh } = useUserInputs(mid, sid, history, revision, !loading && (hasItems || includeBeforeClear === true), reload, replaceEpoch, highlightsOn, includeBeforeClear, includeEvents);
+  const railStableKey = `${mid}/${sid}/${replaceEpoch ?? 0}/${highlightsOn ? 1 : 0}/${includeBeforeClear ? 1 : 0}/${includeEvents ? 1 : 0}`;
   const lastStableIndex = useRef<{ key: string; index: NonNullable<typeof index> } | null>(null);
   const activeIndex = loading || !hasItems || invalidated ? null : index;
   if (loading || !hasItems || invalidated) {
@@ -139,13 +142,13 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
         </Suspense>
       )}
       {(Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS || (pins.length > 0 && ticks.length > 0)) && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={`${mid}/${sid}/${replaceEpoch ?? 0}`} marks={marks}
-        highlights={highlightsOn} onPreview={loadPreview} onPreviews={loadPreviews} previewAt={previewAt} previewsWait={loading || historyLoading} turnStar={turnStar} side={navRailSide} />}
+        highlights={highlightsOn} showEvents={showEventsPref} onToggleShowEvents={setNavRailShowEvents} onPreview={loadPreview} onPreviews={loadPreviews} previewAt={previewAt} previewsWait={loading || historyLoading} turnStar={turnStar} side={navRailSide} />}
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>
           <TimelineHighlightsDrawer open={drawerOpen} onClose={onCloseDrawer} ticks={ticks} onJump={openQuestion}
             onPreview={loadPreview} onPreviews={loadDrawerPreviews} previewAt={previewAt}
             onResetPreviews={resetDrawerPreviews} reset={scope}
-            pending={Boolean(inputIndex?.highlights_pending)} turnStar={turnStar} />
+            pending={Boolean(inputIndex?.highlights_pending)} showEvents={includeEvents} turnStar={turnStar} />
         </Suspense>
       )}
     </>

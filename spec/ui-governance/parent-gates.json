@@ -6,6 +6,10 @@
       "parent_gate": {"kind": "feature", "id": "timeline_highlights"}
     },
     {
+      "region": "core/conversation.nav-rail-events",
+      "parent_gate": {"kind": "feature", "id": "timeline_highlights"}
+    },
+    {
       "region": "core/media.health-starter",
       "parent_gate": {"kind": "feature", "id": "health_workspace"}
     },

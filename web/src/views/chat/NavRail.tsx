@@ -3,13 +3,17 @@
 // never once per tick on a scroll frame.
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { activeNavRailOffset, navRailMark, NAV_RAIL_MIN_HEIGHT, planNavRailTicks, withInputPreview, type NavRailTick } from "../../lib/nav-rail";
+import { setNavRailShowEvents, useNavRailShowEvents } from "../../lib/nav-rail-events";
 import type { NavRailSide } from "../../lib/nav-rail-side";
 import {
   buildNavRailSlots,
   computeSlotOverflow,
   countHighlightCategories,
   findAdjacentImportant,
+  HIGHLIGHT_SOURCE_KINDS,
   HIGHLIGHT_TIER_STYLE,
+  highlightSourceFilterLabelKey,
+  isHighlightSourceFilter,
   navRailHighlightGeometry,
   normalizeHighlightMarks,
   tickMatchesFilter,
@@ -28,6 +32,7 @@ import { t } from "../../i18n";
 import type { QuestionMark, QuestionState } from "../../lib/question-states";
 import { HighlightMarkPills, HighlightShapeGlyph, highlightMarkLabel, highlightOriginLabel } from "./TimelineHighlightsShape";
 import { NAV_RAIL_BUCKET_JUMP, NAV_RAIL_BUCKET_RETRY, projectNavRailBucket } from "./nav-rail-bucket-placements";
+import { NAV_RAIL_EVENTS_TOGGLE, NAV_RAIL_SOURCE_FILTER, projectNavRailEvents } from "./nav-rail-events-placements";
 import type { TurnStarControl } from "./timeline-star";
 import "./nav-rail.css";
 
@@ -170,7 +175,7 @@ function isTailOnlyMutation(
   return true;
 }
 
-export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews, previewAt, previewsWait = false, reset, marks, highlights = false, turnStar, side = "right" }: {
+export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews, previewAt, previewsWait = false, reset, marks, highlights = false, showEvents: showEventsProp, onToggleShowEvents, turnStar, side = "right" }: {
   ticks: NavRailTick[];
   total?: number;
   scroller: HTMLDivElement | null;
@@ -187,17 +192,26 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
   marks?: ReadonlyMap<string, QuestionMark>;
   /** Experimental Labs timeline highlights (#18813, #18867). When false, renders pixel-identically to the baseline rail. */
   highlights?: boolean;
+  /** Device-local preference controlling whether non-silent activity events are surfaced on the rail. */
+  showEvents?: boolean;
+  onToggleShowEvents?: (next: boolean) => void;
   /** Optional one-click Star / Unstar resolver for the preview card when timeline_highlights is enabled (#19893). */
   turnStar?: (tick: NavRailTick, nextTickSeq?: number) => TurnStarControl | undefined;
   /** Which gutter holds the rail (#22806). Defaults to "right", preserving PR #21154. */
   side?: NavRailSide;
 }) {
   const isLeft = side === "left";
+  const storedShowEvents = useNavRailShowEvents();
+  const showEvents = showEventsProp ?? storedShowEvents;
   const finePointer = useFinePointer();
   const publicPlacements = usePublicUIPlacements();
   const narrow = useMedia(NARROW_QUERY);
   const bucketPlacements = useMemo(
     () => projectNavRailBucket(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const eventsPlacements = useMemo(
+    () => projectNavRailEvents(publicPlacements, narrow ? "compact" : "regular"),
     [publicPlacements, narrow],
   );
   /** A touch screen's rail: with question states or when timeline highlights is enabled. */
@@ -446,6 +460,23 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     dirty.current = true;
     schedule();
   }, [reset, finePointer, highlights, schedule, resetInteraction, setActive, setTrackTop]);
+
+  useEffect(() => {
+    if (!showEvents && isHighlightSourceFilter(filter)) {
+      setFilter("all");
+      setTrackTop(0);
+    }
+  }, [showEvents, filter, setTrackTop]);
+
+  const toggleShowEvents = useCallback(() => {
+    const next = !showEvents;
+    if (onToggleShowEvents) onToggleShowEvents(next);
+    else setNavRailShowEvents(next);
+    if (!next && isHighlightSourceFilter(filter)) {
+      setFilter("all");
+      setTrackTop(0);
+    }
+  }, [showEvents, onToggleShowEvents, filter, setTrackTop]);
 
   useEffect(() => {
     if (!filterOpen) return;
@@ -727,7 +758,10 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
   if (!enabled || !hasVisibleContent) return null;
   if (layout === null) return null;
 
-  const activeFilterOption = highlights && filter !== "all" ? FILTER_OPTIONS.find((o) => o.id === filter) : undefined;
+  const activeFilterMark = highlights && filter !== "all" ? FILTER_OPTIONS.find((o) => o.id === filter)?.mark : undefined;
+  const activeFilterOption = highlights && filter !== "all"
+    ? (FILTER_OPTIONS.find((o) => o.id === filter)?.labelKey ?? (isHighlightSourceFilter(filter) ? highlightSourceFilterLabelKey(filter) : undefined))
+    : undefined;
   const hasAnyImportant = Boolean(counts && (filter === "all" ? counts.important > 0 : counts[filter] > 0));
 
   return (
@@ -905,13 +939,13 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
               aria-label={t("chat-navrail.filter_clear")}
               onClick={() => setFilter("all")}
             >
-              {activeFilterOption.mark && (
-                <HighlightShapeGlyph shape={HIGHLIGHT_TIER_STYLE[activeFilterOption.mark].shape} size={8} />
+              {activeFilterMark && (
+                <HighlightShapeGlyph shape={HIGHLIGHT_TIER_STYLE[activeFilterMark].shape} size={8} />
               )}
               <span>
                 {t("chat-navrail.filter_active_chip", {
-                  label: t(`chat-navrail.${activeFilterOption.labelKey}`),
-                  count: counts[activeFilterOption.id],
+                  label: t(`chat-navrail.${activeFilterOption}`),
+                  count: counts[filter],
                 })}
               </span>
               <Icon name="x" size={10} />
@@ -920,6 +954,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
 
           {filterOpen && counts && (
             <div role="menu" data-nav-filter-popover className="nav-hl-popover">
+              <div className="nav-hl-popover-section">{t("chat-navrail.filter_section_importance")}</div>
               {FILTER_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
@@ -947,6 +982,56 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
                   <span className="nav-hl-filter-count">{counts[opt.id]}</span>
                 </button>
               ))}
+              {eventsPlacements.sourceFilter && (
+                <>
+                  <div role="separator" className="nav-hl-popover-divider" />
+                  <div className="nav-hl-popover-section">{t("chat-navrail.filter_section_source")}</div>
+                  {HIGHLIGHT_SOURCE_KINDS.map((sourceId) => eventsPlacements.sourceFilter && (
+                    <button
+                      key={sourceId}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={filter === sourceId}
+                      data-ui-placement={NAV_RAIL_SOURCE_FILTER}
+                      data-nav-filter-option={sourceId}
+                      className="nav-hl-filter-item"
+                      onClick={() => {
+                        setFilter(sourceId);
+                        setFilterOpen(false);
+                        setTrackTop(0);
+                      }}
+                    >
+                      <span className="nav-hl-filter-item-left">
+                        <span
+                          aria-hidden
+                          className={cx("nav-hl-filter-swatch", sourceId !== "mine" && "nav-hl-filter-swatch-dashed")}
+                        />
+                        <span>{t(`chat-navrail.${highlightSourceFilterLabelKey(sourceId)}`)}</span>
+                      </span>
+                      <span className="nav-hl-filter-count">{counts[sourceId]}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {eventsPlacements.eventsToggle && (
+                <>
+                  <div role="separator" className="nav-hl-popover-divider" />
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={showEvents}
+                    data-ui-placement={NAV_RAIL_EVENTS_TOGGLE}
+                    data-nav-events-toggle
+                    className="nav-hl-popover-toggle"
+                    onClick={toggleShowEvents}
+                  >
+                    <span className="min-w-0 truncate">{t("chat-navrail.toggle_activity_events")}</span>
+                    <span aria-hidden className="nav-hl-switch" data-checked={showEvents ? "true" : undefined}>
+                      <span className="nav-hl-switch-thumb" />
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -1139,12 +1224,15 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
               const spec = geom.primary ? HIGHLIGHT_TIER_STYLE[geom.primary] : null;
               const hlWords = highlightSummaryWords(tick);
               const ariaLabel = hlWords ? `${pinLabel}. ${hlWords}` : pinLabel;
-              const stateTone = !spec && !isPinned && q && !emphasized && !isPreview ? STATE_TICK[q.state] : "";
+              const isUnmarkedEvent = !spec && Boolean(tick.origin);
+              const stateTone = !spec && !isPinned && !isUnmarkedEvent && q && !emphasized && !isPreview ? STATE_TICK[q.state] : "";
               const barTone = spec
                 ? `nav-hl-tone-${spec.tone}`
                 : isPinned
                   ? "nav-hl-tone-accent"
-                  : stateTone || (emphasized ? "bg-ink" : isPreview ? "bg-ink-2" : "bg-ink-3");
+                  : isUnmarkedEvent
+                    ? (emphasized ? "text-ink bg-ink" : isPreview ? "text-ink-2 bg-ink-2" : "nav-hl-tone-muted")
+                    : stateTone || (emphasized ? "bg-ink" : isPreview ? "bg-ink-2" : "bg-ink-3");
               const barWidth = !spec && isPinned ? Math.max(geom.width, 14) : geom.width;
               const barHeight = !spec && isPinned ? Math.max(geom.height, 2) : geom.height;
               const barOpacity = !spec && !isPinned && !emphasized && !isPreview
@@ -1190,7 +1278,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
                     aria-hidden
                     data-nav-mark={geom.state}
                     data-nav-dashed={geom.dashed ? "true" : undefined}
-                    className={cx("nav-hl-bar", barTone, geom.dashed && "nav-hl-bar-dashed")}
+                    className={cx("nav-hl-bar", barTone, geom.dashed && "nav-hl-bar-dashed", isUnmarkedEvent && "nav-hl-bar-dashed-event")}
                     style={{
                       width: barWidth,
                       height: barHeight,

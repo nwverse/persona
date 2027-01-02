@@ -531,6 +531,7 @@ type Params struct {
 	UserInputs        bool     `json:"user_inputs"`
 	MetaOnly          bool     `json:"meta_only"`
 	Highlights        bool     `json:"highlights"`
+	IncludeEvents     bool     `json:"include_events,omitempty"`
 	PendingToolUseIDs []string `json:"pending_tool_use_ids,omitempty"`
 	// ActivePlanIDs are task_plan receipt ids whose plan is still open and awaiting the owner's Start. The manager
 	// injects them from its live plan state; a client-supplied set can only make folding more conservative.
@@ -1454,6 +1455,10 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	}
 	read, cancel := s.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceUserInputs()))
 	defer cancel()
+	includeEvents := p.Highlights && p.IncludeEvents
+	if includeEvents {
+		read = db.WithHighlightEvents(read)
+	}
 	if navStore, ok := st.(navigationIndexStore); ok {
 		res, err := navStore.ConversationNavigationIndex(read, h.MachineID, h.SessionID, h.History, end,
 			p.MetaOnly, p.Highlights, p.PendingToolUseIDs, p.StarredItemIDs)
@@ -1495,7 +1500,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	var compact compactInputIndex
 	if p.MetaOnly {
 		if p.Highlights {
-			compact = transcript.NewCompactHighlightIndex(p.PendingToolUseIDs, p.StarredItemIDs)
+			compact = transcript.NewCompactHighlightIndexWithEvents(p.PendingToolUseIDs, p.StarredItemIDs, includeEvents)
 		} else {
 			compact = &transcript.CompactInputIndex{}
 		}
@@ -1540,7 +1545,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	case compact != nil:
 		index = compact.Index(h.History)
 	case p.Highlights:
-		positions := transcript.UserInputPositionsWithHighlights(all, false, p.PendingToolUseIDs, p.StarredItemIDs)
+		positions := transcript.UserInputPositionsWithHighlightEvents(all, false, includeEvents, p.PendingToolUseIDs, p.StarredItemIDs)
 		if positions == nil {
 			positions = []proto.UserInputPosition{}
 		}
