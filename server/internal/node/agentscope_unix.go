@@ -9,13 +9,14 @@ import (
 	"sync"
 	"time"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // probeAgentScope looks once whether Agent scopes can be made here (agentscope.go): Linux, a reachable systemd user
 // manager, busctl and grep; and which systemd it is.
 var probeAgentScope = sync.OnceValues(func() (bool, int) {
-	if runtime.GOOS != "linux" || !systemdUserManagerAvailable() {
+	if runtime.GOOS != "linux" || !termherdr.SystemdUserManagerAvailable() {
 		return false, 0
 	}
 	for _, bin := range []string{"busctl", "grep"} {

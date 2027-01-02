@@ -122,7 +122,7 @@ func (s *Service) applyTaskPool(ctx context.Context, t *PlanTask) error {
 	sticky := ""
 	if m := strings.TrimSpace(t.Machine); m == "" || m == "auto" {
 		if cont := strings.TrimSpace(t.Continues); cont != "" {
-			if prevTodo, ok := s.todoNow(cont); ok {
+			if prevTodo, ok := s.book().Now(cont); ok {
 				for i := len(prevTodo.Agents) - 1; i >= 0; i-- {
 					if mid := strings.TrimSpace(prevTodo.Agents[i].MachineID); mid != "" {
 						sticky = mid

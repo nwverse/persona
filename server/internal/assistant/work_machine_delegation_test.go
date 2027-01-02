@@ -17,20 +17,26 @@ import (
 
 // tokenSyncWaiters holds the WaitGroup that tracks each Service's token reconcile loops, keyed by Service.
 var tokenSyncWaiters sync.Map // *Service -> *sync.WaitGroup
+
+// tokenSyncs keeps what each Service told its machines for the next book a fixture lays down.
+var tokenSyncs sync.Map // *Service -> *tokens.Sync
+
 // installTokenSyncWaiter re-wires token sync's goroutine launcher so every reconcile loop is counted; tokenSendDone
 // waits for the whole loop to end. It returns s for chaining directly after New.
 func installTokenSyncWaiter(t testing.TB, s *Service) *Service {
 	t.Helper()
 	wg := &sync.WaitGroup{}
 	tokenSyncWaiters.Store(s, wg)
-	t.Cleanup(func() { tokenSyncWaiters.Delete(s) })
-	s.wireTokenSync(func(run func()) {
+	t.Cleanup(func() { tokenSyncWaiters.Delete(s); tokenSyncs.Delete(s) })
+	sent := s.newTokenSync(func(run func()) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			run()
 		}()
 	})
+	s.book().WireTokens(sent)
+	tokenSyncs.Store(s, sent)
 	return s
 }
 
@@ -169,7 +175,7 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	now := time.Now()
 	it := actionItem("event", now)
 	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "work", SessionID: "twin-session", StartedAt: &now}
-	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "work", SessionID: "twin-session"}
+	it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "work", SessionID: "twin-session"}
 	h.Service.inbox.Hold()
 	h.Service.inbox.look().Items()[it.ID] = it
 	it.Tell(record.InboxNote{Name: prompts.NoteInstructed, Text: "Update"}, true, now)
@@ -188,7 +194,7 @@ func TestInboxResumesOnLegacyWorkMachine(t *testing.T) {
 	if it.Agent == nil || it.Agent.MachineID != "work" || it.Agent.SessionID != "twin-session" || len(it.Agent.Lost) != 0 || len(it.Agent.Pending) != 0 {
 		t.Fatalf("legacy work conversation lost or undelivered: agent=%+v", it.Agent)
 	}
-	if it.Handling == nil || it.Handling.State == HandlingFailed {
+	if it.Handling == nil || it.Handling.State == record.HandlingFailed {
 		t.Fatalf("legacy work conversation failed: handling=%+v", it.Handling)
 	}
 	// A running twin on a legacy work computer stays listed and active across sweeps.

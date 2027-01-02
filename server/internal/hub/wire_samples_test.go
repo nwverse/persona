@@ -678,7 +678,7 @@ func wireErrors(t *testing.T, add wireAdder) {
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/api/v1/sessions", nil)
 	r.RemoteAddr = "127.0.0.1:1234" // from the LAN, so the answer is the plain 401 every client sees
-	newTestHub(t).auth(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unauthenticated request reached handler") })).ServeHTTP(w, r)
+	newTestHub(t).requestAuth().Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("unauthenticated request reached handler") })).ServeHTTP(w, r)
 	add("errors", "unauthorized", "未鉴权响应保持字符串 error 字段。", "error", wireBody(t, w, 401), map[string]any{"/error": "invalid token"}, "server/internal/hub/http.go: Hub.auth", "apple/Shared/APIClient.swift: APIError.fields(in:)")
 	for _, code := range []string{"input_draft", "dialog_open", "prompt_changed"} {
 		data := json.RawMessage(`{"delivered":"none"}`)

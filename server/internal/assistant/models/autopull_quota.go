@@ -42,7 +42,7 @@ func (c *Component) isCustomGatewayLauncherCanon(ctx context.Context, machine, l
 	if c.isCustomGatewayLauncher(ctx, machine, launcher) {
 		return true
 	}
-	if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+	if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 		return c.isCustomGatewayLauncher(ctx, canon, launcher)
 	}
 	return false
@@ -52,7 +52,7 @@ func (c *Component) gatewayPoolCanon(ctx context.Context, machine, launcher stri
 	if _, pooled := c.GatewayPoolFor(ctx, machine, launcher); pooled {
 		return true
 	}
-	if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+	if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 		_, pooled := c.GatewayPoolFor(ctx, canon, launcher)
 		return pooled
 	}
@@ -304,7 +304,7 @@ func (c *Component) LauncherModelAliases(ctx context.Context, machine, launcher,
 	if machine != "" {
 		rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 		if len(rows) == 0 {
-			if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+			if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 				rows = c.cachedLauncherModelRows(ctx, canon, launcher)
 			}
 		}
@@ -348,7 +348,7 @@ func (c *Component) DefaultLauncherModel(ctx context.Context, machine, launcher 
 	if machine != "" {
 		rows := c.cachedLauncherModelRows(ctx, machine, launcher)
 		if len(rows) == 0 {
-			if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+			if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 				rows = c.cachedLauncherModelRows(ctx, canon, launcher)
 			}
 		}
@@ -380,7 +380,7 @@ func (c *Component) LauncherQuotaScope(ctx context.Context, machine, launcher st
 		return ""
 	}
 	machines := make([]string, 0, 2)
-	if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+	if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 		machines = append(machines, canon)
 	}
 	machines = append(machines, machine)

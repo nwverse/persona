@@ -116,6 +116,9 @@ func newStaging(t *testing.T, source, answers string) *staging {
 		return errors.Join(err, json.Unmarshal(reply, result))
 	}
 	s.deps.Platforms = func(all bool) []string { return []string{fmt.Sprintf("computers(all=%t)", all)} }
+	if source == "stable" || source == "beta" {
+		s.deps.Platforms = func(bool) []string { return []string{otherPlat} }
+	}
 	s.deps.ManagerPlatforms = func(context.Context) ([]string, error) { return []string{"manager"}, nil }
 	s.deps.ReleaseURL = func() string { return url }
 	s.deps.Hold = func(*update.Manifest) string { return "" }
@@ -210,6 +213,161 @@ func TestPrepareStagesEverySourceTheSameWay(t *testing.T) {
 				t.Errorf("backup policy version %d", got)
 			}
 		})
+	}
+}
+
+// publishFleet makes s a release whose packages cover every platform the official one has, for a hub that updates its
+// computers and runs on own (this computer's platform, which the release has too). It returns the packages by program.
+func publishFleet(t *testing.T, s *staging) map[string][]string {
+	t.Helper()
+	m, own := s.release.Manifest, runtime.GOOS+"-"+runtime.GOARCH
+	program := packed(t, fmt.Appendf(nil, "#!/bin/sh\necho %s\necho 'channel release, build 2'\n", m.Version))
+	dir, files := t.TempDir(), map[string][]byte{"persona-hub-" + own + ".gz": program}
+	for _, name := range []string{"personad", "persona-node", "persona-manager", "persona-link"} {
+		for _, plat := range []string{own, "linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64"} {
+			if name == "persona-manager" && strings.HasPrefix(plat, "windows-") {
+				continue // the release has none
+			}
+			files[update.PackageName(name, plat)+".gz"] = program
+		}
+	}
+	for name, body := range files {
+		check(t, os.WriteFile(filepath.Join(dir, name), body, 0o600))
+	}
+	built, err := update.BuildManifest(dir, *m)
+	check(t, err)
+	s.release = &update.Published{Manifest: built}
+	s.releases.Publish("v"+m.Version, files, true)
+	s.deps.UpdatesNodes = func() bool { return true }
+	return map[string][]string{
+		"personad": SortedKeys(built.Files), "persona-node": SortedKeys(built.Nodes["persona-node"]),
+		"persona-manager": SortedKeys(built.Programs["persona-manager"]), "persona-link": SortedKeys(built.Links),
+	}
+}
+
+// downloads is the release files asked for so far, without their .gz.
+func (s *staging) downloads() []string {
+	var names []string
+	for _, path := range s.releases.Asked() {
+		if name, ok := strings.CutSuffix(filepath.Base(path), ".gz"); ok {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// A release brings the packages of the platforms this hub has computers or independent managers on, and its own: the
+// manager fetches another platform's from the release when a computer needs it (#52680).
+func TestPrepareStagesOnlyDeployedPlatforms(t *testing.T) {
+	own := runtime.GOOS + "-" + runtime.GOARCH
+	computers := func(platforms ...string) func(bool) []string {
+		return func(allOwners bool) []string {
+			if !allOwners {
+				t.Error("left out the computers of other owners")
+			}
+			return platforms
+		}
+	}
+	managers := func(platforms ...string) func(context.Context) ([]string, error) {
+		return func(context.Context) ([]string, error) { return platforms, nil }
+	}
+	for _, tc := range []struct {
+		name               string
+		computers          func(bool) []string
+		managers           func(context.Context) ([]string, error)
+		computer, manager  []string // the platforms staged beside own
+		personadOnly       []string // those of managers that run personad: the release has no persona-manager there
+		everyComputer, all bool
+	}{
+		{name: "two platforms", computers: computers("darwin-arm64", "linux-amd64"), managers: managers(),
+			computer: []string{"darwin-arm64", "linux-amd64"}},
+		{name: "a Windows computer", computers: computers("windows-amd64"), managers: managers(), computer: []string{"windows-amd64"}},
+		{name: "a manager on a platform without computers", computers: computers("linux-amd64"), managers: managers("linux-arm64"),
+			computer: []string{"linux-amd64"}, manager: []string{"linux-arm64"}},
+		{name: "a manager on a platform without persona-manager", computers: computers("linux-amd64"), managers: managers("linux-arm64", "windows-amd64"),
+			computer: []string{"linux-amd64"}, manager: []string{"linux-arm64"}, personadOnly: []string{"windows-amd64"}},
+		{name: "no computer known", computers: computers(), managers: managers()},
+		{name: "a platform the release does not have", computers: computers("freebsd-riscv64"), managers: managers("freebsd-riscv64")},
+		{name: "managers not known", computers: computers("linux-amd64"), all: true,
+			computer: []string{"linux-amd64"}, personadOnly: []string{"windows-amd64", "windows-arm64"}},
+		{name: "computers not known", managers: managers(), everyComputer: true},
+		{name: "nothing known", everyComputer: true, all: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStaging(t, "stable", "")
+			released := publishFleet(t, s)
+			s.deps.Platforms, s.deps.ManagerPlatforms = tc.computers, tc.managers
+			_, a, err := s.prepare(false)
+			check(t, err)
+			var want []string
+			for program, platforms := range released {
+				deployed, every := append([]string{own}, tc.computer...), tc.everyComputer
+				if program == "persona-manager" {
+					deployed, every = append([]string{own}, tc.manager...), tc.all
+				}
+				if program == "personad" {
+					deployed = append(deployed, tc.personadOnly...)
+				}
+				for _, plat := range platforms {
+					if every || slices.Contains(deployed, plat) {
+						want = append(want, update.PackageName(program, plat))
+					}
+				}
+			}
+			slices.Sort(want)
+			_, _, nodes, _ := a.Files()
+			entries, err := os.ReadDir(nodes)
+			check(t, err)
+			var got []string
+			for _, e := range entries {
+				if !strings.HasSuffix(e.Name(), ".gz") { // the download beside its program
+					got = append(got, e.Name())
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("staged %q\nwant   %q", got, want)
+			}
+			for _, name := range s.downloads() {
+				if name != "persona-hub-"+own && !slices.Contains(want, name) {
+					t.Errorf("downloaded %s", name)
+				}
+			}
+		})
+	}
+}
+
+// Not knowing the managers' platforms stops the update, as it stops a build, and so does a cancelled one: neither
+// passes for a hub without them.
+func TestPrepareStopsWhenDeployedPlatformsAreUnknown(t *testing.T) {
+	boom := errors.New("fixture database error")
+	s := newStaging(t, "stable", "")
+	publishFleet(t, s)
+	s.deps.ManagerPlatforms = func(context.Context) ([]string, error) { return nil, boom }
+	if _, _, err := s.prepare(false); !errors.Is(err, boom) {
+		t.Errorf("error %v, want %v", err, boom)
+	}
+	// Only the hub's own programs were fetched by then.
+	own := runtime.GOOS + "-" + runtime.GOARCH
+	if got := s.downloads(); !slices.Equal(got, []string{"personad-" + own, "persona-hub-" + own, "persona-manager-" + own}) {
+		t.Errorf("downloaded %q", got)
+	}
+
+	s = newStaging(t, "stable", "")
+	publishFleet(t, s)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.deps.Platforms = func(bool) []string { return []string{"darwin-arm64", "windows-amd64"} }
+	s.deps.Downloading = func(name string) {
+		s.log = append(s.log, name)
+		if strings.HasPrefix(name, "personad-") && !strings.HasSuffix(name, runtime.GOOS+"-"+runtime.GOARCH) {
+			cancel()
+		}
+	}
+	selected := NewSelection(s.release)
+	if _, err := Prepare(ctx, selected, PolicyFor(selected), false, s.deps); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled: %v", err)
+	}
+	if last := s.log[len(s.log)-1]; !strings.HasPrefix(last, "personad-") {
+		t.Errorf("went on to %s after it was cancelled", last)
 	}
 }
 

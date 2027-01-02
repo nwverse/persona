@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
@@ -24,14 +25,14 @@ func init() {
 
 // newTunnels is this connection's tunnels, once n.peer and n.streams are its own.
 func (n *Node) newTunnels() *netdiag.Tunnels {
-	return netdiag.NewTunnels(n.dir, n.logger.Printf, n.streams, n.peer, n.managerNetTunnel.Load, new(net.Dialer).DialContext)
+	return netdiag.NewTunnelsWithModelRelay(n.dir, n.logger.Printf, n.streams, n.peer, n.managerNetTunnel.Load, new(net.Dialer).DialContext, n.resident.ModelRelay(), n.managed.SetModelRelay)
 }
 
 // serveNetSock handles net.* requests on node.sock before serveSock's cancel-on-byte goroutine runs,
 // so tunnel bytes on net.dial are never read or discarded by serveSock.
 func (n *Node) serveNetSock(ctx context.Context, c net.Conn, r *bufio.Reader, line []byte) {
 	if !n.localOwner(ctx, c) {
-		netdiag.RefuseNetSock(c, asideScriptRefusal)
+		netdiag.RefuseNetSock(c, hooks.ScriptRefusal)
 		return
 	}
 	n.tunnels.ServeSock(ctx, c, r, line)

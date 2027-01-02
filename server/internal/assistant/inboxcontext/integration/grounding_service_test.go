@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -372,7 +373,7 @@ func TestServiceDraftPatternDGroundingIsolationAndDowngrade(t *testing.T) {
 			Last:      "m7",
 			StartedAt: now,
 			UpdatedAt: now,
-			Handoffs: []assistant.InboxHandoff{{
+			Handoffs: []assistantwire.InboxHandoff{{
 				MachineID:         "mac",
 				SessionID:         "sess-draft-agent-7",
 				At:                now,
@@ -380,11 +381,11 @@ func TestServiceDraftPatternDGroundingIsolationAndDowngrade(t *testing.T) {
 			}},
 			Chain: []record.InboxChainEntry{{
 				ID:     "c1",
-				Kind:   assistant.ChainHandling,
+				Kind:   record.ChainHandling,
 				At:     now,
-				Via:    assistant.ViaUser,
+				Via:    record.ViaUser,
 				Detail: "告诉对方 INC-9999 我已经在排查了",
-				Link:   &record.InboxChainLink{Type: assistant.LinkSession, MachineID: "mac", SessionID: "sess-draft-agent-7"},
+				Link:   &record.InboxChainLink{Type: record.LinkSession, MachineID: "mac", SessionID: "sess-draft-agent-7"},
 			}},
 			Connector: &w.InboxConnector{
 				Thread:                "chat:oc_alert",

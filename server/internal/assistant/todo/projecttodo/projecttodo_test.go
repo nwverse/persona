@@ -14,8 +14,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 
@@ -33,64 +35,29 @@ func testSeal(ids []string, floor int) db.SealRecord {
 		EvidenceListSha: db.EvidenceListDigest(ids), Floor: floor}
 }
 
-// fakeHost is Host on an in-memory book: every to-do shown, no mainline hold, and the follow-ups it ran.
+// fakeHost is Host on the Book passed to the routes: every to-do shown, no mainline hold, and the follow-ups it ran.
 type fakeHost struct {
 	d       *db.DB
-	writer  sync.Mutex
 	mu      sync.Mutex
-	rows    map[string]db.TodoRow
-	changed int
 	held    bool
 	hidden  map[string]bool // ids whose visibility verdict is not shown
 	noPush  bool            // the completion push could not be sent
-	inside  func()          // runs once, when a committed row has just been put into memory (arm)
 	refresh func()          // runs in every TodosChanged
 	effects error           // the context's error when a write's after-effects ran
 	logs    []string
 }
 
-func (h *fakeHost) Store() any          { return h.d }
-func (h *fakeHost) ManagerID() string   { return ptTestManager }
-func (h *fakeHost) Writer() sync.Locker { return &h.writer }
+func (h *fakeHost) Store() any        { return h.d }
+func (h *fakeHost) ManagerID() string { return ptTestManager }
 func (h *fakeHost) CompletionBlocked(context.Context, string) error {
 	if h.held {
 		return errors.New("synthetic close guard")
 	}
 	return nil
 }
-func (h *fakeHost) Row(id string) (db.TodoRow, bool) { return h.row(id) }
-func (h *fakeHost) Rows(_ context.Context, ids []string) (map[string]db.TodoRow, error) {
-	out := map[string]db.TodoRow{}
-	for _, id := range ids {
-		if r, ok := h.row(id); ok {
-			out[id] = r
-		}
-	}
-	return out, nil
-}
-func (h *fakeHost) AddRow(_ context.Context, row db.TodoRow) {
-	h.mu.Lock()
-	h.rows[row.ID] = row
-	h.mu.Unlock()
-	h.entered()
-}
-
-// arm sets what runs once, when the next committed row has just been put into memory.
-func (h *fakeHost) arm(fn func()) { h.mu.Lock(); h.inside = fn; h.mu.Unlock() }
-
-func (h *fakeHost) entered() {
-	h.mu.Lock()
-	fn := h.inside
-	h.inside = nil
-	h.mu.Unlock()
-	if fn != nil {
-		fn()
-	}
-}
 
 func (h *fakeHost) TodosChanged(context.Context) {
 	h.mu.Lock()
-	h.changed++
 	fn := h.refresh
 	h.mu.Unlock()
 	if fn != nil {
@@ -110,17 +77,7 @@ func (h *fakeHost) Shown(_ context.Context, ids []string) (map[string]bool, bool
 	}
 	return out, false, nil
 }
-func (h *fakeHost) SetRow(id string, row db.TodoRow) (func(context.Context) map[string]string, bool) {
-	h.mu.Lock()
-	_, ok := h.rows[id]
-	if ok {
-		h.rows[id] = row
-	}
-	h.mu.Unlock()
-	if !ok {
-		return nil, false
-	}
-	h.entered()
+func (h *fakeHost) ProjectWriteEffects(todobook.RowEffects) func(context.Context) map[string]string {
 	return func(ctx context.Context) map[string]string {
 		h.mu.Lock()
 		h.effects = ctx.Err()
@@ -130,18 +87,20 @@ func (h *fakeHost) SetRow(id string, row db.TodoRow) (func(context.Context) map[
 			marks["push_over"] = "fulfilled"
 		}
 		return marks
-	}, true
+	}
 }
 
-func (h *fakeHost) row(id string) (db.TodoRow, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	r, ok := h.rows[id]
-	return r, ok
+func ptTestBook(_ *db.DB) *todobook.Book {
+	b := todobook.New(todobook.NewConfig(todobook.WithConfigNow(time.Now)))
+	if _, err := b.LoadInventory(context.Background(), todobook.NewInventoryDeps()); err != nil {
+		panic(err)
+	}
+	return b
 }
 
 type ptEnv struct {
 	h      *fakeHost
+	book   *todobook.Book
 	mux    *http.ServeMux
 	d      *db.DB
 	scope  *db.ProjectTodoScope
@@ -170,9 +129,10 @@ func ptSetupOn(t *testing.T, d *db.DB) ptEnv {
 	t.Helper()
 	ctx := context.Background()
 	d.SetProjectTodoNotesKey([]byte("fictitious-isolated-test-key-not-a-secret"))
-	h := &fakeHost{d: d, rows: map[string]db.TodoRow{}}
+	h := &fakeHost{d: d}
+	b := ptTestBook(d)
 	mux := http.NewServeMux()
-	Routes(h, func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) })
+	Routes(h, b, func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) })
 	sc, err := d.CreateProjectTodoScope(ctx, "proj-synth", "ns-synth", ptTestManager, "owner-synth")
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +163,7 @@ func ptSetupOn(t *testing.T, d *db.DB) ptEnv {
 		}
 		return p
 	}
-	return ptEnv{h: h, mux: mux, d: d, scope: sc, writer: look(wtok), reader: look(rtok)}
+	return ptEnv{h: h, book: b, mux: mux, d: d, scope: sc, writer: look(wtok), reader: look(rtok)}
 }
 
 func (e ptEnv) do(t *testing.T, p *db.ProjectTodoPrincipal, method, path string, body any) (int, map[string]any) {
@@ -243,6 +203,33 @@ func dig(m map[string]any, path ...string) any {
 	return cur
 }
 
+// bookRow reads the Book's detached header for id.
+func (e ptEnv) bookRow(t *testing.T, id string) db.TodoRow {
+	t.Helper()
+	r, ok := e.book.ProjectHeader(id)
+	if !ok {
+		t.Fatalf("todo %s not projected into the Book", id)
+	}
+	return r
+}
+
+// publishBookRow applies a committed row to the Book the routes use.
+func (e ptEnv) publishBookRow(t *testing.T, row db.TodoRow) {
+	t.Helper()
+	if _, applied := e.book.PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(row.ID), todobook.WithRowUpdateRequestRow(row))); !applied {
+		t.Fatalf("todo %s was not published into the Book", row.ID)
+	}
+}
+
+// forgetBookRow evicts id from the Book's memory without a store delete: the test Book has no store wired, so this
+// models the in-memory loss a restart or a commit_unknown leaves behind.
+func (e ptEnv) forgetBookRow(t *testing.T, id string) {
+	t.Helper()
+	if _, _, err := e.book.Remove(context.Background(), todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestCurrent(func(string) (todobook.Todo, bool) { return todobook.Todo{}, false }))); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProjectTodoRoutesEndToEnd(t *testing.T) {
 	e := ptSetup(t)
 	// scope
@@ -265,7 +252,7 @@ func TestProjectTodoRoutesEndToEnd(t *testing.T) {
 	}
 	todoID := dig(out, "op", "result", "todo_id").(string)
 	inst := dig(out, "op", "result", "instance_ref").(string)
-	if _, ok := e.h.row(todoID); !ok {
+	if _, ok := e.book.ProjectHeader(todoID); !ok {
 		t.Fatal("not projected to memory")
 	}
 	// same bytes again: the original terminal
@@ -298,7 +285,7 @@ func TestProjectTodoRoutesEndToEnd(t *testing.T) {
 	if code != 200 || dig(out, "op", "outcome") != "updated" || dig(out, "op", "result", "result_version").(float64) != 2 {
 		t.Fatalf("update: %d %v", code, out)
 	}
-	if mem, _ := e.h.row(todoID); mem.Title != "eleven b" {
+	if mem := e.bookRow(t, todoID); mem.Title != "eleven b" {
 		t.Fatalf("memory not updated: %q", mem.Title)
 	}
 	upd2 := map[string]any{"op_id": "00000000-0000-4000-8000-000000000004", "generation": gen, "source_key": "ledger-issue:11",

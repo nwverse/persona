@@ -448,3 +448,60 @@ func TestToCDPRapidProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestBrowserCookieProfileClosedTypeAndWireShape(t *testing.T) {
+	for raw, wantRemote := range map[string]bool{
+		"":                       false,
+		"remote_strict":          true,
+		"remote_private_allowed": true,
+	} {
+		got, err := ValidateCookieProfile(raw)
+		if err != nil || string(got) != raw || !got.Valid() || got.IsRemote() != wantRemote || IsRemoteCookieProfile(got) != wantRemote {
+			t.Fatalf("ValidateCookieProfile(%q) = (%q, %v) valid=%v remote=%v", raw, got, err, got.Valid(), got.IsRemote())
+		}
+	}
+	for _, raw := range []string{"assistant", "bogus", "remote_strict ", "REMOTE_STRICT"} {
+		if got, err := proto.ParseBrowserCookieProfile(raw); err == nil || got != proto.BrowserCookieProfileUnknown || got.Valid() || got.IsRemote() {
+			t.Fatalf("ParseBrowserCookieProfile(%q) = (%q, %v), want explicit unknown with error", raw, got, err)
+		}
+		if got, err := ValidateCookieProfile(raw); err == nil || got != proto.BrowserCookieProfileUnknown || got.Valid() {
+			t.Fatalf("ValidateCookieProfile(%q) = (%q, %v), want explicit unknown with error", raw, got, err)
+		}
+	}
+	params := proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict}
+	raw, err := json.Marshal(params)
+	if err != nil || string(raw) != `{"profile":"remote_strict"}` {
+		t.Fatalf("BrowserCookiesParams JSON = %s (%v)", raw, err)
+	}
+	var decoded proto.BrowserCookiesParams
+	if err := json.Unmarshal([]byte(`{"profile":"remote_future"}`), &decoded); err != nil || decoded.Profile != proto.BrowserCookieProfileUnknown || decoded.Profile.Valid() || decoded.Profile.IsRemote() {
+		t.Fatalf("unknown wire profile decoded as (%q, valid=%v, remote=%v, err=%v)", decoded.Profile, decoded.Profile.Valid(), decoded.Profile.IsRemote(), err)
+	}
+	for _, raw := range []string{`null`, `123`, `{}`, `[]`, `true`} {
+		p := proto.BrowserCookieProfileRemoteStrict
+		err := json.Unmarshal([]byte(raw), &p)
+		if raw == `null` {
+			if err != nil || p != proto.BrowserCookieProfileUnknown || p.Valid() || p.IsRemote() {
+				t.Fatalf("null profile decoded as (%q, valid=%v, remote=%v, err=%v)", p, p.Valid(), p.IsRemote(), err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatalf("non-string profile %s decoded as %q without error", raw, p)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want proto.BrowserCookieProfile
+	}{
+		{`{}`, proto.BrowserCookieProfileAssistant},
+		{`{"profile":""}`, proto.BrowserCookieProfileAssistant},
+		{`{"profile":null}`, proto.BrowserCookieProfileUnknown},
+		{`{"profile":"remote_strict"}`, proto.BrowserCookieProfileRemoteStrict},
+	} {
+		var got proto.BrowserCookiesParams
+		if err := json.Unmarshal([]byte(tc.raw), &got); err != nil || got.Profile != tc.want || got.Profile.Valid() != (tc.want != proto.BrowserCookieProfileUnknown) {
+			t.Fatalf("BrowserCookiesParams %s = (%q, valid=%v, err=%v), want %q", tc.raw, got.Profile, got.Profile.Valid(), err, tc.want)
+		}
+	}
+}

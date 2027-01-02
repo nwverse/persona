@@ -24,7 +24,7 @@ import (
 type Host interface {
 	platform.Base
 
-	// TodoNow is to-do id's title and saved priority as the to-do book has them now (Service.todoNow); ok is false
+	// TodoNow is to-do id's title and saved priority as the to-do book has them now (the book's Now read); ok is false
 	// when there is no such to-do.
 	TodoNow(id string) (title, priority string, ok bool)
 	// UrgencyModel is the small model that judges a notice's urgency (Service.digestUrgencyModel when a test set one,

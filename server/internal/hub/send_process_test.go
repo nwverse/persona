@@ -14,7 +14,7 @@ func sendOnceProcess(t *testing.T, database *db.DB, send func(context.Context) e
 	h := newTestHub(t)
 	h.store = database
 	return pipeNode(t, h, "box", send), func(params map[string]any) error {
-		_, err := h.sendOnce(t.Context(), h.byID["box"], "session.send", params, "")
+		_, err := h.sendOnce(t.Context(), h.reg().MachineByID("box"), "session.send", params, "")
 		return err
 	}
 }

@@ -30,5 +30,5 @@ func LogicalNotTaken(err error) bool {
 	// Older peers also signal some pre-dispatch refusals by code alone.
 	code, _ := supervisequeue.ErrorCode(err)
 	return code == proto.CodeNotFound || code == assistantwire.CodeMachineOffline || code == devicewire.CodeNodeReconnecting ||
-		slices.Contains(supervisequeue.RelaySetupCodes, code)
+		slices.Contains(supervisequeue.RelaySetupCodes, code) || supervisequeue.PausedSetupCode(code)
 }

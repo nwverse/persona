@@ -15,7 +15,12 @@ fn present(s: &Option<String>) -> bool {
 
 impl Todo {
     pub(super) fn review(&self) -> ReviewState {
-        self.supervision.as_ref().and_then(|s| s.state).unwrap_or_default()
+        // A stale state string without a hold is not a current park (tray.reviewState).
+        match self.supervision.as_ref() {
+            Some(s) if s.state == Some(ReviewState::Parked) && s.parked.is_none() => ReviewState::Unknown,
+            Some(s) => s.state.unwrap_or_default(),
+            None => ReviewState::Unknown,
+        }
     }
 
     pub(super) fn current(&self) -> impl Iterator<Item = &Binding> {
@@ -47,6 +52,7 @@ impl Todo {
             self.done_at,
             self.delivery.as_ref().and_then(|d| d.at),
             self.supervision.as_ref().and_then(|s| s.updated_at),
+            self.supervision.as_ref().and_then(|s| s.progress.as_ref()?.at),
             self.last_review().map(|r| r.at),
             self.ask.as_ref().and_then(|a| a.asked_at),
         ]
@@ -222,6 +228,11 @@ impl Slot<'_> {
         if ask.is_some() || review == ReviewState::NeedsUser || section == Some("needs_you") {
             return Place::Decision;
         }
+        // A supervised interruption stays open for the supervisor to retry. An owner interruption
+        // already went to Needs you above; a parked review suppresses the interruption in Agents::work.
+        if work.status == Status::Interrupted {
+            return Place::Running;
+        }
         let awaiting_acceptance = review == ReviewState::PendingReview
             || (work.status == Status::Unread && (supervised || t.seen_at.is_none_or(|seen| seen < work.last)));
         if work.status.resting() && (review == ReviewState::PendingReview || unblock == Some("supervisor")) {
@@ -239,7 +250,7 @@ impl Slot<'_> {
                 && !awaiting_acceptance
                 && t.wait.is_none()
                 && !t.merge_wait(now)
-                && !work.live;
+                && !work.active_agent;
             return Place::Review { overdue, uncounted };
         }
         if t.wait
@@ -248,11 +259,10 @@ impl Slot<'_> {
         {
             return Place::Parked;
         }
-        if work.live || matches!(work.status, Status::Working | Status::Waiting) {
+        // A resumed turn wins over a previous acceptance. A stopped session's residual background
+        // counts do not: Go tray.triageDetail and web triage both settle the accepting review first.
+        if matches!(work.status, Status::Working | Status::Waiting) {
             return Place::Running;
-        }
-        if review == ReviewState::Parked {
-            return Place::Parked;
         }
         let concern = t.kind.as_deref() == Some("concern");
         if !concern
@@ -261,8 +271,18 @@ impl Slot<'_> {
         {
             return self.finished(r.at, now);
         }
-        // A live delivery still awaiting acceptance, or a seen but unclosed turn, is not closed work.
-        if awaiting_acceptance || (!concern && t.delivery.as_ref().is_some_and(|d| d.state == "live")) {
+        // An unaccepted live delivery is already settled for the per-Agent fallback. A current park
+        // still wins over that delivery. Summary counts alone do not prevent parking or shelving.
+        let delivered = !concern && t.delivery.as_ref().is_some_and(|d| d.state == "live");
+        if !delivered && work.active_agent {
+            return Place::Running;
+        }
+        if review == ReviewState::Parked {
+            return Place::Parked;
+        }
+        // `finished_unseen` describes a turn or delivery, not a closed task. The tray checks the
+        // open bucket before Finished, even beyond 24 hours (todo-status-sop.md, rules 7 and 8).
+        if awaiting_acceptance || delivered {
             return Place::Running;
         }
         if t.merge_wait(now) {

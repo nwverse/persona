@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Stronger states that are already an owner wait and must not be overwritten by a card-bound ask_user wait.
@@ -34,7 +35,7 @@ func ClipReason(reason string) string { return textfmt.Clip(textfmt.OneLine(reas
 // wait. Dismissals, cancels and empty/failed resolutions do not clear it (the card may be re-asked or expire into a
 // to-do), and a different card never clears this wait.
 func MatchesAnswer(boundInteractionID string, ix proto.Interaction, r proto.Resolution) bool {
-	if boundInteractionID == "" || ix.ToolName != "ask_user" || ix.ID == "" || boundInteractionID != ix.ID {
+	if boundInteractionID == "" || !toolcaps.ForQuestion(ix.ToolName).Ask() || ix.ID == "" || boundInteractionID != ix.ID {
 		return false
 	}
 	return !r.Dismiss && !r.Cancel && len(r.Answers) > 0

@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "currency",
   "name": "汇率和单位换算",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "icon": "assets/icon.png",
   "description": "换算常用货币与日常单位。汇率使用注明日期的欧洲央行参考数据；长度、质量、温度、体积、面积、速度、时长和数据单位在 hub 本地换算。",
   "publisher": "nwverse",
@@ -20,7 +20,7 @@
     "source": {
       "entry": "src/index.ts",
       "bundle": "build/currency.mjs",
-      "sha256": "e79c9b26c0faaf3c82fdd9903c50601c6a88cced33381675df8e3bd4309b0df3"
+      "sha256": "d5ce74e2231efcdb422c7e6a8f6416e3918bce70d878a34045169e830ad368a1"
     }
   },
   "contributes": {

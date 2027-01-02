@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -54,11 +53,11 @@ func mcpOutwardTestManifest(platform string) string {
 type outwardAuditStore struct {
 	*extensionStore
 	mu       sync.Mutex
-	rows     []db.SentAsUser
+	rows     []connectorwire.SentAsUser
 	outcomes map[int64]string
 }
 
-func (s *outwardAuditStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (s *outwardAuditStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rows = append(s.rows, row)
@@ -109,14 +108,14 @@ func TestOutwardWriteTakesOwnerAnswerWithEditableTextAndAudit(t *testing.T) {
 	}
 	res, handled := h.CallTool(t.Context(), "server", "sess-outward", "mcptest_send", json.RawMessage(`{"to":"design","text":"Plan B."}`), true)
 	requireOutward(t, handled && !res.IsError, "outward write = handled:%v %+v", handled, res)
-	requireOutward(t, got.OutwardWrite && got.EditableText == "Plan B." && got.DecisionClass == proto.DecisionOutward && got.MessagePreview != nil && got.MessagePreview.Body == "Plan B." && got.MessagePreview.BodySHA256 == proto.DraftSHA256("Plan B.") && got.MessagePreview.OriginalRunes == len("Plan B.") && got.RequiresReview, "outward card = %+v review:%v", got, got.RequiresReview)
+	requireOutward(t, got.OutwardWrite && got.OutboundReviewState == proto.OutboundReviewStateMessage && got.EditableText == "Plan B." && got.DecisionClass == proto.DecisionOutward && got.MessagePreview != nil && got.MessagePreview.Body == "Plan B." && got.MessagePreview.BodySHA256 == proto.DraftSHA256("Plan B.") && got.MessagePreview.OriginalRunes == len("Plan B.") && got.RequiresReview, "outward card = %+v review:%v", got, got.RequiresReview)
 	requireOutward(t, gotOp.OwnerOnly && gotOp.OutwardUserConfirmable && gotOp.InitialWait == mcpOutwardInitialWait, "outward operation OwnerOnly=%v Confirmable=%v InitialWait=%v", gotOp.OwnerOnly, gotOp.OutwardUserConfirmable, gotOp.InitialWait)
 	ttl := got.ExpiresAt.Sub(got.CreatedAt)
 	requireOutward(t, ttl == mcpWriteCardTTL, "outward card TTL = %v, want %v", ttl, mcpWriteCardTTL)
 	text := mcpToolResultText(res)
 	requireOutward(t, strings.Contains(text, `"text":"Plan B, ETA Friday."`) && strings.Contains(text, `"to":"design"`), "do sent %q, want the owner's edited text with the other arguments kept", text)
 	audit.mu.Lock()
-	rows, outcomes := append([]db.SentAsUser(nil), audit.rows...), audit.outcomes
+	rows, outcomes := append([]connectorwire.SentAsUser(nil), audit.rows...), audit.outcomes
 	audit.mu.Unlock()
 	requireOutward(t, len(rows) == 1 && rows[0].Connector == "mcptest" && rows[0].Action == "mcptest_send" && rows[0].Text == "Plan B, ETA Friday.", "sent-as-user rows = %+v, want one row with the edited text", rows)
 	requireOutward(t, rows[0].Authored == proto.SentAuthoredModelEdited && outcomes[1] == "sent", "audit row authored=%q outcome=%q, want model_edited and sent", rows[0].Authored, outcomes[1])
@@ -132,7 +131,7 @@ func TestOutwardWriteTakesOwnerAnswerWithEditableTextAndAudit(t *testing.T) {
 
 	got, gotOp = proto.Interaction{}, approval.Operation{}
 	res, _ = h.CallTool(t.Context(), "server", "sess-outward", "mcptest_send", json.RawMessage(`{"to":"design"}`), true)
-	requireOutward(t, !res.IsError && got.MessagePreview == nil && got.EditableText == "" && got.RequiresReview && gotOp.OwnerOnly && strings.Contains(mcpToolResultText(res), `"to":"design"`), "empty-text card/result = %+v op:%+v result:%s", got, gotOp, mcpToolResultText(res))
+	requireOutward(t, !res.IsError && got.OutboundReviewState == proto.OutboundReviewStateMessage && got.MessagePreview == nil && got.EditableText == "" && got.RequiresReview && gotOp.OwnerOnly && strings.Contains(mcpToolResultText(res), `"to":"design"`), "empty-text card/result = %+v op:%+v result:%s", got, gotOp, mcpToolResultText(res))
 	got = proto.Interaction{}
 	manyArgs := json.RawMessage(`{"to":"design","text":[` + strings.Repeat(`"x",`, 256) + `"x"]}`)
 	res, _ = h.CallTool(t.Context(), "server", "sess-outward", "mcptest_send", manyArgs, true)

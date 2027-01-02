@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,7 +49,7 @@ func TestHerdrTUISetModePressesShiftTabUntilTheFooterShowsIt(t *testing.T) {
 	// No footer (a dialog in front): refused after one read, nothing pressed.
 	f.reset()
 	f.setScreen("w1:p2", screenFixture(t, "claude-2.1.312-trust-162.txt"))
-	if err := setModes(t, n, sidB, "plan", ""); rpcCode(err) != screen.DialogOpen {
+	if err := setModes(t, n, sidB, "plan", ""); runtimeextras.RPCCode(err) != screen.DialogOpen {
 		t.Fatalf("err %v", err)
 	}
 	assertTrace(t, f.trace(), []string{readVisible("w1:p2")})
@@ -483,7 +484,7 @@ func TestTerminalEffortRechecksCLICatalogBeforeTyping(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.setStatus(proto.StatusIdle)
-	if err := n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA); rpcCode(err) != "bad_request" || len(f.typed()) != 0 {
+	if err := n.terminalEdits().ApplyQueuedModelLocked(t.Context(), sidA); runtimeextras.RPCCode(err) != "bad_request" || len(f.typed()) != 0 {
 		t.Fatalf("unexpected application: %v, typed=%v", err, f.typed())
 	}
 	if q := n.switching().QueuedModel(sidA); q == nil || q.Error == "" {

@@ -68,15 +68,26 @@ def count(ref):
     return {"core_lines": core, "core_test_lines": core_test, "modules": dict(sorted(modules.items()))}
 
 
+def _size_archive_paths(ref):
+    paths = ["server", "sdk/go"]
+    if subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-tree", "-d", "--name-only", ref, "--", "extensions/imessage"],
+        text=True,
+    ).strip():
+        paths.append("extensions/imessage")
+    return paths
+
+
 def sizes(ref):
     """Stripped binary sizes at ref, default and core-only."""
     _validate_ref(ref)
     out = {}
+    archive_paths = _size_archive_paths(ref)
     with tempfile.TemporaryDirectory(prefix="persona-core-size.") as tmp:
         src = Path(tmp) / "src"
         src.mkdir()
         with subprocess.Popen(
-            ["git", "-C", str(ROOT), "archive", "--format=tar", ref, "--", "server", "sdk/go"],
+            ["git", "-C", str(ROOT), "archive", "--format=tar", ref, "--", *archive_paths],
             stdout=subprocess.PIPE,
         ) as archive:
             try:

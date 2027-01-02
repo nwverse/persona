@@ -53,11 +53,6 @@ import org.gradle.api.provider.Property
  *    `AndroidLintAnalysisTask.doLast` keeps partial-result outputs byte-deterministic across runners.
  */
 fun Project.configureDeterministicLintPartialResults() {
-    tasks.withType(AndroidLintAnalysisTask::class.java).configureEach {
-        val partialDir: DirectoryProperty = partialResultsDirectory
-        val lintClasspath: FileCollection = lintTool.classpath
-        doLast(CanonicalizeThreadConstraintAction(partialDir, lintClasspath))
-    }
     // AGP registers AndroidLintAnalysisTask and AndroidLintTask in its own afterEvaluate via TaskFactoryUtils.registerTask,
     // whose CreationAction runs AFTER any configureEach registered earlier at plugin-apply time. Registering the
     // decoupler in afterEvaluate ensures our configureEach executes AFTER AGP's CreationAction has populated
@@ -65,11 +60,23 @@ fun Project.configureDeterministicLintPartialResults() {
     afterEvaluate {
         tasks.withType(AndroidLintAnalysisTask::class.java).configureEach {
             UpstreamLintPartialResultsDecoupler.decouple(this)
+            // Only attach CanonicalizeThreadConstraintAction when checkDependencies == true (#52266):
+            // when checkDependencies is false (the default across all modules), UpstreamLintPartialResultsDecoupler
+            // already disconnects upstream partial results from both AndroidLintAnalysisTask and AndroidLintTask, so no
+            // cacheable downstream task reads ThreadConstraint binaries. Skipping doLast avoids hashing
+            // build-logic:convention into every AndroidLintAnalysisTask's remote Build Cache key whenever an unrelated
+            // convention helper changes.
+            if (projectInputs.lintOptions.checkDependencies.orNull == true) {
+                val partialDir: DirectoryProperty = partialResultsDirectory
+                val lintClasspath: FileCollection = lintTool.classpath
+                doLast(CanonicalizeThreadConstraintAction(partialDir, lintClasspath))
+            }
         }
         tasks.withType(AndroidLintTask::class.java).configureEach {
             UpstreamLintPartialResultsDecoupler.decoupleReport(this)
         }
     }
+    configureParallelLintAnalysis()
 }
 
 internal object UpstreamLintPartialResultsDecoupler {

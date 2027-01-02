@@ -224,6 +224,9 @@ type (
 		Summary     string                        `json:"summary"`
 		Preview     *proto.ApprovalMessagePreview `json:"preview,omitempty"`
 		AutoConfirm *connector.AutoConfirmGrant   `json:"auto_confirm,omitempty"`
+		// OutboundReviewState is the optional additive outbound review state declaration; older
+		// programs omit it and the hub fails closed.
+		OutboundReviewState proto.OutboundReviewState `json:"outbound_review_state,omitempty"`
 	}
 	ThreadParams struct {
 		Thread string `json:"thread"`

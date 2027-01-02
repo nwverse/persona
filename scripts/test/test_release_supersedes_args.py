@@ -81,6 +81,24 @@ class SupersedesArgsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"0.25.0={PIN_A}", proc.stdout)
 
+    def test_identical_plan_and_env_pins_are_deduplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = Path(tmp) / "plan.json"
+            plan.write_text(json.dumps({
+                "version": "0.31.0",
+                "supersedes": [f"0.30.0={PIN_A}"],
+            }), encoding="utf-8")
+            proc = self.run_load(version="0.31.0", env={
+                "PERSONA_RELEASE_PLAN": str(plan),
+                "PERSONA_RELEASE_SUPERSEDES": f"v0.30.0={PIN_A.upper()}, 0.29.0={PIN_B}",
+            })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertIn("ARGS:4", lines)
+        self.assertEqual(lines.count("--supersedes"), 2)
+        self.assertIn(f"0.30.0={PIN_A}", lines)
+        self.assertIn(f"0.29.0={PIN_B}", lines)
+
     def test_invalid_entry_fails_closed(self):
         proc = self.run_load(env={"PERSONA_RELEASE_SUPERSEDES": "not-a-pair"})
         self.assertNotEqual(proc.returncode, 0)

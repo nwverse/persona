@@ -52,7 +52,7 @@ var (
 type todoVisualEvidence struct {
 	Screenshots []todoVisualScreenshot       `json:"screenshots,omitempty"`
 	Metrics     []acceptance.VisualMetricRow `json:"metrics,omitempty"`
-	Links       []visualLink                 `json:"links,omitempty"`
+	Links       []todobook.VisualLink        `json:"links,omitempty"`
 }
 
 // todoVisualScreenshot is one sanitized screenshot entry exposed to Web/App clients.
@@ -70,7 +70,7 @@ type todoVisualScreenshot struct {
 }
 
 // taskReviewVisualRejectionNotice names deterministic rejects; the stored ask wins, and an unprepared clone is classified read-only.
-func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t Todo, fallback *acceptance.VisualEvidence) string {
+func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t todobook.Todo, fallback *acceptance.VisualEvidence) string {
 	ve := fallback
 	var askedAt time.Time
 	if a, ok := s.accept.Ask(t.ID); ok && a.VisualEvidence != nil {
@@ -95,7 +95,7 @@ func (s *Service) taskReviewVisualRejectionNotice(ctx context.Context, t Todo, f
 }
 
 // classifyUnresolvedVisualEvidence runs the component classifier behind the privacy gate.
-func (s *Service) classifyUnresolvedVisualEvidence(ctx context.Context, t Todo, ve *acceptance.VisualEvidence, askedAt time.Time) bool {
+func (s *Service) classifyUnresolvedVisualEvidence(ctx context.Context, t todobook.Todo, ve *acceptance.VisualEvidence, askedAt time.Time) bool {
 	if ve == nil || len(ve.Screenshots) == 0 || s.askPolicyBlocked(ctx, t, &acceptance.Ask{VisualEvidence: ve}) {
 		return false
 	}
@@ -263,14 +263,14 @@ type preparedVisualShot struct {
 
 // preflightTaskVisualEvidence refuses deterministic bad sources before commit. Privacy blocks
 // all probes; transient failures stay fail-open.
-func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t Todo, decision reviewDecision) (map[int]preparedVisualShot, string, error) {
+func (s *Service) preflightTaskVisualEvidence(ctx context.Context, t todobook.Todo, decision reviewDecision) (map[int]preparedVisualShot, string, error) {
 	ve := decision.VisualEvidence
 	if ve == nil || len(ve.Screenshots) == 0 {
 		return nil, "", nil
 	}
 	privacyAsk := &acceptance.Ask{VisualEvidence: ve, Headline: decision.Headline, Reason: decision.Reason,
 		EvidenceDetail: decision.EvidenceDetail, CostOfWaiting: decision.CostOfWaiting, Options: decision.Options}
-	if ag := lastAgent(t); ag.SessionID != "" {
+	if ag := todobook.LastAgent(t); ag.SessionID != "" {
 		privacyAsk.MachineID, privacyAsk.SessionID = ag.MachineID, ag.SessionID
 	}
 	if s.askPolicyBlocked(ctx, t, privacyAsk) {
@@ -315,11 +315,11 @@ func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self strin
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil // routing aid only; a store outage must not block unrelated questions
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok || !s.canReviewLedger(ctx, self, t, t.Supervision) {
 		return nil
 	}
-	hasEvidence := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Reviews, func(r TaskReview) bool {
+	hasEvidence := t.Supervision != nil && slices.ContainsFunc(t.Supervision.Reviews, func(r todobook.TaskReview) bool {
 		return r.VisualEvidence != nil && len(r.VisualEvidence.Screenshots) > 0
 	})
 	if skeleton := visualevidence.AskUserRedirect(raw, hasEvidence); skeleton != "" {
@@ -337,11 +337,11 @@ func (s *Service) maybeRedirectTaskAcceptanceAsk(ctx context.Context, self strin
 // private "Just me" turns across the ask and all bound agents/conversations, and content-level
 // exitPolicy matches (including the story and text inside a.VisualEvidence). The structural checks come
 // first and run live on every redraw: only infotag's successful content tags are ever reused.
-func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) askPolicyBlocked(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	hintMachine := ""
 	if a != nil && strings.TrimSpace(a.MachineID) != "" {
 		hintMachine = strings.TrimSpace(a.MachineID)
-	} else if ag := lastAgent(t); ag.MachineID != "" {
+	} else if ag := todobook.LastAgent(t); ag.MachineID != "" {
 		hintMachine = ag.MachineID
 	}
 	if s.todoPolicyBlocked(ctx, hintMachine, t) {
@@ -462,7 +462,7 @@ func (s *Service) askPolicyBlocked(ctx context.Context, t Todo, a *acceptance.As
 // before upload. They are manager-private references (TodoImage); the Web/API view never receives the
 // id as a path and the card only ever shows the uploaded img_key or a text fallback. Existing
 // task_review screenshots come first, and the same four-image cap applies.
-func (s *Service) prepareDecisionTodoImages(t Todo, a *acceptance.Ask) {
+func (s *Service) prepareDecisionTodoImages(t todobook.Todo, a *acceptance.Ask) {
 	if a == nil || !a.IsDecision() || len(t.Images) == 0 {
 		return
 	}
@@ -498,7 +498,7 @@ func (s *Service) prepareDecisionTodoImages(t Todo, a *acceptance.Ask) {
 // privacy gate BEFORE any local file read, node file.chunk RPC, or Feishu upload, operates on a deep
 // clone to avoid sharing mutable pointers across goroutines, and degrades strictly fail-open per
 // screenshot so upload or file errors NEVER block or fail sending the decision card.
-func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) prepareVisualEvidence(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	if a == nil || a.VisualEvidence == nil || len(a.VisualEvidence.Screenshots) == 0 {
 		return false
 	}
@@ -585,9 +585,9 @@ func (s *Service) prepareVisualEvidence(ctx context.Context, t Todo, a *acceptan
 
 // readTodoImageScreenshot reads one image attached to the same to-do. The id must be in the
 // to-do's current image metadata, so a decision cannot use this path to read another image.
-func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID string) (string, []byte, error) {
+func (s *Service) readTodoImageScreenshot(ctx context.Context, t todobook.Todo, imageID string) (string, []byte, error) {
 	imageID = strings.TrimSpace(imageID)
-	if imageID == "" || !slices.ContainsFunc(t.Images, func(im TodoImage) bool { return im.ID == imageID }) {
+	if imageID == "" || !slices.ContainsFunc(t.Images, func(im todobook.TodoImage) bool { return im.ID == imageID }) {
 		return "", nil, errors.New("image is not attached to this to-do")
 	}
 	var (
@@ -598,7 +598,7 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 		img, err = st.TodoImageContent(ctx, t.ID, imageID)
 	} else {
 		// The storeless book keeps the bytes privately; copyTodoLocked deliberately does not carry them.
-		name, mime, data, found := s.todos.imageData(t.ID, imageID)
+		name, mime, data, found := s.book().ImageData(t.ID, imageID)
 		if found {
 			img.Name, img.Mime, img.Data = name, mime, data
 		}
@@ -622,13 +622,7 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 	return name, img.Data, nil
 }
 
-func (b *todoBook) imageData(todoID, imageID string) (string, string, []byte, bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.ImageData(b.todos, todoID, imageID)
-}
-
-func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss acceptance.VisualScreenshot) (name string, data []byte, errCode string, err error) {
+func (s *Service) readVisualScreenshotBytes(ctx context.Context, t todobook.Todo, ss acceptance.VisualScreenshot) (name string, data []byte, errCode string, err error) {
 	if ss.EvidenceID != "" {
 		st, ok := s.store().(interface {
 			PendingDecisionImageContent(context.Context, string, string) (db.DecisionImage, error)
@@ -718,15 +712,15 @@ func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss acce
 // visualEvidenceRemoteTarget resolves the remote task-bound machine and its valid non-root agent
 // workspace directories permitted to serve a screenshot via node file.chunk RPC. It NEVER grants
 // implicit access to hubMachine unless a task agent is explicitly bound there with a non-root Cwd.
-func (s *Service) visualEvidenceRemoteTarget(t Todo, requested string) (machine string, cwds []string, ok bool) {
+func (s *Service) visualEvidenceRemoteTarget(t todobook.Todo, requested string) (machine string, cwds []string, ok bool) {
 	return visualevidence.ResolveRemoteTarget(requested, len(t.Agents), func(i int) (string, string) {
 		return t.Agents[i].MachineID, t.Agents[i].Cwd
 	}, s.sameMachine)
 }
 
 // visualHandoffHint builds the advisory missing-images suffix from the Agent's latest turn.
-func (s *Service) visualHandoffHint(ctx context.Context, t Todo, ve *acceptance.VisualEvidence, check bool) string {
-	ag := lastAgent(t)
+func (s *Service) visualHandoffHint(ctx context.Context, t todobook.Todo, ve *acceptance.VisualEvidence, check bool) string {
+	ag := todobook.LastAgent(t)
 	if ag.SessionID == "" {
 		return ""
 	}

@@ -23,6 +23,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -67,8 +69,8 @@ func decodeBusyRefusal(t *testing.T, err error) (*rpc.Error, busyRefusalPayload)
 	if err := json.Unmarshal(re.Data, &payload); err != nil {
 		t.Fatalf("unmarshal refusal data %s: %v", re.Data, err)
 	}
-	if payload.Delivered != deliveredNone {
-		t.Fatalf("delivered = %q, want %q", payload.Delivered, deliveredNone)
+	if payload.Delivered != sessionexec.DeliveredNone {
+		t.Fatalf("delivered = %q, want %q", payload.Delivered, sessionexec.DeliveredNone)
 	}
 	return re, payload
 }
@@ -294,7 +296,7 @@ func TestSupervisionPolicyOrRoleChangeDeliversAndRecyclesWhileSupervisionDeliver
 
 	feedAssistant(f.n, p1, tasksLine("watch deployment"))
 	// Compaction lets the new policy reach the role check despite the frozen opening.
-	f.n.contextCompacted(id)
+	f.n.processes.ContextCompacted(f.n.recoveryRecords(), newUUID, id)
 
 	// The new role's own delivery (main -> side) still waits for it.
 	execSide := cliExec().withSupervision(&sidePolicy).withSupervisionRole(&roleSide)
@@ -351,7 +353,7 @@ func TestAgyBackgroundRefusalAndStop(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "row "+status, func() bool {
-			row, _, ok := n.runtimes.rowOf(convRow)
+			row, _, ok := n.runtimes.RowOf(convRow)
 			return ok && row.Status == status && len(row.Background) == 1
 		})
 	}
@@ -619,8 +621,8 @@ func TestAdoptedTasksPersistAfterStateReload(t *testing.T) {
 				p = testProc(agentexec.ProcessStart{ID: agentexec.SessionID(p.ID()), Agent: "claude"})
 				old.processes.Register(p.ID(), "", p)
 			}
-			old.handOverAssistants()
-			adopted := next.takeOverAssistants()
+			old.seat().HandOverConnection(old.execution())
+			adopted := next.seat().TakeOver()
 			if len(adopted) != 1 || adopted[0] != p {
 				t.Fatalf("adopted %v, want original process", adopted)
 			}
@@ -694,7 +696,7 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 				t.Fatal("retire did not join Phase 1 inventory")
 			}
 			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(test.data))})
-			if err := <-result; test.retired && err != nil || !test.retired && rpcCode(err) != "busy" {
+			if err := <-result; test.retired && err != nil || !test.retired && runtimeextras.RPCCode(err) != "busy" {
 				t.Fatalf("retire with %s inventory: %v", test.name, err)
 			}
 			st, ok := recordtest.Get(n.state, p.ID())
@@ -711,7 +713,7 @@ func TestCodexSegmentRetireWaitsForPhaseOneInventory(t *testing.T) {
 	t.Run("new turn arrived before busy was set", func(t *testing.T) {
 		n := codexTestNode(t)
 		p, _, _, hub := installCodexTaskFixtureOn(t, n, agentexec.CodexLink{Thread: testThread, Turn: "new-turn"}, func(v *procNow) { v.Busy, v.Tasks, v.TasksObserved = false, nil, true })
-		if _, err := n.segmentOps().Retire(t.Context(), n.state, p.ID(), 4, 0); rpcCode(err) != "busy" {
+		if _, err := n.segmentOps().Retire(t.Context(), n.state, p.ID(), 4, 0); runtimeextras.RPCCode(err) != "busy" {
 			t.Fatalf("retire allowed the new turn: %v", err)
 		}
 		st, exists := recordtest.Get(n.state, p.ID())
@@ -745,7 +747,7 @@ func TestCodexRecoveryRechecksInventoryAtDetach(t *testing.T) {
 			defer cancel()
 			result := make(chan error, 1)
 			go func() {
-				_, err := n.admitAssistant(withAssistantRecovery(ctx, recovery, true), assistantMessage{id: p.ID(), cwd: p.StartedWith().Cwd, launcher: "codex", text: "retry"}, modelExecution{SupervisionInstructions: "recovery policy"})
+				_, err := n.admitAssistant(nodeassistant.WithRecovery(ctx, recovery, true), assistantMessage{id: p.ID(), cwd: p.StartedWith().Cwd, launcher: "codex", text: "retry"}, modelExecution{SupervisionInstructions: "recovery policy"})
 				result <- err
 			}()
 			list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
@@ -895,7 +897,7 @@ func TestCodexCloseAndDisconnectHaveDifferentTaskRecovery(t *testing.T) {
 					<-server.ended
 					exits(p)
 				}()
-				n.stopAtConnectionEnd([]string{p.ID()}, nil)
+				n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 			}
 			conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"late task"}]}`))})
 			awaitCodexTaskSync(t, done)
@@ -990,7 +992,7 @@ func TestRecoverAssistantTasksClearedOnceTold(t *testing.T) {
 		told[id]++
 		if id == rearmed { // the send started its process, which re-armed the watch before the send returned
 			p := testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Tasks: []string{"watch CI again"}}, modelExecution{})
-			n.publishSession(p)
+			n.seat().Publish(p)
 			n.commitAssistantTasks(p, nodeassistant.TasksTakenOver(n)) // its background_tasks_changed
 		}
 		return nil
@@ -1035,7 +1037,7 @@ func TestCodexOrdinaryRestartWaitsAndRechecksTaskInventory(t *testing.T) {
 		conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"still running"}]}`))})
 		select {
 		case err := <-result:
-			if rpcCode(err) != assistantwire.CodeConversationBusy {
+			if runtimeextras.RPCCode(err) != assistantwire.CodeConversationBusy {
 				t.Fatalf("send with a running terminal: %v, want conversation busy", err)
 			}
 		case <-ctx.Done():
@@ -1098,12 +1100,12 @@ func TestCodexStopLedgerSurvivesKeeperExitBeforeCleanReturns(t *testing.T) {
 			stopped := make(chan error, 1)
 			go func() { stopped <- interruptAssistantEntry(old, p.ID()) }()
 			clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
-			old.handOverAssistants()
+			old.seat().HandOverConnection(old.execution())
 			p.WaitedFor()
 			old.detachReaped(p)
 			defer exits(p)
 
-			if adopted := next.takeOverAssistants(); len(adopted) != 0 {
+			if adopted := next.seat().TakeOver(); len(adopted) != 0 {
 				t.Fatalf("adopted already reaped process: %v", adopted)
 			}
 			want := []string(nil)
@@ -1203,9 +1205,9 @@ func TestCheckTurnUsageGivesWayToWhatCameFirst(t *testing.T) {
 		"stop":                        func(n, _ *Node) error { return n.interruptAssistantTarget(id) },
 		"stop on the next connection": func(_, next *Node) error { return next.interruptAssistantTarget(id) },
 		"close": func(n, _ *Node) error {
-			target, binding, err := n.resolveAssistant(t.Context(), id, n.assistantInput(time.Time{}))
+			target, err := n.processes.Bind(id, n.assistantInput(time.Time{}))
 			if err == nil {
-				_, err = target.Close(t.Context(), binding, agentexec.CloseRequest{})
+				_, err = target.Close(t.Context(), target.Binding(), agentexec.CloseRequest{})
 			}
 			return err
 		},
@@ -1260,7 +1262,7 @@ func TestCheckTurnUsageWaitsForAMessageOnItsWay(t *testing.T) {
 	modelProbeCache.Lock()
 	go func() {
 		defer close(done)
-		nodeassistant.CheckTurnUsage(p, n.transcriptPath(p.ID()), n.recoveries().SendsAgain(id), &n.usageRetried, n.cacheWarmPool(), n.turnUsageActions(), n.logger.Printf)
+		n.processes.CheckTurnUsage(p, n.TranscriptPath(p.ID()), n.processes.Recoveries().SendsAgain(id), n.processes.WarmPool(), n.turnUsageActions(), n.logger.Printf)
 	}()
 	<-preparing
 	waitFor(t, "the refused turn's end", func() bool { return p.Stopped() || goroutineAt("select", "keyqueue.(*Queue).Take(") })
@@ -1283,9 +1285,9 @@ func TestStaleResultDoesNotReplaceUsageRetryToken(t *testing.T) {
 	_, _, proc := refusedTurn(t, n, id)
 	old := proc(alreadyEnded)
 	current := proc(alreadyEnded)
-	want := n.recoveries().SendsAgain(id)
+	want := n.processes.Recoveries().SendsAgain(id)
 	n.AssistantLine(old, []byte(`{"type":"result","is_error":true,"result":"Prompt is too long"}`))
-	if !n.recoveries().Due(want) {
+	if !n.processes.Recoveries().Due(want) {
 		t.Fatal("a replaced process's late result overwrote the current process's usage-retry token")
 	}
 	if n.processes.Session(id) != current {
@@ -1324,18 +1326,18 @@ func TestCodexInFlightTaskInventorySurvivesAdoption(t *testing.T) {
 	requests := captureCodexTaskRequests(p)
 	done := requestTaskSync(conn.Process())
 	list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
-	old.handOverAssistants()
+	old.seat().HandOverConnection(old.execution())
 
 	release := recordtest.HoldWrites(old.state)
 	defer release()
 	conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"handover terminal"}]}`))})
 	waitForTaskGoroutine(t, "sync.Mutex.Lock", "node.commitTaskRead(")
 
-	adopted := next.takeOverAssistants()
+	adopted := next.seat().TakeOver()
 	if len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("adopted %v, want the original process", adopted)
 	}
-	next.resumeAssistants(adopted)
+	next.seat().ResumeAdopted(next.state, adopted, true, adoptionOutput{next})
 	release()
 	refresh := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 	want := []string{"后台命令：handover terminal"}
@@ -1358,11 +1360,11 @@ func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- interruptAssistantEntry(old, p.ID()) }()
 			clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
-			old.handOverAssistants()
+			old.seat().HandOverConnection(old.execution())
 			var replacement *nodeassistant.Process
 			if timing != "kept" {
 				recordtest.Put(next.state, p.ID(), oldState)
-				if adopted := next.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+				if adopted := next.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 					t.Fatalf("adopted %v, want original process", adopted)
 				}
 				if timing == "replaced after adoption" {
@@ -1377,11 +1379,11 @@ func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 				t.Fatal(err)
 			}
 			if timing == "kept" {
-				if adopted := next.takeOverAssistants(); len(adopted) != 0 {
+				if adopted := next.seat().TakeOver(); len(adopted) != 0 {
 					t.Fatalf("failed Stop left the keeper able to adopt %v", adopted)
 				}
 				recordtest.Load(next.state, map[string]recordtest.Row{p.ID(): oldState})
-				next.state.ClearStoppedTasks(next.takeStoppedTasks)
+				next.state.ClearStoppedTasks(next.seat().StoppedTasks)
 			}
 			if !p.Stopped() || codexTaskProcess(next, p.ID()) != replacement {
 				t.Fatal("failed Stop did not stop and detach the exact process")
@@ -1410,11 +1412,11 @@ func cacheTestUpstream(t *testing.T, f *cliFixture) (*httptest.Server, *atomic.I
 }
 
 func cacheProxyOf(n *Node, p *nodeassistant.Process) nodeassistant.WarmProxy {
-	return n.cacheWarmPool().Proxy(p.ID())
+	return n.processes.WarmPool().Proxy(p.ID())
 }
 
 func lookAtCacheWarm(n *Node, now time.Time) {
-	for _, c := range n.cacheWarmPool().Checks() {
+	for _, c := range n.processes.WarmPool().Checks() {
 		n.checkCacheWarm(context.Background(), c, now)
 		c.Done()
 	}
@@ -1582,7 +1584,7 @@ func TestCacheWarmAfterAssistantSend(t *testing.T) {
 			}
 			cliWait(t, "provider request", func() bool { return calls.Load() == 1 })
 			f.idle(t, sent.ID)
-			t.Cleanup(f.n.cacheWarmPool().Close)
+			t.Cleanup(f.n.processes.WarmPool().Close)
 			return f.proc(sent.ID), renewals
 		}
 		return f.n.state, send, func(now time.Time) { lookAtCacheWarm(f.n, now) }
@@ -1640,7 +1642,7 @@ func TestAssistantCacheProxyMountsForHTTPSManagedLauncher(t *testing.T) {
 				if s.Env[nodeassistant.PromptCaching1hEnv] != "1" {
 					t.Fatalf("settings %s = %v, want 1", nodeassistant.PromptCaching1hEnv, s.Env[nodeassistant.PromptCaching1hEnv])
 				}
-				if f.n.cacheWarmPool().Proxy(id) == nil {
+				if f.n.processes.WarmPool().Proxy(id) == nil {
 					t.Fatal("proxy not registered for refreshes")
 				}
 			} else if strings.HasPrefix(base, "http://127.0.0.1:") {
@@ -1730,9 +1732,7 @@ func TestAssistantCacheWarmTripRecyclesClaude(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("the tripped CLI never exited")
 				}
-				f.n.mu.Lock()
-				failure := f.n.exitErrors[id].text
-				f.n.mu.Unlock()
+				failure := assistantExitErrorRow(f.n, id, proto.StatusIdle).TurnError
 				if failure != "502 upstream request failed" {
 					t.Fatalf("turn failure at recycle = %q", failure)
 				}
@@ -1821,7 +1821,7 @@ func TestAgyCacheWarmAssistantSendInjectsWorkerEnvironment(t *testing.T) {
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": "agy", "cwd": cwd, "text": "example request", "cache_keepalive": policy}); err != nil {
 		t.Fatal(err)
 	}
-	defer n.cacheWarmPool().Close()
+	defer n.processes.WarmPool().Close()
 	for _, method := range []string{"session.start", "session.send"} {
 		calls := host.got(method)
 		if len(calls) != 1 {
@@ -1835,7 +1835,7 @@ func TestAgyCacheWarmAssistantSendInjectsWorkerEnvironment(t *testing.T) {
 			t.Fatalf("%s missing worker proxy: %+v", method, params.Env)
 		}
 	}
-	if n.cacheWarmPool().Proxy("agy-cache-test") == nil {
+	if n.processes.WarmPool().Proxy("agy-cache-test") == nil {
 		t.Fatal("runtime session was not registered for idle ticks")
 	}
 }
@@ -1881,7 +1881,7 @@ func TestAssistantMCPRegistrationAtStart(t *testing.T) {
 
 				const id = "11111111-2222-3333-4444-555555555555"
 				cwd := filepath.Join(n.home, ".persona", "assistant")
-				if err := n.syncAssistantSkills(cwd); err != nil {
+				if err := n.preparations.Sync(cwd, n.dir, n.home, n.bin, n.logger); err != nil {
 					t.Fatal(err)
 				}
 				if engine == "guest" {
@@ -2118,7 +2118,7 @@ func TestCacheWarmSweepForgetsWhatItMayNotKeep(t *testing.T) {
 			recordtest.Put(f.n.state, id, tc.record)
 			launcher, current, _ := f.n.assistantModelDecision(t.Context(), id)
 			proxy := &warmFake{}
-			f.n.cacheWarmPool().Put(id, proxy, launcher, current.Execution, f.n.executionFingerprint(launcher, modelExecution{}))
+			f.n.processes.WarmPool().Put(id, proxy, launcher, current.Execution, f.n.executionFingerprint(launcher, modelExecution{}))
 			f.n.sweepCacheWarm(t.Context(), time.Now())
 			cliWait(t, "the look to end", func() bool { return proxy.forgets.Load() == 1 })
 		})
@@ -2139,9 +2139,8 @@ func TestCacheWarmRecyclingRetainsFailureBeforeReplacement(t *testing.T) {
 	if !n.recycleTrippedCacheWarm(p) || !p.Stopped() {
 		t.Fatal("idle CLI was not stopped")
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if got := n.exitErrors[p.ID()].text; got != p.LastState().TurnErr.Text {
+	row := assistantExitErrorRow(n, p.ID(), proto.StatusIdle)
+	if got := row.TurnError; got != p.LastState().TurnErr.Text {
 		t.Fatalf("failure available to the next send = %q, want %q", got, p.LastState().TurnErr.Text)
 	}
 }
@@ -2204,7 +2203,7 @@ func TestIdleConversationRestartsWhenItsLauncherRefusedToolSearch(t *testing.T) 
 	g.n.mu.Unlock()
 	t.Cleanup(spare.Stop)
 	g.n.noteToolSearchRefused("claude", nowOf(spare).Model.Model, spare.StartedWith().Endpoint)
-	if got := g.n.adoptSpareFor(cwd, "claude", "", cliExec()); got != nil {
+	if got := g.n.adoptSpareFor(cwd, "claude", "", new(string), cliExec()); got != nil {
 		t.Fatal("a spare started with tool search on was adopted after its endpoint refused it")
 	}
 }
@@ -2226,7 +2225,7 @@ func TestWarmReplacesASpareMadeStaleByAToolSearchRefusal(t *testing.T) {
 	stale := spare()
 	t.Cleanup(stale.Stop)
 	f.n.noteToolSearchRefused("claude", nowOf(stale).Model.Model, stale.StartedWith().Endpoint)
-	if got := f.n.adoptSpareFor(cwd, "claude", "", execution); got != nil {
+	if got := f.n.adoptSpareFor(cwd, "claude", "", &execution.ConfigDir, execution); got != nil {
 		t.Fatal("a spare started with tool search on was adopted after its endpoint refused it")
 	}
 	if err := f.n.assistantWarm(cwd, "claude", execution); err != nil {
@@ -2238,7 +2237,7 @@ func TestWarmReplacesASpareMadeStaleByAToolSearchRefusal(t *testing.T) {
 	}
 	t.Cleanup(fresh.Stop)
 	cliWait(t, "the stale spare to stop", func() bool { return !stale.Alive() })
-	if got := f.n.adoptSpareFor(cwd, "claude", "", execution); got != fresh {
+	if got := f.n.adoptSpareFor(cwd, "claude", "", &execution.ConfigDir, execution); got != fresh {
 		t.Fatal("the spare started with every tool loaded was not adopted")
 	}
 }

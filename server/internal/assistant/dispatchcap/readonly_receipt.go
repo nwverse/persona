@@ -28,20 +28,18 @@ func ReadonlyStillApplies(lang i18n.Lang, title string, readonly bool, capabilit
 	})}
 }
 
-// EchoReadonly is EchoTask for a read-only launch. It names what holds the Agent back, sandbox blocks writes and prompt
-// only asks, and the mode the Agent starts in. The stored mode is plan for every runtime, the value older nodes read
-// (#34501), so it cannot be shown as is: guarded is the mode of an Agent that is kept from writing (GuardedMode). A
-// receipt can be written before the start settles the mode for fit; kept says that the start keeps permission instead,
-// as a task dispatched again with continues does.
-func EchoReadonly(resolved assistantwire.ResolvedLaunchWire, fit TaskLauncher, permission string, kept bool, guarded string) string {
-	protection, mode := "sandbox", guarded
-	if resolved.PromptOnlyReadonly() {
-		protection, mode = "prompt", permission
-		if !kept {
-			mode = TaskDefault(fit, true, permission, "", nil)
-		}
+// EchoReadonly is EchoTask for a read-only launch. Read-only tasks rely on prompt instructions and run with their
+// settled permission mode. A receipt can be written before the start settles the mode for fit; kept says that the start
+// keeps permission instead, as a task dispatched again with continues does.
+func EchoReadonly(resolved assistantwire.ResolvedLaunchWire, fit TaskLauncher, permission string, kept bool, _ string) string {
+	mode := permission
+	if !kept {
+		mode = TaskDefault(fit, true, permission, "", nil)
 	}
-	return " [capability=readonly, readonly_mode=" + protection + ", permission_mode=" + cmp.Or(mode, proto.ModePlan) + "]"
+	if resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions {
+		mode = ReviewMode(fit, resolved.ReviewModeLimit)
+	}
+	return " [capability=readonly, permission_mode=" + cmp.Or(mode, proto.ModeDefault) + "]"
 }
 
 // GuardedMode is the mode in which a node runs an Agent that it keeps from writing. An engine such as Paseo only plans,

@@ -9,7 +9,9 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,7 +50,7 @@ func TestNodeAssistantWriteUrgentInputJumpsQueueWithoutLoss(t *testing.T) {
 	f.refuse = "unsupported"
 	f.mu.Unlock()
 	recordtest.Put(n.state, queueTestID, recordtest.Row{Launcher: "claude", Cwd: t.TempDir(), OriginKnown: true})
-	ctx := withA2APriority(t.Context(), a2aPriorityOpts{Priority: "urgent"})
+	ctx := termflow.WithPriority(t.Context(), termflow.NewPriority("urgent", false))
 	if _, err := n.admitAssistant(ctx, assistantMessage{id: queueTestID, text: "urgent-fail"}); err == nil || !strings.Contains(err.Error(), "unsupported") || p.Stopped() || !n.processes.Has(queueTestID) {
 		t.Fatalf("cancel_async_message is refused: %v, stopped %v", err, p.Stopped())
 	}
@@ -65,7 +67,7 @@ func TestNodeA2AUrgentInterruptReusesNativeAgyInterject(t *testing.T) {
 	const sid = "agy-a2a-urgent-1"
 	cwd := identity.AssistantDir(n.home)
 	recordtest.Put(n.state, sid, recordtest.Row{Cwd: cwd, Launcher: agyAgent, RuntimeAssistant: true, OriginKnown: true, AppMode: proto.ModeDefault})
-	n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
+	n.runtimes.SetSessions(conn, []proto.Session{{SessionID: sid, Cwd: cwd, Launcher: agyAgent, Status: proto.StatusWorking}})
 	host.mu.Lock()
 	host.answer = func(method string, _ json.RawMessage) (any, error) {
 		return map[string]bool{"ok": true}, nil
@@ -77,7 +79,7 @@ func TestNodeA2AUrgentInterruptReusesNativeAgyInterject(t *testing.T) {
 		"session_id":    sid,
 		"text":          "normal request",
 		"client_msg_id": "a2a-agy-normal-1",
-	}); rpcCode(err) != "a2a_session_busy" {
+	}); runtimeextras.RPCCode(err) != "a2a_session_busy" {
 		t.Fatalf("normal A2A send on busy agy err = %v, want a2a_session_busy", err)
 	}
 
@@ -138,7 +140,7 @@ func TestNodeA2AUrgentInterruptNonAgyReturnsRetryableTurnInterrupted(t *testing.
 		"a2a_priority":  "p0",
 		"a2a_interrupt": true,
 	})
-	if rpcCode(err) != "a2a_turn_interrupted" {
+	if runtimeextras.RPCCode(err) != "a2a_turn_interrupted" {
 		t.Fatalf("urgent interrupt on busy non-agy runtime err = %v, want a2a_turn_interrupted", err)
 	}
 	if got := host.got("session.interrupt"); len(got) != 1 {

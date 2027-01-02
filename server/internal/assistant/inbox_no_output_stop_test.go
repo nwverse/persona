@@ -4,9 +4,10 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/proto"

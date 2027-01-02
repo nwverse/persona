@@ -453,7 +453,7 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 	if err := h.loadBotSettings(ctx); err != nil {
 		return err
 	}
-	var fs *botFeatureUpdate
+	var fs json.RawMessage
 	if len(features) > 0 {
 		patch := make(map[string]bool, len(features)+1)
 		for id, on := range features {
@@ -474,7 +474,7 @@ func (h *Manager) configureFeishu(ctx context.Context, enabled *bool, features m
 		if err != nil {
 			return err
 		}
-		fs = &botFeatureUpdate{patch: raw}
+		fs = raw
 	}
 	return h.updateBot(ctx, enabled, nil, nil, nil, fs)
 }

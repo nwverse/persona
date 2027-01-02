@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"os"
 	"path/filepath"
 	"strings"
@@ -146,7 +147,7 @@ func TestCodexDesktopProjectsSharingDirectoryKeepTheirAssignments(t *testing.T) 
 	cache := map[string]string{}
 	n.decorateCodexSessionIn(&a, codexdaemon.NewSource(home, "a", path), home, cache, nil)
 	n.decorateCodexSessionIn(&b, codexdaemon.NewSource(home, "b", path), home, cache, nil)
-	if a.SpaceID != codexDesktopProjectID(home, "p1") || b.SpaceID != codexDesktopProjectID(home, "p2") ||
+	if a.SpaceID != desktopws.ProjectID(home, "p1") || b.SpaceID != desktopws.ProjectID(home, "p2") ||
 		a.RepoRoot != realPath(root) || b.RepoRoot != a.RepoRoot || a.SpaceName != "One" || b.SpaceName != "Two" {
 		t.Fatalf("duplicate projects: %+v %+v", a, b)
 	}
@@ -230,7 +231,7 @@ func TestCodexAppChatInNoProjectIsUnderCodexChats(t *testing.T) {
 			t.Fatalf("%s placed in %q %q, want under Codex chats", s.SessionID, s.SpaceID, s.SpaceName)
 		}
 	}
-	if s := place("assigned", assignedPath, filepath.Join(root, "x")); s.SpaceID != codexDesktopProjectID(home, "p1") {
+	if s := place("assigned", assignedPath, filepath.Join(root, "x")); s.SpaceID != desktopws.ProjectID(home, "p1") {
 		t.Fatalf("the chat in a project is placed in %q", s.SpaceID)
 	}
 }
@@ -280,7 +281,7 @@ func TestCodexAppProjectsGoByTheAppsNames(t *testing.T) {
 		}
 		s := proto.Session{SessionID: c.thread, Cwd: c.cwd, Capabilities: &proto.SessionCapabilities{}}
 		n.decorateCodexSessionIn(&s, codexdaemon.NewSource(home, c.thread, path), home, map[string]string{}, nil)
-		if s.SpaceID != codexDesktopProjectID(home, c.project) || s.SpaceName != c.want {
+		if s.SpaceID != desktopws.ProjectID(home, c.project) || s.SpaceName != c.want {
 			t.Errorf("%s placed in %q %q, want %q", c.thread, s.SpaceID, s.SpaceName, c.want)
 		}
 	}

@@ -11,9 +11,10 @@ import (
 )
 
 // SupervisionRoundVisibility is one input round's user-visibility disposition.
-// Silent is true only for a supervision round with a successful, paired silent
-// supervision_finish and no explicit user promotion. End is display metadata for
-// seen_at comparison; it never participates in the classification.
+// Silent is true for a completed silent supervision/reaction round or a safely
+// foldable background round with no owner-facing content, alerts, promotions, or
+// unrecovered errors. End is display metadata for seen_at comparison; it never
+// participates in the classification.
 type SupervisionRoundVisibility struct {
 	StartSeq int
 	End      time.Time
@@ -29,7 +30,8 @@ func SupervisionRoundVisibilities(items []proto.Item) []SupervisionRoundVisibili
 	rounds := supervisionRounds(items)
 	out := make([]SupervisionRoundVisibility, 0, len(rounds))
 	for _, round := range rounds {
-		v := SupervisionRoundVisibility{StartSeq: round[0].Seq, Silent: CompletedSilentRound(round), Closed: supervisionRoundClosed(round)}
+		silent := CompletedSilentRound(round) || completedFoldedBackgroundRound(round)
+		v := SupervisionRoundVisibility{StartSeq: round[0].Seq, Silent: silent, Closed: supervisionRoundClosed(round)}
 		for _, it := range round {
 			if it.TS.After(v.End) {
 				v.End = it.TS

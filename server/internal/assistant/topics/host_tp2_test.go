@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -144,22 +143,9 @@ func waitForConditionTP2(t *testing.T, timeout time.Duration, desc string, cond 
 	}
 }
 
-// ConversationLink names no assistant, as for a Service a test builds without Options.ID.
-func (h *tp2Host) ConversationLink(session, machine string) string {
-	return deeplink.ConversationOf(session, machine, "")
-}
-
-// IsGuest is the root's isGuest (guest.go), whose guest marks these fixtures never set: no session here is a guest's.
-func (h *tp2Host) IsGuest(context.Context, string, string) bool { return false }
-
 // IsBackgroundSession is the root's isBackgroundSession (supervise_round.go). These fixtures set no background
 // supervisor and fork none, so no conversation here is a background one.
 func (h *tp2Host) IsBackgroundSession(context.Context, string) bool { return false }
-
-// WithRequestDeviceMemo is the root's withRequestDeviceMemo (devices_list_cache.go), which gives ctx a memo of the
-// device list and the settings for the request. Only the root's own reads of the device list and the settings use
-// those, and this host makes neither, so ctx is the same here.
-func (h *tp2Host) WithRequestDeviceMemo(ctx context.Context) context.Context { return ctx }
 
 // RequestMachine is the root's conversationTopicRequestMachine (conversation_topics_todo_routes.go), its
 // directionMachine with the settings these tests have: the main conversation runs on the settings' MachineID (no
@@ -198,12 +184,6 @@ func (h *tp2Host) TodoViews(_ context.Context, rows []db.AssistantConversationTo
 		}
 	}
 	return map[string]assistantwire.ConversationTopicTodoProjection{}
-}
-
-// LogicalFullItem is the root's logicalFullItem (logical_calls.go): the logical history component's full item,
-// over the host's node.
-func (h *tp2Host) LogicalFullItem(ctx context.Context, c *db.LogicalConversation, method string, p durablehistory.Params) (json.RawMessage, error) {
-	return h.history.FullItem(ctx, c, method, p)
 }
 
 // logicalHistoryHostTP2 is logicalHistoryHostTP1 with the root's refusal: a history read whose source has no

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,10 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -204,7 +207,7 @@ func TestInboxSendersRouteLazyResolutionAndDefaultPolicy(t *testing.T) {
 	h.Service.inbox.look().Items()["cli:plain"] = &record.InboxItem{
 		ID: "cli:plain", Source: "larkcli", Kind: KindGroup, Last: "om_100", UpdatedAt: now,
 		Connector:  &InboxConnector{Thread: "larkcli:chat:oc_example_group", CanReply: true},
-		Suggestion: &record.InboxSuggestion{Version: 3, Kind: SuggestTodo, Text: "Follow up"},
+		Suggestion: &record.InboxSuggestion{Version: 3, Kind: record.SuggestTodo, Text: "Follow up"},
 	}
 	h.Service.inbox.Release()
 
@@ -321,7 +324,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: "Hi @Alice and @Bob", ToneCard: proto.ToneCardRef{ID: "tc_00000000000000f3", Version: 2},
-			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
+			Mentions: []connector.InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
 		},
 	}
 	h.Service.inbox.look().Items()["lark:s2"] = &record.InboxItem{
@@ -329,7 +332,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: "Plugin mention @Alice and @Bob",
-			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
+			Mentions: []connector.InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "700111", Name: "Bob"}},
 		},
 	}
 	h.Service.inbox.look().Items()["lark:unknown"] = &record.InboxItem{
@@ -395,7 +398,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		}
 		lastRow, lt := st.lastAudit()
 		if lastRow.Connector != "larkcli" || lastRow.Action != "message_send" || lastRow.MessageRef != "om_example_user_1" ||
-			lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
+			lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceSuggestion || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
 			lastRow.ToneCard != "tc_00000000000000f3" || lastRow.ToneCardVersion != 2 || st.audit[len(st.audit)-2].ToneCard != "" { // the suggestion's card (#28985); the bot's attempt none
 			t.Fatalf("suggestion SentAsUser row = %+v let_through=%v", lastRow, lt)
 		}
@@ -532,7 +535,7 @@ func TestInboxReplySelectedSenderDispatchAndLegacyCompat(t *testing.T) {
 			t.Fatalf("reply outbound req = %+v", sent)
 		}
 		lastRow, lt := st.lastAudit()
-		if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "owner" ||
+		if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "owner" ||
 			lastRow.ToneCard != "" || lastRow.ToneCardVersion != 0 {
 			t.Fatalf("reply SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 		}
@@ -618,7 +621,7 @@ func TestInboxHandoffCardSelectedSender(t *testing.T) {
 		t.Fatalf("handoff outbound req = %+v", sent)
 	}
 	lastRow, lt := st.lastAudit()
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
+	if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceHandoff || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
 		lastRow.Authored != "model_edited" || lastRow.ToneCard != "tc_00000000000000f4" || lastRow.ToneCardVersion != 5 { // the suggestion, edited (#28305), with its card (#28985)
 		t.Fatalf("handoff SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 	}
@@ -814,7 +817,7 @@ func TestInboxTaskDraftCardSelectedSender(t *testing.T) {
 		t.Fatalf("card reply did not send or mark card sent: sent=%d", len(larkCLI.sentList()))
 	}
 	lastRow, lt := st.lastAudit()
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
+	if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceTaskDraft || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" ||
 		lastRow.Authored != "model_edited" || lastRow.ToneCard != "tc_00000000000000f1" || lastRow.ToneCardVersion != 3 { // the card's draft, edited (#28305), with the twin's card (#28985)
 		t.Fatalf("task_draft SentAsUser let_through = %v, authored %q, card %q", lt, lastRow.Authored, lastRow.ToneCard)
 	}
@@ -877,7 +880,7 @@ func TestInboxLegacyReplyPolicyPassthroughWithSelectedSender(t *testing.T) {
 		t.Fatalf("policy mirror outbound req = %+v", sent)
 	}
 	lastRow, lt := st.lastAudit()
-	if lt["kind"] != "user_direct" || lt["surface"] != inboxSurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
+	if lt["kind"] != "user_direct" || lt["surface"] != senders.SurfaceReply || lt["selected_sender"] != "larkcli:user" || lt["outcome"] != "sent" || lastRow.Authored != "model" ||
 		lastRow.ToneCard != "tc_00000000000000f5" || lastRow.ToneCardVersion != 4 {
 		t.Fatalf("policy mirror SentAsUser let_through = %v, authored %q, card %q (the suggestion's, #28305, #28985)", lt, lastRow.Authored, lastRow.ToneCard)
 	}
@@ -965,7 +968,7 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 			Version:  1,
 			Kind:     record.SuggestReply,
 			Text:     "Hi @Alice",
-			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "ou_alice_2", Name: "Alice"}},
+			Mentions: []connector.InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "ou_alice_2", Name: "Alice"}},
 		},
 	}
 	h.Service.inbox.look().Items()["lark:cf_name"] = &record.InboxItem{
@@ -975,7 +978,7 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 			Version:  1,
 			Kind:     record.SuggestReply,
 			Text:     "Hi @Ali\u200bce",
-			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Ali\u200bce"}},
+			Mentions: []connector.InboxMention{{ID: "ou_alice_1", Name: "Ali\u200bce"}},
 		},
 	}
 	proseMsg := "Hi @Alice, see `@Bob`, [doc](https://example.com/@Bob), https://example.com/@Bob, user@Bob.example.com, @Bobhttps://example.com, @allhttps://example.com\n```\n@Bob\n```"
@@ -984,7 +987,7 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: proseMsg,
-			Mentions: []InboxMention{
+			Mentions: []connector.InboxMention{
 				{ID: "ou_alice_1", Name: "Alice"},
 				{ID: "ou_bob_1", Name: "Bob"},
 				{ID: "all", Name: "all"},
@@ -997,7 +1000,7 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: proseMsg,
-			Mentions: []InboxMention{
+			Mentions: []connector.InboxMention{
 				{ID: "ou_alice_1", Name: "Alice"},
 				{ID: "ou_bob_1", Name: "Bob"},
 				{ID: "all", Name: "all"},
@@ -1010,7 +1013,7 @@ func TestInboxOutboundMentionSmugglingProseOnlyAndConflicts(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: "@Alicehttps://example.com and @allhttps://example.com",
-			Mentions: []InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "all", Name: "all"}},
+			Mentions: []connector.InboxMention{{ID: "ou_alice_1", Name: "Alice"}, {ID: "all", Name: "all"}},
 		},
 	}
 	h.Service.inbox.Release()
@@ -1217,7 +1220,7 @@ func TestInboxSelectedSenderPrePrepareReceiptAuditSettlementAndCrossThreadGuard(
 
 	// 2) M2: pre-prepare SendState check on unified "inbox:" + sendID claim key.
 	cidDone := "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e91"
-	sendIDDone := replySendID("cli:m2", "Already sent", cidDone, nil)
+	sendIDDone := replyflow.ReplySendID("cli:m2", "Already sent", cidDone, nil)
 	st.auditMu.Lock()
 	if st.claims == nil {
 		st.claims = map[string]string{}
@@ -1240,7 +1243,7 @@ func TestInboxSelectedSenderPrePrepareReceiptAuditSettlementAndCrossThreadGuard(
 
 	// Pre-populated SendStateUnknown on "inbox:" + sendID -> 502 assistant_in_doubt even with disabled sender!
 	cidUnk := "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e92"
-	sendIDUnk := replySendID("cli:m2_unk", "In doubt", cidUnk, nil)
+	sendIDUnk := replyflow.ReplySendID("cli:m2_unk", "In doubt", cidUnk, nil)
 	st.auditMu.Lock()
 	st.claims["inbox:"+sendIDUnk] = db.SendStateUnknown
 	st.auditMu.Unlock()
@@ -1260,7 +1263,7 @@ func TestInboxSelectedSenderPrePrepareReceiptAuditSettlementAndCrossThreadGuard(
 	st.failOutcome = true
 	st.auditMu.Unlock()
 	cidM3 := "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e93"
-	sendIDM3 := replySendID("cli:m3_outcome", "Outcome fail", cidM3, nil)
+	sendIDM3 := replyflow.ReplySendID("cli:m3_outcome", "Outcome fail", cidM3, nil)
 	bodyM3, _ := json.Marshal(map[string]any{"text": "Outcome fail", "client_id": cidM3, "selected_sender": "larkcli:user"})
 	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m3_outcome/reply", string(bodyM3))
 	if code != http.StatusBadGateway || out["code"] != assistantwire.CodeAssistantInDoubt || out["delivered"] != "unknown" || out["retryable"] != false {
@@ -1282,7 +1285,7 @@ func TestInboxSelectedSenderPrePrepareReceiptAuditSettlementAndCrossThreadGuard(
 	st.failAudit = true
 	st.auditMu.Unlock()
 	cidAudit := "6f1c2b9e-4d3a-4c5b-8e7f-0a1b2c3d4e94"
-	sendIDAudit := replySendID("cli:m3_audit", "Audit fail", cidAudit, nil)
+	sendIDAudit := replyflow.ReplySendID("cli:m3_audit", "Audit fail", cidAudit, nil)
 	bodyAudit, _ := json.Marshal(map[string]any{"text": "Audit fail", "client_id": cidAudit, "selected_sender": "larkcli:user"})
 	code, out = inboxCall(t, mux, "POST", "/api/v1/inbox/cli:m3_audit/reply", string(bodyAudit))
 	if code != http.StatusServiceUnavailable || out["code"] != assistantwire.CodeInboxSendUnrecorded {
@@ -1310,7 +1313,7 @@ func TestInboxSendersHintAndNumericMentionParity(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen今天看下，抄送@Bob",
-			Mentions: []InboxMention{
+			Mentions: []connector.InboxMention{
 				{ID: "7000000000000000001", Name: "Alice Chen"},
 				{ID: "ou_synthetic_bob", Name: "Bob"},
 			},
@@ -1321,7 +1324,7 @@ func TestInboxSendersHintAndNumericMentionParity(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: "请@Alice Chen今天看下，抄送@Bob",
-			Mentions: []InboxMention{
+			Mentions: []connector.InboxMention{
 				{ID: "7000000000000000001", Name: "Alice Chen"},
 				{ID: "ou_synthetic_bob", Name: "Bob"},
 			},
@@ -1332,7 +1335,7 @@ func TestInboxSendersHintAndNumericMentionParity(t *testing.T) {
 		Lark: &InboxLark{AccountID: 2, FeedID: "700123456", ReplyTo: "700999"},
 		Suggestion: &record.InboxSuggestion{
 			Version: 1, Kind: record.SuggestReply, Text: "Hi @Alice, cc@Bob and https://u@Carol/p",
-			Mentions: []InboxMention{
+			Mentions: []connector.InboxMention{
 				{ID: "ou_synthetic_alice", Name: "Alice"},
 				{ID: "ou_synthetic_bob", Name: "Bob"},
 				{ID: "ou_synthetic_carol", Name: "Carol"},

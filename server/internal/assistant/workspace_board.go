@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
+	"github.com/nwverse/persona/server/internal/workspaceboard/boardstore"
 )
 
 // The workspace board (docs/web/workspace-board.md) is the manager's: its cards bind a computer's code directory, and
@@ -200,13 +201,11 @@ func (s *Service) mutateWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if state.Revision != op.Revision {
-		apierr.WriteCode(w, 409, "conflict", db.ErrWorkspaceBoardConflict)
+		apierr.WriteCode(w, 409, "conflict", boardstore.ErrWorkspaceBoardConflict)
 		return
 	}
-	creating := op.CreateDirectory || op.DesktopApp != ""
-	if creating {
-		// Validate the board change before a node can create anything. A later
-		// conflict retains the directory and project, and a retry reuses them.
+	// Validate the board change before a node can create anything; a later conflict retains the directory and project, and a retry reuses them.
+	if op.CreateDirectory || op.DesktopApp != "" {
 		if err := validateBoardProject(state, op); err != nil {
 			apierr.Write(w, 400, err)
 			return
@@ -240,7 +239,7 @@ func (s *Service) mutateWorkspaceBoard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := store.SaveWorkspaceBoard(r.Context(), op.Revision, next)
-	if errors.Is(err, db.ErrWorkspaceBoardConflict) {
+	if errors.Is(err, boardstore.ErrWorkspaceBoardConflict) {
 		apierr.WriteCode(w, 409, "conflict", err)
 		return
 	}

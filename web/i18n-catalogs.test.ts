@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { catalogColumns, catalogFallbacks, catalogFiles, catalogModule, i18nCatalogs, i18nTestCatalogs } from "./i18n-catalogs";
+import { catalogColumns, catalogFallbacks, catalogFiles, catalogModule, catalogPacked, i18nCatalogs, i18nTestCatalogs, PACK_SEP, PACK_TOKENS } from "./i18n-catalogs";
 import { flatten } from "./src/i18n/locales/flatten";
 import startupNamespaces from "./src/i18n/startup-namespaces.json";
 import earlyNamespaces from "./src/i18n/early-namespaces.json";
@@ -257,8 +257,8 @@ describe("catalogModule", () => {
   });
 });
 
-// The build sends the first two parts of the client catalog as columns (catalogColumns); the page must still get the flat catalog.
-describe("catalog columns", () => {
+// The build sends the first two parts of the client catalog packed (catalogPacked, falling back to catalogColumns); the page must still get the flat catalog.
+describe("catalog columns and packed form", () => {
   const PARTS = ["client-startup", "client-early"] as const;
   const localeMeta = (lang: string) => fileURLToPath(new URL(`./src/i18n/locales/${lang}/_meta.json`, import.meta.url));
   /** The module's two exports, evaluated as a bundle would. */
@@ -284,10 +284,52 @@ describe("catalog columns", () => {
       expect(entries).toHaveLength(Object.keys(flat).length);
       expect(Object.entries(flat).filter(([key, text], i) => entries[i][0] !== key || entries[i][1] !== text).slice(0, 5)).toEqual([]);
       expect(`export const fallbacks = ${JSON.stringify(module.fallbacks)};`).toBe(form.fallbacks);
-      // and it is the columns that gave them: no key we ship needs the flat form
-      expect(code.includes(JSON.stringify(JSON.stringify(catalogColumns(flat))))).toBe(true);
+      // and it is the packed form that gave them: no key we ship needs the flat form or plain columns
+      expect(catalogPacked(flat)).toEqual(expect.any(String));
+      expect(code).toMatch(/^export default \(\(raw\) =>/m);
       expect(code.length).toBeLessThan(flatModule(form).length);
     });
+  });
+
+  it("keeps the pack separator and token alphabet apart from every shipped locale value and key", () => {
+    expect(new Set(PACK_TOKENS).size).toBe(PACK_TOKENS.length);
+    expect(PACK_TOKENS.length).toBeGreaterThanOrEqual(40);
+    expect([...PACK_TOKENS].filter((ch) => /[a-z0-9_-]/.test(ch))).toEqual([]);
+    const roots = [
+      fileURLToPath(new URL("./src/i18n/locales", import.meta.url)),
+      ...readdirSync(fileURLToPath(new URL("./src/modules", import.meta.url)), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => fileURLToPath(new URL(`./src/modules/${entry.name}/locales`, import.meta.url)))
+        .filter((dir) => { try { return readdirSync(dir).length > 0; } catch { return false; } }),
+    ];
+    let values = 0;
+    for (const root of roots) {
+      for (const file of readdirSync(root, { recursive: true }) as string[]) {
+        if (!file.endsWith(".json")) continue;
+        const parsed = JSON.parse(readFileSync(join(root, file), "utf8")) as unknown;
+        const visit = (node: unknown) => {
+          if (typeof node === "string") {
+            values++;
+            expect(node.includes(PACK_SEP), `${file} carries PACK_SEP`).toBe(false);
+          } else if (Array.isArray(node)) {
+            node.forEach(visit);
+          } else if (node && typeof node === "object") {
+            for (const [key, child] of Object.entries(node)) {
+              expect(key.includes(PACK_SEP), `${file} key carries PACK_SEP`).toBe(false);
+              visit(child);
+            }
+          }
+        };
+        visit(parsed);
+      }
+    }
+    expect(values).toBeGreaterThan(50_000);
+  });
+
+  it("falls back when a text holds the pack separator", () => {
+    expect(catalogPacked({ "a.x": `1${PACK_SEP}2` })).toBeUndefined();
+    expect(catalogPacked({ "a.x y": "1" })).toBeUndefined();
+    expect(catalogPacked({ "a.b.c": "1" })).toBeUndefined();
   });
 
   it.each(["client", "client-rest", "admin", "modules", "module-voice"] as const)("leaves %s flat", (kind) => {
@@ -324,6 +366,13 @@ describe("catalog columns", () => {
       return { isFlat: code === flatModule(fileForm(metaPath, "client-early")), entries: Object.entries(evaluate(code).default) };
     }
 
+    it("handles an empty catalog without a phantom key", () => {
+      expect(catalogPacked({})).toBeUndefined();
+      const empty = earlyModule({});
+      expect(empty.entries).toEqual([]);
+      expect(empty.entries.some(([key]) => key === ".")).toBe(false);
+    });
+
     it.each<[string, Record<string, string>, [string, string][]]>([
       ["a space in a name", { a: '{"x y":"1","z":"2"}' }, [["a.x y", "1"], ["a.z", "2"]]],
       ["namespaces that object key order moves", { 10: '{"x":"1"}', 9: '{"x":"2"}' }, [["10.x", "1"], ["9.x", "2"]]],
@@ -335,7 +384,9 @@ describe("catalog columns", () => {
       ["__proto__ as a name", { a: '{"__proto__":"1","constructor":"2"}' }, [["a.__proto__", "1"], ["a.constructor", "2"]]],
       ["names with dots, digits and nothing in them", { a: '{"b.c":"1","2":"2","":"3"}' }, [["a.2", "2"], ["a.b.c", "1"], ["a.", "3"]]],
       ["quotes, line ends and spaces in a text", { a: '{"x":"\\"\\\\ \\n\\u2028","y":""}' }, [["a.x", "\"\\ \n\u2028"], ["a.y", ""]]],
-    ])("takes %s in columns", (_, files, entries) => {
+      ["template escapes in a text", { a: JSON.stringify({ x: "`${x}\\ \r\u2028\u2029" }) }, [["a.x", "`${x}\\ \r\u2028\u2029"]]],
+      ["the pack separator in a text", { a: JSON.stringify({ x: `1${PACK_SEP}2` }) }, [["a.x", `1${PACK_SEP}2`]]],
+    ])("takes %s in the packed or columnar form", (_, files, entries) => {
       expect(earlyModule(files)).toMatchObject({ isFlat: false, entries });
     });
   });

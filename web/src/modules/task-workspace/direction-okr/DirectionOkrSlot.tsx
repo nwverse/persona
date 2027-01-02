@@ -1,10 +1,12 @@
 // Registered UI placement host for `core/tasks.direction-okr` (`module/task-workspace/direction-okr`, #39544).
 // Renders the lightweight direction OKR and independent metrics by default while the opt-in task-workspace module
 // is enabled, and hides it immediately when the user overrides the placement to hidden in Settings › Interface Layout.
+// The same host shows the all-directions overview in the global summary and the single-direction section when a
+// direction is selected; the two are mutually exclusive and never mount as two slots.
 import type { TaskSummary } from "../../../features/tasks";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { TASKS_DIRECTION_OKR, projectTasksDirectionOkr } from "../../../views/tasks/tasks-direction-okr-placements";
-import { DirectionOkrSection } from "./DirectionOkrSection";
+import { DirectionOkrContent } from "./DirectionOkrContent";
 
 export interface DirectionOkrSlotProps {
   directionId: string;
@@ -16,6 +18,7 @@ export interface DirectionOkrSlotProps {
   compact?: boolean;
   taskById?: ReadonlyMap<string, TaskSummary>;
   onSelectTask?: (id: string, manager?: string) => void;
+  onSelectDirection?: (directionId: string) => void;
 }
 
 export function DirectionOkrSlot({
@@ -28,6 +31,7 @@ export function DirectionOkrSlot({
   compact = false,
   taskById,
   onSelectTask,
+  onSelectDirection,
 }: DirectionOkrSlotProps) {
   const placements = usePublicUIPlacements();
   const okrPlacement = projectTasksDirectionOkr(placements, compact ? "compact" : "regular");
@@ -35,7 +39,7 @@ export function DirectionOkrSlot({
   return (
     <>
       {okrPlacement.shown && (
-        <DirectionOkrSection
+        <DirectionOkrContent
           data-ui-placement={TASKS_DIRECTION_OKR}
           directionId={directionId}
           directionLabel={directionLabel}
@@ -45,6 +49,7 @@ export function DirectionOkrSlot({
           refreshTick={refreshTick}
           taskById={taskById}
           onSelectTask={onSelectTask}
+          onSelectDirection={onSelectDirection ?? (() => {})}
         />
       )}
     </>

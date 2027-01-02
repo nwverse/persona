@@ -1,6 +1,7 @@
 package schedule
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -73,6 +74,22 @@ func ExternalWatchApprovalSummary(l i18n.Lang, resume bool, source string, spec 
 	if len(spec.PreFilter.Kinds) > 0 {
 		parts = append(parts, i18n.T(l, prefix+"filter_kinds", i18n.Args{"value": strings.Join(spec.PreFilter.Kinds, ", ")}))
 	}
+	if len(spec.PreFilter.Tags) > 0 {
+		tagKeys := make([]string, 0, len(spec.PreFilter.Tags))
+		for k := range spec.PreFilter.Tags {
+			tagKeys = append(tagKeys, k)
+		}
+		slices.Sort(tagKeys)
+		tagParts := make([]string, 0, len(tagKeys))
+		for _, k := range tagKeys {
+			if len(spec.PreFilter.Tags[k]) > 0 {
+				tagParts = append(tagParts, k+"="+strings.Join(spec.PreFilter.Tags[k], "|"))
+			}
+		}
+		if len(tagParts) > 0 {
+			parts = append(parts, i18n.T(l, prefix+"filter_tags", i18n.Args{"value": strings.Join(tagParts, ", ")}))
+		}
+	}
 	if len(spec.PreFilter.Senders) > 0 {
 		parts = append(parts, i18n.T(l, prefix+"filter_senders", i18n.Args{"value": strings.Join(spec.PreFilter.Senders, ", ")}))
 	}
@@ -97,6 +114,9 @@ func ExternalWatchApprovalSummary(l i18n.Lang, resume bool, source string, spec 
 	}
 	if spec.DelaySeconds > 0 {
 		parts = append(parts, i18n.T(l, prefix+"delay_seconds", i18n.Args{"seconds": spec.DelaySeconds}))
+	}
+	if spec.DebounceSeconds > 0 {
+		parts = append(parts, i18n.T(l, prefix+"debounce_seconds", i18n.Args{"seconds": spec.DebounceSeconds}))
 	}
 	if spec.CooldownSeconds > 0 {
 		parts = append(parts, i18n.T(l, prefix+"cooldown_seconds", i18n.Args{"seconds": spec.CooldownSeconds}))

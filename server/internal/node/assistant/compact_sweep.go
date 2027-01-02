@@ -3,8 +3,8 @@ package assistant
 import "time"
 
 const (
-	w122CompactSweepExitedMessage    = "\u538b\u7f29\u65f6\u8fdb\u7a0b\u9000\u51fa\u4e86\uff0c\u6ca1\u6709\u538b\u5b8c"
-	w122CompactSweepRestartedMessage = "\u538b\u7f29\u8fdb\u884c\u4e2d\u8fdb\u7a0b\u88ab\u91cd\u542f\uff0c\u538b\u7f29\u6ca1\u6709\u5b8c\u6210"
+	compactSweepExitedMessage    = "\u538b\u7f29\u65f6\u8fdb\u7a0b\u9000\u51fa\u4e86\uff0c\u6ca1\u6709\u538b\u5b8c"
+	compactSweepRestartedMessage = "\u538b\u7f29\u8fdb\u884c\u4e2d\u8fdb\u7a0b\u88ab\u91cd\u542f\uff0c\u538b\u7f29\u6ca1\u6709\u5b8c\u6210"
 )
 
 // CompactionRecords is what the sessions' records say of a compaction.
@@ -39,14 +39,14 @@ func (o *Owner) SweepCompactions(d CompactionRecords, ids []string) {
 		p := o.Session(id)
 		switch {
 		case p == nil || !p.Alive():
-			d.EndCompaction(id, w122CompactSweepExitedMessage)
+			d.EndCompaction(id, compactSweepExitedMessage)
 		case p.CompactionInProgress():
 			// The process still runs the compaction.
 		case !recordStart.IsZero() && p.compactionIsOf(recordStart):
 			// Same generation as the record: the completion reader cleared the
 			// flags and is about to end the record.
 		default:
-			d.EndCompaction(id, w122CompactSweepRestartedMessage)
+			d.EndCompaction(id, compactSweepRestartedMessage)
 		}
 	}
 }

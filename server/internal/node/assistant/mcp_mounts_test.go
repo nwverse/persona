@@ -14,6 +14,22 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
+func TestMCPMountBookIsolatesMutableCommands(t *testing.T) {
+	var book MCPMountBook
+	cwd := t.TempDir()
+	mounts := assistantwire.AssistantMCPMounts{Servers: []assistantwire.MCPServerMount{{Name: "example", Args: []string{"one"}, Env: map[string]string{"MODE": "local"}}}}
+	book.Set(cwd, mounts)
+	mounts.Servers[0].Args[0] = "two"
+	mounts.Servers[0].Env["MODE"] = "changed"
+	previous := book.Get(cwd)
+	previous.Servers[0].Name = "other"
+	previous.Servers[0].Env["MODE"] = "remote"
+	got := book.Get(cwd).Servers[0]
+	if got.Name != "example" || got.Args[0] != "one" || got.Env["MODE"] != "local" {
+		t.Fatal("mutable mount escaped")
+	}
+}
+
 func TestMCPMountBookResolvesSymlinksAndClearsOnEmptyPrepare(t *testing.T) {
 	configured, real := linkedStateDir(t)
 	var book MCPMountBook

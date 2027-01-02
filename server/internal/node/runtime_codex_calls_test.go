@@ -46,7 +46,7 @@ func TestRuntimeListedCodexSessionAnswersStopRenameAndClose(t *testing.T) {
 		{"session_id": thread, "agent": "codex", "title": "Hosted CLI", "cwd": "/w/app", "status": "working"}}})
 	// The node's own Codex inventory lists the thread already: wait for the runtime's listing to take it, not for the
 	// thread to show up.
-	waitFor(t, "listed by the runtime", func() bool { h, _, _ := n.runtimes.belongs(thread); return h != nil })
+	waitFor(t, "listed by the runtime", func() bool { h, _, _ := n.runtimes.Belongs(thread); return h != nil })
 
 	for method, params := range map[string]map[string]any{
 		"session.interrupt": {"session_id": thread},

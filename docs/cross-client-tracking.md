@@ -104,6 +104,7 @@
 | [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [hub-update-idle-after-backup](#hub-update-idle-after-backup) | `P2` | `sync-fix` | `shipped` | `shipped` | `n/a` | `n/a` | `n/a` |
 
 ## Item profiles
 
@@ -831,7 +832,7 @@
 2. **Impact**: Mobile users see a flat Inbox without folder organization or move controls, losing folder curation performed on Web.
 3. **Rollout**: Additive Inbox folder endpoints and folder fields on Inbox items; clients unaware of folders continue showing the flat feed without breaking triage.
 4. **Client status**:
-   - **Server** (`shipped`): `inbox_folders.go` implements folder definitions, item folder assignment, filtering, and manual-classification precedence.
+   - **Server** (`shipped`): `inbox/organize/folders.go` implements folder definitions, item folder assignment, filtering, and manual-classification precedence.
    - **Web** (`shipped`): `inbox-folders.ts` and `inbox-folder-filter.ts` provide folder browsing, filtering, move actions, and folder settings management.
    - **iOS** (`shipped`): `PersonaWire` (`InboxFolders.swift`, `InboxFoldersWire.swift`), `InboxModels.swift`, `InboxFoldersModel.swift`, `InboxFoldersViews.swift`, `InboxProjection.swift`, and `InboxView.swift` ship `/api/v1/inbox/folders` and `/api/v1/inbox/{id}/folder` APIs, folder breadcrumb/child/Unfiled browsing, row folder badges, Move-to-Folder picker (path, manual Unfiled, Let AI decide), Folder Settings, and 404/405 old-hub degradation.
    - **Android** (`gap`): `InboxEntries.kt` lacks Inbox folder browsing, filtering, and move-to-folder controls.
@@ -839,7 +840,7 @@
 5. **Exit bar**: iOS, Android, and Harmony support listing Inbox folders, filtering by folder, moving items between folders, and reflecting manual-classification precedence.
 6. **Evidence**:
    - Issues: [#18027](https://github.com/nwverse/persona/issues/18027), [#23577](https://github.com/nwverse/persona/issues/23577)
-   - Paths: `server/internal/assistant/inbox_folders.go`, `web/src/lib/inbox-folders.ts`, `web/src/lib/inbox-folder-filter.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFolders.swift`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFoldersWire.swift`, `apple/Shared/InboxModels.swift`, `apple/Persona/Views/Inbox/InboxFoldersModel.swift`, `apple/Persona/Views/Inbox/InboxFoldersViews.swift`, `apple/Persona/Views/Inbox/InboxView.swift`, `apple/PersonaTests/InboxFoldersModelTests.swift`, `android/feature/inbox/src/main/kotlin/persona/feature/inbox/InboxEntries.kt`, `harmony/entry/src/main/ets/core/InboxFolders.ts`, `harmony/entry/src/main/ets/models/InboxWorkspace.ets`, `harmony/entry/src/main/ets/components/InboxWorkspacePage.ets`, `docs/assistant/inbox.md`
+   - Paths: `server/internal/assistant/inbox/organize/folders.go`, `web/src/lib/inbox-folders.ts`, `web/src/lib/inbox-folder-filter.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFolders.swift`, `apple/Packages/PersonaWire/Sources/PersonaWire/InboxFoldersWire.swift`, `apple/Shared/InboxModels.swift`, `apple/Persona/Views/Inbox/InboxFoldersModel.swift`, `apple/Persona/Views/Inbox/InboxFoldersViews.swift`, `apple/Persona/Views/Inbox/InboxView.swift`, `apple/PersonaTests/InboxFoldersModelTests.swift`, `android/feature/inbox/src/main/kotlin/persona/feature/inbox/InboxEntries.kt`, `harmony/entry/src/main/ets/core/InboxFolders.ts`, `harmony/entry/src/main/ets/models/InboxWorkspace.ets`, `harmony/entry/src/main/ets/components/InboxWorkspacePage.ets`, `docs/assistant/inbox.md`
 
 ### rust-core-continuity
 
@@ -900,7 +901,7 @@
 5. **Exit bar**: Each client validates `persona://compose` action URLs and prefills the owning assistant's editable composer draft without sending.
 6. **Evidence**:
    - Issues: [#16714](https://github.com/nwverse/persona/issues/16714)
-   - Paths: `server/internal/extmgr/compose_link.go`, `web/src/lib/extension-ui-app-stream.ts`, `web/src/lib/extension-prompts.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/PersonaTests/ExtensionComposeHandoffTests.swift`, `android/app/src/main/java/persona/android/ui/ExtensionCompose.kt`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `harmony/entry/src/main/ets/models/ExtensionUI.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `docs/extensions/extensions.md`
+   - Paths: `server/internal/extension/compose_link.go`, `web/src/lib/extension-ui-app-stream.ts`, `web/src/lib/extension-prompts.ts`, `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionComposeLink.swift`, `apple/Persona/App/ExtensionSystemPresentation.swift`, `apple/PersonaTests/ExtensionComposeHandoffTests.swift`, `android/app/src/main/java/persona/android/ui/ExtensionCompose.kt`, `harmony/entry/src/main/ets/core/ExtensionLinks.ts`, `harmony/entry/src/main/ets/models/ExtensionUI.ets`, `harmony/entry/src/main/ets/pages/Index.ets`, `docs/extensions/extensions.md`
 
 ### new-agent-pin-default-model
 
@@ -1860,3 +1861,22 @@
 6. **Evidence**:
    - Issues: [#51147](https://github.com/nwverse/persona/issues/51147), [#51165](https://github.com/nwverse/persona/issues/51165), [#51272](https://github.com/nwverse/persona/issues/51272)
    - Paths: `server/internal/proto/machine_work_dir.go`, `server/internal/devices/work_dir.go`, `server/internal/node/machineops/work_dir_setting.go`, `web/src/views/machines/WorkDirSetting.tsx`, `web/src/views/machines/useWorkDir.ts`, `web/src/views/machines/MachineDetail.tsx`
+
+### hub-update-idle-after-backup
+
+**Title:** Keep the completed backup visible when a hub update waits again · **Priority:** `P2` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Keep Waiting for idle active and Backup complete on a live update or a fresh read when the hub reports `waiting_after_backup`.
+2. **Impact**: People following an update can tell whether the current update has already saved its snapshot.
+3. **Rollout**: The optional flag is absent on older hubs. The last saved receipt can belong to an earlier update.
+4. **Client status**:
+   - **Server** (`shipped`): Checks computers before taking a snapshot and reports a later wait in both HTTP and push status.
+   - **Web** (`shipped`): The existing update strip shows completed work independently of the active wait.
+   - **iOS** (`n/a`): Apple shows the current phase and its details without a strip of completed stages.
+   - **Android** (`n/a`): The update screen shows the current state and busy list without a strip of completed stages.
+   - **Harmony** (`n/a`): Settings shows a state label without a strip of completed stages.
+5. **Exit bar**: Every client with the stage strip preserves the completed backup through a second wait and reload.
+6. **Evidence**:
+   - Issues: [#52440](https://github.com/nwverse/persona/issues/52440)
+   - Paths: `server/internal/hub/updateprogram/pipeline.go`, `web/src/views/settings/HubUpdatePipeline.tsx`, `apple/Persona/Views/Settings/HubUpdateViews.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt`, `harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts`

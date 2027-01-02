@@ -261,20 +261,20 @@ func (h *Hub) canSignTarget(p principal, target *url.URL) bool {
 		return false
 	}
 	syn := &http.Request{Method: http.MethodGet, URL: target, Header: http.Header{}}
-	if h.isWebBundleOwnerRoute(syn) && p.Role != roleFull {
+	if httpauth.IsWebBundleOwnerRoute(h.apiMux, syn) && p.Role != roleFull {
 		return false
 	}
 	switch p.Role {
 	case roleFull:
 		return true
 	case roleReadOnly:
-		if !h.readOnlyPrincipalAllowed(p.Kind) || p.ExpiresAt.IsZero() || !time.Now().Before(p.ExpiresAt) {
+		if !httpauth.ReadOnlyEnabled(p.Kind, h.readOnlySessionsAllowed) || p.ExpiresAt.IsZero() || !time.Now().Before(p.ExpiresAt) {
 			return false
 		}
 		return h.readOnlyAllowsTarget(syn, p)
 	case roleScoped:
-		scope := h.scopedDeviceRoute(syn)
-		return deviceAgentScope(scope) && slices.Contains(p.Scopes, scope)
+		scope := httpauth.ScopedDeviceRoute(h.apiMux, syn)
+		return httpauth.DeviceAgentScope(scope) && slices.Contains(p.Scopes, scope)
 	case roleAnswer:
 		return httpauth.Allowed(p.Role, http.MethodGet, target.Path)
 	default:

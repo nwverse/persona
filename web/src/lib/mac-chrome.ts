@@ -86,11 +86,11 @@ export const currentMacTitlebarInset = (): number => macTitlebarInset(getModeSna
 /** The titlebar inset, re-rendering when the window enters or leaves full screen. */
 export const useMacTitlebarInset = (): number => macTitlebarInset(useMacChromeMode());
 
-// The bay holds the traffic lights' left gutter plus the divider, collapse toggle, Back/Forward arrows and search
-// (about 215 px from the window's left edge). The cutout anchor is that slot width plus breathing room, and the
-// maximum covers the hidden-sidebar state (no rail under the bay).
-const BAY_ANCHOR_X = 224;
-const BAY_CUTOUT_MAX = 222;
+// The bay holds the traffic lights' left gutter plus the divider, collapse toggle and search (about 168 px from
+// the window's left edge). The cutout anchor is that slot width plus breathing room, and the maximum covers the
+// hidden-sidebar state (no rail under the bay).
+const BAY_ANCHOR_X = 168;
+const BAY_CUTOUT_MAX = 166;
 const BAY_RAMP_BX = 24;
 
 /** Cutout depth `bx` for the macOS 44 px control bay as a function of the live sidebar width in px. */

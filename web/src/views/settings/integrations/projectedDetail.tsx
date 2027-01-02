@@ -7,7 +7,10 @@ import {
 import { readProjectedConnectors } from "../../../lib/integrations-projection";
 import type { IntegrationDetailModel } from "./detailModel";
 import type { IntegrationTarget } from "./model";
-import { capabilityCatalogItem, capabilityLabel, projectedCatalogItem, projectionSourceErrors, projectionStatus } from "./projectedCatalog";
+import {
+  capabilityCatalogItem, capabilityLabel, isBuiltinExtensionLoadFailed, isExtensionProviderMissing,
+  projectedCatalogItem, projectionSourceErrors, projectionStatus,
+} from "./projectedCatalog";
 
 function readable(section: IntegrationSection) {
   return INTEGRATION_STATES.includes(section.availability.state) && section.availability.state !== "module_off" &&
@@ -95,23 +98,17 @@ export function capabilityDetailModel(detail: DecodedCapabilityDetail, refresh: 
   const hasFailedSection = sections.some(({ availability }) => availability.reason === "read_failed");
   const configurationGroups = groupsFrom(readableCapabilitySection);
   const editableConfigurationGroups = groupsFrom(editableCapabilitySection);
-  const providerMissingExplicit = typeof item.effective?.provider_missing === "boolean";
-  const providerMissingFromLegacyEffective = isExtension &&
-    item.availability.state !== "module_off" &&
-    item.origin === "builtin_extension" &&
-    Boolean(item.module_lifecycle) &&
-    item.effective?.reason_code === "missing_dependency" &&
-    item.effective.next_action === "install";
+  // New managers own this distinction explicitly. Older managers omit the field, so the shared predicate keeps the
+  // original reason/action fallback until those managers expose the discriminator.
+  const extensionProviderMissing = isExtensionProviderMissing(item);
+  const moduleLoadFailed = isBuiltinExtensionLoadFailed(item);
   return {
     ref: item.ref,
     item: catalogItem,
     moduleOff: item.availability.state === "module_off",
     moduleLifecycle: item.module_lifecycle,
-    // New managers own this distinction explicitly. Older managers omit the field, so retain the original reason/action
-    // fallback until those managers expose the discriminator.
-    extensionProviderMissing: providerMissingExplicit
-      ? item.effective?.provider_missing === true
-      : providerMissingFromLegacyEffective,
+    extensionProviderMissing,
+    moduleLoadFailed,
     providerMissingReason: item.effective?.reason,
     contributions: item.contributions,
     status: projectionStatus(item.availability, item.ref),

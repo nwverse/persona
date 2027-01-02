@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/collabport"
 	"github.com/nwverse/persona/server/internal/collabwire"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -102,7 +103,7 @@ func newCollabLarkRequest(ctx context.Context, eng collabport.Engine, template c
 	if err != nil {
 		return req, err
 	}
-	req.ID, req.Topic = feishuSendUUID(), topic
+	req.ID, req.Topic = botguard.SendUUID(), topic
 	chair, order, members, roster, err := collabport.BuildLarkRequestPlan(seats, names)
 	if err != nil {
 		return req, err

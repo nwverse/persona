@@ -2,12 +2,13 @@ package assistant
 
 import (
 	"errors"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"maps"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/recordingwire"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )

@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // Against a real herdr (#1879), in a home of its own — never the user's running herdr:
@@ -78,11 +79,11 @@ func TestLiveHerdr(t *testing.T) {
 	c := herdr.New()
 	n.hosts = herdrHosts(c)
 	var launches atomic.Int32
-	launchHerdr = func(ctx context.Context, b, sock string) (<-chan error, error) {
+	termherdr.LaunchProcess = func(ctx context.Context, b, sock string) (<-chan error, error) {
 		launches.Add(1)
-		return launchHerdrServer(ctx, b, sock)
+		return termherdr.LaunchServer(ctx, b, sock)
 	}
-	findHerdr = herdrBinary
+	termherdr.Find = herdrBinary
 	ctx := context.Background()
 
 	// Concurrent callers start one server.
@@ -150,7 +151,7 @@ func TestLiveHerdr(t *testing.T) {
 	}
 	official(user, sidA)
 	official(persona, startID)
-	spec := claudeLaunch{Launcher: "work_gw", Settings: filepath.Join(n.dir, "claude-settings.json")}
+	spec := termherdr.Launch{Launcher: "work_gw", Settings: filepath.Join(n.dir, "claude-settings.json")}
 	_ = c.AgentRename(ctx, persona, "j-0e0000")
 	n.holdResume(ctx, n.hosts.Get(host.Herdr).(*herdrHost), persona, startID, spec)
 	// Given its resume command, the pane keeps its agent, its name and herdr's own reading of its working state (#4657:

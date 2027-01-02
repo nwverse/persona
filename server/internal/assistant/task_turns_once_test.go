@@ -4,10 +4,11 @@ package assistant
 
 import (
 	"context"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )

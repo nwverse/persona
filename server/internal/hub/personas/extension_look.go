@@ -12,10 +12,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"testing/fstest"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/webasset"
 )
 
 const formatVersion = 1
@@ -23,7 +23,7 @@ const formatVersion = 1
 // BuildExtensionLookFS assembles the in-memory persona package filesystem and stable cache key for an extension look.
 // It keeps every declared avatar/dot file plus whitelisted optional persona.json (for tiered looks), tiers/**.{json,png}
 // and pet/*.{json,png} assets, stamping the extension source and default app_icon_fallback onto the root manifest.
-func BuildExtensionLookFS(lp extwire.LookPackage, l extension.LookItem) (string, fstest.MapFS, error) {
+func BuildExtensionLookFS(lp extwire.LookPackage, l extension.LookItem) (string, webasset.BundleFiles, error) {
 	declared := l.Files()
 	allowed := map[string]bool{}
 	for _, f := range declared {
@@ -50,12 +50,12 @@ func BuildExtensionLookFS(lp extwire.LookPackage, l extension.LookItem) (string,
 	if err != nil {
 		return "", nil, err
 	}
-	fsys := fstest.MapFS{"persona.json": &fstest.MapFile{Data: manifest, Mode: 0o644}}
+	fsys := webasset.BundleFiles{"persona.json": manifest}
 	for _, f := range names {
 		if f == "persona.json" {
 			continue
 		}
-		fsys[f] = &fstest.MapFile{Data: lp.Files[f], Mode: 0o644}
+		fsys[f] = lp.Files[f]
 	}
 	return key.String(), fsys, nil
 }

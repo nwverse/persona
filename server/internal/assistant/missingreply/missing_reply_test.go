@@ -474,3 +474,58 @@ func TestWriteExhaustedNoticeKeepsOwnerIDInRefAndBody(t *testing.T) {
 		t.Fatalf("body = %s, want exhausted marker with owner item id %q", raw, owner.ID)
 	}
 }
+
+func TestRecoverIgnoresSourcedRelayInputs(t *testing.T) {
+	const machine, sid = "server", "relay-target"
+	tool := proto.Item{ID: "t2#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool", ToolName: "Read"}
+	result := proto.Item{ID: "r3#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Text: "ok"}
+	relayText := prompts.RelayMessageText(
+		"Check the failing run and report back.",
+		&proto.MessageSource{
+			Kind:           proto.SourceConversation,
+			ConversationID: "conv-origin",
+			Title:          "Origin",
+			OwnerQuoted:    true,
+		},
+		"relay-1",
+	)
+	for _, tc := range []struct {
+		name  string
+		input proto.Item
+	}{
+		{
+			name:  "message-source with owner_quoted relay",
+			input: proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: relayText},
+		},
+		{
+			name:  "From field relay",
+			input: proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, From: "conv-origin", Text: "Check the failing run."},
+		},
+		{
+			name:  "segment-once relay client ID with message-source",
+			input: proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: proto.SegmentOnceIDPrefix + "relay-1", Text: relayText},
+		},
+		{
+			name:  "structured Source metadata",
+			input: proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conv-origin", OwnerQuoted: true}, Text: "Check the failing run."},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c, h := newFake(t)
+			h.claim = true
+			h.page = []proto.Item{tc.input, tool, result}
+			var calls []string
+			h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+				calls = append(calls, method)
+				return nil, nil
+			})
+			c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusIdle})
+			c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+			if h.sends != 0 || h.claims != 0 || len(calls) != 0 || len(h.feed) != 0 {
+				t.Fatalf("missingreply must not act on sourced relay input: sends=%d claims=%d calls=%v notices=%d",
+					h.sends, h.claims, calls, len(h.feed))
+			}
+		})
+	}
+}

@@ -57,5 +57,5 @@ func awaitUpload[T any](t *testing.T, ch <-chan T) T {
 }
 
 func uploadCall(n *Node, method string, raw json.RawMessage) (any, error) {
-	return filelocal.CallUpload(n.uploadRegistry(), n.home, n.dir, n.logger.Printf, filesHost{n: n}, method, raw)
+	return filelocal.CallUpload(n.uploadRegistry(), n.home, n.dir, n.logger.Printf, n.filesHost(), method, raw)
 }

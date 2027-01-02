@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"encoding/json"
 	"os"
@@ -14,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -32,14 +31,14 @@ func TestAssistantResumesTranscriptInItsUndiscoveredProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
-	n.stopAllAssistants()
+	n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait)
 	profile := filepath.Join(n.dir, "profiles", "gateway")
 	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != profile {
 		t.Fatalf("saved profile = %q, want %q", st.ConfigDir, profile)
 	}
 	blockDirProbeFor(t, n, profile)
 	writeProfileTranscript(t, profile, cwd, id)
-	if path := n.transcriptPath(id); path != "" {
+	if path := n.TranscriptPath(id); path != "" {
 		t.Fatalf("discovery unexpectedly found %q", path)
 	}
 	starts := f.file("cli-argv")
@@ -95,7 +94,7 @@ func TestAssistantSessionIDRefusal(t *testing.T) {
 			}
 			if tc.profile != "" {
 				writeProfileTranscript(t, profile, recordedCwd, id)
-				if path := f.n.transcriptPath(id); path != "" {
+				if path := f.n.TranscriptPath(id); path != "" {
 					t.Fatalf("discovery unexpectedly found %q", path)
 				}
 			}

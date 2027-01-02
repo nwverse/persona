@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 const adminManagersPath = "/api/v1/admin/managers"
@@ -35,7 +37,7 @@ func TestAdminManagersRoster(t *testing.T) {
 	// Seed the accepted hello and app-only inbox count without opening a socket.
 	h.bus.current = map[string]*busConn{builtin: {
 		presence:      busPresence{ID: builtin, Role: bus.RoleManager, Host: "local.example.org", Version: "1.2.3"},
-		inboxNeedsYou: inboxCounts{Count: new(3)},
+		inboxNeedsYou: federation.InboxCounts{Count: new(3)},
 	}}
 	in := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")
 	requireAdminManagerRoster(t, in, `{"managers":[`+
@@ -48,7 +50,7 @@ func TestAdminManagersRoster(t *testing.T) {
 	}, "work-hash"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(t.Context(), managerDefaultKey, other); err != nil {
+	if err := store.PutSetting(t.Context(), federation.ManagerDefaultKey, other); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()
@@ -89,7 +91,7 @@ func TestAdminManagersEmptyRoster(t *testing.T) {
 
 func TestAdminManagersAccess(t *testing.T) {
 	h, _, mux := adminTestHub(t)
-	setAdmin(h, AdminConfig{Access: accessLAN})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessLAN})
 	inside := ip4(192, 168, 1, 20) + ":1"
 	appAuth := http.Header{"Authorization": {"Bearer " + h.cfg.Token}}
 	out := &adminClient{t: t, h: mux, remote: inside, header: appAuth}
@@ -107,7 +109,7 @@ func TestAdminManagersAccess(t *testing.T) {
 		t.Fatalf("outside scope with admin cookie = %d %v, want app API 404", status, body)
 	}
 
-	setAdmin(h, AdminConfig{Access: accessCIDRs, CIDRs: []string{"198.51.100.0/24"}})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessCIDRs, CIDRs: []string{"198.51.100.0/24"}})
 	in.remote = "198.51.100.7:1"
 	if status, body, _ := in.do(http.MethodGet, adminManagersPath, ""); status != http.StatusForbidden || body["code"] != "tls_required" {
 		t.Fatalf("public plaintext = %d %v, want 403 tls_required", status, body)

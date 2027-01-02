@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func ownerInstructionTask(t *testing.T) (*Service, *fakeHub, Todo, time.Time) {
+func ownerInstructionTask(t *testing.T) (*Service, *fakeHub, todobook.Todo, time.Time) {
 	t.Helper()
 	s, f, todo := newSupervisedService(t)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -50,7 +50,7 @@ func ownerReportItem(at time.Time, text string) proto.Item {
 	return proto.Item{Role: "assistant", Kind: proto.KindText, Text: text, TS: at}
 }
 
-func acceptOwnerInstructionTask(t *testing.T, s *Service, todo Todo, extra map[string]any) (string, error) {
+func acceptOwnerInstructionTask(t *testing.T, s *Service, todo todobook.Todo, extra map[string]any) (string, error) {
 	t.Helper()
 	fields := map[string]any{
 		"todo_id": todo.ID,
@@ -90,9 +90,7 @@ func TestOwnerInstructionUsesAssignmentOrderAcrossClockSkew(t *testing.T) {
 
 	// The linked node's clock is a day ahead of the hub. That must not make the owner's later event look older than
 	// Persona's assignment.
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].LinkedAt = at.Add(24 * time.Hour)
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].LinkedAt = at.Add(24 * time.Hour) })
 	s.noteOwnerInstruction(context.Background(), SessionRef{MachineID: "box", SessionID: "s1"}, "Keep the migration check open.", assistantwire.OwnerInputApp, "owner-message-clock-skew", at)
 	if work := todoNow(s, todo.ID).Supervision.OwnerSessionWork("box", "s1"); work == nil || work.Instruction == nil || !work.Instruction.NeedsReport {
 		t.Fatalf("owner instruction after assignment did not require a report: %+v", work)
@@ -198,9 +196,9 @@ func TestTodoSupervisionPersistsOwnerWork(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	requireSupervisionOK(t, database.CreateTodo(ctx, db.TodoRow{ID: "owner-work", Title: "Owner work", CreatedAt: now, UpdatedAt: now}))
-	raw, _ := json.Marshal([]ownerSessionWork{{
+	raw, _ := json.Marshal([]todobook.OwnerSessionWork{{
 		MachineID: "box", SessionID: "s1", AssignedAt: now.Add(time.Minute),
-		Instruction: &ownerInstruction{At: now, Source: assistantwire.OwnerInputTerminal, Excerpt: "keep this instruction", NeedsReport: true},
+		Instruction: &todobook.OwnerInstruction{At: now, Source: assistantwire.OwnerInputTerminal, Excerpt: "keep this instruction", NeedsReport: true},
 	}})
 	requireSupervisionOK(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: "owner-work", Supervisor: "conv1", Reviews: json.RawMessage("[]"), OwnerWork: raw, UpdatedAt: now}))
 	rows, err := database.ListTodoSupervision(ctx)

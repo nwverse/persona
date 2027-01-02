@@ -69,9 +69,8 @@ func TestAvailabilityReplyWaitAndRounds(t *testing.T) {
 	}
 	list(proto.StatusWorking, "Done.")
 	waitUntil(t, func() bool {
-		s.avail.mu.Lock()
-		defer s.avail.mu.Unlock()
-		return s.avail.rounds[[2]string{"mac", "conv"}].source == proto.SourceSupervision
+		src, _, open := s.avail.rounds.Open("mac", "conv")
+		return open && src == proto.SourceSupervision
 	})
 	s.UserSpoke(t.Context(), ref)
 	list(proto.StatusWorking, "Checking the PR.", "my question") // the round's own text: the owner's message still waits
@@ -163,9 +162,8 @@ func superviseRound(t *testing.T, ft *fleetTest, list func(status, text string, 
 	}
 	list(proto.StatusWorking, text)
 	waitUntil(t, func() bool {
-		ft.s.avail.mu.Lock()
-		defer ft.s.avail.mu.Unlock()
-		return ft.s.avail.rounds[[2]string{"mac", "conv"}].source == proto.SourceSupervision
+		src, _, open := ft.s.avail.rounds.Open("mac", "conv")
+		return open && src == proto.SourceSupervision
 	})
 }
 
@@ -196,9 +194,7 @@ func TestAvailabilityStoppedRound(t *testing.T) {
 
 	// A round left in the book whose stop was never seen (the list was lost with its node) does not make the
 	// conversation busy, and the round the owner's message starts replaces it.
-	s.avail.mu.Lock()
-	s.avail.rounds[[2]string{"mac", "conv"}] = availRound{source: proto.SourceSupervision, started: time.Now().Add(-5 * time.Hour)}
-	s.avail.mu.Unlock()
+	s.avail.rounds.Start("mac", "conv", proto.SourceSupervision, time.Now().Add(-5*time.Hour))
 	list(proto.StatusOffline, "Here.")
 	s.UserSpoke(t.Context(), ref)
 	list(proto.StatusWorking, "Again.")

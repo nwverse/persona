@@ -41,7 +41,7 @@ func TestRuntimeStartPropagatesCancelAndTimeoutMS(t *testing.T) {
 		return nil, ctx.Err()
 	}
 
-	h := n.runtimes.launcherRuntime("agy")
+	h := n.runtimes.LauncherRuntime("agy")
 	if h == nil {
 		t.Fatal("agy runtime not registered")
 	}
@@ -161,7 +161,7 @@ func TestDaemonLinkForwardsSessionStartCancel(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		var res map[string]any
-		errCh <- h.peer.Call(ctx, "session.start", map[string]any{"cwd": t.TempDir()}, &res)
+		errCh <- h.Peer().Call(ctx, "session.start", map[string]any{"cwd": t.TempDir()}, &res)
 	}()
 
 	select {

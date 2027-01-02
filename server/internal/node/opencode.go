@@ -8,6 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,10 +31,10 @@ var opencodeTitle = nodekit.OpencodeTitle
 // opencodeSession is the session the opencode in pane a runs: what herdr's plugin reported (the opencode session id),
 // else what the plugin in the server said (the pane in its list, when it knew it).
 func (n *Node) opencodeSession(a host.Agent) string {
-	if id := a.SessionID(); id != "" && runtimeIDRe.MatchString(id) {
+	if id := a.SessionID(); id != "" && runtimeowner.ValidID(id) {
 		return id
 	}
-	if id := n.runtimes.sessionInPane(a.PaneID, n.ownPane); id != "" {
+	if id := n.runtimes.SessionInPane(a.PaneID, n.ownPane); id != "" {
 		return id
 	}
 	return n.panes.View().Session(a.PaneID)
@@ -40,7 +43,7 @@ func (n *Node) opencodeSession(a host.Agent) string {
 // mergeOpencodeRow completes a herdr opencode row with what the plugin lists for the same session.
 // Without a plugin the row says what is missing.
 func (n *Node) mergeOpencodeRow(s *proto.Session) {
-	r, _, ok := n.runtimes.rowOf(s.SessionID)
+	r, _, ok := n.runtimes.RowOf(s.SessionID)
 	if !ok {
 		s.ReadOnlyReason = opencodeNoPlugin
 		return
@@ -96,15 +99,15 @@ func (n *Node) terminalOnlyCalls(ctx context.Context, method, id string, r termi
 	case "session.item", "session.image", "session.visualization":
 		return nil, fmt.Errorf("no item"), true
 	case "session.watch", "session.unwatch":
-		return okResult(nil), nil, true
+		return runtimeextras.OKResult(nil), nil, true
 	case "session.send":
-		return nil, refusal(r.code, r.notice+"。这次没有发送。", nil), true
+		return nil, sessionexec.Refusal(r.code, r.notice+"。这次没有发送。", nil), true
 	case "session.interrupt":
 		a, _ := n.agent(id)
-		err := n.sendKeys(ctx, a.PaneID, "escape")
-		return okResult(err), err, true
+		err := n.paneIO().SendKeys(ctx, a.PaneID, "escape")
+		return runtimeextras.OKResult(err), err, true
 	case "session.modes", "session.queue.edit", "session.queue.send_now":
-		return nil, refusal("unsupported", r.kind+" 没有这个操作", nil), true
+		return nil, sessionexec.Refusal("unsupported", r.kind+" 没有这个操作", nil), true
 	}
 	return nil, nil, false
 }

@@ -23,8 +23,8 @@ func (h *Hub) sessionRoutes(api *http.ServeMux) {
 	httpauth.RegisterSessionRoutes(api, httpauth.SessionRoutesDeps{
 		WithoutTerminalControls: h.withoutTerminalControls,
 		WithClientOp:            h.withClientOp,
-		ExtensionReadable:       h.extensionReadable,
-		ExtensionControllable:   h.extensionControllable,
+		ExtensionReadable:       h.privateSessions().Readable,
+		ExtensionControllable:   h.privateSessions().Controllable,
 		WithTerminalAgentTarget: h.withTerminalAgentTarget,
 		PaneAddressFullOnly:     paneAddressFullOnly,
 		WithMachine:             h.sessionMachineRoutes,

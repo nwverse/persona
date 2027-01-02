@@ -40,7 +40,8 @@ export interface ShareTokenTooltips {
 }
 
 const HIGHLIGHT_BLOCKS = "p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6, [data-share-user-bubble]";
-const HIGHLIGHT_SKIP = "[data-redact-id], pre, .code-block, [data-code-block], .share-ellipsis, [data-export-brand-footer], .quote-hl, .katex, svg";
+const PERSON_PILL_DECOR_SELECTOR = "[data-person-pill] [aria-hidden='true'], [data-person-pill] [aria-hidden=''], .person-pill-mono, [data-person-mono]";
+const HIGHLIGHT_SKIP = `[data-redact-id], pre, .code-block, [data-code-block], .share-ellipsis, [data-export-brand-footer], .quote-hl, .katex, svg, ${PERSON_PILL_DECOR_SELECTOR}`;
 const PLACEHOLDER_SPLIT_RE = /\[(?:redacted|email|phone|card|ID|IP|已隐藏|已遮盖|邮箱|手机号|银行卡|证件号|メール|電話|カード|秘匿)\]|<token>|~\/?|••••/gi;
 
 const DELETE_SKIP_SELECTOR = "[data-share-speaker], [data-code-bar], [data-table-copy], [data-quote-copy], [data-card-export-actions], [data-html-card-actions], [data-export-brand-footer], .share-live-brush-overlay, .share-delete-hover-overlay, [data-share-page-break]";
@@ -49,12 +50,16 @@ const BLOCK_DESCENDANT_SELECTOR = "p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockq
 const VISIBLE_MEDIA_SELECTOR = "img, svg, canvas, video, audio, iframe, math, .katex, [data-mermaid], .code-block, [data-code-block], [data-html-card], [data-assistant-card], [data-viz-card], hr";
 const INLINE_PRUNE_SELECTOR = "strong, em, b, i, u, s, del, code, span, a, mark, small, sub, sup";
 
+function isPersonPillDecor(el: Element | null): boolean {
+  return Boolean(el?.closest(PERSON_PILL_DECOR_SELECTOR));
+}
+
 function classifyRemovableBlock(el: HTMLElement): "atomic" | "container" | "skip" | "pass" {
   if (el.matches(DELETE_SKIP_SELECTOR)) return "skip";
   if (el.matches(ATOMIC_BLOCK_SELECTOR)) return "atomic";
   const tag = el.tagName.toLowerCase();
   if (tag === "pre") return "atomic";
-  if (tag === "img") return el.closest("[data-share-speaker]") ? "skip" : "atomic";
+  if (tag === "img") return el.closest("[data-share-speaker], [data-person-pill]") ? "skip" : "atomic";
   if (el.hasAttribute("data-share-user-bubble")) {
     return el.querySelector(BLOCK_DESCENDANT_SELECTOR) ? "container" : "atomic";
   }
@@ -116,7 +121,7 @@ function collectPreRedactionTextNodes(block: HTMLElement): Text[] {
     if (!t.nodeValue || t.nodeValue.length === 0) continue;
     const parent = t.parentElement;
     if (!parent) continue;
-    if (parent.closest(DELETE_SKIP_SELECTOR)) continue;
+    if (parent.closest(DELETE_SKIP_SELECTOR) || isPersonPillDecor(parent)) continue;
     if (parent.closest("[data-share-block-id]") !== block) continue;
     out.push(t);
   }
@@ -130,6 +135,7 @@ function hasNodeVisibleContent(el: HTMLElement, ignoreSpeaker = false): boolean 
     const parent = (n as Text).parentElement;
     if (parent?.closest(DELETE_SKIP_SELECTOR)) continue;
     if (parent?.closest(".share-ellipsis")) continue;
+    if (isPersonPillDecor(parent)) continue;
     if (ignoreSpeaker && parent?.closest("[data-share-speaker]")) continue;
     if ((n.nodeValue ?? "").trim().length > 0) return true;
   }
@@ -137,6 +143,7 @@ function hasNodeVisibleContent(el: HTMLElement, ignoreSpeaker = false): boolean 
   for (const m of Array.from(media)) {
     if (m.closest(DELETE_SKIP_SELECTOR)) continue;
     if (ignoreSpeaker && m.closest("[data-share-speaker]")) continue;
+    if (m.closest("[data-person-pill]")) continue;
     if (m.closest("[data-code-bar] button, [data-table-copy], [data-card-export-actions], [data-html-card-actions]")) continue;
     return true;
   }
@@ -162,10 +169,17 @@ export function pruneEmptyContainers(root: HTMLElement): void {
   let changed = true;
   while (changed) {
     changed = false;
+    for (const pill of Array.from(root.querySelectorAll<HTMLElement>("[data-person-pill]"))) {
+      if (!root.contains(pill) || pill.closest(DELETE_SKIP_SELECTOR)) continue;
+      if (!hasNodeVisibleContent(pill, false)) {
+        pill.remove();
+        changed = true;
+      }
+    }
     for (const inline of Array.from(root.querySelectorAll<HTMLElement>(INLINE_PRUNE_SELECTOR))) {
       if (!root.contains(inline)) continue;
       if (inline.closest(DELETE_SKIP_SELECTOR) || inline.hasAttribute("data-redact-id")) continue;
-      if (inline.classList.contains("share-ellipsis")) continue;
+      if (inline.classList.contains("share-ellipsis") || inline.hasAttribute("data-person-pill") || isPersonPillDecor(inline)) continue;
       if (inline.querySelector(VISIBLE_MEDIA_SELECTOR)) continue;
       if ((inline.textContent ?? "").trim().length === 0) {
         inline.remove();
@@ -353,7 +367,7 @@ function collectLiveBlockSegments(block: HTMLElement, matchLengths: ReadonlyMap<
   const visit = (node: Node) => {
     if (node.nodeType === Node.ELEMENT_NODE) {
       const el = node as HTMLElement;
-      if (el.matches(DELETE_SKIP_SELECTOR)) return;
+      if (el.matches(DELETE_SKIP_SELECTOR) || isPersonPillDecor(el)) return;
       if (el !== block && el.hasAttribute("data-share-block-id")) return;
       if (el.hasAttribute("data-redact-id") && el.dataset.redactExempt !== "true") {
         const id = el.dataset.redactId ?? "";
@@ -475,9 +489,27 @@ function extractCleanElementText(el: HTMLElement): string {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const child = node as HTMLElement;
-    if (child.matches(DELETE_SKIP_SELECTOR)) return;
+    if (child.matches(DELETE_SKIP_SELECTOR) || isPersonPillDecor(child)) return;
     if (child.classList.contains("share-ellipsis")) return;
+    if (child.classList.contains("katex")) {
+      const tex = child.querySelector("annotation")?.textContent?.trim();
+      if (tex) {
+        parts.push(tex);
+        return;
+      }
+      const visual = child.querySelector<HTMLElement>(".katex-html");
+      if (visual) {
+        for (const grand of Array.from(visual.childNodes)) walk(grand);
+        return;
+      }
+    }
+    if (child.classList.contains("katex-mathml")) {
+      const tex = child.querySelector("annotation")?.textContent?.trim();
+      if (tex) parts.push(tex);
+      return;
+    }
     const tag = child.tagName.toLowerCase();
+    if (child.classList.contains("katex-html") || tag === "annotation") return;
     if (tag === "br") {
       parts.push("\n");
       return;
@@ -491,7 +523,7 @@ function extractCleanElementText(el: HTMLElement): string {
     if (tag === "table") {
       const rows: string[] = [];
       for (const tr of Array.from(child.querySelectorAll("tr"))) {
-        const cells = Array.from(tr.querySelectorAll("th, td")).map((c) => (c.textContent ?? "").trim());
+        const cells = Array.from(tr.querySelectorAll<HTMLElement>("th, td")).map((c) => extractCleanElementText(c).replace(/\n+/g, " "));
         const line = cells.join("\t").trim();
         if (line) rows.push(line);
       }
@@ -698,6 +730,33 @@ function dedupeSvgIds(root: HTMLElement): void {
   });
 }
 
+/** Converts interactive <button data-person-pill> capsules cloned from staged Markdown into static <span> elements. */
+function neutralizePersonPills(root: HTMLElement): void {
+  const doc = root.ownerDocument ?? document;
+  for (const btn of Array.from(root.querySelectorAll("button[data-person-pill]"))) {
+    const span = doc.createElement("span");
+    for (const attr of Array.from(btn.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (
+        name === "type" ||
+        name === "disabled" ||
+        name === "role" ||
+        name === "aria-haspopup" ||
+        name === "aria-expanded" ||
+        name === "aria-controls" ||
+        name === "tabindex"
+      ) {
+        continue;
+      }
+      span.setAttribute(attr.name, attr.value);
+    }
+    if (!span.hasAttribute("data-person-pill")) span.setAttribute("data-person-pill", "");
+    span.classList.add("person-pill");
+    while (btn.firstChild) span.appendChild(btn.firstChild);
+    btn.replaceWith(span);
+  }
+}
+
 /** Annotates removable blocks, replays any canvas deletions before scanning, runs a full-category scan (decoupled from
  *  active switches/mode), applies the user's redaction mode to `root`, decorates `[data-redact-id]` spans with Studio
  *  styles/tooltips, and wraps quote highlights across inline tags. */
@@ -716,6 +775,7 @@ export function processShareCardDom(
     removedTextOps?: readonly ShareRemovedTextOp[];
   },
 ): ShareDomStats {
+  neutralizePersonPills(root);
   dedupeSvgIds(root);
   annotateShareBlocks(root);
   if ((opts.removedBlockIds && opts.removedBlockIds.length > 0) || (opts.removedTextOps && opts.removedTextOps.length > 0)) {
@@ -859,15 +919,54 @@ export function applyHighlightsToElement(
   }
 }
 
+/** Extracts clean text from a live selection Range inside the preview, skipping decorative monogram badges. */
+export function extractCleanRangeText(range: Range): string {
+  const commonEl = range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+    ? (range.commonAncestorContainer as Element)
+    : range.commonAncestorContainer.parentElement;
+  if (isPersonPillDecor(commonEl)) return "";
+  const inPersonPill = Boolean(commonEl?.closest("[data-person-pill]"));
+  const frag = range.cloneContents();
+  const doc = range.startContainer.ownerDocument ?? document;
+  const walker = doc.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
+  const parts: string[] = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const parent = (n as Text).parentElement;
+    if (
+      parent?.closest(DELETE_SKIP_SELECTOR) ||
+      parent?.closest(".share-ellipsis") ||
+      isPersonPillDecor(parent) ||
+      (inPersonPill && Boolean(parent?.closest("[aria-hidden='true'], [aria-hidden='']")))
+    ) {
+      continue;
+    }
+    if (n.nodeValue) parts.push(n.nodeValue);
+  }
+  return parts.join("").trim();
+}
+
 /** Extracts unredacted text segments from a live drag Range for single-use manual masking. */
 export function extractMaskOnceFragments(range: Range, fallbackText: string): string[] {
+  const commonEl = range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+    ? (range.commonAncestorContainer as Element)
+    : range.commonAncestorContainer.parentElement;
+  if (commonEl?.closest("[data-redact-id]") || isPersonPillDecor(commonEl)) {
+    return [];
+  }
+  const inPersonPill = Boolean(commonEl?.closest("[data-person-pill]"));
   const frag = range.cloneContents();
   const doc = range.startContainer.ownerDocument ?? document;
   const walker = doc.createTreeWalker(frag, NodeFilter.SHOW_TEXT);
   const pieces: string[] = [];
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     const parent = (n as Text).parentElement;
-    if (parent?.closest("[data-redact-id]")) continue;
+    if (
+      parent?.closest("[data-redact-id]") ||
+      isPersonPillDecor(parent) ||
+      (inPersonPill && Boolean(parent?.closest("[aria-hidden='true'], [aria-hidden='']")))
+    ) {
+      continue;
+    }
     const v = (n.nodeValue ?? "").trim();
     if (v && !/^[\s：:，,。.、；;（）()\[\]]+$/.test(v)) pieces.push(v);
   }
@@ -886,6 +985,7 @@ export function buildSharePlainText(input: {
   redactOptions: Omit<RedactOptions, "exemptIds">;
   appliedMatches?: readonly RedactMatch[];
   deletedRoot?: HTMLElement;
+  resolvedRoot?: HTMLElement;
 }): string {
   const sections: string[] = input.deletedRoot
     ? buildSectionsFromDeletedRoot(input.deletedRoot, input.anonSender, input.speakerLabels)
@@ -895,6 +995,13 @@ export function buildSharePlainText(input: {
       const headLines = [input.title?.trim(), input.subtitle?.trim()].filter(Boolean);
       if (headLines.length > 0) sections.push(headLines.join("\n"));
     }
+    const stagedBlocks = input.resolvedRoot
+      ? new Map(
+        Array.from(input.resolvedRoot.querySelectorAll<HTMLElement>(":scope > [data-export-block]"))
+          .filter((el) => el.dataset.exportBlockKey)
+          .map((el) => [el.dataset.exportBlockKey!, el]),
+      )
+      : null;
     for (const m of input.messages) {
       const role = m.role === "user" ? "user" : "assistant";
       const speaker = anonymizeSpeaker({
@@ -903,7 +1010,16 @@ export function buildSharePlainText(input: {
         anonymous: input.anonSender,
         labels: input.speakerLabels,
       });
-      const body = m.text.trim();
+      let body = m.text.trim();
+      const staged = stagedBlocks?.get(`msg:${m.id}`);
+      if (staged?.querySelector("[data-person-pill]")) {
+        const bodyHost =
+          staged.querySelector<HTMLElement>("[data-share-body-root]") ??
+          staged.querySelector<HTMLElement>("[data-share-user-bubble]") ??
+          staged;
+        const extracted = extractCleanElementText(bodyHost);
+        if (extracted) body = extracted;
+      }
       if (!body) continue;
       sections.push(`${speaker}:\n${body}`);
     }

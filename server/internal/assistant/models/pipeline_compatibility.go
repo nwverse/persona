@@ -23,7 +23,7 @@ func (c *Component) recordPlacementHit(ctx context.Context, machine, key string,
 	if ctx.Value(suppressPlacementHitKey{}) == true {
 		return
 	}
-	c.host.PlacementHit(ctx, machine, key, args)
+	c.placementHit(ctx, machine, key, args)
 }
 
 type pipelineStageTarget struct {
@@ -32,6 +32,7 @@ type pipelineStageTarget struct {
 	role       assistantwire.CollaborationRoleSlug
 	launcher   string
 	readonly   bool
+	review     bool
 	parallel   bool
 }
 
@@ -48,6 +49,7 @@ func pipelineStageTargets(stages []assistantwire.RolePipelineStage) []pipelineSt
 					stageID:    string(st.ID),
 					role:       role,
 					readonly:   true,
+					review:     true,
 					parallel:   true,
 				})
 			}
@@ -59,6 +61,7 @@ func pipelineStageTargets(stages []assistantwire.RolePipelineStage) []pipelineSt
 			role:       st.Role,
 			launcher:   strings.TrimSpace(st.Launcher),
 			readonly:   st.ReadOnly,
+			review:     st.Reviews(),
 		})
 	}
 	return out
@@ -151,7 +154,8 @@ func stageCompatibilityReq(base LaunchResolveReq, target pipelineStageTarget, ma
 	if target.readonly {
 		d.Capability = "readonly"
 		d.LegacyPermissionMode = "plan"
-		d.ReadonlyElsewhere = !target.parallel
+		d.PipelineReview = target.review && base.Draft.PipelineReview
+		d.ReadonlyElsewhere = !target.review
 	}
 	req.Draft = d
 	return req

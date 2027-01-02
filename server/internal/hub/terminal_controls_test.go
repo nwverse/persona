@@ -70,11 +70,11 @@ func TestExtensionTokensMayNotSendTerminalControls(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	b := connectGuardManager(t, h, srv.URL, "m-0b0b0b", answer)
-	if _, err := h.moveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(context.Background(), "mb", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	b.report(t, devicewire.State{Machine: proto.Machine{ID: "mb", Name: "mb"}})
-	eventually(t, 5*time.Second, "mb", func() bool { return h.localMachine("mb") != nil })
+	eventually(t, 5*time.Second, "mb", func() bool { return h.reg().MachineByID("mb") != nil })
 	var res assistantwire.SnapshotResult
 	if err := b.call(t, assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "b", Seq: 1, Sessions: []assistantwire.SessionView{
 		{SessionID: "b1", MachineID: "mb", Origin: "extension", OriginRef: "bx", OpenedBy: "bx"},
@@ -90,7 +90,7 @@ func TestExtensionTokensMayNotSendTerminalControls(t *testing.T) {
 	eventually(t, 5*time.Second, "B's chat and card", func() bool {
 		_, v := h.conversation("b1")
 		_, pending := h.reported.cards.Find("ask_own")
-		_, listed := h.localMachine("mb").session("b1")
+		_, listed := h.reg().MachineByID("mb").session("b1")
 		return v.OpenedBy == "bx" && pending && listed
 	})
 

@@ -13,6 +13,8 @@ import (
 	"slices"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -69,9 +71,9 @@ func TestSkillImportNodeRoutingAndDiscovery(t *testing.T) {
 		t.Fatalf("node list: %v %v", out, err)
 	}
 	cwd := assistantguest.AssistantDirOf(n.dir, n.home, dir)
-	_, release := n.assistantLarkEnv(cwd, "synthetic-session")
+	_, release := n.commandLaunch().Process(cwd, "synthetic-session")
 	defer release()
-	n.assistantRuntimeSkills(cwd)
+	nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 	for _, runtime := range []string{".claude", ".agents"} {
 		if b, err := os.ReadFile(filepath.Join(cwd, runtime, "skills", "example-upload", "scripts", "check.sh")); err != nil ||
 			string(b) != "#!/bin/sh\nexit 98\n" {

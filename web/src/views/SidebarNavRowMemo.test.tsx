@@ -7,7 +7,7 @@ import { showFullSidebar } from "../test/placed-entries";
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 // every ResizeObserver.observe, by the row's link (its href)
 const observed = vi.hoisted(() => new Map<string, number>());
 vi.hoisted(() => {
@@ -41,6 +41,7 @@ import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { getState, refresh, reset, upsertSession } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,6 +62,8 @@ let root: Root;
 const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); });
 };
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   showFullSidebar();

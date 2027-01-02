@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -316,12 +315,32 @@ func newFakeHost(hub *fakeHubClient) *fakeHost {
 	}
 }
 
-func (h *fakeHost) AssistantID() string {
-	if h.builtin {
-		return assistantwire.AssistantID
+func (h *fakeHost) portOptions() []webpublishadapt.Option {
+	return []webpublishadapt.Option{
+		webpublishadapt.WithAssistantID(func() string {
+			if h.builtin {
+				return assistantwire.AssistantID
+			}
+			return "custom-manager"
+		}),
+		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient {
+			if h.hub == nil {
+				return nil
+			}
+			return h.hub
+		}),
+		webpublishadapt.WithClock(func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) }),
 	}
-	return "custom-manager"
 }
+
+func newTestPort(host *fakeHost, extra ...webpublishadapt.Option) *webpublishadapt.Port {
+	return webpublishadapt.NewPort(host, append(host.portOptions(), extra...)...)
+}
+
+func bindTestPort(host *fakeHost, extensions func() any, appCall func(context.Context, string, string, any, any) error, extra ...webpublishadapt.Option) *webpublishadapt.Port {
+	return webpublishadapt.Bind(host, extensions, appCall, append(host.portOptions(), extra...)...)
+}
+
 func (h *fakeHost) CanonicalMachine(m string) string                               { return m }
 func (h *fakeHost) ExecutionMachine(_ context.Context, m, _ string, _ bool) string { return m }
 func (h *fakeHost) Session(_ context.Context, m, id string) (proto.Session, bool) {
@@ -339,50 +358,45 @@ func (h *fakeHost) Session(_ context.Context, m, id string) (proto.Session, bool
 	}
 	return proto.Session{MachineID: m, SessionID: id, Assistant: h.assistantSession}, true
 }
-func (h *fakeHost) GuestOf(_ context.Context, _, s string) ([]string, bool, error) {
-	if h.guestErr != nil {
-		return nil, false, h.guestErr
-	}
-	if h.guestBySession[s] {
-		return nil, true, nil
-	}
-	return nil, h.guest, nil
-}
-func (h *fakeHost) OutwardReader(_ context.Context, _, s string) bool {
-	if h.outwardBySession[s] {
-		return true
-	}
-	return h.outward
-}
-func (h *fakeHost) ConversationOrigin(_ context.Context, _, s string) (string, string, string, string, bool, error) {
+func (h *fakeHost) SessionOriginTrust(_ context.Context, m, s string, _, _, checkExternalAgent bool) (webpublishadapt.SessionOriginTrust, error) {
 	if h.originErr != nil {
-		return "", "", "", "", false, h.originErr
+		return webpublishadapt.SessionOriginTrust{}, h.originErr
 	}
-	if rec, ok := h.origins[s]; ok {
-		return rec.machineID, rec.origin, rec.ref, rec.ext, rec.found, nil
+	rec := h.origins[s]
+	if h.guestErr != nil {
+		return webpublishadapt.SessionOriginTrust{}, h.guestErr
 	}
-	return "", "", "", "", false, nil
-}
-func (h *fakeHost) IsReporter(_ context.Context, s string) (bool, error) {
-	if h.reporterErr != nil {
-		return false, h.reporterErr
-	}
-	return h.reporters[s], nil
-}
-func (h *fakeHost) ExternalAgentOrigin(_ context.Context, m, s string) (string, string, bool, error) {
-	if h.externalAgentErr != nil {
-		return "", "", false, h.externalAgentErr
-	}
-	if h.externalAgents[m+"/"+s] || h.externalAgents[s] {
-		return "extension", "ext_demo", true, nil
-	}
-	return "", "", false, nil
-}
-func (h *fakeHost) InboxSessionLinked(_ context.Context, m, s string, _ bool) (bool, error) {
+	guest := h.guest || h.guestBySession[s]
 	if h.inboxErr != nil {
-		return false, h.inboxErr
+		return webpublishadapt.SessionOriginTrust{}, h.inboxErr
 	}
-	return h.inboxLinked[m+"/"+s] || h.inboxLinked[s], nil
+	inboxLinked := h.inboxLinked[m+"/"+s] || h.inboxLinked[s]
+	if h.reporterErr != nil {
+		return webpublishadapt.SessionOriginTrust{}, h.reporterErr
+	}
+	reporter := h.reporters[s]
+	if h.pageRoutineErr != nil {
+		return webpublishadapt.SessionOriginTrust{}, h.pageRoutineErr
+	}
+	pageRoutine := h.pageRoutine || h.pageRoutineBySess[s]
+	var externalAgent bool
+	if checkExternalAgent {
+		if h.externalAgentErr != nil {
+			return webpublishadapt.SessionOriginTrust{}, h.externalAgentErr
+		}
+		externalAgent = h.externalAgents[m+"/"+s] || h.externalAgents[s]
+	}
+	return webpublishadapt.NewSessionOriginTrust(rec.machineID, rec.origin, rec.ext, rec.found, guest, inboxLinked, reporter, pageRoutine, externalAgent), nil
+}
+func (h *fakeHost) AssistantActivity(_ context.Context, _, s string) (outward, routine, background bool, err error) {
+	if h.outward || h.outwardBySession[s] {
+		return true, false, false, nil
+	}
+	background = h.background || h.backgroundBySess[s]
+	if h.routineErr != nil {
+		return false, false, background, h.routineErr
+	}
+	return false, h.routine || h.routineBySession[s], background, nil
 }
 func (h *fakeHost) AgentTodoLinks(_ context.Context, m, s, _ string) ([]webpublishadapt.TodoOriginInfo, error) {
 	if h.todoErr != nil {
@@ -405,25 +419,6 @@ func (h *fakeHost) AgentParentSession(_ context.Context, m, s string) (string, s
 	}
 	return "", "", "", false, nil
 }
-func (h *fakeHost) PageRoutineOf(_ context.Context, _, s string) (string, string, bool, error) {
-	if h.pageRoutineErr != nil {
-		return "", "", false, h.pageRoutineErr
-	}
-	if h.pageRoutine || h.pageRoutineBySess[s] {
-		return "rt", "pg", true, nil
-	}
-	return "", "", false, nil
-}
-func (h *fakeHost) RoutineConversation(_ context.Context, _, s string) (bool, error) {
-	if h.routineErr != nil {
-		return false, h.routineErr
-	}
-	return h.routine || h.routineBySession[s], nil
-}
-func (h *fakeHost) IsBackground(_ context.Context, s string) bool {
-	return h.background || h.backgroundBySess[s]
-}
-func (h *fakeHost) SupervisionHoldKey(_ context.Context, s string) string { return s }
 func (h *fakeHost) ConfirmOutboundOrErr(_ context.Context, _, _, _, _, _, _, _ string, _ json.RawMessage, _ string) error {
 	h.mu.Lock()
 	h.privacyCalls++
@@ -434,7 +429,6 @@ func (h *fakeHost) ReadViewHTML(_ context.Context, _, _, _ string, _ int64) (str
 	return h.viewHTML, h.viewTitle, h.viewErr
 }
 func (h *fakeHost) DeviceList(context.Context) []assistantwire.Device { return h.devices }
-func (h *fakeHost) PhysicalDevices() filetransfer.Physical            { return nil }
 func (h *fakeHost) MachineTrust(context.Context, string) error        { return h.machineTrustErr }
 func (h *fakeHost) Call(_ context.Context, device, method string, params, out any) error {
 	h.mu.Lock()
@@ -476,12 +470,6 @@ func (h *fakeHost) Call(_ context.Context, device, method string, params, out an
 		return errors.New("unexpected device call " + method)
 	}
 }
-func (h *fakeHost) HubClient() webpublishadapt.HubClient {
-	if h.hub == nil {
-		return nil
-	}
-	return h.hub
-}
 func (h *fakeHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	h.mu.Lock()
 	h.asked = append(h.asked, ix)
@@ -510,7 +498,6 @@ func (h *fakeHost) DismissQuestion(_ context.Context, interactionID string) {
 	}
 }
 func (h *fakeHost) Lang(context.Context) i18n.Lang { return h.lang }
-func (h *fakeHost) Now() time.Time                 { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) }
 
 func makeZipBytes(t *testing.T, files map[string]string) []byte {
 	t.Helper()
@@ -534,7 +521,7 @@ func makeZipBytes(t *testing.T, files map[string]string) []byte {
 func TestPortAvailableFollowsHubConfig(t *testing.T) {
 	hub := newFakeHubClient()
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 
 	if !p.Available(context.Background()) {
 		t.Fatal("expected Available() == true when hub enabled")
@@ -542,14 +529,14 @@ func TestPortAvailableFollowsHubConfig(t *testing.T) {
 
 	hubOff := newFakeHubClient()
 	hubOff.cfg.Enabled = false
-	pOff := webpublishadapt.NewPort(newFakeHost(hubOff))
+	pOff := newTestPort(newFakeHost(hubOff))
 	if pOff.Available(context.Background()) {
 		t.Fatal("expected Available() == false when hub disabled")
 	}
 
 	hostNonBuiltin := newFakeHost(hub)
 	hostNonBuiltin.builtin = false
-	if webpublishadapt.NewPort(hostNonBuiltin).Available(context.Background()) {
+	if newTestPort(hostNonBuiltin).Available(context.Background()) {
 		t.Fatal("expected Available() == false for non-builtin manager")
 	}
 }
@@ -607,7 +594,7 @@ func TestPortRefusesExcludedConversations(t *testing.T) {
 			hub := newFakeHubClient()
 			host := newFakeHost(hub)
 			tc.mutate(host)
-			p := webpublishadapt.NewPort(host)
+			p := newTestPort(host)
 			_, err := p.Execute(context.Background(), tc.caller, assistantwire.WebPublishRequest{
 				Title: "Demo",
 				HTML:  "<!doctype html><html><body>hi</body></html>",
@@ -638,7 +625,7 @@ func TestPortFirstPublishBindsCardBeforeAskAndReturnsPublishedURLOnPhoneConfirm(
 		TotalBytes:           44,
 	}
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 
 	host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 		if ix.Kind != proto.IxQuestion {
@@ -716,7 +703,7 @@ func TestPortWebAppSettlementDismissesPhoneCardAndUnblocksAsk(t *testing.T) {
 		TotalBytes:           30,
 	}
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 
 	unblock := make(chan struct{})
 	host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -775,7 +762,7 @@ func TestPortDeclineOrCancelNeverReturnsPublicURL(t *testing.T) {
 		AllowAutoUpdateOptIn: true,
 	}
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 		p.OnDraftSettled(assistantwire.ArtifactDraftSettledEvent{
 			DraftID:       "drf_dec",
@@ -819,7 +806,7 @@ func TestPortRoutineAndBackgroundAreDraftOnlyWithoutAutoUpdateOption(t *testing.
 			}
 			host := newFakeHost(hub)
 			tc.set(host)
-			p := webpublishadapt.NewPort(host)
+			p := newTestPort(host)
 
 			var gotOpts int
 			host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -857,7 +844,7 @@ func TestPortAutoUpdateSkipsCardAndFallbackShowsWarnings(t *testing.T) {
 		NetworkLevel: "standard",
 	}
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 
 	res, err := p.Execute(context.Background(), assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}, assistantwire.WebPublishRequest{
 		Title:            "Dashboard v3",
@@ -900,7 +887,7 @@ func TestPortAutoUpdateSkipsCardAndFallbackShowsWarnings(t *testing.T) {
 		questionText = ix.Questions[0].Question
 		return proto.Resolution{Cancel: true}, nil
 	}
-	p2 := webpublishadapt.NewPort(host2)
+	p2 := newTestPort(host2)
 	_, err = p2.Execute(context.Background(), assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}, assistantwire.WebPublishRequest{
 		Title:            "Dashboard v4",
 		HTML:             "<html><body>v4</body></html>",
@@ -945,7 +932,7 @@ func TestPortSourcePathDirectoryUnpacksAndAlwaysCallsFilePackDoneAndDedupsBlobs(
 	}
 	host.packBytes = zipData
 
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	res, err := p.Execute(context.Background(), assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}, assistantwire.WebPublishRequest{
 		Title:      "Vite App",
 		SourcePath: "~/app/dist",
@@ -995,7 +982,7 @@ func TestPortFromViewListAndWithdraw(t *testing.T) {
 	host.viewHTML = "<section>Chart</section>"
 	host.viewTitle = "Chart Card"
 
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 
 	// from_view wraps fragment into full HTML document.
 	res, err := p.Execute(context.Background(), assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}, assistantwire.WebPublishRequest{
@@ -1051,7 +1038,7 @@ func TestWebPublishUnboundManagerLocalizedErrors(t *testing.T) {
 			hub.unpublishErr = unboundErr
 			host := newFakeHost(hub)
 			host.lang = tc.lang
-			p := webpublishadapt.NewPort(host)
+			p := newTestPort(host)
 			caller := assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}
 
 			reqs := []assistantwire.WebPublishRequest{
@@ -1080,7 +1067,7 @@ func TestPortUnpublishActionInteractiveOnlyAndScoping(t *testing.T) {
 	// Interactive unpublish succeeds and forwards conversation + reason.
 	hub := newFakeHubClient()
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	res, err := p.Execute(context.Background(), caller, assistantwire.WebPublishRequest{
 		Action:           assistantwire.WebPublishActionUnpublish,
 		TargetArtifactID: "art_live_1",
@@ -1118,7 +1105,7 @@ func TestPortUnpublishActionInteractiveOnlyAndScoping(t *testing.T) {
 			h2 := newFakeHost(client)
 			h2.routine = tc.routine
 			h2.background = tc.background
-			p2 := webpublishadapt.NewPort(h2)
+			p2 := newTestPort(h2)
 			if _, err := p2.Execute(context.Background(), caller, assistantwire.WebPublishRequest{
 				Action:           assistantwire.WebPublishActionUnpublish,
 				TargetArtifactID: "art_live_1",
@@ -1174,7 +1161,7 @@ func TestPortAgentSessionFirstPublishRecordsProvenanceAndRequiresOwnerConfirm(t 
 	}
 	host.packBytes = zipRaw
 
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	caller := assistantwire.WebPublishCaller{MachineID: "laptop-1", SessionID: "ag-1"}
 	if !p.CanDraft(context.Background(), caller) {
 		t.Fatal("expected owner Agent session to be eligible for drafting")
@@ -1272,7 +1259,7 @@ func TestPortAgentSessionRoutineOriginIsDraftOnly(t *testing.T) {
 	}
 	host.routineBySession = map[string]bool{"conv-routine": true}
 
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	_, err := p.Execute(context.Background(), assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "ag-rt"}, assistantwire.WebPublishRequest{
 		Title: "Nightly Report",
 		HTML:  "<!doctype html><html><body>ok</body></html>",
@@ -1491,7 +1478,7 @@ func TestPortAgentSessionRefusesExternalOriginsFailClosed(t *testing.T) {
 			if caller.MachineID == "" {
 				caller = assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "ag-1"}
 			}
-			p := webpublishadapt.NewPort(host)
+			p := newTestPort(host)
 			if p.CanDraft(ctx, caller) {
 				t.Fatalf("CanDraft = true for %s, want false", tc.name)
 			}
@@ -1518,7 +1505,7 @@ func TestPortAgentSessionAllowsOwnerSubagent(t *testing.T) {
 		"m1/ag-parent": {MachineID: "m1", SessionID: "ag-parent", Assistant: false, Title: "Main Dev"},
 		"m1/ag-child":  {MachineID: "m1", SessionID: "ag-child", Assistant: false, IsSubagent: true, ParentSessionID: "ag-parent", Title: "Docs Helper"},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	caller := assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "ag-child"}
 	if !p.CanDraft(context.Background(), caller) {
 		t.Fatal("expected subagent of owner Agent session to be eligible")
@@ -1589,7 +1576,7 @@ func TestPortPageStateDirectReadsMineWritesAndDataTrust(t *testing.T) {
 	}
 
 	host := newFakeHost(hub)
-	p := webpublishadapt.NewPort(host)
+	p := newTestPort(host)
 	caller := assistantwire.WebPublishCaller{MachineID: "m1", SessionID: "c1"}
 
 	// state_list
@@ -1698,7 +1685,7 @@ func TestPortPageStatePublicReadConfirmationCardAndDelegateBlock(t *testing.T) {
 			},
 		}
 		host.devices = []assistantwire.Device{{ID: "m1", Name: "Work Laptop", Online: true}}
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		var capturedCard proto.Interaction
 		host.askFn = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -1783,7 +1770,7 @@ func TestPortPageStatePublicReadConfirmationCardAndDelegateBlock(t *testing.T) {
 		}
 		host := newFakeHost(hub)
 		host.lang = i18n.ZhHans
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		host.askFn = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
 			if !ix.OutwardWrite || !cardpolicy.DelegateBlockedInteraction(ix) {
@@ -1829,7 +1816,7 @@ func TestPortPageStatePublicReadConfirmationCardAndDelegateBlock(t *testing.T) {
 		}
 		host := newFakeHost(hub)
 		host.lang = i18n.Ja
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 		host.askFn = func(_ context.Context, _ proto.Interaction) (proto.Resolution, error) {
 			return proto.Resolution{Cancel: true}, nil
 		}
@@ -1865,7 +1852,7 @@ func TestPortPageStatePublicReadConfirmationCardAndDelegateBlock(t *testing.T) {
 			ValuePreview:  "true",
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 		host.askFn = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
 			p.OnStateSettled(assistantwire.ArtifactStateSettledEvent{
 				PendingID:     "st_fail_1",
@@ -1924,7 +1911,7 @@ func TestPortPageStateRoutinesBackgroundReadOnlyAndExternalOriginsRefused(t *tes
 			hub := newFakeHubClient()
 			host := newFakeHost(hub)
 			tc.mutate(host)
-			p := webpublishadapt.NewPort(host)
+			p := newTestPort(host)
 
 			// Reads succeed (with Interactive=false).
 			if _, err := p.Execute(context.Background(), tc.caller, assistantwire.WebPublishRequest{
@@ -1996,7 +1983,7 @@ func TestPortPageStateRoutinesBackgroundReadOnlyAndExternalOriginsRefused(t *tes
 			hub := newFakeHubClient()
 			host := newFakeHost(hub)
 			ec.mutate(host)
-			p := webpublishadapt.NewPort(host)
+			p := newTestPort(host)
 			ctx := context.Background()
 			if ec.ctx != nil {
 				ctx = ec.ctx()
@@ -2034,7 +2021,7 @@ func TestPortUpdatePreservesTargetTitleSummaryAndExpiryOnCard(t *testing.T) {
 			TotalBytes:           128,
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		var gotIx proto.Interaction
 		host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -2102,7 +2089,7 @@ func TestPortUpdatePreservesTargetTitleSummaryAndExpiryOnCard(t *testing.T) {
 			TotalBytes:           128,
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		var gotIx proto.Interaction
 		host.askFn = func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -2141,7 +2128,7 @@ func TestEarlySettledWaiterDuplicateResolutionNoPanic(t *testing.T) {
 			TotalBytes:   64,
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		earlyEv := assistantwire.ArtifactDraftSettledEvent{
 			DraftID:    "drf_early_dup",
@@ -2192,7 +2179,7 @@ func TestEarlySettledWaiterDuplicateResolutionNoPanic(t *testing.T) {
 			TotalBytes:   64,
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		p.OnDraftSettled(assistantwire.ArtifactDraftSettledEvent{
 			DraftID:    "drf_early_wd",
@@ -2243,7 +2230,7 @@ func TestEarlySettledWaiterDuplicateResolutionNoPanic(t *testing.T) {
 			ValuePreview:  `"hi"`,
 		}
 		host := newFakeHost(hub)
-		p := webpublishadapt.NewPort(host)
+		p := newTestPort(host)
 
 		earlyEv := assistantwire.ArtifactStateSettledEvent{
 			PendingID:  "st_early_dup",

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -26,9 +27,9 @@ import (
 var (
 	// errStartNotWaiting: the session has no failed start waiting on a startup question (it started, expired, or
 	// another answer already started it again).
-	errStartNotWaiting = refusal("start_not_waiting", "this session's start is not waiting on a question any more", nil)
+	errStartNotWaiting = sessionexec.Refusal("start_not_waiting", "this session's start is not waiting on a question any more", nil)
 	// errChoiceNotOffered: the answer is not one the question was offered (questionChoices).
-	errChoiceNotOffered = refusal("choice_not_offered", "that answer is not offered for this question", nil)
+	errChoiceNotOffered = sessionexec.Refusal("choice_not_offered", "that answer is not offered for this question", nil)
 )
 
 // echoWait is how long start.continue watches the question's line after typing an answer: a question that reads a
@@ -43,7 +44,7 @@ func (n *Node) startContinue(ctx context.Context, id, choice string) (*proto.Ses
 		return nil, errStartNotWaiting
 	}
 	if failed.spec.execution.SecretTicket != "" { // its values were for one start, and that one took them (secgate/secrets)
-		return nil, refusal(proto.CodeSecretEnvGone, "this start's secret values were used up; start it again", nil)
+		return nil, sessionexec.Refusal(proto.CodeSecretEnvGone, "this start's secret values were used up; start it again", nil)
 	}
 	pane, line := listed.StartErrorArgs["pane"], listed.StartErrorArgs["line"]
 	ask, c, err := offeredAnswer(line, choice)
@@ -163,7 +164,7 @@ func (n *Node) typeAnswer(ctx context.Context, pane, line string, ask termhost.S
 		return false, nil
 	}
 	ctx = withStartTyping(ctx, pane) // the shell, not an agent, is what reads the answer (Orca: typeGate)
-	if err := n.sendKeys(ctx, pane, c.Keys()...); err != nil {
+	if err := n.paneIO().SendKeys(ctx, pane, c.Keys()...); err != nil {
 		return false, err
 	}
 	if !ask.SingleKey() {
@@ -192,13 +193,13 @@ func (n *Node) enterAfterEcho(ctx context.Context, pane, line string, c termhost
 		last := lastLine(shown)
 		if last != line {
 			if rest, ok := strings.CutPrefix(last, line); ok && strings.EqualFold(strings.TrimSpace(rest), key) {
-				_ = n.sendKeys(ctx, pane, "enter")
+				_ = n.paneIO().SendKeys(ctx, pane, "enter")
 			}
 			return
 		}
 		if !time.Now().Before(deadline) {
 			if lineMode {
-				_ = n.sendKeys(ctx, pane, "enter")
+				_ = n.paneIO().SendKeys(ctx, pane, "enter")
 			}
 			return
 		}

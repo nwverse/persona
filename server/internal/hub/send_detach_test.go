@@ -65,7 +65,7 @@ func TestHubSendMessageDetachesPendingCommandApprovalOverBus(t *testing.T) {
 	h := newTestHub(t)
 	h.store = newSentStore()
 	pipeNode(t, h, "box", func(context.Context) error { return nil })
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.info.Home = "/home/u"
 	editSessions(m, func([]proto.Session) []proto.Session {
 		return []proto.Session{{

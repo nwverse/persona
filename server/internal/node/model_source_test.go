@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -181,7 +182,7 @@ func TestModelSourceChangesProcessFingerprintAndSurvivesResume(t *testing.T) {
 		t.Fatal("allowlist change reuses process")
 	}
 	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude", Cwd: t.TempDir(), ModelSource: e.Source})
-	resumed := n.resumeWith(testThread, sendOpts{})
+	resumed := n.resumeWith(testThread, inputwire.SendOptions{})
 	if resumed.execution.Source != e.Source {
 		t.Fatalf("resume source=%+v", resumed.execution.Source)
 	}

@@ -18,6 +18,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 type wiringLogBuffer struct {
@@ -45,7 +46,7 @@ func newArtifactWiringHub(t *testing.T) (*Hub, *httptest.Server, *db.DB, *wiring
 	h.cfg.PublicURL = "https://app.example.com"
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 	logs := &wiringLogBuffer{}
 	h.logger = log.New(logs, "", 0)
@@ -70,7 +71,7 @@ func TestArtifactsOwnerEnrollmentRefusalsOnRealHub(t *testing.T) {
 
 	device := func(tok db.DeviceToken) (raw, id string) {
 		t.Helper()
-		raw = "jd_" + randomToken()
+		raw = "jd_" + httpauth.RandomToken()
 		id = "dev_" + randomHex(6)
 		tok.ID = id
 		if tok.Name == "" {
@@ -139,7 +140,7 @@ func TestArtifactsOwnerEnrollmentRefusalsOnRealHub(t *testing.T) {
 		}
 	}
 
-	pairCode := "jp_" + randomToken()
+	pairCode := "jp_" + httpauth.RandomToken()
 	if err := store.CreatePairToken(ctx, hashToken(pairCode), time.Now().Add(time.Hour), ""); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +167,7 @@ func TestArtifactsOwnerEnrollmentRefusalsOnRealHub(t *testing.T) {
 func TestArtifactStateSecretsAreHiddenFromRealRequestLog(t *testing.T) {
 	_, srv, store, logs := newArtifactWiringHub(t)
 	ctx := t.Context()
-	rawToken := "jd_" + randomToken()
+	rawToken := "jd_" + httpauth.RandomToken()
 	devID := "dev_" + randomHex(6)
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "browser", Kind: "web", Role: roleFull}, hashToken(rawToken)); err != nil {
 		t.Fatal(err)

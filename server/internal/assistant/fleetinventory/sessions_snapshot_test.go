@@ -106,6 +106,9 @@ func TestSnapshotDeviceSessions(t *testing.T) {
 	if !fleetinventory.CurrentConnectionFresh(wrapped, "box") {
 		t.Fatal("CurrentConnectionFresh bypassed embedded *devices.Devices wrapper overrides")
 	}
+	if got := fleetinventory.MachineSessionsVersion(wrapped, "box"); got != 0 {
+		t.Fatalf("embedded device wrapper exposed a machine version of %d", got)
+	}
 	if got := fleetinventory.FleetSessionsVersion(wrapped); got != 0 {
 		t.Fatalf("embedded *devices.Devices wrapper leaked FleetSessionsVersion=%d, want 0", got)
 	}

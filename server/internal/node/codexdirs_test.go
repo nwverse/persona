@@ -5,8 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"io"
 	"log"
 	"os"
@@ -14,6 +12,9 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/rpc"
 
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -85,7 +86,7 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.allowTempCodexHomes = true
+	n.codexPool.AllowTemporaryHomes(true)
 	n.bin = "/usr/local/bin/personad"
 	setProcesses(n, func() []codexdiscovery.Process {
 		return []codexdiscovery.Process{
@@ -135,7 +136,7 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	}
 
 	// 3. EnsureCodexHooks never writes hooks.json inside a blocked home.
-	n.EnsureCodexHooks([]string{canonDefault, canonEphemeral, canonWork})
+	n.hookDriver().EnsureCodexHooks([]string{canonDefault, canonEphemeral, canonWork})
 	if _, err := os.Stat(filepath.Join(ephemeral, "hooks.json")); err == nil {
 		t.Fatal("EnsureCodexHooks wrote hooks.json into blocked ephemeral home")
 	}
@@ -208,7 +209,7 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.allowTempCodexHomes = true
+	n.codexPool.AllowTemporaryHomes(true)
 	testSetKnown(n, []string{claudeWork})
 
 	// Initial configure with both codex_dirs_blocked and codex filters the blocked home before storing it.
@@ -248,7 +249,7 @@ func TestBlockingCodexDirsReportsTheInventoryAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.allowTempCodexHomes = true
+	n.codexPool.AllowTemporaryHomes(true)
 	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	var reported []proto.CodexConfig
 	fixtureReport(n, func(cfg proto.CodexConfig) { reported = append(reported, cfg) })

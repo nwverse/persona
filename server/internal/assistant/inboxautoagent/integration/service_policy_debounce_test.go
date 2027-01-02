@@ -206,7 +206,7 @@ func TestServicePerChatAndPerSenderAutoAgentPolicies(t *testing.T) {
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Must be blocked by visibility",
 				"at":            time.Now().UTC().Add(-2 * time.Minute),
 				"auto_start_at": time.Now().UTC().Add(-time.Minute),
@@ -219,7 +219,7 @@ func TestServicePerChatAndPerSenderAutoAgentPolicies(t *testing.T) {
 			row["reply_classified_of"] = "m1"
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Must be blocked by reply policy",
 				"at":            time.Now().UTC().Add(-2 * time.Minute),
 				"auto_start_at": time.Now().UTC().Add(-time.Minute),
@@ -272,7 +272,7 @@ func TestServicePerChatAndPerSenderAutoAgentPolicies(t *testing.T) {
 			row["suggest_seq"] = 1
 			row["suggestion"] = map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Must be cleared by TwinNever",
 				"at":            time.Now().UTC().Add(-2 * time.Minute),
 				"auto_start_at": time.Now().UTC().Add(-time.Minute),
@@ -557,7 +557,7 @@ func TestServiceGroupDebounceAndConcurrency(t *testing.T) {
 		raw, _, _ := st.InboxItem(t.Context(), "lark:grp:704")
 		var row map[string]any
 		_ = json.Unmarshal(raw, &row)
-		row["handling"] = map[string]any{"owner": "manager", "state": assistant.HandlingFailed, "error": "timed out"}
+		row["handling"] = map[string]any{"owner": "manager", "state": record.HandlingFailed, "error": "timed out"}
 		row["agent"] = map[string]any{"state": assistant.AgentFailed, "debounce_until": now.Add(2 * time.Minute)}
 		updated, _ := json.Marshal(row)
 		_ = st.PutInboxItem(t.Context(), "lark:grp:704", updated, now, nil)

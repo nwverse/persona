@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +22,7 @@ import (
 
 const testUnlinkedReason = "assistant-tasks.check_agy_unlinked"
 
-func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo, proto.Session) {
+func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, todobook.Todo, proto.Session) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.hello.Locale = locale
@@ -31,9 +32,9 @@ func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo,
 	s := newServiceOn(t, f, nil)
 	linked := time.Now().UTC().Add(-time.Hour)
 	pane := proto.Session{SessionID: "agy-w1-p1", Agent: "agy", PaneID: "w1:p1", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: linked}
-	todo := Todo{ID: "task", Title: "Check the app", Origin: "conv1", CreatedAt: linked,
-		Supervision: &Supervision{Supervisor: "conv1"},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
+	todo := todobook.Todo{ID: "task", Title: "Check the app", Origin: "conv1", CreatedAt: linked,
+		Supervision: &todobook.Supervision{Supervisor: "conv1"},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	f.setSessions("box", pane)
 	f.setItems(proto.Item{ID: "agy#0", Seq: 1, Role: "system", Kind: proto.KindNotice, Text: "Transcript unavailable"})
@@ -108,7 +109,7 @@ func TestAgyUnlinkedCandidates(t *testing.T) {
 	codex.Agent = "codex"
 	aliased := row("agy-already-assigned", time.Minute)
 	aliased.SetAliases([]string{"agy-old-pane"})
-	putTodo(s, Todo{ID: "other", Title: "Another task", Origin: "conv1", CreatedAt: linked, Agents: []TodoAgent{
+	putTodo(s, todobook.Todo{ID: "other", Title: "Another task", Origin: "conv1", CreatedAt: linked, Agents: []todobook.TodoAgent{
 		{MachineID: "box", SessionID: "agy-old-pane"}, {MachineID: "box", SessionID: "agy-taken"},
 	}})
 	f.setSessions("other-box", row("agy-other-computer", time.Minute))
@@ -207,7 +208,7 @@ func TestAgyUnlinkedWithAnotherAgent(t *testing.T) {
 			s, f, todo, pane := unlinkedPaneFixture(t, "en")
 			pane.LastText = "Stale text from the previous conversation."
 			other := proto.Session{SessionID: "codex-other", Agent: "codex", Cwd: pane.Cwd}
-			todo.Agents = append(todo.Agents, TodoAgent{MachineID: "box", SessionID: other.SessionID, LinkedAt: todo.CreatedAt, Agent: other.Agent})
+			todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: "box", SessionID: other.SessionID, LinkedAt: todo.CreatedAt, Agent: other.Agent})
 			putTodo(s, todo)
 			f.setSessions("box", pane, other)
 			f.judge = `{"verdict":"not_done","reason":"One step remains."}`
@@ -310,7 +311,7 @@ func TestAgyUnlinkedManualCheckLanguage(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	var public struct {
-		TodoCheck
+		todobook.TodoCheck
 		Applied bool `json:"applied"`
 	}
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &public) != nil || !public.Applied ||
@@ -333,9 +334,9 @@ func TestAgyUnlinkedLogicalSwitchQueuesOnlyShortReason(t *testing.T) {
 	candidate := proto.Session{SessionID: "agy-private-conversation", Agent: "agy", SourceKind: proto.SourceRuntime,
 		SourceInstanceID: "agy", Cwd: pane.Cwd, UpdatedAt: time.Now()}
 	f.setSessions("box", pane, candidate)
-	todo := Todo{ID: "unlinked", Title: "Check the app", Origin: root, CreatedAt: linked,
-		Supervision: &Supervision{Supervisor: root, SupervisorSource: "explicit"},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
+	todo := todobook.Todo{ID: "unlinked", Title: "Check the app", Origin: root, CreatedAt: linked,
+		Supervision: &todobook.Supervision{Supervisor: root, SupervisorSource: "explicit"},
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	reason := i18n.T(s.lang(ctx), checkReasonAgyUnlinked)
 	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Detail: reason,

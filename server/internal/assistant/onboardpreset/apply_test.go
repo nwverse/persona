@@ -209,8 +209,8 @@ func TestNonWhitelistAndInvalidValuesWriteNothing(t *testing.T) {
 		}},
 		"bad value": {Preset: assistantwire.OnboardPresetIDDaily, Changes: []assistantwire.OnboardPresetSetting{badValue}},
 		"duplicate": {Preset: assistantwire.OnboardPresetIDDaily, Changes: []assistantwire.OnboardPresetSetting{duplicate, duplicate}},
-		"key outside preset": {Preset: assistantwire.OnboardPresetIDDaily, Changes: []assistantwire.OnboardPresetSetting{
-			{Key: assistantwire.OnboardPresetKeyReadOnlyMode, Value: assistantwire.OnboardPresetText("sandbox")},
+		"retired key": {Preset: assistantwire.OnboardPresetIDDaily, Changes: []assistantwire.OnboardPresetSetting{
+			{Key: "assistant.readonly_mode", Value: assistantwire.OnboardPresetText("sandbox")},
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {

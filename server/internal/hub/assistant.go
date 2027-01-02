@@ -33,7 +33,7 @@ func (m *Machine) assistantCwdOf(id string) string {
 // space's). Another manager's, left on m when m moved away from it, is not: the new manager does not read it
 // (docs/assistant/managers.md "Directories on a computer").
 func (m *Machine) isAssistant(s proto.Session) bool {
-	owner := m.hub.machineOwner(m.cfg.ID)
+	owner := m.hub.reg().MachineOwner(m.cfg.ID)
 	return isAssistantOf(s, m.assistantCwdOf(owner), owner)
 }
 

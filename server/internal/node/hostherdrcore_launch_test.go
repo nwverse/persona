@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 )
 
 // Pure CoreHost layout/conflict/shell-run white-box tests live in
@@ -93,7 +95,7 @@ func TestHerdrCoreStartsInTheAppsSpace(t *testing.T) {
 
 	sends := hc.trace("terminal.send")
 	if len(sends) != 1 || !strings.Contains(sends[0], `"terminal":"t101"`) || !strings.Contains(sends[0], `"text":". `) ||
-		!strings.Contains(sends[0], startScriptPrefix) {
+		!strings.Contains(sends[0], startfile.StartScriptPrefix) {
 		t.Errorf("terminal.send %v", sends)
 	}
 	if k := hc.trace("terminal.kill"); len(k) != 1 || !strings.Contains(k[0], "t101") {
@@ -175,7 +177,7 @@ func TestHerdrCoreStartUsesCoreShell(t *testing.T) {
 			var line, script string
 			hc.handle("terminal.send", func(p map[string]any) any {
 				line = str(p["text"])
-				files, _ := filepath.Glob(filepath.Join(n.dir, startScriptPrefix+"*"))
+				files, _ := filepath.Glob(filepath.Join(n.dir, startfile.StartScriptPrefix+"*"))
 				if len(files) == 1 {
 					b, err := os.ReadFile(files[0])
 					if err != nil {

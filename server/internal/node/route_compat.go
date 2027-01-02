@@ -28,5 +28,5 @@ func (n *Node) admitSession(ctx context.Context, id string, params json.RawMessa
 	if err != nil {
 		return ctx, err
 	}
-	return context.WithValue(ctx, admissionKey{}, a.On(n.logical)), nil
+	return sessionexec.WithAdmission(ctx, a.On(n.logical)), nil
 }

@@ -18,7 +18,7 @@ func enableCoveredByTask(t *testing.T, s *Service) {
 }
 
 // seedCoveringTask creates a second open todo carrying an active Agent, so it is a valid cover target.
-func seedCoveringTask(t *testing.T, s *Service, title string) Todo {
+func seedCoveringTask(t *testing.T, s *Service, title string) todobook.Todo {
 	t.Helper()
 	target, err := s.createTodo(context.Background(), title, "remaining landing work", "conv1", "")
 	if err != nil {
@@ -138,9 +138,7 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	}
 	target := seedCoveringTask(t, s, "Landing work")
 	enableCoveredByTask(t, s)
-	s.todos.mu.Lock()
-	s.todos.todos[source.ID].CoveredBy = target.ID
-	s.todos.mu.Unlock()
+	bookEditRow(s, source.ID, func(t *todobook.Todo) { t.CoveredBy = target.ID })
 	// Completing the covering task fires the terminal hook.
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)

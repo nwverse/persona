@@ -13,6 +13,8 @@ import {
   accountRestrictedError,
   compactResendKind,
   contextTooLongError,
+  errorObjectHasTerminalStop,
+  errorObjectIsNonRetryable,
   inlineMediaBudgetError,
   safeguardsError,
   isBareContextTooLongLine,
@@ -509,6 +511,75 @@ describe("a safeguards refusal", () => {
     expect(generic400.code).toBeUndefined();
     expect(generic400.reason).toBe(t("lib-api-errors.bad_request"));
   });
+
+  it.each([
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"refusal"}}',
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"content_filter"}}',
+    '{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"}',
+    '{"error":{"message":"unavailable"},"request":{"note":"safety classifier refused"}}',
+    '{"error":{"message":"unavailable","trace":{"stop_reason":"refusal"}}}',
+    '{"error":{"message":"unavailable"},"input":"[frontier_llm] request too large"}',
+    '{"error":{"message":"unavailable"},"trace":"{\\"stop_reason\\":\\"refusal\\"}"}',
+    '{"error":{"message":"unavailable"},"trace":"{\\"stop_details\\":{\\"type\\":\\"refusal\\"}}"}',
+    '{"type":"response.failed","response":{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"},"trace":{"id":"t1"}}',
+  ])("treats quoted refusal markers in 503 diagnostic/echo fields as unconfirmed with retry off (#51937): %s", async (body) => {
+    const raw = `API Error: 503 ${body}`;
+    expect(safeguardsError(raw)).toBe(false);
+    for (const info of [parseAPIError(raw), parseRetryAPIError(raw.slice("API Error: ".length))]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(503);
+      expect(info!.code).toBeUndefined();
+      expect(info!.transient).toBe(false);
+      expect(info!.unconfirmed).toBe(true);
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.unconfirmed_failure"));
+      expect(info!.reason).not.toBe(t("lib-api-errors.safeguards"));
+    }
+
+    await initI18n("en");
+    const enInfo = parseAPIError(raw)!;
+    expect(enInfo.reason.toLowerCase()).toContain("unconfirmed");
+    expect(enInfo.reason.toLowerCase()).not.toContain("safeguards");
+    expect(t("lib-api-errors.unconfirmed_failure_hint").toLowerCase()).toContain("unconfirmed");
+  });
+
+  it.each([
+    '{"error":{"message":"safety classifier refused"},"trace":{"note":"unrelated diagnostic"}}',
+    '{"error":"blocked","message":"safety classifier refused","trace":{"id":"t1"}}',
+    '{"error":[{"message":"safety classifier refused"}],"trace":{"id":"t1"}}',
+    '{"type":"response.failed","response":{"error":{"message":"safety classifier refused"}},"trace":{"id":"t1"}}',
+    '{"error":{"message":"The model\'s safeguards flagged this message. Details: [frontier_llm]"},"trace":{"id":"t1"}}',
+    '{"error":{"code":"content_filter","message":"blocked"},"trace":{"note":"unrelated"}}',
+    '{"error":{"message":"unavailable"},"stop_reason":"refusal","trace":{"note":"unrelated"}}',
+    '{"error":{"message":"unavailable","stop_reason":"refusal"},"trace":{"note":"unrelated"}}',
+    '{"stop_reason":"refusal","trace":{"note":"unrelated"}}',
+    '{"stop_reason":"content_filter","trace":{"id":"t1"}}',
+    '{"stop_details":{"type":"refusal"}}',
+  ])("keeps direct safeguards error messages and stop_reason confirmed alongside trace fields (#51937): %s", (body) => {
+    const raw = `API Error: 503 ${body}`;
+    expect(safeguardsError(raw)).toBe(true);
+    for (const info of [parseAPIError(raw), parseRetryAPIError(raw.slice("API Error: ".length))]) {
+      expect(info).not.toBeNull();
+      expect(info!.status).toBe(503);
+      expect(info!.code).toBe("safeguards");
+      expect(info!.transient).toBe(false);
+      expect(info!.unconfirmed).toBeUndefined();
+      expect(retryable(info!)).toBe(false);
+      expect(info!.reason).toBe(t("lib-api-errors.safeguards"));
+    }
+  });
+
+  it("keeps plain 503 unavailable JSON transient and retryable (#51937)", () => {
+    const raw = 'API Error: 503 {"error":{"message":"unavailable"}}';
+    expect(safeguardsError(raw)).toBe(false);
+    const info = parseAPIError(raw)!;
+    expect(info.status).toBe(503);
+    expect(info.code).toBeUndefined();
+    expect(info.transient).toBe(true);
+    expect(info.unconfirmed).toBeUndefined();
+    expect(retryable(info)).toBe(true);
+    expect(info.reason).toBe(t("lib-api-errors.unavailable"));
+  });
 });
 
 describe("embedded HTTP status extraction and provider error classification (#50766)", () => {
@@ -699,5 +770,37 @@ describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
       expect(viaRetry?.code).not.toBe(ACCOUNT_RESTRICTED_CODE);
       expect(viaRetry?.transient).not.toBe(false);
     }
+  });
+});
+
+describe("bounded error and response.error retry guards", () => {
+  it("detects terminal stops under bounded error and response.error envelopes without misclassifying bare retryable:false", () => {
+    expect(errorObjectHasTerminalStop({ error: { stop_reason: "refusal" } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ error: { code: "safeguards_refusal" } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { stop_reason: "refusal" } } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { code: "safeguards_refusal" } } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { type: "account_suspended" } } })).toBe(true);
+
+    expect(errorObjectIsNonRetryable({ response: { error: { retryable: false } } })).toBe(true);
+    expect(errorObjectIsNonRetryable({ error: { retryable: false } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { retryable: false } } })).toBe(false);
+    expect(errorObjectHasTerminalStop({ error: { retryable: false } })).toBe(false);
+  });
+
+  it("ignores diagnostic echoes, trace fields, and unbounded nesting", () => {
+    const echoAndTrace = {
+      error: {
+        message: "Unavailable",
+        trace: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false },
+      },
+      request: { error: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false } },
+      response: { trace: { retryable: false } },
+    };
+    expect(errorObjectHasTerminalStop(echoAndTrace)).toBe(false);
+    expect(errorObjectIsNonRetryable(echoAndTrace)).toBe(false);
+
+    const tooDeep = { error: { error: { error: { stop_reason: "refusal", retryable: false } } } };
+    expect(errorObjectHasTerminalStop(tooDeep)).toBe(false);
+    expect(errorObjectIsNonRetryable(tooDeep)).toBe(false);
   });
 });

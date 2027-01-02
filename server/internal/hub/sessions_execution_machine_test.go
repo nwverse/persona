@@ -16,9 +16,9 @@ func TestSessionsAPIExposesExecutionMachineID(t *testing.T) {
 	h := newTestHub(t)
 	origin := newMachine(h, MachineConfig{ID: "origin-mac", Name: "Origin Mac"})
 	target := newMachine(h, MachineConfig{ID: "target-box", Name: "Target Box"})
-	h.machines = []*Machine{origin, target}
-	h.byID["origin-mac"] = origin
-	h.byID["target-box"] = target
+	h.reg().ReplaceRosterOrder([]*Machine{origin, target})
+	h.reg().PutMachine("origin-mac", origin)
+	h.reg().PutMachine("target-box", target)
 
 	switched := proto.Session{
 		MachineID: "origin-mac",

@@ -41,7 +41,7 @@ func (s *Store) saveInitialReplay(path, kind, id, summary string, receipt *opRep
 	}
 	s.lockArchive()
 	defer s.unlockArchive()
-	old, exists, err := readRegularFileStrict(s.path(kind, id, "summary.md"))
+	old, exists, err := s.readSummaryBytesStrict(kind, id)
 	if err != nil {
 		return err
 	}

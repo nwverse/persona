@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -52,7 +53,7 @@ func (n *Node) replayWorkerReport(ctx context.Context, raw any) ([]byte, error) 
 	if err := n.awaitStateLoaded(callCtx); err != nil {
 		return nil, err
 	}
-	return json.Marshal(n.callCLISession(callCtx, nil, req, session, false, false, false))
+	return json.Marshal(n.toolCLI().ReplayReport(callCtx, req, session))
 }
 
 // queuedReportCallerAllowed preserves the socket's Assistant-lineage refusal during detached replay.
@@ -66,23 +67,23 @@ func (n *Node) queuedReportSession(req nodeclient.Request) (string, bool) {
 	if len(line) == 0 {
 		return "", false
 	}
-	if _, assistant := assistantIn(line, n.assistantRoots()); assistant {
+	if _, assistant := runtimeextras.FirstMapMatch(line, n.assistantCallers().AssistantRoots()); assistant {
 		return "", false
 	}
 	if req.CodexThreadID != "" {
-		if env := outermostCodexThread(line); env != "" && env != req.CodexThreadID {
+		if env := n.agentCallers().OutermostCodexThread(line); env != "" && env != req.CodexThreadID {
 			return "", false
 		}
-		if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+		if t3, inT3 := n.agentCallers().T3CodeCodexCaller(line, parentPID, req); inT3 {
 			return t3, t3 != ""
 		}
-		return n.cliAgentCaller(req), true
+		return n.agentCallers().CLIAgentCaller(req), true
 	}
 	// An old pane-only record has no immutable session. Do not transfer it
 	// to a new occupant once its original Agent process is gone.
 	for _, pid := range line {
-		if slices.Contains(n.panesForKnownPID(pid), req.Pane) {
-			return n.cliAgentCaller(req), true
+		if slices.Contains(n.agentCallers().PanesForKnownPID(pid), req.Pane) {
+			return n.agentCallers().CLIAgentCaller(req), true
 		}
 	}
 	return "", false

@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"sort"
 	"strings"
 	"time"
 
@@ -22,11 +21,11 @@ import (
 func isOutsideDecisionTodo(id string) bool { return strings.HasPrefix(id, "todo_od_") }
 
 // isPlainPersonalTodo reports whether t has no owning conversation, plan, or supervision ledger (made by hand).
-func isPlainPersonalTodo(t Todo) bool {
+func isPlainPersonalTodo(t todobook.Todo) bool {
 	return strings.TrimSpace(t.Origin) == "" && strings.TrimSpace(t.PlanID) == "" && t.Supervision == nil
 }
 
-func parentCloseoutKey(parent Todo, children []Todo) string {
+func parentCloseoutKey(parent todobook.Todo, children []todobook.Todo) string {
 	return taskapp.ParentCloseoutKey(parent.ReopenedAt, len(children), func(i int) (string, bool, bool, *time.Time) {
 		c := children[i]
 		return c.ID, c.Cancelled(), c.StartError != "" && !c.FollowUpStartFailed(), c.ReopenedAt
@@ -34,7 +33,7 @@ func parentCloseoutKey(parent Todo, children []Todo) string {
 }
 
 // childDeliveryPRs returns the deduplicated merged/delivery PR URLs for a child to-do.
-func (s *Service) childDeliveryPRs(ctx context.Context, child Todo) ([]string, error) {
+func (s *Service) childDeliveryPRs(ctx context.Context, child todobook.Todo) ([]string, error) {
 	delivery, err := s.todoDeliveryPRs(ctx, child)
 	if err != nil {
 		return nil, err
@@ -51,7 +50,7 @@ func (s *Service) childDeliveryPRs(ctx context.Context, child Todo) ([]string, e
 	return out, nil
 }
 
-func parentCloseoutChildOutcome(c Todo) (string, string) {
+func parentCloseoutChildOutcome(c todobook.Todo) (string, string) {
 	cancelNote := ""
 	if c.Supervision != nil {
 		for i := len(c.Supervision.Reviews) - 1; i >= 0; i-- {
@@ -69,7 +68,7 @@ func parentCloseoutChildOutcome(c Todo) (string, string) {
 		prompts.ParentCloseoutOutcomeCancelled, prompts.ParentCloseoutOutcomeStartFailed, prompts.ParentCloseoutOutcomeDone)
 }
 
-func (s *Service) checkParentCloseoutReady(ctx context.Context, parent Todo) ([]Todo, []prompts.ParentCloseoutChild, bool, error) {
+func (s *Service) checkParentCloseoutReady(ctx context.Context, parent todobook.Todo) ([]todobook.Todo, []prompts.ParentCloseoutChild, bool, error) {
 	openParent := parent.DoneAt == nil && !parent.Cancelled() && parent.StartError == "" &&
 		!isAskTodo(parent.ID) && !isOutsideDecisionTodo(parent.ID) && !todobook.TodoHasActiveAgent(parent)
 	children := s.realPartOfChildren(parent)
@@ -94,26 +93,13 @@ func (s *Service) checkParentCloseoutReady(ctx context.Context, parent Todo) ([]
 }
 
 // realPartOfChildren returns parent's real children, excluding synthetic ask and outside-decision rows.
-func (s *Service) realPartOfChildren(parent Todo) []Todo {
-	s.todos.mu.RLock()
-	var children []Todo
-	for _, t := range s.todos.todos {
-		if t.PartOf != parent.ID || t.ID == parent.ID || isAskTodo(t.ID) || isOutsideDecisionTodo(t.ID) {
-			continue
-		}
-		children = append(children, copyTodoLocked(t))
-	}
-	s.todos.mu.RUnlock()
-	sort.Slice(children, func(i, j int) bool {
-		if !children[i].CreatedAt.Equal(children[j].CreatedAt) {
-			return children[i].CreatedAt.Before(children[j].CreatedAt)
-		}
-		return children[i].ID < children[j].ID
+func (s *Service) realPartOfChildren(parent todobook.Todo) []todobook.Todo {
+	return s.book().RealChildren(parent, func(id string) bool {
+		return isAskTodo(id) || isOutsideDecisionTodo(id)
 	})
-	return children
 }
 
-func (s *Service) parentCloseoutSupervisor(ctx context.Context, cfg Settings, parent Todo, children []Todo) string {
+func (s *Service) parentCloseoutSupervisor(ctx context.Context, cfg Settings, parent todobook.Todo, children []todobook.Todo) string {
 	isLive := func(id string) bool {
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || s.isLeaderRef(id) {
 			return false
@@ -128,11 +114,11 @@ func (s *Service) parentCloseoutSupervisor(ctx context.Context, cfg Settings, pa
 		}
 		return false
 	}
-	return taskapp.ResolveParentCloseoutSupervisor(parent.IsConcern(), cfg.Main, supervisorOf(parent), parent.Origin, s.isLeaderRef, isLive, func() string {
+	return taskapp.ResolveParentCloseoutSupervisor(parent.IsConcern(), cfg.Main, todobook.SupervisorOf(parent), parent.Origin, s.isLeaderRef, isLive, func() string {
 		return taskapp.SharedChildLeader(len(children), func(i int) (string, string) {
 			c, sup, orig := children[i], "", ""
-			if s.supervisionRoleOf(ctx, supervisorOf(c)).IsLeader() {
-				sup = supervisorOf(c)
+			if s.supervisionRoleOf(ctx, todobook.SupervisorOf(c)).IsLeader() {
+				sup = todobook.SupervisorOf(c)
 			}
 			if s.supervisionRoleOf(ctx, c.Origin).IsLeader() {
 				orig = c.Origin
@@ -163,7 +149,7 @@ func (s *Service) parentCloseoutTold(ctx context.Context, list []supervisequeue.
 			wakes = append(wakes, wakemarks.NewDelivered(g.Todo, g.Key, g.To))
 		}
 	}
-	s.todos.markers.RememberParents(ctx, wakes)
+	s.book().RememberParents(ctx, wakes)
 }
 
 // clearSentParentCloseout removes in-memory sent markers for supervisequeue.SigParentCloseout signals dropped before delivery.
@@ -186,7 +172,7 @@ func (s *Service) resetParentCloseoutWake(ctx context.Context, todoID string) {
 		return
 	}
 	ids := []string{todoID}
-	if t, ok := s.todoNow(todoID); ok && strings.TrimSpace(t.PartOf) != "" && t.PartOf != todoID {
+	if t, ok := s.book().Now(todoID); ok && strings.TrimSpace(t.PartOf) != "" && t.PartOf != todoID {
 		ids = append(ids, strings.TrimSpace(t.PartOf))
 	}
 	b := &s.supervise
@@ -198,7 +184,7 @@ func (s *Service) resetParentCloseoutWake(ctx context.Context, todoID string) {
 	}
 	b.mu.Unlock()
 
-	s.todos.markers.ResetParents(ctx, todoID, ids)
+	s.book().ResetParents(ctx, todoID, ids)
 
 	for _, id := range ids {
 		s.clearParentCloseoutDedup(ctx, id)
@@ -207,13 +193,13 @@ func (s *Service) resetParentCloseoutWake(ctx context.Context, todoID string) {
 
 // maybeEmitParentCloseout evaluates parent and, if all part_of children are terminal and not already woken for this
 // child-outcome set, queues one supervisequeue.SigParentCloseout supervision signal for its owning conversation.
-func (s *Service) maybeEmitParentCloseout(ctx context.Context, parent Todo) {
+func (s *Service) maybeEmitParentCloseout(ctx context.Context, parent todobook.Todo) {
 	children, _, ready, err := s.checkParentCloseoutReady(ctx, parent)
 	if err != nil || !ready {
 		return
 	}
 	key := parentCloseoutKey(parent, children)
-	if recorded, err := s.todos.markers.ParentRecorded(ctx, parent.ID, key); err != nil || recorded {
+	if recorded, err := s.book().ParentRecorded(ctx, parent.ID, key); err != nil || recorded {
 		if err != nil {
 			s.logf("parent_closeout: check wake marker for %s: %v", parent.ID, err)
 		}
@@ -244,11 +230,11 @@ func (s *Service) evaluateParentCloseoutForChild(ctx context.Context, childID st
 	}
 	// The same terminal transition may be the covering task of a covered-by relation (#31238): emit its look-back.
 	s.evaluateCoveredByForTarget(ctx, childID)
-	child, ok := s.todoNow(childID)
+	child, ok := s.book().Now(childID)
 	if !ok || strings.TrimSpace(child.PartOf) == "" || child.PartOf == child.ID {
 		return
 	}
-	if parent, ok := s.todoNow(child.PartOf); ok {
+	if parent, ok := s.book().Now(child.PartOf); ok {
 		s.maybeEmitParentCloseout(ctx, parent)
 	}
 }
@@ -259,22 +245,10 @@ func (s *Service) sweepParentCloseout(ctx context.Context) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	s.todos.markers.PruneParents(ctx, s.todos.closedWakeIDs)
-	s.todos.mu.RLock()
-	parentIDs := map[string]bool{}
-	for _, t := range s.todos.todos {
-		if t.PartOf != "" && t.PartOf != t.ID && !isAskTodo(t.ID) && !isOutsideDecisionTodo(t.ID) {
-			parentIDs[t.PartOf] = true
-		}
-	}
-	var parents []Todo
-	for id := range parentIDs {
-		if p := s.todos.todos[id]; p != nil && p.DoneAt == nil {
-			parents = append(parents, copyTodoLocked(p))
-		}
-	}
-	s.todos.mu.RUnlock()
-	sort.Slice(parents, func(i, j int) bool { return parents[i].ID < parents[j].ID })
+	s.book().PruneParentWakes(ctx)
+	parents := s.book().CloseoutParents(func(id string) bool {
+		return isAskTodo(id) || isOutsideDecisionTodo(id)
+	})
 	for _, p := range parents {
 		s.maybeEmitParentCloseout(ctx, p)
 	}
@@ -282,7 +256,7 @@ func (s *Service) sweepParentCloseout(ctx context.Context) {
 
 // parentCloseoutDigestEntry builds and revalidates a supervisequeue.SigParentCloseout supervision entry at delivery time.
 func (s *Service) parentCloseoutDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil || len(g.MergedPRs) > 0 && !t.IsConcern() {
 		return prompts.SuperviseEntry{}, false, false
 	}

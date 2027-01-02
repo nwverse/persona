@@ -72,7 +72,7 @@ func TestCoreTaskSearchNeedsEveryManager(t *testing.T) {
 	}
 	searching := func() map[string]bool {
 		t.Helper()
-		list, err := h.managerList(t.Context())
+		list, err := h.managerDirectory().List(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}

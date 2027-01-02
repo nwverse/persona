@@ -58,13 +58,55 @@
   cursor: pointer;
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
 }
+.prose-j span.person-pill {
+  cursor: default;
+}
 .prose-j .person-pill:is(:hover, :focus-visible) {
   background-color: var(--hover-2);
   border-color: var(--line-strong);
   outline: none;
 }
+.prose-j span.person-pill:is(:hover, :focus-visible) {
+  background-color: var(--hover);
+  border-color: var(--line);
+}
 .prose-j .person-pill:focus-visible {
   box-shadow: 0 0 0 2px var(--accent-tint);
+}
+/* Avatar image and monogram fallback keep fixed 16px circular geometry even when inline styles are stripped during snapshot sanitization. */
+.prose-j .person-pill .person-pill-avatar,
+.prose-j .person-pill > img {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  object-fit: cover;
+  box-shadow: var(--shadow-hairline);
+}
+.prose-j .person-pill .person-pill-mono {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72em;
+  font-weight: 600;
+  line-height: 1;
+  user-select: none;
+  box-shadow: none;
+  color: var(--ink-2);
+  background-color: var(--field);
+}
+.prose-j .person-pill .person-pill-mono[data-person-mono="accent"] {
+  color: var(--accent-ink);
+  background-color: var(--accent-tint);
+}
+.prose-j .person-pill .person-pill-mono[data-person-mono="green"] {
+  color: var(--green);
+  background-color: var(--green-tint);
+}
+.prose-j .person-pill .person-pill-mono[data-person-mono="neutral"] {
+  color: var(--ink-2);
+  background-color: var(--field);
 }
 .prose-j .person-pill-name {
   max-width: 18ch;

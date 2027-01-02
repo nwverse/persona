@@ -188,7 +188,7 @@ func TestExpiredQuestionClaimedAnswerSurvivesOwnerCloseOrDelete(t *testing.T) {
 					!a.DroppedAt.IsZero() || !a.ClaimedAt.IsZero() {
 					t.Fatalf("the asking conversation needs exactly one terminal answer: messages=%q record=%+v", messages, a)
 				}
-				cur, exists := e.s.todoNow(todo.ID)
+				cur, exists := e.s.book().Now(todo.ID)
 				if action == "delete" && exists || action == "close" && (!exists || cur.DoneAt == nil) {
 					t.Fatal("delivering the claimed answer must not resurrect or reopen the to-do")
 				}

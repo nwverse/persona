@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -74,19 +75,19 @@ func TestDirectionTreeShowsWhatNoAgentWorkedOnAsPlanned(t *testing.T) {
 	// Past a day (stuck's limit), short of two (the To-dos SOP shelves a task with no activity for two days).
 	old := time.Now().Add(-30 * time.Hour)
 	e.f.setSessions("mac", proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking})
-	stale := func(t *Todo) { t.CreatedAt, t.UpdatedAt = old, old }
+	stale := func(t *todobook.Todo) { t.CreatedAt, t.UpdatedAt = old, old }
 
 	// Not started for over a day: planned, not stuck.
-	piece := e.task("A piece nobody took up", func(t *Todo) { supervisedBy("conv_lead_a")(t); t.Origin = "conv_lead_a"; stale(t) })
-	running := e.task("Running", func(t *Todo) {
+	piece := e.task("A piece nobody took up", func(t *todobook.Todo) { supervisedBy("conv_lead_a")(t); t.Origin = "conv_lead_a"; stale(t) })
+	running := e.task("Running", func(t *todobook.Todo) {
 		supervisedBy("conv_lead_a")(t)
-		t.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-run"}}
+		t.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-run"}}
 	})
 	// An agent worked on it and was let go: it has started.
-	worked := e.task("Worked on, then let go", func(t *Todo) { supervisedBy("conv_lead_a")(t); stale(t) })
+	worked := e.task("Worked on, then let go", func(t *todobook.Todo) { supervisedBy("conv_lead_a")(t); stale(t) })
 	e.worked(worked)
 	// A concern waits for the main conversation's answer: it keeps its state.
-	concern := e.task("A concern", func(t *Todo) { t.Kind = "concern" })
+	concern := e.task("A concern", func(t *todobook.Todo) { t.Kind = "concern" })
 
 	state := map[string]string{}
 	var order []int
@@ -122,12 +123,12 @@ func TestLeaderStuckSkipsPiecesNotStarted(t *testing.T) {
 		}
 	}
 	tr := todoTriage{Section: triageOther, Last: time.Now().Add(-72 * time.Hour)}
-	if td, _ := e.s.todoNow(id); taskStuck(td, tr, true, time.Now()) {
+	if td, _ := e.s.book().Now(id); taskStuck(td, tr, true, time.Now()) {
 		t.Fatal("taskStuck on a piece not started")
 	}
 	// Waiting on the owner it is stuck as before.
 	tr.Section = triageWaiting
-	if td, _ := e.s.todoNow(id); !taskStuck(td, tr, true, time.Now()) {
+	if td, _ := e.s.book().Now(id); !taskStuck(td, tr, true, time.Now()) {
 		t.Fatal("not stuck while waiting on the owner for three days")
 	}
 }

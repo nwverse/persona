@@ -3,6 +3,10 @@ package all
 import (
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/larksyncwire"
+
 	larkext "github.com/nwverse/persona/server/extensions/lark"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -24,7 +28,7 @@ func TestLarkCandidateManifestIsAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.ID != "lark" || m.Version != larkext.Program().Version {
+	if hold := botport.ChannelHold(channel.Feishu, 1); hold == nil || hold.Capability != larksyncwire.CapabilityBot || m.ID != string(hold.Tenure.Extension) || m.Version != larkext.Program().Version {
 		t.Fatalf("the manifest is %s %s, the program %s %s", m.ID, m.Version, larkext.Program().ID, larkext.Program().Version)
 	}
 }

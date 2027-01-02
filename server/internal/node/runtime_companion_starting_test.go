@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,7 +58,7 @@ func TestCompanionSessionWhileCompanionConnecting(t *testing.T) {
 
 			hello := assistantRuntimeHello()
 			hello["runtime"], hello["name"], hello["launcher"] = agyRuntimeID, "Antigravity", agyRuntimeID
-			hello["companion_hash"] = builtinAgyPackageHash()
+			hello["companion_hash"] = companions.PackageHash()
 			agy := dialRuntime(t, n, hello)
 			question := proto.Item{Seq: 1, Kind: proto.KindText, Role: "user", Text: "Question"}
 			answer := proto.Item{Seq: 2, Kind: proto.KindText, Role: "assistant", Text: "Answer"}

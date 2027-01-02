@@ -14,6 +14,8 @@
   "account_restricted": "该账号已被停用或受限",
   "bad_model": "该模型当前不可用",
   "safeguards": "模型的安全检查拦截了这条消息",
+  "unconfirmed_failure": "模型请求失败（原因未确认）",
+  "unconfirmed_failure_hint": "具体原因尚未确认，已关闭自动重试。请展开详情查看原始错误。",
   "conversation_invalid": "该会话已失效：压缩后的上下文属于其他账号，请新建会话继续。",
   "invalid_label": "已失效",
   "images_too_large": "该对话中的图片数量过多或体积过大，超出了模型限制。",

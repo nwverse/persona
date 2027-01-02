@@ -16,7 +16,7 @@ import (
 func TestAOneOffThatCannotStartIsToldAndRetriedOnce(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = 50 * time.Millisecond
+	h.schedule().SchedState().RunRetry = 50 * time.Millisecond
 	n.failAssistant = errors.New("machine is offline")
 	setTasks(h,
 		schedule.Task{ID: "fu", Title: "看一眼 CI", Prompt: "看一眼 CI", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute), Enabled: true, CreatedBy: "assistant"},
@@ -69,7 +69,7 @@ func TestAOneOffThatCannotStartIsToldAndRetriedOnce(t *testing.T) {
 func TestAOneOffDeletedAfterItCouldNotStartIsNotRetried(t *testing.T) {
 	n := newFakeHub().withMachine()
 	h := newStorelessService(t, n)
-	h.runRetry = 100 * time.Millisecond
+	h.schedule().SchedState().RunRetry = 100 * time.Millisecond
 	n.failAssistant = errors.New("machine is offline")
 	setTasks(h, schedule.Task{ID: "fu", Title: "看一眼 CI", Prompt: "看一眼 CI", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute), Enabled: true})
 	h.schedule().RunDue(context.Background(), time.Now())

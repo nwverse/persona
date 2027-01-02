@@ -36,7 +36,7 @@ func (s *Service) knownTodoSessionIDs(ctx context.Context, machine string) (map[
 	}
 	eff := s.effectiveBoardMachine(machine)
 	out := make(map[string]bool)
-	for _, p := range s.todos.knownSessions() {
+	for _, p := range s.book().KnownSessions() {
 		if p[0] == machine || s.effectiveBoardMachine(p[0]) == eff {
 			out[p[1]] = true
 		}

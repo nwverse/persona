@@ -3,18 +3,15 @@ package extmgr
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -39,11 +36,7 @@ type siteGuardedBrowserBackend interface {
 var browserSlotRe = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // browserSessionName maps (extID, slot) to an unambiguous browser task session name.
-// Hashing extID prevents collisions when both extension IDs and slots contain hyphens.
-func browserSessionName(extID, slot string) string {
-	sum := sha256.Sum256([]byte(extID))
-	return "ext-" + hex.EncodeToString(sum[:12]) + "-" + slot
-}
+func browserSessionName(extID, slot string) string { return agentbrowser.SessionName(extID, slot) }
 
 // BrowserBackend is a pluggable cross-machine browser automation driver exposed to extensions granted browser.run
 // (#12866). The default implementation is ego lite (egoBrowserBackend); additional backends such as CDP or Playwright
@@ -58,69 +51,18 @@ type BrowserBackend interface {
 // backend implements against).
 type BrowserSitePolicy = extwire.BrowserSitePolicy
 
-type browserRegistry struct {
-	mu       sync.RWMutex
-	backends map[string]BrowserBackend
-}
-
-func (r *browserRegistry) register(b BrowserBackend) {
-	if b == nil || strings.TrimSpace(b.Name()) == "" {
-		return
-	}
-	r.mu.Lock()
-	if r.backends == nil {
-		r.backends = map[string]BrowserBackend{}
-	}
-	r.backends[strings.ToLower(strings.TrimSpace(b.Name()))] = b
-	r.mu.Unlock()
-}
-
-func (r *browserRegistry) registerIfAbsent(b BrowserBackend) {
-	if b == nil || strings.TrimSpace(b.Name()) == "" {
-		return
-	}
-	key := strings.ToLower(strings.TrimSpace(b.Name()))
-	r.mu.Lock()
-	if r.backends == nil {
-		r.backends = map[string]BrowserBackend{}
-	}
-	if _, exists := r.backends[key]; !exists {
-		r.backends[key] = b
-	}
-	r.mu.Unlock()
-}
-
-func (r *browserRegistry) get(name string) BrowserBackend {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.backends[strings.ToLower(strings.TrimSpace(name))]
-}
-
-func (r *browserRegistry) names() []string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]string, 0, len(r.backends))
-	for k := range r.backends {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
 // RegisterBrowserBackend registers a pluggable BrowserBackend (e.g. a future CDP backend) on the manager.
 func (h *Manager) RegisterBrowserBackend(b BrowserBackend) {
-	h.browserBackends.register(b)
+	h.browserBackends.Register(b)
 }
 
 func (h *Manager) ensureDefaultBrowserBackend() {
-	h.browserBackends.registerIfAbsent(&egoBrowserBackend{h: h})
-	h.browserBackends.registerIfAbsent(&cdpBrowserBackend{h: h})
+	h.browserBackends.RegisterIfAbsent(&egoBrowserBackend{h: h})
+	h.browserBackends.RegisterIfAbsent(&cdpBrowserBackend{h: h})
 }
 
 // egoBrowserBackend drives Persona's built-in ego lite browser plugin across paired Macs.
-type egoBrowserBackend struct {
-	h *Manager
-}
+type egoBrowserBackend struct{ h *Manager }
 
 func (e *egoBrowserBackend) Name() string                    { return DefaultBrowserBackend }
 func (e *egoBrowserBackend) enforcesBrowserSitePolicy() bool { return true }
@@ -151,9 +93,7 @@ func (e *egoBrowserBackend) Run(ctx context.Context, extID string, p wire.Browse
 }
 
 // cdpBrowserBackend drives Persona's built-in Linux loopback Chromium CDP browser across paired Linux machines.
-type cdpBrowserBackend struct {
-	h *Manager
-}
+type cdpBrowserBackend struct{ h *Manager }
 
 func (c *cdpBrowserBackend) Name() string                    { return CDPBrowserBackend }
 func (c *cdpBrowserBackend) enforcesBrowserSitePolicy() bool { return true }
@@ -222,6 +162,9 @@ func runBuiltinBrowserBackend(ctx context.Context, h *Manager, backendName, extI
 	if p.TimeoutMs > 0 {
 		in["timeout_ms"] = p.TimeoutMs
 	}
+	if policy.ReadOnly {
+		in["read_only"] = true
+	}
 	var res proto.ComputerResult
 	if err := m.callBuiltin(ctx, "browser.call", in, &res); err != nil {
 		var coded *rpc.Error
@@ -265,11 +208,11 @@ func (ps *extensions) extensionBrowserCall(ctx context.Context, id, method strin
 		}
 		filter := strings.ToLower(strings.TrimSpace(p.Backend))
 		var machines []wire.BrowserMachine
-		for _, name := range ps.h.browserBackends.names() {
+		for _, name := range ps.h.browserBackends.Names() {
 			if filter != "" && name != filter {
 				continue
 			}
-			b := ps.h.browserBackends.get(name)
+			b := ps.h.browserBackends.Get(name)
 			if b == nil {
 				continue
 			}
@@ -304,7 +247,7 @@ func (ps *extensions) extensionBrowserCall(ctx context.Context, id, method strin
 		if backendName == "" {
 			backendName = DefaultBrowserBackend
 		}
-		b := ps.h.browserBackends.get(backendName)
+		b := ps.h.browserBackends.Get(backendName)
 		if b == nil {
 			return nil, &rpc.Error{Code: "unknown_backend", Message: "unknown browser backend: " + backendName}
 		}
@@ -325,4 +268,57 @@ func (ps *extensions) extensionBrowserCall(ctx context.Context, id, method strin
 	default:
 		return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: "unknown method " + method}
 	}
+}
+func (h *Manager) AgentBrowser(ctx context.Context, req agentbrowser.Request) proto.ToolResult {
+	h.ensureDefaultBrowserBackend()
+	return agentbrowser.Serve(ctx, req, h.agentBrowserBridge())
+}
+func (h *Manager) AgentBrowserRevoke(ctx context.Context, rev agentbrowser.Revocation) proto.ToolResult {
+	h.ensureDefaultBrowserBackend()
+	return agentbrowser.ServeRevocation(ctx, rev, h.agentBrowserBridge())
+}
+func (h *Manager) agentBrowserRevokeMachine(ctx context.Context, machineID string) {
+	if rev, err := agentbrowser.NewRevocation(agentbrowser.RevokeReasonMachineDisabled, "", machineID, nil); err == nil {
+		_ = h.AgentBrowserRevoke(ctx, rev)
+	}
+}
+func (h *Manager) agentBrowserBridge() agentbrowser.Bridge {
+	return agentbrowser.NewBridge(func() []agentbrowser.Backend {
+		var out []agentbrowser.Backend
+		for _, name := range h.browserBackends.Names() {
+			b := h.browserBackends.Get(name)
+			if b == nil {
+				continue
+			}
+			g, ok := b.(siteGuardedBrowserBackend)
+			out = append(out, agentbrowser.AdaptBackend(b.Name(), ok && g.enforcesBrowserSitePolicy(), b.Machines, b.Run))
+		}
+		return out
+	}, func(machineID string) bool {
+		m := h.machineByID(machineID)
+		if m == nil {
+			return false
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return slices.Contains(m.info.Capabilities, nodeproto.BrowserSiteAllowlist)
+	}, h.opts.Logf).WithTracker(agentbrowser.SharedTracker(h)).WithNodeHost(func(name string) (string, bool, bool) {
+		m := h.machineByName(name)
+		if m == nil {
+			return "", false, false
+		}
+		return m.cfg.ID, m.isOnline(), true
+	}, func(ctx context.Context, machineID, method string, params, out any) error {
+		m := h.machineByID(machineID)
+		if m == nil {
+			return errors.New("machine unavailable")
+		}
+		return m.callBuiltin(ctx, method, params, out)
+	}, func(ctx context.Context, machineID, method string, params, out any) error {
+		m := h.machineByID(machineID)
+		if m == nil {
+			return errors.New("machine unavailable")
+		}
+		return m.call(ctx, method, params, out)
+	})
 }

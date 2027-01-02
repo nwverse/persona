@@ -243,7 +243,7 @@
         "web/src/views/session/GitPanel.tsx": {"containers": ["GitPanel"], "builders": ["headerActionById"]},
         "web/src/views/session/ChangesPanel.tsx": {"containers": ["ChangesPanelView"], "builders": ["headerActionById"]},
         "web/src/views/session/ReviewPanel.tsx": {"containers": ["ScopeBar", "ReviewPanel"], "builders": ["items"]},
-        "web/src/views/session/PreviewPanel.tsx": {"containers": ["PreviewBar", "PreviewPanel"]},
+        "web/src/views/session/PreviewPanel.tsx": {"containers": ["PreviewBar", "PreviewPanel"], "bindings": ["PreviewBrowserSignins"]},
         "web/src/views/session/TerminalPanel.tsx": {"containers": ["TerminalPanel"], "bindings": ["renderToolbarControl"]},
         "web/src/views/session/files/FileView.tsx": {"containers": ["FileView"], "builders": ["governedActions"]},
         "web/src/views/session/files/FileOps.tsx": {"containers": ["SelectionBar"], "builders": ["governedButtons"]},
@@ -534,6 +534,7 @@
       "surface": "settings-appearance",
       "adapter": "swiftui",
       "binding": {
+        "apple/Persona/DevMode/DevModeViews.swift": {"containers": ["DevModeSection"], "bindings": ["showTouchesRow"]},
         "apple/Persona/Views/Settings/AppearanceSettingsView.swift": {"containers": ["AppearanceSection"], "bindings": ["hideInlinePaste"]},
         "apple/Persona/Views/Settings/LabsSettingsView.swift": {"containers": ["LabsSettingsView"], "bindings": ["phoneChatsTrial"]},
         "apple/Persona/Views/Settings/SettingsView.swift": {"bindings": ["SettingsSwitchRow"]}

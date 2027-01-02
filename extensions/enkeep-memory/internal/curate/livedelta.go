@@ -2,6 +2,7 @@ package curate
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -127,18 +128,58 @@ func (c *Curator) EffectiveState(base *store.State) (*store.State, []entry.Linea
 	return c.St.LiveDelta().OverlayState(base)
 }
 
-// wrongLineageBlocks checks persisted corrections and, for ordinary writes,
-// corrections that arrived while the primary store was busy.
-func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool) bool {
-	if store.IsEntrySuppressedByTombstones(e, id, c.St.S.WrongLineages) {
-		return true
-	}
-	if includePending {
+// wrongLineageBlocks checks persisted corrections and, for ordinary writes, pending ones.
+// With dropSrc, a block is recorded once without matching the same evidence again.
+func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool, dropSrc ...*entry.Entry) bool {
+	ts, blocked := store.EntrySuppressingTombstone(e, id, c.St.S.WrongLineages)
+	if !blocked && includePending {
 		if snap := c.St.LiveDelta().Snapshot(); snap != nil {
-			return store.IsEntrySuppressedByTombstones(e, id, snap.ActiveTombstones)
+			ts, blocked = store.EntrySuppressingTombstone(e, id, snap.ActiveTombstones)
 		}
 	}
-	return false
+	if blocked && len(dropSrc) > 0 {
+		c.recordWrongLineageDrop(dropSrc[0], id, ts)
+	}
+	return blocked
+}
+
+// recordWrongLineageDrop keeps content-free coordinates; callers hold the store lock and recording never changes the block result.
+func (c *Curator) recordWrongLineageDrop(src *entry.Entry, id string, ts entry.LineageTombstone) {
+	release, err := c.St.AcquireLedger(store.LedgerDomainRejections)
+	if err != nil {
+		c.logf("enkeep-memory: load rejection ledger for wrong-lineage drop: %v", err)
+		return
+	}
+	defer release()
+	entryID := firstNonEmpty(src.ID, id)
+	blockedBy := firstNonEmpty(ts.OperationID, ts.LedgerRef)
+	if blockedBy == "" && len(ts.EvidenceIDs) > 0 {
+		blockedBy = ts.EvidenceIDs[0]
+	}
+	if blockedBy == "" && ts.TextFingerprint != "" {
+		blockedBy = "fp-" + hash(norm.Q(ts.TextFingerprint))[:16]
+	}
+	markedAt := strings.TrimSpace(ts.MarkedAt)
+	day := c.now().In(c.loc()).Format(time.DateOnly)
+	evs := c.St.S.EntryEvidence(src)
+	if len(evs) == 0 {
+		evs = []entry.Evidence{{}}
+	}
+	for _, ev := range evs {
+		ref := firstNonEmpty(ev.Ref, ev.QuoteRef, "entry:"+entryID)
+		material := fmt.Sprintf("%s|%s@%s#%d#%d", entryID, ref, ev.Day, ev.N, ev.Seq)
+		key := "wd-" + hash(entryID, material, blockedBy, markedAt)[:16]
+		if slices.ContainsFunc(c.St.S.Rejections, func(r store.Rejection) bool { return r.Key == key }) {
+			continue
+		}
+		q := c.St.S.QuoteOf(ev)
+		c.St.S.Rejections = append(c.St.S.Rejections, store.Rejection{
+			Key: key, Class: "write", Code: store.RejectionWrongLineageBlock, Day: day,
+			Source: strings.TrimSpace(ev.Ref), BlockedBy: blockedBy, MarkedAt: markedAt, EvidenceDay: ev.Day,
+			Owner: q != "" && entry.IsVerifiedOwnerEvidenceResolved(ev, c.St.S.QuoteHint(ev.Ref), q, true),
+		})
+		c.St.MarkLedgerDirty(store.LedgerDomainRejections)
+	}
 }
 
 func (c *Curator) nextEpochLocked(stateEpoch uint64) uint64 {
@@ -843,16 +884,8 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 		id = EntryID(cand.Facet, cand.Grain, cand.Text, cand.Person)
 		cand.ID = id
 	}
-	// Strictly check tombstones before writing so a marked-wrong or deleted entry NEVER resurrects.
-	if store.IsEntrySuppressedByTombstones(cand, id, activeTS) {
-		return false
-	}
-	if tombstoned(c.St.S, cand.Facet, cand.Text, cand.Person) {
-		return false
-	}
-	if existing := c.St.S.Entries[id]; existing != nil && (existing.Deleted || (!existing.Live() && !isExpiredRetired(existing))) {
-		return false
-	}
+	// Drop forgotten provenance before any tombstone accounting so a concurrent
+	// source deletion cannot be recorded again. The return conditions are unchanged.
 	forgotten := c.effectiveForgottenSourcesLocked()
 	origEvLen := len(cand.Evidence)
 	origObsLen := len(ev.ClaimObs)
@@ -862,6 +895,17 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 		if (origObsLen > 0 && len(filteredObs) == 0) || (origEvLen > 0 && len(cand.Evidence) == 0 && len(filteredObs) == 0) {
 			return false
 		}
+	}
+	// Strictly check tombstones before writing so a marked-wrong or deleted entry NEVER resurrects.
+	if ts, blocked := store.EntrySuppressingTombstone(cand, id, activeTS); blocked {
+		c.recordWrongLineageDrop(cand, id, ts)
+		return false
+	}
+	if tombstoned(c.St.S, cand.Facet, cand.Text, cand.Person) {
+		return false
+	}
+	if existing := c.St.S.Entries[id]; existing != nil && (existing.Deleted || (!existing.Live() && !isExpiredRetired(existing))) {
+		return false
 	}
 	authEpochs := c.effectiveAuthoritativeReadEpochsLocked()
 	authFilteredObs := store.FilterClaimObsForAuthoritativeRead(filteredObs, authEpochs, ev.BaseForgetEpoch)

@@ -40,7 +40,7 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == "GET /api/v1/inbox/{id}/senders" {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !userDeviceWrite(principalOf(r.Context())) {
+				if !principalOf(r.Context()).facts().UserDeviceWrite() {
 					writeErrCode(w, http.StatusForbidden, httpauth.CodeMessagingWriteNeedsDevice, httpauth.ErrMessagingWriteNeedsDevice)
 					return
 				}
@@ -61,7 +61,7 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 					if !h.answerMayReply(w, r, id) {
 						return
 					}
-				} else if !userDeviceWrite(principalOf(r.Context())) && !nonDeviceMayUseSelectedSender(w, r) {
+				} else if !principalOf(r.Context()).facts().UserDeviceWrite() && !nonDeviceMayUseSelectedSender(w, r) {
 					return
 				}
 				r = withManager(r, id)
@@ -78,7 +78,7 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 			// explicit selected_sender overrides are restricted to the user's own registered full devices.
 			// The item's manager, as for a reply (#5298).
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if !userDeviceWrite(principalOf(r.Context())) && !nonDeviceMayUseSelectedSender(w, r) {
+				if !principalOf(r.Context()).facts().UserDeviceWrite() && !nonDeviceMayUseSelectedSender(w, r) {
 					return
 				}
 				id, ok := h.owner(w, r, h.byRequest)

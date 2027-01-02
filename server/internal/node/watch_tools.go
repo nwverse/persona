@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
@@ -129,7 +131,7 @@ func storedLiveTools(ctx context.Context, db string, thread appdb.Thread) (store
 	}
 	cte, err := codexhistory.TurnsSQL(filepath.Dir(db), codexhistory.Thread{
 		ID: thread.ID, Paginated: thread.Paginated, RolloutPath: thread.RolloutPath,
-	}, codexRolloutReader)
+	}, transcript.OpenRollout)
 	if err != nil {
 		return state, err
 	}

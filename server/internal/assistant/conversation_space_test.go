@@ -7,15 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"slices"
 	"strings"
@@ -23,6 +14,17 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func quietSessions() (main, chat, lead, health, run proto.Session) {
@@ -32,14 +34,14 @@ func quietSessions() (main, chat, lead, health, run proto.Session) {
 	return main, chat, lead, health, scopeSession("s1", "Paperwork", "/home/owner/forms")
 }
 
-type quietTasks struct{ chat, main, led, health, ghost, own Todo }
+type quietTasks struct{ chat, main, led, health, ghost, own todobook.Todo }
 
 func newQuietTasks(t *testing.T, e *todoEnv) quietTasks {
 	t.Helper()
 	ctx := context.Background()
 	main, chat, lead, health, run := quietSessions()
 	e.sessions("server", main, chat, lead, health, run)
-	task := func(title, origin string) Todo {
+	task := func(title, origin string) todobook.Todo {
 		t.Helper()
 		got, err := e.s.createTaskTodo(ctx, title, "", origin, "", "")
 		mustDo(t, err)
@@ -78,7 +80,7 @@ func wantUntold(t *testing.T, e *todoEnv, when, id string, words ...string) {
 	}
 }
 
-func wantShown(t *testing.T, e *todoEnv, when string, all []Todo, shown ...Todo) {
+func wantShown(t *testing.T, e *todoEnv, when string, all []todobook.Todo, shown ...todobook.Todo) {
 	t.Helper()
 	ids := make([]string, len(all))
 	for i, td := range all {
@@ -99,7 +101,7 @@ func wantShown(t *testing.T, e *todoEnv, when string, all []Todo, shown ...Todo)
 func TestQuietConversationsTasksStayShown(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		q := newQuietTasks(t, e)
-		all := []Todo{q.chat, q.main, q.led, q.health, q.ghost, q.own}
+		all := []todobook.Todo{q.chat, q.main, q.led, q.health, q.ghost, q.own}
 		wantShown(t, e, "all listed", all, q.chat, q.main, q.led, q.own)
 		main, _, _, _, run := quietSessions()
 		e.sessions("server", main, run)
@@ -139,7 +141,7 @@ func TestQuietConversationsTasksStayShown(t *testing.T) {
 func TestQuietConversationsEventsAreTold(t *testing.T) {
 	todoEventStores(t, func(t *testing.T, e *todoEventEnv, database *db.DB) {
 		q := newQuietTasks(t, e.todoEnv)
-		decide := func(td Todo, question, choice string) {
+		decide := func(td todobook.Todo, question, choice string) {
 			t.Helper()
 			if database != nil {
 				e.must("POST", "/api/v1/todos/"+td.ID+"/decisions", `{"question":"`+question+`","choice":"`+choice+`"}`)
@@ -161,8 +163,8 @@ func TestQuietConversationsEventsAreTold(t *testing.T) {
 				t.Errorf("%s: told %v, want %v", when, names, want)
 			}
 		}
-		changed := func(td Todo) string { return assistantwire.EventTodoChanged + " " + td.ID }
-		decided := func(td Todo) []string {
+		changed := func(td todobook.Todo) string { return assistantwire.EventTodoChanged + " " + td.ID }
+		decided := func(td todobook.Todo) []string {
 			if database == nil {
 				return nil
 			}
@@ -344,10 +346,10 @@ func TestConversationSpaceHandoffNotedRef(t *testing.T) {
 	ctx := context.Background()
 	e.s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "a", Space: SpaceHealth}, {MachineID: "box", SessionID: "b", Space: SpaceHealth}})
 	at := time.Now().UTC()
-	e.s.todos.todos = map[string]*Todo{
-		"server/a": {ID: "server/a", CreatedAt: at, UpdatedAt: at, Agents: []TodoAgent{{MachineID: "server", SessionID: "a", Cwd: "/home/owner/code/app", Source: sourceLeader}}},
-		"server/b": {ID: "server/b", CreatedAt: at, UpdatedAt: at, Agents: []TodoAgent{{MachineID: "server", SessionID: "b", Cwd: "/home/owner/code/app", Source: sourceLeader}}},
-	}
+	seedTodoMap(e.s, map[string]*todobook.Todo{
+		"server/a": {ID: "server/a", CreatedAt: at, UpdatedAt: at, Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "a", Cwd: "/home/owner/code/app", Source: sourceLeader}}},
+		"server/b": {ID: "server/b", CreatedAt: at, UpdatedAt: at, Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "b", Cwd: "/home/owner/code/app", Source: sourceLeader}}},
+	})
 	got := e.s.unshownConversations(ctx, []string{"server/a", "box/b", "server/b"})
 	if !got["server/a"] || !got["box/b"] || got["server/b"] {
 		t.Fatalf("exact-pair health note must block only its machine: %v", got)
@@ -411,7 +413,7 @@ func TestNeverNotedConversationsAreListedUntilNoted(t *testing.T) {
 		main, old := scopeSession("conv1", "Persona", ""), scopeSession("conv_old", "Moving house", "")
 		main.Assistant, old.Assistant = true, true
 		e.sessions("server", main) // conv_old and conv_gone are never listed: quiet since before the upgrade
-		task := func(title, origin string) Todo {
+		task := func(title, origin string) todobook.Todo {
 			t.Helper()
 			got, err := e.s.createTaskTodo(ctx, title, "", origin, "", "")
 			if err != nil {
@@ -427,7 +429,7 @@ func TestNeverNotedConversationsAreListedUntilNoted(t *testing.T) {
 		told := task("Pay the deposit", "conv1")
 		keepFeed(t, e.s, "conv_told", feedRouted, told.ID, map[string]string{"text": "Paid by card"}, time.Now().UTC())
 		e.must("PATCH", "/api/v1/todos/"+told.ID, `{"done":true}`)
-		all := []Todo{done, open, gone, fromMain, told}
+		all := []todobook.Todo{done, open, gone, fromMain, told}
 		quiet := []string{"conv_old", "conv_gone", "conv_told"}
 		if database != nil { // the manager starts again: it reads the to-dos for the conversations never noted
 			e = newTodoEnv(t, database)
@@ -879,7 +881,7 @@ func TestSpaceBackfillWaitsForAComputerThatIsOff(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		all := []Todo{passport, deeds}
+		all := []todobook.Todo{passport, deeds}
 		if database != nil { // the manager starts again: its read of the to-dos takes them up
 			e = newTodoEnv(t, database)
 			clock = start(e)
@@ -995,7 +997,7 @@ func TestSpaceBackfillNeverGivesUpAListedChat(t *testing.T) {
 	trip.Assistant = true
 	st.fail.Store(true)
 	e.sessions("server", main, trip) // listed, its note not written
-	wantShown(t, e, "listed", []Todo{todo}, todo)
+	wantShown(t, e, "listed", []todobook.Todo{todo}, todo)
 	for range 4 {
 		clock.advance(spaceBackfillWait)
 		clock.fire()
@@ -1009,11 +1011,11 @@ func TestSpaceBackfillNeverGivesUpAListedChat(t *testing.T) {
 		t.Fatal("conv_trip still kept once noted")
 	}
 	e.sessions("server", main)
-	wantShown(t, e, "noted, no longer listed", []Todo{todo}, todo)
+	wantShown(t, e, "noted, no longer listed", []todobook.Todo{todo}, todo)
 	again := newTodoEnv(t, database)
 	fakeBackfill(again.s)
 	again.sessions("server", main)
-	wantShown(t, again, "after a restart", []Todo{todo}, todo)
+	wantShown(t, again, "after a restart", []todobook.Todo{todo}, todo)
 	if givenUp(t, database, "conv_trip") || slices.Contains(again.s.spaceBackfillKept(), "conv_trip") {
 		t.Fatal("conv_trip given up, or kept again, after a restart")
 	}
@@ -1068,7 +1070,7 @@ func TestSpaceBackfillKeepsAChatOnTheComputerItStartedOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	all := []Todo{crash, prints}
+	all := []todobook.Todo{crash, prints}
 	e.s.knowledge.End()
 	e, st, clock := start() // the upgrade's first start
 	timers := fakeOutcomeTimers(e.s)

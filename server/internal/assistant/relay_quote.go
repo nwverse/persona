@@ -3,11 +3,12 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
+	"time"
+
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
-	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"

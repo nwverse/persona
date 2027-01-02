@@ -47,7 +47,7 @@ func TestSendReceiptPrecedesManagerPreparation(t *testing.T) {
 	h.store = newSentStore()
 	var typed, prepared atomic.Int32
 	pipeNode(t, h, "box", func(context.Context) error { typed.Add(1); return nil })
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	editSessions(m, func([]proto.Session) []proto.Session {
 		return []proto.Session{{SessionID: "s1", Assistant: true, Status: proto.StatusWorking}}
 	})
@@ -192,7 +192,7 @@ func TestSendReceiptValidatesAnswerOnlyBeforeCachedRetry(t *testing.T) {
 	r.SetPathValue("sid", "missing")
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: roleAnswer}))
 	w := httptest.NewRecorder()
-	h.sendMessage(w, r, h.byID["box"])
+	h.sendMessage(w, r, h.reg().MachineByID("box"))
 	if w.Code != http.StatusNotFound || broadcasts(c, "message_send_state") != 0 {
 		t.Fatalf("cached retry bypassed target admission: status=%d", w.Code)
 	}
@@ -201,7 +201,7 @@ func TestSendReceiptValidatesAnswerOnlyBeforeCachedRetry(t *testing.T) {
 func TestSendReceiptPreparationFailureCanRetry(t *testing.T) {
 	h := newTestHub(t)
 	pipeNode(t, h, "box", func(context.Context) error { return nil })
-	editSessions(h.byID["box"], func([]proto.Session) []proto.Session {
+	editSessions(h.reg().MachineByID("box"), func([]proto.Session) []proto.Session {
 		return []proto.Session{{SessionID: "s1", Assistant: true}}
 	}) // no manager: parameter generation fails before node delivery
 	c := sendSubscriber(h, "box", "s1")
