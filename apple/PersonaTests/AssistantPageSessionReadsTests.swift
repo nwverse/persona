@@ -161,7 +161,7 @@ struct AssistantPageSessionReadsTests {
     }
 
     private static func computer(online: Bool) throws -> Machine {
-        try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"mac","name":"Mac","online":\#(online)}"#.utf8))
+        try JSON.decoder.decode(Machine.self, from: Data(#"{"id":"mac","name":"Mac","kind":"local","online":\#(online)}"#.utf8))
     }
 
     /// Steps are waiting for their 5 s; what may mean that an Agent needs the user, or went offline, does not wait with
