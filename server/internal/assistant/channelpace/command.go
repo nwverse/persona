@@ -45,7 +45,7 @@ func (m *pluginMessage) Target(ctx context.Context) (t assistantwire.ChatTarget,
 	if err != nil {
 		return t, resolved, fmt.Errorf("%w: %w", botcard.ErrCommandAborted, NewRetry(err))
 	}
-	rt, err := Route(ctx, m.p, m.binding, v, channel.Message{})
+	rt, err := Route(ctx, m.p, m.binding, v, m.message)
 	if !m.p.ThreadBindingCurrent(m.binding) {
 		return t, resolved, fmt.Errorf("%w: %w", botcard.ErrCommandAborted, ErrAdmissionChanged)
 	}

@@ -1791,7 +1791,7 @@ items:
     clients:
       server:
         status: shipped
-        note: "`server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/text_lang.go`)."
+        note: "`server/internal/textlang` reads a reply's language off its words; the node sets `text_lang` on assistant text items on every path to the hub, which forwards it (`node/transcriptindex/stream/language.go`)."
       web:
         status: shipped
         note: "`offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/shell/chat/MessageActions.tsx`)."
@@ -1809,7 +1809,7 @@ items:
       issues: [21695, 21713]
       paths:
         - server/internal/textlang/textlang.go
-        - server/internal/node/text_lang.go
+        - server/internal/node/transcriptindex/stream/language.go
         - web/src/lib/reply-translation.ts
         - apple/Persona/Views/Chat/ReplyUsage.swift
         - android/core/domain/src/main/kotlin/persona/core/domain/translate/ReplyLanguage.kt

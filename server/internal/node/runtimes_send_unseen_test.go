@@ -83,17 +83,17 @@ func (f *runtimeUnseenFixture) ambiguous(t *testing.T) {
 	if answer := f.call("session.send"); !answer.handled || !sessionexec.MaybeDelivered(answer.err) {
 		t.Fatalf("ordinary send = %+v, want an ambiguous reply", answer)
 	}
-	base := f.n.echoBase(f.id)
+	base := f.n.messages().Base(f.id)
 	f.mutateEcho(t, func(r *transcriptindex.EchoRecord) {
-		r.In, r.AfterSeq, r.History = base.in, base.seq, base.history
+		r.In, r.AfterSeq, r.History = base.In(), base.Seq(), base.History()
 	})
 	turnEnd := strings.Replace(echoTurnEndLine(time.Now()), "older", "a1", 1)
 	appendEchoTestLine(t, f.path, turnEnd)
 	f.n.mu.Lock()
 	seedLiveAgent(f.n, f.id, hostpkg.Agent{Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: "/w/app"})
 	f.n.mu.Unlock()
-	if check := f.n.checkEcho(context.Background(), f.id, "m1"); check.state != proto.EchoKnownUnseen {
-		t.Fatalf("echo state = %s, want known_unseen", check.state)
+	if check := f.n.messages().Check(context.Background(), f.id, "m1"); check.State() != proto.EchoKnownUnseen {
+		t.Fatalf("echo state = %s, want known_unseen", check.State())
 	}
 	if got := len(f.rt.got("session.send")); got != 1 {
 		t.Fatalf("ordinary runtime calls = %d, want 1", got)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
@@ -70,7 +71,7 @@ func TestStoredExternalLinkCompatibility(t *testing.T) {
 		token := rand.Text()[:20] + strings.Repeat("a", length-22) + "_-"
 		digest := sha256.Sum256([]byte(token))
 		stored := hex.EncodeToString(digest[:])
-		snapshot := db.ReviewSnapshot{
+		snapshot := reviewstore.ReviewSnapshot{
 			ID: stored[:32], Title: "Original", Markdown: "Original snapshot",
 			TokenHash: stored, TokenPreview: token[:4] + "…" + token[length-4:],
 		}
@@ -97,21 +98,21 @@ func TestLegacyInviteSignature(t *testing.T) {
 	}
 }
 
-func openStore(t *testing.T) *db.DB {
+func openStore(t *testing.T) *reviewstore.Store {
 	t.Helper()
 	dsn := os.Getenv(dbtest.Env)
 	if dsn == "" {
 		t.Skip(dbtest.Env + " not set")
 	}
-	store, err := db.Open(t.Context(), dsn, db.HubSet)
+	database, err := db.Open(t.Context(), dsn, db.HubSet)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(store.Close)
-	return store
+	t.Cleanup(database.Close)
+	return reviewstore.NewFromDB(database)
 }
 
-func publish(t *testing.T, store *db.DB, snapshot db.ReviewSnapshot, assets ...db.ReviewSnapshotAsset) (string, string) {
+func publish(t *testing.T, store *reviewstore.Store, snapshot reviewstore.ReviewSnapshot, assets ...reviewstore.ReviewSnapshotAsset) (string, string) {
 	t.Helper()
 	token, hash, preview, err := NewToken()
 	if err != nil {
@@ -130,7 +131,7 @@ func publish(t *testing.T, store *db.DB, snapshot db.ReviewSnapshot, assets ...d
 
 type unavailableComments struct{ Store }
 
-func (unavailableComments) ReviewComments(context.Context, string, string) ([]db.ReviewComment, error) {
+func (unavailableComments) ReviewComments(context.Context, string, string) ([]reviewstore.ReviewComment, error) {
 	return nil, context.DeadlineExceeded
 }
 
@@ -138,11 +139,11 @@ func TestFrozenReviewAndPrivateData(t *testing.T) {
 	store := openStore(t)
 	data := []byte("frozen bytes")
 	digest := sha256.Sum256(data)
-	asset := db.ReviewSnapshotAsset{ID: "image001", Filename: "image.png", OriginalRef: "./image.png", MimeType: "image/png", Data: data, SizeBytes: len(data), SHA256: hex.EncodeToString(digest[:])}
-	snapshot := db.ReviewSnapshot{Title: "First", Markdown: "frozen markdown", SourceSession: "private-session", OwnerCredentialID: "private-owner"}
+	asset := reviewstore.ReviewSnapshotAsset{ID: "image001", Filename: "image.png", OriginalRef: "./image.png", MimeType: "image/png", Data: data, SizeBytes: len(data), SHA256: hex.EncodeToString(digest[:])}
+	snapshot := reviewstore.ReviewSnapshot{Title: "First", Markdown: "frozen markdown", SourceSession: "private-session", OwnerCredentialID: "private-owner"}
 	id, path := publish(t, store, snapshot, asset)
 	for _, visibility := range []string{"public", "internal"} {
-		_, err := store.CreateReviewComment(t.Context(), db.ReviewComment{
+		_, err := store.CreateReviewComment(t.Context(), reviewstore.ReviewComment{
 			ID: id + visibility, SnapshotID: id, SectionKey: "title", AuthorRole: "owner",
 			AuthorName: "Owner", Visibility: visibility, Body: visibility + " feedback",
 		})
@@ -178,7 +179,7 @@ func TestFrozenReviewAndPrivateData(t *testing.T) {
 	requireDenial(t, request(store, http.MethodGet, path+"x"), 404, "not_found")
 	requireDenial(t, request(store, http.MethodGet, path+"?inv=forged"), 403, "invalid_invite")
 	passcode := "private-hash"
-	if _, err := store.UpdateReviewSnapshot(t.Context(), id, db.ReviewSnapshotUpdate{PasscodeHash: &passcode, BumpPasscode: true}); err != nil {
+	if _, err := store.UpdateReviewSnapshot(t.Context(), id, reviewstore.ReviewSnapshotUpdate{PasscodeHash: &passcode, BumpPasscode: true}); err != nil {
 		t.Fatal(err)
 	}
 	protected := httptest.NewRequest(http.MethodGet, path, nil)
@@ -191,7 +192,7 @@ func TestFrozenReviewAndPrivateData(t *testing.T) {
 	}
 	requireDenial(t, request(store, http.MethodGet, path+"/assets/image001"), 403, "passcode_required")
 	expiry := time.Now().Add(-time.Hour)
-	if _, err := store.UpdateReviewSnapshot(t.Context(), id, db.ReviewSnapshotUpdate{ExpiresAt: &expiry}); err != nil {
+	if _, err := store.UpdateReviewSnapshot(t.Context(), id, reviewstore.ReviewSnapshotUpdate{ExpiresAt: &expiry}); err != nil {
 		t.Fatal(err)
 	}
 	for _, target := range []string{path, path + "/assets/image001"} {
@@ -217,8 +218,8 @@ func reviewerCookie(t *testing.T, response *httptest.ResponseRecorder) *http.Coo
 
 func TestInviteRevocationInvalidatesExistingSession(t *testing.T) {
 	store := openStore(t)
-	id, path := publish(t, store, db.ReviewSnapshot{Title: "Protected", Markdown: "by invitation", PasscodeHash: "private-hash", PasscodeVersion: 1})
-	invite, err := store.CreateReviewInvite(t.Context(), db.ReviewSnapshotInvite{ID: id, SnapshotID: id, ReviewerLabel: "Reviewer", BypassPasscode: true})
+	id, path := publish(t, store, reviewstore.ReviewSnapshot{Title: "Protected", Markdown: "by invitation", PasscodeHash: "private-hash", PasscodeVersion: 1})
+	invite, err := store.CreateReviewInvite(t.Context(), reviewstore.ReviewSnapshotInvite{ID: id, SnapshotID: id, ReviewerLabel: "Reviewer", BypassPasscode: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +256,7 @@ type pausedLookup struct {
 	resume  chan struct{}
 }
 
-func (lookup pausedLookup) ReviewSnapshotByTokenHash(ctx context.Context, hash string) (*db.ReviewSnapshot, error) {
+func (lookup pausedLookup) ReviewSnapshotByTokenHash(ctx context.Context, hash string) (*reviewstore.ReviewSnapshot, error) {
 	close(lookup.started)
 	select {
 	case <-lookup.resume:
@@ -267,7 +268,7 @@ func (lookup pausedLookup) ReviewSnapshotByTokenHash(ctx context.Context, hash s
 
 func TestConcurrentRevokeReadAndUpdate(t *testing.T) {
 	store := openStore(t)
-	id, path := publish(t, store, db.ReviewSnapshot{Title: "Before", Markdown: "immutable"})
+	id, path := publish(t, store, reviewstore.ReviewSnapshot{Title: "Before", Markdown: "immutable"})
 	lookup := pausedLookup{store, make(chan struct{}), make(chan struct{})}
 	result := make(chan *httptest.ResponseRecorder, 1)
 	go func() { result <- request(lookup, http.MethodGet, path) }()
@@ -290,7 +291,7 @@ func TestConcurrentRevokeReadAndUpdate(t *testing.T) {
 		})
 	}
 	concurrent.Go(func() {
-		if _, err := store.UpdateReviewSnapshot(t.Context(), id, db.ReviewSnapshotUpdate{Title: &updated}); err != nil {
+		if _, err := store.UpdateReviewSnapshot(t.Context(), id, reviewstore.ReviewSnapshotUpdate{Title: &updated}); err != nil {
 			t.Error(err)
 		}
 	})

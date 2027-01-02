@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
@@ -1064,31 +1065,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewLarkAgentModel", func(t *testing.T) {
 		full := LarkAgentModelPorts{
-			ConversationSwitchResolver: func(string) convswitch.Resolver { return nil },
-			Convswitch:                 func() *convswitch.Component { return nil },
-			HistoryWake:                func() {},
-			LarkAgentConversation:      func(context.Context, string, string) bool { return false },
-			LarkxChannelOrigin:         func(context.Context, string, string) bool { return false },
-			LogicalChanged:             func() {},
-			LogicalEngine:              func(context.Context, string, string) (string, bool, error) { return "", false, nil },
-			LogicalSendModel:           func(context.Context, string, string, map[string]any) (bool, error) { return false, nil },
-			Models:                     func() *models.Component { return nil },
-			SegmentsEnabled:            func(context.Context) bool { return true },
-			SessionEngineAgent:         func(proto.Session) string { return "claude" },
+			LarkAgentConversation: func(context.Context, string, string) bool { return false },
+			LarkxChannelOrigin:    func(context.Context, string, string) bool { return false },
+			LogicalEngine:         func(context.Context, string, string) (string, bool, error) { return "", false, nil },
+			LogicalSendModel:      func(context.Context, string, string, map[string]any) (bool, error) { return false, nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewLarkAgentModel(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[LarkAgentModelPorts]{
-			{"ConversationSwitchResolver", func(p *LarkAgentModelPorts) { p.ConversationSwitchResolver = nil }},
-			{"Convswitch", func(p *LarkAgentModelPorts) { p.Convswitch = nil }},
-			{"HistoryWake", func(p *LarkAgentModelPorts) { p.HistoryWake = nil }},
 			{"LarkAgentConversation", func(p *LarkAgentModelPorts) { p.LarkAgentConversation = nil }},
 			{"LarkxChannelOrigin", func(p *LarkAgentModelPorts) { p.LarkxChannelOrigin = nil }},
-			{"LogicalChanged", func(p *LarkAgentModelPorts) { p.LogicalChanged = nil }},
 			{"LogicalEngine", func(p *LarkAgentModelPorts) { p.LogicalEngine = nil }},
 			{"LogicalSendModel", func(p *LarkAgentModelPorts) { p.LogicalSendModel = nil }},
-			{"Models", func(p *LarkAgentModelPorts) { p.Models = nil }},
-			{"SegmentsEnabled", func(p *LarkAgentModelPorts) { p.SegmentsEnabled = nil }},
-			{"SessionEngineAgent", func(p *LarkAgentModelPorts) { p.SessionEngineAgent = nil }},
 		}, func(p LarkAgentModelPorts) { NewLarkAgentModel(nonNilBase, p) })
 		if NewLarkAgentModel(nonNilBase, full) == nil {
 			t.Fatal("NewLarkAgentModel returned nil")
@@ -1219,71 +1206,48 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewReadiness", func(t *testing.T) {
 		full := ReadinessPorts{
-			HistoryTimeout:          func() time.Duration { return time.Second },
-			LatestTurnError:         func(proto.Session) (string, string) { return "", "" },
 			MainChat:                func(context.Context) (string, string, bool) { return "", "", false },
-			MainLauncherNow:         func(context.Context) string { return "" },
 			MainSession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			Models:                  func() *models.Component { return nil },
-			NodeAnnounced:           func(string, string) bool { return false },
 			PendingAssistantMachine: func(context.Context) (assistantwire.Device, bool) { return assistantwire.Device{}, false },
 			SendModel:               func(context.Context, string, string, map[string]any, i18n.Lang) error { return nil },
-			SessionTurnErrorCode:    func(proto.Session) string { return "" },
-			TurnErrorCode:           func(string) string { return "" },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewReadiness(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewReadiness(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ReadinessPorts]{
-			{"HistoryTimeout", func(p *ReadinessPorts) { p.HistoryTimeout = nil }},
-			{"LatestTurnError", func(p *ReadinessPorts) { p.LatestTurnError = nil }},
 			{"MainChat", func(p *ReadinessPorts) { p.MainChat = nil }},
-			{"MainLauncherNow", func(p *ReadinessPorts) { p.MainLauncherNow = nil }},
 			{"MainSession", func(p *ReadinessPorts) { p.MainSession = nil }},
-			{"Models", func(p *ReadinessPorts) { p.Models = nil }},
-			{"NodeAnnounced", func(p *ReadinessPorts) { p.NodeAnnounced = nil }},
 			{"PendingAssistantMachine", func(p *ReadinessPorts) { p.PendingAssistantMachine = nil }},
 			{"SendModel", func(p *ReadinessPorts) { p.SendModel = nil }},
-			{"SessionTurnErrorCode", func(p *ReadinessPorts) { p.SessionTurnErrorCode = nil }},
-			{"TurnErrorCode", func(p *ReadinessPorts) { p.TurnErrorCode = nil }},
 		}, func(p ReadinessPorts) { NewReadiness(nonNilBase, nonNilRoutes, p) })
 		if NewReadiness(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewReadiness returned nil")
+		}
+		if NewReadiness(nonNilBase, nonNilRoutes, full, readiness.WithCollaborators(nil, nil, nil)) == nil {
+			t.Fatal("NewReadiness with collaborators returned nil")
 		}
 	})
 
 	t.Run("NewAgentNaming", func(t *testing.T) {
 		full := AgentNamingPorts{
-			ArchivedRow: func(context.Context, string, string) (proto.Session, bool, error) { return proto.Session{}, false, nil },
-			Ask:         func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
+			Ask: func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
 			FindAgent: func(context.Context, string, string) (assistantwire.Device, proto.Session, error) {
 				return assistantwire.Device{}, proto.Session{}, nil
 			},
-			FleetMachine:     func(string) (string, func(proto.Session) bool, bool) { return "", nil, false },
-			FleetOn:          func() bool { return false },
-			InteractionPages: func() agentnaming.InteractionPager { return nil },
-			IsMain:           func(context.Context, string) bool { return false },
-			Models:           func() *models.Component { return nil },
-			NamingPrefs:      func(context.Context) (agentnaming.Prefs, bool) { return agentnaming.Prefs{}, false },
-			PublishSessions:  func(string) {},
-			UseHerdrTabName:  func(context.Context) bool { return false },
-			UserSpoke:        func(error) bool { return false },
+			FleetMachine:    func(string) (string, func(proto.Session) bool, bool) { return "", nil, false },
+			IsMain:          func(context.Context, string) bool { return false },
+			NamingPrefs:     func(context.Context) (agentnaming.Prefs, bool) { return agentnaming.Prefs{}, false },
+			PublishSessions: func(string) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewAgentNaming(nil, nonNilRoutes, nonNilSessions, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewAgentNaming(nonNilBase, nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewAgentNaming(nonNilBase, nonNilRoutes, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[AgentNamingPorts]{
-			{"ArchivedRow", func(p *AgentNamingPorts) { p.ArchivedRow = nil }},
 			{"Ask", func(p *AgentNamingPorts) { p.Ask = nil }},
 			{"FindAgent", func(p *AgentNamingPorts) { p.FindAgent = nil }},
 			{"FleetMachine", func(p *AgentNamingPorts) { p.FleetMachine = nil }},
-			{"FleetOn", func(p *AgentNamingPorts) { p.FleetOn = nil }},
-			{"InteractionPages", func(p *AgentNamingPorts) { p.InteractionPages = nil }},
 			{"IsMain", func(p *AgentNamingPorts) { p.IsMain = nil }},
-			{"Models", func(p *AgentNamingPorts) { p.Models = nil }},
 			{"NamingPrefs", func(p *AgentNamingPorts) { p.NamingPrefs = nil }},
 			{"PublishSessions", func(p *AgentNamingPorts) { p.PublishSessions = nil }},
-			{"UseHerdrTabName", func(p *AgentNamingPorts) { p.UseHerdrTabName = nil }},
-			{"UserSpoke", func(p *AgentNamingPorts) { p.UserSpoke = nil }},
 		}, func(p AgentNamingPorts) { NewAgentNaming(nonNilBase, nonNilRoutes, nonNilSessions, p) })
 		if NewAgentNaming(nonNilBase, nonNilRoutes, nonNilSessions, full) == nil {
 			t.Fatal("NewAgentNaming returned nil")

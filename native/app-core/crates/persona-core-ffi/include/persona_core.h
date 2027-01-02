@@ -179,6 +179,14 @@ PersonaCoreBytes persona_core_project_bot_sessions(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_passed_up_cards(const uint8_t *input, size_t length);
 // {items, words, meta, work, partial, time: "utc" | "formatted"} -> a JSON string of Markdown.
 PersonaCoreBytes persona_core_project_chat_export(const uint8_t *input, size_t length);
+// Off-thread only. No Android Release exports. Empty bytes on failure; free every buffer.
+// {profile, entry, kind, locked} -> {actions}. A null available_now never grants permission.
+PersonaCoreBytes persona_core_project_approval_policy(const uint8_t *input, size_t length);
+// {frame_hex} -> message, or {encode: message} -> {frame_hex}. One frame, big endian.
+// Link (1 MiB): supply body_hex with an unknown code to re-encode the skipped payload.
+PersonaCoreBytes persona_core_project_screen_link(const uint8_t *input, size_t length);
+// Video (4 MiB): unknown messages keep their body_hex in both directions.
+PersonaCoreBytes persona_core_project_screen_video(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

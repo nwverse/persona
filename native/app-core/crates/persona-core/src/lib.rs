@@ -6,6 +6,8 @@
 mod apple_text;
 mod compat;
 mod fold_input;
+#[cfg(feature = "frame-replay")]
+mod frame_replay;
 mod legacy_notice;
 mod markdown_syntax;
 #[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
@@ -24,6 +26,7 @@ pub mod agent_names;
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod approval_policy;
 pub mod attention;
 pub mod attention_decay;
 pub mod background_fold;
@@ -76,6 +79,10 @@ pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
 pub mod screen_input;
+#[cfg(feature = "frame-replay")]
+pub mod screen_link;
+#[cfg(feature = "frame-replay")]
+pub mod screen_video;
 pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;

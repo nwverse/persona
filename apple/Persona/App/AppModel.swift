@@ -1145,6 +1145,40 @@ final class AppModel {
         get { hubPairing.backgroundWakeLeases }
         set { hubPairing.backgroundWakeLeases = newValue }
     }
+    /// Active in-flight `phone_*` tool calls holding a background task assertion across background grace expiry.
+    var inFlightPhoneTools: [UUID: UIBackgroundTaskIdentifier] {
+        get { hubPairing.inFlightPhoneTools }
+        set { hubPairing.inFlightPhoneTools = newValue }
+    }
+    /// True once the background grace window has ended (whether it suspended or deferred to active background work).
+    var backgroundGraceExpired: Bool {
+        get { hubPairing.backgroundGraceExpired }
+        set { hubPairing.backgroundGraceExpired = newValue }
+    }
+    /// Injectable background-task hooks for `runPhoneTool` assertions (defaulting to UIKit synchronous expiry).
+    @ObservationIgnored var beginPhoneToolBackgroundTask: @MainActor (_ onExpire: @escaping @MainActor () -> Void) -> UIBackgroundTaskIdentifier = { onExpire in
+        #if os(iOS)
+        UIApplication.shared.beginBackgroundTask(withName: "persona.phone-tool") { @Sendable in
+            MainActor.assumeIsolated {
+                onExpire()
+            }
+        }
+        #else
+        .invalid
+        #endif
+    }
+    @ObservationIgnored var endPhoneToolBackgroundTask: @MainActor (UIBackgroundTaskIdentifier) -> Void = { id in
+        #if os(iOS)
+        if id != .invalid { UIApplication.shared.endBackgroundTask(id) }
+        #endif
+    }
+    @ObservationIgnored var isApplicationInBackground: @MainActor () -> Bool = {
+        #if canImport(UIKit)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
     @ObservationIgnored let outboxWriter = OutboxQueueEngine.DebouncedWriter(delay: .milliseconds(300))
     /// This device's own recent sends, and the withdrawn ones already handled (#24231, WithdrawnMessages.swift).
     @ObservationIgnored var ownSends = OwnSends()
@@ -3006,7 +3040,8 @@ final class AppModel {
         case .interactionReanswered(let id, let answers):
             interactionStore.noteReanswer(group.isEmpty ? id : group + "|" + id, answers)
         case .toolCall(let callID, let name, let args, let autonomous):
-            Task { await runPhoneTool(callID: callID, name: name, args: args, autonomous: autonomous, group: group) }
+            let workID = beginPhoneToolWork()
+            Task { await runPhoneTool(callID: callID, name: name, args: args, autonomous: autonomous, group: group, workID: workID) }
         case .hookEvent:
             break
         case .error(let key, let message, let code, let reason):
@@ -3145,12 +3180,14 @@ final class AppModel {
 
     /// autonomous: the hub's full-autonomy flag; `PhoneToolRegistry.call` checks it again and only then skips the card,
     /// so such a call never waits in `phoneConfirmations` behind another write's card.
-    func runPhoneTool(callID: String, name: String, args: JSONValue, autonomous: Bool, group: String) async {
+    func runPhoneTool(callID: String, name: String, args: JSONValue, autonomous: Bool, group: String, workID: UUID? = nil) async {
+        let activeWorkID = workID ?? beginPhoneToolWork()
+        defer { endPhoneToolWork(activeWorkID) }
         #if DEBUG && (os(iOS) || os(visionOS))
         if name == RuntimeCLI.hubTool {
             let (text, isError) = await RuntimeCLI.runFromHub(args)
-            toolResults.send(["type": "tool_result", "call_id": callID, "content": [["type": "text", "text": text]], "is_error": isError],
-                             callID: callID, group: group, on: socket(group))
+            await sendToolResult(["type": "tool_result", "call_id": callID, "content": [["type": "text", "text": text]], "is_error": isError],
+                                 callID: callID, group: group)
             return
         }
         #endif
@@ -3160,8 +3197,14 @@ final class AppModel {
         }
         guard let data = try? JSON.encoder.encode(content), let arr = try? JSONSerialization.jsonObject(with: data) else { return }
         // Allowed just as the app came back from the background, the socket may not be up yet: kept until it is (#4456).
-        toolResults.send(["type": "tool_result", "call_id": callID, "content": arr, "is_error": isError], callID: callID, group: group,
-                         on: socket(group))
+        await sendToolResult(["type": "tool_result", "call_id": callID, "content": arr, "is_error": isError], callID: callID, group: group)
+    }
+
+    private func sendToolResult(_ payload: [String: Any], callID: String, group: String) async {
+        if let live = socket(group), live.canSend {
+            if await live.sendAndFlush(payload) { return }
+        }
+        toolResults.send(payload, callID: callID, group: group, on: socket(group))
     }
 
 

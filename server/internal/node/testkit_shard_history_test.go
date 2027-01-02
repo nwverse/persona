@@ -176,7 +176,7 @@ func refusalTurnLines(text string) []string {
 const overflowFixtureText = "prompt length 1202961 exceeds max length 1040384"
 
 // cachedSessions is the list built from the last look at herdr (what pushes carry), asking herdr nothing.
-func cachedSessions(n *Node) []proto.Session { return n.sessionList(context.Background(), false) }
+func cachedSessions(n *Node) []proto.Session { return n.listing().List(context.Background(), false) }
 
 func decodeSessions(t *testing.T, v any) []proto.Session {
 	t.Helper()
@@ -397,7 +397,7 @@ func longTurn(cwd string) []string {
 
 func paneRow(t *testing.T, n *Node, id string) proto.Session {
 	t.Helper()
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == id {
 			return s
 		}

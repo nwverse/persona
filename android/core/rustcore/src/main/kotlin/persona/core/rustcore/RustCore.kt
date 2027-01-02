@@ -217,6 +217,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectScreenInput(input: String): String
 
+    /** Offline host/debug replays only. Do not authorize actions or open a session from these results. */
+    @JvmStatic external fun projectApprovalPolicy(input: String): String
+
+    @JvmStatic external fun projectScreenLink(input: String): String
+
+    @JvmStatic external fun projectScreenVideo(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

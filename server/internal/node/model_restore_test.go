@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -129,13 +130,13 @@ func (e *rsEnv) view(t *testing.T) proto.Session {
 	}
 	e.n.mu.Lock()
 	if m, ok := e.n.transcriptMetaCache.Metas().Get(e.path); ok {
-		m.readAt = time.Time{}
+		m = m.WithReadAt(time.Time{})
 		e.n.transcriptMetaCache.Metas().Put(e.path, m)
 	}
 	e.n.mu.Unlock()
-	m := e.n.meta(e.path, st)
-	s := proto.Session{SessionID: rsID, ModelFallback: m.modelFallback}
-	m.turnErr.set(&s)
+	m := e.n.metadata().Read(e.path, st)
+	s := proto.Session{SessionID: rsID, ModelFallback: m.Tail().ModelFallback}
+	m.Failure().Set(&s)
 	e.n.setModelRestore(&s, e.path, m)
 	return s
 }
@@ -597,10 +598,10 @@ func TestRestoreModelDispatch(t *testing.T) {
 
 // A long transcript whose fallback is beyond the quick tail and still read in the background is not taken for "no fallback": restore is refused unknown and nothing is closed.
 func TestRestoreModelWhileScanPending(t *testing.T) {
-	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail+1) + `"}`
+	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", metadata.QuickTail+1) + `"}`
 	e := newRestoreEnv(t, rsUser, rsRefusal, blob, rsNotFound)
 	e.n.mu.Lock()
-	e.n.transcriptMetaCache.Scans().Put(e.path, &bgScan{pending: true}) // the first read of a big transcript is running
+	e.n.transcriptMetaCache.Scans().Put(e.path, metadata.PendingScan()) // the first read of a big transcript is running
 	e.n.mu.Unlock()
 	p, c := rsProc(rsID)
 	e.setProc(p)

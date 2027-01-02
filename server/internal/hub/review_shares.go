@@ -10,25 +10,25 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 )
 
 type reviewShareStore interface {
 	publicshare.Store
 	reviewshares.Store
-	ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourceSession string, scope db.ReviewSnapshotListScope) ([]db.ReviewSnapshot, error)
+	ListReviewSnapshotsScoped(ctx context.Context, sourceMachine, sourceSession string, scope reviewstore.ReviewSnapshotListScope) ([]reviewstore.ReviewSnapshot, error)
 }
 
-var _ reviewShareStore = (*db.DB)(nil)
+var _ reviewShareStore = (*reviewstore.Store)(nil)
 
 func (h *Hub) reviewStore() reviewShareStore {
-	s, _ := h.store.(reviewShareStore)
+	s, _ := reviewstore.Resolve[reviewShareStore](h.store)
 	return s
 }
 

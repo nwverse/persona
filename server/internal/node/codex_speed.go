@@ -38,7 +38,7 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if !ok {
 		return n.setTerminalSpeed(ctx, id, tier)
 	}
-	return n.codexPool.SetSpeed(ctx, id, tier, c, thread, n.metaOf(id).model)
+	return n.codexPool.SetSpeed(ctx, id, tier, c, thread, n.metaOf(id).Tail().Model)
 }
 
 // setCodexTerminalSpeed uses the same rollout acknowledgment as terminal model changes, with the input lock held by
@@ -56,7 +56,7 @@ func (n *Node) setCodexTerminalSpeed(ctx context.Context, id, tier string) error
 		return speedUnsupported()
 	}
 	n.forgetMeta(t.Rollout)
-	now := n.terminalModes().TerminalSettingsOf(id, t, n.metaOf(id).terminalFacts())
+	now := n.terminalModes().TerminalSettingsOf(id, t, terminalFacts(n.metaOf(id)))
 	model, _ := codexterminal.ModelEffortsIn(t.Home, now.Model)
 	if !slices.ContainsFunc(codex.SpeedChoices(model.Tiers), func(choice proto.ServiceTier) bool { return choice.ID == tier }) {
 		return speedUnsupported()

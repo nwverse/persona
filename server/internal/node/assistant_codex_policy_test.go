@@ -21,6 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -260,7 +262,7 @@ func TestCodexPersistedModeSurvivesRestartAndAppliesNextTurn(t *testing.T) {
 	n.state = newRecords()
 	recordtest.Load(n.state, map[string]recordtest.Row{testThread: restored, other: untouched})
 	resetSettingsBook(n)
-	if mode, _ := n.currentModes(testThread, quickMeta{mode: "untrusted", sandbox: "workspace-write", modeAt: time.Now().Add(time.Hour)}); mode != proto.ModeBypass {
+	if mode, _ := n.currentModes(testThread, metadata.FromTail(transcripttail.QuickMeta{Mode: "untrusted", Sandbox: "workspace-write", ModeAt: time.Now().Add(time.Hour)})); mode != proto.ModeBypass {
 		t.Fatalf("old rollout overrode persisted mode: %s", mode)
 	}
 	codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "active-turn", "status": "completed"}})
@@ -460,7 +462,7 @@ func assistantSettings(t *testing.T) codexapptest.AssistantSettings {
 		SetModes: n.setModes,
 		Mode:     n.codexPermissionMode,
 		Code:     refusalCode,
-		Rows:     func() []proto.Session { return n.assistantSessionsIn(nil) },
+		Rows:     func() []proto.Session { return n.AssistantSessionsIn(nil) },
 		Deliver:  func(text string) error { return askCodex(t.Context(), n, c, "", text, nil) },
 		Sent: func(method string) []json.RawMessage {
 			var out []json.RawMessage

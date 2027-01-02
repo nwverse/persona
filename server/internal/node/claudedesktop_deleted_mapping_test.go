@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -70,9 +71,9 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 
 	// Hiding the offline copy must not hide or duplicate the same session while it is live.
 	seedLiveAgent(n, current, host.Agent{Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: "/src/app"})
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	var liveRows []proto.Session
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == current {
 			liveRows = append(liveRows, s)
 		}

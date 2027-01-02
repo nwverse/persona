@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,13 +29,13 @@ func readAgyDesktopHubPIDs(home string) []int {
 	return agy.ReadDesktopHubPIDs(home, companions.DesktopHubAlive)
 }
 
-// boundQuietAgyAssistantsIn drops from rows the Antigravity assistant conversations that are quiet (a compaction in
-// flight is not: the row shows its status from before it), not kept, and older than offlineWindow or past the newest
-// maxAssistantOffline quiet ones; every other row stays, in its order. Uses the list pass's path resolutions and
+// BoundQuietAgyAssistantsIn drops from rows the Antigravity assistant conversations that are quiet (a compaction in
+// flight is not: the row shows its status from before it), not kept, and older than sessionexec.OfflineWindow or past the newest
+// sessionexec.MaxAssistantOffline quiet ones; every other row stays, in its order. Uses the list pass's path resolutions and
 // guest-directory memo (nil for fresh checks).
-func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *listRound) []proto.Session {
+func (n *Node) BoundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *listRound) []proto.Session {
 	kept := n.listPolicy.KeepSnapshot()
-	return agy.BoundQuietAssistants(rows, now, agyAgent, offlineWindow, maxAssistantOffline, func(s *proto.Session) bool {
+	return agy.BoundQuietAssistants(rows, now, agyAgent, sessionexec.OfflineWindow, sessionexec.MaxAssistantOffline, func(s *proto.Session) bool {
 		return !kept[s.SessionID] && n.runtimes.ActiveCompaction(s.SessionID) == nil && n.runtimeAssistantIn(s.SessionID, pass)
 	}, n.agySwarmWorks)
 }
