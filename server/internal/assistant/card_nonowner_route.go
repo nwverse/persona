@@ -445,7 +445,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 			todo = openReviewID(route.todo, route.found)
 		}
 		now = time.Now()
-		review := cardbook.NewReview(todo, resolvedHome, resolvedTo).ResolvedAt(gen)
+		review := cardbook.NewReview(todo, resolvedHome, resolvedTo).ResolvedAt(gen).WithMain(cfg.Main, s.canonical(cfg.mainRouteMachine()))
 		// A question takes the hold too: a review that ends with the card is never let go before it.
 		ownPermission := s.supervisorConversation(ctx, ix.SessionID) && src == cardAgentPermission && ix.Kind == proto.IxPermission
 		if bounded = ownPermission || ix.Kind == proto.IxQuestion || src == cardConfirmOutbound || route.standalone && src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended; bounded {

@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolcaps"
 )
@@ -18,33 +17,8 @@ func questionOwnerSource(ix proto.Interaction) string {
 	return cardpolicy.QuestionOwnerSource(ix)
 }
 
-// internalCard admits only decisions within the supervisor's authority. A source
 func (s *Service) internalCard(ix proto.Interaction) bool {
-	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.Reversible != nil && !*ix.Reversible {
-		return false
-	}
-	src := s.inputCardSource(ix, false)
-	if toolcaps.ForQuestion(ix.ToolName).Ask() {
-		return questionOwnerSource(ix) == ""
-	}
-	if src == cardExtensionApproval {
-		// The source label alone does not prove authority: an unknown extension
-		return proto.InternalMaintenanceApproval(ix)
-	}
-	if src == cardDeviceControl {
-		return devicecontrol.EligibleForSupervisor(ix) && devicecontrol.OwnerRefusalRequired(ix, userApproval(ix)) == ""
-	}
-	if src == cardConfirmOutbound {
-		// Only the owned-Agent path opts in, after the track boundary was checked.
-		return ix.ToolName == "agent_send"
-	}
-	if ix.Kind == proto.IxScreen && (!supervisedScreen(ix) || s.userScreenFor(context.Background(), ix) != "") {
-		return false
-	}
-	if ix.Kind == proto.IxPermission && userApproval(ix) != "" {
-		return false
-	}
-	return src == cardAgentPermission || src == cardAgentQuestion || src == cardToolPermission && proto.InternalMaintenanceApproval(ix)
+	return cardpolicy.InternalCard(ix, s.inputCardSource(ix, false), s.ownerCardScreenReason(context.Background(), ix))
 }
 
 // activeInternalCard needs the manager-owned reviewer entry rather than the

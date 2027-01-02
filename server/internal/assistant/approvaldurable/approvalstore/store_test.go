@@ -1060,3 +1060,52 @@ func TestPreparedApprovalsWriterFenceObserveAndEnforce(t *testing.T) {
 		t.Fatalf("enforced prepared_approvals row leaked: found=%v err=%v", found, err)
 	}
 }
+
+func TestConnectorOccurrenceWithdrawalCAS(t *testing.T) {
+	s := openStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := PreparedApprovalLifecycle{InteractionID: "ix_connector", MachineID: "box", SessionID: "origin", CreatedAt: now, ExpiresAt: now.Add(time.Hour), Family: "extmgr.connector", ToolName: "example_change", IdempotencyToken: "example", Envelope: []byte("{}")}
+	if err := s.SavePreparedApprovalTracked(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.PendingConnectorIDs(ctx, []string{"box"}, "origin", 5)
+	if err != nil || len(ids) != 1 || ids[0] != row.InteractionID {
+		t.Fatalf("pending: %v %v", ids, err)
+	}
+	if ids, err := s.PendingConnectorIDs(ctx, []string{"box"}, "other", 5); err != nil || len(ids) != 0 {
+		t.Fatalf("leak: %v %v", ids, err)
+	}
+	stale := row
+	stale.CreatedAt = now.Add(-time.Minute)
+	if won, _, _, err := s.WithdrawPreparedApproval(WithWithdrawalOccurrence(ctx, stale), row.InteractionID, "obsolete", now); err != nil || won {
+		t.Fatalf("wrong occurrence: %v %v", won, err)
+	}
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	wg.Go(func() {
+		won, _, _, err := s.WithdrawPreparedApproval(WithWithdrawalOccurrence(ctx, row), row.InteractionID, "obsolete", now)
+		if err != nil {
+			t.Error(err)
+		}
+		if won {
+			wins.Add(1)
+		}
+	})
+	wg.Go(func() {
+		won, _, err := s.ClaimPreparedApprovalExecution(ctx, row.InteractionID, now, now)
+		if err != nil {
+			t.Error(err)
+		}
+		if won {
+			wins.Add(1)
+		}
+	})
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("CAS winners: %d", wins.Load())
+	}
+	if ids, err := s.PendingConnectorIDs(ctx, []string{"box"}, "origin", 5); err != nil || len(ids) != 0 {
+		t.Fatalf("stale pending: %v %v", ids, err)
+	}
+}

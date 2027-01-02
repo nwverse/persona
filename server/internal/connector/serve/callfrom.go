@@ -12,6 +12,7 @@ import (
 // information categories. Categories absent means not known (an older hub, or not told): a connector takes that for
 // sensitive; an empty list is general.
 type CallFrom struct {
+	DryRunEnforced bool      `json:"dry_run_enforced,omitempty"`
 	Track          string    `json:"track,omitempty"`
 	TrackKind      string    `json:"track_kind,omitempty"`
 	Categories     *[]string `json:"categories,omitempty"`
@@ -24,9 +25,9 @@ type CallFrom struct {
 func CallFromContext(ctx context.Context) CallFrom {
 	c, ok := connector.CallContextOf(ctx)
 	if !ok {
-		return CallFrom{}
+		return CallFrom{DryRunEnforced: connector.DryRunOnly(ctx)}
 	}
-	out := CallFrom{Track: c.Track, TrackKind: c.TrackKind, ConversationID: c.ConversationID, OriginDeviceID: c.OriginDeviceID}
+	out := CallFrom{DryRunEnforced: connector.DryRunOnly(ctx), Track: c.Track, TrackKind: c.TrackKind, ConversationID: c.ConversationID, OriginDeviceID: c.OriginDeviceID}
 	if c.Categories != nil {
 		cats := slices.Clone(c.Categories)
 		out.Categories = &cats

@@ -548,6 +548,26 @@ func toolsRule(tools string, real func(string) string) string {
 	return `(allow file-read* (subpath ` + strconv.Quote(real(tools)) + `))`
 }
 
+// PreviewWrapper confines an ephemeral connector process without mounting the
+// regular run directory, writable data or egress broker. Keep the same limits.
+func PreviewWrapper(support Support, base Plan) func(string, string, []string) (string, []string, []string, error) {
+	return func(dir, command string, args []string) (string, []string, []string, error) {
+		run := filepath.Join(dir, "run")
+		if err := os.MkdirAll(run, 0700); err != nil {
+			return "", nil, nil, err
+		}
+		plan := Plan{ID: base.ID, Command: command, Args: args, Pkg: base.Pkg, Data: dir, Run: run,
+			MemoryMB: base.MemoryMB, CPUPercent: base.CPUPercent, OOMScoreAdj: base.OOMScoreAdj, Scope: support.Scope, Env: os.Environ()}
+		if runtime.GOOS == "darwin" {
+			name, a, env := Darwin(plan)
+			return name, a, env, nil
+		}
+		plan.Self, plan.ProxySocket = base.Self, filepath.Join(run, "disabled.sock")
+		name, a, env := Linux(support.Bwrap, plan)
+		return name, a, env, nil
+	}
+}
+
 // Darwin is the command line that runs plan under sandbox-exec, and the environment it adds: no network but the hub's
 // proxy on loopback, no writing but its data and run directories, no reading the home directory but its package,
 // data and run directories, and the paths the owner granted it (plan.Grants, read-only).

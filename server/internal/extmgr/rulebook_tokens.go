@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/nodecallback"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -27,6 +28,9 @@ func (h *Manager) ownerUITokenFor(id string) string {
 // extensionRulebookCall relays assistant.entries.write and assistant.entries.withdraw from extension id to the
 // assistant, after checking its live grant by name and spending the owner token it presents.
 func (ps *extensions) extensionRulebookCall(ctx context.Context, id, method string, params json.RawMessage) (any, error) {
+	if err := nodecallback.CheckPreview(ctx, method); err != nil {
+		return nil, err
+	}
 	if ps.reg == nil || !ps.reg.HubScopeGranted(id, extension.ScopeAssistantEntriesWrite) {
 		data, _ := json.Marshal(map[string]string{"scope": extension.ScopeAssistantEntriesWrite})
 		return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: method + ": requires " + extension.ScopeAssistantEntriesWrite, Data: data}

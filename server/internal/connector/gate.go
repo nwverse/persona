@@ -542,9 +542,10 @@ type gatePlan struct {
 	outboundReviewState proto.OutboundReviewState
 	cardTruncated       bool
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
-	format    string
-	batch     *batchOwner
-	ownerOnly bool
+	format             string
+	batch              *batchOwner
+	ownerOnly          bool
+	internalReversible bool
 }
 
 // prepareGate evaluates the write gate up to (but not including) displaying the phone approval card.
@@ -576,6 +577,40 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		text, truncated := card(summary)
 		desc = describedAction{ok: true, act: act, summary: text, summaryTruncated: truncated}
 		return desc, nil
+	}
+	m := c.Manifest()
+	if wp, ok := m.WritePolicyFor(name); d != Deny && ok {
+		_, installed := installedIdentity(c)
+		if installed && m.InternalAction(name) && WorkspaceOperation(name) == "" && previewRequested(wp, args) {
+			// An earlier allow must not mask a matching deny on the preview path.
+			for i := range rules {
+				if rules[i].Decision == Deny {
+					if blocked, _, _ := decide(rules[i:i+1], m, c.ID(), name, args, false, call); blocked == Deny {
+						res := proto.ErrorResult(proto.ToolErrorDeclined, "Preview denied by connector_gate.", 0)
+						return gatePlan{result: &res}
+					}
+				}
+			}
+			act, _, err := a.Describe(WithDryRunOnly(ctx), name, args)
+			if err != nil || act.Preview != nil || act.OutboundReviewState != "" {
+				message := "Preview refused: action requires outbound review."
+				if err != nil {
+					message = err.Error()
+				}
+				res := proto.TextResult(message, true)
+				return gatePlan{result: &res}
+			}
+			return gatePlan{through: LetThrough{Kind: ThroughDryRun}}
+		}
+		if wp.Ledger != "" {
+			t, refused := ledgerDecision(ctx, pol.ledger, c, name, wp, args)
+			if refused != nil {
+				return gatePlan{result: refused}
+			}
+			if rule == nil && !each && m.InternalAction(name) {
+				return gatePlan{through: t}
+			}
+		}
 	}
 	if d == Allow && hasPrecheck {
 		needsOwner := privacy != nil && privacy(ctx)
@@ -639,11 +674,6 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		w, hasPolicy := policyWrite{}, false
 		if _, declared := c.Manifest().WritePolicyFor(name); declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
 			w, hasPolicy = policyFor(ctx, d, rule, c.Manifest(), name, args)
-		}
-		if hasPolicy {
-			if t, ok := ledgerThrough(ctx, pol.ledger, c, name, w); ok {
-				return gatePlan{through: t}
-			}
 		}
 		notice := ""
 		if hasPolicy && w.batchable() && pol.batches != nil {
@@ -798,7 +828,6 @@ confirmCard:
 	if notice != "" {
 		summary += "\n\n" + notice
 	}
-	wp, declared := c.Manifest().WritePolicyFor(name)
 	return gatePlan{
 		through:             through,
 		needsCard:           true,
@@ -807,7 +836,8 @@ confirmCard:
 		outboundReviewState: resolveActionOutboundReviewState(name, act, summary, summaryTruncated),
 		cardTruncated:       summaryTruncated,
 		format:              cardFormat(act.Format),
-		ownerOnly:           declared && wp.Ledger != "",
+		internalReversible:  act.Preview == nil && act.OutboundReviewState == "" && internalReversible(c, name),
+		ownerOnly:           rule != nil || clamped || confirmsEach(ctx) || c.Manifest().AlwaysConfirms(name),
 	}
 }
 

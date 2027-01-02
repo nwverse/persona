@@ -620,13 +620,14 @@ type PreparedAction struct {
 	input               json.RawMessage
 	approvedPayloadHash string
 
-	r         *Registry
-	through   LetThrough
-	batch     *batchOwner
-	ownerOnly bool
-	batchMu   sync.Mutex
-	settled   bool
-	applied   atomic.Bool
+	r                  *Registry
+	through            LetThrough
+	batch              *batchOwner
+	ownerOnly          bool
+	internalReversible bool
+	batchMu            sync.Mutex
+	settled            bool
+	applied            atomic.Bool
 }
 
 // ConnectorID returns the owning connector's ID.
@@ -661,10 +662,18 @@ func (p *PreparedAction) ApprovedPayloadHash() string { return p.approvedPayload
 // ThroughSummary returns the gate summary recorded in the sent ledger on apply.
 func (p *PreparedAction) ThroughSummary() string { return p.through.Summary }
 
-// OwnerOnly reports whether the gate requires explicit owner confirmation on the
-// card (for example, a hub-guarded ledger write policy whose guard did not admit
-// the calling conversation).
+// OwnerOnly reports whether a rule or safety check requires a fresh owner decision.
 func (p *PreparedAction) OwnerOnly() bool { return p != nil && p.ownerOnly }
+
+// InternalReversible reports supervisor eligibility frozen on the original connector.
+func (p *PreparedAction) InternalReversible() bool { return p != nil && p.internalReversible }
+
+func internalReversible(c Connector, name string) bool {
+	_, installed := installedIdentity(c)
+	m := c.Manifest()
+	wp, ok := m.WritePolicyFor(name)
+	return installed && ok && wp.Reversible && wp.Ledger == "" && m.InternalAction(name) && WorkspaceOperation(name) == ""
+}
 
 // IsLedgerAction reports whether name is currently offered by a connector whose
 // manifest declares a hub-guarded ledger write policy for it.
@@ -750,7 +759,7 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 		return proto.TextResult(p.action+" was already applied", true), ErrAlreadyApplied
 	}
 	c := p.r.Owner(p.action)
-	if c == nil || c.ID() != p.connectorID || !p.r.Enabled(c.ID()) || !permittedWriter(ctx, c, p.action) {
+	if c == nil || c.ID() != p.connectorID || p.internalReversible && !internalReversible(c, p.action) || !p.r.Enabled(c.ID()) || !permittedWriter(ctx, c, p.action) {
 		p.Discard()
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", p.action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, p.connectorID)
@@ -958,10 +967,16 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 			through:             plan.through,
 			batch:               plan.batch,
 			ownerOnly:           plan.ownerOnly,
+			internalReversible:  !plan.ownerOnly && plan.internalReversible,
 		}, nil
 	}
 	var done DoResult
 	var err error
+	if plan.through.Kind == ThroughDryRun {
+		done, err = Write(WithDryRunOnly(ctx), a, name, args)
+		res := result(done.Text, err)
+		return nil, &res
+	}
 	if plan.autoConfirm != nil {
 		if !plan.autoConfirm.ExpiresAt.After(autoConfirmNow()) {
 			res := proto.TextResult("guarded auto-confirm credential expired before execution", true)

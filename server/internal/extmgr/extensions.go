@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extmgr/nodecallback"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
 	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
@@ -1967,6 +1968,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	}
 	byID := map[string]*proc.Conn{}
 	s.Handle = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if err := nodecallback.CheckPreview(ctx, method); err != nil {
+			return nil, err
+		}
 		ctx = db.WithRole(ctx, db.PoolExtension) // whatever the program asks for never takes a request's connection
 		if !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
 			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "retired extension runtime"}

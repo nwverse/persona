@@ -664,6 +664,12 @@ var Points = map[string]Point{
 		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
 			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
 		}
+		m := connectorwire.Manifest{WritePolicies: c.WritePolicies, ConfirmAlways: c.ConfirmAlways, VisibleWrites: c.VisibleWrites}
+		for _, policy := range c.WritePolicies {
+			if policy.DryRunArg != "" && !m.InternalAction(policy.Action) {
+				return c.ID, fmt.Errorf("connector %s: dry_run_arg conflicts with owner review for %s", c.ID, policy.Action)
+			}
+		}
 		if err := connectorwire.CheckVisibleWritePolicies(c.ID, c.VisibleWrites); err != nil {
 			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
 		}

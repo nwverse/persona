@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,9 +20,9 @@ func NewEscalation(todo string, explicit, inApp bool, level, key, whyOwner strin
 func (e Escalation) stamped(now time.Time) Escalation { e.at = now; return e }
 
 type released struct {
-	Cards     []proto.Interaction
-	MaybeTold map[string]bool // questions that may have rung before a restart
-	Save      cardburst.EscalatedSnapshot
+	Cards, Blocked []proto.Interaction
+	MaybeTold      map[string]bool // questions that may have rung before a restart
+	Save           cardburst.EscalatedSnapshot
 }
 
 // Released are the cards ReleaseToUser took off their way, and the escalations to save when there are any.
@@ -41,6 +42,12 @@ func (b *Book) ReleaseToUser(ids []string, d *proto.Delegate, esc Escalation, fi
 		if c.route != nil && c.route.MaybeTold() {
 			out.MaybeTold[id] = true
 		}
+		stamped, ok := cardpolicy.OwnerDelivery(c.ix, "", esc.whyOwner)
+		if !ok {
+			out.Blocked = append(out.Blocked, c.ix)
+			continue
+		}
+		c.ix = stamped
 		c.unrouteLocked()
 		c.told = true
 		if esc.level != "" {
@@ -81,6 +88,12 @@ func (b *Book) ReleaseExhausted(checks []OwnerCheck, esc Escalation, fingerprint
 		if r.MaybeTold() {
 			out.MaybeTold[c.ix.ID] = true
 		}
+		stamped, ok := cardpolicy.OwnerDelivery(c.ix, "", esc.whyOwner)
+		if !ok {
+			out.Blocked = append(out.Blocked, c.ix)
+			continue
+		}
+		c.ix = stamped
 		c.unrouteLocked()
 		c.told = true
 		if esc.level != "" {
@@ -146,7 +159,7 @@ func (b *Book) HandToOwner(self, id string, d proto.Delegate, esc Escalation, re
 		}
 	}
 	if err := check(c.ix); err != nil {
-		return Handoff{}, err
+		return Handoff{Ix: c.ix}, err
 	}
 	ix := c.ix
 	ix.Delegating, ix.Delegate, ix.PushLevel = false, &d, esc.level

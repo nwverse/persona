@@ -547,6 +547,9 @@ func (s *Service) askTick(now time.Time) {
 			}
 		}
 	}
+	for _, ix := range due.Refused {
+		s.refusePhoneDelivery(ix)
+	}
 	for _, m := range due.Up {
 		reason := fmt.Sprintf("not handled in %v", askHoldFor)
 		if m.NeedsUser {
@@ -571,6 +574,7 @@ func (s *Service) askTick(now time.Time) {
 				e, ok := s.workEntry([2]string{m, sid})
 				return e.InteractionID, e.Work, ok
 			}) {
+				s.fleet.cards.NoteDecision(c.Ix, proto.DecisionInPerson)
 				ruleToUser[c.Todo] = append(ruleToUser[c.Todo], c)
 			}
 		}
@@ -614,6 +618,9 @@ func (s *Service) ringAsks(todo string, ids []string, d *proto.Delegate, esc esc
 	} else {
 		out = s.fleet.cards.ReleaseToUser(ids, d, rec, s.escalatedFingerprint, time.Now())
 	}
+	for _, ix := range out.Blocked {
+		s.refusePhoneDelivery(ix)
+	}
 	if len(out.Cards) > 0 {
 		s.saveEscalatedAsks(context.Background(), out.Save)
 	}
@@ -625,6 +632,10 @@ func (s *Service) ringAsks(todo string, ids []string, d *proto.Delegate, esc esc
 func (s *Service) tellRungAsks(list []proto.Interaction, explicit bool, maybeTold map[string]bool, esc escalation) {
 	pushed := false
 	for _, ix := range list {
+		ix, ok := s.ownerDelivery(ix, esc.whyOwner)
+		if !ok {
+			continue
+		}
 		if explicit {
 			ix = s.suggestOnCard(ix) // a card a supervisor passed up may offer a standing rule (rule_suggest.go)
 		}
@@ -676,56 +687,10 @@ type escalation struct {
 
 func escalateLevel(why string, p0 bool) string { return cardburst.EscalateLevel(why, p0) }
 
-// askEscalateArgs is what ask_escalate is called with, checked and trimmed (parseAskEscalateArgs).
-type askEscalateArgs struct {
-	// RawTodoID is todo_id as the model wrote it: the unknown-task error names it so, with its spaces.
-	RawTodoID                 string
-	TodoID, InteractionID     string
-	Reason, Recommend         string
-	PriorDecision, NewContext string
-	Links                     []todobook.VisualLink
-	WhyOwner                  string
-	P0                        bool
-}
+type askEscalateArgs = cardreport.EscalateArgs
 
-// parseAskEscalateArgs checks exactly one of todo_id and interaction_id, a known why_owner and a reason; the judgment evaluation reads calls with it too.
 func parseAskEscalateArgs(args json.RawMessage) (askEscalateArgs, error) {
-	var a struct {
-		Link          string                `json:"link"`
-		Links         []todobook.VisualLink `json:"links"`
-		TodoID        string                `json:"todo_id"`
-		InteractionID string                `json:"interaction_id"`
-		Reason        string                `json:"reason"`
-		Recommend     string                `json:"recommend"`
-		PriorDecision string                `json:"prior_decision"`
-		NewContext    string                `json:"new_context"`
-		WhyOwner      string                `json:"why_owner"`
-		P0            bool                  `json:"p0"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
-		return askEscalateArgs{}, fmt.Errorf("arguments: %w", err)
-	}
-	todoID, interactionID := strings.TrimSpace(a.TodoID), strings.TrimSpace(a.InteractionID)
-	if (todoID == "") == (interactionID == "") {
-		return askEscalateArgs{}, errors.New("provide exactly one of todo_id and interaction_id")
-	}
-	a.WhyOwner = strings.TrimSpace(a.WhyOwner)
-	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
-		return askEscalateArgs{}, fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
-	}
-	const escalateReasonMaxRunes = 600
-	reason, recommend := clip(cleanDecisionText(a.Reason), escalateReasonMaxRunes), clip(oneLine(a.Recommend), 120)
-	priorDecision := clip(cleanDecisionText(a.PriorDecision), 1000)
-	newContext := clip(cleanDecisionText(a.NewContext), 1000)
-	if reason == "" {
-		return askEscalateArgs{}, errors.New("reason is required: in a sentence, what the user is to decide")
-	}
-	links, linkErr := cardreport.HTTPOnly(a.Link, a.Links)
-	if linkErr != nil {
-		return askEscalateArgs{}, linkErr
-	}
-	return askEscalateArgs{
-		RawTodoID: a.TodoID, TodoID: todoID, InteractionID: interactionID, Reason: reason, Recommend: recommend, PriorDecision: priorDecision, NewContext: newContext, Links: links, WhyOwner: a.WhyOwner, P0: a.P0}, nil
+	return cardreport.ParseEscalation(args, whyOwners)
 }
 
 // toolAskEscalate hands the user a task's waiting cards or one taskless card held by the caller.
@@ -801,6 +766,9 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	policy := decisionbrief.ForEscalation(ctx) // Resolve discovery before taking the cards' lock.
 	out, err := s.fleet.cards.HandToOwner(self, id, d, cardbook.NewEscalation("", true, false, esc.level, esc.key, esc.whyOwner), askRemindMax, time.Now(),
 		func(ix proto.Interaction) error {
+			if _, ok := cardpolicy.OwnerDelivery(ix, "", esc.whyOwner); !ok {
+				return cardpolicy.ErrNotOwnerDecision
+			}
 			return policy.CheckEscalation([]proto.Interaction{ix}, priorDecision, newContext, d.Recommend)
 		},
 		func(ix proto.Interaction) error {
@@ -810,6 +778,9 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 			return nil
 		})
 	switch {
+	case errors.Is(err, cardpolicy.ErrNotOwnerDecision):
+		s.refusePhoneDelivery(out.Ix)
+		return "", err
 	case errors.Is(err, cardbook.ErrNotHeld):
 		return "", fmt.Errorf("interaction %s is not a pending card held by you", id)
 	case errors.Is(err, cardbook.ErrOfTask):

@@ -188,7 +188,7 @@ func TestGoldenRoutedCardRelay(t *testing.T) {
 		ID: "ix_outbound", MachineID: "server", SessionID: "side-chat", Kind: proto.IxPermission, ToolName: "agent_send",
 	}
 	permission := proto.Interaction{
-		ID: "ix_permission", MachineID: "server", Kind: proto.IxPermission, ToolName: "enkeep_rerun", Summary: "Rerun extraction",
+		ID: "ix_permission", MachineID: "server", Kind: proto.IxPermission, InternalReversible: true, ToolName: "enkeep_rerun", Summary: "Rerun extraction",
 	}
 	question := proto.Interaction{
 		ID: "ix_question", MachineID: "server", SessionID: "worker", Kind: proto.IxQuestion, ToolName: "ask_user",

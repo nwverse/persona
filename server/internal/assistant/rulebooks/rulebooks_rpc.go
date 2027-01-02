@@ -182,12 +182,19 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 // connector action whose only effect is that rulebook's ledger run without a card; the write itself is checked again
 // when the extension relays it (rulebookWriterFor). Fails closed.
 func (c *Component) WriterCheck(ctx context.Context, slug, conversation string) bool {
+	return c.WriterDecision(ctx, slug, conversation).Allowed
+}
+
+func (c *Component) WriterDecision(ctx context.Context, slug, conversation string) assistantwire.RulebookWriterCheckResult {
 	slug, conversation = strings.TrimSpace(slug), strings.TrimSpace(conversation)
 	if slug == "" || conversation == "" {
-		return false
+		return assistantwire.RulebookWriterCheckResult{}
 	}
 	cfg, ok := c.rulebook(ctx, slug)
-	return ok && c.rulebookWriterRole(ctx, cfg, conversation)
+	if !ok {
+		return assistantwire.RulebookWriterCheckResult{}
+	}
+	return assistantwire.RulebookWriterCheckResult{Allowed: c.rulebookWriterRole(ctx, cfg, conversation), AllowedRoles: cfg.Writers.Roles}
 }
 
 // managedRule is the rulebook e belongs to, when it is a rule of a rulebook the owner set up (the write scope

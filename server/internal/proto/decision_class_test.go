@@ -124,11 +124,15 @@ func TestConnectorVerbDecisionClass(t *testing.T) {
 func TestInternalMaintenanceApprovalRejectsDecisionClass(t *testing.T) {
 	ix := Interaction{
 		Kind:      IxPermission,
-		ToolName:  "enkeep_rerun",
+		ToolName:  "example_rebuild",
 		ToolInput: json.RawMessage(`{"force":true}`),
 	}
+	if InternalMaintenanceApproval(ix) {
+		t.Fatal("missing internal contract")
+	}
+	ix.InternalReversible = true
 	if !InternalMaintenanceApproval(ix) {
-		t.Fatal("untagged enkeep_rerun should be recognized as internal maintenance")
+		t.Fatal("validated internal contract was ignored")
 	}
 	ix.DecisionClass = DecisionIrreversible
 	if InternalMaintenanceApproval(ix) {

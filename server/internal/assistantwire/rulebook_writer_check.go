@@ -18,5 +18,6 @@ type RulebookWriterCheckParams struct {
 
 // RulebookWriterCheckResult: Allowed when the rulebook is set up and the conversation holds one of its writer roles.
 type RulebookWriterCheckResult struct {
-	Allowed bool `json:"allowed"`
+	AllowedRoles []string `json:"allowed_roles,omitempty"`
+	Allowed      bool     `json:"allowed"`
 }

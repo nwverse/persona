@@ -211,3 +211,32 @@ func InputCardSourceWithWhy(ix proto.Interaction, outboundVerb, escalated bool, 
 	}
 	return "agent_question"
 }
+
+// InternalCard only admits decisions within the supervisor’s authority.
+func InternalCard(ix proto.Interaction, src, screenReason string) bool {
+	if SecretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.Reversible != nil && !*ix.Reversible {
+		return false
+	}
+
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
+		return QuestionOwnerSource(ix) == ""
+	}
+	if src == "extension_approval" {
+		// A source label alone cannot authorize an extension write.
+		return proto.InternalMaintenanceApproval(ix)
+	}
+	if src == "device_control" {
+		return devicecontrol.EligibleForSupervisor(ix) && devicecontrol.OwnerRefusalRequired(ix, ownercard.Approval(ix)) == ""
+	}
+	if src == "confirm_outbound" {
+		// Only the owned-Agent path opts in, after the track boundary was checked.
+		return ix.ToolName == "agent_send"
+	}
+	if ix.Kind == proto.IxScreen && (!ownercard.SupervisedScreen(ix) || screenReason != "") {
+		return false
+	}
+	if ix.Kind == proto.IxPermission && ownercard.Approval(ix) != "" {
+		return false
+	}
+	return src == "agent_permission" || src == "agent_question" || src == "tool_permission" && proto.InternalMaintenanceApproval(ix)
+}

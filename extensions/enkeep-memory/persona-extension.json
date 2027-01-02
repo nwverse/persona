@@ -129,22 +129,30 @@
         ],
         "write_policies": [
           {
+            "action": "enkeep_rerun",
+            "internal_only": true,
+            "reversible": true
+          },
+          {
             "action": "enkeep_rule_upsert",
             "reversible": true,
             "resource_arg": "rulebook",
-            "ledger": "rulebook"
+            "ledger": "rulebook",
+            "dry_run_arg": "dry_run"
           },
           {
             "action": "enkeep_rule_import",
             "reversible": true,
             "resource_arg": "rulebook",
-            "ledger": "rulebook"
+            "ledger": "rulebook",
+            "dry_run_arg": "dry_run"
           },
           {
             "action": "enkeep_rule_retire",
             "reversible": true,
             "resource_arg": "rulebook",
-            "ledger": "rulebook"
+            "ledger": "rulebook",
+            "dry_run_arg": "dry_run"
           },
           {
             "action": "enkeep_correction_decide",

@@ -206,7 +206,7 @@ func newRulebookPolicyManager(t *testing.T, preview *proto.ApprovalMessagePrevie
 	return h, conn
 }
 
-func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t *testing.T) {
+func TestConnectorLedgerRefusalAndRequiredOwnerConfirmationInAutonomousMode(t *testing.T) {
 	fullPreview := &proto.ApprovalMessagePreview{Channel: "samplebook_rule_import", Operation: "import", TargetID: "shared-rules", Body: "Import 3 rules"}
 	caller := autonomy.EvaluateCallerTrust(autonomy.NewCallerContext("autonomous", "box", "priv-1").WithOwnerConversation(true))
 	args := json.RawMessage(`{"rulebook":"shared-rules","items":[{"slug":"r1","text":"rule one"}]}`)
@@ -228,8 +228,17 @@ func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t 
 				h.connectors.SetSent(nil, func(context.Context, connector.CallerRoleAudit) bool { return false })
 				ctx = connector.WithCallContext(ctx, connector.CallContext{ConversationID: "priv-1", CallerRoles: []string{"lead"}})
 			}
-			if res := h.callConnector(ctx, asker{machine: "box", session: "priv-1"}, "samplebook_rule_import", args); res.IsError || res.Content[0].Text != approval.WaitingText || *asked != 1 || conn.applied.Load() != 0 || !op.OwnerOnly {
-				t.Fatalf("priv-1 res=%+v asked=%d applied=%d ownerOnly=%v", res, *asked, conn.applied.Load(), op.OwnerOnly)
+			if refused := h.callConnector(ctx, asker{machine: "box", session: "priv-1"}, "samplebook_rule_import", args); !refused.IsError || *asked != 0 || conn.applied.Load() != 0 {
+				t.Fatalf("unauthorized ledger write: %+v", refused)
+			}
+			// Exercise owner-only replay with an authorized writer subject to a fresh approval.
+			if tc.auditFail {
+				ctx = connector.WithCallContext(ctx, connector.CallContext{ConversationID: "main-1", CallerRoles: []string{"lead"}})
+			} else {
+				ctx = connector.ConfirmEach(ctx)
+			}
+			if res := h.callConnector(ctx, asker{machine: "box", session: "main-1"}, "samplebook_rule_import", args); res.IsError || res.Content[0].Text != approval.WaitingText || *asked != 1 || conn.applied.Load() != 0 || !op.OwnerOnly {
+				t.Fatalf("main-1 res=%+v asked=%d applied=%d ownerOnly=%v", res, *asked, conn.applied.Load(), op.OwnerOnly)
 			}
 			if gate := autonomy.EvaluatePreparedCard(caller, *ix, func() bool { return false }, nil, *op); gate.Allowed() || op.Durable == nil {
 				t.Fatalf("gate=%+v durable=%v, want denied with durable", gate, op.Durable)
@@ -240,7 +249,7 @@ func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t 
 			if tc.name == "with_preview" { // Legacy durable missing owner_only still fails closed via live manifest; owner Allow still runs.
 				var meta extConnectorDurableMeta
 				_ = json.Unmarshal(op.Durable.Meta(), &meta)
-				meta.OwnerOnly = false
+				meta.OwnerOnly, meta.ConfirmEach = false, false
 				legacy, _ := op.Durable.WithMeta(meta)
 				if _, err := h.ExecuteDurableApproval(t.Context(), legacy, testAutoRes); !errors.Is(err, approval.ErrNotApplied) || conn.applied.Load() != 0 {
 					t.Fatalf("legacy ledger durable: err=%v applied=%d", err, conn.applied.Load())
@@ -249,7 +258,7 @@ func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t 
 					t.Fatalf("legacy ledger owner approval = (%q, %v) applied=%d", out, err, conn.applied.Load())
 				}
 			}
-			if want := conn.applied.Load() + 1; !tc.auditFail && (h.callConnector(ctx, asker{machine: "box", session: "main-1"}, "samplebook_rule_import", args).IsError || *asked != 1 || conn.applied.Load() != want) {
+			if want := conn.applied.Load() + 1; !tc.auditFail && (h.callConnector(connector.WithOwnerCaller(t.Context()), asker{machine: "box", session: "main-1"}, "samplebook_rule_import", args).IsError || *asked != 1 || conn.applied.Load() != want) {
 				t.Fatalf("main-1 asked=%d applied=%d want=%d", *asked, conn.applied.Load(), want)
 			}
 		})
@@ -297,7 +306,7 @@ func TestConnectorWaitPreparedErrorsDoNotReportUnansweredCard(t *testing.T) {
 					return tc.out, tc.err
 				}
 			}
-			res := h.callConnector(ctx, asker{machine: "box", session: "priv-1"}, "samplebook_rule_import", args)
+			res := h.callConnector(connector.ConfirmEach(ctx), asker{machine: "box", session: "main-1"}, "samplebook_rule_import", args)
 			text := res.Content[0].Text
 			if !res.IsError || conn.applied.Load() != tc.wantApplied || res.ErrorKind != tc.wantKind || (tc.wantSub != "" && !strings.Contains(text, tc.wantSub)) || slices.ContainsFunc(tc.forbid, func(f string) bool { return strings.Contains(text, f) }) {
 				t.Fatalf("%s: got %+v (applied=%d want=%d)", tc.name, res, conn.applied.Load(), tc.wantApplied)

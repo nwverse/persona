@@ -1266,8 +1266,8 @@ func TestInternalMaintenanceApprovalAutonomousGate(t *testing.T) {
 	untrustedGuest := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
 
 	maint := proto.Interaction{
-		Kind:      proto.IxPermission,
-		ToolName:  "enkeep_rerun",
+		Kind:               proto.IxPermission,
+		InternalReversible: true, ToolName: "enkeep_rerun",
 		ToolInput: json.RawMessage(`{"force":false}`),
 	}
 	if !proto.InternalMaintenanceApproval(maint) {

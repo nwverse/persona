@@ -56,7 +56,7 @@ func StripCardFields(ix proto.Interaction) proto.Interaction {
 	ix.OwnerProposal, ix.NoExpiry = false, false
 	ix.OwnerApprovalPhrases = nil
 	ix.NoHandBack = false
-	ix.RequiresReview = false
+	ix.RequiresReview, ix.InternalReversible = false, false
 	ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
 	ix.OutboundReviewState = ""
 	if ix.Kind != proto.IxPermission {

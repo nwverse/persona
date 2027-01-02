@@ -131,7 +131,7 @@ func TestSupervisorMaintenanceHasActiveWakeAndAnswer(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			e := newRouteEnv(t, nil, true)
 			ix := askPermission("ix_maintenance", source)
-			ix.MachineID, ix.SessionTitle, ix.ToolName = "server", "Persona", "enkeep_rerun"
+			ix.MachineID, ix.SessionTitle, ix.ToolName, ix.InternalReversible = "server", "Persona", "enkeep_rerun", true
 			ix.ToolInput = json.RawMessage(`{"from":"2026-10-20","to":"2026-10-22","force":true}`)
 			done := e.raise(ix)
 			e.noticeWith("conv1", "interaction_id="+ix.ID)
@@ -603,7 +603,7 @@ func TestPreparedMaintenanceRequiresFreshDecision(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			e := newRouteEnv(t, nil, true)
 			ix := askPermission("ix_prepared_maintenance", "lead1")
-			ix.MachineID, ix.SessionTitle, ix.ToolName = "server", "Persona", "enkeep_rerun"
+			ix.MachineID, ix.SessionTitle, ix.ToolName, ix.InternalReversible = "server", "Persona", "enkeep_rerun", true
 			ix.ToolInput = json.RawMessage(`{"force":true}`)
 			applied := make(chan struct{}, 1)
 			done := make(chan error, 1)

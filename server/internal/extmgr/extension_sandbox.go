@@ -416,6 +416,7 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 			machineTools = ps.reg.MachineToolsDir(id)
 		}
 	}
+	s.PreviewWrap = sandbox.PreviewWrapper(sup, sandbox.Plan{ID: id, Pkg: pkg, Self: selfExecutable(), MemoryMB: limits.MemoryMB, CPUPercent: limits.CPUPercent, OOMScoreAdj: s.OOMScoreAdj})
 	s.Wrap = func(command string, args []string) (string, []string, []string, error) {
 		proxyURL := px.Register(id, ruleNow())
 		if runtimeSock != "" {

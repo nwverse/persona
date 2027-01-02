@@ -500,7 +500,7 @@ func TestExtensionApprovalNonOwnerRoutedAndSixClassesStillPush(t *testing.T) {
 	now := time.Now().UTC()
 	extIx := proto.Interaction{
 		ID: "ix_ext_rerun", MachineID: "mac", SessionID: "",
-		Kind: proto.IxPermission, ToolName: "enkeep_rerun", SessionTitle: "Persona",
+		Kind: proto.IxPermission, InternalReversible: true, ToolName: "enkeep_rerun", SessionTitle: "Persona",
 		Summary: "Rerun extraction for 2026-10-27", ToolInput: json.RawMessage(`{"from":"2026-10-27"}`),
 		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}

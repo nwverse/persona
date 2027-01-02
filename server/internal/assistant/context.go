@@ -208,6 +208,7 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 	contextbudget.Step(ctx, "receipts and recovery")
 	if !cleanRound && p.MachineID != "" && p.SessionID != "" {
 		text = appendSnapshotSection(text, s.Durable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.PhysicalAliases))
+		text = appendSnapshotSection(text, askround.FormatOwnPendingConnectors(s.Durable().PendingConnectorIDs(ctx, p.MachineID, p.SessionID, s.PhysicalAliases)))
 		text = appendSnapshotSection(text, askround.FormatOwnPendingAskUsers(ctx, s, &s.askLaters, p.MachineID, p.SessionID))
 	}
 	errs, receipts := s.viewErrors(ctx, p)

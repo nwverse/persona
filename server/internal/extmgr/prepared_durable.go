@@ -154,6 +154,12 @@ func (h *Manager) ExecuteDurableApproval(ctx context.Context, d approval.Durable
 	}
 }
 
+func (h *Manager) DiscardDurableApproval(_ context.Context, d approval.Durable, status string) {
+	if status == "withdrawn" && d.Family() == approval.FamilyExtConnector {
+		sandboxmedia.Cleanup(d.CanonicalArgs())
+	}
+}
+
 func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durable, r proto.Resolution) (string, error) {
 	var meta extConnectorDurableMeta
 	if err := json.Unmarshal(d.Meta(), &meta); err != nil || meta.ConnectorID == "" {

@@ -194,6 +194,9 @@ func (h *Manager) nodeStateExpired(extensionID, machineID string) bool {
 }
 
 func (h *Manager) routeNodeProgramHubCall(ctx context.Context, machineID string, p proto.PluginNodeHubCall) (any, error) {
+	if err := nodecallback.CheckPreview(ctx, p.Method); err != nil {
+		return nil, err
+	}
 	rt := h.nodeCallbackRouter()
 	id := string(p.ID)
 	m := h.machineByID(machineID)

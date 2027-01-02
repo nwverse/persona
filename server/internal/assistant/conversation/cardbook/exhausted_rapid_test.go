@@ -96,7 +96,7 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 		notInternal := func(proto.Interaction) bool { return false }
 		list := &sessionList{state: map[string]string{}}
 		fp := func(proto.Interaction) string { return "fp_" + ix.ID }
-		escRec := NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", "")
+		escRec := NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", "priority")
 
 		now := base
 		remindersSinceHandoff := 0

@@ -165,7 +165,7 @@ func MessageSendDurableRow(row approvalstore.PreparedApprovalLifecycle) bool {
 
 // WithdrawResolution returns how a withdrawn ask_user or park_watch card ends.
 func WithdrawResolution(ix proto.Interaction) proto.Resolution {
-	if ParkWatchOwnCard(ix) || MessageSendOwnCard(ix) {
+	if ParkWatchOwnCard(ix) || MessageSendOwnCard(ix) || proto.InternalMaintenanceApproval(ix) {
 		return proto.Resolution{Dismiss: true, Reason: proto.DismissedWithdrawn}
 	}
 	return proto.Resolution{Cancel: true}
@@ -173,6 +173,15 @@ func WithdrawResolution(ix proto.Interaction) proto.Resolution {
 
 // ValidateAskUserOrigin validates non-message_send ask_user / park_watch withdrawal eligibility and origin.
 func ValidateAskUserOrigin(ix proto.Interaction, machine, self string) error {
+	if machine == "" || self == "" || ix.MirrorOf != "" {
+		return NotOwnerError(ix.ID)
+	}
+	if proto.InternalMaintenanceApproval(ix) {
+		if ix.SessionID != self || ix.MachineID != machine {
+			return NotOwnerError(ix.ID)
+		}
+		return nil
+	}
 	if ParkWatchOwnCard(ix) {
 		if ix.SessionID != self || ix.MachineID != machine {
 			return fmt.Errorf("interaction %s belongs to another conversation; only the conversation that asked for the watch can withdraw it", ix.ID)
@@ -426,7 +435,7 @@ func (c *Component) resolvePhysicalLogical(ctx context.Context, machine, session
 // canonical logical conversation root. Deleted logical conversations and retired physical
 // segments calling directly are rejected (ok == false).
 func (c *Component) ResolveCallerLogicalOrigin(ctx context.Context, physMachine, physSession string, aliases func(string) []string) (logicalMachine, logicalSession string, ok bool) {
-	if strings.TrimSpace(physSession) == "" {
+	if strings.TrimSpace(physMachine) == "" || strings.TrimSpace(physSession) == "" {
 		return "", "", false
 	}
 	conv, err := c.resolvePhysicalLogical(ctx, physMachine, physSession, aliases)
@@ -1069,7 +1078,13 @@ func (c *Component) WithdrawMessageSend(
 	p ResolvePort,
 	onNonLiveFinalized func(proto.Interaction, proto.Resolution),
 ) (string, error) {
-	_, _, rec, err := c.AuthorizeMessageSendWithdraw(ctx, id, physM, physS, reason, liveIx, aliases)
+	row, found, rec, err := c.AuthorizeMessageSendWithdraw(ctx, id, physM, physS, reason, liveIx, aliases)
+	if found {
+		if liveIx != nil && (!sameTimestampMicro(liveIx.CreatedAt, row.CreatedAt) || liveIx.SessionID != row.SessionID || !sameMachineAlias(liveIx.MachineID, row.MachineID, aliases)) {
+			return "", NotOwnerError(id)
+		}
+		ctx = approvalstore.WithWithdrawalOccurrence(ctx, row)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -1117,6 +1132,10 @@ func (c *Component) WithdrawMessageSend(
 		case cardbook.WithdrawEngaged:
 			return FormatWithdrawOutcome(id, WithdrawStatusOwnerEngaged, "", "", false), nil
 		case cardbook.WithdrawHeld:
+			if liveIx == nil || !samePreparedCard(*liveIx, held.Interaction(), aliases) {
+				p.Cards().KeepAsked(held)
+				return "", NotOwnerError(id)
+			}
 			won, casRow, casFound, casErr := c.WithdrawLive(ctx, id, held.Interaction(), held.Durable(), reason, time.Now().UTC())
 			if casErr != nil || !won {
 				p.Cards().KeepAsked(held)
@@ -1437,7 +1456,7 @@ func WithdrawPendingAskCard(
 
 // LookupNonLiveWithdraw resolves a non-live withdrawal target across prepared_approvals,
 // interaction history, and the in-memory terminal question cache. It returns routeMessageSend=true
-// when the target is a whitelisted message_send card.
+// when the target needs the prepared approval withdrawal state machine.
 func (c *Component) LookupNonLiveWithdraw(
 	ctx context.Context,
 	id, machine, self string,
@@ -1449,7 +1468,7 @@ func (c *Component) LookupNonLiveWithdraw(
 		return "", false, err
 	}
 	if hasRow {
-		if MessageSendDurableRow(row) {
+		if OwnPreparedFamily(row) {
 			return "", true, nil
 		}
 		return "", false, fmt.Errorf("interaction %s is not an ask_user or message_send card; only the user can decide it", id)

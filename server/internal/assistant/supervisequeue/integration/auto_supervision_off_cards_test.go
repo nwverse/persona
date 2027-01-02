@@ -868,7 +868,7 @@ func TestAutoSupervisionOffPreservesInternalSafetyReviewersWithoutDeadlock(t *te
 	// 5. Internal maintenance extension_approval keeps its reviewer (main-conv).
 	extPerm := proto.Interaction{
 		ID: "ix_safe_ext", MachineID: "mac", SessionID: "", Kind: proto.IxPermission,
-		ToolName: "enkeep_rerun", SessionTitle: "Persona", Summary: "Rerun extraction",
+		InternalReversible: true, ToolName: "enkeep_rerun", SessionTitle: "Persona", Summary: "Rerun extraction",
 		ToolInput: json.RawMessage(`{"from":"2026-10-27"}`), CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}
 	_ = raiseCardAsync(t, t.Context(), svc, extPerm)

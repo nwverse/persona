@@ -98,6 +98,8 @@ type Spec struct {
 	// Wrap, when set, is the command line that really runs Command and Args (a sandbox around it), and more environment
 	// for that one start; asked at each start.
 	Wrap func(command string, args []string) (string, []string, []string, error)
+	// PreviewWrap keeps the sandbox but substitutes empty storage and omits live sockets.
+	PreviewWrap func(dir, command string, args []string) (string, []string, []string, error)
 	// Prepare is Wrap with per-run resource ownership (for sealed artifacts).
 	// It takes precedence over Wrap. Disposal runs on every start failure and
 	// after the wrapper exits. Files are passed only to the trusted launcher;

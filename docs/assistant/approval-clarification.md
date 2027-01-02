@@ -97,3 +97,11 @@ The first terminal decision for a target wins under revision-checked storage. Du
 With persistent cards enabled, an unanswered batch and its items have `no_expiry:true`; zero `expires_at` is not globally reinterpreted. Startup restores only valid owner proposals carrying the complete persistence metadata. They remain in the original conversation and Feishu across the former deadline, caller departure and restart until Allow or Deny. Startup cancels nonpersistent pending proposals instead, while already granted items remain available for their original connector or built-in continuation. A restart never executes an operation by itself, and an interrupted Apply with an uncertain external result is never replayed automatically.
 
 The advanced Assistant settings on Web, Apple and Android expose both reversible switches and the phrase editor only when the hub supplies the new fields. Native clients confirm both the PUT response and a fresh GET before treating a value as saved. Older hubs keep the existing UI and connector approval behavior. The design intentionally uses the narrow explicit `approval_reply_to` envelope rather than guessing a batch from chat text, retains direct card decisions as an equal entry to the same durable book, and falls back to ordinary approval for third-party runtime prompts that cannot supply the required proof.
+
+## Withdrawing obsolete approvals
+
+People can continue working after an approval detaches. The originating conversation sees up to five pending
+connector approval IDs and can use `ask_user_withdraw` for any of its pending prepared approvals. The authenticated
+machine and session must match the origin or its verified logical continuation. A supervisor cannot withdraw a
+subordinate's card. An answer claim or execution wins over a later withdrawal. A successful withdrawal discards
+staged resources before publishing the dismissal, including for a restored card.
