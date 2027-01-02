@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/botcodec"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -576,23 +577,53 @@ func feishuCode(err error) int {
 	return d.Code
 }
 
+// cotErrorCode extracts Feishu's positive business or status code from either a structured RPC error or canonical text.
+func cotErrorCode(err error) int {
+	if code := feishuCode(err); code > 0 {
+		return code
+	}
+	return botcard.ErrorCode(err)
+}
+
 // cotRefused: Feishu will not give this bot agent messages (the app lacks the permission).
 func cotRefused(err error) bool {
-	switch feishuCode(err) {
+	switch cotErrorCode(err) {
 	case 99991672, 99991679: // the app's / the user's scope is missing
 		return true
 	}
 	return false
 }
 
-// cotPassing: an append that failed for now and may go through when tried again (rate limits, a busy server); any
-// other error ends the agent message.
+// cotPassing: an append or completion that failed transiently and may succeed when retried (rate limits,
+// refreshable tokens, busy/5xx gateways, or transport failures); permanent refusals, monthly quota exhaustion,
+// and other non-transient errors end the agent message.
 func cotPassing(err error) bool {
-	switch feishuCode(err) {
-	case feishuTransport, 99991400, 99991500, 99991661, 99991662, 99991663, 230020:
+	if err == nil || cotRefused(err) {
+		return false
+	}
+	if code := cotErrorCode(err); code > 0 {
+		if code == botcodec.CodeMonthlyQuotaExceeded {
+			return false
+		}
+		if botcodec.CardKitTransientCode(code) {
+			return true
+		}
+		switch code {
+		case 99991661, 99991662, 99991663:
+			return true
+		}
+		return false
+	}
+	if feishuCode(err) == feishuTransport {
 		return true
 	}
-	return false
+	if botcard.Refused(err) {
+		return false
+	}
+	if st := kitHTTPStatus(err); st > 0 {
+		return botcodec.CardKitTransientCode(st)
+	}
+	return botcard.RateLimited(err)
 }
 
 // cotMaybeSent: the call went out and no reply came back (a timeout, the connection dropped after it was sent, the
@@ -605,7 +636,7 @@ func (s core) cotMaybeSent(err error) bool {
 	if s.cotNotSent(err) {
 		return false
 	}
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrDropped) || feishuCode(err) == feishuTransport
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, rpc.ErrDropped) || (feishuCode(err) == feishuTransport && cotErrorCode(err) == 0)
 }
 
 // feishuTransport is the code the hub gives a Feishu call that got no answer from Feishu (a timeout, a dropped
