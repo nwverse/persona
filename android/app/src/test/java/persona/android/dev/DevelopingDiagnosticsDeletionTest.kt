@@ -19,9 +19,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import persona.core.contracts.DevProbe
 
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class DevelopingDiagnosticsDeletionTest {
     private val context = ApplicationProvider.getApplicationContext<Application>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
