@@ -523,6 +523,12 @@
     <string name="settings_layout_model_provider_example">Claude</string>
     <string name="settings_layout_toolbar">ツールバーに表示</string>
     <string name="settings_layout_restore_section">このセクションを既定に戻す</string>
+    <string name="settings_layout_limit_header_actions">ヘッダー固定ボタンの上限</string>
+    <string name="settings_layout_limit_all_more">すべて → その他 (0)</string>
+    <string name="settings_layout_limit_unit">%1$d 件</string>
+    <string name="settings_layout_limit_unlimited">無制限</string>
+    <string name="settings_layout_undo">元に戻す</string>
+    <string name="settings_layout_undo_saved_area">「%1$s」を更新しました</string>
     <string name="settings_layout_undo_last_change">最後のレイアウト変更を元に戻す</string>
     <string name="settings_layout_undo_preset_compact_focus">「コンパクト集中」を元に戻す</string>
     <string name="settings_layout_preset_compact_focus">コンパクト集中</string>

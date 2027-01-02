@@ -30,6 +30,7 @@ import persona.core.contracts.generated.UIPlacementResolvedSource
 import persona.core.contracts.generated.UIPlacementRevision
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
+import persona.core.contracts.generated.UIPlacementSetLimit
 import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementSlotID
 import persona.core.contracts.generated.UIPlacementTarget
@@ -564,6 +565,53 @@ class UIPlacementProjectionTest {
         assertEquals(overlapEff.order(overlapInput) { it }, overlapRes.order(overlapInput) { it })
         assertEquals(listOf(links, voice, fourth, find), overlapRes.order(overlapInput) { it })
         assertFalse(overlapRes.orders(voice))
+    }
+
+    @Test fun limitTargetAndRestoreOnlyApplyToRegionsWithLimitOptionsInCurrentScope() {
+        val form = UIPlacementFormFactor.Compact
+        val withLimit = region.copy(limitOptions = listOf(0, 2, 3, 4, 5, 6))
+        val base = snapshot(androidCase, "before").let { snap ->
+            snap.copy(layout = snap.layout.copy(revision = UIPlacementRevision("rev-1"), overrides = emptyList()))
+        }
+        // Regions without limitOptions never expose a limit target.
+        assertEquals(null, base.limitTarget(region, form))
+        // Hubs that omit the region from recommendation.baseline cannot target set_limit.
+        val unknownHub = base.copy(recommendation = base.recommendation.copy(baseline = emptyList()))
+        assertEquals(null, unknownHub.limitTarget(withLimit, form))
+
+        val initial = requireNotNull(base.limitTarget(withLimit, form))
+        assertEquals(UIPlacementTarget(form.clientScope, withLimit.id), initial.target)
+        assertFalse(initial.hasOverride)
+        assertEquals(null, initial.overrideLimit)
+        assertEquals(null, initial.change(null))
+        assertEquals(null, initial.change(-1))
+        val setZero = requireNotNull(initial.change(0)).patch(base)
+        assertEquals(UIPlacementRevision("rev-1"), setZero.revision)
+        assertEquals(
+            UIPlacementSetLimit(target = UIPlacementTarget(form.clientScope, withLimit.id), limit = 0),
+            setZero.operations.single(),
+        )
+
+        // An override in android:compact enables per-leaf and section reset; other scopes stay untouched.
+        val overridden = base.copy(
+            layout = base.layout.copy(
+                overrides = listOf(
+                    UIPlacementBucket(form.clientScope, withLimit.id, limit = 2),
+                    UIPlacementBucket(UIPlacementScope("ios:compact"), withLimit.id, limit = 5),
+                ),
+            ),
+        )
+        val active = requireNotNull(overridden.limitTarget(withLimit, form))
+        assertTrue(active.hasOverride)
+        assertEquals(2, active.overrideLimit)
+        val expectedClear = UIPlacementClearOverride(
+            target = UIPlacementTarget(form.clientScope, withLimit.id),
+            leaf = UIPlacementLeaf.Limit,
+        )
+        assertEquals(expectedClear, requireNotNull(active.change(null)).patch(overridden).operations.single())
+        assertEquals(expectedClear, requireNotNull(overridden.restoreRegion(withLimit, form)).patch(overridden).operations.single())
+        assertEquals(null, overridden.restoreRegion(region, form))
+        assertFalse(requireNotNull(overridden.limitTarget(withLimit, UIPlacementFormFactor.Regular)).hasOverride)
     }
 
 }

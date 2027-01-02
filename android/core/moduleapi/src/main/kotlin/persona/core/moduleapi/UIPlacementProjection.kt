@@ -25,6 +25,7 @@ import persona.core.contracts.generated.UIPlacementResolvedBucket
 import persona.core.contracts.generated.UIPlacementResolvedSource
 import persona.core.contracts.generated.UIPlacementScope
 import persona.core.contracts.generated.UIPlacementSetEntryVariant
+import persona.core.contracts.generated.UIPlacementSetLimit
 import persona.core.contracts.generated.UIPlacementSetVisibility
 import persona.core.contracts.generated.UIPlacementTarget
 import persona.core.contracts.generated.UIPlacementVariantID
@@ -38,6 +39,7 @@ data class UIPlacementRegion(
     val entryVariants: Map<UIPlacementID, Set<UIPlacementEntryVariantID>> = emptyMap(),
     val nativeVisibility: Map<UIPlacementID, UIPlacementVisibility> = emptyMap(),
     val mount: UIPlacementMountID? = null,
+    val limitOptions: List<Int> = emptyList(),
 )
 
 enum class UIPlacementFormFactor(form: String) {
@@ -338,10 +340,47 @@ fun UIPlacementSnapshot.moveBefore(
     })
 }
 
+/** Region-level display limit target. Reset clears only the current client scope's limit leaf. */
+class UIPlacementLimitTarget internal constructor(
+    val target: UIPlacementTarget,
+    val options: List<Int>,
+    val hasOverride: Boolean,
+    val overrideLimit: Int?,
+) {
+    fun change(limit: Int?): UIPlacementEdit? = when {
+        limit == null && hasOverride -> UIPlacementBatchEdit(
+            listOf(UIPlacementClearOverride(target = target, leaf = UIPlacementLeaf.Limit)),
+        )
+        limit != null && limit >= 0 -> UIPlacementBatchEdit(
+            listOf(UIPlacementSetLimit(target = target, limit = limit)),
+        )
+        else -> null
+    }
+}
+
+fun UIPlacementSnapshot.limitTarget(
+    region: UIPlacementRegion,
+    form: UIPlacementFormFactor,
+): UIPlacementLimitTarget? {
+    if (region.limitOptions.isEmpty()) return null
+    if (recommendation.baseline.layers(region, form).isEmpty()) return null
+    val own = layout.overrides.firstOrNull { it.regionId == region.id && it.scope == form.clientScope }
+    val ownLimit = own?.limit
+    return UIPlacementLimitTarget(
+        target = UIPlacementTarget(form.clientScope, region.id),
+        options = region.limitOptions,
+        hasOverride = ownLimit != null,
+        overrideLimit = ownLimit,
+    )
+}
+
 /** Clear the visible Android window's overrides for the actions this region's host implements. */
 fun UIPlacementSnapshot.restoreRegion(region: UIPlacementRegion, form: UIPlacementFormFactor): UIPlacementEdit? {
     val own = layout.overrides.firstOrNull { it.regionId == region.id && it.scope == form.clientScope } ?: return null
     val operations = buildList {
+        limitTarget(region, form)?.takeIf { it.hasOverride }?.let {
+            add(UIPlacementClearOverride(target = it.target, leaf = UIPlacementLeaf.Limit))
+        }
         for (id in region.entries) {
             val entry = visibilityTarget(region, form, id) ?: continue
             if (entry.hasOverride) add(UIPlacementClearOverride(target = entry.target, leaf = UIPlacementLeaf.Visibility))
