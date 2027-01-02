@@ -55,9 +55,21 @@ func preparedWithdrawn(id string, already bool) string {
 
 // WithdrawOwnCard runs under the per-ID admission lock. A live claim and
 // the durable compare-and-set must both succeed before reporting withdrawal.
-func (c *Component) WithdrawOwnCard(ctx context.Context, id, machine, session, reason string, aliases func(string) []string, live *proto.Interaction, release func(), p ResolvePort, finalized func(proto.Interaction, proto.Resolution)) (string, error) {
+func (c *Component) WithdrawOwnCard(ctx context.Context, id, machine, session, reason string, aliases func(string) []string, admissions *cardbook.Admissions, p ResolvePort) (string, error) {
 	if strings.TrimSpace(machine) == "" || strings.TrimSpace(session) == "" || id == "" {
 		return "", NotOwnerError(id)
+	}
+	release := Once(admissions.Lock(id))
+	defer release()
+	var live *proto.Interaction
+	if view, ok := p.Cards().View(id); ok {
+		card := view.Display()
+		live = &card
+	}
+	finalized := func(ix proto.Interaction, r proto.Resolution) {
+		p.ChannelsEnded(ix, &r)
+		p.CardBurstResolved(context.Background(), ix, r, "cancelled")
+		p.InteractionResolvedSoon(context.Background(), ix, r, "cancelled")
 	}
 	row, found, err := c.GetLifecycle(ctx, id)
 	if err != nil {
@@ -161,14 +173,39 @@ func (c *Component) PendingConnectorIDs(ctx context.Context, machine, session st
 		return nil
 	}
 	st, ok := approvalstore.Resolve[interface {
-		PendingConnectorIDs(context.Context, []string, string, int) ([]string, error)
+		PendingConnectorIDs(context.Context, []string, []string, int) ([]string, error)
 	}](c.host.Store())
 	if !ok {
 		return nil
 	}
 	read, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
-	ids, err := st.PendingConnectorIDs(read, expandAliases(machine, aliases), session, pendingSummaryMaxItems)
+	conv, err := c.resolvePhysicalLogical(read, machine, session, aliases)
+	if err != nil {
+		return nil
+	}
+	var machines, sessions []string
+	add := func(m, s string) {
+		if m == "" || s == "" {
+			return
+		}
+		for _, alias := range expandAliases(m, aliases) {
+			if alias == "" {
+				continue
+			}
+			machines = append(machines, alias)
+			sessions = append(sessions, s)
+		}
+	}
+	if conv == nil {
+		add(machine, session)
+	} else {
+		add(conv.MachineID, conv.SessionID)
+		for _, seg := range conv.Segments {
+			add(seg.MachineID, seg.SessionID)
+		}
+	}
+	ids, err := st.PendingConnectorIDs(read, machines, sessions, pendingSummaryMaxItems)
 	if err != nil {
 		return nil
 	}

@@ -44,6 +44,8 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 	if err != nil {
 		return "", err
 	}
+	physM, physS := physicalCallerOf(ctx, machine, self)
+	validate := s.Durable().ValidateAskUserOrigin(ctx, machine, self, physM, physS, s.PhysicalAliases)
 	s.loadAskLater(ctx)
 	s.questions.mu.Lock()
 	if q := s.questions.m[id]; q != nil {
@@ -52,7 +54,7 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 			s.questions.mu.Unlock()
 			return s.withdrawOneShotMessageSend(ctx, machine, self, qIx, q, reason)
 		}
-		if err := approvaldurable.ValidateAskUserOrigin(q.ix, machine, self); err != nil {
+		if err := validate(q.ix); err != nil {
 			s.questions.mu.Unlock()
 			return "", err
 		}
@@ -101,9 +103,9 @@ func (s *Service) toolAskUserWithdraw(ctx context.Context, machine, self string,
 		if _, live := s.fleet.cards.PreparedEnded(id, time.Now()); live || approvaldurable.MessageSendOwnCard(ix) {
 			return s.withdrawPreparedCard(ctx, machine, self, id, reason)
 		}
-		return approvaldurable.WithdrawPendingAskCard(ctx, ix, machine, self, cardpolicy.SafeInteractionSummary(ix), reason, cardanswer.ErrNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
+		return approvaldurable.WithdrawPendingAskCard(ctx, ix, validate, cardpolicy.SafeInteractionSummary(ix), reason, cardanswer.ErrNotPending, s.resolve, s.endedStatus, s.recordTerminalAsk)
 	}
-	out, routeMsg, err := s.Durable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, origin, session, status, why)
+	out, routeMsg, err := s.Durable().LookupNonLiveWithdraw(ctx, id, machine, self, hasTerm, origin, session, status, why, validate)
 	if routeMsg {
 		return s.withdrawPreparedCard(ctx, machine, self, id, reason)
 	}
@@ -153,15 +155,5 @@ func (s *Service) recordTerminalAsk(ix proto.Interaction, status, reason string)
 
 func (s *Service) withdrawPreparedCard(ctx context.Context, machine, self, id, reason string) (string, error) {
 	physM, physS := physicalCallerOf(ctx, machine, self)
-	release := approvaldurable.Once(s.fleet.admissions.Lock(id))
-	defer release()
-	var livePtr *proto.Interaction
-	if liveIx, ok := s.pendingIx(id); ok {
-		livePtr = &liveIx
-	}
-	return s.Durable().WithdrawOwnCard(ctx, id, physM, physS, reason, s.PhysicalAliases, livePtr, release, resolvePortFor(s), func(ix proto.Interaction, r proto.Resolution) {
-		s.ChannelsEnded(ix, &r)
-		s.cardBurstTracker().OnResolved(s.cardBurstScope(context.Background(), ix), ix, r, "cancelled")
-		s.interactionResolvedSoon(context.Background(), InteractionResolved{Interaction: ix, Resolution: r, Status: "cancelled"})
-	})
+	return s.Durable().WithdrawOwnCard(ctx, id, physM, physS, reason, s.PhysicalAliases, &s.fleet.admissions, resolvePortFor(s))
 }

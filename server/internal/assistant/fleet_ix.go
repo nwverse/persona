@@ -143,7 +143,7 @@ func (s *Service) refusePhoneDelivery(ix proto.Interaction) {
 }
 
 func (s *Service) ownerDelivery(ix proto.Interaction, why string) (proto.Interaction, bool) {
-	card, ok := cardpolicy.OwnerDelivery(ix, s.ownerCardScreenReason(context.Background(), ix), why)
+	card, ok := cardpolicy.DeliveryForSource(ix, s.ownerCardScreenReason(context.Background(), ix), why, s.inputCardSource(ix, false))
 	if !ok {
 		s.refusePhoneDelivery(ix)
 	} else if card.DecisionClass != ix.DecisionClass {
@@ -212,10 +212,12 @@ func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 // tellUser rings card ix, already on the apps: the push (push false: one of several going out as one push, ask_route.go)
 // and the topic of the agent's todo unless the agent is muted, and the Feishu bot and the channels.
 func (s *Service) tellUser(ix proto.Interaction, push bool) {
-	ix, ok := s.ownerDelivery(ix, "")
-	if !ok {
-		return
+	if card, ok := s.ownerDelivery(ix, ""); ok {
+		s.ringOwnerCard(card, push)
 	}
+}
+
+func (s *Service) ringOwnerCard(ix proto.Interaction, push bool) {
 	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) || fleetinventory.InOrcaOnly(s.outgoing(ix)) {
 		return
 	}

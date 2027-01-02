@@ -161,6 +161,11 @@ func (m *Manifest) validate(installed bool) error {
 			}
 			seen[id] = true
 		}
+		if name == "connectors" {
+			if err := CheckInternalActions(m.Connectors(), m.Permissions); err != nil {
+				errs = append(errs, err)
+			}
+		}
 		if name == "outbound" {
 			var outbound []wire.OutboundItem
 			if err := json.Unmarshal(m.Contributes[name], &outbound); err != nil {

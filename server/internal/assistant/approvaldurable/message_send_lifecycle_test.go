@@ -259,6 +259,19 @@ func (s *lifecycleMemStore) SentAsUsersForInteractions(_ context.Context, ids []
 	return out, nil
 }
 
+func (s *lifecycleMemStore) PendingConnectorIDs(_ context.Context, machines, sessions []string, limit int) ([]string, error) {
+	var ids []string
+	for id, row := range s.rows {
+		for i, machine := range machines {
+			if row.MachineID == machine && row.SessionID == sessions[i] && row.Family == approvalops.FamilyExtConnector {
+				ids = append(ids, id)
+				break
+			}
+		}
+	}
+	return ids[:min(len(ids), limit)], nil
+}
+
 func TestLogicalOriginAuthAcrossRotationAliasesAndDeleted(t *testing.T) {
 	h := newFakeHost(t)
 	st := newLifecycleMemStore()
@@ -285,6 +298,18 @@ func TestLogicalOriginAuthAcrossRotationAliasesAndDeleted(t *testing.T) {
 		return []string{m}
 	}
 
+	ix := proto.Interaction{ID: "local", MachineID: "mac-alias", SessionID: "conv-root", Kind: proto.IxPermission, InternalReversible: true, ToolName: "example_update", ToolInput: json.RawMessage("{}")}
+	st.rows[ix.ID] = approvalstore.PreparedApprovalLifecycle{Family: approvalops.FamilyExtConnector, MachineID: ix.MachineID, SessionID: ix.SessionID}
+	st.rows["other"] = approvalstore.PreparedApprovalLifecycle{Family: approvalops.FamilyExtConnector, MachineID: "other", SessionID: ix.SessionID}
+	if ids := c.PendingConnectorIDs(ctx, "mac-canon", "seg-active", aliases); !slices.Equal(ids, []string{ix.ID}) {
+		t.Fatalf("pending IDs after rotation: %v", ids)
+	}
+	for _, caller := range [][2]string{{"mac-canon", "seg-active"}, {"other", "seg-active"}, {"mac-canon", "conv-root"}, {"mac-canon", "deleted-conv"}} {
+		validate := c.ValidateAskUserOrigin(ctx, "mac-canon", "conv-root", caller[0], caller[1], aliases)
+		if err := validate(ix); (err == nil) != (caller[0] == "mac-canon" && caller[1] == "seg-active") {
+			t.Fatalf("maintenance origin %v: %v", caller, err)
+		}
+	}
 	// Active segment on physical alias resolves to logical root.
 	lm, ls, ok := c.ResolveCallerLogicalOrigin(ctx, "mac-alias", "seg-active", aliases)
 	if !ok || lm != "mac-canon" || ls != "conv-root" {
@@ -529,7 +554,7 @@ func TestPersistTrackedPrefersBaselineDraftHashAndNonMessageSendNoToolDisclosure
 	if _, _, _, err := c.AuthorizeMessageSendWithdraw(ctx, "ix_secret_row", "m1", "s2", "reason", nil, nil); err == nil || strings.Contains(err.Error(), "secret_run") {
 		t.Fatalf("AuthorizeMessageSendWithdraw non-message_send err = %v (must not leak tool name)", err)
 	}
-	if _, _, err := c.LookupNonLiveWithdraw(ctx, "ix_secret_row", "m1", "s2", false, "", "", "", ""); err == nil || strings.Contains(err.Error(), "secret_run") {
+	if _, _, err := c.LookupNonLiveWithdraw(ctx, "ix_secret_row", "m1", "s2", false, "", "", "", "", c.ValidateAskUserOrigin(ctx, "m1", "s2", "m1", "s2", nil)); err == nil || strings.Contains(err.Error(), "secret_run") {
 		t.Fatalf("LookupNonLiveWithdraw non-message_send err = %v (must not leak tool name)", err)
 	}
 

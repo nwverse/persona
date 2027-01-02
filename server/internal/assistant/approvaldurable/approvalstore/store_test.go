@@ -1069,11 +1069,11 @@ func TestConnectorOccurrenceWithdrawalCAS(t *testing.T) {
 	if err := s.SavePreparedApprovalTracked(ctx, row); err != nil {
 		t.Fatal(err)
 	}
-	ids, err := s.PendingConnectorIDs(ctx, []string{"box"}, "origin", 5)
+	ids, err := s.PendingConnectorIDs(ctx, []string{"other", "box"}, []string{"new", "origin"}, 5)
 	if err != nil || len(ids) != 1 || ids[0] != row.InteractionID {
 		t.Fatalf("pending: %v %v", ids, err)
 	}
-	if ids, err := s.PendingConnectorIDs(ctx, []string{"box"}, "other", 5); err != nil || len(ids) != 0 {
+	if ids, err := s.PendingConnectorIDs(ctx, []string{"other", "box"}, []string{"origin", "other"}, 5); err != nil || len(ids) != 0 {
 		t.Fatalf("leak: %v %v", ids, err)
 	}
 	stale := row
@@ -1105,7 +1105,7 @@ func TestConnectorOccurrenceWithdrawalCAS(t *testing.T) {
 	if wins.Load() != 1 {
 		t.Fatalf("CAS winners: %d", wins.Load())
 	}
-	if ids, err := s.PendingConnectorIDs(ctx, []string{"box"}, "origin", 5); err != nil || len(ids) != 0 {
+	if ids, err := s.PendingConnectorIDs(ctx, []string{"other", "box"}, []string{"new", "origin"}, 5); err != nil || len(ids) != 0 {
 		t.Fatalf("stale pending: %v %v", ids, err)
 	}
 }

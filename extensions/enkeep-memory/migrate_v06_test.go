@@ -537,9 +537,7 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 		actions = append(actions, p.Action)
 		want := policy{Action: p.Action, Reversible: true}
 		switch p.Action {
-		case "enkeep_rerun":
-			want.InternalOnly = true
-		case "enkeep_correction_decide":
+		case "enkeep_rerun", "enkeep_correction_decide":
 			// A reversible action without a preview or a managed ledger.
 		default:
 			want.ResourceArg, want.Ledger, want.DryRunArg = "rulebook", "rulebook", "dry_run"

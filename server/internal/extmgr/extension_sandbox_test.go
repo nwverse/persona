@@ -497,6 +497,12 @@ func TestExtensionSandboxMissingOfficialExemption(t *testing.T) {
 	if err := ps.confine(t.Context(), p, &hubExtension{}, &spec); err != nil || spec.Wrap != nil {
 		t.Fatalf("official program was blocked or wrapped: %v", err)
 	}
+	p.Dir = t.TempDir()
+	p.Manifest.Contributes = map[string]json.RawMessage{"connectors": []byte("[{\"write_policies\":[{\"dry_run_arg\":\"preview\"}]}]")}
+	sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: runtime.GOOS, Bwrap: "bwrap", SandboxExec: true} }
+	if err := ps.confine(t.Context(), p, &hubExtension{}, &spec); err != nil || spec.Wrap != nil || spec.PreviewWrap == nil && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		t.Fatalf("trusted preview did not get independent confinement: %v", err)
+	}
 	// An owner who explicitly requires isolation for official code still gets fail-closed behavior.
 	sandboxProbe = func() sandbox.Support { return sandbox.Support{OS: "linux", Why: "no bwrap"} }
 	ps.sandboxes.settings.On = map[string]bool{"notes": true}

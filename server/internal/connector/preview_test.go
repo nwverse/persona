@@ -65,7 +65,7 @@ func TestPreviewRequiresAnIsolatedValidatedCall(t *testing.T) {
 			r, sent := registryWith(t, f, tc.rules)
 			ctx := WithCallContext(t.Context(), CallContext{ConversationID: "worker"})
 			ctx = WithOutboundPrivacy(ctx, func(context.Context) bool { t.Fatal("privacy review on preview"); return true })
-			prep, res := r.PrepareCall(ConfirmEach(ctx), exUpsert, json.RawMessage(tc.args))
+			prep, res := r.PrepareCall(ctx, exUpsert, json.RawMessage(tc.args))
 			if prep != nil || res == nil || res.IsError != (tc.run == 0) || f.describe != tc.describe || f.run != tc.run || len(*sent) != 0 || DryRunOnly(ctx) {
 				t.Fatalf("card=%v result=%+v describe=%d run=%d sent=%v", prep, res, f.describe, f.run, *sent)
 			}
@@ -109,6 +109,56 @@ func TestPreviewRuntimeFloorAndLedgerGuidance(t *testing.T) {
 			if plan.through.Kind == ThroughDryRun || !plan.needsCard && plan.result == nil {
 				t.Fatalf("risk admitted: %+v", plan)
 			}
+		})
+	}
+}
+
+type unavailablePreview struct{ *policyFake }
+
+func (f unavailablePreview) Describe(ctx context.Context, name string, args json.RawMessage) (Action, string, error) {
+	if DryRunOnly(ctx) {
+		return Action{}, "", ErrPreviewSandboxUnavailable
+	}
+	return f.policyFake.Describe(ctx, name, args)
+}
+
+func TestPreviewConfirmationFloor(t *testing.T) {
+	confirm := Rule{Connector: "example", Action: exUpsert, Decision: Confirm}
+	allow := Rule{Connector: "example", Action: exUpsert, Decision: Allow}
+	for _, tc := range []struct {
+		name              string
+		rules             []Rule
+		each, unavailable bool
+	}{
+		{"confirm", []Rule{confirm}, false, false},
+		{"masked confirm", []Rule{allow, confirm}, false, false},
+		{"each", nil, true, false},
+		{"each overrides allow", []Rule{allow}, true, false},
+		{"sandbox unavailable", []Rule{allow}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPolicyFake()
+			f.policies[0].DryRunArg = "dry_run"
+			var c Connector = f
+			if tc.unavailable {
+				c = unavailablePreview{f}
+			}
+			r, _ := registryWith(t, c, tc.rules)
+			ctx := ownerIn("main")
+			if tc.each {
+				ctx = ConfirmEach(ctx)
+			}
+			args := json.RawMessage("{\"dry_run\":true,\"book\":\"shared\"}")
+			if card, res := r.PrepareCall(ctx, exUpsert, args); card != nil || res == nil || !res.IsError || f.runs() != 0 {
+				t.Fatal("missing writer reached confirmation or execution")
+			}
+			guard, _ := guardFor("main", "shared")
+			r.SetLedgerGuard(guard)
+			card, res := r.PrepareCall(ctx, exUpsert, args)
+			if card == nil || !card.OwnerOnly() || card.InternalReversible() || res != nil || f.runs() != 0 {
+				t.Fatalf("expected owner confirmation: %v %+v", card, res)
+			}
+			card.Discard()
 		})
 	}
 }

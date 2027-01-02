@@ -701,15 +701,20 @@ func (s *Store) ListActiveMessageSendApprovalsForOrigin(
 }
 
 // PendingConnectorIDs projects only opaque IDs, never arguments or private summaries.
-func (s *Store) PendingConnectorIDs(ctx context.Context, machines []string, session string, limit int) ([]string, error) {
+func (s *Store) PendingConnectorIDs(ctx context.Context, machines, sessions []string, limit int) ([]string, error) {
 	exec, err := s.executor()
 	if err != nil {
 		return nil, err
 	}
+	if len(machines) == 0 || len(machines) != len(sessions) || limit <= 0 {
+		return nil, nil
+	}
+	// Pair each alias with its own segment, never the cross product.
 	rows, err := exec.Query(ctx, `SELECT interaction_id FROM prepared_approvals
-		WHERE family='extmgr.connector' AND machine_id = ANY($1) AND session_id=$2
+		WHERE family='extmgr.connector' AND (machine_id, session_id) IN
+		  (SELECT * FROM unnest($1::text[], $2::text[]))
 		  AND state='pending' AND expires_at > clock_timestamp()
-		ORDER BY created_at DESC, interaction_id DESC LIMIT $3`, machines, session, limit)
+		ORDER BY created_at DESC, interaction_id DESC LIMIT $3`, machines, sessions, limit)
 	if err != nil {
 		return nil, err
 	}

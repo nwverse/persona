@@ -32,3 +32,17 @@ func TestOwnerPhoneDeliveryRequiresOneOfSixDecisions(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlyHubOwnerRoutesMayRetainUnclassifiedCards(t *testing.T) {
+	for _, source := range []string{"agent_cards_to_owner", "owner_turn_question", "agent_permission", "extension_approval", "device_control", "tool_permission", "confirm_outbound"} {
+		ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Read"}
+		want := source == "agent_cards_to_owner" || source == "owner_turn_question"
+		if _, ok := DeliveryForSource(ix, "", "", source); ok != want {
+			t.Errorf("source %s admitted=%t", source, ok)
+		}
+		ix.InternalReversible = true
+		if _, ok := DeliveryForSource(ix, "", "priority", source); ok {
+			t.Errorf("maintenance reached %s", source)
+		}
+	}
+}

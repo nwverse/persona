@@ -15,14 +15,14 @@ import (
 // Give a preview its own transport, with no normal initialization, HTTP token,
 // event handlers, or persistent data directory. Keep the sandbox and limits.
 func previewSpec(base host.Spec, contribution, dir string) (host.Spec, error) {
-	if !base.RPC || base.Command == "" || base.Attached || base.RPCSocket != "" || base.Handle == nil || base.Prepare != nil || base.Wrap != nil && base.PreviewWrap == nil {
+	if base.PreviewWrap == nil {
+		return host.Spec{}, connector.ErrPreviewSandboxUnavailable
+	}
+	if !base.RPC || base.Command == "" || base.Attached || base.RPCSocket != "" || base.Handle == nil || base.Prepare != nil {
 		return host.Spec{}, &rpc.Error{Code: extension.CodePermissionDenied, Message: "isolated preview unavailable"}
 	}
-	var wrap func(string, []string) (string, []string, []string, error)
-	if base.PreviewWrap != nil {
-		wrap = func(cmd string, args []string) (string, []string, []string, error) {
-			return base.PreviewWrap(dir, cmd, args)
-		}
+	wrap := func(cmd string, args []string) (string, []string, []string, error) {
+		return base.PreviewWrap(dir, cmd, args)
 	}
 	return host.Spec{
 		ID: base.ID, Name: base.Name, Command: base.Command, Args: base.Args, Dir: base.Dir,

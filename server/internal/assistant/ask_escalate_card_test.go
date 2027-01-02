@@ -197,6 +197,7 @@ func TestAskEscalateCardChecksCurrentReviewer(t *testing.T) {
 		name, caller, holder string
 		claimed, told        bool
 	}{
+		{name: "missing owner decision", caller: "lead1", holder: "lead1"},
 		{name: "unrelated", caller: "conv2", holder: "lead1"},
 		{name: "main is not the holder", caller: "conv1", holder: "lead1"},
 		{name: "asker", caller: "worker-1", holder: "worker-1"},
@@ -213,6 +214,8 @@ func TestAskEscalateCardChecksCurrentReviewer(t *testing.T) {
 			card := cardbooktest.Card{Ix: ix, Claimed: tc.claimed, Told: tc.told, Route: cardbooktest.HeldBy("", "", nil, []string{tc.holder}, time.Now())}
 			want := "not a pending card held by you"
 			switch tc.name {
+			case "missing owner decision":
+				card.Ix.ToolName, want = "Read", "cannot be escalated"
 			case "expired":
 				card.Ix.ExpiresAt = ix.CreatedAt
 			case "unrouted":

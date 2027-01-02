@@ -21,6 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// The transport fixture runs only this test binary. OS profiles are
+// exercised separately in extension/sandbox.
+func wrapPreviewFixture(_ string, cmd string, args []string) (string, []string, []string, error) {
+	return cmd, args, nil, nil
+}
+
 func TestPreviewPeerKeepsRestrictionAcrossIndependentCallbacks(t *testing.T) {
 	base := host.Spec{ID: "example", Command: "example", RPC: true, Env: []string{"EXAMPLE_WRITE=1"},
 		StartEnv: func() []string { panic("ordinary credentials requested") },
@@ -29,6 +35,10 @@ func TestPreviewPeerKeepsRestrictionAcrossIndependentCallbacks(t *testing.T) {
 			return connector.DryRunOnly(ctx), nil
 		},
 	}
+	if _, err := previewSpec(base, "example", "scratch"); !errors.Is(err, connector.ErrPreviewSandboxUnavailable) {
+		t.Fatalf("trusted process without preview sandbox: %v", err)
+	}
+	base.PreviewWrap = wrapPreviewFixture
 	spec, err := previewSpec(base, "example", "scratch")
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +117,7 @@ func TestPreviewTransportBlocksForgedWritesAndDoesNotGrantReads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	var checks atomic.Int32
-	base := host.Start(ctx, host.Spec{ID: "preview-example", Command: exe, Args: []string{"-test.run=^TestPreviewTransportChild$"}, RPC: true,
+	base := host.Start(ctx, host.Spec{ID: "preview-example", PreviewWrap: wrapPreviewFixture, Command: exe, Args: []string{"-test.run=^TestPreviewTransportChild$"}, RPC: true,
 		Handle: func(ctx context.Context, m string, _ json.RawMessage) (any, error) {
 			if err := nodecallback.CheckPreview(ctx, m); err != nil {
 				return nil, err

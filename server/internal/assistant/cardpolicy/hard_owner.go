@@ -216,7 +216,7 @@ func InputCardSourceWithWhy(ix proto.Interaction, outboundVerb, escalated bool, 
 	return "agent_question"
 }
 
-// InternalCard only admits decisions within the supervisor’s authority.
+// InternalCard only admits decisions within the supervisor's authority.
 func InternalCard(ix proto.Interaction, src, screenReason string) bool {
 	if SecretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.DecisionClass.Valid() || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.Reversible != nil && !*ix.Reversible {
 		return false

@@ -616,7 +616,7 @@ func (s *Service) ringAsks(todo string, ids []string, d *proto.Delegate, esc esc
 	if len(esc.exhausted) > 0 {
 		out = s.fleet.cards.ReleaseExhausted(esc.exhausted, rec, s.escalatedFingerprint, esc.at)
 	} else {
-		out = s.fleet.cards.ReleaseToUser(ids, d, rec, s.escalatedFingerprint, time.Now())
+		out = s.fleet.cards.ReleaseForSource(ids, d, rec, s.escalatedFingerprint, time.Now(), func(ix proto.Interaction) string { return s.inputCardSource(ix, false) })
 	}
 	for _, ix := range out.Blocked {
 		s.refusePhoneDelivery(ix)
@@ -766,7 +766,7 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 	policy := decisionbrief.ForEscalation(ctx) // Resolve discovery before taking the cards' lock.
 	out, err := s.fleet.cards.HandToOwner(self, id, d, cardbook.NewEscalation("", true, false, esc.level, esc.key, esc.whyOwner), askRemindMax, time.Now(),
 		func(ix proto.Interaction) error {
-			if _, ok := cardpolicy.OwnerDelivery(ix, "", esc.whyOwner); !ok {
+			if _, ok := cardpolicy.DeliveryForSource(ix, "", esc.whyOwner, s.inputCardSource(ix, false)); !ok {
 				return cardpolicy.ErrNotOwnerDecision
 			}
 			return policy.CheckEscalation([]proto.Interaction{ix}, priorDecision, newContext, d.Recommend)
@@ -778,9 +778,6 @@ func (s *Service) escalateStandaloneAsk(ctx context.Context, self, id string, d 
 			return nil
 		})
 	switch {
-	case errors.Is(err, cardpolicy.ErrNotOwnerDecision):
-		s.refusePhoneDelivery(out.Ix)
-		return "", err
 	case errors.Is(err, cardbook.ErrNotHeld):
 		return "", fmt.Errorf("interaction %s is not a pending card held by you", id)
 	case errors.Is(err, cardbook.ErrOfTask):

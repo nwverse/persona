@@ -60,6 +60,18 @@ func AllowOwnerPhoneDelivery(ix proto.Interaction, screenReason string) (proto.D
 	return "", false
 }
 
+// DeliveryForSource preserves the hub's owner route without inventing a
+// decision class. Neither the caller nor an escalation can select this source.
+func DeliveryForSource(ix proto.Interaction, screenReason, whyOwner, source string) (proto.Interaction, bool) {
+	if !ix.InternalReversible && (source == "agent_cards_to_owner" || source == "owner_turn_question") {
+		return ix, true
+	}
+	if ProtectedInternalCardSource(source) {
+		whyOwner = ""
+	}
+	return OwnerDelivery(ix, screenReason, whyOwner)
+}
+
 // OwnerDelivery stamps an explicit escalation reason only when it describes
 // one of the same decisions. Reversible internal writes can never escalate.
 func OwnerDelivery(ix proto.Interaction, screenReason, whyOwner string) (proto.Interaction, bool) {

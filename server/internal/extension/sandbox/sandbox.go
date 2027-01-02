@@ -76,6 +76,7 @@ type Plan struct {
 	Env []string
 	// Strict starts only after verifying independent kernel resource controls.
 	// ReadOnly replaces broad system/package/data mounts with exact runtime files.
+	preview  bool // no broker, writable mounts or host sockets
 	Strict   bool
 	ReadOnly []Mount
 	// Development replaces only unavailable resource scopes in a tagged binary.
@@ -415,27 +416,41 @@ func initProgramWithAccess(self string, canExecute func(string) bool) string {
 // adds. The program sees HTTP(S)_PROXY on its loopback (RunCommand carries it to plan.ProxySocket), HOME its data.
 func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	program, inside := initProgram(plan.Self), SelfPath
-	var initMount []string
-	if program != plan.Self {
-		// Keep SelfPath for built-in guests and development re-exec.
-		inside = "/run/persona/persona-sandbox-init"
-		initMount = []string{"--ro-bind", program, inside}
+	var args []string
+	if plan.preview {
+		// Run the guest directly behind bwrap. No init relay, procfs, shared
+		// run directory, or writable bind is available to this process.
+		args = append([]string{"--die-with-parent", "--new-session", "--cap-drop", "ALL"}, bwrapNamespaces()...)
+		for _, d := range sandboxSystemDirs() {
+			args = append(args, "--ro-bind-try", d, d)
+		}
+		args = append(args, "--ro-bind", plan.Pkg, plan.Pkg, "--ro-bind", plan.Data, plan.Data,
+			"--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "XDG_RUNTIME_DIR",
+			"--remount-ro", "/", "--chdir", plan.Pkg, "--", plan.Command)
+		args = append(args, plan.Args...)
+	} else {
+		var initMount []string
+		if program != plan.Self {
+			// Keep SelfPath for built-in guests and development re-exec.
+			inside = "/run/persona/persona-sandbox-init"
+			initMount = []string{"--ro-bind", program, inside}
+		}
+		launch := []string{inside, RunCommand, "--proxy-socket", plan.ProxySocket, "--listen", "127.0.0.1:" + strconv.Itoa(ProxyPort)}
+		if plan.Development != nil {
+			launch = append(launch, "--development-limits")
+			launch = append(launch, plan.Development.args()...)
+		}
+		command := plan.Command
+		if command == plan.Self && !plan.Strict {
+			command = SelfPath
+		}
+		launch = append(launch, "--", command)
+		args = append(linuxSetup(plan, initMount...), append([]string{"--"}, launch...)...)
+		args = append(args, plan.Args...)
 	}
-	launch := []string{inside, RunCommand, "--proxy-socket", plan.ProxySocket, "--listen", "127.0.0.1:" + strconv.Itoa(ProxyPort)}
-	if plan.Development != nil {
-		launch = append(launch, "--development-limits")
-		launch = append(launch, plan.Development.args()...)
-	}
-	command := plan.Command
-	if command == plan.Self && !plan.Strict {
-		command = SelfPath
-	}
-	launch = append(launch, "--", command)
-	args := append(linuxSetup(plan, initMount...), append([]string{"--"}, launch...)...)
-	args = append(args, plan.Args...)
 	proxy := "http://127.0.0.1:" + strconv.Itoa(ProxyPort)
 	env := ProxyEnv(proxy)
-	if plan.Strict {
+	if plan.Strict || plan.preview {
 		env = ProxyEnv("")
 	} // the adapter explicitly addresses the fixed-identity broker
 	adj := ClampOOMScoreAdj(plan.OOMScoreAdj)
@@ -551,18 +566,17 @@ func toolsRule(tools string, real func(string) string) string {
 // PreviewWrapper confines an ephemeral connector process without mounting the
 // regular run directory, writable data or egress broker. Keep the same limits.
 func PreviewWrapper(support Support, base Plan) func(string, string, []string) (string, []string, []string, error) {
+	if !support.Available() || support.OS != runtime.GOOS || !filepath.IsAbs(base.Pkg) || filepath.Clean(base.Pkg) == "/" {
+		return nil
+	}
 	return func(dir, command string, args []string) (string, []string, []string, error) {
-		run := filepath.Join(dir, "run")
-		if err := os.MkdirAll(run, 0700); err != nil {
-			return "", nil, nil, err
-		}
-		plan := Plan{ID: base.ID, Command: command, Args: args, Pkg: base.Pkg, Data: dir, Run: run,
+		plan := Plan{preview: true, ID: base.ID, Command: command, Args: args, Pkg: base.Pkg, Data: dir, Run: dir,
 			MemoryMB: base.MemoryMB, CPUPercent: base.CPUPercent, OOMScoreAdj: base.OOMScoreAdj, Scope: support.Scope, Env: os.Environ()}
 		if runtime.GOOS == "darwin" {
 			name, a, env := Darwin(plan)
 			return name, a, env, nil
 		}
-		plan.Self, plan.ProxySocket = base.Self, filepath.Join(run, "disabled.sock")
+		plan.Self = base.Self
 		name, a, env := Linux(support.Bwrap, plan)
 		return name, a, env, nil
 	}
@@ -622,15 +636,22 @@ func Darwin(plan Plan) (string, []string, []string) {
 		"(version 1)",
 		"(allow default)",
 		"(deny network-outbound)",
-		`(allow network-outbound (remote ip ` + q("localhost:"+port) + `))`,
-		`(allow network-outbound (remote unix-socket (subpath ` + q(real(plan.Run)) + `)))`,
 		"(deny file-write*)",
-		`(allow file-write* (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `) (subpath "/dev"))`,
 		`(deny file-read* (subpath ` + q(real(home)) + `))`,
 		`(allow file-read* ` + programRead + ` (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
 		toolsRule(plan.Tools, real),
 		toolsRule(plan.MachineTools, real),
 		linkRule,
+	}
+	if plan.preview {
+		rules = append(rules, "(deny network*)")
+	} else {
+		if port != "" && port != "0" {
+			rules = append(rules, "(allow network-outbound (remote ip "+q("localhost:"+port)+"))")
+		}
+		rules = append(rules,
+			"(allow network-outbound (remote unix-socket (subpath "+q(real(plan.Run))+")))",
+			"(allow file-write* (subpath "+q(real(plan.Data))+") (subpath "+q(real(plan.Run))+") (subpath "+q("/dev")+"))")
 	}
 	for _, sock := range plan.AllowedSockets {
 		realSocket := real(sock)

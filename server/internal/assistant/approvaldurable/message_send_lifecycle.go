@@ -172,15 +172,18 @@ func WithdrawResolution(ix proto.Interaction) proto.Resolution {
 }
 
 // ValidateAskUserOrigin validates non-message_send ask_user / park_watch withdrawal eligibility and origin.
-func ValidateAskUserOrigin(ix proto.Interaction, machine, self string) error {
+func (c *Component) ValidateAskUserOrigin(ctx context.Context, machine, self, physMachine, physSession string, aliases func(string) []string) func(proto.Interaction) error {
+	return func(ix proto.Interaction) error {
+		if proto.InternalMaintenanceApproval(ix) {
+			return c.validatePreparedOrigin(ctx, ix, physMachine, physSession, aliases)
+		}
+		return validateQuestionOrigin(ix, machine, self)
+	}
+}
+
+func validateQuestionOrigin(ix proto.Interaction, machine, self string) error {
 	if machine == "" || self == "" || ix.MirrorOf != "" {
 		return NotOwnerError(ix.ID)
-	}
-	if proto.InternalMaintenanceApproval(ix) {
-		if ix.SessionID != self || ix.MachineID != machine {
-			return NotOwnerError(ix.ID)
-		}
-		return nil
 	}
 	if ParkWatchOwnCard(ix) {
 		if ix.SessionID != self || ix.MachineID != machine {
@@ -1433,13 +1436,13 @@ func RunQuestionWithdraw(
 func WithdrawPendingAskCard(
 	ctx context.Context,
 	ix proto.Interaction,
-	machine, self, summary, reason string,
+	validate func(proto.Interaction) error, summary, reason string,
 	errNotPending error,
 	resolve func(string, proto.Resolution) error,
 	endedStatus func(context.Context, string, error) string,
 	recordTerminal func(proto.Interaction, string, string),
 ) (string, error) {
-	if err := ValidateAskUserOrigin(ix, machine, self); err != nil {
+	if err := validate(ix); err != nil {
 		return "", err
 	}
 	if err := resolve(ix.ID, WithdrawResolution(ix)); err != nil {
@@ -1462,6 +1465,7 @@ func (c *Component) LookupNonLiveWithdraw(
 	id, machine, self string,
 	hasTerm bool,
 	termMachine, termSession, termStatus, termReason string,
+	validate func(proto.Interaction) error,
 ) (out string, routeMessageSend bool, err error) {
 	row, hasRow, err := c.GetLifecycle(ctx, id)
 	if err != nil {
@@ -1481,7 +1485,7 @@ func (c *Component) LookupNonLiveWithdraw(
 		if MessageSendOwnCard(rec.Interaction) {
 			return "", true, nil
 		}
-		if err := ValidateAskUserOrigin(rec.Interaction, machine, self); err != nil {
+		if err := validate(rec.Interaction); err != nil {
 			return "", false, err
 		}
 		if rec.Status != "" && rec.Status != "pending" {

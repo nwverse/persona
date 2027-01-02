@@ -130,7 +130,6 @@
         "write_policies": [
           {
             "action": "enkeep_rerun",
-            "internal_only": true,
             "reversible": true
           },
           {

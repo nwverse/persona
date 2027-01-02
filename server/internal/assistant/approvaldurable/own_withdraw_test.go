@@ -47,7 +47,6 @@ func TestOwnPreparedFamiliesLiveAndDetached(t *testing.T) {
 			t.Run(family+"/"+mode, func(t *testing.T) {
 				p, store, ix, d := ownApproval(t, family)
 				var discarded atomic.Int32
-				var live *proto.Interaction
 				var card *cardbook.Card
 				if mode != "restored" {
 					op := approval.Operation{Durable: d, Discard: func(_ context.Context, reason string) {
@@ -62,16 +61,10 @@ func TestOwnPreparedFamiliesLiveAndDetached(t *testing.T) {
 						a = cardbook.NewRetained(t.Context(), op, d, ix.ExpiresAt)
 					}
 					card = p.register(ix, a)
-					live = &ix
 				}
-				var dismissed atomic.Int32
+				var admissions cardbook.Admissions
 				withdraw := func(machine, session string) (string, error) {
-					return p.durable.WithdrawOwnCard(t.Context(), ix.ID, machine, session, "obsolete", nil, live, nil, p, func(got proto.Interaction, r proto.Resolution) {
-						if got.ID != ix.ID || !r.Dismiss || r.Reason != proto.DismissedWithdrawn {
-							t.Errorf("invalid dismissal: %+v", r)
-						}
-						dismissed.Add(1)
-					})
+					return p.durable.WithdrawOwnCard(t.Context(), ix.ID, machine, session, "obsolete", nil, &admissions, p)
 				}
 				for _, other := range [][2]string{{"m1", "other"}, {"other", "s1"}, {"m1", ""}, {"", "s1"}} {
 					if _, err := withdraw(other[0], other[1]); err == nil || store.rows[ix.ID].State != approvalstore.PreparedApprovalPending {
@@ -83,7 +76,7 @@ func TestOwnPreparedFamiliesLiveAndDetached(t *testing.T) {
 					t.Fatalf("out=%s err=%v", out, err)
 				}
 				if mode == "restored" {
-					if dismissed.Load() != 1 {
+					if p.count("channels") != 1 {
 						t.Fatal("missing occurrence dismissal")
 					}
 				} else if r := p.cards.PreparedResult(card); !r.Dismiss || r.Reason != proto.DismissedWithdrawn || discarded.Load() != 1 || p.count("channels") != 1 || p.cards.Has(ix.ID) {
@@ -103,13 +96,14 @@ func TestWithdrawCannotTakeDecidedOrReplacedApproval(t *testing.T) {
 		row := st.rows[ix.ID]
 		row.State = state
 		st.rows[ix.ID] = row
-		if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "", nil, nil, nil, p, nil); !errors.Is(err, ErrDecided) || st.rows[ix.ID].State != state {
+		if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "", nil, &cardbook.Admissions{}, p); !errors.Is(err, ErrDecided) || st.rows[ix.ID].State != state {
 			t.Errorf("state %q: %v", state, err)
 		}
 	}
 	p, _, ix, _ := ownApproval(t, approval.FamilyExtConnector)
 	ix.CreatedAt = ix.CreatedAt.Add(time.Minute)
-	if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "", nil, &ix, nil, p, nil); !errors.Is(err, ErrDecided) {
+	p.register(ix, cardbook.NewPrepared(t.Context(), approval.Operation{}, false))
+	if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "", nil, &cardbook.Admissions{}, p); !errors.Is(err, ErrDecided) {
 		t.Fatalf("stale occurrence: %v", err)
 	}
 }
@@ -131,7 +125,7 @@ func TestWithdrawVersusApply(t *testing.T) {
 		})
 		wg.Go(func() {
 			<-start
-			out, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "", nil, &ix, nil, p, nil)
+			out, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "", nil, &cardbook.Admissions{}, p)
 			withdrawn = err == nil && strings.Contains(out, `"withdrawn":true`)
 		})
 		close(start)
@@ -153,7 +147,7 @@ func TestWithdrawalDuringClarificationStopsLaterAnswer(t *testing.T) {
 	if err := (ClarifyFlow{}).ClarifyAt(p, t.Context(), ix.ID, "What changes?", "question", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "obsolete", nil, &ix, nil, p, nil); err != nil {
+	if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "obsolete", nil, &cardbook.Admissions{}, p); err != nil {
 		t.Fatal(err)
 	}
 	(ClarifyFlow{}).ChannelEnded(p, ix.ID, "question")

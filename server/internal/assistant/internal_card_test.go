@@ -130,6 +130,7 @@ func TestSupervisorMaintenanceHasActiveWakeAndAnswer(t *testing.T) {
 	for _, source := range []string{"", "lead1"} {
 		t.Run(source, func(t *testing.T) {
 			e := newRouteEnv(t, nil, true)
+			withTurn(t, e, ownerInput())
 			ix := askPermission("ix_maintenance", source)
 			ix.MachineID, ix.SessionTitle, ix.ToolName, ix.InternalReversible = "server", "Persona", "enkeep_rerun", true
 			ix.ToolInput = json.RawMessage(`{"from":"2026-10-20","to":"2026-10-22","force":true}`)
@@ -402,6 +403,10 @@ func TestInternalRequestWithoutReviewerEndsUnanswered(t *testing.T) {
 	}
 	if e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_unavailable")) != 1 {
 		t.Fatal("unavailable reviewer pushed to owner or lost its terminal audit")
+	}
+	ix.ID, ix.ToolName, ix.SessionTitle, ix.InternalReversible = "ix_internal", "example_update", "Persona", true
+	if r, err := e.s.waitInteraction(ctx, ix); err != nil || !r.Dismiss || e.pushesOf(ix.ID) != 0 {
+		t.Fatalf("unreviewed maintenance reached owner: %+v %v", r, err)
 	}
 }
 

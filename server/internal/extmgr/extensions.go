@@ -1753,6 +1753,9 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	rt := m.Runtime
 	activation := m.Activation()
 	conns := m.Connectors()
+	if err := extension.CheckInternalActions(conns, m.Permissions, p.Record.Granted); err != nil {
+		return s, err
+	}
 	if slices.Contains(m.Items("connectors"), githubwire.ID) && (ps.h == nil || !ps.h.trustedGitHub(p.Record, m)) {
 		return s, extension.ErrIdentity
 	}
