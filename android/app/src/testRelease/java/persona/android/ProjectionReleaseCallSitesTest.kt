@@ -27,6 +27,8 @@ class ProjectionReleaseCallSitesTest {
             "persona/feature/chat/InteractionPanelKt", "persona/feature/chat/ChatModelPillKt", "persona/feature/chat/ReplyModelLabelKt",
             "persona/android/PersonaApp", "persona/core/designsystem/StarPromptStore", "persona/core/designsystem/AgentMarkOfKt",
             "persona/core/domain/StarPromptKt", "persona/core/domain/InjectedMessagesKt", "persona/core/domain/lines/LineItem",
+            "persona/feature/assistant/AssistantDataKt", "persona/feature/assistant/OrthogonalPinsProjectionKt",
+            "persona/feature/files/FilesScreenKt", "persona/feature/chat/AttachedPhotosKt",
             "persona/feature/chat/ChatSearchKt", "persona/feature/chat/InjectedLineKt", "persona/feature/chat/ProgressAgentMetaKt",
             "persona/core/data/SidebarNavigationRepository", "persona/feature/settings/SidebarVisibilityKt",
             "persona/android/quota/QuotaSnapshotKt", "persona/core/domain/usage/UsageRulesKt",
@@ -59,7 +61,9 @@ class ProjectionReleaseCallSitesTest {
             for (file in classes) {
                 val code = checkNotNull(javaClass.getResourceAsStream("/$file")).use { it.readBytes().toString(Charsets.ISO_8859_1) }
                 for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
-                    "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
+                    "persona/core/data/ShadowSidebarChatsAdapter", "persona/core/data/ShadowChatSearchAdapter",
+                    "persona/core/data/ShadowFileKindsAdapter", "projectSidebarChats", "projectChatSearch", "projectFileKinds",
+                    "observeChatSearch", "sidebarChats", "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
                     "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
                     "persona/core/data/ShadowSideFoldAdapter", "persona/core/data/ShadowCardActionsAdapter",
                     "persona/core/data/ShadowModelNamesAdapter", "projectSideFold", "projectCardActions", "projectModelNames",

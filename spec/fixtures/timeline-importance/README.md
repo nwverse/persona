@@ -53,3 +53,11 @@ Held-out acceptance bar: `decision` and `conclusion` Precision >= 80%, Noise-tra
   cd server && TIMELINE_EVAL_BASE_URL=https://... TIMELINE_EVAL_API_KEY=... TIMELINE_EVAL_MODEL=... \
     go test -tags eval -v -count=1 -run TestTimelineImportanceLiveEval ./internal/assistant/...
   ```
+
+## Consumer scope
+
+This benchmark is **server-only**. It evaluates the background `timeline.importance` turn classifier; classification,
+scoring, and offline dump/score handling all live in the Go server. Clients do not implement or replay this benchmark.
+
+- Offline dataset integrity, context-clipping, dump, and scorer tests (no model calls): `server/internal/assistant/views/timeline_importance_eval_test.go`
+- Opt-in live-model evaluation (build tag `eval`): `server/internal/assistant/views/timeline_importance_eval_live_test.go`

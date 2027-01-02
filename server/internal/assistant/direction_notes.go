@@ -11,13 +11,10 @@ import (
 	"strings"
 	"time"
 
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A direction's notes (#10086; docs/assistant/unified-entry.md "Direction notes"): what the owner writes for one
@@ -183,10 +180,6 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 		}
 	}
 	s.directions().RolesMoved(ctx, before, after, machines)
-}
-
-func leadIdle(c proto.Session, known bool) bool {
-	return convpins.LeadIdle(c, known, todoruntime.BackgroundRunning(c))
 }
 
 // directionContext is the block a new Agent gets for the directions its work belongs to: the direction of lead (the

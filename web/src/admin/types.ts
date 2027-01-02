@@ -123,7 +123,7 @@ export interface AdminMachine {
   state: MachineState;
   tailcat?: boolean;
   address?: string; // service: the connector's host:port
-  proxy?: string; // service: socks5://… it is dialed through (no password)
+  proxy?: string; // service: http:// or socks5://… it is dialed through (no password)
   hub_id?: string; // the hub it is reached through now
   paths?: MachinePath[];
   link_switch?: MachineLinkSwitch; // switching this ssh computer to Persona Link (#10662); absent from older hubs

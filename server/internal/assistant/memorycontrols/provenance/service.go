@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -44,35 +44,24 @@ func GuardMode() assistantwire.ProvenanceGuardMode {
 	return assistantwire.ProvenanceGuardObserve
 }
 
-// Store is the Postgres persistence subset provenance requires (*db.DB implements it).
+// Store is the Postgres persistence subset provenance requires (*provenancestore.Store implements it).
 type Store interface {
 	VerifyWriterLease(context.Context) error
-	AppendArtifactProvenanceVersion(context.Context, db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error)
+	AppendArtifactProvenanceVersion(context.Context, provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error)
 	LatestArtifactProvenanceVersion(context.Context, assistantwire.ProvenanceArtifactID) (assistantwire.ArtifactProvenanceVersion, error)
 	GetArtifactProvenanceVersion(context.Context, assistantwire.ProvenanceArtifactID, int64) (assistantwire.ArtifactProvenanceVersion, error)
-	ListArtifactProvenanceArtifacts(context.Context, db.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error)
+	ListArtifactProvenanceArtifacts(context.Context, provenancestore.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error)
 	ListArtifactProvenanceHistory(context.Context, assistantwire.ProvenanceArtifactID, int) ([]assistantwire.ArtifactProvenanceVersion, error)
-	CreateArtifactProvenanceStaged(context.Context, db.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error)
+	CreateArtifactProvenanceStaged(context.Context, provenancestore.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error)
 	GetArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID) (assistantwire.ArtifactProvenanceStaged, error)
 	ListArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageStatus, int) ([]assistantwire.ArtifactProvenanceStaged, error)
 	DecideArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, assistantwire.ProvenanceStageStatus, assistantwire.ProvenanceStageStatus, string) (assistantwire.ArtifactProvenanceStaged, error)
-	ApproveAndAppendArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, string, db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error)
+	ApproveAndAppendArtifactProvenanceStaged(context.Context, assistantwire.ProvenanceStageID, string, provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error)
 }
 
-// StoreOf extracts the durable provenance store when raw supports it.
+// StoreOf extracts the durable provenance store when raw supports it (including adapting raw *db.DB / db.SQLHandle).
 func StoreOf(raw any) (Store, bool) {
-	st, ok := raw.(Store)
-	if !ok || st == nil {
-		return nil, false
-	}
-	rv := reflect.ValueOf(st)
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
-		if rv.IsNil() {
-			return nil, false
-		}
-	}
-	return st, true
+	return provenancestore.Resolve[Store](raw)
 }
 
 // Host is the narrow set of assistant capabilities provenance needs to serve HTTP routes,
@@ -398,7 +387,7 @@ func guardAutomatedWriteMode(
 		return GuardDecision{allowed: true}, nil
 	}
 	latest, err := store.LatestArtifactProvenanceVersion(ctx, req.artifactKey)
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return GuardDecision{allowed: true}, nil
 	}
 	if err != nil {
@@ -412,7 +401,7 @@ func guardAutomatedWriteMode(
 		if reason == "" {
 			reason = "blocked automated overwrite of owner-pinned artifact"
 		}
-		staged, err := store.CreateArtifactProvenanceStaged(ctx, db.ArtifactProvenanceStageCreate{
+		staged, err := store.CreateArtifactProvenanceStaged(ctx, provenancestore.ArtifactProvenanceStageCreate{
 			ArtifactID:      req.artifactKey,
 			ArtifactKind:    req.category,
 			Scope:           req.scope,
@@ -473,7 +462,7 @@ func RecordVersionLocked(ctx context.Context, store Store, req WriteRequest) (as
 	if err := checkArtifactFence(ctx, store, req.artifactKey, !req.origin.IsOwner()); err != nil {
 		return assistantwire.ArtifactProvenanceVersion{}, err
 	}
-	return store.AppendArtifactProvenanceVersion(ctx, db.ArtifactProvenanceAppend{
+	return store.AppendArtifactProvenanceVersion(ctx, provenancestore.ArtifactProvenanceAppend{
 		ArtifactID:   req.artifactKey,
 		ArtifactKind: req.category,
 		Scope:        req.scope,
@@ -636,7 +625,7 @@ func validateTextParam(val string, maxLen int, required bool) error {
 }
 
 // List returns the latest version summary of all tracked artifacts matching filter.
-func (s *Service) List(ctx context.Context, filter db.ArtifactProvenanceFilter) (assistantwire.ProvenanceListResponse, error) {
+func (s *Service) List(ctx context.Context, filter provenancestore.ArtifactProvenanceFilter) (assistantwire.ProvenanceListResponse, error) {
 	st := s.store()
 	if st == nil {
 		return assistantwire.ProvenanceListResponse{}, ErrUnavailable
@@ -725,7 +714,7 @@ func (s *Service) Rollback(ctx context.Context, artifactID assistantwire.Provena
 		return assistantwire.ProvenanceRollbackResponse{}, err
 	}
 	latest, err := st.LatestArtifactProvenanceVersion(ctx, id)
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceRollbackResponse{}, ErrNotFound
 	}
 	if err != nil {
@@ -735,13 +724,13 @@ func (s *Service) Rollback(ctx context.Context, artifactID assistantwire.Provena
 		return assistantwire.ProvenanceRollbackResponse{}, ErrConflict
 	}
 	target, err := st.GetArtifactProvenanceVersion(ctx, id, req.TargetVersion)
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceRollbackResponse{}, ErrNotFound
 	}
 	if err != nil {
 		return assistantwire.ProvenanceRollbackResponse{}, err
 	}
-	if db.ArtifactContentDigest(target.ContentText) != target.ContentDigest {
+	if provenancestore.ArtifactContentDigest(target.ContentText) != target.ContentDigest {
 		return assistantwire.ProvenanceRollbackResponse{}, ErrDigestMismatch
 	}
 	targetIsTombstone := isDeleteTombstone(target.ArtifactKind, target.ContentText, target.Note)
@@ -764,7 +753,7 @@ func (s *Service) Rollback(ctx context.Context, artifactID assistantwire.Provena
 	if err != nil {
 		return assistantwire.ProvenanceRollbackResponse{}, err
 	}
-	appended, err := st.AppendArtifactProvenanceVersion(ctx, db.ArtifactProvenanceAppend{
+	appended, err := st.AppendArtifactProvenanceVersion(ctx, provenancestore.ArtifactProvenanceAppend{
 		ArtifactID:          id,
 		ArtifactKind:        target.ArtifactKind,
 		Scope:               target.Scope,
@@ -773,13 +762,13 @@ func (s *Service) Rollback(ctx context.Context, artifactID assistantwire.Provena
 		PinnedOwner:         true,
 		Author:              "owner",
 		MachineID:           targetMachineForArtifact(target.MachineID, target.Scope),
-		ContentDigest:       db.ArtifactContentDigest(appliedContent),
+		ContentDigest:       provenancestore.ArtifactContentDigest(appliedContent),
 		ContentText:         appliedContent,
 		RestoredFromVersion: target.Version,
 		Note:                note,
 		ExpectedVersion:     req.ExpectedVersion,
 	})
-	if errors.Is(err, db.ErrArtifactVersionConflict) {
+	if errors.Is(err, provenancestore.ErrArtifactVersionConflict) {
 		s.compensateTarget(ctx, st, latest)
 		return assistantwire.ProvenanceRollbackResponse{}, ErrConflict
 	}
@@ -817,7 +806,7 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrInvalidRequest
 	}
 	staged, err := st.GetArtifactProvenanceStaged(ctx, id)
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrNotFound
 	}
 	if err != nil {
@@ -833,7 +822,7 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 		return assistantwire.ProvenanceStageDecisionResponse{}, err
 	}
 	staged, err = st.GetArtifactProvenanceStaged(ctx, id)
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrNotFound
 	}
 	if err != nil {
@@ -842,7 +831,7 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 	if staged.Status != assistantwire.ProvenanceStagePending {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrConflict
 	}
-	if db.ArtifactContentDigest(staged.ProposedContent) != staged.ProposedDigest {
+	if provenancestore.ArtifactContentDigest(staged.ProposedContent) != staged.ProposedDigest {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrDigestMismatch
 	}
 	if err := st.VerifyWriterLease(ctx); err != nil {
@@ -852,7 +841,7 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 	hasLatest := false
 	if lerr == nil {
 		hasLatest = true
-	} else if !errors.Is(lerr, db.ErrArtifactProvenanceNotFound) {
+	} else if !errors.Is(lerr, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, lerr
 	}
 	if staged.BaseVersion > 0 {
@@ -870,7 +859,7 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 	if note == "" {
 		note = "approved staged " + string(id)
 	}
-	decided, appended, err := st.ApproveAndAppendArtifactProvenanceStaged(ctx, id, decidedBy, db.ArtifactProvenanceAppend{
+	decided, appended, err := st.ApproveAndAppendArtifactProvenanceStaged(ctx, id, decidedBy, provenancestore.ArtifactProvenanceAppend{
 		ArtifactID:      staged.ArtifactID,
 		ArtifactKind:    staged.ArtifactKind,
 		Scope:           staged.Scope,
@@ -881,12 +870,12 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 		MachineID:       targetMachineForArtifact(staged.MachineID, staged.Scope),
 		SessionRef:      staged.SessionRef,
 		LineageID:       staged.LineageID,
-		ContentDigest:   db.ArtifactContentDigest(appliedContent),
+		ContentDigest:   provenancestore.ArtifactContentDigest(appliedContent),
 		ContentText:     appliedContent,
 		Note:            note,
 		ExpectedVersion: staged.BaseVersion,
 	})
-	if errors.Is(err, db.ErrArtifactStagedAlreadyDecided) || errors.Is(err, db.ErrArtifactVersionConflict) {
+	if errors.Is(err, provenancestore.ErrArtifactStagedAlreadyDecided) || errors.Is(err, provenancestore.ErrArtifactVersionConflict) {
 		fallback := latest
 		if !hasLatest {
 			fallback = assistantwire.ArtifactProvenanceVersion{ArtifactID: staged.ArtifactID}
@@ -894,7 +883,7 @@ func (s *Service) ApproveStaged(ctx context.Context, stageID assistantwire.Prove
 		s.compensateTarget(ctx, st, fallback)
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrConflict
 	}
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrNotFound
 	}
 	if err != nil {
@@ -924,7 +913,7 @@ func (s *Service) RejectStaged(ctx context.Context, stageID assistantwire.Proven
 		return assistantwire.ProvenanceStageDecisionResponse{}, err
 	}
 	staged, err := st.GetArtifactProvenanceStaged(ctx, id)
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrNotFound
 	}
 	if err != nil {
@@ -940,10 +929,10 @@ func (s *Service) RejectStaged(ctx context.Context, stageID assistantwire.Proven
 		decidedBy = "owner"
 	}
 	decided, err := st.DecideArtifactProvenanceStaged(ctx, id, assistantwire.ProvenanceStagePending, assistantwire.ProvenanceStageRejected, decidedBy)
-	if errors.Is(err, db.ErrArtifactStagedAlreadyDecided) {
+	if errors.Is(err, provenancestore.ErrArtifactStagedAlreadyDecided) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrConflict
 	}
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return assistantwire.ProvenanceStageDecisionResponse{}, ErrNotFound
 	}
 	if err != nil {
@@ -1098,7 +1087,7 @@ func (s *Service) compensateTarget(ctx context.Context, st Store, fallback assis
 	if st != nil && fallback.ArtifactID != "" {
 		if cur, err := st.LatestArtifactProvenanceVersion(compCtx, fallback.ArtifactID); err == nil {
 			prev = cur
-		} else if !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+		} else if !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 			s.host.Logf("provenance: read latest for compensation %s: %v; falling back to v%d", fallback.ArtifactID, err, fallback.Version)
 		}
 	}
@@ -1109,7 +1098,7 @@ func (s *Service) compensateTarget(ctx context.Context, st Store, fallback assis
 		strings.TrimSpace(prev.ContentText) == "" {
 		return
 	}
-	if prev.ContentDigest != "" && db.ArtifactContentDigest(prev.ContentText) != prev.ContentDigest {
+	if prev.ContentDigest != "" && provenancestore.ArtifactContentDigest(prev.ContentText) != prev.ContentDigest {
 		s.host.Logf("provenance: skipping compensation for %s v%d: digest mismatch", prev.ArtifactID, prev.Version)
 		return
 	}

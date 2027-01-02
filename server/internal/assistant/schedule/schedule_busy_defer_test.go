@@ -653,6 +653,56 @@ func TestOneOffSourceFollowupRuntimeRefusalWaitsForIdleEdge(t *testing.T) {
 	}
 }
 
+// A run that was refused because a Stop left the target's own queue at rest waits until that queue moves. The idle row
+// alone would have it sent, and refused, with every list.
+func TestBusyDeferredRetryWaitsForAStoppedQueue(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	task := Task{
+		ID: "fu-stopped-queue", Title: "Stopped queue", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
+		At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant",
+	}
+	sendNow := true
+	idle := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle}
+	stopped := idle
+	stopped.Queued, stopped.Capabilities = []string{"older"}, &proto.SessionCapabilities{QueueSendNow: &sendNow}
+	c, h, b := newBusyScheduleHarness(t, task.ID, stopped)
+	c.busyRetryDelay = func(int) time.Duration { return 10 * time.Minute }
+	c.sched.Tasks = []Task{task}
+	var attempts atomic.Int32
+	h.sendFn = func(busyCallRecord) error {
+		if attempts.Add(1) == 1 {
+			return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "stopped", Data: json.RawMessage(`{"delivered":"none","reason":"turn"}`)}
+		}
+		return nil
+	}
+	c.RunDue(t.Context(), now)
+	key := [2]string{task.MachineID, task.SessionID}
+	waitForBusyCondition(t, 5*time.Second, "the refused run to wait", func() bool {
+		c.busyMu.Lock()
+		defer c.busyMu.Unlock()
+		return len(c.busyWaiters[key]) == 1
+	})
+	for range 5 {
+		c.SessionsUpdated("mac", []proto.Session{stopped})
+	}
+	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+	if got := h.sendCount(); got != 1 {
+		t.Fatalf("sent %d times while the queue was stopped, want 1", got)
+	}
+
+	// The owner sends the next message: the queue goes on, and then nothing waits.
+	working := idle
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	for _, row := range []proto.Session{working, idle} {
+		b.SetSessions("mac", row)
+		c.SessionsUpdated("mac", []proto.Session{row})
+	}
+	waitForBusyCondition(t, 5*time.Second, "the run once the queue is through", func() bool { return len(busyTaskRuns(c, task.ID)) > 0 })
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || len(runs) != 1 || runs[0].Status != RunOK {
+		t.Fatalf("sent %d times, runs %+v", h.sendCount(), runs)
+	}
+}
+
 // Runs due in a conversation whose latest turn was refused wait, unconsumed, and each goes in once when it is open. Run
 // now is the owner's own, and a task that opens a new conversation for each run waits for none.
 func TestRunsWaitOutsideRefusedConversation(t *testing.T) {

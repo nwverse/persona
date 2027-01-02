@@ -48,6 +48,20 @@ jobs:
         with:
           # The ArkTS codec tests load the generated TypeScript with module.registerHooks / stripTypeScriptTypes.
           node-version: 24
+      - name: Configure PR release profile overrides
+        # On pull_request release runs only, override Cargo's release LTO/codegen-units via env vars so PR builds compile
+        # in parallel with thin LTO instead of single-threaded fat LTO (~40s vs ~159s locally; #53255).
+        # Cargo invalidates third-party release dep fingerprints whenever LTO changes, so PR release runs rebuild the
+        # third-party crates in parallel (~5-8s extra on 8-16 cores) while main push/workflow_dispatch and local
+        # scripts/ci/core.sh stay untouched on Cargo.toml's full fat-LTO + codegen-units=1 profile and main cache.
+        # Export via GITHUB_ENV only when the condition holds: Cargo rejects empty CARGO_PROFILE_RELEASE_* strings.
+        if: github.event_name == 'pull_request' && matrix.lane == 'release'
+        run: |
+          set -euo pipefail
+          {
+            echo 'CARGO_PROFILE_RELEASE_LTO=thin'
+            echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16'
+          } >> "$GITHUB_ENV"
       - name: Rust core checks
         run: scripts/ci/core.sh --lane '${{ matrix.lane }}'
       - name: Trim Cargo target cache

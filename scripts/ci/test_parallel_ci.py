@@ -851,6 +851,249 @@ class ServerBuildSubLanesTests(unittest.TestCase):
                 ],
             )
 
+    def test_core_install_wait_for_retries_transient_probe_timeouts_and_respects_overall_timeout(self):
+        spec = importlib.util.spec_from_file_location("core_install_wait_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+
+        now = [0.0]
+
+        def fake_clock():
+            return now[0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        seen_budgets = []
+
+        def flaky_probe(remaining):
+            seen_budgets.append(remaining)
+            if len(seen_budgets) <= 2:
+                now[0] += 10.0
+                raise ci_mod.TimedOut("docker exec pg psql")
+            return "ready"
+
+        got = ci_mod.wait_for(
+            "Postgres readiness",
+            90.0,
+            flaky_probe,
+            interval=1.0,
+            pass_remaining=True,
+            clock=fake_clock,
+            sleep=fake_sleep,
+        )
+        self.assertEqual(got, "ready")
+        self.assertEqual(seen_budgets, [90.0, 79.0, 68.0])
+
+        overall_attempts = []
+
+        def overall_alarm_probe(remaining):
+            overall_attempts.append(remaining)
+            raise ci_mod.OverallTimedOut("the whole check (840s)")
+
+        with self.assertRaises(ci_mod.OverallTimedOut):
+            ci_mod.wait_for(
+                "Postgres readiness",
+                90.0,
+                overall_alarm_probe,
+                interval=1.0,
+                pass_remaining=True,
+                clock=fake_clock,
+                sleep=fake_sleep,
+            )
+        self.assertEqual(len(overall_attempts), 1)
+
+    def test_core_install_wait_for_postgres_retries_timeouts_and_surfaces_logs_on_expiry(self):
+        spec = importlib.util.spec_from_file_location("core_install_pg_wait_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+
+        # Case 1: transient probe timeout + non-zero psql exit recover before the outer deadline.
+        now = [0.0]
+        probe_timeouts = []
+        calls = []
+
+        def fake_docker_recover(*args, timeout=120):
+            calls.append(args)
+            if args[:1] == ("exec",):
+                probe_timeouts.append(timeout)
+                if len(probe_timeouts) == 1:
+                    now[0] += timeout
+                    raise ci_mod.TimedOut("docker exec pg psql")
+                if len(probe_timeouts) == 2:
+                    now[0] += 0.5
+                    return subprocess.CompletedProcess(args, 2, "", "psql: error: connection refused")
+                return subprocess.CompletedProcess(args, 0, "1\n", "")
+            raise AssertionError(f"unexpected docker call on recovery path: {args}")
+
+        with mock.patch.object(ci_mod, "docker", side_effect=fake_docker_recover):
+            ok = ci_mod.wait_for_postgres(
+                "pg-recover",
+                timeout=60.0,
+                probe_timeout=20.0,
+                interval=1.0,
+                clock=lambda: now[0],
+                sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            )
+        self.assertTrue(ok)
+        self.assertEqual(probe_timeouts, [20.0, 20.0, 20.0])
+
+        # Case 2: persistent timeouts cap the final probe to the remaining outer budget and attach docker logs.
+        now = [0.0]
+        expired_timeouts = []
+        log_calls = []
+
+        def fake_docker_expire(*args, timeout=120):
+            if args[:1] == ("exec",):
+                expired_timeouts.append(timeout)
+                now[0] += timeout
+                raise ci_mod.TimedOut("docker exec pg-expire psql")
+            if args[:3] == ("logs", "--tail", "50"):
+                log_calls.append((args, timeout))
+                return subprocess.CompletedProcess(args, 0, "LOG: database system is starting up\n", "")
+            raise AssertionError(f"unexpected docker call: {args}")
+
+        with mock.patch.object(ci_mod, "docker", side_effect=fake_docker_expire):
+            with self.assertRaises(ci_mod.TimedOut) as ctx:
+                ci_mod.wait_for_postgres(
+                    "pg-expire",
+                    timeout=45.0,
+                    probe_timeout=20.0,
+                    interval=1.0,
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                )
+        self.assertEqual(expired_timeouts, [20.0, 20.0, 3.0])
+        self.assertEqual(now[0], 45.0)
+        self.assertEqual(len(log_calls), 1)
+        self.assertIn("Postgres readiness (after 3 attempts, 3 probe timeouts", str(ctx.exception))
+        self.assertIn("database system is starting up", str(ctx.exception))
+
+        # Case 3: failing docker logs during timeout diagnostics never masks the Postgres readiness timeout.
+        now = [0.0]
+
+        def fake_docker_logs_timeout(*args, timeout=120):
+            if args[:1] == ("exec",):
+                now[0] += timeout
+                raise ci_mod.TimedOut("docker exec pg-hung psql")
+            if args[:1] == ("logs",):
+                raise ci_mod.TimedOut("docker logs --tail 50")
+            raise AssertionError(f"unexpected docker call: {args}")
+
+        with mock.patch.object(ci_mod, "docker", side_effect=fake_docker_logs_timeout):
+            with self.assertRaises(ci_mod.TimedOut) as ctx:
+                ci_mod.wait_for_postgres(
+                    "pg-hung",
+                    timeout=10.0,
+                    probe_timeout=10.0,
+                    interval=1.0,
+                    clock=lambda: now[0],
+                    sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                )
+        self.assertIn("Postgres readiness (after 1 attempts, 1 probe timeouts", str(ctx.exception))
+        self.assertIn("<docker logs failed: docker logs --tail 50>", str(ctx.exception))
+
+    def test_core_install_probes_bound_timeouts_and_machine_log_handles_timeout(self):
+        import ast
+        spec = importlib.util.spec_from_file_location("core_install_ast_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+
+        self.assertGreaterEqual(ci_mod.POSTGRES_READY_TIMEOUT, 120)
+        self.assertGreaterEqual(ci_mod.POSTGRES_PROBE_TIMEOUT, 15)
+        self.assertGreaterEqual(ci_mod.POSTGRES_CREATEDB_TIMEOUT, 60)
+
+        machine = object.__new__(ci_mod.Machine)
+        machine.name = "persona-core-install-test"
+        with mock.patch.object(machine, "sh", side_effect=ci_mod.TimedOut("a step in persona-core-install-test")):
+            self.assertIn("hub.log timed out", machine.log())
+        with mock.patch.object(machine, "sh", side_effect=ci_mod.OverallTimedOut("the whole check (840s)")):
+            with self.assertRaises(ci_mod.OverallTimedOut):
+                machine.log()
+
+        tree = ast.parse((ROOT / "scripts/ci/core-install.py").read_text(encoding="utf-8"))
+        wait_calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "wait_for"
+        ]
+        self.assertGreaterEqual(len(wait_calls), 4)
+        for call in wait_calls:
+            pass_rem = next((kw.value for kw in call.keywords if kw.arg == "pass_remaining"), None)
+            self.assertIsInstance(pass_rem, ast.Constant, f"wait_for at line {call.lineno} must set pass_remaining=True")
+            self.assertTrue(pass_rem.value, f"wait_for at line {call.lineno} must set pass_remaining=True")
+
+    def test_core_install_overall_deadline_cancels_worker_thread_retries_and_caps_probe_budget(self):
+        import concurrent.futures
+        import threading
+        spec = importlib.util.spec_from_file_location("core_install_overall_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+
+        # Case 1: shared overall deadline caps probe budgets below the local wait_for deadline and skips diagnostics.
+        now = [0.0]
+        seen_timeouts = []
+        diag_called = []
+
+        def fake_docker(*args, timeout=120):
+            if args[:1] == ("exec",):
+                seen_timeouts.append(timeout)
+                now[0] += timeout
+                raise ci_mod.TimedOut("docker exec pg psql")
+            diag_called.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        ci_mod._set_overall_deadline(25.0, clock=lambda: now[0])
+        try:
+            with mock.patch.object(ci_mod, "docker", side_effect=fake_docker):
+                with self.assertRaises(ci_mod.OverallTimedOut):
+                    ci_mod.wait_for_postgres(
+                        "pg-overall",
+                        timeout=150.0,
+                        probe_timeout=20.0,
+                        interval=1.0,
+                        clock=lambda: now[0],
+                        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+                    )
+        finally:
+            ci_mod._clear_overall_deadline()
+        self.assertEqual(seen_timeouts, [20.0, 4.0])
+        self.assertEqual(now[0], 25.0)
+        self.assertEqual(diag_called, [])
+
+        # Case 2: SIGALRM trigger on the main thread stops a worker-thread retry loop immediately without diagnostics.
+        entered = threading.Event()
+        release = threading.Event()
+        attempts = []
+        worker_diag = []
+
+        def worker_probe(remaining):
+            attempts.append(remaining)
+            entered.set()
+            self.assertTrue(release.wait(timeout=5.0))
+            raise ci_mod.TimedOut("docker exec worker psql")
+
+        ci_mod._set_overall_deadline(840.0)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(
+                    ci_mod.wait_for,
+                    "worker readiness",
+                    180.0,
+                    worker_probe,
+                    interval=1.0,
+                    on_timeout=lambda: worker_diag.append("called") or "diag",
+                    pass_remaining=True,
+                )
+                self.assertTrue(entered.wait(timeout=5.0))
+                ci_mod._trigger_overall_timeout()
+                release.set()
+                with self.assertRaises(ci_mod.OverallTimedOut):
+                    fut.result(timeout=5.0)
+        finally:
+            ci_mod._clear_overall_deadline()
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(worker_diag, [])
+
 
 if __name__ == "__main__":
     unittest.main()

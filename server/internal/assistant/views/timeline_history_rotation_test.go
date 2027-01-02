@@ -42,9 +42,6 @@ func (h *rotationHost) Store() platform.Store {
 	return h.Host.Store()
 }
 
-func (h *rotationHost) PendingInteractionsForSession(string, string) []proto.Interaction { return nil }
-func (h *rotationHost) OpenTaskPlansForSession(context.Context, string) []time.Time      { return nil }
-
 // The rotation fixtures use machine "m" sessions that the fake hub does not list, so eligibility sees an
 // assistant conversation through the same session fact the moved rule reads.
 func (h *rotationHost) DecoratedSession(string, string) (proto.Session, bool) {
@@ -62,6 +59,7 @@ func (h *rotationHost) newComponent() *Component {
 			h.hist.onPage = func(turns int) { h.readTurns = append(h.readTurns, turns) }
 			return h.hist
 		}),
+		WithLogicalHistory(func() LogicalHistory { return h }),
 	)
 }
 

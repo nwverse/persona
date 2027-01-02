@@ -205,3 +205,93 @@ func TestNormalizeConfigRaw(t *testing.T) {
 		})
 	}
 }
+
+func TestValidProxy(t *testing.T) {
+	for _, ok := range []string{
+		"",
+		"   ",
+		"http://192.0.2.5:3128",
+		"HTTP://user:pass@proxy.example.com:3128",
+		"http://[2001:db8::5]:3128/",
+		"socks5://192.0.2.5:1080",
+		"socks5h://proxy.example.com:1080",
+		"SOCKS5H://u:p@[2001:db8::5]:1080",
+	} {
+		if err := ValidProxy(ok); err != nil {
+			t.Errorf("ValidProxy(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		"https://192.0.2.5:3128",
+		"http://192.0.2.5",
+		"http://proxy.example.com",
+		"http://",
+		"http://:3128",
+		"http://192.0.2.5:0",
+		"http://192.0.2.5:65536",
+		"http://192.0.2.5:3128/path",
+		"http://192.0.2.5:3128?q=1",
+		"http://192.0.2.5:3128#frag",
+		"http:192.0.2.5:3128",
+		"socks5://",
+		"socks5://192.0.2.5",
+		"socks5://192.0.2.5:1080/path",
+		"socks5h://192.0.2.5:1080?x=1",
+		"socks5h://192.0.2.5:1080#frag",
+		"192.0.2.5:3128",
+	} {
+		if err := ValidProxy(bad); err == nil {
+			t.Errorf("ValidProxy(%q) = nil, want error", bad)
+		}
+	}
+}
+
+func TestHandleCreateServiceMachineProxyValidation(t *testing.T) {
+	t.Run("accepts_http_proxy", func(t *testing.T) {
+		var pairedProxy string
+		md := machineListBackedDeps("devbox", KindService)
+		md.KnownEntry = func(string) *MachineEntry { return nil }
+		md.PairConnector = func(_ context.Context, _, _, _, proxyURL string) (string, string, error) {
+			pairedProxy = proxyURL
+			return "192.0.2.30:18663", "1.0.0", nil
+		}
+		md.AddMachine = func(_ context.Context, mc *MachineConfigView, _ string) error {
+			if mc.Proxy != "http://192.0.2.5:3128" {
+				t.Errorf("AddMachine proxy = %q, want http://192.0.2.5:3128", mc.Proxy)
+			}
+			return nil
+		}
+		md.WriteAddErr = func(http.ResponseWriter, error) { t.Fatal("WriteAddErr must not be called") }
+		a := newCreateMachineAdmin(md)
+
+		w := serveCreate(t, a, `{"kind":"service","id":"devbox","pair_link":"persona://connector?fp=f&code=c","proxy":"http://192.0.2.5:3128"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body %s", w.Code, w.Body.String())
+		}
+		if pairedProxy != "http://192.0.2.5:3128" {
+			t.Fatalf("pairedProxy = %q, want http://192.0.2.5:3128", pairedProxy)
+		}
+	})
+
+	t.Run("rejects_missing_port_http_proxy", func(t *testing.T) {
+		md := machineListBackedDeps("devbox", KindService)
+		md.KnownEntry = func(string) *MachineEntry { return nil }
+		md.PairConnector = func(context.Context, string, string, string, string) (string, string, error) {
+			t.Fatal("PairConnector must not be called for invalid proxy")
+			return "", "", nil
+		}
+		a := newCreateMachineAdmin(md)
+
+		w := serveCreate(t, a, `{"kind":"service","id":"devbox","pair_link":"persona://connector?fp=f&code=c","proxy":"http://192.0.2.5"}`)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body %s", w.Code, w.Body.String())
+		}
+		var body map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["code"] != "invalid_proxy" {
+			t.Fatalf("code = %v, want invalid_proxy; body %s", body["code"], w.Body.String())
+		}
+	})
+}
