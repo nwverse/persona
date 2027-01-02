@@ -674,7 +674,7 @@ func TestMessageSendWithdrawOwnCardHTTP410AndFeishuNoCheckmark(t *testing.T) {
 	})
 }
 
-func TestMessageSendWithdrawOwnerEngagedAlreadySentDeniedAndWhitelist(t *testing.T) {
+func TestMessageSendWithdrawOwnerEngagedAlreadySentDeniedAndSettingsOrigin(t *testing.T) {
 	st := newWithdrawMemStore(t)
 	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
@@ -734,16 +734,23 @@ func TestMessageSendWithdrawOwnerEngagedAlreadySentDeniedAndWhitelist(t *testing
 		t.Fatalf("already_denied body = %+v", denBody)
 	}
 
-	// 4. Non-whitelisted persona_settings approval card is strictly rejected even from same origin.
+	// 4. Only the conversation that prepared the settings change can withdraw it.
 	setDone := make(chan proto.ToolResult, 1)
 	go func() {
 		setDone <- callSettingsTool(t.Context(), env.svc, "conv1", json.RawMessage(menuSet))
 	}()
 	setCard := <-env.cards
-	if setWD := callWithdraw(t.Context(), env.svc, "conv1", setCard.ID, "obsolete"); !setWD.IsError {
-		t.Fatalf("persona_settings withdrawal unexpectedly succeeded: %s", labResultText(setWD))
+	if cross := callWithdraw(t.Context(), env.svc, "conv2", setCard.ID, "obsolete"); !cross.IsError {
+		t.Fatalf("cross-origin settings withdrawal succeeded: %s", labResultText(cross))
 	}
-	_, _ = env.httpPost(t, "/api/v1/interactions/"+setCard.ID+"/resolve", "en", `{"allow":false}`)
+	setWD := callWithdraw(t.Context(), env.svc, "conv1", setCard.ID, "obsolete")
+	var result map[string]any
+	if setWD.IsError || json.Unmarshal([]byte(labResultText(setWD)), &result) != nil || result["withdrawn"] != true || result["interaction_id"] != setCard.ID {
+		t.Fatalf("same-origin settings withdrawal failed: %s", labResultText(setWD))
+	}
+	if code, _ := env.httpPost(t, "/api/v1/interactions/"+setCard.ID+"/resolve", "en", `{"allow":true}`); code == http.StatusOK {
+		t.Fatal("late approval accepted for withdrawn settings")
+	}
 	<-setDone
 }
 
