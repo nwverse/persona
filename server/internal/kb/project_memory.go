@@ -177,6 +177,7 @@ func (e *Engine) AppendProjectMemoryBatch(slug string, records []ProjectMemoryRe
 	if err := appendProjectMemoryFile(s.path(KindProject, slug, "memory.jsonl"), payload.Bytes()); err != nil {
 		return err
 	}
+	e.maybeAutoCompactProjectMemoryLocked(slug, e.now())
 	memoryChanged = true
 	return nil
 }
@@ -200,6 +201,9 @@ func (s *Store) projectMemoryIDsLocked(slug string) (map[string]bool, error) {
 		var record ProjectMemoryRecord
 		if len(bytes.TrimSpace(line)) != 0 && json.Unmarshal(line, &record) == nil && record.ID != "" {
 			ids[record.ID] = true
+			if record.SupersedesID != "" {
+				ids[record.SupersedesID] = true
+			}
 		}
 		return true
 	})
@@ -272,7 +276,7 @@ func (s *Store) projectMemoryHasLocked(slug, id string) (bool, error) {
 		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &record) != nil {
 			return true
 		}
-		found = record.ID == id
+		found = record.ID == id || (record.SupersedesID != "" && record.SupersedesID == id)
 		return !found
 	})
 	closeErr := f.Close()
@@ -799,6 +803,7 @@ func (e *Engine) SettleAcceptedProjectMemory(slug string, in AcceptedProjectMemo
 	if err := appendProjectMemoryFile(s.path(KindProject, slug, "memory.jsonl"), payload.Bytes()); err != nil {
 		return err
 	}
+	e.maybeAutoCompactProjectMemoryLocked(slug, recorded)
 	memoryChanged = true
 	return nil
 }
@@ -864,8 +869,18 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 			return r, retireStatusAlready, nil
 		}
 	}
+	superseded := map[string]bool{}
+	for _, r := range all {
+		if r.SupersedesID != "" {
+			superseded[r.SupersedesID] = true
+		}
+	}
 	target, snapshot, err := findMemoryRetireTarget(all, id)
 	if err != nil {
+		if errors.Is(err, ErrMemoryRecordGone) && superseded[id] {
+			// A superseded record pruned by compaction is already hidden by its surviving successor.
+			return ProjectMemoryRecord{}, retireStatusHidden, nil
+		}
 		return ProjectMemoryRecord{}, "", err
 	}
 	if target.Type == ProjectMemoryLesson || target.Type == ProjectMemoryLessonRetired {
@@ -874,12 +889,6 @@ func (e *Engine) RetireProjectMemoryDetailed(slug, id, reason, by string, now ti
 	if target.Type == ProjectMemoryRetired {
 		// Retiring a tombstone's own id must not stack a second tombstone on the tombstone (S2).
 		return target, retireStatusTombstone, nil
-	}
-	superseded := map[string]bool{}
-	for _, r := range all {
-		if r.SupersedesID != "" {
-			superseded[r.SupersedesID] = true
-		}
 	}
 	if superseded[id] || superseded[target.ID] {
 		// The target is already hidden by a newer version (or its synthesized legacy decision is). Retiring an old
@@ -1056,6 +1065,9 @@ func (s *Store) readProjectMemoryLocked(slug string, strict bool) ([]ProjectMemo
 				}
 				out = append(out, rec)
 				ids[rec.ID] = true
+				if !strict && rec.SupersedesID != "" {
+					ids[rec.SupersedesID] = true
+				}
 			} else if strict {
 				return nil, nil, errors.New("invalid project memory record")
 			}

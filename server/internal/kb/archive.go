@@ -163,6 +163,8 @@ type Engine struct {
 
 	// Project refresh skips unchanged files. The journal remains authoritative after a restart.
 	summaryScans map[string]fileTime // guarded by Store.applyMu
+	// memoryCompactAfter tracks the per-project byte watermark for automatic memory.jsonl compaction.
+	memoryCompactAfter map[string]int64 // guarded by Store.mu
 
 	// itemAliasScanNext throttles the background scan for hollow duplicate aliases (items_alias_dedup.go).
 	itemAliasScanMu   sync.Mutex
@@ -312,6 +314,7 @@ func (e *Engine) Prune(now time.Time) (removed int) {
 	removed += deduped
 	removed += e.Store.PruneTrash(now, e.TrashDays)
 	removed += e.Store.PruneSelect(now, e.SelectDays)
+	removed += e.compactProjectMemories(now)
 	e.Store.syncIndexIfRelevant()
 	return removed
 }

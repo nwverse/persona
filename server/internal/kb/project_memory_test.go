@@ -559,3 +559,413 @@ func TestProjectMemoryForDispatchBoundedCapsTotalRecords(t *testing.T) {
 		t.Fatalf("bounded scan must stop after 50 non-dispatch/malformed lines: ok=%v got=%+v", ok, got)
 	}
 }
+
+func TestCompactProjectMemoryDeduplicatesIdenticalEntriesAndKeepsDistinctDecisions(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+
+	seed := []ProjectMemoryRecord{
+		{ID: "pit-acc-1", TodoID: "t1", Type: ProjectMemoryPitfall, Conclusion: "Avoid holding mu across RPC", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T01:00:00Z"},
+		{ID: "pit-acc-2", TodoID: "t2", Type: ProjectMemoryPitfall, Conclusion: "  avoid holding   mu across rpc ", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T05:00:00Z"},
+		{ID: "pit-agent-newer", TodoID: "t3", Type: ProjectMemoryPitfall, Conclusion: "Avoid holding mu across RPC", Verification: ProjectMemoryAgentReported, RecordedAt: "2027-01-02T01:00:00Z"},
+		{ID: "dec-dup-1", TodoID: "t1", Type: ProjectMemoryDecision, Question: "Store", Decision: "Postgres", Reason: "ACID", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T01:00:00Z"},
+		{ID: "dec-dup-2", TodoID: "t1", Type: ProjectMemoryDecision, Question: "store", Decision: "postgres", Reason: "acid", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T06:00:00Z"},
+		{ID: "dec-other-todo", TodoID: "t2", Type: ProjectMemoryDecision, Question: "Store", Decision: "Postgres", Reason: "ACID", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T06:30:00Z"},
+		{ID: "dec-conflict", TodoID: "t3", Type: ProjectMemoryDecision, Question: "Store", Decision: "SQLite", Reason: "Local", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T07:00:00Z"},
+		{ID: "dec-diff-reason", TodoID: "t4", Type: ProjectMemoryDecision, Question: "Store", Decision: "Postgres", Reason: "Multi-writer", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T08:00:00Z"},
+		{ID: "t1/w/1/0", TodoID: "t1", Type: ProjectMemoryOutcome, Conclusion: "Shipped fix", Verification: ProjectMemoryAgentReported, RecordedAt: "2027-01-02T02:00:00Z"},
+		{ID: "t2/w/1/0", TodoID: "t2", Type: ProjectMemoryOutcome, Conclusion: "Shipped fix", Verification: ProjectMemoryAgentReported, RecordedAt: "2027-01-02T02:05:00Z"},
+		{ID: "accepted:t1:2027-01-01T01:00:00Z", TodoID: "t1", Type: ProjectMemoryOutcome, Conclusion: "Shipped fix", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T01:00:00Z"},
+		{ID: "accepted:t2:2027-01-01T06:00:00Z", TodoID: "t2", Type: ProjectMemoryOutcome, Conclusion: "Shipped fix", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T06:00:00Z"},
+		{ID: "lesson-1", TodoID: "t1", Type: ProjectMemoryLesson, Kind: LessonImprovement, Conclusion: "Run -race on store tests", Verification: ProjectMemoryAccepted, RecordedAt: "2027-01-01T02:00:00Z"},
+	}
+	if err := e.AppendProjectMemoryBatch("persona", seed); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, err := e.CompactProjectMemory("persona", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 3 {
+		t.Fatalf("CompactProjectMemory removed = %d, want 3 (2 duplicate pitfalls + 1 same-todo duplicate decision)", removed)
+	}
+
+	got := readProjectMemoryFile(t, e, "persona")
+	gotIDs := make([]string, len(got))
+	for i, r := range got {
+		gotIDs[i] = r.ID
+	}
+	wantIDs := []string{
+		"pit-acc-2",
+		"dec-dup-2",
+		"dec-other-todo",
+		"dec-conflict",
+		"dec-diff-reason",
+		"t1/w/1/0",
+		"t2/w/1/0",
+		"accepted:t1:2027-01-01T01:00:00Z",
+		"accepted:t2:2027-01-01T06:00:00Z",
+		"lesson-1",
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("compacted IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	// Live agent_reported base outcome IDs across distinct todos remain intact for replay suppression.
+	if !e.ProjectMemoryHas("persona", "t1/w/1/0") || !e.ProjectMemoryHas("persona", "t2/w/1/0") {
+		t.Fatal("compaction dropped live agent_reported base outcome IDs")
+	}
+
+	// Second compaction is an idempotent no-op.
+	if second, err := e.CompactProjectMemory("persona", now); err != nil || second != 0 {
+		t.Fatalf("second CompactProjectMemory = (%d, %v), want (0, nil)", second, err)
+	}
+
+	// Auto-compaction triggers on append once a project's memory.jsonl crosses the byte threshold.
+	oldBytes, oldGrowth := projectMemoryAutoCompactBytes, projectMemoryAutoCompactGrowth
+	t.Cleanup(func() {
+		projectMemoryAutoCompactBytes = oldBytes
+		projectMemoryAutoCompactGrowth = oldGrowth
+	})
+	projectMemoryAutoCompactBytes = 1024
+	projectMemoryAutoCompactGrowth = 512
+	putMemoryProject(t, e, "auto-compact")
+	for i := 0; i < 8; i++ {
+		if err := e.AppendProjectMemory("auto-compact", ProjectMemoryRecord{
+			ID:           fmt.Sprintf("pit-auto-%d", i),
+			TodoID:       fmt.Sprintf("ta-%d", i),
+			Type:         ProjectMemoryPitfall,
+			Conclusion:   "Avoid holding mu across RPC",
+			Verification: ProjectMemoryAccepted,
+			RecordedAt:   fmt.Sprintf("2027-01-02T0%d:00:00Z", i+1),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	afterAuto := readProjectMemoryFile(t, e, "auto-compact")
+	if len(afterAuto) >= 8 || len(afterAuto) == 0 || afterAuto[len(afterAuto)-1].ID != "pit-auto-7" {
+		t.Fatalf("auto-compaction did not bound repeated appends: len=%d records=%+v", len(afterAuto), afterAuto)
+	}
+	for _, r := range afterAuto {
+		if r.ID == "pit-auto-0" || r.ID == "pit-auto-1" || r.ID == "pit-auto-2" || r.ID == "pit-auto-3" {
+			t.Fatalf("auto-compaction failed to drop older duplicate %s: %+v", r.ID, afterAuto)
+		}
+	}
+}
+
+func TestCompactProjectMemoryPrunesSupersededAndExpiredAgentReported(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	now := time.Date(2027, 1, 20, 12, 0, 0, 0, time.UTC)
+
+	// Seed:
+	// 1. Old accepted decision (45d old): must survive TTL.
+	// 2. Expired unaccepted agent_reported records (20d old): must be pruned.
+	// 3. Worker agent_reported batch for todo-settled, then promoted via SettleAcceptedProjectMemory: worker rows pruned.
+	// 4. Recent active unaccepted agent_reported pitfall (1d old): must survive.
+	// 5. Recent retired worker pitfall for todo-unsettled + tombstone: must survive until settled so S1 veto holds.
+	seed := []ProjectMemoryRecord{
+		{ID: "dec-old-accepted", TodoID: "t0", Type: ProjectMemoryDecision, Question: "Codec", Decision: "JSONL", Reason: "Append-friendly", Verification: ProjectMemoryAccepted, RecordedAt: now.Add(-45 * 24 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "expired-agent-pit", TodoID: "t-exp", Type: ProjectMemoryPitfall, Conclusion: "Stale transient note", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-20 * 24 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "expired-agent-out", TodoID: "t-exp", Type: ProjectMemoryOutcome, Conclusion: "Abandoned draft", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-20 * 24 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "t-settled/w1/1/0/decision/1", TodoID: "t-settled", Agent: "w1", Type: ProjectMemoryDecision, Question: "Lock", Decision: "metaMu before mu", Reason: "Prevent deadlock", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "t-settled/w1/1/0/pitfall/1", TodoID: "t-settled", Agent: "w1", Type: ProjectMemoryPitfall, Conclusion: "Check symlink before rewrite", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "t-settled/w1/1/0", TodoID: "t-settled", Agent: "w1", Type: ProjectMemoryOutcome, Conclusion: "Implemented compaction", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "active-agent-pit", TodoID: "t-active", Type: ProjectMemoryPitfall, Conclusion: "Active in-flight caveat", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-24 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "t-unsettled/w2/1/0/pitfall/1", TodoID: "t-unsettled", Agent: "w2", Type: ProjectMemoryPitfall, Conclusion: "DO-NOT-RESURRECT", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-3 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "t-unsettled/w2/1/0", TodoID: "t-unsettled", Agent: "w2", Type: ProjectMemoryOutcome, Conclusion: "Drafting", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-3 * time.Hour).Format(time.RFC3339Nano)},
+	}
+	if err := e.AppendProjectMemoryBatch("persona", seed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("persona", "t-unsettled/w2/1/0/pitfall/1", "wrong", ProjectMemoryOwner, now.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	settleIn := NewAcceptedProjectMemoryInput("t-settled", "w1", now.Add(-time.Hour), "Implemented compaction", nil, nil)
+	settleIn.recordedAt = now.Add(-time.Hour)
+	if err := e.SettleAcceptedProjectMemory("persona", settleIn); err != nil {
+		t.Fatal(err)
+	}
+
+	// Periodic Prune compacts project memory automatically.
+	if pruned := e.Prune(now); pruned < 5 {
+		t.Fatalf("Prune removed = %d, want at least 5 (3 superseded + 2 expired agent_reported)", pruned)
+	}
+
+	after := readProjectMemoryFile(t, e, "persona")
+	present := map[string]bool{}
+	for _, r := range after {
+		present[r.ID] = true
+	}
+	for _, gone := range []string{
+		"expired-agent-pit",
+		"expired-agent-out",
+		"t-settled/w1/1/0/decision/1",
+		"t-settled/w1/1/0/pitfall/1",
+		"t-settled/w1/1/0",
+	} {
+		if present[gone] {
+			t.Fatalf("expected %s to be pruned from memory.jsonl, still present in %+v", gone, after)
+		}
+	}
+	for _, kept := range []string{
+		"dec-old-accepted",
+		"active-agent-pit",
+		"t-unsettled/w2/1/0/pitfall/1",
+		settleIn.settlementID(),
+	} {
+		if !present[kept] {
+			t.Fatalf("expected %s to survive compaction, missing from %+v", kept, after)
+		}
+	}
+
+	// Replay idempotency: compacted-away superseded worker ID is still recognized via its accepted successor's SupersedesID.
+	if !e.ProjectMemoryHas("persona", "t-settled/w1/1/0") {
+		t.Fatal("ProjectMemoryHas lost compacted superseded worker ID")
+	}
+	beforeReplay, err := os.ReadFile(e.Store.Path(KindProject, "persona", "memory.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.AppendProjectMemory("persona", ProjectMemoryRecord{
+		ID: "t-settled/w1/1/0", TodoID: "t-settled", Type: ProjectMemoryOutcome, Conclusion: "Replayed", Verification: ProjectMemoryAgentReported,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterReplay, err := os.ReadFile(e.Store.Path(KindProject, "persona", "memory.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterReplay) != string(beforeReplay) {
+		t.Fatal("replaying compacted superseded worker ID appended duplicate record")
+	}
+
+	// S1 veto on reopened todo: round 1 already settled t-unsettled earlier, then round 2 retired a new worker
+	// pitfall before round 2 settles. Compaction must NOT treat round 1's older acceptance as settling round 2.
+	round1 := NewAcceptedProjectMemoryInput("t-reopen", "w2", now.Add(-5*time.Hour), "Round 1 done", nil, nil)
+	round1.recordedAt = now.Add(-5 * time.Hour)
+	if err := e.SettleAcceptedProjectMemory("persona", round1); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.AppendProjectMemoryBatch("persona", []ProjectMemoryRecord{
+		{ID: "t-reopen/w2/2/0/pitfall/1", TodoID: "t-reopen", Agent: "w2", Type: ProjectMemoryPitfall, Conclusion: "REOPEN-DO-NOT-RESURRECT", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+		{ID: "t-reopen/w2/2/0", TodoID: "t-reopen", Agent: "w2", Type: ProjectMemoryOutcome, Conclusion: "Round 2 draft", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("persona", "t-reopen/w2/2/0/pitfall/1", "wrong in round 2", ProjectMemoryOwner, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CompactProjectMemory("persona", now); err != nil {
+		t.Fatal(err)
+	}
+	round2 := NewAcceptedProjectMemoryInput("t-reopen", "w2", now, "Round 2 finished", nil, []string{"REOPEN-DO-NOT-RESURRECT"})
+	round2.recordedAt = now
+	if err := e.SettleAcceptedProjectMemory("persona", round2); err != nil {
+		t.Fatal(err)
+	}
+
+	// S1 veto for retired legacy inline decision (:legacy-decision): even when the legacy outcome row is past
+	// the agent_reported TTL, compaction must retain it until its settlement round closes so acceptance does not
+	// resurrect the retired inline decision.
+	if err := e.AppendProjectMemory("persona", ProjectMemoryRecord{
+		ID: "t-legacy/w3/1/0", TodoID: "t-legacy", Agent: "w3",
+		Conclusion: "Legacy outcome", Decision: "LEGACY-DO-NOT-RESURRECT", Reason: "old",
+		Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RetireProjectMemory("persona", "t-legacy/w3/1/0"+legacyDecisionIDSuffix, "retired legacy choice", ProjectMemoryOwner, now.Add(-20*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.CompactProjectMemory("persona", now); err != nil {
+		t.Fatal(err)
+	}
+	legacyIn := NewAcceptedProjectMemoryInput("t-legacy", "w3", now, "Legacy settled", nil, nil)
+	legacyIn.AddDecision("", "LEGACY-DO-NOT-RESURRECT", "old")
+	legacyIn.recordedAt = now
+	if err := e.SettleAcceptedProjectMemory("persona", legacyIn); err != nil {
+		t.Fatal(err)
+	}
+
+	// S1 veto: settling t-unsettled after compaction still does not resurrect the retired pitfall.
+	unsettledIn := NewAcceptedProjectMemoryInput("t-unsettled", "w2", now, "Finished", nil, []string{"DO-NOT-RESURRECT"})
+	unsettledIn.recordedAt = now
+	if err := e.SettleAcceptedProjectMemory("persona", unsettledIn); err != nil {
+		t.Fatal(err)
+	}
+	disp, ok := e.ProjectMemoryForDispatch("persona", 10, 10, 10)
+	if !ok {
+		t.Fatal("ProjectMemoryForDispatch returned ok=false")
+	}
+	for _, p := range disp.Pitfalls {
+		if p.Conclusion == "DO-NOT-RESURRECT" || p.Conclusion == "REOPEN-DO-NOT-RESURRECT" {
+			t.Fatalf("retired pitfall resurrected after compaction: %+v", p)
+		}
+	}
+	for _, d := range disp.Decisions {
+		if d.Decision == "LEGACY-DO-NOT-RESURRECT" {
+			t.Fatalf("retired legacy inline decision resurrected after compaction: %+v", d)
+		}
+	}
+
+	// Unparseable non-blank lines (e.g. future schema shapes after a rollback) survive compaction byte-for-byte
+	// next to superseded records, while only the superseded record and blank lines are removed.
+	putMemoryProject(t, e, "future-schema")
+	futureLine := `{"id":"future-1","type":"decision","links":[{"url":"https://example.com"}],"turn":"3"}`
+	if err := e.AppendProjectMemoryBatch("future-schema", []ProjectMemoryRecord{
+		{ID: "fs/w1/1/0", TodoID: "t-fs", Type: ProjectMemoryOutcome, Conclusion: "draft", Verification: ProjectMemoryAgentReported, RecordedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)},
+		{ID: "accepted:t-fs:" + now.Format(time.RFC3339Nano), TodoID: "t-fs", Type: ProjectMemoryOutcome, Conclusion: "accepted", Verification: ProjectMemoryAccepted, SupersedesID: "fs/w1/1/0", RecordedAt: now.Format(time.RFC3339Nano)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fsPath := e.Store.Path(KindProject, "future-schema", "memory.jsonl")
+	existingFS, err := os.ReadFile(fsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fsPath, append(existingFS, []byte("\n"+futureLine+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removedFS, err := e.CompactProjectMemory("future-schema", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removedFS != 2 {
+		t.Fatalf("future-schema CompactProjectMemory removed = %d, want 2 (1 superseded + 1 blank line)", removedFS)
+	}
+	afterFS, err := os.ReadFile(fsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsLines := strings.Split(strings.TrimSuffix(string(afterFS), "\n"), "\n")
+	if len(fsLines) != 2 || fsLines[1] != futureLine {
+		t.Fatalf("unparseable line not preserved byte-for-byte: got lines %q", fsLines)
+	}
+}
+
+func TestCompactProjectMemoryConcurrentAtomicRace(t *testing.T) {
+	e := projectMemoryEngine(t, t.TempDir())
+	putMemoryProject(t, e, "persona")
+	now := time.Date(2027, 1, 20, 12, 0, 0, 0, time.UTC)
+
+	const distinctDecisions = 8
+	for i := 0; i < distinctDecisions; i++ {
+		if err := e.AppendProjectMemory("persona", ProjectMemoryRecord{
+			ID:           fmt.Sprintf("live-dec-%d", i),
+			TodoID:       fmt.Sprintf("todo-live-%d", i),
+			Type:         ProjectMemoryDecision,
+			Question:     fmt.Sprintf("Q-%d", i),
+			Decision:     fmt.Sprintf("Choice-%d", i),
+			Reason:       "Invariant",
+			Verification: ProjectMemoryAccepted,
+			RecordedAt:   now.Add(-time.Duration(distinctDecisions-i) * time.Minute).Format(time.RFC3339Nano),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, 64)
+	var wg sync.WaitGroup
+
+	// Concurrent writers appending duplicate pitfalls and accepted settlements.
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 15; i++ {
+				todoID := fmt.Sprintf("w%d-t%d", worker, i)
+				base := fmt.Sprintf("%s/a/1/0", todoID)
+				ts := now.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano)
+				batch := []ProjectMemoryRecord{
+					{ID: base + "/pitfall/1", TodoID: todoID, Type: ProjectMemoryPitfall, Conclusion: "Repeated shared pitfall", Verification: ProjectMemoryAgentReported, RecordedAt: ts},
+					{ID: base, TodoID: todoID, Type: ProjectMemoryOutcome, Conclusion: fmt.Sprintf("Done %s", todoID), Verification: ProjectMemoryAgentReported, RecordedAt: ts},
+				}
+				if err := e.AppendProjectMemoryBatch("persona", batch); err != nil {
+					errs <- err
+					return
+				}
+				if i%3 == 0 {
+					in := NewAcceptedProjectMemoryInput(todoID, "a", now.Add(time.Duration(i)*time.Second), fmt.Sprintf("Accepted %s", todoID), nil, nil)
+					in.recordedAt = now.Add(time.Duration(i) * time.Second)
+					if err := e.SettleAcceptedProjectMemory("persona", in); err != nil {
+						errs <- err
+						return
+					}
+				}
+			}
+		}(g)
+	}
+
+	// Concurrent compactors.
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 12; i++ {
+				if _, err := e.CompactProjectMemory("persona", now.Add(time.Minute)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+
+	// Concurrent readers.
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 15; i++ {
+				_, _ = e.ProjectMemoryForDispatch("persona", 10, 10, 5)
+				_ = e.ProjectMemoryEffective("persona")
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent compaction error: %v", err)
+	}
+
+	if _, err := e.CompactProjectMemory("persona", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every line in memory.jsonl must be valid JSONL and all distinct accepted decisions must survive.
+	records := readProjectMemoryFile(t, e, "persona")
+	foundDecisions := map[string]bool{}
+	pitfalls := 0
+	for _, r := range records {
+		if r.Type == ProjectMemoryDecision && strings.HasPrefix(r.ID, "live-dec-") {
+			foundDecisions[r.ID] = true
+		}
+		if r.Type == ProjectMemoryPitfall && r.Conclusion == "Repeated shared pitfall" {
+			pitfalls++
+		}
+	}
+	if len(foundDecisions) != distinctDecisions {
+		t.Fatalf("survived distinct decisions = %d, want %d", len(foundDecisions), distinctDecisions)
+	}
+	if pitfalls != 1 {
+		t.Fatalf("repeated shared pitfalls after final compaction = %d, want 1", pitfalls)
+	}
+
+	// No stray temp files left behind in the project directory.
+	entries, err := os.ReadDir(e.Store.Path(KindProject, "persona"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp") {
+			t.Fatalf("leftover temp file after atomic compaction: %s", entry.Name())
+		}
+	}
+}
