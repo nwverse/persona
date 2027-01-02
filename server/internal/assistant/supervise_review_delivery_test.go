@@ -435,7 +435,7 @@ func TestDefaultMergedDeliveryGate(t *testing.T) {
 	}
 }
 
-func newDeliveryGateTask(t *testing.T, task map[string]any, forge *fakeForge, links ...repository.LinkInput) (*Service, *memRepoStore, Todo) {
+func newDeliveryGateTask(t *testing.T, task map[string]any, forge *fakeForge, links ...repository.LinkInput) (*Service, *memRepoStore, todobook.Todo) {
 	t.Helper()
 	st := newMemRepoStore()
 	s, f := newQuietServiceOn(t, st)
@@ -469,7 +469,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 			"done_when": []string{"PR merged and issue #42 closed"},
 		}, forge, repository.LinkInput{URL: "https://github.com/o/r/issues/42"}, repository.LinkInput{URL: "https://github.com/o/r/pull/9"})
 		setDeliveryGate(t, s, deliveryGateOff)
-		checks := []ReviewCheck{{Criterion: "PR merged and issue #42 closed", Met: true, Evidence: "PR #9 merged"}}
+		checks := []todobook.ReviewCheck{{Criterion: "PR merged and issue #42 closed", Met: true, Evidence: "PR #9 merged"}}
 		_, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
 		failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "https://github.com/o/r/issues/42") || !strings.Contains(err.Error(), "still open") || !strings.Contains(err.Error(), "external_event"), "open linked issue did not block acceptance: %v", err)
 		if got := todoNow(s, todo.ID); got.DoneAt != nil {
@@ -490,7 +490,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		s, _, todo := newDeliveryGateTask(t, map[string]any{
 			"title": "Ship fix", "prompt": "Ship fix", "done_when": []string{"Fix merged"},
 		}, &fakeForge{merged: false}, repository.LinkInput{URL: "https://github.com/o/r/pull/15"})
-		checks := []ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "opened PR #15"}}
+		checks := []todobook.ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "opened PR #15"}}
 		if _, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
 			t.Fatalf("unmerged repository PR link did not block: %v", err)
 		}
@@ -508,14 +508,14 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		st.sets[roTodo.ID].Repositories[0].Links[0].Role = repository.LinkRoleReference
 		st.mu.Unlock()
 		reportCleanFindings(t, s, roTodo)
-		if _, err := acceptReview(s, roTodo.ID, map[string]any{"checks": []ReviewCheck{}, "user_check": true}); err != nil {
+		if _, err := acceptReview(s, roTodo.ID, map[string]any{"checks": []todobook.ReviewCheck{}, "user_check": true}); err != nil {
 			t.Fatalf("read-only task was blocked under default merged: %v", err)
 		}
 		s2, _, prOnlyTodo := newDeliveryGateTask(t, map[string]any{
 			"title": "Open draft PR", "prompt": "Prepare a draft PR", "done_when": []string{"仅提交草稿 PR 并附测试日志"},
 		}, &fakeForge{merged: false})
 		s2.setTaskStage(context.Background(), prOnlyTodo.ID, "review", "https://github.com/o/r/pull/21")
-		checks := []ReviewCheck{{Criterion: "仅提交草稿 PR 并附测试日志", Met: true, Evidence: "draft PR #21"}}
+		checks := []todobook.ReviewCheck{{Criterion: "仅提交草稿 PR 并附测试日志", Met: true, Evidence: "draft PR #21"}}
 		for _, gate := range []string{deliveryGateLive, deliveryGateMerged} {
 			setDeliveryGate(t, s2, gate)
 			if _, err := acceptReview(s2, prOnlyTodo.ID, map[string]any{"checks": checks}); err == nil || !strings.Contains(err.Error(), "not merged") {
@@ -533,7 +533,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		s, _, todo := newDeliveryGateTask(t, map[string]any{
 			"title": "Fix bug #42", "prompt": "Fix issue #42", "done_when": []string{"Issue #42 closed"},
 		}, &fakeForge{merged: true, sha: mergeSHA, issueStateErr: fmt.Errorf("%w: no gh auth", errGitHubUnconfigured)}, repository.LinkInput{URL: "https://github.com/o/r/issues/42"})
-		checks := []ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "verified"}}
+		checks := []todobook.ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "verified"}}
 		for _, gate := range []string{deliveryGateLive, deliveryGateMerged} {
 			setDeliveryGate(t, s, gate)
 			_, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
@@ -549,7 +549,7 @@ func TestDeliveryGateChecksLinkedRepositoryIssuesAndPRs(t *testing.T) {
 		st.mu.Lock()
 		st.todoReposErr = errors.New("db connection reset")
 		st.mu.Unlock()
-		checks := []ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "merged"}}
+		checks := []todobook.ReviewCheck{{Criterion: "Fix merged", Met: true, Evidence: "merged"}}
 		res, err := acceptReview(s, todo.ID, map[string]any{"checks": checks})
 		failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "db connection reset") ||
 			(!strings.Contains(err.Error(), "暂时无法验证") && !strings.Contains(err.Error(), "temporarily cannot be verified")), "repository store failure did not fail closed: res=%q err=%v", res, err)
@@ -574,7 +574,7 @@ func TestReferenceIssueDoesNotBlockAcceptance(t *testing.T) {
 		"title": "Fix bug #42", "prompt": "Fix issue #42", "done_when": []string{"Issue #42 closed"},
 	}, &fakeForge{issueStates: map[string]string{"o/r#42": "open"}}, repository.LinkInput{URL: issueURL, Role: repository.LinkRoleReference})
 	requireSupervisionEqual(t, linkRoles(t, s, todo.ID)[issueURL], repository.LinkRoleReference, "issue stored as %q, want reference")
-	checks := []ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "reference only"}}
+	checks := []todobook.ReviewCheck{{Criterion: "Issue #42 closed", Met: true, Evidence: "reference only"}}
 	if _, err := acceptReview(s, todo.ID, map[string]any{"checks": checks}); err != nil {
 		t.Fatalf("open reference issue blocked acceptance: %v", err)
 	}

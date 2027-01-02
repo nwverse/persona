@@ -5,12 +5,14 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestClosedTurnLogKeepsRecentEntriesWithinBound(t *testing.T) {
 	var tasks tasksState
 	done := time.Now()
-	todo := Todo{ID: "todo_recent", DoneAt: &done}
+	todo := todobook.Todo{ID: "todo_recent", DoneAt: &done}
 	first := func(session string) bool {
 		return tasks.firstClosedTurnLog(&todo, "box", session, ignoredClosedStart)
 	}
@@ -38,7 +40,7 @@ func TestClosedTurnLoggedCapBoundsMemory(t *testing.T) {
 	s := withKnowledge(&Service{})
 	now := time.Now().UTC()
 	for i := 0; i < closedTurnLoggedCap+10; i++ {
-		td := Todo{ID: fmt.Sprintf("todo_%04d", i), DoneAt: &now}
+		td := todobook.Todo{ID: fmt.Sprintf("todo_%04d", i), DoneAt: &now}
 		if !s.shouldLogClosedTurn(td, "box", "s1", true) {
 			t.Fatalf("first call for %s unexpectedly suppressed", td.ID)
 		}

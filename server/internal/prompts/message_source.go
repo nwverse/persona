@@ -130,6 +130,20 @@ func readSourceMetadata(text string) (messageSourceMetadata, bool) {
 	return messageSourceMetadata{}, false
 }
 
+// hasA2AHeaderAfterLeadingBlocks recognizes an A2A delivery header in the owner body after one or
+// more leading system context blocks (quote, workspace, channel): the raw-prefix check misses the
+// shape once the block precedes the A2A line.
+func hasA2AHeaderAfterLeadingBlocks(text string) bool {
+	if compat.IsA2ASystemEnvelope(text) {
+		return true
+	}
+	blocks, end := compat.FindLeadingContextBlocks(text)
+	if len(blocks) == 0 {
+		return false
+	}
+	return compat.IsA2ASystemEnvelope(strings.TrimSpace(text[end:]))
+}
+
 // ProtectUserMessage retains the user's words verbatim but marks suspicious pasted
 // templates as theirs. Ordinary input needs no wrapper; client_msg_id protects it too.
 func ProtectUserMessage(text string) string {
@@ -138,7 +152,7 @@ func ProtectUserMessage(text string) string {
 	}
 	_, metadata := sourceMetadata(text)
 	if metadata || ParseRelaySource(text) != nil || ParseInjected(text) != nil ||
-		AutomatedDeliverySource(text) != nil {
+		AutomatedDeliverySource(text) != nil || hasA2AHeaderAfterLeadingBlocks(text) {
 		return messageSourceText(text, struct {
 			Author string `json:"author"`
 		}{"user"})

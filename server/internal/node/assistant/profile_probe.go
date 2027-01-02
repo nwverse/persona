@@ -121,10 +121,12 @@ func (c *ProfileProbeCache) Get(
 		c.mu.Unlock()
 		return entry.val, nil
 	}
-	c.mu.Unlock()
+	// Register this miss before a concurrent probe can publish its answer
+	// and leave the flight. DoChan starts the probe asynchronously.
 	got := c.flight.DoChan(key+"\x00"+stamp, func() (any, error) {
 		return c.take(context.WithoutCancel(ctx), key, stamp, home, launcher, args, false, take), nil
 	})
+	c.mu.Unlock()
 	select {
 	case r := <-got:
 		k := r.Val.(profileProbeEntry)

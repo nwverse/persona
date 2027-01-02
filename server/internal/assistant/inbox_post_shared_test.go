@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/post"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/db"
@@ -343,7 +344,7 @@ func TestInboxPostDetachedCommitPreservesConcurrentReadAndNotes(t *testing.T) {
 				t.Fatal("missing existing derived row")
 			}
 			live.Read = true
-			blue.inbox.ChainAdd(live, record.InboxChainEntry{Kind: ChainInstructed, Text: "concurrent owner note", Via: ViaUser})
+			blue.inbox.ChainAdd(live, record.InboxChainEntry{Kind: record.ChainInstructed, Text: "concurrent owner note", Via: record.ViaUser})
 			blue.inbox.Touched(live.ID)
 			blue.inbox.Release()
 			saved := make(chan map[string]bool, 1)

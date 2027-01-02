@@ -238,7 +238,7 @@ export interface Skill {
 }
 
 export interface StartHubUpdateOptions {
-  /** Don't wait for the assistant and agents to be idle. Never bypasses compatibility confirmation. */
+  /** Skip the bounded activity wait before restart. Never bypasses compatibility confirmation. */
   now?: boolean;
   target?: string;
   /** One-time confirmation token returned by GET /hub/update or 409 POST /hub/update. */
@@ -246,7 +246,7 @@ export interface StartHubUpdateOptions {
 }
 
 export const hubUpdate = (options?: { signal?: AbortSignal; dedupe?: boolean }) => api<HubUpdateStatus>("/hub/update", options);
-/** `now`: don't wait for the assistant and the agents to be idle. */
+/** `now`: skip the bounded activity wait. */
 export const startHubUpdate = (nowOrOptions: boolean | StartHubUpdateOptions = false) => {
   const opts = typeof nowOrOptions === "boolean" ? { now: nowOrOptions } : nowOrOptions;
   const body: Record<string, unknown> = {};

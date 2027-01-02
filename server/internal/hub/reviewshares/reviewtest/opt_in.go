@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,16 +13,78 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
+
+// CheckReviewStoreAdaptsRawDB verifies that a Hub wired with a raw *db.DB adapts
+// reviewStore() through reviewstore.Resolve rather than silently returning nil,
+// while preserving custom in-memory fakes directly and returning nil on nil store.
+func CheckReviewStoreAdaptsRawDB(t *testing.T, resolve func(any) any) {
+	t.Helper()
+	if got := resolve(nil); got != nil {
+		t.Fatalf("resolve(nil) = %v, want nil", got)
+	}
+	if got := resolve((*db.DB)(nil)); got != nil {
+		t.Fatalf("resolve((*db.DB)(nil)) = %v, want nil", got)
+	}
+	mem := NewMemory()
+	if got := resolve(mem); got != mem {
+		t.Fatalf("resolve(custom Memory) = %v, want direct %p", got, mem)
+	}
+	adapted := resolve(&db.DB{})
+	if adapted == nil {
+		t.Fatal("resolve(&db.DB{}) = nil, want adapted *reviewstore.Store")
+	}
+	type lister interface {
+		ListReviewSnapshots(context.Context, string, string) ([]reviewstore.ReviewSnapshot, error)
+	}
+	l, ok := adapted.(lister)
+	if !ok {
+		t.Fatalf("resolve(&db.DB{}) returned %T without ListReviewSnapshots", adapted)
+	}
+	if _, err := l.ListReviewSnapshots(context.Background(), "", ""); !errors.Is(err, db.ErrNilExecutor) {
+		t.Fatalf("adapted detached *db.DB ListReviewSnapshots err = %v, want db.ErrNilExecutor", err)
+	}
+}
+
+// CheckOwnerCredentialDenial verifies paired and extension callers are rejected before hitting the store.
+func CheckOwnerCredentialDenial(t *testing.T, handlers ...http.Handler) {
+	t.Helper()
+	for _, h := range handlers {
+		response := httptest.NewRecorder()
+		h.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil))
+		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "permission_denied") {
+			t.Fatalf("expected denial before store access, got %d %s", response.Code, response.Body)
+		}
+	}
+}
+
+// CheckRedactionInLogsAndRoutes verifies public review paths never expose raw tokens or asset IDs.
+func CheckRedactionInLogsAndRoutes(t *testing.T, tok string, loggedPath func(string) string, routeOf func(*http.Request) string) {
+	t.Helper()
+	for _, p := range []string{
+		"/r/" + tok,
+		"/api/public/reviews/" + tok,
+		"/api/public/reviews/" + tok + "/comments",
+		"/api/public/reviews/" + tok + "/assets/asset12345",
+	} {
+		if got := loggedPath(p); strings.Contains(got, tok) || strings.Contains(got, "asset12345") {
+			t.Fatalf("loggedPath(%q) leaked secret/id: %q", p, got)
+		}
+		if got := routeOf(httptest.NewRequest(http.MethodGet, p, nil)); strings.Contains(got, tok) {
+			t.Fatalf("routeOf(%q) leaked secret: %q", p, got)
+		}
+	}
+}
 
 // CheckDefaultByteBudget exercises CheckByteBudget with the standard multibyte review fixture.
 func CheckDefaultByteBudget(t *testing.T, fixture Fixture) {
 	// Every character takes three bytes, as in Chinese or Japanese text, so a clip by characters leaves too many bytes.
 	wide := func(characters int) string { return strings.Repeat("€", characters) }
-	CheckByteBudget(t, fixture, db.ReviewSnapshot{
+	CheckByteBudget(t, fixture, reviewstore.ReviewSnapshot{
 		Title:    wide(180),
 		Markdown: "# " + wide(160),
-	}, db.ReviewComment{
+	}, reviewstore.ReviewComment{
 		SectionKey:   "sec-1",
 		SectionLabel: wide(48),
 		AuthorName:   wide(3),

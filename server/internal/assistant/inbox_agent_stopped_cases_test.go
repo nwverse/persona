@@ -33,7 +33,7 @@ func oppStoppedHub(t *testing.T) (*inboxHub, *record.InboxItem) {
 func oppStops(it *record.InboxItem) []record.InboxChainEntry {
 	var out []record.InboxChainEntry
 	for _, e := range it.Chain {
-		if e.Kind == ChainAgentStopped {
+		if e.Kind == record.ChainAgentStopped {
 			out = append(out, e)
 		}
 	}
@@ -68,7 +68,7 @@ func TestOppInboxAgentStopWhenTheLinkFellOffTheChain(t *testing.T) {
 	started := time.Now().Add(-5 * time.Hour)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
-	for range chainMax + 5 {
+	for range record.ChainMax + 5 {
 		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainReceived, Count: 1, Text: "more"})
 	}
 	h.Service.inbox.Release()
@@ -173,8 +173,8 @@ func TestOppInboxAgentStopMarkerEvictedByTheChainCapDoesNotRepeat(t *testing.T) 
 	toldConv(t, h, "Agent 停了") // the first stop's own wake, before what this test counts
 	h.Service.inbox.Hold()
 	first := len(oppStops(it))
-	for range chainMax {
-		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainCheck, Text: "looked again"})
+	for range record.ChainMax {
+		h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainCheck, Text: "looked again"})
 	}
 	h.Service.inbox.Release()
 	if first != 1 {

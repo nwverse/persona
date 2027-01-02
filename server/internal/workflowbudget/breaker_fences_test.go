@@ -9,40 +9,40 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/breakerreg"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 	"pgregory.net/rapid"
 )
 
 type scriptedBreakerStore struct {
 	mu        sync.Mutex
-	reserveFn func(ctx context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error)
-	recordFn  func(ctx context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error)
+	reserveFn func(ctx context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error)
+	recordFn  func(ctx context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error)
 	listFn    func(ctx context.Context, state assistantwire.BudgetState, limit int) ([]assistantwire.WorkflowBudgetSnapshot, error)
 	resumeFn  func(ctx context.Context, wf assistantwire.WorkflowID, req assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error)
 }
 
-func (s *scriptedBreakerStore) ReserveWorkflowBudget(ctx context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
+func (s *scriptedBreakerStore) ReserveWorkflowBudget(ctx context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
 	s.mu.Lock()
 	fn := s.reserveFn
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, p)
 	}
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
 
-func (s *scriptedBreakerStore) RecordWorkflowUsage(ctx context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
+func (s *scriptedBreakerStore) RecordWorkflowUsage(ctx context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
 	s.mu.Lock()
 	fn := s.recordFn
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, p)
 	}
-	return db.WorkflowBudgetResult{Allowed: true}, nil
+	return budgetstore.WorkflowBudgetResult{Allowed: true}, nil
 }
 
-func (s *scriptedBreakerStore) ReconcileWorkflowSessionUsage(ctx context.Context, p db.WorkflowUsageParams) (db.WorkflowBudgetResult, error) {
+func (s *scriptedBreakerStore) ReconcileWorkflowSessionUsage(ctx context.Context, p budgetstore.WorkflowUsageParams) (budgetstore.WorkflowBudgetResult, error) {
 	return s.RecordWorkflowUsage(ctx, p)
 }
 
@@ -105,10 +105,10 @@ func TestBreakerModeAndRevisionFences(t *testing.T) {
 		inDB := make(chan struct{})
 		release := make(chan struct{})
 		st := &scriptedBreakerStore{
-			reserveFn: func(_ context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
+			reserveFn: func(_ context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
 				close(inDB)
 				<-release
-				return db.WorkflowBudgetResult{
+				return budgetstore.WorkflowBudgetResult{
 					Allowed:           false,
 					JustPaused:        true,
 					BreachedDimension: assistantwire.BudgetDimTokens,
@@ -153,8 +153,8 @@ func TestBreakerModeAndRevisionFences(t *testing.T) {
 					Revision:   4,
 				}, true, nil
 			},
-			reserveFn: func(_ context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
-				return db.WorkflowBudgetResult{
+			reserveFn: func(_ context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
+				return budgetstore.WorkflowBudgetResult{
 					Allowed:           false,
 					JustPaused:        true,
 					BreachedDimension: assistantwire.BudgetDimAttempts,
@@ -191,8 +191,8 @@ func TestBreakerModeAndRevisionFences(t *testing.T) {
 
 	t.Run("ActiveMutationClearFencesStaleHydratePaused", func(t *testing.T) {
 		st := &scriptedBreakerStore{
-			reserveFn: func(_ context.Context, p db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
-				return db.WorkflowBudgetResult{
+			reserveFn: func(_ context.Context, p budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
+				return budgetstore.WorkflowBudgetResult{
 					Allowed: true,
 					Snapshot: assistantwire.WorkflowBudgetSnapshot{
 						WorkflowID: p.Scope.WorkflowID,
@@ -282,11 +282,11 @@ func TestBreakerCacheRevisionAndModeProperty(t *testing.T) {
 	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 
 	rapid.Check(t, func(rt *rapid.T) {
-		var nextReserve db.WorkflowBudgetResult
+		var nextReserve budgetstore.WorkflowBudgetResult
 		var nextResume assistantwire.WorkflowBudgetSnapshot
 		var nextHydrate []assistantwire.WorkflowBudgetSnapshot
 		st := &scriptedBreakerStore{
-			reserveFn: func(_ context.Context, _ db.WorkflowBudgetReserveParams) (db.WorkflowBudgetResult, error) {
+			reserveFn: func(_ context.Context, _ budgetstore.WorkflowBudgetReserveParams) (budgetstore.WorkflowBudgetResult, error) {
 				return nextReserve, nil
 			},
 			resumeFn: func(_ context.Context, _ assistantwire.WorkflowID, _ assistantwire.WorkflowBudgetResumeRequest) (assistantwire.WorkflowBudgetSnapshot, bool, error) {
@@ -315,7 +315,7 @@ func TestBreakerCacheRevisionAndModeProperty(t *testing.T) {
 				m := rapid.SampledFrom([]workflowbudget.Mode{workflowbudget.ModeOff, workflowbudget.ModeShadow, workflowbudget.ModeEnforce}).Draw(rt, fmt.Sprintf("mode_%d", step))
 				ctrl.SetMode(m)
 			case 1: // Reserve returning paused
-				nextReserve = db.WorkflowBudgetResult{
+				nextReserve = budgetstore.WorkflowBudgetResult{
 					Allowed:           false,
 					JustPaused:        true,
 					BreachedDimension: assistantwire.BudgetDimTokens,
@@ -333,7 +333,7 @@ func TestBreakerCacheRevisionAndModeProperty(t *testing.T) {
 					maxRevPaused[wf] = rev
 				}
 			case 2: // Reserve returning active (non-degraded)
-				nextReserve = db.WorkflowBudgetResult{
+				nextReserve = budgetstore.WorkflowBudgetResult{
 					Allowed: true,
 					Snapshot: assistantwire.WorkflowBudgetSnapshot{
 						WorkflowID: wf,

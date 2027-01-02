@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -132,7 +133,7 @@ func TestTodoPlacesRoute(t *testing.T) {
 	}
 	e := &todoEnv{t: t, s: s, f: f}
 	todoViewRows(t, e)
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"Mulch the beds","project":"Garden"}`).Body.Bytes(), &created)
 
 	var places assistantwire.TodoPlaces

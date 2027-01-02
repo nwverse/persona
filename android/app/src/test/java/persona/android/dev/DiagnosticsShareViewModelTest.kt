@@ -34,6 +34,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import persona.android.R
 import persona.core.contracts.HubScope
 import persona.core.contracts.SessionKey
@@ -53,6 +54,7 @@ import persona.feature.chat.ChatWiringSource
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
 class DiagnosticsShareViewModelTest {
     @Before fun setMain() = Dispatchers.setMain(UnconfinedTestDispatcher())
     @After fun resetMain() = Dispatchers.resetMain()

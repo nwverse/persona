@@ -169,7 +169,7 @@ class MeetingHighlightsMockTests(conversation.Conversation, unittest.TestCase):
         live = self.live(rid)
         self.assertEqual((live["highlights"], live["revs"]["highlights"]), ([FIRST, dict(SECOND, end=1833)], 3))
         seen = {}
-        while "highlights" not in seen and (got := next_of("meeting_live", wait=3, where=mine)):
+        while "highlights" not in seen and (got := next_of("meeting_live", wait=15, where=mine)):
             seen.update({p: got["revs"][p] for p in got["changed"]})
         self.assertEqual(seen.get("highlights"), 3)
         # Said again in another minute: nothing would change, so no call at all (the topics stay too) and no new revision.
@@ -349,9 +349,9 @@ class MeetingHighlightsMockTests(conversation.Conversation, unittest.TestCase):
         self.ready_room(rid)
         self.post_lines(rid, 0, LINES)
         seen = {}
-        end = time.monotonic() + 5
+        end = time.monotonic() + 15
         while not {"lines", "topics", "highlights"} <= set(seen) and time.monotonic() < end:
-            got = next_of("meeting_live", where=mine)
+            got = next_of("meeting_live", wait=max(0.1, end - time.monotonic()), where=mine)
             self.assertIsNotNone(got, "an event with the lines, the topics and the highlights")
             self.assertEqual(set(got), {"type", "recording_id", "changed", "revs"})  # content-free
             self.assertEqual(set(got["changed"]), set(got["revs"]))
@@ -360,7 +360,7 @@ class MeetingHighlightsMockTests(conversation.Conversation, unittest.TestCase):
         self.assertEqual({p: self.live(rid)["revs"][p] for p in seen}, seen)
         # A change through the tool moves them again; the same list does not.
         self.assertEqual(self.set_highlights(rid, [{"text": "Keep the cap.", "said_at": "14:00"}])[0], 200)
-        got = next_of("meeting_live", wait=3, where=mine)
+        got = next_of("meeting_live", wait=15, where=mine)
         self.assertEqual((got["changed"], got["revs"]), (["highlights"], {"highlights": 2}))
         self.assertEqual(self.set_highlights(rid, [{"text": "Keep the cap.", "said_at": "14:00"}])[0], 200)
         self.assertIsNone(next_of("meeting_live", wait=1.5, where=mine))

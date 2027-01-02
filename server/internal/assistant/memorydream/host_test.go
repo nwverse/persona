@@ -11,14 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/access"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,37 +65,19 @@ func (fakeHost) ConversationAvailable(context.Context, string, string) (error, b
 	return errNoFake, false
 }
 
-func (h fakeHost) ConversationRowSpace(context.Context, proto.Session) (string, bool) {
-	return h.rowSpace, h.rowSpaceKnown
-}
-
-func (fakeHost) HasBotInboxItem(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool {
-	return true
-}
-
 func (h fakeHost) HistorySession(context.Context, string, string) (proto.Session, bool, bool) {
 	return proto.Session{}, false, false
 }
-
-func (fakeHost) HoldDeletes() func() { return func() {} }
 
 func (fakeHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
 	return assistantwire.InboxConfig{}, errNoFake
 }
 
-func (fakeHost) JustMeNow(string, string) bool { return true }
-
 func (h fakeHost) KBWriteFacts(context.Context, string, string) (bool, bool, bool, bool, string) {
 	return !h.allowKB, !h.allowKB, false, false, ""
 }
 
-func (fakeHost) Knowledge() *knowledge.Component { return nil }
-
-func (fakeHost) LogicalIndex() (map[[2]string]*db.LogicalConversation, error) { return nil, errNoFake }
-
 func (fakeHost) ManagerID() string { return "manager" }
-
-func (fakeHost) Models() *models.Component { return nil }
 
 func (fakeHost) OriginMachineRow(context.Context, string, string) (proto.Session, bool, bool, string, bool, error) {
 	return proto.Session{}, false, false, "", false, nil
@@ -112,14 +95,16 @@ func (fakeHost) OriginPolicy(context.Context, string) (bool, string, bool, error
 	return true, "", false, nil
 }
 
-func (fakeHost) OwnerStyle() *ownerstyle.Component { return nil }
-
-func (fakeHost) PhysicalLogicalIndex(map[[2]string]*db.LogicalConversation, string, string) (*db.LogicalConversation, error) {
+func (fakeHost) ReadNotedSpaces(context.Context, []string) (map[string]string, error) {
 	return nil, errNoFake
 }
 
-func (fakeHost) ReadNotedSpaces(context.Context, []string) (map[string]string, error) {
-	return nil, errNoFake
+func (h *fakeHost) rowSpaceOption() Option {
+	return func(c *Component) {
+		c.rowSpaceHook = func(context.Context, proto.Session) (string, bool) {
+			return h.rowSpace, h.rowSpaceKnown
+		}
+	}
 }
 
 func (fakeHost) SameMachine(a, b string) bool { return a == b }
@@ -370,5 +355,131 @@ func TestRecoverSkipsInFlightApprovalAndUndo(t *testing.T) {
 	}
 	if got := bs.boundaryWrites.Load(); got != 1 {
 		t.Fatalf("GlobalBoundariesKey undo writes = %d, want 1 (concurrent recovery must skip in-flight undo)", got)
+	}
+}
+
+// TestNilCollaboratorsFailClosed verifies that nil or zero collaborator getters never panic and always fail closed
+// (matching literal Service tests before full assembly).
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := t.Context()
+	base := platformtest.NewBase(t)
+	h := fakeHost{FakeBase: base}
+	for _, tc := range []struct {
+		name string
+		c    *Component
+	}{
+		{"zero component", &Component{}},
+		{"no options", New(h)},
+		{"getters returning nil", New(h, WithCollaborators(
+			func() *knowledge.Component { return nil },
+			func() *models.Component { return nil },
+			func() *ownerstyle.Component { return nil },
+			func() *logicalhistory.Component { return nil },
+			func() *access.Access { return nil },
+			nil,
+			func() func() { return nil },
+		))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.c
+			if _, err := c.knowledgeGet(ctx); !errors.Is(err, errCollaboratorUnavailable) {
+				t.Fatalf("knowledgeGet err = %v, want %v", err, errCollaboratorUnavailable)
+			}
+			if c.knowledgeWritable(ctx) {
+				t.Fatal("knowledgeWritable returned true with nil knowledge collaborator")
+			}
+			if c.kbModel() != nil {
+				t.Fatal("kbModel returned non-nil with nil models collaborator")
+			}
+			if _, err := (dreamHost{c: c}).Generate(ctx, "{}"); !errors.Is(err, errCollaboratorUnavailable) {
+				t.Fatalf("Generate err = %v, want %v", err, errCollaboratorUnavailable)
+			}
+			if _, err := (dreamHost{c: c}).GenerateEvidence(ctx, "{}"); !errors.Is(err, errCollaboratorUnavailable) {
+				t.Fatalf("GenerateEvidence err = %v, want %v", err, errCollaboratorUnavailable)
+			}
+			if !c.ownerStyleChatDirectPeopleExcluded(ctx, nil, nil, nil) {
+				t.Fatal("ownerStyleChatDirectPeopleExcluded must fail closed on nil collaborator")
+			}
+			if !c.ownerStylePersonDMExcluded(ctx, nil, nil, nil) {
+				t.Fatal("ownerStylePersonDMExcluded must fail closed on nil collaborator")
+			}
+			if !c.ownerStyleVisibilityExcluded(ctx, ownerstyle.Target{}, nil, nil, nil) {
+				t.Fatal("ownerStyleVisibilityExcluded must fail closed on nil collaborator")
+			}
+			if space, known := c.conversationRowSpace(ctx, proto.Session{SessionID: "s1"}); known || space != "" {
+				t.Fatalf("conversationRowSpace = (%q, %v), want (\"\", false)", space, known)
+			}
+			if _, err := c.logicalIndex(); !errors.Is(err, errLogicalHistoryUnavailable) {
+				t.Fatalf("logicalIndex err = %v, want %v", err, errLogicalHistoryUnavailable)
+			}
+			if _, err := c.physicalLogicalIndex(nil, "m1", "s1"); !errors.Is(err, errLogicalHistoryUnavailable) {
+				t.Fatalf("physicalLogicalIndex err = %v, want %v", err, errLogicalHistoryUnavailable)
+			}
+			if !c.hasBotInboxItem(ctx, ownerstyle.Target{}, nil, nil) {
+				t.Fatal("hasBotInboxItem must fail closed on nil collaborator")
+			}
+			if !c.justMeNow("m1", "s1") {
+				t.Fatal("justMeNow must fail closed on nil collaborator")
+			}
+			release := c.holdDeletes()
+			if release == nil {
+				t.Fatal("holdDeletes returned nil release func")
+			}
+			release()
+		})
+	}
+
+	// Verify meetingHooksOf returning a guarded Hooks (recording off) answers false without panicking.
+	offComp := New(h, WithCollaborators(nil, nil, nil, nil, nil, func() meetingbook.Hooks {
+		return meetingbook.NewHooks(func() bool { return false }, nil)
+	}, nil))
+	if offComp.justMeNow("m1", "s1") {
+		t.Fatal("justMeNow with recording-off meetingbook.Hooks should be false")
+	}
+
+	// Verify holdDeletes invokes the wired release callback.
+	var held, released bool
+	fenceComp := New(h, WithCollaborators(nil, nil, nil, nil, nil, nil, func() func() {
+		held = true
+		return func() { released = true }
+	}))
+	rel := fenceComp.holdDeletes()
+	if !held || released {
+		t.Fatalf("holdDeletes state = held:%v released:%v, want true/false", held, released)
+	}
+	rel()
+	if !released {
+		t.Fatal("holdDeletes release did not run")
+	}
+}
+
+// TestInFlightTrackingConcurrentRace exercises concurrent trackInFlight* and isInFlight* starting from nil maps under
+// -race to verify the map field read is serialized under inFlightMu.
+func TestInFlightTrackingConcurrentRace(t *testing.T) {
+	c := New(fakeHost{FakeBase: platformtest.NewBase(t)})
+	const opID = assistantwire.MemoryDreamOperationID("op-concurrent")
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			relRun := c.trackInFlightRun(opID)
+			relUndo := c.trackInFlightUndo(opID)
+			relRun()
+			relUndo()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = c.isInFlightRun(opID)
+			_ = c.isInFlightUndo(opID)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if c.isInFlightRun(opID) || c.isInFlightUndo(opID) {
+		t.Fatal("in-flight counters leaked after all releases")
 	}
 }

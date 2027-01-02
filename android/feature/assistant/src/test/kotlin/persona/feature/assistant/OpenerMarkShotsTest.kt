@@ -46,6 +46,7 @@ import persona.core.contracts.api.HubExtension
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalHomeDrawer
 import persona.core.designsystem.PersonaTheme
+import persona.core.moduleapi.LocalUIPlacementState
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
@@ -127,8 +128,9 @@ class OpenerMarkShotsTest {
         var scale by mutableFloatStateOf(1f)
         var openers by mutableStateOf<OpenerIcons?>(null)
         val groups = ConversationGroups(main = main, others = rows, recent = rows)
+        val placements = shownOriginMarks()
         rule.setContent {
-            CompositionLocalProvider(LocalOpenerIcons provides openers) {
+            CompositionLocalProvider(LocalOpenerIcons provides openers, LocalUIPlacementState provides placements) {
                 PersonaTheme(darkTheme = dark, reduceMotion = true, style = style) {
                     CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale),
                         LocalHomeDrawer provides (style == AppStyle.Glass)) {
@@ -175,8 +177,9 @@ class OpenerMarkShotsTest {
     /** The drawer's Recent with [rows], in Glass, light, marked from [openers]. */
     private fun showDrawer(openers: () -> OpenerIcons?) {
         val groups = ConversationGroups(main = main, others = rows, recent = rows)
+        val placements = shownOriginMarks()
         rule.setContent {
-            CompositionLocalProvider(LocalOpenerIcons provides openers()) {
+            CompositionLocalProvider(LocalOpenerIcons provides openers(), LocalUIPlacementState provides placements) {
                 PersonaTheme(darkTheme = false, reduceMotion = true, style = AppStyle.Glass) {
                     Box(Modifier.width(400.dp).height(1300.dp)) {
                         AssistantDrawer("", {}, groups, active = null, hasMain = true, onEnd = null,

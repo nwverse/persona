@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -402,6 +403,133 @@ func TestRolePipelineWritableStageRespectsExplicitRestrictionsAndLowerTiers(t *t
 			t.Fatalf("rework writer params = %+v, want permission_mode=bypassPermissions", sRework)
 		}
 	})
+
+	// A read-only Agent linked to a to-do that may already write lowers nothing. Where only read-only work was ever
+	// granted, a pipeline put on the to-do later must not write with full access unasked.
+	writer := map[string]any{"prompt": "Implement."}
+	reader := map[string]any{"prompt": "Investigate.", "tier": "@codeinsight", "capability": "readonly"}
+	for _, tc := range []struct {
+		name  string
+		prior []map[string]any
+		want  string
+	}{
+		{"a read-only Agent linked after a bypass writer does not lower a pipeline or its rework", []map[string]any{writer, reader}, proto.ModeBypass},
+		{"a pipeline on a to-do with only read-only history stays restricted", []map[string]any{reader}, string(proto.DriverPermissionModeAcceptEdits)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newRolePermEnv(t, dispatchcap.TierFullAccess, map[string]assistantwire.ModelTier{
+				"codeinsight": {Launcher: "claude", DisplayName: "Code Insight", Readonly: true},
+				"dev":         {Launcher: "claude", DisplayName: "Developer"},
+				"review":      {Launcher: "claude", DisplayName: "Reviewer", Readonly: true},
+			}, nil)
+			n := 0 // Agents started
+			next := func() string {
+				t.Helper()
+				n++
+				env.hub.waitStarts(t, n)
+				return fmt.Sprintf("rp-sess-%d", n)
+			}
+			agentStart := func(in map[string]any) {
+				t.Helper()
+				args := map[string]any{"machine": "box", "cwd": "/code/app"}
+				maps.Copy(args, in)
+				if n > 0 {
+					args["todo_id"] = firstTodoIDInList(t, env.svc)
+				}
+				raw, _ := json.Marshal(args)
+				res := env.svc.Tool(context.Background(), assistant.ToolCall{Name: "agent_start", MachineID: "server", SessionID: "conv1", Arguments: raw})
+				if res.IsError {
+					t.Fatalf("agent_start failed: %s", toolResultText(res))
+				}
+			}
+			wantWriter := func(what string) {
+				t.Helper()
+				if got := env.hub.startAt(n - 1)["permission_mode"]; got != tc.want {
+					t.Errorf("%s permission_mode = %v, want %s", what, got, tc.want)
+				}
+			}
+			for _, prior := range tc.prior {
+				agentStart(prior)
+				waitLinkedSession(t, env.svc, env.hub, next())
+			}
+			agentStart(map[string]any{"prompt": "Confirm, fix and review.", "role_pipeline": map[string]any{
+				"enabled": true,
+				"stages": []map[string]any{
+					{"role": "@codeinsight", "prompt": "Confirm the cause.", "readonly": true},
+					{"role": "@dev", "prompt": "Implement."},
+					{"role": "@review", "prompt": "Review.", "readonly": true},
+				},
+			}})
+			env.reportStageDone(t, next(), map[string]any{"kind": "done", "text": "Confirmed.", "artifact_ref": "findings.md", "findings": []string{}})
+			dev, head := next(), strings.Repeat("d", 40)
+			wantWriter("writer")
+			env.reportStageDone(t, dev, map[string]any{"kind": "done", "text": "Implemented.", "head": head})
+			env.reportStageDone(t, next(), map[string]any{
+				"kind": "done", "text": "Needs cleanup.", "head": head, "verdict": assistantwire.RoleVerdictChanges,
+				"evidence": []string{"nil input is not handled"},
+			})
+			next()
+			wantWriter("rework writer")
+		})
+	}
+
+	// Before any writer ran, the writable plan in force lets a read-only Agent linked meanwhile lower nothing, unless an
+	// older plan gave the to-do read-only work: that Agent may be its, and nobody approved writes after it.
+	for _, tc := range []struct {
+		name    string
+		older   map[string]any // the to-do's task in an older started plan
+		readErr error
+		want    string
+	}{
+		{"a read-only Agent linked to a writable plan does not lower its writer", nil, nil, proto.ModeBypass},
+		{"nor does an older writable plan", map[string]any{"title": "Older work"}, nil, proto.ModeBypass},
+		{"an older read-only plan keeps the writable plan's writer restricted", map[string]any{"title": "Older look", "readonly": true, "capability": "readonly"}, nil, string(proto.DriverPermissionModeAcceptEdits)},
+		{"unread older plans keep the writable plan's writer restricted", nil, errors.New("store is down"), string(proto.DriverPermissionModeAcceptEdits)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newRolePermEnv(t, dispatchcap.TierFullAccess, map[string]assistantwire.ModelTier{
+				"codeinsight": {Launcher: "claude", DisplayName: "Code Insight", Readonly: true},
+				"dev":         {Launcher: "claude", DisplayName: "Developer"},
+			}, nil)
+			env.startPipeline(t, map[string]any{"role": "@codeinsight", "prompt": "Investigate.", "readonly": true}, map[string]any{"role": "@dev", "prompt": "Implement."})
+			env.waitStage(t, 1)
+			todoID := firstTodoIDInList(t, env.svc)
+			env.waitRecorded(t, "rp-sess-1")
+			env.setting(t, `{"collaboration_roles":false}`) // while on, the Agent would be bound to the stage that runs
+			args, _ := json.Marshal(map[string]any{"machine": "box", "cwd": "/code/app", "todo_id": todoID, "capability": "readonly", "prompt": "List the callers."})
+			if res := env.svc.Tool(context.Background(), assistant.ToolCall{Name: "agent_start", MachineID: "server", SessionID: "conv1", Arguments: args}); res.IsError {
+				t.Fatalf("agent_start failed: %s", toolResultText(res))
+			}
+			env.waitStage(t, 2)
+			// It is done and taken off, and the stage's Agent is put back. The to-do keeps both links.
+			for _, c := range [][2]string{{http.MethodDelete, "rp-sess-2"}, {http.MethodPut, "rp-sess-1"}} {
+				req := httptest.NewRequest(c[0], "/api/v1/todos/"+todoID+"/agents/box/"+c[1], nil)
+				req.Header.Set(assistantwire.ManagerHeader, "assistant")
+				req.Header.Set(assistantwire.RoleHeader, "full")
+				w := httptest.NewRecorder()
+				if env.svc.ServeHTTP(w, req); w.Code != http.StatusOK {
+					t.Fatalf("%s %s = %d %s", c[0], c[1], w.Code, w.Body)
+				}
+			}
+			env.setting(t, `{"collaboration_roles":true}`)
+			if tc.older != nil {
+				tc.older["todo_id"] = todoID
+				tasks, _ := json.Marshal([]map[string]any{tc.older})
+				at := time.Now().UTC().Add(-2 * time.Hour)
+				if err := env.st.CreateTaskPlan(context.Background(), db.TaskPlanRow{ID: "plan_older", Conversation: "conv1", State: "started", Tasks: tasks, CreatedAt: at, UpdatedAt: at}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env.st.mu.Lock()
+			env.st.startsErr = tc.readErr
+			env.st.mu.Unlock()
+			env.reportStageDone(t, "rp-sess-1", map[string]any{"kind": "done", "text": "Found it.", "artifact_ref": "findings.md", "findings": []string{}})
+			env.hub.waitStarts(t, 3)
+			if got := env.hub.startAt(2)["permission_mode"]; got != tc.want {
+				t.Fatalf("writer permission_mode = %v, want %s", got, tc.want)
+			}
+		})
+	}
 
 	t.Run("guest/meeting conversation never escalates writable stage under global full access", func(t *testing.T) {
 		roles := map[string]assistantwire.ModelTier{

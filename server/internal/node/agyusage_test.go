@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -259,7 +260,7 @@ func TestAgyRuntimeSessionTokensItemsAndInfo(t *testing.T) {
 	resetAgyModelWindowCache(t)
 	n, hub := runtimeNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	const (
 		claudeConv  = agyTestID
@@ -473,7 +474,7 @@ func TestAgyPanePrefersCompanionProjectedUsageOverUnfilteredDisk(t *testing.T) {
 	resetAgyModelWindowCache(t)
 	n, herdr, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	// Disk still holds a rewound-away second reply with huge token counts.
 	agyTestFile(t, n.agyDataRoot(), agyTestID, ""+
@@ -558,7 +559,7 @@ func TestAgyRuntimeRowContextWindowWithoutLocalTranscript(t *testing.T) {
 	resetAgyModelWindowCache(t)
 	n, _ := runtimeNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	n.setCatalog([]proto.ManagedLauncher{{
 		Name:   "my-agy",
@@ -591,7 +592,7 @@ func TestAgyPaneUpdatedAtFromRuntimeAndTranscript(t *testing.T) {
 	resetAgyModelWindowCache(t)
 	n, herdr, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	const raw = `{"step_index":0,"type":"USER_INPUT","content":"Hello"}` + "\n" +
 		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"Hi there","model":"gemini-3.1-pro-low","input_tokens":500,"output_tokens":20}` + "\n"
@@ -693,7 +694,7 @@ func TestAgyPaneRevFollowsTheTranscript(t *testing.T) {
 	resetAgyModelWindowCache(t)
 	n, herdr, home := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	const first = `{"step_index":0,"type":"USER_INPUT","content":"Hello"}` + "\n" +
 		`{"step_index":1,"type":"PLANNER_RESPONSE","content":"Hi there","model":"gemini-3.1-pro-low","input_tokens":500,"output_tokens":20}` + "\n"
@@ -751,7 +752,7 @@ func TestAgyRuntimeContextBreakdownLiveDeltaMappedConversationAndRewind(t *testi
 	resetAgyModelWindowCache(t)
 	n, _ := runtimeNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 
 	const (
 		convID  = "66666666-7777-4888-8999-aaaaaaaaaaaa"

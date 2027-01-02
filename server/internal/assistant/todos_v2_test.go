@@ -141,7 +141,7 @@ func TestTodosV2AudienceThroughCompatibilityRoutes(t *testing.T) {
 		t.Fatalf("POST legacy todo: code=%d body=%s", w.Code, w.Body.String())
 	}
 	var legacyResp struct {
-		Todo Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &legacyResp); err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func TestTodosV2AudienceThroughCompatibilityRoutes(t *testing.T) {
 		t.Fatalf("POST human todo: code=%d body=%s", w.Code, w.Body.String())
 	}
 	var httpHumanResp struct {
-		Todo Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &httpHumanResp); err != nil {
 		t.Fatal(err)
@@ -210,7 +210,7 @@ func TestTodosV2AudienceThroughCompatibilityRoutes(t *testing.T) {
 	if out, bad := tool(t, s, "todo_update", map[string]any{"id": mcpCleared.ID, "audience": ""}); bad {
 		t.Fatalf("todo_update clear audience: %s", out)
 	}
-	mcpClearedAfter, _ := s.todoNow(mcpCleared.ID)
+	mcpClearedAfter := mustNow(t, s, mcpCleared.ID)
 	if mcpClearedAfter.Audience != "" {
 		t.Fatalf("todo_update clear audience left %q, want empty", mcpClearedAfter.Audience)
 	}
@@ -232,17 +232,15 @@ func TestTodosV2AudienceThroughCompatibilityRoutes(t *testing.T) {
 	}); bad {
 		t.Fatalf("task_plan autonomous failed: %s", out)
 	}
-	var plannedTodo Todo
+	var plannedTodo todobook.Todo
 	var foundPlanned bool
-	s.todos.mu.RLock()
-	for _, td := range s.todos.todos {
+	for _, td := range s.book().TreeRows() {
 		if td.PlanID != "" {
-			plannedTodo = copyTodoLocked(td)
+			plannedTodo = td
 			foundPlanned = true
 			break
 		}
 	}
-	s.todos.mu.RUnlock()
 	if !foundPlanned || plannedTodo.Audience != db.AudienceAutonomous {
 		t.Fatalf("task_plan autonomous todo = %+v (found=%t)", plannedTodo, foundPlanned)
 	}
@@ -279,10 +277,7 @@ func TestTodosV2AudienceThroughCompatibilityRoutes(t *testing.T) {
 		plannedTodo.ID: db.AudienceAutonomous,
 	}
 	for id, want := range wantAudience {
-		td, ok := s.todoNow(id)
-		if !ok {
-			t.Fatalf("todo %s missing", id)
-		}
+		td := mustNow(t, s, id)
 		if td.Audience != want {
 			t.Fatalf("todo %s audience = %q, want %q", id, td.Audience, want)
 		}
@@ -322,18 +317,20 @@ func TestTodosV2CriticalPathRanking(t *testing.T) {
 	}
 
 	// Mark both older (-3h) and blocker (-1h) as needing the owner via needs_user review.
-	s.todos.mu.Lock()
 	olderAt := now.Add(-3 * time.Hour)
-	s.todos.todos[older.ID].Supervision = &Supervision{
-		State: todobook.ReviewNeedsUser, UpdatedAt: olderAt,
-		Reviews: []TaskReview{{At: olderAt, Verdict: todobook.ReviewNeedsUser, Reason: "Approve isolated task?"}},
-	}
+	bookEditFull(s, older.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{
+			State: todobook.ReviewNeedsUser, UpdatedAt: olderAt,
+			Reviews: []todobook.TaskReview{{At: olderAt, Verdict: todobook.ReviewNeedsUser, Reason: "Approve isolated task?"}},
+		}
+	})
 	blockerAt := now.Add(-1 * time.Hour)
-	s.todos.todos[blocker.ID].Supervision = &Supervision{
-		State: todobook.ReviewNeedsUser, UpdatedAt: blockerAt,
-		Reviews: []TaskReview{{At: blockerAt, Verdict: todobook.ReviewNeedsUser, Reason: "Unblock downstream chain?"}},
-	}
-	s.todos.mu.Unlock()
+	bookEditFull(s, blocker.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{
+			State: todobook.ReviewNeedsUser, UpdatedAt: blockerAt,
+			Reviews: []todobook.TaskReview{{At: blockerAt, Verdict: todobook.ReviewNeedsUser, Reason: "Unblock downstream chain?"}},
+		}
+	})
 
 	getViews := func() map[string]assistantwire.TodoSummary {
 		t.Helper()
@@ -393,41 +390,47 @@ func TestTodosV2SharedBlockers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.todos.mu.Lock()
 	doneAt := now.Add(-time.Hour)
 	parkedAt := now.Add(-2 * time.Hour)
 	until := now.Add(4 * time.Hour)
-	makeParked := func(reason, waitingOn string, ev *ParkEvidence) *Supervision {
-		return &Supervision{
+	makeParked := func(reason, waitingOn string, ev *todobook.ParkEvidence) *todobook.Supervision {
+		return &todobook.Supervision{
 			State: todobook.ReviewParked, UpdatedAt: parkedAt,
-			Reviews: []TaskReview{{
+			Reviews: []todobook.TaskReview{{
 				At: parkedAt, Verdict: todobook.ReviewParked, Reason: reason, Until: until, WaitingOn: waitingOn, Evidence: ev,
 			}},
 		}
 	}
-	s.todos.todos[prA.ID].Supervision = makeParked("Waiting on upstream PR", todobook.ParkExternalEvent, &ParkEvidence{
-		Kind: todobook.ParkExternalEvent, Target: "PR 88",
-		URL: "https://GitHub.com/Acme/Core/pull/88/?w=1#discussion",
+	bookEditFull(s, prA.ID, func(t *todobook.Todo) {
+		t.Supervision = makeParked("Waiting on upstream PR", todobook.ParkExternalEvent, &todobook.ParkEvidence{
+			Kind: todobook.ParkExternalEvent, Target: "PR 88",
+			URL: "https://GitHub.com/Acme/Core/pull/88/?w=1#discussion",
+		})
 	})
-	s.todos.todos[prB.ID].PRURL = "https://github.com/acme/core/pull/88/"
-	s.todos.todos[prB.ID].PRStatus = &stages.TodoPRStatus{
-		URL:   "https://github.com/acme/core/pull/88/",
-		State: "open", CheckedAt: now,
-	}
-	s.todos.todos[prClosed.ID].PRURL = "https://github.com/acme/core/pull/88"
-	s.todos.todos[prClosed.ID].DoneAt = &doneAt
-
-	s.todos.todos[targetA.ID].Supervision = makeParked("Waiting on vendor response", todobook.ParkSomeoneElse, &ParkEvidence{
-		Kind: "person_reply", Target: "  Vendor   Ops  ",
+	bookEditFull(s, prB.ID, func(t *todobook.Todo) {
+		t.PRURL = "https://github.com/acme/core/pull/88/"
+		t.PRStatus = &stages.TodoPRStatus{URL: "https://github.com/acme/core/pull/88/", State: "open", CheckedAt: now}
 	})
-	s.todos.todos[targetB.ID].Supervision = makeParked("Waiting on vendor response", todobook.ParkSomeoneElse, &ParkEvidence{
-		Kind: "person_reply", Target: "vendor ops",
+	bookEditFull(s, prClosed.ID, func(t *todobook.Todo) {
+		t.PRURL = "https://github.com/acme/core/pull/88"
+		t.DoneAt = &doneAt
 	})
-	s.todos.todos[singleton.ID].Supervision = makeParked("Waiting on solo issue", todobook.ParkExternalEvent, &ParkEvidence{
-		Kind: todobook.ParkExternalEvent,
-		URL:  "https://github.com/acme/core/issues/501",
+	bookEditFull(s, targetA.ID, func(t *todobook.Todo) {
+		t.Supervision = makeParked("Waiting on vendor response", todobook.ParkSomeoneElse, &todobook.ParkEvidence{
+			Kind: "person_reply", Target: "  Vendor   Ops  ",
+		})
 	})
-	s.todos.mu.Unlock()
+	bookEditFull(s, targetB.ID, func(t *todobook.Todo) {
+		t.Supervision = makeParked("Waiting on vendor response", todobook.ParkSomeoneElse, &todobook.ParkEvidence{
+			Kind: "person_reply", Target: "vendor ops",
+		})
+	})
+	bookEditFull(s, singleton.ID, func(t *todobook.Todo) {
+		t.Supervision = makeParked("Waiting on solo issue", todobook.ParkExternalEvent, &todobook.ParkEvidence{
+			Kind: todobook.ParkExternalEvent,
+			URL:  "https://github.com/acme/core/issues/501",
+		})
+	})
 
 	getRawList := func() map[string]json.RawMessage {
 		t.Helper()
@@ -519,7 +522,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 		t.Fatalf("POST legacy todo: code=%d body=%s", w.Code, w.Body.String())
 	}
 	var legacyResp struct {
-		Todo Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &legacyResp); err != nil {
 		t.Fatal(err)
@@ -541,7 +544,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 		t.Fatalf("POST personal todo: code=%d body=%s", w.Code, w.Body.String())
 	}
 	var personalResp struct {
-		Todo Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &personalResp); err != nil {
 		t.Fatal(err)
@@ -556,7 +559,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 	if w := req("PATCH", "/api/v1/todos/"+personalID, `{"direction_id":""}`); w.Code != http.StatusOK {
 		t.Fatalf("PATCH clear personal direction_id: code=%d body=%s", w.Code, w.Body.String())
 	}
-	if got, _ := s.todoNow(personalID); got.DirectionID != "" {
+	if got := mustNow(t, s, personalID); got.DirectionID != "" {
 		t.Fatalf("expected cleared personal direction_id, got %q", got.DirectionID)
 	}
 	if w := req("PATCH", "/api/v1/todos/"+personalID, `{"direction_id":"dir_personal_final"}`); w.Code != http.StatusOK {
@@ -574,7 +577,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 	if out, bad := tool(t, s, "todo_update", map[string]any{"id": mcpCleared.ID, "direction_id": ""}); bad {
 		t.Fatalf("todo_update clear direction_id: %s", out)
 	}
-	if after, _ := s.todoNow(mcpCleared.ID); after.DirectionID != "" {
+	if after := mustNow(t, s, mcpCleared.ID); after.DirectionID != "" {
 		t.Fatalf("todo_update clear direction_id left %q, want empty", after.DirectionID)
 	}
 
@@ -589,18 +592,16 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 		t.Fatalf("task_plan direction_id failed: %s", out)
 	}
 	// Wait for background automatic titling to finish so UpdatedAt / view.next_change_at stays stable across snapshots.
-	s.todos.titling.Wait()
-	var workingTodo Todo
+	s.tasks.titling.Wait()
+	var workingTodo todobook.Todo
 	var foundWorking bool
-	s.todos.mu.RLock()
-	for _, td := range s.todos.todos {
+	for _, td := range s.book().TreeRows() {
 		if td.PlanID != "" {
-			workingTodo = copyTodoLocked(td)
+			workingTodo = td
 			foundWorking = true
 			break
 		}
 	}
-	s.todos.mu.RUnlock()
 	if !foundWorking || workingTodo.DirectionID != "dir_running" {
 		t.Fatalf("task_plan direction_id todo = %+v (found=%t)", workingTodo, foundWorking)
 	}
@@ -608,29 +609,25 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 	// Ensure the working task has an explicit supervisor and an active un-released agent so we can assert
 	// changing/clearing direction_id never interrupts the running agent or mutates supervision.supervisor / origin.
 	const wantSupervisor = "conv_runtime_supervisor"
-	s.todos.mu.Lock()
-	wt := s.todos.todos[workingTodo.ID]
-	if wt.Supervision == nil {
-		wt.Supervision = &Supervision{}
-	}
-	wt.Supervision.Supervisor = wantSupervisor
-	if len(wt.Agents) == 0 {
-		wt.Agents = []TodoAgent{{
-			MachineID: "box", SessionID: "sess_live_worker", LinkedAt: time.Now().UTC(), Title: "Live Worker", Cwd: "/tmp", Agent: "claude",
-			Source: "plan",
-		}}
-		s.todos.activeBySession[[2]string{"box", "sess_live_worker"}] = wt.ID
-	}
+	bookEditFull(s, workingTodo.ID, func(t *todobook.Todo) {
+		if t.Supervision == nil {
+			t.Supervision = &todobook.Supervision{}
+		}
+		t.Supervision.Supervisor = wantSupervisor
+		if len(t.Agents) == 0 {
+			t.Agents = []todobook.TodoAgent{{
+				MachineID: "box", SessionID: "sess_live_worker", LinkedAt: time.Now().UTC(), Title: "Live Worker", Cwd: "/tmp", Agent: "claude",
+				Source: "plan",
+			}}
+		}
+	})
+	wt, _ := s.book().Resident(workingTodo.ID)
 	wantOrigin := wt.Origin
 	wantAgentSession := wt.Agents[0].SessionID
-	s.todos.mu.Unlock()
 
 	assertWorkingUntouched := func(step, wantDir string) {
 		t.Helper()
-		cur, ok := s.todoNow(workingTodo.ID)
-		if !ok {
-			t.Fatalf("%s: working todo missing", step)
-		}
+		cur := mustNow(t, s, workingTodo.ID)
 		if cur.DirectionID != wantDir {
 			t.Fatalf("%s: direction_id=%q, want %q", step, cur.DirectionID, wantDir)
 		}
@@ -666,7 +663,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 		t.Fatalf("POST completed todo: code=%d body=%s", w.Code, w.Body.String())
 	}
 	var completedResp struct {
-		Todo Todo `json:"todo"`
+		Todo todobook.Todo `json:"todo"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &completedResp); err != nil {
 		t.Fatal(err)
@@ -684,7 +681,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 	if out, bad := tool(t, s, "todo_update", map[string]any{"id": completedID, "direction_id": "dir_done_final"}); bad {
 		t.Fatalf("todo_update reassign completed direction_id: %s", out)
 	}
-	if doneTodo, _ := s.todoNow(completedID); doneTodo.DoneAt == nil || doneTodo.DirectionID != "dir_done_final" {
+	if doneTodo := mustNow(t, s, completedID); doneTodo.DoneAt == nil || doneTodo.DirectionID != "dir_done_final" {
 		t.Fatalf("completed todo state unexpected: done_at=%v direction_id=%q", doneTodo.DoneAt, doneTodo.DirectionID)
 	}
 
@@ -721,10 +718,7 @@ func TestTodosV2DirectionIDThroughCompatibilityRoutes(t *testing.T) {
 		completedID:    "dir_done_final",
 	}
 	for id, want := range wantDirection {
-		td, ok := s.todoNow(id)
-		if !ok {
-			t.Fatalf("todo %s missing", id)
-		}
+		td := mustNow(t, s, id)
 		if td.DirectionID != want {
 			t.Fatalf("todo %s direction_id = %q, want %q", id, td.DirectionID, want)
 		}
@@ -768,9 +762,7 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 	// 4. Unbound to-do: no repositories bound (must omit repo_gate even under todos_v2=true).
 	unboundID := "todo_gate_unbound"
 
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	todos := map[string]*todobook.Todo{
 		blockedID: {
 			ID: blockedID, Title: "Cross-repo feature with CI failure", CreatedAt: now.Add(-4 * time.Minute),
 			UpdatedAt: now.Add(-4 * time.Minute),
@@ -823,7 +815,7 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 			UpdatedAt: now.Add(-1 * time.Minute),
 		},
 	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, todos)
 
 	st.repos[blockedID] = []repository.TaskRepository{
 		makeRepo("repo_backend", "org/backend", []repository.TaskLink{
@@ -974,10 +966,10 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 	}
 
 	// Accept the task while the last CI observation still says the delivery PR failed.
-	s.todos.mu.Lock()
-	s.todos.todos[blockedID].DoneAt = &now
-	s.todos.todos[blockedID].DoneBy = db.DoneByReview
-	s.todos.mu.Unlock()
+	bookEditFull(s, blockedID, func(t *todobook.Todo) {
+		t.DoneAt = &now
+		t.DoneBy = db.DoneByReview
+	})
 	for _, result := range []struct {
 		route string
 		row   map[string]any
@@ -1007,9 +999,7 @@ func TestTodosV2RepoGateUnlinkedTargetNeedsExplicitPR(t *testing.T) {
 	s := newServiceOn(t, f, st)
 
 	todoID := "todo_gate_unlinked_target"
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	todos := map[string]*todobook.Todo{
 		todoID: {
 			ID: todoID, Title: "Target repo bound without explicit links", CreatedAt: now, UpdatedAt: now,
 			PRURL: "https://github.com/org/core/pull/5",
@@ -1019,7 +1009,7 @@ func TestTodosV2RepoGateUnlinkedTargetNeedsExplicitPR(t *testing.T) {
 			},
 		},
 	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, todos)
 
 	st.repos[todoID] = []repository.TaskRepository{
 		{

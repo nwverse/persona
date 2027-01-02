@@ -76,7 +76,9 @@ function deferred<T = unknown>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-const DAY_MS = 86_400_000;
+function localYesterdayKey(now: Date): string {
+  return new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() - 1)).toISOString().slice(0, 10);
+}
 
 function daysAnswer(yesterday: string, today: string, yesterdayTokens: number) {
   return {
@@ -142,8 +144,9 @@ describe("MorningSystem credential-owner and manager scope fencing", () => {
   });
 
   it("refetches Tokens and YesterdayParts on credentialOwner switch for the same manager and discards stale Hub A settlements", async () => {
-    const yesterday = localDayKey(new Date(Date.now() - DAY_MS));
-    const today = localDayKey(new Date());
+    const now = new Date();
+    const yesterday = localYesterdayKey(now);
+    const today = localDayKey(now);
     const pending: Array<{ owner: string; path: string; gate: Deferred; signal?: AbortSignal }> = [];
 
     hub.respond = (path, init) => {
@@ -382,8 +385,9 @@ describe("MorningSystem credential-owner and manager scope fencing", () => {
     let ownerSwitches = 0;
     let managerSwitches = 0;
 
-    const yesterday = localDayKey(new Date(Date.now() - DAY_MS));
-    const today = localDayKey(new Date());
+    const now = new Date();
+    const yesterday = localYesterdayKey(now);
+    const today = localDayKey(now);
     const nowIso = new Date().toISOString();
 
     for (let seed = 1; seed <= SEEDS; seed++) {

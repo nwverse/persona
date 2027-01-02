@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -230,7 +231,7 @@ func (n *Node) agyReadSnapshot(root *os.Root, key, conversation string, previous
 		files.SetReceipts(nil)
 	}
 	h := mapAgySteps(steps, info.ModTime(), receipts)
-	markTextLang(h.Items())
+	stream.MarkTextLang(h.Items())
 	h.SetToken(transcriptindex.BuildAgyHistoryToken(empty.Token(), rev.Branch(), rev.Native(), rev.Rewrite(), h.ObservedWakeRevision()))
 
 	saveCkpt := agytranscript.ShouldSaveCheckpoint(ckptSavedAt, ckptSavedSize, info.Size(), files.UnverifiedAppend(), now)

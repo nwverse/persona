@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -94,7 +95,10 @@ func (s *Component) TurnEnded(ctx context.Context, machine, sid string) {
 		return
 	}
 	defer s.sessionReviews.release(run.ID)
-	coord := s.host.CodeReviewCoord()
+	coord, host, ok := s.codeReviewCollaborators()
+	if !ok {
+		return
+	}
 	if res, done := coord.FlightResult(run.ID); done {
 		s.applySessionReviewResult(ctx, run, res)
 		return
@@ -102,10 +106,10 @@ func (s *Component) TurnEnded(ctx context.Context, machine, sid string) {
 	if s.host.HasPendingSessionInteraction(machine, sid) {
 		return
 	}
-	if c, ok := s.host.Session(ctx, machine, sid); ok && s.host.IsHiddenReviewerBlocked(machine, sid, c) {
+	if c, ok := s.host.Session(ctx, machine, sid); ok && s.isHiddenReviewerBlocked(machine, sid, c) {
 		return
 	}
-	reply, usage, readOK := coord.ReadReplyAndBudget(ctx, s.host.CodeReviewHost(), machine, sid)
+	reply, usage, readOK := coord.ReadReplyAndBudget(ctx, host, machine, sid)
 	if !readOK || strings.TrimSpace(reply) == "" {
 		if res, done := coord.FlightResult(run.ID); done {
 			s.applySessionReviewResult(ctx, run, res)
@@ -113,7 +117,7 @@ func (s *Component) TurnEnded(ctx context.Context, machine, sid string) {
 		}
 	}
 	if readOK {
-		if breached, _, _, code := codereview.EvalBudgetBreach(run.StartedAt, time.Now().UTC(), usage, codereview.BudgetLimits(s.host.ReviewConfig(ctx))); breached {
+		if breached, _, _, code := codereview.EvalBudgetBreach(run.StartedAt, time.Now().UTC(), usage, codereview.BudgetLimits(s.reviewConfig(ctx))); breached {
 			s.failSessionReview(ctx, run, code)
 			return
 		}
@@ -126,6 +130,10 @@ func (s *Component) TurnEnded(ctx context.Context, machine, sid string) {
 }
 
 func (s *Component) completeSessionReviewFlight(ctx context.Context, run Review, res assistantwire.CodeReviewResult) {
+	coord, host, ok := s.codeReviewCollaborators()
+	if !ok {
+		return
+	}
 	if codereview.CleanModelID(res.Model) == "" && run.ReviewerID != "" {
 		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		if c, ok := s.host.Session(sctx, run.MachineID, run.ReviewerID); ok {
@@ -134,7 +142,7 @@ func (s *Component) completeSessionReviewFlight(ctx context.Context, run Review,
 		cancel()
 	}
 	res.Model = cmp.Or(codereview.CleanModelID(res.Model), codereview.CleanModelID(run.Model))
-	attempted, cleaned := s.host.CodeReviewCoord().CompleteAndClean(ctx, s.host.CodeReviewHost(), run.ID, run.MachineID, run.ReviewerID, run.Worktree, res)
+	attempted, cleaned := coord.CompleteAndClean(ctx, host, run.ID, run.MachineID, run.ReviewerID, run.Worktree, res)
 	if cleaned {
 		now := time.Now().UTC()
 		_ = s.mutateSessionReview(context.Background(), run.ID, func(v *Review) error {
@@ -160,14 +168,17 @@ func (s *Component) failSessionReview(ctx context.Context, run Review, why strin
 		return nil
 	})
 	if changed {
-		s.host.PublishSoon()
+		s.publishSoon()
 		out := assistantwire.AutoReviewOutcomeFailed
 		if why == "timeout" {
 			out = assistantwire.AutoReviewOutcomeTimedOut
 		} else if why == "budget_exceeded" {
 			out = assistantwire.AutoReviewOutcomeBudgetExceeded
 		}
-		usage := s.host.CodeReviewCoord().Budgets().Usage(run.MachineID, run.ReviewerID)
+		var usage assistantwire.CodeReviewBudgetUsage
+		if coord := s.codeReviewCoord(); coord != nil {
+			usage = coord.Budgets().Usage(run.MachineID, run.ReviewerID)
+		}
 		s.completeSessionReviewFlight(ctx, run, assistantwire.CodeReviewResult{
 			FailureText: why, Outcome: out, Turns: usage.Turns, ToolCalls: usage.ToolCalls,
 		})
@@ -210,8 +221,11 @@ func (s *Component) finishSessionReview(ctx context.Context, run Review, reply s
 		return
 	}
 	if changed {
-		s.host.PublishSoon()
-		usage := s.host.CodeReviewCoord().Budgets().Usage(run.MachineID, run.ReviewerID)
+		s.publishSoon()
+		var usage assistantwire.CodeReviewBudgetUsage
+		if coord := s.codeReviewCoord(); coord != nil {
+			usage = coord.Budgets().Usage(run.MachineID, run.ReviewerID)
+		}
 		s.completeSessionReviewFlight(ctx, run, assistantwire.CodeReviewResult{
 			Reply: reply, Turns: usage.Turns, ToolCalls: usage.ToolCalls,
 		})
@@ -225,19 +239,21 @@ func (s *Component) Tick(ctx context.Context, now time.Time) {
 	if err != nil {
 		return
 	}
-	coord, host := s.host.CodeReviewCoord(), s.host.CodeReviewHost()
-	limits := codereview.BudgetLimits(s.host.ReviewConfig(ctx))
+	coord, host, hasCodeReview := s.codeReviewCollaborators()
+	limits := codereview.BudgetLimits(s.reviewConfig(ctx))
 	for _, e := range reviews {
 		switch e.State {
 		case Running:
-			if res, done := coord.FlightResult(e.ID); done {
-				s.applySessionReviewResult(ctx, e, res)
-				continue
+			if hasCodeReview {
+				if res, done := coord.FlightResult(e.ID); done {
+					s.applySessionReviewResult(ctx, e, res)
+					continue
+				}
 			}
 			switch {
 			case now.Sub(e.StartedAt) > limits.MaxDuration:
 				s.failSessionReview(ctx, e, "timeout")
-			case e.ReviewerID != "":
+			case e.ReviewerID != "" && hasCodeReview:
 				c, ok := s.host.Session(ctx, e.MachineID, e.ReviewerID)
 				if !ok || c.Starting {
 					continue
@@ -270,7 +286,7 @@ func (s *Component) Tick(ctx context.Context, now time.Time) {
 					}
 					return nil
 				})
-				s.host.PublishSoon()
+				s.publishSoon()
 			}
 		}
 		if e.State != Running && e.CleanedAt == nil {
@@ -333,7 +349,7 @@ func (s *Component) prepareSessionReviewAnswer(ctx context.Context, id string, r
 	if e.State != Pending {
 		return true, false, e, "", nil
 	}
-	if err := s.host.AnswerRefusal(r); err != nil {
+	if err := answerRefusal(r); err != nil {
 		return true, true, e, "", err
 	}
 	action := codereview.ClassifyAnswer(ix, r)
@@ -388,7 +404,7 @@ func (s *Component) deliverSessionReview(ctx context.Context, e *Review) error {
 			return errors.New("the source Agent session is unavailable")
 		}
 		mode = sessionReviewAnswerSend
-		if s.host.StoppedAgent(c) {
+		if outboundonce.StoppedAgent(c) {
 			mode = sessionReviewAnswerResume
 		}
 		if err := s.mutateSessionReview(ctx, e.ID, func(v *Review) error {
@@ -456,6 +472,6 @@ func (s *Component) finishSessionReviewAnswer(ctx context.Context, e Review, act
 			return err
 		}
 	}
-	s.host.PublishSoon()
+	s.publishSoon()
 	return nil
 }

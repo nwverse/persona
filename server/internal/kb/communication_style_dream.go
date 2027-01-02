@@ -90,12 +90,17 @@ func readStyleDreamMeta(s *Store, kind, id string) (styleDreamMeta, map[string]j
 	if SafeID(id) == "" || (kind != KindChat && kind != KindPerson) {
 		return meta, nil, ErrNotFound
 	}
-	raw, ok, err := readRegularFileStrict(s.entityPath(kind, id))
+	path := s.entityPath(kind, id)
+	raw, ok, err := readRegularFileStrict(path)
 	if err != nil {
 		return meta, nil, err
 	}
 	if !ok {
 		return meta, nil, ErrNotFound
+	}
+	raw, err = s.openFileIfSealed(path, raw)
+	if err != nil {
+		return meta, nil, err
 	}
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return meta, nil, err
@@ -194,6 +199,8 @@ func (e *Engine) mutateStyleDream(kind, id, opID, revision, before, after string
 	if opID == "" || len(opID) > 128 || before == after || after == "" || SanitizeCommunicationStyle(before) != before || SanitizeCommunicationStyle(after) != after {
 		return CommunicationStyleDreamConflict, nil
 	}
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	receipt, state, written, err := e.Store.writeStyleDream(kind, id, opID, revision, before, after, undo)
@@ -202,6 +209,7 @@ func (e *Engine) mutateStyleDream(kind, id, opID, revision, before, after string
 	}
 	if written {
 		e.Store.notify(kind, id, "metadata")
+		e.Store.notifyContextPut(kind, id, nil, "", false)
 	}
 	return e.refreshStyleDream(kind, id, receipt)
 }
@@ -286,7 +294,15 @@ func (s *Store) writeStyleDream(kind, id, opID, revision, before, after string, 
 	if err != nil {
 		return receipt, state, false, err
 	}
-	if err := archiveWrite(s.entityPath(kind, id), append(raw, '\n')); err != nil {
+	disk := append(raw, '\n')
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		sealed, sealErr := s.sealBlob(kind, id, "meta.json", disk)
+		if sealErr != nil {
+			return receipt, state, false, sealErr
+		}
+		disk = sealed
+	}
+	if err := archiveWrite(s.entityPath(kind, id), disk); err != nil {
 		return receipt, state, false, err
 	}
 	s.noteCommunicationStyle(kind, id, next != "")

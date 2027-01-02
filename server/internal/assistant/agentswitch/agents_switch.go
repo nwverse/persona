@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -86,6 +88,9 @@ type switchItem struct {
 // AgentsSwitch is the agents_switch tool: it moves the agents args names, or those its filters keep, to another
 // launcher, each as its state allows, after one confirmation for the whole batch, and answers with a line per agent.
 func (s *Component) AgentsSwitch(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+	if s == nil || s.host == nil {
+		return "", errors.New("agent switch host unavailable")
+	}
 	var a agentsSwitchArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
@@ -115,10 +120,10 @@ func (s *Component) AgentsSwitch(ctx context.Context, machine, self string, args
 	}
 	// One confirmation for the whole batch (in the health space: one card), never one per agent.
 	summary := fmt.Sprintf("→ %s\n\n%s", t.Launcher, strings.Join(lines, "\n"))
-	if ok, outcome, err := s.host.ConfirmOutbound(ctx, machine, self, "agents_switch", "", summary, args); err != nil {
+	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "agents_switch", "", summary, args); err != nil {
 		return "", err
 	} else if !ok {
-		return s.host.OutboundNotDone(outcome, "The user declined on the phone: no agent was moved and nothing was sent.",
+		return outboundonce.NotDone(outcome, "The user declined on the phone: no agent was moved and nothing was sent.",
 			"no agent was moved and nothing was sent"), nil
 	}
 	sem := make(chan struct{}, switchParallel)
@@ -163,18 +168,25 @@ func (s *Component) switchItems(ctx context.Context, a agentsSwitchArgs, t switc
 		return out, nil
 	}
 	from := strings.TrimSpace(a.FromLauncher)
-	for _, m := range s.host.DeviceList(ctx) {
-		if a.Machine != "" {
-			if want, ok := s.host.MachineByName(ctx, a.Machine); !ok || want.ID != m.ID {
-				continue
-			}
+	devices := s.host.DeviceList(ctx)
+	var filterID string
+	if a.Machine != "" {
+		want, ok := assistantwire.FindMachine(devices, a.Machine)
+		if !ok {
+			return nil, nil
+		}
+		filterID = want.ID
+	}
+	for _, m := range devices {
+		if filterID != "" && m.ID != filterID {
+			continue
 		}
 		list, _ := s.host.Sessions(ctx, m.ID)
 		for _, c := range list {
 			// The filter takes the running Claude Code agents in terminals; the rest is not what "all of them" means.
 			// A stopped one only when Persona started it: its record says how it resumes.
 			if c.Assistant || c.SourceKind != "" || c.Archived || (c.Agent != "" && c.Agent != "claude") ||
-				s.host.Stopped(c) && !c.StartedByPersona {
+				stoppedSession(c) && !c.StartedByPersona {
 				continue
 			}
 			own := cmp.Or(c.Launcher, "claude")
@@ -198,7 +210,7 @@ func (s *Component) switchPlan(ctx context.Context, m assistantwire.Device, c pr
 	if s.switchAwaitsOwner(c) {
 		return refuse(fmt.Errorf("has an unresolved approval or question: resolve it directly with the owner first; switching never grants or dismisses approvals"))
 	}
-	stopped := s.host.Stopped(c)
+	stopped := stoppedSession(c)
 	if stopped && !c.Assistant && c.SourceKind == "" && (c.Agent == "" || c.Agent == "claude") {
 		if cmp.Or(c.Launcher, "claude") == t.Launcher {
 			return refuse(fmt.Errorf("resumes on %s already", t.Launcher))
@@ -245,18 +257,29 @@ func (s *Component) stoppedOnLimit(c proto.Session) bool {
 // selected. Its switch goes on to the node, which answers the question with that choice (#6242): the switch is what
 // moves the agent off its limit, and it grants or dismisses nothing the owner was asked (#21797).
 func (s *Component) switchAwaitsOwner(c proto.Session) bool {
-	return s.host.SessionUnresolvedApproval(c) && !s.limitQuestionOnly(c)
+	if s == nil || s.host == nil {
+		return true
+	}
+	pending := s.host.PendingInteractions()
+	return permconfirm.SessionUnresolvedApproval(c, pending) && !limitQuestionOnlyIn(c, pending)
 }
 
 // limitQuestionOnly: blocked agent c waits on Claude Code's usage-limit question with "Stop and wait for limit to
 // reset" selected (its screen card, read as the node reads it) and on nothing else. Another choice selected, any
 // other dialog, or another card beside it: false.
 func (s *Component) limitQuestionOnly(c proto.Session) bool {
+	if s == nil || s.host == nil {
+		return false
+	}
+	return limitQuestionOnlyIn(c, s.host.PendingInteractions())
+}
+
+func limitQuestionOnlyIn(c proto.Session, pending []proto.Interaction) bool {
 	if c.MachineID == "" || c.SessionID == "" || c.Status != proto.StatusBlocked || c.PendingInteractions > 1 {
 		return false
 	}
 	var cards []proto.Interaction
-	for _, ix := range s.host.PendingInteractions() {
+	for _, ix := range pending {
 		if ix.MachineID == c.MachineID && ix.SessionID == c.SessionID {
 			cards = append(cards, ix)
 		}
@@ -287,7 +310,7 @@ func (s *Component) switchNowOrQueue(ctx context.Context, it *switchItem, t swit
 	var source *proto.MessageSource
 	if it.plan == switchContinued {
 		text = prompts.RenderAgentLimitContinue(answerlang.Of(s.host.Hello(ctx).Locale))
-		source = s.host.AutoContinueSource()
+		source = autoContinueSource()
 		if theirs, err := s.host.SupervisedElsewhere(ctx, self, it.m, it.c); err == nil && theirs {
 			text = prompts.RenderSideConversation(text)
 		}
@@ -387,6 +410,9 @@ func switchKey(machine, session string) string { return machine + "/" + session 
 
 // loadSwitchQueue reads the queued switches once; without a store they live in memory only.
 func (c *Component) loadSwitchQueue(ctx context.Context) {
+	if c == nil || c.host == nil || c.q == nil {
+		return
+	}
 	q := c.q
 	q.mu.Lock()
 	loaded := q.loaded
@@ -426,6 +452,9 @@ func (c *Component) loadSwitchQueue(ctx context.Context) {
 
 // saveSwitchQueue writes the queue as it is now.
 func (c *Component) saveSwitchQueue(ctx context.Context) {
+	if c == nil || c.host == nil || c.q == nil {
+		return
+	}
 	st := c.host.Store()
 	if st == nil {
 		return
@@ -447,6 +476,12 @@ func (c *Component) saveSwitchQueue(ctx context.Context) {
 
 // queueSwitch queues it for the end of its turn; switchQueued, or switchRefused when it cannot be kept.
 func (s *Component) queueSwitch(ctx context.Context, it *switchItem, t switchTarget, self string) string {
+	if s == nil || s.host == nil || s.q == nil {
+		if it != nil {
+			it.why = "switch queue unavailable"
+		}
+		return switchRefused
+	}
 	s.loadSwitchQueue(ctx)
 	q := s.q
 	k := switchKey(it.m.ID, it.c.SessionID)
@@ -466,6 +501,9 @@ func (s *Component) queueSwitch(ctx context.Context, it *switchItem, t switchTar
 
 // QueuedLauncher is the launcher session id on machine is queued to switch to, "" when none.
 func (c *Component) QueuedLauncher(machine, id string) string {
+	if c == nil || c.q == nil {
+		return ""
+	}
 	q := c.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -474,6 +512,9 @@ func (c *Component) QueuedLauncher(machine, id string) string {
 
 // Listed follows machine's new session list: a queued agent whose turn ended is switched now.
 func (c *Component) Listed(machine string) {
+	if c == nil || c.host == nil || c.q == nil {
+		return
+	}
 	q := c.q
 	q.mu.Lock()
 	loaded := q.loaded
@@ -488,6 +529,9 @@ func (c *Component) Listed(machine string) {
 // runSwitchQueue carries out machine's queued switches whose agents are no longer busy, and drops the ones that no
 // longer apply.
 func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
+	if s == nil || s.host == nil || s.q == nil {
+		return
+	}
 	s.loadSwitchQueue(ctx)
 	q := s.q
 	now := time.Now()
@@ -512,7 +556,7 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 		switch {
 		case now.Sub(w.At) > switchQueueMaxAge:
 			drop = "queued over a day ago"
-		case !ok || s.host.Stopped(c) && !c.StartedByPersona:
+		case !ok || stoppedSession(c) && !c.StartedByPersona:
 			drop = "it stopped or is gone"
 		case cmp.Or(c.Launcher, "claude") == w.Launcher && !c.OffLauncher: // off it: the switch back (#11792)
 			drop = "it runs there already"
@@ -520,7 +564,7 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 			drop = "it moved to another launcher meanwhile"
 		case s.switchAwaitsOwner(c):
 			drop = "has an unresolved approval or question"
-		case s.host.Stopped(c): // stopped meanwhile: its Resume is pointed there instead
+		case stoppedSession(c): // stopped meanwhile: its Resume is pointed there instead
 		case !onLimit && switchWaits(c):
 			continue
 		}
@@ -564,20 +608,23 @@ func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
 func (s *Component) runQueuedSwitch(ctx context.Context, w queuedSwitch, c proto.Session) {
 	k := switchKey(w.Machine, w.Session)
 	q := s.q
-	m, ok := s.host.Device(ctx, w.Machine)
-	if !ok {
-		m = assistantwire.Device{ID: w.Machine, Name: w.Machine}
+	m := assistantwire.Device{ID: w.Machine, Name: w.Machine}
+	for _, d := range s.host.DeviceList(ctx) {
+		if d.ID == w.Machine {
+			m = d
+			break
+		}
 	}
 	t := switchTarget{Launcher: w.Launcher, Model: w.Model, Effort: w.Effort}
 	text := ""
 	var source *proto.MessageSource
 	var err error
-	if s.host.Stopped(c) {
+	if stoppedSession(c) {
 		err = s.retargetStopped(ctx, m, c, t)
 	} else {
 		if s.stoppedOnLimit(c) {
 			text = prompts.RenderAgentLimitContinue(answerlang.Of(s.host.Hello(ctx).Locale))
-			source = s.host.AutoContinueSource()
+			source = autoContinueSource()
 			if theirs, err := s.host.SupervisedElsewhere(ctx, w.By, m, c); err == nil && theirs {
 				text = prompts.RenderSideConversation(text)
 			}

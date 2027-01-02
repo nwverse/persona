@@ -354,7 +354,7 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 		return false
 	}
 	machine := s.canonical(ix.MachineID)
-	hasOpen, cancelledID, cancelledAt := s.todos.cardCancellation(machine, dispatch, ix.SessionID, s.canonical)
+	hasOpen, cancelledID, cancelledAt := s.book().CardCancellation(machine, dispatch, ix.SessionID, s.canonical)
 	lastMsg := s.fleet.list.LatestUserMessage([][2]string{
 		{machine, ix.SessionID}, {ix.MachineID, ix.SessionID}, {machine, dispatch}, {ix.MachineID, dispatch},
 	})
@@ -367,13 +367,6 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 		return true
 	}
 	return false
-}
-
-func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string, canonical func(string) string) (bool, string, time.Time) {
-	b.mu.RLock()
-	todos := todobook.SessionTodos(b.todos, dispatch, interactionSession)
-	b.mu.RUnlock() // resolving an alias can read the store
-	return todobook.CardCancellation(todos, machine, dispatch, interactionSession, canonical)
 }
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {
@@ -446,7 +439,7 @@ func (s *Service) deviceControlLadder(ctx context.Context, ix proto.Interaction)
 }
 
 // openReviewID is t's id while its supervision review is open (neither accepted nor cancelled), else empty.
-func openReviewID(t Todo, found bool) string {
+func openReviewID(t todobook.Todo, found bool) string {
 	if found && t.Supervision != nil {
 		if state := t.Supervision.StateOf(t); state != todobook.ReviewAccepted && state != todobook.ReviewCancelled {
 			return t.ID
@@ -598,7 +591,7 @@ func (s *Service) attachChainRoute(ctx context.Context, ix proto.Interaction, la
 	})
 	chain.Match(func(c custody.Chain) { s.logf("card %s on its custody chain: %s", ix.ID, custodyadapt.Log(c)) },
 		func() { s.logf("card %s on its custody chain: %s", ix.ID, via) })
-	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
+	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed && !v.JustNoticed() {
 		s.noteCardBurstCoalesced(ix, v, "chain_route")
 		return true
 	}

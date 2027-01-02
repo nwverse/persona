@@ -2,6 +2,7 @@ package artifactrules
 
 import (
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // Caller modes for a platform request: the page's owner (a live owner session for the page's owner), a visitor,
@@ -61,5 +62,5 @@ func (c Caller) CanAppend() bool {
 
 // CanRead reports whether the caller may read the given scope.
 func (c Caller) CanRead(scope string) bool {
-	return scope != db.ArtifactStateMine || c.mode != ModeVisitor
+	return scope != statestore.ArtifactStateMine || c.mode != ModeVisitor
 }

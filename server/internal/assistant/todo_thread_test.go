@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -31,7 +32,7 @@ func todosToldNow(t testing.TB, s *Service) {
 // A todo's chat thread (todo_thread.go, #5279): bound, rebound, unbound; one per todo and one todo per thread; the
 // apps get it with the todo and are told when it changes.
 
-func threadOf(t *testing.T, e *todoEnv, id string) *TodoThread {
+func threadOf(t *testing.T, e *todoEnv, id string) *db.TodoThread {
 	t.Helper()
 	got := e.get(id)
 	if got == nil {
@@ -48,7 +49,7 @@ func todosEvents(e *todoEnv) int {
 func TestTodoThreadBinding(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		a, b := e.create("发版").ID, e.create("别的事").ID
-		first := TodoThread{Channel: "feishu", ChatID: "oc_test", ThreadID: "omt_test_1", Title: "Release 1.3"}
+		first := db.TodoThread{Channel: "feishu", ChatID: "oc_test", ThreadID: "omt_test_1", Title: "Release 1.3"}
 		if threadOf(t, e, a) != nil {
 			t.Fatal("a new todo has a thread")
 		}
@@ -56,7 +57,7 @@ func TestTodoThreadBinding(t *testing.T) {
 		// Bind: the todo comes back with it (trimmed), updated_at moves, the apps are told.
 		before, events := e.get(a).UpdatedAt, todosEvents(e)
 		time.Sleep(2 * time.Millisecond)
-		var res struct{ Todo Todo }
+		var res struct{ Todo todobook.Todo }
 		w := e.must("PUT", "/api/v1/todos/"+a+"/thread", `{"channel":" Feishu ","chat_id":"oc_test","thread_id":"omt_test_1 ","title":" Release 1.3 "}`)
 		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Todo.Thread == nil || *res.Todo.Thread != first {
 			t.Fatalf("bind answered %s (%v)", w.Body, err)
@@ -108,7 +109,7 @@ func TestTodoThreadBinding(t *testing.T) {
 		events, before = todosEvents(e), e.get(a).UpdatedAt
 		time.Sleep(2 * time.Millisecond)
 		w = e.must("DELETE", "/api/v1/todos/"+a+"/thread", "")
-		var unbound struct{ Todo Todo }
+		var unbound struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(w.Body.Bytes(), &unbound); err != nil || unbound.Todo.Thread != nil || unbound.Todo.ID != a {
 			t.Fatalf("unbind answered %s (%v)", w.Body, err)
 		}

@@ -269,7 +269,7 @@ func (e *Engine) entitySensitivityStrict(kind, id string) (sensitive bool, categ
 		return sens, cat, true, nil
 	case KindTopic:
 		var t Topic
-		ok, err := readRegularJSONStrict(e.Store.path(KindTopic, id, "meta.json"), &t)
+		ok, err := e.Store.readCodecJSONStrict(e.Store.path(KindTopic, id, "meta.json"), &t)
 		if err != nil || !ok {
 			return false, "", false, err
 		}
@@ -320,6 +320,10 @@ func (s *Store) recordingSensitivityStrict(id string) (sensitive bool, category 
 		if err != nil || !ok {
 			return false, "", false, err
 		}
+	}
+	raw, err = s.openBlob(KindRecording, id, "meta.json", raw)
+	if err != nil {
+		return false, "", false, err
 	}
 	var r Recording
 	if err := json.Unmarshal(raw, &r); err != nil {

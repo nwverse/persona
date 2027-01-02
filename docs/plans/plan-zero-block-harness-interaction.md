@@ -125,7 +125,7 @@ turn is active).
 
 **Wave 3 Cross-Platform Auto-Install & Doctor Self-Healing (#22091).**
 - **Claude Code**: Extends `claudePluginAuto` to macOS, Windows, and Linux; expands `claudePluginDirs` and `globalhooks.go` to cover all non-temporary `CLAUDE_CONFIG_DIR` paths while excluding temp/data directories; invokes immediate `Keeper.Wake()` on startup/upgrade; triggers rate-limited `refreshClaudeDirs()` on unknown PIDs in `ccPluginRequest`; and adds localized `claude-plugin` Doctor check + `--fix`.
-- **Antigravity (AGY)**: Adds macOS `agy-legacy-launchagent` Doctor check + `--fix` to bootout and disable orphaned standalone LaunchAgents; adds two-probe debounced system proxy change detection with idle-only companion restart in `agybridge.go`; and adds `ALL_PROXY` (`socks5://` / `socks5h://`) tunneling support in `integrations/antigravity/lib/provider.js`.
+- **Antigravity (AGY)**: Adds macOS `agy-legacy-launchagent` Doctor check + `--fix` to bootout and disable orphaned standalone LaunchAgents; adds two-probe debounced system proxy change detection with idle-only companion restart in `runtimehost/companions/agy.go`; and adds `ALL_PROXY` (`socks5://` / `socks5h://`) tunneling support in `integrations/antigravity/lib/provider.js`.
 - **Codex**: Adds `doctor --fix` repair for `hooks.json` that restores Persona's async-only observation hooks and strips any legacy Persona `PermissionRequest` hooks while preserving non-blocking trust boundaries.
 
 ## Exclusive File Boundaries & Per-Package Ownership
@@ -136,8 +136,8 @@ To prevent merge conflicts and cross-cutting regressions across concurrent worke
 | :--- | :--- | :--- |
 | **Claude Bridge & Outside** | `server/internal/node/agentexec/claude/ccplugin/delivery.go`<br>`server/internal/node/agentexec/claude/ccplugin/review.go`<br>`server/internal/node/claudebg.go`<br>`server/internal/node/claudeoutside_ask.go`<br>`server/internal/node/agent_status.go`<br>`server/internal/node/claudestatus.go`<br>`integrations/claude-code-plugin/**` | Claude Track (`w1-claude-bridge`) |
 | **Codex Harness** | `server/internal/node/codex*.go`<br>`server/internal/node/appserver*.go`<br>`integrations/codex/**` | Codex Track (`w1-codex`) |
-| **Antigravity (AGY)** | `server/internal/node/hostherdrcore.go`<br>`server/internal/node/agypresence*.go`<br>`server/internal/node/agentexec/agy/transcript/transcript.go`<br>`server/internal/node/agybridge.go`<br>`integrations/antigravity/**` | AGY Track (`w1-agy`) |
-| **Shared Composition** | `server/internal/node/sessions.go` (isolated sections only) | Handled with minimal surgical diffs |
+| **Antigravity (AGY)** | `server/internal/node/hostherdrcore.go`<br>`server/internal/node/agypresence*.go`<br>`server/internal/node/agentexec/agy/transcript/transcript.go`<br>`server/internal/node/runtimehost/companions/agy.go`<br>`integrations/antigravity/**` | AGY Track (`w1-agy`) |
+| **Shared Composition** | `server/internal/node/resident/sessionlist/merge.go` (isolated sections only) | Handled with minimal surgical diffs |
 
 ---
 

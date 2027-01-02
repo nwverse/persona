@@ -9,18 +9,28 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type agentDirectory struct {
+	home, dir string
+	guests    assistantguest.Paths
+}
+
+func (n *Node) agentDirectory() agentDirectory {
+	return agentDirectory{n.home, n.dir, n.guestPaths(nil)}
+}
+
 // The destination owns path resolution: the hub cannot resolve a remote symlink.
-func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
+func (n agentDirectory) GuardAgentDirectory(ctx context.Context, cwd string) error {
 	cwd = proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 	resolved, states, blocked := managedworkspace.CheckAgentDirectory(cwd, n.dir, identity.DataDir(n.home))
 	for _, path := range []string{cwd, resolved} {
-		blocked = blocked || identity.IsAssistantDir(path) || n.guestPaths(nil).Extension(path) || n.guestPaths(nil).Room(path)
+		blocked = blocked || identity.IsAssistantDir(path) || n.guests.Extension(path) || n.guests.Room(path)
 	}
 	cwd = resolved
 	candidate, statErr := os.Stat(cwd)
@@ -66,7 +76,7 @@ const agentRulesFile = "agent-rules.md"
 
 // agentStartRules is rules followed by this computer's agent-rules.md when it has text, else rules as they are (no
 // file, an empty one, or one that cannot be read).
-func (n *Node) agentStartRules(rules string) string {
+func (n agentDirectory) agentStartRules(rules string) string {
 	if n.dir == "" {
 		return rules
 	}

@@ -17,285 +17,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/runnerexit"
 )
-
-// A transient failure goes to the manager's durable retry scheduler: the node must not replay the request or retry immediately.
-func TestAssistantTransientErrorWaitsForManager(t *testing.T) {
-	f := cliTest(t)
-	script := `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-echo '{"type":"system","subtype":"init"}'
-while IFS= read -r line; do
-  case "$line" in *'"type":"user"'*)
-    printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-    count=$(cat "$CLI_FAKE_DIR/refusals" 2>/dev/null || echo 0)
-    if [ "$count" -eq 0 ]; then
-      echo 1 > "$CLI_FAKE_DIR/refusals"
-      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 503 no eligible upstream account is currently available"}'
-    else
-      echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-      echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answered"}},"parent_tool_use_id":null}'
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"answered"}'
-    fi ;;
-  esac
-done
-`
-	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	if got := f.file("user.jsonl"); strings.Count(got, `"type":"user"`) != 1 || strings.Count(got, "original request") != 1 {
-		t.Fatalf("node started a retry instead of waiting for the manager: %s", got)
-	}
-}
-
-// Explicit account-restriction envelopes whose message also mentions "Model not available" must stop node recovery
-// immediately without recording model-route unavailability or resending the request (#51866).
-func TestAssistantAccountRestrictedWithModelUnavailableWordingDoesNotRetry(t *testing.T) {
-	const errText = `API Error: 503 {\"error\":{\"code\":\"account_disabled\",\"message\":\"Model not available for this account\"}}`
-	f := cliTest(t)
-	script := `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-echo '{"type":"system","subtype":"init"}'
-while IFS= read -r line; do
-  case "$line" in *'"type":"user"'*)
-    printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-    count=$(cat "$CLI_FAKE_DIR/failures" 2>/dev/null || echo 0)
-    if [ "$count" -eq 0 ]; then
-      echo 1 > "$CLI_FAKE_DIR/failures"
-      echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-      echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"first answer"}},"parent_tool_use_id":null}'
-      printf '{"type":"assistant","uuid":"first","timestamp":"2026-11-10T00:00:00Z","message":{"role":"assistant","model":"primary-model","content":[{"type":"text","text":"first answer"}]}}\n' >> "$CLI_FAKE_DIR/transcript.jsonl"
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"first answer"}'
-    else
-      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"` + errText + `"}'
-    fi ;;
-  esac
-done
-`
-	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	f.n.localTranscripts.Paths().SetNow(id, filepath.Join(f.dir, "transcript.jsonl"))
-	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: t.TempDir(), launcher: "claude", text: "next request"}); err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	got := f.file("user.jsonl")
-	if strings.Count(got, `"type":"user"`) != 2 || strings.Count(got, "next request") != 1 || strings.Contains(got, "temporary model-service error") {
-		t.Fatalf("node retried an explicit account_disabled error with model-unavailable wording: %s", got)
-	}
-	raw := `API Error: 503 {"error":{"code":"account_disabled","message":"Model not available for this account"}}`
-	if assistantrecovery.ModelRouteUnavailable(raw) {
-		t.Fatalf("ModelRouteUnavailable(%q) = true, want false", raw)
-	}
-	v := assistantrecovery.ClassifyFailure(true, false, false, false, false, false, "claude", raw, "primary-model", time.Now(), time.Now(), time.Hour, []string{proto.TurnErrorTransient})
-	if !v.Stop() || v.Missing() || v.Ordinary() || v.DeferScheduler() {
-		t.Fatalf("ClassifyFailure(%q) = %+v, want stop-only verdict", raw, v)
-	}
-}
-
-// A model that answered moments ago can be transiently missing at the gateway; the real stream-json seam retries it once without repeating the owner's message (#5234).
-func TestAssistantTransientErrorRetriesAModelThatJustAnswered(t *testing.T) {
-	f := cliTest(t)
-	script := `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-echo '{"type":"system","subtype":"init"}'
-while IFS= read -r line; do
-  case "$line" in *'"type":"user"'*)
-    printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-    count=$(cat "$CLI_FAKE_DIR/failures" 2>/dev/null || echo 0)
-    if [ "$count" -eq 0 ]; then
-      echo 1 > "$CLI_FAKE_DIR/failures"
-      echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-      echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"first answer"}},"parent_tool_use_id":null}'
-      printf '{"type":"assistant","uuid":"first","timestamp":"2026-11-10T00:00:00Z","message":{"role":"assistant","model":"primary-model","content":[{"type":"text","text":"first answer"}]}}\n' >> "$CLI_FAKE_DIR/transcript.jsonl"
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"first answer"}'
-    elif [ "$count" -eq 1 ]; then
-      echo 2 > "$CLI_FAKE_DIR/failures"
-      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}'
-    else
-      echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-      echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"recovered answer"}},"parent_tool_use_id":null}'
-      printf '{"type":"assistant","uuid":"recovered","timestamp":"2026-11-10T00:01:00Z","message":{"role":"assistant","model":"primary-model","content":[{"type":"text","text":"recovered answer"}]}}\n' >> "$CLI_FAKE_DIR/transcript.jsonl"
-      echo '{"type":"result","subtype":"success","is_error":false,"result":"recovered answer"}'
-    fi ;;
-  esac
-done
-`
-	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	f.n.localTranscripts.Paths().SetNow(id, filepath.Join(f.dir, "transcript.jsonl"))
-	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: t.TempDir(), launcher: "claude", text: "next request"}); err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	got := f.file("user.jsonl")
-	if strings.Count(got, "next request") != 1 {
-		t.Fatalf("the owner's message was not sent exactly once: %s", got)
-	}
-	var retryText string
-	for _, raw := range strings.Split(strings.TrimSpace(got), "\n") {
-		var line struct {
-			Message struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"message"`
-		}
-		if err := json.Unmarshal([]byte(raw), &line); err != nil {
-			t.Fatal(err)
-		}
-		for _, block := range line.Message.Content {
-			if strings.Contains(block.Text, "temporary model-service error") {
-				retryText = block.Text
-			}
-		}
-	}
-	if retryText != prompts.RenderModelRetry() {
-		t.Fatalf("a transient model route did not use the retry prompt: %s", got)
-	}
-	if p := f.proc(id); p == nil || nowOf(p).ReplyModel != "primary-model" || !repliedYet(p) {
-		t.Fatalf("the recovered model did not answer: %+v", p)
-	}
-}
-
-func TestAssistantServiceFailureDoesNotSwitchLauncher(t *testing.T) {
-	f := cliTest(t)
-	script := `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-echo '{"type":"system","subtype":"init"}'
-echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
-model=primary-model
-case "$*" in *'--model fallback-model'*) model=fallback-model ;; esac
-while IFS= read -r line; do
-  case "$line" in
-    *'"subtype":"initialize"'*)
-      echo '{"type":"control_response","response":{"subtype":"success","request_id":"persona-models","response":{"models":[{"value":"default","displayName":"Default"},{"value":"primary-model","resolvedModel":"primary-model","displayName":"Primary"},{"value":"fallback-model","resolvedModel":"fallback-model","displayName":"Fallback"}]}}}' ;;
-    *'"type":"user"'*)
-      printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-      count=$(cat "$CLI_FAKE_DIR/attempts" 2>/dev/null || echo 0)
-      count=$((count+1))
-      echo "$count" > "$CLI_FAKE_DIR/attempts"
-      if [ "$count" -le 2 ]; then
-        if [ "$count" -eq 2 ]; then
-          echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-        fi
-        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 503 no eligible upstream account is currently available"}'
-      else
-        printf '{"type":"stream_event","event":{"type":"message_start","message":{"model":"%s","usage":{"input_tokens":5}}},"parent_tool_use_id":null}\n' "$model"
-        printf '{"type":"assistant","uuid":"final","timestamp":"2026-11-10T00:00:00Z","message":{"role":"assistant","model":"%s","content":[{"type":"text","text":"answered by fallback"}]}}\n' "$model" >> "$CLI_FAKE_DIR/transcript.jsonl"
-        echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answered by fallback"}},"parent_tool_use_id":null}'
-        echo '{"type":"result","subtype":"success","is_error":false,"result":"answered by fallback"}'
-      fi ;;
-  esac
-done
-`
-	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.n.mu.Lock()
-	f.n.localTranscripts.Paths().SetNow(id, filepath.Join(f.dir, "transcript.jsonl"))
-	f.n.mu.Unlock()
-	f.idle(t, id)
-	if got := f.file("user.jsonl"); strings.Count(got, `"type":"user"`) != 1 {
-		t.Fatalf("node replayed an outage instead of awaiting scheduled recovery: %s", got)
-	}
-	if got := f.file("cli-argv"); strings.Contains(got, "--model fallback-model") {
-		t.Fatalf("temporary outage switched models before manager recovery: %s", got)
-	}
-}
-
-// A recovery resend continues the failed turn, not a user interjection: neither the same-model retry nor the next-model resend carries the mid-turn note or moves foreground work to background even with interject_background and background_tasks (#10178); the fake CLI is the real process/stream-json seam, not a model call.
-func TestAssistantRecoveryResendIsNoInterjection(t *testing.T) {
-	f := cliTest(t)
-	script := `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-echo '{"type":"system","subtype":"init","claude_code_version":"2.1.322"}'
-echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
-model=primary-model
-case "$*" in *'--model fallback-model'*) model=fallback-model ;; esac
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$CLI_FAKE_DIR/stdin.jsonl"
-  case "$line" in
-    *'"subtype":"initialize"'*)
-      echo '{"type":"control_response","response":{"subtype":"success","request_id":"persona-models","response":{"models":[{"value":"default","displayName":"Default"},{"value":"primary-model","resolvedModel":"primary-model","displayName":"Primary"},{"value":"fallback-model","resolvedModel":"fallback-model","displayName":"Fallback"}]}}}' ;;
-    *'"type":"control_request"'*)
-      id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id" ;;
-    *'"type":"user"'*)
-      printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-      count=$(cat "$CLI_FAKE_DIR/attempts" 2>/dev/null || echo 0)
-      count=$((count+1))
-      echo "$count" > "$CLI_FAKE_DIR/attempts"
-      if [ "$count" -eq 1 ]; then
-        echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}'
-      elif [ "$count" -eq 2 ]; then
-        # The same-model retry fails a moment later: any control the node writes after it is in reaches this process.
-        echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-        (sleep 0.5; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}') &
-      else
-        printf '{"type":"stream_event","event":{"type":"message_start","message":{"model":"%s","usage":{"input_tokens":5}}},"parent_tool_use_id":null}\n' "$model"
-        echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answered by fallback"}},"parent_tool_use_id":null}'
-        echo '{"type":"result","subtype":"success","is_error":false,"result":"answered by fallback"}'
-      fi ;;
-  esac
-done
-`
-	replaceFakeClaude(t, script)
-	// The manager sends every message of a conversation with interject_background while the setting is on.
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"}, modelExecution{Fingerprint: "fp", Interject: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cliWait(t, "the same-model retry, then the next launcher model's resend", func() bool {
-		return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3
-	})
-	f.idle(t, id)
-	if p := f.proc(id); p == nil || nowOf(p).Model.Model != "fallback-model" {
-		t.Fatalf("the next model did not answer: %+v", p)
-	}
-	notes := map[string]bool{prompts.RenderInterject(prompts.Interject{}): true, prompts.RenderInterject(prompts.Interject{Background: true}): true}
-	lines := strings.Split(strings.TrimSpace(f.file("user.jsonl")), "\n")
-	for i, raw := range lines {
-		var line struct {
-			Message struct {
-				Content []struct {
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"message"`
-		}
-		if err := json.Unmarshal([]byte(raw), &line); err != nil {
-			t.Fatal(err)
-		}
-		retry, note := false, false
-		for _, block := range line.Message.Content {
-			retry = retry || block.Text == prompts.RenderModelRetry()
-			note = note || notes[block.Text]
-		}
-		if i > 0 && !retry {
-			t.Fatalf("resend %d is not the model retry prompt: %s", i, raw)
-		}
-		if note {
-			t.Errorf("resend %d (%s) carries the mid-turn interjection note: %s", i, map[int]string{0: "the owner's message", 1: "same-model retry", 2: "next model"}[i], raw)
-		}
-	}
-	if got := f.file("stdin.jsonl"); strings.Contains(got, `"subtype":"background_tasks"`) {
-		t.Errorf("a recovery resend moved foreground work to the background:\n%s", got)
-	}
-}
 
 func TestAssistantCodexStructuredRecoveryClasses(t *testing.T) {
 	for _, tc := range []struct {
@@ -368,37 +94,6 @@ func TestAssistantFallbackDoesNotRepeatTheResolvedAlias(t *testing.T) {
 	}
 }
 
-func TestAssistantRecoveryStopsAfterBothModelsAndTheirRetries(t *testing.T) {
-	f := cliTest(t)
-	script := `echo '{"type":"system","subtype":"init"}'
-echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
-model=primary-model
-case "$*" in *'--model fallback-model'*) model=fallback-model ;; esac
-while IFS= read -r line; do
-  case "$line" in
-    *'"subtype":"initialize"'*)
-      echo '{"type":"control_response","response":{"subtype":"success","request_id":"persona-models","response":{"models":[{"value":"default"},{"value":"primary-model","resolvedModel":"primary-model"},{"value":"fallback-model","resolvedModel":"fallback-model"}]}}}' ;;
-    *'"type":"user"'*)
-      printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-      printf '{"type":"stream_event","event":{"type":"message_start","message":{"model":"%s","usage":{"input_tokens":5}}},"parent_tool_use_id":null}\n' "$model"
-      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model ('"$model"'). It may not exist or you may not have access to it."}' ;;
-  esac
-done
-`
-	replaceFakeClaude(t, script)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	if got := strings.Count(f.file("user.jsonl"), `"type":"user"`); got != 3 {
-		t.Fatalf("two unavailable models made %d requests, want 3", got)
-	}
-	if p := f.proc(id); p == nil || nowOf(p).Model.Model != "fallback-model" || nowOf(p).ReplyModel != "fallback-model" || nowOf(p).Busy {
-		t.Fatalf("the exhausted recovery did not retain the final model and error state: %+v", p)
-	}
-}
-
 // The switch registers the replacement before marking it busy and sending the retry; the fixture's turn-end wait must not mistake that gap for an idle turn (#3815): busy-only waiting counted requests before the fallback was asked.
 func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 	n := assistantNode(t)
@@ -411,7 +106,7 @@ func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 	if f.turnOver(id) {
 		t.Fatal("the registered replacement, not yet busy, ended a turn its recovery still holds")
 	}
-	if sessions := n.assistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
+	if sessions := n.AssistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the node publishes the model switch as %+v, want working", sessions)
 	}
 	n.mu.Lock()
@@ -439,7 +134,7 @@ func TestAssistantStartupRetryKeepsItsRecovery(t *testing.T) {
 	cwd := t.TempDir()
 	p := keptProc(t, n, id, "claude", func(v *procNow) { v.Launcher, v.Cwd = "claude", cwd; v.TasksObserved = true })
 	r := n.failTurn(p).Recovery()
-	_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", startTries: tries})
+	_, err := n.admitAssistant(nodeassistant.WithRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", input: nodeassistant.NewSendInput(nil, tries)})
 	if err := <-back; err != nil {
 		t.Fatal(err)
 	}
@@ -484,25 +179,6 @@ func TestRunnerExitOwnership(t *testing.T) {
 	})
 }
 
-func TestAssistantProcessExitClearsItsRecovery(t *testing.T) {
-	f := cliTest(t)
-	replaceFakeClaude(t, runnerexit.ExitOnRetry)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	if got := strings.Count(f.file("user.jsonl"), `"type":"user"`); got != 1 {
-		t.Fatalf("temporary failure was immediately replayed: %d sends", got)
-	}
-	f.n.stopAssistant(id)
-	cliWait(t, "the exited process to publish its final state", func() bool {
-		f.n.mu.Lock()
-		defer f.n.mu.Unlock()
-		return f.n.processes.Session(id) == nil && f.n.processes.Recoveries().Of(id) == nil
-	})
-}
-
 func TestAssistantRecoveryKeepsSessionWorkingBetweenProcesses(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
@@ -522,14 +198,14 @@ func TestAssistantRecoveryKeepsSessionWorkingBetweenProcesses(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Forget(p.ID(), "", n.processes.Session(p.ID())) // the old process is gone; the replacement has not finished starting
 	n.mu.Unlock()
-	sessions := n.assistantSessionsIn(nil)
+	sessions := n.AssistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].SessionID != id || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the recovery gap was published as a final non-working state: %+v", sessions)
 	}
 	n.mu.Lock()
 	n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "fallback-model"}))
 	n.mu.Unlock()
-	sessions = n.assistantSessionsIn(nil)
+	sessions = n.AssistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the registered replacement published Done before its message was delivered: %+v", sessions)
 	}
@@ -567,7 +243,7 @@ func TestAssistantFallbackNeverKillsUnknownOrRunningBackgroundTasks(t *testing.T
 			p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{TasksObserved: tc.observed, Tasks: tc.tasks}, modelExecution{})
 			n.processes.Register(id, "", p)
 			r := n.retried(p)
-			_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, launcher: "claude", text: "retry"})
+			_, err := n.admitAssistant(nodeassistant.WithRecovery(context.Background(), r, true), assistantMessage{id: id, launcher: "claude", text: "retry"})
 			if !errors.Is(err, errAssistantRecoveryTasks) {
 				t.Fatalf("restart error = %v, want %v", err, errAssistantRecoveryTasks)
 			}
@@ -610,8 +286,8 @@ func TestAssistantHandoverKeepsTheDeliveredRecoveryTurnWorking(t *testing.T) {
 		v.Busy, v.Model, v.ReplyModel = true, modelExecution{Model: "primary-model"}, "resolved-primary"
 	})
 	r := a.retried(p)
-	a.handOverAssistants()
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	a.seat().HandOverConnection(a.execution())
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the running recovery turn was not handed over: %+v", adopted)
 	}
 	if !nowOf(p).Busy {
@@ -637,19 +313,19 @@ func TestAssistantHandoverResumesPendingFailureWithTheSameBudget(t *testing.T) {
 		v.Model, v.Busy, v.TasksObserved = modelExecution{Model: "primary-model"}, true, true
 	})
 	r := a.retried(p)
-	a.handOverAssistants()
-	if !a.recoverAssistantResult(p, true, recoveryChoiceFailure(p)) {
+	a.seat().HandOverConnection(a.execution())
+	if !a.recoverAssistantResult(p, nil, true, recoveryChoiceFailure(p)) {
 		t.Fatal("a result in the handover gap was published instead of queued")
 	}
 	stubRecoveryModels(t, proto.LauncherModels{Models: []proto.AgentModel{{ID: "primary-model"}, {ID: "fallback-model"}}})
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
 	if _, sending := b.processes.Recoveries().Sending(id); sending {
 		t.Fatal("the carried failure resumed before the new connection's session state loaded")
 	}
 	logs, release := sendsStop(t, b, id), b.execution().Writes().Take(id)
-	b.resumeAdoptedFailures(true) // startState, once the state is in
+	b.seat().ResumeAdopted(b.state, nil, true, adoptionOutput{b}) // startState, once the state is in
 	if b.processes.Recoveries().Of(id) != r {
 		t.Fatal("the pending handover lost its original recovery budget")
 	}
@@ -666,11 +342,11 @@ func TestAssistantSuccessAroundAdoptionEndsTheRecovery(t *testing.T) {
 		const id = "11111111-2222-3333-4444-555555555555"
 		p := keptProc(t, a, id, "claude", func(v *procNow) { v.Busy = true })
 		a.retried(p)
-		a.handOverAssistants()
+		a.seat().HandOverConnection(a.execution())
 		if before {
 			a.clearAssistantRecovery(p, true)
 		}
-		adopted := b.takeOverAssistants()
+		adopted := b.seat().TakeOver()
 		if !before {
 			a.clearAssistantRecovery(p, true)
 		}
@@ -690,8 +366,8 @@ func TestAssistantResultOnTheOldNodeForwardsAfterAdoption(t *testing.T) {
 		v.Model, v.Busy = modelExecution{Model: "primary-model"}, true
 	})
 	a.retried(p)
-	a.handOverAssistants()
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 {
+	a.seat().HandOverConnection(a.execution())
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
 	stubRecoveryModels(t, proto.LauncherModels{Models: []proto.AgentModel{{ID: "primary-model"}, {ID: "fallback-model"}}})
@@ -734,7 +410,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 		attempt.Sent()
 	}()
 	go func() {
-		a.handOverAssistants()
+		a.seat().HandOverConnection(a.execution())
 		close(handed)
 	}()
 	select {
@@ -749,7 +425,7 @@ func TestAssistantRecoveryCannotRestartOnTheOldNodeAfterHandover(t *testing.T) {
 	}
 	// Adoption clears the old recovery map. Join the sender first so it cannot hide an old-node restart.
 	attempts.wait(t)
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not handed over: %+v", adopted)
 	}
 	if spawned.Load() != 0 {
@@ -786,143 +462,12 @@ func TestAssistantPendingFailureUsesTheReplacementProcess(t *testing.T) {
 	n.processes.Register(id, "", replacement)
 	n.mu.Unlock()
 	// The replacement's first result arrives before its recovery send has returned.
-	n.recoverAssistantResult(replacement, true, recoveryChoiceFailure(replacement))
+	n.recoverAssistantResult(replacement, nil, true, recoveryChoiceFailure(replacement))
 	logs := sendsStop(t, n, id)
 	n.attemptSent(old, attempt, nil)
 	attempt.Ended()
 	waitFor(t, "the replacement's recovery send", func() bool { return strings.Contains(logs.String(), "stopped on second-fallback") })
 	waitFor(t, "recovery workers finish", func() bool { return n.processes.Recoveries().Of(id) == nil })
-}
-
-// A task's explicit execution choice keeps the same-model retry, then surfaces the error without a model switch.
-func TestTaskExecutionEachTurnCanRetryWithoutModelFallback(t *testing.T) {
-	f := cliTest(t)
-	retryResult := filepath.Join(f.dir, "retry-result")
-	t.Setenv("CLI_FAKE_RETRY_RESULT_GATE", retryResult)
-	replaceFakeClaude(t, claudeLikeCLI)
-	cwd := t.TempDir()
-	execution := modelExecution{Strict: true}
-	var id string
-	var process *nodeassistant.Process
-	for turn := 1; turn <= 3; turn++ {
-		// Every turn and its retry receive the same transient failure from the fake process.
-		if err := os.WriteFile(filepath.Join(f.dir, "attempts"), []byte("0\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		next, err := f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "task request"}, execution)
-		if err != nil || (id != "" && next != id) {
-			t.Fatalf("send turn %d: previous=%q next=%q error=%v", turn, id, next, err)
-		}
-		id = next
-		cliWait(t, "the same-model retry", func() bool {
-			return strings.Count(f.file("user.jsonl"), `"type":"user"`) >= 2*turn
-		})
-		// Exercise result handling after the recovery send returns. Early results take the pending-failure path.
-		cliWait(t, "the recovery send to return", func() bool {
-			_, sending := f.n.processes.Recoveries().Sending(id)
-			return f.n.processes.Recoveries().Of(id) != nil && !sending
-		})
-		if err := os.WriteFile(retryResult, nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		if err := os.Remove(retryResult); err != nil {
-			t.Fatal(err)
-		}
-		if count := strings.Count(f.file("user.jsonl"), `"type":"user"`); count != 2*turn {
-			t.Fatalf("turn %d ended after %d total attempts, want %d", turn, count, 2*turn)
-		}
-		p := f.proc(id)
-		if p == nil {
-			t.Fatalf("turn %d lost its process", turn)
-		}
-		if turn == 1 {
-			process = p
-		} else if p != process {
-			t.Fatalf("turn %d replaced the process", turn)
-		}
-		model, failure, recovery := nowOf(p).Model, p.LastState().TurnErr, chainNow(p)
-		if !model.Strict || model.Model == "fallback-model" || !strings.Contains(failure.Text, "503") {
-			t.Errorf("turn %d ended with model %+v and error %q", turn, model, failure)
-		}
-		if recovery != nil {
-			t.Errorf("turn %d left its exhausted recovery on the idle process", turn)
-		}
-		rows := f.n.assistantSessionsIn(nil)
-		if len(rows) != 1 || rows[0].SessionID != id || rows[0].TurnErrorKind != proto.TurnErrorUser || !strings.Contains(rows[0].TurnError, "503") {
-			t.Fatalf("turn %d exposed a failure for generic continuation: %+v", turn, rows)
-		}
-	}
-	if strings.Contains(f.file("cli-argv"), "--model fallback-model") {
-		t.Fatal("task silently changed models")
-	}
-	ctx := runtimeextras.WithClientMsgID(t.Context(), "model-retry:"+id+":1:1")
-	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, text: "Continue"}); !errors.Is(err, errAssistantRecoveryCancelled) {
-		t.Fatalf("stale manager continuation was not refused: %v", err)
-	}
-	if count := strings.Count(f.file("user.jsonl"), `"type":"user"`); count != 6 {
-		t.Fatalf("stale manager continuation reached the conversation: %d total sends", count)
-	}
-}
-
-// claudeLikeCLI mirrors Claude Code 2.1.311 on recovery seams: no background_tasks_changed at start, a control response with the request id, the empty task set only after a repeated initialize, and the model list via a separate persona-models request.
-const claudeLikeCLI = `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-echo '{"type":"system","subtype":"init"}'
-model=primary-model
-case "$*" in *'--model fallback-model'*) model=fallback-model ;; esac
-inits=0
-while IFS= read -r line; do
-  case "$line" in
-    *'"subtype":"initialize"'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
-      if [ "$rid" = persona-models ]; then
-        echo '{"type":"control_response","response":{"subtype":"success","request_id":"persona-models","response":{"models":[{"value":"default","displayName":"Default"},{"value":"primary-model","resolvedModel":"primary-model"},{"value":"fallback-model","resolvedModel":"fallback-model"}]}}}'
-      else
-        inits=$((inits+1))
-        printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$rid"
-        if [ "$inits" -ge 2 ]; then
-          echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
-        fi
-      fi ;;
-    *'"type":"user"'*)
-      printf '%s\n' "$line" >> "$CLI_FAKE_DIR/user.jsonl"
-      count=$(cat "$CLI_FAKE_DIR/attempts" 2>/dev/null || echo 0)
-      count=$((count+1))
-      echo "$count" > "$CLI_FAKE_DIR/attempts"
-      if [ "$count" -eq 2 ] && [ -n "$CLI_FAKE_RETRY_RESULT_GATE" ]; then
-        while [ ! -f "$CLI_FAKE_RETRY_RESULT_GATE" ]; do sleep 0.01; done
-      fi
-      printf '{"type":"stream_event","event":{"type":"message_start","message":{"model":"%s","usage":{"input_tokens":5}}},"parent_tool_use_id":null}\n' "$model"
-      if [ -n "$CLI_FAKE_RETRY_RESULT_GATE" ] && [ "$count" -le 2 ]; then
-        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 503 no eligible upstream account is currently available"}'
-      elif [ "$count" -le 2 ]; then
-        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}'
-      else
-        echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answered by fallback"}},"parent_tool_use_id":null}'
-        echo '{"type":"result","subtype":"success","is_error":false,"result":"answered by fallback"}'
-      fi ;;
-  esac
-done
-`
-
-// A Claude conversation that never ran a background task still moves to the next model: Claude Code reports its task set only on change, so the node asks before restart (#3495).
-func TestAssistantFallbackAsksClaudeForItsTasks(t *testing.T) {
-	f := cliTest(t)
-	replaceFakeClaude(t, claudeLikeCLI)
-	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cliWait(t, "the retry and fallback on the next launcher model", func() bool {
-		return strings.Count(f.file("user.jsonl"), `"type":"user"`) == 3
-	})
-	f.idle(t, id)
-	if p := f.proc(id); p == nil || nowOf(p).Model.Model != "fallback-model" {
-		t.Fatalf("the next model did not take the turn: %+v", p)
-	}
-	if got := f.file("cli-argv"); !strings.Contains(got, "--model fallback-model") {
-		t.Fatalf("no process was started on the fallback model: %s", got)
-	}
 }
 
 // A user message while a delivered recovery turn answers must not find the process idle (it would restart mid-answer); only a recovery still holding the failed turn gives its busy back (#3495).
@@ -943,7 +488,7 @@ func TestAssistantRecoveryCancelKeepsADeliveredTurnBusy(t *testing.T) {
 		p := testProcAt(agentexec.ProcessStart{ID: id}, agentexec.ProcessRun{Busy: true}, modelExecution{})
 		n.processes.Register(id, "", p)
 		tc.recovery(n, p)
-		n.cancelAssistantRecovery(id)
+		n.seat().CancelRecovery(id)
 		busy := nowOf(p).Busy
 		if busy != tc.busy {
 			t.Errorf("%s: busy %v after a newer message, want %v", tc.name, busy, tc.busy)
@@ -968,16 +513,16 @@ func TestAssistantAdoptedFailureEndsWhenItCannotResume(t *testing.T) {
 		old, n := assistantNode(t), assistantNode(t)
 		residentOf(old, n)
 		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{})
-		old.publishSession(p)
-		old.handOverAssistants()
+		old.seat().Publish(p)
+		old.seat().HandOverConnection(old.execution())
 		failure := nodeassistant.NewFailure("API Error: 503 no eligible upstream account is currently available", nil)
-		if parked, _ := old.seat().Park(p, nil, failure, old.processes.Recoveries()); !parked || len(n.takeOverAssistants()) != 1 {
+		if parked, _ := old.seat().Park(p, nil, failure, old.processes.Recoveries()); !parked || len(n.seat().TakeOver()) != 1 {
 			t.Fatalf("%s: the failure did not come with the conversation", tc.name)
 		}
 		if tc.manual {
 			p.CompactionAsked("", time.Now())
 		}
-		n.resumeAdoptedFailures(tc.loaded)
+		n.seat().ResumeAdopted(n.state, nil, tc.loaded, adoptionOutput{n})
 		busy := nowOf(p).Busy
 		if busy || n.processes.Recoveries().Of(id) != nil {
 			t.Errorf("%s: the conversation stays Working (busy %v, recovery %v)", tc.name, busy, n.processes.Recoveries().Of(id) != nil)
@@ -993,7 +538,7 @@ func TestAssistantFallbackRefusedKeepsTheProcess(t *testing.T) {
 	cwd := t.TempDir()
 	old := keptProc(t, n, id, "claude", func(v *procNow) { v.Launcher, v.Cwd = "claude", cwd; v.TasksObserved = true })
 	r := n.failTurn(old).Recovery()
-	_, err := n.admitAssistant(withAssistantRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", mode: "not-a-mode"}, modelExecution{Model: "fallback-model"})
+	_, err := n.admitAssistant(nodeassistant.WithRecovery(context.Background(), r, true), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "retry", mode: "not-a-mode"}, modelExecution{Model: "fallback-model"})
 	if err == nil {
 		t.Fatal("an invalid start was accepted")
 	}
@@ -1065,16 +610,16 @@ func TestAssistantFirstFailureInTheHandoverGapIsCarried(t *testing.T) {
 		v.Launcher = "claude"
 		v.Model, v.Busy = modelExecution{Model: "primary-model"}, true
 	})
-	a.handOverAssistants()
-	if !a.recoverAssistantResult(p, true, recoveryChoiceFailure(p)) {
+	a.seat().HandOverConnection(a.execution())
+	if !a.recoverAssistantResult(p, nil, true, recoveryChoiceFailure(p)) {
 		t.Fatal("the first failure in the handover gap was published as final")
 	}
 	handoverRecoveries(t, a)
 	logs := sendsStop(t, b, id)
-	if adopted := b.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p {
+	if adopted := b.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("the live conversation was not adopted: %+v", adopted)
 	}
-	b.resumeAdoptedFailures(true)
+	b.seat().ResumeAdopted(b.state, nil, true, adoptionOutput{b})
 	waitFor(t, "the carried first failure to retry primary-model first", func() bool { return strings.Contains(logs.String(), "stopped on primary-model") })
 }
 
@@ -1086,7 +631,7 @@ func TestAssistantSafeguardsRefusalNeverRecovers(t *testing.T) {
 		n := assistantNode(t)
 		p := testProcAt(agentexec.ProcessStart{ID: id, Agent: agent, Launcher: agent}, agentexec.ProcessRun{}, modelExecution{Model: "primary-model"})
 		n.processes.Register(id, "", p)
-		if n.recoverAssistantResult(p, true, "API Error: Opus 5.5's safeguards flagged this message") {
+		if n.recoverAssistantResult(p, nil, true, "API Error: Opus 5.5's safeguards flagged this message") {
 			t.Fatalf("%s: safeguards refusal entered automatic recovery", agent)
 		}
 	}
@@ -1110,7 +655,7 @@ func TestAssistantUnavailableFallbackMovesOn(t *testing.T) {
 	own := assistantNode(t)
 	q := testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "fable"})
 	own.processes.Register(id, "", q)
-	if own.recoverAssistantResult(q, true, missing, proto.TurnErrorUser, assistantrecovery.RecordKind) {
+	if own.recoverAssistantResult(q, nil, true, missing, proto.TurnErrorUser, assistantrecovery.RecordKind) {
 		t.Fatal("a model the user asked for that does not exist was replayed")
 	}
 }
@@ -1177,9 +722,4 @@ func TestAssistantTransient404OnAModelThatJustAnswered(t *testing.T) {
 			}
 		})
 	}
-}
-
-func repliedYet(p *nodeassistant.Process) bool {
-	asked, _, _ := p.TurnAsked()
-	return !asked.RepliedAt.IsZero()
 }

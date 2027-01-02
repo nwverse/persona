@@ -2743,9 +2743,12 @@ internal fun AssistantDrawer(
     val shadeConversations = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation
     // "All chats" opens the rest of the conversations in place: this app has no all-conversations page.
     var showAllChats by rememberSaveable { mutableStateOf(false) }
+    val sidebarPlacement = rememberConversationShell().sidebar
     // Direction badges are retired (#44826); keep the placement binding read until the cross-client placement ID retires.
-    val showDirectionBadges = rememberConversationShell().sidebar
+    val showDirectionBadges = sidebarPlacement
         .pinned(SecondaryAction.ConversationDirectionMark) && false
+    // The same placement Web reads (#50400): what opened an automatic chat stays off its row unless the user shows it.
+    val showOriginMarks = sidebarPlacement.pinned(SecondaryAction.ConversationOriginMark)
     // Recent folds on its own too (#6228): the choice is kept on this device across cold starts (the web's
     // localStorage, iOS's @StoredValue), not just configuration changes.
     val foldContext = androidx.compose.ui.platform.LocalContext.current
@@ -2902,7 +2905,7 @@ internal fun AssistantDrawer(
             AssistantDrawerOrdinaryRow(
                 session, groupPosition, reserveSlot, isPinned, displayedGroupTag,
                 groups, active, shadedPlace, merged != null, shadeConversations, narrowDrawer,
-                canEditGroups, groupDefinitions, resolvedGroupActions, resources, showDirectionBadges,
+                canEditGroups, groupDefinitions, resolvedGroupActions, resources, showDirectionBadges, showOriginMarks,
                 onOpen, onOpenTodo, onOpenAgent, onEnd, onCopy, onArchive, onDelete, canDelete,
                 onRename, onEditTags, onDiagnostics, onPin, onArrange,
                 { groupEditor = ConversationGroupEditorTarget.New(it) }, { moveToGroupChat = it },
@@ -2958,14 +2961,14 @@ internal fun AssistantDrawer(
                 }
                 arrangeDrawerItems(
                     groups, controller, drag, writesScope, narrowDrawer, active, shadedPlace, merged != null,
-                    shadeConversations, resources, groupedArrange, partitionedArrange, arrangedForDrag,
+                    shadeConversations, showOriginMarks, resources, groupedArrange, partitionedArrange, arrangedForDrag,
                     draggablePinned, pinnedHasDisclosure, onOpen, onOpenAgent, onOpenTodo, onEnd, onCopy,
                     onArchive, onDelete, canDelete, onRename, onEditTags, onDiagnostics, onPin, ordinaryRow,
                 )
             } else if (found != null) {
                 foundDrawerItems(
                     found, groups, narrowDrawer, active, shadedPlace, merged != null, shadeConversations,
-                    canEditGroups, groupDefinitions, resolvedGroupActions, showDirectionBadges, mainRow,
+                    canEditGroups, groupDefinitions, resolvedGroupActions, showDirectionBadges, showOriginMarks, mainRow,
                     onOpen, onOpenAgent, onEnd, onCopy, onArchive, onDelete, canDelete, onRename,
                     onEditTags, onDiagnostics, onPin, onArrange,
                     { groupEditor = ConversationGroupEditorTarget.New(it) }, { moveToGroupChat = it },
@@ -2973,7 +2976,7 @@ internal fun AssistantDrawer(
             } else {
                 standardDrawerChatItems(
                     groups, allChats, query, activeTag, narrowDrawer, active, shadedPlace, merged != null,
-                    shadeConversations, resources, sectionFolds, directionsMaxVisible, directionsOverflowExpanded,
+                    shadeConversations, showOriginMarks, resources, sectionFolds, directionsMaxVisible, directionsOverflowExpanded,
                     { directionsOverflowExpanded = !directionsOverflowExpanded }, tagGroupsFoldState,
                     canEditGroups, pinnedHasDisclosure, recentOpen, recentHasDisclosure,
                     othersHaveDisclosure, {
@@ -3077,6 +3080,7 @@ private fun AssistantDrawerOrdinaryRow(
     resolvedGroupActions: SidebarGroupActions?,
     resources: android.content.res.Resources,
     showDirectionBadges: Boolean,
+    showOriginMarks: Boolean,
     onOpen: (SessionKey) -> Unit,
     onOpenTodo: ((String) -> Unit)?,
     onOpenAgent: ((SessionKey) -> Unit)?,
@@ -3146,7 +3150,8 @@ private fun AssistantDrawerOrdinaryRow(
             compact = narrowDrawer, disclosure = disclosure,
             working = isLeader && groups.counts[session.sessionId]?.running == true,
             reserveLeadingSlot = narrowDrawer && reserveSlot,
-            showDirectionMark = false && showDirectionBadges)
+            showDirectionMark = false && showDirectionBadges,
+            showOriginMark = showOriginMarks)
     }
 }
 
@@ -3160,6 +3165,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.standardDrawerChatIte
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    showOriginMarks: Boolean,
     resources: android.content.res.Resources,
     sectionFolds: SidebarSectionFoldStates,
     directionsMaxVisible: Int,
@@ -3199,7 +3205,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.standardDrawerChatIte
     // The leader conversations ("Directions", #4331), under their names, each saying what it has open.
     directionSidebarSection(
         groups = groups, narrowDrawer = narrowDrawer, active = active, shadedPlace = shadedPlace,
-        merged = merged, shadeConversations = shadeConversations, resources = resources,
+        merged = merged, shadeConversations = shadeConversations, showOriginMarks = showOriginMarks, resources = resources,
         keyPrefix = "direction-", headerKey = "directions-header", headingTestTag = "sidebar-directions-heading",
         sectionOpen = sectionFolds.directions.open, onToggleSection = sectionFolds.directions.toggle,
         maxVisible = directionsMaxVisible, overflowExpanded = directionsOverflowExpanded,
@@ -3333,6 +3339,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.arrangeDrawerItems(
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    showOriginMarks: Boolean,
     resources: android.content.res.Resources,
     groupedArrange: Boolean,
     partitionedArrange: persona.core.domain.GroupedConversations<Session>?,
@@ -3356,7 +3363,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.arrangeDrawerItems(
     val activityIds = groups.others.map { it.sessionId }
     directionSidebarSection(
         groups = groups, narrowDrawer = narrowDrawer, active = active, shadedPlace = shadedPlace,
-        merged = merged, shadeConversations = shadeConversations, resources = resources,
+        merged = merged, shadeConversations = shadeConversations, showOriginMarks = showOriginMarks, resources = resources,
         keyPrefix = "arrange-direction-", headerKey = "arrange-directions-header", headingTestTag = null,
         onOpen = { controller.done(); onOpen(it) },
         onOpenAgent = onOpenAgent?.let { open -> { key -> controller.done(); open(key) } },
@@ -3493,6 +3500,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.foundDrawerItems(
     groupDefinitions: List<persona.core.contracts.api.ConversationGroup>,
     resolvedGroupActions: SidebarGroupActions?,
     showDirectionBadges: Boolean,
+    showOriginMarks: Boolean,
     mainRow: @Composable () -> Unit,
     onOpen: (SessionKey) -> Unit,
     onOpenAgent: ((SessionKey) -> Unit)?,
@@ -3565,7 +3573,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.foundDrawerItems(
             showState = external == null,
             said = row.hit?.takeIf { external == null }?.let(::markedSnippet),
             compact = narrowDrawer,
-            showDirectionMark = false && showDirectionBadges)
+            showDirectionMark = false && showDirectionBadges,
+            showOriginMark = showOriginMarks)
     }
     if (rows.isEmpty() && !showFoundMain) item {
         JEmptyState(stringResource(R.string.assistant_no_match), stringResource(R.string.assistant_no_match_detail))
@@ -3579,6 +3588,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.directionSidebarSecti
     shadedPlace: String?,
     merged: Boolean,
     shadeConversations: Boolean,
+    showOriginMarks: Boolean,
     resources: android.content.res.Resources,
     keyPrefix: String,
     headerKey: String,
@@ -3686,7 +3696,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.directionSidebarSecti
                 working = groups.counts[session.sessionId]?.running == true,
                 named = groups.names[session.sessionId], disclosure = disclosure,
                 menuEnabled = external == null, showState = external == null,
-                compact = narrowDrawer, reserveLeadingSlot = narrowDrawer,
+                compact = narrowDrawer, reserveLeadingSlot = narrowDrawer, showOriginMark = showOriginMarks,
             )
         }
     }
@@ -3948,6 +3958,8 @@ internal fun ConversationRow(
     reserveLeadingSlot: Boolean = false,
     /** Retired inline direction badge flag (#44826); always false so no direction badge renders. */
     showDirectionMark: Boolean = false,
+    /** False where the sidebar's placement hides what opened an automatic chat; no channel mark takes its place. */
+    showOriginMark: Boolean = true,
     displayedGroupTag: String? = null,
     swipeOverride: SwipeAction? = null,
     useSwipeOverride: Boolean = false,
@@ -3959,8 +3971,9 @@ internal fun ConversationRow(
     val opener = ConversationOpener.of(session, origin)
     val channels = LocalChannels.current
     val channel = remember(session.channels, channels) { ChannelSources.latest(session.channels, channels) }
-    val sourceMark: (@Composable () -> Unit)? = source?.let { s -> { ConversationOriginMark(s, opener) } }
-        ?: channel?.let { c -> { JChannelMark(c, size = MarkSize.Inline) } }
+    val sourceMark: (@Composable () -> Unit)? = if (source != null) {
+        if (showOriginMark) ({ ConversationOriginMark(source, opener) }) else null
+    } else channel?.let { c -> { JChannelMark(c, size = MarkSize.Inline) } }
     val archivedLabel = if (session.archived) stringResource(R.string.assistant_archived) else null
     val accessory: (@Composable () -> Unit)? = if (sourceMark == null && archivedLabel == null && !showDirectionMark) null else {
         {

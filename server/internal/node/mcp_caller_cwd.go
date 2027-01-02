@@ -44,6 +44,6 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 		roots.AddRuntimeWorker(w.PID(), w.Session(), lineageOK, bound, func() string { return n.recordedRuntimeSessionCwd(w.Session()) })
 	}
 	return roots.Resolve(pids, session, func(key string) string {
-		return n.canonicalAssistantSession(n.resolveAssistantKey(key))
+		return n.canonicalAssistantSession(n.processes.ResolveKey(key))
 	})
 }

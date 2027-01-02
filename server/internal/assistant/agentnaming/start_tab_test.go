@@ -65,8 +65,8 @@ func startNamingFixture(t *testing.T, reply string, gate <-chan struct{}, entere
 	f.hello.Models.AI = ai.Config{BaseURL: model.URL, APIKey: "fixture", Model: "processing"}
 	b := platformtest.NewBase(t)
 	h := hostAN1{fakeHost: fakeHost{b}, hub: f}
-	h.models = models.New(&modelsHostAN1{service: h})
-	return New(h), f, &requested
+	m := models.New(&modelsHostAN1{service: h})
+	return New(h, WithCollaborators(nil, func() *models.Component { return m }, nil, nil, nil)), f, &requested
 }
 
 func waitStartNaming(t *testing.T, c *Component) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +55,7 @@ func (r *recoveryNodeTable) set(id, name, hostname string, bootTime int64, conne
 	}
 }
 
-func createSupervisedRecoveryTodo(t *testing.T, s *Service, title, machine, session string) Todo {
+func createSupervisedRecoveryTodo(t *testing.T, s *Service, title, machine, session string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, title, "Recovery test task.", "conv1", "")
@@ -402,15 +403,15 @@ func TestNodeRecoveryMovedToAnotherNode(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, task.ID, "new-node", "s-new", "Ship feature branch", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[task.ID].Agents {
-		if s.todos.todos[task.ID].Agents[i].MachineID == "old-node" {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(-30 * time.Minute)
-		} else {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(5 * time.Minute)
+	bookEditRow(s, task.ID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			if t.Agents[i].MachineID == "old-node" {
+				t.Agents[i].LinkedAt = base.Add(-30 * time.Minute)
+			} else {
+				t.Agents[i].LinkedAt = base.Add(5 * time.Minute)
+			}
 		}
-	}
-	s.todos.mu.Unlock()
+	})
 
 	wakeAt := base.Add(25 * time.Minute)
 	s.putWork(ctx, db.SessionWork{MachineID: "old-node", SessionID: "s-old", WakeAt: &wakeAt, Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wakeAt}})
@@ -492,15 +493,15 @@ func TestNodeRecoveryBothSidesPushedConflict(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, task.ID, "node-b", "s-b", "Refactor scheduler", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[task.ID].Agents {
-		if s.todos.todos[task.ID].Agents[i].MachineID == "node-a" {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(-20 * time.Minute)
-		} else {
-			s.todos.todos[task.ID].Agents[i].LinkedAt = base.Add(6 * time.Minute)
+	bookEditRow(s, task.ID, func(t *todobook.Todo) {
+		for i := range t.Agents {
+			if t.Agents[i].MachineID == "node-a" {
+				t.Agents[i].LinkedAt = base.Add(-20 * time.Minute)
+			} else {
+				t.Agents[i].LinkedAt = base.Add(6 * time.Minute)
+			}
 		}
-	}
-	s.todos.mu.Unlock()
+	})
 
 	// Both sides pushed commits on the same branch after outageStart.
 	f.setSessions("node-a", proto.Session{

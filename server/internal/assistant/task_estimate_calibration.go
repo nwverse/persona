@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -188,7 +189,7 @@ func (s *Service) learnAcceptedEstimate(ctx context.Context, todoID string) {
 	if store == nil {
 		return
 	}
-	todo, ok := s.todoNow(todoID)
+	todo, ok := s.book().Now(todoID)
 	if !ok || todo.DoneAt == nil || todo.DoneBy != db.DoneByReview || todo.Cancelled() || todo.StartError != "" || todo.Supervision == nil {
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +24,7 @@ import (
 // created it with) stays of unknown provenance, which nothing replaces.
 func TestRuntimeTitleIsThePromptOnlyWhenPaseoDerivedIt(t *testing.T) {
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	transcript := func(id, prompt string) {
 		content, _ := json.Marshal(prompt)
 		writeTranscript(t, n.home, "/w/app", id, time.Now().Add(-time.Minute),
@@ -55,7 +56,7 @@ func TestRuntimeTitleIsThePromptOnlyWhenPaseoDerivedIt(t *testing.T) {
 		}
 	}()
 	waitFor(t, "each row's title and where it came from", func() bool {
-		freshOffline()
+		sessionlist.ClearOfflineRows()
 		got := listed(t, n)
 		for name, source := range want {
 			if s := got["paseo-"+name]; s.TitleSource != source || s.Title != titles[name] {

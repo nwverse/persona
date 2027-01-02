@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -58,9 +59,8 @@ const (
 //   - Concrete non-empty recommended option matching one of the decision's option labels.
 //   - Not acceptance.NeverDefault (irreversible / visible_to_others), not only_owner_knows, not P0
 //     (decisionPushLevel != P0, failing closed on empty/unknown/acceptance/owner_action).
-//   - Reversible (a.Reversible == true), safe askRisk, not a manual terminal resume, and not
-//     an investigation finding-drop decision.
-func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
+//   - Reversible (a.Reversible == true), safe askRisk, not a manual terminal resume.
+func batchRecommendEligible(t todobook.Todo, a *acceptance.Ask) bool {
 	if a == nil || t.DoneAt != nil || !a.IsDecision() || !a.AcceptedAt.IsZero() {
 		return false
 	}
@@ -71,7 +71,7 @@ func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
 	// match (o.Label == strings.TrimSpace(label) && label == a.Recommend) cannot 400 on legacy
 	// asks with untrimmed whitespace.
 	rec := a.Recommend
-	if rec == "" || rec != strings.TrimSpace(rec) || !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == rec }) {
+	if rec == "" || rec != strings.TrimSpace(rec) || !slices.ContainsFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == rec }) {
 		return false
 	}
 	why := strings.TrimSpace(a.WhyOwner)
@@ -79,9 +79,6 @@ func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
 		return false
 	}
 	if !a.Reversible || manualTerminalRecommendation(a, t.Agents) {
-		return false
-	}
-	if a.IsFindingDrop() {
 		return false
 	}
 	if a.VisualEvidence.HasAny() || len(a.Links) > 1 {
@@ -92,7 +89,7 @@ func batchRecommendEligible(t Todo, a *acceptance.Ask) bool {
 
 // batchIneligibleReasonKey returns the localized explanation key for why an open decision is
 // excluded from one-click batch confirmation and shown for individual review instead.
-func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
+func batchIneligibleReasonKey(t todobook.Todo, a *acceptance.Ask) string {
 	if a == nil {
 		return "assistant-reports.batch_reason_manual"
 	}
@@ -100,7 +97,7 @@ func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
 }
 
 type batchDecisionEntry struct {
-	todo         Todo
+	todo         todobook.Todo
 	ask          acceptance.Ask
 	headline     string
 	detail       string
@@ -126,7 +123,7 @@ type batchDecisionSection struct {
 // batchTodoPolicyBlocked reports whether task t (and optionally its pending ask a) is blocked
 // or redacted from Feishu batch decision cards under track/space isolation, private ("Just me")
 // turns, or content-level exitPolicy inspection (matching visual_evidence.go / todo_ask.go / briefing.go).
-func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t Todo, a *acceptance.Ask) bool {
+func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t todobook.Todo, a *acceptance.Ask) bool {
 	return s.askPolicyBlocked(ctx, t, a)
 }
 
@@ -146,7 +143,7 @@ func (s *Service) collectLarkDecisionGroups(ctx context.Context) (batchable []ba
 		var eligible []batchDecisionEntry
 		for _, wireID := range g.TodoIds {
 			id := string(wireID)
-			todo, ok := s.todoNow(id)
+			todo, ok := s.book().Now(id)
 			if !ok || todo.DoneAt != nil || s.todoPolicyBlocked(ctx, "", todo) {
 				continue
 			}
@@ -669,7 +666,7 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 	redactedLabel := i18n.T(l, "assistant-reports.batch_item_redacted_title")
 	titles := make(map[string]string, len(items))
 	for _, it := range items {
-		if t, ok := s.todoNow(it.TodoID); ok {
+		if t, ok := s.book().Now(it.TodoID); ok {
 			ask, _ := s.askRound(ctx, it.TodoID, "")
 			if s.batchTodoPolicyBlocked(ctx, t, ask) {
 				titles[it.TodoID] = redactedLabel
@@ -683,7 +680,7 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 		titles[it.TodoID] = it.TodoID
 	}
 
-	guard := func(ctx context.Context, t Todo, ask *acceptance.Ask, item batchDecisionItem) error {
+	guard := func(ctx context.Context, t todobook.Todo, ask *acceptance.Ask, item batchDecisionItem) error {
 		if s.batchTodoPolicyBlocked(ctx, t, ask) {
 			titles[item.TodoID] = redactedLabel
 			return errBatchDecisionIneligible

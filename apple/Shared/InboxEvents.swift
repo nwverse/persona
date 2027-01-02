@@ -97,9 +97,12 @@ extension InboxItem {
         var conversation: Handoff?
         var publishedByExtension: String?
         var publishedByExtensionName: String?
+        /// The card's buttons in the order its manager draws them (#19151): confirm, edit, reject, instruct, later.
+        /// Older hubs omit it; `offeredActions` falls back to this client's own rule.
+        var actions: [String]? = nil
 
         enum CodingKeys: String, CodingKey {
-            case version, kind, text, note, due, handback, changes, at, conversation
+            case version, kind, text, note, due, handback, changes, at, conversation, actions
             case machineID = "machine_id"
             case publishedByExtension = "published_by_extension"
             case publishedByExtensionName = "published_by_extension_name"
@@ -116,6 +119,24 @@ extension InboxItem {
         }
 
         var isHandback: Bool { handback == true }
+
+        /// The card's buttons in the manager's order (`actions`) when it sends them; from an older hub, this client's
+        /// own rule: confirm always, edit only where the words go out as typed, then reject, instruct and later. A
+        /// conclusion is only read, a to-do's title and due are its card's own fields, and a kind this client does not
+        /// know is not edited blind; anything handed back to its conversation can be edited.
+        var offeredActions: [String] {
+            if let actions { return actions }
+            var out = ["confirm"]
+            if isHandback || kind == "reply" || kind == "agent" || kind == "handoff" { out.append("edit") }
+            out += ["reject", "instruct", "later"]
+            return out
+        }
+
+        /// Whether the card offers `action` (`confirm`, `edit`, `reject`, `instruct` or `later`).
+        func offersAction(_ action: String) -> Bool { offeredActions.contains(action) }
+
+        /// Whether the card's words can be changed before confirming.
+        var canEdit: Bool { offersAction("edit") }
 
         /// Version zero addresses an item with no current suggestion, for an instruction outside the suggestion card.
         static var withoutSuggestion: Self { Self(version: 0, kind: "", text: "") }
@@ -396,14 +417,28 @@ nonisolated enum InboxEventText {
         case reject
     }
 
+    /// The suggestion card's buttons, in order: the main one first. Which are offered is the card's (`offeredActions`):
+    /// its manager's `actions` when sent, else this client's own rule for an older hub.
     static func actions(_ s: InboxItem.Suggestion) -> [Action] {
-        if s.isHandback { return [.confirm(String(localized: "Confirm")), .edit, .reject] }
-        switch s.kind {
-        case "reply": return [.confirm(String(localized: "Send")), .edit, .reject]
-        case "agent": return [.confirm(String(localized: "Start")), .edit, .reject]
-        case "conclusion": return [.confirm(String(localized: "OK [Recordings Section de32e2]")), .reject]
-        case "todo": return [.confirm(String(localized: "Add to To-Dos")), .reject]
-        default: return [.confirm(String(localized: "Confirm")), .reject]
+        s.offeredActions.compactMap { name -> Action? in
+            switch name {
+            case "confirm": .confirm(confirmTitle(s))
+            case "edit": .edit
+            case "reject": .reject
+            default: nil
+            }
+        }
+    }
+
+    /// The main button's words, by what the suggestion proposes (a handback confirms it as it is).
+    static func confirmTitle(_ s: InboxItem.Suggestion) -> String {
+        if s.isHandback { return String(localized: "Confirm") }
+        return switch s.kind {
+        case "reply": String(localized: "Send")
+        case "agent": String(localized: "Start")
+        case "conclusion": String(localized: "OK [Recordings Section de32e2]")
+        case "todo": String(localized: "Add to To-Dos")
+        default: String(localized: "Confirm")
         }
     }
 }

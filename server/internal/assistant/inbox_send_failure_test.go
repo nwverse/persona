@@ -121,7 +121,7 @@ func TestInboxSuggestionSendFailureReasons(t *testing.T) {
 			h.Service.inbox.Hold()
 			state := it.Handling.State
 			h.Service.inbox.Release()
-			if state != HandlingFailed {
+			if state != record.HandlingFailed {
 				t.Fatalf("handling %q", state)
 			}
 		})

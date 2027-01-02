@@ -334,3 +334,21 @@ func TestSelectRecallOrRecent(t *testing.T) {
 		t.Fatalf("SelectRecallOrRecent second call = %+v, want [e1]", got2)
 	}
 }
+
+// A non-leader session resolves to the project the hub bound from the forwarded workspace
+// mention shell, even when the turn query does not name the project (the node keeps the shell
+// with machine/cwd while stripping the rendered workspace body).
+func TestResolveProjectWithContextWorkspaceBinding(t *testing.T) {
+	bound := []KnownProject{NewKnownProject("alpha", "Alpha")}
+	ctx := NewProjectContext(bound, "Fix the retry loop", "memory.recall", bound)
+	slug, name := ResolveProjectWithContext("", false, "", "", ctx)
+	if slug != "alpha" || name != "Alpha" {
+		t.Fatalf("workspace-bound project resolved to %q %q", slug, name)
+	}
+
+	// Without a bound project and without a name match in the query, nothing auto-resolves.
+	empty := NewProjectContext(nil, "Fix the retry loop", "memory.recall", bound)
+	if slug, _ := ResolveProjectWithContext("", false, "", "", empty); slug != "" {
+		t.Fatalf("unbound project auto-resolved to %q", slug)
+	}
+}

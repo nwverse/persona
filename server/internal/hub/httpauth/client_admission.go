@@ -17,6 +17,7 @@ type clientAdmission[P any] struct {
 	Bind         func(*http.Request, P) *http.Request
 	Stopping     func() bool
 	AwaitManager func(context.Context)
+	AwaitHello   func(context.Context) bool
 	Check        func(context.Context) (string, error)
 	RejectWS     func(http.ResponseWriter, *http.Request, string, error)
 }
@@ -48,11 +49,17 @@ func (h clientAdmission[P]) Admit(w http.ResponseWriter, r *http.Request, p P) *
 		writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_restarting"))
 		return nil
 	}
-	if r.URL.Path != "/api/v1/ws" { // the app's events show what the hub has at once; its requests need the manager
-		h.AwaitManager(r.Context()) // a slot that just started: its built-in manager is not on the bus yet
+	if r.URL.Path != "/api/v1/ws" {
+		h.AwaitManager(r.Context())
 	}
 	code, err := h.Check(r.Context())
 	if err == nil || h.recoveryRequest(r) || ScopedDeviceRoute(h.Mux, r) == assistantwire.ScopeA2A {
+		if err == nil && r.URL.Path == "/api/v1/ws" && h.AwaitHello != nil && !h.AwaitHello(r.Context()) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "1")
+			writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, i18n.Err("hub-assistant_link.offline"))
+			return nil
+		}
 		return r
 	}
 	if allow, selfList := h.recoveryAdmitted(r, who, code); allow {

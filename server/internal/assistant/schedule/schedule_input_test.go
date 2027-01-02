@@ -8,21 +8,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 )
 
-func TestTaskInputDoesNotGrantUnattendedStarts(t *testing.T) {
+func TestTaskInputDoesNotStartCleanRoundWithSelections(t *testing.T) {
 	for _, kind := range []string{"file", "skill"} {
 		t.Run(kind, func(t *testing.T) {
 			task := Task{PromptSelections: true, Prompt: `<persona-context kind="` + kind + `">Selection</persona-context> Read the notes`}
-			if task.GrantEligible() {
-				t.Fatal("mutable reference admitted a clean-round start grant")
+			if task.ownerRoundEligible() {
+				t.Fatal("a mutable reference makes the round carry outside content")
 			}
 			plain := task
 			plain.PromptSelections = false
-			plain.StartGrant = &StartGrant{Basis: plain.GrantBasis(), Kinds: []string{"edit"}}
-			task.StartGrant = plain.StartGrant
-			updated := []Task{task}
-			dropEditedTaskGrants([]Task{plain}, updated)
-			if updated[0].StartGrant != nil {
-				t.Fatal("authorizing a reference retained its former literal prompt grant")
+			if !plain.ownerRoundEligible() {
+				t.Fatal("a literal prompt alone is clean-round eligible")
 			}
 		})
 	}

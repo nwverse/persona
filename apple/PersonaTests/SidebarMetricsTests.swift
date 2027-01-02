@@ -62,10 +62,21 @@ struct SidebarMetricsTests {
         #expect(hits.isEmpty, "use Theme.Sidebar / Theme.Font (docs/apple/sidebar.md):\n\(hits.joined(separator: "\n"))")
     }
 
-    /// The iPhone and iPad row is the system sidebar's 44 pt, and the smallest touch target.
+    /// The package pins the point values. The row must also meet the app's minimum touch target.
     @Test func rowIsTheSystemSidebarRow() {
-        #expect(Theme.Sidebar.row == 44)
         #expect(Theme.Sidebar.row >= Theme.Size.tapTarget)
+    }
+
+    @Test @MainActor func appearanceDoesNotChangeRowGeometry() {
+        func dimensions(_ style: UIUserInterfaceStyle) -> [CGFloat] {
+            var values: [CGFloat] = []
+            UITraitCollection(userInterfaceStyle: style).performAsCurrent {
+                values = [Theme.Sidebar.row, Theme.Sidebar.rowPadding, Theme.Sidebar.glyph, Theme.Sidebar.glyphColumn,
+                          Theme.Sidebar.gap, Theme.Sidebar.mark, Theme.Sidebar.radius]
+            }
+            return values
+        }
+        #expect(dimensions(.light) == dimensions(.dark))
     }
 
     /// One line of body text fits inside the row with its padding in both Latin and CJK fonts, at the default text

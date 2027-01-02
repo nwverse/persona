@@ -19,9 +19,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -121,7 +122,7 @@ func TestDraftReplyInjectsAndOmitsOwnerStyleSamples(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ledger.addSent(db.SentAsUser{
+	ledger.addSent(connectorwire.SentAsUser{
 		ID: 1, At: now.Add(-10 * time.Minute), Connector: "lark",
 		Target: json.RawMessage(`{"chat":"f_draft"}`), Text: "您好，我这边已经为您记录，请稍候。", MessageRef: "a1", // i18n-ignore: test fixture
 	})
@@ -199,7 +200,7 @@ func TestInboxAgentInjectsAndOmitsOwnerStyleSamples(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ledger.addSent(db.SentAsUser{
+	ledger.addSent(connectorwire.SentAsUser{
 		ID: 1, At: now.Add(-5 * time.Minute), Connector: "lark",
 		Target: json.RawMessage(`{"chat":"f_agent"}`), Text: "您好，我这边已为您处理完毕。", MessageRef: "a1", // i18n-ignore: test fixture
 	})
@@ -294,19 +295,19 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		// P0-1: Real RFC 5322 Message-IDs on sent_as_user MUST NOT skip Pass 2 against IMAP UIDs;
 		// subjects containing "】" and >4000-rune "…"-clipped archive bodies MUST all be excluded.
 		ledger.addSent(
-			db.SentAsUser{
+			connectorwire.SentAsUser{
 				ID: 1, At: now.Add(-30 * time.Minute).Add(20 * time.Second), Connector: "mail", Action: "mail_send",
 				MessageRef: "<msg-id-1@example.com>",
 				Target:     json.RawMessage(`{"account_id":"acc1","to":["Alice@Example.com"],"subject":"Release"}`),
 				Text:       "您好，我已经帮您确认了发布排期。", // i18n-ignore: test fixture
 			},
-			db.SentAsUser{
+			connectorwire.SentAsUser{
 				ID: 2, At: now.Add(-20 * time.Minute).Add(15 * time.Second), Connector: "mail", Action: "mail_send",
 				MessageRef: "<msg-id-2@example.com>",
 				Target:     json.RawMessage(`{"account_id":"acc1","to":["alice@example.com"],"subject":"[P0]【紧急】发布单"}`), // i18n-ignore: test fixture
 				Text:       "您好，这边已完成回滚验证。",                                                                             // i18n-ignore: test fixture
 			},
-			db.SentAsUser{
+			connectorwire.SentAsUser{
 				ID: 3, At: now.Add(-10 * time.Minute).Add(10 * time.Second), Connector: "mail", Action: "mail_send",
 				MessageRef: "<msg-id-3@example.com>",
 				Target:     json.RawMessage(`{"account_id":"acc1","to":["alice@example.com"],"subject":"Checklist"}`),
@@ -328,7 +329,7 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		ledger.addSent(db.SentAsUser{
+		ledger.addSent(connectorwire.SentAsUser{
 			ID: 4, At: now.Add(-5 * time.Minute).Add(10 * time.Second), Connector: "mail", Action: "mail_send",
 			MessageRef: "<msg-id-4@example.com>",
 			Target:     json.RawMessage(`{"account_id":"acc1","to":["bob@example.com"],"subject":"Sync"}`),
@@ -360,16 +361,14 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		h.Service.todos.todos["todo_health"] = &Todo{
+		putTodoAt(h.Service, "todo_health", todobook.Todo{
 			ID: "todo_health", Title: "Health follow-up",
-			Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth}},
-		}
-		h.Service.todos.loaded = true
-		h.Service.todos.mu.Unlock()
+			Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth}},
+		})
+		bookForSeed(h.Service)
 
 		it := &record.InboxItem{
 			ID: "lark:f_health:1", Source: "lark", Kind: KindGroup, Lark: &InboxLark{FeedID: "f_health", IsGroup: true},
@@ -566,16 +565,14 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h2.Service.todos.mu.Lock()
-		if h2.Service.todos.todos == nil {
-			h2.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h2.Service) == nil {
+			replaceTodoRowsForTest(h2.Service, map[string]*todobook.Todo{})
 		}
-		h2.Service.todos.todos["todo_ag_health"] = &Todo{
+		putTodoAt(h2.Service, "todo_ag_health", todobook.Todo{
 			ID: "todo_ag_health", Title: "Agent health check",
-			Agents: []TodoAgent{{MachineID: "server", SessionID: "s_ag1", Cwd: "/home/u/.persona/health/work"}},
-		}
-		h2.Service.todos.loaded = true
-		h2.Service.todos.mu.Unlock()
+			Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "s_ag1", Cwd: "/home/u/.persona/health/work"}},
+		})
+		bookForSeed(h2.Service)
 		itAg := &record.InboxItem{
 			ID: "lark:f_ag_health:1", Source: "lark", Kind: KindGroup,
 			Lark: &InboxLark{FeedID: "f_ag_health", IsGroup: true}, Agent: &record.InboxAgent{TodoID: "todo_ag_health"},
@@ -595,16 +592,14 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h3.Service.todos.mu.Lock()
-		if h3.Service.todos.todos == nil {
-			h3.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h3.Service) == nil {
+			replaceTodoRowsForTest(h3.Service, map[string]*todobook.Todo{})
 		}
-		h3.Service.todos.todos["todo_member_health"] = &Todo{
+		putTodoAt(h3.Service, "todo_member_health", todobook.Todo{
 			ID: "todo_member_health", Title: "Member health follow-up",
-			Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth}},
-		}
-		h3.Service.todos.loaded = true
-		h3.Service.todos.mu.Unlock()
+			Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth}},
+		})
+		bookForSeed(h3.Service)
 		member := &record.InboxItem{
 			ID: "lark:f_other_member:1", Source: "lark", Kind: KindGroup,
 			Lark: &InboxLark{FeedID: "f_other_member", IsGroup: true}, MergedInto: "lark:f_surv:1",
@@ -960,15 +955,13 @@ func TestOwnerStyleColdStartPrivacyAndCrossEntityIsolation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		h.Service.todos.todos["todo_cs_health"] = &Todo{
-			ID: "todo_cs_health", Title: "Clinic", Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth}},
-		}
-		h.Service.todos.loaded = true
-		h.Service.todos.mu.Unlock()
+		putTodoAt(h.Service, "todo_cs_health", todobook.Todo{
+			ID: "todo_cs_health", Title: "Clinic", Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth}},
+		})
+		bookForSeed(h.Service)
 		itHealth := &record.InboxItem{
 			ID: "lark:f_todo_health:1", Source: "lark", Kind: KindGroup, UpdatedAt: now,
 			Lark: &InboxLark{FeedID: "f_todo_health", IsGroup: true}, Agent: &record.InboxAgent{TodoID: "todo_cs_health"},

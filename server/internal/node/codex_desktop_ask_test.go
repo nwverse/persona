@@ -189,7 +189,7 @@ func TestCodexDesktopUnavailablePreflightRetriesWhenQueued(t *testing.T) {
 	card := onlyCard(t, n)
 	pass := newListRound()
 	pass.rollouts.reads().MarkHomeUnavailable(card.Desktop.Home(), codexhome.HomeFailure{})
-	n.codexSessionsIn(map[string]bool{}, pass)
+	(codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass)
 	err := n.codexQuestions().AnswerDesktop(t.Context(), id, &card, appAnswer(card, "Blue"), true, true)
 	checkDesktopAnswerWait(t, err, "transcript_unavailable")
 	if err := n.codexQuestions().AnswerDesktop(t.Context(), id, &card, appAnswer(card, "Blue"), false, false); refusalCode(err) != "codex_read_only" {
@@ -275,7 +275,7 @@ func TestCodexDesktopQuestionSurvivesPartialInventory(t *testing.T) {
 	}
 	pass := newListRound()
 	pass.rolloutFacts().reads().MarkHomeUnavailable(first.Desktop.Home(), codexhome.HomeFailure{})
-	n.codexSessionsIn(map[string]bool{}, pass)
+	(codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass)
 	check(true)
 	appChatRow(t, n)
 	check(false)
@@ -311,18 +311,18 @@ func TestRestingHerdrCodexHooksReviewIsBlocked(t *testing.T) {
 	n, f, _ := codexNode(t, proto.StatusIdle)
 	f.setScreen(cxPane, codexHooksReviewScreen)
 	// Use the normal list. The resting-screen probe is deliberately asynchronous.
-	rows := n.sessionList(t.Context(), false)
-	n.dialogs.mu.Lock()
-	dlg := n.dialogs.m[cxPane]
+	rows := n.listing().List(t.Context(), false)
+
+	dlg := n.listPolicy.Dialog(cxPane)
 	if dlg != nil {
-		dlg.at = time.Now().Add(-time.Minute)
+		n.listPolicy.Reschedule(dlg, time.Now().Add(-time.Minute))
 	}
-	n.dialogs.mu.Unlock()
+
 	if dlg == nil {
 		t.Fatalf("idle Herdr pane was never scheduled for reading: %d rows", len(rows))
 	}
 	waitFor(t, "idle Herdr terminal trust review", func() bool {
-		for _, row := range n.sessionList(t.Context(), false) {
+		for _, row := range n.listing().List(t.Context(), false) {
 			if row.SessionID == cxID && row.Status == proto.StatusBlocked && row.AttentionReason == "Hooks need review" {
 				return true
 			}
@@ -354,8 +354,8 @@ func TestCodexDesktopQuestionHonorsTheSessionDirectoryBoundary(t *testing.T) {
 	}
 	appendLine(t, rollout, cxToday(cxAsyncItemLine))
 	// The source is readable and has a known owner, but the fleet list excludes it.
-	n.codexSessionsIn(map[string]bool{}, newListRound())
-	for _, s := range n.sessionList(t.Context(), false) {
+	(codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, newListRound())
+	for _, s := range n.listing().List(t.Context(), false) {
 		if s.SessionID == id {
 			t.Fatalf("foreign session shown: cwd %q, expected %q, owned record %v", s.Cwd, other, n.ownsSessionRecord(id))
 		}

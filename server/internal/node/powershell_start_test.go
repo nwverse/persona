@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
@@ -81,8 +83,8 @@ func TestStartLineChoiceKeepsPosixBytes(t *testing.T) {
 
 func TestPowerShellStartParseErrorIsRetyped(t *testing.T) {
 	line := powerShellStartLine(powerShellTestBash, `C:\node dir\agent-start.sh`, startID)
-	probe := &startProbe{anchor: startID}
-	probe.typedLine("", line)
+	probe := testShellProbe(startID, "", "", "", nil)
+	probe.TypedLine("", line)
 	for _, tc := range []struct{ name, screen, want string }{
 		{"PowerShell 5.1", "PS> " + line + "\r\nAt line:1 char:72\r\n" +
 			"+ CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException\r\n" +
@@ -94,35 +96,35 @@ func TestPowerShellStartParseErrorIsRetyped(t *testing.T) {
 			"\n     | The string is missing the terminator: '.\n     + FullyQualifiedErrorId : TerminatorExpectedAtEndOfString\n", "ParserError:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if !probe.mayBeRejected(tc.screen) {
+			if !probe.MayBeRejected(tc.screen) {
 				t.Fatal("the parser error did not trigger a full-screen check")
 			}
-			if got := probe.rejectedLine(tc.screen); got != tc.want {
+			if got := probe.RejectedLine(tc.screen); got != tc.want {
 				t.Fatalf("rejected line = %q, want %q", got, tc.want)
 			}
 		})
 	}
-	if got := probe.rejectedLine("ParserError:\nPS> " + line); got != "" {
+	if got := probe.RejectedLine("ParserError:\nPS> " + line); got != "" {
 		t.Fatalf("an error before the typed line was accepted: %q", got)
 	}
 }
 
 func TestPowerShellParseTriggerIsLimitedToPowerShellStarts(t *testing.T) {
 	for _, screen := range []string{"SyntaxError: Unexpected token }", "ParserError: ordinary agent output"} {
-		if mayBeRejected(screen) {
+		if nodekit.MayBeRejected(screen, "") {
 			t.Fatalf("main's POSIX predicate changed for %q", screen)
 		}
-		probe := &startProbe{anchor: startID}
-		probe.typedLine("", `. '/tmp/agent start.sh' && true '`+startID+`'`)
-		if probe.mayBeRejected(screen) {
+		probe := testShellProbe(startID, "", "", "", nil)
+		probe.TypedLine("", `. '/tmp/agent start.sh' && true '`+startID+`'`)
+		if probe.MayBeRejected(screen) {
 			t.Fatalf("a POSIX start would make an extra full-screen read for %q", screen)
 		}
-		probe.typedLine("", powerShellStartLine(powerShellTestBash, `C:\start.sh`, startID))
-		if !probe.mayBeRejected(screen) {
+		probe.TypedLine("", powerShellStartLine(powerShellTestBash, `C:\start.sh`, startID))
+		if !probe.MayBeRejected(screen) {
 			t.Fatalf("a PowerShell start did not recognize its parser error %q", screen)
 		}
 	}
-	if !mayBeRejected("zsh: parse error near `done'") {
+	if !nodekit.MayBeRejected("zsh: parse error near `done'", "") {
 		t.Fatal("the existing POSIX parse-error predicate was lost")
 	}
 }

@@ -6,16 +6,15 @@ import (
 	"iter"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
-	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
-
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -68,7 +67,7 @@ func (n *Node) sendFirstCodexCall(ctx context.Context, w *panes.Wait, params jso
 		out["session"] = s
 		if string(opts.ClientMsgID) != "" && n.echoes.Expect(transcriptindex.EchoRecord{SessionID: s.SessionID, ClientMsgID: string(opts.ClientMsgID), Text: text, Source: meta.Source, SentAt: sent}) {
 			if cur, ok := n.echoes.Record(s.SessionID, string(opts.ClientMsgID)); ok {
-				n.notifyEcho(cur)
+				n.messages().Notify(cur)
 			}
 		}
 	}
@@ -161,7 +160,7 @@ type firstMessage struct {
 // The input lease serializes sends from all clients. Only the holder may
 // choose between the original waiting row and a newly attached thread.
 func (n *Node) deliverFirst(ctx context.Context, w *panes.Wait, m firstMessage, text string, images []proto.Image) (*proto.Session, error) {
-	unlock, err := n.execution().InputTurn(ctx, w.ID(), &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, w.ID(), &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +169,7 @@ func (n *Node) deliverFirst(ctx context.Context, w *panes.Wait, m firstMessage, 
 }
 func (m firstMessage) Redirect(ctx context.Context, id, text string, images []proto.Image) error {
 	n := m.node
-	return n.sendWithEcho(id, string(m.opts.ClientMsgID), text, len(images), n.echoBase(id), m.source, nil, func() error { return n.sender().Send(ctx, id, text, images, m.opts) })
+	return n.messages().SendWithSource(id, string(m.opts.ClientMsgID), text, len(images), n.messages().Base(id), m.source, nil, func() error { return n.sender().Send(ctx, id, text, images, m.opts) })
 }
 func (m firstMessage) Stopped(id string) error                   { return termflow.StoppedRefusal(id) }
 func (m firstMessage) Exit(ctx context.Context, id string) error { return m.node.stops().Exit(ctx, id) }

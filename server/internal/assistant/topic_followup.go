@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,24 +27,9 @@ type topicFollowupBook struct {
 	asked   map[string]time.Time
 }
 
-type topicFollowupPending struct {
-	Message        connectorwire.LarkReplyMessage `json:"message"`
-	AgentSent      bool                           `json:"agent_sent,omitempty"`
-	SupervisorTold bool                           `json:"supervisor_told,omitempty"`
-}
-
-// This is a bounded checkpoint on one existing topic binding, not another task lifecycle or delivery outbox.
-type topicFollowupState struct {
-	Since    time.Time                       `json:"since"`
-	Identity connectorwire.LarkTopicIdentity `json:"identity"`
-	// A nil Seen means no successful read has established the IDs at Since.
-	Seen    []string              `json:"seen"`
-	Pending *topicFollowupPending `json:"pending,omitempty"`
-}
-
 type topicFollowupRecord struct {
-	TodoThread
-	Followups topicFollowupState `json:"followups"`
+	db.TodoThread
+	Followups todobook.TopicFollowupState `json:"followups"`
 }
 
 type topicFollowupStore interface {
@@ -64,7 +50,7 @@ func (s *Service) sweepTopicFollowupsBounded(now time.Time) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	tasks := s.todos.topicTasks()
+	tasks := s.book().TopicTasks()
 	if b.asked == nil {
 		b.asked = map[string]time.Time{}
 	}
@@ -77,7 +63,7 @@ func (s *Service) sweepTopicFollowupsBounded(now time.Time) {
 			delete(b.asked, id)
 		}
 	}
-	slices.SortFunc(tasks, func(a, c Todo) int {
+	slices.SortFunc(tasks, func(a, c todobook.Todo) int {
 		return cmp.Or(b.asked[a.ID].Compare(b.asked[c.ID]), strings.Compare(a.ID, c.ID))
 	})
 	for _, t := range tasks[:min(4, len(tasks))] {
@@ -94,7 +80,7 @@ func (s *Service) sweepTopicFollowupsBounded(now time.Time) {
 	}
 }
 
-func (s *Service) observeTopicFollowup(ctx context.Context, st topicFollowupStore, t Todo) error {
+func (s *Service) observeTopicFollowup(ctx context.Context, st topicFollowupStore, t todobook.Todo) error {
 	raw, err := st.TodoThreadState(ctx, t.ID)
 	if err != nil {
 		return err
@@ -108,50 +94,50 @@ func (s *Service) observeTopicFollowup(ctx context.Context, st topicFollowupStor
 	}
 	before := record.Followups
 	state := before
-	if t.ReopenedAt != nil && t.ReopenedAt.After(state.Since) {
-		state.Since, state.Seen, state.Pending = *t.ReopenedAt, nil, nil
+	if t.ReopenedAt != nil && t.ReopenedAt.After(state.Since()) {
+		state.ResetAt(*t.ReopenedAt)
 	}
-	watch := connectorwire.LarkTopicWatch{Identity: state.Identity, ChatID: connectorwire.LarkChatID(t.Thread.ChatID),
-		ThreadID: connectorwire.LarkThreadID(t.Thread.ThreadID), Since: state.Since}
+	watch := connectorwire.LarkTopicWatch{Identity: state.Identity(), ChatID: connectorwire.LarkChatID(t.Thread.ChatID),
+		ThreadID: connectorwire.LarkThreadID(t.Thread.ThreadID), Since: state.Since()}
 	var observation connectorwire.LarkTopicObservation
 	rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	err = s.appCall(rctx, AppConnectors, assistantwire.ConnectorsLarkTopic, watch, &observation)
 	cancel()
 	if err != nil {
 		// A source outage must not hold back delivery of a receipt already committed on this binding.
-		if state.Pending == nil {
+		if state.Pending() == nil {
 			return err
 		}
 	} else if !topicFollowupMatches(watch, observation) {
 		return nil
 	} else {
-		state.Identity = observation.Watch.Identity
-		if state.Since.IsZero() {
+		state.SetIdentity(observation.Watch.Identity)
+		if state.Since().IsZero() {
 			// Legacy bindings have no trustworthy bind time: establish a baseline without replaying their history.
-			state.Since = observation.CheckedAt
-			state.Seen = []string{}
+			state.SetSince(observation.CheckedAt)
+			state.SetSeen([]string{})
 		} else {
-			if state.Seen == nil {
+			if !state.HasSeen() {
 				// Seed the timestamp-only checkpoint with the IDs already visible at its boundary.
-				state.Seen = []string{}
+				state.SetSeen([]string{})
 				for _, msg := range observation.Messages {
-					if msg.At.Equal(state.Since) && !slices.Contains(state.Seen, msg.ID.String()) {
-						state.Seen = append(state.Seen, msg.ID.String())
+					if msg.At.Equal(state.Since()) && !slices.Contains(state.Seen(), msg.ID.String()) {
+						state.AppendSeen(msg.ID.String())
 					}
 				}
 			}
 			var latest connectorwire.LarkReplyMessage
 			for _, msg := range observation.Messages {
-				if msg.At.Before(state.Since) || msg.At.Equal(state.Since) && slices.Contains(state.Seen, msg.ID.String()) {
+				if msg.At.Before(state.Since()) || msg.At.Equal(state.Since()) && slices.Contains(state.Seen(), msg.ID.String()) {
 					continue
 				}
 				if latest.ID == "" || msg.At.After(latest.At) || msg.At.Equal(latest.At) && msg.ID > latest.ID {
 					latest = msg
 				}
 			}
-			if latest.ID != "" && (state.Pending == nil || state.Pending.AgentSent && state.Pending.SupervisorTold) {
-				seen := slices.Clone(state.Seen)
-				if latest.At.After(state.Since) {
+			if latest.ID != "" && (state.Pending() == nil || state.Pending().AgentSent() && state.Pending().SupervisorTold()) {
+				seen := slices.Clone(state.Seen())
+				if latest.At.After(state.Since()) {
 					seen = nil
 				}
 				for _, msg := range observation.Messages {
@@ -162,8 +148,9 @@ func (s *Service) observeTopicFollowup(ctx context.Context, st topicFollowupStor
 				if len(seen) > 200 {
 					return fmt.Errorf("linked Lark topic exceeds the timestamp checkpoint bound")
 				}
-				state.Since, state.Seen = latest.At, seen
-				state.Pending = &topicFollowupPending{Message: latest}
+				state.SetSince(latest.At)
+				state.SetSeen(seen)
+				state.SetPending(todobook.NewTopicFollowupPending(latest))
 			}
 		}
 	}
@@ -174,7 +161,7 @@ func (s *Service) observeTopicFollowup(ctx context.Context, st topicFollowupStor
 			return err
 		}
 	}
-	if state.Pending == nil {
+	if state.Pending() == nil {
 		return nil
 	}
 	return s.deliverTopicFollowup(ctx, st, t, raw, state)
@@ -200,39 +187,30 @@ func topicFollowupMatches(w connectorwire.LarkTopicWatch, o connectorwire.LarkTo
 	return true
 }
 
-func (s *Service) topicStillOpen(t Todo) bool {
-	cur, ok := s.todoNow(t.ID)
+func (s *Service) topicStillOpen(t todobook.Todo) bool {
+	cur, ok := s.book().Now(t.ID)
 	return ok && taskOpen(cur) && cur.Thread != nil && t.Thread != nil && sameThread(*cur.Thread, *t.Thread) &&
 		(cur.ReopenedAt == nil && t.ReopenedAt == nil || cur.ReopenedAt != nil && t.ReopenedAt != nil && cur.ReopenedAt.Equal(*t.ReopenedAt))
 }
 
-func (s *Service) saveTopicFollowups(ctx context.Context, st topicFollowupStore, t Todo, raw json.RawMessage, state topicFollowupState) (json.RawMessage, bool, error) {
+func (s *Service) saveTopicFollowups(ctx context.Context, st topicFollowupStore, t todobook.Todo, raw json.RawMessage, state todobook.TopicFollowupState) (json.RawMessage, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	if !s.topicStillOpen(t) {
-		return nil, false, nil
-	}
-	next, err := json.Marshal(state)
-	if err != nil {
-		return nil, false, err
-	}
-	return st.SaveTodoThreadFollowups(ctx, t.ID, raw, next)
+	return s.book().SaveTopicFollowups(ctx, t, raw, state, st)
 }
 
-func topicFollowupNote(t Todo, state topicFollowupState, delivery string) string {
+func topicFollowupNote(t todobook.Todo, state todobook.TopicFollowupState, delivery string) string {
 	host := "applink.feishu.cn"
-	if state.Identity.Brand == "lark" {
+	if state.Identity().Brand == "lark" {
 		host = "applink.larksuite.com"
 	}
-	m := state.Pending.Message
+	m := state.Pending().Message()
 	q := url.Values{"open_chat_id": {t.Thread.ChatID}, "open_thread_id": {t.Thread.ThreadID}, "message_id": {m.ID.String()}}
 	return prompts.RenderTopicFollowup(prompts.TopicFollowup{URL: "https://" + host + "/client/thread/open?" + q.Encode(),
 		Sender: m.SenderID.String(), Message: m.ID.String(), At: m.At.UTC().Format(time.RFC3339Nano), Delivery: delivery})
 }
 
-func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStore, t Todo, raw json.RawMessage, state topicFollowupState) error {
+func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStore, t todobook.Todo, raw json.RawMessage, state todobook.TopicFollowupState) error {
 	if !s.topicStillOpen(t) {
 		return nil
 	}
@@ -240,15 +218,15 @@ func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStor
 	if err != nil || !bytes.Equal(current, raw) {
 		return err
 	}
-	p := state.Pending
-	if p.AgentSent && p.SupervisorTold {
-		state.Pending = nil
+	p := state.Pending()
+	if p.AgentSent() && p.SupervisorTold() {
+		state.ClearPending()
 		_, _, err := s.saveTopicFollowups(context.WithoutCancel(ctx), st, t, raw, state)
 		return err
 	}
 	delivery := "sent; this notification is the supervisor's copy"
-	if !p.AgentSent {
-		cur, ok := s.todoNow(t.ID)
+	if !p.AgentSent() {
+		cur, ok := s.book().Now(t.ID)
 		if !ok {
 			return nil
 		}
@@ -270,8 +248,8 @@ func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStor
 		if err != nil {
 			delivery = "not delivered; retry pending: " + clip(oneLine(err.Error()), 200)
 		} else {
-			p.AgentSent = true
-			p.SupervisorTold = false // A recovery copy has a different delivery outcome than the failure notice.
+			p.MarkAgentSent()
+			p.ResetSupervisorTold() // A recovery copy has a different delivery outcome than the failure notice.
 			var changed bool
 			raw, changed, err = s.saveTopicFollowups(context.WithoutCancel(ctx), st, t, raw, state)
 			if err != nil || !changed {
@@ -285,7 +263,7 @@ func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStor
 	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigTopicFollowup, Thread: t.Thread,
 		Key:    topicFollowupKey(t, state),
 		Detail: topicFollowupNote(t, state, delivery)}
-	if p.SupervisorTold {
+	if p.SupervisorTold() {
 		return nil
 	}
 	// Keep the source receipt pending until the existing digest path acknowledges it. A restart requeues it.
@@ -293,14 +271,14 @@ func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStor
 	return nil
 }
 
-func topicFollowupKey(t Todo, state topicFollowupState) string {
-	id := state.Identity
+func topicFollowupKey(t todobook.Todo, state todobook.TopicFollowupState) string {
+	id := state.Identity()
 	return fmt.Sprintf("%s/%s/%s/%s/%s/%s/%t", id.Brand, id.AppID, id.AccountOpenID,
-		t.Thread.ChatID, t.Thread.ThreadID, state.Pending.Message.ID, state.Pending.AgentSent)
+		t.Thread.ChatID, t.Thread.ThreadID, state.Pending().Message().ID, state.Pending().AgentSent())
 }
 
 func (s *Service) topicFollowupDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -313,7 +291,7 @@ func (s *Service) topicFollowupDigestEntry(ctx context.Context, g supervisequeue
 	}, true, false
 }
 
-func (s *Service) topicFollowupSignalHolds(ctx context.Context, t Todo, g supervisequeue.Signal) (bool, error) {
+func (s *Service) topicFollowupSignalHolds(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) (bool, error) {
 	st, ok := s.store().(topicFollowupStore)
 	if !ok || !taskOpen(t) || t.Thread == nil || g.Thread == nil || !sameThread(*t.Thread, *g.Thread) {
 		return false, nil
@@ -329,11 +307,11 @@ func (s *Service) topicFollowupSignalHolds(ctx context.Context, t Todo, g superv
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return false, err
 	}
-	p := record.Followups.Pending // none once the queue's copy is marked: the topic then still knows its message, unless bound anew
+	p := record.Followups.Pending() // none once the queue's copy is marked: the topic then still knows its message, unless bound anew
 	known := func(id string) bool { return strings.HasSuffix(g.Key, "/"+id+"/true") }
-	before := t.ReopenedAt != nil && t.ReopenedAt.After(record.Followups.Since) // of the round before: the next read of the topic starts anew
-	return !before && sameThread(record.TodoThread, *t.Thread) && (p == nil && g.QueuedCopy && slices.ContainsFunc(record.Followups.Seen, known) ||
-		p != nil && (g.QueuedCopy || !p.SupervisorTold) && topicFollowupKey(t, record.Followups) == g.Key), nil
+	before := t.ReopenedAt != nil && t.ReopenedAt.After(record.Followups.Since()) // of the round before: the next read of the topic starts anew
+	return !before && sameThread(record.TodoThread, *t.Thread) && (p == nil && g.QueuedCopy && slices.ContainsFunc(record.Followups.Seen(), known) ||
+		p != nil && (g.QueuedCopy || !p.SupervisorTold()) && topicFollowupKey(t, record.Followups) == g.Key), nil
 }
 
 // A digest's provisional "sent" reservation is not delivery. Only its accepted/told callback commits this receipt.
@@ -346,7 +324,7 @@ func (s *Service) topicFollowupsTold(ctx context.Context, list []supervisequeue.
 		if g.Kind != supervisequeue.SigTopicFollowup {
 			continue
 		}
-		t, exists := s.todoNow(g.Todo)
+		t, exists := s.book().Now(g.Todo)
 		if !exists || !taskOpen(t) || t.Thread == nil || g.Thread == nil || !sameThread(*t.Thread, *g.Thread) {
 			continue
 		}
@@ -356,9 +334,9 @@ func (s *Service) topicFollowupsTold(ctx context.Context, list []supervisequeue.
 		if err == nil {
 			err = json.Unmarshal(raw, &record)
 		}
-		if err == nil && sameThread(record.TodoThread, *t.Thread) && record.Followups.Pending != nil &&
-			!record.Followups.Pending.SupervisorTold && topicFollowupKey(t, record.Followups) == g.Key {
-			record.Followups.Pending.SupervisorTold = true
+		if err == nil && sameThread(record.TodoThread, *t.Thread) && record.Followups.Pending() != nil &&
+			!record.Followups.Pending().SupervisorTold() && topicFollowupKey(t, record.Followups) == g.Key {
+			record.Followups.Pending().MarkSupervisorTold()
 			_, _, err = s.saveTopicFollowups(rctx, st, t, raw, record.Followups)
 		}
 		cancel()

@@ -7,11 +7,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"strings"
-	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
@@ -107,7 +110,7 @@ func (s *Service) settleRateLimitStop(ctx context.Context, c proto.Session, e db
 	s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), e.MachineID, e.SessionID) // a settle timer: disarmed by the stop (stopTasks)
 }
 
-func hasOtherTaskAgent(t Todo, machine, sid string) bool {
+func hasOtherTaskAgent(t todobook.Todo, machine, sid string) bool {
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && (a.MachineID != machine || a.SessionID != sid) {
 			return true
@@ -140,7 +143,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 	switch w.On {
 	case proto.WaitTransient:
 		inbox, _, originErr := s.inboxSessionInfo(ctx, machine, c)
-		_, linked := s.todos.activeTodo([2]string{machine, c.SessionID})
+		_, linked := s.book().ActiveTodo([2]string{machine, c.SessionID})
 		if originErr || !sw.transientOn() || !turnrecovery.OwnsTransientRetry(c, inbox, linked) {
 			w.Line = stoppedTransientLine(l, c, w.Wait, false)
 			clearWorkWake(e)
@@ -242,7 +245,7 @@ func (s *Service) actOn(ctx context.Context, v *workView, machine string, c prot
 		return
 	}
 	if w.Closeout != nil && w.Link == nil { // supervisor holds it (#13191) or background work runs (#35740): no generic card
-		t, open := s.todos.activeTodo([2]string{machine, c.SessionID})
+		t, open := s.book().ActiveTodo([2]string{machine, c.SessionID})
 		if cardpolicy.CloseoutOwnerCardSuppressed(w.Closeout, w.Link, open && t.Supervision != nil && t.Supervision.Supervisor != "", runningInBackground(c) > 0) {
 			return
 		}
@@ -347,18 +350,18 @@ func (s *Service) brokenModelSession(machine, sid string) (proto.Session, string
 
 // canHandoffBrokenModel reports whether ix's session has a broken model route whose
 // open Todo has active supervision able to accept a handoff signal.
-func (s *Service) canHandoffBrokenModel(ctx context.Context, ix proto.Interaction) (Todo, proto.Session, bool, bool) {
+func (s *Service) canHandoffBrokenModel(ctx context.Context, ix proto.Interaction) (todobook.Todo, proto.Session, bool, bool) {
 	sess, _, broken := s.brokenModelSession(ix.MachineID, ix.SessionID)
 	if !broken {
-		return Todo{}, proto.Session{}, false, false
+		return todobook.Todo{}, proto.Session{}, false, false
 	}
-	t, open := s.todos.activeTodo([2]string{ix.MachineID, ix.SessionID})
+	t, open := s.book().ActiveTodo([2]string{ix.MachineID, ix.SessionID})
 	if !open || t.Supervision == nil {
-		return Todo{}, sess, false, true
+		return todobook.Todo{}, sess, false, true
 	}
 	probe := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Handoff: true}
 	if !s.supervisionAllowed(ctx, probe) || s.reporterStopped(ctx, t.Origin) {
-		return Todo{}, sess, false, true
+		return todobook.Todo{}, sess, false, true
 	}
 	return t, sess, true, true
 }

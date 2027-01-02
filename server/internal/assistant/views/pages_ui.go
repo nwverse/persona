@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/deeplink"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/deeplink"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -111,7 +112,7 @@ func (c *Component) PageStore() (PageStore, bool) {
 // PagesManager: this manager is the one with pages, the built-in one (docs/assistant/managers.md): the hub relays the
 // extensions' routes to the default manager, and only the built-in manager wires the hook (main.go).
 func (c *Component) PagesManager() bool {
-	return c.host.AssistantID() == "" || c.host.AssistantID() == assistantwire.AssistantID
+	return c.assistantID() == "" || c.assistantID() == assistantwire.AssistantID
 }
 
 // WithPages adds the pages' capability to the hello of manager id when it has pages: the built-in one, with a store
@@ -519,7 +520,7 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 		})
 		if err == nil {
 			if changed {
-				r.s.host.PageRoutines().Removed(ctx, id, p.RoutineID)
+				r.s.pageRoutines().Removed(ctx, id, p.RoutineID)
 				r.s.pageOverviewChanged(p)
 			}
 			r.s.pagesTold(ctx, id, changed)
@@ -534,7 +535,7 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 			return again(toast("title_taken"))
 		case err == nil:
 			if changed {
-				r.s.host.PageRoutines().Restored(ctx, id, p.RoutineID)
+				r.s.pageRoutines().Restored(ctx, id, p.RoutineID)
 				r.s.pageOverviewChanged(p)
 			}
 			r.s.pagesTold(ctx, id, changed)
@@ -546,7 +547,7 @@ func (r *pageRequest) ownerAction(ctx context.Context, from, action, id string) 
 		if err == nil {
 			if changed {
 				r.s.cancelPageRefresh(id)
-				r.s.host.PageRoutines().Deleted(ctx, id, routine)
+				r.s.pageRoutines().Deleted(ctx, id, routine)
 				r.s.PageChanged(OverviewCardID(id), PageContent)
 			}
 			r.s.pagesTold(ctx, id, changed)

@@ -4,13 +4,14 @@ import (
 	"context"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type todoWriteResponse struct {
-	Todo          *Todo                            `json:"todo,omitempty"`
+	Todo          *todobook.Todo                   `json:"todo,omitempty"`
 	OK            bool                             `json:"ok,omitempty"`
 	CloseWarnings []assistantwire.TodoCloseBlocker `json:"close_warnings,omitempty"`
 	assistantwire.TodoWriteDelta
@@ -52,7 +53,7 @@ func (s *Service) observeTodoWrite(ctx context.Context, id, newParent string, co
 			}
 		}
 	}
-	obs.ids = s.todos.aroundIDs(heads)
+	obs.ids = s.book().AroundIDs(heads)
 	rows, p, err := s.projectTodoWriteWindow(ctx, obs)
 	if err == nil && obs.writes == s.revision.Writes() {
 		obs.counts = todoWriteCounts(rows, p)
@@ -81,7 +82,7 @@ func (s *Service) projectTodoWriteWindow(ctx context.Context, obs *todoWriteObse
 	return rows, p, p.err
 }
 
-func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteObservation, t *Todo) todoWriteResponse {
+func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteObservation, t *todobook.Todo) todoWriteResponse {
 	out := todoWriteResponse{Todo: t.Told(ctx, s.taskRunLinks), OK: t == nil}
 	if obs == nil {
 		return out

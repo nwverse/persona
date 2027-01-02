@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/outboundhookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -951,7 +950,7 @@ func TestBotInviteAutonomyAndDelegationRedlineE2E(t *testing.T) {
 			}
 
 			st.casMu.Lock()
-			rows := append([]db.SentAsUser(nil), st.sentAudit...)
+			rows := append([]connectorwire.SentAsUser(nil), st.sentAudit...)
 			st.casMu.Unlock()
 			if len(rows) != 3 {
 				t.Fatalf("sent_as_user rows = %d, want 3", len(rows))
@@ -996,7 +995,7 @@ func TestBotInviteAutonomyAndDelegationRedlineE2E(t *testing.T) {
 			// recommending a standing bot rule when the bot is currently absent and only bot_invite is enabled.
 			now := time.Now().UTC()
 			for j := 0; j < 3; j++ {
-				if _, err := st.RecordSentAsUser(ctx, db.SentAsUser{
+				if _, err := st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 					At:         now.Add(-time.Duration(j+1) * time.Minute),
 					Connector:  "larkcli",
 					Action:     "message_send",

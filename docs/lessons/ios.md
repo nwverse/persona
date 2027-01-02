@@ -2,6 +2,26 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## A cached projection must stay valid through the scroll that reads it (#53195)
+
+Production samples of `chat.scroll` showed `ChatView.currentLines` projecting the whole transcript in chats where nothing
+had arrived. Its cache compared the right inputs; the key was wrong in three ways.
+
+- **A key read before work that moves it on is stale when it is stored.** `LinesKey.feedU7Version` was read, then
+  `U7.LiveTimeline.project` took in the transcript and advanced that version, then the lines were kept under the old one: a
+  conversation opened for the first time was projected twice. Keep the result under the version the work left, and check that the same input projected again
+  gives the same result (`projectingTheSameInputAgainGivesTheSameOrder`).
+- **A state that means "keep what is drawn" is not a new input.** A finger on the list sets `frozen`, which is in the key,
+  so every drag projected twice to draw what was on screen. When the chat freezes with its lines up to date they are moved
+  to the frozen chat's key (`ChatScratch.holdDrawnLines`), and back when it lets go with nothing changed.
+- **"Nothing may be shown yet" is not a new input either.** Each message that arrives unsettles the feed until its rows are
+  built, which projected the old rows once more before the new ones. Lines made while it was settled stand when it no longer
+  is (`LinesKey.stands`), because what settling let show stays.
+
+Count projections, not hits, in a test that goes through the gesture (`draggingAChatWhereNothingArrivedProjectsNothing`).
+Work out a profile's percentages against all main-thread samples before choosing what to fix: a frame timer reported at
+6.9% of a scroll was 0.04% of them, the projections were 0.88%.
+
 ## What the Persona page read and landed while parked (#51159)
 
 A Core Task's to-do view is derived on the device (`CoreTaskViewBuilder`) and carries `next_change_at` over from an
@@ -140,10 +160,11 @@ archives), and give each value the App cannot work without a release check that 
   the hash, so `native/app-core/scripts/build-apple.sh`'s input hash held each worktree's root and no worktree could use
   another's build. Hash `< <file>`, name each file by its path in the checkout, and add what the environment changes
   about the output (SDKs, `RUSTFLAGS`, deployment targets) before sharing the result.
-- **Sharing a compiler cache does not make absolute paths interchangeable.** Xcode can show the checkout under
-  `/tmp` while a local Swift package reaches the scanner under `/private/tmp`. Map the real worktree path for both
-  Swift and Clang, and map external build and package directories too. Check hits from a second clean worktree, not
-  from reusing DerivedData (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
+- **Sharing a compiler cache does not make absolute paths interchangeable.** Even with resolved inputs, Xcode 27.3
+  used `/var/folders` for app file lists and module maps but `/private/var/folders` for local packages (#53375).
+  Map both spellings of the macOS `/var` and `/tmp` aliases for the worktree, external build and package directories
+  in Swift and Clang. Check hits from a second clean worktree, not from reusing DerivedData
+  (`docs/operations/testing.md`, "Shared Xcode compilation cache", #48777).
 - **A slice-only framework in the worktree breaks the next build for another platform.** After `sim.sh` asked for the
   Rust core's simulator slice only, Xcode building for a phone or "My Mac (Designed for iPad)" stopped with "no library
   for this platform was found in PersonaCoreC.xcframework", which reads like a broken build. Every way the builder leaves
@@ -3863,7 +3884,10 @@ stayed red until another lane noticed.
 - Run it before merging any Swift change. The whole `PersonaTests` bundle costs a heavy-lock ticket, so for
   a pre-merge check replicate the test instead: its regexes are `TokenRatchetTests.metrics` and its counts
   are `TokenBaseline.json` beside it — run each regex over the files the branch changed under
-  `apple/{Persona,Modules,PersonaWatch,Shared}` and compare with the baseline.
+  `apple/{Persona,Modules,PersonaWatch,Shared,Packages/PersonaDesign/Sources}` and compare with the baseline.
+- A package can ship design values without importing SwiftUI (#50991). Moving them from `Shared/Design` keeps
+  automatic isolation and style scans but needs explicit token scan roots and path triggers. Check which targets
+  compile the adapter: the watch app and both shares do, but widgets list individual files.
 - Land **exactly** on the baseline. A count above it fails with "use Theme tokens"; a count *below* it fails
   too and asks for `TokenBaseline.json` to be deleted, regenerated and committed in the same PR, so a
   cleanup that happens to remove one more literal than planned turns into extra work.

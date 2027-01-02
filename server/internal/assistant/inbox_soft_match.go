@@ -9,12 +9,16 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// Matching owns no source actions: it only proposes a reversible task link from this manager's snapshot.
+// plannedInbox converts the root's plan task to the linker's input. It is the only boundary conversion between the
+// assistant's PlanTask and the task link's Plan; matching and refresh decisions live in inboxlink.
+func plannedInbox(t PlanTask) inboxlink.Planned {
+	return inboxlink.NewPlanned(inboxPlanOf(t), t.InboxOptOut, t.Continues)
+}
+
+// matchPlannedInbox proposes a reversible task link from this manager's snapshot. The opt-out/explicit-source and
+// continuation rule, inference and version are the linker's; the to-do read stays with the tasks' owner.
 func (s *Service) matchPlannedInbox(ctx context.Context, machine, conversation string, t *PlanTask) error {
-	if t.InboxOptOut {
-		return nil
-	}
-	if t.InboxItem != "" || t.Continues != "" {
+	if !plannedInbox(*t).MayInfer() {
 		return nil
 	}
 	if err := s.inboxReady(ctx); err != nil {
@@ -27,10 +31,10 @@ func (s *Service) matchPlannedInbox(ctx context.Context, machine, conversation s
 	if t.Brief != nil && t.Brief.Request != nil {
 		t.InboxMatchText = t.Brief.Request.Text
 	}
-	if todo, ok := s.todoNow(t.ReuseTodo); ok && todo.InboxItem != "" {
+	if todo, ok := s.book().Now(t.ReuseTodo); ok && todo.InboxItem != "" {
 		return nil
 	}
-	p, err := s.inboxLinks().Infer(machine, conversation, inboxPlanOf(*t), cfg.Visibility, time.Now())
+	p, err := s.inboxLinks().Match(machine, conversation, plannedInbox(*t), cfg.Visibility, time.Now())
 	t.InboxItem, t.InboxHandoff, t.InboxMatch, t.InboxCandidates = p.Item(), p.Handoff(), p.Version(), p.Candidates()
 	return err
 }
@@ -40,14 +44,16 @@ func inboxPlanOf(t PlanTask) inboxlink.Plan {
 	return inboxlink.NewPlan(t.InboxItem, t.InboxHandoff, t.InboxMatch, t.InboxCandidates, t.Title+"\n"+t.Prompt+"\n"+t.InboxMatchText, t.ReuseTodo, t.ReservedTodoID, t.TodoID)
 }
 
-// A delayed Start never silently converts a stale soft match into an explicit source or another topic.
+// A delayed Start never silently converts a stale soft match into an explicit source or another topic. A task with no
+// inferred match (including one that explicitly names its item) needs no configuration read and must not be affected
+// by a transient configuration failure.
 func (s *Service) refreshSoftInbox(ctx context.Context, t *PlanTask) {
-	if t.InboxMatch == "" {
+	if !plannedInbox(*t).NeedsRefresh() {
 		return
 	}
 	cfg, err := s.inboxConfigFresh(ctx)
 	if err == nil {
-		err = s.inboxLinks().Refresh(inboxPlanOf(*t), cfg.Visibility)
+		err = s.inboxLinks().RefreshMatch(plannedInbox(*t), cfg.Visibility)
 	}
 	if err != nil {
 		t.InboxItem, t.InboxMatch, t.InboxMatchText = "", "", ""
@@ -55,7 +61,8 @@ func (s *Service) refreshSoftInbox(ctx context.Context, t *PlanTask) {
 	}
 }
 
-// Notes use the existing tool result; no new client view or source action is needed.
+// inboxPlanNotes renders the notes of an automatic link removal or the candidates it found. Notes use the existing
+// tool result; no new client view or source action is needed.
 func (s *Service) inboxPlanNotes(ctx context.Context, tasks []PlanTask) string {
 	var out strings.Builder
 	for _, task := range tasks {

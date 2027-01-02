@@ -8,15 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
@@ -206,7 +207,7 @@ func TestAcceptedTaskFollowUpIsNotStoppedShort(t *testing.T) {
 	// the task as it is now (#21624), so the ledger itself goes back to unreviewed for this, then to accepted again.
 	setReviewState := func(state string) {
 		t.Helper()
-		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			v.State = state
 			return true
 		}); err != nil {
@@ -309,7 +310,7 @@ func (d *judgeRunDevs) sawCalls() []proto.ModelRunParams {
 }
 
 // startJudgeRecovery takes one closed agent turn through the supervision sweep without a separate turn-ended event.
-func startJudgeRecovery(t *testing.T, s *Service, f *fakeHub, todo Todo, reply string) {
+func startJudgeRecovery(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, reply string) {
 	t.Helper()
 	f.mu.Lock()
 	f.pageTurns = true
@@ -333,7 +334,7 @@ func TestSupervisedJudgeServiceErrorRetriesThenReportsOnce(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	f.judge = "not-json" // a 200 reply that cannot be parsed as a judgment
 	startJudgeRecovery(t, s, f, todo, "the work is finished")
-	if !s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, At: time.Now(), Text: "Saved completion report",
+	if !s.noteProgress(t.Context(), todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, At: time.Now(), Text: "Saved completion report",
 		Evidence: []string{"Test suite passed"}}) {
 		t.Fatal("completion report was not saved")
 	}
@@ -385,7 +386,7 @@ func TestSupervisedJudgeRecoversAfterFallback(t *testing.T) {
 	}
 }
 
-func advanceJudgeRecovery(t *testing.T, s *Service, todo Todo) {
+func advanceJudgeRecovery(t *testing.T, s *Service, todo todobook.Todo) {
 	t.Helper()
 	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
 		e := doc.Turns[todo.ID]
@@ -401,7 +402,7 @@ func TestMissingReplyKeepsSavedCompletionEvidence(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	ctx := t.Context()
 	work := time.Now().Add(-time.Minute)
-	if !s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, At: time.Now(), Text: "Saved completion report",
+	if !s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, At: time.Now(), Text: "Saved completion report",
 		Evidence: []string{"Test suite passed"}}) {
 		t.Fatal("completion report was not saved")
 	}
@@ -427,9 +428,9 @@ func TestFailedJudgmentRecoveryRespectsSupervisorReview(t *testing.T) {
 	startJudgeRecovery(t, s, f, todo, "the work is finished")
 	sweeps(t, s, todo.ID, turns.TaskDoneDeferredRetries)
 	waitFor(t, "the fallback was told", func() bool { return len(f.notices()) == 1 })
-	if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewUserCheck
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now(), Verdict: todobook.ReviewAccepted, UserCheck: true})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now(), Verdict: todobook.ReviewAccepted, UserCheck: true})
 		return true
 	}); err != nil {
 		t.Fatal(err)

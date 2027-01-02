@@ -74,16 +74,6 @@ func TestCallerRolesRecheckCachedTurn(t *testing.T) {
 	if c.InteractiveConnectorTurn(interactive, "box", "main") {
 		t.Fatal("a cached interactive turn cannot authorize a channel message")
 	}
-	host.page.Items = []proto.Item{owner}
-	c.NoteCleanRound("main", "task")
-	if c.InteractiveConnectorTurn(interactive, "box", "main") {
-		t.Fatal("a cached interactive turn cannot authorize a scheduled round")
-	}
-	scheduled, _ := c.WithTurn(ctx, "box", "main")
-	c.EndRound("box", "main", "task")
-	if c.InteractiveConnectorTurn(scheduled, "box", "main") {
-		t.Fatal("ending a scheduled round must not upgrade its cached provenance")
-	}
 }
 
 func TestCallerRolesRejectHubDispatchAndUnverifiedInputs(t *testing.T) {

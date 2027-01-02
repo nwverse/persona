@@ -27,16 +27,18 @@ func noteMCPWatchEvent(event string) {
 // revisionDiscoveryKey marks a discovery that carries a revision (task_leader.go reads it).
 type revisionDiscoveryKey = mcpdiscovery.RevisionKey
 
-// sessionMCPToolsSince answers a node's mcp.tools discovery (fleet_events.go). The discovery
-// (internal/assistant/mcpdiscovery, #7891) holds no state, so each use makes one on the Service; what decides the list,
-// and the change cursor that wakes a watch, stay here, behind its Host.
+func newMCPDiscovery(s *Service) *mcpdiscovery.Component {
+	return mcpdiscovery.New(&mcpDiscoveryHost{s}, mcpdiscovery.WithCollaborators(&s.mcpChanges, &s.moduleRuntime, func() time.Duration { return mcpToolsHeartbeat }, noteMCPWatchEvent))
+}
+
+// sessionMCPToolsSince answers a node's mcp.tools discovery (fleet_events.go).
 func (s *Service) sessionMCPToolsSince(ctx context.Context, machine, session string, assistant, guest bool, since string) map[string]any {
-	return mcpdiscovery.New(&mcpDiscoveryHost{s}).Discover(ctx, machine, session, assistant, guest, since)
+	return newMCPDiscovery(s).Discover(ctx, machine, session, assistant, guest, since)
 }
 
 // mcpVisibilityDiscoveryFailure answers a leader-only discovery whose visibility fails closed (fleet_events.go).
 func (s *Service) mcpVisibilityDiscoveryFailure(ctx context.Context, decision assistantwire.ToolVisibilityDecision) map[string]any {
-	return mcpdiscovery.New(&mcpDiscoveryHost{s}).VisibilityFailure(ctx, decision)
+	return newMCPDiscovery(s).VisibilityFailure(ctx, decision)
 }
 
 // extensionToolsChanged is the extmgr Manager's Options.MCPToolsChanged callback (wired in main.go beside
@@ -64,8 +66,7 @@ func (s *Service) mcpDiscoveryContext(ctx context.Context, machine, session stri
 	return context.WithValue(ctx, guardDecisionKey{}, &guardDecisionCapture{})
 }
 
-// mcpDiscoveryHost is the discovery's Host: the Service it forwards to, held in a field so that the compiler writes
-// the adapter no wrapper for each of the Service's methods.
+// mcpDiscoveryHost adapts Service for mcpdiscovery.Host.
 type mcpDiscoveryHost struct{ s *Service }
 
 func (h *mcpDiscoveryHost) DiscoveryContext(ctx context.Context, machine, session string, assistant bool) context.Context {
@@ -132,13 +133,6 @@ func (h *mcpDiscoveryHost) watchTrack(ctx context.Context, machine, session stri
 	})
 }
 
-func (h *mcpDiscoveryHost) ToolsSnapshot() (string, <-chan struct{}) {
-	return h.s.mcpChanges.Snapshot()
-}
-func (h *mcpDiscoveryHost) CaptureModules(ctx context.Context) context.Context {
-	return h.s.moduleRuntime.Capture(ctx)
-}
-func (h *mcpDiscoveryHost) ToolLanguage(ctx context.Context) string { return h.s.toolLanguage(ctx) }
 func (h *mcpDiscoveryHost) VisibleTools(ctx context.Context, machine, session string, assistant, guest bool, visibility assistantwire.ToolVisibilityDecision, language string, watch bool) ([]proto.Tool, mcpdiscovery.TrackWatch, error) {
 	var changed mcpdiscovery.TrackWatch
 	if watch {
@@ -151,6 +145,10 @@ func (h *mcpDiscoveryHost) GuardDiscoveryCursor(ctx context.Context, machine, se
 	// Open adds no visibility suffix here: discovery appends its catalog digest before the actual decision's suffix.
 	return h.s.guardDiscoveryCursorChecked(ctx, machine, session, assistant, base, assistantwire.ToolVisibilityDecision{Mode: assistantwire.ToolVisibilityOpen})
 }
-func (h *mcpDiscoveryHost) Heartbeat() time.Duration           { return mcpToolsHeartbeat }
-func (h *mcpDiscoveryHost) WatchEvent(event string)            { noteMCPWatchEvent(event) }
-func (h *mcpDiscoveryHost) Lang(ctx context.Context) i18n.Lang { return h.s.lang(ctx) }
+func (h *mcpDiscoveryHost) Languages(ctx context.Context) (string, i18n.Lang) {
+	lang := h.s.lang(ctx)
+	if h.s.hub == nil {
+		return "", lang
+	}
+	return string(lang), lang
+}

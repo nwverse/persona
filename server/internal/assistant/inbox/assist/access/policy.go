@@ -12,7 +12,7 @@ import (
 // denied by default: a newly added outbound, interruption, delegation, scheduling or settings tool must not become an
 // Inbox bypass merely because this policy was written before it. kb_update is the documented internal-memory exception;
 // it cannot send to another person. Suggestions and drafts remain available, and their confirmed execution uses runTool.
-var ReadOnlyTools = map[string]bool{
+var readOnlyTools = map[string]bool{
 	"inbox_suggest": true, "inbox_draft": true, "inbox_folders": true, "inbox_list": true, "inbox_get": true,
 	"kb_search": true, "kb_list": true, "kb_get": true, "kb_update": true, "kb_history_status": true,
 	"machines_list": true, "agents_list": true, "agent_read": true,
@@ -26,7 +26,7 @@ var ReadOnlyTools = map[string]bool{
 // Phone tools have no ReadTools/Actions metadata. Keep an explicit read-only catalog and fail closed for new or mixed
 // tools: phone_notify, messages/calls, alarms, shortcuts, media, clipboard writes and device controls all stay behind
 // inbox_suggest. These reads do not notify or change the phone (maps_route, unlike maps_navigate, opens nothing).
-var ReadOnlyPhoneTools = map[string]bool{
+var readOnlyPhoneTools = map[string]bool{
 	"phone_contacts_search": true, "phone_calendar_events": true, "phone_reminders_list": true,
 	"phone_location_current": true, "phone_location_search": true, "phone_maps_search_nearby": true, "phone_maps_route": true,
 	"phone_health_summary": true, "phone_workouts_recent": true, "phone_workout_detail": true,
@@ -36,6 +36,20 @@ var ReadOnlyPhoneTools = map[string]bool{
 	"phone_device_info": true, "phone_clipboard_get": true,
 	"phone_alarms_list": true, "phone_shortcuts_list": true, "phone_music_snapshot": true, "phone_home_list": true,
 	"phone_notifications_list": true, "phone_write_queue_list": true,
+}
+
+// ReadOnlyCatalog returns copies of the two read-only tool catalogues for the approval mirror's pure classification.
+// Callers cannot mutate the policy's package-level tables through the returned maps.
+func ReadOnlyCatalog() (tools, phones map[string]bool) {
+	tools = make(map[string]bool, len(readOnlyTools))
+	for name, allowed := range readOnlyTools {
+		tools[name] = allowed
+	}
+	phones = make(map[string]bool, len(readOnlyPhoneTools))
+	for name, allowed := range readOnlyPhoneTools {
+		phones[name] = allowed
+	}
+	return tools, phones
 }
 
 // HasAgentSession reports whether session is an Inbox handling agent session. An unreadable Inbox store returns an
@@ -107,7 +121,7 @@ func (a *Access) ModelRefusal(ctx context.Context, machine, session, originHint,
 	}
 	// Every read profile only narrows the ordinary read-only set below. An intrinsically denied tool therefore needs no
 	// configuration RPC: refuse it directly, preserving that denial even while fresh configuration is unavailable.
-	if !ReadOnlyTools[name] && !ReadOnlyPhoneTools[name] {
+	if !readOnlyTools[name] && !readOnlyPhoneTools[name] {
 		known, readOnly := a.host.ToolAccess(name)
 		if !known || !readOnly {
 			if strings.TrimSpace(name) == "" {
@@ -157,7 +171,7 @@ func (a *Access) ModelRefusal(ctx context.Context, machine, session, originHint,
 		}
 		return proto.TextResult("This Inbox read profile does not allow "+name+"; use only the current item's source context.", true), true
 	}
-	if ReadOnlyTools[name] || ReadOnlyPhoneTools[name] {
+	if readOnlyTools[name] || readOnlyPhoneTools[name] {
 		return proto.ToolResult{}, false
 	}
 	if known, readOnly := a.host.ToolAccess(name); known && readOnly {

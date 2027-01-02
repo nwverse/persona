@@ -13,7 +13,7 @@ import (
 
 // Persona does not close an agent's terminal when it stops it (#4754, docs/integrations/engines.md "Agents run in a terminal"): session.stop and session.retire quit the agent and keep its pane.
 // Only the functions below close a pane or tab (Stops.Close, or a host's Close with a pane, workspace and tab): for a user ask, a failed start, or a finished Agent's terminal after its grace period. A new closer fails here: stop the agent instead (quitAgent), or add it with the reason.
-// The scan covers internal/node, internal/node/sessionexec/terminal, internal/node/agentexec/termhost, and internal/node/agentexec/codex/codexstart so a move cannot hide a closer.
+// The scan covers internal/node, internal/node/sessionexec/terminal, internal/node/sessionexec/startflow, internal/node/agentexec/termhost, and internal/node/agentexec/codex/codexstart so a move cannot hide a closer.
 var paneClosers = map[string]string{
 	"handleMethod":            "session.close: the user's Close, or a session with no terminal (hub supervise_leader.go)",
 	"closePane":               "panes.close: the user closes a pane or tab",
@@ -32,7 +32,7 @@ var paneClosers = map[string]string{
 	"closeRejectedBackendTab": "a newly created backend terminal that failed directory verification before the first message",
 	"CloseFinished":           "panes.close_finished: the user's Close finished terminals (finished_close.go)",
 	"closeFinishedPane":       "a finished Agent's terminal after its grace period, rechecked under its recovery lock (finished_close.go, #10111)",
-	"closeStalledTab":         "the user's retry of a stalled Orca start: its kept tab, with no agent in it, whose one launch is used (#9534)",
+	"CloseStalledTab":         "the user's retry of a stalled Orca start: its kept tab, with no agent in it, whose one launch is used (#9534)",
 	"PaneDriver.Close":        "the pane driver's own close; whoever builds one with NewPaneCloseDriver counts as a closer here",
 	"CloseWorktreeShells":     "the empty first shell of an Agent's worktree, no Agent in it, once that Agent's own tab is open there (reclaim/book.go)",
 }
@@ -44,7 +44,7 @@ func TestOnlyUserActionsClosePanes(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = filepath.WalkDir(filepath.Join("..", "..", ".."), func(p string, d os.DirEntry, err error) error {
-		if s := filepath.ToSlash(p); err == nil && !d.IsDir() && (strings.Contains(s, "/termhost/") || strings.Contains(s, "/sessionexec/terminal/") || strings.Contains(s, "/codex/codexstart/")) && !strings.Contains(s, "/testdata/") && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
+		if s := filepath.ToSlash(p); err == nil && !d.IsDir() && (strings.Contains(s, "/termhost/") || strings.Contains(s, "/sessionexec/terminal/") || strings.Contains(s, "/sessionexec/startflow/") || strings.Contains(s, "/codex/codexstart/")) && !strings.Contains(s, "/testdata/") && strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, "_test.go") {
 			files = append(files, p)
 		}
 		return nil
@@ -72,7 +72,7 @@ func TestOnlyUserActionsClosePanes(t *testing.T) {
 				}
 				if ptr, ok := fn.Recv.List[0].Type.(*ast.StarExpr); ok {
 					typ, _ := ptr.X.(*ast.Ident)
-					nodeMethod, keptClaimMethod = typ != nil && typ.Name == "Node", typ != nil && typ.Name == "keptClaim"
+					nodeMethod, keptClaimMethod = typ != nil && typ.Name == "Node", typ != nil && (typ.Name == "keptClaim" || typ.Name == "Claim" && f.Name.Name == "startflow")
 					if typ != nil && typ.Name == "PaneDriver" {
 						name = "PaneDriver." + name
 					}
@@ -97,7 +97,7 @@ func TestOnlyUserActionsClosePanes(t *testing.T) {
 					recv != nil && recv.Name == "n" && slices.Contains(nCloseMethods, sel.Sel.Name) ||
 					(sel.Sel.Name == "PaneClose" || sel.Sel.Name == "PaneCloseIf") && (nodeMethod || f.Name.Name == "reclaim") || sel.Sel.Name == "CloseVerified" ||
 					sel.Sel.Name == "NewPaneCloseDriver" ||
-					sel.Sel.Name == "guardedClose" && (nodeMethod || keptClaimMethod) || sel.Sel.Name == "Close" && len(c.Args) == 4 // host.Organizer.Close or Stops.Close
+					(sel.Sel.Name == "guardedClose" || sel.Sel.Name == "GuardedClose") && (nodeMethod || keptClaimMethod) || sel.Sel.Name == "Close" && len(c.Args) == 4 // host.Organizer.Close or Stops.Close
 				if closes && !slices.Contains(found, name) {
 					found = append(found, name)
 				}

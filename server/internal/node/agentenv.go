@@ -29,7 +29,7 @@ func envValue(env []string, k string) string {
 // node generates for its Agents (mcp.json, the hooks: generatedFiles) name the directory too, for a shell that takes
 // neither.
 
-// startupOnlyEnv is what a start tab's shell is given only for its startup files (startShellEnv, startenv.go): the
+// startupOnlyEnv is what a start tab's shell is given only for its startup files (startShellEnvFor(""), terminal_launch_env.go): the
 // typed start line unsets it again, so the Agent, and the shell the tab keeps once it exits, have the environment
 // the user's own terminals have; the Agent mark the tab also starts with (agentMarkEnv) stays. Nothing an Agent's own
 // shells read: they are not interactive and load none of those frameworks.
@@ -44,12 +44,6 @@ func assistantOnlyEnvNames() []string {
 func rootAssign(dir string, q func(string) string) string {
 	return "PERSONA_HOME=" + q(dir) + " "
 }
-
-// agentMarkEnv marks a terminal Persona opened for an Agent, and the Agent's own processes (#10111,
-// docs/integrations/engines.md "Agents run in a terminal"): a shell's startup files can tell such a terminal from one
-// the user opened. herdr, the Herdr App and Orca start the shell with it (startShellEnv, host.EnvLauncher); agentCommand
-// puts it in front of the Agent too, for engines whose terminals take no environment (Tern, an Orca without env).
-const agentMarkEnv = "PERSONA_AGENT=1"
 
 // agentWriteBoundaryOff empties the main conversation's write boundary mark (PERSONA_MAIN_WRITE_BOUNDARY) for an Agent
 // started in fish, which cannot unset it: an Agent that took it over from its pane would have its writes checked as the

@@ -23,7 +23,7 @@ import (
 
 const resultFixtureText = "The requested checks passed."
 
-func takeReportingTurn(t *testing.T, s *Service, f *fakeHub, todo Todo, turn string, rev int64) turns.TaskTurn {
+func takeReportingTurn(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, turn string, rev int64) turns.TaskTurn {
 	t.Helper()
 	items := turnPage(turn, resultFixtureText, true)
 	f.setItems(items...)
@@ -110,7 +110,7 @@ func TestTaskResultPassiveEventsDoNotExtendOwnerInputProtection(t *testing.T) {
 	}
 }
 
-func holdTaskResult(t *testing.T, s *Service, f *fakeHub, todo Todo) (*fakeClock, turns.TaskTurn, assistantwire.TaskResultReport) {
+func holdTaskResult(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) (*fakeClock, turns.TaskTurn, assistantwire.TaskResultReport) {
 	t.Helper()
 	clock := &fakeClock{now: time.Now()}
 	s.taskActivity.now = clock.Now

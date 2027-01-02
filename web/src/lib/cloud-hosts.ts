@@ -24,6 +24,7 @@ import type {
   CloudMachine,
   CloudMachineID,
   CloudProvider,
+  CloudProviderProblem,
   CloudProviders,
   CloudRecovery,
   CloudSafety,
@@ -32,6 +33,7 @@ import type {
   CloudSpec,
   UnknownCloudSafety,
 } from "./extension-wire";
+import { relativeTime } from "./relative-time";
 import { cloudMachineID, parseCloudActionKind, parseCloudInstanceState, parseCloudSafety, parseCloudSnapshotState } from "./extension-wire";
 
 // ── calls ──
@@ -300,6 +302,12 @@ export function hostName(instance: Pick<CloudInstance, "display_name" | "id">): 
   return instance.display_name?.trim() || instance.id;
 }
 
+/** What an account is called beside its provider: nothing for the one an extension makes up itself when there is only one. */
+export function accountLabel(b: Pick<CloudBinding, "account" | "vendor" | "provider">): string {
+  const account = b.account?.trim() ?? "";
+  return account === "default" || account === b.vendor || account === b.provider ? "" : account;
+}
+
 /** The address to reach it by: its first public one, else its first private one. */
 export function primaryAddress(instance: Pick<CloudInstance, "public_ips" | "private_ips">): string {
   return instance.public_ips?.find(Boolean) ?? instance.private_ips?.find(Boolean) ?? "";
@@ -379,6 +387,14 @@ export function splitActions(host: CloudHost): { row: CloudHostAction[]; menu: C
   return { row, menu };
 }
 
+/** Whether Persona can do nothing about its power now: it can only be looked at. A server on its way somewhere offers
+ *  no power action for a moment, and a deleted one never will: neither is "only looked at". */
+export function watchOnly(host: CloudHost): boolean {
+  const state = host.instance.state;
+  const power = splitActions(host).row.length > 0 || host.actions?.some((a) => a.action !== "custom" && gateOf(a) === "destructive");
+  return !transitional(state) && state !== "terminated" && !power;
+}
+
 export function hasAction(host: CloudHost | undefined, kind: CloudHostAction["action"]): boolean {
   return !!host?.actions?.some((a) => a.action === kind);
 }
@@ -439,6 +455,37 @@ export function consoleUrl(outcome: CloudActionOutcome | undefined, instance: Pi
 }
 
 // ── binding ──
+
+/** The providers nobody set up yet, apart from the ones that failed: the first need an invitation, the second a repair. */
+export function splitProblems(problems: readonly CloudProviderProblem[]): { unset: CloudProviderProblem[]; failed: CloudProviderProblem[] } {
+  return { unset: problems.filter((p) => p.code === "not_configured"), failed: problems.filter((p) => p.code !== "not_configured") };
+}
+
+/** Whether nobody set any provider up yet: every enabled one says so. No server left to link is not that: the others may
+ *  all be linked, or a provider that is set up may have none. */
+export function nothingSetUp(answer: CloudHosts, providers: readonly CloudProvider[] | null): boolean {
+  const unset = splitProblems(answer.problems).unset;
+  return !!providers?.length && !answer.hosts.length && !answer.partial && providers.every((p) => unset.some((u) => u.extension === p.extension && u.provider === p.id));
+}
+
+/** A failure in the hub's words, with the provider's name in front unless they say it already. */
+export function problemText(p: Pick<CloudProviderProblem, "provider_name" | "error">): string {
+  return !p.provider_name || p.error.includes(p.provider_name) ? p.error : t("machines-cloud.problem_line", { provider: p.provider_name, error: p.error });
+}
+
+/** A list shows what was last read of a server without asking again, so an older state says when it was read. */
+export const STALE_STATE_MS = 10 * 60_000;
+export function staleSince(b: Pick<CloudBinding, "seen_at">, now = Date.now()): string | undefined {
+  const at = validDate(b.seen_at);
+  return at && now - Date.parse(at) > STALE_STATE_MS ? at : undefined;
+}
+
+/** A list's words for a server's state: with the time it was read once that is a while ago. */
+export function cloudStateLine(b: Pick<CloudBinding, "state" | "seen_at">, now = Date.now()): string {
+  const at = staleSince(b, now);
+  const state = stateWord(b.state);
+  return at ? t("machines-cloud.state_as_of", { state, time: relativeTime(at, now) }) : state;
+}
 
 export function bindRequest(host: CloudHost): CloudBindRequest {
   return { extension: host.extension, provider: host.provider, account: host.instance.account, instance: host.instance.id };

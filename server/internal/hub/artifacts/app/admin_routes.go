@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // maxAdminReasonRunes is how many characters an administrator's reason for a pause, takedown or deletion may have
@@ -177,7 +178,7 @@ func (h *adminRoutes) listArtifacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	storageBytes, blobCount, _ := s.ArtifactBlobStorageStats(ctx)
-	stateBytes, stateKeys, _ := s.ArtifactStateHubTotals(ctx)
+	stateBytes, stateKeys, _ := statestore.NewFromDB(s).ArtifactStateHubTotals(ctx)
 
 	labelBySub := h.d.OwnerLabels(ctx)
 

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -345,10 +346,8 @@ func TestTaskReportRetriesAfterTransportFailure(t *testing.T) {
 		todo := startedTask(t, s, f)
 		agentTurn(s, f, proto.StatusBlocked, "", 1)
 		// A second todo, whose failure is reported together with the first one's decision.
-		other := Todo{ID: "todo_b", Title: "修支付崩溃", Origin: "conv1"}
-		s.todos.mu.Lock()
-		s.todos.todos[other.ID] = &other
-		s.todos.mu.Unlock()
+		other := todobook.Todo{ID: "todo_b", Title: "修支付崩溃", Origin: "conv1"}
+		putTodo(s, other)
 		ix := proto.Interaction{ID: "ix-r1", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "用哪个分支？", Options: []proto.QuestionOption{{Label: "main"}}}}}
 		f.answerApp(AppInteractions, InteractionsGet, func(json.RawMessage) (any, error) {

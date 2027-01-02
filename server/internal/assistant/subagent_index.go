@@ -55,7 +55,7 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 	// run todo startup side effects (supervision backfills, session-list republishing) nor pull
 	// ensureTodosLoaded into decorateInventory's static call-graph SCC (which causes escape
 	// analysis to spill listedSession's single-row []proto.Session{row} onto the heap).
-	links, todosLoaded := s.todos.agentLinks()
+	links, todosLoaded := s.book().AgentLinks()
 	todosOK := false
 	st := s.todoDB()
 	if todosLoaded || st == nil {
@@ -106,7 +106,7 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 	s.applyLoadedA2ALaunches(machine, missing, rows)
 }
 
-func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []db.A2ARow) {
+func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []assistantwire.A2ARow) {
 	seenTarget := map[string]bool{}
 	for i := range rows {
 		t, err := a2ahop.DecodeA2A(&rows[i], nil)

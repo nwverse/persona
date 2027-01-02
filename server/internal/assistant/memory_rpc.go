@@ -11,11 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
-	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -94,36 +92,28 @@ func (s *Service) memoryDreams() *memorydream.Component {
 		ConversationAvailable: func(ctx context.Context, machine, id string) (error, bool) {
 			return s.memoryDreamConversationAvailable(ctx, machine, id)
 		},
-		ConversationRowSpace: func(ctx context.Context, row proto.Session) (string, bool) {
-			return s.logicalHistory().ConversationRowSpace(ctx, row)
-		},
-		HasBotInboxItem: func(ctx context.Context, target ownerstyle.Target, chats []*kb.Chat, ids map[string]bool) bool {
-			return s.inboxAccess().HasBotItem(ctx, target, chats, ids)
-		},
 		HistorySession: s.memoryDreamHistorySession,
-		HoldDeletes:    s.conversationGuard.HoldRead,
 		InboxConfig: func(ctx context.Context, cache bool) (assistantwire.InboxConfig, error) {
 			if cache {
 				return s.inboxConfigFresh(ctx)
 			}
 			return s.queryInboxConfig(ctx)
 		},
-		JustMeNow:    s.meetingHooks().JustMeNow,
-		KBWriteFacts: s.memoryDreamKBWriteFacts,
-		Knowledge:    func() *knowledge.Component { return s.knowledge },
-		LogicalIndex: func() (map[[2]string]*db.LogicalConversation, error) {
-			_, rows, err := s.logicalHistory().ReadLogicalIndex(false)
-			return rows, err
-		},
-		Models:               s.models,
-		OriginMachineRow:     s.memoryDreamOriginMachineRow,
-		OriginRecord:         s.memoryDreamOriginRecord,
-		OriginSpace:          s.memoryDreamOriginSpace,
-		OriginPolicy:         s.memoryDreamOriginPolicy,
-		OwnerStyle:           s.ownerstyle,
-		PhysicalLogicalIndex: s.logicalHistory().PhysicalLogicalIndex,
-		ReadNotedSpaces:      s.readNotedSpaces,
-	})
+		KBWriteFacts:     s.memoryDreamKBWriteFacts,
+		OriginMachineRow: s.memoryDreamOriginMachineRow,
+		OriginRecord:     s.memoryDreamOriginRecord,
+		OriginSpace:      s.memoryDreamOriginSpace,
+		OriginPolicy:     s.memoryDreamOriginPolicy,
+		ReadNotedSpaces:  s.readNotedSpaces,
+	}, memorydream.WithCollaborators(
+		func() *knowledge.Component { return s.knowledge },
+		s.models,
+		s.ownerstyle,
+		s.logicalHistory,
+		s.inboxAccess,
+		s.meetingHooks,
+		s.conversationGuard.HoldRead,
+	))
 	if s.backgroundComponents.memoryDream.CompareAndSwap(nil, c) {
 		return c
 	}
@@ -239,7 +229,7 @@ func (s *Service) memoryDreamOriginPolicy(ctx context.Context, session string) (
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, "", false, err
 	}
-	for _, t := range s.todos.relatedToSession(session) {
+	for _, t := range s.book().RelatedToSession(session) {
 		for _, sp := range t.Spaces {
 			if strings.TrimSpace(sp.Space) != "" {
 				return false, sp.Space, false, nil

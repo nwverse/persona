@@ -30,10 +30,18 @@ import (
 
 var (
 	weeklyTestManifestOnce sync.Once
+	// weeklyTestManifestData is the frozen manifest of the retired bundled
+	// built-in. Registry-level migration tests simulate that old installation
+	// and its original grant set.
 	weeklyTestManifestData []byte
-	weeklyTestLocales      map[string][]byte
-	weeklyTestBinPath      string
-	weeklyTestBuildErr     error
+	// weeklyTestProgramManifest is the manifest the test program (the current
+	// standalone extension) reports. The manager-backed runtime tests register
+	// this same-source manifest so the host's version and grant checks accept
+	// the binary they spawn.
+	weeklyTestProgramManifest []byte
+	weeklyTestLocales         map[string][]byte
+	weeklyTestBinPath         string
+	weeklyTestBuildErr        error
 )
 
 func ensureWeeklyTestProgram() error {
@@ -61,6 +69,19 @@ func ensureWeeklyTestProgram() error {
 			return
 		}
 		weeklyTestBinPath = bin
+		// The compiled program answers with its own current manifest; package it
+		// exactly as the market bundle does so runtime registration and handoff
+		// compare the same-source manifest.
+		programManifest, err := exec.Command(bin, "manifest").Output()
+		if err != nil {
+			weeklyTestBuildErr = fmt.Errorf("weekly-review manifest: %w", err)
+			return
+		}
+		weeklyTestProgramManifest, err = extension.PackagedManifest(programManifest, false)
+		if err != nil {
+			weeklyTestBuildErr = err
+			return
+		}
 		// Use the frozen retired manifest for built-in registry simulation so legacy grant parity holds.
 		manifest, err := os.ReadFile("../../modules/all/retired_manifests/weekly-review.json")
 		if err != nil {
@@ -103,7 +124,7 @@ func TestMain(main *testing.M) {
 	if err := ensureWeeklyTestProgram(); err != nil {
 		panic(err)
 	}
-	builtinext.RegisterStandard(builtinext.StandardExtension{Module: WeeklyID, Subcommand: WeeklyID, Manifest: weeklyTestManifestData, Locales: weeklyTestLocales, Run: runWeeklyTestChild})
+	builtinext.RegisterStandard(builtinext.StandardExtension{Module: WeeklyID, Subcommand: WeeklyID, Manifest: weeklyTestProgramManifest, Locales: weeklyTestLocales, Run: runWeeklyTestChild})
 	os.Exit(dbtest.Main(main))
 }
 
@@ -146,9 +167,13 @@ func putLegacy(test *testing.T, database *db.DB, key string, value any) {
 }
 
 func weeklyRegistry(test *testing.T, database *db.DB) *extension.Registry {
+	return weeklyRegistryWithManifest(test, database, weeklyTestManifestData)
+}
+
+func weeklyRegistryWithManifest(test *testing.T, database *db.DB, manifestData []byte) *extension.Registry {
 	test.Helper()
 	registry := extension.NewRegistry(test.TempDir(), database, nil, 0)
-	manifest, err := extension.Parse(weeklyTestManifestData)
+	manifest, err := extension.Parse(manifestData)
 	if err != nil {
 		test.Fatal(err)
 	}

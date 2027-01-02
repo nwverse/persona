@@ -16,8 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -49,7 +49,17 @@ var (
 )
 
 type ownerStyleSentStore interface {
-	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error)
+}
+
+func resolveOwnerStyleSentStore(raw any) (ownerStyleSentStore, bool) {
+	if ledger, ok := raw.(ownerStyleSentStore); ok && ledger != nil {
+		return ledger, true
+	}
+	if ss := sentstore.StoreOf(raw); ss != nil {
+		return ss, true
+	}
+	return nil, false
 }
 
 // Target is a lock-free snapshot of an inbox item's conversation identity.
@@ -275,7 +285,7 @@ func (s *Component) ownerLines(ctx context.Context, e *kb.Engine, target Target,
 	// ledger/archive reads fail, fail closed completely rather than misclassifying a warm
 	// conversation as cold start.
 	if len(chats) > 0 {
-		if ledger, ok := s.host.Store().(ownerStyleSentStore); ok && ledger != nil {
+		if ledger, ok := resolveOwnerStyleSentStore(s.host.Store()); ok {
 			windowDays, ledgerKeepDays, okWindow := s.ownerStyleWindowDays()
 			if !okWindow || windowDays <= 0 {
 				return nil, nil, true
@@ -899,7 +909,7 @@ func ownerStyleLedgerConnectors(chats []*kb.Chat) []string {
 	return out
 }
 
-func fetchOwnerStyleLedgerBatch(ctx context.Context, ledger ownerStyleSentStore, connectors []string, batch []ownerStyleDayGroup) ([]db.SentAsUser, bool) {
+func fetchOwnerStyleLedgerBatch(ctx context.Context, ledger ownerStyleSentStore, connectors []string, batch []ownerStyleDayGroup) ([]connectorwire.SentAsUser, bool) {
 	if len(batch) == 0 {
 		return nil, true
 	}
@@ -912,7 +922,7 @@ func fetchOwnerStyleLedgerBatch(ctx context.Context, ledger ownerStyleSentStore,
 	since := oldestDay.UTC().Add(-ownerStyleLedgerPad)
 	until := newestDay.UTC().Add(24*time.Hour + ownerStyleLedgerPad)
 
-	var all []db.SentAsUser
+	var all []connectorwire.SentAsUser
 	for _, conn := range connectors {
 		rows, err := ledger.SentAsUsersForArchive(ctx, conn, since, until)
 		if err != nil {
@@ -931,8 +941,8 @@ func (c *Component) ConversationSends(ctx context.Context, target Target, since,
 	if c == nil || target.Empty() {
 		return nil, true, time.Time{}, true
 	}
-	ledger, has := c.host.Store().(ownerStyleSentStore)
-	if !has || ledger == nil {
+	ledger, has := resolveOwnerStyleSentStore(c.host.Store())
+	if !has {
 		return nil, true, time.Time{}, true
 	}
 	_, ledgerKeepDays, okWindow := c.ownerStyleWindowDays()
@@ -981,7 +991,7 @@ func parseOwnerStyleDayMessage(text, day string, zone *time.Location) (time.Time
 	return outboundvoice.ParseArchiveDayMessage(text, day, zone)
 }
 
-func ownerStyleSentRef(row db.SentAsUser) string {
+func ownerStyleSentRef(row connectorwire.SentAsUser) string {
 	ref := strings.TrimSpace(row.MessageRef)
 	if ref == "" {
 		return ""
@@ -999,7 +1009,7 @@ func ownerStyleSentRef(row db.SentAsUser) string {
 	return ref
 }
 
-func ownerStyleRowTargets(row db.SentAsUser) []string {
+func ownerStyleRowTargets(row connectorwire.SentAsUser) []string {
 	if len(row.Target) == 0 {
 		return nil
 	}
@@ -1054,7 +1064,7 @@ func ownerStyleRowTargets(row db.SentAsUser) []string {
 	return out
 }
 
-func ownerStyleMailMeta(row db.SentAsUser) (accountID, subject string) {
+func ownerStyleMailMeta(row connectorwire.SentAsUser) (accountID, subject string) {
 	if len(row.Target) == 0 {
 		return "", ""
 	}
@@ -1080,7 +1090,7 @@ func ownerStyleStripMailSubjectPrefix(body string) string {
 	return strings.TrimSpace(rest)
 }
 
-func ownerStyleRowMatchesTarget(chat *kb.Chat, row db.SentAsUser, chatTargets map[string]bool) bool {
+func ownerStyleRowMatchesTarget(chat *kb.Chat, row connectorwire.SentAsUser, chatTargets map[string]bool) bool {
 	targets := ownerStyleRowTargets(row)
 	for _, v := range targets {
 		if chatTargets[v] {
@@ -1125,7 +1135,7 @@ func ownerStyleSameRefNamespace(chatConn, rowConn, archiveRef, rowRef string) bo
 
 func isLarkOpenPlatformID(id string) bool { return larkfamily.IsOpenPlatformID(id) }
 
-func ownerStyleCrossLarkFormatMismatch(chat *kb.Chat, row db.SentAsUser) bool {
+func ownerStyleCrossLarkFormatMismatch(chat *kb.Chat, row connectorwire.SentAsUser) bool {
 	chatIsOpen := isLarkOpenPlatformID(chat.SourceID)
 	targets := ownerStyleRowTargets(row)
 	if len(targets) == 0 {
@@ -1202,7 +1212,7 @@ func ownerStyleMailTextMatches(body, bodyKey, rowText, rowKey, subject string) b
 	return matchPair(bodyKey, bodyTrimKey, rowKey, rowTrimKey)
 }
 
-func ownerStyleMatchedByLedger(chat *kb.Chat, chatTargets map[string]bool, id kb.MessageIdentity, minute time.Time, body string, rows []db.SentAsUser) bool {
+func ownerStyleMatchedByLedger(chat *kb.Chat, chatTargets map[string]bool, id kb.MessageIdentity, minute time.Time, body string, rows []connectorwire.SentAsUser) bool {
 	if len(rows) == 0 {
 		return false
 	}

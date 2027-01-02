@@ -4,10 +4,11 @@ package assistant
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // TestTodoCountRevisionFencesClockExpiredBoardPostgres is the regression for issue #18901. A clock-driven projection

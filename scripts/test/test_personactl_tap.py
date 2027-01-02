@@ -5,6 +5,8 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import json
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -95,6 +97,80 @@ class TapTests(unittest.TestCase):
             ("snapshot", {"path": jpeg, "format": "jpeg"}),
             ("snapshot", {"path": png, "format": None}),
         ])
+
+
+class SaveTests(unittest.TestCase):
+    def _ctl(self, port=18951, token="secret-tok", hub="http://127.0.0.1:18760"):
+        c = FakeCtl({})
+        c.udid = "SIM-1"
+        c.port = port
+        c.token = token
+        c.hub = hub
+        return c
+
+    def test_save_creates_private_state_dir_and_file_without_leftovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "personactl-state")
+            with mock.patch.object(ctl, "STATE_DIR", state_dir):
+                self._ctl()._save()
+                dir_mode = stat.S_IMODE(os.stat(state_dir).st_mode)
+                path = os.path.join(state_dir, "SIM-1.json")
+                file_mode = stat.S_IMODE(os.stat(path).st_mode)
+                self.assertEqual(dir_mode, 0o700)
+                self.assertEqual(file_mode, 0o600)
+                self.assertEqual(os.listdir(state_dir), ["SIM-1.json"])
+                with open(path, encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), {"port": 18951, "token": "secret-tok", "hub": "http://127.0.0.1:18760"})
+
+    def test_save_tightens_existing_state_dir_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "personactl-state")
+            os.makedirs(state_dir, mode=0o755)
+            os.chmod(state_dir, 0o755)
+            with mock.patch.object(ctl, "STATE_DIR", state_dir):
+                self._ctl()._save()
+                self.assertEqual(stat.S_IMODE(os.stat(state_dir).st_mode), 0o700)
+
+    def test_save_uses_private_temp_file_and_cleans_up_on_fchmod_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "personactl-state")
+            os.makedirs(state_dir, mode=0o700)
+            path = os.path.join(state_dir, "SIM-1.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"port": 1, "token": "old", "hub": null}')
+            closed = []
+            real_close = os.close
+
+            def track_close(fd):
+                closed.append(fd)
+                return real_close(fd)
+
+            with mock.patch.object(ctl, "STATE_DIR", state_dir), \
+                 mock.patch.object(os, "fchmod", side_effect=OSError("fchmod boom")) as mocked_fchmod, \
+                 mock.patch.object(os, "close", side_effect=track_close):
+                with self.assertRaisesRegex(OSError, "fchmod boom"):
+                    self._ctl(token="new")._save()
+            self.assertEqual(mocked_fchmod.call_count, 1)
+            self.assertEqual(len(closed), 1)
+            self.assertEqual(os.listdir(state_dir), ["SIM-1.json"])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"port": 1, "token": "old", "hub": None})
+
+    def test_save_cleans_up_temp_file_and_keeps_original_on_replace_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = os.path.join(tmp, "personactl-state")
+            os.makedirs(state_dir, mode=0o700)
+            path = os.path.join(state_dir, "SIM-1.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"port": 1, "token": "old", "hub": null}')
+            with mock.patch.object(ctl, "STATE_DIR", state_dir), \
+                 mock.patch.object(os, "replace", side_effect=OSError("replace boom")) as mocked_replace:
+                with self.assertRaisesRegex(OSError, "replace boom"):
+                    self._ctl(token="new")._save()
+            self.assertEqual(mocked_replace.call_count, 1)
+            self.assertEqual(os.listdir(state_dir), ["SIM-1.json"])
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"port": 1, "token": "old", "hub": None})
 
 
 if __name__ == "__main__":

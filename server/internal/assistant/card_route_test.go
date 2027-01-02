@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -244,7 +245,7 @@ func TestIntermediateAgentAnswersOnItsA2ATask(t *testing.T) {
 	h.mu.Unlock()
 	s.recordSubagentLink(a.Machine, a.Session, main.Machine, main.Session, proto.SubagentOriginA2A)
 	s.recordSubagentLink(b.Machine, b.Session, a.Machine, a.Session, proto.SubagentOriginA2A)
-	row, err := st.A2ACreate(ctx, db.A2ARow{ID: "a2a_launch_b", Owner: a2aSessionCaller(a).Owner, Request: "launch-b",
+	row, err := st.A2ACreate(ctx, assistantwire.A2ARow{ID: "a2a_launch_b", Owner: a2aSessionCaller(a).Owner, Request: "launch-b",
 		TargetMachine: b.Machine, TargetSession: b.Session, SourceMachine: a.Machine, SourceSession: a.Session, State: a2ahop.Working,
 		Body: json.RawMessage(`{"wake":true,"events":[],"launch":{"cwd":"/work"}}`)})
 	requireSupervisionOK(t, err)

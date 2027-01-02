@@ -21,43 +21,43 @@ func TestDoneTaskArchivesSupersededAgent(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// edit changes the fixture: the done to-do, the superseded agent's row, and other to-dos to add.
-		edit func(todo *Todo, row *proto.Session) []Todo
+		edit func(todo *todobook.Todo, row *proto.Session) []todobook.Todo
 		want bool
 	}{
 		{name: "superseded by continues", want: true},
-		{name: "taken by another open to-do", edit: func(_ *Todo, _ *proto.Session) []Todo {
-			return []Todo{{ID: "other-open", Origin: "conv2", Agents: []TodoAgent{{MachineID: "box", SessionID: "old", LinkedAt: done.Add(-time.Hour)}}}}
+		{name: "taken by another open to-do", edit: func(_ *todobook.Todo, _ *proto.Session) []todobook.Todo {
+			return []todobook.Todo{{ID: "other-open", Origin: "conv2", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "old", LinkedAt: done.Add(-time.Hour)}}}}
 		}},
-		{name: "taken by another done to-do", edit: func(_ *Todo, _ *proto.Session) []Todo {
+		{name: "taken by another done to-do", edit: func(_ *todobook.Todo, _ *proto.Session) []todobook.Todo {
 			at := done.Add(-30 * time.Minute)
-			return []Todo{{ID: "other-done", Origin: "conv2", DoneAt: &at, Agents: []TodoAgent{{MachineID: "box", SessionID: "old", LinkedAt: done.Add(-time.Hour)}}}}
+			return []todobook.Todo{{ID: "other-done", Origin: "conv2", DoneAt: &at, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "old", LinkedAt: done.Add(-time.Hour)}}}}
 		}},
-		{name: "removed by hand", edit: func(todo *Todo, _ *proto.Session) []Todo {
+		{name: "removed by hand", edit: func(todo *todobook.Todo, _ *proto.Session) []todobook.Todo {
 			todo.Agents[0].DismissedAt = &released
 			return nil
 		}},
-		{name: "let go with no agent after it", edit: func(todo *Todo, _ *proto.Session) []Todo {
+		{name: "let go with no agent after it", edit: func(todo *todobook.Todo, _ *proto.Session) []todobook.Todo {
 			todo.Agents = todo.Agents[:1]
 			return nil
 		}},
-		{name: "only a reviewer after it", edit: func(todo *Todo, _ *proto.Session) []Todo {
+		{name: "only a reviewer after it", edit: func(todo *todobook.Todo, _ *proto.Session) []todobook.Todo {
 			todo.Agents[1].Source, todo.Agents[1].ReleasedAt = todobook.SourceReview, &released
 			return nil
 		}},
-		{name: "resumed by the owner", edit: func(_ *Todo, row *proto.Session) []Todo {
+		{name: "resumed by the owner", edit: func(_ *todobook.Todo, row *proto.Session) []todobook.Todo {
 			row.Status, row.State, row.PaneID = proto.StatusIdle, proto.StateIdle, "w1:p2"
 			return nil
 		}},
-		{name: "active recently", edit: func(_ *Todo, row *proto.Session) []Todo {
+		{name: "active recently", edit: func(_ *todobook.Todo, row *proto.Session) []todobook.Todo {
 			row.UpdatedAt = time.Now().Add(-time.Minute).UTC()
 			return nil
 		}},
-		{name: "restored after the task was done", edit: func(_ *Todo, row *proto.Session) []Todo {
+		{name: "restored after the task was done", edit: func(_ *todobook.Todo, row *proto.Session) []todobook.Todo {
 			at := done.Add(time.Minute)
 			row.ArchiveChangedAt = &at
 			return nil
 		}},
-		{name: "not started by Persona", edit: func(_ *Todo, row *proto.Session) []Todo {
+		{name: "not started by Persona", edit: func(_ *todobook.Todo, row *proto.Session) []todobook.Todo {
 			row.StartedByPersona = false
 			return nil
 		}},
@@ -69,11 +69,11 @@ func TestDoneTaskArchivesSupersededAgent(t *testing.T) {
 			// The agent that took over, done and already stopped itself: this test is about the one before it.
 			next := proto.Session{MachineID: "box", SessionID: "next", Cwd: "/code/app", Agent: "claude", Status: proto.StatusOffline,
 				StartedByPersona: true, UpdatedAt: done}
-			todo := Todo{ID: "continued", Origin: "conv1", DoneAt: &done, Agents: []TodoAgent{
+			todo := todobook.Todo{ID: "continued", Origin: "conv1", DoneAt: &done, Agents: []todobook.TodoAgent{
 				{MachineID: "box", SessionID: "old", LinkedAt: released.Add(-time.Hour), ReleasedAt: &released, Source: "assistant_start"},
 				{MachineID: "box", SessionID: "next", LinkedAt: released.Add(time.Second), Source: "assistant_start"},
 			}}
-			var others []Todo
+			var others []todobook.Todo
 			if tc.edit != nil {
 				others = tc.edit(&todo, &old)
 			}

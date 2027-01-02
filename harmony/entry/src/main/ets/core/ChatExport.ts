@@ -3,6 +3,7 @@
  * Zero ArkUI dependencies so host Node test suites can test formatting and truncation directly.
  */
 
+import { projectedChatExport } from './ChatExportProjection.ts';
 import { stripHubUrlCredentialsInText } from './HubUrlScrub.ts';
 
 export const CHAT_EXPORT_DEFAULT_LIMIT = 20000;
@@ -152,7 +153,6 @@ export function exportChatToMarkdown(
   const includeWorkSteps = options.includeWorkSteps === true;
   const limit = options.limit ?? CHAT_EXPORT_DEFAULT_LIMIT;
 
-  const sections: string[] = [];
   const headerLines: string[] = [`# ${title}`];
   const metaParts: string[] = [];
   if (machine) metaParts.push(machine);
@@ -160,8 +160,17 @@ export function exportChatToMarkdown(
   if (metaParts.length > 0) {
     headerLines.push(`> ${metaParts.join(' · ')}`);
   }
-  sections.push(headerLines.join('\n\n'));
+  const header = headerLines.join('\n\n');
+  return projectedChatExport(messages, {
+    header, title, userSpeaker, assistantSpeaker, includeTimestamps, includeWorkSteps, limit
+  }, formatExportTimestamp, (): ChatExportResult => localExport(messages, options, header, userSpeaker,
+    assistantSpeaker, workLabel, includeTimestamps, includeWorkSteps, limit));
+}
 
+function localExport(messages: readonly ChatExportMessageInput[], options: ChatExportOptions, header: string,
+  userSpeaker: string, assistantSpeaker: string, workLabel: string, includeTimestamps: boolean,
+  includeWorkSteps: boolean, limit: number): ChatExportResult {
+  const sections: string[] = [header];
   let messageCount = 0;
   let workStepCount = 0;
   let truncatedCount = 0;

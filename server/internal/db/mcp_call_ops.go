@@ -23,6 +23,7 @@ type MCPCallOp struct {
 	SessionID   string
 	OpID        string
 	Digest      string
+	AuthzDigest string // the attested caller context; "" on a receipt from a manager that does not record it
 	State       string
 	Result      json.RawMessage
 	CreatedAt   time.Time
@@ -41,9 +42,9 @@ const recoverMCPCallOpsSQL = `UPDATE mcp_call_ops SET state = 'unknown', recover
 // BeginMCPCallOp atomically claims (MachineID, SessionID, OpID). Only the caller that receives claimed == true may
 // execute the tool call; any other caller inspects the returned stored receipt.
 func (d *DB) BeginMCPCallOp(ctx context.Context, op MCPCallOp) (*MCPCallOp, bool, error) {
-	tag, err := d.pool.Exec(ctx, `INSERT INTO mcp_call_ops (machine_id, session_id, op_id, digest)
-		VALUES ($1, $2, $3, $4) ON CONFLICT (machine_id, session_id, op_id) DO NOTHING`,
-		op.MachineID, op.SessionID, op.OpID, op.Digest)
+	tag, err := d.pool.Exec(ctx, `INSERT INTO mcp_call_ops (machine_id, session_id, op_id, digest, authz_digest)
+		VALUES ($1, $2, $3, $4, NULLIF($5, '')) ON CONFLICT (machine_id, session_id, op_id) DO NOTHING`,
+		op.MachineID, op.SessionID, op.OpID, op.Digest, op.AuthzDigest)
 	if err != nil {
 		return nil, false, err
 	}
@@ -54,10 +55,10 @@ func (d *DB) BeginMCPCallOp(ctx context.Context, op MCPCallOp) (*MCPCallOp, bool
 // MCPCallOp reads one receipt by its scoped key; returns nil, nil when absent.
 func (d *DB) MCPCallOp(ctx context.Context, machineID, sessionID, opID string) (*MCPCallOp, error) {
 	var op MCPCallOp
-	err := d.pool.QueryRow(ctx, `SELECT machine_id, session_id, op_id, digest, state, result, created_at, updated_at,
-		CASE WHEN state = 'unknown' AND result IS NULL THEN recovered_at END
+	err := d.pool.QueryRow(ctx, `SELECT machine_id, session_id, op_id, digest, COALESCE(authz_digest, ''), state, result,
+		created_at, updated_at, CASE WHEN state = 'unknown' AND result IS NULL THEN recovered_at END
 		FROM mcp_call_ops WHERE machine_id = $1 AND session_id = $2 AND op_id = $3`,
-		machineID, sessionID, opID).Scan(&op.MachineID, &op.SessionID, &op.OpID, &op.Digest,
+		machineID, sessionID, opID).Scan(&op.MachineID, &op.SessionID, &op.OpID, &op.Digest, &op.AuthzDigest,
 		&op.State, &op.Result, &op.CreatedAt, &op.UpdatedAt, &op.RecoveredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

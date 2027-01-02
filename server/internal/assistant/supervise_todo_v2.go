@@ -10,7 +10,7 @@ import (
 
 // todoV2WakeDigestEntry revalidates the event at each delivery boundary. A failed store read leaves it retryable.
 func (s *Service) todoV2WakeDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil || t.Cancelled() || g.Key == "" {
 		return prompts.SuperviseEntry{}, false, false
 	}

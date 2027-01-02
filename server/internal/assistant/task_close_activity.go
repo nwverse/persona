@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -181,23 +182,11 @@ func (e *taskCloseHoldError) Error() string {
 		"keep its Agent available", e.todo, e.why)
 }
 
-func (s *Service) taskCloseActivityError(ctx context.Context, t Todo, now time.Time) error {
-	return s.taskCloseActivityErrorExcept(ctx, t, now, taskCloseExempt{})
+func (s *Service) taskCloseActivityError(ctx context.Context, t todobook.Todo, now time.Time) error {
+	return s.taskCloseActivityErrorExcept(ctx, t, now, todobook.NewTaskCloseExempt(SessionRef{}, false, false))
 }
 
-// taskCloseExempt narrows what holds a to-do open. The zero value narrows nothing.
-type taskCloseExempt struct {
-	// untouched is a first dispatch the user has only looked at (task_cancel_untouched.go).
-	untouched SessionRef
-	// viewers lets the main or side conversation supervising a task close it with an Agent page still open.
-	// The page still protects the Agent from retirement. Unfinished work and messages in the last ten minutes
-	// still hold the task open.
-	viewers bool
-	// protectInteractions holds a background acceptance while a worker needs an owner's answer.
-	protectInteractions bool
-}
-
-func (s *Service) taskCloseActivityErrorExcept(ctx context.Context, t Todo, now time.Time, exempt taskCloseExempt) error {
+func (s *Service) taskCloseActivityErrorExcept(ctx context.Context, t todobook.Todo, now time.Time, exempt todobook.TaskCloseExempt) error {
 	if t.DoneAt != nil {
 		return nil
 	}
@@ -205,22 +194,22 @@ func (s *Service) taskCloseActivityErrorExcept(ctx context.Context, t Todo, now 
 	return s.taskCloseSnapshotErrorExcept(t, now, exempt)
 }
 
-func (s *Service) taskCloseSnapshotError(t Todo, now time.Time) error {
-	return s.taskCloseSnapshotErrorExcept(t, now, taskCloseExempt{})
+func (s *Service) taskCloseSnapshotError(t todobook.Todo, now time.Time) error {
+	return s.taskCloseSnapshotErrorExcept(t, now, todobook.NewTaskCloseExempt(SessionRef{}, false, false))
 }
 
-func (s *Service) taskCloseSnapshotErrorExcept(t Todo, now time.Time, exempt taskCloseExempt) error {
+func (s *Service) taskCloseSnapshotErrorExcept(t todobook.Todo, now time.Time, exempt todobook.TaskCloseExempt) error {
 	if work := s.taskCloseWorkSnapshot(t, now); work != nil {
 		return &taskCloseHoldError{todo: t.ID, work: work}
 	}
 	return s.taskCloseActivitySnapshotErrorExcept(t, now, exempt)
 }
 
-func (s *Service) taskCloseActivitySnapshotErrorExcept(t Todo, now time.Time, exempt taskCloseExempt) error {
+func (s *Service) taskCloseActivitySnapshotErrorExcept(t todobook.Todo, now time.Time, exempt todobook.TaskCloseExempt) error {
 	if t.DoneAt != nil {
 		return nil
 	}
-	untouched := exempt.untouched
+	untouched := exempt.Untouched()
 	// Revalidate the same dispatch and its current review/delivery state at the write boundary.
 	if untouched.SessionID != "" && s.freshDispatchAgent(t, now) != untouched {
 		untouched = SessionRef{}
@@ -229,10 +218,10 @@ func (s *Service) taskCloseActivitySnapshotErrorExcept(t Todo, now time.Time, ex
 		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
 			continue
 		}
-		if why := s.sessionActivitySnapshotReasonExcept(a.MachineID, a.SessionID, now, untouched.SessionID == a.SessionID && untouched.MachineID == a.MachineID, exempt.viewers); why != "" {
+		if why := s.sessionActivitySnapshotReasonExcept(a.MachineID, a.SessionID, now, untouched.SessionID == a.SessionID && untouched.MachineID == a.MachineID, exempt.Viewers()); why != "" {
 			return &taskCloseHoldError{todo: t.ID, why: why}
 		}
-		if exempt.protectInteractions && s.taskCloseInteractionPending(a.MachineID, a.SessionID) {
+		if exempt.ProtectInteractions() && s.taskCloseInteractionPending(a.MachineID, a.SessionID) {
 			return &taskCloseHoldError{todo: t.ID, why: fmt.Sprintf("Agent %s has an unanswered user interaction", short(a.SessionID))}
 		}
 	}
@@ -259,7 +248,7 @@ func (s *Service) sessionActivitySnapshotReason(machine, session string, now tim
 }
 
 // sessionActivitySnapshotReasonExcept says why the user is still using an Agent, or "". With ignoreViewers an open
-// page alone is not a reason; a recent owner message still is (taskCloseExempt.viewers).
+// page alone is not a reason; a recent owner message still is (todobook.TaskCloseExempt.Viewers).
 func (s *Service) sessionActivitySnapshotReasonExcept(machine, session string, now time.Time, untouched, ignoreViewers bool) string {
 	activity, activityLoaded := s.taskUserActivityAt(machine, session)
 	if !ignoreViewers && s.fleet.list.Viewing(machine, session) {

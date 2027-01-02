@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,7 +59,7 @@ func (n *Node) enrichAgyDesktopSession(s *proto.Session, runtimeRows []proto.Ses
 	if hasMeta {
 		first, sysPrompt = meta.First(), meta.SystemPrompt()
 	}
-	runtimeextras.ApplyAgyDesktopSpaceAndTitle(s, needTitle, first, sysPrompt, hasMeta, promptTitle)
+	runtimeextras.ApplyAgyDesktopSpaceAndTitle(s, needTitle, first, sysPrompt, hasMeta, metadata.PromptTitle)
 
 	n.resolveAgyDesktopContext(s, meta, hasMeta)
 }

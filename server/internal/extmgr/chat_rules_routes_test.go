@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -53,7 +53,7 @@ func chatRoutes(t *testing.T) *chatRouteEnv {
 	yes := true
 	hubOf(h).answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &yes} }
 	e := &chatRouteEnv{h: h, st: st, gh: gh, mux: h.routes(), rows: map[string]int64{}}
-	add := func(name string, row db.SentAsUser) {
+	add := func(name string, row connectorwire.SentAsUser) {
 		row.Origin, row.LetThrough = json.RawMessage(`{}`), json.RawMessage(`{"kind":"card"}`)
 		if row.Target == nil {
 			row.Target = json.RawMessage(`{}`)
@@ -67,12 +67,12 @@ func chatRoutes(t *testing.T) *chatRouteEnv {
 	add("comment12", githubRowOf("github_comment", chatIssue12))
 	add("comment13", githubRowOf("github_comment", chatIssue13))
 	add("review", githubRowOf("github_review", chatReview))
-	add("mail", db.SentAsUser{Connector: "mail", Action: "mail_send", Target: json.RawMessage(`{"to":["a@example.com"],"subject":"hi"}`)})
-	add("recorded", db.SentAsUser{Connector: "example", Action: sentRecordAction, Target: json.RawMessage(`{"chat":"u1"}`)})
-	add("other", db.SentAsUser{Connector: "example", Action: "example_send", Target: json.RawMessage(`{"chat":"u1"}`)})
-	add("lark1", db.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_1/messages", Target: json.RawMessage(`{"command":"feed","method":"POST","path":"/conversations/oc_1/messages","conversation":"oc_1"}`)})
-	add("larkReply", db.SentAsUser{Connector: "lark", Action: "POST /messages/om_1/replies", Target: json.RawMessage(`{"command":"feed","method":"POST","path":"/messages/om_1/replies","message":"om_1"}`)})
-	add("larkOtherGate", db.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_2/messages",
+	add("mail", connectorwire.SentAsUser{Connector: "mail", Action: "mail_send", Target: json.RawMessage(`{"to":["a@example.com"],"subject":"hi"}`)})
+	add("recorded", connectorwire.SentAsUser{Connector: "example", Action: sentRecordAction, Target: json.RawMessage(`{"chat":"u1"}`)})
+	add("other", connectorwire.SentAsUser{Connector: "example", Action: "example_send", Target: json.RawMessage(`{"chat":"u1"}`)})
+	add("lark1", connectorwire.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_1/messages", Target: json.RawMessage(`{"command":"feed","method":"POST","path":"/conversations/oc_1/messages","conversation":"oc_1"}`)})
+	add("larkReply", connectorwire.SentAsUser{Connector: "lark", Action: "POST /messages/om_1/replies", Target: json.RawMessage(`{"command":"feed","method":"POST","path":"/messages/om_1/replies","message":"om_1"}`)})
+	add("larkOtherGate", connectorwire.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_2/messages",
 		Target: json.RawMessage(`{"command":"othergate","method":"POST","path":"/conversations/oc_2/messages","conversation":"oc_2"}`)})
 	return e
 }
@@ -331,7 +331,7 @@ func TestChatRuleOfALarkRowWithNoReadableCommandIsRefused(t *testing.T) {
 		"null": `null`, "an empty object": `{}`, "an empty list": `[]`, "a number": `7`,
 		"no command": `{"conversation":"oc_7"}`, "an empty command": `{"command":"","conversation":"oc_7"}`, "a command that is not text": `{"command":3,"conversation":"oc_7"}`,
 	} {
-		id, err := e.st.RecordSentAsUser(ctx, db.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_7/messages", Target: json.RawMessage(target),
+		id, err := e.st.RecordSentAsUser(ctx, connectorwire.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_7/messages", Target: json.RawMessage(target),
 			Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"card"}`)})
 		if err != nil {
 			t.Fatal(err)
@@ -534,7 +534,7 @@ func TestLedgerTellsWritesOfTheUsersRulesFromHandWrittenOnes(t *testing.T) {
 
 	// The node's Lark gate tells the rule that let a write through; it is the user's when it is the same as one of theirs
 	// and no hand-written rule is the same too.
-	if _, _, err := h.addChatRule(ctx, db.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_1/messages", Target: json.RawMessage(`{"command":"feed","conversation":"oc_1"}`)}); err != nil {
+	if _, _, err := h.addChatRule(ctx, connectorwire.SentAsUser{Connector: "lark", Action: "POST /conversations/oc_1/messages", Target: json.RawMessage(`{"command":"feed","conversation":"oc_1"}`)}); err != nil {
 		t.Fatal(err)
 	}
 	node := func(path string, kind string, rule *proto.LarkRule) map[string]any {
@@ -866,7 +866,7 @@ func TestChatRuleChangesAreAudited(t *testing.T) {
 	phone := deviceToken("dev_phone", roleFull)
 	watch := deviceToken("dev_watch", roleAnswer)
 	const secret = "SECRET-WORDS-4711"
-	words, err := e.st.RecordSentAsUser(ctx, db.SentAsUser{Connector: "github", Action: "github_comment", Text: secret, Summary: secret + " on #77",
+	words, err := e.st.RecordSentAsUser(ctx, connectorwire.SentAsUser{Connector: "github", Action: "github_comment", Text: secret, Summary: secret + " on #77",
 		Target: json.RawMessage(`{"ref":"example-org/example-repo#77"}`), Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"card"}`)})
 	if err != nil {
 		t.Fatal(err)
@@ -1096,7 +1096,7 @@ func TestClubRuleRoutesAndAuthRedLines(t *testing.T) {
 	if err := e.h.addConnector(club); err != nil {
 		t.Fatal(err)
 	}
-	clubSendID, err := e.st.RecordSentAsUser(ctx, db.SentAsUser{
+	clubSendID, err := e.st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:  "club",
 		Action:     "club_agent_send",
 		Target:     json.RawMessage(`{"session_key":"agent:cue:acc_route:sess_route"}`),
@@ -1107,7 +1107,7 @@ func TestClubRuleRoutesAndAuthRedLines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clubStartID, err := e.st.RecordSentAsUser(ctx, db.SentAsUser{
+	clubStartID, err := e.st.RecordSentAsUser(ctx, connectorwire.SentAsUser{
 		Connector:  "club",
 		Action:     "club_agent_start",
 		Target:     json.RawMessage(`{"account_id":"acc_start"}`),

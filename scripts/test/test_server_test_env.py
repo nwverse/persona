@@ -30,6 +30,30 @@ PARTITIONS = RUNNER.go_partitions
 NODE = "./internal/node"  # the fixture module's one partitioned package
 
 
+def launcher_environment(tools, remote, profile):
+    """Whitelisted environment for the staged test-server.sh launcher.
+
+    The whitelist intentionally omits most parent variables, so the executor's
+    TMPDIR (a tmpfs root on contended CI hosts) must be carried explicitly; otherwise
+    the launcher and its staged checkout fall back to the runner's disk.
+    """
+    temp_dir = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return {
+        "PATH": str(tools) + os.pathsep + os.environ["PATH"], "HOME": str(remote),
+        "TMPDIR": temp_dir,
+        "TMP": os.environ.get("TMP") or temp_dir,
+        "TEMP": os.environ.get("TEMP") or temp_dir,
+        "PERSONA_HOME": str(profile),
+        "PERSONA_CONFIG": str(profile / "production-config.json"), "PERSONA_TOKEN": "synthetic-live-token",
+        "PERSONA_DATABASE_URL": "postgres://example.invalid/production", "PERSONA_SOMETHING_NEW": "synthetic",
+        "PERSONA_TEST_DATABASE_URL": "postgres://example.invalid/not_test",
+        "CLAUDE_CONFIG_DIR": str(profile / "claude"), "CODEX_HOME": str(profile / "codex"),
+        "PGDATABASE": "persona", "PGHOST": "example.invalid", "PGPASSWORD": "synthetic-live-password",
+        "PGSERVICE": "live", "PGSERVICEFILE": str(profile / "service"),
+        "PGPASSFILE": str(profile / "passwords"), "PGOPTIONS": "synthetic", "PG_FUTURE_SETTING": "synthetic",
+    }
+
+
 class ServerTestEnvironmentTests(unittest.TestCase):
     def test_parent_proxy_routes_are_removed_without_changing_the_parent_or_build_inputs(self):
         proxies = {key: "http://proxy.example.invalid:8080" for key in (
@@ -48,6 +72,27 @@ class ServerTestEnvironmentTests(unittest.TestCase):
         # A fixture's explicit routing is set after launch and must remain usable.
         child["HTTPS_PROXY"] = "http://fixture.example.invalid:8080"
         self.assertEqual(child["HTTPS_PROXY"], "http://fixture.example.invalid:8080")
+
+    def test_launcher_environment_carries_the_executor_temp_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {
+                    "TMPDIR": tmp, "TMP": tmp, "TEMP": tmp, "HTTPS_PROXY": "http://proxy.example:8080"}):
+                env = launcher_environment(Path(tmp) / "tools", Path(tmp) / "remote", Path(tmp) / "profile")
+            self.assertEqual(env["TMPDIR"], tmp)
+            self.assertEqual(env["TMP"], tmp)
+            self.assertEqual(env["TEMP"], tmp)
+            self.assertTrue(env["PATH"].startswith(str(Path(tmp) / "tools") + os.pathsep))
+            self.assertEqual(env["HOME"], str(Path(tmp) / "remote"))
+            # The launcher whitelist keeps routing isolated from the parent.
+            self.assertNotIn("HTTPS_PROXY", env)
+
+    def test_launcher_environment_falls_back_to_system_tempdir(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TMPDIR", None)
+            os.environ.pop("TMP", None)
+            os.environ.pop("TEMP", None)
+            env = launcher_environment(Path("/tools"), Path("/remote"), Path("/profile"))
+            self.assertEqual(env["TMPDIR"], tempfile.gettempdir())
 
     def test_the_slow_tests_switch_passes_through_and_nothing_else_with_the_prefix(self):
         parent = {"PATH": "/usr/bin", "PERSONA_SLOW_TESTS": "1", "PERSONA_SLOW_TESTS_EXTRA": "1",
@@ -282,6 +327,7 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                          checkout / "spec", checkout / "apple", checkout / "web/src/i18n/locales/en",
                          checkout / "docs", checkout / "scripts/ci", checkout / "scripts/release",
                          checkout / "sdk/go/ext", checkout / "sdk/go/wire/schema",
+                         checkout / "extensions/imessage/legacy", checkout / "pluginkit",
                          checkout / "sdk/templates/go", checkout / "sdk/ts/src", checkout / "sdk/ts/node_modules/typescript",
                          checkout / "schema/extension/examples/invalid", tools, profile):
                 path.mkdir(parents=True)
@@ -302,6 +348,16 @@ class ServerTestEnvironmentTests(unittest.TestCase):
             (sdk / "wire/schema/view.schema.json").write_text('{"fixture":true}\n')
             sdk_capture = root / "sdk-sync.json"
             remote_sdk = remote / ".cache/persona-test-checkout/sdk/go"
+            imessage = checkout / "extensions/imessage"
+            (imessage / "go.mod").write_text("module example.invalid/fixture-imessage\n")
+            (imessage / "legacy/reader.go").write_text("package legacy\n")
+            imessage_capture = root / "imessage-sync.json"
+            remote_imessage = remote / ".cache/persona-test-checkout/extensions/imessage"
+            pluginkit = checkout / "pluginkit"
+            (pluginkit / "go.mod").write_text("module example.invalid/fixture-pluginkit\n")
+            (pluginkit / "pluginkit.go").write_text("package pluginkit\n")
+            pluginkit_capture = root / "pluginkit-sync.json"
+            remote_pluginkit = remote / ".cache/persona-test-checkout/pluginkit"
             schema = checkout / "schema/extension"
             (schema / "examples/View.fixture.json").write_text('{"valid":true}\n')
             (schema / "examples/invalid/View.fixture.json").write_text('{"valid":false}\n')
@@ -384,6 +440,10 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                  " shutil.copytree(source,destination,dirs_exist_ok=True,ignore=shutil.ignore_patterns(*skip) if skip else None)\n"
                  "if str(source)=='sdk/go':\n"
                  f" pathlib.Path({str(sdk_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                 "if str(source)=='extensions/imessage':\n"
+                 f" pathlib.Path({str(imessage_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                 "if str(source)=='pluginkit':\n"
+                 f" pathlib.Path({str(pluginkit_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
                  "if str(source)=='schema/extension':\n"
                  f" pathlib.Path({str(schema_capture)!r}).write_text(json.dumps(sys.argv[1:]))\n"
                  "if str(source)=='schema/wire':\n"
@@ -415,6 +475,14 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                  "assert (sdk/'go.mod').read_text()=='module example.invalid/fixture-sdk\\n'\n"
                  "assert (sdk/'wire/schema/view.schema.json').read_text()=='{\"fixture\":true}\\n'\n"
                  "assert not (sdk/'stale.go').exists()\n"
+                 "imessage=base/'extensions/imessage'\n"
+                 "assert (imessage/'go.mod').read_text()=='module example.invalid/fixture-imessage\\n'\n"
+                 "assert (imessage/'legacy/reader.go').read_text()=='package legacy\\n'\n"
+                 "assert not (imessage/'stale.go').exists()\n"
+                 "pluginkit=base/'pluginkit'\n"
+                 "assert (pluginkit/'go.mod').read_text()=='module example.invalid/fixture-pluginkit\\n'\n"
+                 "assert (pluginkit/'pluginkit.go').read_text()=='package pluginkit\\n'\n"
+                 "assert not (pluginkit/'stale.go').exists()\n"
                  "schema=base/'schema/extension'\n"
                  "assert (schema/'examples/View.fixture.json').read_text()=='{\"valid\":true}\\n'\n"
                  "assert (schema/'examples/invalid/View.fixture.json').read_text()=='{\"valid\":false}\\n'\n"
@@ -438,17 +506,7 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                  "assert (base/'scripts/deploy/db.sh').read_text()=='# synthetic db script\\n'\n"
                  "record(sdk_source=(sdk/'ext/fixture.go').read_text(),inbox_source=inbox_source)\n"
                  "sys.exit(int(os.environ.get('FAKE_GO_EXIT','0')))\n")
-            environment = {
-                "PATH": str(tools) + os.pathsep + os.environ["PATH"], "HOME": str(remote),
-                "PERSONA_HOME": str(profile),
-                "PERSONA_CONFIG": str(profile / "production-config.json"), "PERSONA_TOKEN": "synthetic-live-token",
-                "PERSONA_DATABASE_URL": "postgres://example.invalid/production", "PERSONA_SOMETHING_NEW": "synthetic",
-                "PERSONA_TEST_DATABASE_URL": "postgres://example.invalid/not_test",
-                "CLAUDE_CONFIG_DIR": str(profile / "claude"), "CODEX_HOME": str(profile / "codex"),
-                "PGDATABASE": "persona", "PGHOST": "example.invalid", "PGPASSWORD": "synthetic-live-password",
-                "PGSERVICE": "live", "PGSERVICEFILE": str(profile / "service"),
-                "PGPASSFILE": str(profile / "passwords"), "PGOPTIONS": "synthetic", "PG_FUTURE_SETTING": "synthetic",
-            }
+            environment = launcher_environment(tools, remote, profile)
             # The whole module runs through the staged go_test_partitioned.py: the other packages in one go test and
             # internal/node in go_partitions.py's -run partitions, as many as the hub's cap allows while the run holds
             # a go slot, all of them with the slots off. A -run passes through unchanged.
@@ -477,6 +535,10 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                 (checkout / "scripts/mock/inbox_events.json").write_text(inbox_source)
                 if index and remote_sdk.is_dir():
                     (remote_sdk / "stale.go").write_text("package stale\n")
+                if index and remote_imessage.is_dir():
+                    (remote_imessage / "stale.go").write_text("package stale\n")
+                if index and remote_pluginkit.is_dir():
+                    (remote_pluginkit / "stale.go").write_text("package stale\n")
                 if index and remote_schema.is_dir():
                     (remote_schema / "stale.json").write_text("{}\n")
                 if index and remote_wire.is_dir():
@@ -507,6 +569,14 @@ class ServerTestEnvironmentTests(unittest.TestCase):
                     self.assertEqual(json.loads(sdk_capture.read_text()),
                                      ["-a", "--delete", "sdk/go/", "fake-hub:.cache/persona-test-checkout/sdk/go/"])
                     self.assertFalse((remote_sdk / "stale.go").exists())
+                    self.assertEqual(json.loads(imessage_capture.read_text()),
+                                     ["-a", "--delete", "extensions/imessage/",
+                                      "fake-hub:.cache/persona-test-checkout/extensions/imessage/"])
+                    self.assertFalse((remote_imessage / "stale.go").exists())
+                    self.assertEqual(json.loads(pluginkit_capture.read_text()),
+                                     ["-a", "--delete", "pluginkit/",
+                                      "fake-hub:.cache/persona-test-checkout/pluginkit/"])
+                    self.assertFalse((remote_pluginkit / "stale.go").exists())
                     self.assertEqual(json.loads(schema_capture.read_text()),
                                      ["-a", "--delete", "schema/extension/",
                                       "fake-hub:.cache/persona-test-checkout/schema/extension/"])

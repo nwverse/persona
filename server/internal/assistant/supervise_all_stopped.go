@@ -2,11 +2,12 @@ package assistant
 
 import (
 	"context"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -18,7 +19,7 @@ import (
 const superviseAllStoppedAfter = 30 * time.Minute
 
 type superviseGroup struct {
-	tasks    []Todo
+	tasks    []todobook.Todo
 	sessions []proto.Session
 	proven   map[[2]string]bool
 	unknown  bool // a failed read, not evidence that the signal no longer holds
@@ -27,16 +28,16 @@ type superviseGroup struct {
 // allStoppedTasks follows persisted worker links in both directions, including
 // siblings. A supervisor reference also covers assistant conversations linked to
 // a task. Plans only supply source/via when linking; no plan-history read is needed.
-func allStoppedTasks(t Todo, tasks []Todo) []Todo {
-	if !slices.ContainsFunc(tasks, func(task Todo) bool { return task.ID == t.ID }) {
+func allStoppedTasks(t todobook.Todo, tasks []todobook.Todo) []todobook.Todo {
+	if !slices.ContainsFunc(tasks, func(task todobook.Todo) bool { return task.ID == t.ID }) {
 		tasks = append(slices.Clone(tasks), t)
 	}
 	return allStoppedTaskGroups(tasks)[t.ID]
 }
 
 // Build the topology once per watch, not once per To-do. No machine calls here.
-func allStoppedTaskGroups(tasks []Todo) map[string][]Todo {
-	byID := make(map[string]Todo, len(tasks))
+func allStoppedTaskGroups(tasks []todobook.Todo) map[string][]todobook.Todo {
+	byID := make(map[string]todobook.Todo, len(tasks))
 	for _, task := range tasks {
 		if task.DoneAt == nil {
 			byID[task.ID] = task
@@ -58,7 +59,7 @@ func allStoppedTaskGroups(tasks []Todo) map[string][]Todo {
 // allStoppedSignal is pure so historical snapshots exercise the production rule.
 // Missing/offline current members are not evidence of a stop (orphanSignal owns
 // those). A completed or intentionally parked task never raises this signal.
-func allStoppedSignal(t Todo, tasks []Todo, sessions []proto.Session, now time.Time, proven ...map[[2]string]bool) (supervisequeue.Signal, bool) {
+func allStoppedSignal(t todobook.Todo, tasks []todobook.Todo, sessions []proto.Session, now time.Time, proven ...map[[2]string]bool) (supervisequeue.Signal, bool) {
 	if t.Supervision == nil || t.DoneAt != nil {
 		return supervisequeue.Signal{}, false
 	}
@@ -103,7 +104,10 @@ func (s *Service) allStoppedBatch(ctx context.Context, signals []supervisequeue.
 	}
 	known := s.ensureTodosLoaded(ctx) == nil
 	var ready, retry []supervisequeue.Signal
-	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil })
+	var tasks []todobook.Todo
+	if known {
+		tasks = s.book().OpenTracked(ctx)
+	}
 	groups := allStoppedTaskGroups(tasks)
 	lists := machineSessions{}
 	now := time.Now()
@@ -117,7 +121,7 @@ func (s *Service) allStoppedBatch(ctx context.Context, signals []supervisequeue.
 			continue
 		}
 		checks[g.ID()] = supervisequeue.Signal{}
-		if t, ok := s.todoNow(g.Todo); ok {
+		if t, ok := s.book().Now(g.Todo); ok {
 			group := s.allStoppedGroup(ctx, t, groups[t.ID], lists)
 			if group.unknown {
 				retry = append(retry, g)
@@ -132,13 +136,16 @@ func (s *Service) allStoppedBatch(ctx context.Context, signals []supervisequeue.
 	return context.WithValue(ctx, allStoppedBatchKey{}, checks), ready, retry
 }
 
-func (s *Service) checkedAllStopped(ctx context.Context, t Todo, g supervisequeue.Signal) (supervisequeue.Signal, bool) {
+func (s *Service) checkedAllStopped(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) (supervisequeue.Signal, bool) {
 	if checks, ok := ctx.Value(allStoppedBatchKey{}).(allStoppedChecks); ok {
 		if fresh, found := checks[g.ID()]; found {
 			return fresh, fresh.Kind == supervisequeue.SigAllStopped && fresh.Key == g.Key
 		}
 	}
-	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil })
+	var tasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		tasks = s.book().OpenTracked(ctx)
+	}
 	group := s.allStoppedGroup(ctx, t, tasks, machineSessions{})
 	fresh, holds := allStoppedSignal(t, group.tasks, group.sessions, time.Now(), group.proven)
 	return fresh, !group.unknown && holds && fresh.Key == g.Key
@@ -146,7 +153,7 @@ func (s *Service) checkedAllStopped(ctx context.Context, t Todo, g supervisequeu
 
 // allStoppedGroup shares the watch's machine-list cache. Overlay the manager's
 // ledger: a node list can predate a newly scheduled wake or a decision card.
-func (s *Service) allStoppedGroup(ctx context.Context, t Todo, tasks []Todo, lists machineSessions) superviseGroup {
+func (s *Service) allStoppedGroup(ctx context.Context, t todobook.Todo, tasks []todobook.Todo, lists machineSessions) superviseGroup {
 	group := superviseGroup{tasks: allStoppedTasks(t, tasks)}
 	for _, task := range group.tasks {
 		if task.Supervision != nil && (task.Supervision.StateOf(task) == todobook.ReviewParked || task.Supervision.StateOf(task) == todobook.ReviewPending) {

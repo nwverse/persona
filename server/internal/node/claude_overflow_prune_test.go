@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ func TestOverflowHealClearsTheCaches(t *testing.T) {
 	n := assistantNode(t)
 	path := writePruneFile(t, overflowTurnLines("one", "first", overflowFixtureText, false))
 	n.localTranscripts.Paths().SetNow(pruneID, path)
-	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
+	n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	pruned, hasClean := n.healClaudeContextOverflowTranscript(pruneID)
 	if !pruned || hasClean {
 		t.Fatalf("pruned=%v hasClean=%v", pruned, hasClean)
@@ -48,7 +49,7 @@ func TestOverflowHealSkipsSessionOpenElsewhere(t *testing.T) {
 	n, _, home := herdrNode(t)
 	path := writePruneFile(t, append(cleanTurn("one"), overflowTurnLines("x", "req", overflowFixtureText, true)...))
 	n.localTranscripts.Paths().SetNow(pruneID, path)
-	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
+	n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	writeClaudeSession(t, home, os.Getpid(), pruneID, "sdk-cli") // this test process is alive
 	before := readPruneFile(t, path)
 
@@ -88,9 +89,10 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	original := readPruneFile(t, path)
 	f.n.mu.Lock()
 	f.n.localTranscripts.Paths().SetNow(id, path)
-	f.n.transcriptMetaCache.Metas().Put(path, quickMeta{})
-	f.n.ctxSent = map[string]map[string]string{id: {"persona-context": "seen"}}
+	f.n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	f.n.mu.Unlock()
+	_, delivered := f.n.turnContext(id, contextAnswer{Text: "- persona-context: seen"})
+	delivered()
 	recordtest.Edit(f.n.state, id, func(st *recordtest.Row) bool { st.Tasks = []string{"stale background task"}; return true })
 	// The cold-start model decision must attest the origin so the healed cold branch is allowed to spawn.
 	f.fh.mu.Lock()
@@ -123,9 +125,9 @@ func TestAssistantCompactWarmOverflowHealsAndColdStarts(t *testing.T) {
 	}
 	// ctxSent and the stale task inventory were cleared.
 	f.n.mu.Lock()
-	_, ctxSent := f.n.ctxSent[id]
+	ctxSent, _ := f.n.processes.TurnContextBaseline(id)
 	f.n.mu.Unlock()
-	if ctxSent {
+	if ctxSent != nil {
 		t.Fatal("ctxSent entry was not cleared for the healed conversation")
 	}
 	st, _ := recordtest.Get(f.n.state, id)
@@ -168,7 +170,7 @@ func TestAssistantCompactWarmOverflowExternalClaudeElsewhereSkipsKill(t *testing
 	before := readPruneFile(t, path)
 	f.n.mu.Lock()
 	f.n.localTranscripts.Paths().SetNow(id, path)
-	f.n.transcriptMetaCache.Metas().Put(path, quickMeta{})
+	f.n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
 	f.n.mu.Unlock()
 
 	// The test binary itself is a live pid the node does not own; write an external-client session record for it.
@@ -277,8 +279,9 @@ func TestAssistantCompactFirstTurnOverflowSettlesDone(t *testing.T) {
 	}
 	original := readPruneFile(t, path)
 	n.localTranscripts.Paths().SetNow(id, path)
-	n.transcriptMetaCache.Metas().Put(path, quickMeta{})
-	n.ctxSent = map[string]map[string]string{id: {"persona-context": "seen"}}
+	n.transcriptMetaCache.Metas().Put(path, metadata.Meta{})
+	_, delivered := n.turnContext(id, contextAnswer{Text: "- persona-context: seen"})
+	delivered()
 	recordtest.Put(n.state, id, recordtest.Row{
 		Launcher: "claude", Cwd: dir, OriginKnown: true, IsMain: true,
 		AutomaticCompacts: []recordwire.AutomaticCompact{{AfterSeq: 7, History: "old-history"}},
@@ -291,12 +294,12 @@ func TestAssistantCompactFirstTurnOverflowSettlesDone(t *testing.T) {
 	// No process was spawned.
 	n.mu.Lock()
 	hasProc := n.processes.Has(id)
-	_, ctxSent := n.ctxSent[id]
+	ctxSent, _ := n.processes.TurnContextBaseline(id)
 	n.mu.Unlock()
 	if hasProc {
 		t.Fatal("a Claude process was started for a first-turn overflow with nothing to compact")
 	}
-	if ctxSent {
+	if ctxSent != nil {
 		t.Fatal("the context snapshot watermark was not cleared")
 	}
 	// The transcript is removed and the backup retained.
@@ -328,7 +331,7 @@ func TestAssistantCompactFirstTurnOverflowSettlesDone(t *testing.T) {
 	if pushed.Agent != "claude" || pushed.Status != proto.StatusIdle {
 		t.Fatalf("the done snapshot row identity is wrong: agent=%q status=%q", pushed.Agent, pushed.Status)
 	}
-	list := n.sessionList(context.Background(), false)
+	list := n.listing().List(context.Background(), false)
 	foundSnapshotRow := false
 	for i := range list {
 		if list[i].SessionID == id {

@@ -109,15 +109,17 @@ func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (create
 		return false, ErrReadOnly
 	}
 	s.metaMu.Lock()
+	var writtenMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if err == nil && created {
 			s.notify(KindProject, p.Slug, "metadata")
+			s.notifyContextPut(KindProject, p.Slug, writtenMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindProject, p.Slug)
 	current := map[string]json.RawMessage{}
-	exists, err := readRegularJSONStrict(path, &current)
+	exists, err := s.readCodecJSONStrict(path, &current)
 	if err != nil {
 		return false, err
 	}
@@ -146,10 +148,10 @@ func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (create
 	if err != nil {
 		return false, err
 	}
-	if err := writeJSONExclusive(path, incoming); err != nil {
+	if err := s.writeEntityJSONExclusive(KindProject, p.Slug, path, incoming); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			existing := map[string]json.RawMessage{}
-			found, rerr := readRegularJSONStrict(path, &existing)
+			found, rerr := s.readCodecJSONStrict(path, &existing)
 			if rerr != nil {
 				return false, rerr
 			}
@@ -177,6 +179,7 @@ func (s *Store) createProjectEntity(p *Project, opID, payloadSum string) (create
 	s.bumpCountsVersion()
 	restoreWrittenEntity(after, p)
 	p.Persisted = true
+	writtenMeta = after
 	created = true
 	return true, nil
 }
@@ -276,9 +279,11 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		s.mu.Lock()
 	}
 	changed := false
+	metaCommitted := false
 	summaryChanged := false
 	entityHasStyle := false
 	skipped := false
+	var committedMeta []byte
 	defer func() {
 		if kind == KindChat {
 			s.mu.Unlock()
@@ -296,6 +301,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		if err == nil && summaryChanged {
 			s.notify(kind, id, "summary")
 		}
+		if metaCommitted || summaryChanged {
+			s.notifyContextPut(kind, id, committedMeta, "", false)
+		}
 	}()
 	if kind == KindChat {
 		if err := s.pendingIngestLocked(id); err != nil {
@@ -308,9 +316,9 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	if len(replay) != 0 {
 		replayEdit = replay[0]
 	}
-	read := readJSON
+	read := s.readCodecJSON
 	if replayEdit.opID != "" {
-		read = readRegularJSONStrict
+		read = s.readCodecJSONStrict
 	}
 	exists, err := read(path, &current)
 	if err != nil {
@@ -428,8 +436,10 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	after, _ := json.Marshal(incoming)
 	changed = !exists || !bytes.Equal(before, after)
 	if changed {
-		err = writeJSON(path, incoming)
+		err = s.writeEntityJSON(kind, id, path, incoming)
 		if err == nil {
+			metaCommitted = true
+			committedMeta = after
 			s.reads.invalidate(kind)
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
 			// old MutationVersion (notify bumps it again after the unlock).
@@ -533,6 +543,8 @@ func (s *Store) editChat(id string, edit func(c *Chat)) (*Chat, bool, error) {
 
 // editChatAs is editChat for a write that may not be the user's own (manual false keeps locked fields).
 func (s *Store) editChatAs(id string, manual bool, edit func(c *Chat), replay ...replayMetadataEdit) (*Chat, bool, error) {
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	if err := s.recoverIngest(id); err != nil {
@@ -656,7 +668,7 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		Mode          string `json:"project_mode"`
 		SummaryPolicy string `json:"summary_policy"`
 	}
-	exists, err := readJSON(s.entityPath(kind, id), &t)
+	exists, err := s.readCodecJSON(s.entityPath(kind, id), &t)
 	if err != nil {
 		unlock()
 		return err
@@ -682,7 +694,6 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		unlock()
 		return nil
 	}
-	path := s.path(kind, id, "summary.md")
 	next := []byte(strings.TrimSpace(text) + "\n")
 	// An explicit kb_update/API write (writer names its source) must fail with actionable guidance instead of
 	// silently truncating what the caller asked to persist. Background and derived writers carry no writer and are
@@ -694,8 +705,8 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		}
 		next = clampSummaryBytes(next)
 	}
-	old, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	old, _, err := s.readSummaryBytes(kind, id)
+	if err != nil {
 		unlock()
 		return err
 	}
@@ -704,9 +715,11 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	if (kind == KindProject || kind == KindChat) && (changed || manual) {
 		err = s.beginUnkeyedSummaryWrite(kind, id)
 	}
+	summaryCommitted := false
 	if err == nil && changed {
-		err = writeFile(path, next)
+		err = s.writeSummaryBytes(kind, id, next)
 		if err == nil {
+			summaryCommitted = true
 			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
 			s.bumpMutationVersion()
 		}
@@ -744,6 +757,9 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	unlock()
 	if err == nil && changed {
 		s.notify(kind, id, "summary")
+	}
+	if summaryCommitted {
+		s.notifyContextPut(kind, id, nil, string(next), true)
 	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")

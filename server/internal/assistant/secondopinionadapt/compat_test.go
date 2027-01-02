@@ -35,13 +35,6 @@ func TestMain(main *testing.M) {
 	os.Exit(dbtest.Main(main))
 }
 
-type storedHost struct {
-	*fakeHost
-	store *db.DB
-}
-
-func (host storedHost) ReviewSettings() secondopinionadapt.Settings { return host.store }
-
 func TestSecondOpinionHandoff(test *testing.T) {
 	if _, compiled := builtinext.LookupProgram(reviewID); compiled {
 		testReviewProvider(test, "")
@@ -102,7 +95,7 @@ func testReviewProvider(test *testing.T, marketID string) {
 		var manager *extmgr.Manager
 		notice := make(chan struct{}, 1)
 		mux = http.NewServeMux()
-		client = secondopinionadapt.Bind(storedHost{fake, store}, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) })
+		client = secondopinionadapt.Bind(fake, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }, fake.opts(store)...)
 		manager = extmgr.New(extmgr.Options{
 			Dir: dir, Config: config, Store: store, ScopedReview: client, Lang: func() i18n.Lang { return i18n.En },
 			BuiltinBootstraps: map[string]extension.BuiltinBootstrap{reviewID: db.BootstrapDefaultOnBuiltin}, BuiltinModuleAliases: []string{reviewID},

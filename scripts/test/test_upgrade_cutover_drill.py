@@ -554,6 +554,35 @@ class ProbeExtensionPointTest(unittest.TestCase):
             finally:
                 proxy.stop()
 
+    def test_archive_source_paths_conditionally_includes_imessage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=env)
+            (repo / "server").mkdir()
+            (repo / "server/go.mod").write_text("module example\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "old"], cwd=repo, check=True, env=env)
+            old_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            (repo / "extensions/imessage").mkdir(parents=True)
+            (repo / "extensions/imessage/go.mod").write_text("module imessage\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "with-imessage"], cwd=repo, check=True, env=env)
+            new_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            self.assertEqual(drill.archive_source_paths(old_commit, repo), ["server", "sdk/go", "integrations"])
+            self.assertEqual(
+                drill.archive_source_paths(new_commit, repo),
+                ["server", "sdk/go", "integrations", "extensions/imessage"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

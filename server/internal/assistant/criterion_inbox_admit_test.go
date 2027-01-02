@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -21,15 +22,13 @@ func TestCriterionInboxObservationAfterTriage(t *testing.T) {
 	s := h.Service
 	proofAt := time.Now().UTC().Add(-time.Hour)
 	const reference = "https://github.com/example/demo/pull/12"
-	task := &Todo{ID: "todo-criterion-inbox", Title: "Criterion inbox", Supervision: &Supervision{
+	task := &todobook.Todo{ID: "todo-criterion-inbox", Title: "Criterion inbox", Supervision: &todobook.Supervision{
 		DoneWhen: []string{"verify PR"},
 		Criteria: []db.TodoCriterion{{Criterion: "verify PR", State: "met", Evidence: "checked", EvidenceAt: &proofAt,
 			Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: "old-head"}}}},
 	}}
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{task.ID: task}
-	s.todos.mu.Unlock()
+	bookForSeed(s)
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{task.ID: task})
 
 	thing := connector.InboxThing{
 		Thread: "example/demo#12", Kind: "author", Title: "PR #12", Sender: "reviewer",

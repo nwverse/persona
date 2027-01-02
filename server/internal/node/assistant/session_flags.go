@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"strings"
-	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/assistant/guest"
@@ -32,7 +31,7 @@ type flagDeps interface {
 	stateFlagView(id string) (flagView, bool)
 	// procFlagView returns the direct session process flags, the provisional
 	// key flags, whether each exists, and whether any codex process is bound
-	// to the id through its visitor id. The connection lock spans all
+	// to the id through its visitor id. The owner lock spans all
 	// process lookups.
 	procFlagView(id string) (direct, provisional flagView, directOK, provisionalOK, visitorListed bool)
 }
@@ -64,14 +63,13 @@ func sessionFlag(d flagDeps, subagentSep, id string, visitor bool) bool {
 // SessionFlags reads records and a single connection's process index. The
 // process table cannot change between the direct and provisional lookups.
 type SessionFlags struct {
-	rows       *record.Store
-	owner      *Owner
-	connection *sync.Mutex
-	sep        string
+	rows  *record.Store
+	owner *Owner
+	sep   string
 }
 
-func NewSessionFlags(rows *record.Store, owner *Owner, connection *sync.Mutex, sep string) SessionFlags {
-	return SessionFlags{rows, owner, connection, sep}
+func NewSessionFlags(rows *record.Store, owner *Owner, sep string) SessionFlags {
+	return SessionFlags{rows, owner, sep}
 }
 
 func (f SessionFlags) stateFlagView(id string) (flagView, bool) {
@@ -80,20 +78,20 @@ func (f SessionFlags) stateFlagView(id string) (flagView, bool) {
 }
 
 func (f SessionFlags) procFlagView(id string) (direct, provisional flagView, directOK, provisionalOK, visitorListed bool) {
-	f.connection.Lock()
-	defer f.connection.Unlock()
+	f.owner.mu.Lock()
+	defer f.owner.mu.Unlock()
 	view := func(p *Process) flagView {
 		return newFlagView(p.StartedWith().Visitor, p.Profile() != assistantwire.SessionProfileDefault)
 	}
-	if p := f.owner.Session(id); p != nil {
+	if p := f.owner.bySession[id]; p != nil {
 		direct, directOK = view(p), true
 	}
-	for _, p := range f.owner.Keys() {
+	for _, p := range f.owner.byKey {
 		if p.Codex() != nil && string(p.Codex().StartedWith().VisitorID) == id {
 			visitorListed = true
 		}
 	}
-	if p := f.owner.Provisional(id); p != nil {
+	if p := f.owner.byKey[id]; p != nil {
 		provisional, provisionalOK = view(p), true
 	}
 	return direct, provisional, directOK, provisionalOK, visitorListed
@@ -180,8 +178,6 @@ func (f SessionFlags) VisitorCommand(id string, unsure []string) bool {
 	if len(unsure) > 0 || id == "" {
 		return len(unsure) > 0
 	}
-	f.connection.Lock()
 	p := f.owner.Session(id)
-	f.connection.Unlock()
 	return p == nil || p.HasStarted()
 }

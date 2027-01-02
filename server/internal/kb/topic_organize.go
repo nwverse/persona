@@ -188,6 +188,8 @@ func (e *Engine) OrganizeTopic(slug string, o TopicOrganize, writer string, lock
 	}
 	call := organizeCall{writer: writer, lock: lock && writer != PipelineWriter, dryRun: o.DryRun, pending: o.Pending, now: now.UTC()}
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.applyMu.Lock()
 	defer s.applyMu.Unlock()
 	s.topicMu.Lock()
@@ -709,15 +711,17 @@ func (s *Store) editTopicParent(slug string, edit func(parent *string, t *Taggin
 	}
 	s.metaMu.Lock()
 	changed := false
+	var committedMeta []byte
 	defer func() {
 		s.metaMu.Unlock()
 		if err == nil && changed {
 			s.notify(KindTopic, slug, "metadata")
+			s.notifyContextPut(KindTopic, slug, committedMeta, "", false)
 		}
 	}()
 	path := s.entityPath(KindTopic, slug)
 	current := map[string]json.RawMessage{}
-	exists, err := readJSON(path, &current)
+	exists, err := s.readCodecJSON(path, &current)
 	if err != nil {
 		return err
 	}
@@ -749,7 +753,10 @@ func (s *Store) editTopicParent(slug string, edit func(parent *string, t *Taggin
 	before, _ := json.Marshal(current)
 	after, _ := json.Marshal(next)
 	if changed = string(before) != string(after); changed {
-		err = writeJSON(path, next)
+		err = s.writeEntityJSON(KindTopic, slug, path, next)
+		if err == nil {
+			committedMeta = after
+		}
 	}
 	return err
 }
