@@ -1,7 +1,7 @@
 //! The retained summary card. Group titles and bold places have already been chosen by the
 //! writer; a reader prunes empty branches, but does not regroup, normalize or strip punctuation.
 
-use crate::minutes::{self, array, photo, text, time};
+use crate::minutes::{self, array, citation, text, time};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Number, Value};
 
@@ -91,6 +91,8 @@ pub(super) struct CitedLine<'a> {
     pub segments: Vec<Segment<'a>>,
     pub at: Option<&'a Number>,
     pub photo: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -123,8 +125,10 @@ pub(super) struct Card<'a> {
 
 fn line<'a>(row: &'a Value, renderable: &mut bool) -> Option<CitedLine<'a>> {
     let words = text(&row["text"])?;
-    let photo = photo(row);
+    let photo = citation(&row["photo"]);
+    let artifact = citation(&row["artifact"]);
     *renderable &= row["photo"].is_null() || photo.is_some();
+    *renderable &= row["artifact"].is_null() || artifact.is_some();
     *renderable &= row["strong"].is_null()
         || row["strong"]
             .as_array()
@@ -133,6 +137,7 @@ fn line<'a>(row: &'a Value, renderable: &mut bool) -> Option<CitedLine<'a>> {
         segments: split(words, &row["strong"]),
         at: time(&row["at"]),
         photo,
+        artifact,
     })
 }
 
@@ -148,7 +153,11 @@ pub(super) fn clean(raw: &Value) -> (Option<Card<'_>>, bool) {
         optional_string(&raw["headline"]) && (raw["conclusions"].is_null() || raw["conclusions"].is_array());
     let mut groups = Vec::new();
     for g in source {
-        renderable &= optional_string(&g["title"]);
+        // The display treats a whitespace-only title as absent. It is not a writer-produced
+        // heading, so do not silently change its bytes in the Markdown of a multi-group card.
+        let title = text(&g["title"]).unwrap_or_default();
+        renderable &=
+            optional_string(&g["title"]) && (source.len() == 1 || g["title"].as_str().unwrap_or_default() == title);
         let mut topics = Vec::new();
         for t in array(&g["topics"]) {
             renderable &= optional_string(&t["icon"]);
@@ -183,10 +192,7 @@ pub(super) fn clean(raw: &Value) -> (Option<Card<'_>>, bool) {
         if topics.is_empty() {
             renderable = false;
         } else {
-            groups.push(Group {
-                title: text(&g["title"]).unwrap_or_default(),
-                topics,
-            });
+            groups.push(Group { title, topics });
         }
     }
     if groups.is_empty() {
@@ -222,10 +228,12 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     } else {
         Layout::Legacy
     };
-    serde_json::to_string(&OverviewView {
-        layout,
-        overview: views.card,
-        markdown: views.markdown,
-    })
-    .map_err(|_| "minutes_overview: invalid result")
+    minutes::encode(
+        &OverviewView {
+            layout,
+            overview: views.card,
+            markdown: views.markdown,
+        },
+        "minutes_overview: invalid result",
+    )
 }

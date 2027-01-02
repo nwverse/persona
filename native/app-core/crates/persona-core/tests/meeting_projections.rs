@@ -222,6 +222,17 @@ fn lossy_cards_keep_the_client_view_but_never_fabricate_markdown() {
             Value::Null
         );
     }
+    let mut blank_heading = input.clone();
+    let mut group = input["minutes"]["overview"]["groups"][0].clone();
+    group["title"] = json!("  ");
+    blank_heading["minutes"]["overview"]["groups"][0]["title"] = json!("First");
+    blank_heading["minutes"]["overview"]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(group);
+    let result = project(minutes_overview::project_json, &blank_heading);
+    assert_eq!(result["overview"]["groups"][1]["title"], "");
+    assert_eq!(result["markdown"], Value::Null);
     for at in [Value::Null, json!("0"), json!(-1), json!(true)] {
         let mut request = input.clone();
         request["minutes"]["debates"] = json!([{"question":"Q", "at":0, "positions":[
@@ -234,6 +245,142 @@ fn lossy_cards_keep_the_client_view_but_never_fabricate_markdown() {
     for wrong in [json!(true), json!("2"), json!(2.0000000001)] {
         assert!(!same_json(&json!(2), &wrong));
     }
+}
+
+#[test]
+fn material_ids_are_optional_positive_whole_numbers_on_both_line_types() {
+    for (value, expected) in [
+        (json!(1), Some(1)),
+        (json!(2.0), Some(2)),
+        (json!(9_000_001), Some(9_000_001)),
+        (json!(true), None),
+        (json!(false), None),
+        (json!("2"), None),
+        (json!(-1), None),
+        (json!(0), None),
+        (json!(2.5), None),
+        (json!([]), None),
+        (json!({}), None),
+        (Value::Null, None),
+    ] {
+        let line = json!({"text":"A","at":1,"photo":3,"artifact":value});
+        let request = json!({"minutes":{"overview":{"conclusions":[line],"groups":[{"topics":[
+            {"title":"T","bullets":[line]}]}]}}});
+        let card = project(minutes_overview::project_json, &request);
+        let overview = &card["overview"];
+        for cite in [
+            &overview["conclusions"][0],
+            &overview["groups"][0]["topics"][0]["bullets"][0],
+        ] {
+            assert_eq!(cite["photo"], 3);
+            assert_eq!(cite.get("artifact").cloned(), expected.map(Value::from), "{value}");
+        }
+    }
+}
+
+#[test]
+fn material_citations_and_references_keep_writer_order_and_exact_escaping() {
+    let mut input = json!({"minutes":{"title":"Demo","when":"Now","language":"en","start":"2026-01-01T00:00:00Z",
+        "points":[{"text":"Look *","at":0,"photo":3,"artifact":2}],
+        "decisions":[{"text":"Use it","at":1,"artifact":7}],
+        "actions":[{"what":"Check","at":2,"artifact":2}],"open":[{"text":"Which?","at":3,"artifact":8}],
+        "references":[{"n":2,"title":"Old"},{"n":7,"url":"https://example.com/q[x]*"},
+            {"n":2,"title":"Spec [x]*","url":"https://example.com/d[a]*","sharer":"A*","unreadable_reason":"X*"},
+            {"n":2},{"n":8,"title":"Note [B]*"}],"partial":true,"materials_truncated":true}});
+    let legacy = concat!(
+        "# Demo\n\n- When: Now\n\n## Key points\n\n- [00:00:00] Look * (photo 3) (material 2: Spec [x]*)\n",
+        "\n## Decisions\n\n- [00:00:01] Use it (material 7)\n",
+        "\n## Action items\n\n- [00:00:02] Check (material 2: Spec [x]*)\n",
+        "\n## Open questions\n\n- [00:00:03] Which? (material 8: Note [B]*)\n",
+        "\n## Referenced material\n\n- [M2] Old\n- [M7] [https://example.com/q\\[x\\]*](https://example.com/q[x]*)\n",
+        "- [M2] [Spec \\[x\\]*](https://example.com/d[a]*) (A*) — content unavailable: X*\n",
+        "- [M2]  (material 2)\n- [M8] Note [B]*\n",
+        "\n> The transcript was too long: its end is not in these minutes.\n",
+        "\n> Shared materials were trimmed to fit these minutes; open the referenced materials for full text."
+    );
+    let summary = concat!(
+        "# Demo\n\n- When: Now\n\n## Core conclusions\n\n- [00:00:00] One (material 2: Spec [x]\\*)\n",
+        "\n## T\n\n- [00:00:01] Decided: **Yes** (B) (photo 3) (material 42)\n",
+        "\n## Action items\n\n- [00:00:02] Check (material 2: Spec [x]\\*)\n",
+        "\n## Open questions\n\n- [00:00:03] Which? (material 8: Note [B]\\*)\n",
+        "\n## Referenced material\n\n- [M2] Old\n- [M7] [https://example.com/q\\[x\\]\\*](https://example.com/q[x]*)\n",
+        "- [M2] [Spec \\[x\\]\\*](https://example.com/d[a]*) (A\\*) — content unavailable: X\\*\n",
+        "- [M2]  (material 2)\n- [M8] Note [B]\\*\n",
+        "\n> The transcript was too long: its end is not in these minutes.\n",
+        "\n> Shared materials were trimmed to fit these minutes; open the referenced materials for full text.\n",
+        "\n*AI-generated from the recording. Check anything important.*"
+    );
+    for read in [minutes_overview::project_json as Reader, minutes_debates::project_json] {
+        assert_eq!(project(read, &input)["markdown"], legacy);
+    }
+    input["minutes"]["overview"] = json!({"conclusions":[{"text":"One","at":0,"artifact":2.0}],
+        "groups":[{"title":"","topics":[{"title":"T","bullets":[
+            {"text":"Yes","strong":["Yes"],"at":1,"decision":true,"who":"B","photo":3,"artifact":42}]}]}]});
+    for read in [minutes_overview::project_json as Reader, minutes_debates::project_json] {
+        assert_eq!(project(read, &input)["markdown"], summary);
+    }
+}
+
+#[test]
+fn material_warning_is_independent_of_the_reference_section_and_transcript_cut() {
+    // i18n-ignore: exact retained writer vocabulary in the three document languages.
+    for (lang, heading, citation, warning) in [
+        (
+            "en",
+            "Referenced material",
+            " (material 1: A)",
+            "Shared materials were trimmed to fit these minutes; open the referenced materials for full text.",
+        ),
+        (
+            "zh-Hans",
+            "引用材料",
+            "（材料 1：A）",
+            "分享材料内容较长，纪要仅纳入了前段正文；完整内容请查看引用材料。",
+        ),
+        (
+            "ja",
+            "参照資料",
+            "（資料 1：A）",
+            "共有資料が長いため一部のみを議事録に反映しました。全文は参照資料を確認してください。",
+        ),
+    ] {
+        for partial in [true, false] {
+            for with_refs in [true, false] {
+                let mut request = json!({"minutes":{"title":"Demo","when":"Now","language":lang,"start":"2026-01-01T00:00:00Z",
+                    "points":[{"text":"Point","at":0,"artifact":1}], "partial":partial}});
+                if with_refs {
+                    request["minutes"]["references"] = json!([{"n":1,"title":"A"}]);
+                }
+                let before = project(minutes_overview::project_json, &request);
+                let md = before["markdown"].as_str().unwrap();
+                assert_eq!(md.contains(&format!("## {heading}\n\n- [M1] A")), with_refs);
+                assert_eq!(md.contains(&format!("Point{citation}")), with_refs);
+                request["minutes"]["materials_truncated"] = json!(true);
+                assert_eq!(
+                    project(minutes_debates::project_json, &request)["markdown"],
+                    format!("{md}\n\n> {warning}")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_material_lists_and_excessive_title_expansion_do_not_return_partial_markdown() {
+    let mut input = json!({"minutes":{"title":"Demo","when":"Now","language":"en","start":"2026-01-01T00:00:00Z"}});
+    for bad in [
+        json!({}),
+        json!([false]),
+        json!([{"n":true}]),
+        json!([{"n":1,"title":7}]),
+    ] {
+        input["minutes"]["references"] = bad;
+        assert_eq!(project(minutes_overview::project_json, &input)["markdown"], Value::Null);
+    }
+    input["minutes"]["references"] = json!([{"n":2,"title":"A".repeat(128 * 1024)}]);
+    input["minutes"]["points"] = json!(vec![json!({"text":"p", "artifact":2, "at":1}); 130]);
+    assert!(input.to_string().len() < REPLAY_LIMIT);
+    assert_eq!(project(minutes_debates::project_json, &input)["markdown"], Value::Null);
 }
 
 #[test]

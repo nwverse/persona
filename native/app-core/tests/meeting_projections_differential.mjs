@@ -86,6 +86,38 @@ function document(i) {
   return m;
 }
 
+// The mock predates shared materials. Keep its original corpus intact, then drive a separate
+// matrix through the real Go wire/renderer and the two clients that retain material citations.
+function materialDocument(i) {
+  const m = document(i);
+  const flags = Math.floor(i / 6);
+  m.partial = !!(flags & 1);
+  m.materials_truncated = !!(flags & 2);
+  const title = pick('Spec [x]*', 'A \\[v2] **', '共有[資料] 📎', ' x* ', '[a] [b]');
+  const url = 'https://example.com/a[b]*?doc=1&lang=en';
+  const refs = [
+    { n: 4, kind: 'image', title: 'Shot *', has_image: true },
+    { n: 2, kind: 'doc', title, url, sharer: 'Team *', unreadable_reason: 'Hidden [x]*' },
+    { n: 6, kind: 'link', url }, { n: 9, kind: 'file' },
+  ];
+  if (flags & 4) refs.push({ n: 2, title: 'New [title]*' }, { n: 2, url });
+  if (flags & 8) refs.reverse();
+  m.references = flags & 16 ? [] : refs;
+  const ids = [2, 4, 6, 9, 42];
+  m.points = [{ text: 'Point *', at: number(), photo: 3, artifact: 2 }];
+  m.decisions = [{ text: 'Decide *', at: number(), artifact: pick(...ids) }];
+  m.actions = [{ what: 'Follow up *', by: 'Soon*', who: 'B*', at: number(), artifact: 6 }];
+  m.open = [{ text: 'Question', at: number(), photo: 1, artifact: 4 }];
+  if (m.overview) {
+    m.overview.conclusions = [{ text: 'Summary *', at: number(), artifact: 2, photo: 3 }];
+    for (const group of m.overview.groups) for (const topic of group.topics) {
+      topic.icon = pick('release', 'design', 'general');
+      for (const [j, bullet] of topic.bullets.entries()) bullet.artifact = j === 0 ? 2 : pick(...ids);
+    }
+  }
+  return m;
+}
+
 function malformed(i) {
   const m = document(i);
   const line = () => ({ text: pick('A é *🌱* 2', '  ', odd()), strong: pick([odd(), 'é', 'A', '*', '2'], odd()),
@@ -131,7 +163,8 @@ function runs(parts) {
 
 function cardView(card, segments) {
   if (!card) return null;
-  const cited = row => ({ segments: segments(row), at: row.at ?? null, photo: row.photo ?? null });
+  const cited = row => ({ segments: segments(row), at: row.at ?? null, photo: row.photo ?? null,
+    ...(row.artifact === undefined ? {} : { artifact: row.artifact }) });
   return { headline: card.headline ?? null, conclusions: card.conclusions.map(cited),
     groups: card.groups.map(g => ({ title: g.title, topics: g.topics.map(t => ({ title: t.title, icon: t.icon,
       bullets: t.bullets.map(b => ({ ...cited(b), decision: b.decision, who: b.who ?? null })) })) })) };
@@ -143,10 +176,12 @@ test('seeded live meeting differential', async t => {
   const speakers = many(7000, speakerInput);
   const docs = many(2400, document);
   const invalid = many(2000, malformed);
+  const materials = many(6 * 32 * 8, materialDocument);
   const put = (name, input) => writeFileSync(join(dir, name), JSON.stringify(input));
   const read = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
   put('speakers.json', speakers);
   put('documents.json', docs);
+  put('materials.json', materials);
   put('malformed.json', invalid);
   oracle(dir, 'server', 'internal/recordingspeakers/recordingspeakersadapt', 'meeting_inputs', 'TestNativeMeetingInputs');
   oracle(dir, 'extensions/recording', 'internal/recording/summarywriter', 'meeting_markdown', 'TestNativeMeetingMarkdown');
@@ -156,8 +191,8 @@ test('seeded live meeting differential', async t => {
   const rendered = read('rendered.json');
   const mock = read('mock.json');
   assert.equal(go.length, speakers.length);
-  assert.equal(wire.length, docs.length);
-  assert.equal(rendered.length, docs.length);
+  assert.equal(wire.length, docs.length + materials.length);
+  assert.equal(rendered.length, docs.length + materials.length);
   assert.equal(mock.length, docs.length + invalid.length);
   const vite = await createServer({ root: web, configFile: false, logLevel: 'error', optimizeDeps: { noDiscovery: true },
     server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
@@ -166,6 +201,7 @@ test('seeded live meeting differential', async t => {
   const { resolvePositionDisplays, applySpeakerEdit } = await load('speakers');
   const { minutesOverview, boldParts } = await load('minutes-overview');
   const { minutesDebates } = await load('minutes-debates');
+  const ark = await vite.ssrLoadModule(`/@fs/${join(root, 'harmony/entry/src/main/ets/core/RecordingArtifacts.ts')}`);
   const host = startCore();
   t.after(() => host.kill());
   let restored = 0;
@@ -214,6 +250,39 @@ test('seeded live meeting differential', async t => {
       assert.equal(card.markdown, null, `invalid citation ${i}`);
     }
   }
+  const checkCitations = async (minutes, label) => {
+    const card = await host.projection('minutes_overview', { minutes });
+    const webView = cardView(minutesOverview(minutes.overview), row => runs(boldParts(row.text, row.strong)));
+    const arkView = ark.parseRecordingMinutesCitations(minutes);
+    assert.equal(arkView.materialsTruncated, minutes.materials_truncated === true, `ArkTS truncation ${label}`);
+    assert.deepEqual(card.overview, webView, `Web material citations ${label}`);
+    assert.deepEqual(card.overview, cardView(arkView.overview,
+      row => runs(ark.splitMinutesBoldParts(row.text, row.strong))), `ArkTS material citations ${label}`);
+    return card;
+  };
+  const combinations = new Set();
+  let combined = 0;
+  for (const [i, minutes] of materials.entries()) {
+    const card = await checkCitations(minutes, i);
+    const disputes = await host.projection('minutes_debates', { minutes });
+    const expected = rendered[docs.length + i];
+    assert.equal(card.markdown, expected, `Go material Markdown ${i}`);
+    assert.equal(disputes.markdown, expected, `Go material Markdown with debates ${i}`);
+    if (minutes.references.length && minutes.materials_truncated) {
+      assert.ok(expected.includes('[M2]'), `missing Go reference ${i}`);
+      combinations.add(`${minutes.language}/${card.layout}`);
+      combined++;
+    }
+  }
+  assert.equal(combinations.size, 6);
+  assert.equal(combined, materials.length / 4);
+  const ids = [undefined, null, 0, -1, 0.25, 1, 2.0, 3.5, 42, 2 ** 32, true, false, '2', [], {}];
+  for (const [i, artifact] of ids.entries()) {
+    const line = { text: 'A', at: 1, photo: 3, artifact };
+    const minutes = { overview: { conclusions: [line], groups: [{ topics: [{ title: 'T', bullets: [line] }] }] } };
+    await checkCitations(minutes, `boundary ${i}`);
+  }
   await host.end();
   t.diagnostic(`${docs.length} trilingual documents (Go wire, Go renderer and mock Markdown); ${invalid.length} malformed documents; ${mock.length * 2} Web + mock minutes views`);
+  t.diagnostic(`${materials.length} additional Go material documents (${combined} with citations, references and truncation; all six language/layout pairs); ${materials.length * 2} exact Markdown comparisons; ${ids.length} additional Web + ArkTS boundaries`);
 });

@@ -79,7 +79,8 @@ func TestNativeMeetingInputs(t *testing.T) {
 			"undo": append([]editOpWire{}, undo...), "verify_undo_roundtrip": restored}
 	}
 	write("speaker-results.json", results)
-	var minutes []recordingwire.Minutes
+	var minutes, materials []recordingwire.Minutes
 	read("documents.json", &minutes)
-	write("decoded.json", minutes)
+	read("materials.json", &materials)
+	write("decoded.json", append(minutes, materials...))
 }

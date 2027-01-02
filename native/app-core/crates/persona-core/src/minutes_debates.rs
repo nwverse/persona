@@ -92,9 +92,11 @@ struct DebatesView<'a> {
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     let doc = minutes::document(json).ok_or("minutes_debates: invalid input")?;
     let views = minutes::views(&doc);
-    serde_json::to_string(&DebatesView {
-        debates: views.debates,
-        markdown: views.markdown,
-    })
-    .map_err(|_| "minutes_debates: invalid result")
+    minutes::encode(
+        &DebatesView {
+            debates: views.debates,
+            markdown: views.markdown,
+        },
+        "minutes_debates: invalid result",
+    )
 }

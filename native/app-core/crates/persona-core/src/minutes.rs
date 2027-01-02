@@ -44,8 +44,17 @@ pub(super) fn whole(value: &Value) -> Option<u64> {
     (x >= 0.0 && x < u64::MAX as f64 && x.fract() == 0.0).then_some(x as u64)
 }
 
-pub(super) fn photo(row: &Value) -> Option<u64> {
-    whole(&row["photo"]).filter(|&n| n > 0)
+pub(super) fn citation(value: &Value) -> Option<u64> {
+    whole(value).filter(|&n| n > 0)
+}
+
+// One long reference title can appear at many citation sites. Respect the host frame limit
+// both during expansion and after JSON escaping (the record tag consumes one byte).
+pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+pub(super) fn encode(view: &impl serde::Serialize, error: &'static str) -> Result<String, &'static str> {
+    let json = serde_json::to_string(view).map_err(|_| error)?;
+    (json.len() < MAX_FRAME).then_some(json).ok_or(error)
 }
 
 pub(super) struct Views<'a> {

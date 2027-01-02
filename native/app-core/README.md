@@ -1232,8 +1232,13 @@ write an edit or change the production readers. Android Release omits the featur
   `{debates, markdown}` respectively. Both read the same cleaned document and use the timestamp's supplied offset,
   never the local time zone. They return the client view even when a pruned card, invalid citation or missing header
   makes the writer's Markdown unavailable (`null`). The 25 comparable documents include the exact last byte;
-  five more cases pin `null`. A newer debate status has no status word or outcome. A photo is one-based; a
-  decision index starts at zero. Adjacent bold matches form one display run, but each retains its Markdown delimiters.
+  five more cases pin `null`. A newer debate status has no status word or outcome. Photos and shared materials
+  use positive whole numbers; a decision index starts at zero. A missing or invalid `artifact` is omitted from the
+  line. Adjacent bold matches form one display run, but each retains its Markdown delimiters.
+  The last nonempty title for a material number names its inline citations. The reference section keeps the
+  original order and duplicates. Only link labels escape square brackets; the target remains unchanged. The
+  materials warning follows the partial note and precedes the card's AI note. Repeated names can expand a small
+  input: stop at the host's 16 MiB frame budget instead of returning a truncated document.
 
 Requests are limited to 512 KiB. A boundary refusal returns an empty C buffer, a non-null empty Java string or a
 NAPI error. The optional ArkTS adapters call the supplied pure TypeScript reader once if the hook is missing,
@@ -1244,6 +1249,8 @@ Python, Node.js 24 and the locked Web dependencies. Go test overlays call the ac
 and Markdown algorithms. The renderer takes localized suffixes from its host. Use the fixture's locale-specific
 parentheses, not the separate speaker-rewrite adapter's full-width English suffix. The mock writer independently
 checks those bytes. Malformed documents compare the Web and mock client views, not a fabricated writer result.
+For the separate materials corpus, compare the cleaned lines with Web and HarmonyOS and the complete Markdown
+with the Go writer in both layouts and all three languages. The mock does not implement shared materials.
 
 ```sh
 cargo build --locked --manifest-path native/app-core/Cargo.toml -p persona-core-ohos --example host_replay

@@ -1,9 +1,10 @@
 //! Reproduce the writer's layout over retained fields, without reading a clock or time zone.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use super::words::{Words, for_language};
-use super::{Card, Disagreement, array, photo, time};
+use super::{Card, Disagreement, MAX_FRAME, array, citation, time};
 use crate::minutes_debates::Resolution;
 use crate::minutes_overview::CitedLine;
 use crate::state::utc_timestamp;
@@ -19,20 +20,50 @@ fn wall_nanos(start: &str) -> Option<i64> {
     Some((next()? * 3600 + next()? * 60 + next()?) * SECOND + fraction)
 }
 
-struct Writer {
+struct MaterialRef<'a> {
+    n: u64,
+    title: &'a str,
+    url: &'a str,
+    sharer: &'a str,
+    unreadable: &'a str,
+}
+
+impl<'a> MaterialRef<'a> {
+    fn parse(row: &'a Value) -> Option<Self> {
+        // The writer chooses the first nonempty field, not the first trimmed field.
+        let field = |key: &str| match &row[key] {
+            Value::Null => Some(""),
+            v => v.as_str(),
+        };
+        Some(Self {
+            n: citation(&row["n"])?,
+            title: field("title")?,
+            url: field("url")?,
+            sharer: field("sharer")?,
+            unreadable: field("unreadable_reason")?,
+        })
+    }
+}
+
+struct Writer<'a> {
     out: String,
     words: &'static Words,
     start: i64,
     escape: bool,
+    titles: BTreeMap<u64, &'a str>,
 }
 
-impl Writer {
-    fn literal(&mut self, text: &str) {
+impl Writer<'_> {
+    fn escaped<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
         if self.escape && text.contains('*') {
-            self.out.push_str(&text.replace('*', "\\*"));
+            text.replace('*', "\\*").into()
         } else {
-            self.out.push_str(text);
+            text.into()
         }
+    }
+
+    fn literal(&mut self, text: &str) {
+        self.out.push_str(&self.escaped(text));
     }
 
     fn heading(&mut self, title: &str) {
@@ -65,14 +96,57 @@ impl Writer {
         .ok()
     }
 
-    fn end(&mut self, photo: Option<u64>) {
+    fn material(&mut self, n: u64, title: Option<&str>) {
+        self.out.push_str(self.words.left);
+        self.out.push_str(self.words.material);
+        self.out.push_str(&n.to_string());
+        if let Some(title) = title {
+            self.out.push_str(self.words.colon);
+            self.literal(title);
+        }
+        self.out.push_str(self.words.right);
+    }
+
+    fn end(&mut self, photo: Option<u64>, artifact: Option<u64>) -> Option<()> {
         if let Some(n) = photo {
             self.out.push_str(self.words.left);
             self.out.push_str(self.words.photo);
             self.out.push_str(&n.to_string());
             self.out.push_str(self.words.right);
         }
+        if let Some(n) = artifact {
+            self.material(n, self.titles.get(&n).copied());
+        }
         self.out.push('\n');
+        // A title can be repeated on every line. Check while expanding, not just on return.
+        (self.out.len() < MAX_FRAME).then_some(())
+    }
+
+    fn references(&mut self, refs: &[MaterialRef<'_>]) -> Option<()> {
+        if !refs.is_empty() {
+            self.heading(self.words.references);
+        }
+        for entry in refs {
+            write!(self.out, "- [M{}] ", entry.n).ok()?;
+            if !entry.url.is_empty() {
+                // Escape the visible label in both layouts. Never rewrite the link destination.
+                let label = if entry.title.is_empty() { entry.url } else { entry.title };
+                let label = self.escaped(label).replace('[', "\\[").replace(']', "\\]");
+                write!(self.out, "[{label}]({})", entry.url).ok()?;
+            } else if !entry.title.is_empty() {
+                self.literal(entry.title);
+            } else {
+                self.material(entry.n, None);
+            }
+            self.parens(Some(entry.sharer));
+            if !entry.unreadable.is_empty() {
+                self.out.push_str(" — ");
+                self.out.push_str(self.words.material_unreadable);
+                self.literal(entry.unreadable);
+            }
+            self.out.push('\n');
+        }
+        Some(())
     }
 
     fn header(&mut self, doc: &Value) -> Option<()> {
@@ -118,8 +192,7 @@ impl Writer {
             }
         }
         self.parens(who);
-        self.end(line.photo);
-        Some(())
+        self.end(line.photo, line.artifact)
     }
 
     fn summary(&mut self, card: &Card<'_>, debates: &[Disagreement<'_>]) -> Option<()> {
@@ -194,7 +267,7 @@ impl Writer {
             if with_speaker {
                 self.parens(row["who"].as_str());
             }
-            self.end(photo(row));
+            self.end(citation(&row["photo"]), citation(&row["artifact"]))?;
         }
         Some(())
     }
@@ -207,7 +280,7 @@ impl Writer {
             self.begin(time(&action["at"]))?;
             if let Some(owner) = action["who"].as_str().filter(|s| !s.is_empty()) {
                 self.literal(owner);
-                self.out.push_str(self.words.owner_suffix);
+                self.out.push_str(self.words.colon);
             }
             self.literal(action["what"].as_str()?);
             self.parens(
@@ -216,7 +289,7 @@ impl Writer {
                     .filter(|s| !s.is_empty())
                     .or_else(|| action["due_date"].as_str()),
             );
-            self.end(photo(action));
+            self.end(citation(&action["photo"]), citation(&action["artifact"]))?;
         }
         Some(())
     }
@@ -224,9 +297,22 @@ impl Writer {
 
 pub(super) fn render(doc: &Value, card: Option<&Card<'_>>, debates: &[Disagreement<'_>]) -> Option<String> {
     let words = for_language(doc["language"].as_str().unwrap_or_default());
+    let refs = match &doc["references"] {
+        Value::Null => Vec::new(),
+        Value::Array(rows) => rows.iter().map(MaterialRef::parse).collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    // Only the inline lookup is keyed by number. The reference section retains the input
+    // order and duplicates. A later empty title does not overwrite an earlier named one.
+    let titles = refs
+        .iter()
+        .filter(|r| !r.title.is_empty())
+        .map(|r| (r.n, r.title))
+        .collect();
     let mut w = Writer {
         out: String::new(),
         words,
+        titles,
         start: wall_nanos(doc["start"].as_str()?)?,
         escape: card.is_some(),
     };
@@ -242,8 +328,12 @@ pub(super) fn render(doc: &Value, card: Option<&Card<'_>>, debates: &[Disagreeme
         w.debates(debates)?;
     }
     w.items(words.open, array(&doc["open"]), false)?;
+    w.references(&refs)?;
     if doc["partial"] == true {
         writeln!(w.out, "\n> {}", words.partial).ok()?;
+    }
+    if doc["materials_truncated"] == true {
+        writeln!(w.out, "\n> {}", words.materials_truncated).ok()?;
     }
     if card.is_some() {
         write!(w.out, "\n*{}*", words.ai_note).ok()?;
