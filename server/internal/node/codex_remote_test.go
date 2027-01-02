@@ -31,7 +31,7 @@ func TestCodexRemoteChecklistInSessionList(t *testing.T) {
 	}
 	row := func() proto.Session {
 		t.Helper()
-		for _, session := range n.sessionList(t.Context(), false) {
+		for _, session := range n.listing().List(t.Context(), false) {
 			if session.SessionID == id {
 				return session
 			}

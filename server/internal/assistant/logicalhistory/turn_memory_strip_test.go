@@ -2,12 +2,13 @@ package logicalhistory
 
 import (
 	"encoding/json"
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"testing"
 )
 
 type captureNodeEventServices struct {

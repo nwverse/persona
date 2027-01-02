@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -68,9 +69,9 @@ func startHostedAgy(t *testing.T, bin string, ctx context.Context, release func(
 	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(co.marks), []string{"start"}) })
 	waitFor(t, "the companion supervised", func() bool {
 		pid := co.host.companions.AgyStatus().PID()
-		liveCompanions.Range(func(k, v any) bool {
-			if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID == pid && pid > 0 {
-				co.conv, co.childPID = k.(string), pid
+		hosted.Range(func(k string, c *hosted.Companion) bool {
+			if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID == pid && pid > 0 {
+				co.conv, co.childPID = k, pid
 				return false
 			}
 			return true
@@ -96,8 +97,8 @@ func (co *hostedAgyCompanion) takenOverBy(t *testing.T, next *RuntimeHost) {
 	runnerHandover.adopting = false
 	runnerHandover.Unlock()
 	waitFor(t, "the next bridge supervises the companion", func() bool {
-		v, ok := liveCompanions.Load(co.conv)
-		return ok && !v.(*hostedCompanion).runner.HandedOff()
+		v, ok := hosted.Live(co.conv)
+		return ok && !v.Runner().HandedOff()
 	})
 	instance, pid, expected := next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID(), next.companions.AgyStatus().Expected()
 	if instance != co.instance || pid != co.childPID || expected != "" {
@@ -134,8 +135,8 @@ func TestRunnerSessionHostListsCompanionsByTheirRuntime(t *testing.T) {
 	if len(got) != 2 || !got["agyc-0000aaaa"] || got["conv-session-1"] {
 		t.Fatalf("listed roles %v, want only agyc-0000aaaa as a companion", got)
 	}
-	if !companionRuntime(agy.CompanionRuntime) || companionRuntime(runnerRuntimeClaude) || companionRuntime("") {
-		t.Fatal("companionRuntime names the wrong runtimes")
+	if !hosted.CompanionRuntime(agy.CompanionRuntime) || hosted.CompanionRuntime(runnerRuntimeClaude) || hosted.CompanionRuntime("") {
+		t.Fatal("hosted.CompanionRuntime names the wrong runtimes")
 	}
 }
 
@@ -238,10 +239,10 @@ func TestAgyCompanionSurvivesANodeKilledOutright(t *testing.T) {
 	t.Cleanup(func() { handoverHerdr.Store(savedNode) })
 
 	// Its record is written when it is supervised, and kept current with the conversations' records.
-	path := companionRecordPath(co.data, co.conv)
-	var rec companionRecord
+	path := hosted.CompanionRecordPath(co.data, co.conv)
+	var rec resident.CompanionRecord
 	waitFor(t, "the companion's record", func() bool {
-		recordCompanionsOnce()
+		hosted.RecordCompanionsOnce()
 		b, err := os.ReadFile(path)
 		return err == nil && json.Unmarshal(b, &rec) == nil
 	})
@@ -258,12 +259,12 @@ func TestAgyCompanionSurvivesANodeKilledOutright(t *testing.T) {
 	}
 
 	// SIGKILL: the control connection just goes; nothing is stopped, handed over or written.
-	v, _ := liveCompanions.Load(co.conv)
-	r := v.(*hostedCompanion).runner
+	v, _ := hosted.Live(co.conv)
+	r := v.Runner()
 	r.HandOff(0)
 	<-r.Done()
 	enableAgy(co.host, false)
-	runnerRecords.Clear()
+	hosted.RunnerRecords.Clear()
 	if health, err := noderunner.Probe(t.Context(), co.data, co.conv); err != nil || !health.Alive {
 		t.Fatalf("the companion after its node was killed: %+v %v", health, err)
 	}
@@ -324,19 +325,19 @@ func TestAgyCompanionSurvivesANodeKilledOutright(t *testing.T) {
 func TestCompanionRecordsWithoutTheirRunnerAreDropped(t *testing.T) {
 	resetRunnerHandover(t)
 	data := agyCompanionTestDir(t)
-	write := func(name string, rec companionRecord) {
+	write := func(name string, rec resident.CompanionRecord) {
 		b, err := json.Marshal(rec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := resident.WritePrivateFile(companionRecordPath(data, name), b); err != nil {
+		if err := resident.WritePrivateFile(hosted.CompanionRecordPath(data, name), b); err != nil {
 			t.Fatal(err)
 		}
 	}
 	state, _ := agy.CompanionState{Instance: "builtin-agy-1"}.Encode()
-	write("agyc-dead0001", companionRecord{Conv: "agyc-dead0001", Runtime: agy.CompanionRuntime, RunnerPID: 999999, RunnerStart: "x", State: state})
-	write("agyc-dead0002", companionRecord{Conv: "agyc-other", Runtime: agy.CompanionRuntime, State: state})
-	write("agyc-dead0003", companionRecord{Conv: "agyc-dead0003", Runtime: runnerRuntimeClaude, State: state})
+	write("agyc-dead0001", resident.CompanionRecord{Conv: "agyc-dead0001", Runtime: agy.CompanionRuntime, RunnerPID: 999999, RunnerStart: "x", State: state})
+	write("agyc-dead0002", resident.CompanionRecord{Conv: "agyc-other", Runtime: agy.CompanionRuntime, State: state})
+	write("agyc-dead0003", resident.CompanionRecord{Conv: "agyc-dead0003", Runtime: runnerRuntimeClaude, State: state})
 	var logs []string
 	adoptOrReclaimRunnersIn(t.Context(), data, "v1", func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) })
 	runnerHandover.Lock()
@@ -345,7 +346,7 @@ func TestCompanionRecordsWithoutTheirRunnerAreDropped(t *testing.T) {
 	if pending != nil {
 		t.Fatalf("a generation was made of dead records: %+v", pending.snap)
 	}
-	if entries, _ := os.ReadDir(companionRecordDir(data)); len(entries) != 0 {
+	if entries, _ := os.ReadDir(hosted.CompanionRecordDir(data)); len(entries) != 0 {
 		t.Fatalf("records left: %v (%s)", entries, strings.Join(logs, "; "))
 	}
 }
@@ -450,7 +451,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 			if len(starts(co.marks)) != 1 {
 				t.Fatalf("switch stopped the active companion: %v", starts(co.marks))
 			}
-			path := companionRecordPath(co.data, co.conv)
+			path := hosted.CompanionRecordPath(co.data, co.conv)
 			detached := agytest.Detached{Dir: co.data, Record: path, Conv: co.conv, PID: co.childPID}
 			finish := detached.Prepare(t, mode)
 			var probe func(func())

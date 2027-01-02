@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -200,7 +201,7 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 	linkDoneA2A := func(t *testing.T, s *Service, st *memA2AStore, taskID, sid string, doneAt time.Time) [2]string {
 		t.Helper()
 		body, _ := json.Marshal(a2ahop.Body{Events: []a2ahop.Event{{Seq: 1, ID: "m1", Kind: "status", State: a2ahop.Complete, At: doneAt}}, Launch: &a2ahop.Launch{CWD: "/tmp/a2a-child", Subagent: true}})
-		if _, err := st.A2ACreate(ctx, db.A2ARow{ID: taskID, Owner: "session:server/space-conv", Request: "req1", SourceMachine: "server", SourceSession: "space-conv", TargetMachine: "mac", TargetSession: sid, State: a2ahop.Complete, Body: body, Created: doneAt}); err != nil {
+		if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{ID: taskID, Owner: "session:server/space-conv", Request: "req1", SourceMachine: "server", SourceSession: "space-conv", TargetMachine: "mac", TargetSession: sid, State: a2ahop.Complete, Body: body, Created: doneAt}); err != nil {
 			t.Fatal(err)
 		}
 		s.recordSubagentLink("mac", sid, "server", "space-conv", proto.SubagentOriginA2A)
@@ -389,15 +390,15 @@ func TestCustodyVisibilityAgentsListA2AReadAndOverlap(t *testing.T) {
 		s, f := newQuietService(t)
 		setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv1" })
 		f.setSessions("box", proto.Session{MachineID: "box", SessionID: "worker-main-1", Status: proto.StatusIdle})
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_main_1", Title: "Main task", Origin: "conv1",
-			Supervision: &Supervision{Supervisor: "conv1"},
-			Agents:      []TodoAgent{{MachineID: "box", SessionID: "worker-main-1"}},
+			Supervision: &todobook.Supervision{Supervisor: "conv1"},
+			Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "worker-main-1"}},
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID] = &todo
-		s.todos.activeBySession[[2]string{"box", "worker-main-1"}] = todo.ID
-		s.todos.mu.Unlock()
+		putTodo(s, todo)
+		if err := s.linkTodoAgentWithSource(context.Background(), todo.ID, "box", "worker-main-1", "", "", "", "", "manual", ""); err != nil {
+			t.Fatal(err)
+		}
 
 		// Main is authorized -> suggests agent_send.
 		match := s.makeOverlapMatch(ctx, 0, assistantwire.PlanOverlapCertaintySuspected, false, todo)

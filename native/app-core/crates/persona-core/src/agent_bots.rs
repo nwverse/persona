@@ -5,6 +5,7 @@
 
 mod line;
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
@@ -140,6 +141,12 @@ impl Roster {
     }
 }
 
+// Only these two filtered bot responses expose record slices. Keep the shared
+// input wrapper decode-only and stream each authorized element directly.
+fn records<S: serde::Serializer, T: Serialize>(rows: &[Record<T>], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(rows.iter().map(|row| &**row))
+}
+
 fn empty_session(id: &SessionID) -> bool {
     id.as_str().is_empty()
 }
@@ -152,8 +159,8 @@ fn zero(t: &i64) -> bool {
 #[serde(rename_all = "camelCase")]
 struct Row<'a> {
     title: &'a str,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    preview_text: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    preview_text: Cow<'a, str>,
     can_send: bool,
     rank_time_ms: i64,
     bot: Bot<'a>,
@@ -171,17 +178,17 @@ struct Bot<'a> {
     agent: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     agent_label: &'a str,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    purpose: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    purpose: Cow<'a, str>,
     status: Status,
     needs_you: usize,
     open_items: usize,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    ask: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    ask: Cow<'a, str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     chats_available: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    waiting: Vec<&'a Waiting>,
+    #[serde(serialize_with = "records", skip_serializing_if = "<[Record<Waiting>]>::is_empty")]
+    waiting: &'a [Record<Waiting>],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     blocked: bool,
 }
@@ -268,7 +275,8 @@ enum Output<'a> {
         machine_id: &'a MachineID,
         bot_id: &'a BotId,
         can_create: bool,
-        chats: Vec<&'a Chat>,
+        #[serde(serialize_with = "records")]
+        chats: &'a [Record<Chat>],
     },
 }
 
@@ -279,13 +287,30 @@ fn target(machine: &MachineID, bot: &BotId) -> Result<(), &'static str> {
     Ok(())
 }
 
+// Validate even entries beyond the output cap. Compare a few IDs directly, then
+// sort a compact reference index without disturbing the caller's display order.
+fn valid_ids<T>(rows: &[T], id: impl Fn(&T) -> &str) -> bool {
+    if rows.len() <= 16 {
+        return rows.iter().enumerate().all(|(i, r)| {
+            let key = id(r);
+            !key.trim().is_empty() && !rows[..i].iter().any(|r| id(r) == key)
+        });
+    }
+    let mut keys = Vec::with_capacity(rows.len());
+    for r in rows {
+        let key = id(r);
+        if key.trim().is_empty() {
+            return false;
+        }
+        keys.push(key);
+    }
+    keys.sort_unstable();
+    !keys.windows(2).any(|w| w[0] == w[1])
+}
+
 fn row<'a>(computer: &'a Computer, b: &'a Roster) -> Result<Row<'a>, &'static str> {
     target(&computer.id, &b.bot_id)?;
-    let mut seen = BTreeSet::new();
-    if b.waiting
-        .iter()
-        .any(|w| w.id.0.trim().is_empty() || !seen.insert(&w.id))
-    {
+    if !valid_ids(&b.waiting, |w| &w.id.0) {
         return Err("agent_bots: invalid waiting item");
     }
     // DiscoveredBot caps the registration title in bytes; botLine clips the bot's words in runes.
@@ -310,11 +335,11 @@ fn row<'a>(computer: &'a Computer, b: &'a Roster) -> Result<Row<'a>, &'static st
             ask: if b.needs_you > 0 {
                 bot_line(&b.ask)
             } else {
-                String::new()
+                Cow::Borrowed("")
             },
             // HeldBots can retain the node's capability while the bot is away or blocked.
             chats_available: computer.chats && computer.reachable && !b.blocked,
-            waiting: b.waiting.iter().map(|w| &**w).collect(),
+            waiting: &b.waiting,
             blocked: b.blocked,
         },
     })
@@ -326,13 +351,12 @@ pub fn project(input: &Input) -> Result<impl Serialize + '_, &'static str> {
     Ok(match &*input.0 {
         Request::Row { computer, roster } => Output::Row(row(computer, roster)?),
         Request::Order { rows, pins } => {
-            let mut seen = BTreeSet::new();
+            if !valid_ids(rows, |r| &r.id.0) {
+                return Err("agent_bots: invalid row identity");
+            }
             let mut ranked = Vec::with_capacity(rows.len());
             let mut needs_you = 0;
             for r in rows {
-                if r.id.0.trim().is_empty() || !seen.insert(&r.id) {
-                    return Err("agent_bots: invalid row identity");
-                }
                 let waits = r.waiting();
                 needs_you += usize::from(waits);
                 ranked.push((!waits, !pins.contains(&r.id), Reverse(r.rank_time_ms), &r.id));
@@ -349,12 +373,7 @@ pub fn project(input: &Input) -> Result<impl Serialize + '_, &'static str> {
             may_create,
         } => {
             target(machine, &node.bot_id)?;
-            let mut seen = BTreeSet::new();
-            if node
-                .chats
-                .iter()
-                .any(|c| c.chat_id.0.trim().is_empty() || !seen.insert(&c.chat_id))
-            {
+            if !valid_ids(&node.chats, |c| &c.chat_id.0) {
                 return Err("agent_bots: invalid chat identity");
             }
             // SessionBotChatsMax applies after the caller has excluded restricted sessions.
@@ -362,7 +381,7 @@ pub fn project(input: &Input) -> Result<impl Serialize + '_, &'static str> {
                 machine_id: machine,
                 bot_id: &node.bot_id,
                 can_create: *may_create && node.can_create,
-                chats: node.chats.iter().take(200).map(|c| &**c).collect(),
+                chats: &node.chats[..node.chats.len().min(200)],
             }
         }
     })

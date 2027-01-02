@@ -6,6 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
@@ -19,8 +33,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/tokens"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,18 +48,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"maps"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"runtime"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 type fakeHub struct {
@@ -206,7 +212,7 @@ type fakeHub struct {
 	failSendOnce   map[string]error    // session.send_once fails with these, by "machine/session"
 	failInterrupt  error               // session.interrupt fails with it
 	failAssistant  error               // assistant.send fails with it (a launcher that cannot start)
-	// refuseConfigDir: assistant.send or assistant.warm with a config_dir fails as the hub refuses it for a node too old
+	// refuseConfigDir: assistant.send or assistant.Warm with a config_dir fails as the hub refuses it for a node too old
 	// for one
 	refuseConfigDir bool
 	// elsewhere: the conversations in another profile than meetingProfile, by id: a resume that asks for a config_dir
@@ -1616,22 +1622,18 @@ func setCollaborationRoles(t testing.TB, s *Service, on bool) {
 }
 
 // todoNow is todo id as the assistant has it now ({} when there is none).
-func todoNow(s *Service, id string) Todo {
-	t, _ := s.todoNow(id)
+func todoNow(s *Service, id string) todobook.Todo {
+	t, _ := s.book().Now(id)
 	return t
 }
 
 // onlyTodo is the one todo there is ({} when there is none, or more).
-func onlyTodo(s *Service) Todo {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if len(s.todos.todos) != 1 {
-		return Todo{}
+func onlyTodo(s *Service) todobook.Todo {
+	rows := s.book().TreeRows()
+	if len(rows) != 1 {
+		return todobook.Todo{}
 	}
-	for _, t := range s.todos.todos {
-		return copyTodoLocked(t)
-	}
-	return Todo{}
+	return rows[0]
 }
 
 // ---- the hub's knowledge base, interaction queue and inbox, as the tools on them call them (tools_apps.go) ----
@@ -1760,37 +1762,367 @@ func (f *fakeHub) withQueue(ixs ...proto.Interaction) *fakeQueue {
 	return q
 }
 
-// putTodo puts t among the assistant's todos as if read from its store (its open agents count for it).
-func putTodo(s *Service, t Todo) {
-	_ = s.ensureTodosLoaded(context.Background())
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
+// bookForSeed returns the book with its row map ready for a test's row operation. Services built with a store load
+// through the real inventory; storeless literals get the same empty in-memory book the old zero-value behavior had.
+func bookForSeed(s *Service) *todobook.Book {
+	b := s.book()
+	if b.Loaded() {
+		return b
+	}
+	if s.currentStore() != nil {
+		_ = s.ensureTodosLoaded(context.Background())
+		return s.book()
+	}
+	_, _ = b.LoadInventory(context.Background(), todobook.NewInventoryDeps())
+	return b
+}
+
+// todoFixtureRow includes image bytes, which the production row projection intentionally leaves to the image store.
+func todoFixtureRow(t todobook.Todo) db.TodoRow {
+	row := todobook.RowFromTodo(t)
+	for _, image := range t.Images {
+		row.Images = append(row.Images, db.TodoImage{
+			ID: image.ID, Mime: image.Mime, Width: image.Width, Height: image.Height,
+			Name: image.Name, Size: image.Size, Data: t.ImageData[image.ID],
+		})
+	}
+	return row
+}
+
+// putTodoAt is putTodo for a row that may leave its id to the map key it is kept under.
+func putTodoAt(s *Service, id string, t todobook.Todo) {
+	if t.ID == "" {
+		t.ID = id
+	}
+	putTodo(s, t)
+}
+
+// putTodo puts t among the assistant's todos as if read from its store (layTodoForTest).
+func putTodo(s *Service, t todobook.Todo) {
+	bookForSeed(s)
 	if t.Agents == nil {
-		t.Agents = []TodoAgent{}
+		t.Agents = []todobook.TodoAgent{}
 	}
 	if t.Spaces == nil {
-		t.Spaces = []TodoSpace{}
+		t.Spaces = []todobook.TodoSpace{}
 	}
-	if previous := s.todos.todos[t.ID]; previous != nil {
-		s.todos.indexTodoLocked(previous, false)
+	active := todoActiveForTest(s)
+	indexTodoForTest(active, &t)
+	layTodoForTest(s, t, active)
+}
+
+// layTodoForTest makes t a resident row with these session owners. The book's own writes do it (writeTodoForTest); starting
+// facts they cannot express, such as an old link's times, are laid down with the whole inventory instead.
+func layTodoForTest(s *Service, t todobook.Todo, active map[[2]string]string) {
+	rows, was := todoRowsForTest(s), todoActiveForTest(s)
+	taken := slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool { // linking it here would release it there
+		owner := was[[2]string{a.MachineID, a.SessionID}]
+		return owner != "" && owner != t.ID
+	})
+	if !taken && writeTodoForTest(s, t) && maps.Equal(todoActiveForTest(s), active) {
+		return
 	}
-	s.todos.todos[t.ID] = &t
-	s.todos.indexTodoLocked(&t, true)
-	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil && t.DoneAt == nil {
-			s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = t.ID
+	rows[t.ID] = &t
+	restoreTodoInventoryForTest(s, rows, active, todoSpacesForTest(rows))
+}
+
+// bookEditFull applies fn to a detached copy of the resident row and lays the outcome down (layTodoForTest). Like the live
+// edit it stands for, it leaves the session owners alone but for the agents fn adds.
+func bookEditFull(s *Service, id string, fn func(*todobook.Todo)) {
+	t, ok := s.book().Resident(id)
+	if !ok {
+		return
+	}
+	active, had := todoActiveForTest(s), len(t.Agents)
+	fn(&t)
+	if len(t.Agents) > had {
+		indexTodoForTest(active, &t)
+	}
+	layTodoForTest(s, t, active)
+}
+
+// writeTodoForTest makes want the resident row through the book's own writes: the committed row, its agent links, the
+// ledger and the stage. It reports whether the book now holds exactly that.
+func writeTodoForTest(s *Service, want todobook.Todo) bool {
+	ctx, b := context.Background(), s.book()
+	cur, ok := b.Resident(want.ID)
+	if !ok {
+		cur = b.AddRow(ctx, todoFixtureRow(want))
+	} else if !sameForTest(todobook.RowFromTodo(cur), todobook.RowFromTodo(want)) {
+		b.PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(want.ID), todobook.WithRowUpdateRequestRow(todobook.RowFromTodo(want))))
+	}
+	if ok && cur.Origin != want.Origin {
+		b.SetOrigin(want.ID, want.Origin)
+	}
+	for _, a := range want.Agents[min(len(cur.Agents), len(want.Agents)):] {
+		_, _ = b.LinkAgent(ctx, todobook.NewAgentLinkRequest(todobook.WithAgentLinkRequestTodoID(want.ID), todobook.WithAgentLinkRequestMachineID(a.MachineID), todobook.WithAgentLinkRequestSessionID(a.SessionID),
+			todobook.WithAgentLinkRequestTitle(a.Title), todobook.WithAgentLinkRequestCwd(a.Cwd), todobook.WithAgentLinkRequestAgent(a.Agent), todobook.WithAgentLinkRequestStartError(a.StartError),
+			todobook.WithAgentLinkRequestSource(a.Source), todobook.WithAgentLinkRequestVia(a.Via), todobook.WithAgentLinkRequestAllowDone(true), todobook.WithAgentLinkRequestFixedLinkedAt(a.LinkedAt),
+			todobook.WithAgentLinkRequestStoreLink(func(time.Time) ([]string, error) { return nil, nil })))
+	}
+	if v := want.Supervision; v != nil && !sameForTest(cur.Supervision, v) {
+		b.RefreshSupervision(ctx, want.ID, fixtureLedgerRows{v.Row(want.ID)})
+		if v.Progress != nil {
+			b.SetLedgerProgress(want.ID, *v.Progress)
 		}
 	}
-	for _, sp := range t.Spaces {
-		s.todos.spacesByKey[spaceKey(sp.MachineID, sp.Space)] = t.ID
+	if st := todoStageForTest(want); !sameForTest(todoStageForTest(cur), st) {
+		b.PublishRuntimeStage(want.ID, st)
+	}
+	resident := func() todobook.Todo { t, _ := b.Resident(want.ID); return t }
+	if row := todobook.RowFromTodo(want); !sameForTest(todobook.RowFromTodo(resident()), row) { // a link moved its update time
+		b.PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(want.ID), todobook.WithRowUpdateRequestRow(row)))
+	}
+	return sameForTest(resident(), want)
+}
+
+// sameForTest compares two values as the store would keep them: an empty list is no list, and times count to the
+// microsecond wherever they were taken.
+func sameForTest(a, b any) bool {
+	var same func(a, b reflect.Value) bool
+	same = func(a, b reflect.Value) bool {
+		if a.IsValid() != b.IsValid() || !a.IsValid() {
+			return a.IsValid() == b.IsValid()
+		}
+		switch a.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			return a.IsNil() == b.IsNil() && (a.IsNil() || same(a.Elem(), b.Elem()))
+		case reflect.Struct:
+			if x, ok := a.Interface().(time.Time); ok {
+				return x.Truncate(time.Microsecond).Equal(b.Interface().(time.Time).Truncate(time.Microsecond))
+			}
+			for i := range a.NumField() {
+				if a.Type().Field(i).IsExported() && !same(a.Field(i), b.Field(i)) {
+					return false
+				}
+			}
+			return true
+		case reflect.Slice:
+			for i := range min(a.Len(), b.Len()) {
+				if !same(a.Index(i), b.Index(i)) {
+					return false
+				}
+			}
+			return a.Len() == b.Len()
+		}
+		return reflect.DeepEqual(a.Interface(), b.Interface())
+	}
+	return same(reflect.ValueOf(a), reflect.ValueOf(b))
+}
+
+// todoStageForTest is t's recorded stage.
+func todoStageForTest(t todobook.Todo) stages.TodoStage {
+	return stages.TodoStage{
+		Stage: t.Stage, Kind: t.StageKind, Verified: t.StageVerified,
+		PR: t.PRURL, PRs: t.PRs, PRStatus: t.PRStatus, Delivery: t.Delivery, Check: t.Check,
+		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.RuntimeAt,
+		ObservedWait: t.RuntimeObservedWait, BlockedReport: t.RuntimeBlock, MergeTrain: t.MergeTrain,
+	}
+}
+
+// bookEditRuntime changes only the stage/runtime projection through the book's stage operation.
+func bookEditRuntime(s *Service, id string, fn func(*stages.TodoStage)) {
+	if t, ok := s.book().Resident(id); ok {
+		st := todoStageForTest(t)
+		fn(&st)
+		s.book().PublishRuntimeStage(id, st)
+	}
+}
+
+// restoreTodoInventoryForTest lays down the starting to-dos of a test whose subject is something else (topics, receipts,
+// directions, CI...), the way a restart reads them: complete detached rows through the real inventory load. Tests of the
+// row writes themselves, of reviews, hand-offs, plan approval and late answers write through writeTodoForTest or the
+// service instead. The loaded book is the service's own in every other way: it has the production configuration, so its
+// later writes go to the store the service has, and it is published only once the load succeeded.
+func restoreTodoInventoryForTest(s *Service, rows map[string]*todobook.Todo, active map[[2]string]string, spaces map[string]string) {
+	detached, closed := make(map[string]*todobook.Todo, len(rows)), []db.TodoRow(nil)
+	for id, row := range rows {
+		if row != nil {
+			cp := todobook.CopyTodo(row)
+			if cp.Supervision != nil { // a copy keeps only the criteria its DoneWhen names
+				cp.Supervision.Criteria = slices.Clone(row.Supervision.Criteria)
+			}
+			// An inventory load leaves the details of a long closed row in the store, which has none of this row's.
+			// Nor does a failed start give up its agents' sessions. The row write after the load says both as they are.
+			if cp.DoneAt != nil && (cp.StartError != "" || s.todoDB() != nil && time.Since(*cp.DoneAt) > time.Hour) {
+				old, now := todobook.RowFromTodo(cp), time.Now()
+				cp.DoneAt, cp.StartError = &now, ""
+				closed = append(closed, old)
+			}
+			detached[id] = &cp
+		}
+	}
+	var loaded atomic.Bool
+	active, spaces = maps.Clone(active), maps.Clone(spaces)
+	if active == nil {
+		active = map[[2]string]string{}
+	}
+	cfg := s.bookConfig(todobook.WithConfigStore(func() any {
+		if st, ok := s.store().(todoStore); ok {
+			return st
+		}
+		if !loaded.Load() {
+			return struct{ todoStore }{} // no store: the rows are only what the fixture gives
+		}
+		return nil
+	}))
+	b := todobook.New(cfg)
+	_, err := b.LoadInventory(context.Background(), todobook.NewInventoryDeps(
+		todobook.WithInventoryDepsInventory(func(context.Context, any) (map[string]*todobook.Todo, map[[2]string]string, map[string]string, error) {
+			return detached, active, spaces, nil
+		}),
+		todobook.WithInventoryDepsAttachObservations(func(context.Context, map[string]*todobook.Todo) error { return nil }),
+		todobook.WithInventoryDepsStages(func(context.Context) map[string]stages.TodoStage { return map[string]stages.TodoStage{} }),
+		todobook.WithInventoryDepsLoadBriefs(func(context.Context) error { return nil }),
+	))
+	if err != nil {
+		panic(err)
+	}
+	loaded.Store(true)
+	for _, row := range closed {
+		b.PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(row.ID), todobook.WithRowUpdateRequestRow(row)))
+	}
+	installBookForTest(s, b)
+}
+
+// installBookForTest makes b the service's to-do book, bound to everything New binds the first one to.
+func installBookForTest(s *Service, b *todobook.Book) {
+	for old := s.workBook.Load(); old != nil && b.Generation() <= old.Generation(); { // no reader takes the new rows for the old ones
+		b.RefreshSupervision(context.Background(), "", fixtureLedgerRows{{}})
+	}
+	s.workBook.Store(b)
+	if sent, ok := tokenSyncs.Load(s); ok {
+		b.WireTokens(sent.(*tokens.Sync))
+	} else {
+		s.bindBookTokens(b, nil)
+	}
+	s.tasks.starts.OnInFlightChange(b.InvalidateWork)
+}
+
+// todoSpacesForTest is the space owner index the rows carry.
+func todoSpacesForTest(rows map[string]*todobook.Todo) map[string]string {
+	spaces := map[string]string{}
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		for _, sp := range row.Spaces {
+			spaces[spaceKey(sp.MachineID, sp.Space)] = row.ID
+		}
+	}
+	return spaces
+}
+
+// indexTodoForTest names t the owner of the sessions its open agents run in.
+func indexTodoForTest(active map[[2]string]string, t *todobook.Todo) {
+	if t.DoneAt != nil {
+		return
+	}
+	for _, a := range t.Agents {
+		if a.Active() {
+			active[[2]string{a.MachineID, a.SessionID}] = t.ID
+		}
+	}
+}
+
+// seedTodoMap adds the given rows to the resident ones, as the starting point of a test (restoreTodoInventoryForTest).
+func seedTodoMap(s *Service, rows map[string]*todobook.Todo) {
+	bookForSeed(s)
+	all, active := todoRowsForTest(s), todoActiveForTest(s)
+	for id, t := range rows {
+		if t == nil {
+			continue
+		}
+		if t.ID == "" {
+			t.ID = id
+		}
+		all[id] = t
+		indexTodoForTest(active, t)
+	}
+	restoreTodoInventoryForTest(s, all, active, todoSpacesForTest(all))
+}
+
+// resetBookForStore swaps in a fresh, unloaded book so a test that swapped the store can drive the first load failure.
+func resetBookForStore(s *Service) { installBookForTest(s, todobook.New(s.bookConfig())) }
+
+// bookSetActiveSession names the to-do the owner of the session; its row stays as it is.
+func bookSetActiveSession(s *Service, machine, session, id string) {
+	bookSetActiveKeyForTest(s, [2]string{machine, session}, id)
+}
+
+func bookSetActiveKeyForTest(s *Service, key [2]string, id string) {
+	editInventoryForTest(s, func(_ map[string]*todobook.Todo, active map[[2]string]string) { active[key] = id })
+}
+
+func bookDeleteActiveSession(s *Service, machine, session string) {
+	bookDeleteActiveKeyForTest(s, [2]string{machine, session})
+}
+
+func bookDeleteActiveKeyForTest(s *Service, key [2]string) {
+	editInventoryForTest(s, func(_ map[string]*todobook.Todo, active map[[2]string]string) { delete(active, key) })
+}
+
+// editInventoryForTest lays down the resident rows and session owners as fn leaves them: a starting point in which the
+// two need not agree, which no write of the book reaches.
+func editInventoryForTest(s *Service, fn func(rows map[string]*todobook.Todo, active map[[2]string]string)) {
+	rows, active := todoRowsForTest(s), todoActiveForTest(s)
+	fn(rows, active)
+	restoreTodoInventoryForTest(s, rows, active, todoSpacesForTest(rows))
+}
+
+// fixtureTodoDeleteStore keeps map replacement out of the real store. The embedded interface supplies the rest of
+// db.PersonalTodoStore; Remove only calls DeletePersonalTodo when this test-only adapter is present.
+type fixtureTodoDeleteStore struct {
+	db.PersonalTodoStore
+}
+
+func (fixtureTodoDeleteStore) DeletePersonalTodo(context.Context, string) error { return nil }
+
+// bookDeleteRow removes a resident row through the book's eviction path without deleting stored data.
+func bookDeleteRow(s *Service, id string) {
+	_, _, _ = s.book().Remove(context.Background(), todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestCurrent(func(got string) (todobook.Todo, bool) { return s.book().Resident(got) }), todobook.WithRemoveRequestPersonal(fixtureTodoDeleteStore{})))
+}
+
+// bookReleaseFirstAgent marks the first linked agent released; the session owners stay as they are.
+func bookReleaseFirstAgent(s *Service, id string) {
+	now := time.Now()
+	bookEditFull(s, id, func(t *todobook.Todo) { t.Agents[0].ReleasedAt = &now })
+}
+
+// setTodoDoneAt writes a completion timestamp and done-by onto a resident row through the book's row operation,
+// preserving the ledger and agents.
+func setTodoDoneAt(s *Service, id string, at time.Time, doneBy string) {
+	t, ok := s.book().Resident(id)
+	if !ok {
+		return
+	}
+	row := todobook.RowFromTodo(t)
+	row.DoneAt = &at
+	row.DoneBy = doneBy
+	_, _ = s.book().PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(id), todobook.WithRowUpdateRequestRow(row)))
+}
+
+// bookEditRow applies fn to a detached copy of the resident row and commits it as a row write, which also settles who owns
+// its agents' sessions; what a row write does not carry is then laid down (layTodoForTest).
+func bookEditRow(s *Service, id string, fn func(*todobook.Todo)) {
+	t, ok := s.book().Resident(id)
+	if !ok {
+		return
+	}
+	fn(&t)
+	_, _ = s.book().PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(id), todobook.WithRowUpdateRequestRow(todobook.RowFromTodo(t))))
+	got, _ := s.book().Resident(id)
+	for i := range min(len(got.Agents), len(t.Agents)) {
+		t.Agents[i].ResumeInvalidatedAt = got.Agents[i].ResumeInvalidatedAt
+	}
+	if !sameForTest(got, t) {
+		layTodoForTest(s, t, todoActiveForTest(s))
 	}
 }
 
 // todoCount is how many todos there are.
 func todoCount(s *Service) int {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return len(s.todos.todos)
+	return len(s.book().TreeRows())
 }
 
 // Tell keeps what the manager told the hub of the nodes (fleet.*).
@@ -2170,7 +2502,7 @@ func changeStage(t testing.TB, s *Service, id string, change func(*stages.TodoSt
 	st := s.taskStage(t.Context(), id)
 	change(&st)
 	setStage(s, id, st)
-	if _, err := s.changeTaskRuntime(t.Context(), id, func(_ *Todo, f stages.Follower) (bool, error) {
+	if _, err := s.changeTaskRuntime(t.Context(), id, func(_ *todobook.Todo, f stages.Follower) (bool, error) {
 		return s.stages().StartSent(t.Context(), id, st.CreationRun, f) // saves and shows the stage as it is
 	}); err != nil {
 		t.Fatal(err)
@@ -2333,4 +2665,297 @@ func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service,
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	return s, f
+}
+
+// todoRowsForTest is a detached copy of the resident rows.
+func todoRowsForTest(s *Service) map[string]*todobook.Todo {
+	var rows map[string]*todobook.Todo
+	s.book().WithActiveRunsRead(func(_ map[[2]string]string, live map[string]*todobook.Todo) { rows = live })
+	return rows
+}
+
+// todoActiveForTest is a detached copy of the session owners.
+func todoActiveForTest(s *Service) map[[2]string]string {
+	var active map[[2]string]string
+	s.book().WithActiveRunsRead(func(live map[[2]string]string, _ map[string]*todobook.Todo) { active = live })
+	return active
+}
+
+// replaceTodoRowsForTest makes rows the only resident to-dos, as a restart with just those stored would. The store the
+// service has is neither read nor written, nor taken away from it meanwhile.
+func replaceTodoRowsForTest(s *Service, rows map[string]*todobook.Todo) {
+	all, active := map[string]*todobook.Todo{}, map[[2]string]string{}
+	for id, t := range rows {
+		if t == nil {
+			continue
+		}
+		if t.ID == "" {
+			t.ID = id
+		}
+		all[t.ID] = t
+		indexTodoForTest(active, t)
+	}
+	restoreTodoInventoryForTest(s, all, active, todoSpacesForTest(all))
+}
+
+// replaceActiveForTest makes owners the only session owners; the rows stay as they are.
+func replaceActiveForTest(s *Service, owners map[[2]string]string) {
+	editInventoryForTest(s, func(_ map[string]*todobook.Todo, active map[[2]string]string) {
+		clear(active)
+		maps.Copy(active, owners)
+	})
+}
+
+// resetColdBookForTest drops what the book holds: Loaded reports false until something reads the store again.
+func resetColdBookForTest(s *Service) *todobook.Book {
+	resetBookForStore(s)
+	return s.book()
+}
+
+// clearTodoRowsForTest removes every resident row without loading the store.
+func clearTodoRowsForTest(s *Service) {
+	for id := range todoRowsForTest(s) {
+		bookDeleteRow(s, id)
+	}
+}
+
+// restartBookKeepingRowsForTest resets report/timer state like a restart while keeping storeless rows.
+func restartBookKeepingRowsForTest(s *Service) { replaceTodoRowsForTest(s, todoRowsForTest(s)) }
+
+// publishTodoRowForTest applies a test mutation to the resident to-do through the book's committed-row operation, keeping
+// its agents, supervision and indexes.
+func publishTodoRowForTest(s *Service, id string, mutate func(*db.TodoRow)) todobook.Todo {
+	cur, ok := s.book().Resident(id)
+	if !ok {
+		return todobook.Todo{}
+	}
+	row := todobook.RowFromTodo(cur)
+	mutate(&row)
+	effects, _ := s.book().PublishRow(todobook.NewRowUpdateRequest(todobook.WithRowUpdateRequestID(id), todobook.WithRowUpdateRequestRow(row)))
+	return effects.Out()
+}
+
+// setDoneAtForTest applies a completion timestamp through the row operation.
+func setDoneAtForTest(s *Service, id string, at time.Time) {
+	publishTodoRowForTest(s, id, func(row *db.TodoRow) { row.DoneAt = &at })
+}
+
+// setReopenedAtForTest applies a reopen timestamp through the row operation.
+func setReopenedAtForTest(s *Service, id string, at time.Time) {
+	publishTodoRowForTest(s, id, func(row *db.TodoRow) { row.ReopenedAt = &at })
+}
+
+// setUpdatedAtForTest applies an update timestamp through the row operation.
+func setUpdatedAtForTest(s *Service, id string, at time.Time) {
+	publishTodoRowForTest(s, id, func(row *db.TodoRow) { row.UpdatedAt = at })
+}
+
+// setStageVerifiedForTest toggles the recorded stage verification through the book's stage operation, preserving the
+// existing stage record.
+func setStageVerifiedForTest(s *Service, id string, verified bool) {
+	cur, ok := s.book().Resident(id)
+	if !ok {
+		return
+	}
+	s.book().SetStage(id, stages.TodoStage{Stage: cur.Stage, Kind: cur.StageKind, Verified: verified})
+}
+
+// updateSupervision commits one ledger change as the book's ledger commits do, for a starting state no single operation
+// of the book reaches: the real store takes it under the version read here, and the book reads it back.
+func (s *Service) updateSupervision(ctx context.Context, id string, change func(*todobook.Supervision) bool) (todobook.Supervision, bool, error) {
+	return s.updateSupervisionAt(ctx, id, time.Now().UTC(), change)
+}
+
+func (s *Service) updateSupervisionAt(ctx context.Context, id string, now time.Time, change func(*todobook.Supervision) bool) (todobook.Supervision, bool, error) {
+	t, ok := s.book().Now(id)
+	if !ok {
+		return todobook.Supervision{}, false, db.ErrTodoNotFound
+	}
+	v := t.Supervision.Clone()
+	if v == nil {
+		v = (&todobook.Supervision{}).Clone()
+	}
+	prior, before, park := v.UpdatedAt, v.State, v.Parking()
+	var parkedAt time.Time
+	if park != nil {
+		parkedAt = park.At
+	}
+	if !change(v) {
+		return *v, false, nil
+	}
+	v.Criteria, v.UpdatedAt = db.AlignTodoCriteria(v.DoneWhen, v.Criteria), now.UTC()
+	if n := len(v.Reviews); n > 0 && v.State == todobook.ReviewPending {
+		if p := &v.Reviews[n-1]; p.AgentWait != nil && p.AgentWait.Outcome == "" && !todobook.AgentWaitConditionMet(t, p) {
+			v.State, v.PendingSince = todobook.ReviewParked, nil
+		}
+	}
+	if p := v.Parking(); park != nil && (p == nil || !p.At.Equal(parkedAt)) {
+		for i := len(v.Reviews) - 1; i >= 0; i-- {
+			if r := &v.Reviews[i]; r.Verdict == todobook.ReviewParked && r.At.Equal(parkedAt) {
+				r.ParkEndedAt = v.UpdatedAt
+				if i+1 < len(v.Reviews) {
+					r.ParkEndedAt = v.Reviews[i+1].At
+				}
+				break
+			}
+		}
+	}
+	v.PendingSince = taskapp.PendingSince(before, v.State, v.PendingSince, v.UpdatedAt)
+	v.CardlessToldAt = taskapp.CardlessToldSince(before, v.State, v.CardlessToldAt)
+	row := v.Row(id)
+	if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
+		row.StateGuard.PriorAt = &prior
+		if err := records.SaveReviews(ctx, st, row, &v.Reviews); err != nil {
+			if errors.Is(err, db.ErrTodoSupervisionChanged) {
+				s.book().RefreshSupervision(ctx, id, st)
+			}
+			return todobook.Supervision{}, false, err
+		}
+		if saved, _ := s.todoDB().GetTodo(ctx, id); saved != nil && saved.StateRevision > t.StateRevision {
+			publishTodoRowForTest(s, id, func(r *db.TodoRow) { r.StateRevision = saved.StateRevision })
+		}
+	} else {
+		publishTodoRowForTest(s, id, func(r *db.TodoRow) { r.StateRevision++ })
+	}
+	s.book().RefreshSupervision(ctx, id, fixtureLedgerRows{row})
+	s.todosChanged(ctx)
+	return *v, true, nil
+}
+
+// seedSupervisionCopy returns a detached copy of a resident fixture ledger.
+func seedSupervisionCopy(t testing.TB, s *Service, id string) todobook.Supervision {
+	t.Helper()
+	cur, ok := s.book().Resident(id)
+	if !ok {
+		t.Fatalf("todo %s missing", id)
+	}
+	if cur.Supervision == nil {
+		return todobook.Supervision{}
+	}
+	return *cur.Supervision
+}
+
+// seedSupervisionValue writes a fixture ledger as an explicit detached value through the book's concrete restore
+// operation. Tests build the desired ledger from a resident copy instead of passing a mutation callback.
+type fixtureLedgerRows []db.TodoSupervisionRow
+
+func (rows fixtureLedgerRows) ListTodoSupervision(context.Context) ([]db.TodoSupervisionRow, error) {
+	return rows, nil
+}
+
+// mustResident returns a detached resident row or fails the test, preserving the old missing-row checks.
+func mustResident(t testing.TB, s *Service, id string) todobook.Todo {
+	t.Helper()
+	row, ok := s.book().Resident(id)
+	if !ok {
+		t.Fatalf("todo %s missing", id)
+	}
+	return row
+}
+
+// mustNow returns one warmed resident row or fails the test.
+func mustNow(t testing.TB, s *Service, id string) todobook.Todo {
+	t.Helper()
+	row, ok := s.book().Now(id)
+	if !ok {
+		t.Fatalf("todo %s missing", id)
+	}
+	return row
+}
+
+// seedSupervisionValue restores a fixture ledger through the same store-read path used after a supervision conflict.
+// Persistent tests write the row to their real store; storeless tests supply the row through a read-only fixture store.
+func seedSupervisionValue(ctx context.Context, s *Service, id string, v todobook.Supervision) (todobook.Supervision, bool, error) {
+	if cur, ok := s.book().Resident(id); ok && cur.Supervision != nil {
+		prior := cur.Supervision.UpdatedAt
+		v.UpdatedAt = cmp.Or(v.UpdatedAt, time.Now().UTC())
+		row := v.Row(id)
+		row.StateGuard.PriorAt = &prior
+		return seedSupervisionRow(ctx, s, id, v, row)
+	}
+	row := v.Row(id)
+	return seedSupervisionRow(ctx, s, id, v, row)
+}
+
+func seedSupervisionRow(ctx context.Context, s *Service, id string, v todobook.Supervision, row db.TodoSupervisionRow) (todobook.Supervision, bool, error) {
+	if st := s.supervisionDB(); st != nil && s.todoDB() != nil {
+		if err := st.PutTodoSupervision(ctx, row); err != nil {
+			return todobook.Supervision{}, false, err
+		}
+		if !s.book().RefreshSupervision(ctx, id, st) {
+			return todobook.Supervision{}, false, db.ErrTodoNotFound
+		}
+	} else if !s.book().RefreshSupervision(ctx, id, fixtureLedgerRows{row}) {
+		return todobook.Supervision{}, false, db.ErrTodoNotFound
+	}
+	cur, ok := s.book().Resident(id)
+	if !ok || cur.Supervision == nil {
+		return v, true, nil
+	}
+	return *cur.Supervision, true, nil
+}
+
+// commitGate parks a review at a real store reply boundary. The first call announces entry; every call then waits
+// until unlock. Tests perform the concurrent owner activity while the review is inside the store call, so no sleep
+// or private book lock is involved.
+type commitGate struct {
+	entered    chan struct{}
+	release    chan struct{}
+	enterOnce  sync.Once
+	unlockOnce sync.Once
+}
+
+func newCommitGate(t testing.TB) *commitGate {
+	t.Helper()
+	g := &commitGate{entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(g.unlock)
+	return g
+}
+
+func (g *commitGate) enter() {
+	g.enterOnce.Do(func() { close(g.entered) })
+	<-g.release
+}
+
+func (g *commitGate) waitEntered(t *testing.T) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("review did not reach its store write boundary")
+	}
+}
+
+func (g *commitGate) unlock() {
+	g.unlockOnce.Do(func() { close(g.release) })
+}
+
+// writeTodoAgentMembership writes one membership in its boundary, without what follows a link.
+func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid, title, cwd, agent, startError, source, via string, mode todoAgentLinkMode, runs ...*db.TodoRun) error {
+	_, err := s.book().LinkAgent(ctx, s.agentLinkRequest(ctx, todoID, mid, sid, title, cwd, agent, startError, source, via, mode), runs...)
+	return err
+}
+
+// bookLockFree says whether take, a read under one of the book's locks, comes back: nobody holds that lock.
+func bookLockFree(take func()) bool {
+	done := make(chan struct{})
+	go func() { take(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+// bookWriterFree says whether nobody holds the to-do writer.
+func bookWriterFree(s *Service) bool {
+	return bookLockFree(func() { s.book().ResidentForAnswer("") })
+}
+
+// bookLedgerFree says whether nobody holds the ledger's writer.
+func bookLedgerFree(s *Service) bool {
+	return bookLockFree(func() {
+		_, _ = s.book().RecordAssignment(context.Background(), "", "", "", time.Now(), nil, false)
+	})
 }

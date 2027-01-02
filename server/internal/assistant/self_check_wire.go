@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/selfcheck/collect"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -150,26 +151,26 @@ func (t selfCheckTodos) Load(ctx context.Context) error {
 	return t.s.ensureTodosLoaded(ctx)
 }
 func (t selfCheckTodos) Stalled() []collect.StalledTodo {
-	rows := t.s.todos.stalledTasks()
+	rows, _ := t.s.book().StalledRows()
 	out := make([]collect.StalledTodo, len(rows))
 	for i, r := range rows {
-		out[i] = collect.NewStalledTodo(r.id, r.title, r.state, r.since)
+		out[i] = collect.NewStalledTodo(r.ID, r.Title, r.State, r.Since)
 	}
 	return out
 }
-func (t selfCheckTodos) ReviewsEndedIn(since, until time.Time) []AutoReview {
-	return t.s.todos.reviewsEndedIn(since, until)
+func (t selfCheckTodos) ReviewsEndedIn(since, until time.Time) []todobook.AutoReview {
+	return t.s.book().ReviewsEndedIn(since, until)
 }
 func (t selfCheckTodos) EfficiencySamples(since, until time.Time) []collect.EfficiencyEntry {
-	rows := t.s.todos.efficiencySamples(since, until)
+	rows := t.s.book().EfficiencyRows(since, until)
 	out := make([]collect.EfficiencyEntry, len(rows))
 	for i, r := range rows {
-		out[i] = collect.NewEfficiencyEntry(r.todoID, r.sample, r.readPRs)
+		out[i] = collect.NewEfficiencyEntry(r.TodoID, r.Sample, r.ReadPRs)
 	}
 	return out
 }
 func (t selfCheckTodos) UnattendedCounts(ctx context.Context) (total, unassigned int) {
-	rows := t.s.todos.unattendedHandedOut()
+	rows := t.s.book().UnattendedHandedOut()
 	cfg := selfCheckSettings(t.s, ctx)
 	ownerless, _ := unattendedOwnerless(rows, cfg)
 	return len(rows), len(ownerless)

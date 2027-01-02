@@ -32,7 +32,17 @@ SHARED = {
     "file_types_ext": 12,
     "file_types": 6,
 }
+REPLAY_SEED = 52970
+REPLAYS = {
+    "rewind_edit": 70,
+    "graph_layout": 19,
+    "minutes_wait": 27,
+    "prompt_cache": 6,
+    "agent_bots": 13,
+    "attention": 6,
+}
 FIXTURES = {
+    **REPLAYS,
     **SHARED,
     **NATIVE,
     "side_fold": 15,
@@ -179,7 +189,122 @@ def shared_fixtures():
             yield "file_types", data[:n], mime
 
 
+def replay_fixtures():
+    for op in ("eligibility", "rewind_points", "branch_view"):
+        for row in load(f"rewind-edit/{op}.json")["cases"]:
+            yield "rewind_edit", dict(operation=op, input=row["input"]), row["expected"]
+    for row in load("graph-layout/cases.json")["cases"]:
+        yield "graph_layout", row["graph"], row["expected"]
+    for row in load("minutes-wait/cases.json")["cases"]:
+        yield "minutes_wait", {k: row.get(k) for k in ("transcription", "minutes_state", "has_minutes")}, row["expected"]
+        if "hub" in row:
+            published = {k: v for k, v in row["transcription"].items() if k != "gaps"}
+            yield "minutes_wait", dict(hub=row["hub"]), published
+    for name in ("prompt_cache", "attention"):
+        for row in load(name.replace("_", "-") + "/cases.json")["cases"]:
+            yield name, row["input"], row["expected"]
+    for r in load("agent-bots/rows.json"):
+        yield "agent_bots", dict(operation="row", computer=r["computer"], roster=r["roster"]), r["row"]
+    for r in load("agent-bots/order.json"):
+        yield "agent_bots", dict(operation="order", rows=r["rows"], pins=r["pins"]), dict(order=r["order"], needsYou=r["needsYou"])
+    for r in load("agent-bots/chats.json"):
+        yield "agent_bots", dict(operation="chats", machineId="studio", node=r["node"], mayCreate=r["mayCreate"]), r["response"]
+
+
+def replay_generated(rng):
+    choose = rng.choice
+    stamps = ["0001-01-01T00:00:00Z", "2026-01-01T00:00:00.000000001Z", "1969-12-31T23:59:59.5Z",
+              "2026-01-01T01:00:00+01:00", "9999-12-31T23:59:59Z"]
+    phases = ["", "live", "final", "finishing", "failed", "new\nphase"]
+    seconds = [-1, 0, 59.99999999999999, 60, 89.999, 90, 119.99999999999999, 120, 1e100]
+    texts = ["", " \ufeff", "\u0085", "NO_REPLY", "Café 🦀", "`a|b`", "| a | b |---|---| c | d |",
+             "plain text", "**bold**\n *list*", "&lt;ok&gt;", "<script>hidden</script>", "a" * 198 + "🦀" * 3]
+    for i in range(4096):
+        n = choose([1, 2, 7, 8, 16, 17, 32])
+        ids = [f"s/{k}#🦀" for k in range(n)]
+        rng.shuffle(ids)
+        if i % 3 == 0:
+            cut = rng.randrange(n)
+            old = [dict(id=f"old-{k}") for k in range(n)]
+            payload = dict(branch_id="b", version_index=1, items=old, feed=[dict(id="f"), dict(id="old")],
+                           anchor_item_id=choose([None, "", ids[cut], f"{ids[cut]}#1", "gone"]))
+            view = dict(active_items=[dict(id=key, ts=choose(stamps)) for key in ids],
+                        active_feed=[dict(id="f", after_item_id=choose(ids)), dict(id="time", at=choose(stamps))],
+                        selected_branch=choose([None, dict(group_id="g", branch_id="b")]), tail_branches=[],
+                        branch_payloads={"b": payload})
+            yield "rewind_edit", dict(operation="branch_view", input=view)
+        else:
+            caps = dict(send=True, rewind=choose([True, False, None]), rewind_any_point=choose([True, False]))
+            session = dict(session_id=ids[0], assistant=i % 2 == 0, state=choose(["idle", "working", "offline", None]),
+                           capabilities=caps, can_fork=True)
+            item = dict(id="x", role=choose(["user", "assistant"]), kind=choose(["text", "image"]), text=choose(texts),
+                        before_compact=i % 7 == 0, source_kind=choose([None, "", "future"]))
+            yield "rewind_edit", dict(operation=choose(["eligibility", "rewind_points"]),
+                                      input=dict(viewer_role="full", session=session, item=item))
+
+        layered = i % 2 == 0
+        edges = [dict(to=ids[k], **{"from": parent}) for k in range(1, n)
+                 for parent in rng.sample(ids[:k], rng.randrange(1 + min(k, 3 if layered else 1)))]
+        rng.shuffle(edges)
+        nodes = [dict(id=key, group=choose([None, "", "g", "g", "h\n"])) for key in ids]
+        rng.shuffle(nodes)
+        yield "graph_layout", dict(nodes=nodes, edges=edges, layout="layered" if layered else "tree",
+                                   direction=choose(["down", "right"]), folded=rng.sample(ids, rng.randrange(n)),
+                                   options=dict(groupByTitle=bool(i & 2), maxLeafRows=choose([1, 2, 4])))
+        tr = dict(mode=choose(["hub", "device", "", "future"]), state=choose(phases),
+                  final_done=choose(seconds), end=choose(seconds))
+        yield "minutes_wait", dict(hub=dict(tr, pass_started=bool(i % 2)))
+        tr.update(mode="hub", state="finishing", final_done=choose(seconds + [True, "60", [], None]))
+        yield "minutes_wait", dict(minutes_state="pending", has_minutes=False, transcription=tr)
+        cache = dict(expires_at=choose(stamps + ["bad"]), ttl=choose(["one_hour", "five_minutes", "unreported", "future"]),
+                     rewrite_tokens=choose([0, i, 2**53 + 1, 2**64 - 1]))
+        price = dict(cache_read=choose([None, 0, 1.3]), cache_write=choose([None, -1, 2.5, 1e308]), cache_write_1h=5)
+        yield "prompt_cache", dict(prompt_cache=cache, now=choose(stamps), price=price)
+
+        if i % 3 == 0:
+            yield "agent_bots", dict(operation="row", computer=dict(id="m", reachable=True),
+                                     roster=dict(bot_id="b", name=choose(texts), needs_you=i, ask=choose(texts),
+                                                 last_said=choose(texts), home_session_id="home"))
+        elif i % 3 == 1:
+            rows = [dict(id=k, status=choose(["needs_you", "idle", "future"]), rankTimeMs=rng.randrange(4)) for k in ids]
+            yield "agent_bots", dict(operation="order", rows=rows, pins=ids[::4])
+        else:
+            chats = [dict(chat_id=k, title=choose(texts)) for k in ids]
+            yield "agent_bots", dict(operation="chats", machineId="m", mayCreate=True, node=dict(bot_id="b", chats=chats))
+        sessions = [dict(machine_id="m", session_id=k, state=choose(["idle", "needs_you", "needs_you"]),
+                         space_name="x", state_since=choose(stamps), updated_at=choose(stamps)) for k in ids]
+        cards = [dict(id=f"c{j}", machine_id="m", session_id=choose(ids), created_at=choose(stamps + [None]),
+                      kind=choose(["permission", "elicitation", "question", "new\nkind"]), delegating=bool(j % 2),
+                      answer_delivery=choose([None, "queued", ""])) for j in range(2 * n)]
+        yield "attention", dict(sessions=sessions, interactions=cards, cap=choose([0, 1, 20, None, n]),
+                                mutes=dict(sessions=["m/" + ids[0]], spaces=["m/x"], allowed=["m/" + k for k in ids[::3]]))
+
+
+def replay_edges():
+    for count in (299, 300, 301):
+        nodes = [dict(id=str(i)) for i in range(count)]
+        edges = [{"from": str(i - 1), "to": str(i)} for i in range(1, count)]
+        yield "graph_layout", dict(nodes=nodes, edges=edges)
+        yield "graph_layout", dict(nodes=nodes, edges=edges, folded=["0"], layout="layered")
+        yield "graph_layout", dict(nodes=nodes, edges=edges + [{"from": "8", "to": "5"}], folded=["0"], layout="layered")
+    edges = [{"from": str(i), "to": str(j)} for i in range(25) for j in range(25, 50)]
+    for limit in (599, 600, 601):
+        yield "graph_layout", dict(nodes=nodes[:50], edges=edges[:limit], layout="layered", folded=["1", "7", "missing"])
+    for count in (0, 1, 199, 200, 201, 4096):
+        chats = [dict(chat_id=str(i)) for i in range(count)]
+        for suffix in ([], [dict(chat_id="0")]):
+            yield "agent_bots", dict(operation="chats", machineId="m", mayCreate=False, node=dict(bot_id="b", chats=chats + suffix))
+    for name, value, _ in replay_fixtures():
+        raw = encode(value)
+        yield name, raw[:-1]
+        yield name, raw[:-1] + b',' + raw[1:]
+        yield name, dict(value, expected={})
+        yield name, json.dumps(value, ensure_ascii=True).encode()
+        yield name, encode(dict(reversed(value.items())))
+
+
 def fixtures():
+    yield from replay_fixtures()
     yield from shared_fixtures()
     yield from native_fixtures()
     for domain in ("side_fold", "fold_changes", "fold_sources", "card_actions", "permission_title", "token_count"):
@@ -721,6 +846,12 @@ def main():
         original[name] += 1
     if original != FIXTURES:
         raise AssertionError(original)
+    # Separate stream: changing the snapshot corpus must not perturb earlier seeds.
+    for name, value in replay_generated(random.Random(REPLAY_SEED)):
+        if not compare(name, value):
+            raise AssertionError(f"{name}: rejected generated snapshot #{samples[name]}")
+    for name, value in replay_edges():
+        compare(name, value)
     matched = Counter()
     for name, value in shared_generated(random.Random(SHARED_SEED)):
         result = compare(name, value)
@@ -758,7 +889,7 @@ def main():
             raise AssertionError(f"{name}: too few successful generated inputs")
         print(name, original[name], samples[name], empty[name], refusals[name], sep=",")
     print(
-        f"seed={SEED} native_seed={NATIVE_SEED} shared_seed={SHARED_SEED} "
+        f"seed={SEED} native_seed={NATIVE_SEED} shared_seed={SHARED_SEED} replay_seed={REPLAY_SEED} "
         f"fixtures={original.total()} comparisons={samples.total()} "
         f"empty={empty.total()} refused_urls={refusals.total()} mismatches=0"
     )

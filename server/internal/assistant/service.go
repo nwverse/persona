@@ -118,13 +118,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
-	"github.com/nwverse/persona/server/internal/assistant/task/wakemarks"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -246,7 +246,7 @@ type Service struct {
 	criterionObservations criterionObservationBook
 	toolVisibility        toolVisibilityBook
 	goalSync              goalSyncBook
-	goalSyncReportFailure func(Todo, SessionRef, string) // tests observe the one supervisor notice
+	goalSyncReportFailure func(todobook.Todo, SessionRef, string) // tests observe the one supervisor notice
 	blockerReconcile      todoBlockerReconciler
 	moduleRuntime         modruntime.Runtime
 	moduleChanges         *settings.ModuleChanges
@@ -579,7 +579,7 @@ type Service struct {
 	ownerQuestions     *cardburst.OwnerQuestionGate      // fleet_ix.go: one push per owner question
 	live               contextState                      // context.go
 	rulebooksComponent rulebooksRef                      // settings_tool.go: the managed rulebooks and tone cards (internal/assistant/rulebooks, tonecards)
-	todos              todoBook                          // todos.go
+	workBook           atomic.Pointer[todobook.Book]     // task/book: rows, history, indexes, write and approval locks
 	rolePipelines      rolepipeline.Book                 // role_pipeline.go: the collaboration role stages of a task
 	personalHandoffs   singleflight.Group                // concurrent retries of the same personal to-do hand-off
 	work               workBook                          // agents_work.go: the Agents business
@@ -629,9 +629,9 @@ type Service struct {
 	// a literal too.
 	readinessComponent atomic.Pointer[readiness.Component]
 	// pieceWriteHook, when set, runs as a write of part_of/after (editTodo, insertTodo) has passed its caller's check
-	// and is about to take todoBook.writing (tests: two writes held there both passed against the same graph).
+	// and is about to take the to-do book's writer (tests: two writes held there both passed against the same graph).
 	pieceWriteHook func(id string)
-	// editWriteHook, when set, runs as any edit (editTodo) is about to take todos.writing, after pieceWriteHook: tests
+	// editWriteHook, when set, runs as any edit (editTodo) is about to take the to-do book's writer, after pieceWriteHook: tests
 	// use it to change the to-do in between (a DELETE racing the edit).
 	editWriteHook func(id string)
 	// todoItemCopyHook, when set, runs in GET /api/v1/todos/{id} and GET /api/v1/todos/{id}/timeline right before copying
@@ -750,7 +750,7 @@ func newMachineHandoffPorts(s *Service) assembly.MachineHandoffPorts {
 			return nil
 		},
 		HandoffTodo: func(machine, session string) (id, title string, ok bool) {
-			t, ok := s.todos.activeTodo([2]string{machine, session})
+			t, ok := s.book().ActiveTodo([2]string{machine, session})
 			if !ok || !machineHandoffOwnsAgent(t, machine, session) {
 				return "", "", false
 			}
@@ -782,14 +782,13 @@ func New(o Options) *Service {
 	}
 	s.relays = relay.New(relayHosts(s), &s.sendFanout.Woken, o.RelayNow, nil)
 	s.tasks.trust = settings.NewTrustWriter(func() settings.TrustStore { return s.store() }, s.logf)
-	s.tasks.starts.OnInFlightChange(s.todos.workCache.Invalidate)
-	s.todos.markers = wakemarks.New(func() wakemarks.Store { return s.store() }, s.logf)
+	s.tasks.starts.OnInFlightChange(s.book().InvalidateWork)
 	s.wireTokenSync(func(run func()) { go run() })
 	s.dbridge = decisionbridge.New(
 		s.todosConfig,
-		s.todos.activeTodoForSession,
+		s.book().ActiveTodoForSession,
 		func(id string) string {
-			if t, ok := s.todoNow(id); ok {
+			if t, ok := s.book().Now(id); ok {
 				return t.Title
 			}
 			return ""
@@ -1160,8 +1159,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	}
 	kept, before := "", (func(string) (bool, error))(nil) // a visitor's start: kept as theirs under the id it is given, and the one it answers unless known before (larkxdm/visitor_starts.go)
 	if p := larkxComponent(s).StartRequest(params, agentnaming.StartsSession(method) || method == DeviceAssistantSend); agentnaming.StartsSession(method) || method == DeviceAssistantSend && p["session_id"] == nil || method == "assistant.aside" {
-		todo, _ := s.todoNow(cmp.Or(p["todo_creation_id"], p["creation_id"], ctx.Value(placementTaskKey{}), any("")).(string)) // the to-do it is for
-		from, _ := ctx.Value(startFromKey{}).(string)                                                                          // else what started it
+		todo, _ := s.book().Now(cmp.Or(p["todo_creation_id"], p["creation_id"], ctx.Value(placementTaskKey{}), any("")).(string)) // the to-do it is for
+		from, _ := ctx.Value(startFromKey{}).(string)                                                                             // else what started it
 		visitorRoot := cmp.Or(requestrole.Visitor(ctx), s.visitor(ctx, "", cmp.Or(todo.Origin, from)))
 		root, known, err := larkxComponent(s).KeepStart(ctx, visitorRoot, cmp.Or(todo.Origin, from), device, method, p, s.startRuns, func(ctx context.Context, machine string) (func(string) (bool, error), error) {
 			given, _ := p["new_session_id"].(string)
@@ -1278,18 +1277,17 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if p, ok := params.(map[string]any); ok && (method == DeviceAssistantSend || sessionSend) {
 		if text, ok := p["text"].(string); ok {
 			source, _ := p["message_source"].(*proto.MessageSource)
-			if id, _ := p["session_id"].(string); source != nil && method == DeviceAssistantSend {
-				// What the round it starts is spent on (availability/availability.go). Only a source the sender named: a relay
-				// without one is noted by deliverRelay, and one read off the text below is not what started it.
+			id, _ := p["session_id"].(string)
+			if source != nil && method == DeviceAssistantSend {
 				s.availability().AvailInput(device, id, source.Kind, time.Now())
 			}
 			if source == nil {
 				source = prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text})
 			}
 			roundKind = prompts.BackgroundRoundKind(text, source)
+			s.conversationAttention().TrackBackgroundSource(ctx, device, id, roundKind, source)
 			if source != nil {
-				p["message_source"] = source
-				p["text"] = prompts.MessageSourceText(text, source)
+				p["message_source"], p["text"] = source, prompts.MessageSourceText(text, source)
 			}
 			s.autonomyEngine().TrackTurnSource(s.canonical(device), p, source, meetingSource(p), time.Now())
 		}
@@ -2125,7 +2123,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	if f := s.sessionsSeen; f != nil {
 		f(d)
 	}
-	s.todos.observeResumedSessions(d)
+	s.book().ObserveResumedSessions(d.MachineID, d.Sessions)
 	s.noteNodeOnline(d.MachineID, time.Now())
 	s.toolLoopsChanged(d)
 	s.progressSessions(d, time.Now()) // what the working agents do, for no_progress (supervise_progress.go)

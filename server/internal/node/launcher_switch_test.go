@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -331,10 +332,10 @@ func TestLauncherSwitchWaitsWhileBusy(t *testing.T) {
 			n.state.SetUltracode(sidA, recordwire.Ultracode{Since: time.Now().Add(-72 * time.Hour).UTC()})
 		}},
 		{"background work not read yet", proto.StatusIdle, nil, true, func(t *testing.T, n *Node) {
-			old := bgSyncLimit
-			bgSyncLimit = 0
-			bgSlot <- struct{}{} // the read in the background waits its turn: still not done when the message comes
-			t.Cleanup(func() { <-bgSlot; bgSyncLimit = old })
+			old := metadata.SyncLimit
+			metadata.SyncLimit = 0
+			release := metadata.TakeSlot() // the read in the background waits its turn: still not done when the message comes
+			t.Cleanup(func() { release(); metadata.SyncLimit = old })
 			n.mu.Lock()
 			n.transcriptMetaCache.ClearMetaAndScans()
 			n.mu.Unlock()
@@ -689,7 +690,7 @@ func TestResumeWaitsForASwitch(t *testing.T) {
 	sent := make(chan struct{})
 	go func() { // a message on the next Node waits as well
 		defer close(sent)
-		if unlock, err := next.execution().InputTurn(context.Background(), sidA, &next.starts, next.books().Switches()); err == nil {
+		if unlock, err := next.execution().InputTurn(context.Background(), sidA, &next.sessionLaunch, next.books().Switches()); err == nil {
 			unlock()
 		}
 	}()

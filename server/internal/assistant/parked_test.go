@@ -107,7 +107,7 @@ func TestTaskReviewParkUnlistedHistory(t *testing.T) {
 	if cur.Supervision.Parking() == nil || !cur.Agents[0].Active() || len(s.stuckWatch(t.Context(), time.Now().Add(2*time.Hour), nil)) != 0 {
 		t.Fatal("park did not retain its Agent and silence the stuck watch")
 	}
-	if _, ok := allStoppedSignal(cur, []Todo{cur}, nil, time.Now().Add(time.Hour)); ok {
+	if _, ok := allStoppedSignal(cur, []todobook.Todo{cur}, nil, time.Now().Add(time.Hour)); ok {
 		t.Fatal("parked task escalated")
 	}
 }
@@ -255,9 +255,9 @@ func TestParkedTaskDoesNotReplayAnUntoldTurnSignal(t *testing.T) {
 			markLeaderTurnSignalled(t, s, g)
 			last := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC()}
 			if parked {
-				_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+				_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 					v.State = todobook.ReviewParked
-					v.Reviews = []TaskReview{{Verdict: todobook.ReviewParked, At: time.Now().UTC(), Until: time.Now().UTC().Add(time.Hour),
+					v.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewParked, At: time.Now().UTC(), Until: time.Now().UTC().Add(time.Hour),
 						WaitingOn: todobook.ParkSomeoneElse, Reason: "The design team decides"}}
 					return true
 				})
@@ -468,7 +468,7 @@ func TestParkedTaskLeavesParkedWhenItsAgentWorksAgain(t *testing.T) {
 	if got := pendingKinds(s, todo.ID); !slices.Equal(got, []string{supervisequeue.SigParkedDue}) {
 		t.Fatalf("signals at its time: %v", got)
 	}
-	if !s.todos.parkedSession("box", "s1") {
+	if !s.book().ParkedSession("box", "s1") {
 		t.Fatal("the manager's own follow-ups are not held while it is parked")
 	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
@@ -482,7 +482,7 @@ func TestParkedTaskLeavesParkedWhenItsAgentWorksAgain(t *testing.T) {
 	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigParkedDue) {
 		t.Fatalf("its parked_due still waits: %v", got)
 	}
-	if s.todos.parkedSession("box", "s1") {
+	if s.book().ParkedSession("box", "s1") {
 		t.Fatal("follow-ups still held")
 	}
 	f.judge = `{"verdict":"not_done","reason":"half way"}`
@@ -541,7 +541,7 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Parking().Until = time.Now().Add(-3 * time.Hour); return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Parking().Until = time.Now().Add(-3 * time.Hour); return true }); err != nil {
 		t.Fatal(err)
 	}
 	current := todoNow(s, todo.ID)
@@ -577,7 +577,7 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 	if p := todoNow(s, todo.ID).Supervision.Parking(); p == nil || p.DueDeliveredAt.IsZero() || p.DueResends != 0 {
 		t.Fatalf("delivery was not recorded: %+v", p)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Parking().DueAt = time.Now().Add(-2 * time.Hour); return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Parking().DueAt = time.Now().Add(-2 * time.Hour); return true }); err != nil {
 		t.Fatal(err)
 	}
 	resend, ok := parkedDueSignal(todoNow(s, todo.ID), time.Now())
@@ -592,7 +592,7 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 		t.Fatalf("resend number changed after admission: %+v, ok=%v", entry, ok)
 	}
 	msg.Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{resend})
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = ""; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = ""; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, stale, retry := s.recheckQueuedDigest(ctx, "conv1", msg); !stale || retry {
@@ -635,7 +635,7 @@ func TestOwnersDecisionEndsAParkingThatWaitsForThem(t *testing.T) {
 	if sup, _ := listedTodos(t, s)[todo.ID]["supervision"].(map[string]any); sup["state"] != "" || sup["parked"] != nil {
 		t.Fatalf("the apps still get it as parked: %v", sup)
 	}
-	if s.todos.parkedSession("box", "s1") {
+	if s.book().ParkedSession("box", "s1") {
 		t.Fatal("the manager's own follow-ups are still held")
 	}
 	waitFor(t, "the supervisor's message", func() bool { return len(f.notices()) > before })
@@ -869,7 +869,7 @@ func TestParkRestoreAfterSideTurn(t *testing.T) {
 	supervisedBubble(t, exerciseParkRestoreTimeline)
 }
 
-func exerciseParkRestoreTimeline(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+func exerciseParkRestoreTimeline(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 	time.Sleep(time.Until(time.Date(2000, 1, 1, 12, 16, 0, 0, time.UTC))) // sleep-ok: advances the test clock to 20:16 CST
 	args := waitingPark()
 	args["until"] = "2h24m"
@@ -902,17 +902,17 @@ func TestMatterReviewActiveDropsUnwokenParksPastUntil(t *testing.T) {
 	at, until := now.Add(-72*time.Hour), now.Add(-48*time.Hour)
 	for _, tc := range []struct {
 		name       string
-		r          TaskReview
+		r          todobook.TaskReview
 		wantActive bool
 	}{
-		{"handoff_park", TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkSomeoneElse, Reason: "waiting on receiver", At: at, Until: until, Handoff: &taskHandoff{ID: "h1"}}, false},
-		{"todo_handoff_park", TaskReview{Verdict: todobook.ReviewParked, WaitingOn: parkTodoHandoff, Reason: "waiting on receiver", At: at, Until: until, Handoff: &taskHandoff{ID: "h2"}}, false},
-		{"todo_wait_park", TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Reason: "release", At: at, Until: until, By: todoWaitReviewBy}, false},
-		{"due_resends_exhausted_undelivered", TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Reason: "release", At: at, Until: until, DueAt: until, DueResends: maxParkedDueResends}, false},
-		{"plain_due_not_yet_sent", TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Reason: "release", At: at, Until: until}, true},
+		{"handoff_park", todobook.TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkSomeoneElse, Reason: "waiting on receiver", At: at, Until: until, Handoff: &todobook.TaskHandoff{ID: "h1"}}, false},
+		{"todo_handoff_park", todobook.TaskReview{Verdict: todobook.ReviewParked, WaitingOn: parkTodoHandoff, Reason: "waiting on receiver", At: at, Until: until, Handoff: &todobook.TaskHandoff{ID: "h2"}}, false},
+		{"todo_wait_park", todobook.TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Reason: "release", At: at, Until: until, By: todoWaitReviewBy}, false},
+		{"due_resends_exhausted_undelivered", todobook.TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Reason: "release", At: at, Until: until, DueAt: until, DueResends: maxParkedDueResends}, false},
+		{"plain_due_not_yet_sent", todobook.TaskReview{Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent, Reason: "release", At: at, Until: until}, true},
 	} {
 		for _, later := range []time.Duration{0, 30 * 24 * time.Hour} {
-			todo := Todo{ID: "t1", Supervision: &Supervision{Supervisor: "lead", State: todobook.ReviewParked, Reviews: []TaskReview{tc.r}}}
+			todo := todobook.Todo{ID: "t1", Supervision: &todobook.Supervision{Supervisor: "lead", State: todobook.ReviewParked, Reviews: []todobook.TaskReview{tc.r}}}
 			if got := (&Service{}).matterReviewActive(todo, now.Add(later)); got != tc.wantActive {
 				t.Errorf("%s +%v: matterReviewActive=%v, want %v", tc.name, later, got, tc.wantActive)
 			}

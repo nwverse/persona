@@ -490,7 +490,7 @@ func TestPageWordsHaveNoJargon(t *testing.T) {
 			t.Errorf("priorityWords(%q) = %q, want %q", p, got, want)
 		}
 	}
-	for _, class := range []string{"config_error", "auth_expired", "rate_limited", "infra_error", "timeout", "lost", "rejected", "task_failed", "", "something_new"} {
+	for _, class := range []string{"config_error", "auth_expired", "rate_limited", "infra_error", "timeout", "lost", "rejected", "start_refused", "task_failed", "", "something_new"} {
 		for _, verdict := range []string{"", VerdictFail} {
 			for _, s := range []string{pageFailureWords(class, verdict), failureNextStep(class, verdict)} {
 				if s == "" || hasLatin(strings.NewReplacer("ATS", "", "Persona", "").Replace(s)) {
@@ -831,6 +831,7 @@ func TestFailureWords(t *testing.T) {
 		{"", "", "Agent 出错"},
 		{"lost", "", "会话丢失"},
 		{"rejected", "", "任务本身有问题（仓库或 ref 不对）"},
+		{"start_refused", "", "Persona 服务端拒绝启动"},
 		{"something_new", "", "出错（something_new）"},
 	} {
 		if got := failureWords(c.class, c.verdict); got != c.want {

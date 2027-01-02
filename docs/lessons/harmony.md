@@ -1,5 +1,12 @@
 # HarmonyOS client lessons
 
+## A retained counts view is not a decoded view (#52981)
+
+The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons
+and omits fields it cannot display. Check the byte limit before cache lookup and admit only an exact match for
+the decoded object. For badges, an absent manager or metric invalidates the scoped sum, even if other managers
+have values. Never substitute a partial total or use an epoch and revision alone as the cache key.
+
 ## A text prefix is not a text file (#52927)
 
 The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it

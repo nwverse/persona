@@ -12,6 +12,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
@@ -116,7 +118,7 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 	if agent == traexAgent {
 		// The main-repo TRAE app-server launch is retired; active TRAE runs on the runtime/remote-driver extension.
 		// Refuse instead of falling through to the Claude spawner, which would start the wrong agent on this id.
-		return nil, unsupportedAgentTypeError(traexAgent)
+		return nil, agentexec.UnsupportedAgentTypeError(traexAgent)
 	}
 	if _, ok := runnerRuntimes[agent].(codexRunner); ok {
 		return n.spawnAssistantAppServer(agent, id, cwd, launcher, resume, spare, "", options...)
@@ -575,7 +577,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	effects := assistantClaudeStart{n: n, isolated: isolated, router: router, main: execution.IsMain, inbox: execution.Origin == originInbox}
 	if proto.IsExternalLauncher(launcher) {
 		// Its own runtime (external:<adapter id>), handed over with its adapter's target.
-		if effects.external, err = n.hostExternal(startCtx, runner, id, launcher); err != nil {
+		if effects.external, err = startflow.HostExternal(startCtx, n.external, runner, id, launcher); err != nil {
 			return nil, externalAdapterError(startCtx, err)
 		}
 	}
@@ -613,12 +615,12 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 type assistantClaudeStart struct {
 	n                             *Node
 	isolated, router, main, inbox bool
-	external                      *externalHosting // nil for no external adapter
+	external                      *startflow.ExternalHosting // nil for no external adapter
 }
 
 func (s assistantClaudeStart) Launched(id string, r *nodeassistant.Runner) {
 	if s.external != nil {
-		s.external.launched(id, r)
+		s.external.Launched(id, r)
 	}
 }
 

@@ -29,7 +29,7 @@ func TestNativeCodexQuestionDirectoryChanges(t *testing.T) {
 			reply := transcript.CodexReplyMessage([]transcript.CodexReply{{QuestionItemID: transcript.QuestionItemID("call_closed", 0), Answer: "Green"}})
 			appendLine(t, rollout, cxUserLine(reply))
 			listed := func() bool {
-				return slices.ContainsFunc(n.sessionList(t.Context(), false), func(s proto.Session) bool { return s.SessionID == id })
+				return slices.ContainsFunc(n.listing().List(t.Context(), false), func(s proto.Session) bool { return s.SessionID == id })
 			}
 			if !listed() {
 				t.Fatal("expected the initial session in the list")

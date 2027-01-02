@@ -151,7 +151,7 @@ func TestLarkMigrationInventory(t *testing.T) {
 				return err
 			}
 			switch {
-			case composition && file != "all/lark.go" && file != "all/node/lark.go":
+			case composition && file != "all/lark.go" && file != "all/node/lark.go" && file != "all/lark_channel.go":
 				if importsLark(f) || strings.HasPrefix(d.Name(), "lark") {
 					t.Errorf("unexpected Lark composition root %s: keep one registration per port", src)
 				}

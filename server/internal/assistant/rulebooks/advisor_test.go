@@ -34,14 +34,8 @@ type auditHost struct {
 	reads                  []string
 }
 
-func (h *auditHost) OwnMachine(context.Context) string                { return "desk" }
-func (h *auditHost) MainConversation(context.Context) string          { return "main" }
-func (h *auditHost) OwnerReader(context.Context, string, string) bool { return !h.denied }
 func (h *auditHost) IsLeader(_ context.Context, id string) bool {
 	return slices.Contains(h.leaders, id)
-}
-func (h *auditHost) DirectionProject(context.Context, string) (string, bool) {
-	return "project", !h.ended
 }
 
 func (h *auditHost) NodeCall(_ context.Context, machine, method string, params, out any) error {
@@ -87,7 +81,13 @@ func auditFixture(t *testing.T) (*auditHost, *fakeEvaluator, time.Time) {
 	rule := exampleRule("length", "style", "size", 1, "Keep the reply within the requested length.")
 	st := leaderStore{MemStore: base.MemStore(), kept: &leaderKept{}, rules: map[string][]proto.AssistantEntry{book.Slug: {rule}}}
 	base.SetStore(st)
-	h := &auditHost{fakeHost: fakeHost{FakeBase: base, installed: true, rulebooks: []assistantwire.RulebookConfig{book}}, store: st}
+	h := &auditHost{fakeHost: fakeHost{
+		FakeBase:   base,
+		installed:  true,
+		rulebooks:  []assistantwire.RulebookConfig{book},
+		ownMachine: "desk",
+		main:       "main",
+	}, store: st}
 	now := time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC)
 	h.reply("one", now)
 	return h, &fakeEvaluator{result: lapse}, now
@@ -102,8 +102,16 @@ func (h *auditHost) reply(id string, at time.Time) {
 	}
 }
 
+func (h *auditHost) newComponent() *Component {
+	return New(h,
+		withTestInstalled(func() bool { return h.installed }),
+		withTestOwnerReader(func(context.Context, string, string) bool { return !h.denied }),
+		withTestDirectionProject(func(context.Context, string) (string, bool) { return "project", !h.ended }),
+	)
+}
+
 func (h *auditHost) start(f evaluator) *Component {
-	c := New(h).WithAdvisor(nil, func(context.Context) ([]string, bool) { return h.leaders, true },
+	c := h.newComponent().WithAdvisor(nil, func(context.Context) ([]string, bool) { return h.leaders, true },
 		func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return h.outward })
 	if c.advisor != nil {
 		c.advisor.model = f
@@ -384,7 +392,7 @@ func TestAdvisorLoopThroughCountedRoute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h.reply("latest", time.Now().Add(-time.Minute))
 		api := &auditAPI{request: make(chan ai.Request, 1)}
-		c := New(h).WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
+		c := h.newComponent().WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
 			func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return false })
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -412,7 +420,7 @@ func TestAdvisorLoopLogsFailureReason(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h.reply("latest", time.Now().Add(-time.Minute))
 		api := &auditAPI{request: make(chan ai.Request, 4), cut: true}
-		c := New(h).WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
+		c := h.newComponent().WithAdvisor(api, func(context.Context) ([]string, bool) { return nil, true },
 			func(context.Context, string) string { return "desk" }, func(context.Context, string, string) bool { return false })
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

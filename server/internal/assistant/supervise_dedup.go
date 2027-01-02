@@ -301,7 +301,7 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 				return superviseFingerprint{Hash: hash, At: at, Key: token}
 			},
 			func(e prompts.SuperviseEntry, g supervisequeue.Signal) supervisequeue.DirectionNotice {
-				t, ok := s.todoNow(g.Todo)
+				t, ok := s.book().Now(g.Todo)
 				return supervisequeue.DescribeDirectionNotice(supervisequeue.ResolveDirectionScope(dir[0].To(), cfg.Main, cfg.BackgroundSupervisor, t.DirectionID, ok, true), g.Todo, g.Kind, g.Report, supervisequeue.DirectionEntryContent(e, g.Detail), supervisequeue.DirectionSignalImmediate(g.Key, relay.SignalClass(g).AtOnce(), relay.DigestAtOnce(g), g.P0, g.Handoff, g.ParkWake, g.HasTodoDelivery(), g.TaskResultID != "", g.BgJob != nil, g.SupervisorFollowUp(), g.ReportedBlock(), g.DeliveryAssociationPR != "", g.StalledShell != "", ok && supervisequeue.IsDirectionHighPriority(t.Priority)), g.At, g.Key)
 			}, supervisequeue.AnnotateDirectionEntry)
 	}
@@ -348,7 +348,7 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 				g.Kind == supervisequeue.SigTodoReady || g.TodoV2Wake() || g.Kind == supervisequeue.SigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.InboxForwardFailed() || g.Kind == supervisequeue.SigIdle && g.Handoff
 			if !stable {
 				// Unmarked legacy deliveries retain their established acknowledgment path.
-				t, ok := s.todoNow(g.Todo)
+				t, ok := s.book().Now(g.Todo)
 				if !ok || !t.Supervision.Assigned() {
 					continue
 				}
@@ -461,15 +461,10 @@ func (s *Service) pruneAllStoppedDedup(ctx context.Context) {
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
 	err := s.updateDedupLocked(ctx, dedupChange{cached: true}, func(next map[string]superviseFingerprint) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		if !s.todos.loaded {
-			return
-		}
 		maps.DeleteFunc(next, func(key string, seen superviseFingerprint) bool {
 			todo := supervisequeue.BoundTask(seen.Todo, key, seen.Permanent, supervisequeue.SigParkedSummary)
-			task := s.todos.todos[todo]
-			return todo != "" && (task == nil || task.DoneAt != nil)
+			task, ok := s.book().Resident(todo)
+			return todo != "" && (!ok || task.DoneAt != nil)
 		})
 	})
 	s.tasks.judging.LogErr(err, s.logf, "supervise: cannot prune inactivity fingerprints: %v")
@@ -694,7 +689,7 @@ func (s *Service) reconcileStops(parent context.Context) bool {
 						return false, false
 					}
 					for _, g := range ready {
-						task, exists := s.todoNow(g.Todo)
+						task, exists := s.book().Now(g.Todo)
 						if !exists || task.ClosedForGood() {
 							return false, true
 						}

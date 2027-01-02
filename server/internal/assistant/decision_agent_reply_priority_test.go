@@ -5,13 +5,14 @@ package assistant
 import (
 	"context"
 	"errors"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"strings"
-	"testing"
-	"time"
 )
 
 func TestDecisionReplyInterjectsIntoWorkingSupervisor(t *testing.T) {

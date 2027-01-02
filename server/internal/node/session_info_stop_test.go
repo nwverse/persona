@@ -8,17 +8,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -48,7 +48,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 	var rt *runtimeowner.Conn
 	return codexapptest.StopVetoEnv{
 		ID: id, Home: n.home, ExtHome: extHome, RawThread: runtimeThread, ServerHome: serverHome,
-		Archived: archived, ProbeMaxAge: sessionProbeInventoryMaxAge,
+		Archived: archived, ProbeMaxAge: sessionexec.SessionProbeInventoryMaxAge,
 		State: n.state, Inventory: &n.inventory, Panes: &n.panes, PaneGrants: readonlyreport.NewPaneGrants(&n.reportGrants),
 		Pool: func() *codexdaemon.Registry { return n.codexPool }, Exec: n.execution(), Handle: n.handle, SessionInfo: n.sessionInfo,
 		RPCCode: runtimeextras.RPCCode, NotFound: notFoundReason,
@@ -63,7 +63,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 				n.writerSystem = writerFixture{n.handoff().OS, func(codexdaemon.Source) ([]codexhandoff.Writer, error) { return []codexhandoff.Writer{{}}, nil }}
 			}
 		},
-		StartsBegun: func() func() { return n.startsBegun.begin(id, n.startWait()) },
+		StartsBegun: func() func() { return n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait()) },
 		LiveAgent: func(on bool) {
 			if on {
 				seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
@@ -118,7 +118,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 		SetProcs: func(mode string) {
 			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) {
 				if mode == "arrive" {
-					n.startsBegun.begin(id, n.startWait())
+					n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait())
 				}
 				return nil, mode != "incomplete"
 			})

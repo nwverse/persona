@@ -29,9 +29,10 @@ func NewAgentLink(machine, session string, linkedAt time.Time, cwd string) Agent
 	return AgentLink{key: storedLink{machine, session, linkedAt}, cwd: cwd}
 }
 
-func (a AgentLink) MachineID() string { return a.key.MachineID }
-func (a AgentLink) SessionID() string { return a.key.SessionID }
-func (a AgentLink) Cwd() string       { return a.cwd }
+func (a AgentLink) MachineID() string   { return a.key.MachineID }
+func (a AgentLink) SessionID() string   { return a.key.SessionID }
+func (a AgentLink) LinkedAt() time.Time { return a.key.LinkedAt }
+func (a AgentLink) Cwd() string         { return a.cwd }
 
 func (a AgentLink) MarshalJSON() ([]byte, error)    { return json.Marshal(a.key) }
 func (a *AgentLink) UnmarshalJSON(raw []byte) error { return json.Unmarshal(raw, &a.key) }

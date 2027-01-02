@@ -35,10 +35,10 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if failure := launchers.ValidateCheck(ctx, name, model, n.runtimeOf(name) != nil); failure.Error != "" {
 		return failure
 	}
-	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
+	if desktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
 		return proto.LauncherCheck{Agent: "claude", Error: desktop.DesktopCheckMsg}
 	}
-	if isCodexAppLauncher(name) {
+	if codexAppLauncher(name) {
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}
 	}
 	plan, planErr := n.launcherResolver(name).Plan(ctx, proto.Launcher{Name: name}, launchers.Purpose(ctx))

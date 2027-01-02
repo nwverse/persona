@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,7 +88,7 @@ func TestLeaderContinuationUsesNewPlanRole(t *testing.T) {
 			if old.ReleasedAt == nil || old.Source == sourceLeader {
 				t.Fatalf("old worker: %+v", old)
 			}
-			var fresh TodoAgent
+			var fresh todobook.TodoAgent
 			for _, agent := range todoNow(e.s, todo.ID).Agents {
 				if agent.Active() {
 					fresh = agent
@@ -120,7 +121,7 @@ func TestLeaderContinuationUsesNewPlanRole(t *testing.T) {
 				t.Fatalf("continued leader cannot dispatch: %+v", res)
 			}
 			waitFor(t, "continued leader's worker", func() bool {
-				for _, worker := range e.s.todosOf(ctx, leaderRef(fresh.MachineID, fresh.SessionID)) {
+				for _, worker := range e.s.book().ConversationHistory(ctx, leaderRef(fresh.MachineID, fresh.SessionID)) {
 					if len(worker.Agents) > 0 {
 						return worker.Agents[0].Source == sourceWorker
 					}

@@ -167,8 +167,8 @@ func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 // its id: `claude --resume` would answer "No conversation found" (issue #861).
 func TestHerdrResumeWithoutTranscriptStartsUnderItsID(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.starts.add(startID, &startRec{done: make(chan struct{}), session: proto.Session{SessionID: startID, Starting: true}})
-	n.starts.finish(startID, errors.New("claude did not become ready"))
+	finish, _ := n.sessionLaunch.Track(proto.Session{SessionID: startID, Starting: true})
+	finish(errors.New("claude did not become ready"))
 	cwd := mkdir(t, filepath.Join(home, "fresh"))
 	f.reply("workspace.list", map[string]any{"workspaces": []any{}})
 	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w7"},
@@ -178,7 +178,7 @@ func TestHerdrResumeWithoutTranscriptStartsUnderItsID(t *testing.T) {
 	if _, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "claude", "resume_session_id": startID}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.starts.Wait(t.Context(), startID); err != nil {
+	if err := n.sessionLaunch.Wait(t.Context(), startID); err != nil {
 		t.Fatalf("a successful recovery must not reject subsequent messages with the old start error: %v", err)
 	}
 	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--session-id", startID, "--resume", "")
@@ -272,7 +272,7 @@ func TestHerdrAnExtensionsResumeOfAnUnlistedChat(t *testing.T) {
 	recordtest.Put(n.state, recordedOut, recordtest.Row{Launcher: "claude", Cwd: work}) // Persona started it; its transcript is gone
 	writeRollout(t, home, rolloutOut, work, quiet, quiet)
 	recordtest.Put(n.state, bigHeadOut, recordtest.Row{Launcher: "claude", Cwd: work})
-	if err := n.starts.add(startedOut, &startRec{done: make(chan struct{}), session: proto.Session{SessionID: startedOut, Cwd: work, Starting: true}}); err != nil {
+	if _, err := n.sessionLaunch.Track(proto.Session{SessionID: startedOut, Cwd: work, Starting: true}); err != nil {
 		t.Fatal(err)
 	}
 	writeTranscript(t, home, work, bigHeadOut, quiet, prompt(work, "file this "+big), prompt(work, "and that"))
@@ -288,11 +288,11 @@ func TestHerdrAnExtensionsResumeOfAnUnlistedChat(t *testing.T) {
 	}
 
 	for _, id := range []string{own, rolloutOut} {
-		if !n.resumeOutsideHealth(t.Context(), id) {
+		if !n.ResumeOutsideHealth(t.Context(), id) {
 			t.Errorf("%s, outside the space: not resumable", id)
 		}
 	}
-	if n.resumeOutsideHealth(t.Context(), bigHeadOut) {
+	if n.ResumeOutsideHealth(t.Context(), bigHeadOut) {
 		t.Errorf("%s, a transcript whose head names no directory: resumable", bigHeadOut)
 	}
 	for _, id := range []string{forged, run, chat, recorded, movedIn, rollout, blocked, headless, recordedOut, startedOut} {
@@ -333,7 +333,7 @@ func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *test
 	}
 	writeTranscript(t, home, charts, run, time.Now().Add(-9*24*time.Hour), prompt(charts, "chart the resting heart rate"), prompt(elsewhere, "and log it"))
 	recordtest.Put(n.state, run, recordtest.Row{Launcher: "claude", Cwd: charts, TaskInstructions: "Log the dose every night"})
-	if n.resumeOutsideHealth(t.Context(), run) {
+	if n.ResumeOutsideHealth(t.Context(), run) {
 		t.Fatal("the run with its transcript: resumable")
 	}
 	f.reply("workspace.list", map[string]any{"workspaces": []any{}})
@@ -748,8 +748,8 @@ func TestHerdrStartThroughTheFirstRunScreens(t *testing.T) {
 // running is refused before anything is created.
 func TestHerdrStartOfALiveSessionAndWithoutHerdr(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.starts.add(startID, &startRec{done: make(chan struct{}), session: proto.Session{SessionID: startID, Starting: true}})
-	n.starts.finish(startID, errors.New("claude did not become ready"))
+	finish, _ := n.sessionLaunch.Track(proto.Session{SessionID: startID, Starting: true})
+	finish(errors.New("claude did not become ready"))
 	seedAgents(t, n, f, claudeAgent(startID, proto.StatusIdle, "w1:p1", "w1:t1", "w1", home, ""))
 	res, err := request(t, n, "session.start", map[string]any{"cwd": home, "resume_session_id": startID})
 	if s := decodeSessions(t, []any{res["session"]}); err != nil || s[0].PaneID != "w1:p1" {
@@ -758,7 +758,7 @@ func TestHerdrStartOfALiveSessionAndWithoutHerdr(t *testing.T) {
 	if did := f.trace(effectMethods...); len(did) != 0 {
 		t.Fatalf("resuming a live session did %v", did)
 	}
-	if err := n.starts.Wait(t.Context(), startID); err != nil {
+	if err := n.sessionLaunch.Wait(t.Context(), startID); err != nil {
 		t.Fatalf("a running session kept a failed start: %v", err)
 	}
 
@@ -867,7 +867,7 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 	}
 	f.reset()
 
-	n.freshForks = map[string]bool{sidA: true}
+	n.sessionLaunch.BranchCreatedLocked(sidA)
 	f.reply("workspace.list", map[string]any{"workspaces": []any{}})
 	f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w7"},
 		"tab": map[string]any{"tab_id": "w7:t1"}, "root_pane": map[string]any{"pane_id": "w7:p1"}})
@@ -883,7 +883,7 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 	assertTrace(t, f.trace("agent.prompt", "pane.send_text", "pane.send_keys"), []string{
 		call("agent.prompt", map[string]any{"target": "w7:p1", "text": "go on"}), // the box emptied: no enter
 	})
-	if n.freshFork(sidA) {
+	if n.sessionLaunch.Branches(&n.mu, n.state).Pending(sidA) {
 		t.Error("the branch is still fresh after it ran: its next stop would let a message resume it")
 	}
 }
@@ -907,7 +907,7 @@ func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
 			if tc.recorded != "" {
 				recordtest.Put(n.state, sidA, recordtest.Row{Launcher: tc.recorded, Cwd: cwd})
 			}
-			n.freshForks = map[string]bool{sidA: true} // only a branch is started by a message (#4754)
+			n.sessionLaunch.BranchCreatedLocked(sidA) // only a branch is started by a message (#4754)
 			f.reply("workspace.list", map[string]any{"workspaces": []any{}})
 			f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w7"},
 				"tab": map[string]any{"tab_id": "w7:t1"}, "root_pane": map[string]any{"pane_id": "w7:p1"}})

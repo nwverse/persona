@@ -421,11 +421,7 @@ func TestTodoOutcomeAfterReopening(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	setDone := func(at *time.Time) {
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].DoneAt = at
-		s.todos.mu.Unlock()
-	}
+	setDone := func(at *time.Time) { bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = at }) }
 	read := func() (string, []any) {
 		t.Helper()
 		output, err := s.toolTodoGet(ctx, "", "", json.RawMessage(`{"id":"td_phases"}`))

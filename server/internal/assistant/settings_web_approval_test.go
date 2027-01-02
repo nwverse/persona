@@ -3,14 +3,15 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	approvalops "github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestWebSettingApprovalHTTP(t *testing.T) {

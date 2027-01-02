@@ -7922,6 +7922,29 @@ class WatcherTests(unittest.TestCase):
         self.assertEqual(failed["failure"], "PR has no linked issue; not merged")
         self.assertGreater(failed["retry_after"], now)
 
+    def test_persona_merge_failed_retry_blocks_when_issue_link_is_removed(self):
+        repo = "nwverse/persona"
+        self.watcher.repositories[repo] = dict(
+            self.watcher.repositories["example/one"], name=repo, merge=True)
+        record = self._valid_guide_record(repo=repo, number=7, head=SHA_A, base=SHA_BASE)
+        record.update({"outcome": "merge_failed", "blocking": False,
+                       "merge_verify_blocked": False, "merge_attempts": 1,
+                       "merge_infra_attempts": 0, "retry_after": 0,
+                       "failure": "old transient failure",
+                       "merge_failure": "old transient failure"})
+        self.watcher.state.data["prs"] = {repo + "#7": json.loads(json.dumps(record))}
+        self.assertEqual(pr_watch.linked_issue(pr()["body"], repo), [6])
+        unlinked = pr(body="Summary only; issue link removed.\n\n```\nFixes #6\n```")
+        now = time.time()
+        with patch.object(pr_watch, "pr_snapshot", return_value=unlinked), \
+                patch.object(self.watcher, "merge", return_value=True) as merge:
+            self.watcher.process(repo, 7)
+        merge.assert_not_called()
+        failed = self.watcher.state.get(repo, 7)
+        self.assertEqual(failed["outcome"], "merge_failed")
+        self.assertEqual(failed["failure"], "PR has no linked issue; not merged")
+        self.assertGreater(failed["retry_after"], now)
+
     def test_old_head_grouped_publication_honors_only_actual_publication_backoff(self):
         finding = {"path": "x.py", "line": 2, "severity": "P2",
                    "summary": "note", "suggestion": "consider"}

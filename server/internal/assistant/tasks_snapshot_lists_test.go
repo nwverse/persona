@@ -10,6 +10,7 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -19,8 +20,8 @@ func tasksOn300(logf func(string, ...any), n int) *Service {
 	s := fleetOf300(logf)
 	now := time.Now()
 	for i := range n {
-		putTodo(s, Todo{ID: fmt.Sprintf("t%02d", i), Title: "a task", Origin: "c1", CreatedAt: now, UpdatedAt: now,
-			Agents: []TodoAgent{{MachineID: "mac", SessionID: fmt.Sprintf("s%03d", i), LinkedAt: now}}})
+		putTodo(s, todobook.Todo{ID: fmt.Sprintf("t%02d", i), Title: "a task", Origin: "c1", CreatedAt: now, UpdatedAt: now,
+			Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: fmt.Sprintf("s%03d", i), LinkedAt: now}}})
 	}
 	return s
 }
@@ -83,7 +84,7 @@ func (d *lookupDevs) Session(id, session string) (proto.Session, bool) {
 func TestSnapshotTasksLooksUpEachOriginOnce(t *testing.T) {
 	s := tasksOn300(func(string, ...any) {}, 30)
 	now := time.Now()
-	putTodo(s, Todo{ID: "other", Title: "a task", Origin: "c2", CreatedAt: now, UpdatedAt: now})
+	putTodo(s, todobook.Todo{ID: "other", Title: "a task", Origin: "c2", CreatedAt: now, UpdatedAt: now})
 	d := s.devs.(*fleetDevs)
 	m, _ := s.fleetMachineByID("mac", false)
 	d.setSessions("mac", append(d.machines["mac"].sessions,
@@ -132,8 +133,8 @@ func TestSuperviseWatchListsEachMachineOnce(t *testing.T) {
 	s := tasksOn300(func(string, ...any) {}, 0)
 	now := time.Now()
 	for i := range 10 {
-		putTodo(s, Todo{ID: fmt.Sprintf("v%02d", i), Title: "a task", Origin: "c1", CreatedAt: now, UpdatedAt: now,
-			Supervision: &Supervision{}, Agents: []TodoAgent{{MachineID: "mac", SessionID: fmt.Sprintf("s%03d", i), LinkedAt: now}}})
+		putTodo(s, todobook.Todo{ID: fmt.Sprintf("v%02d", i), Title: "a task", Origin: "c1", CreatedAt: now, UpdatedAt: now,
+			Supervision: &todobook.Supervision{}, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: fmt.Sprintf("s%03d", i), LinkedAt: now}}})
 	}
 	d := s.devs.(*fleetDevs)
 	s.superviseWatch(context.Background(), now)

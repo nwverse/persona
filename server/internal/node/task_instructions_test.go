@@ -224,7 +224,7 @@ func TestTaskInstructionsClaudeStartKeepsFirstMessage(t *testing.T) {
 	const rules = "Keep this assignment's scope.\nUse one closeout."
 	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "workspace_id": "w1", "async": true, "client_msg_id": "rules-echo", "cwd": cwd, "launcher": "forward", "prompt": "fix the build", "task_instructions": rules})
 	if err == nil {
-		err = n.starts.Wait(t.Context(), startID)
+		err = n.sessionLaunch.Wait(t.Context(), startID)
 	}
 	if err != nil {
 		t.Fatal(err)

@@ -53,7 +53,7 @@ func TestNotesKeyFile(t *testing.T) {
 // Without an injected key, an admin command loads the 0600 file on first use: verify stops failing with
 // notes_hmac_key_missing once the file is valid, with no restart.
 func TestNotesKeyLoadedOnAdminUse(t *testing.T) {
-	_, mux, d := adminEnv(t)
+	_, mux, d, _ := adminEnv(t)
 	d.SetProjectTodoNotesKey(nil)
 	p := filepath.Join(t.TempDir(), "notes.key")
 	t.Setenv(NotesKeyEnv, p)

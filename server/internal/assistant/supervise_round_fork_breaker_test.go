@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistant/task/background/backgroundtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,10 +36,10 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	s.setStore(func() Store { return st })
 	ctx := t.Context()
 	setRoundSupervisor(t, s, "other")
-	todo := Todo{
+	todo := todobook.Todo{
 		ID: "todo-fork-1", Title: "Investigate flaky check", Origin: "conv1",
-		Agents:      []TodoAgent{{MachineID: "twin", SessionID: "agent1"}},
-		Supervision: &Supervision{Supervisor: "conv1", State: "running", DoneWhen: []string{"Root cause documented"}},
+		Agents:      []todobook.TodoAgent{{MachineID: "twin", SessionID: "agent1"}},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: "running", DoneWhen: []string{"Root cause documented"}},
 	}
 	requireSupervisionOK(t, s.ensureTodosLoaded(ctx))
 	putTodo(s, todo)
@@ -170,7 +171,7 @@ func TestBackgroundForkedRoundsExcludedFromAgentsList(t *testing.T) {
 }
 
 // Advance the stop timestamp each step to give checkedAllStopped a fresh valid signal key.
-func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, Todo, string, func(step int) supervisequeue.Signal) {
+func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, todobook.Todo, string, func(step int) supervisequeue.Signal) {
 	t.Helper()
 	s, f, todo, _ := newRoundService(t)
 	presenceTimes(t, 0, 0)

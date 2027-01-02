@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -360,16 +361,14 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		h.Service.todos.todos["todo_health"] = &Todo{
+		putTodoAt(h.Service, "todo_health", todobook.Todo{
 			ID: "todo_health", Title: "Health follow-up",
-			Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth}},
-		}
-		h.Service.todos.loaded = true
-		h.Service.todos.mu.Unlock()
+			Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth}},
+		})
+		bookForSeed(h.Service)
 
 		it := &record.InboxItem{
 			ID: "lark:f_health:1", Source: "lark", Kind: KindGroup, Lark: &InboxLark{FeedID: "f_health", IsGroup: true},
@@ -566,16 +565,14 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h2.Service.todos.mu.Lock()
-		if h2.Service.todos.todos == nil {
-			h2.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h2.Service) == nil {
+			replaceTodoRowsForTest(h2.Service, map[string]*todobook.Todo{})
 		}
-		h2.Service.todos.todos["todo_ag_health"] = &Todo{
+		putTodoAt(h2.Service, "todo_ag_health", todobook.Todo{
 			ID: "todo_ag_health", Title: "Agent health check",
-			Agents: []TodoAgent{{MachineID: "server", SessionID: "s_ag1", Cwd: "/home/u/.persona/health/work"}},
-		}
-		h2.Service.todos.loaded = true
-		h2.Service.todos.mu.Unlock()
+			Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "s_ag1", Cwd: "/home/u/.persona/health/work"}},
+		})
+		bookForSeed(h2.Service)
 		itAg := &record.InboxItem{
 			ID: "lark:f_ag_health:1", Source: "lark", Kind: KindGroup,
 			Lark: &InboxLark{FeedID: "f_ag_health", IsGroup: true}, Agent: &record.InboxAgent{TodoID: "todo_ag_health"},
@@ -595,16 +592,14 @@ func TestOwnerStyleSamplesMailLedgerRedactedSpaceAndByteBudget(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h3.Service.todos.mu.Lock()
-		if h3.Service.todos.todos == nil {
-			h3.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h3.Service) == nil {
+			replaceTodoRowsForTest(h3.Service, map[string]*todobook.Todo{})
 		}
-		h3.Service.todos.todos["todo_member_health"] = &Todo{
+		putTodoAt(h3.Service, "todo_member_health", todobook.Todo{
 			ID: "todo_member_health", Title: "Member health follow-up",
-			Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth}},
-		}
-		h3.Service.todos.loaded = true
-		h3.Service.todos.mu.Unlock()
+			Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth}},
+		})
+		bookForSeed(h3.Service)
 		member := &record.InboxItem{
 			ID: "lark:f_other_member:1", Source: "lark", Kind: KindGroup,
 			Lark: &InboxLark{FeedID: "f_other_member", IsGroup: true}, MergedInto: "lark:f_surv:1",
@@ -960,15 +955,13 @@ func TestOwnerStyleColdStartPrivacyAndCrossEntityIsolation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		h.Service.todos.todos["todo_cs_health"] = &Todo{
-			ID: "todo_cs_health", Title: "Clinic", Spaces: []TodoSpace{{MachineID: "server", Space: SpaceHealth}},
-		}
-		h.Service.todos.loaded = true
-		h.Service.todos.mu.Unlock()
+		putTodoAt(h.Service, "todo_cs_health", todobook.Todo{
+			ID: "todo_cs_health", Title: "Clinic", Spaces: []todobook.TodoSpace{{MachineID: "server", Space: SpaceHealth}},
+		})
+		bookForSeed(h.Service)
 		itHealth := &record.InboxItem{
 			ID: "lark:f_todo_health:1", Source: "lark", Kind: KindGroup, UpdatedAt: now,
 			Lark: &InboxLark{FeedID: "f_todo_health", IsGroup: true}, Agent: &record.InboxAgent{TodoID: "todo_cs_health"},

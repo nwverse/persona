@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchtest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -28,21 +29,19 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func spawnFixture(t *testing.T, launcher, mode string) (*Service, *fakeHub, Todo) {
+func spawnFixture(t *testing.T, launcher, mode string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return spawnFixtureOn(t, launcher, mode, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
 }
 
-func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service, *fakeHub, Todo) {
+func spawnFixtureOn(t *testing.T, launcher, mode string, store Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
 	// Install metadata before any asynchronous dispatch starts using the hub.
 	s.hub = &hubOver{Hub: f, deviceCall: (&taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}).deviceCall}
 	todo := startTaskLeader(t, s, f)
 	// An ordinary worker, not a task leader, may split sessions within its existing assignment.
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = "manual"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].Source = "manual" })
 	f.launcherList = []proto.Launcher{{Name: launcher, Agent: launcher}}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: launcher, Launcher: launcher,
 		Cwd: "/code/app", PermissionMode: mode, Status: proto.StatusWorking})
@@ -89,7 +88,7 @@ func TestTaskSpawnStaysOnCallersSupervisedTodo(t *testing.T) {
 	}
 }
 
-func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
+func spawnKBFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
@@ -104,9 +103,7 @@ func spawnKBFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	s.hub = &hubOver{Hub: f, deviceCall: (&taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"box": {Executable: "/test/persona-node"}}}).deviceCall}
 	todo := startTaskLeader(t, s, f)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = "manual"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].Source = "manual" })
 	f.launcherList = []proto.Launcher{{Name: "codex", Agent: "codex"}}
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Agent: "codex", Launcher: "codex",
 		Cwd: "/code/app", PermissionMode: "plan", Status: proto.StatusWorking})
@@ -147,9 +144,7 @@ func TestTaskSpawnExplicitProjectAndDirectionBeatForeignCwd(t *testing.T) {
 				t.Fatal(err)
 			}
 			if ownership == "todo" {
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].Project = "explicit"
-				s.todos.mu.Unlock()
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Project = "explicit" })
 			} else {
 				setSettings(t, s, func(v *Settings) { v.Main = "main"; v.Leaders = []string{"conv1"} })
 				editDirections(t, s, func(m map[string]*directionowner.Direction) {
@@ -205,21 +200,18 @@ func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			s, f, todo := spawnFixture(t, "codex", "plan")
 			mid, sid := "box", "s1"
-			s.todos.mu.Lock()
 			switch state {
 			case "unlinked":
 				sid = "unrelated"
 			case "other-machine":
 				mid = "other"
 			case "released":
-				delete(s.todos.activeBySession, [2]string{mid, sid})
+				bookDeleteActiveSession(s, mid, sid)
 			case "done":
-				now := time.Now()
-				s.todos.todos[todo.ID].DoneAt = &now
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { now := time.Now(); t.DoneAt = &now })
 			case "unsupervised":
-				s.todos.todos[todo.ID].Supervision = nil
+				bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision = nil })
 			}
-			s.todos.mu.Unlock()
 			n := len(f.starts)
 			if res := s.mcpCall(context.Background(), mid, sid, "task_spawn", json.RawMessage(spawnArgs), false); !res.IsError ||
 				len(f.starts) != n || toolListed(s.sessionMCPTools(context.Background(), mid, sid, false, false), "task_spawn") {
@@ -233,9 +225,7 @@ func TestTaskSpawnRefusesUnscopedArgumentsAndCallers(t *testing.T) {
 // before any start or link, so a second layer cannot be formed even with repeated attempts.
 func TestTaskSpawnRefusesASpawnedCaller(t *testing.T) {
 	s, f, todo := spawnFixture(t, "codex", "plan")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].Source = sourceSpawned
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].Source = sourceSpawned })
 	ctx := context.Background()
 	if tools := s.sessionMCPTools(ctx, "box", "s1", false, false); toolListed(tools, "task_spawn") {
 		t.Fatalf("task_spawn listed for a spawned caller: %+v", tools)
@@ -301,9 +291,7 @@ func TestTaskSpawnComparesTodoNotesWithoutPlan(t *testing.T) {
 	if err := s.patchPlanTask(ctx, todo.PlanID, 0, func(task *PlanTask) { task.TodoID = "" }); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Notes = "legacy notes: investigate the flaky queue"
-	s.todos.mu.Unlock()
+	bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.Notes = "legacy notes: investigate the flaky queue" })
 	n := len(f.starts)
 	args := json.RawMessage(`{"title":"x","prompt":"  legacy notes: investigate the flaky queue  "}`)
 	if res := s.mcpCall(ctx, "box", "s1", "task_spawn", args, false); !res.IsError || len(f.starts) != n {
@@ -591,10 +579,7 @@ func TestTaskSpawnFailureDoesNotLeaveAnUntrackedChild(t *testing.T) {
 				f.failStart = errors.New("start refused")
 			} else {
 				f.onStart = func(_ *fakeHub, _ map[string]any) {
-					s.todos.mu.Lock()
-					now := time.Now()
-					s.todos.todos[todo.ID].DoneAt = &now
-					s.todos.mu.Unlock()
+					bookEditRow(s, todo.ID, func(t *todobook.Todo) { now := time.Now(); t.DoneAt = &now })
 				}
 			}
 			res := s.mcpCall(context.Background(), "box", "s1", "task_spawn", json.RawMessage(spawnArgs), false)

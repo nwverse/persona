@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
@@ -312,7 +313,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	machine := before.MachineID
 	if in.MachineID != "" {
-		if _, ok := s.device(devicelist.Live(ctx), in.MachineID); !ok {
+		if _, ok := s.registeredDefaultMachine(ctx, in.MachineID); !ok {
 			apierr.Write(w, http.StatusBadRequest, errors.New("unknown machine"))
 			return
 		}
@@ -581,12 +582,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if in.Main != "" && in.Main != "-" && in.Main != before.Main {
 		mainMachine = s.confirmedMainMachine(ctx, Settings{Main: in.Main, MachineID: machine})
 	} else if (in.MachineID != "" || in.Main != "") && in.Main != "-" {
-		mainMachine = s.confirmedMainMachine(ctx, before)
-		if mainMachine == "" && before.Main != "" && in.MachineID != "" {
-			// Keep the legacy route while its inventory is missing. This is a
-			// routing hint only; the node must still attest actual execution.
-			mainMachine = before.MachineID
-		}
+		mainMachine = settings.PreservedMainMachine(s.confirmedMainMachine(ctx, before), before.Main, before.MachineID, in.MachineID != "")
 	}
 	var labsSeenChanged, leadersReordered, notify bool
 	var beforeTodoSettings Settings
@@ -643,17 +639,19 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		*v = s.profileDefaults(ctx, *v)
-		v.MachineID, v.Launcher = machine, cmp.Or(in.Launcher, launcher)
 		if in.Main == "-" {
+			*v = s.profileDefaults(ctx, *v)
+			v.MachineID, v.Launcher = machine, cmp.Or(in.Launcher, launcher)
 			v.setMain(v.mainSelection().Cleared())
 		} else if in.Main != "" && in.Main != before.Main {
+			*v = s.profileDefaults(ctx, *v)
+			v.MachineID, v.Launcher = machine, cmp.Or(in.Launcher, launcher)
 			if err := checkNotRouterRole(ctx, s, in.Main, "the main conversation"); err != nil {
 				return err
 			}
 			v.setMain(v.mainSelection().Chosen(in.Main, mainMachine))
 		} else {
-			v.setMain(v.mainSelection().Bound(before.Main, mainMachine))
+			s.assignDefaultMachine(ctx, v, machine, cmp.Or(in.Launcher, launcher), before.Main, mainMachine)
 		}
 		v.Zone.Apply(in.Zone)
 		v.Notes = cmp.Or(in.Notes, v.Notes)
@@ -954,7 +952,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		settings.PublishLabsSeen(ctx, settingsHost{s, s}, saved.Features.LabsSeen())
 	}
 	if workspacePolicyTouched {
-		s.todos.reclaimWake.Notify()
+		s.book().NotifyReclaimWake()
 	}
 	todoProjectionChanged := todoRevisionPrefsOf(saved) != todoRevisionPrefsOf(beforeTodoSettings)
 	if todoProjectionChanged {
@@ -1036,6 +1034,17 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		out.OrchestrationPolicyNotice = notice // model_led was written and saved as guided: the client tells the owner once
 	}
 	apierr.WriteJSON(w, out)
+}
+
+func (s *Service) registeredDefaultMachine(ctx context.Context, machineID string) (Device, bool) {
+	return s.device(devicelist.Live(ctx), machineID)
+}
+func (s *Service) assignDefaultMachine(ctx context.Context, v *Settings, machineID, launcher, beforeMain, mainMachine string) {
+	*v = s.profileDefaults(ctx, *v)
+	v.MachineID, v.Launcher = machineID, cmp.Or(launcher, v.Launcher)
+	_ = v.changeMain(func(mainchat.Profile) (mainchat.Selection, error) {
+		return v.mainSelection().Bound(beforeMain, mainMachine), nil
+	})
 }
 
 // checkLauncher: the assistant runs Claude Code (claude -p), Codex (codex app-server) or an agent runtime that says it

@@ -65,7 +65,7 @@ func (h externalDispatch) Triage(ctx context.Context, input externalTriageInput)
 	return h.askExternalInboxTriage(ctx, input)
 }
 func (h externalDispatch) TodoExists(id w.ExternalTargetID) bool {
-	_, ok := h.todoNow(string(id))
+	_, ok := h.book().Now(string(id))
 	return ok
 }
 func (h externalDispatch) RecordFYI(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery) error {
@@ -84,7 +84,7 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 	}) {
 		records, loaded = s.directions().All(ctx)
 	}
-	return source.ExternalTargetBriefs(config, s.todoNow, records, loaded)
+	return source.ExternalTargetBriefs(config, s.book().Now, records, loaded)
 }
 
 func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cfg *w.InboxVisibilityConfig) (string, error) {

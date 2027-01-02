@@ -1,7 +1,9 @@
 package book
 
 import (
+	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +45,43 @@ func TestOwnerInstructionKeepsLatestPerSession(t *testing.T) {
 	}
 	other := v.OwnerSessionWork("box", "s2")
 	failIf(t, other == nil || other.Instruction == nil || other.Instruction.Excerpt != "other session", "other session = %+v", other)
+}
+
+func TestUpdateOwnerWorkWaitsForTheLedgerWithoutTheTodoWriter(t *testing.T) {
+	b := New(Config{})
+	b.rows = map[string]*Todo{
+		"todo": {ID: "todo", Supervision: &Supervision{Supervisor: "lead"}},
+	}
+	b.reviewWriting.Lock()
+	unlock := sync.OnceFunc(b.reviewWriting.Unlock)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() {
+		// An unacceptable source changes nothing, just like the original false mutation callback.
+		_, err := b.RecordOwnerInstruction(context.Background(), "todo", "box", "s1", "", "", "", time.Now(), nil, false)
+		done <- err
+	}()
+	waitBookFor(t, "owner work at the ledger lock", func() bool {
+		for _, stack := range bookGoroutineStacks() {
+			if strings.Contains(stack, "[sync.Mutex.Lock]") && strings.Contains(stack, "(*Book).RecordOwnerInstruction") {
+				return true
+			}
+		}
+		return false
+	})
+	if !b.writing.TryLock() {
+		t.Fatal("updateOwnerWork holds todos.writing while waiting for supervise.writeMu")
+	}
+	b.writing.Unlock()
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("updateOwnerWork did not finish after releasing the ledger lock")
+	}
 }
 
 func TestOwnerInstructionRedeliveryDoesNotRearmAfterAssignment(t *testing.T) {

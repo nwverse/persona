@@ -20,6 +20,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -186,7 +188,7 @@ func TestWantedModesKeepAuto(t *testing.T) {
 	n := &Node{}
 	n.localTranscripts.Paths().Replace(map[string]string{"s": path}, nil)
 	n.noteModes("s", "", "auto")
-	n.transcriptMetaCache.Metas().Put(path, quickMeta{size: st.Size(), mtime: st.ModTime(), effort: "medium", effortAt: time.Now().Add(time.Minute)})
+	n.transcriptMetaCache.Metas().Put(path, metadata.FromTail(transcripttail.QuickMeta{Size: st.Size(), Mtime: st.ModTime(), Effort: "medium", EffortAt: time.Now().Add(time.Minute)}))
 	if _, effort := (conversationEditor{n}).WantedModes("s", nil); effort != "auto" {
 		t.Fatalf("auto became %q after the reply", effort)
 	}
@@ -250,7 +252,7 @@ func TestAssistantAppModeWinsOverTranscript(t *testing.T) {
 		t.Fatalf("not persisted with the session state in one write: %+v", got)
 	}
 	resetSettingsBook(n) // the node restarted: only the hub's state is left
-	m := quickMeta{mode: "default", modeAt: time.Now().Add(time.Hour), effort: "low", effortAt: time.Now().Add(time.Hour)}
+	m := metadata.FromTail(transcripttail.QuickMeta{Mode: "default", ModeAt: time.Now().Add(time.Hour), Effort: "low", EffortAt: time.Now().Add(time.Hour)})
 	if mode, effort := n.currentModes(id, m); mode != "acceptEdits" || effort != "high" {
 		t.Fatalf("transcript won over the app: %s %s", mode, effort)
 	}

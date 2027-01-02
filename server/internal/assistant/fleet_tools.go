@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -821,9 +822,9 @@ func (s *Service) externalSourceMainOn(ctx context.Context, machine string, sess
 	return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
 }
 
-// externalSourceTodoTitle is the title of the to-do as it is now (Service.todoNow).
+// externalSourceTodoTitle is the title of the to-do as it is now (the book's Now read).
 func (s *Service) externalSourceTodoTitle(id string) (string, bool) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	return t.Title, ok
 }
 

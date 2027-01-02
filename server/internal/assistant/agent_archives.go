@@ -154,17 +154,17 @@ func (h agentArchiveHost) ClosesEnded(ctx context.Context) bool {
 }
 
 func (h agentArchiveHost) TodoInputs() ([]archiveread.TodoLinkInput, map[[2]string]bool) {
-	return h.s.todos.archiveInputs()
+	return h.s.book().ArchiveInputs()
 }
 func (h agentArchiveHost) TodosLoaded() bool { return h.s.todosLoaded() }
 func (h agentArchiveHost) EnsureTodosLoaded(ctx context.Context) error {
 	return h.s.ensureTodosLoaded(ctx)
 }
 func (h agentArchiveHost) ResponsibleSessions() []todobook.SessionRef {
-	return h.s.todos.responsibleSessions()
+	return h.s.book().ResponsibleSessions()
 }
 func (h agentArchiveHost) TodoActive(key [2]string) bool {
-	_, ok := h.s.todos.activeTodo(key)
+	_, ok := h.s.book().ActiveTodo(key)
 	return ok
 }
 func (h agentArchiveHost) ReserveIdleClose(mid string, ids []string) (func(), string, bool) {
@@ -200,10 +200,10 @@ func (h agentArchiveHost) DismissAgentSendReplyTarget(self string, ref todobook.
 }
 
 func (h agentArchiveHost) SupersededAgents() []todobook.AgentLink {
-	return h.s.todos.supersededAgents()
+	return h.s.book().SupersededAgents()
 }
 func (h agentArchiveHost) SupersededCurrent(link todobook.AgentLink) bool {
-	return h.s.todos.supersededLinkCurrent(link)
+	return h.s.book().SupersededLinkCurrent(link)
 }
 func (h agentArchiveHost) DoneTaskAgentRow(ctx context.Context, lists map[string]map[string]proto.Session, link todobook.AgentLink) (proto.Session, bool) {
 	return h.s.doneTaskAgentRow(ctx, lists, supersededAgent(link))

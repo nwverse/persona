@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -78,7 +79,7 @@ func TestTaskRelayRetriesOtherMachineAfterFiltering(t *testing.T) {
 				ineligible.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true}
 			}
 			worker := proto.Session{MachineID: "machine-b", SessionID: "worker", Status: proto.StatusIdle, State: proto.StateIdle}
-			todo := Todo{ID: "todo_relay", Origin: "conv1", Agents: []TodoAgent{
+			todo := todobook.Todo{ID: "todo_relay", Origin: "conv1", Agents: []todobook.TodoAgent{
 				{MachineID: ineligible.MachineID, SessionID: ineligible.SessionID},
 				{MachineID: worker.MachineID, SessionID: worker.SessionID},
 			}}
@@ -109,12 +110,12 @@ func TestTaskRelayRetriesOtherMachineAfterFiltering(t *testing.T) {
 			f.mu.Unlock()
 
 			const decision = "Use the alternative."
-			route := func(ctx context.Context, conversation, todoID, text string, guard func(Todo) bool) (assistantwire.FeedItem, error) {
+			route := func(ctx context.Context, conversation, todoID, text string, guard func(todobook.Todo) bool) (assistantwire.FeedItem, error) {
 				return s.relayToTask(ctx, conversation, todoID, text, decision, guard)
 			}
-			var guard func(Todo) bool
+			var guard func(todobook.Todo) bool
 			if tc.checked {
-				route, guard = s.routeToTaskChecked, func(cur Todo) bool { return cur.ID == todo.ID }
+				route, guard = s.routeToTaskChecked, func(cur todobook.Todo) bool { return cur.ID == todo.ID }
 			}
 			item, err := route(t.Context(), todo.Origin, todo.ID, decision, guard)
 			if tc.successor {

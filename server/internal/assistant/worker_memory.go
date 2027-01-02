@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -77,7 +78,7 @@ func (s *Service) goWorkerOutcome(run func()) {
 
 // goRecordWorkerReport records a successful report_to_supervisor(kind=done). Its transcript read happens here, in the
 // background: the report's answer does not wait for the node, a model or the knowledge base.
-func (s *Service) goRecordWorkerReport(ctx context.Context, t Todo, machine, session, text string, evidence []string, at time.Time) {
+func (s *Service) goRecordWorkerReport(ctx context.Context, t todobook.Todo, machine, session, text string, evidence []string, at time.Time) {
 	ctx = context.WithoutCancel(ctx)
 	cwd := workerPinnedCwd(t, machine, session)
 	s.goWorkerOutcome(func() {
@@ -233,7 +234,7 @@ func (s *Service) readWorkerDoneTurnItems(ctx context.Context, work db.SessionWo
 	return fetched, true
 }
 
-func (s *Service) goRecordWorkerDoneForTodo(ctx context.Context, t Todo, cwd string, work db.SessionWork, items []proto.Item) {
+func (s *Service) goRecordWorkerDoneForTodo(ctx context.Context, t todobook.Todo, cwd string, work db.SessionWork, items []proto.Item) {
 	s.goWorkerOutcome(func() {
 		if len(items) == 0 {
 			var same bool
@@ -287,7 +288,7 @@ func (s *Service) goRecordWorkerDoneForTodo(ctx context.Context, t Todo, cwd str
 // memory.jsonl (todoVerdicts' todoHidden and sceneKBWrite, Refs #12216); one whose verdict cannot be told yet
 // (todoUntold) waits (holdWorkerOutcome) without calling the outcome model, and writes only once told shown.
 // Live callers pin the outcome text; direct callers may omit it and use the session's listed last text instead.
-func (s *Service) recordWorkerOutcome(ctx context.Context, t Todo, machine, session, cwd string, turn, itemIndex int,
+func (s *Service) recordWorkerOutcome(ctx context.Context, t todobook.Todo, machine, session, cwd string, turn, itemIndex int,
 	itemKey string, allowLegacy bool, conclusion string, links []string, pinnedText ...string) {
 	if strings.TrimSpace(conclusion) == "" || !s.knowledge.Writable(ctx) {
 		return
@@ -356,7 +357,7 @@ func workerOutcomeBlocked(p sceneuse.TrackPolicy) bool {
 
 // workerOutcomeStaticHidden reports whether the worker's directory or any pinned agent directory on t already belongs
 // to a track forbidden from shared project memory.jsonl.
-func (s *Service) workerOutcomeStaticHidden(ctx context.Context, t Todo, cwd string) bool {
+func (s *Service) workerOutcomeStaticHidden(ctx context.Context, t todobook.Todo, cwd string) bool {
 	if workerOutcomeBlocked(s.trackPolicy(ctx, identity.SpaceAt(cwd))) {
 		return true
 	}
@@ -371,7 +372,7 @@ func (s *Service) workerOutcomeStaticHidden(ctx context.Context, t Todo, cwd str
 // workerOutcomeVerdicts judges each worker outcome against both HideFromExtensions and NoKBWrite (sceneKBWrite),
 // failing closed:
 //   - any forbidden worker/agent directory, run space, conversation, feed item, step, brief mate, or deleted to-do
-//     (absent from live s.todos.todos) returns todoHidden;
+//     (absent from live s.book().todos) returns todoHidden;
 //   - any unlisted/unnoted conversation, unreadable feed history, or unreadable cwd-less run returns todoUntold
 //     (and asks space backfill to list the unknown conversations);
 //   - only todoShown may call the outcome model or append to memory.jsonl.
@@ -405,7 +406,7 @@ func (s *Service) workerOutcomeVerdicts(ctx context.Context, items []heldWorkerO
 		if v == todoHidden {
 			continue
 		}
-		cur, ok := s.todoNow(l.t.ID)
+		cur, ok := s.book().Now(l.t.ID)
 		if !ok {
 			out[i] = todoHidden
 			continue
@@ -425,7 +426,7 @@ func (s *Service) workerOutcomeVerdicts(ctx context.Context, items []heldWorkerO
 			extraConvs = append(extraConvs, l.t.Supervision.Supervisor)
 		}
 		for _, a := range l.t.Agents {
-			if a.Cwd != "" || slices.ContainsFunc(cur.Agents, func(ca TodoAgent) bool {
+			if a.Cwd != "" || slices.ContainsFunc(cur.Agents, func(ca todobook.TodoAgent) bool {
 				return ca.MachineID == a.MachineID && ca.SessionID == a.SessionID
 			}) {
 				continue
@@ -466,12 +467,12 @@ func (s *Service) workerOutcomeVerdicts(ctx context.Context, items []heldWorkerO
 	return out
 }
 
-func (s *Service) workerOutcomeVerdict(ctx context.Context, t Todo, cwd string) todoVerdict {
+func (s *Service) workerOutcomeVerdict(ctx context.Context, t todobook.Todo, cwd string) todoVerdict {
 	return s.workerOutcomeVerdicts(ctx, []heldWorkerOutcome{{t: t, cwd: cwd}})[0]
 }
 
 // writeWorkerOutcome writes one worker outcome whose to-do verdict is told shown.
-func (s *Service) writeWorkerOutcome(ctx context.Context, e *kb.Engine, projects []*kb.Project, t Todo, machine, session, cwd string,
+func (s *Service) writeWorkerOutcome(ctx context.Context, e *kb.Engine, projects []*kb.Project, t todobook.Todo, machine, session, cwd string,
 	turn, itemIndex int, itemKey string, allowLegacy bool, conclusion string, links []string, modelText string) {
 	pending := workerPendingProjects(e, projects, t.ID, machine, session, turn, itemIndex, itemKey, allowLegacy)
 	if len(pending) == 0 {
@@ -529,7 +530,7 @@ func (s *Service) writeWorkerOutcome(ctx context.Context, e *kb.Engine, projects
 
 // heldWorkerOutcome is a worker outcome whose to-do's verdict could not be told when the worker finished.
 type heldWorkerOutcome struct {
-	t           Todo
+	t           todobook.Todo
 	machine     string
 	session     string
 	cwd         string
@@ -650,19 +651,19 @@ func (s *Service) retryWorkerOutcomes() {
 
 // workerTodoOf is the open todo a worker belongs to, or its most recently completed one after triage closed it. Project
 // ownership comes from that todo, never from its title. Released and dismissed agents no longer confer ownership.
-func (s *Service) workerTodoOf(ctx context.Context, machine, session string) (Todo, bool) {
-	if t, ok := s.todos.activeTodo([2]string{machine, session}); ok {
+func (s *Service) workerTodoOf(ctx context.Context, machine, session string) (todobook.Todo, bool) {
+	if t, ok := s.book().ActiveTodo([2]string{machine, session}); ok {
 		return t, true
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false
+		return todobook.Todo{}, false
 	}
-	return s.todos.lastFinishedWork([2]string{machine, session})
+	return s.book().LastFinishedWork([2]string{machine, session})
 }
 
 // workerPinnedCwd uses the directory already recorded on the todo's agent. It avoids a synchronous node read on the
 // report response path and keeps directory ownership tied to the same handoff as the todo.
-func workerPinnedCwd(t Todo, machine, session string) string {
+func workerPinnedCwd(t todobook.Todo, machine, session string) string {
 	for _, a := range t.Agents {
 		if a.MachineID == machine && a.SessionID == session {
 			return a.Cwd

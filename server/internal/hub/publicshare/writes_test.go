@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 type writeGateway struct {
@@ -33,20 +33,20 @@ func (failedWrites) RecordReviewUnlock(context.Context, string, string, int, str
 	return context.DeadlineExceeded
 }
 
-func (failedWrites) CreateReviewComment(context.Context, db.ReviewComment) (db.ReviewComment, error) {
-	return db.ReviewComment{}, context.DeadlineExceeded
+func (failedWrites) CreateReviewComment(context.Context, reviewstore.ReviewComment) (reviewstore.ReviewComment, error) {
+	return reviewstore.ReviewComment{}, context.DeadlineExceeded
 }
 
 func TestUnlockLimitsAcrossSnapshotsAndPeers(t *testing.T) {
 	var access Access
 	gateway := new(writeGateway)
 	now := time.Now()
-	reviewer := &db.ReviewReviewerIdentity{ID: "reviewer"}
+	reviewer := &reviewstore.ReviewReviewerIdentity{ID: "reviewer"}
 	try := func(snapshot, peer string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, "/unlock", strings.NewReader(`{"passcode":"incorrect"}`))
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
-		access.unlock(response, request, nil, gateway, &db.ReviewSnapshot{ID: snapshot, HasPasscode: true}, reviewer, peer, now)
+		access.unlock(response, request, nil, gateway, &reviewstore.ReviewSnapshot{ID: snapshot, HasPasscode: true}, reviewer, peer, now)
 		return response
 	}
 	for _, id := range []string{"one", "two", "three"} {
@@ -73,12 +73,12 @@ func TestCommentLimitsAndFailedWritesDoNotWakeDigest(t *testing.T) {
 	var access Access
 	gateway := new(writeGateway)
 	now := time.Now()
-	snapshot := &db.ReviewSnapshot{ID: "snapshot"}
+	snapshot := &reviewstore.ReviewSnapshot{ID: "snapshot"}
 	try := func(reviewer, peer string) *httptest.ResponseRecorder {
 		request := httptest.NewRequest(http.MethodPost, "/comments", strings.NewReader(`{"section_key":"intro","body":"note"}`))
 		request.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
-		identity := &db.ReviewReviewerIdentity{ID: reviewer, DisplayName: "Reader"}
+		identity := &reviewstore.ReviewReviewerIdentity{ID: reviewer, DisplayName: "Reader"}
 		access.comment(response, request, failedWrites{}, gateway, snapshot, identity, nil, peer, now)
 		return response
 	}
@@ -96,7 +96,7 @@ func TestCommentLimitsAndFailedWritesDoNotWakeDigest(t *testing.T) {
 
 func TestUnlockPersistenceFailureAndPasscodeRotation(t *testing.T) {
 	store := openStore(t)
-	id, path := publish(t, store, db.ReviewSnapshot{Title: "Private", Markdown: "protected", PasscodeHash: "stored", PasscodeVersion: 1})
+	id, path := publish(t, store, reviewstore.ReviewSnapshot{Title: "Private", Markdown: "protected", PasscodeHash: "stored", PasscodeVersion: 1})
 	cookie := reviewerCookie(t, request(store, http.MethodGet, path))
 	var access Access
 	gateway := new(writeGateway)
@@ -124,7 +124,7 @@ func TestUnlockPersistenceFailureAndPasscodeRotation(t *testing.T) {
 		t.Fatalf("comment: %d %s, wakes %d", response.Code, response.Body, gateway.wakes)
 	}
 	replacement := "new-hash"
-	if _, err := store.UpdateReviewSnapshot(t.Context(), id, db.ReviewSnapshotUpdate{PasscodeHash: &replacement, BumpPasscode: true}); err != nil {
+	if _, err := store.UpdateReviewSnapshot(t.Context(), id, reviewstore.ReviewSnapshotUpdate{PasscodeHash: &replacement, BumpPasscode: true}); err != nil {
 		t.Fatal(err)
 	}
 	requireDenial(t, post(store, "/profile", profile), 403, "passcode_required")
@@ -155,7 +155,7 @@ func TestAssetFilename(t *testing.T) {
 
 func TestQuoteAdmissionCountsRunesBeforeWriting(t *testing.T) {
 	store := openStore(t)
-	_, path := publish(t, store, db.ReviewSnapshot{Title: "Review", Markdown: "Details"})
+	_, path := publish(t, store, reviewstore.ReviewSnapshot{Title: "Review", Markdown: "Details"})
 	cookie := reviewerCookie(t, request(store, http.MethodGet, path))
 	var access Access
 	gateway := new(writeGateway)
@@ -184,7 +184,7 @@ func TestQuoteAdmissionCountsRunesBeforeWriting(t *testing.T) {
 
 func TestRetriedCommentIsStoredOnce(t *testing.T) {
 	store := openStore(t)
-	id, path := publish(t, store, db.ReviewSnapshot{Title: "Review", Markdown: "Details"})
+	id, path := publish(t, store, reviewstore.ReviewSnapshot{Title: "Review", Markdown: "Details"})
 	first := reviewerCookie(t, request(store, http.MethodGet, path))
 	second := reviewerCookie(t, request(store, http.MethodGet, path))
 	const clientID = "0123456789abcdef0123456789abcdef"
@@ -205,7 +205,7 @@ func TestRetriedCommentIsStoredOnce(t *testing.T) {
 	saved := func(response *httptest.ResponseRecorder, status int) string {
 		t.Helper()
 		var payload struct {
-			Comment db.ReviewComment `json:"comment"`
+			Comment reviewstore.ReviewComment `json:"comment"`
 		}
 		if response.Code != status || json.Unmarshal(response.Body.Bytes(), &payload) != nil || payload.Comment.ID == "" || !payload.Comment.IsMine {
 			t.Fatalf("want %d with a comment, got %d %s", status, response.Code, response.Body)
@@ -226,7 +226,7 @@ func TestRetriedCommentIsStoredOnce(t *testing.T) {
 	}
 
 	locked := true
-	if _, err := store.UpdateReviewSnapshot(t.Context(), id, db.ReviewSnapshotUpdate{Locked: &locked}); err != nil {
+	if _, err := store.UpdateReviewSnapshot(t.Context(), id, reviewstore.ReviewSnapshotUpdate{Locked: &locked}); err != nil {
 		t.Fatal(err)
 	}
 	if retried := saved(post(first, clientID, "note"), http.StatusOK); retried != original {
@@ -243,7 +243,7 @@ func TestRetriedCommentIsStoredOnce(t *testing.T) {
 
 func TestSimultaneousRetriesStoreOneComment(t *testing.T) {
 	store := openStore(t)
-	id, path := publish(t, store, db.ReviewSnapshot{Title: "Review", Markdown: "Details"})
+	id, path := publish(t, store, reviewstore.ReviewSnapshot{Title: "Review", Markdown: "Details"})
 	cookie := reviewerCookie(t, request(store, http.MethodGet, path))
 	var access Access
 	gateway := new(writeGateway)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -58,7 +59,7 @@ func (s *Service) reviewerMachine(ctx context.Context, id string) string {
 // parkWatchSummary is the card's first screen: the direction and task it is for, the computer and the exact command,
 // what the watch waits for, and who decides it. scope is parkWatchScopeReviewer, parkWatchScopeOwner, or "" for a
 // card no reviewer sees first.
-func (s *Service) parkWatchSummary(ctx context.Context, ask parkWatchAsk, w *parkWatch, scope string) string {
+func (s *Service) parkWatchSummary(ctx context.Context, ask parkWatchAsk, w *todobook.ParkWatch, scope string) string {
 	l := s.lang(ctx)
 	waiting := []string{}
 	for _, part := range []string{ask.Target, ask.Wake} {
@@ -89,7 +90,7 @@ func (s *Service) parkWatchSummary(ctx context.Context, ask parkWatchAsk, w *par
 }
 
 // parkWatchDirection is the name of the direction task t belongs to, or the main conversation's label when none.
-func (s *Service) parkWatchDirection(ctx context.Context, t Todo) string {
+func (s *Service) parkWatchDirection(ctx context.Context, t todobook.Todo) string {
 	cfg := s.settings(ctx)
 	labels := s.todoDirectionLabels(ctx, cfg)
 	name := strings.TrimSpace(labels[t.DirectionID])

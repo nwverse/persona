@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -338,7 +339,7 @@ func sideRemedyService(t *testing.T) (*Service, *fakeHub) {
 }
 
 // startSideTask dispatches through the same tool a side conversation uses.
-func startSideTask(t *testing.T, s *Service) Todo {
+func startSideTask(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	ctx := t.Context()
 	result := s.Tool(ctx, ToolCall{MachineID: "server", SessionID: "side1", Name: "task_plan", Arguments: planArgs(true)})
@@ -431,7 +432,7 @@ func TestSideSupervisorRetriesItsFailedStart(t *testing.T) {
 	d.setSessions("server", conversations)
 	busyStale(d)
 	plan, task := queuedStartFor(t, s, "busy", "side1", "plan")
-	failSupervisionIf(t, plan.Tasks[0].Queue == nil || supervisorOf(task) != "side1", "expected admission to queue a task supervised by side1")
+	failSupervisionIf(t, plan.Tasks[0].Queue == nil || todobook.SupervisorOf(task) != "side1", "expected admission to queue a task supervised by side1")
 	timeOutQueue(t, s, plan.ID)
 	waitFor(t, "the timed-out start told to its supervising conversation", func() bool {
 		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
@@ -459,7 +460,7 @@ func TestMainRetriesAnotherConversationsTask(t *testing.T) {
 				if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 					t.Fatal(err)
 				}
-				got := supervisorOf(todoNow(s, task.ID))
+				got := todobook.SupervisorOf(todoNow(s, task.ID))
 				failSupervisionIf(t, got != "conv1", "failed start handed to %q, want conv1", got)
 				checkRemedyRefused(t, s, "side1", "task_retry", task.ID, "Ask the main conversation")
 			}
@@ -479,7 +480,7 @@ func TestFormerSideSupervisorCannotRemedy(t *testing.T) {
 	if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 		t.Fatal(err)
 	}
-	got := supervisorOf(todoNow(s, task.ID))
+	got := todobook.SupervisorOf(todoNow(s, task.ID))
 	failSupervisionIf(t, got != "conv1", "kept start handed to %q, want conv1", got)
 	for _, name := range []string{"task_start_screen", "task_start_keys", "task_retry"} {
 		checkRemedyRefused(t, s, "side1", name, task.ID, "Ask the main conversation")

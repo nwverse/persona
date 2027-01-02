@@ -190,7 +190,7 @@ func TestSessionListInMixedSessionsConstantTraexLookups(t *testing.T) {
 
 	for range rounds {
 		pass := newListRound()
-		rows := n.sessionListIn(context.Background(), false, pass)
+		rows := n.BuildRows(context.Background(), false, pass)
 		if len(rows) < nSessions {
 			t.Fatalf("sessionListIn returned %d rows, want at least the %d agents", len(rows), nSessions)
 		}
@@ -259,7 +259,7 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 	}
 	ids := make([]string, nSessions)
 	pass := newListRound()
-	pass.agentKinds = map[string]string{} // populated as sessionListIn does
+
 	for i := range nSessions {
 		id := fmt.Sprintf("0e000000-0000-4000-8000-%012x", i+1)
 		ids[i] = id
@@ -279,12 +279,12 @@ func BenchmarkFindOwnTranscriptPathMixed500(b *testing.B) {
 		}
 		seedLiveAgent(n, id, host.Agent{Agent: kind})
 		n.localTranscripts.Paths().SetNow(id, transcript)
-		pass.agentKinds[id] = kind
+		pass.round().NoteAgent(id, kind)
 	}
 	b.ResetTimer()
 	for range b.N {
 		for _, id := range ids {
-			if p := n.findOwnTranscriptPath(id, pass); p == "" {
+			if p := n.paths().Find(id, pass); p == "" {
 				b.Fatal("empty transcript path")
 			}
 		}

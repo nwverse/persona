@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -13,7 +14,7 @@ import (
 // Hide only that exact, untruncated source-backed echo in the read projection. A
 // criterion actually present in the brief remains authoritative, even if similar.
 // Storage, scope, original words and revision-bound owner actions are not rewritten.
-func withoutRequestEcho(t Todo, brief briefs.TaskBrief) Todo {
+func withoutRequestEcho(t todobook.Todo, brief briefs.TaskBrief) todobook.Todo {
 	canonical := brief.Criteria
 	if canonical == nil {
 		canonical = brief.DoneWhen
@@ -44,14 +45,14 @@ func withoutRequestEcho(t Todo, brief briefs.TaskBrief) Todo {
 	out.Supervision.DoneWhen = slices.DeleteFunc(slices.Clone(out.Supervision.DoneWhen), same)
 	out.Supervision.Criteria = slices.DeleteFunc(out.Supervision.Criteria, func(c db.TodoCriterion) bool { return same(c.Criterion) })
 	for i := range out.Supervision.Reviews {
-		out.Supervision.Reviews[i].Checks = slices.DeleteFunc(out.Supervision.Reviews[i].Checks, func(c ReviewCheck) bool { return same(c.Criterion) })
+		out.Supervision.Reviews[i].Checks = slices.DeleteFunc(out.Supervision.Reviews[i].Checks, func(c todobook.ReviewCheck) bool { return same(c.Criterion) })
 	}
 	return out
 }
 
 // withGoalReview classifies exact goal/request checks only in a zero-criteria read projection.
 // All input slices, formal scope and the persisted review history remain untouched.
-func withGoalReview(t Todo, brief briefs.TaskBrief) Todo {
+func withGoalReview(t todobook.Todo, brief briefs.TaskBrief) todobook.Todo {
 	norm := func(text string) string { return strings.Join(strings.Fields(text), " ") }
 	goal := strings.TrimSpace(brief.Goal)
 	request := ""
@@ -86,10 +87,10 @@ func withGoalReview(t Todo, brief briefs.TaskBrief) Todo {
 				projection.Checked = true
 				projection.Met = check.Met
 				projection.Evidence = check.Evidence
-				projection.Artifacts = artifactViews(t, check.Artifacts, &copy.Reviews[i].At)
+				projection.Artifacts = todobook.ArtifactViews(t, check.Artifacts, &copy.Reviews[i].At)
 			}
 		}
-		copy.Reviews[i].Checks = slices.DeleteFunc(checks, func(c ReviewCheck) bool { return same(c.Criterion) })
+		copy.Reviews[i].Checks = slices.DeleteFunc(checks, func(c todobook.ReviewCheck) bool { return same(c.Criterion) })
 	}
 	out.Supervision = &copy
 	return out

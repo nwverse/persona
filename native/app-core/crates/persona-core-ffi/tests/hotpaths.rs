@@ -29,6 +29,17 @@ fn message_and_list_hotpaths() {
     });
 }
 
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn snapshot_hotpaths() {
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    codecs::snapshots("ffi_codec", |project, input| {
+        let bytes = black_box(input.as_bytes());
+        project(std::str::from_utf8(bytes).unwrap()).unwrap().into_bytes()
+    });
+}
+
 use std::fs;
 use std::hint::black_box;
 use std::path::Path;

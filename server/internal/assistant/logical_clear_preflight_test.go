@@ -4,12 +4,13 @@ package assistant
 
 import (
 	"encoding/json"
+	"net/http"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"testing"
 )
 
 func newClearPreflightFixture(t *testing.T, row proto.Session, turnState map[string]any) (*Service, *memClearSwitchStore, *devsOver) {

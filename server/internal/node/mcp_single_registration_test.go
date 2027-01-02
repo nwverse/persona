@@ -130,13 +130,13 @@ func TestSingleNamespaceKeepsOffLauncherDetection(t *testing.T) {
 	}
 
 	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true, MCPConfig: n.agentMCPConfig()})
-	if n.offLauncher(sidA) {
+	if n.OffLauncher(sidA) {
 		t.Fatal("a claude carrying Persona's shared mcp.json path must be on its launcher with the single namespace")
 	}
 
 	// Replace the scan with the same pid seen on a bare resume (the helper overwrites that pid's session record).
 	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true})
-	if !n.offLauncher(sidA) {
+	if !n.OffLauncher(sidA) {
 		t.Fatal("a bare claude resume without Persona's --mcp-config must still be detected off its launcher")
 	}
 }

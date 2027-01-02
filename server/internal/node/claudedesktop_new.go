@@ -29,7 +29,7 @@ import (
 // "New sessions in the desktop app", #5480): the launcher/terminal routing and the
 // four steps (CLI seed -> mode stamp -> app import -> first message). What the app
 // takes, where a session runs and the wait for its import are
-// node/agentexec/claude/desktop's (startflow.go).
+// node/agentexec/claude/desktop's (session_options.go).
 
 // claudeDesktopLauncher is the launcher a computer whose desktop app keeps Claude
 // Code sessions offers (launchers.list).
@@ -88,12 +88,6 @@ func (n *Node) withDesktopLauncher(list []proto.Launcher) (out []proto.Launcher,
 	return desktop.DesktopNewWithLauncher(list, true, true, false)
 }
 
-// isDesktopLauncher: name is the desktop app's launcher, not a login shell's of that name. The classification core
-// lives in the desktop package; the node supplies its live shell-launcher set.
-func isDesktopLauncher(name string) bool {
-	return desktop.IsLauncher(name, runtimeowner.ShellLauncherNames())
-}
-
 // errDesktopLauncherInTerminal refuses the desktop app's launcher where a terminal would run it; errCodexAppLauncherInTerminal
 // the Codex App's (codexapp_new.go).
 var (
@@ -113,9 +107,9 @@ func terminalLauncher(launcher, resume string) (string, error) {
 		return command, nil
 	}
 	switch {
-	case isCodexAppLauncher(launcher) && resume == "":
+	case codexAppLauncher(launcher) && resume == "":
 		return "", errCodexAppLauncherInTerminal
-	case isCodexAppLauncher(launcher):
+	case codexAppLauncher(launcher):
 		return "codex", nil
 	}
 	return launcher, nil
@@ -124,7 +118,7 @@ func terminalLauncher(launcher, resume string) (string, error) {
 // startInDesktopApp starts a new session in the desktop app for a start with its launcher; handled false for any
 // other start. A resume only retries setup of an existing desktop session, without creating a second transcript.
 func (n *Node) startInDesktopApp(ctx context.Context, p runtimeStartParams) (s *proto.Session, err error, handled bool) {
-	if !isDesktopLauncher(p.Launcher) {
+	if !desktopLauncher(p.Launcher) {
 		return nil, nil, false
 	}
 	if p.Resume != "" {
@@ -178,10 +172,8 @@ func (n *Node) newDesktopSession(ctx context.Context, p runtimeStartParams) (*pr
 	s := desktop.NewSession(id, dir, filepath.Base(dir), model, p.Effort, time.Now())
 	s.StartedByPersona, s.Capabilities = true, desktopws.Capabilities(claudeDesktopOpens)
 	launch := localws.LaunchFrom(ctx)
-	if launch != nil {
-		if err := launch.BeforeDispatch(id); err != nil {
-			return nil, err
-		}
+	if err := sessionexec.BeforeWorkspaceDispatch(launch, id); err != nil {
+		return nil, err
 	}
 	seedErr := seedDesktopSession(ctx, claude, dir, id, s.Title)
 	path := n.TranscriptPath(id)

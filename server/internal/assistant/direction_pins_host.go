@@ -2,11 +2,12 @@ package assistant
 
 import (
 	"context"
+	"slices"
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"slices"
-	"strings"
 )
 
 // switchAllConversation tells Switch all models sid's title, role and default purpose.

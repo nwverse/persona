@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -43,7 +44,7 @@ func (s *Service) startBotRun(ctx context.Context, rt resolvedTarget, t botTarge
 		}
 		sess, err := s.Start(ctx, p)
 		if t.Task && sess.SessionID != "" {
-			if task, exists := s.todoNow(taskapp.ConversationID(sess)); exists {
+			if task, exists := s.book().Now(taskapp.ConversationID(sess)); exists {
 				s.larkModule().SetTarget(botTarget{Kind: targetMain})
 				s.larkModule().RememberThread(messageID, botTarget{Kind: targetPersona, MachineID: sess.MachineID, SessionID: sess.SessionID}, task.Title)
 				if err != nil {
@@ -128,9 +129,9 @@ func (s *Service) decidingTopicRun(ctx context.Context, machine, session, messag
 // ThreadRouteCandidates reads the best available agent and opening conversation of an open to-do.
 func (h larkHost) ThreadRouteCandidates(ctx context.Context, todoID string) []botTarget {
 	s := h.s
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
-		t = Todo{ID: todoID}
+		t = todobook.Todo{ID: todoID}
 	}
 	if binding, isolated := taskConversationBinding(t); isolated {
 		if binding.SessionID == "" {

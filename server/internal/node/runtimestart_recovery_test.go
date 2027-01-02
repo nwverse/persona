@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -134,7 +135,7 @@ func TestRuntimeAwayDropsATakeoverUnderWay(t *testing.T) {
 	)
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	writeClaudeRun(t, dir, importing, time.Minute, "sdk-cli", "sdk-cli")
 	writeClaudeRun(t, dir, failed, 2*time.Minute, "sdk-cli", "sdk-cli")
@@ -147,7 +148,7 @@ func TestRuntimeAwayDropsATakeoverUnderWay(t *testing.T) {
 	waitFor(t, "listed by Paseo", func() bool { return listed(t, n)[importing].Starting })
 	_ = host.conn.Close()
 	waitFor(t, "the runtime left", func() bool { return runtimeGone(n, "paseo") && !listed(t, n)[importing].Starting })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	for _, id := range []string{importing, failed} {
 		if s, ok := got[id]; !ok || s.Status != proto.StatusOffline || s.Starting || s.StartError != "" {
@@ -221,7 +222,10 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 	host.mu.Unlock()
-	waitFor(t, "listed offline", func() bool { freshOffline(); return listed(t, n)[sdkSession].Status == proto.StatusOffline })
+	waitFor(t, "listed offline", func() bool {
+		sessionlist.ClearOfflineRows()
+		return listed(t, n)[sdkSession].Status == proto.StatusOffline
+	})
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": sdkSession, "since_seq": 0})
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sdkSession, "text": "carry on", "client_msg_id": "m-tw"}); err != nil {
 		t.Fatal(err)
@@ -283,7 +287,10 @@ func TestEngineRuntimeTakeoverKeepsTheMessageID(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 	host.mu.Unlock()
-	waitFor(t, "listed offline", func() bool { freshOffline(); return listed(t, n)[sdkSession].Status == proto.StatusOffline })
+	waitFor(t, "listed offline", func() bool {
+		sessionlist.ClearOfflineRows()
+		return listed(t, n)[sdkSession].Status == proto.StatusOffline
+	})
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": sdkSession, "since_seq": 0})
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sdkSession, "text": "carry on", "client_msg_id": "m-tk"}); err != nil {
 		t.Fatal(err)

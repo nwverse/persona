@@ -25,26 +25,26 @@ func TestSupervisedDeliveryHoldWaitsForItsSupervisor(t *testing.T) {
 	hold := func() *stages.TodoDelivery {
 		return &stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at}
 	}
-	supervised := func(state string, reviews ...TaskReview) *Supervision {
-		return &Supervision{Supervisor: "conv1", State: state, Reviews: reviews}
+	supervised := func(state string, reviews ...todobook.TaskReview) *todobook.Supervision {
+		return &todobook.Supervision{Supervisor: "conv1", State: state, Reviews: reviews}
 	}
 	cases := []struct {
 		name  string
-		todo  Todo
+		todo  todobook.Todo
 		want  string
 		owner bool
 	}{
-		{"supervised, no review", Todo{Delivery: hold(), Supervision: supervised("")}, stages.UnblockSupervisor, false},
-		{"supervised, review before the hold", Todo{Delivery: hold(), Supervision: supervised("",
-			TaskReview{At: at.Add(-time.Hour), Verdict: todobook.ReviewRework, Note: "补测试"})}, stages.UnblockSupervisor, false},
-		{"the supervisor's needs_user after it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
-			TaskReview{At: at.Add(time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
-		{"the supervisor's needs_user before it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
-			TaskReview{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
-		{"parked on a date after it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewParked,
-			TaskReview{At: at.Add(100 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: parkDate, Reason: "03:30 再看"})}, stages.UnblockOther, false},
-		{"unsupervised", Todo{Delivery: hold()}, stages.UnblockUser, true},
-		{"no supervisor named", Todo{Delivery: hold(), Supervision: &Supervision{}}, stages.UnblockUser, true},
+		{"supervised, no review", todobook.Todo{Delivery: hold(), Supervision: supervised("")}, stages.UnblockSupervisor, false},
+		{"supervised, review before the hold", todobook.Todo{Delivery: hold(), Supervision: supervised("",
+			todobook.TaskReview{At: at.Add(-time.Hour), Verdict: todobook.ReviewRework, Note: "补测试"})}, stages.UnblockSupervisor, false},
+		{"the supervisor's needs_user after it", todobook.Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
+			todobook.TaskReview{At: at.Add(time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
+		{"the supervisor's needs_user before it", todobook.Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
+			todobook.TaskReview{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
+		{"parked on a date after it", todobook.Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewParked,
+			todobook.TaskReview{At: at.Add(100 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: parkDate, Reason: "03:30 再看"})}, stages.UnblockOther, false},
+		{"unsupervised", todobook.Todo{Delivery: hold()}, stages.UnblockUser, true},
+		{"no supervisor named", todobook.Todo{Delivery: hold(), Supervision: &todobook.Supervision{}}, stages.UnblockUser, true},
 	}
 	for _, tc := range cases {
 		got := currentDelivery(tc.todo)
@@ -108,8 +108,8 @@ func TestDeliveryHoldGoesToItsSupervisorOnce(t *testing.T) {
 		t.Fatalf("the same hold told again: %v", got)
 	}
 	// A review, then a new owner hold: told anew.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Note: "先把切换做完"})
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Note: "先把切换做完"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -130,9 +130,9 @@ func TestDeliveryHoldAfterNeedsUserIsTheOwners(t *testing.T) {
 	ctx := context.Background()
 	at := time.Now().Add(-2 * deliveryHoldSettle).UTC()
 	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at})
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})
 		return true
 	}); err != nil {
 		t.Fatal(err)

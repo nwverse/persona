@@ -21,7 +21,7 @@ func TestInvestigationCurrentReportCancellation(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			s, todo := findingTask(t, nil)
-			report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+			report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 			if confirmed {
 				if _, err := confirmTestFindings(s, todo.ID, report.Version); err != nil {
 					t.Fatal(err)
@@ -47,7 +47,7 @@ func TestInvestigationCurrentReportCancellation(t *testing.T) {
 
 func TestTodoGetInvestigationReportReadable(t *testing.T) {
 	s, todo := findingTask(t, nil)
-	reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	for _, stale := range []bool{false, true} {
 		if stale {
 			s.supervisedWorking(context.Background(), todoNow(s, todo.ID))
@@ -63,7 +63,7 @@ func TestTodoGetInvestigationReportReadable(t *testing.T) {
 			t.Fatal("todo_get omitted investigation findings")
 		}
 		body, _, _ = strings.Cut(body, "\n")
-		var got investigationFindings
+		var got todobook.InvestigationFindings
 		if err := json.Unmarshal([]byte(body), &got); err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +79,7 @@ func TestTodoGetInvestigationReportReadable(t *testing.T) {
 func TestInvestigationCancellationKeepsReceivedFindingGuard(t *testing.T) {
 	ctx := context.Background()
 	s, parent := findingTask(t, nil)
-	report := reportFindings(t, s, parent, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, parent, []todobook.InvestigationFinding{investigateLogs})
 	receiver, err := s.newTodo(ctx, investigateLogs.Next, "", "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -87,11 +87,11 @@ func TestInvestigationCancellationKeepsReceivedFindingGuard(t *testing.T) {
 	if err := s.superviseTodo(ctx, receiver.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, parent.ID, report.Version, findingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID}); err != nil {
+	if _, err := confirmTestFindings(s, parent.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, FollowUp: receiver.ID}); err != nil {
 		t.Fatal(err)
 	}
 	// Even a receiver with its own current report must finish the action it received.
-	if _, _, err := s.updateSupervision(ctx, receiver.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, receiver.ID, func(v *todobook.Supervision) bool {
 		v.Investigation = report.Clone()
 		v.Investigation.Round = v.Round
 		return true

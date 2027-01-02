@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 )
@@ -34,7 +35,7 @@ func autoCheckOf(criteria []string, got []turns.AutoCheckItem, delivery string) 
 		aligned = sameCriterion(got[i].Criterion, criteria[i])
 	}
 	for i, crit := range criteria {
-		x := turns.AutoCheckItem{ReviewCheck: ReviewCheck{Criterion: crit}}
+		x := turns.AutoCheckItem{ReviewCheck: todobook.ReviewCheck{Criterion: crit}}
 		if aligned {
 			x.Checkable, x.Met, x.Evidence = got[i].Checkable, got[i].Met, clip(oneLine(got[i].Evidence), 300)
 		}

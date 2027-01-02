@@ -304,7 +304,7 @@ func TestAgentSendReplyDigestCoalescesWithTodoTurn(t *testing.T) {
 				t.Fatal(err)
 			}
 			if kind == supervisequeue.SigReview {
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State = todobook.ReviewPending
 					return true
 				}); err != nil {

@@ -7,11 +7,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
-func ensureReviewerIdentity(w http.ResponseWriter, r *http.Request, store Store) (*db.ReviewReviewerIdentity, error) {
+func ensureReviewerIdentity(w http.ResponseWriter, r *http.Request, store Store) (*reviewstore.ReviewReviewerIdentity, error) {
 	if existing, err := existingReviewerIdentity(r, store); err != nil || existing != nil {
 		return existing, err
 	}
@@ -40,7 +40,7 @@ func ensureReviewerIdentity(w http.ResponseWriter, r *http.Request, store Store)
 	return reviewer, nil
 }
 
-func existingReviewerIdentity(r *http.Request, store Store) (*db.ReviewReviewerIdentity, error) {
+func existingReviewerIdentity(r *http.Request, store Store) (*reviewstore.ReviewReviewerIdentity, error) {
 	c, err := r.Cookie(CookieName)
 	if err != nil || !ValidToken(c.Value) {
 		return nil, nil
@@ -48,7 +48,7 @@ func existingReviewerIdentity(r *http.Request, store Store) (*db.ReviewReviewerI
 	return store.ReviewReviewerByCookieHash(r.Context(), reviewTokenHash(c.Value))
 }
 
-func Viewer(displayName string, inv *db.ReviewSnapshotInvite) map[string]any {
+func Viewer(displayName string, inv *reviewstore.ReviewSnapshotInvite) map[string]any {
 	viewer := map[string]any{
 		"display_name": displayName,
 		"has_name":     displayName != "",
@@ -59,7 +59,7 @@ func Viewer(displayName string, inv *db.ReviewSnapshotInvite) map[string]any {
 	return viewer
 }
 
-func unlockedFor(ctx context.Context, store Store, snap *db.ReviewSnapshot, reviewer *db.ReviewReviewerIdentity, inv *db.ReviewSnapshotInvite, recordBypass bool) (bool, error) {
+func unlockedFor(ctx context.Context, store Store, snap *reviewstore.ReviewSnapshot, reviewer *reviewstore.ReviewReviewerIdentity, inv *reviewstore.ReviewSnapshotInvite, recordBypass bool) (bool, error) {
 	if !snap.HasPasscode {
 		return true, nil
 	}
@@ -79,7 +79,7 @@ func unlockedFor(ctx context.Context, store Store, snap *db.ReviewSnapshot, revi
 	return unlocked || bypass, nil
 }
 
-func serveSnapshot(w http.ResponseWriter, r *http.Request, store Store, snap *db.ReviewSnapshot, inv *db.ReviewSnapshotInvite, now time.Time) {
+func serveSnapshot(w http.ResponseWriter, r *http.Request, store Store, snap *reviewstore.ReviewSnapshot, inv *reviewstore.ReviewSnapshotInvite, now time.Time) {
 	reviewer, err := ensureReviewerIdentity(w, r, store)
 	if err != nil {
 		Error(w, http.StatusServiceUnavailable, "unavailable", "Failed to initialize reviewer session")
@@ -136,7 +136,7 @@ func serveSnapshot(w http.ResponseWriter, r *http.Request, store Store, snap *db
 	})
 }
 
-func serveAsset(w http.ResponseWriter, r *http.Request, store Store, snap *db.ReviewSnapshot, inv *db.ReviewSnapshotInvite, assetID string) {
+func serveAsset(w http.ResponseWriter, r *http.Request, store Store, snap *reviewstore.ReviewSnapshot, inv *reviewstore.ReviewSnapshotInvite, assetID string) {
 	if snap.HasPasscode {
 		reviewer, err := existingReviewerIdentity(r, store)
 		if err != nil {
@@ -154,7 +154,7 @@ func serveAsset(w http.ResponseWriter, r *http.Request, store Store, snap *db.Re
 		}
 	}
 	asset, err := store.ReviewSnapshotAsset(r.Context(), snap.ID, assetID)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		NotFound(w)
 		return
 	}

@@ -41,7 +41,7 @@ func closeTestLoop(t *testing.T, now time.Time, kind string) *proto.LoopInfo {
 	return meta.Loop
 }
 
-func closeTestTodo(t *testing.T) (*fleetTest, Todo, proto.Session) {
+func closeTestTodo(t *testing.T) (*fleetTest, todobook.Todo, proto.Session) {
 	t.Helper()
 	e := newRouteEnv(t, nil, false)
 	row := e.agents[0]
@@ -51,7 +51,7 @@ func closeTestTodo(t *testing.T) (*fleetTest, Todo, proto.Session) {
 
 // ownerClosesActiveTask presses Done or Pass from an app on a task whose Agent still runs something (#25811): the press
 // closes it at once, with no card in the main chat and no wait, and the reply says what the Agent still runs.
-func ownerClosesActiveTask(t *testing.T, s *Service, todo Todo, method, path, payload, agentTitle string, kind string) *httptest.ResponseRecorder {
+func ownerClosesActiveTask(t *testing.T, s *Service, todo todobook.Todo, method, path, payload, agentTitle string, kind string) *httptest.ResponseRecorder {
 	t.Helper()
 	res := httptest.NewRecorder()
 	s.ServeHTTP(res, httptest.NewRequest(method, path, strings.NewReader(payload)).WithContext(t.Context()))
@@ -219,7 +219,7 @@ func TestTaskCloseOwnerAppPressClosesAtOnce(t *testing.T) {
 func TestTaskCloseWorkRefusesWithdrawal(t *testing.T) {
 	ft, todo, row := closeTestTodo(t)
 	s, ctx := ft.s, t.Context()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -255,7 +255,7 @@ func TestTaskCloseWorkRefusesLeaderAndRehome(t *testing.T) {
 		}
 	}
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
-	if _, _, err := s.updateSupervision(ctx, lead.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, lead.ID, func(v *todobook.Supervision) bool { v.Supervisor = ""; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := s.autoDoneTodo(ctx, lead.ID, "Finished", time.Now().Add(-time.Minute)); err != nil || !ok {

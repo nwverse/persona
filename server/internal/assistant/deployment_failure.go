@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/deployverify/deploymentwake"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -36,11 +37,11 @@ func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return "", err
 		}
-		task, ok := s.todoNow(string(f.TodoID))
+		task, ok := s.book().Now(string(f.TodoID))
 		if !ok || task.DoneAt != nil || task.CancelledAt != nil {
 			return "unowned", nil
 		}
-		if !slices.ContainsFunc(task.Agents, func(a TodoAgent) bool {
+		if !slices.ContainsFunc(task.Agents, func(a todobook.TodoAgent) bool {
 			return a.MachineID == machine && a.SessionID != "" && a.ReleasedAt == nil && a.DismissedAt == nil && a.StartError == ""
 		}) {
 			return "unowned", nil

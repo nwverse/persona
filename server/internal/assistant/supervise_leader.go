@@ -6,14 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
-	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -91,7 +92,7 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 	cfg := s.settings(ctx)
 	supervisor := ""
 	for _, id := range []string{task.TodoID, task.ReuseTodo} {
-		if t, ok := s.todoNow(id); ok && t.Supervision.Assigned() {
+		if t, ok := s.book().Now(id); ok && t.Supervision.Assigned() {
 			supervisor = t.Supervision.Supervisor
 			break
 		}
@@ -128,7 +129,7 @@ func (s *Service) planTaskSupervisor(ctx context.Context, conversation string, t
 // effectiveSupervisor is the conversation that owns t: its recorded supervisor, main when it has none. Whoever handed a
 // task out keeps it; tasks planned before the supervisor source existed get theirs once, on load
 // (backfillPlanSupervisors), instead of a read-time legacy guess.
-func (s *Service) effectiveSupervisor(ctx context.Context, cfg Settings, t Todo) string {
+func (s *Service) effectiveSupervisor(ctx context.Context, cfg Settings, t todobook.Todo) string {
 	if t.Supervision == nil || t.Supervision.Supervisor == "" {
 		return cfg.Main
 	}
@@ -138,7 +139,7 @@ func (s *Service) effectiveSupervisor(ctx context.Context, cfg Settings, t Todo)
 // plannedLead is the direction lead that handed out t with task_plan before the supervisor source was recorded: the
 // lead its saved plan task named, else the lead conversation it came from ("a task from conversation X", Origin).
 // "" when neither is a lead now.
-func (s *Service) plannedLead(ctx context.Context, t Todo, plans map[string]*TaskPlan) string {
+func (s *Service) plannedLead(ctx context.Context, t todobook.Todo, plans map[string]*TaskPlan) string {
 	if p := plans[t.PlanID]; p != nil {
 		for _, task := range p.Tasks {
 			if task.TodoID == t.ID && s.supervisionRoleOf(ctx, task.Supervisor).IsLeader() {
@@ -162,7 +163,7 @@ func (s *Service) plannedLead(ctx context.Context, t Todo, plans map[string]*Tas
 // leaders' workers, explicit transfers and tasks other conversations planned keep their recorded supervisor.
 func (s *Service) backfillPlanSupervisors(ctx context.Context) {
 	cfg := s.settings(ctx)
-	todos := trackedTodoHeaders(&s.todos, func(t *Todo) bool { return t.Supervision != nil && !t.Supervision.Assigned() })
+	todos := s.book().TrackedHeaders(func(t todobook.Todo) bool { return t.Supervision != nil && !t.Supervision.Assigned() })
 	plans, _ := loadTodoPlans(ctx, s, todos)
 	moved := map[string]map[string]bool{} // former supervisor → the tasks the lead took back
 	for _, t := range todos {
@@ -178,16 +179,13 @@ func (s *Service) backfillPlanSupervisors(ctx context.Context) {
 			s.logf("task %s: backfill supervision: lead %s cannot receive supervision; left with %s", t.ID, short(lead), short(old))
 			continue
 		}
-		if _, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-			if v.SupervisorSource != "" {
-				return false
-			}
-			v.Supervisor, v.SupervisorSource = lead, "plan"
-			return true
-		}); err != nil {
+		out, _, err := s.book().BackfillPlanSupervisors(ctx, t.ID, lead, s.supervisionDB(), s.todoDB() != nil)
+		if err != nil {
 			s.logf("task %s: backfill supervision: %v", t.ID, err)
 			continue
 		}
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
 		if old == lead || old == "" {
 			continue
 		}
@@ -213,7 +211,7 @@ func (s *Service) backfillPlanSupervisors(ctx context.Context) {
 // them again under their new supervisor. Queue admission already acknowledged their outbox entries, and their old dedup
 // reservation would otherwise acknowledge the replay without delivering it. Other tasks in a mixed digest are regathered
 // too, exactly as dropQueuedSupervisionTasks preserves them for /stop (#5732).
-func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids map[string]bool, known []Todo, web string) {
+func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids map[string]bool, known []todobook.Todo, web string) {
 	b := &s.supervise
 	b.dedupMu.Lock()
 	defer b.dedupMu.Unlock()
@@ -255,11 +253,11 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g supervisequeue.S
 	if (g.MatterWake() || g.BgJob != nil || g.Kind == supervisequeue.SigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		return g.To
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.IsConcern() && (g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigPRMerged) {
+	if t, ok := s.book().Now(g.Todo); ok && t.IsConcern() && (g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigPRMerged) {
 		return cfg.Main
 	}
 	// Explicit escalations keep their destination; needs_user alone is not an escalation.
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() &&
+	if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() &&
 		g.Kind != supervisequeue.SigAsk && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated &&
 		!(g.Kind == supervisequeue.SigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
 		return s.effectiveSupervisor(ctx, cfg, t)
@@ -291,7 +289,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g supervisequeue.S
 	case supervisequeue.SigEscalated, supervisequeue.SigStarted, supervisequeue.SigStuckEscalated:
 		return cfg.Main
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil {
+	if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil {
 		sup := s.effectiveSupervisor(ctx, cfg, t)
 		if s.supervisionRoleOf(ctx, sup).IsLeader() {
 			if t.Supervision.StateOf(t) == todobook.ReviewNeedsUser {
@@ -331,13 +329,13 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 		}
 		return g.To
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.IsConcern() && (g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigPRMerged) {
+	if t, ok := s.book().Now(g.Todo); ok && t.IsConcern() && (g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigPRMerged) {
 		return cfg.Main
 	}
 	if to == "" || to == cfg.BackgroundSupervisor {
 		return to
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && !t.Supervision.Assigned() &&
+	if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil && !t.Supervision.Assigned() &&
 		s.sideDigestWaits(ctx, cfg, t.Supervision.Supervisor) {
 		return "" // an unmarked legacy side ledger hands over before any of its signals wake main
 	}
@@ -353,11 +351,11 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 			return cfg.Main
 		}
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision.Assigned() && to == t.Supervision.Supervisor && to != cfg.Main && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, to), to) {
+	if t, ok := s.book().Now(g.Todo); ok && t.Supervision.Assigned() && to == t.Supervision.Supervisor && to != cfg.Main && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, to), to) {
 		return "" // retain the assigned lead's work until it can receive policy; never route it to main
 	}
 	runtimeOrigin := false
-	if t, ok := s.todoNow(g.Todo); ok {
+	if t, ok := s.book().Now(g.Todo); ok {
 		runtimeOrigin = s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.Origin), t.Origin)
 	}
 	if to == cfg.Main && !runtimeOrigin {
@@ -393,7 +391,7 @@ func askedIn(list []prompts.SuperviseEntry) bool {
 // why, and the option the leader recommends. The user's decision card goes out as for any needs_user. held marks a
 // decision that is still held for the briefing with no phone push or card (#33596), so the digest renders the
 // can-wait variant instead of saying a card was sent.
-func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, askedAt time.Time, why, recommend string, held, heldTimeout bool) {
+func (s *Service) escalateToMain(ctx context.Context, by string, t todobook.Todo, round int, askedAt time.Time, why, recommend string, held, heldTimeout bool) {
 	seat, _ := s.activeSupervisor(ctx, by)
 	if s.privateSupervisor(ctx, seat.Space) {
 		why, recommend = supervisequeue.SigEscalated, ""

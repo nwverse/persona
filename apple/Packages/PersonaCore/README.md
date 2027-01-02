@@ -48,15 +48,17 @@ Errors from an effect callback are reported by the next test-only `flush` rather
 
 ## Pure projection binding (#8952)
 
-`PersonaCoreProjections` wraps the six existing pure C entry points: sort, answer, display_answer, stream_chunks,
-turns and task_index. Each accepts and returns a UTF-8 JSON document, without a core handle or a worker. An empty C
+`PersonaCoreProjections` wraps the existing pure C entry points: sort, answer, display_answer, stream_chunks,
+turns, task_index and the Wave 2 first batch needs_you, sidebar_chats, session_search, chat_search and inbox.
+Each accepts and returns a UTF-8 JSON document, without a core handle or a worker. An empty C
 result is an explicit error rather than an empty JSON value; the adapter copies the returned bytes and gives the
 allocation back with `persona_core_bytes_free` on every path. `displayAnswer` takes a bare JSON string for the option
 label. These synchronous calls run on their caller, so sizable projections stay off the main actor. No production
 client calls them yet.
 
 The test-only `ProjectionBindingReplay` harness (its `turns()` and `taskIndex()` extensions live in
-`TranscriptProjectionReplay.swift`) reads the unchanged fixtures and
+`TranscriptProjectionReplay.swift`, and the first batch lives in `FirstBatchProjectionReplay.swift`) reads the
+unchanged fixtures and
 compares complete expected objects, including exact array order and integer-vs-boolean distinctions. It pins exact
 case-name manifests, exercises malformed input in each domain, and catches deliberately wrong expected objects through
 the same comparison. `PersonaCoreProjectionTests` runs this on macOS through the real C XCFramework:
@@ -69,6 +71,13 @@ the same comparison. `PersonaCoreProjectionTests` runs this on macOS through the
 - Turns: all 57 static cases with the checked-in current-iOS overlay applied by the caller; 54 cases hold 73 complete
   turn objects, while three compare empty arrays only.
 - Task index: all five complete expected objects plus the background receipt boundary.
+- Needs you: all 18 complete objects, with `bot_homes` on the bot Home Chat case, plus the offset-time snapshot
+  and malformed inputs.
+- Sidebar chats: all 39 complete ordered five-section objects, pinned by the native name manifest.
+- Session search: all 32 shared-context queries plus the 2 Web compatibility cases, pinned by the native name
+  manifest.
+- Chat search: all 20 ordered field objects plus the wire-order tool input and injected prompt boundaries.
+- Inbox: all 65 complete results across the 10 manifest files, with caller-supplied headings for `inbox_list`.
 
 This is macOS-host SwiftPM binding evidence, not an iOS simulator or physical-device result. It does not cover
 production adapters, rendered lines, incremental rebuilds, `StreamRepair`, transport, performance or the minimum

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todocategory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -143,7 +144,7 @@ func TestTodoCategoriesInConversationWaitingFilter(t *testing.T) {
 			},
 		})
 		created := decodeTaskReply[struct {
-			Todo Todo `json:"todo"`
+			Todo todobook.Todo `json:"todo"`
 		}](t, e.must(http.MethodPost, "/api/v1/todos", `{"title":"Review the catalog","conversation_id":"catalog","waiting_kind":"external","waiting_on":"Partner confirmation"}`)).Todo
 		e.must(http.MethodPost, "/api/v1/todos", `{"title":"Review the summary","conversation_id":"catalog","waiting_kind":"owner_action"}`)
 		e.must(http.MethodPost, "/api/v1/todos", `{"title":"Review another catalog","conversation_id":"other","waiting_kind":"external"}`)
@@ -153,7 +154,7 @@ func TestTodoCategoriesInConversationWaitingFilter(t *testing.T) {
 			t.Fatalf("filtered response carries the full-list revision %q", revision)
 		}
 		list := decodeTaskReply[struct {
-			Todos []Todo `json:"todos"`
+			Todos []todobook.Todo `json:"todos"`
 		}](t, response).Todos
 		if len(list) != 1 || list[0].ID != created.ID {
 			t.Fatalf("filtered list = %+v, want only %s", list, created.ID)
@@ -224,17 +225,17 @@ func TestTodoCategoryManualCorrectionLearnsAndLocks(t *testing.T) {
 func TestTodoCategoryAsyncRechecksManualAndInputs(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		change func(*todoEnv, Todo, assistantwire.TodoCategorySettings)
+		change func(*todoEnv, todobook.Todo, assistantwire.TodoCategorySettings)
 		want   assistantwire.TodoCategorySource
 	}{
 		{name: "unmatched", want: assistantwire.TodoCategoryByAI},
-		{name: "manual clear wins", want: assistantwire.TodoCategoryManual, change: func(e *todoEnv, item Todo, _ assistantwire.TodoCategorySettings) {
+		{name: "manual clear wins", want: assistantwire.TodoCategoryManual, change: func(e *todoEnv, item todobook.Todo, _ assistantwire.TodoCategorySettings) {
 			e.must(http.MethodPut, "/api/v1/todos/"+item.ID+"/category", `{"category_id":""}`)
 		}},
-		{name: "new title matches rule", want: assistantwire.TodoCategoryByRule, change: func(e *todoEnv, item Todo, _ assistantwire.TodoCategorySettings) {
+		{name: "new title matches rule", want: assistantwire.TodoCategoryByRule, change: func(e *todoEnv, item todobook.Todo, _ assistantwire.TodoCategorySettings) {
 			e.must(http.MethodPatch, "/api/v1/todos/"+item.ID, `{"title":"Review the release"}`)
 		}},
-		{name: "settings changed", change: func(e *todoEnv, _ Todo, cfg assistantwire.TodoCategorySettings) {
+		{name: "settings changed", change: func(e *todoEnv, _ todobook.Todo, cfg assistantwire.TodoCategorySettings) {
 			cfg.UseAI = false
 			saveCategoryFixture(e.t, e, cfg)
 		}},
@@ -374,7 +375,7 @@ func TestTodoCategoryResultWriteDoesNotDelayCreationOrDispatch(t *testing.T) {
 			t.Fatalf("create response = %d %s", res.Code, res.Body)
 		}
 		out := decodeTaskReply[struct {
-			Todo Todo `json:"todo"`
+			Todo todobook.Todo `json:"todo"`
 		}](t, res).Todo
 		if out.CategoryID != cfg.Categories[1].ID || out.CategorySource != assistantwire.TodoCategoryByRule {
 			t.Fatalf("create did not return the immediate rule match: %+v", out.TodoCategoryAssignment)

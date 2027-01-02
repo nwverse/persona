@@ -102,7 +102,7 @@ func TestSideForksAndLinks(t *testing.T) {
 		t.Fatalf("the side's record %+v", st)
 	}
 	var side *proto.Session
-	list := n.sessionList(context.Background(), false)
+	list := n.listing().List(context.Background(), false)
 	for i := range list {
 		if list[i].SessionID == res.SessionID {
 			side = &list[i]

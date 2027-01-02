@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -302,11 +303,8 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 
 	t.Run("open todo session", func(t *testing.T) {
 		ft, _, row := idleArchiveTestSetup(t, now, nil)
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{"todo_open": {ID: "todo_open", Title: "active task", Agents: []TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}}
-		ft.s.todos.activeBySession = map[[2]string]string{{"mac", row.SessionID}: "todo_open"}
-		ft.s.todos.mu.Unlock()
+		seedTodoMap(ft.s, map[string]*todobook.Todo{"todo_open": {ID: "todo_open", Title: "active task", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}})
+		bookSetActiveSession(ft.s, "mac", row.SessionID, "todo_open")
 		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "open_todo_session")
 	})
 
@@ -530,10 +528,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 
 		// Open-todo Responsible session
 		ft2, _, row2 := idleArchiveTestSetup(t, now, nil)
-		ft2.s.todos.mu.Lock()
-		ft2.s.todos.loaded = true
-		ft2.s.todos.todos = map[string]*Todo{"todo_resp": {ID: "todo_resp", Title: "external responsible", Responsible: &db.TodoResponsible{Kind: db.ResponsibleSession, Name: "worker", MachineID: "mac", SessionID: row2.SessionID}}}
-		ft2.s.todos.mu.Unlock()
+		seedTodoMap(ft2.s, map[string]*todobook.Todo{"todo_resp": {ID: "todo_resp", Title: "external responsible", Responsible: &db.TodoResponsible{Kind: db.ResponsibleSession, Name: "worker", MachineID: "mac", SessionID: row2.SessionID}}})
 		expectIdleCode(t, postIdleArchive(ft2.s, "mac", row2.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, "open_todo_session")
 
 		// Offline desktop-app session (AgentSurface == desktop, SourceKind empty)
@@ -813,13 +808,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 	t.Run("P1-1 concurrent open-todo bind during stageIdleArchiveRecord DB wait refuses close", func(t *testing.T) {
 		now := time.Date(2026, 11, 26, 0, 30, 0, 0, time.UTC)
 		ft, rec, row := idleArchiveTestSetup(t, now, nil)
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{
-			"todo_concurrent": {ID: "todo_concurrent", Title: "concurrent open task"},
-		}
-		ft.s.todos.activeBySession = map[[2]string]string{}
-		ft.s.todos.mu.Unlock()
+		seedTodoMap(ft.s, map[string]*todobook.Todo{"todo_concurrent": {ID: "todo_concurrent", Title: "concurrent open task"}})
 
 		stageEntered := make(chan struct{})
 		stageRelease := make(chan struct{})
@@ -854,9 +843,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 		}()
 		bindDeadline := time.Now().Add(5 * time.Second)
 		for {
-			ft.s.todos.mu.RLock()
-			bound := ft.s.todos.activeBySession[[2]string{"mac", row.SessionID}] == "todo_concurrent"
-			ft.s.todos.mu.RUnlock()
+			bound := ft.s.book().ActiveTodoID([2]string{"mac", row.SessionID}) == "todo_concurrent"
 			if bound {
 				break
 			}
@@ -906,13 +893,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 			s.Rev = 4096
 			s.PaneID = "w2:p3"
 		})
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{
-			"todo_wait": {ID: "todo_wait", Title: "waits for close fence"},
-		}
-		ft.s.todos.activeBySession = map[[2]string]string{}
-		ft.s.todos.mu.Unlock()
+		seedTodoMap(ft.s, map[string]*todobook.Todo{"todo_wait": {ID: "todo_wait", Title: "waits for close fence"}})
 
 		retireEntered := make(chan struct{})
 		retireRelease := make(chan struct{})
@@ -1425,9 +1406,7 @@ func TestIdleArchiveDefersReadReceiptUntilCommit(t *testing.T) {
 	}
 	t.Run("archive-only reverify refusal rolls back without marking unread session read", func(t *testing.T) {
 		ft, rec, row := idleArchiveTestSetup(t, now, func(s *proto.Session) { s.Status = proto.StatusDone })
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded, ft.s.todos.todos, ft.s.todos.activeBySession = true, map[string]*Todo{"todo_rev": {ID: "todo_rev", Title: "blocks reverify"}}, map[[2]string]string{}
-		ft.s.todos.mu.Unlock()
+		seedTodoMap(ft.s, map[string]*todobook.Todo{"todo_rev": {ID: "todo_rev", Title: "blocks reverify"}})
 		entered, release := make(chan struct{}), make(chan struct{})
 		var once sync.Once
 		rec.mu.Lock()
@@ -1447,9 +1426,7 @@ func TestIdleArchiveDefersReadReceiptUntilCommit(t *testing.T) {
 			linkDone <- ft.s.linkTodoAgent(context.Background(), "todo_rev", "mac", row.SessionID, row.Title, row.Cwd, row.Agent)
 		}()
 		for {
-			ft.s.todos.mu.RLock()
-			bound := ft.s.todos.activeBySession[[2]string{"mac", row.SessionID}] == "todo_rev"
-			ft.s.todos.mu.RUnlock()
+			bound := ft.s.book().ActiveTodoID([2]string{"mac", row.SessionID}) == "todo_rev"
 			if bound {
 				break
 			}

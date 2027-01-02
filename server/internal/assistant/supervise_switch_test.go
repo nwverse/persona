@@ -137,7 +137,7 @@ func TestAutoSupervisionSwitchDefaultsOnAndSurvivesRestart(t *testing.T) {
 }
 
 func TestAutoSupervisionOffGathersAndSchedulesNothing(t *testing.T) {
-	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 		putAutoSupervision(t, s, false)
 		before := len(f.notices())
 		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "off-1", Minutes: 50})
@@ -156,7 +156,7 @@ func TestAutoSupervisionOffGathersAndSchedulesNothing(t *testing.T) {
 // Turned back on, only what happens afterwards is told: what was gathered or queued while on, and withdrawn when it was
 // turned off, is not replayed.
 func TestAutoSupervisionOnAgainTakesOnlyNewEvents(t *testing.T) {
-	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour} // gathered, not yet sent
 		old := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Key: "before-off", Detail: "cut off"}
 		s.signal(old)
@@ -201,7 +201,7 @@ func TestAutoSupervisionOffWithdrawsQueuedDigest(t *testing.T) {
 
 // A timer that was already running when the switch went off sends nothing, and what it held is withdrawn.
 func TestAutoSupervisionOffStopsARunningDigestTimer(t *testing.T) {
-	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Key: "timer", Detail: "cut off"})
 		mem, _, timer := gatheredSignals(s)
 		failSupervisionIf(t, mem != 1 || !timer, "fixture: memory=%d timer=%v", mem, timer)
@@ -375,7 +375,7 @@ func TestAutoSupervisionOffRestartDoesNotResend(t *testing.T) {
 // keep a failed message for a day does not start.
 func TestAutoSupervisionOffLeaderMessageIsSuppressed(t *testing.T) {
 	s, f, _ := newSupervisedService(t)
-	lead := TodoAgent{MachineID: "box", SessionID: "leader1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "leader1"}
 	setAutoSupervisionQuietly(t, s, false)
 	calls := f.callCount()
 	sendErr := s.sendToLeader(context.Background(), lead, "text", nil, nil, nil, nil)
@@ -663,7 +663,7 @@ func TestAutoSupervisionModeAPIKeepsTheSwitchCompatible(t *testing.T) {
 
 // outcomes gathers and sends a task's stop, and gathers nothing of the routine checks while it runs.
 func TestAutoSupervisionOutcomesSendsOutcomesOnly(t *testing.T) {
-	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 		putSupervisionMode(t, s, "outcomes")
 		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "o-stalled", Minutes: 50})
 		s.queueSignal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigNoProgress, Key: "o-noprogress"})
@@ -825,7 +825,7 @@ func TestAutoSupervisionOutcomesRelayBoundaries(t *testing.T) {
 // carries an outcome goes to the leader's session.
 func TestAutoSupervisionOutcomesLeaderRouting(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
-	lead := TodoAgent{MachineID: "box", SessionID: "leader1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "leader1"}
 	setSupervisionModeQuietly(t, s, supervisionModeOutcomes)
 	routine := []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigNoProgress, Key: "l-noprogress"}}
 	calls := f.callCount()

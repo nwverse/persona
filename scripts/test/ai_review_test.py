@@ -1448,21 +1448,13 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
         wf_path = ROOT / ".github" / "workflows" / "ai-review.yml"
         wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
         triggers = wf["on"]
-        self.assertIn("pull_request_target", triggers)
-        self.assertIn("labeled", triggers["pull_request_target"]["types"])
-        self.assertIn("unlabeled", triggers["pull_request_target"]["types"])
-        self.assertIn("workflow_dispatch", triggers)
+        # Public repositories block pull_request_target by default (Dec 2026 GitHub policy) and emit
+        # startup_failure on every PR push; keep this workflow strictly workflow_dispatch on default branch.
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
         self.assertEqual(wf["permissions"], {})
         job = wf["jobs"]["review"]
         self.assertEqual(job["runs-on"], "persona-linux-fast")
-        self.assertIn("vars.AI_REVIEW_AUTO_ENABLED == 'true'", job["if"])
-        self.assertIn("contains(github.event.pull_request.labels.*.name, 'ai-review')", job["if"])
-        self.assertIn("github.event.pull_request.draft != true", job["if"])
-        self.assertIn("!contains(github.event.pull_request.labels.*.name, 'ma-skip')", job["if"])
-        self.assertIn("vars.PERSONASIDE_BOT_APP_ID != ''", job["if"])
-        self.assertIn("vars.MA_REVIEW_ARK_BASE_URL != ''", job["if"])
-        self.assertIn("vars.MA_REVIEW_ENVIRONMENT_ID != ''", job["if"])
-        # Concurrency must be job-level so skipped unrelated label events never cancel an active review.
+        self.assertIn("github.event.repository.default_branch", job["if"])
         self.assertNotIn("concurrency", wf)
         self.assertIn("concurrency", job)
         self.assertEqual(job["concurrency"]["cancel-in-progress"], "true")

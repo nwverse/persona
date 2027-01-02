@@ -99,27 +99,6 @@ func TestAssistantCodexAlwaysStaysAtHub(t *testing.T) {
 	}
 }
 
-func TestResetAssistantPermissionsRuntimeNeedsRestart(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	sid := startedAssistant(t, n, host)
-	raw, err := nodeCall(t, n, "assistant.permissions.reset", map[string]any{"session_id": sid})
-	if err != nil || !strings.Contains(string(raw), `"restart_required":true`) {
-		t.Fatalf("runtime reset must disclose the limitation: %s %v", raw, err)
-	}
-	if len(host.got("session.close")) != 0 || len(host.got("session.interrupt")) != 0 {
-		t.Fatal("runtime interrupted or destroyed instead of reporting the unsupported reset")
-	}
-}
-
-func TestResetAssistantPermissionsRejectsTerminal(t *testing.T) {
-	n := codexTestNode(t)
-	if _, err := nodeCall(t, n, "assistant.permissions.reset", map[string]any{"session_id": "88888888-8888-4888-8888-888888888888"}); err == nil {
-		t.Fatal("reset accepted a conversation the node does not own")
-	}
-}
-
 func TestInboxBashOmitsAlwaysKeys(t *testing.T) {
 	t.Run("live inbox session omits tool:Bash always_keys", func(t *testing.T) {
 		n := codexTestNode(t)

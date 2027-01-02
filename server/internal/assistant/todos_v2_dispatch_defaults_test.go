@@ -28,27 +28,23 @@ func dispatchToolFrom(t testing.TB, s *Service, sessionID, name string, args any
 	return r.Content[0].Text, r.IsError
 }
 
-func dispatchNewTodo(t testing.TB, s *Service, sessionID string, args any) Todo {
+func dispatchNewTodo(t testing.TB, s *Service, sessionID string, args any) todobook.Todo {
 	t.Helper()
 	before := map[string]bool{}
-	s.todos.mu.RLock()
-	for id := range s.todos.todos {
-		before[id] = true
+	for _, td := range s.book().TreeRows() {
+		before[td.ID] = true
 	}
-	s.todos.mu.RUnlock()
 	if out, bad := dispatchToolFrom(t, s, sessionID, "task_plan", args); bad {
 		t.Fatalf("task_plan from %s failed: %s", sessionID, out)
 	}
 	waitFor(t, "the dispatch to finish", func() bool { return s.taskStarting.Load() == 0 })
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for id, td := range s.todos.todos {
-		if !before[id] {
-			return copyTodoLocked(td)
+	for _, td := range s.book().TreeRows() {
+		if !before[td.ID] {
+			return td
 		}
 	}
 	t.Fatalf("task_plan from %s created no new todo", sessionID)
-	return Todo{}
+	return todobook.Todo{}
 }
 
 func dispatchTaskArgs(title string, over map[string]any) map[string]any {
@@ -116,7 +112,7 @@ func TestTodosV2DispatchDefaultsRespectExplicitAndReusedValues(t *testing.T) {
 		t.Fatalf("reuse preserved task_plan failed: %s", out)
 	}
 	waitFor(t, "the reuse dispatch to finish", func() bool { return s.taskStarting.Load() == 0 })
-	if gotPreserved, _ := s.todoNow(reusedPreserved.ID); gotPreserved.Audience != db.AudienceHuman || gotPreserved.DirectionID != "dir_existing" {
+	if gotPreserved, _ := s.book().Now(reusedPreserved.ID); gotPreserved.Audience != db.AudienceHuman || gotPreserved.DirectionID != "dir_existing" {
 		t.Fatalf("reused todo values overwritten: audience=%q direction_id=%q", gotPreserved.Audience, gotPreserved.DirectionID)
 	}
 	reusedBlank, err := s.createTodo(ctx, "Existing blank todo", "", "lead0001", "")
@@ -127,7 +123,7 @@ func TestTodosV2DispatchDefaultsRespectExplicitAndReusedValues(t *testing.T) {
 		t.Fatalf("reuse blank task_plan failed: %s", out)
 	}
 	waitFor(t, "the blank reuse dispatch to finish", func() bool { return s.taskStarting.Load() == 0 })
-	if gotBlank, _ := s.todoNow(reusedBlank.ID); gotBlank.Audience != db.AudienceAutonomous || gotBlank.DirectionID != "lead0001" {
+	if gotBlank, _ := s.book().Now(reusedBlank.ID); gotBlank.Audience != db.AudienceAutonomous || gotBlank.DirectionID != "lead0001" {
 		t.Fatalf("reused blank todo did not receive defaults: audience=%q direction_id=%q", gotBlank.Audience, gotBlank.DirectionID)
 	}
 }
@@ -146,38 +142,38 @@ func TestTodosV2DispatchDefaultsAutoSeenEndToEnd(t *testing.T) {
 	if err := s.linkTodoAgent(ctx, td.ID, "box", "auto_e2e_w1", "E2E Worker", "/code/app", "claude"); err != nil {
 		t.Fatal(err)
 	}
-	beforeAccept, _ := s.todoNow(td.ID)
+	beforeAccept, _ := s.book().Now(td.ID)
 	reportCleanFindings(t, s, beforeAccept)
-	origAgents := append([]TodoAgent(nil), beforeAccept.Agents...)
+	origAgents := append([]todobook.TodoAgent(nil), beforeAccept.Agents...)
 	reviewPayload, _ := json.Marshal(map[string]any{"todo_id": td.ID, "verdict": todobook.ReviewAccepted, "note": "Verified", "checks": []map[string]any{{"criterion": "tests pass", "met": true, "evidence": "ok"}}})
 	if out, err := s.toolTaskReview(ctx, "lead0001", reviewPayload); err != nil {
 		t.Fatalf("toolTaskReview: err=%v out=%s", err, out)
 	}
-	if afterAccept, _ := s.todoNow(td.ID); afterAccept.DoneAt == nil || afterAccept.SeenAt == nil || afterAccept.AutoSeenUndone || s.fleet.list.SeenAt("box", "auto_e2e_w1").IsZero() {
+	if afterAccept, _ := s.book().Now(td.ID); afterAccept.DoneAt == nil || afterAccept.SeenAt == nil || afterAccept.AutoSeenUndone || s.fleet.list.SeenAt("box", "auto_e2e_w1").IsZero() {
 		t.Fatalf("expected auto-seen after leader review accept: %+v", afterAccept)
 	}
 	if wUndo := doTodoHTTP(s, http.MethodDelete, "/api/v1/todos/"+td.ID+"/seen", ""); wUndo.Code != http.StatusOK {
 		t.Fatalf("DELETE /seen: code=%d body=%s", wUndo.Code, wUndo.Body.String())
 	}
-	if afterUndo, _ := s.todoNow(td.ID); afterUndo.SeenAt != nil || !afterUndo.AutoSeenUndone {
+	if afterUndo, _ := s.book().Now(td.ID); afterUndo.SeenAt != nil || !afterUndo.AutoSeenUndone {
 		t.Fatalf("after DELETE /seen: seen=%v undone=%t", afterUndo.SeenAt, afterUndo.AutoSeenUndone)
 	}
 	if out, err := s.toolTaskReview(ctx, "lead0001", reviewPayload); err != nil {
 		t.Fatalf("re-accept toolTaskReview: err=%v out=%s", err, out)
 	}
-	if afterReaccept, _ := s.todoNow(td.ID); afterReaccept.SeenAt != nil || !afterReaccept.AutoSeenUndone {
+	if afterReaccept, _ := s.book().Now(td.ID); afterReaccept.SeenAt != nil || !afterReaccept.AutoSeenUndone {
 		t.Fatalf("re-accept overwrote AutoSeenUndone: seen=%v undone=%t", afterReaccept.SeenAt, afterReaccept.AutoSeenUndone)
 	}
-	afterUndo, _ := s.todoNow(td.ID)
-	agentsAfterUndo := append([]TodoAgent(nil), afterUndo.Agents...)
-	if existing, ok := s.todoNow(td.ID); !ok || existing.Origin != "lead0001" || existing.Supervision == nil || existing.Supervision.Supervisor != "lead0001" ||
+	afterUndo, _ := s.book().Now(td.ID)
+	agentsAfterUndo := append([]todobook.TodoAgent(nil), afterUndo.Agents...)
+	if existing, ok := s.book().Now(td.ID); !ok || existing.Origin != "lead0001" || existing.Supervision == nil || existing.Supervision.Supervisor != "lead0001" ||
 		!reflect.DeepEqual(existing.Agents, agentsAfterUndo) || agentRecords(t, existing.Agents) != agentRecords(t, origAgents) ||
 		existing.DirectionID != "lead0001" || existing.Audience != db.AudienceAutonomous || !existing.AutoSeenUndone {
 		t.Fatalf("existing todo changed after review: ok=%v %+v", ok, existing)
 	}
 }
 
-func agentRecords(t *testing.T, agents []TodoAgent) string {
+func agentRecords(t *testing.T, agents []todobook.TodoAgent) string {
 	t.Helper()
 	b, err := json.Marshal(agents)
 	if err != nil {

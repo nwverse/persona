@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -154,7 +155,7 @@ func TestRuntimeAssistantQueue(t *testing.T) {
 		t.Fatalf("assistant send-now: %s, %v", out, err)
 	}
 	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + subagentSep + child}); runtimeextras.RPCCode(err) != "unsupported" || len(host.got(method)) != 1 {
+		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + stream.SubagentSep + child}); runtimeextras.RPCCode(err) != "unsupported" || len(host.got(method)) != 1 {
 			t.Fatalf("%s forwarded to subagent: %v", method, err)
 		}
 	}

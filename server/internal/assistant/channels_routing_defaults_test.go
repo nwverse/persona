@@ -13,8 +13,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -234,7 +236,10 @@ func TestFeishuTopicRoutingAcrossSavedIntegrationsPreferences(t *testing.T) {
 			"target_overrides": map[string]*channel.TargetOverride{channel.Feishu: {Mode: channel.TargetOverrideTopics}},
 		}, nil
 	})
-	putTodo(e.s, Todo{ID: "topic-todo", Title: "Topic", Origin: "c1x1x1", Thread: &TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread}})
+	putTodo(e.s, todobook.Todo{ID: "topic-todo", Title: "Topic", Origin: "c1x1x1"})
+	if _, err := e.s.bindThread(context.Background(), "topic-todo", db.TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread}, nil); err != nil {
+		t.Fatal(err)
+	}
 	for i, on := range []bool{false, true} {
 		seedIntegrationsV2Preference(t, e.s, on)
 		rec := channelAPIRequest(t, e.s, http.MethodGet, "/api/v1/channels/feishu", "full", "")
