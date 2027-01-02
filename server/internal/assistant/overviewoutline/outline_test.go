@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline"
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -34,7 +35,7 @@ func (h *host) OutlineDirectionLabels(context.Context) map[string]string {
 // storeBase is the platform the routes read: only its store.
 type storeBase struct {
 	platform.Base
-	st *db.DB
+	st platform.Store
 }
 
 func (b storeBase) Store() platform.Store { return b.st }
@@ -520,3 +521,30 @@ func TestIngestFilesUnderASubgroupRenamedByTheOwner(t *testing.T) {
 		t.Fatalf("renamed subgroup lost its identity: %+v", nodes)
 	}
 }
+
+// TestRepositoryStoreExposesOutlineStore verifies that the production composite
+// *repositorystore.Store satisfies overviewoutline.Store and resolves through
+// outlinestore.Resolve so routes never return 503 ErrStoreUnavailable in production.
+func TestRepositoryStoreExposesOutlineStore(t *testing.T) {
+	composite := repositorystore.New(&db.DB{})
+	resolved, ok := outlinestore.Resolve[overviewoutline.Store](composite)
+	if !ok || resolved == nil {
+		t.Fatal("outlinestore.Resolve[overviewoutline.Store](repositorystore.New(&db.DB{})) failed, want resolved store")
+	}
+
+	// Register routes against the production composite store and verify the handler
+	// reaches the store (returning 500 db.ErrNilExecutor on detached DB, NOT 503 ErrStoreUnavailable).
+	h := &host{now: time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)}
+	mux := http.NewServeMux()
+	overviewoutline.Register(func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }, storeBase{st: composite},
+		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/assistant/overview-outline", nil))
+	if rec.Code == http.StatusServiceUnavailable {
+		t.Fatalf("GET /overview-outline with *repositorystore.Store = 503 (%s), store not wired into composite", rec.Body.String())
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /overview-outline with detached *repositorystore.Store = %d (%s), want 500", rec.Code, rec.Body.String())
+	}
+}
+
