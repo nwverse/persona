@@ -8,7 +8,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -63,10 +62,8 @@ type Store struct {
 	renewals      int
 }
 
-// Transaction fails: an empty database has no seats to read.
-func (s *Store) Transaction(context.Context, func(pgx.Tx) error) error {
-	return errors.New("ownerwordstest: no seats")
-}
+// Transaction reads nothing: the store has no seats.
+func (s *Store) Transaction(context.Context, func(pgx.Tx) error) error { return nil }
 
 var (
 	_ ownerwords.Store         = (*Store)(nil)
