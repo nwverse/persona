@@ -144,6 +144,14 @@ impl Work {
         }
     }
 
+    // A failed attempt can write done_at without closing the task for history.
+    // Such a row can connect related work but need not be a replacement itself.
+    fn closed_for_history(&self) -> bool {
+        self.terminal()
+            || self.superseded()
+            || (self.done() && (self.cancelled() || !(present(&self.start_error) || self.failed())))
+    }
+
     pub(super) fn failure<'a>(&'a self, page: &Page<'a>, from: Option<i128>) -> Option<&'a str> {
         let mut mine = self
             .links()
@@ -155,8 +163,7 @@ impl Work {
                 return self.start_error.as_deref();
             }
         } else if mine.peek().is_none()
-            && !self.terminal()
-            && (!self.done() || self.failed())
+            && !self.closed_for_history()
             && let Some(plan) = self.plan_id.as_ref().and_then(|id| page.plans.get(id))
             && let Some(task) = plan.tasks.iter().find(|t| nonempty(&t.todo_id) == Some(&self.id))
             && !task.error.is_empty()
@@ -197,8 +204,8 @@ pub(super) fn covered(todos: &[Record<Work>], now: Option<Time>) -> HashSet<&Tod
             if t.cancelled() || t.reason() == Some("canceled") {
                 return None;
             }
-            let finished = !failed[i]
-                && (t.done() || t.terminal() || t.view.as_ref().is_some_and(|v| v.phase.as_deref() == Some("done")));
+            let view_done = t.view.as_ref().is_some_and(|v| v.phase.as_deref() == Some("done"));
+            let finished = !failed[i] && (t.closed_for_history() || view_done);
             if closed {
                 replacement[i] = finished;
                 return (t.done() || finished).then_some(());
@@ -206,7 +213,8 @@ pub(super) fn covered(todos: &[Record<Work>], now: Option<Time>) -> HashSet<&Tod
             let deferred = t.view.as_ref().is_some_and(|v| v.section.as_deref() == Some("someday"))
                 || t.someday_until.is_some_and(|at| at.0 > 0 && now.is_none_or(|n| n < at));
             let concern = !t.done() && t.kind.as_deref() == Some("concern");
-            replacement[i] = !failed[i] && !deferred && !concern;
+            let open = !failed[i] && !deferred && !concern && !t.done() && !view_done;
+            replacement[i] = open || finished;
             (!concern && (failed[i] || !deferred)).then_some(())
         });
         let covered: HashSet<_> = roots

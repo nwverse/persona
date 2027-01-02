@@ -1355,6 +1355,8 @@ pins names and order, not answers.
   task order, empty lines and the original order of agents within the first two-minute wave. Compare links at
   millisecond precision, including the plan's instant but excluding the next takeover. An unseen successor can
   claim a live agent, not a released one. Only an omitted agent list permits the confirmed placement fallback.
+  A replacement needs to be open or finished. A nonterminal row with a start diagnostic and `done_at` can
+  connect related work, but cannot by itself cover another failed start.
   Reject excessive fan-out: tasks times (tasks plus links plus plans) above 8,388,608 or more than 512 KiB of repeated
   card IDs and agent names including 32 bytes per card.
 - [Pending cards](../../spec/fixtures/persona-cards/README.md): pass one manager's `{sessions, interactions, muted?}`.

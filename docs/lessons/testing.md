@@ -871,7 +871,8 @@ Keep those distinctions separate from agreement on the original fixtures.
 The node validates the page with a resolver that never looks up names. A private IP literal needs consent;
 a DNS name has no resolved address at this stage. The client link classifier deliberately treats local names
 more strictly. Share the literal and metadata checks, not the final classification. Compare the raw fields to
-the node first, then pass the event to the Web parser. Neither result authorizes navigation.
+the node first, then pass the event to the Web parser. For example, Go 1.27 accepts a stray closing bracket
+in a DNS name, while the Web URL parser rejects it. Assert both outcomes. Neither result authorizes navigation.
 
 ## Exercise the generated Node-API callbacks without changing device registration (#53152)
 

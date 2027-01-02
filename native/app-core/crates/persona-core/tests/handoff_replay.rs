@@ -292,6 +292,67 @@ fn identities_and_first_release_tie_are_not_guessed() {
 }
 
 #[test]
+fn node_offer_and_browser_acceptance_are_different_checks() {
+    // Go 1.27 net/url rejects a misplaced '[' but permits a stray ']'.
+    // The Web event reader's independent URL check is exercised in the differential.
+    for (bracket, offered) in [(']', true), ('[', false)] {
+        let url = format!("http://a{bracket}b.applink.feishu.cn/");
+        let origin = format!("http://example.org{bracket}/");
+        let page = project(PREVIEW, &json!({"kind":"page","url":url,"allow_private":false}));
+        assert_eq!(page["handoff_eligible"], offered);
+        assert_eq!(page["handoff_url"], if offered { url.as_str() } else { "" });
+        let blocked = project(
+            PREVIEW,
+            &json!({"kind":"blocked","url":"figma:open","origin":origin,"allow_private":false}),
+        );
+        assert_eq!(blocked["handoff_eligible"], offered);
+        assert_eq!(blocked["handoff_url"], if offered { origin.as_str() } else { "" });
+    }
+}
+
+#[test]
+fn a_diagnostic_with_a_close_time_is_not_itself_a_replacement() {
+    // Exercise both joins: work title across plans and closed siblings on plan alone.
+    for sibling in [false, true] {
+        let mut failed = json!({"id":"t","plan_id":"p","title":"Example work","agents":[],"start_error":"offline"});
+        if sibling {
+            failed["done_at"] = json!("2026-11-10T08:01:00Z");
+        }
+        for (flags, state) in [
+            (
+                json!({"done_at":"2026-11-10T08:05:00Z","start_error":"late diagnostic","phase":"working"}),
+                "failed",
+            ),
+            (
+                json!({"done_at":"2026-11-10T08:05:00Z","start_error":"late diagnostic","phase":"done"}),
+                "starting",
+            ),
+            (json!({"done_at":"2026-11-10T08:05:00Z","phase":"working"}), "starting"),
+            (
+                json!({"done_at":"2026-11-10T08:05:00Z","done_by":"cancelled"}),
+                "failed",
+            ),
+            (
+                json!({"start_error":"late diagnostic","phase":"working"}),
+                if sibling { "failed" } else { "starting" },
+            ),
+        ] {
+            let mut other = flags;
+            other["id"] = json!("u");
+            other["plan_id"] = json!(if sibling { "p" } else { "q" });
+            other["title"] = json!(if sibling { "Different task" } else { "Example work" });
+            let input = json!({"conversation":"main","plans":[{"id":"p","conversation":"main","state":"started",
+                "created_at":"2026-11-10T08:00:00Z","tasks":[{"title":"Example work","todo_id":"t"}]}],"todos":[failed,other]});
+            assert_eq!(
+                project(PLANS, &input),
+                json!({"p":[{"agent":null,"todo":"t","state":state}]}),
+                "{input}"
+            );
+        }
+    }
+}
+
+#[test]
 fn placement_requires_an_omitted_roster_and_retries_use_feed_whitespace() {
     let mut page = json!({"conversation":"main","plans":[{"id":"p","conversation":"main","state":"started","tasks":[
         {"title":"abc\u{feff}def","error":"refused"},

@@ -44,9 +44,10 @@ function goReferences(preview, pending) {
   }
 }
 
+const schemes = read('server/internal/node/preview/local/handoff_custom_schemes.txt').trim().split(/\s+/);
+
 function previewInputs() {
   const rows = previews.cases.map(c => c.input);
-  const schemes = read('server/internal/node/preview/local/handoff_custom_schemes.txt').trim().split(/\s+/);
   const hosts = ['applink.larkoffice.com', 'applink.larksuite.com', 'applink.feishu.cn',
     'login.microsoftonline.com', 'login.microsoft.com', 'login.live.com', 'okta.com', 'oktapreview.com'];
   for (const domain of hosts) {
@@ -164,6 +165,21 @@ function planInputs() {
         todos: replace ? [row, { ...todo, id: 'u', plan_id: 'other' }] : [row] });
     }
   }
+  // Vary the proposed replacement as well as the failed row. A close timestamp
+  // can record an unsuccessful attempt without closing the task for history.
+  for (const closed of [false, true]) for (const sameTitle of [false, true]) for (const sibling of [false, true]) {
+    for (const done_at of [undefined, at(300000)]) for (const start_error of [undefined, 'late diagnostic']) {
+      for (const patch of [{}, { phase: 'working' }, { phase: 'done' }, { phase: 'needs_you' },
+        { done_by: 'reported', phase: 'working' }, { done_by: 'cancelled' }, { done_by: 'review' },
+        { view: { phase: 'ready' } }, { view: { phase: 'done' } }, { view: { reason: 'failed_start' } },
+        { failed_start_superseded: false }, { kind: 'concern' }, { view: { section: 'someday' } }]) {
+        const original = { ...todo, agents: [], done_at: closed ? at(60000) : undefined, start_error: 'offline' };
+        const replacement = { ...todo, id: 'u', plan_id: sibling ? 'p' : 'q', title: sameTitle ? todo.title : 'Another task',
+          done_at, start_error, ...patch };
+        rows.push({ conversation: 'main', plans: [plan('p', 0, [{ todo_id: 't' }])], todos: [original, replacement] });
+      }
+    }
+  }
   for (const gap of [' ', '\u00a0', '\u0085', '\ufeff', '.', '-', '★', '\u0301']) {
     const title = `abc${gap}def`;
     for (const alternative of ['ABCDE F', 'abc def', 'abcd', 'abcd#42', 'ab_c.de*f']) {
@@ -187,8 +203,14 @@ function cardOf(h) {
 
 test('Go handoff rules and counts, Web event readers and planHandoffs vs the Rust host', async t => {
   const preview = previewInputs(), pending = cardInputs(), lines = planInputs();
-  const { offers, counted } = goReferences(preview, pending);
-  assert.equal(offers.length, preview.length);
+  // The raw node classifier and the browser's event consumer guard different
+  // boundaries. Pin both outcomes on the exact counterexamples from review.
+  const probes = [
+    { kind: 'blocked', url: `${schemes[0]}://open`, origin: 'http://example.org]/', allow_private: false },
+    { kind: 'page', url: 'http://a]b.applink.feishu.cn/', allow_private: false },
+  ];
+  const { offers, counted } = goReferences([...preview, ...probes], pending);
+  assert.equal(offers.length, preview.length + probes.length);
   assert.equal(counted.length, pending.length);
   const server = await createServer({ root: web, configFile: false, logLevel: 'error', optimizeDeps: { noDiscovery: true },
     server: { middlewareMode: true, hmr: false, ws: false, watch: null } });
@@ -212,6 +234,19 @@ test('Go handoff rules and counts, Web event readers and planHandoffs vs the Rus
     }
   }
   t.diagnostic(`${preview.length} preview offers: Go classification + Web event parsing, including ${previews.cases.length} official`);
+  for (const [i, input] of probes.entries()) {
+    const offer = offers[preview.length + i];
+    assert.deepEqual(await core.projection('preview_handoff', input), offer);
+    assert.equal(offer.handoff_eligible, true);
+    assert.equal(offer.handoff_url, input.origin ?? input.url);
+    assert.equal(safeHandoffHTTPURL(offer.handoff_url), null);
+    if (input.kind === 'blocked') {
+      assert.deepEqual(parseBlockedHandoffMessage(offer), { eligible: false, reason: 'custom_scheme' });
+    } else {
+      assert.equal(parsePageHandoffMessage(offer), null);
+    }
+  }
+  t.diagnostic(`${probes.length} stray closing brackets: Rust = Go offer; independent Web URL and event checks refuse both`);
   for (const [i, input] of pending.entries()) {
     const actual = await core.projection('persona_cards', input);
     assert.deepEqual(actual, counted[i], `Go fleet ${i}: ${JSON.stringify(input)}`);
