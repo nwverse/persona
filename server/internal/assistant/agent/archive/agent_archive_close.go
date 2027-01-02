@@ -52,6 +52,12 @@ type CloseResult struct {
 
 func Closed(session string) CloseResult { return CloseResult{outcome: CloseClosed, session: session} }
 func Refused() CloseResult              { return CloseResult{outcome: CloseRefused} }
+
+// NewCloseResult constructs a CloseResult from its outcome, optional i18n reason key, and optional node detail.
+func NewCloseResult(outcome, reasonKey, detail string) CloseResult {
+	return CloseResult{outcome: outcome, reasonKey: reasonKey, detail: detail}
+}
+
 func (r CloseResult) Closed() bool      { return r.outcome == CloseClosed }
 func (r CloseResult) Outcome() string   { return r.outcome }
 func (r CloseResult) ReasonKey() string { return r.reasonKey }
@@ -84,7 +90,7 @@ func (svc *Owner) ArchiveAndClose(ctx context.Context, mid, sid string) (CloseRe
 			svc.RetryNativeArchiveClosed(ctx, row)
 		}
 		if !row.Assistant && row.Cwd != "" {
-			svc.host.Reclaim(ctx, row.MachineID, res.session, row.Cwd)
+			svc.reclaimOnArchiveAsync(ctx, row.MachineID, res.session, row.Cwd)
 		}
 	}
 	return res, nil
@@ -289,7 +295,7 @@ func (s *Owner) PersistRetired(ctx context.Context, machineID string, c proto.Se
 	pm, cerr := s.CompleteClose(ctx, c, time.Now().UTC(), false)
 	if cerr != nil {
 		s.host.Logf("%s %s/%s: archive close reason: %v", label, machineID, textfmt.Short(c.SessionID), cerr)
-		s.host.PublishList(machineID)
+		s.host.PublishListAtArchiveMark(machineID)
 		return changedAt, cerr
 	}
 	if pm != 0 {

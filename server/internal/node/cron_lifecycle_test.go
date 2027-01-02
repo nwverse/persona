@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,16 +67,16 @@ func TestBackgroundTasksOneShotCronLifecycle(t *testing.T) {
 	const cron = "*/15 * * * *"
 	oneShotNodeWrite(t, path, oneShotNodeCall(now.Add(-time.Minute), "job-a", cron), oneShotNodeResult(now.Add(-time.Minute+time.Second), "job-a", next))
 	n := &Node{}
-	_, loop, _, pending := n.backgroundTasks(path)
+	_, loop, _, pending := n.metadata().BackgroundTasks(path)
 	if pending || loop == nil || loop.Kind != "wakeup" || loop.Cron != cron || loop.NextAt.UnixMilli() != next.UnixMilli() {
 		t.Fatalf("incremental scan loop = %+v, pending=%v", loop, pending)
 	}
 	oneShotNodeWrite(t, path, oneShotNodeFire(next, "job-other", cron))
-	if _, loop, _, _ = n.backgroundTasks(path); loop == nil {
+	if _, loop, _, _ = n.metadata().BackgroundTasks(path); loop == nil {
 		t.Fatal("a different job's fire cleared the incremental wake")
 	}
 	oneShotNodeWrite(t, path, oneShotNodeFire(next, "job-a", cron))
-	if _, loop, _, _ = n.backgroundTasks(path); loop != nil {
+	if _, loop, _, _ = n.metadata().BackgroundTasks(path); loop != nil {
 		t.Fatalf("matching fire left the incremental wake behind: %+v", loop)
 	}
 }
@@ -86,7 +88,7 @@ func TestBackgroundTasksExpiresOneShotCron(t *testing.T) {
 		oneShotNodeCall(now.Add(-20*time.Minute), "job-old", "*/15 * * * *"),
 		oneShotNodeResult(now.Add(-20*time.Minute+time.Second), "job-old", now.Add(-16*time.Minute)))
 	n := &Node{}
-	if _, loop, _, _ := n.backgroundTasks(path); loop != nil {
+	if _, loop, _, _ := n.metadata().BackgroundTasks(path); loop != nil {
 		t.Fatalf("overdue one-shot wake survived the background scan: %+v", loop)
 	}
 }
@@ -102,11 +104,8 @@ func TestMetaExpiresCachedLoopWithoutFileChange(t *testing.T) {
 	}
 	now := time.Now()
 	n := &Node{}
-	n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{path: {
-		size: st.Size(), mtime: st.ModTime(), readAt: now.Add(-time.Hour),
-		loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(-16 * time.Minute)},
-	}})
-	if got := n.meta(path, st); got.loop != nil {
-		t.Fatalf("unchanged-file cache kept an overdue wake: %+v", got.loop)
+	n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{path: metadata.FromTail(transcripttail.QuickMeta{Size: st.Size(), Mtime: st.ModTime()}).WithReadAt(now.Add(-time.Hour)).WithLoop(&proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(-16 * time.Minute)})})
+	if got := n.metadata().Read(path, st); got.Loop() != nil {
+		t.Fatalf("unchanged-file cache kept an overdue wake: %+v", got.Loop())
 	}
 }

@@ -141,7 +141,7 @@ func TestCodexStartSetsTheGoal(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0], `"/goal `+goal+`"`) {
 		t.Fatalf("typed %v", got)
 	}
-	if _, _, g, _ := n.backgroundTasks(n.identityReader().Path(startThread)); g == nil || g.Objective != goal || g.Status != proto.GoalActive {
+	if _, _, g, _ := n.metadata().BackgroundTasks(n.identityReader().Path(startThread)); g == nil || g.Objective != goal || g.Status != proto.GoalActive {
 		t.Fatalf("goal %+v", g)
 	}
 }

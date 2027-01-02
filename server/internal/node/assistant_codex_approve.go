@@ -20,12 +20,7 @@ import (
 func (n *Node) detachAssistantForRestart(p *nodeassistant.Process, tasksRevision *uint64, recovering bool) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.processes.DetachForRestart(p, tasksRevision, recovering) {
-		return false
-	}
-	p.KeepLaunch(n.commands.Policy())
-	n.seat().Forget(p, true) // replacement: retire session only, keep the chain for the successor rebind (#33387 P1)
-	return true
+	return n.seat().DetachForReplacement(p, tasksRevision, recovering, n.commands.Policy())
 }
 
 func (n *Node) codexDecider(c *nodeassistant.CodexConn) nodeassistant.CodexDecider {
@@ -47,7 +42,7 @@ func codexInteractionID(session, method, item, approval, server string) string {
 func (n *Node) assistantTitle(id, cwd string) string {
 	if p := n.TranscriptPath(id); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			if t := n.meta(p, st).title; t != "" {
+			if t := n.metadata().Read(p, st).Tail().Title; t != "" {
 				return t
 			}
 		}

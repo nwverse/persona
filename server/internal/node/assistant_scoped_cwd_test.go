@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,10 +83,10 @@ func TestScopedNodeListsAConversationRecordedInTheBuiltinDirectory(t *testing.T)
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: builtin})
 	listed := func() (proto.Session, bool) {
 		t.Helper()
-		offlineCache.Lock()
-		offlineCache.at = time.Time{}
-		offlineCache.Unlock()
-		for _, s := range n.sessionList(context.Background(), false) {
+		sessionlist.CachedScan().Lock()
+		sessionlist.CachedScan().Restamp(time.Time{})
+		sessionlist.CachedScan().Unlock()
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s, true
 			}

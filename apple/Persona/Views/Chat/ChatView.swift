@@ -517,7 +517,7 @@ struct ChatView: View {
         let visible = Set(scratch.visibleLines)
         let anchor = scratch.atNewest ? nil : lines.first { visible.contains($0.id) }?.id
         let lastLineID = ChatLines.lastOfChat(lines)?.id
-        return ChatFullPage.Document(lines: lines.map { line in .init(id: line.id, view: AnyView(lineView(line, lastLineID: lastLineID))) },
+        return ChatFullPage.Document(lines: lines.map { line in .init(id: line.id, view: lineView(line, lastLineID: lastLineID)) },
                                      width: scratch.listFrame.width, background: UIColor(Theme.pageBackground),
                                      environment: environment, anchor: anchor, viewport: scratch.listFrame.height)
     }
@@ -546,10 +546,71 @@ struct ChatView: View {
         return storeHasMore
     }
 
+    /// Whether U7 may settle missing-anchor causal cards at the tail.
+    /// Offline/degraded unanchored reads (`unanchoredFeedSettled`) release chronological and in-window cards via
+    /// `ChatLines.feedWindow`, but must not settle missing-anchor historical cards before an authoritative transcript
+    /// (or confirmed 404) lands.
+    nonisolated static func u7IsSettled(
+        assistant: Bool,
+        viewingBranchHistory: Bool,
+        anchored: Bool,
+        historyNotFound: Bool,
+        working: Bool,
+        rebuilding: Bool,
+        reloadingHistory: Bool
+    ) -> Bool {
+        guard assistant else { return false }
+        if viewingBranchHistory { return true }
+        let ready = anchored || historyNotFound
+        return ready && !working && !rebuilding && !reloadingHistory
+    }
+
+    private struct LinesKeyContext {
+        var key: ChatScratch.LinesKey
+        var scope: ChatReadingCheckpoint.Scope?
+        var historyActive: Bool
+        var frozenCut: Int?
+        var usesPublishedBlocks: Bool
+        var publishedFeedWindow: ChatLines.FeedWindow?
+        var u7Conversation: String
+        var u7BeforeClear: Bool
+        var u7HasMore: Bool
+        var u7Error: Bool
+        var u7Settled: Bool
+        var kids: [Session]
+        var modeStamps: [ChatScratch.ModeStamp]
+        var liveModelState: Bool
+        var splitPolicy: UIPlacementTimelinePolicy?
+    }
+
     func currentLines() -> [ChatLine] {
         #if DEBUG || PERF_SIGNPOST
         ChatBaseline.count("transcriptProjection")
         #endif
+        let ctx = makeLinesKeyContext()
+        let key = ctx.key
+        let scope = ctx.scope
+        if scratch.linesKey == key, scratch.reading.scope == scope {
+            #if DEBUG
+            scratch.linesCacheHits &+= 1
+            ChatScratch.debugLinesCacheObserver?(shownKey, true, scratch.lines.count)
+            #endif
+            return scratch.lines
+        }
+        // A conversation shown again in a new page: its lines from when it was last shown, if nothing changed since.
+        let sharesLines = ChatLinesSwitchCache.eligible(style: style, backgroundActivity: backgroundActivity,
+                                                        readOnlyTranscript: readOnlyTranscript, viewingSubagent: viewing != nil,
+                                                        historyActive: ctx.historyActive)
+        let chatStore = store
+        if sharesLines, let kept = ChatLinesSwitchCache.shared.lookup(shownKey, store: chatStore, key: key, scope: scope) {
+            return restoreLines(kept, key: key, scope: scope, childRows: ctx.kids)
+        }
+        return buildProjectedLines(ctx: ctx, chatStore: chatStore, sharesLines: sharesLines)
+    }
+
+    /// Builds `ChatScratch.LinesKey` in its own `@inline(never)` frame so its Debug locals pop before a cache miss enters
+    /// `buildProjectedLines` → `ChatLines.projection` (`MainPagesStackTests`, #6735).
+    @inline(never) private func makeLinesKeyContext() -> LinesKeyContext {
         let historyActive = editBranches.viewingHistory || editBranches.activeEdit?.optimisticCutItemID != nil
         let viewingBranchHistory = historyActive && editBranches.isViewingHistory(for: shownKey)
         // Frozen: binary-search the prefix cutoff only when frozen and not in branch history (no array copy).
@@ -585,14 +646,17 @@ struct ChatView: View {
         )
         let u7Error = style == .assistant
             && ((session?.failureReason?.isEmpty == false) || (session?.turnError?.isEmpty == false))
-        let u7Settled: Bool = {
-            guard style == .assistant else { return false }
-            if viewingBranchHistory { return true }
-            let ready = store.blocksWindow.anchored || store.anchored || store.unanchoredFeedSettled
-            let working = shownRoundActive || status.isActive || store.hasLiveText
-                || !store.pending.isEmpty || !store.arriving.isEmpty
-            return ready && !working && !store.isRebuilding && !store.isReloadingHistory
-        }()
+        let u7Working = shownRoundActive || status.isActive || store.hasLiveText
+            || !store.pending.isEmpty || !store.arriving.isEmpty
+        let u7Settled = Self.u7IsSettled(
+            assistant: style == .assistant,
+            viewingBranchHistory: viewingBranchHistory,
+            anchored: usesPublishedBlocks ? store.blocksWindow.anchored : store.anchored,
+            historyNotFound: store.historyNotFound,
+            working: u7Working,
+            rebuilding: store.isRebuilding,
+            reloadingHistory: store.isReloadingHistory
+        )
         let holdUnanchoredFeed = publishedFeedWindow?.holdUnanchored ?? false
         let feedRevision: TasksStore.FeedRevision = (style == .assistant && !holdUnanchoredFeed)
             ? TasksStore.shared.feedRevision(for: u7Conversation, includeBeforeClear: store.showingEarlierHistory)
@@ -717,22 +781,90 @@ struct ChatView: View {
                                        timelinePolicyFingerprint: splitPolicy?.fingerprint ?? "",
                                        timelineEntriesVersion: store.timelineEntriesVersion,
                                        feedTimelineEntriesVersion: style == .assistant ? TasksStore.shared.timelineEntriesVersion(for: u7Conversation) : 0)
-        let scope = readingScope
-        if scratch.linesKey == key, scratch.reading.scope == scope {
-            #if DEBUG
-            scratch.linesCacheHits &+= 1
-            ChatScratch.debugLinesCacheObserver?(shownKey, true, scratch.lines.count)
-            #endif
-            return scratch.lines
-        }
-        // A conversation shown again in a new page: its lines from when it was last shown, if nothing changed since.
-        let sharesLines = ChatLinesSwitchCache.eligible(style: style, backgroundActivity: backgroundActivity,
-                                                        readOnlyTranscript: readOnlyTranscript, viewingSubagent: viewing != nil,
-                                                        historyActive: historyActive)
-        let chatStore = store
-        if sharesLines, let kept = ChatLinesSwitchCache.shared.lookup(shownKey, store: chatStore, key: key, scope: scope) {
-            return restoreLines(kept, key: key, scope: scope, childRows: kids)
-        }
+        return LinesKeyContext(
+            key: key,
+            scope: readingScope,
+            historyActive: historyActive,
+            frozenCut: frozenCut,
+            usesPublishedBlocks: usesPublishedBlocks,
+            publishedFeedWindow: publishedFeedWindow,
+            u7Conversation: u7Conversation,
+            u7BeforeClear: u7BeforeClear,
+            u7HasMore: u7HasMore,
+            u7Error: u7Error,
+            u7Settled: u7Settled,
+            kids: kids,
+            modeStamps: modeStamps,
+            liveModelState: liveModelState,
+            splitPolicy: splitPolicy
+        )
+    }
+
+    private struct PreparedProjectionInput {
+        var branchView: BranchViewProjection?
+        var items: [Item]
+        var cut: Int
+        var visibleItems: ArraySlice<Item>
+        var allFeed: [FeedItem]
+        var feedEarliest: Date?
+        var modes: [APIClient.ModeChange]
+        var blocks: [ChatBlock]
+        var tailWindow: ChatTailFirst.Window?
+        var u7Context: ChatLines.U7Context?
+        var builder: ChatLines
+        var evidence: ChatLines.FeedEvidence
+        var presentation: ChatLines.Presentation
+    }
+
+    /// Cache-miss projection split into `prepareProjectionInput` → `builder.projection` → `postProcessProjectedLines`
+    /// (`@inline(never)`) so Debug frames never stack simultaneously underneath `ChatLines.flatLines` (`MainPagesStackTests`).
+    @inline(never) private func buildProjectedLines(
+        ctx: LinesKeyContext,
+        chatStore: ChatStore,
+        sharesLines: Bool
+    ) -> [ChatLine] {
+        guard let prepared = prepareProjectionInput(ctx: ctx) else { return [] }
+        let key = ctx.key
+        let projection = prepared.builder.projection(prepared.blocks, live: key.live, streaming: key.streaming,
+                                                     presentation: prepared.presentation, activityPolicy: ctx.splitPolicy)
+        let feed = projection.feed(prepared.allFeed, for: prepared.presentation, evidence: prepared.evidence)
+        let initialLines = backgroundActivity && !readOnlyTranscript ? projection.activity : projection.timeline
+        return postProcessProjectedLines(
+            initialLines,
+            key: key,
+            scope: ctx.scope,
+            chatStore: chatStore,
+            sharesLines: sharesLines,
+            historyActive: ctx.historyActive,
+            branchView: prepared.branchView,
+            items: prepared.items,
+            cut: prepared.cut,
+            visibleItems: prepared.visibleItems,
+            feed: feed,
+            feedEarliest: prepared.feedEarliest,
+            modes: prepared.modes,
+            tailWindow: prepared.tailWindow,
+            u7Context: prepared.u7Context,
+            builder: prepared.builder,
+            evidence: prepared.evidence,
+            liveModelState: ctx.liveModelState
+        )
+    }
+
+    @inline(never) private func prepareProjectionInput(ctx: LinesKeyContext) -> PreparedProjectionInput? {
+        let key = ctx.key
+        let scope = ctx.scope
+        let historyActive = ctx.historyActive
+        let frozenCut = ctx.frozenCut
+        let usesPublishedBlocks = ctx.usesPublishedBlocks
+        let publishedFeedWindow = ctx.publishedFeedWindow
+        let u7Conversation = ctx.u7Conversation
+        let u7BeforeClear = ctx.u7BeforeClear
+        let u7HasMore = ctx.u7HasMore
+        let u7Error = ctx.u7Error
+        let u7Settled = ctx.u7Settled
+        let kids = ctx.kids
+        let modeStamps = ctx.modeStamps
         #if DEBUG
         scratch.linesCacheMisses &+= 1
         #endif
@@ -774,7 +906,7 @@ struct ChatView: View {
         } else if frozen != nil, cut < items.count || store.isRebuilding {
             blocks = scratch.frozenBlocks(in: store, cut: cut)
         }
-        if blocks.isEmpty && allFeed.isEmpty && modes.isEmpty && engineHistoryKey.isEmpty {
+        if blocks.isEmpty && allFeed.isEmpty && modes.isEmpty && key.engineHistoryKey.isEmpty {
             #if canImport(PersonaAgentSwitch)
             scratch.nextEngineWindow = nil
             #endif
@@ -788,7 +920,7 @@ struct ChatView: View {
             #if DEBUG
             ChatScratch.debugLinesCacheObserver?(shownKey, false, 0)
             #endif
-            return []
+            return nil
         }
         // A long Agent chat just opened: its newest blocks first, the rest once they are on screen (`ChatTailFirst`).
         let tailWindow = ChatTailFirst.window(blocks: blocks.count, firstProjection: !scratch.projectedOnce, conditions: .init(
@@ -796,7 +928,7 @@ struct ChatView: View {
             landing: entry != nil,
             plainTranscript: usesPublishedBlocks && frozen == nil && !historyActive,
             aside: viewing != nil || backgroundActivity || readOnlyTranscript,
-            earlierEngines: !engineHistoryKey.isEmpty,
+            earlierEngines: !key.engineHistoryKey.isEmpty,
             childSessions: !kids.isEmpty,
             unsent: !store.pending.isEmpty || !store.arriving.isEmpty || !(session?.undelivered ?? []).isEmpty
         ))
@@ -817,8 +949,8 @@ struct ChatView: View {
             )
             : nil
         var builder = lineBuilder
-        builder.phoneProcess = phoneProcess
-        builder.phoneActivity = phoneActivity
+        builder.phoneProcess = key.phoneProcess
+        builder.phoneActivity = key.phoneActivity
         builder.processLayout = key.processLayout
         builder.collaborationRoles = key.collaborationRoles
         builder.backgroundFoldStates = store.backgroundFoldStates
@@ -833,11 +965,45 @@ struct ChatView: View {
         builder.childSessions = Dictionary(kids.map { ($0.key, $0) }, uniquingKeysWith: { _, newer in newer })
         builder.historyComplete = store.loadedOnce && !store.hasMore
         let presentation: ChatLines.Presentation = backgroundActivity && !readOnlyTranscript ? .backgroundActivity : .timeline
-        let projection = builder.projection(Self.debugTrim(blocks), live: key.live, streaming: key.streaming,
-                                            presentation: presentation, activityPolicy: splitPolicy)
-        let feed = projection.feed(allFeed, for: presentation, evidence: evidence)
-        var lines = backgroundActivity && !readOnlyTranscript ? projection.activity : projection.timeline
-        if plainMainChat {
+        return PreparedProjectionInput(
+            branchView: branchView,
+            items: items,
+            cut: cut,
+            visibleItems: visibleItems,
+            allFeed: allFeed,
+            feedEarliest: feedEarliest,
+            modes: modes,
+            blocks: Self.debugTrim(blocks),
+            tailWindow: tailWindow,
+            u7Context: u7Context,
+            builder: builder,
+            evidence: evidence,
+            presentation: presentation
+        )
+    }
+
+    @inline(never) private func postProcessProjectedLines(
+        _ initialLines: [ChatLine],
+        key: ChatScratch.LinesKey,
+        scope: ChatReadingCheckpoint.Scope?,
+        chatStore: ChatStore,
+        sharesLines: Bool,
+        historyActive: Bool,
+        branchView: BranchViewProjection?,
+        items: [Item],
+        cut: Int,
+        visibleItems: ArraySlice<Item>,
+        feed: [FeedItem],
+        feedEarliest: Date?,
+        modes: [APIClient.ModeChange],
+        tailWindow: ChatTailFirst.Window?,
+        u7Context: ChatLines.U7Context?,
+        builder: ChatLines,
+        evidence: ChatLines.FeedEvidence,
+        liveModelState: Bool
+    ) -> [ChatLine] {
+        var lines = initialLines
+        if key.plainMainChat {
             // Questions, replies and work needing the owner. Finished patrols and briefings stay in Background activity;
             // a live supervision round, plans, tasks, live cards and errors remain in the main timeline (#17129).
             lines = lines.filter { line in
@@ -849,9 +1015,9 @@ struct ChatView: View {
             }
         }
         lines = ModelChanges.mark(lines)
-        lines = ModelChanges.markReplyModels(lines, asked: askedModel, replyModelAgent: replyModelAgent,
-                                             activeModelFallback: activeModelFallback, stale: !liveModelState,
-                                             reportedModels: reportedModels)
+        lines = ModelChanges.markReplyModels(lines, asked: key.askedModel, replyModelAgent: key.replyModelAgent,
+                                             activeModelFallback: key.activeModelFallback, stale: !liveModelState,
+                                             reportedModels: key.reportedModels)
         #if os(iOS)
         // An Agent's long finished answers as several rows: one row many screens tall stuttered whenever it was on
         // screen (#4970). Assistant replies split after assistantTimeline / sourceRuns / hidingCloseout below.
@@ -859,7 +1025,7 @@ struct ChatView: View {
         #endif
         #if canImport(PersonaAgentSwitch)
         if style == .dev, viewing == nil, !backgroundActivity, branchView == nil {
-            if let s = session, !engineHistoryKey.isEmpty {
+            if let s = session, !key.engineHistoryKey.isEmpty {
                 let currentState: HistorySourceState = store.historyNotFound ? .unavailable
                     : (store.isLoadingOlder || !store.loadedOnce) ? .loading : .ready(hasMore: store.hasMore)
                 let splitOnIOS: Bool
@@ -930,7 +1096,7 @@ struct ChatView: View {
         if !lines.isEmpty, scratch.presentationActive { // #40918
             SDKOperations.chatLinesReady(shownKey, tailWindow?.estimatedLines(drawnLines: lines.count) ?? lines.count)
         }
-        scratch.processParents = phoneProcess ? Dictionary(lines.compactMap { line in
+        scratch.processParents = key.phoneProcess ? Dictionary(lines.compactMap { line in
             line.processParentID.map { (line.id, $0) }
         }, uniquingKeysWith: { first, _ in first }) : [:]
         scratch.reading.commit(lines, scope: scope, style: style, visible: scratch.readingLines)
@@ -1307,141 +1473,203 @@ struct ChatView: View {
                              details: [raw].compactMap { $0 })
     }
 
-    @ViewBuilder func lineView(_ line: ChatLine, lastLineID: String?) -> some View {
+    /// Dispatches a transcript line to focused helpers returning erased `AnyView` segments so Debug builds (`-Onone`) do not
+    /// reserve stack slots for all 25 line cases and nested `rowView` / `_ConditionalContent` intermediates on entry
+    /// (`MainPagesStackTests`, #6735).
+    func lineView(_ line: ChatLine, lastLineID: String?) -> AnyView {
+        switch line.content {
+        case .row(let r):
+            return rowLineView(line, row: r, lastLineID: lastLineID)
+        case .answerPart(let item, let part, let index, let count):
+            return answerPartLineView(line, item: item, part: part, index: index, count: count)
+        case .supervision, .backgroundGroup, .backgroundFold, .backgroundFoldStatus, .supervisionInput, .collaboration:
+            return supervisionAndBackgroundLineView(line)
+        case .work, .workStep, .agentOut, .agents, .toolRun, .workEnd:
+            return workLineView(line)
+        case .feed, .quick, .placeMap, .day, .modeChange, .modelChange, .apiError, .userImages,
+             .recaps, .viewed, .turnChanges, .toolViews:
+            return metadataAndAttachmentLineView(line, lastLineID: lastLineID)
+        #if canImport(PersonaAgentSwitch)
+        case .engineSwitch, .engineHistoryNotice:
+            return engineSwitchLineView(line)
+        #endif
+        }
+    }
+
+    private func rowLineView(_ line: ChatLine, row r: ChatRow, lastLineID: String?) -> AnyView {
+        if let activity = line.supervisionActivity {
+            return SupervisionActivityMessage(activity: activity, parent: shownKey, pinKey: "source-" + line.id).stackSegment()
+        }
+        if r.errorCandidate != nil, let card = turnErrorCard(line, lastLineID: lastLineID, raw: r.errorCandidate?.text) {
+            return card.stackSegment()
+        }
+        if minimalReplies, r.isAnswer {
+            return rowView(r, isLatest: false, live: true, replyModel: line.replyModel, showsPageShortcuts: line.pageOwnerID == nil)
+                .unfolding(Unfolding(revealing: scratch.revealingReply?.id == line.id
+                                     && (scratch.revealingReply?.until ?? .distantPast) > .now))
+                .stackSegment()
+        }
+        #if os(iOS)
+        if horizontalSizeClass == .regular, r.isAnswer, let answerID = r.answerItem?.id {
+            return VStack(alignment: .leading, spacing: 0) {
+                rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
+                        compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel,
+                        showsPageShortcuts: line.pageOwnerID == nil)
+                turnSourcesStrip(answerID)
+                    .padding(.top, Theme.Space.xs)
+            }.stackSegment()
+        }
+        #endif
+        return rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
+                       compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel,
+                       showsPageShortcuts: line.pageOwnerID == nil)
+    }
+
+    private func answerPartLineView(_ line: ChatLine, item: Item, part: ChatAnswerParts.Part, index: Int, count: Int) -> AnyView {
+        VStack(alignment: .leading, spacing: 0) {
+            AssistantTextPart(item: item, part: part, index: index, count: count).equatable()
+                .chatMark(index == 0 ? "chat.answer." + item.id : "chat.answer.\(item.id).\(index)")
+            if index == count - 1 {
+                #if os(iOS)
+                if horizontalSizeClass == .regular {
+                    turnSourcesStrip(item.id)
+                }
+                #endif
+                if let replyModel = line.replyModel { ReplyModelLabel(model: replyModel, itemID: item.id).equatable() }
+                ReplyUsageFooter(item: item)
+            }
+        }
+        .unfolding(Unfolding(revealing: minimalReplies && scratch.revealingReply?.id == item.id
+                             && (scratch.revealingReply?.until ?? .distantPast) > .now))
+        .stackSegment()
+    }
+
+    private func supervisionAndBackgroundLineView(_ line: ChatLine) -> AnyView {
         switch line.content {
         case .supervision(let id, _, let live, let source):
             if let activity = line.supervisionActivity {
-                SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: id,
-                                        expanded: isSupervisionOpen(id)) {
+                return SupervisionActivityCard(activity: activity, parent: shownKey, pinKey: id,
+                                               expanded: isSupervisionOpen(id)) {
                     toggleInPlace(pin, id, animation: Theme.Motion.state, closing: isSupervisionOpen(id)) { flipSupervision(id) }
-                }
-            } else {
-                SupervisionRecordLine(live: live, open: isSupervisionOpen(id), source: source, summary: line.backgroundSummary) {
-                    Haptics.tap()
-                    toggleInPlace(pin, id, animation: Theme.Motion.state, closing: isSupervisionOpen(id)) { flipSupervision(id) }
-                }
-                .chatPinned(id)
+                }.stackSegment()
             }
+            return SupervisionRecordLine(live: live, open: isSupervisionOpen(id), source: source, summary: line.backgroundSummary) {
+                Haptics.tap()
+                toggleInPlace(pin, id, animation: Theme.Motion.state, closing: isSupervisionOpen(id)) { flipSupervision(id) }
+            }
+            .chatPinned(id)
+            .stackSegment()
         case .backgroundGroup(let id, let members, let live, let summary):
-            BackgroundFoldGroupRow(summary: summary.title, live: live, open: isGroupOpen(id, members: members)) {
+            return BackgroundFoldGroupRow(summary: summary.title, live: live, open: isGroupOpen(id, members: members)) {
                 toggleBackgroundGroup(id, members: members)
             } onOpen: {
                 loadBackgroundFolds(in: members)
             }
             .chatPinned(id)
+            .stackSegment()
         case .backgroundFold(let item):
             let members: [BackgroundFoldMember] = [.serverFold(item)]
-            BackgroundFoldGroupRow(summary: BackgroundFoldSummary.make(members: members, live: false).title,
-                                   live: false, open: isGroupOpen(line.id, members: members), identifier: "background-fold") {
+            return BackgroundFoldGroupRow(summary: BackgroundFoldSummary.make(members: members, live: false).title,
+                                          live: false, open: isGroupOpen(line.id, members: members), identifier: "background-fold") {
                 toggleBackgroundGroup(line.id, members: members)
             } onOpen: {
                 loadBackgroundFolds(in: members)
             }
             .chatPinned(line.id)
+            .stackSegment()
         case .backgroundFoldStatus(_, let fold, let notice):
-            BackgroundFoldStatusRow(notice: notice) {
+            return BackgroundFoldStatusRow(notice: notice) {
                 let key = shownKey
                 Task { _ = await model.expandBackgroundFold(key, fold) }
             } expand: {
                 guard case .more(let nextFrom) = notice else { return }
                 let key = shownKey
                 Task { _ = await model.expandBackgroundFold(key, fold, continueFrom: nextFrom) }
-            }
+            }.stackSegment()
         case .supervisionInput(let item):
-            SupervisionInputLine(item: item)
+            return SupervisionInputLine(item: item).stackSegment()
         case .collaboration(let collaboration):
-            CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id)
-        case .row(let r):
-            if let activity = line.supervisionActivity {
-                SupervisionActivityMessage(activity: activity, parent: shownKey, pinKey: "source-" + line.id)
-            } else if r.errorCandidate != nil, let card = turnErrorCard(line, lastLineID: lastLineID, raw: r.errorCandidate?.text) {
-                card
-            } else if minimalReplies, r.isAnswer {
-                rowView(r, isLatest: false, live: true, replyModel: line.replyModel, showsPageShortcuts: line.pageOwnerID == nil)
-                    .unfolding(Unfolding(revealing: scratch.revealingReply?.id == line.id
-                                         && (scratch.revealingReply?.until ?? .distantPast) > .now))
-            } else {
-                #if os(iOS)
-                if horizontalSizeClass == .regular, r.isAnswer, let answerID = r.answerItem?.id {
-                    VStack(alignment: .leading, spacing: 0) {
-                        rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
-                                compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel,
-                                showsPageShortcuts: line.pageOwnerID == nil)
-                        turnSourcesStrip(answerID)
-                            .padding(.top, Theme.Space.xs)
-                    }
-                } else {
-                    rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
-                            compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel,
-                            showsPageShortcuts: line.pageOwnerID == nil)
-                }
-                #else
-                rowView(r, isLatest: false, live: true, showsSource: line.showsSource, hidesPrompt: line.hidesPrompt,
-                        compactSourceLabel: line.compactSourceLabel, replyModel: line.replyModel,
-                        showsPageShortcuts: line.pageOwnerID == nil)
-                #endif
-            }
-        case .answerPart(let item, let part, let index, let count):
-            VStack(alignment: .leading, spacing: 0) {
-                AssistantTextPart(item: item, part: part, index: index, count: count).equatable()
-                    .chatMark(index == 0 ? "chat.answer." + item.id : "chat.answer.\(item.id).\(index)")
-                if index == count - 1 {
-                    #if os(iOS)
-                    if horizontalSizeClass == .regular {
-                        turnSourcesStrip(item.id)
-                    }
-                    #endif
-                    if let replyModel = line.replyModel { ReplyModelLabel(model: replyModel, itemID: item.id).equatable() }
-                    ReplyUsageFooter(item: item)
-                }
-            }
-            .unfolding(Unfolding(revealing: minimalReplies && scratch.revealingReply?.id == item.id
-                                 && (scratch.revealingReply?.until ?? .distantPast) > .now))
-        case .feed(let item): FeedLine(item: item, group: shownKey.group)
-        case .quick(let result): QuickResultCard(result: result)
-        case .placeMap(let result): PlaceMapCard(result: result)
-        case .day(let date): DayLine(date: date)
-        case .modeChange(_, let change): ModeChangeLine(change: change, session: session)
-        case .modelChange(_, let from, let to):
-            if let names = line.modelNames { ModelChangeDivider(names: names, rawFrom: from, rawTo: to, reason: line.refusalReason) }
-        #if canImport(PersonaAgentSwitch)
+            return CollaborationRoleLine(collaboration: collaboration, parent: shownKey, pinKey: line.id).stackSegment()
+        default:
+            return EmptyView().stackSegment()
+        }
+    }
+
+    #if canImport(PersonaAgentSwitch)
+    private func engineSwitchLineView(_ line: ChatLine) -> AnyView {
+        switch line.content {
         case .engineSwitch(_, let handoff, let item, let sourceSessionID):
-            EngineSwitchDividerView(
+            return EngineSwitchDividerView(
                 handoff: handoff,
                 item: item,
                 sourceKey: SessionKey(group: shownKey.group, machineID: shownKey.machineID, sessionID: sourceSessionID),
                 manager: session?.manager ?? model.assistantItemManagers[shownKey] ?? model.namedMachine(shownKey.machineRef)?.manager,
                 allowsActions: session.map { !$0.hasSource || $0.canSend } == true
-            ).equatable()
+            ).equatable().stackSegment()
         case .engineHistoryNotice(_, let kind):
-            EngineHistoryNoticeRow(kind: kind) {
+            return EngineHistoryNoticeRow(kind: kind) {
                 if case .failed(let sid, _, _) = kind {
                     Task { await engineHistory.retry(sessionID: sid, machineRef: shownKey.machineRef, api: model.api(shownKey.group)) }
                 }
-            }
-        #endif
+            }.stackSegment()
+        default:
+            return EmptyView().stackSegment()
+        }
+    }
+    #endif
+
+    private func metadataAndAttachmentLineView(_ line: ChatLine, lastLineID: String?) -> AnyView {
+        switch line.content {
+        case .feed(let item):
+            return FeedLine(item: item, group: shownKey.group).stackSegment()
+        case .quick(let result):
+            return QuickResultCard(result: result).stackSegment()
+        case .placeMap(let result):
+            return PlaceMapCard(result: result).stackSegment()
+        case .day(let date):
+            return DayLine(date: date).stackSegment()
+        case .modeChange(_, let change):
+            return ModeChangeLine(change: change, session: session).stackSegment()
+        case .modelChange(_, let from, let to):
+            guard let names = line.modelNames else { return EmptyView().stackSegment() }
+            return ModelChangeDivider(names: names, rawFrom: from, rawTo: to, reason: line.refusalReason).stackSegment()
         case .apiError(let item, let info, let count):
             if let card = turnErrorCard(line, lastLineID: lastLineID, raw: info.raw, status: info.status) {
-                card
-            } else {
+                return card.stackSegment()
+            }
             // Retry only when the error is the last thing, the agent is not working (someone may have retried already) and
             // trying again can help (not a login or a bad request). An exhausted model recovery chain that can send
             // qualifies too (#7824): Retry runs the request again, on the configured model once it is back, even after a
             // refusal the error text alone calls final.
             // Not when the fallback model is missing (#4489): Continue would go to the same model.
             // The exhausted chain's words go on the last error only; an earlier error in the chat is not what they explain.
-            APIErrorCard(info: info, count: count, at: item.ts,
-                         recovery: ModelFallbackText.exhaustedRecovery(session).flatMap { r in lastLineID == line.id ? r : nil },
-                         retry: ModelFallbackText.offersRetry(transient: info.transient, session: session)
-                             && !status.isActive && lastLineID == line.id
-                             && model.session(key)?.turnErrorCode != ModelFallbackText.unavailableCode
-                             ? { model.sendNow(key, text: "继续") } : nil) // i18n-ignore
-            }
+            return APIErrorCard(info: info, count: count, at: item.ts,
+                                recovery: ModelFallbackText.exhaustedRecovery(session).flatMap { r in lastLineID == line.id ? r : nil },
+                                retry: ModelFallbackText.offersRetry(transient: info.transient, session: session)
+                                    && !status.isActive && lastLineID == line.id
+                                    && model.session(key)?.turnErrorCode != ModelFallbackText.unavailableCode
+                                    ? { model.sendNow(key, text: "继续") } : nil) // i18n-ignore
+                .stackSegment()
         case .userImages(_, let items):
             // Close to the bubble below it, like the photos on a message being sent (the list's spacing is 14).
-            SentPhotos(images: items.compactMap(\.image)).padding(.bottom, -Theme.Space.s)
+            return SentPhotos(images: items.compactMap(\.image)).padding(.bottom, -Theme.Space.s).stackSegment()
+        case .recaps(_, let items):
+            return RecapCard(items: items).chatPinned("recap-" + line.id).stackSegment() // where the open recap folds to (`dismissRecap`)
+        case .viewed(_, let images):
+            return ViewedImagesRow(images: images).equatable().stackSegment()
+        case .turnChanges(let id, let changes):
+            return TurnChangesCard(pinKey: id, changes: changes, canReview: canReviewTurnChanges).equatable().stackSegment()
+        case .toolViews(_, let views):
+            return ToolViewAttachmentsRow(views: views, link: $link).equatable().stackSegment()
+        default:
+            return EmptyView().stackSegment()
+        }
+    }
+
+    private func workLineView(_ line: ChatLine) -> AnyView {
+        switch line.content {
         case .work(let id, let items, let live, let start, let end):
-            VStack(alignment: .leading, spacing: 0) {
+            return VStack(alignment: .leading, spacing: 0) {
                 WorkLine(items: items, live: live, start: start, end: end, open: isOpen(id, live: live), agents: live ? agentsWorking : nil,
                          compaction: live ? model.liveCompaction(key) : nil,
                          retryLabel: live ? assistantRetryLabel : nil,
@@ -1456,70 +1684,73 @@ struct ChatView: View {
                 }
             }
             .modifier(WorkHeadReport(id: id, moved: workHeadMoved))
+            .stackSegment()
         case .workStep(let group, let item, let first):
-            Group {
-                if let collaboration = line.collaborationTrace {
-                    CollaborationTraceRow(collaboration: collaboration, parent: shownKey, first: first)
-                } else {
-                    WorkStepView(item: item, first: first, plan: line.plan).equatable()
-                }
+            if let collaboration = line.collaborationTrace {
+                return CollaborationTraceRow(collaboration: collaboration, parent: shownKey, first: first)
+                    .unfolding(stepUnfolding(group))
+                    .stackSegment()
             }
-            .unfolding(stepUnfolding(group))
+            return WorkStepView(item: item, first: first, plan: line.plan).equatable()
+                .unfolding(stepUnfolding(group))
+                .stackSegment()
         case .agentOut(_, let call):
             // A card of its own (no rail on the timeline: the line above is shut).
-            Group {
+            return Group {
                 if WorkflowCallCard.isWorkflow(call) { WorkflowCallCard(call: call) } else { SubagentCard(call: call) }
             }
             .background { if !WorkCardSlice.timeline { WorkCardSlice(top: true, bottom: true) } }
+            .stackSegment()
         case .agents(let group, let calls, let first, let alone):
-            SubagentGrid(calls: calls, first: first, alone: alone)
+            return SubagentGrid(calls: calls, first: first, alone: alone)
                 .unfolding(alone ? Unfolding() : stepUnfolding(group))
+                .stackSegment()
         case .toolRun(let id, let calls, let open, let first):
-            ToolRunRow(calls: calls, open: open, first: first) { toggleRun(id) }
+            return ToolRunRow(calls: calls, open: open, first: first) { toggleRun(id) }
                 .equatable()
                 .unfolding(stepUnfolding(id.components(separatedBy: "/run-")[0])) // a run's id is "<work line>/run-<first call>"
                 .modifier(WorkHeadReport(id: id, moved: workHeadMoved))
+                .stackSegment()
         case .workEnd(let group, let count, let files):
-            if StyleSpec.current.components == .beautiful && !(count == 0 && line.processParentID != nil) {
-                // The foot of the open work line's card: the files it changed, then Collapse.
-                WorkEndView(count: count, files: files, pinKey: "work-end-" + group) { toggleWork(group, fromHeader: false) }
-                    .equatable()
-                    .unfolding(stepUnfolding(group))
-            } else {
-                // The foot of the open work line's card.
-                Button { toggleWork(group, fromHeader: false) } label: {
-                    HStack(spacing: Theme.Space.sm) {
-                        ThemedIcon(Theme.Icon.collapse).font(Theme.Font.labelStrong)
-                        if count == 0 && line.processParentID != nil {
-                            Text("Collapse steps").lineLimit(1)
-                        } else {
-                            Text("Collapse \(count) steps [Chat View 608bfc]").lineLimit(1).fixedSize()
-                        }
-                    }
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, WorkCardSlice.contentLeading(typeSize))
-                    .padding(.trailing, WorkCardSlice.inset)
-                    .padding(.vertical, Theme.Space.m)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background { WorkCardSlice(top: false, bottom: true) }
-                    .overlay(alignment: .top) { WorkCardSlice.separator }
-                    .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Collapse steps")
-                .accessibilityIdentifier("work-fold-bottom")
-                .unfolding(stepUnfolding(group))
-            }
-        case .recaps(_, let items):
-            RecapCard(items: items).chatPinned("recap-" + line.id) // where the open recap folds to (`dismissRecap`)
-        case .viewed(_, let images):
-            ViewedImagesRow(images: images).equatable()
-        case .turnChanges(let id, let changes):
-            TurnChangesCard(pinKey: id, changes: changes, canReview: canReviewTurnChanges).equatable()
-        case .toolViews(_, let views):
-            ToolViewAttachmentsRow(views: views, link: $link).equatable()
+            return workEndLineView(line, group: group, count: count, files: files)
+        default:
+            return EmptyView().stackSegment()
         }
+    }
+
+    private func workEndLineView(_ line: ChatLine, group: String, count: Int, files: [ChangedFile]) -> AnyView {
+        if StyleSpec.current.components == .beautiful && !(count == 0 && line.processParentID != nil) {
+            // The foot of the open work line's card: the files it changed, then Collapse.
+            return WorkEndView(count: count, files: files, pinKey: "work-end-" + group) { toggleWork(group, fromHeader: false) }
+                .equatable()
+                .unfolding(stepUnfolding(group))
+                .stackSegment()
+        }
+        // The foot of the open work line's card.
+        return Button { toggleWork(group, fromHeader: false) } label: {
+            HStack(spacing: Theme.Space.sm) {
+                ThemedIcon(Theme.Icon.collapse).font(Theme.Font.labelStrong)
+                if count == 0 && line.processParentID != nil {
+                    Text("Collapse steps").lineLimit(1)
+                } else {
+                    Text("Collapse \(count) steps [Chat View 608bfc]").lineLimit(1).fixedSize()
+                }
+            }
+            .font(Theme.Font.caption)
+            .foregroundStyle(.secondary)
+            .padding(.leading, WorkCardSlice.contentLeading(typeSize))
+            .padding(.trailing, WorkCardSlice.inset)
+            .padding(.vertical, Theme.Space.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background { WorkCardSlice(top: false, bottom: true) }
+            .overlay(alignment: .top) { WorkCardSlice.separator }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Collapse steps")
+        .accessibilityIdentifier("work-fold-bottom")
+        .unfolding(stepUnfolding(group))
+        .stackSegment()
     }
 
     #if os(iOS)

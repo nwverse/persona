@@ -7,11 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/transcript"
-
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/transcript"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
@@ -49,11 +49,11 @@ func sessionScopeWithin(root, p string) bool {
 	return sessionScopeWithinIn(root, p, nil)
 }
 
-func sessionScopeWithinIn(root, p string, pass *listFS) bool {
+func sessionScopeWithinIn(root, p string, pass *sessionlist.Files) bool {
 	if p == "" {
 		return false
 	}
-	rel, err := filepath.Rel(nodeassistant.ScopePathIn(root, pass.evalSymlinks), nodeassistant.ScopePathIn(p, pass.evalSymlinks))
+	rel, err := filepath.Rel(nodeassistant.ScopePathIn(root, pass.EvalSymlinks), nodeassistant.ScopePathIn(p, pass.EvalSymlinks))
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 

@@ -64,7 +64,7 @@ func startResidentAttachWithRequests(t *testing.T, onRequest rpc.Handler) *resid
 			if err == nil {
 				r.node.Store(n)
 				n.logger.SetOutput(io.Discard)
-				t.Cleanup(n.starts.close)
+				t.Cleanup(n.sessionLaunch.Close)
 			}
 			return n, err
 		}, r.extra, nil)
@@ -344,7 +344,7 @@ func TestAttachIgnoresATransportThatSaidNothing(t *testing.T) {
 			n, err := New("test")
 			if err == nil {
 				n.logger.SetOutput(io.Discard)
-				t.Cleanup(n.starts.close)
+				t.Cleanup(n.sessionLaunch.Close)
 			}
 			return n, err
 		}, extra, nil)
@@ -533,7 +533,7 @@ func TestAttachKeepsTheOrderConnectionsCameIn(t *testing.T) {
 			n, err := New("test")
 			if err == nil {
 				n.logger.SetOutput(io.Discard)
-				t.Cleanup(n.starts.close)
+				t.Cleanup(n.sessionLaunch.Close)
 			}
 			return n, err
 		}, extra, nil)

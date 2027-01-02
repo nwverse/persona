@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -16,6 +17,7 @@ import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 class ExtensionLoopbackOAuthTest {
 
@@ -231,11 +233,71 @@ class ExtensionLoopbackOAuthTest {
         }
 
         browserOpened.await()
-        assertFalse("ServerSocket should be open while awaiting callback", boundServer!!.isClosed)
+        val server = boundServer!!
+        assertFalse("ServerSocket should be open while awaiting callback", server.isClosed)
+        val cancelStartedNs = System.nanoTime()
         job.cancel()
         job.join()
+        val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartedNs)
         assertTrue("CancellationException must propagate", cancelledCaught)
-        assertTrue("ServerSocket must be closed immediately on cancel", boundServer!!.isClosed)
+        assertTrue("ServerSocket must be closed immediately on cancel", server.isClosed)
+        assertTrue(
+            "Cancellation must interrupt accept() promptly without waiting for timeoutMs (took ${cancelElapsedMs}ms)",
+            cancelElapsedMs < 5_000L,
+        )
+    }
+
+    @Test
+    fun cancellationWhileBlockedInAcceptInterruptsPromptlyWithoutWaitingForTimeout() = runBlocking {
+        var boundServer: ServerSocket? = null
+        val browserOpened = CompletableDeferred<Unit>()
+        var cancelledCaught = false
+
+        val job = launch(Dispatchers.Default) {
+            try {
+                ExtensionLoopbackOAuth.run(
+                    auth = loopbackAuth(),
+                    authStep = { _, _, _ ->
+                        BindPrompt(
+                            step = "oauth",
+                            kind = "loopback_oauth",
+                            url = "https://accounts.example.com/authorize",
+                            state = "state-cancel-accept",
+                        )
+                    },
+                    onPrompt = {},
+                    openBrowser = { browserOpened.complete(Unit) },
+                    timeoutMs = 60_000L,
+                    onServerBound = { boundServer = it },
+                )
+            } catch (_: CancellationException) {
+                cancelledCaught = true
+                throw CancellationException("propagated")
+            }
+        }
+
+        browserOpened.await()
+        val server = boundServer!!
+        // Wait until awaitCallback has entered the accept loop (sets ServerSocket.soTimeout > 0 before accept()).
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (server.soTimeout == 0 && System.nanoTime() < deadlineNs) {
+            delay(5)
+        }
+        assertTrue("Expected awaitCallback to configure ServerSocket.soTimeout before accept()", server.soTimeout > 0)
+        // Give the IO worker a brief moment to enter the blocking accept() syscall.
+        delay(50)
+        assertFalse("ServerSocket should still be open while blocked in accept()", server.isClosed)
+
+        val cancelStartedNs = System.nanoTime()
+        job.cancel()
+        job.join()
+        val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartedNs)
+        assertTrue("CancellationException must propagate", cancelledCaught)
+        assertTrue("ServerSocket must be closed immediately on cancel", server.isClosed)
+        assertTrue(
+            "Cancelling while blocked in accept() must not wait for 60s timeoutMs (took ${cancelElapsedMs}ms)",
+            cancelElapsedMs < 5_000L,
+        )
     }
 
     @Test

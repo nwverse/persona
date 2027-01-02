@@ -1,5 +1,20 @@
 # Lessons: Android
 
+## A published bot row is not a node roster (#53045)
+
+Check the words the Agents list actually selected and the order of the filtered rows. The app has no
+node home ID or folder grant, so a text replay cannot verify reachability, status or permission to send.
+Use the published row ID for pins. For a tray, sample pending cards before ownership filtering, not just
+those the tray kept. For a due refresh, compare one clock sample and the returned board together. Never
+start a second timer or another request to observe the delay.
+
+## A null session row loses the reason (#52981)
+
+`lookupLink` returns the same empty row for a deleted session and a non-detail. A 404 on the exact list can also
+continue to `/info` instead of allowing prefix matching. Capture each lookup separately in Debug, before group ID
+translation. Compare the buffered reply and the feature flag that the actual reader used, then check its returned
+row, continued request or propagated failure. Never repeat a network read for diagnostics.
+
 ## Compare a relative time before formatting it (#52927)
 
 The chat and Agents readers floor elapsed units, even across midnight. The shared rule can choose a

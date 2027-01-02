@@ -11,17 +11,18 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
 
 var codexHistoryLastTurnsCache = codexdesktop.NewLastTurnCache()
 
-func codexHistoryLastTurnsIn(home string, pass *listFS) map[string]string {
+func codexHistoryLastTurnsIn(home string, pass *sessionlist.Files) map[string]string {
 	var names []string
 	var hasNames bool
 	if pass != nil {
-		if dir, err := pass.dirNames(home); err == nil {
+		if dir, err := pass.DirNames(home); err == nil {
 			names, hasNames = dir, true
 		}
 	}

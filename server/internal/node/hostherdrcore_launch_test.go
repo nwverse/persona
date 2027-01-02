@@ -214,8 +214,8 @@ func TestHerdrCoreShellForProbeAndAdoptedPane(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := context.Background()
-			if probe := (&Node{}).probeFor(ctx, startID, "claude", paneShells(ctx, created)); probe.paneShell != filepath.Base(shell) {
-				t.Errorf("probe shell %q", probe.paneShell)
+			if probe := (&Node{}).probeFor(ctx, startID, "claude", paneShells(ctx, created)); probe.PaneShell() != filepath.Base(shell) {
+				t.Errorf("probe shell %q", probe.PaneShell())
 			}
 			ctx = withAdoptedPane(ctx, created, []string{"/bin/bash"})
 			if shells := paneShells(ctx, created); len(shells) != 1 || shells[0] != "/bin/bash" {

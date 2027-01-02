@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
@@ -61,11 +61,10 @@ func TestNodeSessionScopeProfilesAndHistory(t *testing.T) {
 		t.Fatalf("another cwd leaked: %q", got)
 	}
 	n.setKept([]string{original, other})
-	offlineCache.Lock()
-	offlineCache.at, offlineCache.home = time.Now(), n.home
-	offlineCache.list = []proto.Session{{SessionID: original, Cwd: "/original/assistant"}}
-	offlineCache.Unlock()
-	rows := n.appendOffline(nil, map[string]bool{})
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Replace(time.Now(), n.home, []proto.Session{{SessionID: original, Cwd: "/original/assistant"}})
+	sessionlist.CachedScan().Unlock()
+	rows := (claudeCLI{plainCLI{n}}).Offline().AppendOffline(nil, map[string]bool{})
 	if len(rows) != 1 || rows[0].SessionID != own {
 		t.Fatalf("history: %+v", rows)
 	}
@@ -107,7 +106,7 @@ func TestNodeSessionScopeInternalAssistantSymlink(t *testing.T) {
 	if got := n.TranscriptPath(own); got != path {
 		t.Fatalf("canonical history rejected: %q", got)
 	}
-	rows := n.appendOffline(nil, map[string]bool{})
+	rows := (claudeCLI{plainCLI{n}}).Offline().AppendOffline(nil, map[string]bool{})
 	if len(rows) != 1 || rows[0].SessionID != own || rows[0].Cwd != canonical {
 		t.Fatalf("canonical history was not discovered: %+v", rows)
 	}

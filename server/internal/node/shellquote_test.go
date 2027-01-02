@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 )
 
@@ -36,7 +37,7 @@ func TestOtherAgentStartFileInFish(t *testing.T) {
 	}
 	home := t.TempDir()
 	for _, prompt := range shellQuoteTexts[:6] {
-		file, err := startfile.WriteStartScript(filepath.Join(home, "node"), otherAgentCommand("wrapper", "", prompt, bin), "")
+		file, err := startfile.WriteStartScript(filepath.Join(home, "node"), classic.OtherAgentCommand("wrapper", "", prompt, bin), "")
 		if err != nil {
 			t.Fatal(err)
 		}

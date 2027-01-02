@@ -510,12 +510,16 @@ func (w *Window[T]) Schedule(ctx context.Context, now time.Time, run func(contex
 	}()
 }
 
+// MergeRows returns a newly allocated merged map when extra is non-empty, with hot taking
+// precedence over extra, without mutating either input map.
 func MergeRows[T any](hot, extra map[string]*T) map[string]*T {
 	if len(extra) == 0 {
 		return hot
 	}
-	maps.Copy(extra, hot)
-	return extra
+	merged := make(map[string]*T, len(hot)+len(extra))
+	maps.Copy(merged, extra)
+	maps.Copy(merged, hot)
+	return merged
 }
 
 func (h *TodoHistory[T]) ReadPage(ctx context.Context, ids []string, apply func(string, string, *T)) error {

@@ -81,7 +81,7 @@ func TestCodexStartKeepsRolloutHome(t *testing.T) {
 			if s.SessionID != want || n.panes.View().Session("w1:p2") != want {
 				t.Fatalf("start returned %q, bound %q, want %q", s.SessionID, n.panes.View().Session("w1:p2"), want)
 			}
-			gotHome, thread, ok := n.codexThread(s.SessionID)
+			gotHome, thread, ok := n.CodexThread(s.SessionID)
 			if !ok || gotHome != home || thread != rawID {
 				t.Fatalf("start routes to (%q, %q), want (%q, %q)", gotHome, thread, home, rawID)
 			}

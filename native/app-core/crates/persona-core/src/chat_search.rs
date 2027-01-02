@@ -6,15 +6,6 @@
 use crate::projection_input::Record;
 use serde::{Deserialize, Serialize};
 
-// The patterns are fixed protocol rules, never supplied by the caller. Compile each once.
-macro_rules! pattern {
-    ($pattern:expr) => {{
-        static RE: std::sync::LazyLock<regex_lite::Regex> =
-            std::sync::LazyLock::new(|| regex_lite::Regex::new($pattern).expect("chat search pattern"));
-        &*RE
-    }};
-}
-
 mod assistant;
 mod injected;
 mod plain;

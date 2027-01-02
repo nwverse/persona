@@ -18,12 +18,46 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// runtimeStartParams are what session.start passes to a runtime.
+type runtimeStartParams struct {
+	Cwd, Prompt, Launcher                string
+	Model, PermissionMode, Effort, Title string // Title: explicit caller-supplied session title (omitted for placeholders)
+	PlanThen                             string // mode after approval for a Claude desktopLauncher plan start
+	Orchestrator                         *proto.OrchestratorConfig
+	ModelSource                          modelhttp.Source
+	ClientMsgID                          string
+	Images                               []proto.Image
+	WorkspaceID                          string // a space of the runtime's to start in (one of its sessions' space_id)
+	DesktopProjectID                     string // the exact native desktop project selected in the project board
+	Resume                               string // the Claude session to take over and continue (caps.resume)
+	// SessionID: the id the hub named for a new session (session.start's session_id, #8130): the manager finds a
+	// start whose answer it lost by it. A runtime that can give its session that id does (Paseo); one that cannot
+	// picks its own, and the manager looks among the sessions Persona started instead (started_by_persona).
+	SessionID string
+	// AgentType: the kind of agent Launcher starts (claude, codex…), for a runtime that runs only its own launchers
+	// (caps.same_kind) and does not have it: it starts one of its own of that kind, or refuses.
+	AgentType       string
+	RequireLauncher bool // the start carries context to a fresh session on its old launcher
+	// DeferMCP asks an Antigravity Companion to return its real session id before attaching MCP or sending the first
+	// prompt. The manager activates that starting row with an ordinary send after linking the task role. Older nodes and
+	// Companions ignore the field; only an answer that actually says Starting is activated again.
+	DeferMCP         bool   `json:"defer_mcp"`
+	EnforceReadonly  bool   `json:"enforce_readonly,omitempty"`
+	TaskInstructions string `json:"task_instructions,omitempty"`
+	TaskAttachments  string `json:"-"`
+	ContinueFollowUp bool   `json:"-"`
+	Visitor          bool   // manager-vouched private-DM visitor session
+	Shell            bool   // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
+	OpenElsewhere    bool   // a running claude has Resume open: only a runtime running it may take it
+}
 
 // What a runtime that is a machine's engine needs beyond listing and driving its sessions (Paseo, docs/integrations/paseo.md):
 // several launchers (one per provider it runs), the form's choices passed on when a session starts, the phone's
@@ -122,39 +156,6 @@ func launcherModelsOf(h *runtimeowner.Conn, name string) (proto.LauncherModels, 
 	return proto.LauncherModels{Agent: agent, Models: models}, true
 }
 
-// runtimeStartParams are what session.start passes to a runtime.
-type runtimeStartParams struct {
-	Cwd, Prompt, Launcher                string
-	Model, PermissionMode, Effort, Title string // Title: explicit caller-supplied session title (omitted for placeholders)
-	PlanThen                             string // mode after approval for a Claude Desktop plan start
-	Orchestrator                         *proto.OrchestratorConfig
-	ModelSource                          modelhttp.Source
-	ClientMsgID                          string
-	Images                               []proto.Image
-	WorkspaceID                          string // a space of the runtime's to start in (one of its sessions' space_id)
-	DesktopProjectID                     string // the exact native desktop project selected in the project board
-	Resume                               string // the Claude session to take over and continue (caps.resume)
-	// SessionID: the id the hub named for a new session (session.start's session_id, #8130): the manager finds a
-	// start whose answer it lost by it. A runtime that can give its session that id does (Paseo); one that cannot
-	// picks its own, and the manager looks among the sessions Persona started instead (started_by_persona).
-	SessionID string
-	// AgentType: the kind of agent Launcher starts (claude, codex…), for a runtime that runs only its own launchers
-	// (caps.same_kind) and does not have it: it starts one of its own of that kind, or refuses.
-	AgentType       string
-	RequireLauncher bool // the start carries context to a fresh session on its old launcher
-	// DeferMCP asks an Antigravity Companion to return its real session id before attaching MCP or sending the first
-	// prompt. The manager activates that starting row with an ordinary send after linking the task role. Older nodes and
-	// Companions ignore the field; only an answer that actually says Starting is activated again.
-	DeferMCP         bool   `json:"defer_mcp"`
-	EnforceReadonly  bool   `json:"enforce_readonly,omitempty"`
-	TaskInstructions string `json:"task_instructions,omitempty"`
-	TaskAttachments  string `json:"-"`
-	ContinueFollowUp bool   `json:"-"`
-	Visitor          bool   // manager-vouched private-DM visitor session
-	Shell            bool   // Launcher is a login shell's launcher: the runtime picks its own of that name (no caps.same_kind)
-	OpenElsewhere    bool   // a running claude has Resume open: only a runtime running it may take it
-}
-
 // engineRuntime is the runtime that is the host of a start in ctx (Paseo: the one the start named, else the machine's
 // default host), when it is connected and starts sessions; nil when that host is a terminal (herdr, Orca…).
 func (n *Node) engineRuntime(ctx context.Context) *runtimeowner.Conn {
@@ -187,11 +188,11 @@ func (n *Node) engineRuntimeAway(ctx context.Context) error {
 // (resumeOutsideHealth) is told this before resume_unknown, as the owner's resume of any id is: the engine may have the
 // session (Paseo keeps its Agents, and lists an archived one only for a while), and the refusal says nothing of the id
 // (#10941). A host a record of the session picks (withResumeHost) is not asked: that would depend on the id.
-func (n *Node) resumeHostRefusal(ctx context.Context, host string) error {
+func (n *Node) ResumeHostRefusal(ctx context.Context, host string) error {
 	if err := n.checkStartHost(host); err != nil {
 		return err
 	}
-	ctx = withStartHost(ctx, host)
+	ctx = startflow.WithHost(ctx, host)
 	if runtime := runtimeowner.IsEngine(n.StartKind(ctx)); runtime && n.engineRuntime(ctx) == nil {
 		return n.engineRuntimeAway(ctx)
 	}
@@ -257,7 +258,7 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeowner.Conn, p ru
 	if p.Cwd == "" {
 		if path := n.TranscriptPath(p.Resume); path != "" {
 			if fi, err := os.Stat(path); err == nil {
-				p.Cwd = n.meta(path, fi).cwd
+				p.Cwd = n.metadata().Read(path, fi).Tail().Cwd
 			}
 		}
 	}
@@ -291,10 +292,10 @@ func (n *Node) watchTakenOver(h *runtimeowner.Conn, id string) {
 	n.mu.Lock()
 	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
-	if w == nil || w.parent == nil || w.ctx.Err() != nil || book.On(h.Serial(), id) {
+	if w == nil || w.Parent() == nil || w.Context().Err() != nil || book.On(h.Serial(), id) {
 		return
 	}
-	attempt, _ := book.Watch(h.Serial(), id, 0, "", w.parent)
+	attempt, _ := book.Watch(h.Serial(), id, 0, "", w.Parent())
 	n.runtimeWatch(h, id, attempt)
 }
 
@@ -356,7 +357,7 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	return err
 }
 
-// liveRuntimeModels asks runtime h, the one offering launcher name to the start in question (runtimeOfIn), for its
+// liveRuntimeModels asks runtime h, the one offering launcher name to the start in question (RuntimeOfIn), for its
 // current native catalog when it opts in. Older runtimes keep their advertised list.
 func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeowner.Conn, name, requestedLauncher string, refresh bool, fallback proto.LauncherModels) (proto.LauncherModels, error) {
 	if h == nil {
@@ -392,7 +393,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeowner.Conn, name
 }
 
 // runtimeLauncherCheck opts into the authenticated availability probe of runtime h, the one offering launcher name to
-// the start in question (runtimeOfIn). A refused probe never falls back to the login shell, whose credentials may be
+// the start in question (RuntimeOfIn). A refused probe never falls back to the login shell, whose credentials may be
 // different. Older runtimes keep the existing shell check.
 func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeowner.Conn, name, cwd, prompt, model string, refreshQuota ...bool) (proto.LauncherCheck, bool) {
 	if h == nil {

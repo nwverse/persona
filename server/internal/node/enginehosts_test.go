@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -233,7 +235,7 @@ func TestEmptySetStartsNothing(t *testing.T) {
 	if code, _ := refusalOf(t, err); code != engineMissing || !strings.Contains(err.Error(), "这台电脑没启用终端引擎") {
 		t.Errorf("hostCap = %v", err)
 	}
-	_, err = n.startAsync("", t.TempDir(), "", "hi", "", "", "", "")
+	_, err = n.startAsyncIn("", "", t.TempDir(), "", "hi", "", "", "", "", modelswitch.Execution{}, nil, nil)
 	if code, _ := refusalOf(t, err); code != engineMissing {
 		t.Errorf("startAsync = %v", err)
 	}
@@ -255,10 +257,10 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != herdrPane {
 		t.Errorf("owner %q, want the herdr pane", a.PaneID)
 	}
-	if got := n.alsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
+	if got := n.owners.AlsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
 		t.Errorf("also open in %v", got)
 	}
-	if got := n.alsoOpenIn(sidOnly); got != nil {
+	if got := n.owners.AlsoOpenIn(sidOnly); got != nil {
 		t.Errorf("a session in one host is flagged: %v", got)
 	}
 	s := proto.Session{SessionID: sidShared}
@@ -276,7 +278,7 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != orcaPane {
 		t.Errorf("default orca: owner %q", a.PaneID)
 	}
-	if got := n.alsoOpenIn(sidShared); !slices.Equal(got, []string{host.Herdr}) {
+	if got := n.owners.AlsoOpenIn(sidShared); !slices.Equal(got, []string{host.Herdr}) {
 		t.Errorf("also open in %v", got)
 	}
 }
@@ -431,7 +433,7 @@ func TestAContestedSessionsOwnerDoesNotDependOnWhichHostRefreshed(t *testing.T) 
 		if a, _ := n.agent(sidShared); a.PaneID != herdrPane {
 			t.Errorf("after %s: owner %q, want herdr's pane", c.name, a.PaneID)
 		}
-		if got := n.alsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
+		if got := n.owners.AlsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
 			t.Errorf("after %s: also open in %v", c.name, got)
 		}
 	}
@@ -478,7 +480,7 @@ func TestNoConflictWithinOneHostOrWithOffline(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != "w1:p2" {
 		t.Errorf("same host: owner %q", a.PaneID)
 	}
-	if got := n.alsoOpenIn(sidShared); got != nil {
+	if got := n.owners.AlsoOpenIn(sidShared); got != nil {
 		t.Errorf("flagged %v", got)
 	}
 }

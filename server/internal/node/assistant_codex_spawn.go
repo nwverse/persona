@@ -7,20 +7,16 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -57,7 +53,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if agent == traexAgent {
 		// The in-tree TRAE app-server launch is retired; active TRAE is owned by the runtime/remote-driver extension.
 		// The closed family and its read-only history remain, but the main repository no longer starts the CLI.
-		return nil, unsupportedAgentTypeError(traexAgent)
+		return nil, agentexec.UnsupportedAgentTypeError(traexAgent)
 	}
 	execution := executionOption(options)
 	if err := execution.check(agent); err != nil {
@@ -90,16 +86,14 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
 	}
-	visitor := execution.Visitor || n.sessionFlags().Visitor(id)
-	var visitorID string
-	if visitor && !resume && execution.StartupContext != nil {
-		visitorID = sessionassistant.NewIDFrom(execution.StartupContext)
+	startPlan, err := nodeassistant.PlanCodexStart(execution.Execution, procOrigin,
+		n.sessionFlags().Visitor(id), n.sessionFlags().Router(id), resume)
+	if err != nil {
+		return nil, err
 	}
-	if visitor && !resume && visitorID == "" {
-		return nil, nodekit.ErrVisitorMismatch
-	}
+	visitor, visitorID := startPlan.Visitor, startPlan.VisitorID
 	var root, memDir string
-	if procOrigin == originInbox || visitor {
+	if startPlan.UseRealWorkspace {
 		root = n.realDir(cwd)
 	} else {
 		root, memDir = n.codexDirs(cwd)
@@ -113,7 +107,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	var writePolicy proto.AssistantWriteBoundary
 	startup.compactLimit = n.assistantCompactionPolicy(launcher, cwd, "", execution).CodexLimit()
 	startup.compactPrompt = n.CompactInstructions(id)
-	if procOrigin != originInbox && !visitor {
+	if !startPlan.UseRealWorkspace { // neither the owner's Inbox nor a visitor writes under the launch policy
 		writePolicy = n.writes().Launch(context.Background(), id, execution.Execution)
 	}
 	args := n.codexAssistantArgs(key, !writePolicy.IsZero())
@@ -160,10 +154,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	msysCmdLine(cmd)
 	processExecution := execution
-	processExecution.StartupContext = nil // a live or resident process must never keep the completed RPC's context
-	if processExecution.IsRouter() || n.sessionFlags().Router(id) {
-		processExecution.SessionProfile = assistantwire.SessionProfileRouter
-	}
+	processExecution.Execution = startPlan.Execution
 	p, err := n.seat().StartPrepared(context.Background(), id, cwd, launcher, spare, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
 		Fingerprint: n.executionFingerprint(launcher, processExecution), ProcKey: n.processKey(launcher, processExecution),
 		CatalogDigest: catalog, CodexRoutine: nodeassistant.CodexRoutineScope(processExecution.Execution, firstNonEmpty(mode, n.codexPermissionMode(id))),

@@ -130,6 +130,7 @@ enum SettingsV2Registry {
         var colorScheme: ColorSchemeChoice = .system
         var textSize: TextSize = .standard
         var translationEnabled = false
+        var hideReplyModelMismatch = false
     }
 
     struct GroupSection: Identifiable, Equatable {
@@ -232,7 +233,7 @@ enum SettingsV2Registry {
     static func modifiedCategories(state: APIClient.AssistantState?, device: DevicePreferences = .init()) -> Set<Category> {
         var modified: Set<Category> = []
         if device.language != .system || device.translationEnabled { modified.insert(.general) }
-        if device.style != .glass || device.color != .style || device.colorScheme != .system || device.textSize != .standard {
+        if device.style != .glass || device.color != .style || device.colorScheme != .system || device.textSize != .standard || device.hideReplyModelMismatch {
             modified.insert(.appearance)
         }
         guard let state else { return modified }

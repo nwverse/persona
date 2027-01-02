@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,8 +38,8 @@ func (n *Node) claudeResultKinds(id string) []string {
 	if err != nil {
 		return nil
 	}
-	f := readQuickMeta(path, st).turnErr
-	return n.recoveryRecords().ResultKinds(id, f.resumes, f.text, f.kind)
+	f := metadata.Read(path, st).Failure()
+	return n.recoveryRecords().ResultKinds(id, f.Resumes, f.Text, f.Kind)
 }
 
 // The reader may have crossed a reconnect. Use the records and notifications
@@ -114,10 +115,9 @@ func (n *Node) runAssistantRecovery(p *nodeassistant.Process, attempt *nodeassis
 		n.finishAssistantRecovery(p, r, attempt.End)
 		return
 	}
-	restart := attempt.Switches() || n.toolSearchStale(p) || n.categoriesStale(p, cwd)
+	restart := attempt.NeedsProcessRestart(n.toolSearchStale(p), n.categoriesStale(p, cwd))
 	execution := executionOf(p, attempt.Execution())
-	execution.OriginDecisionRequired = true
-	ctx = nodeassistant.WithRecovery(ctx, r, restart)
+	ctx, execution.Execution = r.SendContext(ctx, restart, execution.Execution)
 	if execution.Supervision {
 		ctx = sessionassistant.WithSupervision(ctx)
 	}

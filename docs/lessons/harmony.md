@@ -1,5 +1,20 @@
 # HarmonyOS client lessons
 
+## An equal projection can still belong to a different view (#53045)
+
+A graph layout contains endpoint pairs, not the edge labels or actions on this render. Validate all seven
+fields against the cold result, rebuild maps in reading order and take edge objects from the current view.
+For an export, keep the sheet header and require an exact round trip through both separator conventions.
+For older-hub due groups, key by the caller's next local midnight, not a fixed day length. A validated
+`null` wait means stop, while a missing result still needs the local reader.
+
+## A retained counts view is not a decoded view (#52981)
+
+The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons
+and omits fields it cannot display. Check the byte limit before cache lookup and admit only an exact match for
+the decoded object. For badges, an absent manager or metric invalidates the scoped sum, even if other managers
+have values. Never substitute a partial total or use an epoch and revision alone as the cache key.
+
 ## A text prefix is not a text file (#52927)
 
 The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it

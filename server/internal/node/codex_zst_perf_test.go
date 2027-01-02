@@ -329,8 +329,8 @@ func TestAuditedCodexZstReaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	qm := n.meta(zstPath, st)
-	if !qm.codex || qm.cwd != workDir || qm.surface != transcript.SurfaceDesktop || qm.first != "Fix compressed rollouts" {
+	qm := n.metadata().Read(zstPath, st)
+	if !qm.Tail().Codex || qm.Tail().Cwd != workDir || qm.Tail().Surface != transcript.SurfaceDesktop || qm.Tail().First != "Fix compressed rollouts" {
 		t.Fatalf("quickMeta(.zst) = %+v", qm)
 	}
 
@@ -404,7 +404,7 @@ func TestListedCodexSourceAndRolloutPathScaleCompressed(t *testing.T) {
 
 	pass1 := newListRound()
 	t1Start := time.Now()
-	rows1 := n.codexSessionsIn(map[string]bool{}, pass1)
+	rows1 := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass1)
 	t1Dur := time.Since(t1Start)
 	if len(rows1) != count {
 		t.Fatalf("tick 1 listed %d rows, want %d", len(rows1), count)
@@ -430,14 +430,14 @@ func TestListedCodexSourceAndRolloutPathScaleCompressed(t *testing.T) {
 	for tick := 2; tick <= 3; tick++ {
 		pass := newListRound()
 		start := time.Now()
-		rows := n.codexSessionsIn(map[string]bool{}, pass)
+		rows := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass)
 		dur := time.Since(start)
 		if len(rows) != count {
 			t.Fatalf("tick %d listed %d rows, want %d", tick, len(rows), count)
 		}
 		var enoents int
-		for _, st := range pass.fs.stats {
-			if errors.Is(st.err, os.ErrNotExist) {
+		for _, st := range pass.fs.Stats() {
+			if errors.Is(st.Err(), os.ErrNotExist) {
 				enoents++
 			}
 		}
@@ -663,8 +663,8 @@ func TestCodexZstHeadBoundedStepsAndStrictExt(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := &Node{home: home}
-	qm := n.meta(zstPath, st)
-	if !qm.codex || qm.cwd != workDir || qm.first != "Step-bounded zst prompt" {
+	qm := n.metadata().Read(zstPath, st)
+	if !qm.Tail().Codex || qm.Tail().Cwd != workDir || qm.Tail().First != "Step-bounded zst prompt" {
 		t.Fatalf("step-bounded quickMeta = %+v", qm)
 	}
 	if got := usagezst.HeadCwd(zstPath, usageledger.Host.Open, usageledger.DirHeadMost); got != workDir {

@@ -21,20 +21,10 @@ func must(t *testing.T, err error) {
 
 type progressHost struct {
 	convswitch.Host
-	store    *db.DB
-	receipts progressReceipts
+	store *db.DB
 }
 
 func (h progressHost) Store() platform.Store { return h.store }
-func (h progressHost) ConversationSwitch() convswitch.ConversationSwitch {
-	select {
-	case <-h.receipts.observed:
-		return progressReceipts{}
-	default:
-		return h.receipts
-	}
-}
-func (progressHost) HistoryWake() {}
 
 type progressReceipts struct {
 	convswitch.ConversationSwitch
@@ -73,11 +63,21 @@ func testBatchProgress(t *testing.T, shared bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	gate := progressReceipts{observed: make(chan struct{}), resume: make(chan struct{})}
-	a := convswitch.New(progressHost{store: first, receipts: gate})
+	switchesOf := func(r progressReceipts) func() convswitch.ConversationSwitch {
+		return func() convswitch.ConversationSwitch {
+			select {
+			case <-r.observed:
+				return progressReceipts{}
+			default:
+				return r
+			}
+		}
+	}
+	a := convswitch.New(progressHost{store: first}, convswitch.WithConversationSwitch(switchesOf(gate)))
 	b := a
 	if !shared {
 		second, _, _ := pooltest.OpenObserved(t, url)
-		b = convswitch.New(progressHost{store: second})
+		b = convswitch.New(progressHost{store: second}, convswitch.WithConversationSwitch(func() convswitch.ConversationSwitch { return progressReceipts{} }))
 	}
 	var state convswitch.ConversationSwitchState
 	initial := convswitch.ConversationSwitchBatch{ID: "original"}

@@ -73,7 +73,7 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 		}
 	})
 	recordtest.Load(n.state, map[string]recordtest.Row{id: {Launcher: "codex", OriginKnown: true}})
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("initial list = %+v", rows)
 	}
 	var saved recordtest.Row
@@ -83,7 +83,7 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 	n.state = newRecords()
 	recordtest.Load(n.state, map[string]recordtest.Row{id: saved})
 	clearOfflineCodexSources(n)
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("list with persisted Cwd and cold registry = %+v", rows)
 	}
 	clearOfflineCodexSources(n)
@@ -394,7 +394,7 @@ func TestOfflineCodexAssistantColdCompactAfterList(t *testing.T) {
 	cwd := identity.HealthDir(n.home)
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
 	recordtest.Put(n.state, testThread, recordtest.Row{OriginKnown: true})
-	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
+	if rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
 		t.Fatalf("list = %+v", rows)
 	}
 	if st, _ := recordtest.Get(n.state, testThread); st.Cwd != cwd || st.Launcher != "" {

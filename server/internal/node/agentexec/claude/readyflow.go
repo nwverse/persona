@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -16,18 +18,10 @@ import (
 // Ready flow: the polling state machine that waits for a Claude start to reach
 // its input box, answering the start-up dialogs the node owns. The pure screen
 // classification lives in readyscreen.go; this file owns the look/count/retry
-// transitions and the deadline decisions. All host, pane, dialog-table and
-// probe effects arrive through ReadyPanePort / ReadyDialogPolicy / ReadyProbe /
+// transitions and the deadline decisions. Host, pane, and
+// probe effects arrive through ReadyPanePort / ReadyProbe /
 // ReadyExitChecker so the loop is independent of the node package and its test
 // knobs stay node-owned.
-
-// Dialog name literals, identical to the node's start-dialog table names.
-const (
-	readyDialogBypass          = "claude_bypass_confirm"
-	readyDialogAutoMode        = "claude_auto_mode_default"
-	readyDialogAutoCompact     = "claude_autocompact_threshold"
-	readyDialogExternalImports = "claude_external_imports"
-)
 
 // BypassConfirmTries is how many times a start presses "Yes, I accept"; a
 // confirmation still on screen after that is reported instead of pressed again.
@@ -84,7 +78,7 @@ func (t ReadyTiming) settle(d time.Duration) {
 type ReadyProbe interface {
 	Echoed(screen string) bool
 	ClaudeCame(screen string) bool
-	MayBeRejected(screen string) bool
+	ShellErrorPossible(screen string) bool
 	Verdict(screen string, shellBack func() bool) (refused error, other string)
 	RejectedLine(screen string) string
 	Unread() bool
@@ -112,20 +106,6 @@ type ReadyPanePort interface {
 	ShellBackOrUnknown(ctx context.Context, pane string) bool
 	ForegroundNames(ctx context.Context, pane string) []string
 	OnboardingBlockHint(ctx context.Context) string
-}
-
-// ReadyDialogPolicy names the startup-dialog classification and start-refusal
-// error mapping capabilities WaitReady needs.
-type ReadyDialogPolicy interface {
-	// MatchDialog classifies the dialog the node answers by itself, returning
-	// its table name, whether answering it proves Claude started and the keys.
-	MatchDialog(screen string, acceptBypass, declineExternal bool) (name string, started bool, keys []string)
-	UnknownDialog(screen string, acceptBypass, declineExternal bool) *screen.Dialog
-	DialogError(d *screen.Dialog) error
-	ExternalImportsShown(screen string) bool
-	MayHaveShellMiss(screen string) bool
-	LineRejectedError(line string) error
-	NotDelivered(wait time.Duration) error
 }
 
 // paneGoneError is the terminal error for a pane that disappeared.
@@ -214,7 +194,7 @@ func unrecognisedClaudeError(ctx context.Context, pane string, wait time.Duratio
 // WaitReady polls until Claude's input box is on screen, accepting the
 // folder-trust dialog on the way. See the node's historical waitReady doc for
 // the full start/evidence/gone semantics; this is the moved state machine.
-func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExitChecker, timing ReadyTiming, panePort ReadyPanePort, dialogs ReadyDialogPolicy) (*host.Agent, error) {
+func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExitChecker, timing ReadyTiming, panePort ReadyPanePort) (*host.Agent, error) {
 	startWait, readyWait, poll, goneWait := timing.start, timing.ready, timing.poll, timing.gone
 	deadline := time.Now().Add(startWait)
 	running := false
@@ -238,10 +218,10 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 	autoCompactAnswers := 0
 	var dialog *screen.Dialog
 
-	acceptBypass, declineExternal := false, false
+	var policy inputwire.DialogPolicy
 	if probe != nil {
-		acceptBypass = probe.AcceptBypass()
-		declineExternal = probe.DeclineExternalImports()
+		policy.AcceptBypass = probe.AcceptBypass()
+		policy.DeclineExternalImports = probe.DeclineExternalImports()
 	}
 	for time.Now().Before(deadline) {
 		select {
@@ -261,26 +241,26 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 			echoed = probe.Echoed(screenText)
 		}
 		// The start-up dialogs the node answers by itself.
-		if name, dStarted, keys := dialogs.MatchDialog(screenText, acceptBypass, declineExternal); name != "" {
-			switch name {
-			case readyDialogBypass:
+		if d, keys := MatchDialog(screenText, policy); d != nil {
+			switch d.Name {
+			case DialogBypass:
 				if bypassTries >= BypassConfirmTries {
 					return nil, errors.New(BypassNotAccepted)
 				}
 				bypassTries++
 				log.Printf("start in pane %s: accepting Claude Code's Bypass Permissions confirmation (the start asked for bypass)", pane)
-			case readyDialogAutoMode:
+			case startDialogAutoMode:
 				log.Printf("start in pane %s: declining Claude Code's offer to make auto mode the default (keys %v)", pane, keys)
-			case readyDialogAutoCompact:
+			case startDialogAutoCompact:
 				const answerLimit = 3
 				if autoCompactAnswers == answerLimit {
 					return nil, NewStalled(fmt.Errorf("Claude Code's /autocompact notice is still on screen after %d attempts to keep the current threshold", answerLimit))
 				}
 				autoCompactAnswers++
-			case readyDialogExternalImports:
+			case startDialogExternalImports:
 				log.Printf("start in pane %s: declining Claude Code's external instructions import (keys %v)", pane, keys)
 			}
-			if dStarted {
+			if d.Started {
 				started()
 			}
 			panePort.SendKeys(ctx, pane, keys...)
@@ -294,10 +274,10 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 		// A dialog the node does not know, on a start.
 		externalImports := false
 		if probe != nil {
-			if d := dialogs.UnknownDialog(screenText, acceptBypass, declineExternal); d != nil {
+			if d := UnknownStartDialog(screenText, policy); d != nil {
 				dialog = d
 				dialogLooks++
-				externalImports = dialogs.ExternalImportsShown(screenText)
+				externalImports = ExternalImportsShown(screenText)
 				if externalImports {
 					started()
 				}
@@ -309,7 +289,7 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 		stuck := func() error {
 			if running && dialog != nil && dialogLooks >= unknownDialogLooks {
 				log.Printf("start in pane %s: an unrecognized dialog blocks it: %q", pane, dialog.Question)
-				return dialogs.DialogError(dialog)
+				return UnknownDialogError(dialog)
 			}
 			return nil
 		}
@@ -324,14 +304,14 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 		}
 		if !claudeAgent {
 			// The tab's shell could not run the command, or did not take the typed line.
-			if probe != nil && !sawClaude && !running && (dialogs.MayHaveShellMiss(screenText) || probe.MayBeRejected(screenText)) {
+			if probe != nil && !sawClaude && !running && probe.ShellErrorPossible(screenText) {
 				if full, rerr := panePort.ReadPane(ctx, pane, "recent-unwrapped", 60); rerr == nil {
 					refused, other := probe.Verdict(full, func() bool { return panePort.ShellBackOrUnknown(ctx, pane) })
 					if refused != nil {
 						return nil, refused
 					}
 					if line := probe.RejectedLine(full); line != "" {
-						return nil, dialogs.LineRejectedError(line)
+						return nil, NewLineRejected(line)
 					}
 					shellSaid = other
 				}
@@ -389,7 +369,7 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 		return nil, paneGoneError()
 	}
 	if !running && ownEvidence && !echoed && probe.Unread() {
-		return nil, dialogs.NotDelivered(startWait)
+		return nil, startNotDelivered(startWait)
 	}
 	if !running {
 		return nil, fmt.Errorf("claude did not start within %s: the tab's shell had not run it yet (is the machine busy?)", startWait)
@@ -400,3 +380,27 @@ func WaitReady(ctx context.Context, pane string, probe ReadyProbe, exit ReadyExi
 	}
 	return nil, NewStalled(fmt.Errorf("claude did not become ready within %s of starting", readyWait))
 }
+
+// startNotDelivered is the refusal of a start whose line never showed in its new tab within wait, its start file still
+// unread: the terminal did not deliver it, or the shell never read it. Nothing ran (the file goes with the start,
+// termflow.Typed.Done), so it is terminal_not_ready, as for a line the terminal refused: the tab is closed, and a retry,
+// in a new tab, may work.
+func startNotDelivered(wait time.Duration) error {
+	return sessionexec.Refusal(proto.CodeTerminalNotReady, fmt.Sprintf("claude did not start within %s: the start line never showed in the new tab "+
+		"and its shell never ran it, so the terminal did not deliver it (nothing ran)", wait), struct {
+		Retryable bool `json:"retryable"`
+	}{true})
+}
+
+// LineRejected is the error of a start whose typed line the tab's shell did not take: something before the shell's
+// line editor (a startup question reading one key) ate its first characters, and the shell answered for the rest
+// (#2570). Nothing ran: the start may type the line again (control.go).
+type LineRejected struct{ line string }
+
+func NewLineRejected(line string) *LineRejected { return &LineRejected{line} }
+
+func (e LineRejected) Error() string {
+	return fmt.Sprintf("the new tab's shell did not take the start line: it printed %q", e.line)
+}
+
+func (e *LineRejected) Line() string { return e.line }

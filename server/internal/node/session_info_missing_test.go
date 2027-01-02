@@ -40,7 +40,7 @@ func TestSessionInfoReturnsStructuredNotFoundReasons(t *testing.T) {
 	}
 
 	// Starting session without state row yet: no_transcript (never unknown_session).
-	n.startsBegun.begin(startingID, time.Minute)
+	n.sessionLaunch.Recent().Begin(startingID, time.Now(), time.Minute)
 	_, err = n.handle(context.Background(), "session.info", json.RawMessage(`{"session_id":"`+startingID+`"}`))
 	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 		t.Fatalf("starting session.info = code %q reason %q (%v), want not_found/no_transcript", runtimeextras.RPCCode(err), notFoundReason(err), err)

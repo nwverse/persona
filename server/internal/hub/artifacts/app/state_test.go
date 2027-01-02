@@ -9,32 +9,33 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 type fakeBusStore struct {
 	BusStore
 	mu       sync.Mutex
-	current  db.ArtifactStateItem
+	current  statestore.ArtifactStateItem
 	found    bool
 	getErr   error
 	setErr   error
 	setCalls int
 }
 
-func (s *fakeBusStore) GetArtifactState(context.Context, string, string, string, string, string) (db.ArtifactStateItem, bool, error) {
+func (s *fakeBusStore) GetArtifactState(context.Context, string, string, string, string, string) (statestore.ArtifactStateItem, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.current, s.found, s.getErr
 }
 
-func (s *fakeBusStore) SetArtifactState(_ context.Context, _, _, _ string, in db.ArtifactStateWrite) (db.ArtifactStateItem, error) {
+func (s *fakeBusStore) SetArtifactState(_ context.Context, _, _, _ string, in statestore.ArtifactStateWrite) (statestore.ArtifactStateItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.setCalls++
 	if s.setErr != nil {
-		return db.ArtifactStateItem{}, s.setErr
+		return statestore.ArtifactStateItem{}, s.setErr
 	}
-	s.current = db.ArtifactStateItem{Key: in.Key, Scope: in.Scope, Value: in.Value, Revision: 8}
+	s.current = statestore.ArtifactStateItem{Key: in.Key, Scope: in.Scope, Value: in.Value, Revision: 8}
 	s.found = true
 	return s.current, nil
 }
@@ -52,7 +53,7 @@ func pendingLen(p *Pending) int {
 }
 
 func TestStatePreflightConflictDoesNotStageDraft(t *testing.T) {
-	store := &fakeBusStore{current: db.ArtifactStateItem{Revision: 7}, found: true}
+	store := &fakeBusStore{current: statestore.ArtifactStateItem{Revision: 7}, found: true}
 	var pending Pending
 	app := New(store, &pending)
 	now := time.Now().UTC()
@@ -61,7 +62,7 @@ func TestStatePreflightConflictDoesNotStageDraft(t *testing.T) {
 	params := assistantwire.ArtifactStateSetParams{
 		Scope: assistantwire.ArtifactStateScopePublicRead, Key: "guest", Value: []byte(`{"ok":true}`), IfMatch: &wrongRevision,
 	}
-	if _, err := app.SetState(context.Background(), now, 10, "issuer", "owner", "manager", art, params, db.ArtifactStateLimits{}); err == nil {
+	if _, err := app.SetState(context.Background(), now, 10, "issuer", "owner", "manager", art, params, statestore.ArtifactStateLimits{}); err == nil {
 		t.Fatal("stale If-Match succeeded")
 	}
 	if got := pendingLen(&pending); got != 0 {
@@ -73,7 +74,7 @@ func TestStatePreflightConflictDoesNotStageDraft(t *testing.T) {
 
 	matchingRevision := int64(7)
 	params.IfMatch = &matchingRevision
-	res, err := app.SetState(context.Background(), now, 10, "issuer", "owner", "manager", art, params, db.ArtifactStateLimits{})
+	res, err := app.SetState(context.Background(), now, 10, "issuer", "owner", "manager", art, params, statestore.ArtifactStateLimits{})
 	if err != nil {
 		t.Fatalf("matching If-Match: %v", err)
 	}
@@ -92,7 +93,7 @@ func TestStatePreflightConflictDoesNotStageDraft(t *testing.T) {
 	if !ok {
 		t.Fatal("confirmed operation was not consumed")
 	}
-	event, err := app.Apply(context.Background(), now, "issuer", "owner", db.ArtifactStateLimits{}, op)
+	event, err := app.Apply(context.Background(), now, "issuer", "owner", statestore.ArtifactStateLimits{}, op)
 	if err != nil || event.Status != assistantwire.ArtifactStateSettledApplied {
 		t.Fatalf("apply = (%+v, %v)", event, err)
 	}
@@ -108,10 +109,10 @@ func TestApplyFailureReturnsOriginalErrorAndSettlementCode(t *testing.T) {
 	app := New(store, &pending)
 	op := &Operation{
 		pendingID: "pending", issuer: "issuer", artifactID: "art",
-		op: assistantwire.ArtifactStateOpSet, scope: db.ArtifactStatePublicRead,
+		op: assistantwire.ArtifactStateOpSet, scope: statestore.ArtifactStatePublicRead,
 		key: "guest", value: []byte(`1`),
 	}
-	event, err := app.Apply(context.Background(), time.Now().UTC(), "issuer", "owner", db.ArtifactStateLimits{}, op)
+	event, err := app.Apply(context.Background(), time.Now().UTC(), "issuer", "owner", statestore.ArtifactStateLimits{}, op)
 	if !errors.Is(err, writeErr) {
 		t.Fatalf("Apply error = %v, want original write error", err)
 	}

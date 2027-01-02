@@ -221,6 +221,8 @@ type Devices struct {
 	heldStarts heldStartBook  // the owner's new-Agent starts held while their computer is away (held_starts.go)
 	replay     replayBook     // where the nodes' events were read, handed to the next manager (replay.go)
 
+	modelRunSlotsSeq atomic.Int64 // every machine's model_run_slots_seq: no connection sees it go back (model_run_slots.go)
+
 	mu    sync.Mutex
 	cfg   devicewire.Config
 	got   bool          // a config came from the hub

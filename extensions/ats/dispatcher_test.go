@@ -29,6 +29,16 @@ func artifactKinds(t *Task) []string {
 	return kinds
 }
 
+// sessionStartTestHub starts sessions over HTTP with the real client.
+type sessionStartTestHub struct {
+	*fakeHub
+	client *hubClient
+}
+
+func (h *sessionStartTestHub) CreateSession(ctx context.Context, req sessionRequest) (string, error) {
+	return h.client.CreateSession(ctx, req)
+}
+
 type todoAttachTestHub struct {
 	*fakeHub
 	client *hubClient
@@ -643,6 +653,54 @@ func TestSessionCreationRejectionDoesNotChangeEngineOrPermission(t *testing.T) {
 	}
 	if len(r.hub.created) != 0 || len(r.hub.attached) != 0 {
 		t.Fatalf("a refused session was used: created %+v attached %+v", r.hub.created, r.hub.attached)
+	}
+}
+
+// The hub's answers are its real ones, read by the real client. Only the refusal of the start plan ends the task: a
+// gateway failure with the same status keeps its retry and its launcher cooldown.
+func TestReadonlyStartRefusalIsNotAGatewayFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, class, state string
+		cooled                   bool
+	}{
+		{"refused", `{"code":"internal","error":"start plan exceeds the requested permissions"}`, "start_refused", StateFailed, false},
+		{"refused, localized", `{"code":"internal","error":"The request could not be completed. Open details for the diagnostic.","detail":"start plan exceeds the requested permissions"}`, "start_refused", StateFailed, false},
+		{"gateway", `<html>502 Bad Gateway</html>`, "gateway_error", StateQueued, true},
+		{"connection", `{"code":"internal","error":"dial tcp: connection refused"}`, "gateway_error", StateQueued, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodPost || req.URL.Path != "/api/v1/sessions" || json.NewDecoder(req.Body).Decode(&sent) != nil {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				}
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			r := newRig(t)
+			r.cfg.Launcher = "primary"
+			r.d.api = &sessionStartTestHub{fakeHub: r.hub, client: newHubClient(srv.URL, "test-token")}
+			task := r.enqueue(EnqueueInput{Title: "Check the project"})
+			r.tick()
+
+			if sent["capability"] != "readonly" || sent["permission_mode"] != "plan" || sent["agent_type"] != AgentClaude || sent["async"] != true {
+				t.Fatalf("read-only start request: %v", sent)
+			}
+			got := r.task(task.ID)
+			if got.State != tc.state || got.FailureReason != tc.class || got.AttemptNo != 1 {
+				t.Fatalf("after the hub's 502: state=%s reason=%q attempt=%d", got.State, got.FailureReason, got.AttemptNo)
+			}
+			st := r.d.probeCache[testMachine+"\x00primary"]
+			if cooled := !st.reachable && r.now.Before(st.until); cooled != tc.cooled {
+				t.Fatalf("launcher cooled down = %t, want %t", cooled, tc.cooled)
+			}
+			r.now = r.now.Add(time.Hour)
+			r.tick()
+			if again := r.task(task.ID).AttemptNo > 1; again != (tc.state == StateQueued) {
+				t.Fatalf("tried again = %t in state %s", again, tc.state)
+			}
+		})
 	}
 }
 

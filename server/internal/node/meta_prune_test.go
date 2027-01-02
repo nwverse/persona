@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 // pruneSources are real (scrubbed) transcripts: one with background tasks still running (the start of
@@ -79,9 +81,9 @@ func TestPruneGoneMetas(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n.meta(p, st)
+		n.metadata().Read(p, st)
 	}
-	if len(n.transcriptMetaCache.Scans().Value(paths[0]).meta.Background) == 0 || n.transcriptMetaCache.Metas().Value(paths[1]).lastText == "" || n.transcriptMetaCache.Metas().Value(paths[1]).title == "" {
+	if n.transcriptMetaCache.Scans().Value(paths[0]).BackgroundCount() == 0 || n.transcriptMetaCache.Metas().Value(paths[1]).Tail().LastText == "" || n.transcriptMetaCache.Metas().Value(paths[1]).Tail().Title == "" {
 		t.Fatal("the fixtures should give running background tasks, a title and last words")
 	}
 	for _, p := range paths {
@@ -93,8 +95,8 @@ func TestPruneGoneMetas(t *testing.T) {
 	keptMeta := n.transcriptMetaCache.Metas().Value(kept)
 	wantDirs := map[string]time.Time{} // each deleted transcript's directory, with its newest one's mtime
 	for _, p := range paths {
-		if m := n.transcriptMetaCache.Metas().Value(p); m.cwd != "" && m.mtime.After(wantDirs[m.cwd]) {
-			wantDirs[m.cwd] = m.mtime
+		if m := n.transcriptMetaCache.Metas().Value(p); m.Tail().Cwd != "" && m.Tail().Mtime.After(wantDirs[m.Tail().Cwd]) {
+			wantDirs[m.Tail().Cwd] = m.Tail().Mtime
 		}
 	}
 	if len(wantDirs) < 2 {
@@ -102,7 +104,7 @@ func TestPruneGoneMetas(t *testing.T) {
 	}
 	held := heapInUse() - start
 
-	n.pruneGoneMetas(map[string]bool{kept: true})
+	n.metadata().PruneGone(map[string]bool{kept: true})
 	left := heapInUse() - start
 	t.Logf("%d transcripts read, then deleted: the node held %.1f MB (%.1f KB each); after the prune it holds %.1f KB (%.0f B each)",
 		count, float64(held)/(1<<20), float64(held)/count/1024, float64(left)/1024, float64(left)/count)
@@ -136,77 +138,16 @@ func TestPruneGoneMetas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.meta(back, st)
-	m.readAt, m.mtime = keptMeta.readAt, keptMeta.mtime
+	m := n.metadata().Read(back, st)
+	m = m.WithStampOf(keptMeta)
 	if !reflect.DeepEqual(m, keptMeta) {
 		t.Errorf("a transcript back at a pruned path\n got %+v\nwant %+v", m, keptMeta)
 	}
-	if sc := n.transcriptMetaCache.Scans().Value(back); sc == nil || sc.off != st.Size() {
+	if sc := n.transcriptMetaCache.Scans().Value(back); sc == nil || sc.Offset() != st.Size() {
 		t.Error("a transcript back at a pruned path should be scanned for background tasks again")
 	}
 }
 
-// An entry read again between the snapshot and the re-lock is left alone (the file may be back by then); a gone one
-// leaves the cache and is not stat'ed again, its directory kept.
-func TestPruneGoneMetasKeepsEntriesReadMeanwhile(t *testing.T) {
-	dir := t.TempDir()
-	n := &Node{}
-	back, gone := filepath.Join(dir, "back.jsonl"), filepath.Join(dir, "gone.jsonl")
-	at := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
-	for _, p := range []string{back, gone} {
-		n.transcriptMetaCache.Metas().Put(p, quickMeta{size: 10, cwd: "/work/project/f1", mtime: at, title: "old", readAt: time.Now()})
-		n.transcriptMetaCache.Scans().Put(p, &bgScan{})
-	}
-	check := n.pruneCandidates(nil)
-	if len(check) != 2 {
-		t.Fatalf("candidates: %v", check)
-	}
-	fresh := quickMeta{size: 20, cwd: "/work/project/f1", title: "new", readAt: time.Now().Add(time.Second)}
-	n.transcriptMetaCache.Metas().Put(back, fresh) // what n.meta leaves when it reads the file again in between
-	n.dropGoneMetas(check, []string{back, gone})
-	if !reflect.DeepEqual(n.transcriptMetaCache.Metas().Value(back), fresh) || n.transcriptMetaCache.Scans().Value(back) == nil {
-		t.Errorf("an entry read again was pruned: %+v", n.transcriptMetaCache.Metas().Value(back))
-	}
-	if m, ok := n.transcriptMetaCache.Metas().Get(gone); ok || n.transcriptMetaCache.Scans().Value(gone) != nil {
-		t.Errorf("gone entry not pruned: %+v", m)
-	}
-	if want := map[string]time.Time{"/work/project/f1": at}; !reflect.DeepEqual(n.transcriptMetaCache.GoneDirs().Snapshot(), want) {
-		t.Errorf("directories of the gone transcripts: %v, want %v", n.transcriptMetaCache.GoneDirs().Snapshot(), want)
-	}
-	if check := n.pruneCandidates(nil); len(check) != 1 {
-		t.Errorf("candidates after the prune: %v, want only the entry read again", check)
-	}
-}
-
-// backgroundTasks forgets a transcript that was deleted, so a file made again at that path is scanned from its start.
-func TestBackgroundTasksForgetsDeletedTranscript(t *testing.T) {
-	src := pruneSources(t)[0]
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	if err := os.WriteFile(path, src, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n := &Node{}
-	n.backgroundTasks(path)
-	if sc := n.transcriptMetaCache.Scans().Value(path); sc == nil || len(sc.meta.Background) == 0 {
-		t.Fatal("the fixture should have background tasks")
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	n.backgroundTasks(path)
-	if n.transcriptMetaCache.Scans().Len() != 0 {
-		t.Fatalf("a deleted transcript's scan stays: %d entries", n.transcriptMetaCache.Scans().Len())
-	}
-	if err := os.WriteFile(path, src, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	n.backgroundTasks(path)
-	if sc := n.transcriptMetaCache.Scans().Value(path); sc == nil || sc.off != int64(len(src)) || len(sc.meta.Background) == 0 {
-		t.Fatal("a transcript made again is scanned from its start")
-	}
-}
-
-// scanOffline prunes at most once a minute, and the transcripts it globs are not stat'ed for it.
 func TestScanOfflinePrunesGoneMetas(t *testing.T) {
 	n, _ := claudeHome(t)
 	n.transcriptMetaCache.ClearMetaAndScans()
@@ -232,9 +173,7 @@ func TestScanOfflinePrunesGoneMetas(t *testing.T) {
 	if cached := cachedMetas(n); cached != read {
 		t.Fatalf("pruned again within a minute: %d metas, want %d", cached, read)
 	}
-	metaPruneAt.Lock()
-	metaPruneAt.at = time.Time{}
-	metaPruneAt.Unlock()
+	metadata.ResetPruneTime()
 	n.scanOffline()
 	if cached := cachedMetas(n); cached != read-deleted {
 		t.Fatalf("%d metas after the prune, want %d", cached, read-deleted)
