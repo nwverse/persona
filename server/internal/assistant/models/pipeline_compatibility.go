@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -123,16 +122,17 @@ func (c *Component) PipelineStageCompatibility(
 	return nil
 }
 
-// ReadersTakePlan reports whether every read-only start of a task uses an Agent that can be started in plan: the task
-// itself, or the reading stages of its pipeline. They start on the task's computer; with anywhere, the hub may also place
+// ReadersTakePlan reports whether every read-only start of a task uses an Agent that can be started in plan: the task's
+// own Agent, when own says it is one of them, and the reading stages of its pipeline. They start on the task's computer; with anywhere, the hub may also place
 // it on any computer it reaches, and each that can run it counts. A start that does not resolve yet on the task's own
 // computer answers for itself, but a task without one needs a computer that can tell.
-func (c *Component) ReadersTakePlan(ctx context.Context, req LaunchResolveReq, p *assistantwire.RolePipeline, anywhere bool) bool {
+func (c *Component) ReadersTakePlan(ctx context.Context, req LaunchResolveReq, p *assistantwire.RolePipeline, own, anywhere bool) bool {
 	named := strings.TrimSpace(req.Draft.Machine)
 	var reads []func(machine string) LaunchResolveReq
-	if d := req.Draft; p == nil && dispatchcap.ReadonlyIntent(d.ReadonlyWork, d.LegacyPermissionMode, d.Capability) {
+	if own {
 		reads = append(reads, func(string) LaunchResolveReq { return req })
-	} else if p != nil {
+	}
+	if p != nil {
 		for _, target := range pipelineStageTargets(p.Stages) {
 			if target.readonly {
 				reads = append(reads, func(machine string) LaunchResolveReq { return stageCompatibilityReq(req, target, machine, req.Lang) })

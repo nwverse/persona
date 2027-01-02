@@ -56,10 +56,12 @@ func (s *Service) trustsPlan(ctx context.Context, conversation string, t *PlanTa
 	return s.trustsReviews(ctx, conversation, t.InboxItem, true) && s.trustsTaskReviews(ctx, t)
 }
 
-// needsOwnerToRead reports whether t reads for an untrusted source on an Agent that may not start in plan.
+// needsOwnerToRead reports whether t reads for an untrusted source on an Agent that may not start in plan. A pipeline on
+// a to-do that was there before starts t's own Agent too, in the mode of the first stage (startsInPlan).
 func (s *Service) needsOwnerToRead(ctx context.Context, conversation string, t PlanTask) bool {
 	p, err := s.previewRolePlan(ctx, t)
-	return err == nil && !s.trustsPlan(ctx, conversation, &t) && !s.models().ReadersTakePlan(ctx, s.planTaskLaunchReq(ctx, &t), p, t.Machine == "" || t.canReroute())
+	own := p == nil && t.onlyReads() || p != nil && t.ReuseTodo != "" && (t.onlyReads() || p.Stages[0].ReadOnly)
+	return err == nil && !s.trustsPlan(ctx, conversation, &t) && !s.models().ReadersTakePlan(ctx, s.planTaskLaunchReq(ctx, &t), p, own, t.Machine == "" || t.canReroute())
 }
 
 // startsInPlan reports whether t, which conversation starts, begins with reading that only plan may hold back.

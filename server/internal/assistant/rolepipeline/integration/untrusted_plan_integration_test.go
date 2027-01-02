@@ -570,6 +570,33 @@ func TestUntrustedReviewBesideTheAuthorStartsInPlan(t *testing.T) {
 	}
 }
 
+// Reviews on a to-do that was there before start the plan's own Agent too. Its launcher counts, not only the reviewers'.
+func TestUntrustedReviewAsksForThePlansOwnAgentToo(t *testing.T) {
+	for _, from := range []readingSource{
+		{name: "to-do of an inbox item", conv: "conv1", todo: &db.TodoRow{Origin: "conv1", InboxItem: "ib_1"}, turn: ownerTurn},
+		{name: outsideTurn, conv: "conv1", todo: &db.TodoRow{Origin: "conv1"}, turn: autonomy.WithExternalDataTurnContext},
+		{name: "owner's to-do", conv: "conv1", todo: &db.TodoRow{Origin: "conv1"}, turn: ownerTurn},
+	} {
+		for _, own := range []string{"claude", "omp"} {
+			t.Run(from.name+"/"+own, func(t *testing.T) {
+				e := newReadingEnv(t, from, "claude")
+				task := stagesTask(review("look"), review("check"))
+				task["launcher"] = own
+				said := e.plan(t, task)
+				if asks := strings.Contains(said, "needs the user's Start"); asks != (own == "omp" && from.name != "owner's to-do") {
+					t.Fatalf("asks the owner: %t: %s", asks, said)
+				} else if asks {
+					if n := e.hub.startCount(); n != 0 {
+						t.Fatalf("%d started before the owner's Start", n)
+					}
+					e.startPlan(t, said)
+				}
+				e.hub.waitStarts(t, 2)
+			})
+		}
+	}
+}
+
 // ownerOpens has the owner's message open the turn, so the hub may release work by itself that is not marked readonly.
 func (e *readingEnv) ownerOpens() {
 	e.notes.turn = []proto.Item{{ID: "u1", Kind: proto.KindText, Role: "user", Text: "Read the code."}, {ID: "c1", Kind: proto.KindToolUse, Role: "assistant", ToolUseID: "c1"}}
