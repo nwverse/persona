@@ -39,7 +39,7 @@ func (h *ownerLinesHost) OwnerLines(_ context.Context, _ proto.Session, _ []db.S
 func TestSearchSkipsABorrowTurn(t *testing.T) {
 	const word = "hypertension-reading-162"
 	h := &ownerLinesHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t)}}
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.fetch = func(context.Context, string, string, int) (searchPage, error) {
 		return searchPage{History: "h", Items: []proto.Item{
@@ -158,7 +158,7 @@ func TestSearchCursorPassesSkippedTurns(t *testing.T) {
 			if wantLast != tc.after {
 				t.Fatalf("case wants cursor %d, IndexRows over the page says %d", tc.after, wantLast)
 			}
-			c := New(&fakeHost{FakeBase: platformtest.NewBase(t)})
+			c := newTestComponent(&fakeHost{FakeBase: platformtest.NewBase(t)})
 			c.search.init()
 			fetched := 0
 			c.search.fetch = func(context.Context, string, string, int) (searchPage, error) {

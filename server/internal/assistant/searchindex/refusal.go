@@ -87,9 +87,13 @@ func (x *searchIndex) setMissing(k searchKey, ver int64) {
 }
 
 func (c *Component) restoreRefusals(ctx context.Context, reset int64) bool {
+	st := c.hostStore()
+	if st == nil {
+		return true
+	}
 	var snap refusalSnapshot
-	if ok, err := c.host.Store().Setting(ctx, refusalSetting, &snap); err != nil {
-		c.host.Logf("assistant: search index: load refusals: %v", err)
+	if ok, err := st.Setting(ctx, refusalSetting, &snap); err != nil {
+		c.hostLogf("assistant: search index: load refusals: %v", err)
 		return false
 	} else if !ok {
 		return true
@@ -114,9 +118,10 @@ func (c *Component) restoreRefusals(ctx context.Context, reset int64) bool {
 		}
 	}
 
-	mine := c.host.Hello(ctx).Assistant.Machines
-	c.host.DeletionFence().Lock()
-	defer c.host.DeletionFence().Unlock()
+	mine := c.hostHello(ctx).Assistant.Machines
+	fence := c.deletionFence()
+	fence.Lock()
+	defer fence.Unlock()
 	// Check the deletion ledger under DeletionFence without holding search.mu: deletions cannot commit
 	// concurrently while the fence is held, search.mu never spans DB IO, and transient ledger read errors
 	// abort restore cleanly without dropping persisted entries or marking refusalsDirty.
@@ -126,9 +131,9 @@ func (c *Component) restoreRefusals(ctx context.Context, reset int64) bool {
 			unavailable[k] = true
 			continue
 		}
-		deleted, err := c.host.ConversationDeleted(ctx, k.machine, k.session)
+		deleted, err := c.conversationDeleted(ctx, k.machine, k.session)
 		if err != nil {
-			c.host.Logf("assistant: search index: check refusal deletion: %v", err)
+			c.hostLogf("assistant: search index: check refusal deletion: %v", err)
 			return false
 		}
 		if deleted {
@@ -205,10 +210,14 @@ func (c *Component) saveRefusals(ctx context.Context) {
 	}
 	c.search.refusalsDirty = false
 	c.search.mu.Unlock()
-	if err := c.host.Store().PutSetting(ctx, refusalSetting, snap); err != nil {
+	st := c.hostStore()
+	if st == nil {
+		return
+	}
+	if err := st.PutSetting(ctx, refusalSetting, snap); err != nil {
 		c.search.mu.Lock()
 		c.search.refusalsDirty = true
 		c.search.mu.Unlock()
-		c.host.Logf("assistant: search index: save refusals: %v", err)
+		c.hostLogf("assistant: search index: save refusals: %v", err)
 	}
 }

@@ -40,7 +40,7 @@ func (c *Component) Drop(ctx context.Context, machine, id string) error {
 	if err := c.dropSearchIndex(ctx, c.searchDB(), machine, id); err != nil {
 		return err
 	}
-	if c.host != nil && c.host.Store() != nil {
+	if c.hostStore() != nil {
 		c.saveRefusals(ctx)
 	}
 	return nil
@@ -49,12 +49,13 @@ func (c *Component) Drop(ctx context.Context, machine, id string) error {
 func (s *Component) writeSearchAnswer(ctx context.Context, w http.ResponseWriter, answer searchAnswer) {
 	// Database reads happen before this fence. The bus recorder buffers the
 	// final response, so no client/network stream holds this manager lock.
-	s.host.DeletionFence().Lock()
-	defer s.host.DeletionFence().Unlock()
+	fence := s.deletionFence()
+	fence.Lock()
+	defer fence.Unlock()
 	allowed := map[searchKey]bool{}
 	var remaining []proto.Session
 	for _, c := range answer.candidates {
-		deleted, err := s.host.ConversationDeleted(ctx, c.MachineID, c.SessionID)
+		deleted, err := s.conversationDeleted(ctx, c.MachineID, c.SessionID)
 		if err != nil {
 			apierr.Call(w, err)
 			return

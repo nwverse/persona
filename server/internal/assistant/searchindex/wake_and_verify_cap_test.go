@@ -105,7 +105,7 @@ func TestSearchObserveSessionsSkipsStatusJitterAndWakesOnChanges(t *testing.T) {
 		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "initial indexed phrase", TS: t0},
 	}
 
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	c.search.pagePace = time.Microsecond
 	c.search.now = func() time.Time { return t0 }
@@ -268,7 +268,7 @@ func TestVerifyStateReleasesRawPageOnYield(t *testing.T) {
 	feed.items["big-chat"] = items
 	feed.page = 6
 
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	c.search.pagePace = time.Microsecond
 
@@ -366,7 +366,7 @@ func TestVerifyStateOverCapReplaysFromPersistedCursor(t *testing.T) {
 		}
 
 		h := &fakeHost{FakeBase: base, list: sessions}
-		c := New(h)
+		c := newTestComponent(h)
 		c.UseIndexFakes(feed.fetch, st)
 		c.search.pagePace = time.Microsecond
 		const capBytes int64 = 64 * 1024
@@ -495,7 +495,7 @@ func TestVerifyStateOverCapReplaysFromPersistedCursor(t *testing.T) {
 
 		sess := proto.Session{SessionID: "huge", MachineID: "server", Assistant: true, Rev: 1, UpdatedAt: t0}
 		h := &fakeHost{FakeBase: base, list: []proto.Session{sess}}
-		c := New(h)
+		c := newTestComponent(h)
 		c.UseIndexFakes(feed.fetch, st)
 		c.search.pagePace = time.Microsecond
 		c.search.sweepBudgetOverride = 5 * time.Second
@@ -592,7 +592,7 @@ func TestVerifyStateOverCapReplaysFromPersistedCursor(t *testing.T) {
 
 		sess := proto.Session{SessionID: "oversize", MachineID: "server", Assistant: true, Rev: 1, UpdatedAt: t0}
 		h := &fakeHost{FakeBase: base, list: []proto.Session{sess}}
-		c := New(h)
+		c := newTestComponent(h)
 		c.UseIndexFakes(feed.fetch, st)
 		c.search.pagePace = time.Microsecond
 		const tightCap int64 = 16 * 1024
@@ -685,7 +685,7 @@ func TestVerifyStateSameSeqOverCapConvergesViaFullRebuild(t *testing.T) {
 
 		sess := proto.Session{SessionID: "same-seq-1", MachineID: "server", Assistant: true, Rev: 1, UpdatedAt: t0}
 		h := &fakeHost{FakeBase: base, list: []proto.Session{sess}}
-		c := New(h)
+		c := newTestComponent(h)
 		c.UseIndexFakes(feed.fetch, st)
 		c.search.pagePace = time.Microsecond
 		c.search.sweepBudgetOverride = 5 * time.Second
@@ -780,7 +780,7 @@ func TestVerifyStateSameSeqOverCapConvergesViaFullRebuild(t *testing.T) {
 
 		sess := proto.Session{SessionID: "same-seq-2", MachineID: "server", Assistant: true, Rev: 1, UpdatedAt: t0}
 		h := &fakeHost{FakeBase: base, list: []proto.Session{sess}}
-		c := New(h)
+		c := newTestComponent(h)
 		c.UseIndexFakes(feed.fetch, st)
 		c.search.pagePace = time.Microsecond
 		c.search.sweepBudgetOverride = 5 * time.Second
@@ -867,7 +867,7 @@ func TestVerifyStateSameSeqOverCapConvergesViaFullRebuild(t *testing.T) {
 
 		sess := proto.Session{SessionID: "boundary", MachineID: "server", Assistant: true, Rev: 1, UpdatedAt: t0}
 		h := &fakeHost{FakeBase: base, list: []proto.Session{sess}}
-		c := New(h)
+		c := newTestComponent(h)
 		c.UseIndexFakes(feed.fetch, st)
 		c.search.pagePace = time.Microsecond
 		c.search.sweepBudgetOverride = 5 * time.Second
@@ -967,7 +967,7 @@ func TestCompactSearchRowsDetachesBackingArrayWhenLenEqualsCap(t *testing.T) {
 
 	// Verify saveVerifyState detaches both srcRows and stored when len == cap.
 	base := platformtest.NewBase(t)
-	c := New(&fakeHost{FakeBase: base})
+	c := newTestComponent(&fakeHost{FakeBase: base})
 	srcBack := slices.Clone(backing)
 	storedBack := slices.Clone(backing)
 	srcSub := srcBack[55:64]
@@ -1042,7 +1042,7 @@ func TestVerifyStateSamePointerResaveAccounting(t *testing.T) {
 
 	t.Run("same pointer growth evicts sibling under global cap", func(t *testing.T) {
 		base := platformtest.NewBase(t)
-		c := New(&fakeHost{FakeBase: base})
+		c := newTestComponent(&fakeHost{FakeBase: base})
 		const capBytes int64 = 120 * 1024
 		c.search.verifyMaxBytes = capBytes
 
@@ -1118,7 +1118,7 @@ func TestVerifyStateSamePointerResaveAccounting(t *testing.T) {
 
 	t.Run("same pointer over-cap shed and drop preserve sibling accounting", func(t *testing.T) {
 		base := platformtest.NewBase(t)
-		c := New(&fakeHost{FakeBase: base})
+		c := newTestComponent(&fakeHost{FakeBase: base})
 		const capBytes int64 = 64 * 1024
 		c.search.verifyMaxBytes = capBytes
 
@@ -1174,7 +1174,7 @@ func TestVerifyStateSamePointerResaveAccounting(t *testing.T) {
 
 	t.Run("same pointer growth respects default searchVerifyMaxBytes cap", func(t *testing.T) {
 		base := platformtest.NewBase(t)
-		c := New(&fakeHost{FakeBase: base})
+		c := newTestComponent(&fakeHost{FakeBase: base})
 
 		kA := searchKey{"server", "default-cap-a"}
 		kB := searchKey{"server", "default-cap-b"}
@@ -1280,7 +1280,7 @@ func TestVerifyStateResaveAcrossSweepsTracksBytesAndCap(t *testing.T) {
 	sessB := proto.Session{SessionID: "chat-b", MachineID: "server", Assistant: true, Rev: 1, UpdatedAt: t0.Add(time.Second)}
 	h := &fakeHost{FakeBase: base, list: []proto.Session{sessA, sessB}}
 
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	c.search.pagePace = time.Microsecond
 	c.search.sweepBudgetOverride = 5 * time.Second
@@ -1426,7 +1426,7 @@ func TestSearchSweepPrunesRemovedMachineKeepsOfflineMachine(t *testing.T) {
 	}
 	st := newCountingIndexStore()
 	feed := newTestFeed()
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	c.search.pagePace = time.Microsecond
 
@@ -1526,7 +1526,7 @@ func TestSearchSweepPrunesRemovedMachineKeepsOfflineMachine(t *testing.T) {
 func BenchmarkSearchObserveSessionsStatusJitter(b *testing.B) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	base := platformtest.NewBase(b)
-	c := New(&fakeHost{FakeBase: base})
+	c := newTestComponent(&fakeHost{FakeBase: base})
 	list := make([]proto.Session, 64)
 	for i := range list {
 		list[i] = proto.Session{
@@ -1556,7 +1556,7 @@ func BenchmarkSearchObserveSessionsStatusJitter(b *testing.B) {
 func BenchmarkVerifyStateLargePageYieldMemory(b *testing.B) {
 	t0 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	base := platformtest.NewBase(b)
-	c := New(&fakeHost{FakeBase: base})
+	c := newTestComponent(&fakeHost{FakeBase: base})
 	c.search.verifyMaxBytes = 256 * 1024
 
 	body := strings.Repeat("benchmark payload text ", 512) // ~11 KiB

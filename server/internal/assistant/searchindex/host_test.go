@@ -23,6 +23,45 @@ type fakeHost struct {
 	fence sync.RWMutex
 }
 
+type testCollaborators interface {
+	Host
+	ConversationAvailable(context.Context, string, string) error
+	ConversationDeleted(context.Context, string, string) (bool, error)
+	Conversations(context.Context) ([]proto.Session, string)
+	DeletionFence() sync.Locker
+	DeletionLedger(context.Context) func(string, string) bool
+	MachineID(context.Context) string
+	OwnerLines(context.Context, proto.Session, []db.SearchItemRow, []proto.Item)
+	StoreDurable() bool
+}
+
+func testHostOptions(h testCollaborators) []Option {
+	return []Option{
+		WithDeletionGate(h.ConversationAvailable, h.ConversationDeleted, h.DeletionFence, h.DeletionLedger),
+		WithConversations(h.Conversations, h.MachineID),
+		WithIndexPolicy(h.StoreDurable, h.OwnerLines),
+	}
+}
+
+func newTestComponent(h testCollaborators, opts ...Option) *Component {
+	all := make([]Option, 0, len(opts)+3)
+	all = append(all, testHostOptions(h)...)
+	all = append(all, opts...)
+	return New(h, all...)
+}
+
+func newTestComponentWithOwners(
+	h testCollaborators,
+	cached func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation),
+	aliases func(string) []string,
+	opts ...Option,
+) *Component {
+	all := make([]Option, 0, len(opts)+3)
+	all = append(all, testHostOptions(h)...)
+	all = append(all, opts...)
+	return NewWithOwners(h, cached, aliases, all...)
+}
+
 func (*fakeHost) ConversationAvailable(context.Context, string, string) error { return nil }
 
 func (*fakeHost) ConversationDeleted(context.Context, string, string) (bool, error) {
@@ -48,7 +87,7 @@ func (*fakeHost) StoreDurable() bool { return false }
 // the one the apps call.
 func TestNewTakesNoService(t *testing.T) {
 	base := platformtest.NewBase(t)
-	c := New(&fakeHost{FakeBase: base})
+	c := newTestComponent(&fakeHost{FakeBase: base})
 	if c.host.Store() == nil {
 		t.Fatal("the component's Host hands it no store")
 	}
@@ -62,7 +101,7 @@ func TestNewTakesNoService(t *testing.T) {
 // the sweep has nothing to read, and the loop ends at once.
 func TestSearchWithoutAnIndexAnswersTitles(t *testing.T) {
 	base := platformtest.NewBase(t)
-	c := New(&fakeHost{FakeBase: base, list: []proto.Session{
+	c := newTestComponent(&fakeHost{FakeBase: base, list: []proto.Session{
 		{SessionID: "trip", Title: "Weekend trip", Assistant: true, Rev: 1},
 		{SessionID: "notes", Title: "Notes", Assistant: true, Rev: 1},
 	}})
@@ -96,7 +135,7 @@ func TestWithPressureCheckExplicitOption(t *testing.T) {
 
 	t.Run("implicit host method without option does not pause", func(t *testing.T) {
 		h := &implicitPressureHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t)}}
-		c := New(h)
+		c := newTestComponent(h)
 		if c.paused(ctx) {
 			t.Fatal("component without WithPressureCheck paused via implicit host method")
 		}
@@ -106,7 +145,7 @@ func TestWithPressureCheckExplicitOption(t *testing.T) {
 		var underPressure atomic.Bool
 		underPressure.Store(true)
 		h := &fakeHost{FakeBase: platformtest.NewBase(t)}
-		c := New(h, WithPressureCheck(func(context.Context) bool { return underPressure.Load() }))
+		c := newTestComponent(h, WithPressureCheck(func(context.Context) bool { return underPressure.Load() }))
 		if !c.paused(ctx) {
 			t.Fatal("expected paused(ctx) == true while pressure signal is active")
 		}

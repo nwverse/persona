@@ -65,11 +65,19 @@ type searchAnswer struct {
 }
 
 // Routes serves GET /api/v1/assistant/search on the Host's routes.
-func (c *Component) Routes() { c.RoutesOn(c.host) }
+func (c *Component) Routes() {
+	if c == nil || c.host == nil {
+		return
+	}
+	c.RoutesOn(c.host)
+}
 
 // RoutesOn registers the search route through r. Production supplies the kernel-backed route port; component tests
 // supply their fake Host.
 func (c *Component) RoutesOn(routes platform.Routes) {
+	if c == nil || isNilValue(routes) {
+		return
+	}
 	routes.Handle("GET /api/v1/assistant/search", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-search.forbidden"))
@@ -105,7 +113,7 @@ func (s *Component) searchChats(ctx context.Context, q string, limit int) search
 		rows, err := st.SearchAssistantItems(qctx, machines, sessions, words, searchPerChat)
 		cancel()
 		if err != nil {
-			s.host.Logf("assistant: search: %v", err) // never the query itself
+			s.hostLogf("assistant: search: %v", err) // never the query itself
 			ans.Partial = true
 		}
 		for _, row := range rows {

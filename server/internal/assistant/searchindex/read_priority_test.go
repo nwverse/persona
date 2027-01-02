@@ -26,7 +26,7 @@ func TestSearchFetchMarksBackgroundAndBackfillRead(t *testing.T) {
 		return map[string]any{"history": "h1", "items": []any{}}, nil
 	})
 
-	c := New(&fakeHost{FakeBase: base})
+	c := newTestComponent(&fakeHost{FakeBase: base})
 	if _, err := c.searchFetch(t.Context(), "server", "chat-1", 0); err != nil {
 		t.Fatalf("searchFetch: %v", err)
 	}

@@ -26,7 +26,7 @@ func rebuildGeneration(reset int64) string {
 func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, ist indexStore, reset int64, loaded bool) bool {
 	rb, hasRebuild, err := ist.SearchRebuildState(ctx)
 	if err != nil {
-		c.host.Logf("assistant: search index: read rebuild state: %v", err)
+		c.hostLogf("assistant: search index: read rebuild state: %v", err)
 		return false
 	}
 	expected := rebuildGeneration(reset)
@@ -39,7 +39,7 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 			err = ist.BeginSearchRebuild(wctx, expected, reset)
 			cancel()
 			if err != nil {
-				c.host.Logf("assistant: search index: start staged rebuild: %v", err)
+				c.hostLogf("assistant: search index: start staged rebuild: %v", err)
 				return false
 			}
 			rb = db.SearchRebuildRow{Generation: expected, TargetReset: reset}
@@ -55,7 +55,7 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 		err = ist.BeginSearchRebuild(wctx, expected, reset)
 		cancel()
 		if err != nil {
-			c.host.Logf("assistant: search index: start staged rebuild: %v", err)
+			c.hostLogf("assistant: search index: start staged rebuild: %v", err)
 			return false
 		}
 		rb = db.SearchRebuildRow{Generation: expected, TargetReset: reset}
@@ -70,11 +70,11 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 		rows, err = st.SearchCursors(ctx)
 	}
 	if err != nil {
-		c.host.Logf("assistant: search index: read cursors: %v", err)
+		c.hostLogf("assistant: search index: read cursors: %v", err)
 		return false
 	}
 	for _, r := range rows {
-		deleted, err := c.host.ConversationDeleted(ctx, r.MachineID, r.SessionID)
+		deleted, err := c.conversationDeleted(ctx, r.MachineID, r.SessionID)
 		if err != nil {
 			return false
 		}
@@ -84,8 +84,9 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 			}
 		}
 	}
-	c.host.DeletionFence().Lock()
-	defer c.host.DeletionFence().Unlock()
+	fence := c.deletionFence()
+	fence.Lock()
+	defer fence.Unlock()
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
@@ -95,7 +96,7 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 	c.search.clearVerifyLocked()
 	c.search.init()
 	for _, r := range rows {
-		if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
+		if c.conversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 			continue
 		}
 		k := searchKey{r.MachineID, r.SessionID}
@@ -108,9 +109,9 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 	if staging {
 		c.search.rebuildGen = rb.Generation
 		if freshStart {
-			c.host.Logf("assistant: search index: reset requested (search-reindex): online rebuild started; the live index keeps serving searches")
+			c.hostLogf("assistant: search index: reset requested (search-reindex): online rebuild started; the live index keeps serving searches")
 		} else {
-			c.host.Logf("assistant: search index: rebuilding online (%s); the live index keeps serving searches", rb.Generation)
+			c.hostLogf("assistant: search index: rebuilding online (%s); the live index keeps serving searches", rb.Generation)
 		}
 	}
 	return true
@@ -172,7 +173,7 @@ func (c *Component) swapStaged(ctx context.Context, st searchStore, caughtUp []d
 	if err := ist.SwapSearchStage(writeCtx, generation, targetReset, caughtUp); err != nil {
 		c.notePressure(err)
 		if errors.Is(err, db.ErrSearchRebuildStale) {
-			c.host.Logf("assistant: search index: swap refused: rebuild generation %s is stale; reloading", generation)
+			c.hostLogf("assistant: search index: swap refused: rebuild generation %s is stale; reloading", generation)
 			c.search.mu.Lock()
 			c.search.loaded = false
 			c.search.rebuild, c.search.rebuildGen = false, ""
@@ -181,7 +182,7 @@ func (c *Component) swapStaged(ctx context.Context, st searchStore, caughtUp []d
 		return err
 	}
 	if err := c.reloadActiveCursors(ctx, st); err != nil {
-		c.host.Logf("assistant: search index: reload cursors after swap: %v; reloading on the next sweep", err)
+		c.hostLogf("assistant: search index: reload cursors after swap: %v; reloading on the next sweep", err)
 		c.search.mu.Lock()
 		c.search.loaded = false // force searchLoad to reload active cursors (including preserved live chats)
 		wasRebuild := c.search.rebuild
@@ -189,7 +190,7 @@ func (c *Component) swapStaged(ctx context.Context, st searchStore, caughtUp []d
 		c.search.clearVerifyLocked()
 		c.search.mu.Unlock()
 		if wasRebuild {
-			c.host.Logf("assistant: search index: staged rebuild swapped; cursors will be reloaded next sweep")
+			c.hostLogf("assistant: search index: staged rebuild swapped; cursors will be reloaded next sweep")
 		}
 		return err
 	}
@@ -199,7 +200,7 @@ func (c *Component) swapStaged(ctx context.Context, st searchStore, caughtUp []d
 	c.search.clearVerifyLocked()
 	c.search.mu.Unlock()
 	if wasRebuild {
-		c.host.Logf("assistant: search index: staged rebuild caught up; swapped into the live index")
+		c.hostLogf("assistant: search index: staged rebuild caught up; swapped into the live index")
 	}
 	return nil
 }
@@ -211,15 +212,16 @@ func (c *Component) reloadActiveCursors(ctx context.Context, st searchStore) err
 	if err != nil {
 		return err
 	}
-	c.host.DeletionFence().Lock()
-	defer c.host.DeletionFence().Unlock()
+	fence := c.deletionFence()
+	fence.Lock()
+	defer fence.Unlock()
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
 	c.search.init()
 	cursors := map[searchKey]searchCursor{}
 	prefixes := map[searchKey]string{}
 	for _, r := range rows {
-		if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
+		if c.conversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 			continue
 		}
 		k := searchKey{r.MachineID, r.SessionID}

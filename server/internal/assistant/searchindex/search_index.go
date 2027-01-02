@@ -147,10 +147,10 @@ func (c *Component) searchDB() searchStore {
 	if c.search.store != nil {
 		return c.search.store
 	}
-	if !c.host.StoreDurable() {
+	if !c.storeDurable() {
 		return nil
 	}
-	st, _ := c.host.Store().(searchStore)
+	st, _ := c.hostStore().(searchStore)
 	return st
 }
 
@@ -279,7 +279,7 @@ func (c *Component) searchLoad(ctx context.Context, st searchStore) bool {
 	// The count before the cursors: a reset between the two is seen at the next sweep.
 	reset, err := st.SearchReset(ctx)
 	if err != nil {
-		c.host.Logf("assistant: search index: read the resets: %v", err)
+		c.hostLogf("assistant: search index: read the resets: %v", err)
 		return false
 	}
 	c.search.mu.Lock()
@@ -311,18 +311,18 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 		// What it wrote since the reset went on from cursors from before it: that goes too, or those conversations
 		// would keep a cursor past messages the index no longer has.
 		if err := st.PurgeSearch(ctx); err != nil {
-			c.host.Logf("assistant: search index: empty it after a reset: %v", err)
+			c.hostLogf("assistant: search index: empty it after a reset: %v", err)
 			return false
 		}
-		c.host.Logf("assistant: search index: emptied (search-reindex): reading every conversation again")
+		c.hostLogf("assistant: search index: emptied (search-reindex): reading every conversation again")
 	}
 	rows, err := st.SearchCursors(ctx) // none after a reset
 	if err != nil {
-		c.host.Logf("assistant: search index: read cursors: %v", err)
+		c.hostLogf("assistant: search index: read cursors: %v", err)
 		return false
 	}
 	for _, r := range rows {
-		deleted, err := c.host.ConversationDeleted(ctx, r.MachineID, r.SessionID)
+		deleted, err := c.conversationDeleted(ctx, r.MachineID, r.SessionID)
 		if err != nil {
 			return false
 		}
@@ -332,8 +332,9 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 			}
 		}
 	}
-	c.host.DeletionFence().Lock()
-	defer c.host.DeletionFence().Unlock()
+	fence := c.deletionFence()
+	fence.Lock()
+	defer fence.Unlock()
 	c.search.mu.Lock()
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
@@ -343,7 +344,7 @@ func (c *Component) searchLoadLegacy(ctx context.Context, st searchStore, reset 
 	c.search.prefix, c.search.rebuild, c.search.rebuildGen = map[searchKey]string{}, false, ""
 	c.search.clearVerifyLocked()
 	for _, r := range rows {
-		if c.host.ConversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
+		if c.conversationAvailable(ctx, r.MachineID, r.SessionID) != nil {
 			continue
 		}
 		c.search.cursors[searchKey{r.MachineID, r.SessionID}] = searchCursor{history: r.History, afterSeq: r.AfterSeq}
@@ -534,7 +535,7 @@ func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, s
 
 	for _, k := range drop {
 		if err := s.dropSearchIndex(ctx, st, k.machine, k.session); err != nil {
-			s.host.Logf("assistant: search index: drop a conversation: %v", err)
+			s.hostLogf("assistant: search index: drop a conversation: %v", err)
 			continue
 		}
 	}
@@ -586,7 +587,7 @@ func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, s
 		if err != nil && errors.Is(err, db.ErrSearchRebuildStale) {
 			// A staged write/prune was fenced because a newer rebuild/reset/swap replaced the generation. Drop the
 			// loaded view so the next sweep reloads the current generation and its cursors instead of retrying stale.
-			s.host.Logf("assistant: search index: staged write refused: rebuild generation changed; reloading")
+			s.hostLogf("assistant: search index: staged write refused: rebuild generation changed; reloading")
 			s.search.mu.Lock()
 			s.search.loaded = false
 			s.search.rebuild, s.search.rebuildGen = false, ""
@@ -603,9 +604,10 @@ func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, s
 				failClass, failRefusal = conversationhistory.ReadFailurePermanent, assistantwire.CodeNoDevice
 			}
 		}
-		s.host.DeletionFence().Lock()
-		if s.host.ConversationAvailable(ctx, k.machine, k.session) != nil {
-			s.host.DeletionFence().Unlock()
+		fence := s.deletionFence()
+		fence.Lock()
+		if s.conversationAvailable(ctx, k.machine, k.session) != nil {
+			fence.Unlock()
 			continue
 		}
 		s.search.mu.Lock()
@@ -660,11 +662,11 @@ func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, s
 				s.search.refusalsDirty = true
 			default: // offline, timeout, moved history and other transient failures keep the ordinary retry
 				s.search.retry[k] = doneAt.Add(searchRetryAfter)
-				s.host.Logf("assistant: search index: read a conversation on %s: %v", d.c.MachineID, err)
+				s.hostLogf("assistant: search index: read a conversation on %s: %v", d.c.MachineID, err)
 			}
 		}
 		s.search.mu.Unlock()
-		s.host.DeletionFence().Unlock()
+		fence.Unlock()
 		if err == nil && !done {
 			if d.recheck {
 				next = min(next, searchBackfillGap)
@@ -689,7 +691,7 @@ func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, s
 		}
 		if caughtUp, ok := s.caughtUpKeys(list); ok {
 			if err := s.swapStaged(ctx, st, caughtUp); err != nil {
-				s.host.Logf("assistant: search index: swap staged rebuild: %v", err)
+				s.hostLogf("assistant: search index: swap staged rebuild: %v", err)
 				if errors.Is(err, db.ErrSearchRebuildStale) {
 					next = 0 // reload the newer generation now
 				} else {
@@ -707,7 +709,7 @@ func (c *Component) deletedSearchKeys(ctx context.Context, keys []searchKey) map
 	if len(keys) == 0 {
 		return nil
 	}
-	deletedNow := c.host.DeletionLedger(ctx)
+	deletedNow := c.deletionLedger(ctx)
 	if deletedNow == nil {
 		return nil
 	}
@@ -744,7 +746,7 @@ func (s *Component) searchReadLegacyCursor(ctx context.Context, st searchStore, 
 	reset := false
 	var resetFrom searchCursor // the durable cursor to keep until the replacement's reset write succeeds
 	for range searchPagesPerRun {
-		if err := s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID); err != nil {
+		if err := s.conversationAvailable(ctx, c.MachineID, c.SessionID); err != nil {
 			if reset {
 				return resetFrom, false, err
 			}
@@ -780,16 +782,17 @@ func (s *Component) searchReadLegacyCursor(ctx context.Context, st searchStore, 
 		}
 		skipWrite := hasCursor && !reset && len(rows) == 0 && after == cur.afterSeq && history == cur.history
 		if !skipWrite {
-			s.host.DeletionFence().Lock()
-			err = s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID)
+			fence := s.deletionFence()
+			fence.Lock()
+			err = s.conversationAvailable(ctx, c.MachineID, c.SessionID)
 			if err == nil {
 				writeCtx, cancel := context.WithTimeout(ctx, searchCallTimeout)
 				if err = st.PutSearchItems(writeCtx, c.MachineID, c.SessionID, history, after, rows, reset); err == nil { // the owner's lines join their queue under the same fence
-					s.host.OwnerLines(writeCtx, c, rows, items)
+					s.ownerLines(writeCtx, c, rows, items)
 				}
 				cancel()
 			}
-			s.host.DeletionFence().Unlock()
+			fence.Unlock()
 			if err != nil {
 				if reset {
 					return resetFrom, false, err
@@ -844,7 +847,7 @@ func (c *Component) removedMachineLookup(ctx context.Context) func(string) bool 
 		Complete bool                   `json:"complete"`
 		Others   []string               `json:"others"`
 	}
-	if err := c.host.Call(WithBackgroundCall(callCtx), assistantwire.DeviceAll, assistantwire.DeviceDevicesList, map[string]any{}, &res); err != nil || !res.Complete {
+	if err := c.hostCall(WithBackgroundCall(callCtx), assistantwire.DeviceAll, assistantwire.DeviceDevicesList, map[string]any{}, &res); err != nil || !res.Complete {
 		return nil
 	}
 	known := make(map[string]bool, len(res.Devices)+len(res.Others))
@@ -871,7 +874,7 @@ func (c *Component) searchFetch(ctx context.Context, machine, session string, af
 	ctx, cancel := context.WithTimeout(ctx, searchCallTimeout)
 	defer cancel()
 	var p searchPage
-	err := c.host.Call(devicewire.WithBackfillRead(WithBackgroundCall(ctx)), machine, assistantwire.DeviceSessionItems, map[string]any{
+	err := c.hostCall(devicewire.WithBackfillRead(WithBackgroundCall(ctx)), machine, assistantwire.DeviceSessionItems, map[string]any{
 		"session_id":  session,
 		"after_seq":   afterSeq,
 		"limit":       searchPageLimit,
@@ -884,15 +887,15 @@ func searchVersion(c proto.Session) int64 { return aisearch.SessionVersion(c) }
 
 // Conversations: what the index reads and a search looks in, "All chats" and the manager's older ones (#25046).
 func (c *Component) Conversations(ctx context.Context) ([]proto.Session, string) {
-	list, main := c.host.Conversations(ctx)
-	aisearch.FillMachineID(list, c.host.MachineID(ctx))
-	st, _ := c.host.Store().(conversationhistory.BookStore)
+	list, main := c.conversations(ctx)
+	aisearch.FillMachineID(list, c.machineID(ctx))
+	st, _ := c.hostStore().(conversationhistory.BookStore)
 	return c.search.book.Sessions(ctx, st, list, c.searchDeletedEntry), main
 }
 
 // searchDeletedEntry is searchDeleted as the book asks it.
 func (c *Component) searchDeletedEntry(ctx context.Context, machine, id string) (struct{}, bool, error) {
-	deleted, err := c.host.ConversationDeleted(ctx, machine, id)
+	deleted, err := c.conversationDeleted(ctx, machine, id)
 	return struct{}{}, deleted, err
 }
 

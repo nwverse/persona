@@ -119,7 +119,7 @@ func TestSearchMissingPersistenceStateMachineProperties(t *testing.T) {
 		syncHost()
 
 		newComp := func() *Component {
-			c := New(h)
+			c := newTestComponent(h)
 			c.UseIndexFakes(feed.fetch, st)
 			fastPacing(c)
 			c.search.now = func() time.Time { return now }

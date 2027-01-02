@@ -69,7 +69,7 @@ func ownershipRig(t *testing.T) (*Component, *fakeHost, *tripNode) {
 		{ID: "i1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "plan the weekend trip"},
 		{ID: "i2#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Here is a plan."},
 	}}
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.fetch, c.search.store = node.fetch, emptyIndex{}
 	c.searchSweep(t.Context())

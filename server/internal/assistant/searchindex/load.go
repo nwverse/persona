@@ -102,7 +102,7 @@ func (c *Component) pauseReason(ctx context.Context) error {
 // does not starve background work (it has its own pool), and interactive history reads yield through ForegroundRead
 // instead.
 func (c *Component) searchLoadPressure(ctx context.Context) bool {
-	stats, ok := c.host.Store().(interface{ PoolStats() db.PoolStatsReport })
+	stats, ok := c.hostStore().(interface{ PoolStats() db.PoolStatsReport })
 	if !ok {
 		return false
 	}
