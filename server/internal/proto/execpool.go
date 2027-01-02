@@ -133,6 +133,16 @@ type ExecutionPoolCatalogView struct {
 	Rollbacks []ExecutionPoolRevision `json:"rollbacks"`
 }
 
+// ExecutionPoolMachineSelection states whether an execution-pool resolution request explicitly pins a
+// computer or lets the pool choose automatically. When omitted by a legacy N-1 hub, a single-machine
+// AllowedMachines entry keeps its legacy explicit-pin pass-through during rolling upgrades.
+type ExecutionPoolMachineSelection string
+
+const (
+	ExecutionPoolMachineSelectionAuto   ExecutionPoolMachineSelection = "auto"
+	ExecutionPoolMachineSelectionPinned ExecutionPoolMachineSelection = "pinned"
+)
+
 // ExecutionPoolResolveRequest is POST /api/v1/execution/pools/resolve.
 type ExecutionPoolResolveRequest struct {
 	// Pool is the pool id or alias to resolve.
@@ -140,9 +150,9 @@ type ExecutionPoolResolveRequest struct {
 	// Project optionally names a project ID, display name, or working directory path matched against topology project
 	// placement rules to narrow eligible machines.
 	Project string `json:"project,omitempty"`
-	// MachinePinned is set only by internal callers that bind the start to a specific machine
-	// in AllowedMachines. The public resolve endpoint always clears it.
-	MachinePinned bool `json:"machine_pinned,omitempty"`
+	// MachineSelection declares explicit pin vs automatic pool selection for trusted internal callers.
+	// The public resolve endpoint always overwrites it to ExecutionPoolMachineSelectionAuto.
+	MachineSelection ExecutionPoolMachineSelection `json:"machine_selection,omitempty"`
 	// StickyMachine prefers this computer when it is eligible, online, and runnable (e.g. retries/continuations).
 	StickyMachine string `json:"sticky_machine,omitempty"`
 	// AllowedMachines optionally restricts resolution to the intersection with this list (e.g. project constraints).

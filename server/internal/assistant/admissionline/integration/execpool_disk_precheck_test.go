@@ -499,29 +499,63 @@ func TestExecutionPoolDiskPrecheck(t *testing.T) {
 		}
 	})
 
-	t.Run("singleton preference cannot pin through HTTP or reserve", func(t *testing.T) {
+	t.Run("singleton preference cannot pin through HTTP or auto reserve", func(t *testing.T) {
 		e.resetDiskSamples()
-		preview := e.resolveHTTP(`{"pool":"both","allowed_machines":["machine-a"],"sticky_machine":"machine-a","machine_pinned":true}`)
-		if preview.Machine != "" || preview.Verdict.Level != proto.CombinationBlocked || len(preview.Checks) != 1 || !strings.Contains(preview.Checks[0].Reason, "/data") {
-			t.Fatalf("public preview accepted a forged pin: %+v", preview)
+		for _, raw := range []string{
+			`{"pool":"both","allowed_machines":["machine-a"],"sticky_machine":"machine-a","machine_selection":"pinned"}`,
+			`{"pool":"both","allowed_machines":["machine-a"],"sticky_machine":"machine-a"}`,
+		} {
+			preview := e.resolveHTTP(raw)
+			if preview.Machine != "" || preview.Verdict.Level != proto.CombinationBlocked || len(preview.Checks) != 1 || !strings.Contains(preview.Checks[0].Reason, "/data") {
+				t.Fatalf("public preview accepted pin for %s: %+v", raw, preview)
+			}
 		}
 		out := e.reserveBus(proto.ExecutionPoolResolveRequest{
-			Pool:            "both",
-			AllowedMachines: []string{"machine-a"},
-			StickyMachine:   "machine-a",
+			Pool:             "both",
+			MachineSelection: proto.ExecutionPoolMachineSelectionAuto,
+			AllowedMachines:  []string{"machine-a"},
+			StickyMachine:    "machine-a",
 		})
 		if out.ReservationID != "" || out.Result.Machine != "" || out.Result.Verdict.Level != proto.CombinationBlocked || e.poolView("both").ActiveTasks != 0 {
 			t.Fatalf("automatic reservation bypassed disk check: %+v", out)
 		}
 	})
 
+	t.Run("legacy N-1 hub omits machine_selection and preserves explicit pin pass-through", func(t *testing.T) {
+		e.resetDiskSamples()
+		// An older hub binding an explicit machine_id omits machine_selection and sends a singleton AllowedMachines list.
+		pinnedOut := e.reserveBus(proto.ExecutionPoolResolveRequest{
+			Pool:            "both",
+			AllowedMachines: []string{"machine-a"},
+			StickyMachine:   "machine-a",
+		})
+		if pinnedOut.ReservationID == "" || pinnedOut.Result.Machine != "machine-a" || e.poolView("both").ActiveTasks != 1 {
+			t.Fatalf("legacy N-1 explicit pin should keep pass-through: %+v", pinnedOut)
+		}
+		if !e.releaseBus(pinnedOut.ReservationID) {
+			t.Fatalf("failed to release legacy reservation %s", pinnedOut.ReservationID)
+		}
+		// An older hub sending an unconstrained or multi-machine automatic request still fails over off low-disk machine-a.
+		autoOut := e.reserveBus(proto.ExecutionPoolResolveRequest{
+			Pool:            "both",
+			AllowedMachines: []string{"machine-a", "machine-b"},
+			StickyMachine:   "machine-a",
+		})
+		if autoOut.ReservationID == "" || autoOut.Result.Machine != "machine-b" {
+			t.Fatalf("legacy N-1 multi-machine request should fail over to machine-b: %+v", autoOut)
+		}
+		if !e.releaseBus(autoOut.ReservationID) {
+			t.Fatalf("failed to release legacy auto reservation %s", autoOut.ReservationID)
+		}
+	})
+
 	t.Run("explicit pin wins over previous preference and holds one slot", func(t *testing.T) {
 		e.resetDiskSamples()
 		req := proto.ExecutionPoolResolveRequest{
-			Pool:            "both",
-			MachinePinned:   true,
-			AllowedMachines: []string{"machine-a"},
-			StickyMachine:   "machine-b",
+			Pool:             "both",
+			MachineSelection: proto.ExecutionPoolMachineSelectionPinned,
+			AllowedMachines:  []string{"machine-a"},
+			StickyMachine:    "machine-b",
 		}
 		out := e.reserveBus(req)
 		if out.ReservationID == "" || out.Result.Machine != "machine-a" || out.Result.StickyHit || out.Result.Saturated || e.poolView("both").ActiveTasks != 1 {

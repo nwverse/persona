@@ -64,9 +64,9 @@ func (a purposePoolAdapter) ResolvePurposePool(ctx context.Context, poolID, mach
 	if a.s.execPools == nil {
 		return proto.ExecutionPoolResolveResult{}, errPoolsOff
 	}
-	req := proto.ExecutionPoolResolveRequest{Pool: poolID}
+	req := proto.ExecutionPoolResolveRequest{Pool: poolID, MachineSelection: proto.ExecutionPoolMachineSelectionAuto}
 	if m := strings.TrimSpace(machine); m != "" {
-		req.MachinePinned = true
+		req.MachineSelection = proto.ExecutionPoolMachineSelectionPinned
 		req.StickyMachine, req.AllowedMachines = m, []string{m}
 	}
 	raw, err := json.Marshal(assistantwire.ExecutionPoolResolveParams{Request: req})

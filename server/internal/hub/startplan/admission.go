@@ -253,12 +253,16 @@ func (a *admission[M]) resolvePool(w http.ResponseWriter, h Pool) bool {
 		if !h.requireStartCapability(w, r.Context(), slot.owner, assistantwire.CapabilityExecutionPools) {
 			return false
 		}
+		machineSelection := proto.ExecutionPoolMachineSelectionAuto
+		if explicitMachine != "" {
+			machineSelection = proto.ExecutionPoolMachineSelectionPinned
+		}
 		resolved, reservationID, rerr := h.Reserve(r.Context(), slot.owner, proto.ExecutionPoolResolveRequest{
-			Pool:            poolName,
-			StickyMachine:   cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
-			MachinePinned:   explicitMachine != "",
-			AllowedMachines: allowed,
-			MachineDirs:     p.MachineDirs,
+			Pool:             poolName,
+			StickyMachine:    cmp.Or(strings.TrimSpace(p.StickyMachine), explicitMachine),
+			MachineSelection: machineSelection,
+			AllowedMachines:  allowed,
+			MachineDirs:      p.MachineDirs,
 			SpecOverride: proto.ExecutionSpec{
 				Runtime: strings.TrimSpace(p.Runtime),
 				Channel: strings.TrimSpace(p.Channel),

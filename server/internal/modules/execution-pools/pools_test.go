@@ -1538,13 +1538,18 @@ func TestResolveExecutionPoolDiskPrecheckProperty(t *testing.T) {
 			}
 		}
 		sticky := rapid.SampledFrom([]string{"", "m1", "m2", "m3", "m4"}).Draw(rt, "sticky")
-		pinned := rapid.Bool().Draw(rt, "pinned")
+		selection := rapid.SampledFrom([]proto.ExecutionPoolMachineSelection{
+			"",
+			proto.ExecutionPoolMachineSelectionAuto,
+			proto.ExecutionPoolMachineSelectionPinned,
+		}).Draw(rt, "machine_selection")
+		pinned := selection == proto.ExecutionPoolMachineSelectionPinned || (selection == "" && len(reqAllowed) == 1)
 
 		req := proto.ExecutionPoolResolveRequest{
-			Pool:            "prop-pool",
-			StickyMachine:   sticky,
-			AllowedMachines: reqAllowed,
-			MachinePinned:   pinned,
+			Pool:             "prop-pool",
+			StickyMachine:    sticky,
+			AllowedMachines:  reqAllowed,
+			MachineSelection: selection,
 		}
 		if useProject {
 			req.Project = "proj-a"
@@ -1659,7 +1664,7 @@ func TestResolveExecutionPoolDiskPrecheckProperty(t *testing.T) {
 			}
 		}
 
-		// Invariant 6: public HTTP resolve endpoint always strips MachinePinned=true.
+		// Invariant 6: public HTTP resolve endpoint always forces MachineSelection=auto (strips pinned and legacy omitted).
 		if pinned && diskChecksEnabled && len(narrowed) > 0 {
 			allLow := true
 			for _, m := range narrowed {
@@ -1679,7 +1684,7 @@ func TestResolveExecutionPoolDiskPrecheckProperty(t *testing.T) {
 					rt.Fatalf("decode resolve response: %v", err)
 				}
 				if got.Reason != poolReasonNoReadyMachine || got.Machine != "" {
-					rt.Fatalf("public resolve honored forged machine_pinned: %+v", got)
+					rt.Fatalf("public resolve bypassed disk check for selection=%q: %+v", selection, got)
 				}
 			}
 		}

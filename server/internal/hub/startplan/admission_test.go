@@ -63,10 +63,10 @@ func TestReservationReleasedOnce(t *testing.T) {
 func TestPoolReservationCarriesExplicitMachineIntent(t *testing.T) {
 	for _, tc := range []struct {
 		name, machine, sticky string
-		pinned                bool
+		selection             proto.ExecutionPoolMachineSelection
 	}{
-		{"automatic with one allowed preference", "", "m1", false},
-		{"explicit with previous preference", "m1", "m2", true},
+		{"automatic with one allowed preference", "", "m1", proto.ExecutionPoolMachineSelectionAuto},
+		{"explicit with previous preference", "m1", "m2", proto.ExecutionPoolMachineSelectionPinned},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := Admission[struct{}]{
@@ -83,7 +83,7 @@ func TestPoolReservationCarriesExplicitMachineIntent(t *testing.T) {
 					return proto.ExecutionPoolResolveResult{Machine: "m1"}, "slot", nil
 				},
 			}
-			if !a.resolvePool(httptest.NewRecorder(), h) || got.MachinePinned != tc.pinned || got.StickyMachine != tc.sticky || !slices.Equal(got.AllowedMachines, []string{"m1"}) {
+			if !a.resolvePool(httptest.NewRecorder(), h) || got.MachineSelection != tc.selection || got.StickyMachine != tc.sticky || !slices.Equal(got.AllowedMachines, []string{"m1"}) {
 				t.Fatalf("reserve request = %+v", got)
 			}
 		})

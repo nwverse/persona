@@ -769,7 +769,7 @@ func (s *Service) resolveExecutionPoolWorking(ctx context.Context, req proto.Exe
 	// trigger repository-clone fallback; transient empty inventory or an unconfigured pool must fail closed.
 	placementConflict := constrained && len(decl.MachineIDs()) > 0 && len(baseMachines) > 0 && len(machines) == 0
 	var checkDisk func(string) *i18n.Message
-	if !req.MachinePinned && len(machines) > 0 {
+	if !isMachineSelectionPinned(req) && len(machines) > 0 {
 		checkDisk = s.h.DiskChecker(ctx)
 	}
 	checkHeadroom := s.h.HeadroomChecker(ctx)
@@ -974,10 +974,13 @@ func (s *Service) ResolveTask(ctx context.Context, pool, project, cwd, machine, 
 		if named, ok := s.h.MachineIDByName(ctx, m); ok {
 			explicit = named
 		}
-		req.MachinePinned = true
+		req.MachineSelection = proto.ExecutionPoolMachineSelectionPinned
 		req.StickyMachine, req.AllowedMachines = explicit, []string{explicit}
-	} else if st := strings.TrimSpace(stickyMachine); st != "" {
-		req.StickyMachine = st
+	} else {
+		req.MachineSelection = proto.ExecutionPoolMachineSelectionAuto
+		if st := strings.TrimSpace(stickyMachine); st != "" {
+			req.StickyMachine = st
+		}
 	}
 	res, outcome, err := s.resolveWithClaims(ctx, req, i18n.Lang("en"))
 	if outcome.diskRefusal != nil {
@@ -1009,4 +1012,18 @@ func (s *Service) ResolveTask(ctx context.Context, pool, project, cwd, machine, 
 		resolvedEffort = cmp.Or(res.Verdict.WireEffort, res.Spec.Effort)
 	}
 	return res.Machine, res.ResolvedCwd, res.Launcher, resolvedModel, resolvedEffort, res.Speed, res.PermissionMode, nil
+}
+
+// isMachineSelectionPinned reports whether req explicitly binds the start to one machine.
+// When an older N-1 hub omits machine_selection, a single-element AllowedMachines list
+// preserves legacy explicit-pin pass-through during mixed-version rolling upgrades.
+func isMachineSelectionPinned(req proto.ExecutionPoolResolveRequest) bool {
+	switch req.MachineSelection {
+	case proto.ExecutionPoolMachineSelectionPinned:
+		return true
+	case proto.ExecutionPoolMachineSelectionAuto:
+		return false
+	default:
+		return len(req.AllowedMachines) == 1
+	}
 }
