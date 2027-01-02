@@ -1,4 +1,4 @@
-package db
+package a2astore
 
 import (
 	"context"
@@ -27,7 +27,7 @@ func TestParseA2ACreateMeta(t *testing.T) {
 }
 
 func TestA2APriorityQueueAndUnsentHeadPreemption(t *testing.T) {
-	d := open(t)
+	d := openStore(t)
 	ctx := context.Background()
 
 	mkBody := func(priority string, ownerAuth, prioQ bool) json.RawMessage {

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"pgregory.net/rapid"
 
@@ -463,4 +464,402 @@ func TestRapidPushHourlyQuotaInvariants(t *testing.T) {
 			}
 		}
 	})
+}
+
+func isLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestPushLongKeysSharingPrefixAreNotMerged(t *testing.T) {
+	e := newEnv(t)
+	prefix128 := strings.Repeat("k", pushKeyMost)
+	longA := prefix128 + "a"
+	longB := prefix128 + "b"
+	longC := prefix128 + "c"
+
+	// Same-batch items whose explicit keys share a 128-rune prefix must both persist under
+	// distinct, bounded "push-hash:<sha256>" UIDs rather than colliding on truncation.
+	out := e.push(phone,
+		PushItem{Key: longA, Title: "First alert", Body: "Body one", App: "Example"},
+		PushItem{Key: longB, Title: "Second alert", Body: "Body two", App: "Example"},
+	)
+	if out.Count != 2 || out.New != 2 {
+		t.Fatalf("same-batch long keys: count=%d new=%d, want 2 and 2", out.Count, out.New)
+	}
+	items := e.store.Items()
+	if len(items) != 2 {
+		t.Fatalf("stored items = %d, want 2", len(items))
+	}
+	uidA, uidB := items[0].UID, items[1].UID
+	for name, uid := range map[string]string{"longA": uidA, "longB": uidB} {
+		digest, ok := strings.CutPrefix(uid, "push-hash:")
+		if !ok || len(digest) != 64 || !isLowerHex(digest) {
+			t.Fatalf("%s UID = %q, want push-hash:<64 lowercase hex>", name, uid)
+		}
+	}
+	if uidA == uidB {
+		t.Fatalf("distinct long keys produced identical UID %q", uidA)
+	}
+
+	// Cross-batch long key with the same 128-rune prefix must also be treated as new.
+	if out2 := e.push(phone, PushItem{Key: longC, Title: "Third alert", App: "Example"}); out2.Count != 1 || out2.New != 1 {
+		t.Fatalf("cross-batch long key: count=%d new=%d, want 1 and 1", out2.Count, out2.New)
+	}
+
+	// Replaying an already-seen long key (exact or with surrounding whitespace, even with
+	// different content) must deduplicate cleanly.
+	if replay := e.push(phone,
+		PushItem{Key: longA, Title: "First alert retry", App: "Example"},
+		PushItem{Key: " \t" + longB + "\n ", Title: "Second alert retry", App: "Example"},
+	); replay.Count != 2 || replay.New != 0 {
+		t.Fatalf("long key replay: count=%d new=%d, want 2 and 0", replay.Count, replay.New)
+	}
+
+	// Exact 128-rune key keeps the legacy "push:<key>" UID and never collides with the
+	// hashed 129-rune keys sharing the same prefix; whitespace is trimmed before counting.
+	if exact := e.push(phone, PushItem{Key: prefix128, Title: "Exact 128", App: "Example"}); exact.Count != 1 || exact.New != 1 {
+		t.Fatalf("exact 128-rune key: count=%d new=%d, want 1 and 1", exact.Count, exact.New)
+	}
+	if got := e.store.Items()[3].UID; got != "push:"+prefix128 {
+		t.Fatalf("exact 128-rune UID = %q, want %q", got, "push:"+prefix128)
+	}
+	if padded := e.push(phone, PushItem{Key: "  " + prefix128 + "  ", Title: "Padded 128", App: "Example"}); padded.Count != 1 || padded.New != 0 {
+		t.Fatalf("whitespace-padded 128-rune replay: count=%d new=%d, want 1 and 0", padded.Count, padded.New)
+	}
+
+	// Multi-byte UTF-8 boundary: 128 multi-byte runes (512 bytes) stay on the legacy "push:"
+	// format, while 129 multi-byte runes sharing that 128-rune prefix hash distinctly.
+	utf8_128 := strings.Repeat("\U0001f514", pushKeyMost)
+	if m128 := e.push(phone, PushItem{Key: utf8_128, Title: "UTF-8 128", App: "Example"}); m128.Count != 1 || m128.New != 1 {
+		t.Fatalf("128-rune UTF-8 key: count=%d new=%d, want 1 and 1", m128.Count, m128.New)
+	}
+	if got := e.store.Items()[4].UID; got != "push:"+utf8_128 {
+		t.Fatalf("128-rune UTF-8 UID = %q, want legacy push:<key>", got)
+	}
+	utf8Long1, utf8Long2 := utf8_128+"\u7532", utf8_128+"\u4e59"
+	if mLong := e.push(phone,
+		PushItem{Key: utf8Long1, Title: "UTF-8 129 A", App: "Example"},
+		PushItem{Key: utf8Long2, Title: "UTF-8 129 B", App: "Example"},
+	); mLong.Count != 2 || mLong.New != 2 {
+		t.Fatalf("129-rune UTF-8 keys: count=%d new=%d, want 2 and 2", mLong.Count, mLong.New)
+	}
+	if mReplay := e.push(phone, PushItem{Key: utf8Long1, Title: "UTF-8 129 A replay", App: "Example"}); mReplay.New != 0 {
+		t.Fatalf("129-rune UTF-8 replay: new=%d, want 0", mReplay.New)
+	}
+
+	// Adversarial prefix-spoofing short keys cannot collide with hashed long keys because
+	// "push:" and "push-hash:" are strictly disjoint prefixes.
+	digestA := strings.TrimPrefix(uidA, "push-hash:")
+	if spoof := e.push(phone,
+		PushItem{Key: "-hash:" + digestA, Title: "Spoof dash-hash", App: "Example"},
+		PushItem{Key: "push-hash:" + digestA, Title: "Spoof push-hash", App: "Example"},
+	); spoof.Count != 2 || spoof.New != 2 {
+		t.Fatalf("prefix-spoof short keys: count=%d new=%d, want 2 and 2", spoof.Count, spoof.New)
+	}
+	stored := e.store.Items()
+	if got := stored[len(stored)-2].UID; got != "push:-hash:"+digestA {
+		t.Fatalf("spoof dash-hash UID = %q", got)
+	}
+	if got := stored[len(stored)-1].UID; got != "push:push-hash:"+digestA {
+		t.Fatalf("spoof push-hash UID = %q", got)
+	}
+
+	// Whitespace-only keys longer than 128 runes trim to empty and use the omitted-key
+	// content-plus-minute hash rather than hashing whitespace under "push-hash:".
+	blankLong := strings.Repeat(" ", pushKeyMost+16)
+	if blank1 := e.push(phone, PushItem{Key: blankLong, Title: "Blank long key", App: "Example"}); blank1.New != 1 {
+		t.Fatalf("first whitespace-only >128 key: new=%d, want 1", blank1.New)
+	}
+	blankUID := e.store.Items()[len(e.store.Items())-1].UID
+	if suffix, ok := strings.CutPrefix(blankUID, "push:"); !ok || len(suffix) != 32 || !isLowerHex(suffix) {
+		t.Fatalf("whitespace-only >128 key UID = %q, want push:<32 lowercase hex>", blankUID)
+	}
+	if blank2 := e.push(phone, PushItem{Key: "", Title: "Blank long key", App: "Example"}); blank2.New != 0 {
+		t.Fatalf("omitted key matching whitespace-only >128 key in same minute: new=%d, want 0", blank2.New)
+	}
+	e.clock.advance(2 * time.Minute)
+	if blank3 := e.push(phone, PushItem{Key: blankLong, Title: "Blank long key", App: "Example"}); blank3.New != 1 {
+		t.Fatalf("whitespace-only >128 key in later minute: new=%d, want 1", blank3.New)
+	}
+
+	// End-to-end Inbox delivery: two long-key items with shared 128-rune prefix deliver as
+	// distinct rows whose Last carries their hashed UIDs.
+	e2 := newEnv(t)
+	sub := e2.push(phone,
+		PushItem{Key: longA, Title: "Inbox alert A", Body: "Alpha", App: "Example"},
+		PushItem{Key: longB, Title: "Inbox alert B", Body: "Beta", App: "Example"},
+	).Subscription
+	e2.clock.advance(time.Minute)
+	e2.patch(sub.ID, Patch{ToInbox: ptr(true)})
+	rows := e2.rows(sub.ID)
+	if len(rows) != 2 {
+		t.Fatalf("inbox rows for two long-key items = %d (%+v), want 2", len(rows), rows)
+	}
+	if rows[0].Last != uidA || rows[1].Last != uidB {
+		t.Fatalf("inbox row Last UIDs = [%q, %q], want [%q, %q]", rows[0].Last, rows[1].Last, uidA, uidB)
+	}
+}
+
+func TestRapidPushKeyDedupInvariants(t *testing.T) {
+	var (
+		sameBatchLongPrefixPairs  int
+		crossBatchLongPrefixPairs int
+		longKeyReplays            int
+		exact128Keys              int
+		multibyteBoundaryKeys     int
+		omittedKeyReplays         int
+		prefixSpoofKeys           int
+	)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		store := NewMemStore()
+		clock := &fakeClock{t: time.Date(2026, 11, 10, 9, 0, 0, 0, time.UTC)}
+		svc := New(Options{Store: store, Connectors: &fakeConns{}, Clock: clock})
+
+		type omittedIdent struct {
+			app, title, body, minute string
+		}
+		seenExplicit := map[string]bool{}
+		seenOmitted := map[omittedIdent]bool{}
+		uidToCanonical := map[string]string{}
+		canonicalToUID := map[string]string{}
+		var seenLongList []string
+		var seenShortList []string
+		seenLongPrefixes := map[string]map[string]bool{}
+		var lastOmitted *PushItem
+
+		asciiPrefix := strings.Repeat("p", pushKeyMost)
+		utf8Prefix := strings.Repeat("\U0001f514", pushKeyMost)
+
+		batches := rapid.IntRange(3, 12).Draw(rt, "batches")
+		seq := 0
+		var subID string
+		for b := range batches {
+			if b > 0 && rapid.Bool().Draw(rt, "advance_clock") {
+				clock.advance(2 * time.Minute)
+			}
+			now := clock.Now().UTC()
+			minuteKey := now.Truncate(time.Minute).Format(time.RFC3339)
+
+			batchSize := rapid.IntRange(1, 6).Draw(rt, "batch_size")
+			batch := make([]PushItem, batchSize)
+			batchCanon := make([]string, batchSize)
+			batchExplicitTrimmed := make([]string, batchSize)
+			batchIsExplicit := make([]bool, batchSize)
+			batchLongByPrefix := map[string]map[string]bool{}
+
+			for i := range batchSize {
+				seq++
+				title := fmt.Sprintf("Title-%d", seq)
+				body := fmt.Sprintf("Body-%d", seq)
+				app := "RapidApp"
+
+				mode := rapid.IntRange(0, 7).Draw(rt, "key_mode")
+				var rawKey string
+				switch mode {
+				case 0: // Shared 128-rune ASCII prefix + short suffix (collides under truncation)
+					suffix := rapid.StringMatching(`[a-z0-9]{1,8}`).Draw(rt, "ascii_suffix")
+					if rapid.Bool().Draw(rt, "embed_nul") {
+						suffix = suffix + "\x00" + "z"
+					}
+					rawKey = asciiPrefix + suffix
+				case 1: // Exact 128-rune ASCII boundary (optionally whitespace-padded)
+					rawKey = asciiPrefix
+					if rapid.Bool().Draw(rt, "pad_exact128") {
+						rawKey = "  " + rawKey + "\t"
+					}
+				case 2: // Multi-byte UTF-8 128-rune or 129+-rune boundary
+					if rapid.Bool().Draw(rt, "utf8_exact") {
+						rawKey = utf8Prefix
+					} else {
+						tail := rapid.SampledFrom([]string{"\u7532", "\u4e59", "\u4e19", "\U0001f514", "a", "b"}).Draw(rt, "utf8_tail")
+						rawKey = utf8Prefix + tail
+					}
+				case 3: // Short explicit key (1..64 runes)
+					rawKey = rapid.StringMatching(`[A-Za-z0-9:_-]{1,32}`).Draw(rt, "short_key")
+				case 4: // Adversarial prefix-spoofing short key (reusing a real seen long-key digest when available)
+					tag := rapid.SampledFrom([]string{"-hash:", "push-hash:"}).Draw(rt, "spoof_tag")
+					digestHex := strings.Repeat(rapid.SampledFrom([]string{"0", "a", "f"}).Draw(rt, "hex_ch"), 64)
+					if len(seenLongList) > 0 {
+						k := seenLongList[rapid.IntRange(0, len(seenLongList)-1).Draw(rt, "spoof_long_idx")]
+						if uid, ok := canonicalToUID["explicit:"+k]; ok {
+							digestHex = strings.TrimPrefix(uid, "push-hash:")
+						}
+					}
+					rawKey = tag + digestHex
+					prefixSpoofKeys++
+				case 5: // Replay an existing long key (if any), optionally padded
+					if len(seenLongList) > 0 {
+						k := seenLongList[rapid.IntRange(0, len(seenLongList)-1).Draw(rt, "replay_long_idx")]
+						rawKey = k
+						if rapid.Bool().Draw(rt, "pad_replay_long") {
+							rawKey = " " + rawKey + " \n"
+						}
+					} else {
+						rawKey = asciiPrefix + rapid.StringMatching(`[a-z]{1,4}`).Draw(rt, "fallback_long")
+					}
+				case 6: // Replay an existing short key (if any)
+					if len(seenShortList) > 0 {
+						rawKey = seenShortList[rapid.IntRange(0, len(seenShortList)-1).Draw(rt, "replay_short_idx")]
+					} else {
+						rawKey = fmt.Sprintf("short-%d", seq)
+					}
+				case 7: // Empty or whitespace-only (including >128 spaces), fresh or replay
+					rawKey = rapid.SampledFrom([]string{"", "   ", strings.Repeat(" ", pushKeyMost+10)}).Draw(rt, "blank_key")
+					if lastOmitted != nil && rapid.Bool().Draw(rt, "replay_omitted") {
+						title, body, app = lastOmitted.Title, lastOmitted.Body, lastOmitted.App
+					}
+				}
+
+				if rapid.Bool().Draw(rt, "outer_ws") && strings.TrimSpace(rawKey) != "" {
+					rawKey = " " + rawKey + " "
+				}
+
+				item := PushItem{Key: rawKey, Title: title, Body: body, App: app}
+				batch[i] = item
+				trimmed := strings.TrimSpace(rawKey)
+				if trimmed == "" {
+					lastOmitted = &item
+					batchCanon[i] = fmt.Sprintf("omitted:%s\x00%s\x00%s\x00%s", app, title, body, minuteKey)
+				} else {
+					batchIsExplicit[i] = true
+					batchExplicitTrimmed[i] = trimmed
+					batchCanon[i] = "explicit:" + trimmed
+					rCount := utf8.RuneCountInString(trimmed)
+					if rCount == pushKeyMost {
+						exact128Keys++
+					}
+					if strings.HasPrefix(trimmed, utf8Prefix) {
+						multibyteBoundaryKeys++
+					}
+					if rCount > pushKeyMost {
+						p128 := string([]rune(trimmed)[:pushKeyMost])
+						if batchLongByPrefix[p128] == nil {
+							batchLongByPrefix[p128] = map[string]bool{}
+						}
+						batchLongByPrefix[p128][trimmed] = true
+						if len(batchLongByPrefix[p128]) >= 2 {
+							sameBatchLongPrefixPairs++
+						}
+						if prev := seenLongPrefixes[p128]; len(prev) > 0 && !prev[trimmed] {
+							crossBatchLongPrefixPairs++
+						}
+					}
+				}
+			}
+
+			// Compute expected new items using the independent canonical-key oracle.
+			beforeItems := len(store.Items())
+			var expectedNewIndices []int
+			batchSeenCanon := map[string]bool{}
+			for i := range batchSize {
+				canon := batchCanon[i]
+				if batchSeenCanon[canon] {
+					if batchIsExplicit[i] && utf8.RuneCountInString(batchExplicitTrimmed[i]) > pushKeyMost {
+						longKeyReplays++
+					} else if !batchIsExplicit[i] {
+						omittedKeyReplays++
+					}
+					continue
+				}
+				alreadySeen := false
+				if batchIsExplicit[i] {
+					alreadySeen = seenExplicit[batchExplicitTrimmed[i]]
+					if alreadySeen && utf8.RuneCountInString(batchExplicitTrimmed[i]) > pushKeyMost {
+						longKeyReplays++
+					}
+				} else {
+					oid := omittedIdent{app: batch[i].App, title: batch[i].Title, body: batch[i].Body, minute: minuteKey}
+					alreadySeen = seenOmitted[oid]
+					if alreadySeen {
+						omittedKeyReplays++
+					}
+				}
+				batchSeenCanon[canon] = true
+				if !alreadySeen {
+					expectedNewIndices = append(expectedNewIndices, i)
+				}
+			}
+
+			out, err := svc.Push(context.Background(), phone, PushRequest{Items: batch})
+			if err != nil {
+				rt.Fatalf("batch %d push failed: %v", b, err)
+			}
+			subID = out.Subscription.ID
+			if out.Count != batchSize || out.New != len(expectedNewIndices) {
+				rt.Fatalf("batch %d: got count=%d new=%d, oracle wants count=%d new=%d",
+					b, out.Count, out.New, batchSize, len(expectedNewIndices))
+			}
+
+			// Update oracle state and verify stored UIDs match format, bounds, and injectivity.
+			allItems := store.Items()
+			if len(allItems) != beforeItems+len(expectedNewIndices) {
+				rt.Fatalf("batch %d: stored items=%d, want %d", b, len(allItems), beforeItems+len(expectedNewIndices))
+			}
+			for j, idx := range expectedNewIndices {
+				stored := allItems[beforeItems+j]
+				canon := batchCanon[idx]
+				if utf8.RuneCountInString(stored.UID) > len("push:")+pushKeyMost {
+					rt.Fatalf("UID %q exceeds bounded rune budget", stored.UID)
+				}
+				if prevCanon, dup := uidToCanonical[stored.UID]; dup && prevCanon != canon {
+					rt.Fatalf("UID collision: %q mapped to both %q and %q", stored.UID, prevCanon, canon)
+				}
+				if prevUID, had := canonicalToUID[canon]; had && prevUID != stored.UID {
+					rt.Fatalf("canonical %q changed UID from %q to %q", canon, prevUID, stored.UID)
+				}
+				uidToCanonical[stored.UID] = canon
+				canonicalToUID[canon] = stored.UID
+
+				if batchIsExplicit[idx] {
+					trimmed := batchExplicitTrimmed[idx]
+					seenExplicit[trimmed] = true
+					if utf8.RuneCountInString(trimmed) > pushKeyMost {
+						digest, ok := strings.CutPrefix(stored.UID, "push-hash:")
+						if !ok || len(digest) != 64 || !isLowerHex(digest) {
+							rt.Fatalf("long key UID %q does not match push-hash:<64 hex>", stored.UID)
+						}
+						seenLongList = append(seenLongList, trimmed)
+						p128 := string([]rune(trimmed)[:pushKeyMost])
+						if seenLongPrefixes[p128] == nil {
+							seenLongPrefixes[p128] = map[string]bool{}
+						}
+						seenLongPrefixes[p128][trimmed] = true
+					} else {
+						if stored.UID != "push:"+trimmed {
+							rt.Fatalf("short/exact key UID = %q, want %q", stored.UID, "push:"+trimmed)
+						}
+						seenShortList = append(seenShortList, trimmed)
+					}
+				} else {
+					oid := omittedIdent{app: batch[idx].App, title: batch[idx].Title, body: batch[idx].Body, minute: minuteKey}
+					seenOmitted[oid] = true
+					suffix, ok := strings.CutPrefix(stored.UID, "push:")
+					if !ok || len(suffix) != 32 || !isLowerHex(suffix) {
+						rt.Fatalf("omitted key UID %q does not match push:<32 hex>", stored.UID)
+					}
+				}
+			}
+
+			if store.SeenCount(subID) != len(allItems) {
+				rt.Fatalf("batch %d: SeenCount=%d != stored items=%d", b, store.SeenCount(subID), len(allItems))
+			}
+		}
+	})
+
+	if sameBatchLongPrefixPairs == 0 || crossBatchLongPrefixPairs == 0 || longKeyReplays == 0 ||
+		exact128Keys == 0 || multibyteBoundaryKeys == 0 || omittedKeyReplays == 0 || prefixSpoofKeys == 0 {
+		t.Fatalf("anti-vacuity gate failed: sameBatchLong=%d crossBatchLong=%d longReplays=%d exact128=%d multibyte=%d omittedReplays=%d spoof=%d",
+			sameBatchLongPrefixPairs, crossBatchLongPrefixPairs, longKeyReplays,
+			exact128Keys, multibyteBoundaryKeys, omittedKeyReplays, prefixSpoofKeys)
+	}
 }

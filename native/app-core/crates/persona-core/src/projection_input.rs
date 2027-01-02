@@ -193,18 +193,20 @@ pub(super) fn web_whitespace(c: char) -> bool {
     c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
 }
 
+/// Borrow plain strings even inside Option or Vec. Escapes still decode before matching.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Text<'a>(#[serde(borrow)] pub std::borrow::Cow<'a, str>);
+
 /// Parse the wire instant once, before either filtering or sorting a snapshot.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct Time(pub i128);
 
-impl TryFrom<String> for Time {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        crate::state::utc_timestamp(&value)
+impl<'de> Deserialize<'de> for Time {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::state::utc_timestamp(&Text::deserialize(d)?.0)
             .map(Self)
-            .ok_or("invalid RFC 3339 timestamp")
+            .ok_or_else(|| serde::de::Error::custom("invalid RFC 3339 timestamp"))
     }
 }
 
@@ -218,19 +220,17 @@ impl Serialize for Time {
 
 /// Unit variants also accept externally tagged objects. A projection tag must be a string.
 pub(super) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    // Avoid an owned tag for plain JSON strings. Escapes still decode before matching.
-    #[derive(Deserialize)]
-    #[serde(transparent)]
-    struct Word<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
-    let word = Word::deserialize(d)?;
-    T::deserialize(word.0.as_ref().into_deserializer())
+    let text = Text::deserialize(d)?;
+    // A tag may itself use an untagged fallback. It can borrow this decoded text until
+    // the owned result is ready, even when reading through a buffered serde record.
+    T::deserialize(serde::de::value::BorrowedStrDeserializer::new(&text.0))
 }
 
 /// As for `word`, an explicit null is allowed but {"variant":null} is not.
 /// Use `serde(default)` on the field only if omission is also valid.
 pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
-    Option::<String>::deserialize(d)?
-        .map(|s| T::deserialize(s.into_deserializer()))
+    Option::<Text>::deserialize(d)?
+        .map(|s| T::deserialize(s.0.as_ref().into_deserializer()))
         .transpose()
 }
 
@@ -240,8 +240,8 @@ pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> R
 }
 
 /// Keep a future kind verbatim for display. It is never evidence of a known card action.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(from = "String", rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum CardKind {
     Question,
     Elicitation,
@@ -252,16 +252,17 @@ pub(super) enum CardKind {
     Unknown(String),
 }
 
-impl From<String> for CardKind {
-    fn from(raw: String) -> Self {
-        match raw.as_str() {
+impl<'de> Deserialize<'de> for CardKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Text(raw) = Text::deserialize(d)?;
+        Ok(match raw.as_ref() {
             "question" => Self::Question,
             "elicitation" => Self::Elicitation,
             "plan" => Self::Plan,
             "permission" => Self::Permission,
             "screen" => Self::Screen,
-            _ => Self::Unknown(raw),
-        }
+            _ => Self::Unknown(raw.into_owned()),
+        })
     }
 }
 

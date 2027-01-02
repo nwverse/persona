@@ -43,7 +43,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 	b := platformtest.NewBase(t)
 	h := &fakeHost{FakeBase: b, mem: b.MemStore()}
 	h.models = models.New(&modelsHost{FakeBase: b})
-	h.book = convswitch.New(&bookHost{FakeBase: b})
+	h.book = newTestBook(b)
 	return h
 }
 
@@ -146,13 +146,21 @@ type nilBookHost struct{ convswitch.Host }
 type bookModels struct{ convswitch.SwitchModels }
 
 func (bookModels) ExecDecl(context.Context) models.ExecDecl { return models.ExecDecl{} }
-func (*bookHost) Models() convswitch.SwitchModels           { return bookModels{} }
 
-func (h *bookHost) ConversationSwitchBlocked(string, string, proto.Session, bool) (bool, bool) {
+type busyObserver struct{}
+
+func (busyObserver) ConversationSwitchBlocked(string, string, proto.Session, bool) (bool, bool) {
 	return true, false
 }
+func (busyObserver) LogicalChanged() {}
 
-func (*bookHost) ConversationSwitch() convswitch.ConversationSwitch { return busySwitch{} }
+func newTestBook(b *platformtest.FakeBase) *convswitch.Component {
+	return convswitch.New(&bookHost{FakeBase: b},
+		convswitch.WithModels(func() convswitch.SwitchModels { return bookModels{} }),
+		convswitch.WithConversationSwitch(func() convswitch.ConversationSwitch { return busySwitch{} }),
+		convswitch.WithExecutionObserver(func() convswitch.ExecutionObserver { return busyObserver{} }),
+	)
+}
 
 type busySwitch struct{ convswitch.ConversationSwitch }
 

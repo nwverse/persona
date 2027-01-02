@@ -2042,7 +2042,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs twelve ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs fifteen ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -2172,6 +2172,29 @@ no duplicate table. The filed-row index is per manager; the short preference che
 validating values. Only whole blocks of nonzero ASCII can skip both text checks. Binary sync always starts at the
 original probe offsets. See the PR linked to #52886 for the paired tables, including regressions and controls.
 
+### Snapshot replays (#52970)
+
+For native maintainers. `snapshot_hotpaths` uses [24 batches](tests/hotpath_replays.rs) in each of the three
+integration-test executables. Each sample projects and drops all results in one row. The first four readers
+only expose `project_json`, so their Rust names end in `.json`: they include both parsing and serialization.
+`bots` and `attention` time `project` on parsed requests; chat and waiting-title cleanup at decode time is **not**
+in those typed rows. Each `ffi_codec.` row also includes UTF-8 validation and returns bytes; `ohos_codec.`
+starts and ends with strings. Both codecs include JSON. Neither measures a foreign call or a device.
+
+| Batch | One iteration |
+| --- | --- |
+| `rewind.edit36`, `points26`, `views8`, `history512` | Three separate fixture batches, then 512 active rows with a mismatched anchor suffix, 128 feed cards and 128 history rows. Keep 384 active IDs and 97 distinct cards. |
+| `graph.tree6`, `grid97`, `fold200`, `layer90`, `layer300` | A small tree, three packed leaf groups, two folded subtrees (154 visible), then two downward DAGs. Compare grouping by parents and title with title-only regrouping at 300 nodes and 600 edges. |
+| `minutes.publish10`, `lines17`, `progress64` | Retained rounds, display fixtures and finishing passes with fractional, exact, overrun and nonnumeric progress hints. |
+| `cache.rates6`, `expiry96` | The six catalog examples, then four lifetime spellings and four expiry relationships, including an offset tie, missing hourly rates and zero tokens. |
+| `bots.rows8`, `preview`, `order7`, `order256`, `lists3`, `chats201` | Fixture rows, a flattened table and clipped Unicode, two pinned sorts with ties, fixture lists and a 201-chat list with plain and formatted titles. Validate the entire list before taking 200. |
+| `attention.single`, `badge`, `full64`, `capped256` | A handed form and delegated question, the mixed badge example, then 64 and 256 sessions with two cards each. Include mirrored cards, tied fractions, mute exceptions and escaped routes. Keep all 56 eligible rows or the default 20 of 224. |
+
+The graph uses its ID index for wire key order, not for edge order, grouping or the first depth-first visit.
+Count hidden nodes on the unpruned adjacency before reusing it for layout. A history feed similarly consults
+only the prefix index, before inserting the selected suffix. See the PR linked to #52970 for the fixed-CPU
+results, including earlier rows and the separate C11 runs through the dynamic libraries.
+
 ### Reproducing the paired host measurements
 
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
@@ -2193,7 +2216,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all twelve tests and 103 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all fifteen tests and 175 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 
@@ -2213,6 +2236,9 @@ The generated success check for these domains excludes JSON `null` and the gray 
 and 13-domain stream remain unchanged. Seed 52886 adds the six domains above, including 122 fixture and extension
 checks. Compare both encoders to the exact expected documents, not re-parsed JSON. A valid unknown MIME is a
 nonempty JSON string encoding an empty value. The file-probe guard rejects oversized buffers, not invalid UTF-8.
+Seed 52970 adds the six snapshot readers. Check 141 fixture results (including ten publications) and require all
+28,672 generated requests to succeed. Compare malformed and reordered requests separately, including duplicate
+keys, folded cycles, both graph limits and duplicate chat IDs beyond the visible prefix.
 
 ### Paired results for the twelve new projections (#52526)
 

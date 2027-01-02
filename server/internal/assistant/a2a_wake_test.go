@@ -19,8 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -195,7 +195,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 		// Task 2: a separate task where target is the source awaiting a returning result wake.
 		// Both target the same offline assistant conversation concurrently.
 		t2 := &a2ahop.Task{
-			A2ARow: db.A2ARow{
+			A2ARow: assistantwire.A2ARow{
 				ID:            "task-returning-status",
 				Owner:         a2aSessionCaller(target).Owner,
 				Request:       "ret-req-1",
@@ -251,7 +251,7 @@ func TestA2AWakeCoalescingMergesConcurrentAndBurstWakes(t *testing.T) {
 		}
 	})
 	t.Run("burst window coalesces repeated offline wake attempts and FIFO queues second request", func(t *testing.T) {
-		database := managerDB(t)
+		database := repositorystore.New(managerDB(t))
 		f := newFakeHub()
 		h := &a2aTestHub{fakeHub: f}
 		cfg := assistantwire.A2AConfig{Machines: []string{"mac", "box"}, PublicURL: "https://persona.example.com"}
@@ -896,7 +896,7 @@ func TestA2AFailedWakeCooldownPreservesTruthfulReason(t *testing.T) {
 			t.Fatalf("reason after immediate re-process = %q, want %q", afterReprocess.Events[0].DeliveryReason, relaypriority.AssistantStoppedWaitingReason)
 		}
 		// A new request planned during the cooldown must also see the truthful failure reason.
-		probe := a2ahop.Task{A2ARow: db.A2ARow{Owner: caller.Owner, TargetMachine: target.Machine, TargetSession: target.Session}}
+		probe := a2ahop.Task{A2ARow: assistantwire.A2ARow{Owner: caller.Owner, TargetMachine: target.Machine, TargetSession: target.Session}}
 		sess := s.a2aHop.A2ADecorated(h.sessions[target.Machine][0])
 		planned, _, err := s.a2aHop.A2APlanDelivery(ctx, &probe, sess, s.a2aWakes.Clock())
 		if err != nil {
