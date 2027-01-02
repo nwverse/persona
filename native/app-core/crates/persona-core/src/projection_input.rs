@@ -279,8 +279,7 @@ impl CardDelivery {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(transparent)]
+#[derive(Debug)]
 pub(super) struct Record<T>(T);
 
 impl<T> Deref for Record<T> {

@@ -141,6 +141,12 @@ impl Roster {
     }
 }
 
+// Only these two filtered bot responses expose record slices. Keep the shared
+// input wrapper decode-only and stream each authorized element directly.
+fn records<S: serde::Serializer, T: Serialize>(rows: &[Record<T>], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_seq(rows.iter().map(|row| &**row))
+}
+
 fn empty_session(id: &SessionID) -> bool {
     id.as_str().is_empty()
 }
@@ -181,7 +187,7 @@ struct Bot<'a> {
     ask: Cow<'a, str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     chats_available: bool,
-    #[serde(skip_serializing_if = "<[Record<Waiting>]>::is_empty")]
+    #[serde(serialize_with = "records", skip_serializing_if = "<[Record<Waiting>]>::is_empty")]
     waiting: &'a [Record<Waiting>],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     blocked: bool,
@@ -269,6 +275,7 @@ enum Output<'a> {
         machine_id: &'a MachineID,
         bot_id: &'a BotId,
         can_create: bool,
+        #[serde(serialize_with = "records")]
         chats: &'a [Record<Chat>],
     },
 }
