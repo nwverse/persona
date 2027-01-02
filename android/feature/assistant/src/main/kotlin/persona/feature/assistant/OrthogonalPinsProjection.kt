@@ -121,7 +121,7 @@ internal fun orthogonalConversationGroups(
     } else {
         emptyList<ConversationGroupSection<Session>>() to emptyList()
     }
-    return ConversationGroups(
+    val result = ConversationGroups(
         main = filtered.conversations.firstOrNull { it.key == filtered.mainSession && !it.archived },
         directions = emptyList(),
         others = others,
@@ -143,6 +143,11 @@ internal fun orthogonalConversationGroups(
         conversationGroupsEditable = filtered.conversationGroupsConditional,
         directionsGroupable = true,
     )
+    if (persona.core.data.ProjectionAdapters.enabled) {
+        persona.core.data.ProjectionAdapters.sidebarChats(snapshot, trimmedQuery.isNotEmpty() || !activeTag.isNullOrEmpty(),
+            true, result.main, result.directions, result.pinned, result.others, result.sidebarGroups, result.recent, RECENT_LIMIT)
+    }
+    return result
 }
 
 private fun eligibleOrthogonalRecent(snapshot: AssistantSnapshot, pinned: List<Session>): List<Session> {
