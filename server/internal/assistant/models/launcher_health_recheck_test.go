@@ -69,6 +69,7 @@ func TestRecheckLauncherIfConcurrentStateTransitions(t *testing.T) {
 		f.launcherList = append(f.launcherList, proto.Launcher{Name: "codex", Source: "builtin", Agent: "codex"})
 		delete(f.checks, "l4/codex")
 		f.mu.Unlock()
+		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.codex"})
 		s.RecordHealth(context.Background(), "l4", "codex", HealthResult{
 			Agent:  "codex",
 			Err:    "workspace routing discovery timed out",
@@ -225,7 +226,7 @@ func TestRecheckLauncherIfPersistsGatewayAuthAndRespectsSnapshot(t *testing.T) {
 		t.Helper()
 		ctx := t.Context()
 		if err := s.host.Store().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{
-			{ManagedLauncher: proto.ManagedLauncher{Name: "gw-auth", Agent: "claude", BaseURL: "https://gateway.example.test"}},
+			{ManagedLauncher: proto.ManagedLauncher{Name: "gw-auth", Agent: "claude", BaseURL: "https://gateway.example.test", Model: "claude-sonnet-4-5"}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -364,6 +365,7 @@ func TestRecheckLauncherIfPersistsGatewayAuthAndRespectsSnapshot(t *testing.T) {
 			Error: "401 Unauthorized",
 		}
 		f.mu.Unlock()
+		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.codex"})
 		s.RecordHealth(ctx, "l4", "codex", HealthResult{
 			Agent:  "codex",
 			Err:    "request timed out",

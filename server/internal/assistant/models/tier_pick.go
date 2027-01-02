@@ -132,6 +132,8 @@ type TierCandidateCheck struct {
 	familyExcluded bool
 	// candidateExcluded: passed over for matching an explicitly excluded (launcher, model) pair; never a fallback.
 	candidateExcluded bool
+	// modelRoute: passed over for a model-scoped route failure on this model.
+	modelRoute bool
 	// target is the launcher as the computer reported it, with the identity its quota is kept under (its quota
 	// scope, source and whether it is the assistant's own): quota routing reads the candidate's usage accounts by it,
 	// as the earlier headroom does.
@@ -513,6 +515,13 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 			usable = i
 		}
 	}
+	preferred := -1
+	if usable >= 0 && pick.Policy != CandidatePolicyOrdered {
+		preferred = preferSameChannelFallback(list, pick.Checks)
+		if preferred >= 0 {
+			usable = preferred
+		}
+	}
 	switch {
 	case usable < 0:
 		// Never fall back to a model a non-empty catalog refused. If another candidate is only unhealthy, keep the
@@ -593,7 +602,16 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 			return false
 		}
 		if i := choice.Index; i >= 0 && i < len(list) && pick.Checks[i].Available {
-			pick.Candidate, pick.Reason = i, choice.Reason
+			if preferred >= 0 && i != preferred && tierCandidateChannel(list[i]) != tierCandidateChannel(list[preferred]) {
+				pick.Candidate = preferred
+				if preferred == 0 {
+					pick.Reason = TierReasonFirst
+				} else {
+					pick.Reason = TierReasonUnavailable
+				}
+			} else {
+				pick.Candidate, pick.Reason = i, choice.Reason
+			}
 		}
 		return true
 	}
@@ -601,6 +619,47 @@ func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvai
 		pick.Candidate, pick.Reason = i, reason
 	}
 	return true
+}
+
+// tierCandidateChannel identifies the channel a tier candidate runs on for
+// same-channel fallback preference.
+func tierCandidateChannel(c TierCandidate) string {
+	if ch := strings.TrimSpace(c.Channel); ch != "" {
+		return ch
+	}
+	if l := strings.TrimSpace(c.Launcher); l != "" {
+		return l
+	}
+	return strings.TrimSpace(c.Runtime)
+}
+
+// preferSameChannelFallback returns the first usable candidate sharing a channel
+// with a candidate passed over for a model-scoped route failure. It returns -1
+// when no such same-channel sibling is usable.
+func preferSameChannelFallback(list []TierCandidate, checks []TierCandidateCheck) int {
+	failedChannels := map[string]bool{}
+	for i, check := range checks {
+		if i >= len(list) {
+			break
+		}
+		if check.modelRoute && !check.Available {
+			if ch := tierCandidateChannel(list[i]); ch != "" {
+				failedChannels[ch] = true
+			}
+		}
+	}
+	if len(failedChannels) == 0 {
+		return -1
+	}
+	for i, check := range checks {
+		if i >= len(list) || !check.Available {
+			continue
+		}
+		if failedChannels[tierCandidateChannel(list[i])] {
+			return i
+		}
+	}
+	return -1
 }
 
 // WriteIntent names the part of a dispatch that asks for write capability, or "" when it is read-only or asks for

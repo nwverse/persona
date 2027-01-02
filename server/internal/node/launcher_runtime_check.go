@@ -46,6 +46,9 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return proto.LauncherCheck{Error: planErr.Error()}
 	}
 	agent := string(plan.Adapter.Family)
+	if o.authOnly {
+		return n.launcherConfig().RunAuthOnly(ctx, name, agent, n.claudeAuthStatus, n.codexLoginStatus)
+	}
 	id, profile := strings.CutPrefix(name, agyProfilePrefix)
 	if profile {
 		if _, err := n.agyChannelFor(ctx, name); err != nil {
@@ -69,7 +72,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	}
 	// Zero-model-request login pre-check for native sign-in channels (claude, codex, agy): when local credentials are
 	// absent, return NotLoggedIn immediately without spawning a CLI model request or runtime probe.
-	if pre, done := n.nativeLoginPrecheck(ctx, name, o); done {
+	if pre, done := n.launcherConfig().NativeLoginPrecheck(ctx, name, o.assistantTurn, n.claudeAuthStatus, n.codexLoginStatus, n.agyNativeNotLoggedIn); done {
 		return pre
 	}
 	if agent == agyAgent && n.launcherConfig().LauncherRemoteAgent(name) && !n.launcherConfig().IsAgyRemoteCLI(name, false) {
@@ -170,34 +173,14 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 // agyRuntimeGOOS selects the sign-in source shared with the Antigravity profile view.
 var agyRuntimeGOOS = runtime.GOOS
 
-// nativeLoginPrecheck checks local sign-in state for native channels (claude, codex, agy) without sending any model
-// request. It only short-circuits when local credentials are definitely absent; unknown/ambiguous states fail open to
-// the normal check.
-func (n *Node) nativeLoginPrecheck(ctx context.Context, name string, o launcherCheckOpts) (proto.LauncherCheck, bool) {
-	if !n.launcherConfig().CheckNativeLogin(name, o.assistantTurn) {
-		return proto.LauncherCheck{}, false
+// codexLoginStatus reads the authoritative Codex login state without spawning a
+// model request; a provider with its own credentials fails open.
+func (n *Node) codexLoginStatus(ctx context.Context) (proto.OwnServiceState, bool, bool) {
+	if !n.launcherConfig().CodexLoginAuthoritative(n.codexHome()) {
+		return proto.OwnServiceState{Agent: "codex"}, false, false
 	}
-	return agentexec.NativeLoginPrecheck(ctx, name, agentexec.NativeLoginOps{
-		ClaudeStatus: func(ctx context.Context) (proto.ClaudeAuthStatus, error) {
-			return n.claudeAuthStatus(ctx, "claude")
-		},
-		CodexLogin: func(ctx context.Context) (proto.OwnServiceState, bool, bool) {
-			// `codex login status` knows only OpenAI sign-ins: a provider of the
-			// config's own without requires_openai_auth supplies its own
-			// credentials, so the status is not authoritative (#32720). A
-			// config that cannot be read fails open too. Return before spawning
-			// codex so the check never runs a command whose result it discards.
-			if !n.launcherConfig().CodexLoginAuthoritative(n.codexHome()) {
-				return proto.OwnServiceState{Agent: "codex"}, false, false
-			}
-			st, missing := codex.LoginStatusDetail(ctx, proto.OwnServiceState{Agent: "codex"}, runtime.GOOS, runLoginShellScript)
-			return st, missing, true
-		},
-		AgyAbsent: func() bool {
-			return n.agyNativeNotLoggedIn(ctx)
-		},
-		CursorAbsent: n.launcherConfig().CursorNativeNotLoggedIn,
-	})
+	st, missing := codex.LoginStatusDetail(ctx, proto.OwnServiceState{Agent: "codex"}, runtime.GOOS, runLoginShellScript)
+	return st, missing, true
 }
 
 func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
@@ -218,6 +201,8 @@ func (n *Node) agyRemoteWrapperCheck(ctx context.Context, name string) proto.Lau
 type launcherCheckOpts struct {
 	refreshQuota bool   // Explicit user quota query; never set by automatic health probes.
 	model        string // --model; "" the launcher's default
+	// authOnly: zero-inference local sign-in check only; never runs a model request.
+	authOnly bool
 	// assistantTurn: shaped as an assistant turn of conversation; effort and configDir count only with it.
 	assistantTurn bool
 	effort        string

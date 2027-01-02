@@ -2,6 +2,7 @@ package launchers
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -125,4 +127,234 @@ func runClaudeCheck(t *testing.T, ctx context.Context, n Config, name, model str
 		return cmd
 	})
 	return CheckResult(ctx, r, name, model, n.LocalLauncher(name))
+}
+
+func TestRunAuthOnlyFamiliesAndNativeAuthState(t *testing.T) {
+	home := t.TempDir()
+	cfg := testConfig(home, t.TempDir())
+
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "model-process")
+	for _, name := range []string{"claude", "codex", "agy"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	argsFile := filepath.Join(t.TempDir(), "cursor-args")
+	cursorScript := "#!/bin/sh\necho \"$@\" >> " + argsFile + "\ncase \"$1\" in status) echo \"$CURSOR_FAKE_STATUS\";; *) touch " + marker + ";; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "cursor-agent"), []byte(cursorScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("HOME", home)
+	t.Setenv("CURSOR_API_KEY", "")
+	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_CLI_CONFIG_DIR"} {
+		t.Setenv(k, "")
+	}
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(agyDir, "antigravity-oauth-token")
+	writeToken := func() {
+		t.Helper()
+		if err := os.WriteFile(tokenFile, []byte(`{"token":{"access_token":"at-1","refresh_token":"rt-1"},"id_token_email":"user@example.com"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removeToken := func() {
+		t.Helper()
+		if err := os.Remove(tokenFile); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	check := func(label string, res proto.LauncherCheck, wantOK, wantNotLoggedIn bool, wantAgent string) {
+		t.Helper()
+		if res.OK != wantOK || res.NotLoggedIn != wantNotLoggedIn {
+			t.Fatalf("%s: got %+v, want OK=%v NotLoggedIn=%v", label, res, wantOK, wantNotLoggedIn)
+		}
+		if wantAgent != "" && res.Agent != wantAgent {
+			t.Fatalf("%s: agent=%q, want %q", label, res.Agent, wantAgent)
+		}
+		if !wantOK && !wantNotLoggedIn && res.Error != "" {
+			t.Fatalf("%s: ambiguous state must not set error: %+v", label, res)
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		state   string
+		err     error
+		wantOK  bool
+		wantOut bool
+	}{
+		{"claude logged in", proto.ClaudeLoggedIn, nil, true, false},
+		{"claude not logged in", proto.ClaudeNotLoggedIn, nil, false, true},
+		{"claude unknown", proto.ClaudeAuthUnknown, nil, false, false},
+		{"claude error", "", errors.New("status failed"), false, false},
+	} {
+		res := cfg.RunAuthOnly(t.Context(), "claude", "claude", func(context.Context, string) (proto.ClaudeAuthStatus, error) {
+			return proto.ClaudeAuthStatus{State: tc.state}, tc.err
+		}, nil)
+		check(tc.name, res, tc.wantOK, tc.wantOut, "claude")
+	}
+
+	for _, tc := range []struct {
+		name          string
+		st            proto.OwnServiceState
+		missing       bool
+		authoritative bool
+		wantOK        bool
+		wantOut       bool
+	}{
+		{"codex signed in", proto.OwnServiceState{Agent: "codex", Own: true, Known: true}, false, true, true, false},
+		{"codex signed out", proto.OwnServiceState{Agent: "codex", Own: false, Known: true}, false, true, false, true},
+		{"codex missing", proto.OwnServiceState{Agent: "codex", Own: false, Known: true}, true, true, false, false},
+		{"codex non-authoritative", proto.OwnServiceState{Agent: "codex", Own: false, Known: true}, false, false, false, false},
+		{"codex unknown", proto.OwnServiceState{Agent: "codex", Known: false}, false, true, false, false},
+	} {
+		res := cfg.RunAuthOnly(t.Context(), "codex", "codex", nil, func(context.Context) (proto.OwnServiceState, bool, bool) {
+			return tc.st, tc.missing, tc.authoritative
+		})
+		check(tc.name, res, tc.wantOK, tc.wantOut, "codex")
+	}
+
+	removeToken()
+	if signedIn, known := cfg.AgyNativeAuthState("linux"); signedIn || known {
+		t.Fatalf("linux missing token = (%v,%v), want unknown", signedIn, known)
+	}
+	writeToken()
+	if signedIn, known := cfg.AgyNativeAuthState("linux"); !signedIn || !known {
+		t.Fatalf("linux token file = (%v,%v), want signed in", signedIn, known)
+	}
+	check("agy token file", cfg.RunAuthOnly(t.Context(), "agy", "agy", nil, nil), true, false, "agy")
+	t.Setenv("GEMINI_API_KEY", "test-key")
+	if signedIn, known := cfg.AgyNativeAuthState("linux"); !signedIn || !known {
+		t.Fatalf("gemini api key = (%v,%v), want signed in", signedIn, known)
+	}
+	t.Setenv("GEMINI_API_KEY", "")
+	removeToken()
+	prevStamp := agy.KeychainStampFn
+	t.Cleanup(func() { agy.KeychainStampFn = prevStamp })
+	agy.KeychainStampFn = func() string { return "keychain:none" }
+	if signedIn, known := cfg.AgyNativeAuthState("darwin"); signedIn || !known {
+		t.Fatalf("darwin signed out = (%v,%v), want known signed out", signedIn, known)
+	}
+	agy.KeychainStampFn = func() string { return "keychain:20261130000000Z:20261130010000Z" }
+	if signedIn, known := cfg.AgyNativeAuthState("darwin"); !signedIn || !known {
+		t.Fatalf("darwin keychain = (%v,%v), want signed in", signedIn, known)
+	}
+	agy.KeychainStampFn = func() string { return "keychain:none" }
+	check("agy ambiguous", cfg.RunAuthOnly(t.Context(), "agy", "agy", nil, nil), false, false, "agy")
+
+	writeToken()
+	cfg.managed.SetManaged([]proto.ManagedLauncher{{Name: "agy", Agent: "agy", BaseURL: "https://gw.example", APIKey: "k"}})
+	check("managed agy", cfg.RunAuthOnly(t.Context(), "agy", "agy", nil, nil), false, false, "agy")
+	cfg.managed.SetManaged(nil)
+
+	t.Setenv("CURSOR_FAKE_STATUS", "Logged in as user@example.com")
+	if signedIn, known := cfg.CursorNativeAuthState(t.Context()); !signedIn || !known {
+		t.Fatalf("cursor signed in = (%v,%v)", signedIn, known)
+	}
+	check("cursor signed in", cfg.RunAuthOnly(t.Context(), "cursor", "cursor", nil, nil), true, false, "cursor")
+	t.Setenv("CURSOR_FAKE_STATUS", "Not logged in")
+	if signedIn, known := cfg.CursorNativeAuthState(t.Context()); signedIn || !known {
+		t.Fatalf("cursor signed out = (%v,%v)", signedIn, known)
+	}
+	check("cursor signed out", cfg.RunAuthOnly(t.Context(), "cursor", "cursor", nil, nil), false, true, "cursor")
+	t.Setenv("CURSOR_FAKE_STATUS", "ambiguous output")
+	if signedIn, known := cfg.CursorNativeAuthState(t.Context()); signedIn || known {
+		t.Fatalf("cursor ambiguous = (%v,%v), want unknown", signedIn, known)
+	}
+	check("cursor ambiguous", cfg.RunAuthOnly(t.Context(), "cursor", "cursor", nil, nil), false, false, "cursor")
+	t.Setenv("CURSOR_API_KEY", "test-key")
+	if signedIn, known := cfg.CursorNativeAuthState(t.Context()); !signedIn || !known {
+		t.Fatalf("cursor api key = (%v,%v)", signedIn, known)
+	}
+	check("cursor api key", cfg.RunAuthOnly(t.Context(), "cursor", "cursor", nil, nil), true, false, "cursor")
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("auth-only checks spawned a model inference process: %v", err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(args)), "\n") {
+		if line != "status" {
+			t.Fatalf("cursor received non-status command %q", line)
+		}
+	}
+}
+
+func TestRunAuthOnlyDeclaredAgentAndProfileRecovery(t *testing.T) {
+	home := t.TempDir()
+	cfg := testConfig(home, t.TempDir())
+
+	// Fake model executables must never be spawned by auth-only checks.
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "model-process")
+	for _, name := range []string{"claude", "codex", "agy"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("HOME", home)
+	for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTIGRAVITY_CLI_CONFIG_DIR"} {
+		t.Setenv(k, "")
+	}
+
+	// Default agy token for a custom launcher whose declared agent is agy.
+	defaultDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(defaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultDir, "antigravity-oauth-token"), []byte(`{"token":{"access_token":"at-1","refresh_token":"rt-1"},"id_token_email":"user@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customAgy := cfg.RunAuthOnly(t.Context(), "custom-agy", "agy", nil, nil)
+	if !customAgy.OK || customAgy.NotLoggedIn || customAgy.Agent != "agy" {
+		t.Fatalf("custom explicit-agent agy = %+v, want OK", customAgy)
+	}
+	customClaude := cfg.RunAuthOnly(t.Context(), "custom-claude", "claude", func(context.Context, string) (proto.ClaudeAuthStatus, error) {
+		return proto.ClaudeAuthStatus{State: proto.ClaudeLoggedIn}, nil
+	}, nil)
+	if !customClaude.OK || customClaude.Agent != "claude" {
+		t.Fatalf("custom explicit-agent claude = %+v, want OK", customClaude)
+	}
+	customCodex := cfg.RunAuthOnly(t.Context(), "custom-codex", "codex", nil, func(context.Context) (proto.OwnServiceState, bool, bool) {
+		return proto.OwnServiceState{Agent: "codex", Own: true, Known: true}, false, true
+	})
+	if !customCodex.OK || customCodex.Agent != "codex" {
+		t.Fatalf("custom explicit-agent codex = %+v, want OK", customCodex)
+	}
+
+	// agy@profile reads the profile's own sign-in state.
+	profileRoot := filepath.Join(home, ".persona", "agy-profiles")
+	profileData := filepath.Join(profileRoot, "work", "home", ".gemini", "antigravity-cli")
+	for _, dir := range []string{profileRoot, filepath.Join(profileRoot, "work"), filepath.Join(profileRoot, "work", "home"), filepath.Join(profileRoot, "work", "home", ".gemini"), profileData} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registry := `[{"id":"work","display_name":"Work","enabled":true,"priority":10,"created_at":"2026-12-18T00:00:00Z"}]`
+	if err := os.WriteFile(filepath.Join(profileRoot, "profiles.json"), []byte(registry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileSignedOut := cfg.RunAuthOnly(t.Context(), "agy@work", "agy", nil, nil)
+	if profileSignedOut.OK || !profileSignedOut.NotLoggedIn || profileSignedOut.Agent != "agy" {
+		t.Fatalf("agy@work signed out = %+v, want NotLoggedIn", profileSignedOut)
+	}
+	if err := os.WriteFile(filepath.Join(profileData, "antigravity-oauth-token"), []byte(`{"token":{"access_token":"at-2","refresh_token":"rt-2"},"id_token_email":"profile@example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileSignedIn := cfg.RunAuthOnly(t.Context(), "agy@work", "agy", nil, nil)
+	if !profileSignedIn.OK || profileSignedIn.NotLoggedIn || profileSignedIn.Agent != "agy" {
+		t.Fatalf("agy@work signed in = %+v, want OK", profileSignedIn)
+	}
+
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("auth-only checks spawned a model inference process: %v", err)
+	}
 }

@@ -31,6 +31,14 @@ func (c *Component) candidateHealth(ctx context.Context, machine, launcher, scop
 		health, _ = c.LauncherHealth(ctx, machine, launcher)
 		bad = health.Unusable() && !health.AgyQuota() && (health.Kind != ErrKindUsageLimit || health.QuotaScope == scope)
 	}
+	if bad && health.Kind == ErrKindModelRoute && c.routeSpares(ctx, health, machine, launcher, model) {
+		bad = false
+	}
+	if !bad {
+		if raw, found := c.LauncherHealth(ctx, machine, launcher); found && raw.ModelRouteScoped() && !c.routeSpares(ctx, raw, machine, launcher, model) {
+			health, bad = raw, true
+		}
+	}
 	if bad && health.Kind != ErrKindUsageLimit {
 		return health, true
 	}
@@ -475,7 +483,7 @@ func (a *launcherAvailability) headroom(ctx context.Context, c TierCandidate, st
 
 func (a *launcherAvailability) candidateCheck(ctx context.Context, c TierCandidate, status launcherAvailabilityResult, policy string) TierCandidateCheck {
 	check := TierCandidateCheck{Launcher: c.Launcher, Model: c.Model, Available: status.Available, Reason: status.reason,
-		startFailed: status.startFailed, agent: status.agent, label: status.label, QuotaReset: status.Reset, CapacityCooldown: status.capacityLimited, target: status.target}
+		startFailed: status.startFailed, agent: status.agent, label: status.label, QuotaReset: status.Reset, CapacityCooldown: status.capacityLimited, target: status.target, modelRoute: status.modelRoute}
 	if status.Available || status.modelLimited || !status.Reset.IsZero() {
 		check.headroom = a.headroom(ctx, c, status, policy)
 		if at := check.headroom.exhaustedUntil; a.taskDispatch && at.After(a.now) && at.After(check.QuotaReset) {
@@ -581,6 +589,7 @@ type launcherAvailabilityResult struct {
 	modelLimited    bool
 	capacityLimited bool
 	startFailed     bool
+	modelRoute      bool
 	Reset           time.Time `json:"-"`
 }
 
@@ -665,7 +674,15 @@ func (a *launcherAvailability) CheckQuota(ctx context.Context, launcher string, 
 	}
 	if bad {
 		reason := launcher + " is not available yet"
-		if r.Kind == ErrKindUsageLimit {
+		result.modelRoute = r.Kind == ErrKindModelRoute
+		if r.Kind == ErrKindModelRoute {
+			failed := cmp.Or(r.RouteModel, m)
+			if failed != "" {
+				reason = launcher + " model " + failed + " is not available yet (model_route)"
+			} else {
+				reason = launcher + " model routing is not available yet (model_route)"
+			}
+		} else if r.Kind == ErrKindUsageLimit {
 			reason += " (usage_limit"
 			if note := r.resetNote(); note != "" {
 				if r.AgyQuota() {

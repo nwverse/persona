@@ -1855,7 +1855,7 @@ func (c *Component) PlacementLauncherTarget(ctx context.Context, req LaunchResol
 			if checkPresence && !c.LauncherOn(ctx, machine, own) {
 				return own, ownModel, true
 			}
-			if _, bad := c.LauncherUnusable(ctx, machine, own); bad {
+			if _, bad := c.LauncherUnusableFor(ctx, machine, own, ownModel); bad {
 				return own, ownModel, false
 			}
 		}

@@ -86,6 +86,12 @@ func TestDiscoveredDefaultShieldingAcrossAllFourHooks(t *testing.T) {
 	}
 
 	// 4. healthLaunchersOf
+	if err := s.host.Store().PutSetting(ctx, ModelProfilesKey, ModelProfiles{Profiles: []ModelProfile{{
+		ID: "refs", Name: "Refs",
+		Tiers: map[string]ModelTier{"dev": {Candidates: []TierCandidate{{Launcher: "claude"}, {Launcher: "codex"}, {Launcher: "cursor"}, {Launcher: "agy"}}}},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
 	hNames, _, hRuntimes := s.HealthLaunchersOf(ctx, "box-a", f.zshrc["box-a"], true)
 	for _, core := range []string{"claude", "codex", "cursor", "agy"} {
 		if !slices.Contains(hNames, core) {

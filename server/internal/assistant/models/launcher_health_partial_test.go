@@ -43,7 +43,7 @@ func TestCheckMachinePartialListKeepsMissingAndUpdatesReturned(t *testing.T) {
 	h.SetDevices(dev)
 
 	if err := h.MemStore().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{{
-		ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example.com"},
+		ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example.com", Model: "claude-sonnet-4-5"},
 		Share:           "all",
 	}}); err != nil {
 		t.Fatal(err)
@@ -466,7 +466,7 @@ func TestCheckMachinePartialListProperties(t *testing.T) {
 
 		if hasManaged {
 			if err := h.MemStore().PutSetting(ctx, LaunchersManagedKey, []StoredLauncher{{
-				ManagedLauncher: proto.ManagedLauncher{Name: "gw-managed", Agent: "claude", BaseURL: "https://gw.example.com"},
+				ManagedLauncher: proto.ManagedLauncher{Name: "gw-managed", Agent: "claude", BaseURL: "https://gw.example.com", Model: "claude-sonnet-4-5"},
 				Share:           "all",
 			}}); err != nil {
 				rt.Fatal(err)

@@ -396,7 +396,7 @@ func (sw *Component) beginWithBinding(ctx context.Context, machine, id string, p
 	if err != nil {
 		return convswitch.Receipt{}, err
 	}
-	if health, bad := convswitch.UnusableForSwitchStart(ctx, sw.models.Models(), p.MachineID, p.Launcher); bad {
+	if health, bad := convswitch.UnusableForSwitchStart(ctx, sw.models.Models(), p.MachineID, p.Launcher, p.Model); bad {
 		return convswitch.Receipt{}, convswitch.UnhealthyTargetRefusal(ctx, sw.models.Models(), p.MachineID, p.Launcher, health)
 	}
 	p.ConfigDir, err = sw.models.Models().SwitchConfigDir(ctx, target.Engine, p.ConfigDir)
@@ -887,7 +887,7 @@ func (sw *Component) AdvanceLogicalSwitch(ctx context.Context, st LogicalSwitchS
 			return sw.rejectLogicalSwitchPreparation(ctx, st, c, op, clear, "target unhealthy", cause, unclaimed)
 		}
 		if clear == nil && !claimed && p.MachineID != "" && p.Launcher != "" {
-			nextHandoff, nowClaimed, done, gateErr := convswitch.PrepareHealthBeforeHandoff(ctx, st, sw.models.Models(), c, op, p.MachineID, p.Launcher, SwitchPrepareLimit, expire, rejectUnhealthy)
+			nextHandoff, nowClaimed, done, gateErr := convswitch.PrepareHealthBeforeHandoff(ctx, st, sw.models.Models(), c, op, p.MachineID, p.Launcher, p.Model, SwitchPrepareLimit, expire, rejectUnhealthy)
 			if done || gateErr != nil {
 				return gateErr
 			}
@@ -1029,7 +1029,7 @@ func (sw *Component) AdvanceLogicalSwitch(ctx context.Context, st LogicalSwitchS
 			if clear == nil && method == "assistant.segment.prepare" {
 				var done bool
 				var gateErr error
-				if callCtx, cancelCall, done, gateErr = convswitch.PrepareHealthBeforeRPC(ctx, sw.models.Models(), op, p.MachineID, p.Launcher, SwitchPrepareLimit, expire, rejectUnhealthy); done || gateErr != nil {
+				if callCtx, cancelCall, done, gateErr = convswitch.PrepareHealthBeforeRPC(ctx, sw.models.Models(), op, p.MachineID, p.Launcher, p.Model, SwitchPrepareLimit, expire, rejectUnhealthy); done || gateErr != nil {
 					return gateErr
 				}
 			}

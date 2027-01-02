@@ -116,6 +116,12 @@ const DefaultHealthInterval = 30 * time.Minute
 // AGY uses independent per-model cooldowns (15 minutes through two hours), not this interval.
 const HealthQuotaRecheck = 5 * time.Minute
 
+// HealthQuotaRecheckMax bounds the exponential backoff of automatic quota recovery probes.
+var HealthQuotaRecheckMax = time.Hour
+
+// HealthRecheckBackoffMax bounds the exponential backoff of repeated deterministic on-demand rechecks.
+var HealthRecheckBackoffMax = time.Hour
+
 // defaultRepairPermission: the repair agent runs ssh and edits CLI settings; under the default mode it would stop on
 // an approval card for each step (2026-11-05 user decision).
 const defaultRepairPermission = "bypassPermissions"
@@ -141,10 +147,10 @@ type LauncherHealth struct {
 	// other outcome resets it. Readiness tells one such miss, which a Claude Code self-update can cause, from a removal.
 	MissingFails int `json:"missing_fails,omitempty"`
 	// RouteModel: Kind is model_route and this one model could not be routed (launcher_model_route.go, #35897): a
-	// start that asks for another model still finds the launcher usable. "": the failure holds against every model.
+	// start that asks for another model still finds the launcher usable. "": an unattributed route failure, which
+	// blocks only the default start and picker row while still sparing explicit sibling models.
 	RouteModel string `json:"route_model,omitempty"`
-	// RouteWide: Kind is model_route and the failures in a row no longer stand against one model (two different ones
-	// failed, or one named none): the whole launcher is blocked, and a later failure naming one model does not narrow it.
+	// RouteWide is kept for wire compatibility; model_route failures never widen to a whole-channel block.
 	RouteWide bool `json:"route_wide,omitempty"`
 	// Repairs are this run of failures' repair rounds; BlockedReason says why it was given up on.
 	Repairs       int            `json:"repairs,omitempty"`
@@ -260,6 +266,9 @@ type healthBook struct {
 	Counted   map[[2]string]time.Time   `json:"-"`
 	Recheck   map[string]*HealthRecheck `json:"-"` // on-demand probes in flight, by healthKey
 	RecheckAt map[string]time.Time      `json:"-"` // last on-demand probe, by healthKey
+	// RecheckFailures counts consecutive deterministic non-quota failures per
+	// healthKey so on-demand rechecks back off monotonically.
+	RecheckFailures map[string]int `json:"-"`
 }
 
 // HealthRecheck is an on-demand launcher probe one start is running and concurrent starts wait for.
@@ -468,6 +477,10 @@ func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLa
 	r.Kind = string(ep.Kind)
 	r.Error = string(ep.Error)
 	r.Model = ep.Model
+	r.RouteModel, r.RouteWide = "", false
+	if ep.Kind == assistantwire.LauncherErrorKind(ErrKindModelRoute) {
+		r.RouteModel = strings.TrimSpace(failedRouteModel(ep.Model, string(ep.Error)))
+	}
 	r.Millis = ep.Millis
 	if !ep.CheckedAt.IsZero() {
 		r.CheckedAt = ep.CheckedAt
@@ -738,6 +751,9 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 	}
 	if b.Recheck == nil {
 		b.Recheck, b.RecheckAt = map[string]*HealthRecheck{}, map[string]time.Time{}
+	}
+	if b.RecheckFailures == nil {
+		b.RecheckFailures = map[string]int{}
 	}
 	var stored HealthStore
 	if st := s.host.Store(); st != nil {
@@ -1337,14 +1353,25 @@ func (r LauncherHealth) Failing() bool {
 // failing, or it is a native channel an explicit sign-in check recently found signed out (SignedOut). A not_logged_in
 // read off an error's words alone, or one whose check has lapsed, does not keep work off it (#24277).
 func (r LauncherHealth) UnusableForDispatch() bool {
+	if r.Kind == ErrKindModelRoute {
+		// A model_route failure belongs to its (machine, channel, model) fault
+		// domain and never makes the whole channel unusable for dispatch.
+		return false
+	}
 	if r.State == HealthNotLoggedIn {
 		return r.SignedOut(time.Now())
 	}
 	return r.Failing()
 }
 
-// Unusable reports whether this launcher/channel cannot be dispatched to right now (alias of unusableForDispatch).
+// Unusable reports whether this launcher/channel cannot be dispatched to right now. A
+// model_route failure that names its failing model spares the channel and its sibling
+// models; only an unattributed model_route failure (no model known at all) blocks the
+// channel's default start and picker row.
 func (r LauncherHealth) Unusable() bool {
+	if r.Kind == ErrKindModelRoute && r.RouteModel == "" && r.Failing() {
+		return true
+	}
 	return r.UnusableForDispatch()
 }
 

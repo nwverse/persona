@@ -479,6 +479,7 @@ func TestMultiProtocolRecordHealthEmptyEndpointsAndUsageLimitIsolation(t *testin
 					Agent:   "claude",
 					Channel: "relay-mp",
 					BaseURL: "https://gw.example",
+					Model:   "claude-sonnet-4-5",
 				},
 				Share: "all",
 			},
@@ -488,6 +489,7 @@ func TestMultiProtocolRecordHealthEmptyEndpointsAndUsageLimitIsolation(t *testin
 					Agent:   "codex",
 					Channel: "relay-mp",
 					BaseURL: "https://gw.example/v1",
+					Model:   "gpt-5",
 				},
 				Share: "all",
 			},
@@ -803,6 +805,7 @@ func TestMultiProtocolHealthStateAndRepairIsolation(t *testing.T) {
 					Agent:   "claude",
 					Channel: "relay-mp",
 					BaseURL: "https://gw.example",
+					Model:   "claude-sonnet-4-5",
 				},
 				Share: "all",
 			},
@@ -812,6 +815,7 @@ func TestMultiProtocolHealthStateAndRepairIsolation(t *testing.T) {
 					Agent:   "codex",
 					Channel: "relay-mp",
 					BaseURL: "https://gw.example/v1",
+					Model:   "gpt-5",
 				},
 				Share: "all",
 			},
@@ -1076,7 +1080,7 @@ func TestMultiProtocolHealthStateAndRepairIsolation(t *testing.T) {
 			return nil, assistantwire.ErrNoDevice
 		})
 
-		c.FollowRepairs(ctx, HealthConfig{})
+		c.FollowRepairs(ctx, HealthConfig{on: true})
 
 		claudeView, ok := c.LauncherHealth(ctx, "box", "relay-claude")
 		if !ok || claudeView.State != HealthOK {
@@ -1122,7 +1126,7 @@ func TestMultiProtocolHealthStateAndRepairIsolation(t *testing.T) {
 		}
 		c.health.Mu.Unlock()
 
-		c.FollowRepairs(ctx, HealthConfig{})
+		c.FollowRepairs(ctx, HealthConfig{on: true})
 		codexView, ok = c.LauncherHealth(ctx, "box", "relay-codex")
 		if !ok || codexView.State != HealthBlocked || codexView.BlockedReason != "still failing after the repair agent: 401 codex still broken" {
 			t.Fatalf("relay-codex blocked alongside failing relay-claude = (%+v, %v), want codex error in BlockedReason", codexView, ok)
@@ -1145,6 +1149,7 @@ func TestCheckMachinePrunesRemovedMultiProtocolEndpoints(t *testing.T) {
 					Agent:   "claude",
 					Channel: "relay-mp",
 					BaseURL: "https://gw.example",
+					Model:   "claude-sonnet-4-5",
 				},
 				Share: "all",
 			},
@@ -1154,6 +1159,7 @@ func TestCheckMachinePrunesRemovedMultiProtocolEndpoints(t *testing.T) {
 					Agent:   "codex",
 					Channel: "relay-mp",
 					BaseURL: "https://gw.example/v1",
+					Model:   "gpt-5",
 				},
 				Share: "all",
 			},

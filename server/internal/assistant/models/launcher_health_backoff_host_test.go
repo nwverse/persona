@@ -27,8 +27,15 @@ func TestLauncherHealthTransientRecoveryWithGeneralScansOff(t *testing.T) {
 	editHealth(s, "l4", "dsh", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-5 * time.Minute) })
 	s.HealthRound(ctx, true)
 	s.HealthRound(ctx, true)
+	if got := checkedNow(f); len(got) != 0 {
+		t.Fatalf("general scans off ran active recovery probes: %v", got)
+	}
+	s.RecordHealth(ctx, "server", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
+	s.RecordHealth(ctx, "box", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
+	f.hello.Agents.LauncherHealth.Enabled = new(true)
+	s.HealthRound(ctx, true)
 	if got := checkedNow(f); !slices.Equal(got, []string{"l4/dsh"}) {
-		t.Fatalf("expected only one recovery probe of the non-default runtime, got %v", got)
+		t.Fatalf("expected one recovery probe of the non-default runtime once scans are on, got %v", got)
 	}
 	if r := healthState(s, "l4", "dsh"); r.State != HealthOK || r.Fails != 0 || r.Kind != "" {
 		t.Fatalf("passing probe did not clear the transient failure: %+v", r)
@@ -65,9 +72,11 @@ func TestLauncherHealthTransientBackoffOnReconnect(t *testing.T) {
 
 func TestLauncherHealthTransientRetryStopsAfterThreeFailures(t *testing.T) {
 	s, f := launcherHealthHub(t)
-	f.hello.Agents.LauncherHealth.Enabled = nil
+	f.hello.Agents.LauncherHealth.Enabled = new(true)
 	f.checks["l4/work"] = proto.LauncherCheck{Agent: "claude", Error: "TLS EOF"}
 	ctx := t.Context()
+	s.RecordHealth(ctx, "server", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
+	s.RecordHealth(ctx, "box", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
 	s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "TLS EOF", Source: HealthSourceCheck})
 	for i, delay := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute} {
 		editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-delay) })
@@ -76,13 +85,13 @@ func TestLauncherHealthTransientRetryStopsAfterThreeFailures(t *testing.T) {
 			t.Fatalf("after retry %d: %d checks", i+1, n)
 		}
 	}
-	if r := healthState(s, "l4", "work"); r.State != HealthFailing || r.Kind != ErrKindOther || r.Fails != 4 {
+	if r := healthState(s, "l4", "work"); (r.State != HealthFailing && r.State != HealthBlocked) || r.Kind != ErrKindOther || r.Fails != 4 {
 		t.Fatalf("expected four consecutive recorded failures, got %+v", r)
 	}
 	editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now().Add(-time.Hour) })
 	s.HealthRound(ctx, true)
-	if n := checkedCount(f, "l4/work"); n != 3 {
-		t.Fatalf("exhausted retry ran with general scans off: %d checks", n)
+	if n := checkedCount(f, "l4/work"); n != 4 {
+		t.Fatalf("expected one regular-interval check after the retry budget, got %d checks", n)
 	}
 }
 
@@ -116,13 +125,15 @@ func TestLauncherHealthNormalIntervalAfterTransientBudgetAndForAuth(t *testing.T
 
 func TestLauncherHealthUnansweredTransientRetriesSpendPersistedBudget(t *testing.T) {
 	s, f := launcherHealthHub(t)
-	f.hello.Agents.LauncherHealth.Enabled = nil
+	f.hello.Agents.LauncherHealth.Enabled = new(true)
 	ctx := t.Context()
 	var attempts int
 	f.checkWait = func(context.Context) error {
 		attempts++
 		return errors.New("node disconnected")
 	}
+	s.RecordHealth(ctx, "server", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
+	s.RecordHealth(ctx, "box", "work", HealthResult{Ok: true, Source: HealthSourceCheck})
 	before := s.RecordHealth(ctx, "l4", "work", HealthResult{Err: "TLS EOF", At: time.Now().Add(-time.Hour)})
 	for i, delay := range []time.Duration{10 * time.Minute, 20 * time.Minute, 0} {
 		s.HealthRound(ctx, true)
@@ -146,9 +157,10 @@ func TestLauncherHealthUnansweredTransientRetriesSpendPersistedBudget(t *testing
 			r.TransientMisses["work"] = miss
 		})
 	}
+	editHealth(s, "l4", "work", func(r *LauncherHealth) { r.CheckedAt = time.Now() })
 	s.HealthRound(ctx, true)
 	if attempts != 3 {
-		t.Fatalf("exhausted retry ran after restart: %d attempts", attempts)
+		t.Fatalf("exhausted retry ran within the interval after restart: %d attempts", attempts)
 	}
 }
 
@@ -188,7 +200,10 @@ func TestLauncherHealthLoopWakesForNewRecoveryDeadline(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			s, f := launcherHealthHub(t)
-			f.hello.Agents.LauncherHealth.Enabled = nil
+			wasStagger := HealthStagger
+			HealthStagger = 0
+			t.Cleanup(func() { HealthStagger = wasStagger })
+			f.hello.Agents.LauncherHealth.Enabled = new(true)
 			f.hello.Agents.LauncherHealth.IntervalMinutes = 2
 			delete(f.checks, "l4/work")
 			synctest.Test(t, func(t *testing.T) {
@@ -196,6 +211,7 @@ func TestLauncherHealthLoopWakesForNewRecoveryDeadline(t *testing.T) {
 				defer cancel()
 				go s.HealthLoop(ctx)
 				synctest.Wait()
+				base := checkedCount(f, "l4/work")
 
 				failure := HealthResult{Err: "TLS EOF", Source: HealthSourceCheck}
 				wait := 2 * time.Minute
@@ -207,12 +223,12 @@ func TestLauncherHealthLoopWakesForNewRecoveryDeadline(t *testing.T) {
 				s.RecordHealth(ctx, "l4", "work", failure)
 				<-time.After(wait - time.Nanosecond)
 				synctest.Wait()
-				if n := checkedCount(f, "l4/work"); n != 0 {
+				if n := checkedCount(f, "l4/work") - base; n != 0 {
 					t.Fatalf("checked %d times before the recovery deadline", n)
 				}
 				<-time.After(time.Nanosecond)
 				synctest.Wait()
-				if n := checkedCount(f, "l4/work"); n != 1 {
+				if n := checkedCount(f, "l4/work") - base; n != 1 {
 					t.Fatalf("checked %d times at the recovery deadline, want 1", n)
 				}
 				if r := healthState(s, "l4", "work"); r.State != HealthOK || r.ResetsAt != nil {

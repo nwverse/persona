@@ -2,11 +2,15 @@ package convswitch
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,5 +76,66 @@ func TestLimitFallbackDueAndPending(t *testing.T) {
 	}
 	if got := limitFallbackDue(ConversationSwitchState{}); !got.IsZero() {
 		t.Fatalf("due with no fallback: %v", got)
+	}
+}
+
+type switchHealthModelsHost struct {
+	models.Host
+	store    platform.Store
+	settings models.SettingsView
+}
+
+func (host *switchHealthModelsHost) Store() platform.Store { return host.store }
+func (host *switchHealthModelsHost) Settings(context.Context) models.SettingsView {
+	return host.settings
+}
+func (host *switchHealthModelsHost) Lang(context.Context) i18n.Lang        { return i18n.Lang("en") }
+func (host *switchHealthModelsHost) Logf(string, ...any)                   {}
+func (host *switchHealthModelsHost) Event(context.Context, map[string]any) {}
+func (host *switchHealthModelsHost) NodeSessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, int) {
+	return nil, 0
+}
+func (host *switchHealthModelsHost) DeviceLayer() models.DeviceLayer         { return nil }
+func (host *switchHealthModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
+func (host *switchHealthModelsHost) Hello(context.Context) assistantwire.Hello {
+	return assistantwire.Hello{}
+}
+
+func TestSwitchHealthGatesBlockMatchingRouteModel(t *testing.T) {
+	host := &switchHealthModelsHost{
+		store:    &platformtest.MemStore{},
+		settings: models.NewSettingsView("server", "", "", "claude", "", nil, false),
+	}
+	m := models.New(host)
+	ctx := t.Context()
+	m.RecordHealth(ctx, "box", "work", models.HealthResult{
+		Agent: "claude", Model: "model-m", Kind: models.ErrKindModelRoute,
+		Err: "API Error: 400 Model route not found for caller", Source: models.HealthSourceCheck,
+	})
+
+	if _, bad := UnusableForSwitchStart(ctx, m, "box", "work", "model-m"); !bad {
+		t.Fatal("UnusableForSwitchStart admitted failed model M")
+	}
+	if _, bad := UnusableForSwitchStart(ctx, m, "box", "work", "model-s"); bad {
+		t.Fatal("UnusableForSwitchStart blocked healthy sibling S")
+	}
+
+	op := &db.ConversationSwitch{OperationID: "op-1", CreatedAt: time.Now()}
+	conv := &db.LogicalConversation{MachineID: "box", SessionID: "chat"}
+	reject := func(error, bool) error { return errors.New("rejected") }
+	if _, _, done, err := PrepareHealthBeforeHandoff(ctx, nil, m, conv, op, "box", "work", "model-m", time.Minute, nil, reject); !done || err == nil {
+		t.Fatalf("PrepareHealthBeforeHandoff for failed model M = done %v err %v, want rejection", done, err)
+	}
+	if _, _, done, err := PrepareHealthBeforeHandoff(ctx, nil, m, conv, op, "box", "work", "model-s", time.Minute, nil, reject); done || err != nil {
+		t.Fatalf("PrepareHealthBeforeHandoff for sibling S = done %v err %v, want pass", done, err)
+	}
+
+	if _, cancel, done, err := PrepareHealthBeforeRPC(ctx, m, op, "box", "work", "model-m", time.Minute, nil, reject); !done || err == nil {
+		cancel()
+		t.Fatalf("PrepareHealthBeforeRPC for failed model M = done %v err %v, want rejection", done, err)
+	}
+	if _, cancel, done, err := PrepareHealthBeforeRPC(ctx, m, op, "box", "work", "model-s", time.Minute, nil, reject); done || err != nil {
+		cancel()
+		t.Fatalf("PrepareHealthBeforeRPC for sibling S = done %v err %v, want pass", done, err)
 	}
 }

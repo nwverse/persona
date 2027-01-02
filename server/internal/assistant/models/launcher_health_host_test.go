@@ -186,7 +186,7 @@ func TestLauncherPickerHidesNothingWhenTheRecordsCannotBeRead(t *testing.T) {
 	st := &platformtest.MemStore{}
 	s, f := launcherHealthHubOnL2(t, func(t *testing.T, f *serviceHost) *Component { return newServiceOn(t, f, st) })
 	pointDefaultAt(t, s, f, "other")
-	f.checks["l4/work"] = proto.LauncherCheck{Error: `API Error: 400 Bare Claude model name cannot be routed`}
+	f.checks["l4/work"] = proto.LauncherCheck{Agent: "claude", Error: `API Error: 401 invalid api key`}
 	s.HealthRound(context.Background(), true)
 	if names := launcherNamesAt(t, s, "/api/v1/machines/l4/launchers"); slices.Contains(names, "work") {
 		t.Fatalf("picker offers a launcher recorded as blocked: %v", names)
@@ -203,7 +203,8 @@ func TestLauncherPickerHidesNothingWhenTheRecordsCannotBeRead(t *testing.T) {
 // The launcher the configuration runs with no pick stays listed even when its latest check failed, with its record:
 // the next start will use it, and the form must be able to say why it may fail instead of going silent (#4437).
 func TestPickerKeepsTheConfiguredDefaultWithItsReason(t *testing.T) {
-	s, _ := launcherHealthHubL2(t)
+	s, f := launcherHealthHubL2(t)
+	f.checks["l4/work"] = proto.LauncherCheck{Agent: "claude", Error: `API Error: 401 invalid api key`}
 	s.HealthRound(context.Background(), true)
 	var body struct {
 		Launchers []LauncherWithHealth `json:"launchers"`
@@ -222,7 +223,7 @@ func TestPickerKeepsTheConfiguredDefaultWithItsReason(t *testing.T) {
 			kept = &body.Launchers[i]
 		}
 	}
-	if kept == nil || kept.Health == nil || kept.Health.State != HealthBlocked || kept.Health.Kind != ErrKindModelRoute {
+	if kept == nil || kept.Health == nil || kept.Health.State != HealthBlocked || kept.Health.Kind != ErrKindAuth {
 		t.Fatalf("the configured default lost its reason: %s", raw)
 	}
 	// The same machine's main-chat list has no such default, so the failed launcher is hidden there.
@@ -439,6 +440,7 @@ func TestMainChatPickerHidesWhatFailed(t *testing.T) {
 	s, f := launcherHealthHubL2(t)
 	pointDefaultAt(t, s, f, "other")
 	setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.other"})
+	f.checks["l4/work"] = proto.LauncherCheck{Agent: "claude", Error: `API Error: 401 invalid api key`}
 	s.HealthRound(context.Background(), true)
 	const main = "/api/v1/machines/l4/launchers?purpose=assistant"
 	if names := launcherNamesAt(t, s, main); slices.Contains(names, "work") {
@@ -499,6 +501,12 @@ func TestNativeNotLoggedInVsManagedAuthFailure(t *testing.T) {
 		ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "claude-opus-5-5"},
 		Share:           "all",
 	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSetting(ctx, ModelProfilesKey, ModelProfiles{Profiles: []ModelProfile{{
+		ID: "refs", Name: "Refs",
+		Tiers: map[string]ModelTier{"dev": {Candidates: []TierCandidate{{Launcher: "claude"}, {Launcher: "codex"}, {Launcher: "agy"}}}},
+	}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -676,8 +684,8 @@ func TestMultiProtocolChannelEndpointsAndInstalledRuntimeFiltering(t *testing.T)
 	// Configure explicit alias names for the three runtimes.
 	catalog, _ := s.ReadChannelCatalog(ctx)
 	catalog[0].AliasNames = []ChannelAliasName{
-		{Runtime: "claude", Name: "relay"},
-		{Runtime: "codex", Name: "relay-codex"},
+		{Runtime: "claude", Name: "relay", Model: "claude-opus-5-5"},
+		{Runtime: "codex", Name: "relay-codex", Model: "gpt-5"},
 		{Runtime: "agy", Name: "agy-relay"},
 	}
 	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
@@ -843,7 +851,7 @@ func TestRecordHealthPreservesAGYPerModelQuotaForChannelAndManagedLaunchers(t *t
 	}
 	catalog, _ := s.ReadChannelCatalog(ctx)
 	catalog[0].AliasNames = []ChannelAliasName{
-		{Runtime: "claude", Name: "relay"},
+		{Runtime: "claude", Name: "relay", Model: "claude-opus-5-5"},
 		{Runtime: "agy", Name: "agy-relay"},
 	}
 	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
@@ -964,7 +972,7 @@ func TestMultiProtocolAGYEndpointQuotaEvidenceStaysEndpointScoped(t *testing.T) 
 		t.Fatal(err)
 	}
 	catalog, _ := s.ReadChannelCatalog(ctx)
-	catalog[0].AliasNames = []ChannelAliasName{{Runtime: "claude", Name: "relay"}, {Runtime: "codex", Name: "relay-codex"}}
+	catalog[0].AliasNames = []ChannelAliasName{{Runtime: "claude", Name: "relay", Model: "claude-opus-5-5"}, {Runtime: "codex", Name: "relay-codex", Model: "gpt-5"}}
 	if err := s.PutSetting(ctx, ExecChannelsKey, catalog); err != nil {
 		t.Fatal(err)
 	}

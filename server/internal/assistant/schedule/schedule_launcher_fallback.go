@@ -295,15 +295,18 @@ func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string)
 		if tier == "" && seen[cand.Launcher] {
 			continue
 		}
-		if health, known := m.LauncherHealth(ctx, machine, cand.Launcher); known && health.Unusable() {
-			if !health.AgyQuota() {
-				continue
-			}
-			if cand.Model != "" {
-				if _, blocked := m.ModelQuotaUnavailable(ctx, machine, cand.Launcher, cand.Model); blocked {
-					continue
+		if health, known := m.LauncherHealth(ctx, machine, cand.Launcher); known {
+			if health.AgyQuota() {
+				if health.Unusable() {
+					if cand.Model != "" {
+						if _, blocked := m.ModelQuotaUnavailable(ctx, machine, cand.Launcher, cand.Model); blocked {
+							continue
+						}
+					} else if m.AgyDefaultModelExhausted(ctx, machine, cand.Launcher, health.Agent) {
+						continue
+					}
 				}
-			} else if m.AgyDefaultModelExhausted(ctx, machine, cand.Launcher, health.Agent) {
+			} else if _, bad := m.LauncherUnusableFor(ctx, machine, cand.Launcher, cand.Model); bad {
 				continue
 			}
 		}

@@ -74,8 +74,8 @@ func canRecheckUnusableForSwitch(ctx context.Context, m *models.Component, machi
 // Aged timeouts and explicitly-transient failures outside cooldown are deferred to asynchronous switch preparation so
 // HTTP feedback stays immediate; unknown/other failures without transient evidence, usage limits, auth, sign-out,
 // terminal-missing, active repairs, and fresh/recently-rechecked failures are refused immediately with zero probes.
-func UnusableForSwitchStart(ctx context.Context, m *models.Component, machine, launcher string) (models.LauncherHealth, bool) {
-	r, bad := m.LauncherUnusable(ctx, machine, launcher)
+func UnusableForSwitchStart(ctx context.Context, m *models.Component, machine, launcher, model string) (models.LauncherHealth, bool) {
+	r, bad := m.LauncherUnusableFor(ctx, machine, launcher, model)
 	if !bad || canRecheckUnusableForSwitch(ctx, m, machine, launcher, r) {
 		return models.LauncherHealth{}, false
 	}
@@ -101,15 +101,15 @@ func failedSwitchProbeHealth(prior models.LauncherHealth, res models.HealthResul
 // checks the current record under lock and claims or joins one deduplicated on-demand probe pinned to that snapshot.
 // If the probe fails or receives no reply, this preparation stays refused even if the prior cached record expired
 // past HealthStale while the probe was in flight, unless a concurrent passing check updated the record to HealthOK.
-func UnusableForSwitchPrepare(ctx context.Context, m *models.Component, machine, launcher string) (models.LauncherHealth, bool) {
-	r, bad := m.LauncherUnusable(ctx, machine, launcher)
+func UnusableForSwitchPrepare(ctx context.Context, m *models.Component, machine, launcher, model string) (models.LauncherHealth, bool) {
+	r, bad := m.LauncherUnusableFor(ctx, machine, launcher, model)
 	if !bad || !isRecheckableSwitchFailure(r, time.Now()) {
 		return r, bad
 	}
 	res, got, checked := m.RecheckLauncherIf(ctx, machine, launcher, SwitchTransientRecheckAfter, func(cur models.LauncherHealth) bool {
 		return cur.Unusable() && isRecheckableSwitchFailure(cur, time.Now())
 	})
-	if cur, bad := m.LauncherUnusable(ctx, machine, launcher); bad {
+	if cur, bad := m.LauncherUnusableFor(ctx, machine, launcher, model); bad {
 		return cur, true
 	}
 	if checked && (!got || !res.Ok) {
@@ -159,7 +159,7 @@ func PrepareHealthBeforeHandoff(
 	m *models.Component,
 	c *db.LogicalConversation,
 	op *db.ConversationSwitch,
-	machine, launcher string,
+	machine, launcher, model string,
 	limit time.Duration,
 	expire func() bool,
 	reject func(cause error, unclaimedOnly bool) error,
@@ -168,7 +168,7 @@ func PrepareHealthBeforeHandoff(
 		return nil, false, true, nil
 	}
 	probeCtx, cancel := PrepareDeadlineContext(ctx, op, limit)
-	health, bad := UnusableForSwitchPrepare(probeCtx, m, machine, launcher)
+	health, bad := UnusableForSwitchPrepare(probeCtx, m, machine, launcher, model)
 	cancel()
 	if ctx.Err() != nil {
 		return nil, false, true, ctx.Err()
@@ -202,7 +202,7 @@ func PrepareHealthBeforeRPC(
 	ctx context.Context,
 	m *models.Component,
 	op *db.ConversationSwitch,
-	machine, launcher string,
+	machine, launcher, model string,
 	limit time.Duration,
 	expire func() bool,
 	reject func(cause error, unclaimedOnly bool) error,
@@ -211,7 +211,7 @@ func PrepareHealthBeforeRPC(
 		return ctx, func() {}, true, nil
 	}
 	if machine != "" && launcher != "" {
-		if health, bad := m.LauncherUnusable(ctx, machine, launcher); bad {
+		if health, bad := m.LauncherUnusableFor(ctx, machine, launcher, model); bad {
 			return ctx, func() {}, true, reject(UnhealthyTargetRefusal(ctx, m, machine, launcher, health), false)
 		}
 	}

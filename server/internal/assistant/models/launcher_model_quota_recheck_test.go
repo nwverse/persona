@@ -41,6 +41,7 @@ func TestModelQuotaUnavailableNowIsolationAndRecoveryRapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		ctx := t.Context()
 		s, f := launcherHealthHub(t)
+		referenceLaunchers(t, s, "agy", "agy@work")
 		machines := rapid.Permutation([]string{"l4", "box"}).Draw(rt, "machines")
 		launchers := rapid.Permutation([]string{"agy", "agy@work"}).Draw(rt, "launchers")
 		machine, launcher := machines[0], launchers[0]
@@ -95,6 +96,7 @@ func TestModelQuotaUnavailableNowIsolationAndRecoveryRapid(t *testing.T) {
 
 func TestModelQuotaUnavailableNowRechecksStaleAgyLimitAndClearsOnPass(t *testing.T) {
 	s, f := launcherHealthHub(t)
+	referenceLaunchers(t, s, "agy")
 	ctx := t.Context()
 	t0 := time.Now().UTC().Add(-72 * time.Hour)
 	reset := t0.Add(40 * time.Hour)
@@ -146,6 +148,7 @@ func TestModelQuotaUnavailableNowRechecksStaleAgyLimitAndClearsOnPass(t *testing
 
 func TestModelQuotaUnavailableNowSkipsFreshLimitAndThrottlesTransientRepeats(t *testing.T) {
 	s, f := launcherHealthHub(t)
+	referenceLaunchers(t, s, "agy")
 	ctx := t.Context()
 	now := time.Now().UTC()
 	reset := now.Add(2 * time.Hour)
@@ -202,6 +205,7 @@ func TestModelQuotaUnavailableNowSkipsFreshLimitAndThrottlesTransientRepeats(t *
 func TestModelQuotaUnavailableNowRenewedQuotaAdvancesCooldownAndUnidentifiedKeepsBlock(t *testing.T) {
 	t.Run("renewed usage_limit advances cooldown", func(t *testing.T) {
 		s, f := launcherHealthHub(t)
+		referenceLaunchers(t, s, "agy")
 		ctx := t.Context()
 		oldAt := time.Now().UTC().Add(-2 * time.Hour)
 		seedStaleAgyModelQuota(t, s, "l4", "agy", "gemini-4-carbon", 1, oldAt, oldAt.Add(time.Hour))
@@ -244,6 +248,7 @@ func TestModelQuotaUnavailableNowRenewedQuotaAdvancesCooldownAndUnidentifiedKeep
 	t.Run("passing probe without matching model keeps block", func(t *testing.T) {
 		for _, answerModel := range []string{"", "gemini-4-neon-high"} {
 			s, f := launcherHealthHub(t)
+			referenceLaunchers(t, s, "agy")
 			ctx := t.Context()
 			oldAt := time.Now().UTC().Add(-2 * time.Hour)
 			seedStaleAgyModelQuota(t, s, "l4", "agy", "gemini-4-carbon", 1, oldAt, oldAt.Add(time.Hour))
@@ -259,6 +264,7 @@ func TestModelQuotaUnavailableNowRenewedQuotaAdvancesCooldownAndUnidentifiedKeep
 
 func TestModelQuotaUnavailableNowConcurrentSingleFlightAndPerModelIsolation(t *testing.T) {
 	s, f := launcherHealthHub(t)
+	referenceLaunchers(t, s, "agy")
 	ctx := t.Context()
 	now := time.Now().UTC()
 	oldAt := now.Add(-2 * time.Hour)
@@ -335,6 +341,7 @@ func TestModelQuotaUnavailableNowConcurrentSingleFlightAndPerModelIsolation(t *t
 
 func TestModelQuotaUnavailableNowMainChatAndCatalogAliasClearing(t *testing.T) {
 	s, f := launcherHealthHub(t)
+	referenceLaunchers(t, s, "agy")
 	ctx := t.Context()
 	f.launcherList = append(f.launcherList, agyRuntimeLauncher)
 	s.CacheLauncherModelRows(ctx, "l4", "agy", []proto.AgentModel{

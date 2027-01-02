@@ -99,6 +99,9 @@ func (c *Component) RepairMachine(ctx context.Context, d assistantwire.Device, c
 		}
 		if fixed.OK {
 			for _, name := range outdated {
+				if !c.repairFollowUpProbeAllowed(ctx, d.ID, name, cfg) {
+					continue
+				}
 				if res, ok := c.ProbeLauncherHealth(ctx, d.ID, name); ok {
 					rec := c.RecordHealth(ctx, d.ID, name, res)
 					if cur, ok := c.LauncherHealth(ctx, d.ID, name); ok {
@@ -232,6 +235,16 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	return nil
 }
 
+// repairFollowUpProbeAllowed applies the same disabled-health and native
+// admission boundary to repair follow-up probes as to every other active probe.
+func (c *Component) repairFollowUpProbeAllowed(ctx context.Context, machine, launcher string, cfg HealthConfig) bool {
+	if !cfg.on {
+		return false
+	}
+	target := c.ResolveHealthTarget(ctx, machine, launcher)
+	return c.nativeAccountProbeAdmitted(ctx, machine, launcher, target, proto.Launcher{Name: launcher})
+}
+
 // FollowRepairs checks again the launchers of each repair agent that stopped (or ran out of time): those that work
 // now are fixed, the rest blocked.
 func (s *Component) FollowRepairs(ctx context.Context, cfg HealthConfig) {
@@ -267,6 +280,10 @@ func (s *Component) FollowRepairs(ctx context.Context, cfg HealthConfig) {
 			}
 		} else {
 			for _, name := range rep.Launchers {
+				if !s.repairFollowUpProbeAllowed(ctx, rep.Machine, name, cfg) {
+					s.SetHealthState(ctx, rep.Machine, name, HealthBlocked, "could not check it after the repair: active health checks are disabled or the launcher is not admitted"+said, nil)
+					continue
+				}
 				res, ok := s.ProbeLauncherHealth(ctx, rep.Machine, name)
 				if !ok {
 					s.SetHealthState(ctx, rep.Machine, name, HealthBlocked, "could not check it after the repair"+said, nil)

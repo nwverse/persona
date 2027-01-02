@@ -388,6 +388,29 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 			addRef(name, ref)
 		}
 	}
+	addFallbackRefs := func(raw json.RawMessage, ref string) {
+		var rec struct {
+			Fallbacks *[]assistantwire.PurposeFallbackBinding `json:"fallbacks"`
+			Role      *struct {
+				Fallbacks []TierCandidate `json:"fallbacks"`
+			} `json:"role"`
+		}
+		if json.Unmarshal(raw, &rec) != nil {
+			return
+		}
+		if rec.Fallbacks != nil {
+			for _, fb := range *rec.Fallbacks {
+				if name, ok := strings.CutPrefix(strings.TrimSpace(fb.Provider), "launcher."); ok && name != "" {
+					addRef(name, ref)
+				}
+			}
+		}
+		if rec.Role != nil {
+			for _, cand := range rec.Role.Fallbacks {
+				addTierCandidateRefs(cand, ref, addRef)
+			}
+		}
+	}
 
 	st := s.host.Store()
 	if pstore, ok := st.(SettingsPrefixStore); ok && st != nil {
@@ -400,7 +423,9 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 					continue // skip retired dormant keys such as model_config.task.<id>
 				}
 				binding, recOK := decodeModelRecordBinding(raw[key])
-				addBinding(binding, modelRecordRefLabel(id))
+				label := modelRecordRefLabel(id)
+				addBinding(binding, label)
+				addFallbackRefs(raw[key], label)
 				known = known && recOK
 			}
 		}
@@ -417,6 +442,7 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 			}
 			binding, recOK := decodeModelRecordBinding(raw)
 			addBinding(binding, label)
+			addFallbackRefs(raw, label)
 			known = known && recOK
 		}
 		for _, id := range ModelConfigIDs {
@@ -439,6 +465,33 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 	} else {
 		for _, p := range ps.Profiles {
 			addModelProfileRefs(p, addRef, addBinding)
+		}
+	}
+
+	if st != nil {
+		var roles modelRoleSettings
+		if found, err := MemoSetting(ctx, st, modelRolesKey, &roles); err != nil {
+			known = false
+		} else if found {
+			for _, id := range slices.Sorted(maps.Keys(roles.Tiers)) {
+				for _, cand := range roles.Tiers[id].List() {
+					addTierCandidateRefs(cand, "model_tiers:"+id, addRef)
+				}
+			}
+		}
+		var raw json.RawMessage
+		if found, err := MemoSetting(ctx, st, settings.ProfileKey, &raw); err != nil {
+			known = false
+		} else if found {
+			addRef(decodeRawStringField(raw, "launcher"), "assistant.settings")
+			var profile struct {
+				LimitFallbacks []string `json:"limit_fallbacks"`
+			}
+			if json.Unmarshal(raw, &profile) == nil {
+				for _, name := range CleanLimitFallbacks(profile.LimitFallbacks) {
+					addRef(name, "assistant.limit_fallbacks")
+				}
+			}
 		}
 	}
 
@@ -509,9 +562,6 @@ func addTierCandidateRefs(c assistantwire.TierCandidate, ref string, addRef func
 		} else if rt, ok := proto.NativeChannelRuntime(ch); ok && rt != "" {
 			addRef(rt, ref)
 		}
-	}
-	if rt := strings.TrimSpace(c.Runtime); rt != "" {
-		addRef(rt, ref)
 	}
 }
 
@@ -654,6 +704,10 @@ func decodeRawStringField(raw json.RawMessage, name string) string {
 }
 
 func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg discoveredOptInStore) (discoveredOptInEntry, bool) {
+	return matchDiscoveredEntryWith(machine, l, cfg, c.samePhysicalMachine)
+}
+
+func matchDiscoveredEntryWith(machine string, l proto.Launcher, cfg discoveredOptInStore, samePhysical func(a, b string) bool) (discoveredOptInEntry, bool) {
 	src, _ := discoveredSourceAndKind(l)
 	machine = strings.TrimSpace(machine)
 	var best discoveredOptInEntry
@@ -668,7 +722,7 @@ func (c *Component) matchDiscoveredEntry(machine string, l proto.Launcher, cfg d
 		}
 		machineRank := 0
 		switch {
-		case machine != "" && (em == machine || c.samePhysicalMachine(em, machine)):
+		case machine != "" && (em == machine || samePhysical != nil && samePhysical(em, machine)):
 			machineRank = 2
 		case em == "*":
 			machineRank = 1

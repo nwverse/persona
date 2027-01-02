@@ -17,8 +17,9 @@ import (
 func TestAGYQuotaCooldownAndManualResetRecovery(t *testing.T) {
 	t.Run("past-estimate", func(t *testing.T) {
 		s, f := launcherHealthHub(t)
-		f.hello.Agents.LauncherHealth.Enabled = nil
+		f.hello.Agents.LauncherHealth.Enabled = new(true)
 		f.launcherList = append(f.launcherList, agyRuntimeLauncher)
+		referenceLaunchers(t, s, "agy")
 		reset := time.Now().Add(-time.Hour)
 		s.RecordHealth(t.Context(), "l4", "agy", HealthResult{Agent: "agy", Model: "gemini-4-carbon", Kind: ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset, Source: HealthSourceSession})
 		f.checks["l4/agy"] = proto.LauncherCheck{OK: true, Agent: "agy", Model: "gemini-4-carbon"}
@@ -46,8 +47,9 @@ func TestAGYQuotaCooldownAndManualResetRecovery(t *testing.T) {
 
 	t.Run("future-estimate-defers-periodic-probe-until-reset", func(t *testing.T) {
 		s, f := launcherHealthHub(t)
-		f.hello.Agents.LauncherHealth.Enabled = nil
+		f.hello.Agents.LauncherHealth.Enabled = new(true)
 		f.launcherList = append(f.launcherList, agyRuntimeLauncher)
+		referenceLaunchers(t, s, "agy")
 		reset := time.Now().Add(48 * time.Hour)
 		s.RecordHealth(t.Context(), "l4", "agy", HealthResult{Agent: "agy", Model: "gemini-4-carbon", Kind: ErrKindUsageLimit, Err: "usage limit reached", ResetsAt: &reset, Source: HealthSourceSession})
 		s.CacheLauncherModelRows(t.Context(), "l4", "agy", []proto.AgentModel{{ID: "gemini-4-carbon"}, {ID: "gemini-4-neon-high", Default: true}})
@@ -143,7 +145,7 @@ func TestAGYQuotaRecoveryForExplicitLauncher(t *testing.T) {
 			s, f := launcherHealthHub(t)
 			ctx := t.Context()
 			const high = "gemini-4-neon-high"
-			f.hello.Agents.LauncherHealth.Enabled = nil
+			f.hello.Agents.LauncherHealth.Enabled = new(true)
 			f.launcherList = []proto.Launcher{agyRuntimeLauncher, {Name: "agy-work", Agent: "agy", Source: source, BuiltinCompanion: source == "builtin"}}
 			reset := time.Now().Add(-4 * time.Hour)
 			s.RecordHealth(ctx, "l4", "agy-work", HealthResult{Agent: "agy", Model: high, Kind: ErrKindUsageLimit, Err: "usage limit reached", At: reset.Add(-time.Hour), ResetsAt: &reset})
@@ -188,8 +190,9 @@ func TestAGYQuotaRecoveryForExplicitLauncher(t *testing.T) {
 func TestAGYPeriodicCheckSkipsDistantResetAndWholeChannelRetestDoesNotBypassIt(t *testing.T) {
 	s, f := launcherHealthHub(t)
 	ctx := t.Context()
-	f.hello.Agents.LauncherHealth.Enabled = nil
+	f.hello.Agents.LauncherHealth.Enabled = new(true)
 	f.launcherList = append(f.launcherList, agyRuntimeLauncher)
+	referenceLaunchers(t, s, "agy")
 	distantReset := time.Now().UTC().Add(72 * time.Hour)
 	s.RecordHealth(ctx, "l4", "agy", HealthResult{
 		Agent:    "agy",
@@ -278,8 +281,9 @@ func TestAGYWholeChannelRetestDoesNotSpendUnexpiredModelQuota(t *testing.T) {
 	newFixture := func(t *testing.T, catalog []proto.AgentModel) (*Component, *serviceHost) {
 		t.Helper()
 		s, f := launcherHealthHub(t)
-		f.hello.Agents.LauncherHealth.Enabled = nil
+		f.hello.Agents.LauncherHealth.Enabled = new(true)
 		f.launcherList = append(f.launcherList, agyRuntimeLauncher)
+		referenceLaunchers(t, s, "agy")
 		s.CacheLauncherModelRows(ctx, "l4", "agy", catalog)
 		s.RecordHealth(ctx, "l4", "agy", HealthResult{
 			Agent: "agy", Model: limited, Kind: ErrKindUsageLimit,

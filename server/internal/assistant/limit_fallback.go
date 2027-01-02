@@ -170,21 +170,21 @@ func (s *Service) limitFallbackStartLauncher(ctx context.Context, machine, purpo
 		return
 	}
 	h, found := s.models().LauncherHealth(ctx, machine, name)
-	if !found || !h.Unusable() || h.AgyQuota() {
+	model, _ := params["model"].(string)
+	if _, bad := s.models().LauncherUnusableFor(ctx, machine, name, model); !found || h.AgyQuota() || !bad {
 		return
 	}
 	v := s.settings(ctx)
 	if len(v.Fallbacks.Launchers()) == 0 {
 		return
 	}
-	model, _ := params["model"].(string)
 	current := models.ConversationExecution{Machine: machine, Launcher: name, Model: model}
 	var skipped []string
 	for _, to := range s.models().LimitFallbackOrder(ctx, current, v.Fallbacks.Launchers(), h.Kind == models.ErrKindUsageLimit) {
 		if to == name || proto.IsExternalLauncher(to) {
 			continue
 		}
-		if why := s.models().LimitFallbackLauncherHealth(ctx, machine, to); why != "" {
+		if why := s.models().LimitFallbackLauncherHealth(ctx, machine, to, ""); why != "" {
 			skipped = append(skipped, to+": "+why)
 			continue
 		}
