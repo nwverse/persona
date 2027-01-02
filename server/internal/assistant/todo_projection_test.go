@@ -160,23 +160,23 @@ func fillForTest(v reflect.Value, depth int, n *int) {
 func TestProjectionReadsTheManagersWords(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	ago := func(h int) *time.Time { at := now.Add(-time.Duration(h) * time.Hour); return &at }
-	base := func(id string) Todo {
-		return Todo{ID: id, Title: id, CreatedAt: *ago(30), UpdatedAt: *ago(30), Origin: "conv_main", Agents: []TodoAgent{}}
+	base := func(id string) todobook.Todo {
+		return todobook.Todo{ID: id, Title: id, CreatedAt: *ago(30), UpdatedAt: *ago(30), Origin: "conv_main", Agents: []todobook.TodoAgent{}}
 	}
-	ledger := func(state string, r ...TaskReview) *Supervision {
-		return &Supervision{State: state, Reviews: r, UpdatedAt: *ago(2)}
+	ledger := func(state string, r ...todobook.TaskReview) *todobook.Supervision {
+		return &todobook.Supervision{State: state, Reviews: r, UpdatedAt: *ago(2)}
 	}
 	parked, accepted, needsUser, pending := base("parked"), base("accepted"), base("needs_user"), base("pending")
-	parked.Supervision = ledger(todobook.ReviewParked, TaskReview{
+	parked.Supervision = ledger(todobook.ReviewParked, todobook.TaskReview{
 		At: *ago(2), Verdict: todobook.ReviewParked, Reason: "The venue answers by mail", Until: now.Add(time.Hour), WaitingOn: todobook.ParkSomeoneElse,
 	})
 	parked.Supervision.Parked = parked.Supervision.ParkedOf()
-	accepted.Supervision = ledger(todobook.ReviewAccepted, TaskReview{At: *ago(2), Verdict: todobook.ReviewAccepted})
-	needsUser.Supervision = ledger(todobook.ReviewNeedsUser, TaskReview{At: *ago(2), Verdict: todobook.ReviewNeedsUser, Reason: "Which one?"})
+	accepted.Supervision = ledger(todobook.ReviewAccepted, todobook.TaskReview{At: *ago(2), Verdict: todobook.ReviewAccepted})
+	needsUser.Supervision = ledger(todobook.ReviewNeedsUser, todobook.TaskReview{At: *ago(2), Verdict: todobook.ReviewNeedsUser, Reason: "Which one?"})
 	pending.Supervision = ledger(todobook.ReviewPending)
 	cancelled, reported, concern, deployed := base("cancelled"), base("reported"), base("concern"), base("deployed")
 	cancelled.DoneAt, cancelled.DoneBy = ago(1), db.DoneByCancelled
-	cancelled.Supervision = ledger(todobook.ReviewCancelled, TaskReview{At: *ago(1), Verdict: todobook.ReviewCancelled, Note: "Not needed"})
+	cancelled.Supervision = ledger(todobook.ReviewCancelled, todobook.TaskReview{At: *ago(1), Verdict: todobook.ReviewCancelled, Note: "Not needed"})
 	reported.DoneAt, reported.DoneBy, reported.Kind = ago(1), db.DoneByReported, db.KindConcern
 	concern.Kind, concern.Delivery = db.KindConcern, &stages.TodoDelivery{State: stages.DeliveryLive, At: *ago(2)}
 	deployed.Delivery = &stages.TodoDelivery{State: stages.DeliveryLive, At: *ago(2)}
@@ -227,7 +227,7 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 	high, normal, low := base("high"), base("normal"), base("low")
 	high.Priority, low.Priority = db.PriorityHigh, db.PriorityLow
 	var facts []projection.Facts
-	for _, td := range []Todo{low, normal, high} {
+	for _, td := range []todobook.Todo{low, normal, high} {
 		facts = append(facts, projectionFacts(listedTodo{Todo: formatTodo(td)}, nil, nil))
 	}
 	if views := projection.Views(facts, now); views[2].Rank != 0 || views[1].Rank != 1 || views[0].Rank != 2 {
@@ -254,7 +254,7 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 	moved := began.Add(10 * time.Hour)
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s2", Title: "Ferry booking",
 		Status: proto.StatusIdle, State: proto.StateIdle, StateSince: moved, UpdatedAt: moved, StartError: "The computer is offline"})
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"Water the roses","project":"Garden"}`).Body.Bytes(), &created)
 	plain := created.Todo
 	if plain.Project == "" {
@@ -380,8 +380,8 @@ func TestProjectionReadsOnlyTheLinkedRunsOnTheFleet(t *testing.T) {
 	s.publishList("box")
 	created := began.Add(-time.Hour)
 	todo := func(id, machine, sid string) listedTodo {
-		return listedTodo{Todo: formatTodo(Todo{ID: id, Title: id, CreatedAt: created, UpdatedAt: created,
-			Agents: []TodoAgent{{MachineID: machine, SessionID: sid, LinkedAt: created}}})}
+		return listedTodo{Todo: formatTodo(todobook.Todo{ID: id, Title: id, CreatedAt: created, UpdatedAt: created,
+			Agents: []todobook.TodoAgent{{MachineID: machine, SessionID: sid, LinkedAt: created}}})}
 	}
 	list := []listedTodo{todo("todo_worked", "box", "s1"), todo("todo_archived", "box", "gone"),
 		todo("todo_elsewhere", "nowhere", "s9")}
@@ -496,7 +496,7 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 
 func TestDeliveryApprovalProjectsToNeedsYou(t *testing.T) {
 	now := time.Now().UTC()
-	task := listedTodo{Todo: Todo{
+	task := listedTodo{Todo: todobook.Todo{
 		ID: "todo_release", Title: "Release sample page", Origin: "main", PRURL: "https://github.com/example/app/pull/12",
 		Delivery: &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockUser, Gate: "Approve the release", At: now.Add(-time.Hour)},
 		PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/app/pull/12", State: "open", CheckedAt: now},
@@ -521,10 +521,10 @@ func TestDeliveryApprovalProjectsToNeedsYou(t *testing.T) {
 
 func TestProjectionWatchUsesCurrentParkAndLatestReview(t *testing.T) {
 	at := time.Date(2026, 12, 2, 10, 0, 0, 123, time.UTC)
-	current := &parkWatchObservation{CheckedAt: at.Add(time.Minute), Result: proto.RoutineCheckResult{ExitCode: 1, Summary: "Current check", Matched: true}, Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "offline"}, Failures: 2}
-	row := listedTodo{Todo: Todo{Supervision: &Supervision{State: todobook.ReviewParked,
-		Parked:  &Parked{WatchStopped: true, Until: at.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Wake: "Build completes", Watch: &parkWatch{Machine: "computer", Command: "check-build", Interval: 300, Timeout: 30, Trigger: "exit_code", Risk: "low"}}, WatchObservation: current},
-		Reviews: []TaskReview{{At: at.Add(-time.Hour), Verdict: todobook.ReviewParked, WatchObservation: &parkWatchObservation{Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "stale"}}}, {At: at, Verdict: todobook.ReviewParked}},
+	current := &todobook.ParkWatchObservation{CheckedAt: at.Add(time.Minute), Result: proto.RoutineCheckResult{ExitCode: 1, Summary: "Current check", Matched: true}, Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "offline"}, Failures: 2}
+	row := listedTodo{Todo: todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewParked,
+		Parked:  &todobook.Parked{WatchStopped: true, Until: at.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch", Wake: "Build completes", Watch: &todobook.ParkWatch{Machine: "computer", Command: "check-build", Interval: 300, Timeout: 30, Trigger: "exit_code", Risk: "low"}}, WatchObservation: current},
+		Reviews: []todobook.TaskReview{{At: at.Add(-time.Hour), Verdict: todobook.ReviewParked, WatchObservation: &todobook.ParkWatchObservation{Failure: &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: "stale"}}}, {At: at, Verdict: todobook.ReviewParked}},
 	}}}
 	facts := projectionFacts(row, nil, time.UTC)
 	wait := projection.Wait(facts, at.Add(time.Minute))
@@ -579,35 +579,35 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		CreatedAt: recent, ExpiresAt: now.Add(time.Hour),
 	}})
 
-	lead := func(fns ...func(*Todo)) func(*Todo) {
-		return func(td *Todo) {
-			td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+	lead := func(fns ...func(*todobook.Todo)) func(*todobook.Todo) {
+		return func(td *todobook.Todo) {
+			td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
 			td.DirectionID = "conv_lead_a"
 			for _, fn := range fns {
 				fn(td)
 			}
 		}
 	}
-	withAgent := func(machine, sid string) func(*Todo) {
-		return func(td *Todo) {
-			td.Agents = []TodoAgent{{MachineID: machine, SessionID: sid, Title: sid, LinkedAt: old}}
+	withAgent := func(machine, sid string) func(*todobook.Todo) {
+		return func(td *todobook.Todo) {
+			td.Agents = []todobook.TodoAgent{{MachineID: machine, SessionID: sid, Title: sid, LinkedAt: old}}
 		}
 	}
 
 	idAgentAsk := e.task("Agent asks", lead(withAgent("mac", "s-ask")))
-	idOwnerDecide := e.task("Owner decides", lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
+	idOwnerDecide := e.task("Owner decides", lead(withAgent("mac", "s-idle-recent"), func(td *todobook.Todo) {
 		td.Supervision.State = todobook.ReviewNeedsUser
-		td.Supervision.Reviews = []TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Choose A or B"}}
+		td.Supervision.Reviews = []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Choose A or B"}}
 	}))
 	// The same choice needs the owner in To-dos throughout. Only a live briefing hold hides it in the tree.
 	deadline := now.Add(24 * time.Hour)
 	reversible := true
-	options := []DecisionOption{{Label: "Option A", LeadsTo: "Fast"}, {Label: "Option B", LeadsTo: "Slow"}}
+	options := []todobook.DecisionOption{{Label: "Option A", LeadsTo: "Fast"}, {Label: "Option B", LeadsTo: "Slow"}}
 	decisions := map[string]*acceptance.Ask{}
 	decision := func(title string, at time.Time, forBriefing bool) string {
-		id := e.task(title, lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
+		id := e.task(title, lead(withAgent("mac", "s-idle-recent"), func(td *todobook.Todo) {
 			td.Supervision.State = todobook.ReviewNeedsUser
-			td.Supervision.Reviews = []TaskReview{{
+			td.Supervision.Reviews = []todobook.TaskReview{{
 				At: at, Verdict: todobook.ReviewNeedsUser, Reason: "Pick later", Recommend: "Option A",
 				Options: options, Deadline: &deadline, Reversible: &reversible,
 			}}
@@ -622,54 +622,54 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	idCanWait := decision("Held for briefing", recent, true)
 	idAtSLA := decision("At the default SLA", ago(48*time.Hour), true)
 	idSupHeld := e.task("Supervisor held ask", lead(withAgent("mac", "s-held")))
-	idReview := e.task("Pending review", lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
+	idReview := e.task("Pending review", lead(withAgent("mac", "s-idle-recent"), func(td *todobook.Todo) {
 		td.Supervision.State = todobook.ReviewPending
 		td.Supervision.PendingSince = &recent
 	}))
-	idReviewRunning := e.task("Pending review still working", lead(withAgent("mac", "s-run"), func(td *Todo) {
+	idReviewRunning := e.task("Pending review still working", lead(withAgent("mac", "s-run"), func(td *todobook.Todo) {
 		td.Supervision.State = todobook.ReviewPending
 	}))
 	idWorking := e.task("Working run", lead(withAgent("mac", "s-run")))
-	idParkedActive := e.task("Parked recent", lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
+	idParkedActive := e.task("Parked recent", lead(withAgent("mac", "s-idle-recent"), func(td *todobook.Todo) {
 		td.Supervision.State = todobook.ReviewParked
-		td.Supervision.Parked = &Parked{Reason: "Waiting on vendor", Until: now.Add(2 * time.Hour), WaitingOn: todobook.ParkExternalEvent}
-		td.Supervision.Reviews = []TaskReview{{At: recent, Verdict: todobook.ReviewParked}}
+		td.Supervision.Parked = &todobook.Parked{Reason: "Waiting on vendor", Until: now.Add(2 * time.Hour), WaitingOn: todobook.ParkExternalEvent}
+		td.Supervision.Reviews = []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewParked}}
 	}))
 	// Parked (expired until, idle > 2h) -> projection waiting/parked <-> tree stuck
-	idParkedExpired := e.task("Parked expired stale", lead(withAgent("mac", "s-idle-old"), func(td *Todo) {
+	idParkedExpired := e.task("Parked expired stale", lead(withAgent("mac", "s-idle-old"), func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = old, old
 		td.Supervision.UpdatedAt = old
 		td.Supervision.State = todobook.ReviewParked
-		td.Supervision.Parked = &Parked{Reason: "Waiting on vendor", Until: expired, WaitingOn: todobook.ParkExternalEvent}
-		td.Supervision.Reviews = []TaskReview{{At: old, Verdict: todobook.ReviewParked}}
+		td.Supervision.Parked = &todobook.Parked{Reason: "Waiting on vendor", Until: expired, WaitingOn: todobook.ParkExternalEvent}
+		td.Supervision.Reviews = []todobook.TaskReview{{At: old, Verdict: todobook.ReviewParked}}
 	}))
-	idParkedWake := e.task("Parked real wake", lead(withAgent("mac", "s-run"), func(td *Todo) {
+	idParkedWake := e.task("Parked real wake", lead(withAgent("mac", "s-run"), func(td *todobook.Todo) {
 		td.Supervision.State = todobook.ReviewParked
-		td.Supervision.Parked = &Parked{Reason: "Waiting on vendor", Until: expired, WaitingOn: todobook.ParkExternalEvent}
-		td.Supervision.Reviews = []TaskReview{{At: old, Verdict: todobook.ReviewParked}}
+		td.Supervision.Parked = &todobook.Parked{Reason: "Waiting on vendor", Until: expired, WaitingOn: todobook.ParkExternalEvent}
+		td.Supervision.Reviews = []todobook.TaskReview{{At: old, Verdict: todobook.ReviewParked}}
 	}))
 	// Delivery merged (not live, idle > 2h) -> projection todo/rest <-> tree stuck
-	idMergedStale := e.task("Delivery merged stale", lead(withAgent("mac", "s-idle-old"), func(td *Todo) {
+	idMergedStale := e.task("Delivery merged stale", lead(withAgent("mac", "s-idle-old"), func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = old, old
 		td.Supervision.UpdatedAt = old
 		td.Delivery = &stages.TodoDelivery{State: stages.DeliveryMerged, At: expired}
 	}))
-	idLive := e.task("Delivery live", lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
+	idLive := e.task("Delivery live", lead(withAgent("mac", "s-idle-recent"), func(td *todobook.Todo) {
 		td.Delivery = &stages.TodoDelivery{State: stages.DeliveryLive, At: recent}
 	}))
 	idPlanned := e.task("Planned not started", lead())
-	idQueued := e.task("Queued for an execution slot", lead(func(td *Todo) { td.Origin = treeMain }))
+	idQueued := e.task("Queued for an execution slot", lead(func(td *todobook.Todo) { td.Origin = treeMain }))
 	if err := e.s.savePlan(ctx, &TaskPlan{ID: "plan_queued", State: planStarted, Tasks: []PlanTask{{TodoID: idQueued, Queue: &TaskQueue{QueuedAt: recent}}}}); err != nil {
 		t.Fatal(err)
 	}
-	idStalePR := e.task("Stale open PR", lead(withAgent("mac", "s-idle-old"), func(td *Todo) {
+	idStalePR := e.task("Stale open PR", lead(withAgent("mac", "s-idle-old"), func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = old, old
 		td.Supervision.UpdatedAt = old
 		td.PRURL = "https://github.com/example/app/pull/99"
 		td.PRStatus = &stages.TodoPRStatus{URL: td.PRURL, State: "open", CheckedAt: now}
 	}))
 	// Unreached machine with stale task -> projection todo/rest (no inactive mark) <-> tree working (not stuck)
-	idUnreached := e.task("Unreached machine", lead(withAgent("gone", "s-x"), func(td *Todo) {
+	idUnreached := e.task("Unreached machine", lead(withAgent("gone", "s-x"), func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = old, old
 		td.Supervision.UpdatedAt = old
 		td.PRURL = "https://github.com/example/app/pull/100"
@@ -751,37 +751,36 @@ func TestTodosWireBackwardCompatibilityContract(t *testing.T) {
 
 	openRow := e.create("Rich open task")
 	e.must("PUT", "/api/v1/todos/"+openRow.ID+"/agents/server/s-wire", "")
-	e.s.todos.mu.Lock()
-	td := e.s.todos.todos[openRow.ID]
-	td.Stage = "review"
-	td.Delivery = &stages.TodoDelivery{State: stages.DeliveryMerged, At: asked}
-	td.SeenAt = &seen
-	td.RestoredAt = &restored
-	td.Supervision = &Supervision{
-		Supervisor: "conv_main", State: todobook.ReviewNeedsUser,
-		Reviews: []TaskReview{{
-			At: asked, Verdict: todobook.ReviewNeedsUser, Reason: "Ship now?", Recommend: "Yes",
-		}},
-		UpdatedAt: asked,
-	}
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, openRow.ID, func(td *todobook.Todo) {
+		td.Stage = "review"
+		td.Delivery = &stages.TodoDelivery{State: stages.DeliveryMerged, At: asked}
+		td.SeenAt = &seen
+		td.RestoredAt = &restored
+		td.Supervision = &todobook.Supervision{
+			Supervisor: "conv_main", State: todobook.ReviewNeedsUser,
+			Reviews: []todobook.TaskReview{{
+				At: asked, Verdict: todobook.ReviewNeedsUser, Reason: "Ship now?", Recommend: "Yes",
+			}},
+			UpdatedAt: asked,
+		}
+	})
 	acceptancetest.Put(e.s.accept, openRow.ID, acceptance.Ask{
 		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Ship now?", Recommend: "Yes", AskedAt: asked,
 	})
 
 	doneRow := e.create("Completed task")
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[doneRow.ID].DoneAt = &doneAt
-	e.s.todos.todos[doneRow.ID].DoneBy = db.DoneByAuto
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, doneRow.ID, func(t *todobook.Todo) {
+		t.DoneAt = &doneAt
+		t.DoneBy = db.DoneByAuto
+	})
 
 	cancelRow := e.create("Cancelled task")
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[cancelRow.ID].DoneAt = &doneAt
-	e.s.todos.todos[cancelRow.ID].DoneBy = db.DoneByCancelled
-	e.s.todos.todos[cancelRow.ID].CancelledAt = &doneAt
-	e.s.todos.todos[cancelRow.ID].CancelledReason = "No longer needed"
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, cancelRow.ID, func(t *todobook.Todo) {
+		t.DoneAt = &doneAt
+		t.DoneBy = db.DoneByCancelled
+		t.CancelledAt = &doneAt
+		t.CancelledReason = "No longer needed"
+	})
 
 	rawBody := e.must("GET", "/api/v1/todos", "").Body.Bytes()
 	var listPayload map[string]any

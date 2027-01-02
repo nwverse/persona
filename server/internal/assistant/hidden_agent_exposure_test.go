@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -239,9 +240,7 @@ func TestHiddenDirectoryKeepsStandingApproval(t *testing.T) {
 			agents[0].Cwd = "/code/app"
 			e.sessions("mac", agents...)
 			e.f.setSessions("mac", agents...)
-			e.s.todos.mu.Lock()
-			e.s.todos.todos[e.todo.ID].Supervision = nil // the task is open, but no one supervises it
-			e.s.todos.mu.Unlock()
+			bookEditFull(e.s, e.todo.ID, func(t *todobook.Todo) { t.Supervision = nil }) // the task is open, but no one supervises it
 			hideExposureDirectory(e.s, "mac", "/code/app")
 			if !e.s.directoryHiddenSession("mac", agents[0].SessionID) {
 				t.Fatal("setup: the session is not directory-hidden")

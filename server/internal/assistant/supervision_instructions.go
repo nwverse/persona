@@ -83,19 +83,13 @@ func (h *supervisionPolicyHost) SideFacts(ctx context.Context, _ string, id stri
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, false, err
 	}
-	if s.todos.hasOpenSupervised(id) {
+	if s.book().HasOpenSupervised(id) {
 		return true, false, nil
 	}
 	return false, s.hasActiveConversationNotes(ctx, id), nil
 }
 
 func (h *supervisionPolicyHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
-
-func (b *todoBook) hasOpenSupervised(id string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.HasOpenSupervised(b.todos, id)
-}
 
 func (h *supervisionPolicyHost) DirectionMachine(ctx context.Context, cfg supervisionpolicy.Settings, id string) string {
 	return h.s.directionMachine(ctx, cfg.(Settings), id)
@@ -121,7 +115,7 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 	if err != nil {
 		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
-	t, open := h.s.todos.activeTodo([2]string{am.ID, c.SessionID})
+	t, open := h.s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 	if !open {
 		t, open = h.s.closedTodoOfAgent(am.ID, c.SessionID) // its bool means "found"; Open below reads the ledger
 	}
@@ -129,7 +123,7 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
 	up, _ := h.s.supervisorAboveTask(ctx, t)
-	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, supervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true, nil
+	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, todobook.SupervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true, nil
 }
 func (h *supervisionPolicyHost) LeadIdle(c proto.Session, known bool) bool { return leadIdle(c, known) }
 

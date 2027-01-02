@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,19 +28,18 @@ func TestExternalAdapterRunsInTheSessionHost(t *testing.T) {
 	if p == nil || p.RunnerProc() == nil {
 		t.Fatal("the external adapter conversation is not runner-hosted")
 	}
-	if p.RunnerProc().Runtime() != externalRuntime(execution.External.AdapterID) {
-		t.Fatalf("runner runtime %q, want %q", p.RunnerProc().Runtime(), externalRuntime(execution.External.AdapterID))
+	if p.RunnerProc().Runtime() != startflow.ExternalRuntime(execution.External.AdapterID) {
+		t.Fatalf("runner runtime %q, want %q", p.RunnerProc().Runtime(), startflow.ExternalRuntime(execution.External.AdapterID))
 	}
 	if _, ok := runnerRuntimeOf(p.RunnerProc().Runtime()).(externalRunner); !ok {
 		t.Fatalf("runtime %q is not handed over as an external adapter", p.RunnerProc().Runtime())
 	}
-	v, ok := externalTargets.Load(id)
+	v, ok := startflow.ExternalTargetFor(id)
 	if !ok {
 		t.Fatal("no target recorded for the hand over")
 	}
-	want := externalAdapterTarget{protocol: proto.ExternalAdapterProtocol, adapter: execution.External.AdapterID,
-		target: execution.External.TargetID, revision: execution.External.Revision}
-	if got := v.(externalAdapterTarget); got != want {
+	want := startflow.Target(proto.ExternalAdapterProtocol, execution.External.AdapterID, execution.External.TargetID, execution.External.Revision)
+	if got := v; got != want {
 		t.Fatalf("target %+v, want %+v", got, want)
 	}
 	f.n.stopAssistant(id)
@@ -48,7 +49,7 @@ func TestExternalAdapterRunsInTheSessionHost(t *testing.T) {
 		t.Fatal("the external adapter did not stop")
 	}
 	waitFor(t, "the target dropped with the conversation", func() bool {
-		_, ok := externalTargets.Load(id)
+		_, ok := startflow.ExternalTargetFor(id)
 		return !ok
 	})
 }

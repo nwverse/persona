@@ -120,7 +120,7 @@ class PathTests(unittest.TestCase):
         self.assertTrue(paths.select(["sdk/ts/src/wire.ts"])["runtimes"])
         # The shared Rust core: its own lane, and Android, whose tests load it.
         for filename in ["native/app-core/crates/persona-core/src/lib.rs", "spec/fixtures/continuity/append_and_gaps.json",
-                         "spec/fixtures/sync-driver/lifecycle.json", "scripts/ci/core.sh"]:
+                         "spec/fixtures/sync-driver/lifecycle.json", "scripts/ci/core.sh", "scripts/ci/trim-cargo-cache.py"]:
             self.assertTrue(paths.select([filename])["core"], filename)
         self.assertTrue(paths.select(["native/app-core/Cargo.lock"])["android"])
         # The generated ArkTS codec and its host tests run in the same lane as the core they encode for (#7450).
@@ -188,6 +188,13 @@ class PathTests(unittest.TestCase):
         # The Apple lane runs both against real builds (#9290).
         for filename in ("scripts/release/check_no_callkit.py", "scripts/test/test_apple_no_callkit.py"):
             self.assertTrue(paths.select([filename])["apple"], filename)
+
+    def test_standalone_messages_reader_selects_server_and_image(self):
+        for path in ("extensions/imessage/go.mod", "extensions/imessage/legacy/reader.go"):
+            with self.subTest(path=path):
+                selected = paths.select([path])
+                self.assertTrue(selected["server"])
+                self.assertTrue(selected["image"])
 
     def test_deleted_and_renamed_old_paths_are_relevant(self):
         self.assertTrue(paths.select(["apple/Old.swift", "docs/archive/new.md"])["apple"])
@@ -292,6 +299,7 @@ class PullRequestBaseTests(unittest.TestCase):
                    GITHUB_ENV=str(runner / "env"), GITHUB_OUTPUT=str(self.output_file), RUNNER_TEMP=runner.as_posix())
         for path, expected, core in (
             ("docs/guide.md", [], False),
+            ("extensions/imessage/legacy/reader.go", ["archguard=true", "cross_cutting=true", "extensions=true"], False),
             ("docs/assistant/prompts.md", ["cross_cutting=true"], False),
             ("docs/extensions/lark-migration-inventory.md", ["cross_cutting=true"], False),
             ("harmony/entry/src/main/ets/core/KnowledgeMapOutline.ts", ["cross_cutting=true"], False),
@@ -908,7 +916,7 @@ class ManualWorkflowTests(unittest.TestCase):
         # set here would create the missing directory itself and mask the runner failure.
         workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
         for name, job in [('pr-fast-guards', 'static'), ('ui-governance', 'governance'),
-                          ('android-release-compile', 'changes')]:
+                          ('android-release-compile', 'changes'), ('ai-review', 'review')]:
             with self.subTest(workflow=name), tempfile.TemporaryDirectory() as tmp:
                 workflow = yaml.load((workflows / (name + '.yml')).read_text(), Loader=yaml.BaseLoader)
                 steps = workflow['jobs'][job]['steps']
@@ -1052,6 +1060,7 @@ class ManualWorkflowTests(unittest.TestCase):
             step for step in jobs['cross-cutting-guards']['steps'] if str(step.get('uses', '')).startswith('actions/checkout@')
         )
         self.assertIn('harmony/entry/src/main/ets/core', cross_checkout['with']['sparse-checkout'].splitlines())
+        self.assertIn('extensions/imessage', cross_checkout['with']['sparse-checkout'].splitlines())
         self.assertEqual(jobs['archguard']['name'], 'Go archguard Delta Gate')
         self.assertEqual(jobs['archguard']['needs'], ['static', 'archguard-checks', 'cross-cutting-guards'])
         self.assertIn("!cancelled()", jobs['archguard']['if'])

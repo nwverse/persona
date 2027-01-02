@@ -51,6 +51,17 @@ class ExtensionGraphLayoutTest {
         assertEquals(1, document.getValue("version").jsonPrimitive.int)
         val cases = document.getValue("cases").jsonArray
         assertTrue("The shared fixture has cases", cases.isNotEmpty())
+        checkLayouts(cases)
+        // Optional bounded differential. The trace carries Python reference values, never Rust answers.
+        System.getProperty("persona.graph.trace")?.let { path ->
+            val trace = JsonCodec.parseToJsonElement(File(path).readText()).jsonArray
+            assertEquals(19 + 1408, trace.size)
+            checkLayouts(trace)
+            println("Kotlin graph layout: ${trace.size} complete results matched the reference")
+        }
+    }
+
+    private fun checkLayouts(cases: List<JsonElement>) {
         for (caseElement in cases) {
             val case = caseElement.jsonObject
             val name = case.getValue("name").jsonPrimitive.content

@@ -20,7 +20,7 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if !codex.ValidSpeedTier(tier) {
 		return speedUnsupported()
 	}
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return err
 	}

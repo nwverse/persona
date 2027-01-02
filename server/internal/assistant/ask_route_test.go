@@ -830,7 +830,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			permDone := e.raise(perm)
 			pn := e.noticeWith("conv1", "interaction_id="+perm.ID)
 			if !strings.Contains(pn, "signal=ask") || !strings.Contains(pn, "先交给你处理") {
-				t.Fatalf("main's permission supervision notice lacks sigAsk:\n%s", pn)
+				t.Fatalf("main's permission supervision notice lacks supervisequeue.SigAsk:\n%s", pn)
 			}
 			if !e.lastShown(perm.ID).Delegating {
 				t.Fatal("routed permission is not shown as delegating")
@@ -861,7 +861,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			qDone := e.raise(q)
 			qn := e.noticeWith("conv1", "interaction_id="+q.ID)
 			if !strings.Contains(qn, "signal=ask") || !strings.Contains(qn, "用哪个分支？") {
-				t.Fatalf("main's question supervision notice lacks sigAsk:\n%s", qn)
+				t.Fatalf("main's question supervision notice lacks supervisequeue.SigAsk:\n%s", qn)
 			}
 			if !e.lastShown(q.ID).Delegating {
 				t.Fatal("routed question is not shown as delegating")
@@ -945,7 +945,7 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			}
 
 			// Existing supervision state guards stay intact when leaders is empty.
-			if _, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+			if _, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, _, ok := e.s.askLadder(ctx, askPermission("ix_guard_needs_user", "worker-1")); ok {
@@ -956,12 +956,13 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 			}
 			for _, state := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 				closedAt := time.Now().UTC()
-				e.s.todos.mu.Lock()
-				if cur := e.s.todos.todos[e.todo.ID]; cur != nil {
-					cur.DoneAt = &closedAt
-					cur.Supervision.State = state
+				bookEditRow(e.s, e.todo.ID, func(cur *todobook.Todo) { cur.DoneAt = &closedAt })
+				ledger1020 := seedSupervisionCopy(t, e.s, e.todo.ID)
+
+				ledger1020.State = state
+				if _, _, seedErr := seedSupervisionValue(ctx, e.s, e.todo.ID, ledger1020); seedErr != nil {
+					t.Fatal(seedErr)
 				}
-				e.s.todos.mu.Unlock()
 				if _, _, _, ok := e.s.askLadder(ctx, askPermission("ix_guard_"+state, "worker-1")); ok {
 					t.Errorf("askLadder routed permission in supervision state %q", state)
 				}
@@ -1008,7 +1009,7 @@ func unroutedAgentPlan(id, session string) proto.Interaction {
 func TestNeedsUserTaskKeepsUnroutedAgentPlanInApp(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	ctx := context.Background()
-	if _, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *Supervision) bool {
+	if _, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -1076,7 +1077,7 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 // With leaders configured, a quiet task of the main conversation's still has its card go to the main conversation
 // first; past its time the card stays there, reminded: a quiet task's card is never pushed unless the main
 // conversation escalates it.
-func addQuietTask(t *testing.T, e *routeEnv, sid string) Todo {
+func addQuietTask(t *testing.T, e *routeEnv, sid string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	w := proto.Session{SessionID: sid, MachineID: "mac", Title: "整理材料", Cwd: "/code/doc", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}
@@ -1121,7 +1122,7 @@ func TestEscalateLeavesADelegatedCard(t *testing.T) {
 		<-release
 		return DelegateResult{Ask: &proto.Delegate{Reason: "要你定"}}, nil
 	}
-	if _, _, err := e.s.updateSupervision(context.Background(), e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+	if _, _, err := e.s.updateSupervision(context.Background(), e.todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	e.raise(askQuestion("ix1", "worker-1"))
@@ -1151,7 +1152,11 @@ func TestAskEscalatePreservesLongMultiParagraphReason(t *testing.T) {
 	}
 }
 
-func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *proto.Session) (*routeEnv, Todo) {
+// newSideRouteEnv sets up a cross-machine environment where the assistant home
+// machine ("server") hosts main ("conv1"), optional leader ("lead1"), and a
+// live side conversation ("side1"), while workers run on a separate execution
+// machine ("worker-box").
+func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *proto.Session) (*routeEnv, todobook.Todo) {
 	t.Helper()
 	e, ctx := newRouteEnv(t, nil, leaders), context.Background()
 	e.f.known["side1"] = true
@@ -1169,7 +1174,7 @@ func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *pro
 	mustDo(t, err)
 	mustDo(t, e.s.superviseTodo(ctx, todo.ID, "side1", []string{"tests pass"}, 30))
 	if source != "" {
-		_, _, err := e.s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor, v.SupervisorSource = "side1", source; return true })
+		_, _, err := e.s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor, v.SupervisorSource = "side1", source; return true })
 		mustDo(t, err)
 	}
 	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "worker-box", worker.SessionID, worker.Title, worker.Cwd, "claude"))

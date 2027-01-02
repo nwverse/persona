@@ -492,7 +492,7 @@ func TestAgyClearEndsTheAliasOfALookUnderWay(t *testing.T) {
 	n.mu.Unlock()
 	<-done
 	deleteLiveAgent(n, agyTestRow)
-	if to := n.resolveSessionAlias("session.items", agyTestRow); to != agyTestRow || n.panes.View().AgyBound(agyTestPane) != (panes.AgyBinding{}) {
+	if to := n.ResolveSessionAlias("session.items", agyTestRow); to != agyTestRow || n.panes.View().AgyBound(agyTestPane) != (panes.AgyBinding{}) {
 		t.Fatalf("the cleared row reaches %s, bound to %q", to, n.panes.View().AgyBound(agyTestPane).Conversation())
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,9 +18,7 @@ func TestTaskPlanSaysDuplicatesForTodoPRURL(t *testing.T) {
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "Repair upload parser", "Improve parsing.", "", "")
 	requireSupervisionOK(t, err)
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].PRURL = "https://github.com/example/project/pull/1234"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.PRURL = "https://github.com/example/project/pull/1234" })
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": "Coordinate release", "prompt": "Follow up on #1234", "machine": "box", "cwd": "/code/app",
 		"readonly": true, "why": "The repository is on this computer.", "permission": "plan",

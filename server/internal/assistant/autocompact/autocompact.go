@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -99,7 +100,7 @@ func (c *Component) ObserveSessions(ctx context.Context, machine string, sids []
 		}
 		compactionFinished, scheduleDelayed := c.book.ObserveSessions(maincompact.NewRef(machine, sid), list[i:i+1])
 		if compactionFinished {
-			c.host.SchedulePendingSupervision()
+			c.schedulePendingSupervision()
 		}
 		if h, ok := c.host.(auditHost); ok {
 			ref := maincompact.NewRef(machine, sid)
@@ -117,7 +118,8 @@ func (c *Component) ObserveSessions(ctx context.Context, machine string, sids []
 // off (the default), it matches the root's afterSettle exactly. When enabled, it caps the wait at turnEndDelay so an
 // over-threshold main conversation compacts shortly after turn end instead of waiting a full DoneDelayMS window.
 func (c *Component) Schedule(ctx context.Context, settled func(context.Context, string, string), machine, sid string) {
-	c.book.Schedule(c.host.SettleDelay(ctx), c.host.Settings(ctx).policy.TurnEnd(), func() {
+	v := c.host.Settings(ctx)
+	c.book.Schedule(v.settle, v.policy.TurnEnd(), func() {
 		settled(ctx, machine, sid)
 	})
 }
@@ -180,24 +182,28 @@ func (c *Component) tryMainAutoCompact(ctx context.Context, machine, sid string,
 }
 
 func (c *Component) mainAutoCompactSessionIdle(machine string, sess proto.Session, policy maincompact.Policy, ignoreQueuedRelays bool) bool {
-	if !maincompact.SessionRowIdle(sess, c.host.BackgroundRunning(sess)) {
+	if !maincompact.SessionRowIdle(sess, todoruntime.BackgroundRunning(sess)) {
 		return false
 	}
 	if !ignoreQueuedRelays {
 		if policy.TurnEnd() {
-			if c.host.HasNonPreemptibleQueuedRelay(sess.SessionID) {
+			if c.hasNonPreemptibleQueuedRelay(sess.SessionID) {
 				return false
 			}
-		} else if c.host.QueuedFor(sess.SessionID) > 0 {
+		} else if c.queuedFor(sess.SessionID) > 0 {
 			return false
 		}
 	}
-	return !c.host.MeetingTurnNow(machine, sess.SessionID) && !c.HasPendingInteraction(machine, sess.SessionID)
+	return !c.meetingTurnNow(machine, sess.SessionID) && !c.HasPendingInteraction(machine, sess.SessionID)
 }
 
 // HasPendingInteraction is whether a question or a fleet interaction from machine's session sid, or folded under it,
-// waits for an answer.
+// waits for an answer. Missing question or fleet-interaction collaborators fail closed (true) so an unwired Component
+// never assumes a conversation is interaction-free.
 func (c *Component) HasPendingInteraction(machine, sid string) bool {
+	if c == nil || c.pendingQuestionsOf == nil {
+		return true
+	}
 	matches := func(ix proto.Interaction) bool {
 		if ix.SessionID == sid && (ix.MachineID == "" || ix.MachineID == machine) {
 			return true
@@ -208,13 +214,16 @@ func (c *Component) HasPendingInteraction(machine, sid string) bool {
 		}
 		return ix.FoldedUnder == sid && (foldedMachine == "" || foldedMachine == machine)
 	}
-	for _, ix := range c.host.PendingQuestions() {
+	for _, ix := range c.pendingQuestionsOf() {
 		if matches(ix) {
 			return true
 		}
 	}
-	if c.host.FleetOn() {
-		for _, ix := range c.host.PendingInteractions() {
+	if c.fleetOn() {
+		if c.pendingInteractOf == nil {
+			return true
+		}
+		for _, ix := range c.pendingInteractOf() {
 			if matches(ix) {
 				return true
 			}

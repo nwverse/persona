@@ -93,6 +93,7 @@ type historyPace struct {
 	VerySlow      time.Duration   // a non-image call is very slow above this; images above max(3 × baseline, VerySlow)
 	SlowRest      history.KBRange // seconds; rest after repeated slow calls
 	VerySlowRest  time.Duration   // rest after one very slow call
+	RestCeiling   time.Duration   // explicit source ceiling, including coded timeout rests
 	VerySlowWatch time.Duration   // watch window after VerySlowRest before a second very slow call stops (0: disabled)
 }
 
@@ -186,6 +187,8 @@ func localPaceFor(src history.KBHistorySource) historyPace {
 		return PaceFor(src)
 	}
 	p := historyProfile(historyProfileLocal)
+	p.VerySlowRest = historyRestLimit(src.VerySlowRestSeconds, p.VerySlowRest)
+	p.RestCeiling = historyRestCeiling(src.VerySlowRestSeconds)
 	if src.SwitchChatPages != nil {
 		p.SwitchPages = *src.SwitchChatPages
 	}
@@ -195,6 +198,22 @@ func localPaceFor(src history.KBHistorySource) historyPace {
 		}
 	}
 	return p
+}
+
+func historyRestLimit(seconds int64, fallback time.Duration) time.Duration {
+	if seconds <= 0 {
+		return fallback
+	}
+	// Clamp before conversion to avoid overflowing time.Duration. An override
+	// is a ceiling, so it never lengthens a shorter local profile's rest.
+	return min(fallback, time.Duration(min(seconds, 1800))*time.Second)
+}
+
+func historyRestCeiling(seconds int64) time.Duration {
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(min(seconds, 1800)) * time.Second
 }
 
 func historyThreshold(ms int64, fallback time.Duration) time.Duration {
@@ -214,6 +233,8 @@ func historyLimit(override, fallback int) int {
 // PaceFor is src's profile with its overrides.
 func PaceFor(src history.KBHistorySource) historyPace {
 	p := historyProfile(src.Profile)
+	p.VerySlowRest = historyRestLimit(src.VerySlowRestSeconds, p.VerySlowRest)
+	p.RestCeiling = historyRestCeiling(src.VerySlowRestSeconds)
 	p.SlowFloor = historyThreshold(src.SlowFloorMS, p.SlowFloor)
 	p.VerySlow = historyThreshold(src.VerySlowMS, p.VerySlow)
 	set := func(dst *history.KBRange, v *history.KBRange) {
@@ -521,10 +542,13 @@ const historyReadTimeoutReason = "read_timeout"
 
 // restInsteadOfStop is the verdict for a second very slow call inside the watch window when that call was a
 // connector's coded single-chat read timeout: another very-slow rest of the longest existing length (the pacer's
-// own or the remote default, whichever is longer), a new watch window after it, and the same backoff multiplier
-// step as a first very slow call. No threshold, rest or window length changes.
+// own or the remote default, whichever is longer), bounded by an explicit source ceiling,
+// a new watch window after it, and the same backoff multiplier step as a first very slow call.
 func (pc *historyPacer) restInsteadOfStop(method string, d time.Duration, now time.Time) historyVerdict {
 	rest := max(pc.pace.VerySlowRest, historyVerySlowRest)
+	if pc.pace.RestCeiling > 0 {
+		rest = min(rest, pc.pace.RestCeiling)
+	}
 	var v historyVerdict
 	v.slow, v.verySlow, v.rest = true, true, rest
 	pc.normal = 0

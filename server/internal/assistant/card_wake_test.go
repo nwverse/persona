@@ -200,10 +200,7 @@ func TestCardWakeOwnerAnswerNoOutputRetriesAndEscalatesWithContext(t *testing.T)
 	if !ok {
 		t.Fatalf("escalated review is missing from Needs you: %s", id)
 	}
-	todo, ok := e.s.todoNow(id)
-	if !ok {
-		t.Fatalf("escalated to-do is missing: %s", id)
-	}
+	todo := mustNow(t, e.s, id)
 	for _, want := range []string{
 		"Add tomorrow's event to reminders?",
 		"Add it",

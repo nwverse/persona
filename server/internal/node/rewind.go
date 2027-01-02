@@ -3,9 +3,10 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/host"
 	claudeexec "github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -111,7 +112,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		return nil, err
 	}
 	if o.Stop && n.isAssistantSession(id) {
-		n.cancelAssistantRecovery(id) // as Stop does: a resend that waits for the lock gives up instead of going first
+		n.seat().CancelRecovery(id) // as Stop does: a resend that waits for the lock gives up instead of going first
 	}
 	// Typing into the pane: one thing at a time (a message sent meanwhile would land in the panel).
 	defer n.execution().Writes().Take(id)()

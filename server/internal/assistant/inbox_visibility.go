@@ -138,7 +138,7 @@ func (h accessHost) TrackConfirmsOrRedacts(ctx context.Context, space string) bo
 func (h accessHost) Todo(ctx context.Context, id string) (book.Todo, bool, error) {
 	return h.s.todo(ctx, id)
 }
-func (h accessHost) LastAgent(t book.Todo) book.TodoAgent { return lastAgent(t) }
+func (h accessHost) LastAgent(t book.Todo) book.TodoAgent { return book.LastAgent(t) }
 func (h accessHost) TodoPolicyBlocked(ctx context.Context, hintMachine string, t book.Todo) bool {
 	return h.s.todoPolicyBlocked(ctx, hintMachine, t)
 }

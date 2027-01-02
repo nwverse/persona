@@ -79,7 +79,7 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 	cleanupDone := make(chan struct{})
 	go func() {
 		defer close(cleanupDone)
-		s.managedWorkspace().RunReclaim(ctx, &s.todos.reclaimWake, every)
+		s.book().RunWorkspaceReclaim(ctx, every, s.managedWorkspace().RunReclaim)
 	}()
 	defer func() { <-cleanupDone }()
 	t := time.NewTicker(every)
@@ -105,7 +105,7 @@ func (s *Service) taskCloseLoop(ctx context.Context) {
 		s.orphanWatch(ctx, time.Now())                                   // open to-dos whose agents are all gone (tasks_orphan.go)
 		if now := time.Now(); now.Sub(archived) >= agentarchive.SweepEvery {
 			archived = now
-			s.todos.window.Schedule(ctx, now, s.sweepTodoHistory, s.logf)
+			s.book().ScheduleHistory(ctx, now, s.sweepTodoHistory)
 			s.agentPrefs().PruneExpiredSnoozes(ctx, now)
 			s.archives().ArchiveClosed(ctx, s.agentArchiveHost(), now) // closed sessions idle for days (agent_archive_auto.go)
 		}
@@ -122,18 +122,12 @@ type doneTaskAgent struct {
 
 // doneTaskAgents are the agents still linked to tasks that are done, except those that count for an open todo now.
 func (s *Service) doneTaskAgents() []doneTaskAgent {
-	facts := s.todos.completedAgents()
+	facts := s.book().CompletedAgents()
 	out := make([]doneTaskAgent, 0, len(facts))
 	for _, fact := range facts {
 		out = append(out, doneTaskAgent{todo: fact.TodoID(), machine: fact.MachineID(), session: fact.SessionID(), doneAt: fact.DoneAt()})
 	}
 	return out
-}
-
-func (b *todoBook) completedAgents() []todobook.AgentLink {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.CompletedAgents(b.todos, b.activeBySession)
 }
 
 // closeDoneTaskAgents stops eligible agents of done tasks; refused remembers the sessions a node would not close,
@@ -280,13 +274,7 @@ func (s *Service) autoRetireBlocked(ctx context.Context, refused taskCloseRefuse
 
 // doneTaskAgentStillLinked rechecks ownership after fetching the agent's row.
 func (s *Service) doneTaskAgentStillLinked(a doneTaskAgent) bool {
-	return s.todos.completedLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
-}
-
-func (b *todoBook) completedLinkCurrent(link todobook.AgentLink) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.CompletedLinkCurrent(b.todos, b.activeBySession, link)
+	return s.book().CompletedLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
 }
 
 // taskStartupScreenCards requires positive evidence of a startup screen and preserves work or sensitive cards.
@@ -455,7 +443,7 @@ func (s *Service) archiveRetiredTaskAgent(ctx context.Context, a doneTaskAgent, 
 	defer rcancel()
 	linked := s.doneTaskAgentStillLinked(a)
 	if a.superseded {
-		linked = s.todos.supersededLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
+		linked = s.book().SupersededLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
 	}
 	if rctx.Err() != nil || !linked || s.sessionTodoProtection(mid, c).HasActiveOrUnknownTask() ||
 		idleclose.AnySessionID(c, func(sid string) bool { return s.sessionActivityReason(rctx, mid, sid, time.Now()) != "" }) {

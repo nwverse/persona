@@ -122,8 +122,12 @@ func (s *Store) batchDocument(ctx context.Context, id string, body bool, hidden 
 	}
 	s.itemFullReads.Add(1)
 	raw, err := io.ReadAll(io.LimitReader(ctxReader{ctx: ctx, r: f}, documentFileBytes+1))
+	if err != nil || len(raw) > documentFileBytes || ctx.Err() != nil {
+		return nil
+	}
+	raw, err = s.openFileIfSealed(path, raw)
 	var full Item
-	if err != nil || len(raw) > documentFileBytes || ctx.Err() != nil || json.Unmarshal(raw, &full) != nil || !visible(&full) {
+	if err != nil || json.Unmarshal(raw, &full) != nil || !visible(&full) {
 		return nil
 	}
 	return &full

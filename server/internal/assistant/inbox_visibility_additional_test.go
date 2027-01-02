@@ -260,7 +260,7 @@ func TestInboxVisibilityTriagePreviewFailsBeforeModel(t *testing.T) {
 			h.setConfig(func(c *assistantwire.InboxConfig) {
 				c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{tc.source}, Chats: []string{"synthetic-private"}}
 			})
-			verdicts := h.Service.InboxTriagePreview(t.Context(), assistantwire.InboxTriagePreview{Source: tc.source, Things: []connector.InboxThing{tc.thing}})
+			verdicts := h.Service.inbox.triage.Preview(t.Context(), assistantwire.InboxTriagePreview{Source: tc.source, Things: []connector.InboxThing{tc.thing}})
 			if len(verdicts) != 1 {
 				t.Fatalf("preview verdicts: %+v", verdicts)
 			}
@@ -372,7 +372,7 @@ func TestInboxVisibilityQuarantineRetainsAuditAcrossReload(t *testing.T) {
 		t.Fatalf("reload lost the unsent suggestion: %+v", loadedUnsent.Suggestion)
 	}
 	attempt := record.SuggestionAttempt(loadedSent, 1)
-	if attempt == nil || attempt.Status != suggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
+	if attempt == nil || attempt.Status != record.SuggestionSent || attempt.Text != "Synthetic sent reply retained for audit" {
 		t.Fatalf("reload lost the sent-attempt audit: %+v", loadedSent.SuggestionAttempts)
 	}
 	if len(lark.got) != 1 {

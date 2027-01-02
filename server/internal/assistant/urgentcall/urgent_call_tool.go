@@ -102,15 +102,15 @@ func (s *Component) Tool(ctx context.Context, machine, self string, args json.Ra
 	if a.Why != urgentWhyOwner && a.Why != WhyRule {
 		return "", errors.New(`why must be "owner_asked" or "rule"`)
 	}
-	if s.host.JustMeNow(machine, self) {
+	if s.justMeNow(machine, self) {
 		return justMeNotice(s.host.Lang(ctx)), nil
 	}
 	// The lock screen hears there is news, not what it is, when what it would say is redacted (info_use.go).
-	if space, _ := s.host.SelfSpace(ctx, self); s.host.ExitRedacts(ctx, a.Title+"\n"+a.Body, self, space) {
-		if !s.host.TrackRedacts(ctx, space) {
+	if title, body, redaction := s.host.RedactNotice(ctx, self, a.Title, a.Body); redaction != NoticeUnredacted {
+		if redaction == NoticeWordRedacted {
 			a.matter = urgentMatter(a)
 		}
-		a.Title, a.Body = s.host.RedactedNotice(ctx, s.host.Lang(ctx), space)
+		a.Title, a.Body = title, body
 	}
 	a.Title = textfmt.Cut(a.Title, TitleMax)
 	st := s.CallStore()
@@ -276,7 +276,7 @@ func ownerWrote(items []proto.Item, quote string, now time.Time) bool {
 // urgentFallback sends a matter that did not ring as a P0 push, notes why it did not (northstar/north_star.go excludes
 // it) and tells the model.
 func (c *Component) urgentFallback(ctx context.Context, machine, self string, a urgentAsk, reason, rule string) (string, error) {
-	c.host.NorthStarNoted()
+	c.northStarNoted()
 	c.host.WorkEvent(machine, self, SkippedEvent, map[string]any{"reason": reason, "rule": rule})
 	body := a.Body
 	if body == "" {
@@ -290,9 +290,9 @@ func (c *Component) urgentFallback(ctx context.Context, machine, self string, a 
 	if pushgrade.SuppressesCopies(res) {
 		c.host.Logf("assistant: urgent_call fallback suppressed (%s): no copy to the chat channels", res.Reason)
 	} else {
-		c.host.ChannelsCopied(machine, self, a.Title, body)
+		c.host.SyncChannels(ChannelSyncCopied, machine, self, a.Title, body)
 	}
-	c.host.RecordNotify(ctx, machine, self, pushgrade.Missed(res))
+	c.recordNotify(ctx, machine, self, pushgrade.Missed(res))
 	if pushgrade.SuppressesCopies(res) {
 		return fmt.Sprintf("Did not ring the owner's phone (%s: %s). %s",
 			reason, skipReasonText(reason), pushgrade.DevicesText(i18n.En, res)), nil
@@ -364,7 +364,7 @@ func NewExtensionAppointmentCall(row db.TodoAppointment, now time.Time) db.Urgen
 
 func (s *Component) RingAccepted(ctx context.Context, st CallStore, c *db.UrgentCall) assistantwire.CallRingResult {
 	res := s.ring(ctx, *c)
-	s.host.NorthStarNoted()
+	s.northStarNoted()
 	if res.Devices == 0 {
 		c.State, c.NextAt, c.Step = CallFailed, nil, ""
 		if ok, err := st.UpdateUrgentCall(ctx, *c); err == nil && ok {
@@ -381,7 +381,7 @@ func (s *Component) RingAccepted(ctx context.Context, st CallStore, c *db.Urgent
 // ring has the hub ring the owner's phones once for c, and the computers unless the owner turned that off. A ring that
 // reached a device is told to the apps (urgent_call, state ringing): an open page that rings shows the call from it.
 func (s *Component) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallRingResult {
-	r := s.host.Ringer()
+	r := s.ringer()
 	if r == nil {
 		return assistantwire.CallRingResult{Reason: assistantwire.CallNoPhone}
 	}
@@ -410,7 +410,7 @@ func (s *Component) ring(ctx context.Context, c db.UrgentCall) assistantwire.Cal
 func (s *Component) urgentPush(ctx context.Context, c db.UrgentCall, title, body string) {
 	_, _ = s.host.PushResult(ctx, assistantwire.Notification{Subtitle: "Persona", DeviceID: c.MachineID, SessionID: c.Conversation, Title: title, Body: body,
 		Level: assistantwire.LevelP0, RelatedKey: "urgent:" + c.ID + ":" + randomHex(2)})
-	s.host.ChannelsPushed(c.MachineID, c.Conversation, title, body)
+	s.host.SyncChannels(ChannelSyncPushed, c.MachineID, c.Conversation, title, body)
 }
 
 // missedText is the push after a call nobody answered.

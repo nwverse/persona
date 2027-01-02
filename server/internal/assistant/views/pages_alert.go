@@ -130,9 +130,7 @@ func (c *Component) pageReadingCommitted(ctx context.Context, p *db.AssistantPag
 	_ = PageAlertDeepLink(p.ID)
 	title, body := p.Title, pageAlertBody(watch.Question, readingWords, reading.AlertText, l)
 	if p.OwnerKind == db.AssistantPageOwnerConversation && p.OwnerRef != "" {
-		if sp, known := c.host.ConversationSpace(ctx, p.OwnerRef); sp != "" && (!known || c.host.ExitRedacts(ctx, title+"\n"+body, p.OwnerRef, sp)) {
-			title, body = c.host.RedactedNotice(ctx, l, sp)
-		}
+		title, body = c.host.RedactPageAlert(ctx, l, p.OwnerRef, title, body)
 	}
 	c.host.Push(withCard(ctx, platform.CardSourcePageAlert), assistantwire.Notification{
 		Subtitle:   "Persona",

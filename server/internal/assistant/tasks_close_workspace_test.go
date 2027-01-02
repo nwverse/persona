@@ -66,7 +66,7 @@ func TestCoreWorkspaceImmediateReclaimWakesOnClosure(t *testing.T) {
 	})
 	loop, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go func() { defer close(done); c.RunReclaim(loop, &h.s.todos.reclaimWake, time.Hour) }()
+	go func() { defer close(done); h.s.book().RunWorkspaceReclaim(loop, time.Hour, c.RunReclaim) }()
 	t.Cleanup(func() { cancel(); <-done })
 	e := &todoEnv{t: t, s: h.s, f: h.f}
 	e.must("PATCH", "/api/v1/todos/"+id, `{"done":true}`)

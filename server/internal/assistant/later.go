@@ -245,7 +245,7 @@ func (s *Service) laterRows(ctx context.Context, l i18n.Lang, web string, now ti
 		// Who asked is the Agent by its title; one that is gone or has no title is named by its to-do.
 		title := ""
 		if sess, ok := s.nodeSession(a.MachineID, a.SessionID); !ok || transcript.Title(sess.Title) == "" {
-			if t, ok := s.todoNow(a.TodoID); ok {
+			if t, ok := s.book().Now(a.TodoID); ok {
 				title = t.Title
 			}
 		}

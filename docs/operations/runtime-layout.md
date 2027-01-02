@@ -89,7 +89,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Delivery queue of a local Manager's resident Node, replayed by that Node. |
 | `managers/*/owner-lines.json*` | [Node line report](../../server/internal/node/resident/ownerlines/report.go) | No | No | Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node. |
 | `managers/*/report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Worker reports a local Manager's Node has not delivered yet; never restored over newer reports. |
-| `managers/*/start-requests/` | [Node Agent starts](../../server/internal/node/startreceipt/store.go) | No | No | Agent start reservations and receipts of a local Manager's Node. |
+| `managers/*/start-requests/` | [Node Agent starts](../../server/internal/node/sessionexec/startreceipt/store.go) | No | No | Agent start reservations and receipts of a local Manager's Node. |
 | `managers/*/finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/agentexec/termhost/reclaim/finished_close.go) | No | No | Terminal tails a local Manager's Node saved before reclaiming finished Agent panes. |
 | `managers/*/manager.json.tmp-*` | [Manager configuration](../../server/internal/managerconf/object.go) | No | No | An unfinished atomic write of the Manager configuration. |
 | `managers/*/.lock` | [Manager configuration](../../server/internal/managerconf/lockdir_windows.go) | No | No | The Manager configuration lock file on Windows. |
@@ -135,11 +135,11 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `task-workspaces/` | [Node task execution](../../server/internal/node/taskworkspace/local/task_workspace.go) | No | No | Node-managed worktrees, private Git objects, and task execution state survive a Hub upgrade in place. |
 | `task-workspaces/stores/` | [Node work stores](../../server/internal/node/taskworkspace/local/managedworkspace/store.go) | No | No | Node-managed bare Git repositories hold the objects and branches shared by each repository's task worktrees. |
 | `artifacts/` | [Hub web publishing](../../server/internal/hub/artifacts/artifacts_store.go) | No | No | Content-addressed static site blobs for published web pages survive Hub upgrades in place. |
-| `start-requests/` | [Node Agent starts](../../server/internal/node/startreceipt/store.go) | No | No | Durable Agent start reservations and recent receipts owned by the Node. Hub upgrades and rollbacks leave these in place. |
+| `start-requests/` | [Node Agent starts](../../server/internal/node/sessionexec/startreceipt/store.go) | No | No | Durable Agent start reservations and recent receipts owned by the Node. Hub upgrades and rollbacks leave these in place. |
 | `finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/agentexec/termhost/reclaim/finished_close.go) | No | No | Node-local terminal tails saved before reclaiming finished Agent panes. |
-| `start-evidence/` | [Node start diagnostics](../../server/internal/node/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
+| `start-evidence/` | [Node start diagnostics](../../server/internal/node/sessionexec/startflow/startevidence_bundle.go) | No | No | Capped local bundles (start script, pane capture, record) kept after a failed Agent start for diagnosis; safe to delete. |
 | `repos/` | [Node Git mirrors](../../server/internal/node/taskworkspace/local/repo_mirror.go) | No | No | Git mirrors and the repository locks shared with Node work stores. |
-| `runtime-packages/` | Node Agent bridges ([opencode](../../server/internal/node/opencodebridge.go), [Kiro](../../server/internal/node/kirobridge.go)) | No | No | Agent bridge packages installed and managed by the Node. |
+| `runtime-packages/` | Node Agent bridges ([opencode](../../server/internal/node/runtimehost/companions/opencode.go), [Kiro](../../server/internal/node/runtimehost/companions/kiro.go)) | No | No | Agent bridge packages installed and managed by the Node. |
 | `agy-profiles/` | [Node Antigravity profiles](../../server/internal/node/agy_profiles.go) | No | No | Local profile metadata and per-profile HOME directories. Native OAuth credentials reside in these private homes and stay on the device across Hub upgrades. |
 | `agy-usage/` | [Node Antigravity quota reads](../../server/internal/node/agentexec/agy/usagedir/usagedir.go) | No | No | One usage-only `~/.gemini` per Antigravity data directory: links to its sign-in and settings, rebuilt before every quota read, and closed whole as a secret folder. |
 | `cache/` | [Hub, Manager, and Node](../../server/internal/identity/paths.go) | No | No | Derived images, media, downloads, package caches, and Hub What's New highlights can be fetched or rebuilt. |
@@ -215,7 +215,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant/guest/prepare.go) | No | No | Node-local work directories for short-lived meeting guests. |
 | `memory-merge/` | [Node memory merge](../../server/internal/node/assistant/memory/merge.go) | No | No | Node-local recovery files from Assistant memory merge runs. |
 | `memory-dream/` | [Node memory organization](../../server/internal/node/localext/dream_change.go) | No | No | Node-local receipts and recovery copies for Assistant memory organization. |
-| `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |
+| `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/runtimehost/companions/agy.go) | No | No | Node-local Antigravity bridge endpoint information. |
 | `agy-hooks.off` | [Node Antigravity hooks](../../server/internal/node/agyhooks.go) | No | No | Local preference to leave Antigravity hooks uninstalled. |
 | `cursor-hooks.off` | [Node Cursor CLI hooks](../../server/internal/node/agentexec/cursor/cursorhooks.go) | No | No | Local preference to leave Cursor CLI hooks uninstalled. |
 | `cursor-usage.off` | Operator and [Node Cursor CLI usage probe](../../server/internal/node/agentexec/cursor/usage_probe.go) | No | No | Local preference to skip Cursor CLI quota probes. |

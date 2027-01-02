@@ -14,6 +14,7 @@ import (
 
 	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -233,10 +234,8 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 			s.State = proto.StateOffline
 			s.UpdatedAt = time.Now().Add(-3 * time.Hour).UTC()
 		})
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{}
-		ft.s.todos.mu.Unlock()
+		bookForSeed(ft.s)
+		replaceTodoRowsForTest(ft.s, map[string]*todobook.Todo{})
 		raw := []byte(`{"idle_minutes":60,"close_terminal":false,"reason":"sweeper cleanup"}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/mac/"+row.SessionID+"/archive-idle", bytes.NewReader(raw))
 		req.SetPathValue("mid", "mac")
@@ -267,10 +266,8 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 			s.State = proto.StateOffline
 			s.UpdatedAt = time.Now().Add(-10 * 24 * time.Hour).UTC()
 		})
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{}
-		ft.s.todos.mu.Unlock()
+		bookForSeed(ft.s)
+		replaceTodoRowsForTest(ft.s, map[string]*todobook.Todo{})
 		if n := ft.s.archives().ArchiveClosed(context.Background(), ft.s.agentArchiveHost(), time.Now()); n != 1 {
 			t.Fatalf("archiveClosedSessions = %d, want 1", n)
 		}
@@ -307,11 +304,9 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 			s.UpdatedAt = time.Now().Add(-30 * time.Minute).UTC()
 		})
 		doneAt := time.Now().Add(-20 * time.Minute).UTC()
-		todo := &Todo{ID: "todo_retire1", Title: "Done task", Origin: "assistant", DoneAt: &doneAt, Agents: []TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}
-		ft.s.todos.mu.Lock()
-		ft.s.todos.loaded = true
-		ft.s.todos.todos = map[string]*Todo{todo.ID: todo}
-		ft.s.todos.mu.Unlock()
+		todo := &todobook.Todo{ID: "todo_retire1", Title: "Done task", Origin: "assistant", DoneAt: &doneAt, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: row.SessionID}}}
+		bookForSeed(ft.s)
+		replaceTodoRowsForTest(ft.s, map[string]*todobook.Todo{todo.ID: todo})
 		ft.s.archiveRetiredTaskAgent(context.Background(), doneTaskAgent{
 			todo:    todo.ID,
 			doneAt:  doneAt,
@@ -330,9 +325,7 @@ func TestAgentArchiveSourceTrackingAcrossPaths(t *testing.T) {
 		// Released link on the same completed task must abort post-retire archival.
 		ft2, row2 := closeTestService(t, func(s *proto.Session) { s.UpdatedAt = time.Now().Add(-30 * time.Minute).UTC() })
 		relAt := doneAt.Add(-time.Minute)
-		ft2.s.todos.mu.Lock()
-		ft2.s.todos.loaded, ft2.s.todos.todos = true, map[string]*Todo{"t_rel": {ID: "t_rel", Origin: "assistant", DoneAt: &doneAt, Agents: []TodoAgent{{MachineID: "mac", SessionID: row2.SessionID, ReleasedAt: &relAt}}}}
-		ft2.s.todos.mu.Unlock()
+		replaceTodoRowsForTest(ft2.s, map[string]*todobook.Todo{"t_rel": {ID: "t_rel", Origin: "assistant", DoneAt: &doneAt, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: row2.SessionID, ReleasedAt: &relAt}}}})
 		ft2.s.archiveRetiredTaskAgent(context.Background(), doneTaskAgent{todo: "t_rel", doneAt: doneAt, machine: "mac", session: row2.SessionID}, row2)
 		if archivedIDs(t, ft2.s)[row2.SessionID] {
 			t.Fatal("released task link was still archived by archiveRetiredTaskAgent")

@@ -64,7 +64,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 		n.listPolicy.Suggestions().DropNative(p.ID())
 		n.ttft.armIfUnarmed(p.ID(), time.Now(), ev.TurnObjectID())
 		had, resumed := p.CodexTurnStarted()
-		n.clearExitErrorBy(p)
+		n.processes.ClearExitErrorByProcess(p)
 		if resumed {
 			n.notifySessions()
 		}
@@ -149,7 +149,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 			n.logger.Printf("assistant codex %s: turn %s: %s", short(p.ID()), ev.TurnStatus(), failure)
 		}
 		failureKinds, failureKind := nodeassistant.CodexFailureKinds(failureKind, modelServiceFailure, assistantrecovery.ModelServiceFailure)
-		recovering := n.recoverAssistantResult(p, failure != "", failure, failureKinds...)
+		recovering := n.recoverAssistantResult(p, nil, failure != "", failure, failureKinds...)
 		if !recovering {
 			n.clearAssistantRecovery(p, failure == "")
 			if failure != "" {
@@ -157,7 +157,7 @@ func (n *Node) codexNotified(c *nodeassistant.CodexConn, method string, params j
 			}
 		}
 		manual, turnOK := p.CodexTurnEnded(recovering, ev.TurnStatus() == "completed", failure, failureKind)
-		n.clearExitErrorBy(p)
+		n.processes.ClearExitErrorByProcess(p)
 		if manual && !n.successorCompacts(p) { // the turn the compaction ran in ended before its item came: done, unless it failed
 			n.compactions().EndCompaction(p.ID(), snippet(failure))
 		}

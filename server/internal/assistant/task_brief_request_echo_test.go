@@ -19,7 +19,7 @@ import (
 
 func TestRequestEchoIsNotAnExtraAcceptanceCriterion(t *testing.T) {
 	request := "Use the research agent; wait for my approval before closing."
-	original := Todo{Supervision: &Supervision{DoneWhen: []string{"Report opens", request}, Reviews: []TaskReview{{Checks: []ReviewCheck{{Criterion: request}, {Criterion: "Report opens", Met: true}}}}}}
+	original := todobook.Todo{Supervision: &todobook.Supervision{DoneWhen: []string{"Report opens", request}, Reviews: []todobook.TaskReview{{Checks: []todobook.ReviewCheck{{Criterion: request}, {Criterion: "Report opens", Met: true}}}}}}
 	original.Supervision.Criteria = db.AlignTodoCriteria(original.Supervision.DoneWhen, nil)
 	before, _ := json.Marshal(original)
 	brief := briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Request: &briefs.BriefRequest{Text: request}}, Criteria: []string{"Report opens"}}
@@ -48,7 +48,7 @@ func TestRequestEchoIsNotAnExtraAcceptanceCriterion(t *testing.T) {
 
 func TestRequestEchoDoesNotMatchOnlyAPrefix(t *testing.T) {
 	prefix := strings.Repeat("a", 210)
-	task := Todo{Supervision: &Supervision{DoneWhen: []string{prefix + "actual criterion"}}}
+	task := todobook.Todo{Supervision: &todobook.Supervision{DoneWhen: []string{prefix + "actual criterion"}}}
 	brief := briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Request: &briefs.BriefRequest{Text: prefix + "different original request"}}, Criteria: []string{"Report opens"}}
 	if got := withoutRequestEcho(task, brief); !reflect.DeepEqual(got.Supervision, task.Supervision) {
 		t.Fatal("matched only a 200-byte prefix")
@@ -61,7 +61,7 @@ func TestRequestEchoIsFilteredOnBriefReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task.Supervision = &Supervision{}
+	task.Supervision = &todobook.Supervision{}
 	request := "Use the research agent and wait for approval."
 	_, err = s.tbriefs.Create(t.Context(), s, briefs.BriefRecord{StartedBy: briefs.ByOwner, Goal: "Report", Request: &briefs.BriefRequest{Text: request}, DoneWhen: []string{"Report opens"}}, task.ID)
 	if err != nil {
@@ -69,8 +69,8 @@ func TestRequestEchoIsFilteredOnBriefReads(t *testing.T) {
 	}
 	task.Supervision.DoneWhen = []string{"Report opens", request}
 	task.Supervision.Criteria = nil
-	task.Supervision.Reviews = []TaskReview{{Checks: []ReviewCheck{{Criterion: request}, {Criterion: "Report opens", Met: true}}}}
-	for name, read := range map[string]func(Todo) Todo{"detail": s.withBrief, "list": func(v Todo) Todo { return s.withBriefFrom(v, s.briefLinksWith(nil)) }} {
+	task.Supervision.Reviews = []todobook.TaskReview{{Checks: []todobook.ReviewCheck{{Criterion: request}, {Criterion: "Report opens", Met: true}}}}
+	for name, read := range map[string]func(todobook.Todo) todobook.Todo{"detail": s.withBrief, "list": func(v todobook.Todo) todobook.Todo { return s.withBriefFrom(v, s.briefLinksWith(nil)) }} {
 		got := read(task)
 		if len(got.Supervision.DoneWhen) != 1 || len(got.Supervision.Reviews[0].Checks) != 1 || got.Brief.Request.Text != request {
 			t.Fatalf("%s: done_when=%v checks=%v request=%+v", name, got.Supervision.DoneWhen, got.Supervision.Reviews[0].Checks, got.Brief.Request)
@@ -81,7 +81,7 @@ func TestRequestEchoIsFilteredOnBriefReads(t *testing.T) {
 func TestZeroCriteriaGoalCheckIsProjectedWithoutChangingScope(t *testing.T) {
 	goal := "Research the capability levels and wait for my approval."
 	artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/report.html"}
-	task := Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck, DoneWhen: []string{}, Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Evidence: "Report ready", Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}}}
+	task := todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewUserCheck, DoneWhen: []string{}, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{{Criterion: goal, Met: true, Evidence: "Report ready", Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}}}
 	before, _ := json.Marshal(task)
 	brief := briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: goal, Request: &briefs.BriefRequest{Text: goal}}, Criteria: []string{}}
 	got := withoutRequestEcho(task, brief)
@@ -116,8 +116,8 @@ func TestZeroCriteriaResearchGoalOnListAndDetailReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task.Supervision = &Supervision{State: todobook.ReviewUserCheck, DoneWhen: []string{}, Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/report.html"}}}}}}}
-	for name, read := range map[string]func(Todo) Todo{"detail": s.withBrief, "list": func(v Todo) Todo { return s.withBriefFrom(v, s.briefLinksWith(nil)) }} {
+	task.Supervision = &todobook.Supervision{State: todobook.ReviewUserCheck, DoneWhen: []string{}, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/report.html"}}}}}}}
+	for name, read := range map[string]func(todobook.Todo) todobook.Todo{"detail": s.withBrief, "list": func(v todobook.Todo) todobook.Todo { return s.withBriefFrom(v, s.briefLinksWith(nil)) }} {
 		got := read(task)
 		if got.GoalReview == nil || got.GoalReview.Text != goal || len(got.Supervision.Reviews[0].Checks) != 0 || len(got.Brief.Criteria) != 0 || got.Brief.WorkModeNow != assistantwire.WorkModeResearch || len(got.GoalReview.Artifacts) != 1 {
 			t.Fatalf("%s misclassified zero-criteria research goal: %+v", name, got)
@@ -133,7 +133,7 @@ func TestZeroCriteriaGoalKeepsObservedReferenceProducts(t *testing.T) {
 	const reference = "https://github.com/example/demo/pull/99"
 	at := time.Now().UTC()
 	artifact := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: "checked"}
-	task := Todo{PRURL: "https://github.com/example/demo/pull/12", OtherPRs: []stages.TodoPRStatus{{URL: reference, State: "merged", HeadOID: "current", CheckedAt: at}}, Supervision: &Supervision{Reviews: []TaskReview{{At: at, Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}}}
+	task := todobook.Todo{PRURL: "https://github.com/example/demo/pull/12", OtherPRs: []stages.TodoPRStatus{{URL: reference, State: "merged", HeadOID: "current", CheckedAt: at}}, Supervision: &todobook.Supervision{Reviews: []todobook.TaskReview{{At: at, Checks: []todobook.ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}}}}}
 	brief := briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: goal}, Criteria: []string{}}
 	got := withoutRequestEcho(task, brief)
 	if got.GoalReview == nil || got.GoalReview.Artifacts[0].ObservedState != "merged" || got.GoalReview.Artifacts[0].HeadOid != "checked" {
@@ -149,7 +149,7 @@ func TestZeroCriteriaGoalKeepsObservedReferenceProducts(t *testing.T) {
 
 func TestZeroCriteriaGoalDoesNotPromoteOlderReviewProducts(t *testing.T) {
 	goal := "Review the report"
-	task := Todo{Supervision: &Supervision{Reviews: []TaskReview{{Checks: []ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/old-report.html"}}}}}, {Checks: []ReviewCheck{}}}}}
+	task := todobook.Todo{Supervision: &todobook.Supervision{Reviews: []todobook.TaskReview{{Checks: []todobook.ReviewCheck{{Criterion: goal, Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "demo", Path: "/tmp/old-report.html"}}}}}, {Checks: []todobook.ReviewCheck{}}}}}
 	got := withoutRequestEcho(task, briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: goal}, Criteria: []string{}})
 	if got.GoalReview == nil || got.GoalReview.Checked || len(got.GoalReview.Artifacts) != 0 {
 		t.Fatal("historical goal products displaced current-report fallback")

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -18,7 +19,7 @@ import (
 type fixture struct {
 	offers                 map[string]assistantwire.ReadOffer
 	rows                   map[string]*db.CustodyRow
-	peer                   db.A2ARow
+	peer                   assistantwire.A2ARow
 	failed, closed, hidden bool
 	resolved               int // how often a caller's boundary was resolved
 }
@@ -31,7 +32,7 @@ func (f *fixture) Custody(_ context.Context, _, id string) (*db.CustodyRow, erro
 	}
 	return f.rows[id], nil
 }
-func (f *fixture) A2AGet(context.Context, string) (*db.A2ARow, error) { return &f.peer, nil }
+func (f *fixture) A2AGet(context.Context, string) (*assistantwire.A2ARow, error) { return &f.peer, nil }
 func (f *fixture) save(id, todo, peer string, g *assistantwire.DelegatedReadScopes) {
 	r := assistantwire.ResolvedLaunchWire{DelegatedReadScopes: g}
 	Bind(&r, todo, peer)
@@ -108,7 +109,7 @@ func TestReadLeaseRevalidation(t *testing.T) {
 			f.save("worker", "task", "", g)
 			if change == "peer" {
 				f.save("worker", "", "peer", g)
-				f.peer = db.A2ARow{ID: "peer", TargetMachine: "node", TargetSession: "worker", State: "working"}
+				f.peer = assistantwire.A2ARow{ID: "peer", TargetMachine: "node", TargetSession: "worker", State: "working"}
 			}
 			if _, ok := a.ForCall(ctx, "node", "worker", "docs_find", false); !ok {
 				t.Fatal("live lease refused")
@@ -225,5 +226,35 @@ func TestGrantResolvesTheCallerOnce(t *testing.T) {
 	f.hidden = true
 	if connector.VerifyDelegation(call, "node", "worker", "docs_find") || f.resolved != 2 {
 		t.Fatalf("a proof kept the boundary of its call (%d resolutions)", f.resolved)
+	}
+}
+
+type rawDBCustodyLedger struct {
+	*db.DB
+	row *db.CustodyRow
+}
+
+func (l rawDBCustodyLedger) Custody(context.Context, string, string) (*db.CustodyRow, error) {
+	return l.row, nil
+}
+
+func (l rawDBCustodyLedger) A2AStoreHandle() *a2astore.Store {
+	return a2astore.NewFromDB(l.DB)
+}
+
+func TestAccessLiveAdaptsA2AStoreThroughResolve(t *testing.T) {
+	ctx := t.Context()
+	a, f := setup()
+	g, err := a.Grant(ctx, "node", "main", true, []byte(`{"tools":["docs_find"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.save("worker", "", "peer-1", g)
+	adapted := New(f, rawDBCustodyLedger{DB: &db.DB{}, row: f.rows["worker"]}, nil, func(context.Context, string, string) func(string) bool {
+		return func(string) bool { return true }
+	}, nil)
+	// Detached *db.DB adapts via a2astore.Resolve and fails closed with ErrNilExecutor instead of panicking or silently granting.
+	if _, ok := adapted.ForCall(ctx, "node", "worker", "docs_find", false); ok {
+		t.Fatal("detached raw *db.DB unexpectedly granted A2A-bound delegated read")
 	}
 }

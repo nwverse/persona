@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// taskReviewLite is the small slice of assistant.TaskReview the usage
+// taskReviewLite is the small slice of task/book.TaskReview the usage
 // projection needs. devices must not import assistant (assistant imports
 // devices), so the JSON is decoded here against the same field names.
 type taskReviewLite struct {

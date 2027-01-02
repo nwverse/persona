@@ -107,8 +107,8 @@ internal fun SettingsHomePage(
         ),
         pageEntry(SettingsPage.Triage, R.string.settings_home_automation, PersonaIcons.schedule,
             R.string.settings_home_automation_detail, R.string.settings_search_automation_aliases),
-        pageEntry(SettingsPage.StandingAuthorizations, R.string.settings_standing_title, PersonaIcons.privacy,
-            R.string.settings_home_permissions_detail, R.string.settings_standing_search_aliases),
+        pageEntry(SettingsPage.StandingAuthorizations, R.string.settings_home_permissions_title, PersonaIcons.privacy,
+            R.string.settings_home_permissions_detail, R.string.settings_home_permissions_aliases),
     )
     val intelligenceSearchRows = listOfNotNull(
         services.sent?.takeUnless { services.demo }?.let {

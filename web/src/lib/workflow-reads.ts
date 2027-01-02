@@ -225,18 +225,29 @@ function commandLine(tasks: NonNullable<Session["background"]>, since?: string):
 export function backgroundWaitLine(s: Session | undefined): WaitLine | null {
   if (!s || !backgroundWaiting(s)) return null;
   const tasks = backgroundCommands(s);
-  if (!tasks) return null;
-  const hasCommandWait = tasks.length > 0 || (s.background_tasks_count ?? 0) > 0;
-  return commandLine(tasks, hasCommandWait ? s.state_since : undefined);
+  const commandBacked = hasBlockingBackgroundCommand(s);
+  if (tasks) {
+    return commandLine(tasks, commandBacked ? s.state_since : undefined);
+  }
+  // A retained agent/workflow entry or a legacy generic count can coexist without a listed shell/Monitor task.
+  if (commandBacked) return commandLine([], s.state_since);
+  return null;
 }
 
 /** Whether a `background_waiting` session actually holds blocking shell/monitor background commands (including summary
  *  rows that report `background_tasks_count > 0` without listing the `background` array). False for supervised task
- *  waits where the hub projects `background_waiting` with no shell/monitor commands. */
+ *  waits where the hub projects `background_waiting` with no shell/monitor commands. Older summaries lack the
+ *  independent command count; their generic `background_count` may include commands, so fail closed during rolling
+ *  upgrades instead of releasing the composer into unresolved background work. */
 export function hasBlockingBackgroundCommand(s: Session | undefined): boolean {
   if (!s) return false;
   const tasks = backgroundCommands(s);
-  return Boolean((tasks && tasks.length > 0) || (!s.background?.length && (s.background_tasks_count ?? 0) > 0));
+  // The summary count is authoritative even when a retained array also contains non-shell agent/workflow entries.
+  if (tasks && tasks.length > 0) return true;
+  if ((s.background_tasks_count ?? 0) > 0) return true;
+  return typeof s.waiting === "boolean" &&
+    s.background_tasks_count === undefined &&
+    (s.background_count ?? 0) > 0;
 }
 
 /** A real background command after the turn (#7341): the same first command and count as the wait line, but timed from

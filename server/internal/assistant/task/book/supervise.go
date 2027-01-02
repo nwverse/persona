@@ -60,7 +60,7 @@ type Supervision struct {
 	// needs_user, #1277). While it holds, task_review accepted is refused: closing the task would lose the decision.
 	// Its agent working again, or any review, clears it. nil when the last judgment said otherwise.
 	Waits *OwnerWait `json:"waits,omitempty"`
-	// PendingSince: when the task entered pending_review (updateSupervision keeps it: set on the way in, kept while the
+	// PendingSince: when the task entered pending_review (the review update keeps it: set on the way in, kept while the
 	// review waits, gone on the way out). The apps list a review younger than an hour with the tasks in progress, as
 	// its supervisor's to do, and an older one under Needs you (docs/assistant/unified-entry.md "Needs you and In
 	// progress"). nil in every other state, and for a task that waited for review before the hub kept the time.

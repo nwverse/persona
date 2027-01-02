@@ -60,16 +60,16 @@ func TestPlanPermissionCustodyHelpers(t *testing.T) {
 	if !HasBypassWriterCustody(ctx, h, "todo_1", noAgents) {
 		t.Fatal("expected non-readonly stage writer with full+bypassPermissions to pass")
 	}
-	if HasRestrictedWriterCustody(ctx, h, "todo_1", noAgents) {
+	if HasRestrictedWriterCustody(ctx, h, "todo_1", false, noAgents) {
 		t.Fatal("unexpected restriction for full+bypassPermissions writer")
 	}
 	h.observed = map[[2]string]string{{"m1", "s-writer"}: string(proto.DriverPermissionModeAcceptEdits)}
-	if !HasRestrictedWriterCustody(ctx, h, "todo_1", noAgents) {
+	if !HasRestrictedWriterCustody(ctx, h, "todo_1", false, noAgents) {
 		t.Fatal("live observed acceptEdits must restrict bypass escalation")
 	}
 	h.observed = nil
 	h.launched[[2]string{"m1", "s-writer"}] = assistantwire.ResolvedLaunchWire{Capability: "workspace", LegacyMode: string(proto.DriverPermissionModeAcceptEdits), Todo: "todo_1"}
-	if !HasRestrictedWriterCustody(ctx, h, "todo_1", noAgents) {
+	if !HasRestrictedWriterCustody(ctx, h, "todo_1", false, noAgents) {
 		t.Fatal("explicit workspace custody must restrict bypass escalation")
 	}
 
@@ -85,12 +85,76 @@ func TestPlanPermissionCustodyHelpers(t *testing.T) {
 		},
 	}
 	emitRO := func(fn func(string, string)) { fn("m1", "s-ro") }
-	if HasRestrictedWriterCustody(ctx, roOnly, "todo_1", emitRO) {
+	if HasRestrictedWriterCustody(ctx, roOnly, "todo_1", false, emitRO) {
 		t.Fatal("linked readonly stage session must not mark todo as having restricted writer custody")
 	}
 	roOnly.launched[[2]string{"m1", "s-ro"}] = assistantwire.ResolvedLaunchWire{Capability: "full", LegacyMode: proto.ModeBypass, Todo: "todo_1"}
 	if HasBypassWriterCustody(ctx, roOnly, "todo_1", emitRO) {
 		t.Fatal("linked readonly stage session must not grant bypass writer custody")
+	}
+}
+
+// A linked Agent that no stage started is no prior writer only while the to-do may already write and the Agent is still
+// the read-only one launched for it.
+func TestLinkedReadonlyAgentRestrictsWriters(t *testing.T) {
+	edits := string(proto.DriverPermissionModeAcceptEdits)
+	linked := [2]string{"m1", "s-linked"}
+	emitLinked := func(fn func(string, string)) { fn(linked[0], linked[1]) }
+	for _, tc := range []struct {
+		name                         string
+		mayWrite                     bool
+		todo, capability, mode, live string
+		want                         bool
+	}{
+		{"read-only", true, "todo_1", "readonly", proto.ModePlan, proto.ModePlan, false},
+		{"read-only, not seen", true, "todo_1", "readonly", proto.ModePlan, "", false},
+		{"read-only by instruction", true, "todo_1", "readonly", proto.ModePlan, proto.ModeBypass, false},
+		{"read-only, to-do has no write grant", false, "todo_1", "readonly", proto.ModePlan, proto.ModePlan, true},
+		{"switched to acceptEdits", true, "todo_1", "readonly", proto.ModePlan, edits, true},
+		{"switched to default", true, "todo_1", "readonly", proto.ModePlan, proto.ModeDefault, true},
+		{"switched to auto", true, "todo_1", "readonly", proto.ModePlan, "auto", true},
+		{"launched in acceptEdits, not seen", true, "todo_1", "readonly", edits, "", true},
+		{"launched in auto, not seen", true, "todo_1", "readonly", "auto", "", true},
+		{"launched in default, not seen", true, "todo_1", "readonly", proto.ModeDefault, "", false},
+		{"launched and seen in acceptEdits", true, "todo_1", "readonly", edits, edits, true},
+		{"read-only for another to-do, seen in acceptEdits", true, "todo_2", "readonly", proto.ModePlan, edits, true},
+		{"read-only for another to-do, seen in plan", true, "todo_2", "readonly", proto.ModePlan, proto.ModePlan, true},
+		{"workspace writer", true, "todo_1", "workspace", edits, edits, true},
+		{"workspace writer still planning", true, "todo_1", "workspace", proto.ModePlan, proto.ModePlan, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := permTestHost{
+				launched: map[[2]string]assistantwire.ResolvedLaunchWire{linked: {Capability: tc.capability, LegacyMode: tc.mode, Todo: tc.todo}},
+				observed: map[[2]string]string{linked: tc.live},
+			}
+			if got := HasRestrictedWriterCustody(context.Background(), h, "todo_1", tc.mayWrite, emitLinked); got != tc.want {
+				t.Fatalf("restricted writer custody = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Before any writer ran, only a writable task of the plan in force tells that a linked read-only Agent is a bystander.
+func TestStagePermissionWithLinkedReadonlyAgent(t *testing.T) {
+	linked := [2]string{"m1", "s-linked"}
+	h := permTestHost{launched: map[[2]string]assistantwire.ResolvedLaunchWire{linked: {Capability: "readonly", LegacyMode: proto.ModePlan, Todo: "todo_1"}}}
+	for _, tc := range []struct {
+		name                             string
+		planOK, planGrants, planReadonly bool
+		want                             string
+	}{
+		{"writable plan", true, true, false, proto.ModeBypass},
+		{"read-only plan", true, true, true, ""},
+		{"no plan, or read-only history", true, false, false, ""},
+		{"plan not in force", false, true, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := ResolveAutonomousStagePermission(context.Background(), h, "todo_1", func(fn func(string, string)) { fn(linked[0], linked[1]) },
+				tc.planOK, tc.planGrants, tc.planReadonly, false, "", "", proto.ModeBypass, "full", false, "", nil)
+			if got != tc.want {
+				t.Fatalf("mode = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

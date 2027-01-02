@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -54,7 +55,7 @@ func TestAdoptTaskLeader(t *testing.T) {
 			if res := call(c.SessionID, "task_plan", workerArgs(nil)); res.IsError {
 				t.Fatalf("plan: %+v", res)
 			}
-			var worker Todo
+			var worker todobook.Todo
 			waitFor(t, "the adopted leader's worker", func() bool {
 				rows := todosOpenedBy(s, "box/"+c.SessionID)
 				if len(rows) != 1 || len(rows[0].Agents) != 1 {

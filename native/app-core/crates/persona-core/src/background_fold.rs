@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::projection_input::{Record, Time};
 use text::Prompt;
+#[cfg(feature = "chat-replay")]
+pub(crate) use text::cut_off;
 use tools::Call;
 
 #[derive(Debug, Deserialize)]
@@ -23,6 +25,23 @@ pub struct Input(Record<Round>);
 #[serde(deny_unknown_fields)]
 struct Round {
     items: Vec<Record<Item>>,
+    #[serde(default, deserialize_with = "crate::projection_input::word")]
+    display: Display,
+}
+
+/// Raw transcript pages and structured conversation history have different provenance readers.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Display {
+    #[default]
+    Raw,
+    Structured,
+}
+
+enum Marks {
+    Owner,
+    Automated,
+    ScheduledFailure,
 }
 
 #[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -79,6 +98,12 @@ struct Source {
     title: Option<String>,
     owner_quoted: Option<bool>,
     owner_subscribed: Option<bool>,
+}
+
+impl Source {
+    fn owner(&self) -> bool {
+        self.owner_quoted == Some(true) || self.owner_subscribed == Some(true)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,19 +166,40 @@ pub struct Projection<'a> {
     pub marked: Option<&'a ItemId>,
 }
 
-// prompts.ItemSource accepts a persisted conversation only for the matching A2A delivery.
-// Older supervision segments may lack relay_id, but a contradictory one is never trusted.
-fn matches_delivery(id: &str, source: &crate::projection_input::MessageSource) -> bool {
-    if id.is_empty() {
-        return true;
-    }
-    match source.kind.as_str() {
-        "conversation" => id.starts_with("persona-a2a-") && source.relay_id == id,
-        "supervision" => id.strip_prefix("segment-once:").is_some_and(|relay| {
-            relay.starts_with("relay-") && (source.relay_id.is_empty() || source.relay_id == relay)
-        }),
-        _ => false,
-    }
+#[derive(PartialEq)]
+enum Fold {
+    Eligible(Origin),
+    Locked(Lock),
+    // timelinewire.Decide rejects an unknown class before considering any other lock.
+    Unclassified,
+}
+
+// ItemSource accepts a reaction only when both persisted IDs bind it to the delivery.
+// StructuredItemSource also recognizes scheduler segments, for display only. Neither
+// a pasted source nor a contradictory relay ID can establish that provenance.
+fn legacy_source(id: &str, meta: crate::projection_input::MessageSource) -> Option<Source> {
+    let kind = Origin::deserialize(Value::String(meta.kind)).ok()?;
+    let relay = &meta.relay_id;
+    let bound = if id.is_empty() {
+        kind != Origin::Reaction || relay.is_empty() || *relay == meta.reaction_id
+    } else if let Some(segment) = id.strip_prefix("segment-once:") {
+        (relay.is_empty() || relay == segment)
+            && match kind {
+                Origin::Supervision => segment.starts_with("relay-"),
+                Origin::Notice => segment.starts_with("relay-") && !relay.is_empty() && meta.owner_subscribed,
+                Origin::Reaction => segment.starts_with("relay-") && meta.reaction_id == segment && !relay.is_empty(),
+                Origin::Patrol | Origin::Followup | Origin::ScheduledTask => segment.starts_with("sched-"),
+                _ => false,
+            }
+    } else {
+        kind == Origin::Conversation && id.starts_with("persona-a2a-") && relay == id
+    };
+    bound.then_some(Source {
+        kind,
+        title: meta.title,
+        owner_quoted: Some(meta.owner_quoted),
+        owner_subscribed: Some(meta.owner_subscribed),
+    })
 }
 
 impl Item {
@@ -170,7 +216,7 @@ impl Item {
 
     // FormalReplies marks automated stretches even when the source cannot authorize folding.
     // Resolve the opening once so the two decisions see the same legacy injection and owner level.
-    fn provenance(&self) -> (Result<Origin, Lock>, bool) {
+    fn provenance(&self, display: Display) -> (Fold, Marks) {
         let opening = text::opening(self.text());
         let client_id = self.client_msg_id.as_deref().unwrap_or_default();
         let local_text = self.kind == Kind::Text && self.from.as_deref().unwrap_or_default().is_empty();
@@ -184,23 +230,31 @@ impl Item {
             None
         };
         let persisted = metadata
-            .filter(|meta| local_text && matches_delivery(client_id, meta))
-            .map(|meta| Source {
-                kind: Origin::deserialize(Value::String(meta.kind)).unwrap_or(Origin::Unknown),
-                title: meta.title,
-                owner_quoted: Some(meta.owner_quoted),
-                owner_subscribed: Some(meta.owner_subscribed),
-            });
-        let source = self.source.as_deref().or(persisted.as_ref());
-        if source.is_some_and(|s| s.owner_quoted == Some(true) || s.owner_subscribed == Some(true))
-            || prompt == Some(Prompt::User)
-        {
-            return (Err(Lock::OwnerContent), false);
+            .filter(|_| local_text)
+            .and_then(|meta| legacy_source(client_id, meta));
+        // ItemSource does not accept scheduler segments by themselves. Only the explicit
+        // structured history reader can recover a failure from their metadata. Never feed
+        // that evidence to the raw timeline classifier or mask a real source or injection.
+        let (source, schedule) = match (self.source.as_deref(), persisted.as_ref()) {
+            (Some(explicit), _) => (Some(explicit), None),
+            (None, Some(meta)) if client_id.starts_with("segment-once:sched-") => (None, Some(meta)),
+            (None, meta) => (meta, None),
+        };
+        if source.is_some_and(Source::owner) || prompt == Some(Prompt::User) {
+            return (Fold::Locked(Lock::OwnerContent), Marks::Owner);
         }
         let relay = opening.relay && local_text && client_id.is_empty() && !pasted;
         let automated = prompt.is_some() || source.is_some_and(|s| s.kind != Origin::Unknown) || relay;
-        if !automated || opening.quoted {
-            return (Err(Lock::OwnerContent), automated);
+        if !automated {
+            let marks = if display == Display::Structured && schedule.is_some_and(|s| !s.owner()) {
+                Marks::ScheduledFailure
+            } else {
+                Marks::Owner
+            };
+            return (Fold::Locked(Lock::OwnerContent), marks);
+        }
+        if opening.quoted {
+            return (Fold::Locked(Lock::OwnerContent), Marks::Automated);
         }
         let origin = match source {
             Some(source) => source.kind,
@@ -208,23 +262,24 @@ impl Item {
             None => match prompt {
                 Some(Prompt::Supervision) => Origin::Supervision,
                 Some(Prompt::Followup | Prompt::Continuation) => Origin::Followup,
-                _ => return (Err(Lock::OwnerContent), automated),
+                _ => return (Fold::Locked(Lock::OwnerContent), Marks::Automated),
             },
         };
         let fold = match origin {
-            Origin::Followup if prompt == Some(Prompt::Continuation) => Err(Lock::OwnerContent),
+            Origin::Followup if prompt == Some(Prompt::Continuation) => Fold::Locked(Lock::OwnerContent),
             Origin::Followup
                 if prompt.is_none()
                     && source
                         .and_then(|s| s.title.as_deref())
                         .is_none_or(|s| s.trim().is_empty()) =>
             {
-                Err(Lock::Unknown)
+                Fold::Locked(Lock::Unknown)
             }
-            Origin::Reaction | Origin::Notice | Origin::Extension | Origin::Unknown => Err(Lock::Unknown),
-            _ => Ok(origin),
+            Origin::Reaction if prompt.is_none() => Fold::Unclassified,
+            Origin::Reaction | Origin::Notice | Origin::Extension | Origin::Unknown => Fold::Locked(Lock::Unknown),
+            _ => Fold::Eligible(origin),
         };
-        (fold, automated)
+        (fold, Marks::Automated)
     }
 
     fn tool_id(&self) -> Result<&ToolId, &'static str> {
@@ -266,9 +321,9 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     if !first.opening() || first.queued == Some(true) || items.len() > 10_000 {
         return Err("expected one bounded round");
     }
-    let (origin, automated) = first.provenance();
+    let (fold, marks) = first.provenance(input.0.display);
     let mut facts = Evidence::default();
-    if let Err(reason) = origin {
+    if let Fold::Locked(reason) = fold {
         facts.block(reason);
     }
     // The hub cannot publish a fold range without an opening instant. Go's zero time is not Unix epoch.
@@ -331,7 +386,7 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
     let silent = facts
         .clean_finish
-        .filter(|_| origin == Ok(Origin::Supervision) && !facts.promoted_or_failed);
+        .filter(|_| fold == Fold::Eligible(Origin::Supervision) && !facts.promoted_or_failed);
     let failure = items
         .iter()
         .enumerate()
@@ -346,10 +401,20 @@ pub fn project(input: &Input) -> Result<Projection<'_>, &'static str> {
     }
     // FormalReplies marks a closing answer before considering the last failure. A pre-existing
     // promotion is never removed, including on a non-automated input.
-    let mark = visible.or(failure).filter(|_| automated).max(promoted);
+    let mark = match marks {
+        Marks::Automated => visible.or(failure),
+        Marks::ScheduledFailure if visible.is_none() => failure,
+        Marks::Owner | Marks::ScheduledFailure => None,
+    }
+    .max(promoted);
+    let lock = if fold == Fold::Unclassified {
+        Some(Lock::Unknown)
+    } else {
+        facts.lock
+    };
     Ok(Projection {
-        folds: facts.lock.is_none(),
-        lock: facts.lock,
+        folds: lock.is_none(),
+        lock,
         marked: mark.map(|i| &items[i].id),
     })
 }

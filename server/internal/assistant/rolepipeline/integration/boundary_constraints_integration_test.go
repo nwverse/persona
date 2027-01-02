@@ -29,6 +29,7 @@ type roleBoundaryStore struct {
 	mu        sync.Mutex
 	plans     map[string]db.TaskPlanRow
 	planSaved func() // called once a new plan is saved, so before anything of it starts
+	startsErr error  // what reading the started plans of a to-do fails with
 }
 
 func newRoleBoundaryStore(mem *platformtest.MemStore) *roleBoundaryStore {
@@ -127,7 +128,7 @@ func (s *roleBoundaryStore) StartedTaskPlansForTodo(_ context.Context, todoID st
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out, s.startsErr
 }
 
 func (s *roleBoundaryStore) StartedTaskPlansForTodos(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {

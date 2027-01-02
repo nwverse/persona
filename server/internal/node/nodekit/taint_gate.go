@@ -1,10 +1,7 @@
 package nodekit
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
-	"io"
 	"os/exec"
 	"strings"
 
@@ -49,38 +46,6 @@ func IsCleanOwnerText(text string) bool {
 		return false
 	}
 	return !strings.Contains(strings.ToLower(text), "<untrusted_external_content")
-}
-
-// ClearContentTaintExact reports whether params carries an exact top-level "clear_content_taint": true
-// entry with no case-variant or duplicate keys that Go's case-insensitive JSON decoder would also match.
-func ClearContentTaintExact(params json.RawMessage) bool {
-	if len(params) == 0 {
-		return false
-	}
-	dec := json.NewDecoder(bytes.NewReader(params))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return false
-	}
-	seen := false
-	for dec.More() {
-		tok, err := dec.Token()
-		key, ok := tok.(string)
-		var val json.RawMessage
-		if err != nil || !ok || dec.Decode(&val) != nil {
-			return false
-		}
-		if strings.EqualFold(key, proto.ParamClearContentTaint) {
-			if seen || key != proto.ParamClearContentTaint || strings.TrimSpace(string(val)) != "true" {
-				return false
-			}
-			seen = true
-		}
-	}
-	if _, err := dec.Token(); err != nil {
-		return false
-	}
-	_, err := dec.Token()
-	return seen && err == io.EOF
 }
 
 // AssistantResultSessionID extracts the session_id returned by an assistant.send RPC response map.

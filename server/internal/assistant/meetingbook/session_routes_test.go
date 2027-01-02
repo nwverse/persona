@@ -3,6 +3,8 @@ package meetingbook
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,7 +14,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -174,5 +178,118 @@ func TestRecordingAuxKeepsRecapNotes(t *testing.T) {
 	}
 	if core.notifies != 0 || core.meetingCh != 0 {
 		t.Errorf("told %d and %d times", core.notifies, core.meetingCh)
+	}
+}
+
+type testRecordingBlobCodec struct {
+	aead cipher.AEAD
+}
+
+func newTestRecordingBlobCodec(t *testing.T) kb.BlobCodec {
+	t.Helper()
+	block, err := aes.NewCipher(bytes.Repeat([]byte{0x42}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testRecordingBlobCodec{aead: aead}
+}
+
+func (c *testRecordingBlobCodec) Seal(_ context.Context, scope kb.KeyScope, aad, plaintext []byte) ([]byte, error) {
+	nonce := make([]byte, c.aead.NonceSize())
+	return c.aead.Seal(nonce, nonce, plaintext, append([]byte(string(scope)+"|"), aad...)), nil
+}
+
+func (c *testRecordingBlobCodec) Open(_ context.Context, scope kb.KeyScope, aad, ciphertext []byte) ([]byte, error) {
+	ns := c.aead.NonceSize()
+	if len(ciphertext) < ns {
+		return nil, errors.New("short ciphertext")
+	}
+	return c.aead.Open(nil, ciphertext[:ns], ciphertext[ns:], append([]byte(string(scope)+"|"), aad...))
+}
+
+func TestRecordingAuxWriteSealedTrimmedMetaAndFailClosed(t *testing.T) {
+	const id = recordingwire.ID("0f8fad5b-d9cb-469f-a165-70867728950e")
+	codec := newTestRecordingBlobCodec(t)
+	st, err := kb.NewStoreWithOptions(t.TempDir(), nil, kb.WithBlobCodec(codec, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := &kb.Engine{
+		Store:             st,
+		RecordingDaysFunc: func() int { return 7 },
+		MinutesDaysFunc:   func() int { return 0 },
+	}
+	oldStart := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	rec := &kb.Recording{
+		ID:        id,
+		Title:     "Old Meeting",
+		Kind:      kb.RecordingMeeting,
+		StartedAt: oldStart,
+		Complete:  true,
+	}
+	core := eng.RecordingCore()
+	if err := core.CommitRecording(rec, []kb.RecordingSegment{{Start: 0, End: 3, Text: "hello"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Persist minutes so retention trims (setting trimmed_at) instead of deleting.
+	if err := core.WriteDurable(core.Path(id, recordingwire.FileMinutes), []byte(`{"version":1,"title":"Old Meeting"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.WriteDurable(core.Path(id, recordingwire.FileMinutesMarkdown), []byte("# Old Meeting\n")); err != nil {
+		t.Fatal(err)
+	}
+	eng.PruneRecordings(oldStart.AddDate(0, 0, 30))
+
+	// Confirm meta.json on disk is sealed ciphertext, not plaintext JSON.
+	rawMeta, err := os.ReadFile(core.Path(id, recordingwire.FileMeta))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rawMeta, []byte("trimmed_at")) {
+		t.Fatalf("expected trimmed meta.json to be sealed on disk, got %q", rawMeta)
+	}
+
+	handler := NewSessionHandler(nil, func(context.Context) (any, error) { return core, nil })
+	for _, file := range []recordingwire.File{recordingwire.FileHubSegments, recordingwire.FileSpeakerTurns} {
+		body, err := json.Marshal(recordingAuxWriteRequest{
+			DomainID: string(id), File: string(file), Data: []byte(`{"late":true}`), CreateOnly: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RecordingSessionPrefix+"aux/write", bytes.NewReader(body)))
+		if w.Code != http.StatusConflict {
+			t.Fatalf("aux/write(%s) on sealed trimmed recording = %d (%s), want 409 Conflict", file, w.Code, w.Body.String())
+		}
+		if _, err := os.Stat(core.Path(id, file)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("aux file %s must not be created after sealed trim rejection: %v", file, err)
+		}
+	}
+
+	// Fail closed when raw meta.json is unreadable/non-JSON (e.g. sealed envelope without decoder or corrupted meta).
+	plainCore := &sessionAuxTestCore{dir: t.TempDir(), id: id, files: &sessionAuxTestLocker{}}
+	if err := plainCore.WriteDurable(plainCore.Path(id, recordingwire.FileMeta), []byte{0xff, 0x00, 0xfe, 0x01}); err != nil {
+		t.Fatal(err)
+	}
+	plainCore.writes = 0
+	failClosedHandler := NewSessionHandler(nil, func(context.Context) (any, error) { return plainCore, nil })
+	body, err := json.Marshal(recordingAuxWriteRequest{
+		DomainID: string(id), File: string(recordingwire.FileHubSegments), Data: []byte(`{"late":true}`), CreateOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	failClosedHandler.ServeHTTP(w, httptest.NewRequest(http.MethodPost, RecordingSessionPrefix+"aux/write", bytes.NewReader(body)))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("aux/write on undecodable meta.json = %d (%s), want 503 Service Unavailable (fail-closed)", w.Code, w.Body.String())
+	}
+	if plainCore.writes != 0 {
+		t.Fatalf("undecodable meta.json must not allow aux write, got writes=%d", plainCore.writes)
 	}
 }

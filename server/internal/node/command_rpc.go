@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -92,7 +93,7 @@ func (n *Node) InboxCommandRead(ctx context.Context, command, cwd, launchCwd str
 	return cuaBashVerdict(ctx, command) == "" && secrets.OpRefusal(command) == "" && n.inboxLocalReadOnlyBash(command, cwd, launchCwd, cfg, v)
 }
 func (n *Node) DocPreparePermAllowed(ctx context.Context, sid, cwd string) bool {
-	if n.peer == nil || webBundleSessionReserved(sid) || n.processes.RoundParent(n.state, sid) != "" || runtimeowner.IsAgyDesktopSessionID(sid) || n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid) {
+	if n.peer == nil || startflow.Reserved(sid) || n.processes.RoundParent(n.state, sid) != "" || runtimeowner.IsAgyDesktopSessionID(sid) || n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid) {
 		return false
 	}
 	if n.state != nil {
@@ -112,5 +113,5 @@ func (n *Node) DocPreparePermAllowed(ctx context.Context, sid, cwd string) bool 
 
 func (n *Node) commandLaunch() approval.Launch {
 	return approval.NewLaunch(n.commandLink(), n.commands.Lookup(larkShellOutput), n.home, n.dir).
-		WithSkills(&n.preparations, &n.assistantState.assistantSkillsMu, n.logger, n.processCategories)
+		WithSkills(&n.preparations, n.logger, n.processCategories)
 }

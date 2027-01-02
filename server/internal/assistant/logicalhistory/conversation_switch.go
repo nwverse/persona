@@ -5,6 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
@@ -28,10 +33,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"maps"
-	"slices"
-	"strings"
-	"time"
 )
 
 func KnownSegmentTarget(target devicewire.SegmentTarget) bool {
@@ -77,6 +78,13 @@ func (sw *Component) ConversationExecutionView(machine, id string, row proto.Ses
 		pending = sw.supervision.PendingInteractions()
 	}
 	return sw.ConversationExecutionViewWith(context.Background(), machine, id, row, fresh, pending, len(logicalSwitchPending) > 0 && logicalSwitchPending[0])
+}
+
+// ConversationSwitchBlocked reports whether work other than the active turn prevents a switch,
+// and separately whether a pending interaction needs the owner's answer first.
+func (sw *Component) ConversationSwitchBlocked(machine, id string, row proto.Session, fresh bool) (blocked, needsYou bool) {
+	v := sw.ConversationExecutionView(machine, id, row, fresh)
+	return v.SwitchBlocked(), v.NeedsYou()
 }
 
 // ConversationSwitchBusy reports whether conversation id on machine is currently busy for switching.

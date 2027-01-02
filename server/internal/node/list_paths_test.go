@@ -12,17 +12,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -257,7 +257,7 @@ func TestListPassAssistantChecks(t *testing.T) {
 	if row := rows[recentID]; row.ReadOnlyReason != "" || row.Capabilities != nil {
 		t.Errorf("the exit sweep made the recent assistant view only: %+v", row)
 	}
-	if row := rows[sidA]; row.Status != proto.StatusOffline || row.ReadOnlyReason != stoppedReason || row.Capabilities == nil || !row.Capabilities.Terminal {
+	if row := rows[sidA]; row.Status != proto.StatusOffline || row.ReadOnlyReason != startflow.StoppedReason || row.Capabilities == nil || !row.Capabilities.Terminal {
 		t.Errorf("the pass's ordinary offline row did not get stopped capabilities: %+v", row)
 	}
 }
@@ -464,7 +464,7 @@ func TestListPassAssistantChecksDeletedTranscript(t *testing.T) {
 	stamp(now.Add(-time.Minute))
 	next, calls := countedPollExistsPass(t, n, at.Add(time.Second))
 	got, want := row(next), row(nil)
-	if got.ReadOnlyReason != stoppedReason || got.Capabilities == nil || !got.Capabilities.Terminal || calls[path] != 1 {
+	if got.ReadOnlyReason != startflow.StoppedReason || got.Capabilities == nil || !got.Capabilities.Terminal || calls[path] != 1 {
 		t.Fatalf("next poll did not mark the stale inventory row stopped after one file probe: row=%+v, probes=%d", got, calls[path])
 	}
 	if !reflect.DeepEqual(got, want) {

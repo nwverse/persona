@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
+	inboxdraft "github.com/nwverse/persona/server/internal/assistant/inbox/assist/draft"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -230,13 +231,13 @@ func TestInboxVisibilityQuarantineAndFreshConfigBlocksSuggestions(t *testing.T) 
 			t.Fatal(err)
 		}
 		a := record.SuggestionAttempt(it, 1)
-		if len(lark.got) != 1 || a == nil || a.Status != suggestionSent {
+		if len(lark.got) != 1 || a == nil || a.Status != record.SuggestionSent {
 			t.Fatalf("test setup: sent=%d attempt=%+v", len(lark.got), a)
 		}
 		text, proposal := a.Text, a.Proposal
 		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
 		h.Service.inboxAccess().Quarantine(context.Background(), visibilityTestConfig())
-		if !it.VisibilityExcluded || len(it.SuggestionAttempts) != 1 || a.Status != suggestionSent || a.Text != text || a.Proposal != proposal || len(lark.got) != 1 {
+		if !it.VisibilityExcluded || len(it.SuggestionAttempts) != 1 || a.Status != record.SuggestionSent || a.Text != text || a.Proposal != proposal || len(lark.got) != 1 {
 			t.Fatalf("sent audit or resend changed during quarantine: attempts=%+v sent=%+v", it.SuggestionAttempts, lark.got)
 		}
 	})
@@ -274,7 +275,7 @@ func TestInboxVisibilityFreshNonReplySuggestion(t *testing.T) {
 				it.Agent.SessionID = "session-visibility-association"
 				h.Service.inbox.Release()
 			}
-			if _, _, err := h.Service.suggest(context.Background(), "session-visibility-association", assist.SuggestIn{Kind: SuggestConclusion, Text: "Delayed private conclusion", Outcome: "fyi"}); err == nil || record.CurrentSuggestion(it) != nil {
+			if _, _, err := h.Service.suggest(context.Background(), "session-visibility-association", assist.SuggestIn{Kind: record.SuggestConclusion, Text: "Delayed private conclusion", Outcome: "fyi"}); err == nil || record.CurrentSuggestion(it) != nil {
 				t.Fatalf("conclusion used pre-wait visibility: err=%v sug=%+v", err, record.CurrentSuggestion(it))
 			}
 		})
@@ -289,7 +290,7 @@ func TestInboxVisibilityAgentUsesFreshConfig(t *testing.T) {
 			h.cacheConfig(assistantwire.InboxConfig{})
 			it := disabledTwinItem(h, "visibility-agent", record.HandlingDone, record.AgentSkipped, "parent-session")
 			it.Source, it.Lark = "lark", &InboxLark{FeedID: "synthetic-private", IsGroup: true}
-			g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic private request", At: time.Now(), MachineID: "server"}
+			g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the synthetic private request", At: time.Now(), MachineID: "server"}
 			var err error
 			if handed {
 				_, err = h.Service.confirmHandedAgent(context.Background(), h.Service.inbox.inboxRef(it), g, g.Text, false, nil, nil, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
@@ -360,7 +361,7 @@ func TestInboxVisibilityTriageAndReplyVetoBeforeModel(t *testing.T) {
 			it := putLarkVisibilityItem(h, "lark:synthetic-private:triage", "synthetic-private", time.Now())
 			it.Context, it.TriagedAt = "SECRET-PRIVATE-TRIAGE", ""
 			if stored {
-				if w := h.Service.triage(t.Context(), h.Service.inbox.inboxRef(it)); w != nil {
+				if w := h.Service.inbox.triage.One(t.Context(), h.Service.inbox.inboxRef(it)); w != nil {
 					t.Fatal("excluded stored item produced a triage write")
 				}
 			} else {
@@ -601,12 +602,12 @@ func TestInboxVisibilityMergeUndoRetainsContributorVisibility(t *testing.T) {
 	}
 }
 
-func visibilityDraftAuthorization(it *record.InboxItem, text string, policy *assistantwire.InboxReplyPolicyConfig, applied bool) onDemandDraftAuthorization {
+func visibilityDraftAuthorization(it *record.InboxItem, text string, policy *assistantwire.InboxReplyPolicyConfig, applied bool) inboxdraft.Authorization {
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, Draft: text}
 	if applied {
 		it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev = "ordinary_coordination", record.ReplyRouteOwnerDraft, record.ReplyPolicyContentVersion(it), policy.Revision
 	}
-	return onDemandDraftAuthorization{before: record.StateOf(it), policy: policy, applied: applied}
+	return inboxdraft.NewAuthorization(record.StateOf(it), policy, applied)
 }
 
 func TestInboxVisibilityDraftPublicationLegacyFreshVisibility(t *testing.T) {
@@ -638,11 +639,11 @@ func TestInboxVisibilityDraftPublicationPolicyFreshVisibility(t *testing.T) {
 			}
 			policy := legacyReplyPolicyTestConfig()
 			authorization := visibilityDraftAuthorization(it, "SYNTHETIC-POLICY-DRAFT", policy, true)
-			authorization.card.ID, authorization.card.Version = "tc_00000000000000f7", 1
+			authorization = authorization.WithToneCard(proto.ToneCardRef{ID: "tc_00000000000000f7", Version: 1})
 			setInboxConfigQueue(h, assistantwire.InboxConfig{ReplyPolicy: policy, Visibility: visibility})
 			if got, err := h.Service.finishOnDemandDraft(context.Background(), it.ID, "SYNTHETIC-POLICY-DRAFT", authorization, nil); excluded && (!errors.Is(err, record.ErrCannotReply) || record.CurrentSuggestion(it) != nil) {
 				t.Errorf("policy draft visibility: err=%v text=%q sug=%+v", err, got, record.CurrentSuggestion(it))
-			} else if !excluded && (err != nil || got != "SYNTHETIC-POLICY-DRAFT" || record.CurrentSuggestion(it) == nil || record.CurrentSuggestion(it).ToneCard != authorization.card) {
+			} else if !excluded && (err != nil || got != "SYNTHETIC-POLICY-DRAFT" || record.CurrentSuggestion(it) == nil || record.CurrentSuggestion(it).ToneCard != authorization.ToneCard()) {
 				t.Fatalf("unchanged policy draft control: text %q, err %v, sug %+v", got, err, record.CurrentSuggestion(it))
 			}
 		})
@@ -650,7 +651,7 @@ func TestInboxVisibilityDraftPublicationPolicyFreshVisibility(t *testing.T) {
 }
 
 func TestInboxVisibilityTodoAndConclusionConfirmationFreshConfig(t *testing.T) {
-	for _, kind := range []string{SuggestTodo, SuggestConclusion} {
+	for _, kind := range []string{record.SuggestTodo, record.SuggestConclusion} {
 		for _, change := range []string{"unchanged", "new exclusion", "configuration failure"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				h, _, it := handledPrivateLarkHub(t, "")

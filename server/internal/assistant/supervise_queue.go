@@ -5,6 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -14,10 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"maps"
-	"slices"
-	"strings"
-	"time"
 )
 
 // queuedConversations is the conversations a message waits for.
@@ -72,7 +73,7 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 
 // recheckDigestTo honors explicit moves through the same policy as immediate dispatch. Otherwise it preserves
 func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g supervisequeue.Signal) string {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if g.TaskResultID != "" {
 		return g.To
 	}
@@ -135,7 +136,7 @@ func (s *Service) legacySupervisionAllStaleFor(ctx context.Context, cfg Settings
 		return false
 	}
 	for _, id := range ids {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if !ok || t.ClosedForGood() || (t.Supervision != nil && t.Supervision.Assigned() && s.effectiveSupervisor(ctx, cfg, t) != to) {
 			continue
 		}
@@ -260,27 +261,27 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		} else if !live {
 			continue
 		}
-		if t, ok := s.todoNow(g.Todo); ok && t.DoneAt == nil && g.Kind == supervisequeue.SigNeedsYou {
+		if t, ok := s.book().Now(g.Todo); ok && t.DoneAt == nil && g.Kind == supervisequeue.SigNeedsYou {
 			if _, known := s.taskNeedsRecheck(ctx, t); !known {
 				return msg, false, true, false
 			}
 		}
 		if g.Kind == supervisequeue.SigTodoReady {
-			if t, ok := s.todoNow(g.Todo); ok && t.DoneAt == nil {
+			if t, ok := s.book().Now(g.Todo); ok && t.DoneAt == nil {
 				if _, _, err := s.checkTodoAfterReady(ctx, t); err != nil {
 					return msg, false, true, false
 				}
 			}
 		}
 		if g.Kind == supervisequeue.SigPRMerged {
-			if t, ok := s.todoNow(g.Todo); ok && t.DoneAt == nil {
+			if t, ok := s.book().Now(g.Todo); ok && t.DoneAt == nil {
 				if _, _, err := s.checkUnparkedPRMerged(ctx, t, g.PRURL); err != nil {
 					return msg, false, true, false
 				}
 			}
 		}
 		if g.Kind == supervisequeue.SigParentCloseout {
-			if t, ok := s.todoNow(g.Todo); ok && t.DoneAt == nil {
+			if t, ok := s.book().Now(g.Todo); ok && t.DoneAt == nil {
 				if _, _, _, err := s.checkParentCloseoutReady(ctx, t); err != nil {
 					return msg, false, true, false
 				}
@@ -289,7 +290,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		if g.Kind == supervisequeue.SigCoveredByDone {
 			// The look-back is valid as long as the covering task is terminal; the digest entry revalidates exact state.
 			if g.CoveredByDone != nil && g.CoveredByDone.HealthReason == "" {
-				if target, ok := s.todoNow(g.CoveredByDone.TargetID); ok {
+				if target, ok := s.book().Now(g.CoveredByDone.TargetID); ok {
 					if !(target.DoneAt != nil || target.Cancelled() || target.StartError != "") {
 						continue
 					}
@@ -305,7 +306,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				return msg, false, true, false
 			}
 			if !tried && g.DriftCheck != "" {
-				if t, ok := s.todoNow(g.Todo); !ok || !s.driftCheckStillValid(ctx, to, t, prompts.SuperviseEntry{}, g) {
+				if t, ok := s.book().Now(g.Todo); !ok || !s.driftCheckStillValid(ctx, to, t, prompts.SuperviseEntry{}, g) {
 					clearSignalDriftCheck(&g)
 				}
 			}
@@ -345,7 +346,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 				continue
 			}
 			if !tried && (e.DriftCheck != "" || g.DriftCheck != "") {
-				if t, ok := s.todoNow(g.Todo); !ok || !s.driftCheckStillValid(ctx, target, t, e, g) {
+				if t, ok := s.book().Now(g.Todo); !ok || !s.driftCheckStillValid(ctx, target, t, e, g) {
 					e.DriftCheck = ""
 					clearSignalDriftCheck(&g)
 				}
@@ -545,7 +546,7 @@ func (s *Service) noteToldSignals(ctx context.Context, to string, msg relay.Mess
 	relayID := relay.MessageID(to, msg)
 	for _, g := range signals {
 		if g.Kind == supervisequeue.SigFailed && !g.Remedying && s.isBackground(ctx, to) && s.independentFollowup(s.settings(ctx), g) {
-			if t, ok := s.todoNow(g.Todo); ok && t.FailedStart() && !t.DoneAt.After(g.FailedGeneration()) {
+			if t, ok := s.book().Now(g.Todo); ok && t.FailedStart() && !t.DoneAt.After(g.FailedGeneration()) {
 				if g.To == to {
 					s.rememberLegacyBackground(to, []supervisequeue.Signal{g})
 				}
@@ -574,7 +575,7 @@ func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessag
 	if _, valid := s.agentSendReplyStillValid(g, false); err != nil || !valid || !s.supervisionAllowed(ctx, g) {
 		return true
 	}
-	if t, _ := s.todoNow(g.Todo); s.agentAway(ctx, t, g) {
+	if t, _ := s.book().Now(g.Todo); s.agentAway(ctx, t, g) {
 		return false
 	}
 	if g.Machine != "" {
@@ -590,8 +591,8 @@ func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessag
 }
 
 // agentAway says the Agent g names is still one of t's, and its computer does not answer. What was listed before it went off is no answer.
-func (s *Service) agentAway(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
-	if !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() && a.SessionID == g.Session }) {
+func (s *Service) agentAway(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) bool {
+	if !slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool { return a.Active() && a.SessionID == g.Session }) {
 		return false
 	}
 	list, _, complete, err := s.sessionsMutedWithCompleteness(ctx, g.Machine)
@@ -602,7 +603,7 @@ func (s *Service) agentAway(ctx context.Context, t Todo, g supervisequeue.Signal
 
 // rewoundEntry is a signal whose message was rewound away, while it stands: the task's title, the signal and the link.
 func (s *Service) rewoundEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, _ := s.todoNow(g.Todo)
+	t, _ := s.book().Now(g.Todo)
 	agents := s.taskAgents(ctx, t)
 	agents = todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents))
 	if g.Todo == "" { // it is about a direction's own conversation
@@ -615,8 +616,8 @@ func (s *Service) rewoundEntry(ctx context.Context, g supervisequeue.Signal, web
 	agents = supervisequeue.TurnsOnly(agents, roundbind.IsStandaloneCompactionRow)
 	by := supervisequeue.SettledBy(g.Kind, g.Kind == supervisequeue.SigIdle && g.Handoff || g.Unreachable || strings.HasPrefix(g.Key, nodeRecoveryKeyPrefix),
 		g.InboxForwardFailed() || g.Kind == supervisequeue.SigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled")
-	v := cmp.Or(t.Supervision, &Supervision{})
-	reviewed := slices.ContainsFunc(v.Reviews, func(r TaskReview) bool { return r.By == "" && r.At.After(g.Rewound) })
+	v := cmp.Or(t.Supervision, &todobook.Supervision{})
+	reviewed := slices.ContainsFunc(v.Reviews, func(r todobook.TaskReview) bool { return r.By == "" && r.At.After(g.Rewound) })
 	wrote := v.FollowedUpAt != nil && v.FollowedUpAt.After(g.Rewound)
 	if s.agentAway(ctx, t, g) { // it went off since this was raised: no other Agent stands in for it
 		agents, wrote = nil, wrote && len(t.Agents) == 1

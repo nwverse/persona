@@ -417,8 +417,14 @@ func (c *Component) NodeLaunchersFor(ctx context.Context, stored []StoredLaunche
 		}
 		pub := resolved.ManagedLauncher
 		pub.BaseURL, pub.Rev, pub.ProcRev = pub.LaunchBaseURL(), rev, l.ProcRevFor(c.keySealedFor(l, keys, machine))
-		c.deliveredBaseFor(l, machine).apply(&pub)
+		delivered := c.deliveredBaseFor(l, machine)
+		delivered.apply(&pub)
 		catalog = append(catalog, pub.Public())
+		if delivered.RelayViaHub {
+			// Legacy launchers.managed targets nodes from before launchers.catalog and model_relay_v1;
+			// never send a relayed provider down the legacy path (fail-closed).
+			continue
+		}
 		if l.SkipsOwnService() {
 			if st, ok := c.OwnServiceCached(machine, l.AgentType()); ok && st.Known && st.Own {
 				continue
@@ -531,9 +537,15 @@ type scopeInput struct {
 	// it. MachineBaseURLs: machine → its own Base URL over both; "" (or null) removes it.
 	RemoteBaseURL   *string            `json:"remote_base_url"`
 	MachineBaseURLs map[string]*string `json:"machine_base_urls"`
+	// HubRelay and HubRelayMachines configure opt-in hub-relayed model gateway routing ("off", "all", "selected").
+	HubRelay         *proto.HubRelayMode `json:"hub_relay"`
+	HubRelayMachines *[]string           `json:"hub_relay_machines"`
 }
 
-var errScopeEmpty = i18n.Err("assistant-models_launchers.err_scope_empty")
+var (
+	errScopeEmpty    = i18n.Err("assistant-models_launchers.err_scope_empty")
+	errHubRelayEmpty = i18n.Err("assistant-models_launchers.err_hub_relay_empty")
+)
 
 // checkScope: the values are known ones, and the machines named are the user's (when the list can be read).
 func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
@@ -545,6 +557,12 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 	}
 	if in.OwnService != nil && *in.OwnService != proto.OwnServiceSkip && *in.OwnService != proto.OwnServiceUse {
 		return i18n.Err("assistant-models_launchers.err_own_service_value")
+	}
+	if in.HubRelay != nil {
+		mode := proto.HubRelayMode(strings.TrimSpace(string(*in.HubRelay)))
+		if !mode.Valid() {
+			return i18n.Err("assistant-models_launchers.err_hub_relay")
+		}
 	}
 	if in.RemoteBaseURL != nil && strings.TrimSpace(*in.RemoteBaseURL) != "" {
 		if err := checkGateway(*in.RemoteBaseURL); err != nil {
@@ -569,6 +587,13 @@ func (c *Component) checkScope(ctx context.Context, in scopeInput) error {
 	}
 	if in.ScopeMachines != nil {
 		named = append(named, *in.ScopeMachines...)
+	}
+	if in.HubRelayMachines != nil {
+		for _, m := range *in.HubRelayMachines {
+			if m = strings.TrimSpace(m); m != "" {
+				named = append(named, m)
+			}
+		}
 	}
 	for m, v := range in.MachineKeys {
 		if keyGiven(v) {
@@ -629,10 +654,48 @@ func (in scopeInput) applyScope(l *StoredLauncher, isNew, assigned bool) error {
 		l.OwnService = *in.OwnService
 	}
 	l.RemoteBaseURL, l.MachineBaseURLs = in.baseURLs(l.RemoteBaseURL, l.MachineBaseURLs)
+	var err error
+	l.HubRelay, l.HubRelayMachines, err = in.hubRelayPolicy(l.HubRelay, l.HubRelayMachines)
+	if err != nil {
+		return err
+	}
 	if l.Share == ShareSelected && len(l.ScopeMachines) == 0 {
 		return errScopeEmpty
 	}
 	return nil
+}
+
+// hubRelayPolicy patches HubRelay and HubRelayMachines when named by a launcher or channel save.
+func (in scopeInput) hubRelayPolicy(mode proto.HubRelayMode, machines []string) (proto.HubRelayMode, []string, error) {
+	if in.HubRelay != nil {
+		switch proto.HubRelayMode(strings.TrimSpace(string(*in.HubRelay))) {
+		case "", proto.HubRelayOff:
+			mode = ""
+			machines = nil
+		case proto.HubRelayAll:
+			mode = proto.HubRelayAll
+			machines = nil
+		case proto.HubRelaySelected:
+			mode = proto.HubRelaySelected
+		}
+	}
+	if in.HubRelayMachines != nil {
+		var ids []string
+		for _, id := range *in.HubRelayMachines {
+			if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+		if mode == proto.HubRelaySelected {
+			machines = ids
+		} else {
+			machines = nil
+		}
+	}
+	if mode == proto.HubRelaySelected && len(machines) == 0 {
+		return mode, machines, errHubRelayEmpty
+	}
+	return mode, machines, nil
 }
 
 // baseURLs patches only the addresses named by a launcher or channel save.

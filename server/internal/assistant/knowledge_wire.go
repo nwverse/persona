@@ -79,7 +79,7 @@ func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
 	return h.s.openTodoProjects(ctx)
 }
 func (h knowledgeHost) InboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.ChatInboxItem {
-	return h.s.inboxOfKBChat(ctx, c)
+	return h.s.inboxKBChats().OfChat(ctx, c)
 }
 
 func (h knowledgeHost) EveningClock() (int, int) {
@@ -95,7 +95,7 @@ func (h knowledgeHost) TaskLessonSources(ctx context.Context, ids []string) (boo
 	enabled := h.s.taskLessons(ctx)
 	titles := make(map[string]string, len(ids))
 	for _, id := range ids {
-		if t, ok := h.s.todoNow(id); ok {
+		if t, ok := h.s.book().Now(id); ok {
 			titles[id] = t.Title
 		}
 	}

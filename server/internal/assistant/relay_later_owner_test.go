@@ -759,7 +759,7 @@ func TestMainBackgroundHoldsTurnExemptsTodoDeliveryOutbox(t *testing.T) {
 	idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	f.setSessions("server", busy)
 	todo := createRequestAndPiece(t, s, "conv1", "Routine review", "", "", nil)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.State, v.DoneWhen = "conv1", todobook.ReviewPending, []string{"done"}
 		return true
 	}); err != nil {

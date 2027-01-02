@@ -20,6 +20,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -347,11 +348,9 @@ func TestAgyInboxTrustGateRefusesUnverifiedRuntimes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, hub := runtimeNode(t)
 			assistantHub(hub)
-			n.runtimeHost.agy().mu.Lock()
-			n.runtimeHost.agy().instance = tc.builtinInst
-			n.runtimeHost.agy().mu.Unlock()
+			stageAgy(t, n.runtimeHost, tc.builtinInst, 0, "")
 			hello := builtinAgyInboxHello(tc.helloInst, tc.capOverrides)
-			hello["companion_hash"] = builtinAgyPackageHash() // Exercise origin attestation independently of companion version.
+			hello["companion_hash"] = companions.PackageHash() // Exercise origin attestation independently of companion version.
 			fr := dialRuntime(t, n, hello)
 			called := false
 			fr.answer = func(method string, _ json.RawMessage) (any, error) {
@@ -1098,9 +1097,7 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		}
 
 		// Revoke inbox trust (change builtin instance) -> CodeLauncherIncompatible and zero mutation.
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "different-instance"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "different-instance", 0, "")
 		err := n.updateModes(context.Background(), sid, "acceptEdits", "", nil, nil, nil)
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible {
@@ -1304,15 +1301,11 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		}
 
 		// GO-MINOR-3: runtimeSupportsInbox rejects built-in agy when recorded agy.pid mismatches conn.pid
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().pid = os.Getpid() + 999999
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, n.runtimeHost.companions.AgyStatus().Instance(), os.Getpid()+999999, "")
 		if n.runtimeSupportsInbox(conn) {
 			t.Fatal("runtimeSupportsInbox accepted conn whose PID mismatched recorded builtin agy PID")
 		}
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().pid = os.Getpid()
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, n.runtimeHost.companions.AgyStatus().Instance(), os.Getpid(), "")
 		if !n.runtimeSupportsInbox(conn) {
 			t.Fatal("runtimeSupportsInbox rejected conn with matching recorded builtin agy PID")
 		}
@@ -1561,9 +1554,7 @@ func TestAgyInboxCompactionAttestationAndFailClosed(t *testing.T) {
 		mu.Lock()
 		sends = nil
 		mu.Unlock()
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "revoked-instance"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "revoked-instance", 0, "")
 		_, err := n.startRuntimeCompactionLocked(context.Background(), conn, preSID, true, true, false)
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != proto.CodeLauncherIncompatible {

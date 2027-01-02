@@ -287,6 +287,65 @@ func TestPairingOnlyRecoversUnsentUnpairedReceipts(t *testing.T) {
 	}
 }
 
+// A transient failure of the receipt+message-index commit at the primary
+// message must not lose the index: the trailing persist re-attaches the
+// pending index, so later edit kind resolution and button callbacks find the
+// receipt.
+func TestFailedIndexedCommitIsRetriedByTrailingPersist(t *testing.T) {
+	feishu := newFeishuFake(t)
+	recs := &failIndexOnceRecords{fakeRecords: newFakeRecords()}
+	host := overPressResult("answered")
+	s := buildService(t, feishu, recs.fakeRecords, host)
+	s.cfg.records = recs
+
+	p := overCardAskParams("ref-index-retry")
+	res, err := s.send(context.Background(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !recs.failed {
+		t.Fatal("the indexed commit failure was never injected")
+	}
+	if res.MessageID == "" {
+		t.Fatal("send returned no message id")
+	}
+	if sends, _, _, _, _ := feishu.counts(); sends != 1 {
+		t.Fatalf("platform sends = %d, want 1 (no resend)", sends)
+	}
+
+	// The index is attached by the trailing persist and resolves the receipt.
+	ref, err := s.receiptForMessage(context.Background(), res.MessageID)
+	if err != nil || ref != receiptKeyOf(p.Ref) {
+		t.Fatalf("message index missing after trailing persist: ref=%q err=%v", ref, err)
+	}
+	kind, found, err := s.segmentKindForMessage(context.Background(), res.MessageID)
+	if err != nil || !found || kind != "card" {
+		t.Fatalf("segment kind = %q found=%v err=%v", kind, found, err)
+	}
+
+	// The button callback resolves the receipt through the recovered index.
+	data, err := s.handlePayload(context.Background(), cardEvent(
+		map[string]any{"token": "tok", "action": "ok"}, testOwnerOpenID, res.MessageID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, card := parseCardAck(t, data)
+	if !strings.Contains(card, overQuestion) {
+		t.Fatalf("button callback must resolve the receipt body, got %s", data)
+	}
+
+	// channel.edit resolves the same kind through the index and PATCHes the card.
+	if err := s.edit(context.Background(), wire.ChannelEditParams{
+		MessageID: res.MessageID, Text: "done",
+	}); err != nil {
+		t.Fatalf("edit after recovered index: %v", err)
+	}
+	ups := feishu.updates()
+	if len(ups) != 1 || ups[0].method != "PATCH" {
+		t.Fatalf("edit must PATCH the card, got %+v", ups)
+	}
+}
+
 func TestReceiptRebindingProperty(t *testing.T) {
 	who := policy{Owner: testOwnerOpenID, Chat: "oc_dm", Pair: "2026-12-01T00:00:00Z", Generation: 2}
 	rapid.Check(t, func(rt *rapid.T) {

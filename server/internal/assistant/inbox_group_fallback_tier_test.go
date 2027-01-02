@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -96,7 +97,7 @@ func TestInboxGroupFallbackTierOrdinaryAppendNoRiseBranches(t *testing.T) {
 			it.Title, it.Summary = "Original title", "Original summary"
 			it.Tier, it.Reason, it.TriagedBy, it.Urgent = tc.existing, "Original reason", "model", tc.urgent
 			if tc.handled {
-				it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
+				it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
 			}
 
 			fallbackTierPutEvent(t, h, g, it, source.Plan(it.ID, "m1060", "m1061"), false, nil)
@@ -232,7 +233,7 @@ func TestInboxGroupFallbackTierModelCloseoutHasNoFloor(t *testing.T) {
 	if got := fallbackTierKindCount(it, record.ChainTriaged); got != 0 {
 		t.Fatalf("the closeout gained %d triaged entries; chain %v", got, chainKinds(it))
 	}
-	if got := fallbackTierKindCount(it, ChainReopened); got != 0 {
+	if got := fallbackTierKindCount(it, record.ChainReopened); got != 0 {
 		t.Fatalf("the closeout gained %d reopened entries; chain %v", got, chainKinds(it))
 	}
 }
@@ -262,7 +263,7 @@ func TestInboxGroupFallbackTierMutedDMJoinKeepsA8Floor(t *testing.T) {
 	if got := fallbackTierKindCount(it, record.ChainTriaged); got != 1 {
 		t.Fatalf("%d triaged entries, want exactly 1; chain %v", got, chainKinds(it))
 	}
-	if got := fallbackTierKindCount(it, ChainReopened); got != 0 {
+	if got := fallbackTierKindCount(it, record.ChainReopened); got != 0 {
 		t.Fatalf("the muted event gained %d reopened entries; chain %v", got, chainKinds(it))
 	}
 }
@@ -286,7 +287,7 @@ func TestInboxGroupFallbackTierDoneHandledReopenKeepsTriage(t *testing.T) {
 		mark func(*record.InboxItem)
 	}{
 		{name: "handling", mark: func(it *record.InboxItem) {
-			it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
+			it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
 		}},
 		{name: "suggestion", mark: func(it *record.InboxItem) {
 			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Original suggestion"}
@@ -419,7 +420,7 @@ func TestInboxGroupFallbackTierOrdinaryMutedDoneRise(t *testing.T) {
 	if got := fallbackTierKindCount(it, record.ChainTriaged); got != 1 {
 		t.Fatalf("%d triaged entries, want exactly 1; chain %v", got, chainKinds(it))
 	}
-	if got := fallbackTierKindCount(it, ChainReopened); got != 0 {
+	if got := fallbackTierKindCount(it, record.ChainReopened); got != 0 {
 		t.Fatalf("the muted event gained %d reopened entries; chain %v", got, chainKinds(it))
 	}
 }
@@ -460,7 +461,7 @@ func TestInboxGroupFallbackTierDoneHandledReopenKeepsEmptyTriager(t *testing.T) 
 	it := h.Service.inbox.look().Items()["lark:F1:900"]
 	it.Count, it.Read = 1, true
 	it.Tier, it.Reason, it.TriagedBy = record.TierFYI, "Original reason", ""
-	it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
+	it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingWaiting}
 	fallbackTierPutEvent(t, h, g, it, source.Plan(it.ID, "m1060", "m1061"), false, nil)
 	if !it.Open() || !it.Handled() || it.Tier != record.TierFYI || it.Reason != "Original reason" {
 		t.Fatalf("handled fallback reopen did not preserve triage: %+v", it)

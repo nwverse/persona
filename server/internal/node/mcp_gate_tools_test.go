@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -953,7 +955,7 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		r2.n.editPolicy(func(c *proto.AssistantLark) { c.Gates = nil })
 		r2.n.mu.Unlock()
 		ranBefore := r2.ranCount()
-		res := r2.n.assistantGateTool(context.Background(), &removedGate, r2.sid,
+		res := nodeassistant.AssistantGateTool(context.Background(), gateExecDeps{gateCatalogDeps{r2.n}}, &removedGate, r2.sid,
 			json.RawMessage(`{"args":["POST","/conversations/c1/messages","{\"text\":\"removed\"}"]}`))
 		if !res.IsError || len(res.Content) == 0 || strings.TrimSpace(res.Content[0].Text) == "" {
 			t.Fatalf("hot-removed gate = %+v, want fail-closed error", res)

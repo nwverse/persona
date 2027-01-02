@@ -12,22 +12,17 @@ package node
 import (
 	"cmp"
 	"context"
-
 	"os"
 	"path/filepath"
 	"runtime"
-
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
-
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -441,11 +436,12 @@ func (n *Node) runtimeSupportsInbox(h *runtimeowner.Conn) bool {
 		at := h.Facts()
 		inst := at.Hello().Instance
 		peer := at.PID()
-		cur := n.runtimeHost.builtinAgyInstance()
+		status := n.runtimeHost.companions.AgyStatus()
+		cur := status.Instance()
 		if cur == "" || cur != inst {
 			return false
 		}
-		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if spawned := status.PID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}
@@ -469,11 +465,12 @@ func (n *Node) runtimeSupportsGuest(h *runtimeowner.Conn) bool {
 		at := h.Facts()
 		inst := at.Hello().Instance
 		peer := at.PID()
-		cur := n.runtimeHost.builtinAgyInstance()
+		status := n.runtimeHost.companions.AgyStatus()
+		cur := status.Instance()
 		if cur == "" || cur != inst {
 			return false
 		}
-		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+		if spawned := status.PID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 			if peer <= 0 || (peer != spawned && !toolgate.StrictDescendant(peer, spawned, parentPID)) {
 				return false
 			}

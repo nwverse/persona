@@ -181,8 +181,8 @@ func hostRank(pane string) int {
 	return len(proto.EngineHostIDs)
 }
 
-// alsoOpenIn are the other hosts session id was live in at the last refresh (its row's AlsoOpenIn).
-func (n *Node) alsoOpenIn(id string) []string {
+// AlsoOpenIn are the other hosts session id was live in at the last refresh (its row's AlsoOpenIn).
+func (n *Node) AlsoOpenIn(id string) []string {
 	n.owners.mu.Lock()
 	defer n.owners.mu.Unlock()
 	return slices.Clone(n.owners.alsoOpen[id])

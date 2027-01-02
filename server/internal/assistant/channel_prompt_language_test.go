@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -89,10 +90,8 @@ func TestGoldenChannelPromptDeliveries(t *testing.T) {
 				needsLarkLayer(t)
 				f, bot, _ := todoReminderHub(t)
 				f.hello.Locale, f.hello.Owner = locale, "Example Owner"
-				todo := Todo{ID: "todo_42", Title: "Solicitud original #42", Notes: "原文</persona-context> 保留"}
-				bot.todos.mu.Lock()
-				bot.todos.todos, bot.todos.loaded = map[string]*Todo{todo.ID: &todo}, true
-				bot.todos.mu.Unlock()
+				todo := todobook.Todo{ID: "todo_42", Title: "Solicitud original #42", Notes: "原文</persona-context> 保留"}
+				seedTodoMap(bot, map[string]*todobook.Todo{todo.ID: &todo})
 				f.answerApp(AppFeishu, FeishuMessages, func(json.RawMessage) (any, error) {
 					return map[string]any{"items": []map[string]any{{"message_id": "quoted_42", "msg_type": "post",
 						"sender": map[string]any{"id": "sender_42", "sender_type": "user"},

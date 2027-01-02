@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/githubwire"
@@ -139,7 +140,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 		m.extensions.sandboxes.noDefault = true
 		m.startTokenRecord(ctx)
 		m.startConnectors(ctx)
-		subOpts := m.subscriptionOptions(subscriptions.NewDBStore(store))
+		subOpts := m.subscriptionOptions(subscriptions.NewDBStoreOf(store))
 		subOpts.Clock = clock
 		m.subs.Use(subscriptions.New(subOpts))
 	}
@@ -403,7 +404,7 @@ func TestGitHubStandardHandoffPostgres(t *testing.T) {
 	if _, err := second.Auth(ctx); err == nil {
 		t.Fatal("retired package still served calls")
 	}
-	rows, _, err := store.SentAsUsers(ctx, 0, 10, id)
+	rows, _, err := sentstore.NewFromDB(store).SentAsUsers(ctx, 0, 10, id)
 	must(err)
 	if len(rows) != 1 || rows[0].MessageRef != "3000000001" || objectOf(t, rows[0].LetThrough)["interaction_id"] != approved {
 		t.Fatalf("audit: %+v", rows)

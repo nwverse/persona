@@ -423,6 +423,7 @@ func TestSecondRestartAfterUncertainContinuationLeavesOneNotice(t *testing.T) {
 }
 
 type fakeTurnStore struct {
+	beforeCheckpoint func() // runs once, between a settlement judging its row and writing its checkpoint
 	platform.Store
 	conv         *db.LogicalConversation
 	ownerGen     int64
@@ -517,8 +518,11 @@ func (s *fakeTurnStore) InterruptedTurns(ctx context.Context, started time.Time,
 	key := func(a, b db.TurnExecution) int {
 		return cmp.Or(a.UpdatedAt.Compare(b.UpdatedAt), cmp.Compare(a.ClientMsgID, b.ClientMsgID))
 	}
+	now := time.Now()
 	rows = slices.DeleteFunc(rows, func(t db.TurnExecution) bool {
-		return !t.CreatedAt.Before(started) || after.ClientMsgID != "" && key(t, after) <= 0
+		sameProcessRecoverable := t.State == db.TurnRecoverable || t.State != db.TurnResuming && t.Reason != ""
+		expiredResuming := t.State == db.TurnResuming && t.ClaimExpiresAt != nil && !t.ClaimExpiresAt.After(now)
+		return (!t.CreatedAt.Before(started) && !sameProcessRecoverable && !expiredResuming) || after.ClientMsgID != "" && key(t, after) <= 0
 	})
 	slices.SortFunc(rows, key)
 	return rows[:min(limit, len(rows))], err
@@ -533,7 +537,7 @@ func (s *fakeTurnStore) StartTurnHistoryWait(_ context.Context, t db.TurnExecuti
 }
 func (s *fakeTurnStore) HoldTurn(_ context.Context, t db.TurnExecution, reason string) (bool, error) {
 	r := s.rows[t.ClientMsgID]
-	if r.Reason == reason {
+	if r.Reason == reason || r.Reason != t.Reason || r.State == db.TurnResuming || finished(r) {
 		return false, nil
 	}
 	r.Reason, r.UpdatedAt = reason, time.Now()
@@ -543,20 +547,32 @@ func (s *fakeTurnStore) ConversationTurnControls(_ context.Context, _, _ string)
 	return s.ownerGen, s.stopGen, s.latest, nil
 }
 func (s *fakeTurnStore) MarkTurnCheckpoint(_ context.Context, t db.TurnExecution, seq int64, ref, state, reason string) (bool, error) {
+	if before := s.beforeCheckpoint; before != nil {
+		s.beforeCheckpoint = nil
+		before()
+	}
 	r := s.rows[t.ClientMsgID]
-	if r == nil {
+	if r == nil || r.State == db.TurnResuming || finished(r) || r.State != t.State || r.Reason != t.Reason || r.Attempt != t.Attempt {
 		return false, nil
 	}
 	r.CheckpointSeq, r.CheckpointRef, r.State, r.Reason = seq, ref, state, reason
 	return true, nil
 }
-func (s *fakeTurnStore) ClaimTurnResume(_ context.Context, f db.TurnResumeFence, token string, _ time.Duration) (*db.TurnResumeClaim, error) {
+
+func finished(r *db.TurnExecution) bool {
+	return r.State == db.TurnDone || r.State == db.TurnCancelled || r.State == db.TurnNeedsManual
+}
+func (s *fakeTurnStore) ClaimTurnResume(_ context.Context, f db.TurnResumeFence, token string, ttl time.Duration) (*db.TurnResumeClaim, error) {
 	s.claimCalls++
 	r := s.rows[f.ClientMsgID]
 	if r == nil || r.ResumeSpent() {
 		return &db.TurnResumeClaim{Reason: db.TurnClaimBudget, Permanent: true}, nil
 	}
 	claimRow(r, token)
+	if ttl > 0 {
+		exp := time.Now().Add(ttl)
+		r.ClaimExpiresAt = &exp
+	}
 	return &db.TurnResumeClaim{Turn: r}, nil
 }
 
@@ -604,6 +620,8 @@ type fakeTurnHost struct {
 	store          *fakeTurnStore
 	execution      proto.AssistantExecution
 	items          []proto.Item
+	reads          int
+	readErr        map[string]error // by method
 	fullItems      map[string]proto.Item
 	historyRow     proto.Session
 	historyOK      bool
@@ -646,6 +664,10 @@ func (h *fakeTurnHost) AdoptOrdinary(_ context.Context, machine, id string, row 
 	return h.store.conv, nil
 }
 func (h *fakeTurnHost) ReadOnlyPhysical(_ context.Context, _, method string, params any) (json.RawMessage, error) {
+	h.reads++
+	if err := h.readErr[method]; err != nil {
+		return nil, err
+	}
 	switch method {
 	case "assistant.execution":
 		return json.Marshal(h.execution)

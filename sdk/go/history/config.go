@@ -85,6 +85,9 @@ type KBHistorySource struct {
 	SlowFloorMS int64 `json:"slow_floor_ms,omitempty"`
 	// VerySlowMS overrides the profile threshold in milliseconds. Zero keeps the profile default.
 	VerySlowMS int64 `json:"very_slow_ms,omitempty"`
+	// VerySlowRestSeconds caps the very-slow rest for this source. Zero keeps
+	// the profile default; a positive value is bounded to 1..1800 seconds.
+	VerySlowRestSeconds int64 `json:"very_slow_rest_seconds,omitempty"`
 	// SlowFactor (≥ 1; 0 or 1: none) multiplies every interval and rest, e.g. 2 after a stop the import caused.
 	SlowFactor float64 `json:"slow_factor,omitempty"`
 	// RunLast lists chats (the source's chat ids, or the id after a single "<prefix>-" segment) whose history is
@@ -187,6 +190,10 @@ func (h *KBHistory) UnmarshalJSON(b []byte) error {
 		if s.VerySlowMS < 0 || s.VerySlowMS > 60_000 {
 			return fmt.Errorf("kb.history.sources.%s: very_slow_ms must be between 0 and 60000", name)
 		}
+		if s.VerySlowRestSeconds < 0 {
+			return fmt.Errorf("kb.history.sources.%s: very_slow_rest_seconds must not be negative", name)
+		}
+		s.VerySlowRestSeconds = min(s.VerySlowRestSeconds, 1800)
 		if s.SlowFloorMS < 0 || s.SlowFloorMS > 60_000 {
 			return fmt.Errorf("kb.history.sources.%s: slow_floor_ms must be between 0 and 60000", name)
 		}

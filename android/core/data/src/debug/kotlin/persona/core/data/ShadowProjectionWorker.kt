@@ -17,6 +17,9 @@ internal enum class ProjectionKind {
     SideFold, SidePanel, CardRoutes, CardActions, DecisionCards, ModelDisplay, ModelCompact, ModelSame,
     CountsViews, CountsRoster, ToolHumanize, ToolLabel, ToolSubject, ToolCommand, ToolArguments, LinkRouting, PermissionTitle,
     SidebarAliases, SidebarVisibility, UsageWindows, ReplyLanguage,
+    Injected, StarPrompt, ExecutionName, SessionName,
+    EditEligibility, BranchView, ForwardWrite, ForwardRead, ChatTime, AgentTime,
+    GraphLayout, SessionDetail, SessionError, InboxSources,
 }
 internal enum class ProjectionRule {
     Match, Unsupported, Rejected, Failure, Rows, BadgeRows, Badge, SearchMembership, SearchOrder, Groups, Counts, Bar,
@@ -27,6 +30,11 @@ internal enum class ProjectionRule {
     CommandLine, ArgumentKeys, ArgumentLabel, ArgumentPreview, ArgumentClip, ArgumentNested, ArgumentStyle,
     LinkClass, LinkMetadata, PermissionKey, PermissionFallback,
     SidebarAlias, SidebarMask, UsageAccounts, UsageStale, UsageResets, ReplyHintAbsent, ReplyFamily, TranslationOffer,
+    NoticeRecognition, NoticeFields, NoticeLine, PromptState, PromptVisibility, PromptToast, AgentSpelling, AgentName,
+    EditAction, EditBlock, RewindRights, BranchSelection, BranchRows, BranchControls,
+    ForwardXml, ForwardBlocks, ForwardOrigin, ForwardGroups, ForwardRest, TimeForm, TimeCount, TimeCalendar,
+    GraphPoints, GraphSize, GraphEdges, GraphOrder, GraphDepth, GraphFolds, GraphFrames,
+    DetailOutcome, DetailRow, DetailRights, ErrorClassification, SourceVisibility,
 }
 
 internal const val MAX_PROJECTION_RECORDS = 4096
@@ -114,8 +122,10 @@ internal class ShadowProjectionWorker(
 }
 
 internal fun projectSnapshot(input: JsonObject, project: (String) -> String, strict: Boolean = false,
+    check: (JsonElement) -> ProjectionRule): ProjectionRule = projectRawSnapshot(input.toString(), project, strict, check)
+
+internal fun projectRawSnapshot(raw: String, project: (String) -> String, strict: Boolean,
     check: (JsonElement) -> ProjectionRule): ProjectionRule {
-    val raw = input.toString()
     // String.length counts UTF-16 units. Up to a third of the byte budget is always safe, even for CJK.
     if (oversized(raw) || strict && !raw.wellFormedUtf16()) return ProjectionRule.Unsupported
     val result = project(raw)

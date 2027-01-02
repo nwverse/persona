@@ -1,4 +1,5 @@
 import { supportedInterfaceLocale } from './ClientLocale.ts';
+import { projectedWhenForm } from './TimeRuleProjection.ts';
 
 export interface WhenJustNowForm {
   form: 'just_now';
@@ -212,7 +213,10 @@ export function whenForm(
   const atDay = calendarDayInZone(atMs, timeZone);
   const nowDay = calendarDayInZone(nowMs, timeZone);
   if (!atDay || !nowDay) return null;
+  return projectedWhenForm(atMs, nowMs, atDay, nowDay, localWhenForm);
+}
 
+function localWhenForm(atMs: number, nowMs: number, atDay: CalendarDayParts, nowDay: CalendarDayParts): WhenForm {
   if (atDay.key !== nowDay.key) {
     return {
       form: 'date',

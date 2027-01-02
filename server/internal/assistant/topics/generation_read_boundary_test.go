@@ -40,7 +40,11 @@ func newPhase3Host(t *testing.T, store platform.Store, auto bool) *phase3Host {
 	return &phase3Host{FakeBase: base, auto: auto}
 }
 
-func (h *phase3Host) AutoOn(context.Context) bool { return h.auto }
+func (h *phase3Host) Settings(context.Context) TopicSettings {
+	var s TopicSettings
+	s.Turn(AutoKey, h.auto)
+	return s
+}
 
 func (h *phase3Host) Handle(pattern string, _ http.HandlerFunc) {
 	h.patterns = append(h.patterns, pattern)
@@ -51,10 +55,6 @@ func (h *phase3Host) Persistent(context.Context, string, string) bool { return t
 func (h *phase3Host) TodoViews(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
 	return nil
 }
-
-func (h *phase3Host) PhysicalAliases(machine string) []string { return []string{machine} }
-
-func (h *phase3Host) PhysicalSameMachine(a, b string) bool { return a == b }
 
 type phase3GenerationStore struct {
 	conversationTopicStore // nil: any call past the disabled generation boundary fails the test
@@ -112,21 +112,11 @@ type manualRefreshBeforeDisabledCleanupHost struct {
 	historyCalls         int
 }
 
-func (h *manualRefreshBeforeDisabledCleanupHost) AutoOn(ctx context.Context) bool {
+func (h *manualRefreshBeforeDisabledCleanupHost) Settings(ctx context.Context) TopicSettings {
 	if h.beforeAutomaticCheck != nil {
 		h.beforeAutomaticCheck()
 	}
-	return h.auto
-}
-
-func (h *manualRefreshBeforeDisabledCleanupHost) LogicalConversationSpace(context.Context, *db.LogicalConversation) (string, bool) {
-	return "", true
-}
-
-func (h *manualRefreshBeforeDisabledCleanupHost) LogicalHistoryPage(context.Context, LogicalStore, *db.LogicalConversation,
-	durablehistory.Params) (durablehistory.Page, error) {
-	h.historyCalls++
-	return durablehistory.Page{}, db.ErrConversationDeleted
+	return h.phase3Host.Settings(ctx)
 }
 
 type manualRefreshBeforeDisabledCleanupStore struct {
@@ -150,6 +140,11 @@ func TestManualRefreshMergedBeforeDisabledCleanupRuns(t *testing.T) {
 	base := newPhase3Host(t, store, false)
 	h := &manualRefreshBeforeDisabledCleanupHost{phase3Host: base}
 	c := New(h)
+	c.logicalSpaceHook = func(context.Context, *db.LogicalConversation) (string, bool) { return "", true }
+	c.logicalPageHook = func(context.Context, LogicalStore, *db.LogicalConversation, durablehistory.Params) (durablehistory.Page, error) {
+		h.historyCalls++
+		return durablehistory.Page{}, db.ErrConversationDeleted
+	}
 	key := db.AssistantConversationTopicKey{MachineID: "m", LogicalConversationID: "logical-1"}
 	resolved := ConversationTopicResolved{Key: key, Logical: logical, Store: store}
 	jobKey := conversationTopicJobKey(key)

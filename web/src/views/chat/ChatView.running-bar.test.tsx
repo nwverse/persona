@@ -347,11 +347,104 @@ describe("follow-up delivery while a reply is running", () => {
     expectQueue();
   });
 
-  it("keeps the background wait prompt when Antigravity holds its queue", async () => {
-    captured.session = { ...working, background_waiting: true };
+  it("does not queue Antigravity messages when only supervised tasks are waiting", async () => {
+    captured.session = {
+      ...working,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+    };
+    setPreference(true);
+    await draw();
+
+    const input = host.querySelector<HTMLTextAreaElement>("textarea")!;
+    expect(input.placeholder).toBe(t("chat-chatview.reply_placeholder", { name: "Persona" }));
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')?.title).toBe(t("chat-composer.send_hint"));
+    expect(host.querySelector("[data-command-waiting]")).toBeNull();
+    expect(dockBar()).toBeNull();
+    expect(host.querySelector("[data-queue-panel]")).toBeNull();
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      setValue.call(input, "Send this now");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!.click());
+    await flush();
+
+    expect(host.querySelector("[data-queue-panel]")).toBeNull();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith("/messages"))).toBe(true);
+  });
+
+  it.each([
+    ["a shell command", { background: [{ id: "cmd", kind: "shell", description: "Watch CI", command: "gh pr checks --watch" }] }],
+    ["a summary background count", { background_tasks_count: 1 }],
+    ["a retained agent entry with a summary count", { background: [{ id: "agent-1", kind: "agent" }], background_tasks_count: 1 }],
+  ])("keeps the Antigravity queue prompt and waiting row for %s", async (_label, patch) => {
+    captured.session = { ...working, status: "done", background_working: true, background_waiting: true, ...patch };
     setPreference(true);
     await draw();
     expectQueue(t("chat-chatview.queue_placeholder_background"));
+    expect(host.querySelector("[data-command-waiting]")?.textContent).toContain(t("chat-command-waiting.queue"));
+    expect(dockBar()?.getAttribute("data-running-background")).toBe("waiting");
+  });
+
+  it("keeps the Antigravity queue hold for a legacy summary generic background count", async () => {
+    captured.session = {
+      ...working,
+      status: "done",
+      waiting: true,
+      background_working: true,
+      background_waiting: true,
+      background_count: 1,
+    };
+    setPreference(true);
+    await draw();
+
+    expectQueue(t("chat-chatview.queue_placeholder_background"));
+    expect(host.querySelector("[data-command-waiting]")).not.toBeNull();
+  });
+
+  it.each(["claude", "codex"])("does not show a waiting row for %s with only supervised tasks", async (agent) => {
+    captured.session = {
+      ...working,
+      assistant: false,
+      agent,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+      capabilities: { send: true, queue_send_now: true },
+    };
+    await draw();
+    expect(host.querySelector('[data-running-background="waiting"]')).toBeNull();
+    expect(host.querySelector("[data-command-waiting]")).toBeNull();
+    expect(host.querySelector("textarea")?.placeholder).not.toBe(t("chat-chatview.queue_placeholder_background"));
+  });
+
+  it("keeps the subtask status when active background work and waiting tasks coexist", async () => {
+    captured.session = {
+      ...working,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+      subagents: [{ id: "sub-1", session_id: "c1@sub", running: true, background: true }],
+    };
+    await draw();
+    expect(dockBar()?.getAttribute("data-running-background")).toBe("subtasks");
+  });
+
+  it("keeps an Agent's dock live when a new turn starts over a stale supervised wait", async () => {
+    captured.session = {
+      ...working,
+      assistant: false,
+      status: "done",
+      background_working: true,
+      background_waiting: true,
+    };
+    transcript.streaming = "New answer";
+    await draw();
+    expect(dockBar()).not.toBeNull();
+    expect(host.querySelector('[data-running-background="waiting"]')).toBeNull();
   });
 
   it("sends immediately across Assistant runtimes (native Claude, Agent SDK, Codex, generic runtime) when enabled", async () => {
@@ -564,16 +657,16 @@ describe("the Persona conversation says its foreground turn exactly once (#6230)
   // ChatView.failure.test.tsx, which drives the real message-send feedback and asserts the dock bar is null while the
   // in-stream "sending"/"processing" feedback is the one indicator.
 
-  it("brings the dock bar back for background-only work the turn leaves behind", async () => {
-    // state stays "working" but only background commands wait, so the turn is drawn finished (backgroundOnly): the stream
-    // shows only quiet fold rows and the dock bar is allowed again.
-    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", background_waiting: true } as Session;
+  it("hides the dock bar for supervised task-only wait after the turn ends", async () => {
+    // state stays "working" in the display projection, but only supervised tasks wait: the turn is drawn finished and
+    // there is no command/workflow/subagent row to keep the dock visible.
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Conversation", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", background_working: true, background_waiting: true } as Session;
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
     await flush();
-    expect(dockBar()).not.toBeNull();
+    expect(dockBar()).toBeNull();
     act(() => { transcript.loading = true; root.render(<ChatView mid="hub" sid="c1" assistant />); });
     await flush();
-    expect(dockBar()).not.toBeNull();
+    expect(dockBar()).toBeNull();
     expect(sendFeedback()).toBeNull();
   });
 
@@ -658,13 +751,12 @@ describe("a Persona conversation on the generic session route says its foregroun
     act(() => { transcript.streaming = ""; root.render(<ChatView mid="hub" sid="c1" />); });
   });
 
-  it("brings the dock bar back for background-only work on the generic route", async () => {
-    // state stays "working" but only a background wait remains, so the turn is drawn finished (backgroundOnly): the
-    // stream shows only quiet fold rows and the dock bar is allowed again, keeping background work announced once.
-    captured.session = { machine_id: "hub", session_id: "c1", title: "Supervisor", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: true, background_waiting: true } as Session;
+  it("hides the dock bar on the generic route for a supervised task-only wait", async () => {
+    // state stays "working" but only a supervised task wait remains, so the chat is idle for display and delivery.
+    captured.session = { machine_id: "hub", session_id: "c1", title: "Supervisor", cwd: "/code", status: "working", state: "working", state_since: "2026-11-13T01:00:01Z", assistant: true, background_working: true, background_waiting: true } as Session;
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
-    expect(dockBar()).not.toBeNull();
+    expect(dockBar()).toBeNull();
   });
 
   it("keeps the dock bar for a plain Agent session on the generic route even when a session object carries no prop", async () => {

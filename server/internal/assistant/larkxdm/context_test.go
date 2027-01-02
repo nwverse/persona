@@ -159,3 +159,94 @@ func TestStartRendersOnlySelectedProjectAndTopicSummaries(t *testing.T) {
 		}
 	}
 }
+
+type testDecodingHost struct {
+	*testHost
+	decode func(ctx context.Context, path string, raw []byte) ([]byte, error)
+}
+
+func (h *testDecodingHost) DecodeKnowledgeSummary(ctx context.Context, path string, raw []byte) ([]byte, error) {
+	return h.decode(ctx, path, raw)
+}
+
+func TestReadLarkxDMProjectSummariesDecodesSealedAndRejectsOpaqueWithoutDecoder(t *testing.T) {
+	root := t.TempDir()
+	sealedBytes := []byte{0xff, 0x00, 0xfe, 0x42, 'S', 'E', 'A', 'L', 'E', 'D'}
+	for _, tc := range []struct{ kind, slug string }{
+		{"projects", "sealed-proj"},
+		{"topics", "sealed-topic"},
+	} {
+		dir := filepath.Join(root, tc.kind, tc.slug)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "summary.md"), sealedBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Without a SummaryDecoder, raw binary/sealed envelope bytes must fail explicitly instead of leaking ciphertext.
+	if got, err := readProjectSummaries(root, "projects", []string{"sealed-proj"}); err == nil {
+		t.Fatalf("expected error for sealed/non-UTF-8 summary without decoder, got %+v", got)
+	}
+
+	// With a SummaryDecoder, Service.Start renders the decoded plaintext Markdown.
+	s, h, _ := newTestService("auto")
+	delete(s.book.records, "u_guest/oc_dm")
+	h.knowledgeDir = root
+	dh := &testDecodingHost{
+		testHost: h,
+		decode: func(_ context.Context, path string, raw []byte) ([]byte, error) {
+			if string(raw) != string(sealedBytes) {
+				t.Fatalf("unexpected raw bytes for %s: %x", path, raw)
+			}
+			if strings.Contains(path, "projects") {
+				return []byte("DECODED PROJECT SUMMARY"), nil
+			}
+			return []byte("DECODED TOPIC SUMMARY"), nil
+		},
+	}
+	s = &Service{}
+	s.Bind(dh)
+	turn := basePhase1Turn()
+	turn.ReadOnlyTools = true
+	turn.ProjectSlugs = []string{"sealed-proj"}
+	turn.TopicSlugs = []string{"sealed-topic"}
+	if err := s.Start(context.Background(), turn); err != nil {
+		t.Fatalf("Start with SummaryDecoder: %v", err)
+	}
+	if len(h.starts) != 1 {
+		t.Fatalf("starts = %d, want 1", len(h.starts))
+	}
+	prompt := h.starts[0]
+	for _, want := range []string{"DECODED PROJECT SUMMARY", "DECODED TOPIC SUMMARY"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("guest prompt missing decoded summary %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "SEALED") {
+		t.Errorf("guest prompt leaked sealed envelope bytes:\n%s", prompt)
+	}
+
+	// When the decoder returns an error, Start fails closed instead of leaking ciphertext.
+	sFail, hFail, _ := newTestService("auto")
+	delete(sFail.book.records, "u_guest/oc_dm")
+	hFail.knowledgeDir = root
+	dhFail := &testDecodingHost{
+		testHost: hFail,
+		decode: func(_ context.Context, _ string, _ []byte) ([]byte, error) {
+			return nil, os.ErrPermission
+		},
+	}
+	sFail = &Service{}
+	sFail.Bind(dhFail)
+	turnFail := basePhase1Turn()
+	turnFail.RequestID = "om_fail"
+	turnFail.ProjectSlugs = []string{"sealed-proj"}
+	if err := sFail.Start(context.Background(), turnFail); err == nil {
+		t.Fatalf("expected Start to fail closed when SummaryDecoder returns an error")
+	}
+	if len(hFail.starts) != 0 {
+		t.Fatalf("expected no guest session start after SummaryDecoder failure, got %d", len(hFail.starts))
+	}
+}

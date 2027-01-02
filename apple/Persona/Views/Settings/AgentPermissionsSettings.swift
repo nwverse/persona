@@ -1,3 +1,4 @@
+import PersonaWire
 import Observation
 import SwiftUI
 
@@ -62,6 +63,41 @@ import SwiftUI
     private(set) var savingPurpose = false
     private(set) var fullAccessConfirmShown = false
     private(set) var fullAccessConfirmation: FullAccessConfirmation?
+    /// Canonical 3+1 permission policy (#51621): the saved projection comes from the server, the draft is the
+    /// owner's unsaved selection on this screen. Nothing is written until the owner saves.
+    private(set) var draftPolicy: PermissionPolicy?
+    private(set) var draftPreset: PermissionPreset?
+    private(set) var savingPolicy = false
+    private(set) var policyError: String?
+    private(set) var policyConfirmShown = false
+    private(set) var policyConfirmation: PolicyConfirmation?
+    /// Legacy orchestration policy write (older hubs without a 3+1 policy or unified tier), owned here so
+    /// Permissions is the only write entry.
+    private(set) var savingLegacyOrchestration = false
+    private(set) var legacyOrchestrationConfirmShown = false
+    private(set) var legacyOrchestrationConfirmation: LegacyOrchestrationConfirmation?
+    /// True once `load` has run, so an injected model is not read again on appear.
+    private(set) var hasLoaded = false
+
+    struct PolicyConfirmation: Equatable, Identifiable, Sendable {
+        let id: UUID
+        let write: PermissionPolicyWrite
+        let expected: PermissionPolicy
+        init(id: UUID = UUID(), write: PermissionPolicyWrite, expected: PermissionPolicy) {
+            self.id = id
+            self.write = write
+            self.expected = expected
+        }
+    }
+
+    struct LegacyOrchestrationConfirmation: Equatable, Identifiable, Sendable {
+        let id: UUID
+        let policy: String
+        init(id: UUID = UUID(), policy: String) {
+            self.id = id
+            self.policy = policy
+        }
+    }
 
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored private var client: APIClient?
@@ -291,7 +327,14 @@ import SwiftUI
 
     func load(fresh: Bool = true) async {
         if !fullAccessConfirmShown { fullAccessConfirmation = nil }
+        if !policyConfirmShown { policyConfirmation = nil }
+        if !legacyOrchestrationConfirmShown { legacyOrchestrationConfirmation = nil }
         if assistant == nil { assistant = deps.heldAssistant() }
+        if draftPolicy == nil {
+            draftPolicy = policyProjection?.policy
+            draftPreset = policyProjection?.preset
+        }
+        defer { hasLoaded = true }
         guard let api else {
             error = String(localized: "Not connected to the hub yet")
             return
@@ -306,8 +349,14 @@ import SwiftUI
             let loadedAssistant = try await assistantTask
             let loadedConfig = try? await configTask
             guard read == reads else { return }
+            // Recheck dirtiness after the await so an edit made while the refresh was in flight is kept.
+            let draftWasDirty = hasUnsavedPolicyChanges
             assistant = loadedAssistant
             if let loadedConfig { config = loadedConfig }
+            if draftPolicy == nil || !draftWasDirty {
+                draftPolicy = policyProjection?.policy
+                draftPreset = policyProjection?.preset
+            }
             error = nil
             if !unifiedTierSupported,
                deps.hubFeatures().contains(Self.modelRolesFeature), loadedAssistant.collaborationRoles == true {
@@ -545,6 +594,246 @@ import SwiftUI
             String(localized: "• You can switch back to Ask per request, Auto accept edits, or Auto-review anytime. [Agent Permissions]"),
         ].joined(separator: "\n\n")
     }
+
+    // MARK: Canonical 3+1 permission policy (#51621)
+
+    /// The server-derived 3+1 policy projection. The assistant view is authoritative; model-config is the fallback.
+    var policyProjection: PermissionPolicyProjection? {
+        if let projection = assistant?.permissionPolicy, !projection.preset.rawValue.isEmpty { return projection }
+        if let projection = config?.permissionPolicy, !projection.preset.rawValue.isEmpty { return projection }
+        return nil
+    }
+
+    var policyMigration: PermissionMigrationView? {
+        if assistant?.permissionPolicy != nil { return assistant?.permissionMigration }
+        return config?.permissionMigration
+    }
+
+    var savedPolicy: PermissionPolicy? { policyProjection?.policy }
+    var savedPreset: PermissionPreset? { policyProjection?.preset }
+    var policySupported: Bool { savedPolicy != nil && savedPreset != nil }
+    var policyMigrationNotice: PermissionPolicyCopy.MigrationNotice {
+        PermissionPolicyCopy.migrationNotice(policyMigration)
+    }
+    var hasUnsavedPolicyChanges: Bool {
+        guard let saved = savedPolicy, let draft = draftPolicy else { return false }
+        return draft != saved
+    }
+    /// A legacy mixed or reconciliation-required projection is already the stricter server policy, but the
+    /// owner must confirm it once so the server persists an explicit policy document.
+    var policyReconciliationPending: Bool {
+        policySupported && policyMigrationNotice != .none
+    }
+    var policySaveEnabled: Bool {
+        policySupported && (hasUnsavedPolicyChanges || policyReconciliationPending) && !savingPolicy
+    }
+
+    /// Read-only Automation view state derived from the saved server policy.
+    var automationSummary: PermissionAutomationSummary {
+        PermissionAutomationSummary(projection: policyProjection, migration: policyMigration,
+                                    legacyOrchestrationPolicy: assistant?.orchestrationPolicy)
+    }
+
+    /// Selects one of the three presets in the unsaved draft. Nothing is written until `savePolicyDraft`.
+    func selectPreset(_ preset: PermissionPreset) {
+        guard policySupported, preset.isSelectable, !savingPolicy, let policy = PermissionPolicy.preset(preset) else { return }
+        draftPolicy = policy
+        draftPreset = preset
+        policyError = nil
+    }
+
+    /// Applies one local edit to the unsaved draft; editing a preset turns the draft into a custom policy.
+    func updatePolicy(_ transform: (inout PermissionPolicy) -> Void) {
+        guard policySupported, var draft = draftPolicy, !savingPolicy else { return }
+        transform(&draft)
+        draftPolicy = draft
+        if let preset = draftPreset, let presetPolicy = PermissionPolicy.preset(preset), presetPolicy != draft {
+            draftPreset = nil
+        }
+        policyError = nil
+    }
+
+    func setWorkspaceTier(_ tier: PermissionWorkspaceTier) {
+        updatePolicy { policy in
+            policy.workspace.tier = tier
+            // High-risk confirmation may be off only under Full access; moving away restores it.
+            if tier != .fullAccess { policy.workspace.confirmHighRiskChanges = true }
+        }
+    }
+
+    func setConfirmHighRisk(_ on: Bool) {
+        updatePolicy { policy in
+            guard policy.workspace.tier == .fullAccess else { return }
+            policy.workspace.confirmHighRiskChanges = on
+        }
+    }
+
+    func setPersonalTier(_ domain: PermissionPersonalDomain, _ tier: PermissionPersonalTier) {
+        updatePolicy { domain.setTier(tier, in: &$0) }
+    }
+
+    func setCredentialTier(_ domain: PermissionCredentialDomain, _ tier: PermissionCredentialTier) {
+        updatePolicy { domain.setTier(tier, in: &$0) }
+    }
+
+    func setAutomationTier(_ tier: PermissionAutomationTier) {
+        updatePolicy { $0.trigger.automationTier = tier }
+    }
+
+    func setExternalTier(_ tier: PermissionExternalTier) {
+        updatePolicy { $0.trigger.externalTier = tier }
+    }
+
+    func discardPolicyDraft() {
+        guard !savingPolicy else { return }
+        draftPolicy = savedPolicy
+        draftPreset = savedPreset
+        policyError = nil
+        policyConfirmation = nil
+        policyConfirmShown = false
+    }
+
+    /// Saves the draft to the server. A preset selection writes the preset; any other draft writes the complete
+    /// policy document. The server decides whether the change widens authority: an unconfirmed escalation answers
+    /// `permission_policy_confirmation_required` and opens the owner confirmation.
+    @discardableResult
+    func savePolicyDraft() async -> Bool {
+        guard let saved = savedPolicy, let draft = draftPolicy, !savingPolicy else { return false }
+        let changed = draft != saved
+        guard changed || policyReconciliationPending else { return false }
+        let write: PermissionPolicyWrite
+        if changed, let preset = draftPreset, preset.isSelectable, PermissionPolicy.preset(preset) == draft {
+            write = .preset(preset)
+        } else {
+            // An unchanged pending reconciliation writes the complete document so the server persists an
+            // explicit policy instead of leaving the legacy projection in place.
+            write = .policy(draft)
+        }
+        return await sendPolicy(write, expected: draft, confirmed: false)
+    }
+
+    private func sendPolicy(_ write: PermissionPolicyWrite, expected: PermissionPolicy, confirmed: Bool) async -> Bool {
+        guard let api = writer, !savingPolicy else { return false }
+        savingPolicy = true
+        policyError = nil
+        defer { savingPolicy = false }
+        let expectedManager = assistant?.manager
+        do {
+            var body = APIClient.AssistantConfigBody()
+            body.permissionPolicy = write
+            if confirmed { body.confirmAutonomous = true }
+            let answer = try await api.setAssistant(body)
+            let ownerMatches = (expectedManager ?? "").isEmpty || answer.manager == expectedManager
+            guard ownerMatches, let echoed = answer.permissionPolicy, echoed.policy == expected else {
+                throw APIError(status: 0, message: String(localized: "The assistant did not confirm the permission policy. Reload and try again. [Agent Permissions]"))
+            }
+            if case .preset(let requested) = write, echoed.preset != requested {
+                throw APIError(status: 0, message: String(localized: "The assistant did not confirm the permission policy. Reload and try again. [Agent Permissions]"))
+            }
+            assistant = answer
+            if var currentConfig = config {
+                currentConfig.permissionPolicyRaw = LenientPermissionPolicyProjection(value: echoed)
+                if let migration = answer.permissionMigration {
+                    currentConfig.permissionMigrationRaw = LenientPermissionMigrationView(value: migration)
+                }
+                config = currentConfig
+            }
+            draftPolicy = echoed.policy
+            draftPreset = echoed.preset
+            policyConfirmation = nil
+            policyConfirmShown = false
+            deps.savedAssistant(answer)
+            deps.toast(Toast(PermissionPolicyCopy.permissionsSaved, style: .success))
+            await load(fresh: true)
+            return true
+        } catch let apiError as APIError where apiError.status == 400
+                    && apiError.fields["code"] == "permission_policy_confirmation_required" && !confirmed {
+            policyConfirmation = PolicyConfirmation(write: write, expected: expected)
+            policyConfirmShown = true
+            return false
+        } catch {
+            policyError = error.shown ?? error.localizedDescription
+            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            return false
+        }
+    }
+
+    func confirmPolicyEscalation(_ confirmation: PolicyConfirmation) async {
+        guard policyConfirmation == confirmation else { return }
+        policyConfirmation = nil
+        policyConfirmShown = false
+        _ = await sendPolicy(confirmation.write, expected: confirmation.expected, confirmed: true)
+    }
+
+    func cancelPolicyEscalation() {
+        policyConfirmation = nil
+        policyConfirmShown = false
+    }
+
+    func policyConfirmClosed() { policyConfirmShown = false }
+
+    // MARK: Legacy orchestration write (older hubs)
+
+    /// Older hubs store task orchestration in a separate field. The Permissions home owns that write so the
+    /// Automation page stays a read-only derived display.
+    var legacyOrchestrationPolicy: String? {
+        guard !policySupported, !unifiedTierSupported,
+              let raw = assistant?.orchestrationPolicy?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw == "model_led" ? AgentFollowUpText.guidedPolicy : raw
+    }
+
+    var legacyOrchestrationSupported: Bool { legacyOrchestrationPolicy != nil }
+
+    func chooseLegacyOrchestrationPolicy(_ policy: String) async {
+        guard let current = legacyOrchestrationPolicy, policy != current,
+              AgentFollowUpText.orchestrationPolicies.contains(policy),
+              !savingLegacyOrchestration, !legacyOrchestrationConfirmShown else { return }
+        if policy == AgentFollowUpText.autonomousPolicy {
+            legacyOrchestrationConfirmation = LegacyOrchestrationConfirmation(policy: policy)
+            legacyOrchestrationConfirmShown = true
+            return
+        }
+        legacyOrchestrationConfirmation = nil
+        _ = await sendLegacyOrchestration(policy, confirmAutonomous: false)
+    }
+
+    func confirmLegacyOrchestration(_ confirmation: LegacyOrchestrationConfirmation) async {
+        guard legacyOrchestrationConfirmation == confirmation else { return }
+        legacyOrchestrationConfirmation = nil
+        legacyOrchestrationConfirmShown = false
+        _ = await sendLegacyOrchestration(confirmation.policy, confirmAutonomous: true)
+    }
+
+    func cancelLegacyOrchestration() {
+        legacyOrchestrationConfirmation = nil
+        legacyOrchestrationConfirmShown = false
+    }
+
+    func legacyOrchestrationConfirmClosed() { legacyOrchestrationConfirmShown = false }
+
+    @discardableResult
+    private func sendLegacyOrchestration(_ policy: String, confirmAutonomous: Bool) async -> Bool {
+        guard let api = writer, let before = assistant, !savingLegacyOrchestration else { return false }
+        savingLegacyOrchestration = true
+        defer { savingLegacyOrchestration = false }
+        do {
+            var body = APIClient.AssistantConfigBody()
+            body.orchestrationPolicy = policy
+            if confirmAutonomous && policy == AgentFollowUpText.autonomousPolicy { body.confirmAutonomous = true }
+            let answer = try await api.setAssistant(body)
+            let ownerMatches = (before.manager ?? "").isEmpty || answer.manager == before.manager
+            guard ownerMatches, answer.orchestrationPolicy == policy else {
+                throw APIError(status: 0, message: String(localized: "The assistant did not confirm the task orchestration policy. Reload before trying again. [Agent Follow-Up]"))
+            }
+            assistant = answer
+            deps.savedAssistant(answer)
+            deps.toast(Toast(String(localized: "Task orchestration saved. [Agent Permissions]"), style: .success))
+            return true
+        } catch {
+            deps.toast(Toast(String(localized: "Couldn't save: \(error.shown ?? error.localizedDescription) [Agent Follow-Up]"), style: .error))
+            return false
+        }
+    }
 }
 
 /// Unified sections inside Settings › Permissions (and the direction sheet's DefaultPermissionsView).
@@ -574,6 +863,14 @@ struct AgentPermissionsSections: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, Theme.Space.xl)
                 }
+            } else if model.policySupported {
+                Permissions3Plus1Section(model: model)
+                if let scope = model.approvalRoutingScope {
+                    approvalRoutingSection(scope)
+                }
+                if let explain = model.approvalPlainExplain {
+                    approvalPlainExplainSection(explain)
+                }
             } else if model.unifiedTierSupported {
                 unifiedPermissionTierSection
                 if let scope = model.approvalRoutingScope {
@@ -589,6 +886,9 @@ struct AgentPermissionsSections: View {
                 if let scope = model.approvalRoutingScope {
                     approvalRoutingSection(scope)
                 }
+                if model.legacyOrchestrationSupported {
+                    legacyOrchestrationSection
+                }
                 if model.rolesEnabled, !model.workerRoleRows.isEmpty {
                     rolePermissionsSection
                 }
@@ -596,11 +896,33 @@ struct AgentPermissionsSections: View {
             }
         }
         .task {
-            if injectedModel == nil { await model.load(fresh: true) }
+            if !model.hasLoaded { await model.load(fresh: true) }
             if !expandedInitialized {
                 personaDefaultExpanded = model.personaDefaultMode.isEmpty
                 expandedInitialized = true
             }
+        }
+        .alert(PermissionPolicyCopy.escalationTitle,
+               isPresented: Binding(get: { model.policyConfirmShown }, set: { if !$0 { model.policyConfirmClosed() } }),
+               presenting: model.policyConfirmation) { confirmation in
+            Button(String(localized: "Cancel"), role: .cancel) { model.cancelPolicyEscalation() }
+            Button(PermissionPolicyCopy.escalationConfirm) {
+                Task { await model.confirmPolicyEscalation(confirmation) }
+            }
+            .accessibilityIdentifier("permission-policy-escalation-confirm")
+        } message: { _ in
+            Text(PermissionPolicyCopy.escalationMessage)
+        }
+        .alert(String(localized: "Turn On Full Autonomy?"),
+               isPresented: Binding(get: { model.legacyOrchestrationConfirmShown }, set: { if !$0 { model.legacyOrchestrationConfirmClosed() } }),
+               presenting: model.legacyOrchestrationConfirmation) { confirmation in
+            Button(String(localized: "Cancel"), role: .cancel) { model.cancelLegacyOrchestration() }
+            Button(String(localized: "Turn On Full Autonomy")) {
+                Task { await model.confirmLegacyOrchestration(confirmation) }
+            }
+            .accessibilityIdentifier("legacy-orchestration-confirm-submit")
+        } message: { _ in
+            Text("Routine plans, scheduling, outgoing messages and everyday phone changes run without a confirmation card, and each one is recorded. Physical passwords, sign-ins and two-factor codes, private-space boundaries, locks and security systems, system permissions, clipboard files and details only you know still ask you. The three prompt options turn on with it. Switching back to Guided takes effect at once.")
         }
         .alert(String(localized: "Enable Full access? [Agent Permissions]"),
                isPresented: Binding(get: { model.fullAccessConfirmShown }, set: { if !$0 { model.fullAccessConfirmClosed() } }),
@@ -626,6 +948,35 @@ struct AgentPermissionsSections: View {
                 let ok = await model.saveRolePermission(id: row.id, mode: mode)
                 if ok { editingRole = nil }
             }
+        }
+    }
+
+    /// Older hubs without a 3+1 policy or unified tier: the single orchestration write lives here.
+    private var legacyOrchestrationSection: some View {
+        let current = model.legacyOrchestrationPolicy ?? AgentFollowUpText.guidedPolicy
+        let shown = AgentFollowUpText.displayedPolicy(current)
+        return Section {
+            Picker(selection: Binding(get: { shown }, set: { value in
+                guard value != current, AgentFollowUpText.orchestrationPolicies.contains(value) else { return }
+                Task { await model.chooseLegacyOrchestrationPolicy(value) }
+            })) {
+                if !AgentFollowUpText.orchestrationPolicies.contains(shown) {
+                    Text(PermissionPolicyCopy.customPresetTitle).lineLimit(1).tag(shown)
+                }
+                ForEach(AgentFollowUpText.orchestrationPolicies, id: \.self) { option in
+                    Text(option == AgentFollowUpText.autonomousPolicy ? PermissionPolicyCopy.legacyFullAutonomy : PermissionPolicyCopy.legacyGuided)
+                        .lineLimit(1).tag(option)
+                }
+            } label: {
+                Label { Text(PermissionPolicyCopy.legacyOrchestrationTitle).lineLimit(2) } icon: { ThemedIcon(Theme.Icon.supervised) }
+            }
+            .pickerStyle(.menu)
+            .disabled(model.savingLegacyOrchestration)
+            .accessibilityIdentifier("permission-policy.legacy-orchestration")
+        } header: {
+            Text(PermissionPolicyCopy.triggerBlockTitle)
+        } footer: {
+            Text("Guided confirms each step. Full Autonomy lets routine plans, scheduling, and outgoing messages run without a confirmation card; passwords, sign-ins, and private-space boundaries still ask. [Agent Permissions]")
         }
     }
 
@@ -1126,5 +1477,515 @@ private struct RolePermissionEditorSheet: View {
             draft = row.currentMode
             initialized = true
         }
+    }
+}
+
+
+/// The unified 4-block `3 + 1` Permissions home (RFC #51621, Phase 2): 3 presets, Workspace & Device,
+/// Outward & Personal Domains, Credentials & Sovereignty, and Trigger Trust & Automation, plus the
+/// hard boundaries and scope notes. Every value shown comes from the server projection or the owner's
+/// unsaved draft; nothing is written until Save, and an unsaved draft is clearly marked apart from the
+/// saved server state.
+struct Permissions3Plus1Section: View {
+    var model: AgentPermissionsModel
+
+    var body: some View {
+        if let draft = model.draftPolicy {
+            statusSection
+            if model.policyMigrationNotice != .none { migrationSection }
+            presetsSection
+            workspaceSection(draft)
+            personalSection(draft)
+            credentialsSection(draft)
+            triggerSection(draft)
+            hardBoundariesSection
+            scopesSection
+            saveSection
+        }
+    }
+
+    // MARK: Status and migration
+
+    private var statusSection: some View {
+        let dirty = model.hasUnsavedPolicyChanges
+        let needsConfirmation = model.policyReconciliationPending && !dirty
+        let savedTitle = PermissionPolicyCopy.presetTitle(model.savedPreset ?? .custom)
+        let statusTitle = dirty ? PermissionPolicyCopy.unsavedChanges
+            : (needsConfirmation ? PermissionPolicyCopy.needsConfirmation : PermissionPolicyCopy.savedOnServer)
+        return Section {
+            HStack(alignment: .top, spacing: Theme.Space.s) {
+                ThemedIcon(dirty || needsConfirmation ? Theme.Icon.info : Theme.Icon.successFilled)
+                    .foregroundStyle(dirty || needsConfirmation ? Theme.cautionText : Theme.positive)
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(statusTitle)
+                        .font(Theme.Font.bodyStrong)
+                        .foregroundStyle(dirty || needsConfirmation ? Theme.cautionText : .primary)
+                    Text(PermissionPolicyCopy.savedOnServer + " · " + savedTitle)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("permission-policy.status")
+            if dirty {
+                NoticeBanner(text: PermissionPolicyCopy.unsavedBanner, tone: .caution, lineLimit: nil) { EmptyView() }
+                    .accessibilityIdentifier("permission-policy.unsaved-banner")
+            }
+            if let error = model.error {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Label(error, systemImage: Theme.Icon.error)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(Theme.danger)
+                    Button(String(localized: "Reload [Lark Chat Pins View 7bdd5c]")) { Task { await model.load(fresh: true) } }
+                        .lineLimit(1)
+                        .accessibilityIdentifier("permission-policy.reload")
+                }
+                .accessibilityIdentifier("permission-policy.refresh-error")
+            }
+            if let error = model.policyError {
+                Label(error, systemImage: Theme.Icon.error)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(Theme.danger)
+                    .accessibilityIdentifier("permission-policy.error")
+            }
+        } header: {
+            Text(PermissionPolicyCopy.permissionsTitle)
+        }
+    }
+
+    private var migrationSection: some View {
+        let notice = model.policyMigrationNotice
+        return Section {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Label(PermissionPolicyCopy.migrationTitle(notice), systemImage: Theme.Icon.info)
+                    .font(Theme.Font.bodyStrong)
+                Text(PermissionPolicyCopy.migrationMessage(notice))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("permission-policy.migration-notice")
+        }
+    }
+
+    // MARK: Presets
+
+    private var presetsSection: some View {
+        Section {
+            ForEach(PermissionPreset.selectable, id: \.rawValue) { preset in
+                let chosen = model.draftPreset == preset
+                Button {
+                    Haptics.tap()
+                    model.selectPreset(preset)
+                } label: {
+                    HStack(alignment: .top, spacing: Theme.Space.s) {
+                        ThemedIcon(chosen ? Theme.Icon.successFilled : Theme.Icon.unchecked)
+                            .foregroundStyle(chosen ? Theme.accent : .secondary)
+                            .font(Theme.Font.bodyStrong)
+                        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                            HStack(spacing: Theme.Space.xs) {
+                                Text(PermissionPolicyCopy.presetTitle(preset))
+                                    .font(Theme.Font.bodyStrong)
+                                    .foregroundStyle(.primary)
+                                if preset == .developerVelocity {
+                                    Chip(text: PermissionPolicyCopy.recommendedBadge, look: .tint(Theme.accent), compact: true)
+                                }
+                            }
+                            Text(PermissionPolicyCopy.presetDetail(preset))
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .disabled(model.savingPolicy)
+                .accessibilityIdentifier("permission-policy.preset.\(preset.rawValue)")
+            }
+            Text(PermissionPolicyCopy.presetsDetail)
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } header: {
+            Text(PermissionPolicyCopy.presetsTitle)
+        }
+    }
+
+    // MARK: Track 1 — Workspace & Device
+
+    private func workspaceSection(_ draft: PermissionPolicy) -> some View {
+        let tier = draft.workspace.tier
+        return Section {
+            Picker(selection: Binding(get: { tier.rawValue }, set: { raw in
+                if let next = PermissionWorkspaceTier.all.first(where: { $0.rawValue == raw }) { model.setWorkspaceTier(next) }
+            })) {
+                if !PermissionWorkspaceTier.all.contains(tier) {
+                    Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(tier.rawValue)
+                }
+                ForEach(PermissionWorkspaceTier.all, id: \.rawValue) { option in
+                    Text(PermissionPolicyCopy.workspaceTierTitle(option)).lineLimit(1).tag(option.rawValue)
+                }
+            } label: {
+                Label {
+                    Text(PermissionPolicyCopy.workspaceAccessTitle).lineLimit(2)
+                } icon: {
+                    ThemedIcon(Theme.Icon.permissions)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(model.savingPolicy)
+            .accessibilityIdentifier("permission-policy.workspace.tier")
+            Text(PermissionPolicyCopy.workspaceTierDetail(tier))
+                .font(Theme.Font.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if tier == .fullAccess {
+                Toggle(isOn: Binding(get: { draft.workspace.confirmHighRiskChanges }, set: { model.setConfirmHighRisk($0) })) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(PermissionPolicyCopy.confirmHighRiskTitle)
+                            .font(Theme.Font.body)
+                        Text(PermissionPolicyCopy.confirmHighRiskDetail)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .disabled(model.savingPolicy)
+                .accessibilityIdentifier("permission-policy.workspace.confirmHighRisk")
+                Text(PermissionPolicyCopy.confirmHighRiskFullAccessDetail)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text(PermissionPolicyCopy.workspaceBlockTitle)
+        } footer: {
+            Text(PermissionPolicyCopy.workspaceBlockDetail)
+        }
+    }
+
+    // MARK: Track 2 — Outward & Personal Domains
+
+    private func personalSection(_ draft: PermissionPolicy) -> some View {
+        Section {
+            ForEach(PermissionPersonalDomain.allCases) { domain in
+                let current = domain.policy(draft)
+                let tier = current.tier
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Picker(selection: Binding(get: { tier.rawValue }, set: { raw in
+                        if let next = PermissionPersonalTier.all.first(where: { $0.rawValue == raw }) {
+                            model.setPersonalTier(domain, next)
+                        }
+                    })) {
+                        if !PermissionPersonalTier.all.contains(tier) {
+                            Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(tier.rawValue)
+                        }
+                        ForEach(PermissionPersonalTier.all, id: \.rawValue) { option in
+                            Text(PermissionPolicyCopy.personalTierTitle(option)).lineLimit(1).tag(option.rawValue)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                            Text(PermissionPolicyCopy.personalDomainTitle(domain))
+                                .font(Theme.Font.body)
+                            Text(PermissionPolicyCopy.personalDomainDetail(domain))
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(model.savingPolicy)
+                    .accessibilityIdentifier("permission-policy.personal.\(domain.rawValue).tier")
+                    Text(PermissionPolicyCopy.personalTierDetail(tier))
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if tier == .autoWithinScope {
+                        Text(PermissionPolicyCopy.personalScopeSummary(current.scope, domain: domain))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        } header: {
+            Text(PermissionPolicyCopy.personalBlockTitle)
+        } footer: {
+            Text(PermissionPolicyCopy.personalBlockDetail)
+        }
+    }
+
+    // MARK: Track 3 — Credentials & Sovereignty
+
+    private func credentialsSection(_ draft: PermissionPolicy) -> some View {
+        Section {
+            ForEach(PermissionCredentialDomain.allCases) { domain in
+                let current = domain.policy(draft)
+                let tier = current.tier
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    Picker(selection: Binding(get: { tier.rawValue }, set: { raw in
+                        if let next = PermissionCredentialTier.all.first(where: { $0.rawValue == raw }) {
+                            model.setCredentialTier(domain, next)
+                        }
+                    })) {
+                        if !PermissionCredentialTier.all.contains(tier) {
+                            Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(tier.rawValue)
+                        }
+                        ForEach(PermissionCredentialTier.all, id: \.rawValue) { option in
+                            Text(PermissionPolicyCopy.credentialTierTitle(option)).lineLimit(1).tag(option.rawValue)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                            Text(PermissionPolicyCopy.credentialDomainTitle(domain))
+                                .font(Theme.Font.body)
+                            Text(PermissionPolicyCopy.credentialDomainDetail(domain))
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(model.savingPolicy)
+                    .accessibilityIdentifier("permission-policy.credentials.\(domain.rawValue).tier")
+                    Text(PermissionPolicyCopy.credentialTierDetail(tier))
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if tier == .managedVaultAutoFill {
+                        Text(PermissionPolicyCopy.vaultTargetsSummary(current.allowedVaultTargets))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        } header: {
+            Text(PermissionPolicyCopy.credentialBlockTitle)
+        } footer: {
+            Text(PermissionPolicyCopy.credentialBlockDetail)
+        }
+    }
+
+    // MARK: Axis 1 — Trigger Trust & Automation
+
+    private func triggerSection(_ draft: PermissionPolicy) -> some View {
+        let automation = draft.trigger.automationTier
+        let external = draft.trigger.externalTier
+        return Section {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Picker(selection: Binding(get: { automation.rawValue }, set: { raw in
+                    if let next = PermissionAutomationTier.all.first(where: { $0.rawValue == raw }) { model.setAutomationTier(next) }
+                })) {
+                    if !PermissionAutomationTier.all.contains(automation) {
+                        Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(automation.rawValue)
+                    }
+                    ForEach(PermissionAutomationTier.all, id: \.rawValue) { option in
+                        Text(PermissionPolicyCopy.automationTierTitle(option)).lineLimit(1).tag(option.rawValue)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(PermissionPolicyCopy.automationRulesTitle)
+                            .font(Theme.Font.body)
+                        Text(PermissionPolicyCopy.automationRulesDetail)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(model.savingPolicy)
+                .accessibilityIdentifier("permission-policy.trigger.automation_tier")
+                Text(PermissionPolicyCopy.automationTierDetail(automation))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if automation == .ruleAllowlist {
+                    Text(PermissionPolicyCopy.automationRulesSummary(draft.trigger.automationRules))
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Picker(selection: Binding(get: { external.rawValue }, set: { raw in
+                    if let next = PermissionExternalTier.all.first(where: { $0.rawValue == raw }) { model.setExternalTier(next) }
+                })) {
+                    if !PermissionExternalTier.all.contains(external) {
+                        Text(PermissionPolicyCopy.unknownTierTitle).lineLimit(1).tag(external.rawValue)
+                    }
+                    ForEach(PermissionExternalTier.all, id: \.rawValue) { option in
+                        Text(PermissionPolicyCopy.externalTierTitle(option)).lineLimit(1).tag(option.rawValue)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(PermissionPolicyCopy.externalInputTitle)
+                            .font(Theme.Font.body)
+                        Text(PermissionPolicyCopy.externalInputDetail)
+                            .font(Theme.Font.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .pickerStyle(.menu)
+                .disabled(model.savingPolicy)
+                .accessibilityIdentifier("permission-policy.trigger.external_tier")
+                Text(PermissionPolicyCopy.externalTierDetail(external))
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if external == .allowlisted {
+                    Text(PermissionPolicyCopy.externalAllowedActionsSummary(draft.trigger.externalAllowedActions))
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            Text(PermissionPolicyCopy.triggerBlockTitle)
+        } footer: {
+            Text(PermissionPolicyCopy.triggerBlockDetail)
+        }
+    }
+
+    // MARK: Hard boundaries and scopes
+
+    private var hardBoundariesSection: some View {
+        Section {
+            ForEach(PermissionPolicyCopy.hardBoundaries, id: \.self) { line in
+                HStack(alignment: .top, spacing: Theme.Space.s) {
+                    ThemedIcon(Theme.Icon.permissions)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(.secondary)
+                    Text(line)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            Text(PermissionPolicyCopy.hardBoundariesTitle)
+        } footer: {
+            Text(PermissionPolicyCopy.hardBoundariesDetail)
+        }
+        .accessibilityIdentifier("permission-policy.hard-boundaries")
+    }
+
+    private var scopesSection: some View {
+        Section {
+            ForEach(PermissionPolicyCopy.scopes) { scope in
+                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                    Text(scope.title)
+                        .font(Theme.Font.bodyStrong)
+                    Text(scope.detail)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } header: {
+            Text(PermissionPolicyCopy.scopesTitle)
+        }
+        .accessibilityIdentifier("permission-policy.scopes")
+    }
+
+    // MARK: Save and discard
+
+    private var saveSection: some View {
+        Section {
+            HStack(spacing: Theme.Space.s) {
+                Spacer(minLength: 0)
+                Button(PermissionPolicyCopy.discardChanges) { model.discardPolicyDraft() }
+                    .themedButton()
+                    .disabled(!model.hasUnsavedPolicyChanges || model.savingPolicy)
+                    .accessibilityIdentifier("permission-policy.discard")
+                Button(PermissionPolicyCopy.saveChanges) { Task { _ = await model.savePolicyDraft() } }
+                    .themedButton(prominent: true)
+                    .disabled(!model.policySaveEnabled)
+                    .accessibilityIdentifier("permission-policy.save")
+            }
+        } footer: {
+            Text(PermissionPolicyCopy.presetsDetail)
+        }
+    }
+}
+
+/// Read-only Automation view state derived from the server's permission projection. Shown on the
+/// Automation & Safety settings page: it never writes a policy of its own and links to the single
+/// Permissions home where every write lives.
+struct PermissionsAutomationSummarySection: View {
+    let state: APIClient.AssistantState?
+
+    var body: some View {
+        let summary = PermissionAutomationSummary(projection: state?.permissionPolicy,
+                                                  migration: state?.permissionMigration,
+                                                  legacyOrchestrationPolicy: state?.orchestrationPolicy)
+        Section {
+            if let preset = summary.presetTitle {
+                summaryRow(title: PermissionPolicyCopy.policyPresetTitle, value: preset,
+                           identifier: "settings-v2-policy-preset")
+            }
+            if let title = summary.automationTierTitle, let detail = summary.automationTierDetail {
+                summaryRow(title: PermissionPolicyCopy.automationRulesTitle, value: title, detail: detail,
+                           identifier: "settings-v2-automation-tier")
+                if let rules = summary.automationRulesSummary {
+                    Text(rules)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let title = summary.externalTierTitle, let detail = summary.externalTierDetail {
+                summaryRow(title: PermissionPolicyCopy.externalInputTitle, value: title, detail: detail,
+                           identifier: "settings-v2-external-tier")
+                if let actions = summary.externalAllowedActionsSummary {
+                    Text(actions)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if let legacy = summary.legacyOrchestrationLabel {
+                summaryRow(title: PermissionPolicyCopy.legacyOrchestrationTitle, value: legacy,
+                           identifier: "settings-v2-legacy-orchestration")
+            }
+            NavigationLink { DefaultPermissionsView() } label: {
+                Label(String(localized: "Open Permissions [Agent Permissions]"), systemImage: Theme.Icon.permissions)
+                    .lineLimit(2)
+            }
+            .accessibilityIdentifier("settings-v2-automation-open-permissions")
+        } header: {
+            Text(PermissionPolicyCopy.automationSummaryTitle)
+        } footer: {
+            Text(PermissionPolicyCopy.automationSummaryDetail)
+        }
+        .accessibilityIdentifier("settings-v2-automation-summary")
+    }
+
+    private func summaryRow(title: String, value: String, detail: String? = nil, identifier: String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                Text(title)
+                    .font(Theme.Font.body)
+                Spacer(minLength: 0)
+                Text(value)
+                    .font(Theme.Font.secondary)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(2)
+            }
+            if let detail {
+                Text(detail)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(identifier)
     }
 }
