@@ -10,7 +10,7 @@ struct BrowserOSTests {
     private static let zhApple = "\u{82F9}\u{679C}"
     private static let zhNotarization = "\u{516C}\u{8BC1}"
     private static let zhApplications = "\u{5E94}\u{7528}\u{7A0B}\u{5E8F}"
-    private static let zhTouchIDPattern = #"\u{89E6}\u{63A7}\s*ID"#
+    private static let zhTouchIDPattern = "\\u89E6\\u63A7\\s*ID"
     private static let zhKeychain = "\u{94A5}\u{5319}\u{4E32}"
     private static let zhScreenSharing = "\u{5C4F}\u{5E55}\u{5171}\u{4EAB}"
     private static let zhUnlocked = "\u{5DF2}\u{89E3}\u{9501}"
@@ -79,6 +79,15 @@ struct BrowserOSTests {
                         "\(os.rawValue)/\(language) leaked \(name): \(text)")
             }
         }
+    }
+
+    @Test func macOSPhrasePatternsAreValidRegularExpressions() throws {
+        for (name, pattern) in Self.macOSPhrases {
+            #expect(!name.isEmpty)
+            _ = try NSRegularExpression(pattern: pattern)
+        }
+        let touchID = "\u{89E6}\u{63A7} ID"
+        #expect(touchID.range(of: Self.zhTouchIDPattern, options: .regularExpression) != nil)
     }
 
     @Test func normalizesMachineOSLikeTheWeb() {
