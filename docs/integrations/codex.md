@@ -626,6 +626,12 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   An ordinary launch already gave Codex the message as an argument. The node waits for that message in its
   new rollout and never types it again. An empty start returns a waiting row once ready.
   A keyed task keeps its start receipt through the wait and reconnects to the same question.
+  A caller's reply budget bounds the wait (#53571): the manager sends `reply_within_ms` with a to-do's `session.start`,
+  and a to-do start without it waits `nodeproto.SessionStartSeconds`. The review then ends a minute before that
+  (`codexstart.ReviewLimit`), so the manager reads the `hooks_review` refusal (launcher health's terminal review,
+  no automatic retry) instead of its own timeout. Cleanup after that deadline runs on its own short context.
+  The card names the to-do (`start_todo`). The manager accepts that claim only while that to-do's start call is out
+  with the same computer, never binds the card to the to-do, and shows the to-do's start line with `on: hooks_review`.
   Cancellation and expiry use the failed-start cleanup while the pane is still ours and delivery is known absent.
   A replacement or possible delivery stops recovery without closing another session or replaying the message.
   A start without an owner connection retains the localized `agent_start_stalled` refusal.

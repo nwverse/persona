@@ -167,7 +167,7 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 			}
 			return *s, nil
 		}
-		res, err := requestCtx(t, ctx, n, "session.start", map[string]any{"cwd": cwd, "launcher": "codex", "permission_mode": mode, "prompt": prompt, "idempotency_key": key, "op_id": key, "todo_creation_id": "sample-todo"})
+		res, err := requestCtx(t, ctx, n, "session.start", map[string]any{"cwd": cwd, "launcher": "codex", "permission_mode": mode, "prompt": prompt, "idempotency_key": key, "op_id": key, "todo_creation_id": "sample-todo", "reply_within_ms": setup.ReplyWithin.Milliseconds()})
 		if err != nil {
 			return proto.Session{}, err
 		}

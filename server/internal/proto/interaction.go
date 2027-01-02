@@ -595,7 +595,10 @@ type Interaction struct {
 	Titles CardTitles `json:"-"`
 	// TodoID is the manager-owned binding of this interaction's creation to a todo. It never follows a later
 	// session reassignment; empty on legacy interactions, whose answers cannot be attributed to a todo.
-	TodoID    wireids.TodoID `json:"todo_id,omitempty"`
+	TodoID wireids.TodoID `json:"todo_id,omitempty"`
+	// StartTodo is the to-do a node names on a card it raises before its start returns (ToolCodexStartHooks): only a
+	// claim, which the manager checks against the start it has in flight with that computer and never stores.
+	StartTodo wireids.TodoID `json:"start_todo,omitempty"`
 	Cwd       string         `json:"cwd,omitempty"`
 	Kind      string         `json:"kind"`
 	CreatedAt time.Time      `json:"created_at"`

@@ -7,6 +7,7 @@
   "prerequisite": "「{title}」の完了待ち",
   "prerequisite_more": "「{title}」など {count} 件の完了待ち",
   "starting": "Agent を起動しています…",
+  "starting_hooks_review": "Codex のフックの確認を待っています",
   "working": "作業中",
   "step": "ステップ {step} / {steps}",
   "quiet": "作業中 · {age}動きなし",

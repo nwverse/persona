@@ -661,3 +661,17 @@ describe("planned role, runtime, model, and reasoning effort on unstarted tasks 
     }
   });
 });
+
+describe("a start that waits for the owner's Codex hooks review", () => {
+  it("says so in the side panel and counts the wait from the review card", () => {
+    const g = panel(view("starting", { since: iso(3), line: { key: "starting", args: { on: "hooks_review" } } }), { starting: true });
+    expect(g.status.text).toBe(t("task-glance.starting_hooks_review"));
+    expect(g.status.text).not.toBe(t("task-glance.starting"));
+    expect(g.status.detail).toBe(t("task-wait.waiting_age", { age: t("task-wait.minutes", { count: 3 }) }));
+  });
+
+  it("stays a plain start without the server's word", () => {
+    const g = panel(view("starting", { since: iso(3), line: { key: "starting" } }), { starting: true });
+    expect(g.status.text).toBe(t("task-glance.starting"));
+  });
+});

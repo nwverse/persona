@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -32,6 +33,9 @@ func NewLaunch(receipts Receipts, admission Admission, driver Driver) Launch {
 func (n Launch) Start(ctx context.Context, method string, p SessionStartParams, raw json.RawMessage) (any, error) {
 	if backend, task := n.admission.backend.Workspace(ctx); backend && !task && n.driver.DesktopLauncher(p.Launcher) {
 		return nil, sessionexec.Refusal("backend_workspace_unsupported", "Desktop launchers are unsupported for non-task backend workspaces.", nil)
+	}
+	if method == "session.start" && p.ResumeSessionID == "" {
+		ctx = sessionexec.WithStartCaller(ctx, time.Now(), time.Duration(p.ReplyWithinMS)*time.Millisecond, p.TodoCreationID)
 	}
 	ctx, _, err := Admit(n.admission.ids, n.admission.visitor, ctx, method, &p, raw)
 	if err != nil {

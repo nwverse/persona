@@ -26,7 +26,7 @@ export type GlanceAsk = CoreTaskNeedsKind | undefined;
 export type GlanceState =
   | { kind: "not_started"; handed: boolean }
   | { kind: "queued" }
-  | { kind: "starting"; since?: string }
+  | { kind: "starting"; since?: string; hooksReview?: boolean }
   | { kind: "prerequisite"; begun: boolean; id?: string; title: string; more: number; since?: string }
   | { kind: "waiting"; begun: boolean; what: string; since?: string }
   | { kind: "working" }
@@ -160,7 +160,9 @@ export function glanceStatus(state: GlanceState, progress: GlanceProgress, now: 
     case "queued":
       return { tone: "idle", icon: "clock", text: t("task-glance.queued"), detail: t("task-glance.queued_detail") };
     case "starting":
-      return { tone: "working", icon: "play", text: t("task-glance.starting"), detail: waited(state.since, now) };
+      return state.hooksReview
+        ? { tone: "working", icon: "clock", text: t("task-glance.starting_hooks_review"), detail: waited(state.since, now) }
+        : { tone: "working", icon: "play", text: t("task-glance.starting"), detail: waited(state.since, now) };
     case "prerequisite": {
       const what = state.more ? t("task-glance.prerequisite_more", { title: state.title, count: state.more + 1 }) : t("task-glance.prerequisite", { title: state.title });
       return {
@@ -397,7 +399,8 @@ export function todoGlanceState(todo: Todo, facts: TodoGlanceFacts): GlanceState
     if (view?.reason === "interrupted" || view?.reason === "stopped_unfinished") return { kind: "interrupted" };
     return { kind: "needs_you", ask: ask?.kind as GlanceAsk, since: view?.since };
   }
-  if (view?.reason === "starting") return { kind: "starting", since: view.since };
+  // the server says the start waits for the owner's Codex hooks review (line arg on: hooks_review)
+  if (view?.reason === "starting") return { kind: "starting", since: view.since, hooksReview: view.line?.args?.on === "hooks_review" || undefined };
   if (status === "interrupted") return { kind: "interrupted" };
   if (status === "usage_limit" || view?.reason === "usage_limit") return { kind: "usage_limit", resets: view?.line?.args?.resets_at };
   if (reviewState(todo) === "pending_review") return { kind: "reviewing" };

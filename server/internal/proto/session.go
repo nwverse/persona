@@ -563,6 +563,8 @@ type Session struct {
 const (
 	// StartReasonHooksReview is the structured agent_start_stalled detail for Codex waiting at its terminal hooks review.
 	StartReasonHooksReview = "hooks_review"
+	// ToolCodexStartHooks is the tool name of the owner's private card for that review, raised before the start returns.
+	ToolCodexStartHooks = "codex_start_hooks"
 	// StartReasonTerminalActionReview is the generic start reason for a terminal prompt awaiting human review.
 	StartReasonTerminalActionReview = "terminal_action_review"
 	TurnErrorTransient              = "transient"     // the model service failed for a moment: worth a "Continue"

@@ -865,9 +865,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["task_terminal_token"] = terminalToken
 	}
-	if t.startAttemptAt.IsZero() {
-		t.startAttemptAt = time.Now().UTC()
-	}
+	t.startAttemptAt = cmp.Or(t.startAttemptAt, time.Now().UTC())
 	knownIDs := t.preStartSessionIDs
 	if knownIDs == nil {
 		lctx, lcancel := context.WithTimeout(ctx, agentStartListTimeout)
@@ -994,6 +992,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 		launchTried = true
+		defer s.tasks.starts.Calling(bindCtx, t.TodoID, m.ID, params)()
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
 				bindCtx = context.WithValue(bindCtx, launchAttemptedKey{}, t.launchAttempted)

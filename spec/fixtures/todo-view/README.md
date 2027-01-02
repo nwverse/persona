@@ -237,7 +237,7 @@ strings, and a time is absolute RFC 3339. The keys are stable identifiers: never
 | `awaits_reply` | `awaits_reply` | `run`; `text`: the session's `asks`, absent when it has none |
 | `working` | `agent_running` | `run`; `text`: the run's `activity`, else the first line of its `last_text`; absent when neither |
 | `persona_working` | `persona_working` | `text`, as for `working` |
-| `starting` | `starting` | `run` |
+| `starting` | `starting` | `run`; `on`: `hooks_review` while the start waits for the owner to review Codex's hooks on its computer (the wait counts from that card) |
 | `background` | `background` | `run` |
 | `parked` | `parked`, `someone_else` | `reason`: the park's reason; `until`: the park's end |
 | `finished` | `finished_unseen`, `finished_recent`; `rest`, for a failed or cancelled generic external run (#16160) | `run`: the run whose turn finished (an external run's `source`); absent when a review not done yet or the ask says it finished; `reason`: a failed or cancelled external run's `summary`, absent when none |
