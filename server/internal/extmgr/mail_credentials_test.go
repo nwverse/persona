@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	sdk "github.com/nwverse/persona/sdk/go/mailwire"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -20,9 +21,7 @@ import (
 // The fixture uses pre-migration database and secret.key formats directly.
 // Opening and closing the program may not rewrite a single ciphertext.
 func TestMailAccountsAcrossKeyRotationAndRestart(t *testing.T) {
-	ctx := t.Context()
-	db := storagePostgres(t)
-	dir := t.TempDir()
+	ctx, dir, db := t.Context(), t.TempDir(), accountstore.NewFromDB(storagePostgres(t))
 	key := filepath.Join(dir, "secret.key")
 	old := secretkey.New(key)
 	seal := func(plain string) string {
@@ -139,7 +138,7 @@ func TestMailAccountsAcrossKeyRotationAndRestart(t *testing.T) {
 // Only the receiving manager's key may open the rows after a transfer.
 func TestMailTransferResealsInPostgres(t *testing.T) {
 	ctx := t.Context()
-	db := storagePostgres(t)
+	db := accountstore.NewFromDB(storagePostgres(t))
 	t.Cleanup(func() {
 		if err := db.ReplaceMailAccounts(context.Background(), nil); err != nil {
 			t.Error(err)
@@ -218,7 +217,7 @@ func TestMailStoreKeyInANewDirectory(t *testing.T) {
 
 func TestMailLegacyFileImport(t *testing.T) {
 	ctx, dir := t.Context(), t.TempDir()
-	db := storagePostgres(t)
+	db := accountstore.NewFromDB(storagePostgres(t))
 	t.Cleanup(func() {
 		if err := db.ReplaceMailAccounts(context.Background(), nil); err != nil {
 			t.Error(err)

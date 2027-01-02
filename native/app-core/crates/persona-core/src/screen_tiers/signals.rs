@@ -2,12 +2,29 @@
 
 use super::{finite, number, optional_number};
 use crate::projection_input::Record;
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::collections::VecDeque;
 
 fn burst_rates<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
-    Vec::<&RawValue>::deserialize(d)?.into_iter().map(finite).collect()
+    struct Rates;
+    impl<'de> Visitor<'de> for Rates {
+        type Value = Vec<f64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("burst measurements")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(raw) = seq.next_element::<&RawValue>()? {
+                out.push(finite(raw)?);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_seq(Rates)
 }
 
 // The same shape is both a receiver snapshot and a policy tick. Unmeasured fields are
@@ -84,34 +101,87 @@ enum SignalStep {
     Take(Record<Take>),
 }
 
+#[derive(Default)]
 struct Queued {
-    at: u64,
     bytes: u32,
     ms: f64,
     late: bool,
     wake: bool,
 }
 
+// Ordered arrivals only expire at the front. After a clock reversal, retain in input
+// order until the window is ordered again. An evicted sample must never reappear.
+#[derive(Default)]
+struct Window<T, const SPAN: u64> {
+    samples: VecDeque<(u64, T)>,
+    unordered: bool,
+}
+
+impl<T, const SPAN: u64> Window<T, SPAN> {
+    fn push(&mut self, at: u64, value: T) {
+        self.unordered |= self.samples.back().is_some_and(|&(last, _)| at < last);
+        self.samples.push_back((at, value));
+    }
+
+    fn prune(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(SPAN);
+        if self.unordered {
+            let mut previous = 0;
+            self.unordered = false;
+            self.samples.retain(|&(at, _)| {
+                if at < cutoff {
+                    return false;
+                }
+                self.unordered |= at < previous;
+                previous = at;
+                true
+            });
+        } else {
+            while self.samples.front().is_some_and(|&(at, _)| at < cutoff) {
+                self.samples.pop_front();
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.unordered = false;
+    }
+}
+
 #[derive(Default)]
 struct ReceiverSignals {
     baseline: VecDeque<(u64, i128)>,
-    queue: Vec<Queued>,
+    queue: Window<Queued, 2_000_000>,
     wake_until: Option<u64>,
-    arrivals: Vec<(u64, u32)>,
+    arrivals: Window<u32, 1_000_000>,
     bursts: Vec<f64>,
-    decodes: Vec<(u64, f64)>,
-    shown: Vec<(u64, bool)>,
+    decodes: Window<f64, 2_000_000>,
+    shown: Window<bool, 2_000_000>,
+    scratch: Vec<f64>,
 }
 
-fn percentile(mut samples: Vec<f64>, p: f64) -> Option<f64> {
+fn percentile(samples: &mut [f64], p: f64) -> Option<f64> {
     let last = samples.len().checked_sub(1)?;
     let index = (last as f64 * p).round() as usize;
     Some(*samples.select_nth_unstable_by(index, f64::total_cmp).1)
 }
 
-fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
-    let (sum, count) = values.fold((0., 0u32), |(sum, n), value| (sum + value, n + 1));
-    (count != 0).then(|| sum / f64::from(count))
+#[derive(Default)]
+struct Mean {
+    sum: f64,
+    count: u32,
+}
+
+impl Mean {
+    fn push(&mut self, value: f64) {
+        self.sum += value;
+        self.count += 1;
+    }
+
+    fn get(&self) -> Option<f64> {
+        (self.count != 0).then(|| self.sum / f64::from(self.count))
+    }
 }
 
 fn share(values: impl ExactSizeIterator<Item = bool>) -> Option<f64> {
@@ -147,23 +217,25 @@ impl ReceiverSignals {
             self.wake_until = Some(at.saturating_add(span).saturating_add((2. * interval * 1000.) as u64));
         }
         let wake = self.wake_until.is_some_and(|end| at <= end);
-        self.queue.push(Queued {
+        self.queue.push(
             at,
-            bytes: f.bytes,
-            ms,
-            late: ms > 2. * interval,
-            wake,
-        });
-        self.arrivals.push((at, f.bytes));
+            Queued {
+                bytes: f.bytes,
+                ms,
+                late: ms > 2. * interval,
+                wake,
+            },
+        );
+        self.arrivals.push(at, f.bytes);
         self.prune(at);
     }
 
     fn prune(&mut self, now: u64) {
         // Arrival timestamps need not be ordered. Evict on each event, not just at take.
-        self.queue.retain(|q| now.saturating_sub(q.at) <= 2_000_000);
-        self.arrivals.retain(|&(at, _)| now.saturating_sub(at) <= 1_000_000);
-        self.decodes.retain(|&(at, _)| now.saturating_sub(at) <= 2_000_000);
-        self.shown.retain(|&(at, _)| now.saturating_sub(at) <= 2_000_000);
+        self.queue.prune(now);
+        self.arrivals.prune(now);
+        self.decodes.prune(now);
+        self.shown.prune(now);
     }
 
     fn delivered(&self) -> Option<f64> {
@@ -171,15 +243,15 @@ impl ReceiverSignals {
         // arriving together, but never charge the bytes already there at the first read.
         let (mut bytes, mut micros, mut intervals) = (0., 0., 0);
         let mut counting = false;
-        for pair in self.queue.windows(2) {
-            let (a, b) = (&pair[0], &pair[1]);
-            if a.ms <= 50. || b.ms <= 50. || b.at < a.at {
+        let queue = &self.queue.samples;
+        for ((start, a), (end, b)) in queue.iter().zip(queue.iter().skip(1)) {
+            if a.ms <= 50. || b.ms <= 50. || end < start {
                 counting = false;
                 continue;
             }
-            if b.at > a.at {
+            if end > start {
                 counting = true;
-                micros += (b.at - a.at) as f64;
+                micros += (end - start) as f64;
                 intervals += 1;
             }
             if counting {
@@ -189,38 +261,60 @@ impl ReceiverSignals {
         if intervals >= 3 && micros >= 50_000. {
             return Some(bytes * 8_000. / micros);
         }
-        let span = self.arrivals.last()?.0.saturating_sub(self.arrivals[0].0);
-        if self.arrivals.len() < 4 || span < 200_000 {
+        let arrivals = &self.arrivals.samples;
+        let span = arrivals.back()?.0.saturating_sub(arrivals[0].0);
+        if arrivals.len() < 4 || span < 200_000 {
             return None;
         }
-        let bytes: f64 = self.arrivals[1..].iter().map(|&(_, n)| f64::from(n)).sum();
+        let bytes: f64 = arrivals.iter().skip(1).map(|&(_, n)| f64::from(n)).sum();
         Some(bytes * 8_000. / span as f64)
     }
 
     fn take(&mut self, now: u64) -> TierSignals {
         self.prune(now);
-        let age = |q: &Queued| now.saturating_sub(q.at);
-        let recent: Vec<_> = self.queue.iter().filter(|q| age(q) <= 500_000).collect();
-        let early = mean(
+        let (mut early, mut late) = (Mean::default(), Mean::default());
+        let (mut queue_last_ms, mut delayed) = (None, 0usize);
+        let samples = &mut self.scratch;
+        samples.clear();
+        for (at, q) in &self.queue.samples {
+            let age = now.saturating_sub(*at);
+            if age <= 500_000 {
+                queue_last_ms = Some(q.ms);
+                delayed += usize::from(q.late);
+                samples.push(q.ms);
+                if age <= 250_000 {
+                    late.push(q.ms);
+                }
+            } else if (750_001..=1_000_000).contains(&age) {
+                early.push(q.ms);
+            }
+        }
+        let trend = early.get().zip(late.get()).map_or(0., |(a, b)| b - a);
+        let frames = samples.len();
+        let queue_p50_ms = percentile(samples, 0.5);
+        samples.clear();
+        samples.extend(
             self.queue
+                .samples
                 .iter()
-                .filter(|q| (750_001..=1_000_000).contains(&age(q)))
-                .map(|q| q.ms),
+                .filter_map(|(at, q)| (!q.wake && now.saturating_sub(*at) <= 500_000).then_some(q.ms)),
         );
-        let late = mean(self.queue.iter().filter(|q| age(q) <= 250_000).map(|q| q.ms));
-        let trend = early.zip(late).map_or(0., |(a, b)| b - a);
+        let queue_p95_ms = percentile(samples, 0.95);
+        samples.clear();
+        samples.extend(self.decodes.samples.iter().map(|&(_, ms)| ms));
+        let decode_p95_ms = percentile(samples, 0.95);
         TierSignals {
-            frames: recent.len(),
-            queue_p50_ms: percentile(recent.iter().map(|q| q.ms).collect(), 0.5),
-            queue_p95_ms: percentile(recent.iter().filter(|q| !q.wake).map(|q| q.ms).collect(), 0.95),
-            queue_last_ms: recent.last().map(|q| q.ms),
+            frames,
+            queue_p50_ms,
+            queue_p95_ms,
+            queue_last_ms,
             queue_rising: trend > 10.,
             queue_falling: trend < -10.,
             delivered_kbps: self.delivered(),
             burst_kbps: std::mem::take(&mut self.bursts),
-            late_share: share(recent.iter().map(|q| q.late)),
-            decode_p95_ms: percentile(self.decodes.iter().map(|&(_, ms)| ms).collect(), 0.95),
-            replaced_share: share(self.shown.iter().map(|&(_, replaced)| replaced)),
+            late_share: (frames != 0).then(|| delayed as f64 / frames as f64),
+            decode_p95_ms,
+            replaced_share: share(self.shown.samples.iter().map(|&(_, replaced)| replaced)),
         }
     }
 
@@ -228,11 +322,11 @@ impl ReceiverSignals {
         match step {
             SignalStep::Frame(f) => self.frame(&f),
             SignalStep::Decoded(d) => {
-                self.decodes.push((d.at, d.ms));
+                self.decodes.push(d.at, d.ms);
                 self.prune(d.at);
             }
             SignalStep::Shown(s) => {
-                self.shown.push((s.at, s.replaced));
+                self.shown.push(s.at, s.replaced);
                 self.prune(s.at);
             }
             SignalStep::PathChanged(_empty) => {
@@ -247,18 +341,42 @@ impl ReceiverSignals {
     }
 }
 
+// Apply events while decoding. A malformed suffix or outer object still rejects the entire
+// result; the receiver has no effects outside this request.
+fn snapshots<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<TierSignals>, D::Error> {
+    struct Steps;
+    impl<'de> Visitor<'de> for Steps {
+        type Value = Vec<TierSignals>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("receiver steps")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut receiver = ReceiverSignals::default();
+            let mut takes = Vec::new();
+            while let Some(step) = seq.next_element()? {
+                if let Some(snapshot) = receiver.apply(step) {
+                    takes.push(snapshot);
+                }
+            }
+            Ok(takes)
+        }
+    }
+    d.deserialize_seq(Steps)
+}
+
 /// Replay `{steps}` in the supplied order; return one measurement object per `take`.
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Timeline {
-        steps: Vec<SignalStep>,
+        #[serde(deserialize_with = "snapshots")]
+        steps: Vec<TierSignals>,
     }
     super::project(json, "screen_tier_signals: invalid input", |q: Timeline| {
-        let mut receiver = ReceiverSignals::default();
-        q.steps
-            .into_iter()
-            .filter_map(|s| receiver.apply(s))
-            .collect::<Vec<_>>()
+        let bursts: usize = q.steps.iter().map(|s| s.burst_kbps.len()).sum();
+        let estimate = 2 + q.steps.len() * 272 + bursts * 12;
+        (q.steps, estimate)
     })
 }

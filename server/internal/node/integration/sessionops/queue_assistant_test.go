@@ -441,8 +441,8 @@ func TestCodexQueueIsReadAgain(t *testing.T) {
 	}
 }
 
-// A new thread's queue is empty and nobody asks; a resumed one's is unverified until Codex told it, which it is asked
-// once however often the list is read, and says nothing of on its own.
+// A new thread's queue is empty and its rows do not ask; a resumed one's is unverified until Codex told it, and it says
+// nothing of it on its own. The send that resumes the thread asks, and the rows do not ask again while it waits.
 func TestCodexQueueOfAResumedThread(t *testing.T) {
 	for name, waiting := range map[string][]string{"empty": nil, "queued": {"A"}} {
 		t.Run(name, func(t *testing.T) {
@@ -465,11 +465,13 @@ func TestCodexQueueOfAResumedThread(t *testing.T) {
 				list = append(list, map[string]any{"id": "q-" + text, "input": []map[string]any{{"type": "text", "text": text}}})
 			}
 			q.codex.finds("thread/queue/list", map[string]any{"data": list})
+			q.codex.finds("thread/queue/add", map[string]any{"queuedSubmission": map[string]any{"id": "q-again"}})
+			q.codex.finds("thread/queue/start", map[string]any{"turn": map[string]any{"id": "turn-2"}})
 			before := q.codex.count("thread/queue/list")
 			reading, letGo := q.codex.holds("thread/queue/list")
-			if have := n.ask("assistant.send", q.id, map[string]any{"text": "again", "origin_known": true}); have.code != "" {
-				t.Fatalf("%+v", have)
-			}
+			answer := make(chan reply, 1)
+			go func() { answer <- n.ask("assistant.send", q.id, map[string]any{"text": "again", "origin_known": true}) }()
+			awaited(t, "the queue to be read", reading) // by the send: what waits goes first
 			if len(q.codex.got("thread/resume")) != 1 {
 				t.Fatal("the restarted node did not resume the thread")
 			}
@@ -478,12 +480,14 @@ func TestCodexQueueOfAResumedThread(t *testing.T) {
 					t.Fatalf("a resumed thread nobody asked: %+v", c)
 				}
 			}
-			awaited(t, "the queue to be read", reading)
-			letGo()
-			q.shows(waiting...)
 			if got := q.codex.count("thread/queue/list") - before; got != 1 {
-				t.Fatalf("the queue was read %d times", got)
+				t.Fatalf("the queue was read %d times, want once, by the send", got)
 			}
+			letGo()
+			if have := <-answer; have.code != "" {
+				t.Fatalf("%+v", have)
+			}
+			q.shows(waiting...)
 		})
 	}
 }

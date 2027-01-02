@@ -96,8 +96,8 @@ func fileOption(key string) bool {
 // ReadonlyArgs shares Cobra's argument boundaries with the route parser.
 // This is a veto only. A positive result still needs the node's read proof.
 func ReadonlyArgs(args []string, switches, values, printOnly map[string]bool) bool {
-	words, flags, unknown := SplitCLIArgs(args, switches, values)
-	if unknown || len(args) == 0 {
+	words, flags, unknown, unresolved := SplitCLIArgs(args, switches, values)
+	if unknown || unresolved || len(args) == 0 {
 		return false
 	}
 	top := len(words) > 0 && printOnly[words[0]]
@@ -142,6 +142,9 @@ func ReadonlyArgs(args []string, switches, values, printOnly map[string]bool) bo
 			return !slices.ContainsFunc(flags[i+1:], fileValue)
 		}
 		key, value, inline := strings.Cut(flags[i], "=")
+		if inline && !strings.HasPrefix(key, "--") { // may be an attached short value (-qo), which is not proven here
+			return false
+		}
 		if !switches[key] && !values[key] || fileOption(key) || key == "--profile" || key == "--dry-run" {
 			return false
 		}

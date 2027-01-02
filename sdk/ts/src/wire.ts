@@ -12428,6 +12428,11 @@ export interface AssistantMemoryDelivery {
   space: string;
   project: string;
   scene: string;
+  /**
+   * Rendered entry-line bytes attributable to the ids in this delivery chunk; zero for rows written by older
+   * binaries.
+   */
+  total_bytes?: number;
 }
 
 export interface AssistantMemoryDeliveriesResult {

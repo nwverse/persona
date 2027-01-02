@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/autofresh"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
-	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
@@ -964,11 +964,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			InternalFleetAutonomyCallerOK: func(context.Context, string, string) bool { return false },
 			KnownSpace:                    func(context.Context, string) (string, error) { return "", nil },
 			SourceRequiresChosenSender:    func(string) bool { return false },
-			SavedLeaders:                  func(context.Context) ([]string, bool) { return nil, true },
-			MainOn:                        func(context.Context, string, string) bool { return false },
-			TodoTitle:                     func(string) (string, bool) { return "", false },
-			TodosChanged:                  func(context.Context) {},
-			TrackTitle:                    func(context.Context, string) (string, bool) { return "", false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewExternalSources(nil, nonNilRequest, full) })
 		assertMissingPortPanic(t, "Request", func() { NewExternalSources(nonNilBase, nil, full) })
@@ -978,11 +973,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"EnsureTodosLoaded", func(p *ExternalSourcesPorts) { p.EnsureTodosLoaded = nil }},
 			{"InternalFleetAutonomyCallerOK", func(p *ExternalSourcesPorts) { p.InternalFleetAutonomyCallerOK = nil }},
 			{"KnownSpace", func(p *ExternalSourcesPorts) { p.KnownSpace = nil }},
-			{"SavedLeaders", func(p *ExternalSourcesPorts) { p.SavedLeaders = nil }},
-			{"MainOn", func(p *ExternalSourcesPorts) { p.MainOn = nil }},
-			{"TodoTitle", func(p *ExternalSourcesPorts) { p.TodoTitle = nil }},
-			{"TodosChanged", func(p *ExternalSourcesPorts) { p.TodosChanged = nil }},
-			{"TrackTitle", func(p *ExternalSourcesPorts) { p.TrackTitle = nil }},
 			{"SourceRequiresChosenSender", func(p *ExternalSourcesPorts) { p.SourceRequiresChosenSender = nil }},
 		}, func(p ExternalSourcesPorts) { NewExternalSources(nonNilBase, nonNilRequest, p) })
 		if NewExternalSources(nonNilBase, nonNilRequest, full) == nil {
@@ -1012,29 +1002,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ConversationMachine: func(context.Context, string, string) string { return "m1" },
 			ConversationSpace:   func(context.Context, string, bool) (string, bool) { return "", false },
 			EnsureTodosLoaded:   func(context.Context) error { return nil },
-			InteractionStore:    func(string) (feed.InteractionStore, string) { return nil, "" },
 			LaterTodos:          func(context.Context) (map[string]string, bool) { return nil, false },
-			MachineAllowed:      func(context.Context, string, string) bool { return true },
 			PendingInteractions: func() []proto.Interaction { return nil },
 			PresentItem:         func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem { return assistantwire.FeedItem{} },
-			SessionTodos:        func(map[[2]string]bool) map[[2]string][]string { return nil },
-			Todo:                func(string) (bool, bool) { return false, false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewFeed(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[FeedPorts]{
 			{"ConversationMachine", func(p *FeedPorts) { p.ConversationMachine = nil }},
 			{"ConversationSpace", func(p *FeedPorts) { p.ConversationSpace = nil }},
 			{"EnsureTodosLoaded", func(p *FeedPorts) { p.EnsureTodosLoaded = nil }},
-			{"InteractionStore", func(p *FeedPorts) { p.InteractionStore = nil }},
 			{"LaterTodos", func(p *FeedPorts) { p.LaterTodos = nil }},
-			{"MachineAllowed", func(p *FeedPorts) { p.MachineAllowed = nil }},
 			{"PendingInteractions", func(p *FeedPorts) { p.PendingInteractions = nil }},
 			{"PresentItem", func(p *FeedPorts) { p.PresentItem = nil }},
-			{"SessionTodos", func(p *FeedPorts) { p.SessionTodos = nil }},
-			{"Todo", func(p *FeedPorts) { p.Todo = nil }},
 		}, func(p FeedPorts) { NewFeed(nonNilBase, p) })
 		if NewFeed(nonNilBase, full) == nil {
 			t.Fatal("NewFeed returned nil")
+		}
+		if NewFeed(nonNilBase, full, feed.WithCollaborators(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)) == nil {
+			t.Fatal("NewFeed with collaborators returned nil")
 		}
 	})
 	t.Run("NewInfoTag", func(t *testing.T) {
@@ -1115,16 +1100,15 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewNotifyGate", func(t *testing.T) {
 		quiet := &notifygate.Quiet{}
+		quotes := &notifygate.Quotes{}
 		full := NotifyGatePorts{
 			AttentionNow:                 func(context.Context) assistantwire.Attention { return assistantwire.Attention{} },
 			ConversationSpace:            func(context.Context, string) (string, bool) { return "", false },
-			InboxOrigin:                  func(context.Context, string, string) (bool, bool) { return false, false },
-			IsMain:                       func(context.Context, string) bool { return false },
 			MainAndSupervisor:            func(context.Context) (string, string) { return "", "" },
 			OwnerSubscribedExternalWatch: func(context.Context, string, string, time.Time) bool { return false },
-			Quotes:                       func() *notifygate.Quotes { return &notifygate.Quotes{} },
+			Origins:                      func() *origins.Book { return nil },
+			Quotes:                       quotes,
 			Schedule:                     func() *schedule.Component { return nil },
-			TaskOrigin:                   func(string, string) string { return "" },
 			Tracks:                       func(context.Context) []notifygate.Track { return nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewNotifyGate(nil, full, quiet, "sched", "asked", time.Minute) })
@@ -1132,13 +1116,11 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 		assertRequiredPorts(t, full, []portDrop[NotifyGatePorts]{
 			{"AttentionNow", func(p *NotifyGatePorts) { p.AttentionNow = nil }},
 			{"ConversationSpace", func(p *NotifyGatePorts) { p.ConversationSpace = nil }},
-			{"InboxOrigin", func(p *NotifyGatePorts) { p.InboxOrigin = nil }},
-			{"IsMain", func(p *NotifyGatePorts) { p.IsMain = nil }},
 			{"MainAndSupervisor", func(p *NotifyGatePorts) { p.MainAndSupervisor = nil }},
 			{"OwnerSubscribedExternalWatch", func(p *NotifyGatePorts) { p.OwnerSubscribedExternalWatch = nil }},
+			{"Origins", func(p *NotifyGatePorts) { p.Origins = nil }},
 			{"Quotes", func(p *NotifyGatePorts) { p.Quotes = nil }},
 			{"Schedule", func(p *NotifyGatePorts) { p.Schedule = nil }},
-			{"TaskOrigin", func(p *NotifyGatePorts) { p.TaskOrigin = nil }},
 			{"Tracks", func(p *NotifyGatePorts) { p.Tracks = nil }},
 		}, func(p NotifyGatePorts) { NewNotifyGate(nonNilBase, p, quiet, "sched", "asked", time.Minute) })
 		if NewNotifyGate(nonNilBase, full, quiet, "sched", "asked", time.Minute) == nil {
@@ -1470,20 +1452,8 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ConversationEvent:          func(context.Context, string, any) {},
 			HistoryEligible:            func(context.Context, string, string) bool { return false },
 			HistorySession:             func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			IsBackgroundSession:        func(context.Context, string) bool { return false },
 			NoteSpace:                  func(context.Context, string, string, proto.Session, bool) bool { return false },
-			Persistent:                 func(context.Context, string, string) bool { return false },
-			RecoverySpace:              func(context.Context, assistantwire.ContextParams) (string, bool) { return "", false },
-			RequestMachine:             func(context.Context, string) string { return "m1" },
-			SourceExecutionIdentity:    func(context.Context, string, proto.Session, bool) (string, string) { return "", "" },
 			SpaceConversationOnMachine: func(context.Context, string, string, *string) (proto.Session, error) { return proto.Session{}, nil },
-			TodoJourney: func(context.Context, string) (topicprogress.JourneyInput, error) {
-				return topicprogress.JourneyInput{}, nil
-			},
-			TodoOpen: func(context.Context, string) bool { return false },
-			TodoViews: func(context.Context, []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
-				return nil
-			},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewTopics(nil, nonNilRoutes, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewTopics(nonNilBase, nil, full) })
@@ -1492,19 +1462,20 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"ConversationEvent", func(p *TopicsPorts) { p.ConversationEvent = nil }},
 			{"HistoryEligible", func(p *TopicsPorts) { p.HistoryEligible = nil }},
 			{"HistorySession", func(p *TopicsPorts) { p.HistorySession = nil }},
-			{"IsBackgroundSession", func(p *TopicsPorts) { p.IsBackgroundSession = nil }},
 			{"NoteSpace", func(p *TopicsPorts) { p.NoteSpace = nil }},
-			{"Persistent", func(p *TopicsPorts) { p.Persistent = nil }},
-			{"RecoverySpace", func(p *TopicsPorts) { p.RecoverySpace = nil }},
-			{"RequestMachine", func(p *TopicsPorts) { p.RequestMachine = nil }},
-			{"SourceExecutionIdentity", func(p *TopicsPorts) { p.SourceExecutionIdentity = nil }},
 			{"SpaceConversationOnMachine", func(p *TopicsPorts) { p.SpaceConversationOnMachine = nil }},
-			{"TodoJourney", func(p *TopicsPorts) { p.TodoJourney = nil }},
-			{"TodoOpen", func(p *TopicsPorts) { p.TodoOpen = nil }},
-			{"TodoViews", func(p *TopicsPorts) { p.TodoViews = nil }},
 		}, func(p TopicsPorts) { NewTopics(nonNilBase, nonNilRoutes, p) })
 		if NewTopics(nonNilBase, nonNilRoutes, full) == nil {
 			t.Fatal("NewTopics returned nil")
+		}
+		if NewTopics(nonNilBase, nonNilRoutes, full,
+			topics.WithDefaultLauncher(nil),
+			topics.WithTodoProjections(nil, nil, nil),
+			topics.WithBoardPolicy(nil, nil),
+			topics.WithRecoverySpace(nil),
+			topics.WithBackgroundSession(nil),
+		) == nil {
+			t.Fatal("NewTopics with options returned nil")
 		}
 	})
 

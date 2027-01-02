@@ -70,7 +70,7 @@ func (c *Component) PrepareHighlightParams(ctx context.Context, machine string, 
 }
 
 func (c *Component) pendingToolUseIDsForSession(machine, session string) []string {
-	pending := c.host.PendingInteractionsForSession(machine, session)
+	pending := c.pendingInteractionsForSession(machine, session)
 	if len(pending) == 0 {
 		return nil
 	}
@@ -131,8 +131,8 @@ func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, sess
 		index.Inputs[i].ChangedFiles = 0
 	}
 
-	pending := c.host.PendingInteractionsForSession(machine, session)
-	openPlans := c.host.OpenTaskPlansForSession(ctx, session)
+	pending := c.pendingInteractionsForSession(machine, session)
+	openPlans := c.openTaskPlansForSession(ctx, session)
 	stars := c.loadSessionStars(ctx, machine, session)
 
 	meta := c.loadHighlightItemMeta(ctx, machine, session, index.History, index.Inputs, stars)

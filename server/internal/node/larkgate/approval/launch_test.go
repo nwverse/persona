@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/tools"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -86,5 +87,39 @@ func TestAssistantProcessKnowsItsSpace(t *testing.T) {
 		if !slices.Contains(env, "PERSONA_SPACE="+want) {
 			t.Fatalf("%s: want PERSONA_SPACE=%s in %v", dir, want, env)
 		}
+	}
+}
+
+// Assistant launches must inherit the live process PATH (including directories added after node.New or
+// without an initialized workspace.NodePath) behind the generated gate wrapper bin directory.
+func TestAssistantLaunchInheritsLivePath(t *testing.T) {
+	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
+	prev := workspace.NodePath
+	workspace.NodePath = &workspace.ToolPath{}
+	t.Cleanup(func() { workspace.NodePath = prev })
+
+	staleDir := t.TempDir()
+	liveDir := t.TempDir()
+	workspace.NodePath.Reset(staleDir)
+	t.Setenv("PATH", staleDir+string(os.PathListSeparator)+liveDir)
+
+	launch := testLaunch(t, proto.AssistantLark{})
+	cwd := t.TempDir()
+	env, release := launch.Process(cwd, "")
+	defer release()
+
+	var gotPath string
+	for _, kv := range env {
+		if len(kv) > 5 && kv[:5] == "PATH=" {
+			gotPath = kv[5:]
+			break
+		}
+	}
+	entries := filepath.SplitList(gotPath)
+	if !slices.Contains(entries, liveDir) {
+		t.Fatalf("assistant PATH %q dropped live PATH directory %q", gotPath, liveDir)
+	}
+	if len(entries) == 0 || entries[0] != tools.AssistantBin(launch.dir, launch.home, cwd) {
+		t.Fatalf("assistant PATH %q did not prepend assistant bin %q", gotPath, tools.AssistantBin(launch.dir, launch.home, cwd))
 	}
 }

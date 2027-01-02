@@ -23,7 +23,14 @@ final class ChatStore {
     /// from `items` in its body redrew on every item.
     var images: [ImagePayload] = []
     /// Background tasks and their calls (`TaskIndex`), rebuilt with `blocks`.
-    var tasks = TaskIndex()
+    var tasks = TaskIndex() {
+        didSet {
+            if tasks.started != oldValue.started || tasks.notes.keys != oldValue.notes.keys { backgroundCallsRevision &+= 1 }
+        }
+    }
+    /// Moves when a call is first known to run in the background: such a call has a row of its own
+    /// (`ChatView.foldsIntoRun`), also in a chat whose lines are not keyed by `version`.
+    private(set) var backgroundCallsRevision = 0
     /// Latest computer tool call in the trailing window, derived in `blocks` pipeline so `ChatView.body` never scans `items`.
     var latestComputerCall: ChatComputerCall?
     /// Fold items and present tool-use IDs, derived incrementally in `blocks` pipeline for workflow-call unfolding.
@@ -651,7 +658,9 @@ final class ChatStore {
     func applyNative(_ new: [Item], span: ItemSpan, backlog: Bool = false, hasMore: Bool? = nil, moreAfter: Bool = false,
                      fallback: Bool = false, authoritativeTail: Bool = false, batchMore: Bool = false) -> Gap {
         guard acceptsClearBoundary(span) else { return .none }
-        if warmingCachedTail, items.isEmpty, (span.from == 0 || span.from == nil) { cancelCachedFullHistoryLoad() }
+        let isTailPage = span.from == nil || (hasMore != nil && span.clearFloorSeq != nil)
+        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+        if warmingCachedTail, items.isEmpty, (span.from == 0 || isTailPage) { cancelCachedFullHistoryLoad() }
         adoptClearBoundary(span)
         let new = new.publicRefusals()
         if let floor = span.clearFloorSeq, let to = span.to, to == floor,
@@ -663,8 +672,6 @@ final class ChatStore {
             if !fallback, before != (history, covered, committedToSeq, self.hasMore, awaitsCacheBaseline) { scheduleSave() }
             newestArrived()
         }
-        let isTailPage = span.from == nil || (hasMore != nil && span.clearFloorSeq != nil)
-        let isLatestTail = Self.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
         if let pending = reloadingHistory {
             if let h = span.history, h != pending {
                 // Another history change arrived before the reload finished; re-target below.
@@ -1285,7 +1292,7 @@ final class ChatStore {
 
     func invalidateSettled() {
         settled = nil
-        prefixRevision = rebuildRevision + 1
+        prefixRevision &+= 1 // a count of its own: two edits with no rebuild between them are two revisions (#53195)
     }
 
     @ObservationIgnored var settled: SettledRows?
@@ -1693,7 +1700,18 @@ final class ChatStore {
         self.hasMore = hasMore
         hasAuthoritativeStart = true
         if older.isEmpty {
-            if changed { scheduleSave() }
+            if changed {
+                if !rebuildScheduled {
+                    blocksWindow = makeBlocksWindow(
+                        items: self.items,
+                        hasMore: self.hasMore,
+                        loadedOnce: self.loadedOnce,
+                        anchored: self.anchored,
+                        partial: self.partial
+                    )
+                }
+                scheduleSave()
+            }
             return
         }
         mergeNative(older)
