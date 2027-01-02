@@ -1500,8 +1500,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
-		rolepipeline.NameReviewMode(resolved, fit, params)
-		if err := rolepipeline.CheckDirectReading(resolved.Capability, launcher, params, s.callerRestrictions(ctx, s.canonical(machine), self).waking, func() bool { return s.planOnlyTodo(ctx, targetTodo.ID) }, func() bool { return s.trustsPlan(ctx, self, &PlanTask{TodoID: targetTodo.ID}) }); err != nil {
+		if err := rolepipeline.NameDirectMode(resolved, fit, launcher, params, s.callerRestrictions(ctx, s.canonical(machine), self).waking, func() bool { return targetTodo.ID != "" && s.planOnlyTodo(ctx, targetTodo) }, func() bool { return s.trustsPlan(ctx, self, &PlanTask{TodoID: targetTodo.ID}) }); err != nil {
 			return "", err
 		}
 		if !models.StartTakesEffort(fit.Agent) {

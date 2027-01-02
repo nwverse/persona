@@ -86,12 +86,14 @@ var errWokenReading = errors.New("an external watch opened this turn, so agent_s
 // errPlanOnlyWork: the to-do's reading was asked for by an untrusted source, and nothing here asks the owner about writing.
 var errPlanOnlyWork = errors.New("this to-do's work came from an untrusted source and stays in plan mode until the user taps Start, so agent_start gives it no Agent that may write; continue it with task_plan (continues and continues_why), or start it read-only. Nothing was started")
 
-// CheckDirectReading refuses a direct start without a plan that had to stay in plan: no card here asks the owner about
-// writing. woken says an external watch opened the caller's turn, planOnly that the to-do still waits for the owner's Start.
-func CheckDirectReading(capability, launcher string, params map[string]any, woken bool, planOnly, trusted func() bool) error {
+// NameDirectMode is NameReviewMode for a start without a plan. It refuses one that had to stay in plan: no card here asks
+// the owner about writing. woken says an external watch opened the caller's turn, planOnly that the to-do still waits for
+// the owner's Start.
+func NameDirectMode(r assistantwire.ResolvedLaunchWire, fit StartLauncher, launcher string, params map[string]any, woken bool, planOnly, trusted func() bool) error {
+	NameReviewMode(r, fit, params)
 	planned := params["permission_mode"] == proto.ModePlan
 	switch {
-	case capability != "readonly":
+	case r.Capability != "readonly":
 		if !planned && planOnly() {
 			return errPlanOnlyWork
 		}
