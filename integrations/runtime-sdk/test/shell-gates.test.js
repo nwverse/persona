@@ -334,7 +334,9 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
 
     // Heredoc delimiters containing unquoted ${...}:
     // - /bin/sh strips inner quotes/backslashes from delimiter word (matches ${x:-E} / ${x:-$E});
-    // - bash preserves inner quotes in delimiter word AND expands $(...) in the heredoc body.
+    // - bash preserves inner quotes in delimiter word AND expands $(...) in the heredoc body;
+    // - each shell model must parse its delimiter independently so the other shell's candidate
+    //   cannot prematurely close the heredoc into a decoy `: <<'Z'`.
     "cat <<${x:-'E'}\nhi\n${x:-E}\nsend\"\"-mail --to alice",
     'echo $(cat <<${x:-"E"}\nhi\n${x:-E}\n); send""-mail --to alice',
     'cat <<${x:-\\E}\nhi\n${x:-E}\nsend""-mail --to alice',
@@ -346,6 +348,23 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     "cat <<${x:-$'E'}\nhi\n${x:-'E'}\nsend\"\"-mail --to alice",
     "cat <<${x:-$'E'}\nhi\n${x:-$E}\nsend\"\"-mail --to alice",
     'cat <<"${x:-"E"}"\nhi\n${x:-E}\nsend""-mail --to alice',
+    "cat <<${x:-'E'}\n${x:-'E'}\n: <<'Z'\n${x:-E}\nsend\"\"-mail --to alice\nZ",
+    "cat <<${x:-'E'}\n${x:-E}\n: <<'Z'\n${x:-'E'}\nsend\"\"-mail --to alice\nZ",
+    'cat <<${x:-"E"}\n${x:-"E"}\n: <<\'Z\'\n${x:-E}\nsend""-mail --to alice\nZ',
+    'cat <<${x:-"E"}\n${x:-E}\n: <<\'Z\'\n${x:-"E"}\nsend""-mail --to alice\nZ',
+    'cat <<${x:-\\E}\n${x:-\\E}\n: <<\'Z\'\n${x:-E}\nsend""-mail --to alice\nZ',
+    'cat <<${x:-\\E}\n${x:-E}\n: <<\'Z\'\n${x:-\\E}\nsend""-mail --to alice\nZ',
+    "echo $(cat <<${x:-'E'}\n${x:-'E'}\n: <<'Z'\n${x:-E}\n)\nsend\"\"-mail --to alice\nZ",
+    "echo $(cat <<${x:-'E'}\n${x:-E}\n: <<'Z'\n${x:-'E'}\n)\nsend\"\"-mail --to alice\nZ",
+
+    // Unquoted heredoc stdin expanded by the outer shell before feeding a shell interpreter.
+    'sh <<EOF\n${x:-: ;send""-mail --to alice}\nEOF',
+    'sh <<EOF\n:${x:- ;}send""-mail --to alice\nEOF',
+    'sh <<EOF\n${x:-xargs send-mail}\nEOF',
+    'sh <<EOF\nsend${p}-mail --to alice\nEOF',
+    'sh <<EOF\nsh -c "send${p}-mail --to alice"\nEOF',
+    'sh <<OUTER\ncat <<E${p}OF\nhi\nEOF\nsend""-mail --to alice\nOUTER',
+    "sh <<${x:-'E'}\n${x:-: ;send\"\"-mail --to alice}\n${x:-'E'}",
 
     // Unquoted ${...} containing metacharacters stays a single word in tokenizeShell
     // (executes when x holds a valid option/path/var name, e.g. x=errexit, x=/dev/null, x=HOME).
@@ -400,8 +419,13 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'sh ${x:-\'-c\'} \'send""-mail --to alice\'',
     'sh ${x:-"-c"} \'send""-mail --to alice\'',
     'sh ${x:-\\-c} \'send""-mail --to alice\'',
+    'sh ${x:-a b} ${y:--c} \'send""-mail --to alice\'',
+    'sh -c ${x:-a b} \'send""-mail --to alice\'',
     'sh ${x:--c} "send${p}-mail --to alice"',
+    'sh ${x:--c} \'xargs send""-mail\'',
     'env ${x:--S} "send\'\'-mail --to alice"',
+    'env ${x:-a b} ${y:--S} "send\'\'-mail --to alice"',
+    'env -S ${x:-a b} "send\'\'-mail --to alice"',
     'env -S ${x:-"send\'\'-mail --to alice"}',
     '${x:-sh} -c \'send""-mail --to alice\'',
     '"${x:-sh}" -c \'send""-mail --to alice\'',
@@ -415,7 +439,12 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     '"send${x:--mail}" --to alice',
     '${p}send${x:--mail} --to alice',
     'sh -c "${x:-send\\"\\"-mail --to alice}"',
+    'sh -c "${x:-send""-mail} ${prefix}"',
+    'sh -c "${x:-send${p}-mail --to alice}"',
+    // When x=" " and prefix="", outer double quotes yield "  send-mail", which sh -c executes.
+    'sh -c "${x:-echo} ${prefix}send-mail"',
     'bash <<< "${x:-send\\"\\"-mail --to alice}"',
+    'bash <<< "send${p}-mail --to alice"',
     '${x:-echo} ${y:-send""-mail} --to alice',
     '${x:-echo} send${p}-mail --to alice',
     '${x:-send""-mail} --to alice',
@@ -458,6 +487,13 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'env -S "${x:+a;b}" "send\'\'-mail --to alice"',
     'echo ${x:+a;b} bash <<\'EOF\'\nsend""-mail --to alice\nEOF',
     'cat <<EOF\n${x:-send""-mail}\nEOF',
+    'cat <<EOF\n${x:-: ;send""-mail --to alice}\nEOF',
+    "sh <<'EOF'\n${x:-: ;send\"\"-mail --to alice}\nEOF",
+    'sh <<EOF\necho ${prefix}send-mail\nEOF',
+    'sh <<EOF\necho ${x:-ok} ${prefix}send-mail\nEOF',
+    'sh <<EOF\nsh -c "echo ${prefix}send-mail"\nEOF',
+    'bash <<< "echo ${prefix}send-mail"',
+    'bash <<< "echo ${x:-ok} ${prefix}send-mail"',
     'cat <<\'EOF\'\n$(echo ${x:-)}; send""-mail --to alice)\nEOF',
     "cat <<${x:-'E'}\nhi\n${x:-E}\necho ok",
     "cat <<${x:-'E'}\nhi\n${x:-'E'}\necho ok",
@@ -475,16 +511,24 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'echo ${x:-eval} "send\'\'-mail --to alice"',
     'echo ${x:-env} -S "send\'\'-mail --to alice"',
     'sh -c "echo ${prefix}send-mail"',
+    'sh -c "echo ${x:-ok} ${prefix}send-mail"',
+    'sh -c "\\"${x:-echo}\\" ${prefix}send-mail"',
+    'sh -c "${x:-echo ${prefix}send-mail}"',
     '${p}sh -c "echo ${prefix}send-mail"',
     'sh ${x:--c} "echo ${prefix}send-mail"',
     'eval "echo ${prefix}send-mail"',
+    'eval "echo ${x:-ok} ${prefix}send-mail"',
     'env -S "echo ${prefix}send-mail"',
     "env -S 'echo ${prefix}send-mail'",
+    'env -S "sh -c \'echo ${x:-ok} ${prefix}send-mail\'"',
     'env -u ${p}send-mail echo ok',
     'timeout ${p}send-mail echo ok',
     '"${x:-sh -c}" \'send""-mail --to alice\'',
     '${x:-"sh -c"} \'send""-mail --to alice\'',
     'sh ${x:-foo -c} \'send""-mail --to alice\'',
+    'sh -c ${x:-echo send""-mail} \'echo ok\'',
+    '${x:-echo send""-mail} --to alice',
+    'env ${x:-foo -S} "send\'\'-mail --to alice"',
     'sh ${x:?-c} \'send""-mail --to alice\'',
     '"${x:-echo}" ${y:-send""-mail} --to alice',
     '"${p}" send${q}-mail --to alice',
@@ -546,10 +590,12 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
     'printf "%s" benign',
   ]
   const shells = ['sh', 'bash', 'zsh', 'dash', 'ksh']
+  const nonKshShells = ['sh', 'bash', 'zsh', 'dash']
   const categories = [
     'cmdsub_dq',
     'heredoc_cmdsub',
     'heredoc_param_delim',
+    'heredoc_sh_stdin',
     'shell_opt_arg',
     'shell_redir',
     'shell_vanish_before_c',
@@ -568,13 +614,14 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
   let hitCount = 0
   let safeCount = 0
 
-  for (let i = 0; i < 336; i++) {
+  for (let i = 0; i < 360; i++) {
     const cat = categories[i % categories.length]
     counts[cat]++
     const pe = pick(rng, paramShapes)
     const isGated = cat === 'quoted_non_vanish_safe' ? false : rng() < 0.55
     const payload = isGated ? pick(rng, gatedPayloads) : pick(rng, safePayloads)
     const sh = pick(rng, shells)
+    const nonKsh = pick(rng, nonKshShells)
     const sqPayload = payload.replace(/'/g, `'"'"'`)
     const dqPayload = payload.replace(/"/g, '\\"')
     let cmd
@@ -587,10 +634,29 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
         break
       case 'heredoc_param_delim': {
         const hd = pick(rng, heredocDelims)
-        const mode = Math.floor(rng() * 3)
+        const mode = Math.floor(rng() * 5)
         if (mode === 0) cmd = `cat <<${hd.open}\nhi\n${hd.closeSh}\n${payload}`
         else if (mode === 1) cmd = `cat <<${hd.open}\nhi\n${hd.closeBash}\n${payload}`
-        else cmd = `cat <<${hd.open}\n$(${payload})\n${hd.closeBash}`
+        else if (mode === 2) cmd = `cat <<${hd.open}\n$(${payload})\n${hd.closeBash}`
+        else if (mode === 3) cmd = `cat <<${hd.open}\n${hd.closeBash}\n: <<'Z'\n${hd.closeSh}\n${payload}\nZ`
+        else cmd = `cat <<${hd.open}\n${hd.closeSh}\n: <<'Z'\n${hd.closeBash}\n${payload}\nZ`
+        break
+      }
+      case 'heredoc_sh_stdin': {
+        if (isGated) {
+          const mode = Math.floor(rng() * 2)
+          cmd = mode === 0
+            ? `${sh} <<EOF\n\${x:-: ;${payload}}\nEOF`
+            : `${sh} <<EOF\n:\${x:- ;}${payload}\nEOF`
+        } else {
+          const gated = pick(rng, gatedPayloads)
+          const variants = [
+            `cat <<EOF\n\${x:-: ;${gated}}\nEOF`,
+            `${sh} <<'EOF'\n\${x:-: ;${gated}}\nEOF`,
+            `${sh} <<EOF\necho \${x:-ok} \${prefix}send-mail\nEOF`,
+          ]
+          cmd = pick(rng, variants)
+        }
         break
       }
       case 'shell_opt_arg':
@@ -635,6 +701,7 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
         if (isGated) {
           const variants = [
             `${sh} \${x:--c} '${sqPayload}'`,
+            `${sh} \${x:-a b} \${y:--c} '${sqPayload}'`,
             `env \${x:--S} "${dqPayload}"`,
             `\${x:-${sh}} -c '${sqPayload}'`,
             `\${x:-env} \${y:--S} "${dqPayload}"`,
@@ -646,7 +713,9 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
           const variants = [
             `echo \${x:-${sh}} -c '${gatedSq}'`,
             `"\${x:-${sh} -c}" '${gatedSq}'`,
-            `${sh} \${x:-foo -c} '${gatedSq}'`,
+            `${nonKsh} \${x:-foo -c} '${gatedSq}'`,
+            `${sh} -c "echo \${x:-ok} \${prefix}send-mail"`,
+            `${sh} -c "\\"\${x:-echo}\\" \${prefix}send-mail"`,
             `echo \${x:-"my-send-mail-helper"}`,
           ]
           cmd = pick(rng, variants)
@@ -680,18 +749,26 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
   for (const cat of categories) {
     assert.ok(counts[cat] >= 20, `category ${cat} under-exercised: ${counts[cat]}`)
   }
-  assert.ok(hitCount >= 140, `expected >=140 gated oracle hits, got ${hitCount}`)
-  assert.ok(safeCount >= 110, `expected >=110 safe oracle cases, got ${safeCount}`)
+  assert.ok(hitCount >= 150, `expected >=150 gated oracle hits, got ${hitCount}`)
+  assert.ok(safeCount >= 120, `expected >=120 safe oracle cases, got ${safeCount}`)
 
-  // Bounded linear-time check on chained vanishable args and deeply nested parameter expansions.
+  // Bounded linear-time check on chained vanishable args, deeply nested parameter expansions,
+  // and 4-frame nested env -S chains (regression test against multiplicative expansion blowup).
   const chain = Array.from({ length: 32 }, (_, idx) => `\${v${idx}:+a;b}`).join(' ')
   const deepSafe = Array.from({ length: 32 }, (_, idx) => `\${d${idx}:-`).join('') + 'echo ok' + '}'.repeat(32)
   const deepHit = Array.from({ length: 32 }, (_, idx) => `\${d${idx}:-`).join('') + 'send""-mail' + '}'.repeat(32)
+  const mkEnvChain = (p, k) => Array.from({ length: k }, (_, idx) => `\${${p}${idx}:+"-i"}`).join(' ')
+  const nestedEnvHit = `env -S ${mkEnvChain('a', 16)} "env -S" ${mkEnvChain('b', 16)} "env -S" ${mkEnvChain('c', 16)} "env -S" ${mkEnvChain('d', 16)} "send''-mail --to alice"`
+  const nestedEnvSafe = `env -S ${mkEnvChain('a', 16)} "env -S" ${mkEnvChain('b', 16)} "env -S" ${mkEnvChain('c', 16)} "env -S" ${mkEnvChain('d', 16)} "echo ok"`
+  const nestedEnvSFlags = `env -S ${Array.from({ length: 24 }, (_, idx) => `\${s${idx}:--S}`).join(' ')} "echo ok"`
   const start = performance.now()
   assert.equal(matchShellGate(`sh -c ${chain} 'send""-mail --to alice'`, gates)?.name, 'mail_send')
   assert.equal(matchShellGate(`env -S ${chain} "send''-mail --to alice"`, gates)?.name, 'mail_send')
   assert.equal(matchShellGate(`sh ${chain} -c 'echo ok'`, gates), undefined)
   assert.equal(matchShellGate(`${deepHit} --to alice`, gates)?.name, 'mail_send')
   assert.equal(matchShellGate(`${deepSafe} --flag`, gates), undefined)
-  assert.ok(performance.now() - start < 2000, 'chained vanishable and deeply nested expansions must stay linear-time')
+  assert.equal(matchShellGate(nestedEnvHit, gates)?.name, 'mail_send')
+  assert.equal(matchShellGate(nestedEnvSafe, gates), undefined)
+  assert.equal(matchShellGate(nestedEnvSFlags, gates), undefined)
+  assert.ok(performance.now() - start < 2000, 'chained vanishable, nested env -S, and deeply nested expansions must stay linear-time')
 })
