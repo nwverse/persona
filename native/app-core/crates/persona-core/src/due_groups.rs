@@ -6,8 +6,9 @@
 mod client;
 
 use crate::ids_wire::TodoID;
-use crate::projection_input::{Record, Time, word};
-use serde::{Deserialize, Serialize};
+use crate::projection_input::{Record, Text, Time, word};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 
 const INVALID: &str = "due_groups: invalid input";
@@ -41,23 +42,20 @@ impl Reader {
 }
 
 /// Compare by instant but retain the host's local representation for the winning boundary.
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-struct Boundary {
+struct Boundary<'a> {
     instant: Time,
-    local: String,
+    local: Cow<'a, str>,
 }
 
-impl TryFrom<String> for Boundary {
-    type Error = &'static str;
-
-    fn try_from(local: String) -> Result<Self, Self::Error> {
-        let instant = Time(crate::state::utc_timestamp(&local).ok_or(INVALID)?);
+impl<'de: 'a, 'a> Deserialize<'de> for Boundary<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Text(local) = Text::deserialize(d)?;
+        let instant = Time(crate::state::utc_timestamp(&local).ok_or_else(|| serde::de::Error::custom(INVALID))?);
         Ok(Self { instant, local })
     }
 }
 
-impl Boundary {
+impl Boundary<'_> {
     fn formatted(&self, reader: Reader) -> String {
         // Go writes RFC3339Nano, whereas the device calendar writes only whole seconds.
         let zone_start = if self.local.ends_with(['Z', 'z']) {
@@ -83,20 +81,24 @@ impl Boundary {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Deadline {
-    due_day: Boundary,
+struct Deadline<'a> {
+    #[serde(borrow)]
+    due_day: Boundary<'a>,
     // A timed instant, or the start of the next civil day for an all-day item.
-    due_at: Boundary,
+    #[serde(borrow)]
+    due_at: Boundary<'a>,
     all_day: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Row {
+struct Row<'a> {
     id: TodoID,
     open: bool,
-    someday_until: Option<Boundary>,
-    due: Option<Record<Deadline>>,
+    #[serde(borrow)]
+    someday_until: Option<Boundary<'a>>,
+    #[serde(borrow)]
+    due: Option<Record<Deadline<'a>>>,
 }
 
 // The hub and fallback use the same stable order, but different clocks and eligibility rules.
@@ -265,14 +267,15 @@ pub fn boundary_wait_ms(boundary_ms: Option<i64>, now_ms: i64, tried: i32) -> Op
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
+enum Request<'a> {
     Groups {
         #[serde(deserialize_with = "word")]
         reader: Reader,
         now: Time,
         today: Time,
         zone: String,
-        items: Vec<Record<Row>>,
+        #[serde(borrow)]
+        items: Vec<Record<Row<'a>>>,
     },
     Wait {
         boundary_ms: Option<i64>,
