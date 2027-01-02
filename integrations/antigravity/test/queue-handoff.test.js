@@ -1321,6 +1321,8 @@ test('only a finished checkpoint after the dispatch confirms a /compact without 
     [{ ...checkpoint, step_index: 0 }],
     [{ ...checkpoint, created_at: new Date(Date.parse(step.created_at) - 60_000).toISOString() }],
     [{ ...step, content: 'another message' }, checkpoint],
+    // The export of an earlier message can lag behind the dispatch. Its older date does not make the checkpoint the command's.
+    [{ ...step, content: 'another message', created_at: new Date(Date.parse(step.created_at) - 60_000).toISOString() }, checkpoint],
     [after],
   ]) assert.equal(await check(steps), undefined)
   assert.equal(q.lookup(SESSION, input.clientMsgId), 'uncertain')

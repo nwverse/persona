@@ -451,17 +451,20 @@ function ownPlace(input: QueuedInput, step: NativeStep, state: State, steps: rea
 // so the receipt takes a place that no input has.
 const UNEXPORTED_ORDINAL = Number.MAX_SAFE_INTEGER;
 
-/** The checkpoint that a dispatched /compact wrote, when the export leaves out its input. One that another /compact
- *  has (taken) is not evidence for this one too. */
-function unexportedCompaction(input: QueuedInput, steps: readonly NativeStep[], taken: (step: NativeStep) => boolean): NativeStep | undefined {
-  const { dispatch } = input;
-  if (!dispatch || input.images.length || !isCompactCommand(cleanUserText(input.text))) return undefined;
-  const later = steps.filter(step => Number.isSafeInteger(step.step_index) && step.step_index! > dispatch.after &&
-    atOrAfter(Date.parse(step.created_at!), dispatch.at));
-  const at = later.findIndex(step => normalizeStepType(step.type) === "CHECKPOINT" && isDoneStepStatus(step.status) && !taken(step));
-  // An exported input before it is the command itself, which its echo confirms, or another message. The checkpoint
-  // alone then does not tell whether the command ran.
-  return at < 0 || later.slice(0, at).some(explicitInput) ? undefined : later[at];
+/** The digest of the checkpoint that a dispatched /compact wrote, when the export leaves out its input. One that another
+ *  /compact has (taken) is not evidence for this one too. */
+function unexportedCompaction(input: QueuedInput, steps: readonly NativeStep[], taken: (step: NativeStep, echo: string) => boolean): string | undefined {
+  if (input.images.length || !isCompactCommand(cleanUserText(input.text))) return undefined;
+  for (const step of steps) {
+    if (!(step.step_index! > input.dispatch!.after)) continue;
+    // An exported input before it is the command itself, which its echo confirms, or another message, dated before the
+    // dispatch when its export lags. The checkpoint alone then does not tell whether the command ran.
+    if (explicitInput(step)) return undefined;
+    const echo = echoDigest(step.native_step_index ?? step.step_index, "", step.created_at);
+    if (normalizeStepType(step.type) === "CHECKPOINT" && isDoneStepStatus(step.status) &&
+      atOrAfter(Date.parse(step.created_at!), input.dispatch!.at) && !taken(step, echo)) return echo;
+  }
+  return undefined;
 }
 
 function hasTruncatedField(step: NativeStep): boolean {
@@ -1061,18 +1064,17 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     };
     const byId = new Map<string, QueuedInput>(), byOrdinal = new Map<number, QueuedInput | null>();
     const confirmed = new Map<QueuedInput, Echo>();
-    const checkpointDigest = (step: NativeStep) => echoDigest(step.native_step_index ?? step.step_index, "", step.created_at);
-    const takenCheckpoint = (step: NativeStep) => {
-      const digest = checkpointDigest(step);
-      return state.receipts.some(receipt => hasEchoDigest(receipt.echo, digest)) ||
-        [...confirmed.values()].some(echo => hasEchoDigest(echo, digest));
-    };
+    // The step already confirmed a message, wherever it stood then, and also one without a client ID.
+    const owned = (step: NativeStep, echo = echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at)) =>
+      state.receipts.some(receipt => hasEchoDigest(receipt.echo, echo));
+    const checkpoints = new Set<string>();
     for (const input of state.inputs) {
       if (!input.dispatch) continue;
       pending++;
-      const checkpoint = unexportedCompaction(input, steps, takenCheckpoint);
+      const checkpoint = unexportedCompaction(input, steps, (step, echo) => checkpoints.has(echo) || owned(step, echo));
       if (checkpoint) {
-        confirmed.set(input, { ordinal: UNEXPORTED_ORDINAL, digest: checkpointDigest(checkpoint) });
+        checkpoints.add(checkpoint);
+        confirmed.set(input, { ordinal: UNEXPORTED_ORDINAL, digest: checkpoint });
         continue;
       }
       if (input.clientMsgId) byId.set(input.clientMsgId, input);
@@ -1379,11 +1381,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     }
 
     const amended = new Map<string, Echo>();
-    // The step already confirmed a message, wherever it stood then, and also one without a client ID.
-    const owned = (step: NativeStep) => {
-      const echo = echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at);
-      return state.receipts.some(receipt => hasEchoDigest(receipt.echo, echo));
-    };
     const claims = await claimSteps(state, steps, owned, async step => {
       // By its words. The photos of a claimed input are checked below.
       const found = (await loadFullSteps())?.find(candidate => compatibleFullRecord(step, candidate));
@@ -1413,6 +1410,8 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
         // Pin the verified native bytes for clientMsgId, including after restart. An
         // explicit ID without a media match can only bind the original input digests.
         const mDigests = inputMediaDigests(input.images, mediaImages(step).length);
+        const rawDigest = echoDigest(stepIdx, cleanUserText(step.content), step.created_at);
+        const echo: Echo = { ordinal, digest: rawDigest, ...(textDigest ? { textDigest } : {}) };
         if (truncated) {
           const foundFull = await findValidatedFull(step, input.clientMsgId, seq, !!step.client_msg_id);
           if (!step.client_msg_id) {
@@ -1432,9 +1431,8 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
                 }
                 verifiedCompactEntry = match.entry;
               }
-              const rawDigest = echoDigest(stepIdx, cleanUserText(step.content), step.created_at);
               const fullDigest = echoDigest(stepIdx, cleanUserText(foundFull.full.content), step.created_at);
-              const echo: Echo = { ordinal, digest: rawDigest, ...(textDigest ? { textDigest } : {}), paired: true };
+              echo.paired = true;
               if (fullDigest !== rawDigest) echo.digests = [fullDigest];
               if (mDigests !== undefined) echo.mediaDigests = verifiedCompactEntry?.digests ?? mDigests;
               if (mDigests?.length && verifiedCompactEntry) {
@@ -1468,8 +1466,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
               }
               verifiedEntry = match.entry;
             }
-            const rawDigest = echoDigest(stepIdx, cleanUserText(step.content), step.created_at);
-            const echo: Echo = { ordinal, digest: rawDigest, ...(textDigest ? { textDigest } : {}) };
             if (mDigests !== undefined) echo.mediaDigests = verifiedEntry?.digests ?? mDigests;
             if (mDigests?.length && verifiedEntry) {
               recordRefsMediaDeps(verifiedEntry.refs, mediaCompanions, seq, true);
@@ -1479,7 +1475,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
           } else {
             // Explicit client_msg_id confirms the compact step itself, but attaching a second full-text
             // digest still requires verifying the full content and media match the expected prompt.
-            const rawDigest = echoDigest(stepIdx, cleanUserText(step.content), step.created_at);
             const match = await matchesImages(input, step, brain, foundFull?.full);
             const verifiedEntry = match.kind === "match" ? match.entry : undefined;
             if (match.kind !== "match") recordMediaFailure(match, seq, true);
@@ -1488,7 +1483,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
               pendingFull = true;
               pendingFullReceipt = true;
             }
-            const echo: Echo = { ordinal, digest: rawDigest, ...(textDigest ? { textDigest } : {}) };
             if (mDigests !== undefined) echo.mediaDigests = verifiedEntry?.digests ?? mDigests;
             if (fullAuthorized && foundFull) {
               const fullDigest = echoDigest(stepIdx, cleanUserText(foundFull.full.content), step.created_at);
@@ -1523,8 +1517,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
               verifiedEntry = match.entry;
             }
           }
-          const rawDigest = echoDigest(stepIdx, cleanUserText(step.content), step.created_at);
-          const echo: Echo = { ordinal, digest: rawDigest, ...(textDigest ? { textDigest } : {}) };
           if (mDigests !== undefined) echo.mediaDigests = verifiedEntry?.digests ?? mDigests;
           if (imagesMatched) {
             const compactRec = await findValidatedCompact(step, input.clientMsgId, seq, true);
