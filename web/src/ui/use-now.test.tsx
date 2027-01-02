@@ -61,3 +61,23 @@ it("starts no timer for a clock that is off", () => {
   expect(vi.getTimerCount()).toBe(0);
   act(() => root.unmount());
 });
+
+it("follows the document it is drawn in: a Picture-in-Picture clock ticks while the opener tab is hidden", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const pip = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+  let seen = 0;
+  function PipClock() {
+    seen = useNow(1000, true, pip as unknown as Document);
+    return null;
+  }
+  act(() => setVisibility("hidden")); // the opener tab
+  const root = createRoot(document.createElement("div"));
+  act(() => root.render(<PipClock />));
+  for (let i = 0; i < 3; i++) act(() => vi.advanceTimersByTime(1000));
+  expect(seen).toBe(3000);
+  pip.visibilityState = "hidden";
+  act(() => pip.dispatchEvent(new Event("visibilitychange")));
+  expect(vi.getTimerCount()).toBe(0);
+  act(() => root.unmount());
+});
