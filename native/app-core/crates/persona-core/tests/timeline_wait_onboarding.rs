@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "timeline_wait_onboarding/receipts.rs"]
+mod receipts;
 #[path = "timeline_wait_onboarding/regressions.rs"]
 mod regressions;
 
@@ -808,6 +810,7 @@ fn differential_against_go_and_harmony() {
     turns.extend(turn_matrix());
     turns.extend(answer_matrix());
     turns.extend(star_matrix());
+    let receipts = receipts::matrix();
     let mut waits: Vec<_> = cases("todo_wait", WAITS, 14)
         .into_iter()
         .map(|mut r| r["input"].take())
@@ -845,7 +848,8 @@ fn differential_against_go_and_harmony() {
     let mut pipe = BufWriter::new(child.stdin.take().unwrap());
     serde_json::to_writer(
         &mut pipe,
-        &json!({"timeline":turns,"waits":waits,"nativeWaits":native,"traces":traces,
+        &json!({"timeline":turns.iter().chain(receipts.iter().map(|r| &r.input)).collect::<Vec<_>>(),
+            "waits":waits,"nativeWaits":native,"traces":traces,
             "history": history.iter().map(|r| &r.input).collect::<Vec<_>>(),
             "replySteps": reply_steps.iter().map(|r| &r.input).collect::<Vec<_>>(),
             "overlays": overlays.iter().map(|r| &r.input).collect::<Vec<_>>(),
@@ -858,9 +862,11 @@ fn differential_against_go_and_harmony() {
     assert!(output.status.success(), "reference process: {}", output.status);
     let go: Value = serde_json::from_slice(&output.stdout).unwrap();
     regressions::check(&go, &history, &reply_steps, &overlays, &concerns);
-    assert_eq!(go["timeline"].as_array().unwrap().len(), turns.len());
-    assert_eq!(go["harmony"].as_array().unwrap().len(), turns.len());
-    assert_eq!(go["display"].as_array().unwrap().len(), turns.len());
+    let total = turns.len() + receipts.len();
+    assert_eq!(go["timeline"].as_array().unwrap().len(), total);
+    assert_eq!(go["harmony"].as_array().unwrap().len(), total);
+    assert_eq!(go["display"].as_array().unwrap().len(), total);
+    receipts::compare(&go, turns.len(), &receipts);
     let mut header_differences = 0;
     for (i, row) in turns.iter().enumerate() {
         let mut request = row.clone();
