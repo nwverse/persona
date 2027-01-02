@@ -161,16 +161,16 @@ struct UpdateBody {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum VideoMessage {
+enum VideoMessage<'a> {
     Hello(Greeting),
     Format {
-        parameter_sets_hex: Vec<Octets>,
+        parameter_sets_hex: Vec<Octets<'a>>,
     },
     Frame {
         number: u32,
         capture_micros: u64,
         flags: u8,
-        sample_hex: Octets,
+        sample_hex: Octets<'a>,
     },
     Heartbeat(HeartbeatBody),
     Paused(PausedBody),
@@ -189,11 +189,11 @@ enum VideoMessage {
     Update(UpdateBody),
     Unknown {
         code: u8,
-        body_hex: Octets,
+        body_hex: Octets<'a>,
     },
 }
 
-impl Wire for VideoMessage {
+impl<'a> Wire<'a> for VideoMessage<'a> {
     const MAX_FRAME: usize = 4 << 20;
 
     fn message(raw: &str) -> Option<Self> {
@@ -235,7 +235,7 @@ impl Wire for VideoMessage {
         }
     }
 
-    fn read(code: u8, body: &mut Reader<'_>) -> Option<Self> {
+    fn read(code: u8, body: &mut Reader<'a>) -> Option<Self> {
         Some(match code {
             1 => Self::Hello(body.object()?),
             2 => {
@@ -272,6 +272,17 @@ impl Wire for VideoMessage {
                 body_hex: body.rest(),
             },
         })
+    }
+
+    fn output_capacity(&self) -> usize {
+        match self {
+            Self::Frame { sample_hex, .. } => 112 + 2 * sample_hex.0.len(),
+            Self::Unknown { body_hex, .. } => 48 + 2 * body_hex.0.len(),
+            Self::Format { parameter_sets_hex } => {
+                40 + parameter_sets_hex.iter().map(|set| 3 + 2 * set.0.len()).sum::<usize>()
+            }
+            _ => 128,
+        }
     }
 
     fn write(&self, out: &mut Vec<u8>) -> Option<u8> {
@@ -336,5 +347,7 @@ impl Wire for VideoMessage {
 
 /// `{frame_hex}` decodes one complete frame; `{encode: message}` builds one.
 pub fn project_json(json: &str) -> Result<String, &'static str> {
-    frame_replay::project::<VideoMessage>(json).ok_or("screen_video: invalid message")
+    frame_replay::Operation::parse(json, MAX_BYTES)
+        .and_then(|op| op.project::<VideoMessage>())
+        .ok_or("screen_video: invalid message")
 }

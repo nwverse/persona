@@ -113,7 +113,7 @@ func TestDeviceProgramsAreRegisteredByTheirModules(t *testing.T) {
 // "asks" where turning a computer on asks first. A setting is stored under its name, so none may be renamed or dropped.
 var deviceForms = map[string]string{
 	"cua":    "machines[darwin] backend confirm app_approval no_auto_lock[darwin]asks screen_x264[darwin]asks keep_awake click_sound show_cursor",
-	"ego":    "machines[darwin linux] confirm",
+	"ego":    "machines[darwin linux windows] confirm",
 	"iphone": "machines[darwin linux] phones confirm self_apps self_names",
 }
 

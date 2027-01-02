@@ -9,6 +9,8 @@ export class SectionList<T> extends SessionList<T> {
   private followed?: { from: string; to: string };
   /** A hint's read held to the window's end while a read was out. */
   private held?: ReturnType<typeof setTimeout>;
+  /** The last hint held there: its read reaches the newest revision, not the first held one's. */
+  private latest?: ListChangeHint;
 
   /** `hint` (the hub's message) is passed over when it starts where this list stands (its last read, or the hint before
    *  it passed over), names none of the rows it holds, and the list holds every row its filters select. The list then
@@ -22,18 +24,22 @@ export class SectionList<T> extends SessionList<T> {
     // a window (SessionList.invalidate starts its trailing read as soon as the read is in).
     const wait = this.invalidatedAt + 2_000 - Date.now();
     if (this.work.promise && wait > 0) {
+      this.note(hint);
+      this.latest = hint;
       this.held ??= setTimeout(() => {
         this.held = undefined;
-        super.invalidate();
+        super.invalidate(this.latest);
       }, wait);
       return;
     }
-    super.invalidate();
+    // with the hint, a read that already reached its revision is not repeated (#53191)
+    super.invalidate(hint);
   }
 
   override reset(): void {
     clearTimeout(this.held);
     this.held = undefined;
+    this.latest = undefined;
     super.reset();
   }
 

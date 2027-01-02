@@ -137,9 +137,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function open(sid = SID) {
-  history.replaceState(null, "", `/persona/${sid}`);
-  await act(async () => { root.render(<ChatView mid={MID} sid={sid} assistant />); });
+async function open(sid = SID, assistantProp = true) {
+  history.replaceState(null, "", assistantProp ? `/persona/${sid}` : `/agent/${MID}/${sid}`);
+  await act(async () => { root.render(<ChatView mid={MID} sid={sid} assistant={assistantProp} />); });
   for (let i = 0; i < 6; i++) await act(async () => { await vi.dynamicImportSettled(); });
 }
 
@@ -193,7 +193,7 @@ describe("ChatView Phase 2A top overlay Flex stack, fold_background routing, and
     expect(host.querySelector("[data-direction-outline]")).toBeNull();
   });
 
-  it("passes foldBackground=true for main and direction leader chats, respects main_background_folded=false, and disables it for ordinary chats", async () => {
+  it("passes foldBackground=true for main, direction leader, and ordinary assistant chats (including session-derived), respects main_background_folded=false, and disables it for coding Agent chats", async () => {
     await open(MAIN);
     expect(transcript.lastOptions?.foldBackground).toBe(true);
     expect(transcript.lastOptions?.skipCacheSave).toBe(false);
@@ -202,10 +202,23 @@ describe("ChatView Phase 2A top overlay Flex stack, fold_background routing, and
     expect(transcript.lastOptions?.foldBackground).toBe(true);
 
     await open(NORMAL);
+    expect(transcript.lastOptions?.foldBackground).toBe(true);
+
+    // Embedded / secondary assistant surfaces omit the assistant prop and rely on session.assistant.
+    await open(NORMAL, false);
+    expect(transcript.lastOptions?.foldBackground).toBe(true);
+
+    const agentRow: Session = {
+      machine_id: MID, session_id: "coding-agent", title: "Coding Agent", cwd: "/example", status: "idle", state: "idle",
+    };
+    applyCompleteSessions([mainRow, leaderRow, normalRow, agentRow]);
+    await open("coding-agent", false);
     expect(transcript.lastOptions?.foldBackground).toBe(false);
 
     await act(async () => { patchAssistant({ main_background_folded: false }); });
     await open(MAIN);
+    expect(transcript.lastOptions?.foldBackground).toBe(false);
+    await open(NORMAL);
     expect(transcript.lastOptions?.foldBackground).toBe(false);
   });
 

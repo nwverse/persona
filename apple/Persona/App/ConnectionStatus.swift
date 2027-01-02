@@ -260,10 +260,19 @@ final class ConnectionStatus {
         routeTransport = transport
         pathGeneration += 1
         networkUp = up
-        for live in lives() {
-            if up && (!was || (live.route != nil && live.state == .connecting && pathGeneration > 1)) {
+        for live in lives() where up {
+            // A socket can still look connected after an interval without a path.
+            // Give that SSH route the same bounded probe as a direct interface switch.
+            if pathGeneration > 1, live.state == .connected, !live.suspended,
+               let config = live.currentConfig, let recover = SSHTunnels.shared.pathRecovery(for: config) {
+                live.probe(replaceAfter: LiveConnection.probeReplaceAfter) { [weak self, pathGeneration] in
+                    guard self?.pathGeneration == pathGeneration else { return false }
+                    recover()
+                    return true
+                }
+            } else if !was || (live.route != nil && live.state == .connecting && pathGeneration > 1) {
                 live.reconnectNow() // the backoff may be at 20 s: Telegram reconnects the moment the network is back
-            } else if up {
+            } else {
                 // Another interface (e.g. Wi-Fi ↔ cellular): a socket on the old path can go silently dead, so replace
                 // it promptly if the probe gets no response instead of waiting for the steady-state heartbeat timeout.
                 live.probe(replaceAfter: LiveConnection.probeReplaceAfter)

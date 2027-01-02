@@ -9,7 +9,7 @@ import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
 import { apiOp, isTransient } from "../../lib/ops";
 import { invalidateDomainDetailCache } from "../../lib/domain-detail-cache";
 import type { Manager, ManagerList } from "../../lib/managers";
-import { TASK_INCLUDE_OWNER_ROWS } from "../../lib/todo-domain-wire";
+import { TASK_INCLUDE_OWNER_ROWS, TASK_INCLUDE_PLANNING } from "../../lib/todo-domain-wire";
 import type {
   TaskAcceptInput,
   TaskAcceptReply,
@@ -69,6 +69,8 @@ export interface TasksListReadOptions {
   filter?: TaskListApiFilter;
   /** Owner-facing lists include standalone questions and concerns. Task pickers use the default projection. */
   includeOwnerRows?: boolean;
+  /** Include planning fields (`notes`, `after`, `agents`, `prerequisite_blockers`) on each summary row. */
+  includePlanning?: boolean;
   limit?: number;
   cursor?: string;
   /** The words the managers search titles and notes by (`q`); only where `tasksSearchOnHub` says they take it. */
@@ -197,7 +199,8 @@ export async function listTasks(opts: TasksListReadOptions = {}): Promise<TasksL
   if (opts.limit !== undefined) query.limit = String(opts.limit);
   if (opts.cursor) query.cursor = opts.cursor;
   if (opts.search?.trim()) query.q = opts.search.trim();
-  if (opts.includeOwnerRows) query.include = TASK_INCLUDE_OWNER_ROWS;
+  const includes = [opts.includeOwnerRows && TASK_INCLUDE_OWNER_ROWS, opts.includePlanning && TASK_INCLUDE_PLANNING].filter(Boolean);
+  if (includes.length) query.include = includes.join(",");
   const headers: Record<string, string> = { ...(managerHeaders(opts.manager) ?? {}) };
   if (opts.etag) headers["If-None-Match"] = opts.etag;
 

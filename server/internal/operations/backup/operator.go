@@ -108,6 +108,13 @@ func (o *Operator) Create(ctx context.Context, opts Options) (_ Result, err erro
 	if err != nil {
 		return Result{}, err
 	}
+	// Refused before the databases are dumped; verification checks the dump
+	// itself again (compareIdentity).
+	if absent, err := hubKeyAbsent(opts.Home); err != nil {
+		return Result{}, err
+	} else if absent && len(hubIdentity.HubSealed) > 0 {
+		return Result{}, missingHubKeyError(hubIdentity.HubSealed)
+	}
 	managerIdentity, err := o.backend.Identity(ctx, manager, "manager", manager.Database)
 	if err != nil {
 		return Result{}, err
@@ -399,15 +406,20 @@ func (o *Operator) stageDatabase(ctx context.Context, target Target, dump string
 }
 
 func verifyPayloadKeyFiles(staging string, manifest *Manifest) error {
-	hubKey, err := secretkey.ReadKey(filepath.Join(staging, hubKeyPath))
-	if err != nil {
-		return errors.New("the bundled hub secret.key is invalid")
+	if !manifest.HubKeyAbsent { // otherwise the bundle has none (Manifest.validate)
+		hubKey, err := secretkey.ReadKey(filepath.Join(staging, hubKeyPath))
+		if err != nil {
+			return errors.New("the bundled hub secret.key is invalid")
+		}
+		if secretkey.Fingerprint(hubKey) != manifest.HubKeyFingerprint {
+			return errors.New("the bundled encryption keys do not match their manifest fingerprints")
+		}
 	}
 	managerKey, err := secretkey.ReadKey(filepath.Join(staging, managerKeyPath))
 	if err != nil {
 		return errors.New("the bundled built-in manager secret.key is invalid")
 	}
-	if secretkey.Fingerprint(hubKey) != manifest.HubKeyFingerprint || secretkey.Fingerprint(managerKey) != manifest.ManagerKeyFingerprint {
+	if secretkey.Fingerprint(managerKey) != manifest.ManagerKeyFingerprint {
 		return errors.New("the bundled encryption keys do not match their manifest fingerprints")
 	}
 	return nil
@@ -482,11 +494,15 @@ func (o *Operator) verifyOne(ctx context.Context, target Target, dump string, ex
 // record when there is one, otherwise (before its first rotation) by opening the
 // sealed values themselves. Values that open with no key are already unreadable
 // on the source install, as a rotation leaves them, so one that opens suffices;
-// none opening means the bundle carries the wrong key.
+// none opening means the bundle carries the wrong key. For the hub, a bundle
+// without its key (no fingerprint) must hold nothing sealed with it.
 func compareIdentity(expected, actual DatabaseIdentity, part, keyFingerprint string, keys [][]byte) error {
 	expected, actual = sortedIdentities(expected), sortedIdentities(actual)
 	if !reflect.DeepEqual(expected.Schema, actual.Schema) {
 		return fmt.Errorf("%s schema identity differs after restore", part)
+	}
+	if part == "hub" && keyFingerprint == "" && len(actual.HubSealed) > 0 {
+		return missingHubKeyError(actual.HubSealed)
 	}
 	if part == "manager" {
 		if expected.SealingKey != actual.SealingKey {

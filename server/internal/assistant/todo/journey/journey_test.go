@@ -681,12 +681,10 @@ func TestBuildStoryRevisionNormalizesPresentationAndEvidenceOrder(t *testing.T) 
 		ask := assistantwire.TodoDecisionAsk{Outcome: "decide", AskedAt: askedAt.In(otherZone), Deadline: deadline.In(otherZone),
 			Question: "Choose the scope", Detail: "Recorded detail", Headline: "Choose", Recommend: "Continue",
 			Verdict: "Owner decision", Background: "Recorded background", FollowUpPreview: "Recorded follow-up",
-			Options: []assistantwire.TodoDecisionOption{{Label: "Continue", LeadsTo: "Recorded notice\nWork continues", FindingDropNotice: "Recorded notice"}}}
+			Options: []assistantwire.TodoDecisionOption{{Label: "Continue", LeadsTo: "Recorded notice\nWork continues"}}}
 		if translated {
 			ask.Question = "Translated question"
 			ask.Verdict, ask.Background, ask.FollowUpPreview = "Translated decision", "Different presentation", "Different follow-up"
-			ask.Options[0].FindingDropNotice = "Translated notice"
-			ask.Options[0].LeadsTo = "Translated notice\nWork continues"
 		}
 		return Input{Now: t3.Add(time.Hour), Todo: Todo{ID: "stable-story", Title: "Stable", CreatedAt: t0.In(otherZone), UpdatedAt: t1.In(otherZone),
 			Agents: []Agent{

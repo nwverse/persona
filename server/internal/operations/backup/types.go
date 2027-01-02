@@ -61,6 +61,10 @@ type DatabaseIdentity struct {
 	// sealing_key record names its key: verification then proves the bundled
 	// key opens them. Never serialized.
 	SealedValues []db.SealedValue `json:"-"`
+	// HubSealed names the places in the hub's database that need the hub's
+	// secret.key (db.BackupHubSealedPlaces): a backup without that key is only
+	// whole when there are none. Never serialized.
+	HubSealed []string `json:"-"`
 }
 
 // FileEntry authenticates one payload member. Payload is regular and
@@ -105,13 +109,18 @@ func (l *KnowledgeBaseLocator) UnmarshalJSON(data []byte) error {
 // Manifest is the versioned bundle identity. Key fingerprints are HMACs, not
 // key material; the key material itself is hashed as ordinary payload content.
 type Manifest struct {
-	Format                int                  `json:"format"`
-	CreatedAt             time.Time            `json:"created_at"`
-	Hub                   DatabaseIdentity     `json:"hub"`
-	Manager               DatabaseIdentity     `json:"manager"`
-	HubDatabase           string               `json:"hub_database"`
-	ManagerDatabase       string               `json:"manager_database"`
-	HubKeyFingerprint     string               `json:"hub_key_fingerprint"`
+	Format            int              `json:"format"`
+	CreatedAt         time.Time        `json:"created_at"`
+	Hub               DatabaseIdentity `json:"hub"`
+	Manager           DatabaseIdentity `json:"manager"`
+	HubDatabase       string           `json:"hub_database"`
+	ManagerDatabase   string           `json:"manager_database"`
+	HubKeyFingerprint string           `json:"hub_key_fingerprint"`
+	// HubKeyAbsent records that the hub had no secret.key, which it makes only
+	// when it first seals something. The fingerprint is then empty and the
+	// bundle has none of the hub's key files. Left out when there is a key, so
+	// those bundles stay readable by versions from before this field.
+	HubKeyAbsent          bool                 `json:"hub_key_absent,omitempty"`
 	ManagerKeyFingerprint string               `json:"manager_key_fingerprint"`
 	KnowledgeBase         KnowledgeBaseLocator `json:"knowledge_base"`
 	RuntimeDirectories    []string             `json:"runtime_directories,omitempty"`
@@ -162,7 +171,8 @@ type Result struct {
 	// copy was kept (its own directory, beside the knowledge base).
 	PreviousExternalKB string
 	// Notes are printed after the result: for create, a knowledge base that
-	// was not there to collect; for restore, what the bundle records as absent
-	// or empty and restore left in place (see leftInPlaceNotes).
+	// or hub secret.key that was not there to collect; for restore, what the
+	// bundle records as absent or empty and what became of this install's own
+	// (see leftInPlaceNotes).
 	Notes []string
 }

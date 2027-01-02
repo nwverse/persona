@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import persona.core.contracts.Machine
 import persona.core.contracts.api.*
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.navigation.Navigator
@@ -521,7 +522,11 @@ internal fun usageZone(raw: String): ZoneId = raw.takeIf { it.isNotBlank() }
     ?: ZoneId.systemDefault()
 
 @Composable
-internal fun compactTokens(value: Long): String = persona.core.contracts.TokenFormat.count(value)
+internal fun compactTokens(value: Long): String {
+    val label = persona.core.contracts.TokenFormat.count(value)
+    if (ProjectionAdapters.enabled) ProjectionAdapters.tokenCount(value, label)
+    return label
+}
 
 @Composable
 private fun formatDay(date: String, zone: ZoneId, full: Boolean = true): String {

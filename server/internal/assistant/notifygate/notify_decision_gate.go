@@ -54,7 +54,7 @@ func (c *Component) IsInternalScheduleCaller(ctx context.Context, machine, sessi
 	if session == "" {
 		return false
 	}
-	if inbox, known := c.host.InboxOrigin(ctx, machine, session); known && inbox {
+	if inbox, known := c.inboxOrigin(ctx, machine, session); known && inbox {
 		return true
 	}
 	main, supervisor := c.host.MainAndSupervisor(ctx)
@@ -68,14 +68,18 @@ func (c *Component) ownerSubscribedScheduledTask(ctx context.Context, machine, s
 	if session == "" {
 		return schedule.Task{}, false
 	}
+	sched := c.schedule()
+	if sched == nil {
+		return schedule.Task{}, false
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	// Check live round first (does not require holding sc.mu across helpers).
-	round, hasLiveRound := c.host.Schedule().LiveRound(machine, session, now)
-	originTaskID := c.host.TaskOrigin(machine, session)
+	round, hasLiveRound := sched.LiveRound(machine, session, now)
+	originTaskID := c.taskOrigin(machine, session)
 
-	sc, err := c.host.Schedule().LockedSchedule(ctx)
+	sc, err := sched.LockedSchedule(ctx)
 	if err != nil {
 		return schedule.Task{}, false
 	}
@@ -158,7 +162,7 @@ func (c *Component) verifyOwnerNotifyQuote(ctx context.Context, machine, session
 	if utf8.RuneCountInString(quote) < urgentcall.QuoteMin {
 		return "", assistantwire.PushHeldDecisionGateQuoteUnverified
 	}
-	if machine == "" || session == "" {
+	if machine == "" || session == "" || c.quotes == nil {
 		return "", assistantwire.PushHeldDecisionGateQuoteUnverified
 	}
 	if now.IsZero() {
@@ -239,7 +243,8 @@ func (c *Component) classify(ctx context.Context, machine, session, rawLevel, ow
 	capped := c.cappedNotifyLevel(ctx, session, rawLevel)
 	// A verified scheduled briefing turn is a category-7 subscribed source. Check it before the P2 track cap
 	// so a capped track cannot strip its push-grading exemption on the notify_user path.
-	briefing := includeScheduledBriefing && c.host.Schedule().ScheduledBriefingTurn(ctx, machine, session)
+	sched := c.schedule()
+	briefing := includeScheduledBriefing && sched != nil && sched.ScheduledBriefingTurn(ctx, machine, session)
 	if briefing {
 		return Decision{
 			GateClass:         assistantwire.PushGateSubscribed,
@@ -331,7 +336,7 @@ func (c *Component) EvaluatePhoneNotify(ctx context.Context, machine, session, s
 		Effective: cfg, Base: baseCfg, Attention: attn,
 		GateClass: decision.GateClass, CappedLevel: decision.CappedLevel, HeldReason: decision.HeldReason,
 		UnverifiedP0: decision.UnverifiedP0,
-		Track:        space, MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), IsMain: c.host.IsMain(ctx, session),
+		Track:        space, MachineID: wireids.MachineID(machine), SessionID: wireids.SessionID(session), IsMain: c.isMain(ctx, session),
 	})
 	decision.CappedLevel, decision.Hush = result.Level, result.Hush
 	return c.applyAttentionDecay(ctx, rawLevel, now, result.Allow, result.HeldReason, decision)

@@ -380,17 +380,39 @@ func SafeUniqArgs(args []string) bool {
 // are positionals Cobra hands to the resolved command, so command-word recovery stops there. leadingUnknown reports an
 // unrecognized flag encountered before the first command word, where the command identity itself cannot be trusted;
 // callers fail closed instead of classifying a possibly wrong route.
-func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, flags []string, leadingUnknown bool) {
+//
+// Short flags come back one per token (`-ho out` as -h -o out, `-ofile` as -o=file), so callers never see a cluster.
+// unresolved reports flags that leave the command in doubt: a short flag of unknown arity, or flags before the command
+// that Cobra's command lookup pairs with other words than pflag does. Callers must refuse such a call, because one that
+// is only unclassified still runs in Full access (#53177).
+//
+// That lookup runs before pflag and knows no switches: every `--name` or `-x` without "=" skips the next word, and no
+// cluster does. So `-ho api out GET /x`, `-h -o api out GET /x` and `-h GET api /x` all run `api GET /x`.
+func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, flags []string, leadingUnknown, unresolved bool) {
 	seenWord := false
+	lookup := 0        // the next word the command lookup reads
+	displaced := false // the lookup skipped a command word
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		skipped := i < lookup
+		if !skipped {
+			lookup = i + 1
+			if len(a) > 1 && a[0] == '-' && !strings.Contains(a, "=") && (len(a) == 2 || a[1] == '-') {
+				lookup++
+			}
+		}
+		settled := !displaced && commandSettled(words)
+		// A value that both passes skip leaves the command alone.
+		valueInDoubt := !settled && lookup == i+1 && i+1 < len(args)
 		switch {
 		case a == "--":
 			// Everything after "--" is a positional argument to the resolved command, not a command word; keep it in
 			// flags so the dynamic-expansion scan still sees a "$" there.
 			flags = append(flags, args[i:]...)
-			return words, flags, leadingUnknown
+			return words, flags, leadingUnknown, unresolved || skipped && !settled
 		case a == "-" || !strings.HasPrefix(a, "-"):
+			unresolved = unresolved || displaced && !skipped
+			displaced = displaced || skipped && !settled
 			words = append(words, a)
 			seenWord = true
 		case strings.HasPrefix(a, "--"):
@@ -402,36 +424,51 @@ func SplitCLIArgs(args []string, boolFlags, valueFlags map[string]bool) (words, 
 			if inline || cliSwitch(words, key, boolFlags) {
 				continue
 			}
+			unresolved = unresolved || valueInDoubt
 			if i+1 < len(args) { // a value flag consumes the next token even when it starts with "-"
 				i++
 				flags = append(flags, args[i])
 			}
 		default: // short flag(s)
-			flags = append(flags, a)
-			if !seenWord {
-				for _, ch := range a[1:] {
-					key := "-" + string(ch)
-					if ch == '=' || valueFlags[key] && !boolFlags[key] {
-						break
-					}
-					if !boolFlags[key] {
-						leadingUnknown = true
-						break
-					}
-				}
-			}
-			if strings.Contains(a, "=") || len(a) > 2 || boolFlags[a] {
-				continue // attached value (-ofile), a boolean cluster (-vh), or a known boolean short flag
-			}
-			// A bare two-character short flag (-o, -q, or an unknown -x) consumes the next word: Cobra does the
-			// same when the flag has no NoOptDefVal, and an unknown short flag cannot be proven boolean here.
-			if i+1 < len(args) {
+			expanded, takesNext, ok := expandShortFlags(a, boolFlags, valueFlags)
+			leadingUnknown = leadingUnknown || !ok && !seenWord
+			unresolved = unresolved || !ok || takesNext && valueInDoubt
+			flags = append(flags, expanded...)
+			if takesNext && i+1 < len(args) { // even when it starts with "-"
 				i++
 				flags = append(flags, args[i])
 			}
 		}
 	}
-	return words, flags, leadingUnknown
+	return words, flags, leadingUnknown, unresolved
+}
+
+// expandShortFlags reads one short-flag token as pflag does, one letter at a time: a switch moves on to the next
+// letter, and a value flag takes the rest of the token or, at its end, the next word (takesNext). ok is false for a
+// letter that is not known to be exactly one of the two.
+func expandShortFlags(token string, boolFlags, valueFlags map[string]bool) (flags []string, takesNext, ok bool) {
+	for i := 1; i < len(token); i++ {
+		key, rest := "-"+token[i:i+1], token[i+1:]
+		switch {
+		case boolFlags[key] == valueFlags[key]:
+			return []string{token}, false, false
+		case len(rest) > 1 && rest[0] == '=': // pflag drops the "=" only when a value follows it
+			return append(flags, key+rest), false, true
+		case boolFlags[key]:
+			flags = append(flags, key)
+		case rest != "":
+			return append(flags, key+"="+rest), false, true
+		default:
+			return append(flags, key), true, true
+		}
+	}
+	return flags, false, true
+}
+
+// commandSettled reports whether words already name a command without subcommands (`api` or a "+" shortcut), where the
+// command lookup ends and only pflag's reading of the flags is left.
+func commandSettled(words []string) bool {
+	return len(words) > 0 && (words[0] == "api" || strings.HasPrefix(words[len(words)-1], "+"))
 }
 
 // The generated inventory spans multiple commands. Fetch takes a keyword value

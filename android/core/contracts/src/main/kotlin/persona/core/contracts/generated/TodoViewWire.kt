@@ -691,10 +691,7 @@ data class OwnerAsk(
  */
 object TodoCloseGuardCode {
     const val OUTSIDE_DECISION_PENDING = "outside_decision_pending"
-    const val INVESTIGATION_REVIEW_REQUIRED = "investigation_review_required"
-    const val INVESTIGATION_FINDINGS_OPEN = "investigation_findings_open"
-    const val INVESTIGATION_HANDOFF_OPEN = "investigation_handoff_open"
-    val ALL = listOf("outside_decision_pending", "investigation_review_required", "investigation_findings_open", "investigation_handoff_open")
+    val ALL = listOf("outside_decision_pending")
 }
 
 /**

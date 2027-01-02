@@ -109,7 +109,6 @@ type taskReviewOption struct {
 
 type taskReviewArgs struct {
 	TodoID                  string                 `json:"todo_id"`
-	OwnerCancelDecisionID   string                 `json:"owner_cancel_decision_id"`
 	OwnerDeliveryDecisionID string                 `json:"owner_delivery_decision_id"`
 	Verdict                 string                 `json:"verdict"`
 	ReworkKind              string                 `json:"rework_kind"`
@@ -161,7 +160,6 @@ type taskReviewArgs struct {
 	WaitingOn        string                                 `json:"waiting_on"`
 	Evidence         *todobook.ParkEvidence                 `json:"evidence"`
 	RecheckURL       *string                                `json:"recheck_url_if_approval_required,omitempty"`
-	Findings         *todobook.FindingReview                `json:"findings_review"`
 	AutoReviewWaiver *assistantwire.AutoReviewWaiver        `json:"auto_review_waiver"`
 	StageResult      *assistantwire.RolePipelineStageResult `json:"stage"`
 }
@@ -267,9 +265,6 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 		options := make([]todobook.DecisionOption, len(a.Options))
 		followUps := make([]*assistantwire.CompositeBotMessage, len(a.Options))
 		for i, opt := range a.Options {
-			if opt.DropsFindings != nil && (a.Verdict != todobook.ReviewNeedsUser || len(opt.DropsFindings) == 0 || strings.TrimSpace(opt.Label) == "") {
-				return taskReviewCall{}, errors.New("drops_findings requires a labeled needs_user option with non-empty IDs")
-			}
 			options[i] = opt.DecisionOption
 			followUps[i] = opt.FollowUpMessage
 		}
@@ -408,15 +403,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	// side conversation), a task leader's parent conversation, or the legacy background with durable evidence.
 	isMain := s.isMain(ctx, self)
 	background := s.backgroundSupervises(ctx, self, t)
-	takeoverSup := ""
 	if !s.canReviewLedger(ctx, self, t, t.Supervision) {
-		var ok bool
-		if a.Verdict != reviewFindings {
-			return "", taskapp.NotHandedOutError(t.ID)
-		}
-		if takeoverSup, ok = s.findingsTakeoverSupervisor(ctx, self, t); !ok {
-			return "", taskapp.NotHandedOutError(t.ID)
-		}
+		return "", taskapp.NotHandedOutError(t.ID)
 	}
 	if retry := reworkescalation.RetryKey(a.Verdict, a.DeliveryReviewKey); retry != "" {
 		if t.Supervision == nil {
@@ -448,11 +436,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		a.UserCheck = true // the supervisor rechecks delivery; the owner still owns Pass.
 	}
 	a.UserCheck = a.UserCheck || a.Verdict == todobook.ReviewAccepted && a.Outcome != acceptance.OutcomeCannot && autonomy.BoolSetting(s.settings(ctx).Permissions.SavedPolicy(), "tasks.require_owner_acceptance", s.settings(ctx).RequireOwnerAcceptance) // #38708
-	if a.OwnerCancelDecisionID != "" {
-		if a.Verdict != todobook.ReviewCancelled || a.Note == "" {
-			return "", errors.New("owner_cancel_decision_id requires cancelled and a note explaining the owner's choice")
-		}
-	}
 	var doneWhen []string
 	if t.Supervision != nil {
 		doneWhen = t.Supervision.DoneWhen
@@ -460,28 +443,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	selectorsResolved, err := taskapp.ResolveReviewChecks(doneWhen, a.Checks)
 	if err != nil {
 		return "", err
-	}
-	criteriaCurrent := func(cur todobook.Todo) bool {
-		return !selectorsResolved || cur.Supervision != nil && slices.Equal(doneWhen, cur.Supervision.DoneWhen)
-	}
-	criteriaChanged := errors.New("done_when changed during verification; read the current task and review again")
-	if a.Verdict == reviewFindings {
-		stale := false
-		result, err := s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, self, func(cur todobook.Todo) bool {
-			stale = !criteriaCurrent(cur)
-			if stale {
-				return false
-			}
-			return s.canReviewLedger(ctx, self, cur, cur.Supervision) ||
-				takeoverSup != "" && s.isMain(ctx, self) && cur.Supervision != nil && cur.Supervision.Supervisor == takeoverSup
-		})
-		if stale {
-			return "", criteriaChanged
-		}
-		return result, err
-	}
-	if a.Findings != nil {
-		return "", errors.New("record findings_review with verdict findings before changing task state")
 	}
 	if withdraw {
 		if err := withdrawNeedsUserError(t, self, isMain); err != nil {
@@ -510,15 +471,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if plan.CloseTabOnAccept || plan.TerminalCleanup != "" {
 			s.sendsAccepted(ctx, t.ID, time.Now())
 			return fmt.Sprintf("Task %s is already accepted and closed.", t.ID) + terminalCleanupWords(terminalCleanupStatus(plan)) + s.reworkReceipts(ctx, t, true), nil
-		}
-	}
-	structuredDrop := hasFindingDropOption(decision.Options)
-	if structuredDrop {
-		if err := validateFindingDropOptions(t, decision.Options, time.Time{}); err != nil {
-			return "", err
-		}
-		if len(decision.OptionFollowUps) > 0 || slices.ContainsFunc(decision.Options, func(o todobook.DecisionOption) bool { return o.GrantsExecute || o.AttestsDelivery }) {
-			return "", errors.New("drops_findings requires a separate card without execution, attestation or follow-up actions")
 		}
 	}
 	if decided && slices.ContainsFunc(decision.Options, func(o todobook.DecisionOption) bool { return terminalResumeLabel(o.Label, t.Agents) }) {
@@ -665,10 +617,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	if verdict == todobook.ReviewAccepted && a.Outcome != acceptance.OutcomeCannot && !a.UserCheck && (t.DoneAt == nil || t.FollowUpStartFailed()) {
-		if ferr := s.investigationAggregateError(ctx, t, t.Supervision, a.Checks); ferr != nil {
-			s.recordCloseoutRejection(ctx, t.ID, ferr.Error(), time.Now())
-			return "", ferr
-		}
 		if acceptedGaps, err = s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
 			return "", err
 		}
@@ -744,9 +692,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	// Dispatch-time topology is decided where the task is created, and nonterminal reviews still require an existing
 	// supervised task. Cancellation needs no such receipt ledger.
 	decisionPiece := verdict == todobook.ReviewNeedsUser && t.Supervision == nil &&
-		(s.investigationDecisionPiece(ctx, self, t, decision.Reason) ||
-			decision.Headline != "" && decision.Headline != decision.Reason && s.investigationDecisionPiece(ctx, self, t, decision.Headline) ||
-			followUpDecisionPiece(s, ctx, self, t))
+		followUpDecisionPiece(s, ctx, self, t)
 	ledger := t.Supervision != nil || isMain && verdict == todobook.ReviewAccepted || a.UserCheck || decisionPiece || ownerDelivery != nil
 	if err := taskapp.DeferredScopeLedgerError(ledger, a.DeferredScope); err != nil {
 		return "", err
@@ -818,8 +764,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		defer release()
 	}
 	var priorReply *acceptance.DecisionAgentReply
-	findingDrop := acceptance.IsFindingDrop(decision.Reason, decision.Options)
-	if mayRaiseDecision && !findingDrop && checkSource == "" {
+	if mayRaiseDecision && checkSource == "" {
 		priorReply = s.priorDecisionReply(ctx, t, cmp.Or(
 			strings.TrimSpace(a.QuestionQuote),
 			strings.TrimSpace(a.Reason),
@@ -828,7 +773,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			strings.TrimSuffix(decision.Headline, "…"),
 		))
 	}
-	briefingDeadline, reversible := supervisepure.DecisionDefault(deadline, a.Reversible, parkDelayConsent || findingDrop,
+	briefingDeadline, reversible := supervisepure.DecisionDefault(deadline, a.Reversible, parkDelayConsent,
 		acceptance.NeverDefault(decision.WhyOwner) || recommendedHasFollowUp || grantsByPress(decision.Options, decision.Recommend), time.Now().Add(decisionDefaultAfter).UTC())
 	decisionDeadline, ownerWaits := supervisepure.OwnerWaits(deadline, briefingDeadline, reversible && s.directionDecisionWaits(ctx, decision.WhyOwner))
 	// In autonomous orchestration mode, routine reversible decisions without an irreversible, outward-visible,
@@ -881,23 +826,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if closesTask {
 		closing = &taskReviewClose{reason: taskapp.ReviewCloseReason(verdict, note), accepted: verdict == todobook.ReviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: reviewDeliveryGuard(delivery, db.TodoReviewGuard{Run: run, CoveredBy: coverReg.targetID, CoveredByScope: &db.CoveredByScopeGuard{Fingerprint: coverReg.fingerprint, RequireActiveAgent: true}})}
 	}
-	if a.OwnerCancelDecisionID != "" {
-		if err := s.recordFollowUpAbandonment(ctx, self, t, strings.TrimSpace(a.OwnerCancelDecisionID)); err != nil {
-			return "", err
-		}
-	}
-	var findingErr, parkTargetErr, autoReviewErr, resumedErr error
+	var refusedErr, parkTargetErr, autoReviewErr, resumedErr error
 	var reviewedAt time.Time
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
-	var cancelCheckedAgents []todobook.TodoAgent
-	cancelWorkersGone := false
-	var staleCheckedAgents []todobook.TodoAgent
-	staleWorkersGone := false
-	if ledger && verdict == todobook.ReviewCancelled {
-		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
-	} else if ledger && verdict == todobook.ReviewAccepted && (t.DoneAt == nil || t.FollowUpStartFailed()) {
-		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
-	}
 	if ownerDelivery != nil && ownerDelivery.Notice() != nil {
 		// Persist the promotion before closing. A later supervision_finish cannot fold this wake.
 		if err := s.promoteSupervision(self); err != nil {
@@ -931,7 +862,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if ledger {
 		var ownerResultChanged bool
 		var followUpErr, coverTargetErr error
-		hasGuard := restartUserCheck || structuredDrop || selectorsResolved || a.FollowUpTodoID != "" || coverReg.targetID != "" || verdict == todobook.ReviewParked || verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled
+		hasGuard := restartUserCheck || selectorsResolved || a.FollowUpTodoID != "" || coverReg.targetID != "" || verdict == todobook.ReviewParked || verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled
 		if (delivery != nil || verdict == todobook.ReviewRework) && t.Supervision != nil {
 			reviewEvidence = reviewDeliveryEvidence(ctx, s, t, verdict == todobook.ReviewRework)
 		}
@@ -950,7 +881,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		for i, p := range preparedVisual {
 			preparedImages = append(preparedImages, db.DecisionImageInput{Position: i, Mime: p.mime, Name: p.name, Data: p.data})
 		}
-		reviewInput := todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputSG(sg), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(hasGuard || sg.DirectionID != nil || sg.ClearStartFailureAt != nil), todobook.WithReviewInputHasGuard(hasGuard), todobook.WithReviewInputTool(true), todobook.WithReviewInputHost(s), todobook.WithReviewInputFacts(todobook.NewReviewFacts(todobook.WithReviewFactsBefore(t), todobook.WithReviewFactsSelf(self), todobook.WithReviewFactsLink(a.Link), todobook.WithReviewFactsLinks(append([]todobook.VisualLink(nil), a.Links...)), todobook.WithReviewFactsVerdict(verdict), todobook.WithReviewFactsNote(note), todobook.WithReviewFactsReason(a.Reason), todobook.WithReviewFactsChecks(checks), todobook.WithReviewFactsUserCheck(a.UserCheck), todobook.WithReviewFactsOutcome(a.Outcome), todobook.WithReviewFactsWithdraw(withdraw), todobook.WithReviewFactsFindingDrop(findingDrop), todobook.WithReviewFactsDecided(decided), todobook.WithReviewFactsDecision(todobook.NewReviewDecisionFacts(todobook.WithReviewDecisionFactsKey(intent.Key()), todobook.WithReviewDecisionFactsDepth(decision.Depth), todobook.WithReviewDecisionFactsWhyOwner(decision.WhyOwner), todobook.WithReviewDecisionFactsHeadline(decision.Headline), todobook.WithReviewDecisionFactsReason(decision.Reason), todobook.WithReviewDecisionFactsEvidenceDetail(decision.EvidenceDetail), todobook.WithReviewDecisionFactsRecommend(decision.Recommend), todobook.WithReviewDecisionFactsCostOfWaiting(decision.CostOfWaiting), todobook.WithReviewDecisionFactsCanWait(held), todobook.WithReviewDecisionFactsOptions(decision.Options), todobook.WithReviewDecisionFactsVisualEvidence(decision.VisualEvidence))), todobook.WithReviewFactsReworkKind(a.ReworkKind), todobook.WithReviewFactsQualityDefect(a.QualityDefect), todobook.WithReviewFactsDeferredScope(a.DeferredScope), todobook.WithReviewFactsReversible(a.Reversible), todobook.WithReviewFactsAutoReviewWaiver(a.AutoReviewWaiver), todobook.WithReviewFactsDelivery(delivery), todobook.WithReviewFactsPipelinePlannedVerdict(pipelinePlannedVerdict), todobook.WithReviewFactsPark(park), todobook.WithReviewFactsParkTarget(target), todobook.WithReviewFactsParkConnections(parkConnections), todobook.WithReviewFactsParkChecked(parkChecked), todobook.WithReviewFactsParkDelayConsent(parkDelayConsent), todobook.WithReviewFactsHasPriorReply(priorReply != nil), todobook.WithReviewFactsDeadline(deadline), todobook.WithReviewFactsPreparedImages(preparedImages), todobook.WithReviewFactsModelLed(modelLed), todobook.WithReviewFactsIsMain(isMain), todobook.WithReviewFactsReworkCap(reworkCap), todobook.WithReviewFactsReviewFallback(reviewFallback), todobook.WithReviewFactsAutoReviewID(autoTargetReviewID), todobook.WithReviewFactsAutoReviewRound(autoTargetReviewRound), todobook.WithReviewFactsAutoTaskRound(autoTargetTaskRound), todobook.WithReviewFactsAutoStartedAt(autoTargetReviewStartedAt), todobook.WithReviewFactsOwnerDecisionID(ownerDecisionID), todobook.WithReviewFactsOwnerClaimID(a.OwnerDeliveryDecisionID), todobook.WithReviewFactsGiven(a.Checks, note), todobook.WithReviewFactsFollowUpID(a.FollowUpTodoID), todobook.WithReviewFactsFollowUpMode(a.FollowUpMode), todobook.WithReviewFactsCoverTargetID(coverReg.targetID), todobook.WithReviewFactsCoverFingerprint(coverReg.fingerprint), todobook.WithReviewFactsGapDisposition(gapDisposition), todobook.WithReviewFactsSelectorsResolved(selectorsResolved), todobook.WithReviewFactsDoneWhen(doneWhen), todobook.WithReviewFactsRestartUserCheck(restartUserCheck), todobook.WithReviewFactsStructuredDrop(structuredDrop), todobook.WithReviewFactsTerminating(terminating), todobook.WithReviewFactsTerminationAt(terminationAt), todobook.WithReviewFactsReviewer(self), todobook.WithReviewFactsCancelChecked(cancelCheckedAgents), todobook.WithReviewFactsCancelGone(cancelWorkersGone), todobook.WithReviewFactsStaleChecked(staleCheckedAgents), todobook.WithReviewFactsStaleGone(staleWorkersGone), todobook.WithReviewFactsReviewEvidence(reviewEvidence), todobook.WithReviewFactsDeliveryReviewKey(a.DeliveryReviewKey), todobook.WithReviewFactsRechecking(rechecking), todobook.WithReviewFactsAcceptedGaps(acceptedGaps), todobook.WithReviewFactsPipelineRerouted(pipelineCommit != nil && pipelineCommit.Plan.Sync.Rerouted), todobook.WithReviewFactsPipelineReadOnlyBlock(pipelineCommit != nil && pipelineCommit.Plan.Sync.ReadOnlyBlocked), todobook.WithReviewFactsPipelineWrite(pipelineWrite), todobook.WithReviewFactsStopCheck(reviewStopCheck(stillStopped)))))
+		reviewInput := todobook.NewReviewInput(todobook.WithReviewInputID(t.ID), todobook.WithReviewInputAt(time.Now().UTC()), todobook.WithReviewInputSG(sg), todobook.WithReviewInputClose(reviewCloseToBook(closing)), todobook.WithReviewInputStore(s.supervisionDB()), todobook.WithReviewInputPersisted(s.supervisionDB() != nil && s.todoDB() != nil), todobook.WithReviewInputHasStore(s.store() != nil), todobook.WithReviewInputNeedsWrite(hasGuard || sg.DirectionID != nil || sg.ClearStartFailureAt != nil), todobook.WithReviewInputHasGuard(hasGuard), todobook.WithReviewInputTool(true), todobook.WithReviewInputHost(s), todobook.WithReviewInputFacts(todobook.NewReviewFacts(todobook.WithReviewFactsBefore(t), todobook.WithReviewFactsSelf(self), todobook.WithReviewFactsLink(a.Link), todobook.WithReviewFactsLinks(append([]todobook.VisualLink(nil), a.Links...)), todobook.WithReviewFactsVerdict(verdict), todobook.WithReviewFactsNote(note), todobook.WithReviewFactsReason(a.Reason), todobook.WithReviewFactsChecks(checks), todobook.WithReviewFactsUserCheck(a.UserCheck), todobook.WithReviewFactsOutcome(a.Outcome), todobook.WithReviewFactsWithdraw(withdraw), todobook.WithReviewFactsDecided(decided), todobook.WithReviewFactsDecision(todobook.NewReviewDecisionFacts(todobook.WithReviewDecisionFactsKey(intent.Key()), todobook.WithReviewDecisionFactsDepth(decision.Depth), todobook.WithReviewDecisionFactsWhyOwner(decision.WhyOwner), todobook.WithReviewDecisionFactsHeadline(decision.Headline), todobook.WithReviewDecisionFactsReason(decision.Reason), todobook.WithReviewDecisionFactsEvidenceDetail(decision.EvidenceDetail), todobook.WithReviewDecisionFactsRecommend(decision.Recommend), todobook.WithReviewDecisionFactsCostOfWaiting(decision.CostOfWaiting), todobook.WithReviewDecisionFactsCanWait(held), todobook.WithReviewDecisionFactsOptions(decision.Options), todobook.WithReviewDecisionFactsVisualEvidence(decision.VisualEvidence))), todobook.WithReviewFactsReworkKind(a.ReworkKind), todobook.WithReviewFactsQualityDefect(a.QualityDefect), todobook.WithReviewFactsDeferredScope(a.DeferredScope), todobook.WithReviewFactsReversible(a.Reversible), todobook.WithReviewFactsAutoReviewWaiver(a.AutoReviewWaiver), todobook.WithReviewFactsDelivery(delivery), todobook.WithReviewFactsPipelinePlannedVerdict(pipelinePlannedVerdict), todobook.WithReviewFactsPark(park), todobook.WithReviewFactsParkTarget(target), todobook.WithReviewFactsParkConnections(parkConnections), todobook.WithReviewFactsParkChecked(parkChecked), todobook.WithReviewFactsParkDelayConsent(parkDelayConsent), todobook.WithReviewFactsHasPriorReply(priorReply != nil), todobook.WithReviewFactsDeadline(deadline), todobook.WithReviewFactsPreparedImages(preparedImages), todobook.WithReviewFactsModelLed(modelLed), todobook.WithReviewFactsIsMain(isMain), todobook.WithReviewFactsReworkCap(reworkCap), todobook.WithReviewFactsReviewFallback(reviewFallback), todobook.WithReviewFactsAutoReviewID(autoTargetReviewID), todobook.WithReviewFactsAutoReviewRound(autoTargetReviewRound), todobook.WithReviewFactsAutoTaskRound(autoTargetTaskRound), todobook.WithReviewFactsAutoStartedAt(autoTargetReviewStartedAt), todobook.WithReviewFactsOwnerDecisionID(ownerDecisionID), todobook.WithReviewFactsOwnerClaimID(a.OwnerDeliveryDecisionID), todobook.WithReviewFactsGiven(a.Checks, note), todobook.WithReviewFactsFollowUpID(a.FollowUpTodoID), todobook.WithReviewFactsFollowUpMode(a.FollowUpMode), todobook.WithReviewFactsCoverTargetID(coverReg.targetID), todobook.WithReviewFactsCoverFingerprint(coverReg.fingerprint), todobook.WithReviewFactsGapDisposition(gapDisposition), todobook.WithReviewFactsSelectorsResolved(selectorsResolved), todobook.WithReviewFactsDoneWhen(doneWhen), todobook.WithReviewFactsRestartUserCheck(restartUserCheck), todobook.WithReviewFactsTerminating(terminating), todobook.WithReviewFactsTerminationAt(terminationAt), todobook.WithReviewFactsReviewer(self), todobook.WithReviewFactsReviewEvidence(reviewEvidence), todobook.WithReviewFactsDeliveryReviewKey(a.DeliveryReviewKey), todobook.WithReviewFactsRechecking(rechecking), todobook.WithReviewFactsAcceptedGaps(acceptedGaps), todobook.WithReviewFactsPipelineRerouted(pipelineCommit != nil && pipelineCommit.Plan.Sync.Rerouted), todobook.WithReviewFactsPipelineReadOnlyBlock(pipelineCommit != nil && pipelineCommit.Plan.Sync.ReadOnlyBlocked), todobook.WithReviewFactsPipelineWrite(pipelineWrite), todobook.WithReviewFactsStopCheck(reviewStopCheck(stillStopped)))))
 
 		var reviewOutcome todobook.ReviewOutcome
 		reviewOutcome, err = s.commitTaskReview(ctx, reviewInput)
@@ -962,7 +893,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		followUpErr = reviewOutcome.FollowUpErr()
 		coverTargetErr = reviewOutcome.CoverTargetErr()
 		ownerResultChanged = reviewOutcome.OwnerResultChanged()
-		findingErr = reviewOutcome.FindingErr()
+		refusedErr = reviewOutcome.RefusedErr()
 		criteriaErr = reviewOutcome.CriteriaErr()
 		parkTargetErr = reviewOutcome.ParkTargetErr()
 		autoReviewErr = reviewOutcome.AutoReviewErr()
@@ -1002,8 +933,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		closing.row, err = s.commitReviewedTodo(ctx, t.ID, closing, nil, false)
 		closing.closed = closing.row != nil
 	}
-	if rechecking && errors.Is(findingErr, db.ErrTodoDeliveryChanged) {
-		err = findingErr
+	if rechecking && errors.Is(refusedErr, db.ErrTodoDeliveryChanged) {
+		err = refusedErr
 	}
 	if err != nil {
 		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
@@ -1017,8 +948,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		return "", s.taskCloseToolError(ctx, err, taskCloseReviewGuidance(verdict))
 	}
-	if findingErr != nil {
-		return "", findingErr
+	if refusedErr != nil {
+		return "", refusedErr
 	}
 	if ledgerChanged && decisionbrief.ScheduledCheckOf(ctx) == "" {
 		s.markRound(ctx, t.ID, time.Time{}) // reviewed: a new round starts where its links are now
@@ -1486,29 +1417,12 @@ func followUpDecisionPiece(s *Service, ctx context.Context, self string, child t
 	}
 	for _, parentID := range taskapp.LinkedParentIDs(child.PartOf, child.After) {
 		parent, ok := s.book().Now(parentID)
-		if taskapp.FollowUpDecisionPieceAllowed(ok, parent.DoneAt != nil,
-			parent.Supervision != nil && !parent.Supervision.Investigation.UnreportedEmpty(), parent.Supervision != nil,
+		if taskapp.FollowUpDecisionPieceAllowed(ok, parent.DoneAt != nil, parent.Supervision != nil,
 			ok && s.canReviewLedger(ctx, self, parent, parent.Supervision), false, false, parentID != child.ID) {
 			return true
 		}
 	}
 	return false
-}
-
-func (s *Service) requireMatterReport(ctx context.Context, t todobook.Todo) error {
-	stage, err := s.readonlyReportStage(ctx, t.ID)
-	if err != nil {
-		return err
-	}
-	declared := t.Supervision != nil && !t.Supervision.Investigation.UnreportedEmpty()
-	if !declared && stage.Readonly && taskapp.AllWorkersConfirmedNoReportChannel(stage.NoReportChannelSessions, len(t.Agents), func(i int) (bool, bool, bool, string, string) {
-		a := t.Agents[i]
-		failed := a.StartError != ""
-		return a.Active() && !failed, a.ReleasedAt != nil && a.DismissedAt == nil && !failed, a.Source == todobook.SourceReview, s.canonical(a.MachineID), a.SessionID
-	}) {
-		return nil
-	}
-	return gate.RequireSupervisorReport(stage.Readonly && t.Supervision != nil, false, declared)
 }
 
 // acceptMatterStep runs under both writers. The two last siblings cannot
@@ -1620,25 +1534,15 @@ type taskReviewClose struct {
 }
 
 type reviewCommitter struct {
-	s             *Service
-	ctx           context.Context
-	id            string
-	close         *taskReviewClose
-	ledger        *todobook.Supervision
-	ownerPass     bool
-	cancelChecked []todobook.TodoAgent
-	cancelGone    bool
-	staleChecked  []todobook.TodoAgent
-	staleGone     bool
+	s         *Service
+	ctx       context.Context
+	id        string
+	close     *taskReviewClose
+	ledger    *todobook.Supervision
+	ownerPass bool
 }
 
 func (c reviewCommitter) CommitReviewClose(ctx context.Context) (*db.TodoRow, error) {
-	if current, ok := c.s.book().Now(c.id); ok && (current.DoneAt == nil || current.FollowUpStartFailed()) {
-		if err := c.s.reviewInvestigationCloseErrorLocked(ctx, current, c.ledger == nil && !c.close.accepted,
-			c.cancelChecked, c.cancelGone, c.staleChecked, c.staleGone); err != nil {
-			return nil, err
-		}
-	}
 	row, after, err := c.s.reviewDoneTodoLocked(ctx, c.id, c.close, c.ledger, c.ownerPass)
 	c.close.after = after
 	return row, err
@@ -1666,18 +1570,7 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 		s.fleet.list.LoadSeen(ctx, activityHost{s})
 		_ = s.loadTaskActivity(ctx)
 	}
-	allowStaleCancel := ledger == nil && !close.accepted
-	var cancelChecked, staleChecked []todobook.TodoAgent
-	var cancelGone, staleGone bool
-	if pre, ok := s.book().Now(id); ok && (pre.DoneAt == nil || pre.FollowUpStartFailed()) {
-		if allowStaleCancel {
-			cancelChecked, cancelGone = s.checkStaleInvestigationCancelWorkers(ctx, pre)
-		} else {
-			staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
-		}
-	}
-	commit := reviewCommitter{s: s, ctx: ctx, id: id, close: close, ledger: ledger, ownerPass: ownerPass,
-		cancelChecked: cancelChecked, cancelGone: cancelGone, staleChecked: staleChecked, staleGone: staleGone}
+	commit := reviewCommitter{s: s, ctx: ctx, id: id, close: close, ledger: ledger, ownerPass: ownerPass}
 	out, err := s.book().CommitReviewed(ctx, id, commit)
 	if err != nil {
 		return nil, err
@@ -1686,15 +1579,6 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 		close.after()
 	}
 	return out.Row(), nil
-}
-
-func (s *Service) reviewInvestigationCloseErrorLocked(ctx context.Context, t todobook.Todo, allowStaleCancellation bool, cancelChecked []todobook.TodoAgent, cancelGone bool, staleChecked []todobook.TodoAgent, staleGone bool) error {
-	if allowStaleCancellation {
-		if t.Supervision == nil || t.Supervision.Investigation.UnreportedEmpty() || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, cancelChecked, cancelGone) {
-			return s.receivedFindingsCancelError(ctx, t)
-		}
-	}
-	return s.investigationCloseErrorWithProbe(ctx, t, staleChecked, staleGone)
 }
 
 // reviewDoneTodoLocked commits the closure while the book's writer is held and returns its post-commit effects.
@@ -2035,10 +1919,6 @@ func (f reviewStopCheck) StillStopped() bool { return f != nil && f() }
 // ReviewHost is the root-owned fact and publication surface used by book review operations.
 var _ todobook.ReviewHost = (*Service)(nil)
 
-func (s *Service) ValidateFindingDropOptions(t todobook.Todo, options []todobook.DecisionOption, asked time.Time) error {
-	return validateFindingDropOptions(t, options, asked)
-}
-
 func (s *Service) CriteriaChangedError() error {
 	return errors.New("done_when changed during verification; read the current task and review again")
 }
@@ -2073,32 +1953,12 @@ func (s *Service) VerifiedOwnerAutoReviewDecision(ctx context.Context, t todoboo
 	return s.verifiedOwnerAutoReviewDecision(ctx, t, id, startedAt)
 }
 
-func (s *Service) RequireMatterReport(ctx context.Context, t todobook.Todo) error {
-	return s.requireMatterReport(ctx, t)
-}
-
 func (s *Service) DeliveryHoldAcceptError(t todobook.Todo, outcome string, userCheck, withdraw, leader bool, note, reason string) error {
 	return deliveryHoldAcceptError(t, outcome, userCheck, withdraw, leader, note, reason)
 }
 
 func (s *Service) AcceptMatterStep(ctx context.Context, t todobook.Todo, disposition acceptgap.Disposition, covered, leader bool) error {
 	return s.acceptMatterStep(ctx, t, disposition, covered, leader)
-}
-
-func (s *Service) InvestigationCancelAllowed(cur todobook.Todo, checked []todobook.TodoAgent, gone, leader bool) bool {
-	return !leader && currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, checked, gone)
-}
-
-func (s *Service) InvestigationTransitionError(ctx context.Context, t todobook.Todo, v *todobook.Supervision, park *todobook.ParkEvidence, checked []todobook.TodoAgent, gone bool) error {
-	return s.investigationTransitionErrorWithProbe(ctx, t, v, park, checked, gone)
-}
-
-func (s *Service) ReceivedFindingsCloseError(t todobook.Todo, checks []todobook.ReviewCheck) error {
-	return s.receivedFindingsCloseError(t, checks)
-}
-
-func (s *Service) ReceivedFindingsCancelError(ctx context.Context, t todobook.Todo) error {
-	return s.receivedFindingsCancelError(ctx, t)
 }
 
 func (s *Service) ValidateFollowUpDisposition(ctx context.Context, parent todobook.Todo, id, mode string) (todobook.Todo, error) {
@@ -2147,15 +2007,6 @@ func (s *Service) VerifyParkTarget(t todobook.Todo, target todobook.ParkTarget) 
 
 func (s *Service) DeliveryRecheckKey(at time.Time, delivery *todobook.ReviewDelivery) string {
 	return deliveryRecheckKey(at, delivery)
-}
-
-func (s *Service) ChainCancelHandoffGuard(guard db.TodoReviewGuard, t todobook.Todo) db.TodoReviewGuard {
-	guard.CheckTx = s.chainCancelHandoffTxCheck(guard.CheckTx, t)
-	return guard
-}
-
-func (s *Service) HasReceivedFindings(id string) bool {
-	return len(s.investigationReceivedFindings(id)) > 0
 }
 
 func (s *Service) PrepareReviewNotice(close todobook.ReviewClose, now time.Time, persisted, hasStore bool) (*db.FeedRow, error) {

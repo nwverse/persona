@@ -1,8 +1,11 @@
 package settle
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -552,4 +555,734 @@ func TestMemberCycleAndMergeChainInBuildContractMembers(t *testing.T) {
 	if len(deepTops) != 2 || deepTops[0].ID != "synth-depth-1" || deepTops[1].ID != "synth-depth-7" {
 		t.Fatalf("ContractTopEntries(7-level chain) = %+v, want [synth-depth-1, synth-depth-7]", deepTops)
 	}
+}
+
+func makeBareGroupClaims(t *testing.T, k entry.ClaimKey, tr int) *entry.Claims {
+	t.Helper()
+	nk, _, err := entry.NormalizeClaimKey(k, "")
+	if err != nil {
+		t.Fatalf("NormalizeClaimKey: %v", err)
+	}
+	c := &entry.Claims{V: entry.ClaimsVersion, G: []entry.ClaimGroup{{ID: entry.ClaimGroupID(nk), K: nk, Tr: tr}}}
+	c.SetSeen(nil)
+	return c
+}
+
+func makeMemberClaims(t *testing.T, k entry.ClaimKey, ref string, coords ...entry.ClaimCoord) *entry.Claims {
+	t.Helper()
+	if k.Ss == "" {
+		if len(k.Sc) > 0 {
+			k.Ss = entry.ClaimStated
+		} else {
+			k.Ss = entry.ClaimDefaulted
+		}
+	}
+	c := &entry.Claims{V: entry.ClaimsVersion}
+	obs, err := entry.NewClaimObs(k, "", "", ref, "2026-12-01", false, coords)
+	if err != nil {
+		t.Fatalf("NewClaimObs(%s): %v", ref, err)
+	}
+	if _, err := c.Observe(obs); err != nil {
+		t.Fatalf("Observe(%s): %v", ref, err)
+	}
+	return c
+}
+
+func makeEntryBackedMember(t *testing.T, id string, k entry.ClaimKey, ref string, coord entry.ClaimCoord, ev entry.Evidence, corrs ...ClaimsCorrection) ClaimsMember {
+	t.Helper()
+	c := makeMemberClaims(t, k, ref, coord)
+	evs := []entry.Evidence{ev}
+	c.SetSeen(evs)
+	e := &entry.Entry{
+		ID:       id,
+		Status:   entry.Stable,
+		Evidence: evs,
+		Claims:   c,
+	}
+	return ClaimsMember{ID: id, Entry: e, Claims: c, Corrections: corrs}
+}
+
+func wrapInContainer(id string, children ...ClaimsMember) []ClaimsMember {
+	return []ClaimsMember{{ID: id, Members: children}}
+}
+
+// rawMainReadClaimsMembers mirrors the pre-change ReadClaimsMembers path
+// (without stripRestrictedSubMemberGroups) so tests can assert exact
+// struct-level and fold-hash identity whenever any Ruling 6 condition fails.
+func rawMainReadClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReading {
+	ensureClaimsContextSets(&ctx)
+	r := ClaimsReading{ID: ctx.ID, supersede: ClaimsSupersession}
+	var stats memberCollectStats
+	var visitedBuf [claimsMemberMaxDepth + 2]string
+	entryOwn := claimResolve(ctx.Corrections)
+	var memo map[memberMemoKey]*memberMemoEntry
+	var seenDropped map[string]bool
+	collectMembers(&r, members, ctx, entryOwn, nil, 1, visitedBuf[:0], &stats, &memo, &seenDropped)
+	if len(r.Groups) > 1 {
+		r.Groups = dedupClaimGroupReadings(r.Groups)
+	}
+	if len(r.Groups) > 0 {
+		r.NoGroupReason = NoGroupNone
+		return r
+	}
+	if stats.anyUserRejected {
+		r.NoGroupReason = NoGroupUserRejected
+		return r
+	}
+	if stats.anyExpired && !stats.anyDeadOther {
+		r.NoGroupReason = NoGroupExpired
+		return r
+	}
+	if stats.anyLiveUnstated {
+		r.Groups = []ClaimGroupReading{syntheticUnstatedGroup(ctx)}
+		r.NoGroupReason = NoGroupUnstated
+	}
+	return r
+}
+
+func assertByteIdenticalToMain(t *testing.T, members []ClaimsMember, ctx ClaimsContext, now string) ClaimsReading {
+	t.Helper()
+	got := ReadClaimsMembers(members, ctx)
+	want := rawMainReadClaimsMembers(members, ctx)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ReadClaimsMembers diverged from raw main reading:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	if hGot, hWant := ClaimsReadingFoldHash(got), ClaimsReadingFoldHash(want); hGot != hWant {
+		t.Fatalf("ClaimsReadingFoldHash diverged from raw main")
+	}
+	if hGot, hDigest := ClaimsReadingFoldHash(got), sha256.Sum256([]byte(ClaimsReadingFoldDigest(got))); hGot != hDigest {
+		t.Fatalf("ClaimsReadingFoldHash != sha256(ClaimsReadingFoldDigest)")
+	}
+	wGot := FoldForWire(got, ctx.Corrections, now, true)
+	wWant := FoldForWire(want, ctx.Corrections, now, true)
+	if !reflect.DeepEqual(wGot, wWant) {
+		t.Fatalf("FoldForWire diverged from raw main:\ngot:  %+v\nwant: %+v", wGot, wWant)
+	}
+	return got
+}
+
+func TestReadClaimsMembers_Ruling6ConditionsAndByteIdenticalFallback(t *testing.T) {
+	now := "2026-12-15"
+	ownerChat := entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Sp: "garden", Cls: string(entry.SessionDirectHuman), Ro: "user"}
+	ownerEv := func(ref string) entry.Evidence {
+		return entry.Evidence{Source: entry.SrcChat, Ref: ref, Day: "2026-12-01", Space: "garden", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}
+	}
+	ownerKeyAny := entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, D: true}
+	ownerKeyProj := entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "project-greenhouse"}}, D: true}
+
+	exclPlace := ClaimsCorrection{Event: ApplicabilityCorrection{
+		ID: "ac-user-place", At: "2026-12-05T10:00:00Z", Type: ApplicabilityNotHere,
+		Place: &Place{System: SystemPersona}, DirectUser: true,
+	}}
+	exclCompost := ClaimsCorrection{Event: ApplicabilityCorrection{
+		ID: "ac-user-compost", At: "2026-12-05T10:00:00Z", Type: ApplicabilityNotHere,
+		Place: &Place{System: SystemPersona, Project: "project-compost"}, DirectUser: true,
+	}}
+	exclAll := ClaimsCorrection{Event: ApplicabilityCorrection{
+		ID: "ac-user-all", At: "2026-12-05T10:00:00Z", Type: ApplicabilityNotHere,
+		All: true, DirectUser: true,
+	}}
+	exclActor := ClaimsCorrection{Event: ApplicabilityCorrection{
+		ID: "ac-user-actor", At: "2026-12-05T10:00:00Z", Type: ApplicabilityNotHere,
+		Dimension: CorrectionDimensionActor, Actor: ActorWorker, DirectUser: true,
+	}}
+
+	mRestricted := makeEntryBackedMember(t, "m-restricted", ownerKeyAny, "chats/synth-r1", ownerChat, ownerEv("chats/synth-r1"), exclPlace)
+	mOwner := makeEntryBackedMember(t, "m-owner", ownerKeyProj, "chats/synth-o1", ownerChat, ownerEv("chats/synth-o1"))
+
+	// Condition 1: container has any user-grade correction -> byte-identical to main.
+	t.Run("cond1_review3_q3_partial_reopen_matches_main", func(t *testing.T) {
+		mAllExcl := makeEntryBackedMember(t, "m-all-excl", ownerKeyAny, "chats/synth-reopen", ownerChat, ownerEv("chats/synth-reopen"), exclAll)
+		reopenGH := ClaimsCorrection{Event: ApplicabilityCorrection{
+			ID: "ac-reopen-gh", At: "2026-12-06T10:00:00Z", Type: ApplicabilityHereToo,
+			Place: &Place{System: SystemPersona, Project: "project-greenhouse"}, DirectUser: true,
+		}}
+		ctx := ClaimsContext{ID: "c-reopen", Corrections: []ClaimsCorrection{reopenGH}, KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-reopen", mAllExcl, mOwner), ctx, now)
+		if m := MatchClaims(got, SessionFacts{Place: Place{System: SystemPersona, Project: "project-greenhouse"}, Actor: ActorMain, Now: now}); !m.Shown {
+			t.Fatalf("partial reopen at project-greenhouse = %+v, want Shown=true", m)
+		}
+	})
+
+	t.Run("cond1_review3_q3_member_not_here_container_here_too_then_not_here_matches_main", func(t *testing.T) {
+		mExclX := makeEntryBackedMember(t, "m-excl-x", ownerKeyAny, "chats/synth-x", ownerChat, ownerEv("chats/synth-x"), ClaimsCorrection{
+			Event: ApplicabilityCorrection{
+				ID: "ac-m-x-1", At: "2026-12-04T10:00:00Z", Type: ApplicabilityNotHere,
+				Place: &Place{System: SystemPersona, Project: "project-compost"}, DirectUser: true,
+			},
+		})
+		ownCorrs := []ClaimsCorrection{
+			{Event: ApplicabilityCorrection{
+				ID: "ac-c-x-2", At: "2026-12-05T10:00:00Z", Type: ApplicabilityHereToo,
+				Place: &Place{System: SystemPersona, Project: "project-compost"}, DirectUser: true,
+			}},
+			{Event: ApplicabilityCorrection{
+				ID: "ac-c-x-3", At: "2026-12-06T10:00:00Z", Type: ApplicabilityNotHere,
+				Place: &Place{System: SystemPersona, Project: "project-compost"}, DirectUser: true,
+			}},
+		}
+		ctx := ClaimsContext{ID: "c-seq", Corrections: ownCorrs, KnownProjects: []string{"project-compost", "project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-seq", mExclX), ctx, now)
+		if m := MatchClaims(got, SessionFacts{Place: Place{System: SystemPersona, Project: "project-greenhouse"}, Actor: ActorMain, Now: now}); !m.Shown {
+			t.Fatalf("other project must stay Shown=true, got %+v", m)
+		}
+		if m := MatchClaims(got, SessionFacts{Place: Place{System: SystemPersona, Project: "project-compost"}, Actor: ActorMain, Now: now}); m.Shown || m.Reason != HidePlaceCorrected {
+			t.Fatalf("project-compost must be HidePlaceCorrected, got %+v", m)
+		}
+	})
+
+	t.Run("cond1_container_own_not_here_matches_main", func(t *testing.T) {
+		ctx := ClaimsContext{ID: "c-own-not-here", Corrections: []ClaimsCorrection{exclCompost}, KnownProjects: []string{"project-compost", "project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-own-not-here", mRestricted, mOwner), ctx, now)
+		if len(got.Groups) != 2 {
+			t.Fatalf("container with own user correction must not strip sub-member: got %d groups, want 2", len(got.Groups))
+		}
+	})
+
+	t.Run("cond1_container_own_reading_only_still_strips_sub_member", func(t *testing.T) {
+		ownReading := ClaimsCorrection{Reading: true, Event: ApplicabilityCorrection{
+			ID: "ac-own-reading", At: "2026-12-04T10:00:00Z", Type: ApplicabilityNotHere,
+			Place: &Place{System: SystemPersona, Project: "project-compost"},
+		}}
+		ctx := ClaimsContext{ID: "c-own-reading", Corrections: []ClaimsCorrection{ownReading}, KnownProjects: []string{"project-compost", "project-greenhouse"}}
+		got := ReadClaimsMembers(wrapInContainer("c-own-reading", mRestricted, mOwner), ctx)
+		if len(got.Groups) != 1 {
+			t.Fatalf("container with only by=reading correction must strip restricted sub-member: got %d groups, want 1", len(got.Groups))
+		}
+		if w := FoldForWire(got, ctx.Corrections, now, true); w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("FoldForWire = (NoSend=%v Where=%+v), want limited [project-greenhouse]", w.NoSend, w.Where)
+		}
+	})
+
+	// Condition 2: top-level (depth 1) restricted member -> byte-identical to main;
+	// only sub-members (depth >= 2) are eligible for stripping.
+	t.Run("cond2_review3_q2_top_level_live_entry_matches_main", func(t *testing.T) {
+		ctx := ClaimsContext{ID: "lr-top-live", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, []ClaimsMember{mRestricted, mOwner}, ctx, now)
+		if len(got.Groups) != 2 {
+			t.Fatalf("top-level restricted entry must not be stripped: got %d groups, want 2", len(got.Groups))
+		}
+	})
+
+	t.Run("cond2_top_level_container_with_own_exclusion_matches_main", func(t *testing.T) {
+		cTopRestricted := ClaimsMember{
+			ID:          "c-top-excl",
+			Corrections: []ClaimsCorrection{exclPlace},
+			Members:     []ClaimsMember{makeEntryBackedMember(t, "leaf-under-top", ownerKeyAny, "chats/synth-ut", ownerChat, ownerEv("chats/synth-ut"))},
+		}
+		ctx := ClaimsContext{ID: "lr-top-cont", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, []ClaimsMember{cTopRestricted, mOwner}, ctx, now)
+		if len(got.Groups) != 2 {
+			t.Fatalf("top-level container with own exclusion must not be stripped: got %d groups, want 2", len(got.Groups))
+		}
+	})
+
+	t.Run("cond2_top_level_after_container_memo_hit_still_matches_main", func(t *testing.T) {
+		// Container visits mRestricted at depth 2 first (caching memo), then mRestricted
+		// also appears directly at depth 1: Condition 2 must still detect depth 1.
+		members := []ClaimsMember{
+			{ID: "c-wrap", Members: []ClaimsMember{mRestricted, mOwner}},
+			mRestricted,
+		}
+		ctx := ClaimsContext{ID: "lr-memo-order", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, members, ctx, now)
+		if len(got.Groups) != 2 {
+			t.Fatalf("depth-1 memo hit must still block stripping: got %d groups, want 2", len(got.Groups))
+		}
+	})
+
+	t.Run("cond2_amend_same_id_at_top_and_sub_level_counts_as_top_level", func(t *testing.T) {
+		// Same member ID appears at depth 1 (even without corrections on the top node)
+		// and as a restricted leaf at depth 2: treated as top-level, bails to main.
+		mTopNoCorr := makeEntryBackedMember(t, "m-dual-pos", ownerKeyAny, "chats/synth-dual", ownerChat, ownerEv("chats/synth-dual"))
+		mSubWithCorr := makeEntryBackedMember(t, "m-dual-pos", ownerKeyAny, "chats/synth-dual", ownerChat, ownerEv("chats/synth-dual"), exclPlace)
+		members := []ClaimsMember{
+			mTopNoCorr,
+			{ID: "c-wrap", Members: []ClaimsMember{mSubWithCorr, mOwner}},
+		}
+		ctx := ClaimsContext{ID: "lr-dual-pos", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, members, ctx, now)
+		if len(got.Groups) != 3 {
+			t.Fatalf("member present at both depth 1 and depth 2 must bail to main: got %d groups, want 3", len(got.Groups))
+		}
+	})
+
+	t.Run("cond2_amend_intermediate_container_here_too_bails_to_main", func(t *testing.T) {
+		// Root container has no corrections, but intermediate container (depth 2, hasSub)
+		// carries a user-grade applies_here_too correction -> entire reading bails to main.
+		reopenGH := ClaimsCorrection{Event: ApplicabilityCorrection{
+			ID: "ac-mid-reopen", At: "2026-12-06T10:00:00Z", Type: ApplicabilityHereToo,
+			Place: &Place{System: SystemPersona, Project: "project-greenhouse"}, DirectUser: true,
+		}}
+		members := wrapInContainer("c-root",
+			ClaimsMember{ID: "mid-reopen", Corrections: []ClaimsCorrection{reopenGH}, Members: []ClaimsMember{mRestricted}},
+			mOwner,
+		)
+		ctx := ClaimsContext{ID: "c-mid-reopen", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, members, ctx, now)
+		if len(got.Groups) != 2 {
+			t.Fatalf("intermediate container with user here_too must bail to main: got %d groups, want 2", len(got.Groups))
+		}
+	})
+
+	t.Run("cond2_amend_intermediate_container_excluded_bails_to_main", func(t *testing.T) {
+		// Intermediate container (depth 2, hasSub) itself carries user-grade not_here ->
+		// never strip its subtree, entire reading bails to main.
+		child := makeEntryBackedMember(t, "child-under-mid", ownerKeyAny, "chats/synth-midchild", ownerChat, ownerEv("chats/synth-midchild"))
+		members := wrapInContainer("c-root-mid-excl",
+			ClaimsMember{ID: "mid-excl", Corrections: []ClaimsCorrection{exclPlace}, Members: []ClaimsMember{child}},
+			mOwner,
+		)
+		ctx := ClaimsContext{ID: "c-root-mid-excl", KnownProjects: []string{"project-greenhouse"}}
+		got := assertByteIdenticalToMain(t, members, ctx, now)
+		if len(got.Groups) != 2 {
+			t.Fatalf("excluded intermediate container must bail to main: got %d groups, want 2", len(got.Groups))
+		}
+	})
+
+	t.Run("cond2_sub_member_depth2_and_depth4_stripped_with_owner_sibling", func(t *testing.T) {
+		ctx := ClaimsContext{ID: "c-pair", KnownProjects: []string{"project-greenhouse"}}
+		got := ReadClaimsMembers(wrapInContainer("c-pair", mRestricted, mOwner), ctx)
+		if len(got.Groups) != 1 {
+			t.Fatalf("depth-2 restricted sub-member must be stripped: got %d groups, want 1", len(got.Groups))
+		}
+		if reasons := ReadingUserPartialExclusionReasons(got, nil, now); len(reasons) != 0 {
+			t.Fatalf("reasons = %v, want empty", reasons)
+		}
+		w := FoldForWire(got, nil, now, true)
+		if w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("FoldForWire = (NoSend=%v Where=%+v), want limited [project-greenhouse]", w.NoSend, w.Where)
+		}
+		if ok, _ := ExportAllowsReadingAtSessionPrechecked(got, nil, SessionFacts{Place: Place{System: SystemPersona, Project: "project-greenhouse"}, Now: now}); !ok {
+			t.Fatal("ExportAllowsReadingAtSessionPrechecked must allow remaining owner scope")
+		}
+		if ok, _ := ExportAllowsReadingAtSessionPrechecked(got, nil, SessionFacts{Place: Place{System: SystemPersona, Project: "project-other"}, Now: now}); ok {
+			t.Fatal("ExportAllowsReadingAtSessionPrechecked must not widen to stripped member scope")
+		}
+
+		// 4-level chain: container(1) -> mid1(2) -> mid2(3) -> restricted leaf(4).
+		deep := wrapInContainer("c-chain",
+			ClaimsMember{ID: "mid-1", Members: []ClaimsMember{{ID: "mid-2", Members: []ClaimsMember{mRestricted}}}},
+			mOwner,
+		)
+		gotDeep := ReadClaimsMembers(deep, ctx)
+		if len(gotDeep.Groups) != 1 {
+			t.Fatalf("depth-4 restricted sub-member must be stripped: got %d groups, want 1", len(gotDeep.Groups))
+		}
+	})
+
+	// Condition 3: no in-hand verified owner evidence (cold / coord-only / non-owner / sole)
+	// -> byte-identical to main.
+	t.Run("cond3_review3_q4_no_inhand_evidence_matches_main", func(t *testing.T) {
+		cCold := makeMemberClaims(t, ownerKeyAny, "chats/synth-cold", ownerChat)
+		if !cCold.GroupsWellFormed() {
+			t.Fatal("fixture cCold must satisfy GroupsWellFormed")
+		}
+		noInHandCases := []struct {
+			name   string
+			member ClaimsMember
+		}{
+			{
+				name: "cold_summary_groups_only",
+				member: ClaimsMember{
+					ID: "m-cold",
+					ColdSummary: &entry.ColdClaimMember{
+						ID:     "m-cold",
+						Groups: cCold.G,
+					},
+				},
+			},
+			{
+				name: "cold_summary_fallback_only",
+				member: ClaimsMember{
+					ID: "m-cold-fb",
+					ColdSummary: &entry.ColdClaimMember{
+						ID: "m-cold-fb",
+						Fallback: &entry.ColdClaimFallback{
+							Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
+							Evidence: []entry.Evidence{ownerEv("chats/synth-cold-fb")},
+						},
+					},
+				},
+			},
+			{
+				name:   "claims_only_no_entry_evidence",
+				member: ClaimsMember{ID: "m-claims-only", Claims: cCold},
+			},
+		}
+		for _, tc := range noInHandCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := ClaimsContext{ID: "c-" + tc.name}
+				got := assertByteIdenticalToMain(t, wrapInContainer("c-"+tc.name, mRestricted, tc.member), ctx, now)
+				if len(got.Groups) != 2 {
+					t.Fatalf("no-in-hand sibling %s must not allow stripping: got %d groups, want 2", tc.name, len(got.Groups))
+				}
+				if reasons := ReadingUserPartialExclusionReasons(got, nil, now); !slices.Equal(reasons, []string{UserPartialExclusionWhere}) {
+					t.Fatalf("reasons = %v, want [%s]", reasons, UserPartialExclusionWhere)
+				}
+			})
+		}
+	})
+
+	t.Run("cond3_sole_restricted_sub_member_matches_main", func(t *testing.T) {
+		ctx := ClaimsContext{ID: "c-sole"}
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-sole", mRestricted), ctx, now)
+		if reasons := ReadingUserPartialExclusionReasons(got, nil, now); !slices.Equal(reasons, []string{UserPartialExclusionWhere}) {
+			t.Fatalf("reasons = %v, want [%s]", reasons, UserPartialExclusionWhere)
+		}
+		if m := MatchClaims(got, SessionFacts{Place: Place{System: SystemPersona}, Actor: ActorMain, Now: now}); m.Shown || m.Reason != HidePlaceCorrected {
+			t.Fatalf("MatchClaims at SystemPersona = %+v, want HidePlaceCorrected", m)
+		}
+		mAll := makeEntryBackedMember(t, "m-sole-all", ownerKeyAny, "chats/synth-sole-all", ownerChat, ownerEv("chats/synth-sole-all"), exclAll)
+		gotAll := assertByteIdenticalToMain(t, wrapInContainer("c-sole-all", mAll), ClaimsContext{ID: "c-sole-all"}, now)
+		if w := FoldForWire(gotAll, nil, now, true); !w.NoSend {
+			t.Fatalf("sole excluded-everywhere sub-member must stay NoSend, got %+v", w)
+		}
+	})
+
+	t.Run("cond3_non_owner_inhand_evidence_rejected_matches_main", func(t *testing.T) {
+		nonOwnerCases := []struct {
+			name   string
+			member ClaimsMember
+		}{
+			{
+				name: "chats_assistant",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-a1",
+					entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Cls: string(entry.SessionDirectHuman), Ro: "assistant"},
+					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-a1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "assistant", SessionClass: entry.SessionDirectHuman}),
+			},
+			{
+				name: "reported_by_other",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-a2",
+					entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Cls: string(entry.SessionDirectHuman), Au: string(entry.AuthReportedByOther), Ro: "user"},
+					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-a2", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthReportedByOther}),
+			},
+			{
+				name: "ai_inferred",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-a3",
+					entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Cls: string(entry.SessionDirectHuman), Au: string(entry.AuthAIInferred), Ro: "user"},
+					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-a3", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthAIInferred}),
+			},
+			{
+				name: "dispatched_task",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "agents/m/d1",
+					entry.ClaimCoord{S: entry.SrcAgent, RK: "agents", Cls: string(entry.SessionDispatchedTask), Ro: "user", Ow: entry.ClaimOwnerVerified},
+					entry.Evidence{Source: entry.SrcAgent, Ref: "agents/m/d1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDispatchedTask}),
+			},
+			{
+				name: "automated_dispatch",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-a4",
+					entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Cls: string(entry.SessionDirectHuman), Au: string(entry.AuthAutomatedDispatch), Ro: "user"},
+					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-a4", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman, Authority: entry.AuthAutomatedDispatch}),
+			},
+			{
+				name: "scheduled_class",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "agents/m/s1",
+					entry.ClaimCoord{S: entry.SrcAgent, RK: "agents", Cls: string(entry.SessionScheduled), Ro: "user", Ow: entry.ClaimOwnerVerified},
+					entry.Evidence{Source: entry.SrcAgent, Ref: "agents/m/s1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionScheduled}),
+			},
+			{
+				name: "cron_ref",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "cron/daily-1",
+					entry.ClaimCoord{S: entry.SrcChat, RK: "cron", Cls: string(entry.SessionDirectHuman), Ro: "user"},
+					entry.Evidence{Source: entry.SrcChat, Ref: "cron/daily-1", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}),
+			},
+			{
+				name: "empty_ev_ref",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-empty-ref", ownerChat,
+					entry.Evidence{Source: entry.SrcChat, Ref: "", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}),
+			},
+			{
+				name: "mismatched_ev_ref",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-u-ref", ownerChat,
+					ownerEv("chats/synth-other-ref")),
+			},
+			{
+				name: "who_other_inhand_evidence",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-other-who", ownerChat,
+					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-other-who", Day: "2026-12-01", Who: "person:other", Role: "user", SessionClass: entry.SessionDirectHuman}),
+			},
+			{
+				name: "unverified_empty_cls_and_au",
+				member: makeEntryBackedMember(t, "m-sib", ownerKeyAny, "chats/synth-a5",
+					entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Ro: "user"},
+					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-a5", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user"}),
+			},
+			{
+				name:   "seed_other",
+				member: ClaimsMember{ID: "m-sib", Claims: makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, B: entry.ClaimBornSeedOther}, 0)},
+			},
+			{
+				name:   "seed_confirmed",
+				member: ClaimsMember{ID: "m-sib", Claims: makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, B: entry.ClaimBornSeedConfirmed}, 0)},
+			},
+			{
+				name: "fallback_entry_fields_non_owner",
+				member: ClaimsMember{
+					ID: "m-sib",
+					Entry: &entry.Entry{
+						ID: "m-sib", Status: entry.Stable, ValidFrom: "not-a-date",
+						Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}},
+						Evidence: []entry.Evidence{{
+							Source: entry.SrcChat, Ref: "chats/synth-fb-bad", Day: "2026-12-01",
+							Who: entry.WhoSelf, Role: "assistant", SessionClass: entry.SessionDirectHuman,
+						}},
+					},
+				},
+			},
+		}
+		for _, tc := range nonOwnerCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := ClaimsContext{ID: "c-" + tc.name}
+				got := assertByteIdenticalToMain(t, wrapInContainer("c-"+tc.name, mRestricted, tc.member), ctx, now)
+				if reasons := ReadingUserPartialExclusionReasons(got, nil, now); !slices.Equal(reasons, []string{UserPartialExclusionWhere}) {
+					t.Fatalf("reasons = %v, want [%s]", reasons, UserPartialExclusionWhere)
+				}
+			})
+		}
+	})
+
+	t.Run("cond3_accepted_owner_evidence_strips_sub_member", func(t *testing.T) {
+		lazyEntry := &entry.Entry{
+			ID:     "m-lazy-owner",
+			Status: entry.Stable,
+			Claims: makeMemberClaims(t, ownerKeyProj, "chats/synth-lazy", ownerChat),
+		}
+		lazyEv := []entry.Evidence{ownerEv("chats/synth-lazy")}
+		lazyEntry.Claims.SetSeen(lazyEv)
+
+		for _, tc := range []struct {
+			name   string
+			member ClaimsMember
+			ctx    ClaimsContext
+		}{
+			{
+				name:   "about_me",
+				member: ClaimsMember{ID: "m-am", Claims: makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, B: entry.ClaimBornAboutMe}, 0)},
+				ctx:    ClaimsContext{ID: "c-ok-am"},
+			},
+			{
+				name:   "onboarding",
+				member: ClaimsMember{ID: "m-ob", Claims: makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, B: entry.ClaimBornOnboarding}, 0)},
+				ctx:    ClaimsContext{ID: "c-ok-ob"},
+			},
+			{
+				name: "verified_agents_ow1_with_inhand_ev",
+				member: makeEntryBackedMember(t, "m-ag", ownerKeyAny, "agents/m/ok",
+					entry.ClaimCoord{S: entry.SrcAgent, RK: "agents", Cls: string(entry.SessionDirectHuman), Ro: "user", Ow: entry.ClaimOwnerVerified},
+					entry.Evidence{Source: entry.SrcAgent, Ref: "agents/m/ok", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}),
+				ctx: ClaimsContext{ID: "c-ok-ag"},
+			},
+			{
+				name:   "lazy_entry_evidence_callback",
+				member: ClaimsMember{ID: lazyEntry.ID, Entry: lazyEntry, Claims: lazyEntry.Claims},
+				ctx: ClaimsContext{
+					ID:            "c-ok-lazy",
+					KnownProjects: []string{"project-greenhouse"},
+					ClaimsReadable: func(e *entry.Entry, c *entry.Claims) (bool, string) {
+						if e == lazyEntry {
+							return true, ""
+						}
+						return c.ReadableFor(e.Evidence)
+					},
+					EntryEvidence: func(e *entry.Entry) []entry.Evidence {
+						if e == lazyEntry {
+							return lazyEv
+						}
+						return e.Evidence
+					},
+				},
+			},
+			{
+				name: "fallback_entry_fields_owner",
+				member: ClaimsMember{
+					ID: "m-fb-owner",
+					Entry: &entry.Entry{
+						ID: "m-fb-owner", Status: entry.Stable, ValidFrom: "not-a-date",
+						Scopes:   []entry.Scope{{Kind: entry.ScopeGlobal}},
+						Evidence: []entry.Evidence{ownerEv("chats/synth-fb-ok")},
+					},
+				},
+				ctx: ClaimsContext{ID: "c-ok-fb"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ReadClaimsMembers(wrapInContainer(tc.ctx.ID, mRestricted, tc.member), tc.ctx)
+				if len(got.Groups) != 1 {
+					t.Fatalf("%s: expected 1 surviving group, got %d", tc.name, len(got.Groups))
+				}
+				if reasons := ReadingUserPartialExclusionReasons(got, nil, now); len(reasons) != 0 {
+					t.Fatalf("%s: reasons = %v, want empty", tc.name, reasons)
+				}
+				if w := FoldForWire(got, nil, now, true); w.NoSend {
+					t.Fatalf("%s: FoldForWire unexpectedly blocked: %+v", tc.name, w)
+				}
+			})
+		}
+	})
+
+	// Clean entry with no restricted member is byte-identical to main.
+	t.Run("no_restricted_member_byte_identical_to_main", func(t *testing.T) {
+		unverifiedCoord := entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Sp: "garden", Ro: "user"}
+		cUnverified := makeMemberClaims(t, ownerKeyAny, "chats/synth-legacy", unverifiedCoord)
+		assertByteIdenticalToMain(t, wrapInContainer("c-clean", ClaimsMember{ID: "m-unverified", Claims: cUnverified}), ClaimsContext{ID: "c-clean"}, now)
+	})
+
+	// Unused exclActor sanity: actor-restricted sub-member alone matches main.
+	t.Run("sole_actor_restricted_sub_member_matches_main", func(t *testing.T) {
+		mActorR := makeEntryBackedMember(t, "m-actor-r", ownerKeyAny, "chats/synth-ra", ownerChat, ownerEv("chats/synth-ra"), exclActor)
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-actor-sole", mActorR), ClaimsContext{ID: "c-actor-sole"}, now)
+		if reasons := ReadingUserPartialExclusionReasons(got, nil, now); !slices.Equal(reasons, []string{UserPartialExclusionWho}) {
+			t.Fatalf("reasons = %v, want [%s]", reasons, UserPartialExclusionWho)
+		}
+	})
+}
+
+func TestReadClaimsMembers_Ruling6ScopeAndInheritance(t *testing.T) {
+	now := "2026-12-05"
+	ownerChat := entry.ClaimCoord{S: entry.SrcChat, RK: "chats", Sp: "garden", Cls: string(entry.SessionDirectHuman), Ro: "user"}
+	ownerEv := func(ref string) entry.Evidence {
+		return entry.Evidence{Source: entry.SrcChat, Ref: ref, Day: "2026-12-01", Space: "garden", Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman}
+	}
+	ownerKeyAny := entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, D: true}
+	ownerKeyProj := entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "project-greenhouse"}}, D: true}
+	exclPlace := ClaimsCorrection{Event: ApplicabilityCorrection{
+		ID: "ac-p", At: "2026-12-02T10:00:00Z", Type: ApplicabilityNotHere,
+		Place: &Place{System: SystemPersona}, DirectUser: true,
+	}}
+	exclActor := ClaimsCorrection{Event: ApplicabilityCorrection{
+		ID: "ac-a", At: "2026-12-02T10:00:00Z", Type: ApplicabilityNotHere,
+		Dimension: CorrectionDimensionActor, Actor: ActorWorker, DirectUser: true,
+	}}
+
+	t.Run("member_reading_only_not_stripped", func(t *testing.T) {
+		readingOnly := ClaimsCorrection{Reading: true, Event: ApplicabilityCorrection{
+			ID: "ac-m-reading", At: "2026-12-02T10:00:00Z", Type: ApplicabilityNotHere,
+			Place: &Place{System: SystemPersona},
+		}}
+		mRead := makeEntryBackedMember(t, "m-reading-only", ownerKeyAny, "chats/synth-ro", ownerChat, ownerEv("chats/synth-ro"), readingOnly)
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-ro", mRead), ClaimsContext{ID: "c-ro"}, now)
+		if w := FoldForWire(got, nil, now, true); w.NoSend || w.Where.Mode != WireModeAny {
+			t.Fatalf("member reading-only FoldForWire = (NoSend=%v Where=%+v), want any", w.NoSend, w.Where)
+		}
+	})
+
+	t.Run("member_reading_and_user_same_target_stripped", func(t *testing.T) {
+		readingSame := ClaimsCorrection{Reading: true, Event: ApplicabilityCorrection{
+			ID: "ac-m-reading-same", At: "2026-12-01T10:00:00Z", Type: ApplicabilityNotHere,
+			Place: &Place{System: SystemPersona},
+		}}
+		mBoth := makeEntryBackedMember(t, "m-both", ownerKeyAny, "chats/synth-both", ownerChat, ownerEv("chats/synth-both"), readingSame, exclPlace)
+		mOwner := makeEntryBackedMember(t, "m-owner", ownerKeyProj, "chats/synth-o", ownerChat, ownerEv("chats/synth-o"))
+		got := ReadClaimsMembers(wrapInContainer("c-both", mBoth, mOwner), ClaimsContext{ID: "c-both", KnownProjects: []string{"project-greenhouse"}})
+		if len(got.Groups) != 1 {
+			t.Fatalf("expected 1 surviving group, got %d", len(got.Groups))
+		}
+		if w := FoldForWire(got, nil, now, true); w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("FoldForWire = (NoSend=%v Where=%+v), want limited [project-greenhouse]", w.NoSend, w.Where)
+		}
+	})
+
+	t.Run("diamond_clean_intermediates_sharing_restricted_leaf_strips_leaf", func(t *testing.T) {
+		restrictedLeaf := makeEntryBackedMember(t, "leaf-shared-r", ownerKeyAny, "chats/synth-shared-r", ownerChat, ownerEv("chats/synth-shared-r"), exclPlace)
+		cleanOwner := makeEntryBackedMember(t, "leaf-clean-o", ownerKeyProj, "chats/synth-clean-o", ownerChat, ownerEv("chats/synth-clean-o"))
+		// Two clean intermediate branches share restrictedLeaf; owner sibling survives.
+		members := wrapInContainer("c-diamond-clean-mid",
+			ClaimsMember{ID: "branch-a", Members: []ClaimsMember{restrictedLeaf}},
+			ClaimsMember{ID: "branch-b", Members: []ClaimsMember{restrictedLeaf, cleanOwner}},
+		)
+		got := ReadClaimsMembers(members, ClaimsContext{ID: "c-diamond-clean-mid", KnownProjects: []string{"project-greenhouse"}})
+		if len(got.Groups) != 1 {
+			t.Fatalf("diamond clean intermediates sharing restricted leaf: got %d groups, want 1", len(got.Groups))
+		}
+		if w := FoldForWire(got, nil, now, true); w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("diamond clean intermediates FoldForWire = (NoSend=%v Where=%+v), want limited [project-greenhouse]", w.NoSend, w.Where)
+		}
+	})
+
+	t.Run("member_revocation_restores_member_group", func(t *testing.T) {
+		revoke := ClaimsCorrection{Event: ApplicabilityCorrection{
+			ID: "ac-revoke", At: "2026-12-03T10:00:00Z", Type: ApplicabilityRevoke,
+			Revokes: exclPlace.Event.ID, DirectUser: true,
+		}}
+		mRev := makeEntryBackedMember(t, "m-revoked", ownerKeyAny, "chats/synth-rev", ownerChat, ownerEv("chats/synth-rev"), exclPlace, revoke)
+		got := assertByteIdenticalToMain(t, wrapInContainer("c-rev", mRev), ClaimsContext{ID: "c-rev"}, now)
+		if w := FoldForWire(got, nil, now, true); w.NoSend || w.Where.Mode != WireModeAny {
+			t.Fatalf("revoked member FoldForWire = (NoSend=%v Where=%+v), want any", w.NoSend, w.Where)
+		}
+	})
+
+	t.Run("cross_dim_actor_restricted_does_not_widen_where", func(t *testing.T) {
+		mR := makeEntryBackedMember(t, "m-r", entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, To: []string{"main"}, D: true}, "chats/r1", ownerChat, ownerEv("chats/r1"), exclActor)
+		mO := makeEntryBackedMember(t, "m-o", ownerKeyProj, "chats/o1", ownerChat, ownerEv("chats/o1"))
+		got := ReadClaimsMembers(wrapInContainer("c-xdim-a", mR, mO), ClaimsContext{ID: "c-xdim-a", KnownProjects: []string{"project-greenhouse"}})
+		w := FoldForWire(got, nil, now, true)
+		if w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("Where widened by actor-restricted member: %+v", w.Where)
+		}
+		if w.Who.Mode != WireModeUnstated {
+			t.Fatalf("Who = %+v, want unstated", w.Who)
+		}
+	})
+
+	t.Run("cross_dim_where_restricted_does_not_widen_who", func(t *testing.T) {
+		mR := makeEntryBackedMember(t, "m-r", entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, To: []string{"worker"}, D: true}, "chats/r2", ownerChat, ownerEv("chats/r2"), exclPlace)
+		mO := makeEntryBackedMember(t, "m-o", entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, To: []string{"main"}, D: true}, "chats/o2", ownerChat, ownerEv("chats/o2"))
+		got := ReadClaimsMembers(wrapInContainer("c-xdim-w", mR, mO), ClaimsContext{ID: "c-xdim-w"})
+		w := FoldForWire(got, nil, now, true)
+		if w.NoSend || w.Who.Mode != WireModeLimited || !slices.Equal(w.Who.Executors, []string{"main"}) {
+			t.Fatalf("Who widened by where-restricted member: %+v", w.Who)
+		}
+	})
+
+	t.Run("when_bounded_remaining_preserved_and_expires", func(t *testing.T) {
+		mR := makeEntryBackedMember(t, "m-r", ownerKeyAny, "chats/r3", ownerChat, ownerEv("chats/r3"), exclPlace)
+		mO := makeEntryBackedMember(t, "m-o", entry.ClaimKey{
+			Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, D: true,
+			T: &entry.ClaimTime{F: "2026-12-03", U: "2026-12-10"},
+		}, "chats/o3", ownerChat, ownerEv("chats/o3"))
+		got := ReadClaimsMembers(wrapInContainer("c-when", mR, mO), ClaimsContext{ID: "c-when"})
+		wActive := FoldForWire(got, nil, "2026-12-05", true)
+		if wActive.NoSend || wActive.When.Mode != WireModeLimited || wActive.When.Start != "2026-12-03" || wActive.When.End == nil || wActive.When.End.Date != "2026-12-10" {
+			t.Fatalf("When widened by stripped member: %+v", wActive.When)
+		}
+		if _, expired, _ := ClaimsEffectiveValidTime(got, nil, "2026-12-15"); !expired {
+			t.Fatal("ClaimsEffectiveValidTime must expire after remaining group end date")
+		}
+		if blocked, reason := ExportPrecheckReading(got, nil, "2026-12-15"); !blocked || reason != string(HideExpired) {
+			t.Fatalf("ExportPrecheckReading after expiry = (%v, %q), want blocked=%s", blocked, reason, HideExpired)
+		}
+	})
+
+	t.Run("over_32_places_on_restricted_sub_member_stripped_without_overflow", func(t *testing.T) {
+		scopes := make([]entry.ClaimScope, 0, 35)
+		known := make([]string, 0, 36)
+		for i := 0; i < 35; i++ {
+			name := fmt.Sprintf("project-bulk-%02d", i)
+			scopes = append(scopes, entry.ClaimScope{K: entry.ScopeProject, N: name})
+			known = append(known, name)
+		}
+		known = append(known, "project-greenhouse")
+		mR := makeEntryBackedMember(t, "m-r", entry.ClaimKey{Sc: scopes, D: true}, "chats/r4", ownerChat, ownerEv("chats/r4"), exclActor)
+		mO := makeEntryBackedMember(t, "m-o", ownerKeyProj, "chats/o4", ownerChat, ownerEv("chats/o4"))
+		got := ReadClaimsMembers(wrapInContainer("c-over32", mR, mO), ClaimsContext{ID: "c-over32", KnownProjects: known})
+		w := FoldForWire(got, nil, now, true)
+		if w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
+			t.Fatalf("stripped >32-place sub-member leaked into wire where: %+v", w.Where)
+		}
+	})
+
+	t.Run("merged_into_carrier_alias_lands_in_own_corrections_and_blocks", func(t *testing.T) {
+		logEvents := []ApplicabilityLogEvent{{
+			ID: "ac-merged-src", At: "2026-12-04T10:00:00Z", Group: "e-old-src",
+			Type: ApplicabilityNotHere, Place: &Place{System: SystemPersona}, By: "user",
+		}}
+		aliases := map[string][]CorrectionAlias{"e-target": {{From: "e-old-src", Kind: CorrectionAliasMerged}}}
+		ownCorr := SelectClaimsCorrectionsWithAliases(logEvents, nil, "e-target", DefaultCorrectionGroupID, aliases)
+		mO := makeEntryBackedMember(t, "m-o", ownerKeyProj, "chats/o5", ownerChat, ownerEv("chats/o5"))
+		got := assertByteIdenticalToMain(t, wrapInContainer("e-target", mO), ClaimsContext{ID: "e-target", Corrections: ownCorr, KnownProjects: []string{"project-greenhouse"}}, now)
+		if reasons := ReadingUserPartialExclusionReasons(got, ownCorr, now); !slices.Equal(reasons, []string{UserPartialExclusionWhere}) {
+			t.Fatalf("merged alias reasons = %v, want [%s]", reasons, UserPartialExclusionWhere)
+		}
+	})
 }

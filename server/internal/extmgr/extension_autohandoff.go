@@ -49,7 +49,7 @@ func (h *Manager) builtinHandoffHold(p *extension.Extension) string {
 	if reg.Orphan(r.ID) != nil { // left by a built-in this build does not have
 		_, compiled := builtinext.LookupProgram(r.ID)
 		retained, err := reg.SlotRetained(context.Background(), r.StorageKey())
-		return autohandoff.HoldOrphan(r.Enabled, compiled || err != nil, retained)
+		return autohandoff.HoldOrphanConsent(r.Enabled, compiled || err != nil, retained, extension.RetiredBuiltinRequiresConsent(r.ID))
 	}
 	hold := autohandoff.Hold(autohandoff.Facts{
 		OptedIn:        reg.AutoBuiltinHandoffOptedIn(r.ID),

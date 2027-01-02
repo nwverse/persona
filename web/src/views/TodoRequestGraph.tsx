@@ -6,9 +6,13 @@
 // Agent tree under its card (the leader, the workers it handed out, what they spawned and their subagents, ended ones
 // grey with a check), each line opening its Agent. Finished requests fold to one line each under "Done"; the pieces
 // still queued are listed under the graph. Everything is the hub's own data.
-import { useCallback, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
+import { listTasks } from "../features/tasks/api";
+import type { TaskSummary } from "../features/tasks/types";
 import { t } from "../i18n";
 import { agentName, sessionAgent } from "../lib/agent-kind";
+import { credentialOwner, errorText, subscribeCredentialOwner } from "../lib/api";
+import { sessionKey } from "../lib/child-sessions";
 import { useDirectionTree } from "../lib/direction-tree";
 import { useFeed } from "../lib/feed";
 import { clock, sessionTitle } from "../lib/format";
@@ -23,10 +27,13 @@ import { effortLabel } from "../lib/routines";
 import { modelLabel } from "../lib/session-models";
 import { useFullAgentSessions } from "../lib/sessions";
 import { stateCount, stateName } from "../lib/state-labels";
+import { useStore } from "../lib/store";
+import { taskSummaryToTodo, withLinkedAgents } from "../lib/todo-domain-wire";
+import { onTodoReadsChanged } from "../lib/todo-read-changes";
 import { isCancelled, makeSessionLookup, type SessionLookup, type Todo } from "../lib/todos";
-import type { Machine } from "../lib/types";
+import type { Machine, Session } from "../lib/types";
 import { AgentMark } from "../ui/AgentMark";
-import { Button, cx, useNow } from "../ui/atoms";
+import { Button, cx, PageLoading, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { Empty } from "../ui/Empty";
 import { StatusMark } from "../ui/StatusMark";
@@ -134,9 +141,109 @@ interface Shared {
   onOpenAgent: (mid: string, sid: string) => void;
 }
 
-export default function TodoRequestGraph({ todos, lookup, machines, selectedId, onOpenTodo, onOpenAgent = openSession }: {
+const ACTIVE_PAGE_LIMIT = 100;
+const ACTIVE_MAX_PAGES = 4;
+const CLOSED_PAGE_LIMIT = 50;
+
+export function TasksRequestGraph({
+  "data-ui-placement": uiPlacement,
+  manager,
+  includeOwnerRows,
+  refreshTick,
+  selectedId,
+  onOpenTodo,
+}: {
+  "data-ui-placement"?: string; manager?: string; includeOwnerRows: boolean; refreshTick: number; selectedId?: string; onOpenTodo: (id: string) => void;
+}) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const machines = useStore((s) => s.machines);
+  const sessionsMap = useStore((s) => s.sessions);
+  const sessionSummaries = useStore((s) => s.sessionSummaries);
+  const allSessions = useMemo(() => {
+    const byKey = new Map<string, Session>();
+    for (const list of Object.values(sessionsMap)) for (const s of list) byKey.set(sessionKey(s.machine_id, s.session_id), s);
+    for (const s of sessionSummaries) { const k = sessionKey(s.machine_id, s.session_id); if (!byKey.has(k)) byKey.set(k, s); }
+    return [...byKey.values()];
+  }, [sessionsMap, sessionSummaries]);
+  const lookup = useMemo(() => makeSessionLookup(allSessions), [allSessions]);
+
+  const scope = `${owner}\u0000${manager ?? ""}\u0000${includeOwnerRows}`;
+  const cache = useRef({ scope, refresh: refreshTick, active: [] as TaskSummary[], closed: [] as TaskSummary[], activeEtag: undefined as string | undefined, closedEtag: undefined as string | undefined });
+  const [rawTodos, setRawTodos] = useState<Todo[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    const c = cache.current;
+    if (c.scope !== scope) {
+      Object.assign(c, { scope, active: [], closed: [], activeEtag: undefined, closedEtag: undefined });
+      setRawTodos([]);
+      setLoaded(false);
+      setError(null);
+    }
+    if (c.refresh !== refreshTick) { c.refresh = refreshTick; c.activeEtag = undefined; c.closedEtag = undefined; setError(null); }
+
+    const ac = new AbortController();
+    let inFlight = false, dirty = false;
+    const flush = () => { if (dirty && !inFlight && document.visibilityState !== "hidden" && !ac.signal.aborted && credentialOwner() === owner) void load(); };
+    const markDirty = () => { dirty = true; queueMicrotask(flush); };
+    const base = { manager, includeOwnerRows, includePlanning: true, signal: ac.signal, owner };
+
+    const load = async () => {
+      dirty = false;
+      inFlight = true;
+      try {
+        const [first, closed] = await Promise.all([
+          listTasks({ ...base, filter: "active", limit: ACTIVE_PAGE_LIMIT, etag: c.activeEtag }),
+          listTasks({ ...base, filter: "closed", limit: CLOSED_PAGE_LIMIT, etag: c.closedEtag }),
+        ]);
+        if (!first.notModified) {
+          const rows = [...first.data.tasks];
+          let cursor = first.data.next_cursor, pages = 1;
+          while (cursor && pages < ACTIVE_MAX_PAGES) {
+            const next = await listTasks({ ...base, filter: "active", limit: ACTIVE_PAGE_LIMIT, cursor });
+            if (next.notModified) break;
+            rows.push(...next.data.tasks);
+            pages++;
+            cursor = next.data.next_cursor === cursor ? undefined : next.data.next_cursor;
+          }
+          c.active = rows;
+          c.activeEtag = pages === 1 ? first.etag : undefined;
+        }
+        if (!closed.notModified) { c.closed = closed.data.tasks; c.closedEtag = closed.etag; }
+        if (ac.signal.aborted || credentialOwner() !== owner) return;
+        const byId = new Map<string, Todo>();
+        for (const row of c.active) byId.set(row.id, taskSummaryToTodo(row));
+        for (const row of c.closed) if (!byId.has(row.id)) byId.set(row.id, taskSummaryToTodo(row));
+        setRawTodos([...byId.values()]);
+        setLoaded(true);
+        setError(null);
+      } catch (err) {
+        if (!ac.signal.aborted && credentialOwner() === owner) setError(err);
+      } finally {
+        inFlight = false;
+        if (!ac.signal.aborted) flush();
+      }
+    };
+
+    const unsub = onTodoReadsChanged((change) => {
+      if (change === undefined || (typeof change === "object" && (!change.manager || !manager || change.manager === manager))) markDirty();
+    });
+    document.addEventListener("visibilitychange", flush);
+    void load();
+    return () => { unsub(); document.removeEventListener("visibilitychange", flush); ac.abort(); };
+  }, [scope, manager, includeOwnerRows, owner, refreshTick]);
+
+  const todos = useMemo(() => withLinkedAgents(rawTodos, allSessions), [rawTodos, allSessions]);
+  const graphView = renderTodoRequestGraph({ todos, lookup, machines, selectedId, onOpenTodo, uiPlacement });
+  if (!loaded && error) return <p role="alert" data-ui-placement={uiPlacement} className="px-4 py-6 text-label text-red">{errorText(error)}</p>;
+  if (!loaded) return <div data-ui-placement={uiPlacement} className="flex flex-1"><PageLoading className="flex-1" /></div>;
+  return graphView;
+}
+
+function renderTodoRequestGraph({ todos, lookup, machines, selectedId, onOpenTodo, onOpenAgent = openSession, uiPlacement }: {
   todos: readonly Todo[]; lookup: SessionLookup; machines: Machine[]; selectedId?: string; onOpenTodo: (id: string) => void;
-  onOpenAgent?: (mid: string, sid: string) => void;
+  onOpenAgent?: (mid: string, sid: string) => void; uiPlacement?: string;
 }) {
   const plans = useFeed((s) => s.plans);
   const tree = useDirectionTree();
@@ -157,7 +264,7 @@ export default function TodoRequestGraph({ todos, lookup, machines, selectedId, 
   const tips = useTips();
   const shared: Shared = { machines, now, selectedId, tips: tips.api, folded, onFold, onOpenTodo, onOpenAgent };
   return (
-    <section aria-label={t("request-graph.label")} className="@container flex min-h-0 flex-1 flex-col" data-graph="" style={EDGE_TONES}>
+    <section aria-label={t("request-graph.label")} data-ui-placement={uiPlacement} className="@container flex min-h-0 flex-1 flex-col" data-graph="" style={EDGE_TONES}>
       <div className="min-h-0 min-w-0 flex-1 overflow-auto overscroll-contain" data-graph-zone="">
         {/* as wide as the widest request, so every request's rule runs the whole way when the page scrolls sideways */}
         <div className="w-max min-w-full">
@@ -175,6 +282,13 @@ export default function TodoRequestGraph({ todos, lookup, machines, selectedId, 
       {tips.layer}
     </section>
   );
+}
+
+export default function TodoRequestGraph(props: {
+  todos: readonly Todo[]; lookup: SessionLookup; machines: Machine[]; selectedId?: string; onOpenTodo: (id: string) => void;
+  onOpenAgent?: (mid: string, sid: string) => void;
+}) {
+  return renderTodoRequestGraph(props);
 }
 
 function GraphEmpty() {
@@ -321,7 +435,7 @@ function NodeCard({ node, req, at, shared, dim, lit, selected, onHot }: {
   const chrome = cx(
     "rounded-control transition-[opacity,box-shadow,background-color] duration-150",
     queued ? "border border-dashed border-line-strong bg-surface" : "bg-surface shadow-card",
-    node.state === "needs_you" && "shadow-[inset_2px_0_0_var(--status-needs),var(--shadow-card)]",
+    node.state === "needs_you" && "shadow-edge-needs",
     (lit || selected) && "ring-2 ring-accent",
     dim && "opacity-40",
     node.state === "done" && !dim && "opacity-75",

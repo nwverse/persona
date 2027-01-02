@@ -180,7 +180,7 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 				in.Decisions = append(in.Decisions, journey.Decision{ID: assistantwire.TodoJourneyID(row.ID), Question: row.Question, Choice: row.Choice,
 					Reason: row.Reason, Source: row.Source, SourceMachine: row.SourceMachine, SourceSession: row.SourceSession, SourceMessage: row.SourceMessage,
 					AskID: assistantwire.TodoAskID(row.AskID), SupersedesID: assistantwire.TodoJourneyID(row.SupersedesID), SupersededBy: assistantwire.TodoJourneyID(row.SupersededBy), GrantsExecute: row.GrantsExecute,
-					ExecutionMode: row.ExecutionMode, DropsFindings: slices.Clone(row.DropsFindings), CreatedAt: row.CreatedAt})
+					ExecutionMode: row.ExecutionMode, CreatedAt: row.CreatedAt})
 			}
 		}
 	}
@@ -243,7 +243,7 @@ func scrubStoryInput(in *journey.Input) {
 	for i := range in.Decisions {
 		decision := &in.Decisions[i]
 		decision.Reason, decision.SourceMachine, decision.SourceSession, decision.SourceMessage = "", "", "", ""
-		decision.AskID, decision.GrantsExecute, decision.ExecutionMode, decision.DropsFindings = "", false, "", nil
+		decision.AskID, decision.GrantsExecute, decision.ExecutionMode = "", false, ""
 	}
 }
 

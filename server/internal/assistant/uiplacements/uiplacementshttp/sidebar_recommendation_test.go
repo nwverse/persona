@@ -165,15 +165,19 @@ func TestDirectionBadgeDefaultsHiddenAndAdoptsPerScope(t *testing.T) {
 		}
 	}
 
-	// Only the badge is offered to native conversation lists.
+	// Native conversation lists are offered the badge, and Android also what opened a chat (#50400); both stay hidden.
 	for _, scope := range []assistantwire.UIPlacementScope{
 		"android:compact", "android:regular", "harmony:compact", "harmony:regular",
 		"ios:compact", "ios:regular", "macos:regular",
 	} {
 		host, _, _ := strings.Cut(scope.String(), ":")
 		got := placementsOn(fresh.Effective, scope, conversations, host)
-		if !slices.Equal(got, []string{badge.String() + "=hidden"}) {
-			t.Fatalf("%s fresh install placements = %v, want just the hidden badge", scope, got)
+		want := []string{badge.String() + "=hidden"}
+		if host == "android" {
+			want = append([]string{"core/navigation.conversation-row-origin=hidden"}, want...)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s fresh install placements = %v, want %v", scope, got, want)
 		}
 	}
 

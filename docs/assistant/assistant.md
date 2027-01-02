@@ -658,6 +658,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   - A command lark-cli does not have runs without a card, so lark-cli itself answers "unknown subcommand" (#10845). lark-cli prints the parent group's help for it: no `Risk:` line, a `Usage:` naming exactly the command without its last word, and an `Available Commands:` list without that word; all three must hold. That answer is cached like a risk level. A command that exists but prints no `Risk:` line, and a lark-cli that cannot run or fails, still get the card (not cached).
   - Output-only allowed directly: `--help`, `--version`, `--dry-run`, `schema`, `skills`, `whoami`, `doctor`, `auth status / check / scopes / list`, `event list / schema / status`;
     `lark-cli api` uses HTTP methods: GET / HEAD allowed, other methods follow the permission mode and action classification (method, path, `--data` on a confirmation card).
+    A call whose flags leave its command in doubt (an unknown short flag, or flags before the command that lark-cli pairs with other words) is refused in every mode (#53177).
   - For a gated message send or reply, the approval summary shows the conversation name (id when unavailable), the original sender and a short excerpt for a reply, topic status, and the outgoing text, rather than internal JSON fields such as `clientId` or `expectedSenderId`. `larkgate/larkgate_card_context.go` reads that metadata with read-only Lark CLI calls (1.5 s per call); if it cannot be read, the old method / path / body summary is kept, and no gate decision changes (#5776).
   - `auth qrcode <url>` only draws the URL as a QR code on the machine (lark-cli's own skills ask for one beside an authorization URL; #23263): `--ascii` runs directly, and so does `--output` when every output is a `.png` directly in `/tmp` (a new file or one of this user's) or in a private directory there, or a path `allow_local_download_paths` admits; any other output, an unknown flag, more than one URL or a remote runtime gets the card.
   - The gate still refuses login, logout and other authorization changes, the `config`, `profile` and `update` subcommands, and access to `~/.lark-cli/`. Selecting a profile with `--profile` leaves the command's read or write classification intact.
@@ -2431,10 +2432,11 @@ Many main-chat rounds are not started by the user: another Persona conversation 
 They used to fill the main chat and push the user's own exchanges out of sight. Since #4314 the apps fold the first two
 the way quiet supervision rounds already were (#1988, `docs/assistant/unified-entry.md` "Supervision"). #6595 applies the
 same folding to the leader conversations (`AssistantInfo.leaders`, "Leader conversations" in
-`docs/assistant/unified-entry.md`): a leader's patrol, supervision and relayed (`conversation`) rounds use the same
-folding and visibility rule as the main chat. The owner's messages and the answers to them stay open.
-It is the same `assistant.main_background_folded` switch (on unless turned off); an ordinary side conversation is
-unchanged. The hub's mid-turn interject note (`prompts/assistant/interject.md`,
+`docs/assistant/unified-entry.md`), and on Web #53150 extends that same folding rule to all assistant conversations
+(since non-leader side conversations also supervise their own dispatched tasks). The owner's messages, formal replies
+(#38608), failures, and pending user actions stay open.
+It is the same `assistant.main_background_folded` switch (on unless turned off); coding Agent sessions are unchanged.
+Native clients still scope folding to main and leader conversations until updated separately. The hub's mid-turn interject note (`prompts/assistant/interject.md`,
 `<persona-context kind="context" title="插话">`) is model instructions and never renders as a quote in the owner's
 bubble on any client. It stays in the model's input.
 
@@ -2443,15 +2445,17 @@ pages and live item updates. The transcript keeps the original words and the ite
 completion with only a placeholder or no written reply adds no finished push. Substantive replies and
 explicit user-facing actions still follow the usual visibility rules.
 
-- **Which rounds**: in the main conversation, a round whose first input has the message source (`Item.source.kind`, else
+- **Which rounds**: in assistant conversations that fold background rounds (all assistant conversations on Web since
+  #53150; main and leader conversations on native clients), a round whose first input has the message source
+  (`Item.source.kind`, else
   the `persona-context kind="message-source"` metadata or the hub's `injected` mark, read by each client's `sourceOf`)
   `conversation`, `followup` or `patrol`. Web also folds `notice` rounds such as delivery PR follow-ups under the same
   setting. A `followup` counts only as a scheduled follow-up (the hub gives those the
   task's title): Persona continuing the user's own work after a usage limit reset (`injected.state: limit_continue`) or on a backup launcher (`limit_fallback`),
   waking the chat for what it waits on (`wake`) or an untitled follow-up is not a background round, so the answer to
   the user's question never folds away. Like a supervision round it lasts until the next genuine input; a queued user
-  message never joins it, and recaps or compactions inside it stay inside. Other conversations and Agent sessions are not
-  affected: a conversation another one opened shows its first message as before.
+  message never joins it, and recaps or compactions inside it stay inside. Coding Agent sessions are not affected, and a
+  formal reply (#38608) in a conversation another one opened still stays visible.
 - **Folded**: one muted line names the source and shows the round's recorded outcome when available. Only a
   collaboration role uses an `@` label. The row can be opened and closed at any time to see the full transcript,
   history included (super rule 2.4). A source marked `owner_subscribed` or `owner_quoted` stays in the main transcript,

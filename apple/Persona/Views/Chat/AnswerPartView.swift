@@ -140,9 +140,11 @@ struct AssistantTextPart: View, Equatable {
     var part: ChatAnswerParts.Part
     var index: Int
     var count: Int
+    /// When true on the last part, hosts `ReplyUsageFooter` inline beside pinned shortcuts (#53284).
+    var showsFooter = false
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.item == b.item && a.part == b.part && a.index == b.index && a.count == b.count
+        a.item == b.item && a.part == b.part && a.index == b.index && a.count == b.count && a.showsFooter == b.showsFooter
     }
 
     @Environment(\.openFile) private var openFile
@@ -215,7 +217,7 @@ struct AssistantTextPart: View, Equatable {
         .lookUpFiles(whole.map { PathRefs.unique(text.asked + $0.chips, limit: 40) } ?? text.asked)
         .task(id: message) { if last { await AssistantText.preloadLinks(item) } }
         .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, showsStar: index == 0,
-                          showsShortcuts: last)
+                          showsShortcuts: last, footerItem: last && showsFooter ? item : nil)
         .frame(minHeight: Self.minimumHeight(index: index, gap: resolvedGap, rowSpacing: layout.rowSpacing, boxed: boxed), alignment: .top)
         // The list puts its own spacing between rows; the part sits where the answer's next block would (or flush in boxed mode).
         .padding(.top, Self.topPadding(index: index, gap: resolvedGap, rowSpacing: layout.rowSpacing, boxed: boxed))
