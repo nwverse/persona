@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"hash/crc32"
-	"maps"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -26,6 +25,7 @@ const (
 	// within 16 MiB.
 	searchWatchEntryOverhead = 64
 	searchWatchMaxBytes      = 16 << 20
+	searchWatchMaxDirs       = 200_000
 )
 
 type searchWatch struct {
@@ -53,7 +53,7 @@ type searchDirectory struct {
 	hints           map[string]sourceHint
 	mu              sync.Mutex
 	watch           *searchWatch
-	dirty           map[string]bool
+	dirty           map[string]uint64 // last watch revision per path, zero for initial stamp mismatches
 }
 
 func (s *searchSnap) stamp(name string) fileTime {
@@ -114,25 +114,25 @@ func (o *searchOrder) sortRanked() {
 	slices.SortFunc(o.moments, func(a, b *dirEnt) int { return cmp.Compare(a.rel, b.rel) })
 }
 
-func (u *indexUpdate) publishDirectory(ents []*dirEnt, stats []fileTime) {
+func (u *indexUpdate) buildDirectory(ents []*dirEnt, stats []fileTime) *searchDirectory {
 	if u.watch == nil || u.watch.file == nil || !u.man.Complete || u.rootInfo == nil {
-		return
+		return nil
 	}
 	curRoot, err := os.Stat(u.e.Store.Dir)
 	if err != nil || !curRoot.IsDir() || !os.SameFile(u.rootInfo, curRoot) {
-		return
+		return nil
 	}
-	v := &searchDirectory{snap: u.snap, rootInfo: u.rootInfo, epoch: u.epoch, mutation: u.e.Store.MutationVersion(), watch: u.watch, dirty: make(map[string]bool), hints: u.hints}
+	v := &searchDirectory{snap: u.snap, rootInfo: u.rootInfo, epoch: u.epoch, mutation: u.e.Store.MutationVersion(), watch: u.watch, dirty: make(map[string]uint64), hints: u.hints}
 	used := 0
 	for i, d := range ents {
 		used += 128 + len(d.rel)
 		if used > maxSearchSnapshotBytes {
-			return
+			return nil
 		}
 		if !stats[i].ok || stats[i] != u.snap.stamp(d.rel) {
-			v.dirty[d.rel] = true
+			v.dirty[d.rel] = 0
 			if len(v.dirty) > maxSearchDirty {
-				return
+				return nil
 			}
 		}
 		if rankedEntry(d.rel) != nil {
@@ -141,10 +141,10 @@ func (u *indexUpdate) publishDirectory(ents []*dirEnt, stats []fileTime) {
 	}
 	v.order.sortRanked()
 	if !u.watch.drain(v.dirty) {
-		return
+		return nil
 	}
 	u.watch = nil
-	u.ix.replaceDirectory(v)
+	return v
 }
 
 func (ix *searchIndex) replaceDirectory(v *searchDirectory) {
@@ -156,6 +156,12 @@ func (ix *searchIndex) replaceDirectory(v *searchDirectory) {
 }
 
 func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[string]bool, uint64) {
+	return s.verifiedDirectorySince(snap, 0)
+}
+
+// Include every dirty path at selection, then only events after that selection
+// at refresh. Rewriting the same path again advances its revision.
+func (s *Store) verifiedDirectorySince(snap *searchSnap, minRevision uint64) (*searchDirectory, map[string]bool, uint64) {
 	ix := &s.search
 	v := ix.directory.Load()
 	state := ix.state.Load()
@@ -175,7 +181,16 @@ func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[strin
 		v.watch.close()
 		return nil, nil, 0
 	}
-	return v, maps.Clone(v.dirty), v.watch.change
+	if minRevision > v.watch.change || len(v.dirty) == 0 {
+		return v, nil, v.watch.change
+	}
+	dirty := make(map[string]bool, len(v.dirty))
+	for rel, revision := range v.dirty {
+		if revision >= minRevision {
+			dirty[rel] = true
+		}
+	}
+	return v, dirty, v.watch.change
 }
 
 // Enumerate set bits only. Stale segments cannot reintroduce paths shadowed
@@ -513,6 +528,6 @@ func (u *directoryUse) stale(store *Store) bool {
 	if u.directory == nil {
 		return false
 	}
-	current, _, revision := store.verifiedDirectory(u.directory.snap)
+	current, _, revision := store.verifiedDirectorySince(u.directory.snap, u.revision+1)
 	return u.changed || current != u.directory || revision != u.revision
 }

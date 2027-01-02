@@ -319,7 +319,15 @@ func (u *indexUpdate) run(ctx context.Context) error {
 		}
 	}
 	u.sweep()
-	u.publishDirectory(ents, stats)
+	// Never retain a partial watch set or retry setup on every write.
+	// Keep indexing through the cooldown without moving its end.
+	if !u.start.Before(u.ix.watchRetry) {
+		v := u.buildDirectory(ents, stats)
+		u.ix.replaceDirectory(v)
+		if v == nil {
+			u.ix.watchRetry = time.Now().Add(5 * time.Minute)
+		}
+	}
 	return nil
 }
 
@@ -419,7 +427,7 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 	}
 	// Open the watch only for real index updates (standalone indexFiles() helpers have u.ix == nil),
 	// and validate the local filesystem on the resolved root rather than pre-resolution Store.Dir.
-	if u.ix != nil {
+	if u.ix != nil && !u.start.Before(u.ix.watchRetry) {
 		u.watch = newSearchWatch(root)
 	}
 	rootPrefix := root + string(filepath.Separator)

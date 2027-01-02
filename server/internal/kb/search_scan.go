@@ -3,6 +3,7 @@ package kb
 import (
 	"cmp"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -515,8 +516,12 @@ func (p *searchPlan) refresh(order searchOrder) {
 	if u == nil || u.directory == nil || s.stopped() {
 		return
 	}
-	v, dirty, revision := s.engine.Store.verifiedDirectory(u.directory.snap)
-	if v != u.directory || u.changed || revision == u.revision {
+	v, dirty, revision := s.engine.Store.verifiedDirectorySince(u.directory.snap, u.revision+1)
+	if v != u.directory || u.changed || u.refreshed && revision != u.revision {
+		s.stats.noteInterrupted()
+		return
+	}
+	if revision == u.revision {
 		return
 	}
 	p.refreshDelta(order, u, dirty, revision)
@@ -526,20 +531,20 @@ func (p *searchPlan) refresh(order searchOrder) {
 // incomplete, even when the parent deadline has not fired yet.
 func (p *searchPlan) refreshDelta(order searchOrder, u *directoryUse, dirty map[string]bool, revision uint64) {
 	s := p.stages[0]
-	if deadline, ok := s.ctx.Deadline(); ok && time.Until(deadline) < ForegroundSearchBudget/2 {
+	budget := ForegroundSearchBudget
+	if lease := searchSlotFromContext(s.ctx); lease != nil {
+		budget = lease.budget
+	}
+	if deadline, ok := s.ctx.Deadline(); ok && time.Until(deadline) < budget/2 {
 		s.stats.noteInterrupted()
 		return
 	}
 	var delta searchOrder
-	for _, group := range [][]*dirEnt{order.files, order.days, order.moments} {
-		for _, d := range group {
-			if dirty[d.rel] {
-				s.stats.noteInterrupted()
-				delete(dirty, d.rel)
-			}
-		}
-	}
 	for rel := range dirty {
+		if searchOrderHas(&order, rel) {
+			s.stats.noteInterrupted()
+			return
+		}
 		if !skipDirtyLogShard(s.engine.Store.Dir, rel) {
 			delta.addRanked(rankedEntry(rel), s.kindFilter, s.req.messages)
 		}
@@ -548,8 +553,18 @@ func (p *searchPlan) refreshDelta(order searchOrder, u *directoryUse, dirty map[
 	for _, stage := range p.stages {
 		stage.rankDays(delta.days)
 	}
-	s.req.dirty = dirty
-	u.revision = revision
-	u.refreshed = true
+	if s.req.dirty == nil {
+		s.req.dirty = dirty
+	} else {
+		maps.Copy(s.req.dirty, dirty)
+	}
+	// A preselected hybrid view cannot contain the additions.
+	if h := s.req.handoff; h != nil && h.view != nil {
+		s.req.handoff = newSearchHandoff(s.recording)
+	}
 	p.scan(delta, nil)
+	if !s.stopped() {
+		u.revision = revision
+		u.refreshed = true
+	}
 }

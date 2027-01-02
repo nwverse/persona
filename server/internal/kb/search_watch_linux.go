@@ -29,7 +29,7 @@ func newSearchWatch(root string) *searchWatch {
 }
 
 func (w *searchWatch) add(path, rel string) bool {
-	if w == nil || w.file == nil {
+	if w == nil || w.file == nil || len(w.dirs) >= searchWatchMaxDirs {
 		return false
 	}
 	const flags = unix.IN_ONLYDIR | unix.IN_DONT_FOLLOW | unix.IN_CREATE | unix.IN_DELETE | unix.IN_ATTRIB | unix.IN_MODIFY | unix.IN_CLOSE_WRITE | unix.IN_MOVE | unix.IN_MOVE_SELF | unix.IN_DELETE_SELF
@@ -52,7 +52,7 @@ func (w *searchWatch) add(path, rel string) bool {
 	return true
 }
 
-func (w *searchWatch) drain(dirty map[string]bool) bool {
+func (w *searchWatch) drain(dirty map[string]uint64) bool {
 	if w.file == nil {
 		return false
 	}
@@ -90,10 +90,10 @@ func (w *searchWatch) drain(dirty map[string]bool) bool {
 			}
 			if strings.HasPrefix(dir, KindRecording+"/") {
 				// A journal, metadata or segment edit may change both projections.
-				dirty[dir+"/meta.json"], dirty[dir+"/transcript.md"] = true, true
+				dirty[dir+"/meta.json"], dirty[dir+"/transcript.md"] = w.change, w.change
 			}
 			if d := newDirEnt(dir, name, false); d.file || d.day {
-				dirty[d.rel] = true
+				dirty[d.rel] = w.change
 			}
 			if len(dirty) > maxSearchDirty {
 				return false

@@ -547,3 +547,13 @@ func TestCacheChargeResizeBoundaries(t *testing.T) {
 		t.Fatal("negative release must refund only held bytes")
 	}
 }
+
+func TestCacheFloorsRespectLayerLimits(t *testing.T) {
+	t.Setenv(findTextCacheEnvBytes, "4096")
+	t.Setenv(findKnownCacheEnvBytes, "invalid")
+	t.Setenv(findDirsCacheEnvBytes, "999999999")
+	b := newCacheBudget(384 << 20)
+	if b.floor[cacheText] != 4096 || b.floor[cacheKnown] != defaultFindKnownCacheBytes/2 || b.floor[cacheDirs] != defaultFindDirsCacheBytes/2 {
+		t.Fatalf("unexpected reservations: %v", b.floor)
+	}
+}

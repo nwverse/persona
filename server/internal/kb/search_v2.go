@@ -349,6 +349,9 @@ func (e *Engine) searchHybrid(ctx context.Context, epoch uint64, report searchRe
 	plan.scanOverflow(overflow, overflowStats)
 	plan.refresh(req.order)
 	rankStart = time.Now()
+	if s.stopped() {
+		return report, false
+	}
 	var hits []tieredHit
 	strict := false
 	relaxed := plan.relaxed

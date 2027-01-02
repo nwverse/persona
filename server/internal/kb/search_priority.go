@@ -128,8 +128,9 @@ type backgroundSearchKey struct{}
 type searchSlotKey struct{}
 
 type searchSlotLease struct {
-	gate *searchGate
-	held atomic.Bool
+	budget time.Duration // effective scan window after admission, including the parent deadline
+	gate   *searchGate
+	held   atomic.Bool
 }
 
 func searchSlotFromContext(ctx context.Context) *searchSlotLease {
@@ -244,6 +245,8 @@ func (e *Engine) beginSearchContext(ctx context.Context) (context.Context, func(
 		return ctx, func() {}, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
+	deadline, _ := ctx.Deadline()
+	lease.budget = time.Until(deadline)
 	if waited := time.Since(start); waited >= searchWaitLogAfter {
 		e.logf("search: waited %s for a foreground scan slot (active %d)", waited.Round(time.Millisecond), g.active.Load())
 	}

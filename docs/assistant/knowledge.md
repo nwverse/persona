@@ -2332,9 +2332,13 @@ file had before and after it was read, "Updates" above):
   file is rewritten to the same size within the very second (by the clock as set back) that its mtime already said.
 
 A new process does not heal any of them: it reads the same index. Removing `.search` does (the next run builds it again), and so does anything
-that gives the file another mtime or size. Notes directories (`kb.extra_dirs`) are outside the data directory and read on every search, as before,
-and so are a recording's `meta.json` and `transcript.md` (searched from the committed snapshot, not the disk). What a cold search still costs is
-listing the directories and one `stat` per file.
+that gives the file another mtime or size. Notes directories (`kb.extra_dirs`) are outside the data directory and read on every search.
+The index includes clean recording metadata and eligible transcripts. Ranked searches can exclude them through a verified directory
+snapshot. Pending journals and projections that need reconstruction still require the committed recording view.
+
+On supported local Linux filesystems, each watch set stops at 200,000 directories or 16 MiB of estimated tracking data.
+If an index update cannot publish a verified directory, the next five minutes of updates skip watch setup. Searches keep
+using the stat-validated walk. Indexing continues during this delay.
 
 **Numbers** (`PERSONA_KB_SCALE_LINES=4000000 PERSONA_KB_SCALE_TEXT=varied go test ./internal/kb -run '^TestSearchScale$' -v -timeout 0`; a 32-CPU Linux
 machine shared with other work, files in the OS page cache; median of 5, of 3 for `kb_search`; cold is a new engine and a new store, the index

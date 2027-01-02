@@ -404,3 +404,19 @@ func TestFindCacheDropsOversizedReplacements(t *testing.T) {
 		t.Fatal("oversized replacement retained the previous text")
 	}
 }
+
+func TestIndexedRecordingExactMissAvoidsReads(t *testing.T) {
+	e := buildBoundArchive(t, 1)
+	updateIndex(t, e)
+	if e.Store.search.directory.Load() == nil {
+		t.Skip("filesystem has no synchronous directory watch")
+	}
+	for range 2 {
+		stats := newSearchRunStats()
+		ctx := contextWithSearchStats(t.Context(), stats)
+		report := e.searchTieredCovered(ctx, nil, "violetstone", KindRecording, false, 10, nil)
+		if len(report.Hits) != 0 || stats.interrupted.Load() || stats.filesRead.Load() != 0 {
+			t.Fatalf("exact miss returned %d hits after %d reads, interrupted=%t", len(report.Hits), stats.filesRead.Load(), stats.interrupted.Load())
+		}
+	}
+}
