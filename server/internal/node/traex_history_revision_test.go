@@ -45,18 +45,18 @@ func traexHistoryRevisionSQL(t *testing.T, db, sql string) {
 func traexHistoryRevisionSession(t *testing.T, n *Node, id, last string) proto.Session {
 	t.Helper()
 	// History is refreshed by a conversation read/watch, never the global list.
-	if err := n.refreshCodexAppHistory(id); err != nil {
+	if err := n.RefreshCodexAppHistory(id); err != nil {
 		t.Fatal(err)
 	}
 	// Model the next summary poll without sleeping through the list's existing metadata throttle.
 	p := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), id, ""))
 	n.mu.Lock()
 	if m, ok := n.transcriptMetaCache.Metas().Get(p); ok {
-		m.readAt = time.Time{}
+		m = m.WithReadAt(time.Time{})
 		n.transcriptMetaCache.Metas().Put(p, m)
 	}
 	n.mu.Unlock()
-	for _, s := range n.traexSessionsIn(map[string]bool{}, nil) {
+	for _, s := range (traexCLI{plainCLI{n}}).TraexSessionsIn(map[string]bool{}, nil) {
 		if s.SessionID == id {
 			if s.Agent != traexAgent || s.Title != "Inspect the export" || s.Status != proto.StatusOffline || s.LastText != last {
 				t.Fatalf("conversation %s: agent %q, title %q, status %q, last %q; want last %q", id, s.Agent, s.Title, s.Status, s.LastText, last)
@@ -82,7 +82,7 @@ func TestTraexHistoryRevisionKeepsUnchangedThreads(t *testing.T) {
 				fmt.Sprintf(`UPDATE threads SET archived = 0 WHERE id = '%s';`, threadOld))
 			invalidateCodexPaginated(n.traexHome())
 			for _, id := range []string{threadMain, threadOld} {
-				if err := n.refreshCodexAppHistory(id); err != nil {
+				if err := n.RefreshCodexAppHistory(id); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -102,7 +102,7 @@ func TestTraexHistoryRevisionKeepsUnchangedThreads(t *testing.T) {
 				t.Fatal("fixture did not change the history database stamp")
 			}
 			// Refresh B before A, then read A and its cached summary.
-			if err := n.refreshCodexAppHistory(threadOld); err != nil {
+			if err := n.RefreshCodexAppHistory(threadOld); err != nil {
 				t.Fatal(err)
 			}
 			traexHistoryRevisionSession(t, n, threadMain, "")
@@ -124,7 +124,7 @@ func TestTraexListingDoesNotRebuildChangedHistory(t *testing.T) {
 	n := remoteTestNode(t)
 	db := traexHistoryRevisionFixture(t, n, []historyTurn{{thread: threadMain, id: "turn-a", status: "completed", ordinal: 0,
 		items: [][2]string{userItem("ua", "Inspect the export"), answerItem("aa", "The export is correct.")}}})
-	f, err := n.file(threadMain)
+	f, err := n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,14 +136,14 @@ func TestTraexListingDoesNotRebuildChangedHistory(t *testing.T) {
 	traexHistoryRevisionSQL(t, db, `UPDATE thread_items SET item_json = REPLACE(item_json, 'correct', 'ready');
 		UPDATE thread_history_projection_state SET next_rollout_ordinal = next_rollout_ordinal + 1;`)
 	for range 4 {
-		if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 1 {
+		if rows := (traexCLI{plainCLI{n}}).TraexSessionsIn(map[string]bool{}, nil); len(rows) != 1 {
 			t.Fatalf("listing lost the conversation: %+v", rows)
 		}
 		if !os.SameFile(before, statOf(t, p)) {
 			t.Fatal("a global list rebuilt the changed history")
 		}
 	}
-	f, err = n.file(threadMain)
+	f, err = n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestTraexHistoryRevisionFollowsActiveChanges(t *testing.T) {
 	db := traexHistoryRevisionFixture(t, n, []historyTurn{{thread: threadMain, id: "turn-a", status: "inProgress", ordinal: 0,
 		items: [][2]string{userItem("ua", "Inspect the export")}}})
 	traexHistoryRevisionSession(t, n, threadMain, "")
-	f, err := n.file(threadMain)
+	f, err := n.files().Open(threadMain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +302,7 @@ exec "$TRAEX_REVISION_TEST_SQLITE" "$@"
 				// Concurrent readers and repeated lists share one projection query, including a cached failed read.
 				errs := make(chan error, 4)
 				for _, id := range []string{threadMain, threadOld, threadMain, threadOld} {
-					go func() { errs <- n.refreshCodexAppHistory(id) }()
+					go func() { errs <- n.RefreshCodexAppHistory(id) }()
 				}
 				for range 4 {
 					if err := <-errs; err != nil {
@@ -310,7 +310,7 @@ exec "$TRAEX_REVISION_TEST_SQLITE" "$@"
 					}
 				}
 				for range 3 {
-					if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 2 {
+					if rows := (traexCLI{plainCLI{n}}).TraexSessionsIn(map[string]bool{}, nil); len(rows) != 2 {
 						t.Fatalf("listed %d conversations, want 2", len(rows))
 					}
 				}

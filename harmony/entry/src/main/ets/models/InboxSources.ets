@@ -2,16 +2,15 @@ import { ClientModel } from './ClientModel';
 import { Wire } from './Wire';
 import { segment } from './HubRepository';
 import { HARMONY_VIEW_UI_VERSION } from '../core/SurfaceStream';
+import { projectedInboxChoices, projectedInboxVisibility } from '../core/InboxSourcesProjection';
+import type { InboxPresenceFlags, ProjectedSourceChoice } from '../core/InboxSourcesProjection';
 
 const INBOX_SOURCE_OPTIONS_ENDPOINT: string = '/api/v1/inbox/sources';
 
-export interface InboxSourceVisibility {
-  lark: boolean;
-  mail: boolean;
-}
+export type InboxSourceVisibility = InboxPresenceFlags;
 
 /** Canonical wire option parsed from `GET /api/v1/inbox/sources` (`source_options`). */
-export class InboxSourceChoiceEntry {
+export class InboxSourceChoiceEntry implements ProjectedSourceChoice {
   source: string;
   sourceLabel: string;
   name: string;
@@ -36,7 +35,7 @@ export class InboxSourceChoiceEntry {
 }
 
 /** Core-computed retained item presence parsed from `stored_sources` (`presence.json`). */
-export class InboxStoredSourcesState {
+export class InboxStoredSourcesState implements InboxPresenceFlags {
   known: boolean;
   lark: boolean;
   mail: boolean;
@@ -52,6 +51,11 @@ export class InboxStoredSourcesState {
 function parseInboxSourceChoiceEntries(raw: Record<string, Object> | undefined): InboxSourceChoiceEntry[] {
   if (!raw) return [];
   const rows = Wire.rows(raw, 'source_options');
+  return projectedInboxChoices(rows, (source: string, label: string, name: string): InboxSourceChoiceEntry =>
+    new InboxSourceChoiceEntry(source, label, name), (): InboxSourceChoiceEntry[] => localChoices(rows));
+}
+
+function localChoices(rows: Record<string, Object>[]): InboxSourceChoiceEntry[] {
   const out: InboxSourceChoiceEntry[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
@@ -88,6 +92,10 @@ export function inboxStoredSourceVisibility(
   offers: InboxSourceVisibility,
   stored: InboxStoredSourcesState
 ): InboxSourceVisibility {
+  return projectedInboxVisibility(offers, stored.known, stored, (): InboxSourceVisibility => localVisibility(offers, stored));
+}
+
+function localVisibility(offers: InboxSourceVisibility, stored: InboxStoredSourcesState): InboxSourceVisibility {
   if (!stored.known) {
     return { lark: true, mail: true };
   }

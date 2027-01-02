@@ -34,8 +34,8 @@ func TestShareCreationLogActualNotification(t *testing.T) {
 			if mode == "failed" {
 				n.peer = rpc.New("synthetic", creationLogFailedWriter{})
 			}
-			out, err := n.creationResultWithTodo(&proto.Session{SessionID: id}, nil, "", "private-creation-id", "private-incarnation", "")
-			if err != nil || out.(map[string]any)["creation_id"] != "private-creation-id" {
+			out, err := n.startCommit().Result(&proto.Session{SessionID: id}, nil, "", "private-creation-id", "private-incarnation", "")
+			if err != nil || startReplyFields(t, out)["creation_id"] != "private-creation-id" {
 				t.Fatal("diagnostics changed start behavior")
 			}
 			want := map[string]string{"sent": "sent_unacknowledged", "failed": "send_error", "no_peer": "peer_unavailable", "no_callback": "persist_unavailable"}[mode]
@@ -72,10 +72,10 @@ func TestShareCreationLogSkippedReceipt(t *testing.T) {
 			case "failed":
 				startErr = errors.New("token=must-not-be-logged")
 			}
-			out, err := n.creationResultWithTodo(s, startErr, resume, creation, incarnation, "todo_1")
+			out, err := n.startCommit().Result(s, startErr, resume, creation, incarnation, "todo_1")
 			st, recorded := recordtest.Get(n.state, s.SessionID)
 			skipped := (startErr == nil && resume == "" || !recorded) && (mode != "conflict" || st.CreationID == "private-old" && st.TodoCreationID == "")
-			if err != startErr || out.(map[string]any)["creation_id"] != nil || !skipped {
+			if err != startErr || startReplyFields(t, out)["creation_id"] != nil || !skipped {
 				t.Fatalf("skip behavior changed: %+v", st)
 			}
 			if !strings.Contains(logs.String(), `"step":"node_receipt"`) || strings.Contains(logs.String(), "private-") || strings.Contains(logs.String(), "must-not-be-logged") {
@@ -105,7 +105,7 @@ func TestShareCreationLogStartFailureReasonsStayStaticAndSafe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs bytes.Buffer
 			n := &Node{state: newRecords(), logger: log.New(&logs, "", 0)}
-			_, err := n.creationResultWithTodo(nil, tc.err, "", "", "", "")
+			_, err := n.startCommit().Result(nil, tc.err, "", "", "", "")
 			if err != tc.err {
 				t.Fatalf("err = %v, want %v", err, tc.err)
 			}

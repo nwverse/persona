@@ -18,8 +18,10 @@ function normalizeArchivedRow(row: Session): Session {
 
 export class UnsupportedSessionLookup extends Error {}
 
-export async function exactSession(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode: "detail" | "delivery" = "detail"): Promise<Session | undefined> {
-  return (await exactLookup(mid, sid, signal, manager, mode === "delivery")).row;
+/** `fresh`: the same as `detail`, but never the answer of a read that somebody else has sent before. */
+export type LookupMode = "detail" | "fresh" | "delivery";
+export async function exactSession(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode?: LookupMode): Promise<Session | undefined> {
+  return (await exactLookup(mid, sid, signal, manager, mode)).row;
 }
 
 /** Only a fresh, exact answer can authorize a send. A missing row must never open an archived prefix match. */
@@ -28,13 +30,13 @@ export async function deliverySession(mid: string, sid: string, manager: string)
 }
 
 /** exactSession's row, the revision of the index it was read at, and whether `/info` proved a live unlisted session. */
-async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manager?: string, delivery = false): Promise<{ row: Session | undefined; revision: string; liveUnlisted?: boolean }> {
+async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manager?: string, mode: LookupMode = "detail"): Promise<{ row: Session | undefined; revision: string; liveUnlisted?: boolean }> {
   const { features } = getState();
   const archives = features.includes("agent_session_archives");
   const lookup = features.includes(SESSIONS_LOOKUP_FEATURE);
   const params = new URLSearchParams({ summary: "0", limit: "50", machine_id: mid, session_id: sid, ...(archives ? { include_archived: "1" } : {}) });
   let page: ListPage<Session>;
-  try { page = await api<ListPage<Session>>(`/sessions?${params}`, { signal, dedupe: !delivery, ...(manager && { headers: { [MANAGER_HEADER]: manager } }) }); }
+  try { page = await api<ListPage<Session>>(`/sessions?${params}`, { signal, dedupe: mode === "detail", ...(manager && { headers: { [MANAGER_HEADER]: manager } }) }); }
   catch (error) {
     if (error instanceof ApiError && ([404, 405, 501].includes(error.status) || ["unsupported", "unsupported_feature", "not_supported"].includes(error.code ?? ""))) {
       throw new UnsupportedSessionLookup(t("runtime-session.unsupported"));
@@ -47,11 +49,11 @@ async function exactLookup(mid: string, sid: string, signal?: AbortSignal, manag
   }
   const row = page.sessions[0];
   if (row && (row.machine_id !== mid || row.session_id !== sid || typeof row.waiting === "boolean")) throw new UnsupportedSessionLookup(t("runtime-session.invalid_lookup"));
-  if (delivery) return { row, revision: page.revision };
+  if (mode === "delivery") return { row, revision: page.revision };
   if (row?.archived) return { row: normalizeArchivedRow(row), revision: page.revision };
   if (!row && (archives || lookup)) {
     const { resolveMissingSession } = await import("./session-info-fallback");
-    return { ...await resolveMissingSession(mid, sid, { signal, manager, archives, lookup }), revision: page.revision };
+    return { ...await resolveMissingSession(mid, sid, { signal, manager, archives, lookup, mode }), revision: page.revision };
   }
   return { row, revision: page.revision };
 }

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -513,10 +515,8 @@ func (h *CoreHost) openShell(ctx context.Context, cwd string, labels map[string]
 		opts.Env = maps.Clone(opts.Env)
 		maps.Copy(opts.Env, program.opts.Env)
 		// For a native start, terminal.run dispatches the agent before typeStart can run.
-		if backend := localws.LaunchFrom(ctx); backend != nil {
-			if err := backend.BeforeDispatch(program.expectedSessionID); err != nil {
-				return nil, err
-			}
+		if err := sessionexec.BeforeWorkspaceDispatch(localws.LaunchFrom(ctx), program.expectedSessionID); err != nil {
+			return nil, err
 		}
 	}
 	t, err := h.c.Run(ctx, opts)

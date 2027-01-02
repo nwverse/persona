@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -166,7 +168,7 @@ func TestAdoptedRunnerPreservesMCPAssistantIdentity(t *testing.T) {
 		t.Fatal("adopted conversation did not stop")
 	}
 	waitWithin(t, 15*time.Second, "runner gone", func() bool {
-		_, err := os.Stat(runnerRecordPath(dir, id))
+		_, err := os.Stat(hosted.RunnerRecordPath(dir, id))
 		return errors.Is(err, os.ErrNotExist) && !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID)
 	})
 }
@@ -207,7 +209,7 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 	wrongLegacyStart := legacyChildStart + "0"
 
 	exitHot(t, a, "")
-	recBytes, err := os.ReadFile(runnerRecordPath(dir, id))
+	recBytes, err := os.ReadFile(hosted.RunnerRecordPath(dir, id))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +260,7 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(runnerRecordPath(dir, id), recBytes, 0o600); err != nil {
+			if err := os.WriteFile(hosted.RunnerRecordPath(dir, id), recBytes, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			rewriteRunnerChildStartTime(t, dir, id, tc.childStartTime)
@@ -304,7 +306,7 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 
 	// Re-adopt once with valid metadata to tear down the real runner cleanly.
 	if lastQ == nil {
-		if err := os.WriteFile(runnerRecordPath(dir, id), recBytes, 0o600); err != nil {
+		if err := os.WriteFile(hosted.RunnerRecordPath(dir, id), recBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		rewriteRunnerChildStartTime(t, dir, id, wantStart)
@@ -324,7 +326,7 @@ func TestAdoptedRunnerLegacyAndInvalidChildStartTime(t *testing.T) {
 		t.Fatal("cleanup runner did not stop")
 	}
 	waitWithin(t, 15*time.Second, "runner gone", func() bool {
-		_, err := os.Stat(runnerRecordPath(dir, id))
+		_, err := os.Stat(hosted.RunnerRecordPath(dir, id))
 		return errors.Is(err, os.ErrNotExist) && !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID)
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -108,7 +109,7 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 		}
 		id := "11111111-2222-4333-8444-555555555555"
 		recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: cwd})
-		projDir := filepath.Join(n.home, ".claude", "projects", n.assistantProject())
+		projDir := filepath.Join(n.home, ".claude", "projects", sessionexec.AssistantProjectName(n.home))
 		if err := os.MkdirAll(projDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -117,20 +118,20 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 		writeFile(t, filepath.Join(projDir, id+".jsonl"), transcriptLine+strings.Repeat(" ", 2100)+"\n")
 
 		// Idle-released headless assistant: offline, Capabilities == nil.
-		if n.relay().Ready(context.Background(), id, false, n.sessionList(context.Background(), false), termflow.Priority{}) == nil {
+		if n.relay().Ready(context.Background(), id, false, n.listing().List(context.Background(), false), termflow.Priority{}) == nil {
 			t.Fatal("offline headless assistant must not accept non-wake A2A send")
 		}
-		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) != nil {
+		if n.relay().Ready(context.Background(), id, true, n.listing().List(context.Background(), false), termflow.Priority{}) != nil {
 			t.Fatal("idle-released headless assistant was rejected by a2aIdleSession(wake=true)")
 		}
 
 		// User-stopped headless assistant must be refused.
 		n.state.Stopped(id, proto.StopUser)
-		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) == nil {
+		if n.relay().Ready(context.Background(), id, true, n.listing().List(context.Background(), false), termflow.Priority{}) == nil {
 			t.Fatal("user-stopped headless assistant was accepted by a2aIdleSession(wake=true)")
 		}
 		n.state.Stopped(id, proto.StopIdle)
-		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) != nil {
+		if n.relay().Ready(context.Background(), id, true, n.listing().List(context.Background(), false), termflow.Priority{}) != nil {
 			t.Fatal("idle-stopped headless assistant was rejected by a2aIdleSession(wake=true)")
 		}
 
@@ -144,7 +145,7 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 			n.processes.Forget(id, "", n.processes.Session(id))
 			n.mu.Unlock()
 		}()
-		if n.relay().Ready(context.Background(), id, true, n.sessionList(context.Background(), false), termflow.Priority{}) == nil {
+		if n.relay().Ready(context.Background(), id, true, n.listing().List(context.Background(), false), termflow.Priority{}) == nil {
 			t.Fatal("busy headless assistant was accepted by a2aIdleSession(wake=true)")
 		}
 	})

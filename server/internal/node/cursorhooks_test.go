@@ -49,7 +49,7 @@ func TestCursorHooksNotInstalledOnServeWhenDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.bin = personad
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	n.logger.SetOutput(io.Discard)
 
 	ctx, cancel := context.WithCancel(context.Background())

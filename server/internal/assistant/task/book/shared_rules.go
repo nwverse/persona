@@ -356,17 +356,11 @@ func projectBookRows[R any](ctx context.Context, b *Book, ids map[string]bool, k
 		return nil, err
 	}
 	headerOnly := records.HeaderOnly(ctx)
-	return records.SelectLocked(records.MergeRows(b.rows, extra), ids, keep, func(t *Todo) (R, bool) {
-		row := *t
-		if headerOnly && history.Cold(t.ID) {
-			row.HistoryHeader = true
-			row.After, row.Spaces, row.Agents = slices.Clone(row.After), slices.Clone(row.Spaces), slices.Clone(row.Agents)
-			if row.Supervision != nil {
-				sv := *row.Supervision
-				row.Supervision = &sv
-			}
-			return project(row), true
+	return records.SelectMergedLocked(b.rows, extra, ids, keep, func(t *Todo) (R, bool) {
+		if headerOnly && (history.Cold(t.ID) || t.Historical != nil) {
+			return project(CopyHeader(t, history.Cold(t.ID))), true
 		}
+		row := *t
 		if !history.Detail(t.ID, batch, &row.Notes, &row.Supervision) {
 			var zero R
 			return zero, false

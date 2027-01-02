@@ -241,7 +241,7 @@ fn write(
     Ok(out)
 }
 
-fn decode(value: &str) -> String {
+pub(crate) fn decode(value: &str) -> String {
     let mut parts = value.split('&');
     let mut out = String::with_capacity(value.len());
     out.push_str(parts.next().unwrap_or_default());

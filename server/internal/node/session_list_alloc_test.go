@@ -72,12 +72,12 @@ func BenchmarkSessionList(b *testing.B) {
 	}{{"runtime/50", 50, runtimeListNode}, {"runtime/300", 300, runtimeListNode}, {"transcripts/80", 80, transcriptListNode}} {
 		b.Run(c.name, func(b *testing.B) {
 			n := c.node(b, c.rows)
-			if got := len(n.sessionList(context.Background(), false)); got != c.rows {
+			if got := len(n.listing().List(context.Background(), false)); got != c.rows {
 				b.Fatalf("listed %d sessions, want %d", got, c.rows)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				n.sessionList(context.Background(), false)
+				n.listing().List(context.Background(), false)
 			}
 		})
 	}
@@ -89,7 +89,7 @@ func BenchmarkSessionList(b *testing.B) {
 func TestSessionListAllocatesOneList(t *testing.T) {
 	const rows = 300
 	n := runtimeListNode(t, rows)
-	per := bytesPerRun(20, func() { n.sessionList(context.Background(), false) })
+	per := bytesPerRun(20, func() { n.listing().List(context.Background(), false) })
 	if most := 1.125 * rows * float64(unsafe.Sizeof(proto.Session{})); per > most {
 		t.Errorf("a list of %d rows allocates %.0f bytes, want at most %.0f", rows, per, most)
 	}
@@ -143,7 +143,7 @@ func TestSessionListKeepPassGolden(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
 		n := keepFixture(t, scoped)
 		fmt.Fprintf(&got, "scoped=%v\n", scoped)
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			b, err := json.Marshal(s)
 			if err != nil {
 				t.Fatal(err)

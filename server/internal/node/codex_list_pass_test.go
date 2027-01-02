@@ -67,9 +67,9 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 
 	fixtureHolder(n, heldID, codexHolderCLI)
 
-	want := n.codexSessionsIn(map[string]bool{}, nil)
+	want := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, nil)
 	pass := newListRound()
-	got := n.codexSessionsIn(map[string]bool{}, pass)
+	got := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass)
 	gotJSON, _ := json.Marshal(got)
 	wantJSON, _ := json.Marshal(want)
 	if string(gotJSON) != string(wantJSON) {
@@ -92,11 +92,11 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	// pass.stat (zero EvalSymlinks on day or archived directories), codexSharedRemoteIn resolves the home once
 	// via pass.real, and nothing else is stat'ed (no App-history transcript for a chat whose rollout is its
 	// transcript, #5970). The App's paginated threads are looked up once for the home, not once a row.
-	if len(pass.fs.real) != 1 || len(pass.fs.stats) != 8 {
-		t.Fatalf("the pass resolved %d paths and stat'ed %d paths, want 1 (the home) and 8 (6 rollouts + 2 dirs)", len(pass.fs.real), len(pass.fs.stats))
+	if len(pass.fs.RealPaths()) != 1 || len(pass.fs.Stats()) != 8 {
+		t.Fatalf("the pass resolved %d paths and stat'ed %d paths, want 1 (the home) and 8 (6 rollouts + 2 dirs)", len(pass.fs.RealPaths()), len(pass.fs.Stats()))
 	}
-	if _, ok := pass.fs.real[canonicalCodexHome(home, n.home)]; !ok {
-		t.Fatalf("expected pass.real to contain only the canonical Codex home, got %v", pass.fs.real)
+	if _, ok := pass.fs.RealPaths()[canonicalCodexHome(home, n.home)]; !ok {
+		t.Fatalf("expected pass.real to contain only the canonical Codex home, got %v", pass.fs.RealPaths())
 	}
 	if len(pass.rollouts.paginated) != 1 {
 		t.Fatalf("the pass looked up paginated threads for %d homes, want 1", len(pass.rollouts.paginated))

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
@@ -17,14 +18,14 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -36,7 +37,7 @@ import (
 // shell or a launcher kept in Persona has that name. Those run instead, as that host's pickers list them under the
 // name: a managed launcher made from a Paseo provider of the same name is started with personad launch, not through
 // Paseo. nil when no runtime runs it. Where every start goes to an engine runtime that runs only its own launchers
-// (Paseo with caps.same_kind) its provider of that name runs instead, whatever else has it: runtimeOfIn. Engine
+// (Paseo with caps.same_kind) its provider of that name runs instead, whatever else has it: RuntimeOfIn. Engine
 // runtimes this machine does not enable never offer launchers (runtimeRegistry.hostOff), so they cannot take a name
 // from an enabled runtime.
 func (n *Node) runtimeOf(name string) *runtimeowner.Conn {
@@ -82,23 +83,6 @@ func (n *Node) startRuntime(name string) (h *runtimeowner.Conn, model string) {
 	return nil, ""
 }
 
-// runtimeStart starts a session in the runtime a start in ctx with the launcher goes to (startRuntimeIn: on a host
-// whose engine runtime runs only its own launchers, that runtime for every name it offers); false when none does.
-func (n *Node) runtimeStart(ctx context.Context, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error, bool) {
-	h, model := n.startRuntimeIn(ctx, p.Launcher)
-	if strings.HasPrefix(p.Launcher, agyProfilePrefix) && h == nil {
-		return nil, nil, errors.New("agy-profile: a local Antigravity companion is required"), true
-	}
-	if h == nil || n.usesAgyPane(ctx, p.Launcher, p.AgentType) {
-		return nil, nil, nil, false
-	}
-	if p.Model == "" {
-		p.Model = model
-	}
-	s, instead, err := n.runtimeStartOn(ctx, h, p)
-	return s, instead, err, true
-}
-
 const runtimeStartBudget = nodeproto.SessionStartSeconds * time.Second
 
 func (n *Node) checkReadonlySessionIDReplayRoute(ctx context.Context, host, launcher, agentType, id string) error {
@@ -115,7 +99,7 @@ func (n *Node) checkReadonlySessionIDReplayRoute(ctx context.Context, host, laun
 	if !needsTarget {
 		return nil
 	}
-	routeCtx := withStartHost(ctx, host)
+	routeCtx := startflow.WithHost(ctx, host)
 	if n.usesAgyPane(routeCtx, launcher, agentType) {
 		return termflow.ReadonlyStartUnsupported()
 	}
@@ -326,7 +310,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeowner.Conn, p runti
 	if p.Resume == "" && p.Cwd != "" && h.Traits().LocalStore && !h.RemoteAgent() && !h.IsDaemon() {
 		w, err := n.taskDirectory(p.Cwd)
 		if err != nil {
-			return nil, nil, startDirectoryRefusal(p.Cwd, err)
+			return nil, nil, directoryRefusal(p.Cwd, err)
 		}
 		p.Cwd = w.Cwd
 	}
@@ -364,17 +348,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeowner.Conn, p runti
 		Instead                  *proto.StartInstead `json:"instead"`
 		TaskInstructionsFallback bool                `json:"task_instructions_fallback,omitempty"`
 	}
-	if b := localws.LaunchFrom(ctx); b != nil {
-		supported := h.Facts().Hello().Caps.BackendWorkspaceRoot
-		if !supported && !b.TaskDispatch() {
-			return nil, nil, sessionexec.Refusal("backend_workspace_unsupported", "This runtime cannot start in a prepared task directory.", nil)
-		}
-		if supported {
-			params["backend_workspace_root"] = true
-		}
-		if err := b.BeforeDispatch(p.SessionID); err != nil {
-			return nil, nil, err
-		}
+	if err := prepareRuntimeWorkspace(ctx, h, p.SessionID, params); err != nil {
+		return nil, nil, err
 	}
 	// The ordinary runtime inventory is self-reported. Authorize protected
 	// input only for a fresh session ID chosen here or supplied by the manager.
@@ -453,7 +428,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeowner.Conn, p runti
 		if p.SessionID != "" && wirePrompt != "" && !sessionexec.MaybeDelivered(err) {
 			n.ttft.disarmOwned(n.runtimeTrackKey(h, startGen, p.SessionID), h.Serial(), startGen, sentAt)
 		}
-		n.logf("runtime %s session.start failed (reason=%s)", h.ID(), creationFailureReason(err))
+		n.logf("runtime %s session.start failed (reason=%s)", h.ID(), startflow.FailureReason(err))
 		return nil, nil, agentBehind(h).callError(err, p.Launcher)
 	}
 	var s proto.Session
@@ -613,4 +588,21 @@ func (n *Node) noteRuntimeWorking(h *runtimeowner.Conn, id string, before *proto
 	if h != nil && id != "" {
 		h.SentTo(id, before)
 	}
+}
+
+// runtimeStart starts a session in the runtime a start in ctx with the launcher goes to (startRuntimeIn: on a host
+// whose engine runtime runs only its own launchers, that runtime for every name it offers); false when none does.
+func (n *Node) runtimeStart(ctx context.Context, p runtimeStartParams) (*proto.Session, *proto.StartInstead, error, bool) {
+	h, model := n.startRuntimeIn(ctx, p.Launcher)
+	if strings.HasPrefix(p.Launcher, profile.Prefix) && h == nil {
+		return nil, nil, errors.New("agy-profile: a local Antigravity companion is required"), true
+	}
+	if h == nil || n.usesAgyPane(ctx, p.Launcher, p.AgentType) {
+		return nil, nil, nil, false
+	}
+	if p.Model == "" {
+		p.Model = model
+	}
+	s, instead, err := n.runtimeStartOn(ctx, h, p)
+	return s, instead, err, true
 }

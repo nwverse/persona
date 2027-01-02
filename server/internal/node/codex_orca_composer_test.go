@@ -42,7 +42,7 @@ func writeOrcaCodexRollout(t *testing.T, home, cwd string, lines ...string) stri
 func assertCodexLiveWritable(t *testing.T, n *Node, wantPane string) {
 	t.Helper()
 	// Use sessionList directly so asserting does not trigger another refreshHosts call.
-	m := byID(n.sessionList(context.Background(), false))
+	m := byID(n.listing().List(context.Background(), false))
 	row, ok := m[cxID]
 	if !ok {
 		t.Fatalf("codex session %s missing from sessionList: %+v", cxID, m)

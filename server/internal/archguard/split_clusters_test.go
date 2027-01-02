@@ -153,6 +153,9 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Launch, settlement and runtime-specific bindings.
+	{"node", "node/sessionexec/startflow", []string{"start", "session_clear.go", "archive.go", "sessionhost_external.go"}, []string{"sessionStartParams", "admitCall", "settleSessionStart", "resolveCallAliases", "identityConflict", "callRoute", "startLog", "startRec", "startOp", "keptStart", "externalAdapterState", "externalAdapterTarget", "nativeArchiveResult"}},
+	{"node", "node/resident/hosted", nil, []string{"hostedCompanion", "companionRecord", "runnerHostStream"}},
 	// Common input, ordering and stopping for all terminal drivers.
 	{"node", "node/sessionexec/terminal", []string{"send.go", "sendsafe.go", "send_dialog_refusal.go", "typedstart.go", "firstprompt.go", "workagent_first.go", "worksent.go", "retire.go", "stopped.go"}, []string{"typedStart", "lostPrompts", "lostPrompt", "workFirst", "workSent", "workAgentPaneOwner", "workAgentSwitchOwner", "terminalTurn", "retireActivityGuard", "paneOwner", "a2aIdleKey", "a2aPriorityKey", "a2aPriorityOpts"}},
 	{"node", "node/sessionexec", nil, []string{"admissionKey", "sessionRouteKey", "deliveredNone", "deliveredUnknown", "refusal", "uncertain", "maybeDelivered", "deliveredOf"}},
@@ -307,6 +310,14 @@ var movedClusters = []struct {
 	{"node", "node/workspace", nil, nil},
 	// Transcript index store (#33309) and tail reader (#8026) extracted while the root transcript files remain callers.
 	{"node", "node/transcriptindex", nil, nil},
+	// The connection owns claims and the ordered list pass. Transcript metadata
+	// and the live stream have separate lifetimes from terminal execution.
+	{"node", "node/resident/sessionlist", []string{"sessions.go", "sessions_", "session_routes.go", "list_round.go"},
+		[]string{"unplaced", "sessionList", "sessionListIn", "offlineCache", "forgetOfflineScan", "searchSlot", "listFS", "markInterrupted", "liveTaken"}},
+	{"node", "node/transcriptindex/metadata", []string{"bgscan.go", "session_meta.go", "model_refusal.go", "meta_prune.go", "toolloop.go"},
+		[]string{"quickMeta", "turnFailure", "bgScan", "bgSeen", "readQuickMeta", "metaPruneAt", "toolLoopScan", "snippet"}},
+	{"node", "node/transcriptindex/stream", []string{"echo.go", "transcript_files.go", "session_watch.go", "text_lang.go"},
+		[]string{"echoAfter", "echoCheck", "noTranscript", "recordEchoStart", "markTextLang", "watch", "rolloutReader"}},
 	// Live reply batches and their machine switches (#33387) own their state and rules in the application
 	// livereply package; the root keeps livereply_wire.go with the Node hook/push wiring only.
 	{"node", "node/transcriptindex/livereply", []string{"livereply.go"}, nil},
@@ -441,6 +452,21 @@ var movedClusters = []struct {
 		"HasSentAsUserMessage", "PruneSentAsUser", "SentAsUserByID", "MarkSentAsUserRecalled",
 		"PendingSentAsUsers", "PendingSentAsUsersAfter", "CurrentSentAsUserSeq",
 		"QuerySendFacts", "SentAsUserWatermark",
+	}},
+	// Source subscriptions persistence (#34788, #52977): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx.
+	{"db", "subscriptions/substore", []string{"subscriptions"}, []string{
+		"SubscriptionRow", "SubscriptionSeenRow", "SubscriptionItemRow", "SubscriptionItemsQuery",
+		"Subscriptions", "Subscription", "CreateSubscription", "UpdateSubscription", "UpdateSubscriptionWithPushes",
+		"DeleteSubscription", "DeleteSubscriptionAt", "LeaseSubscription", "SubscriptionSeen",
+		"CommitSubscriptionRun", "SubscriptionItems", "SubscriptionItem", "PruneSubscriptionItems",
+	}},
+	// A2A task persistence (#34788, #53001): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/a2ahop/a2astore", []string{"a2a"}, []string{
+		"A2ARow", "A2AParticipant", "ErrA2ATargetBusy",
+		"A2ACreate", "A2ARequest", "A2AGet", "A2AList", "A2AUpdate", "A2ACount",
+		"A2AReady", "A2AClaim", "A2ALaunchesForTargets", "A2ADispatches", "A2AWaitingParticipants",
 	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.

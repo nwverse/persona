@@ -2,15 +2,19 @@ package persona.feature.inbox
 
 import androidx.annotation.StringRes
 import persona.core.contracts.generated.InboxStoredSources
+import persona.core.data.ProjectionAdapters
 
 /** Whether an existing source entry or empty-state mention stays visible (#17399). Unknown means visible. */
 data class InboxSourceVisibility(val lark: Boolean, val mail: Boolean)
 
-fun inboxSourceVisibility(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?): InboxSourceVisibility =
-    InboxSourceVisibility(
+fun inboxSourceVisibility(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?): InboxSourceVisibility {
+    val result = InboxSourceVisibility(
         lark = larkOffered || (stored?.lark ?: true),
         mail = mailOffered || (stored?.mail ?: true),
     )
+    if (ProjectionAdapters.enabled) ProjectionAdapters.inboxSources(larkOffered, mailOffered, stored, result.lark, result.mail)
+    return result
+}
 
 /**
  * Fixed kind-filter values in row order, shared by the Kind filter sheet and the Glass filter strip. Unlike source

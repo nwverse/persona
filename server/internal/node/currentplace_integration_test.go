@@ -32,7 +32,7 @@ func TestSessionListCurrentGitPlaceAfterCd(t *testing.T) {
 	setAgentsListMarker(n, id, true)
 
 	var row *proto.Session
-	rows := n.sessionList(context.Background(), false)
+	rows := n.listing().List(context.Background(), false)
 	for i := range rows {
 		if rows[i].SessionID == id {
 			row = &rows[i]
@@ -68,7 +68,7 @@ func TestSessionListNoCurrentPlaceWhenStillAtStart(t *testing.T) {
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", Cwd: repo, AgentStatus: proto.StatusWorking})
 	setAgentsListMarker(n, id, true)
 
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID != id {
 			continue
 		}

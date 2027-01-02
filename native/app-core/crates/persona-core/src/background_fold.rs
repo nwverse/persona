@@ -13,6 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::projection_input::{Record, Time};
 use text::Prompt;
+#[cfg(feature = "chat-replay")]
+pub(crate) use text::cut_off;
 use tools::Call;
 
 #[derive(Debug, Deserialize)]

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -207,7 +208,7 @@ func TestOrcaBridgeListsANewChatBeforeItsFirstMessage(t *testing.T) {
 	sdkTranscript(t, n, orcaisotest.ChatUUID, "Done: tests pass.")
 	o.With(func(o *orcaisotest.Chats) { o.Claude, o.Provider = true, orcaisotest.ChatUUID })
 	waitFor(t, "the row naming its transcript", func() bool {
-		freshOffline()
+		sessionlist.ClearOfflineRows()
 		rows := listed(t, n)
 		s, ok := rows[orcaisotest.ChatID]
 		_, twice := rows[orcaisotest.ChatUUID]
@@ -272,12 +273,15 @@ func TestOrcaChatPageComesFromOrca(t *testing.T) {
 		_ = json.Unmarshal(raw, &html)
 		return fmt.Sprint(html[strings.LastIndex(html, "</style>")+1:], err)
 	}
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	writeTranscript(t, n.home, "/w/app", orcaisotest.ChatUUID, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"draw it"}}`,
 		`{"type":"assistant","uuid":"a1","entrypoint":"orca","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"::orca-visual{file=\"latency.html\"}\n::orca-visual{file=\"gone.html\"}"}]}}`)
 	o.With(func(o *orcaisotest.Chats) { o.Title = "Latency" }) // the bridge names the transcript again
-	waitFor(t, "the page", func() bool { freshOffline(); return strings.HasSuffix(page("a1#1"), "<h1>Latency</h1><nil>") })
+	waitFor(t, "the page", func() bool {
+		sessionlist.ClearOfflineRows()
+		return strings.HasSuffix(page("a1#1"), "<h1>Latency</h1><nil>")
+	})
 	if got := page("a1#2"); !strings.Contains(got, "not_found") {
 		t.Errorf("a page that is gone: %s", got)
 	}

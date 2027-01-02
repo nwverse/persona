@@ -6,6 +6,7 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,8 +29,8 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, source *nodeass
 	var lastText string
 	if path := n.TranscriptPath(id); path != "" {
 		if st, err := os.Stat(path); err == nil {
-			m := n.meta(path, st)
-			rev, lastText = st.Size(), snippet(nodeassistant.AnswerText(m.answer, m.lastText))
+			m := n.metadata().Read(path, st)
+			rev, lastText = st.Size(), metadata.Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText))
 		}
 	}
 
@@ -37,7 +38,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, source *nodeass
 	if !n.processes.RememberExitError(id, source, e) {
 		return
 	}
-	if publish && n.peer != nil && !n.botmuxPending() && n.canPublishSessionList() {
+	if publish && n.peer != nil && !n.botmuxPending() && n.publisher().Ready() {
 		n.sent.SendExit(n.peer, func() []proto.Session {
 			probe, at := n.inventory.Probe()
 			if at.IsZero() || !n.processes.ExitErrorCurrent(id, e.Text()) {

@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -47,14 +48,14 @@ func navigationHistory(ctx context.Context, expected, actual string) error {
 }
 
 func (n *Node) transcriptNavigation(ctx context.Context, id, method string, raw json.RawMessage) (any, error) {
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		if n.StartingSession(id) {
 			return serveSessionNavigation(ctx, new(transcript.File), method, raw)
 		}
 		return nil, n.readErr(id, err)
 	}
-	if err := n.refreshForPage(id, f); err != nil {
+	if err := n.output().RefreshForPage(id, f); err != nil {
 		return nil, err
 	}
 	out, err := serveSessionNavigation(ctx, f, method, raw)
@@ -62,7 +63,7 @@ func (n *Node) transcriptNavigation(ctx context.Context, id, method string, raw 
 		n.toolViews.attach(id, page.Items, false, nil)
 		n.ttft.annotate(id, page.Items, false)
 		page.Items = n.echoes.Tag(id, transcriptindex.EchoInTranscript, page.Items)
-		markTextLang(page.Items)
+		stream.MarkTextLang(page.Items)
 		return page, nil
 	}
 	return out, err

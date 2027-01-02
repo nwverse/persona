@@ -142,6 +142,30 @@ export function hostInboxSources(input) {
   return project(12, 'inbox_sources', input);
 }
 
+export function hostBotSessions(input) {
+  return project(12, 'bot_sessions', input);
+}
+
+export function hostPassedUpCards(input) {
+  return project(12, 'passed_up_cards', input);
+}
+
+export function hostChatExport(input) {
+  return project(12, 'chat_export', input);
+}
+
+export function hostDueGroups(input) {
+  return project(12, 'due_groups', input);
+}
+
+export function hostAttentionDecay(input) {
+  return project(12, 'attention_decay', input);
+}
+
+export function hostScreenInput(input) {
+  return project(12, 'screen_input', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

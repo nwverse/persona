@@ -8,11 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -36,7 +35,7 @@ func claudeTakeoverRefusal(key string) error {
 
 // The session row is an availability hint. The node checks the transcript and live writer again on both requests.
 func (n *Node) claudeTakeoverRow(s *proto.Session) {
-	if !s.CanFork || s.Assistant || s.Agent != "claude" || n.freshFork(s.SessionID) {
+	if !s.CanFork || s.Assistant || s.Agent != "claude" || n.sessionLaunch.Branches(&n.mu, n.state).Pending(s.SessionID) {
 		return
 	}
 	state, ok := claude.TakeoverRowState(s.SourceKind, s.Status, claude.TakeoverStopSupported)
@@ -56,7 +55,7 @@ func (n *Node) claudeTakeoverRow(s *proto.Session) {
 }
 
 func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
-	if !validID(id) || n.codexBlocked(id) || n.isAssistantSession(id) || n.freshFork(id) {
+	if !validID(id) || n.CodexBlocked(id) || n.isAssistantSession(id) || n.sessionLaunch.Branches(&n.mu, n.state).Pending(id) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
 	if _, live := n.agent(id); live {
@@ -75,8 +74,8 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if err != nil || !file.Mode().IsRegular() || file.Size() == 0 || profile == "" {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	m := n.meta(path, file)
-	cwd := claude.TranscriptCwd(path, []string{st.Cwd(), m.start, m.cwd}, sessionassistant.ClaudeProjectName)
+	m := n.metadata().Read(path, file)
+	cwd := claude.TranscriptCwd(path, []string{st.Cwd(), m.Tail().Start, m.Tail().Cwd}, sessionassistant.ClaudeProjectName)
 	if cwd == "" || identity.IsAssistantDir(cwd) || !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, cwd, nil) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
@@ -85,11 +84,11 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 		_, indexed = readClaudeDesktopIndex(n.home).About[id]
 	}
 	launcher, execution := n.resumeLauncher(st, id, inputwire.SendOptions{})
-	execution.Model = firstNonEmpty(execution.Model, m.model)
+	execution.Model = firstNonEmpty(execution.Model, m.Tail().Model)
 	execution.Source, execution.ConfigDir, execution.PlanThen, execution.EnforceReadonly, execution.SkipLiveReplies = st.ModelSource(), profile, st.PlanThen(), st.DispatchReadonly(), st.SkipLiveReplies()
 	mode, effort := n.currentModes(id, m)
-	return claudeTakeoverSource{path: path, file: file, desktop: indexed || m.surface == transcript.SurfaceDesktop || isDesktopLauncher(launcher),
-		resume: resumed{cwd: cwd, launcher: launcher, mode: mode, effort: effort, tab: m.title, execution: execution}}, nil
+	return claudeTakeoverSource{path: path, file: file, desktop: indexed || m.Tail().Surface == transcript.SurfaceDesktop || desktopLauncher(launcher),
+		resume: resumed{cwd: cwd, launcher: launcher, mode: mode, effort: effort, tab: m.Tail().Title, execution: execution}}, nil
 }
 
 func (n *Node) prepareClaudeTakeover(ctx context.Context, id string) (*proto.ClaudeTakeoverPlan, error) {

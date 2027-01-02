@@ -42,8 +42,10 @@ type task struct {
 	work Work
 }
 
-func (f Flow) TaskReceipt(ctx context.Context, work Work, s *proto.Session, pane, token string) *devicewire.TaskTerminal {
-	n := task{f, work}
+// ForWork binds the process observer used to confirm a task's terminal.
+func (f Flow) ForWork(work Work) task { return task{f, work} }
+
+func (n task) TaskReceipt(ctx context.Context, s *proto.Session, pane, token string) *devicewire.TaskTerminal {
 	if s.Starting || s.PaneID != pane || s.TabID == "" || s.WorkspaceID == "" ||
 		(s.Agent != "claude" && s.Agent != "codex") {
 		return nil

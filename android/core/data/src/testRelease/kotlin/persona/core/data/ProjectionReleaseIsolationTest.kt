@@ -23,6 +23,8 @@ class ProjectionReleaseIsolationTest {
             "persona.core.data.ShadowAgentNamesAdapter", "persona.core.data.ShadowAgentNamesAdapter\$Sample",
             "persona.core.data.ShadowRewindAdapter", "persona.core.data.ShadowForwardAdapter", "persona.core.data.ShadowTimeRuleAdapter",
             "persona.core.data.ObservedForwardBlock", "persona.core.data.ObservedForwardRead", "persona.core.data.ObservedForwardOrigin",
+            "persona.core.data.ShadowSessionActions", "persona.core.data.ShadowSessionInfoAdapter",
+            "persona.core.data.ShadowGraphLayoutAdapter", "persona.core.data.ObservedGraphLayout", "persona.core.data.ShadowInboxSourcesAdapter",
             "persona.core.data.ShadowTaskSnapshotKt", "persona.core.data.ShadowProjectionWorker",
             "persona.core.data.ProjectionKind", "persona.core.data.ProjectionRule",
             "persona.core.data.ProjectionDiagnostic", "persona.core.rustcore.RustCoreSort", "persona.core.rustcore.RustCoreProjections")) {

@@ -6,12 +6,10 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	desktopws "github.com/nwverse/persona/server/internal/node/taskworkspace/desktop"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -58,15 +56,10 @@ func codexAppCLIOnDisk() string {
 	return agentPrograms.OnDisk("codex")
 }
 
-// isCodexAppLauncher: name is the Codex App's launcher, not a login shell's of that name.
-func isCodexAppLauncher(name string) bool {
-	return name == codexdesktop.Launcher && !runtimeowner.ShellLauncherNames()[name]
-}
-
 // startInCodexApp starts a new chat in the Codex App for a start with its launcher; handled false for any other start
 // (and a resume: a chat of the App is continued by a message, codex_desktop.go).
 func (n *Node) startInCodexApp(ctx context.Context, p runtimeStartParams, nameHint string) (s *proto.Session, err error, handled bool) {
-	if !isCodexAppLauncher(p.Launcher) || p.Resume != "" {
+	if !codexAppLauncher(p.Launcher) || p.Resume != "" {
 		return nil, nil, false
 	}
 	s, err = n.newCodexAppChat(ctx, p, nameHint)

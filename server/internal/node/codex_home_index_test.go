@@ -164,7 +164,7 @@ func TestCodexIndexRetainsObservedRowsWhenWorkersAreBusy(t *testing.T) {
 				n.codexPool.Discover()
 				list := func(seen map[string]bool) ([]proto.Session, bool) {
 					pass := newListRound()
-					return n.codexSessionsIn(seen, pass), n.sessionListIncomplete(pass, false)
+					return (codexCLI{plainCLI{n}}).CodexSessionsIn(seen, pass), n.listing().Incomplete(pass, false)
 				}
 				before, incomplete := list(map[string]bool{})
 				if len(before) != 1 || before[0].SessionID != id || incomplete {
@@ -289,7 +289,7 @@ func TestCodexListDoesNotBlockWhenMutexTakenAfterFreshIndex(t *testing.T) {
 		return held >= grace
 	})
 
-	// 1. codexSessionsIn must not block on threadTitle/listedCodexSource despite fresh index.
+	// 1. CodexSessionsIn must not block on threadTitle/listedCodexSource despite fresh index.
 	historyDone := make(chan []proto.Session, 1)
 	go func() { historyDone <- n.codexSessions(map[string]bool{}) }()
 	select {
@@ -315,7 +315,7 @@ func TestCodexListDoesNotBlockWhenMutexTakenAfterFreshIndex(t *testing.T) {
 
 	// 2. sessionListIn must not block on codexTitleIn/transcriptPathIn for the live Codex pane either.
 	listDone := make(chan []proto.Session, 1)
-	go func() { listDone <- n.sessionList(context.Background(), false) }()
+	go func() { listDone <- n.listing().List(context.Background(), false) }()
 	select {
 	case rows := <-listDone:
 		var sawHealthy, sawSlowUnavailable bool
@@ -350,7 +350,7 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 		id: {Agent: "codex", PaneID: "w1:p1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
 	})
 	n.mu.Unlock()
-	initial := n.sessionList(context.Background(), false)
+	initial := n.listing().List(context.Background(), false)
 	if !slices.ContainsFunc(initial, func(s proto.Session) bool {
 		return s.SessionID == id && s.PaneID == "w1:p1" && s.Capabilities != nil && s.Capabilities.Send
 	}) {
@@ -359,7 +359,7 @@ func TestCodexListKeepsLiveHerdrControlsDuringRolloutCacheContention(t *testing.
 	cache := codexhistory.CacheFor(n.codexHomeOf(id))
 	cache.Acquire("test-hold-live-history")
 	defer cache.Release()
-	rows := n.sessionList(context.Background(), false)
+	rows := n.listing().List(context.Background(), false)
 	var row proto.Session
 	found := false
 	for _, candidate := range rows {
@@ -476,7 +476,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 			slowPublicID := codexhome.SourceID(slowHome, slowID, n.codexPool.Inventory().LegacyHome)
 
 			// 1. Observe thread as healthy history.
-			initial := n.sessionList(context.Background(), false)
+			initial := n.listing().List(context.Background(), false)
 			var origTitle string
 			for _, r := range initial {
 				if r.SessionID == slowPublicID {
@@ -493,7 +493,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 				slowPublicID: {Agent: "codex", PaneID: "tmux:%1", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
 			})
 			n.mu.Unlock()
-			livePass := n.sessionList(context.Background(), false)
+			livePass := n.listing().List(context.Background(), false)
 			if !slices.ContainsFunc(livePass, func(s proto.Session) bool { return s.SessionID == slowPublicID && s.PaneID == "tmux:%1" }) {
 				t.Fatalf("healthy live pane missing: %+v", livePass)
 			}
@@ -501,7 +501,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 			// 3. Home stalls and the pane disappears.
 			seedLiveAgents(n, map[string]host.Agent{})
 			release := blockCodexIndexScanFor(t, n, slowHome)
-			stalled := n.sessionList(context.Background(), false)
+			stalled := n.listing().List(context.Background(), false)
 			var sawSlowUnavailable, sawHealthy bool
 			for _, r := range stalled {
 				if r.SourceThreadID == healthyID && r.Status != proto.StatusUnknown {
@@ -518,7 +518,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 4. Home recovers and emits fresh history row again.
 			release()
-			recovered := n.sessionList(context.Background(), false)
+			recovered := n.listing().List(context.Background(), false)
 			if !slices.ContainsFunc(recovered, func(r proto.Session) bool {
 				return r.SessionID == slowPublicID && r.Status == proto.StatusOffline
 			}) {
@@ -545,8 +545,8 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 
 			// 2. Live runtime claim suppresses the history row on a healthy pass.
 			pass := newListRound()
-			pass.runtimes = map[string]runtimewire.CodexThreadClaim{slowID: {Session: "rt-1", Live: true}}
-			if rows := n.codexSessionsIn(map[string]bool{}, pass); len(rows) != 0 {
+			pass.round().TrackThreads(map[string]runtimewire.CodexThreadClaim{slowID: {Session: "rt-1", Live: true}})
+			if rows := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass); len(rows) != 0 {
 				t.Fatalf("live runtime claim did not suppress history row: %+v", rows)
 			}
 
@@ -577,7 +577,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 				slowPublicID: {Agent: "codex", PaneID: "tmux:%2", Cwd: n.home, AgentStatus: proto.StatusIdle, Title: "live pane"},
 			})
 			n.mu.Unlock()
-			first := n.sessionList(context.Background(), false)
+			first := n.listing().List(context.Background(), false)
 			var liveTitle string
 			for _, r := range first {
 				if r.SessionID == slowPublicID {
@@ -591,7 +591,7 @@ func TestCodexListPreservesSnapshotAcrossLiveOwnershipAndRuntimeClaims(t *testin
 			// Home stalls and pane drops from the live rows (as after a pane lookup timeout).
 			seedLiveAgents(n, map[string]host.Agent{})
 			blockCodexIndexScanFor(t, n, slowHome)
-			stalled := n.sessionList(context.Background(), false)
+			stalled := n.listing().List(context.Background(), false)
 			if !slices.ContainsFunc(stalled, func(s proto.Session) bool {
 				return s.SessionID == slowPublicID && s.Status == proto.StatusUnknown && s.Title == liveTitle &&
 					s.Capabilities != nil && !s.Capabilities.Send && !s.Capabilities.Terminal
@@ -664,7 +664,7 @@ func TestCodexPaneTakesItsStatusAfterTheHomeWait(t *testing.T) {
 	n.codexPool.Index().Invalidate(home)
 	entered, release := holdCodexGlobs(t, home, nil, &codexAppDBGlob)
 	done := make(chan []proto.Session, 1)
-	go func() { done <- n.sessionList(context.Background(), false) }()
+	go func() { done <- n.listing().List(context.Background(), false) }()
 	<-entered
 	fixtureTurn(owner, id, "turn")
 	if _, thread, err := n.codexPool.Owner(id); err != nil || thread.Status() != proto.StatusWorking {
@@ -781,14 +781,14 @@ func TestCodexBlockedHomeDoesNotStallSessionListLinkCodexSides(t *testing.T) {
 		// Simulate an OS folder-permission block on open(slowHome) inside codexAppDBPath.
 		blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
 
-		rows := n.sessionList(context.Background(), false)
+		rows := n.listing().List(context.Background(), false)
 		if !slices.ContainsFunc(rows, func(s proto.Session) bool { return s.SourceThreadID == healthyID }) {
 			t.Fatalf("sessionList missed healthy thread while another home blocked App DB glob: %+v", rows)
 		}
 
 		// Subsequent sessionList passes must return promptly without waiting on the still-blocked home.
 		start := time.Now()
-		rows = n.sessionList(context.Background(), false)
+		rows = n.listing().List(context.Background(), false)
 		if !slices.ContainsFunc(rows, func(s proto.Session) bool { return s.SourceThreadID == healthyID }) {
 			t.Fatalf("second sessionList missed healthy thread: %+v", rows)
 		}
@@ -914,7 +914,7 @@ func TestCodexBlockedHomeDoesNotStallOldTranscriptAndHistory(t *testing.T) {
 		var query historywire.Query
 		query.Since = time.Now().Add(-time.Hour)
 		query.Until = time.Now().Add(time.Hour)
-		if rows, err := n.codexHistory(t.Context(), query, false); err != nil || len(rows) == 0 {
+		if rows, err := (codexCLI{plainCLI{n}}).CodexHistory(t.Context(), query, false); err != nil || len(rows) == 0 {
 			t.Fatalf("codexHistory returned rows=%d err=%v while another home was blocked", len(rows), err)
 		}
 
@@ -935,7 +935,7 @@ func TestCodexListKeepsJoinedPaneWithAbsentHome(t *testing.T) {
 		t.Fatalf("home status = (%t, %t), want a confirmed absent home", ok, absent)
 	}
 	pass := newListRound()
-	rows := n.sessionListIn(t.Context(), false, pass)
+	rows := n.BuildRows(t.Context(), false, pass)
 	row := requireCodexSession(t, rows, remoteRaw)
 	if row.Status != proto.StatusIdle || row.CodexRoute != codexdaemon.RouteAppServer || row.PaneID != "w1:p1" || !row.Capabilities.Terminal {
 		t.Fatalf("joined pane lost its live status or controls: %+v", row)

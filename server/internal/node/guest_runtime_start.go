@@ -55,7 +55,7 @@ func (n *Node) startVisitorAs(ctx context.Context, h *runtimeowner.Conn, before 
 }
 
 func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, s *proto.Session, err error, runtime string) error {
-	warning, err := n.sessionFlags().UnisolatedStart(before, visitor, s, err, runtime, n.resolveAlias)
+	warning, err := n.sessionFlags().UnisolatedStart(before, visitor, s, err, runtime, n.ResolveAlias)
 	if warning != "" {
 		n.logf("%s", warning)
 	}
