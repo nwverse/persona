@@ -52,7 +52,9 @@ static const Reader readers[] = {
 #ifdef PROJECTION_BATCHES /* hotpath_projections.py */
     READER(approval_policy), READER(screen_link), READER(screen_video),
     READER(todo_writes), READER(comments), READER(map_tiles),
-    READER(screen_tier_ladder), READER(screen_tier_signals), READER(screen_tier_policy)
+    READER(screen_tier_ladder), READER(screen_tier_signals), READER(screen_tier_policy),
+    READER(meeting_echo), READER(meeting_transcription_problems), READER(capability_matrix),
+    READER(speakers_align), READER(agent_highlights), READER(todo_push)
 #else
     READER(session_info), READER(provider_import_link), READER(inbox_sources),
     READER(bot_sessions), READER(passed_up_cards), READER(chat_export),

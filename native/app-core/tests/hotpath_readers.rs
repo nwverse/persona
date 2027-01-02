@@ -26,12 +26,13 @@ fn project(name: &str) -> Project {
 }
 
 pub(super) fn measure<T: AsRef<[u8]>>(prefix: &str, call: impl Fn(Project, &str) -> T) {
-    measure_suite(prefix, "hotpath_readers.py", project, call);
+    measure_suite(prefix, "hotpath_readers.py", 9, project, call);
 }
 
 pub(super) fn measure_suite<T: AsRef<[u8]>>(
     prefix: &str,
     script: &str,
+    expected_readers: usize,
     project: fn(&str) -> Project,
     call: impl Fn(Project, &str) -> T,
 ) {
@@ -97,5 +98,5 @@ pub(super) fn measure_suite<T: AsRef<[u8]>>(
             });
         });
     }
-    assert_eq!(readers, 9);
+    assert_eq!(readers, expected_readers);
 }
