@@ -224,7 +224,7 @@ both `persona_without_lark` and `persona_core_only` builds.
 | --- | --- | --- | --- |
 | B-L13 | all/lark.go | init, append, lark.NewModule | Register the Lark module once. Resolve the request's existing layer with larkhost.LayerFrom. |
 | B-L13 | all/lark.go | botport.Provide, cliport.Provide | Publish one provider of each kind under the module ID. |
-| B-L07 | all/lark.go | botport.Provider.WakeConnectorID | Bind the private mention handoff to the installed connector and its own channel. |
+| B-L07 | all/lark.go | botport.Provider.AcceptsMentionsFrom, extension.MustChannelAcceptsMentionsFrom | Parse the embedded channel manifest's `accepts_mentions_from` trust list and provide it keyed by built-in channel id; the core names no connector or extension id. |
 | B-L07 | all/lark.go | botport.Provider.NewMentions | Provide the mention-wake service that owns the portable ledger and history lookup. |
 | B-L06 | all/lark.go | botport.Provider.PrepareTransfer | Verify the app, hold the chat and convert routes before the new writer starts. |
 | B-L06 | all/lark.go | botport.Provider.New, botport.Provider.NewWithTokens | Select the secret or provider token client for the app. Both accept the host HTTP client. |

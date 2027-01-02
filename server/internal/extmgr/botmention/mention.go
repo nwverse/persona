@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,9 @@ type deps struct {
 	// ExtensionName returns the trusted display name of the installed extension that owns a wake
 	// connector; the wake request can never supply it. Empty when unknown.
 	ExtensionName func(extensionID string, lang i18n.Lang) string
+	// MentionsFrom resolves the trusted extension ids for the target channel's current holder. An extension-held
+	// channel reads its installed manifest; the built-in holder reads the composition root's parsed declaration.
+	MentionsFrom func(ctx context.Context, targetChannelID string) []string
 }
 
 // Target is the paired bot client and group policy for one attempt.
@@ -169,11 +173,13 @@ func NewDeps(clock func() time.Time,
 	takeSource func(botport.Client, string, time.Time, string, string) bool,
 	beginHandoff func(botport.Client, botcard.MessageEvent, bool) bool,
 	toAssistant func(string, any, time.Time) error, maxBytes func() int,
-	extensionName func(string, i18n.Lang) string) deps {
+	extensionName func(string, i18n.Lang) string,
+	mentionsFrom func(context.Context, string) []string) deps {
 	return deps{
 		Clock: clock, Logf: logf, BotInfo: botInfo, Grants: grants,
 		Audit: audit, UserLang: userLang, TakeSource: takeSource, BeginHandoff: beginHandoff,
 		ToAssistant: toAssistant, MaxBytes: maxBytes, ExtensionName: extensionName,
+		MentionsFrom: mentionsFrom,
 	}
 }
 
@@ -186,14 +192,25 @@ func (s *Service) Mentions() botport.Mentions {
 	return s.mentions
 }
 
-// Call keeps the Core connector authorization and dispatches the two legacy wire methods.
-// W2 replaces the connector allowlist with manifest claims.
-func (s *Service) Call(target func() botport.MentionTarget, extensionID, channelID, method string,
-	params json.RawMessage, active func() bool) (any, bool, error) {
+// Call keeps the Core connector authorization and dispatches the two legacy wire methods. The caller is extensionID;
+// own is the channels its installed manifest contributes, and channelID the one it names as the source of the mention.
+// The target channel's manifest trusts extensions, not channels (accepts_mentions_from), so the two ids may differ.
+func (s *Service) Call(ctx context.Context, target func() botport.MentionTarget, extensionID string, own []channel.Item,
+	channelID, method string, params json.RawMessage, active func() bool) (any, bool, error) {
 	if method != "feishu_bot_identity" && method != "feishu_bot_wake" {
 		return nil, false, nil
 	}
-	if !botport.AllowsWakeConnector(extensionID, channelID) || !active() {
+	// The extension may only speak for a channel it contributes. The target channel's current holder must then trust
+	// the extension in accepts_mentions_from, and its process must own the invocation. The list is resolved before the
+	// paired client target is built; a missing resolver fails closed.
+	if extensionID == "" || channelID == "" ||
+		!slices.ContainsFunc(own, func(it channel.Item) bool { return it.ID == channelID }) {
+		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
+	}
+	if s.deps.MentionsFrom == nil || !slices.Contains(s.deps.MentionsFrom(ctx, channel.Feishu), extensionID) {
+		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
+	}
+	if !active() {
 		return nil, true, &rpc.Error{Code: extension.CodePermissionDenied, Message: "paired bot channel unavailable"}
 	}
 	service := s.Mentions()

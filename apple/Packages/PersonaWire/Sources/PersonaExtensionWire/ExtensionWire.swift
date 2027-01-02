@@ -3547,9 +3547,13 @@ public struct ExtensionChannelItem: Codable, Hashable, Sendable {
     /// Connector send tool names belonging to this channel's chat app that the assistant must not call again for the
     /// same conversation when owner_reply is true.
     @LossyOptional public var sendTools: [String]?
+    /// Extension ids whose own channel may hand a paired-bot group mention wake to this channel. This names only the
+    /// trust list for that wake authorization; it grants no permission or scope and is deliberately excluded from the
+    /// permission summary and upgrade consent digest.
+    @LossyOptional public var acceptsMentionsFrom: [String]?
     @LossyDefault public var capabilities: ExtensionChannelCapabilities
 
-    public init(id: String = "", name: String = "", kind: String = "", connector: String? = nil, bind: String? = nil, description: String? = nil, ownerReply: Bool? = nil, defaultPurpose: String? = nil, sendTools: [String]? = nil, capabilities: ExtensionChannelCapabilities = ExtensionChannelCapabilities()) {
+    public init(id: String = "", name: String = "", kind: String = "", connector: String? = nil, bind: String? = nil, description: String? = nil, ownerReply: Bool? = nil, defaultPurpose: String? = nil, sendTools: [String]? = nil, acceptsMentionsFrom: [String]? = nil, capabilities: ExtensionChannelCapabilities = ExtensionChannelCapabilities()) {
         self._id = DefaultEmpty(wrappedValue: id)
         self._name = DefaultEmpty(wrappedValue: name)
         self._kind = DefaultEmpty(wrappedValue: kind)
@@ -3559,6 +3563,7 @@ public struct ExtensionChannelItem: Codable, Hashable, Sendable {
         self._ownerReply = LossyOptional(wrappedValue: ownerReply)
         self._defaultPurpose = LossyOptional(wrappedValue: defaultPurpose)
         self._sendTools = LossyOptional(wrappedValue: sendTools)
+        self._acceptsMentionsFrom = LossyOptional(wrappedValue: acceptsMentionsFrom)
         self._capabilities = LossyDefault(wrappedValue: capabilities)
     }
 
@@ -3572,6 +3577,7 @@ public struct ExtensionChannelItem: Codable, Hashable, Sendable {
         case ownerReply = "owner_reply"
         case defaultPurpose = "default_purpose"
         case sendTools = "send_tools"
+        case acceptsMentionsFrom = "accepts_mentions_from"
         case capabilities
     }
 }

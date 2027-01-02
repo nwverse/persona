@@ -174,6 +174,22 @@ func (r Range) Allows(build int64) bool {
 	return true
 }
 
+// startsAtHub says whether engines.persona is a nonempty range whose lower bound is build or later, so that no hub from
+// before build is offered the manifest. An absent range, or one with only an upper bound, does not.
+func (m *Manifest) startsAtHub(build int64) bool {
+	r, err := ParseRange(m.Engines.Persona)
+	if err != nil {
+		return false
+	}
+	var floor int64
+	for _, b := range r.bounds {
+		if b.op == ">=" {
+			floor = max(floor, b.n)
+		}
+	}
+	return floor >= build && r.Allows(floor)
+}
+
 // CheckEngines says why m cannot run on the hub of build (nil when it can). A development build (0) runs anything;
 // the warning says so.
 func CheckEngines(m *Manifest, build int64) (warning string, err error) {

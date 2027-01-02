@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/modules/lark"
@@ -96,7 +97,7 @@ func init() {
 				return lark.WithChatTransfer(layer, change)
 			}, lark.ConvertBotChat, err
 		},
-		WakeConnectorID: "larkx",
+		AcceptsMentionsFrom: extension.MustChannelAcceptsMentionsFrom(larkext.Manifest),
 		NewMeetingService: func(h botport.MeetingHost) botport.MeetingService {
 			if h == nil {
 				return meetingbot.NewService(nil)

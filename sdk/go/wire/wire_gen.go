@@ -1838,8 +1838,12 @@ type ChannelItem struct {
 	DefaultPurpose string `json:"default_purpose,omitempty"`
 	// Connector send tool names belonging to this channel's chat app that the assistant must not call again for the same
 	// conversation when owner_reply is true.
-	SendTools    []string            `json:"send_tools,omitempty"`
-	Capabilities ChannelCapabilities `json:"capabilities"`
+	SendTools []string `json:"send_tools,omitempty"`
+	// Extension ids whose own channel may hand a paired-bot group mention wake to this channel. This names only the
+	// trust list for that wake authorization; it grants no permission or scope and is deliberately excluded from the
+	// permission summary and upgrade consent digest.
+	AcceptsMentionsFrom []string            `json:"accepts_mentions_from,omitempty"`
+	Capabilities        ChannelCapabilities `json:"capabilities"`
 }
 
 type ChannelCapabilities struct {

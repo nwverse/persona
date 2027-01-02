@@ -2703,6 +2703,12 @@ data class ExtensionChannelItem(
      * same conversation when owner_reply is true.
      */
     @SerialName("send_tools") val sendTools: List<String>? = null,
+    /**
+     * Extension ids whose own channel may hand a paired-bot group mention wake to this channel. This names only the
+     * trust list for that wake authorization; it grants no permission or scope and is deliberately excluded from the
+     * permission summary and upgrade consent digest.
+     */
+    @SerialName("accepts_mentions_from") val acceptsMentionsFrom: List<String>? = null,
     val capabilities: ExtensionChannelCapabilities = ExtensionChannelCapabilities(),
 )
 

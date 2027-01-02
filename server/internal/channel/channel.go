@@ -344,6 +344,10 @@ const (
 )
 
 var idPattern = lazyre.New(`^[a-z][a-z0-9_]{0,31}$`)
+
+// extensionIDPattern is the extension id grammar (schema $defs/ID): letters, digits, "_" and "-", a letter or digit first.
+// A channel id and an extension id differ, so the mention trust list is checked against this one.
+var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 var uuidHead = lazyre.New(`^[0-9a-f]{8}$`)
 
 // ValidID says whether id can name a channel: lowercase letters, digits and _, a letter first, at most 32 — and not
@@ -379,12 +383,15 @@ type Item struct {
 	Kind      Kind   `json:"kind"`
 	Connector string `json:"connector,omitempty"`
 	// Bind is how its connector signs in, for the app's words: qr, code or fields (the default).
-	Bind           Bind         `json:"bind,omitempty"`
-	Description    string       `json:"description,omitempty"`
-	OwnerReply     bool         `json:"owner_reply,omitempty"`
-	DefaultPurpose string       `json:"default_purpose,omitempty"`
-	SendTools      []string     `json:"send_tools,omitempty"`
-	Capabilities   Capabilities `json:"capabilities"`
+	Bind           Bind     `json:"bind,omitempty"`
+	Description    string   `json:"description,omitempty"`
+	OwnerReply     bool     `json:"owner_reply,omitempty"`
+	DefaultPurpose string   `json:"default_purpose,omitempty"`
+	SendTools      []string `json:"send_tools,omitempty"`
+	// AcceptsMentionsFrom names the extension ids whose own channel may hand a paired-bot mention wake to this
+	// channel. It is a wake-authorization claim only: it grants no permission and never enters the consent digest.
+	AcceptsMentionsFrom []string     `json:"accepts_mentions_from,omitempty"`
+	Capabilities        Capabilities `json:"capabilities"`
 }
 
 // AllowedChannelPurpose reports whether p is an accepted channel default or per-message purpose.
@@ -436,7 +443,25 @@ func (it Item) Validate() error {
 			return fmt.Errorf("channel %s: send_tools: each tool name must be 1 to 64 characters", it.ID)
 		}
 	}
+	if len(it.AcceptsMentionsFrom) > 8 {
+		return fmt.Errorf("channel %s: accepts_mentions_from: at most 8 extension ids", it.ID)
+	}
+	seen := make(map[string]struct{}, len(it.AcceptsMentionsFrom))
+	for _, extensionID := range it.AcceptsMentionsFrom {
+		if !extensionIDPattern.MatchString(extensionID) {
+			return fmt.Errorf("channel %s: accepts_mentions_from %q is not a valid extension id", it.ID, extensionID)
+		}
+		if _, dup := seen[extensionID]; dup {
+			return fmt.Errorf("channel %s: accepts_mentions_from: duplicate extension id %q", it.ID, extensionID)
+		}
+		seen[extensionID] = struct{}{}
+	}
 	return it.Capabilities.Validate()
+}
+
+// AcceptsMentionFrom reports whether extensionID may hand a paired-bot mention wake to this channel.
+func (it Item) AcceptsMentionFrom(extensionID string) bool {
+	return slices.Contains(it.AcceptsMentionsFrom, extensionID)
 }
 
 // Validate checks the values that have a closed set.

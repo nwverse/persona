@@ -350,14 +350,7 @@ const protectedToolsBuild = 202612310000
 // CheckProtectedToolEngines requires a real lower bound, even on development
 // builds. Testing one older build would also accept an upper-bound-only range.
 func CheckProtectedToolEngines(m *Manifest) error {
-	r, err := ParseRange(m.Engines.Persona)
-	var floor int64
-	for _, b := range r.bounds {
-		if b.op == ">=" {
-			floor = max(floor, b.n)
-		}
-	}
-	if err != nil || floor < protectedToolsBuild || !r.Allows(floor) {
+	if !m.startsAtHub(protectedToolsBuild) {
 		return fmt.Errorf("mcp_tools: protected tools require a nonempty engines.persona range starting at >=%d or later", protectedToolsBuild)
 	}
 	return nil

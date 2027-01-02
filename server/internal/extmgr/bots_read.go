@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/botmention"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -100,8 +101,7 @@ func readSourceReply(set FeishuBotSettings, chatID, replyTo string, now time.Tim
 	}
 	return src.ChatID, true, nil
 }
-
-func (h *Manager) botWakeChannelCall(ctx context.Context, extensionID, id, method string, params json.RawMessage) (any, bool, error) {
+func (h *Manager) botWakeChannelCall(ctx context.Context, extensionID string, own []channel.Item, id, method string, params json.RawMessage) (any, bool, error) {
 	active := func() bool {
 		hp := h.extensions.runtimeAt(extensionID)
 		return hp != nil && hp.proc != nil && hp.proc.OwnsInvocation(ctx)
@@ -115,9 +115,8 @@ func (h *Manager) botWakeChannelCall(ctx context.Context, extensionID, id, metho
 		}
 		return mentionTarget(api, set)
 	}
-	return h.botMention().Call(target, extensionID, id, method, params, active)
+	return h.botMention().Call(ctx, target, extensionID, own, id, method, params, active)
 }
-
 func (h *Manager) botMention() *botmention.Service {
 	h.bots.mentionsMu.Lock()
 	defer h.bots.mentionsMu.Unlock()
@@ -125,7 +124,7 @@ func (h *Manager) botMention() *botmention.Service {
 		h.bots.botMentions = botmention.NewService(botmention.NewDeps(
 			h.bots.clock, h.logf,
 			func(api botport.Client) (string, string) {
-				id := h.botOpenID(api)
+				id := h.botOpenID(api) // botOpenID takes h.bots.mu itself; resolve before locking
 				h.bots.mu.Lock()
 				defer h.bots.mu.Unlock()
 				if h.bots.link.Client() == api {
@@ -133,21 +132,23 @@ func (h *Manager) botMention() *botmention.Service {
 				}
 				return "", ""
 			},
-			func() botport.OwnerTokenGrants {
-				g, _ := h.larkSync().(ownerGrants)
-				return g
-			},
+			func() botport.OwnerTokenGrants { g, _ := h.larkSync().(ownerGrants); return g },
 			h.audit, h.userLang, h.takeBotWakeSource, h.beginBotHandoff, h.toAssistantSince,
-			func() int { return channelMessageMost }, h.ExtensionDisplayName,
+			func() int { return channelMessageMost }, h.ExtensionDisplayName, h.channelMentionsFrom,
 		))
 	}
 	return h.bots.botMentions
 }
-
+func (h *Manager) channelMentionsFrom(ctx context.Context, id string) []string {
+	var reg *extension.Registry
+	if h.extensions != nil {
+		reg = h.extensions.reg
+	}
+	return h.successorRule().ChannelMentionsFrom(ctx, h.store, id, reg, botport.BuiltinAcceptsMentionsFrom)
+}
 func mentionTarget(api botport.Client, set FeishuBotSettings) botmention.Target {
 	return botmention.NewTarget(api, set.Owner.OpenID, set.Owner.ChatID, set.Owner.At, set.groupChatBlocked, set.topicChat)
 }
-
 func (h *Manager) observeBotMention(api botport.Client, set FeishuBotSettings, ev botcard.MessageEvent) bool {
 	service := h.botMention().Mentions()
 	if service == nil {
@@ -158,7 +159,6 @@ func (h *Manager) observeBotMention(api botport.Client, set FeishuBotSettings, e
 	h.bots.mu.Unlock()
 	return service.Observe(mentionTarget(api, set), ev, bot, set.Features.ReadGroup, h.bots.clock())
 }
-
 func (h *Manager) takeBotWakeSource(api botport.Client, ownerID string, pairedAt time.Time, chat, message string) bool {
 	b := &h.bots
 	b.mu.Lock()

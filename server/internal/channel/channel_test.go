@@ -127,6 +127,53 @@ func TestDeclarativeMentionMetadataValidate(t *testing.T) {
 	}
 }
 
+func TestAcceptsMentionsFromValidate(t *testing.T) {
+	base := Item{ID: "examplechat", Name: "Example Chat", Kind: KindIM,
+		Capabilities: Capabilities{Format: FormatMarkdown, MaxText: 4000}}
+	base.AcceptsMentionsFrom = []string{"larkx", "other-ext"}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("a valid trust list rejected: %v", err)
+	}
+	if !base.AcceptsMentionFrom("larkx") || base.AcceptsMentionFrom("nobody") {
+		t.Fatal("AcceptsMentionFrom membership wrong")
+	}
+
+	// The extension-id grammar allows a digit first and hyphen/underscore; exactly 8 is the max.
+	boundary := Item{ID: "examplechat", Name: "Example Chat", Kind: KindIM,
+		Capabilities:        Capabilities{Format: FormatMarkdown},
+		AcceptsMentionsFrom: []string{"1abc", "a-b", "a_b", "c3", "d4", "e5", "f6", "g7"}}
+	if err := boundary.Validate(); err != nil {
+		t.Fatalf("eight valid extension ids rejected: %v", err)
+	}
+
+	for _, bad := range []struct {
+		name string
+		list []string
+	}{
+		{"uppercase", []string{"Larkx"}},
+		{"leading hyphen", []string{"-larkx"}},
+		{"leading underscore", []string{"_larkx"}},
+		{"dot", []string{"lark.x"}},
+		{"trailing dot", []string{"larkx."}},
+		{"whitespace", []string{" "}},
+		{"duplicate", []string{"larkx", "larkx"}},
+		{"nine", []string{"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"}},
+	} {
+		it := base
+		it.AcceptsMentionsFrom = bad.list
+		if err := it.Validate(); err == nil {
+			t.Fatalf("%s: invalid accepts_mentions_from accepted", bad.name)
+		}
+	}
+
+	// The empty list is valid and the field is optional.
+	it := base
+	it.AcceptsMentionsFrom = nil
+	if err := it.Validate(); err != nil {
+		t.Fatalf("an absent list rejected: %v", err)
+	}
+}
+
 // /agent may have no words of its own: the owner asks from the conversation, topic and gathered context instead (#11130).
 func TestMentionMessageWithOnlyOriginIsARequest(t *testing.T) {
 	var m Message
