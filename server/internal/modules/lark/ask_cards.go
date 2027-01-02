@@ -197,7 +197,7 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 				c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
 					botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
 			}
-			blocked := permissionNeedsFullReview(ix)
+			blocked := botcard.PermissionNeedsFullReview(ix)
 			if inlinePermissionFields(ix) && !blocked {
 				var fields []any
 				for i, f := range ix.Fields {
@@ -228,7 +228,7 @@ func interactionCardBody(l i18n.Lang, ix proto.Interaction, v assistantwire.AskV
 			c.AppendToLinks(open)
 			return safeCard(l, c, open)
 		}
-		blocked := permissionNeedsFullReview(ix)
+		blocked := botcard.PermissionNeedsFullReview(ix)
 		if md := botcard.MessagePreviewMarkdown(l, effectivePreview); md != "" {
 			c.Markdown(md)
 		}
@@ -503,7 +503,7 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 	if md := botcard.MessagePreviewMarkdown(l, effectivePermissionPreview(ix)); md != "" {
 		c.Markdown(md)
 	}
-	blocked := permissionNeedsFullReview(ix)
+	blocked := botcard.PermissionNeedsFullReview(ix)
 	if blocked {
 		c.Note(permissionReviewNote(l, ix))
 	}
@@ -683,12 +683,6 @@ func effectivePermissionPreview(ix proto.Interaction) *proto.ApprovalMessagePrev
 	preview.TruncationReason = proto.MessagePreviewTruncationSummary
 	preview.OriginalRunes = permissionSummaryRunes(ix)
 	return &preview
-}
-
-// permissionNeedsFullReview reports an outward permission card that requires full review in the app:
-// the manager review floor or a body the card cannot show in full.
-func permissionNeedsFullReview(ix proto.Interaction) bool {
-	return ix.RequiresReview || !botcard.OutwardBodyFullyVisible(ix)
 }
 
 // permissionReviewNote picks the full-review note: a body the card cannot show uses the outward body note,

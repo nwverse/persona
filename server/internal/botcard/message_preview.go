@@ -54,6 +54,17 @@ func OutwardBodyFullyVisible(ix proto.Interaction) bool {
 	return len([]rune(ix.EditableText)) <= MaxEditInputRunes
 }
 
+// PermissionNeedsFullReview reports whether ix is a permission that may be approved only from the complete card in the
+// app: it carries the manager's review floor, or a chat cannot show the whole body it sends. Every channel's buttons and
+// typed answers, and the manager taking an answer from a channel, ask this one rule; declining needs no review. Any other
+// kind of card is answered where it is asked, also an outward one: a question to publish a page says all in its text.
+func PermissionNeedsFullReview(ix proto.Interaction) bool {
+	if ix.Kind != proto.IxPermission {
+		return false
+	}
+	return ix.RequiresReview || !OutwardBodyFullyVisible(ix)
+}
+
 // MessagePreviewMarkdown renders the canonical additive message preview: target, sender,
 // subject, mentions, attachments, quoted reply and the full body or an explicit card_cap notice.
 func MessagePreviewMarkdown(l i18n.Lang, p *proto.ApprovalMessagePreview) string {
