@@ -171,7 +171,7 @@ func newPgOkrEnv(t *testing.T, name string) *pgOkrEnv {
 	direction := "pg-" + name
 	tenure := "term"
 	dirs := []modapi.WorkspaceDirection{{
-		ID: modapi.WorkspaceDirectionID(direction), TenureID: modapi.WorkspaceTenureID(tenure),
+		ID: modapi.WorkspaceDirectionID(direction), Key: modapi.WorkspaceDirectionKey(direction), TenureID: modapi.WorkspaceTenureID(tenure),
 	}}
 	config := &pgOkrConfig{dirs: dirs}
 	backend := kernel.NewRecordBackend("pg-okr-test", func() platform.Store { return database })

@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
@@ -54,8 +55,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	var directions supervisionstore.Identities
 	response := func() assistantView {
 		out := s.view(ctx, false)
+		out.StartDefaults = out.StartDefaults.Shown(directions.Shown)
 		out.ConversationPinCapabilities = convpins.Capabilities(r, settings.Conditional(s.store()))
 		return out
 	}
@@ -109,6 +112,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
+		return
+	}
+	if directions, err = s.startDefaultSeats(ctx, in.StartDefaults, s.settings(ctx).StartDefaults); err != nil {
+		apierr.Write(w, http.StatusServiceUnavailable, err)
 		return
 	}
 	in.Lists.ReadOnly()
@@ -937,7 +944,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		v.DispatchPolicy.Apply(in.DispatchPolicy)
-		v.StartDefaults.Apply(in.StartDefaults) // this route is full credentials only
+		v.StartDefaults.Apply(in.StartDefaults.Stored(directions.Fixed)) // this route is full credentials only
 		return settings.ApplyEmptyTurnNudge(&v.EmptyTurnNudge, &v.EmptyTurnNudgeMaxAttempts, in.EmptyTurnNudge, in.EmptyTurnNudgeMaxAttempts)
 	}, profileEditOptions{save: save, notify: &notify, selectMain: in.Main != ""})
 	if err != nil {

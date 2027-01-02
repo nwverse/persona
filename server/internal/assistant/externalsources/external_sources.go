@@ -104,7 +104,14 @@ func (x externalSourceRoutes) list(w http.ResponseWriter, r *http.Request, store
 		}
 		ref = &path[0]
 	}
+	if target, err = x.service.boundTo(r.Context(), kind, target); err != nil {
+		x.storeError(w, err)
+		return
+	}
 	bindings, err := store.ListExternalBindings(r.Context(), kind, target, provider, ref)
+	if err == nil {
+		err = named(r.Context(), x.service, bindings, bindingTarget)
+	}
 	if err != nil {
 		x.storeError(w, err)
 		return
@@ -123,7 +130,13 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 		return
 	}
 	ctx := r.Context()
+	ids, err := x.service.identitiesOf(ctx, in.TargetKind, nil) // before the write, whose answer names the lead too
+	if err != nil {
+		x.storeError(w, err)
+		return
+	}
 	if in.TargetKind == assistantwire.ExternalTargetDirection {
+		in.TargetID = assistantwire.ExternalTargetID(ids.Fixed(string(in.TargetID)))
 		exists, err := x.service.DirectionExists(ctx, in.TargetID)
 		if err != nil {
 			x.storeError(w, err)
@@ -141,7 +154,7 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 			x.storeError(w, err)
 			return
 		}
-		apierr.WriteJSON(w, saved)
+		apierr.WriteJSON(w, told(ids, saved))
 		return
 	}
 	saved, err := store.CreateExternalBinding(ctx, in)
@@ -151,13 +164,17 @@ func (x externalSourceRoutes) saveBinding(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusCreated)
-	_ = jsonv2.MarshalWrite(w, saved)
+	_ = jsonv2.MarshalWrite(w, told(ids, saved))
 }
 
-// DirectionExists says whether direction id exists: in the direction book, or named a leader in the saved settings
-// before the book is reconciled.
+// DirectionExists says whether the direction a binding keeps as id exists: in the direction book, or named a leader in
+// the saved settings before the book is reconciled. Both know it by the conversation that leads it.
 func (c *Component) DirectionExists(ctx context.Context, id assistantwire.ExternalTargetID) (bool, error) {
-	_, exists, loaded := c.directionSnapshot(ctx, string(id))
+	lead, err := c.leadOf(ctx, string(id))
+	if err != nil || lead == "" {
+		return false, err
+	}
+	_, exists, loaded := c.directionSnapshot(ctx, lead)
 	if !loaded {
 		return false, errors.New("could not read directions")
 	}
@@ -169,7 +186,7 @@ func (c *Component) DirectionExists(ctx context.Context, id assistantwire.Extern
 	if !ok {
 		return false, errors.New("could not read direction membership")
 	}
-	return slices.Contains(leaders, string(id)), nil
+	return slices.Contains(leaders, lead), nil
 }
 
 func (x externalSourceRoutes) deleteBinding(w http.ResponseWriter, r *http.Request, store SourceStore) {
@@ -187,6 +204,9 @@ func (x externalSourceRoutes) lookup(w http.ResponseWriter, r *http.Request, sto
 		return
 	}
 	result, err := store.LookupExternalBindings(r.Context(), path)
+	if err == nil {
+		err = named(r.Context(), x.service, result.Matches, matchTarget)
+	}
 	if err != nil {
 		x.storeError(w, err)
 		return
@@ -247,6 +267,9 @@ func (x externalSourceRoutes) summary(w http.ResponseWriter, r *http.Request, st
 		summary, err = store.ExternalSourceSummary(r.Context(), provider, channel, filter)
 	} else {
 		summary, err = store.ExternalSourceSummaryPage(r.Context(), provider, channel, filter, *window)
+	}
+	if err == nil {
+		err = named(r.Context(), x.service, summary.Bindings, matchTarget)
 	}
 	if err != nil {
 		x.storeError(w, err)

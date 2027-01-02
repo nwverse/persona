@@ -1632,7 +1632,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		paramsModel, _ := params["model"].(string)
-		if err := checkStopLossStart(s, sctx, task.ID, am.ID, final, cmp.Or(paramsModel, resolved.EffectiveModel(), a.Model)); err != nil {
+		if err := s.stopLossTargets().CheckStart(sctx, task.ID, am.ID, final, cmp.Or(paramsModel, resolved.EffectiveModel(), a.Model)); err != nil {
 			failBeforeStart(err.Error())
 			return "", err
 		}

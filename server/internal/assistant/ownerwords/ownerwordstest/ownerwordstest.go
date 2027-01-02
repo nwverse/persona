@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -60,6 +61,9 @@ type Store struct {
 	leaseRequests int
 	renewals      int
 }
+
+// Transaction reads nothing: the store has no seats.
+func (s *Store) Transaction(context.Context, func(pgx.Tx) error) error { return nil }
 
 var (
 	_ ownerwords.Store         = (*Store)(nil)

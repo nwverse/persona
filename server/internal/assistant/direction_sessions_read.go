@@ -103,14 +103,14 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 	if err != nil {
 		return nil, err
 	}
-	records, err := s.directionSessionRecords(ctx)
+	filed, err := s.filings(ctx).All(ctx)
 	if err != nil {
 		return nil, err
 	}
 	look := newDirectionLook(s, nil)
 	look.EnableDetailReads()
 	look.includeAgent = private != nil
-	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == id }, look)
+	placed, err := s.directionPlacements(ctx, rules, filed, func(d string) bool { return d == id }, look)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +140,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 // owner tree show sessions opened by main and ordinary conversations.
 func (tb *treeBuild) directionSessionGroups(ctx context.Context, rules directionRules, origins map[string]origins.Origin,
 	conversations map[string]string, ownerTree bool, look *directionLook) (map[string][]directionSession, error) {
-	records, err := tb.s.directionSessionRecords(ctx)
+	filed, err := tb.s.filings(ctx).All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func (tb *treeBuild) directionSessionGroups(ctx context.Context, rules direction
 		_, active := conversations[id]
 		return rules.known[id] && pinned(id) || active || ownerTree && id != "" && id == tb.main
 	}
-	placed, err := look.place(ctx, rules, records, origins, pinned, opened)
+	placed, err := look.place(ctx, rules, filed, origins, pinned, opened)
 	if err != nil {
 		return nil, err
 	}
@@ -234,31 +234,30 @@ func (s *Service) directionRulesNow(ctx context.Context, cfg Settings) (directio
 // directionPlacements places the filed and leader-opened sessions of the directions keep accepts, by the rules of
 // #11391, first match wins, never by folder or project and never by a model: (1) an Agent on an open supervised task,
 // or a sub-agent session under one, follows its task and is placed here in no direction; (2) the owner's filing (the
-// session's one entry, directionEntries; an empty one keeps it on its own); (3) a conversation a direction's leader
+// session's one entry; an empty one keeps it on its own); (3) a conversation a direction's leader
 // conversation opened. A leader conversation, the main conversation, the background supervisor and a deleted
 // conversation are never placed. The read, the write's limit and the tree all place sessions here; look lists the
 // computers of the placed sessions, once each.
-func (s *Service) directionPlacements(ctx context.Context, rules directionRules, records map[string]directionFiling,
+func (s *Service) directionPlacements(ctx context.Context, rules directionRules, filed map[[2]string]convpins.Filing,
 	keep func(direction string) bool, look *directionLook) ([]directionCandidate, error) {
 	opened, err := s.directionOrigins(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return look.place(ctx, rules, records, opened, keep, func(id string) bool { return rules.known[id] && keep(id) })
+	return look.place(ctx, rules, filed, opened, keep, func(id string) bool { return rules.known[id] && keep(id) })
 }
 
-func (look *directionLook) place(ctx context.Context, rules directionRules, records map[string]directionFiling,
+func (look *directionLook) place(ctx context.Context, rules directionRules, filed map[[2]string]convpins.Filing,
 	origins map[string]origins.Origin, keep, opened func(string) bool) ([]directionCandidate, error) {
 	s := look.s
-	entries := s.directionEntries(records)
 	var candidates []directionCandidate
-	for _, k := range slices.SortedFunc(maps.Keys(entries), directionKeyOrder) {
-		e := entries[k]
-		if !e.live() || e.Direction == "" || !keep(e.Direction) || rules.special[k] {
+	for _, k := range slices.SortedFunc(maps.Keys(filed), directionKeyOrder) {
+		e := filed[k]
+		if e.Lead() == "" || !keep(e.Lead()) || rules.special[k] {
 			continue
 		}
-		candidates = append(candidates, directionCandidate{direction: e.Direction, machine: k[0], session: k[1], title: e.Title,
-			parent: e.Parent, source: directionSourceOwner, at: e.At})
+		candidates = append(candidates, directionCandidate{direction: e.Lead(), machine: k[0], session: k[1], title: e.Title(),
+			parent: e.Parent(), source: directionSourceOwner, at: e.At()})
 	}
 	for _, sid := range slices.Sorted(maps.Keys(origins)) {
 		origin := origins[sid]
@@ -266,7 +265,7 @@ func (look *directionLook) place(ctx context.Context, rules directionRules, reco
 			continue
 		}
 		k := [2]string{s.canonical(cmp.Or(origin.Machine(), rules.cfg.MachineID)), sid}
-		if e, filed := entries[k]; filed && e.live() || rules.special[k] {
+		if _, own := filed[k]; own || rules.special[k] {
 			continue
 		}
 		candidates = append(candidates, directionCandidate{direction: origin.Ref(), machine: k[0], session: sid,
@@ -314,10 +313,10 @@ func (s *Service) directionDeleted(ctx context.Context) (map[[2]string]bool, err
 }
 
 // directionHeld is how many sessions the owner filed direction holds besides session except, as the read places them
-// (the write's limit, with the book as records has it and the computers as look has them).
-func (s *Service) directionHeld(ctx context.Context, rules directionRules, records map[string]directionFiling, direction string,
+// (the write's limit, with the book as filed has it and the computers as look has them).
+func (s *Service) directionHeld(ctx context.Context, rules directionRules, filed map[[2]string]convpins.Filing, direction string,
 	except [2]string, look *directionLook) (int, error) {
-	placed, err := s.directionPlacements(ctx, rules, records, func(d string) bool { return d == direction }, look)
+	placed, err := s.directionPlacements(ctx, rules, filed, func(d string) bool { return d == direction }, look)
 	if err != nil {
 		return 0, err
 	}

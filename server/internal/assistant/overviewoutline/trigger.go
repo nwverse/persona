@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -61,6 +62,7 @@ type Trigger struct {
 	labels      func(context.Context) map[string]string
 	isMain      func(ctx context.Context, id string) bool
 	isLeader    func(ctx context.Context, id string) bool
+	identities  func(ctx context.Context) (supervisionstore.DirectionKeys, error)
 	model       func() JSONModel
 	readTurn    func(ctx context.Context, machine, sid string) (ask, answer string, items []proto.Item, err error)
 	minInterval time.Duration
@@ -89,9 +91,9 @@ type triggerTurn struct {
 
 func newTrigger(base platform.Base, now func() time.Time, lang func(context.Context) string,
 	labels func(context.Context) map[string]string, isMain, isLeader func(context.Context, string) bool,
-	model func() JSONModel) *Trigger {
-	t := &Trigger{base: base, now: now, lang: lang, labels: labels, isMain: isMain, isLeader: isLeader, model: model,
-		minInterval: triggerMinInterval, dirs: map[string]*triggerDirection{}}
+	identities func(context.Context) (supervisionstore.DirectionKeys, error), model func() JSONModel) *Trigger {
+	t := &Trigger{base: base, now: now, lang: lang, labels: labels, isMain: isMain, isLeader: isLeader,
+		identities: identities, model: model, minInterval: triggerMinInterval, dirs: map[string]*triggerDirection{}}
 	t.readTurn = func(ctx context.Context, machine, sid string) (string, string, []proto.Item, error) {
 		return turnread.Last(ctx, t.base, machine, sid)
 	}
@@ -126,7 +128,7 @@ func (t *Trigger) TurnSettled(ctx context.Context, agent agentref.Ref) {
 	t.schedule(context.WithoutCancel(ctx), triggerTurn{direction: direction, machine: ref.MachineID, session: ref.SessionID})
 }
 
-// directionOf is the outline direction of conversation sid.
+// directionOf is the stable direction id of conversation sid. The main conversation is "".
 func (t *Trigger) directionOf(ctx context.Context, sid string) (string, bool) {
 	switch {
 	case sid == "":
@@ -134,7 +136,12 @@ func (t *Trigger) directionOf(ctx context.Context, sid string) (string, bool) {
 	case t.isMain != nil && t.isMain(ctx, sid):
 		return "", true
 	case t.isLeader != nil && t.isLeader(ctx, sid):
-		return sid, true
+		ids, err := t.identities(ctx)
+		if err != nil {
+			t.base.Logf("overview outline: identities for %s: %v", sid, err)
+			return "", false
+		}
+		return ids.Fixed(sid), true
 	}
 	return "", false
 }
@@ -250,8 +257,16 @@ func (t *Trigger) extract(ctx context.Context, turn triggerTurn, d *triggerDirec
 	}
 	label := ""
 	if turn.direction != "" && t.labels != nil {
-		if label = t.labels(ctx)[turn.direction]; label == "" {
-			label = turn.direction
+		displayKey := turn.direction
+		if t.identities != nil {
+			if ids, err := t.identities(ctx); err == nil {
+				if lead, ok := ids.Filed(turn.direction); ok {
+					displayKey = lead
+				}
+			}
+		}
+		if label = t.labels(ctx)[displayKey]; label == "" {
+			label = displayKey
 		}
 	}
 	lang := ""

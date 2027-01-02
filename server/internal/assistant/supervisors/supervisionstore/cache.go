@@ -37,6 +37,9 @@ type Cache struct {
 type snapshot struct {
 	byID, bySpace map[string]Record
 	all           []Record
+	// identities go with the seats of the same read; a copy made without one has none, and is never authoritative.
+	identities    Identities
+	identitiesErr error
 }
 
 var errDirectoryChanged = errors.New("active supervisor directory changed during read")
@@ -137,7 +140,11 @@ func (d Directory) load(ctx context.Context, s *snapshot) error {
 			}
 			s.add(v)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		s.identities, s.identitiesErr, err = readIdentities(ctx, tx)
+		return err
 	})
 }
 
@@ -227,24 +234,32 @@ func (d Directory) ActiveSupervisor(ctx context.Context, id string) (Record, boo
 	return clone(v), ok
 }
 
+// readKnown is read when it is authoritative; a stale fallback is an error.
+func (d Directory) readKnown(ctx context.Context) (*snapshot, error) {
+	s, err := d.read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c := d.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s != c.last || c.last == nil || c.err != nil {
+		return nil, errDirectoryChanged
+	}
+	if c.refreshErr != nil {
+		return nil, c.refreshErr
+	}
+	return s, nil
+}
+
 // ActiveSupervisorKnown reports the active seat and whether the directory read
 // was authoritative. known describes the whole directory, so a successful read
 // with no matching seat returns known=true. Any stale fallback or read error is
 // unknown, not "no seat".
 func (d Directory) ActiveSupervisorKnown(ctx context.Context, id string) (Record, bool, error) {
-	s, err := d.read(ctx)
+	s, err := d.readKnown(ctx)
 	if err != nil {
 		return Record{}, false, err
-	}
-	c := d.cache
-	c.mu.Lock()
-	refreshErr := c.refreshErr
-	if s != c.last || c.last == nil || c.err != nil {
-		refreshErr = errDirectoryChanged
-	}
-	c.mu.Unlock()
-	if refreshErr != nil {
-		return Record{}, false, refreshErr
 	}
 	v, ok := s.byID[id]
 	if !ok {

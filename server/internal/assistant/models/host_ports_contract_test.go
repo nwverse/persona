@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,6 +41,11 @@ func (p stubDirectionPort) DirectionLeads(ctx context.Context) []string {
 		return nil
 	}
 	return p.leads(ctx)
+}
+
+// DirectionIdentities: no direction of a test host changed hands.
+func (p stubDirectionPort) DirectionIdentities(context.Context) (supervisionstore.Identities, error) {
+	return supervisionstore.Identities{}, nil
 }
 
 func (p stubDirectionPort) DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool) {

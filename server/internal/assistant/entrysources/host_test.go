@@ -127,9 +127,9 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 					TodoID:    wireids.TodoID("todo-1"),
 					CreatedAt: createdAt,
 				}
-				projects, tags, exp := c.cardDecisionScopeAndMeta(ctx, ix)
-				if len(projects) != 0 || !slices.Equal(tags, []string{"todo:todo-1"}) || !exp.Equal(expiry) {
-					t.Fatalf("cardDecisionScopeAndMeta = (%v, %v, %v), want ([], [todo:todo-1], %v)", projects, tags, exp, expiry)
+				projects, tags, exp, err := c.cardDecisionScopeAndMeta(ctx, ix)
+				if err != nil || len(projects) != 0 || !slices.Equal(tags, []string{"todo:todo-1"}) || !exp.Equal(expiry) {
+					t.Fatalf("cardDecisionScopeAndMeta = (%v, %v, %v, %v), want ([], [todo:todo-1], %v)", projects, tags, exp, err, expiry)
 				}
 				if c.isLeader(ctx, "lead") {
 					t.Fatal("nil supervisors must report non-leader")

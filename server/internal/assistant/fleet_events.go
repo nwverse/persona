@@ -415,7 +415,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		mid, sid, target, err := convpins.DirectionFileNodeArgs(params, machine)
 		if err != nil {
-			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("%v", err)), true, nil
+			return directionFileNodeReply(convpins.FilingReply{}, nil, directionInvalidf("%v", err)), true, nil
 		}
 		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{Machine: mid, Session: sid, Target: target})
 		return directionFileNodeReply(out, refusal, err), true, nil
@@ -424,12 +424,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, false, nil
 		}
 		return convpins.DirectionFilingNode(params, machine, s.canonical, validSessionID, func(k [2]string) (string, bool, error) {
-			records, err := s.directionSessionRecords(ctx)
-			if err != nil {
-				return "", false, err
-			}
-			e, ok := s.directionEntries(records)[k]
-			return e.Direction, ok && e.live(), nil
+			filed, err := s.filings(ctx).All(ctx)
+			e, ok := filed[k]
+			return e.Lead(), ok, err
 		}, func(id string) string { d, _, _ := s.directions().Snapshot(ctx, id); return d.Project }), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {

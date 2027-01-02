@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/directionid"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 // Identities tells directions from the conversations that lead them, as of one read. It is the only way from one to
@@ -82,6 +83,11 @@ func (i Identities) Of(id string) directionid.ID {
 	return direction("")
 }
 
+// Key is Of for a module: what it stores by, empty for no direction.
+func (i Identities) Key(id string) modapi.WorkspaceDirectionKey {
+	return directionidadapt.Key(i.Of(id))
+}
+
 // Lead is the conversation that leads d, or led it last. It is false for no direction, for one unknown, and for an
 // ended one whose last lead has led another since: Of its answer is always d again, so no write through it can reach
 // another direction.
@@ -96,49 +102,68 @@ func direction(id string) directionid.ID {
 
 // Identities reads them from the seats, whole or not at all: an error when they, or a takeover among them, cannot be
 // read. Only a store that has no seats, which no manager runs on, keeps every direction under the conversation that
-// leads it: known are those.
+// leads it: known are those. It answers from the cached seats while they are authoritative, else from a read of its own.
 func (d Directory) Identities(ctx context.Context, known []string) (Identities, error) {
-	ids := newIdentities()
 	if d.repo == nil {
-		for i, id := range known {
+		ids := newIdentities()
+		known = append(slices.Clone(known), d.ActiveIDs(ctx)...)
+		slices.Sort(known)
+		for i, id := range slices.Compact(known) {
 			if err := ids.add(seat{id: int64(i) + 1, conversation: id}); err != nil {
 				return Identities{}, err
 			}
 		}
 		return ids, nil
 	}
-	err := d.repo.Transaction(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT s.seat_id,s.conversation_id,coalesce(t.from_seat_id,0),coalesce(t.direction_id,'')
- FROM assistant_supervisors s LEFT JOIN assistant_direction_successions t USING (seat_id)
- WHERE s.scope='direction' ORDER BY s.seat_id`)
-		if err != nil {
-			return err
-		}
-		var s seat
-		_, err = pgx.ForEachRow(rows, []any{&s.id, &s.conversation, &s.from, &s.taken}, func() error { return ids.add(s) })
-		return err
-	})
-	if err != nil {
-		return Identities{}, err
+	if s, err := d.readKnown(ctx); err == nil {
+		return s.identities, s.identitiesErr
 	}
-	return ids, nil
+	return readTransaction(ctx, d.repo.Transaction)
 }
 
-// FindDirection is the one of list, the directions by the conversation that leads each, that id names; missing when none
-// is.
-func FindDirection[V any](ctx context.Context, d Directory, list []V, conversation func(V) string, id string, missing error) (found V, err error) {
-	known := make([]string, len(list))
-	for i, v := range list {
-		known[i] = conversation(v)
+// readIdentities tells a takeover that does not hold (invalid) from a failed read: the seats themselves are still good
+// for everything that asks only who is in office.
+func readIdentities(ctx context.Context, tx pgx.Tx) (ids Identities, invalid, err error) {
+	rows, err := tx.Query(ctx, `SELECT s.seat_id,s.conversation_id,coalesce(t.from_seat_id,0),coalesce(t.direction_id,'')
+ FROM assistant_supervisors s LEFT JOIN assistant_direction_successions t USING (seat_id)
+ WHERE s.scope='direction' ORDER BY s.seat_id`)
+	if err != nil {
+		return Identities{}, nil, err
+	}
+	ids = newIdentities()
+	var s seat
+	if _, err = pgx.ForEachRow(rows, []any{&s.id, &s.conversation, &s.from, &s.taken}, func() error {
+		if invalid == nil {
+			invalid = ids.add(s)
+		}
+		return nil
+	}); err != nil || invalid != nil {
+		return Identities{}, invalid, err
+	}
+	return ids, nil, nil
+}
+
+// Begun is the id of a direction created outside every conversation. Its seat is held under id, minted for it alone, and
+// never under the Agent it may refer to, so no earlier seat can name it otherwise, whatever that Agent led before.
+func Begun(id string) modapi.WorkspaceDirectionKey { return directionidadapt.Key(direction(id)) }
+
+// Identify makes an O of each direction list reads, by the conversation that leads it, and the id it keeps.
+func Identify[V, O any](ctx context.Context, d Directory, list func(context.Context) ([]V, error), conversation func(V) string, make func(V, modapi.WorkspaceDirectionKey) O) ([]O, Identities, error) {
+	read, err := list(ctx)
+	if err != nil {
+		return nil, Identities{}, err
+	}
+	known := []string{}
+	for _, v := range read {
+		known = append(known, conversation(v))
 	}
 	ids, err := d.Identities(ctx, known)
 	if err != nil {
-		return found, err
+		return nil, Identities{}, err
 	}
-	if lead, ok := ids.Lead(ids.Of(id)); ok {
-		if i := slices.Index(known, lead); i >= 0 {
-			return list[i], nil
-		}
+	out := []O{}
+	for i, v := range read {
+		out = append(out, make(v, ids.Key(known[i])))
 	}
-	return found, missing
+	return out, ids, nil
 }

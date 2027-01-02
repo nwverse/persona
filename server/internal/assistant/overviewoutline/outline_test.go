@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -23,6 +24,16 @@ import (
 type host struct {
 	st  *db.DB
 	now time.Time
+}
+
+// outlineIdentities is the unchanged (no handover) mapping: a direction id is its lead conversation.
+type outlineIdentities struct{}
+
+func (outlineIdentities) Known(string) bool        { return true }
+func (outlineIdentities) Fixed(id string) string   { return id }
+func (outlineIdentities) Stored(key string) string { return key }
+func (outlineIdentities) Filed(id string) (string, bool) {
+	return id, id != ""
 }
 
 func (h *host) OutlineLanguage(context.Context) string {
@@ -63,7 +74,8 @@ func newHarness(t *testing.T) *harness {
 	h := &host{st: d, now: time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)}
 	mux := http.NewServeMux()
 	overviewoutline.Register(func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }, storeBase{st: d},
-		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil, nil)
+		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil,
+		func(context.Context) (supervisionstore.DirectionKeys, error) { return outlineIdentities{}, nil }, nil)
 	return &harness{t: t, h: h, mux: mux}
 }
 
@@ -537,7 +549,8 @@ func TestRepositoryStoreExposesOutlineStore(t *testing.T) {
 	h := &host{now: time.Date(2026, 12, 22, 9, 30, 0, 0, time.UTC)}
 	mux := http.NewServeMux()
 	overviewoutline.Register(func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }, storeBase{st: composite},
-		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil, nil)
+		func() time.Time { return h.now }, h.OutlineLanguage, h.OutlineDirectionLabels, nil, nil,
+		func(context.Context) (supervisionstore.DirectionKeys, error) { return outlineIdentities{}, nil }, nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/assistant/overview-outline", nil))
 	if rec.Code == http.StatusServiceUnavailable {

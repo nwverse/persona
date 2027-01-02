@@ -5,17 +5,20 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -577,5 +580,34 @@ func TestExternalReviewMirrorDoesNotTimeOut(t *testing.T) {
 	}
 	if got := restarted.inbox.look().Items()[id]; got.ExternalReview != nil || got.Handling != nil || got.Tier == record.TierAction {
 		t.Fatalf("mirror escalated after restart: %+v", got)
+	}
+}
+
+type directionReadFailureStore struct{ *repositorystore.Store }
+
+func (directionReadFailureStore) Transaction(context.Context, func(pgx.Tx) error) error {
+	return errors.New("supervision read failed")
+}
+
+// A registry read failure is returned without writing Tried or recording activity, and the recipient is not moved to
+// the main conversation.
+func TestExternalMappingReadFailureStopsDelivery(t *testing.T) {
+	f := newExternalRoutingFixture(t)
+	f.Service.setStore(func() Store { return directionReadFailureStore{Store: f.store} })
+	dest := &externalDelivery{Target: externalTarget{Kind: w.ExternalTargetDirection, ID: "dir_source"}}
+	sender := externalDispatch{Service: f.Service, store: f.store}
+	saved := false
+	save := func() error { saved = true; return nil }
+	work := w.ExternalInboxWork{ExternalInboxEvent: w.ExternalInboxEvent{Key: "mapping-failure"}}
+	active, activeErr := sender.Active(t.Context(), *dest)
+	if activeErr == nil || active {
+		t.Fatalf("Active on unreadable mapping = %v, %v; want error", active, activeErr)
+	}
+	err := sender.SendOwner(t.Context(), work, dest, w.ExternalDeliveryAuto, save)
+	if err == nil || !strings.Contains(err.Error(), "supervision read failed") {
+		t.Fatalf("SendOwner error = %v, want the registry read failure", err)
+	}
+	if dest.Tried || saved || dest.Session != "" {
+		t.Fatalf("Tried=%v saved=%v session=%q: a failed read must not reserve or redirect delivery", dest.Tried, saved, dest.Session)
 	}
 }

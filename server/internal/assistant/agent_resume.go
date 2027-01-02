@@ -313,7 +313,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			startParams["tool_env"] = maps.Clone(t.ToolEnv)
 		}
 	}
-	if err := checkStopLossStart(s, sctx, resumeTodoID, am.ID, cmp.Or(c.Launcher, c.Agent), c.Model); err != nil {
+	if err := s.stopLossTargets().CheckStart(sctx, resumeTodoID, am.ID, cmp.Or(c.Launcher, c.Agent), c.Model); err != nil {
 		sendNote.sent(sctx, err)
 		return "", task.sendFailed(sctx, s, err)
 	}

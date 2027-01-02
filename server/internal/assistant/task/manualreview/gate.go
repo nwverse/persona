@@ -163,13 +163,14 @@ type Task struct {
 type Gate struct {
 	store Store
 	lookup
+	seats  Seats
 	parent func(context.Context, string, string) (book.Todo, error)
 	logf   func(string, ...any)
 }
 
 func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting bool) ([]string, error) {
 	var warnings []string
-	var policy *config
+	var policy *policy
 	for i, t := range tasks {
 		if starting && t.skipped {
 			continue
@@ -178,13 +179,14 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			continue
 		}
 		if policy == nil {
-			cfg, err := Resolve(ctx, g.store, caller)
+			cfg, err := Resolve(ctx, g.store, caller, g.seats)
 			if err != nil {
 				return nil, err
 			}
 			policy = &cfg
 		}
-		mode := policy.For(t.direction)
+		// A task names a direction as its caller or its supervisor does, in a plan too; a to-do keeps a stored label.
+		mode := policy.For(policy.ids.Fixed(strings.TrimSpace(t.direction)))
 		// A main-conversation dispatch may omit the parent's direction.
 		// Resolve its persisted label before considering ordinary takeover.
 		if t.explicit() && t.Parent != "" && len(policy.Directions) > 0 {
@@ -195,7 +197,7 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			if found {
 				effective := *policy
 				effective.Mode = mode
-				mode = effective.For(parent.DirectionID)
+				mode = effective.For(policy.ids.Stored(strings.TrimSpace(parent.DirectionID)))
 			}
 		}
 		if mode == Off && !t.attached {
@@ -235,8 +237,8 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 	return warnings, nil
 }
 
-func NewGate(st Store, parent func(context.Context, string, string) (book.Todo, error), logf func(string, ...any)) Gate {
-	return Gate{store: st, parent: parent, logf: logf}
+func NewGate(st Store, seats Seats, parent func(context.Context, string, string) (book.Todo, error), logf func(string, ...any)) Gate {
+	return Gate{store: st, seats: seats, parent: parent, logf: logf}
 }
 
 func (g Gate) WithParents(find func(context.Context, string) (book.Todo, bool, error), open func() []book.Todo, repos func(context.Context, []string) (map[string][]repository.TaskRepository, error), visible func([]string) (map[string]bool, error)) Gate {

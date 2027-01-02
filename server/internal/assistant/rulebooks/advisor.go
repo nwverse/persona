@@ -206,12 +206,13 @@ func (c *Component) auditRules(ctx context.Context, t auditTarget, now, asOf tim
 	if c.storeInstalled() {
 		books = filterValidRulebooks(snap.rulebooks)
 	}
+	led := c.ledBy(ctx, t.Session, books...)
 	for _, b := range books {
 		if t.Direction == "" {
 			if b.Audience.Project != "" || !slices.Contains(b.Audience.Roles, "main") {
 				continue
 			}
-		} else if !rulebookForLeader(b.Audience, t.Session, project) {
+		} else if !rulebookForLeader(b.Audience, led, project) {
 			continue
 		}
 		entries, err := c.Entries(ctx, b.Slug, personal)

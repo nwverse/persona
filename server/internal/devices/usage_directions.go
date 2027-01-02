@@ -17,6 +17,22 @@ type usageDirectionStore interface {
 	UsageDirectionSpans(context.Context, time.Time, time.Time) ([]usagestore.UsageDirectionSpan, error)
 }
 
+// UsageDirectionIdentity names the directions usage is stored by: Filed is the conversation that leads the direction of a
+// stored key now, and false when none does.
+type UsageDirectionIdentity interface {
+	Filed(key string) (conversation string, ok bool)
+}
+
+// shownDirection is a stored owner as the report names it. Main and unassigned are no directions, and a direction no
+// conversation leads any more has no name to show.
+func shownDirection(id wireids.ConversationID, directions UsageDirectionIdentity) wireids.ConversationID {
+	if directions == nil || id == "" || id == devicewire.UsageMain || id == devicewire.UsageUnassigned {
+		return id
+	}
+	lead, _ := directions.Filed(string(id))
+	return wireids.ConversationID(lead)
+}
+
 // directionWindow includes the current bucket. Only ten-minute resolution
 // survives for a full week. Never prorate a stored bucket.
 func directionWindow(now time.Time, name string) (time.Time, time.Time, bool) {
@@ -71,6 +87,14 @@ func (d *Devices) usageDirections(ctx context.Context, name string, from, to tim
 		}
 	}
 	sums := map[wireids.ConversationID]*directionSum{}
+	var identity UsageDirectionIdentity
+	if d.opts.UsageDirectionIdentity != nil {
+		var err error
+		identity, err = d.opts.UsageDirectionIdentity(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
 	for _, s := range spans {
 		addTokens(&out.Total, s.Total)
 		left := s.Total
@@ -86,10 +110,11 @@ func (d *Devices) usageDirections(ctx context.Context, name string, from, to tim
 			s.Parts = append(s.Parts, devicewire.UsageAllocation{UsageOwner: unassignedUsage, UsageTokens: left})
 		}
 		for _, p := range s.Parts {
-			sum := sums[p.DirectionID]
+			directionID := shownDirection(p.DirectionID, identity)
+			sum := sums[directionID]
 			if sum == nil {
 				sum = &directionSum{models: partSums{}, launchers: partSums{}, agents: partSums{}, roles: partSums{}}
-				sums[p.DirectionID] = sum
+				sums[directionID] = sum
 			}
 			addTokens(&sum.total, p.UsageTokens)
 			sum.models.add(s.Model, p.UsageTokens)

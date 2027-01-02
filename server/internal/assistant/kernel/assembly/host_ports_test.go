@@ -41,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/undelivered"
@@ -87,6 +88,9 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 		DirectionLeads:  func(context.Context) []string { return []string{"lead-1"} },
 		DirectionPinPick: func(_ context.Context, machine, sid string) (models.ModelPick, bool) {
 			return models.ModelPick{MachineID: machine, Launcher: "claude", Model: "sonnet"}, sid == "lead-1"
+		},
+		DirectionIdentities: func(context.Context) (supervisionstore.Identities, error) {
+			return supervisionstore.Identities{}, errors.New("seats unread")
 		},
 		SwitchAllConversation: func(_ context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
 			return sid, assistantwire.ModelConversationRoleSupervisor, "code"
@@ -136,6 +140,9 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	if pick, ok := directions.DirectionPinPick(ctx, "machine-1", "lead-1"); !ok || pick.Launcher != "claude" || pick.Model != "sonnet" {
 		t.Fatalf("DirectionPinPick = %+v ok=%v, want claude/sonnet", pick, ok)
 	}
+	if _, err := directions.DirectionIdentities(ctx); err == nil || err.Error() != "seats unread" {
+		t.Fatalf("DirectionIdentities hid why the seats cannot be read: %v", err)
+	}
 
 	expectPanic := func(name, wantSub string, fn func()) {
 		t.Helper()
@@ -171,6 +178,7 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 			IsDirectionLead:          func(context.Context, string) bool { return false },
 			DirectionLeads:           func(context.Context) []string { return nil },
 			DirectionPinPick:         func(context.Context, string, string) (models.ModelPick, bool) { return models.ModelPick{}, false },
+			DirectionIdentities:      func(context.Context) (supervisionstore.Identities, error) { return supervisionstore.Identities{}, nil },
 			WorkflowBudgetController: func() *workflowbudget.Controller { return controller },
 			OnWorkflowBudgetResumed:  func(context.Context, assistantwire.WorkflowID) {},
 		}
@@ -192,6 +200,7 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 		{"IsDirectionLead", func(p *ModelsPorts) { p.IsDirectionLead = nil }},
 		{"DirectionLeads", func(p *ModelsPorts) { p.DirectionLeads = nil }},
 		{"DirectionPinPick", func(p *ModelsPorts) { p.DirectionPinPick = nil }},
+		{"DirectionIdentities", func(p *ModelsPorts) { p.DirectionIdentities = nil }},
 		{"WorkflowBudgetController", func(p *ModelsPorts) { p.WorkflowBudgetController = nil }},
 		{"OnWorkflowBudgetResumed", func(p *ModelsPorts) { p.OnWorkflowBudgetResumed = nil }},
 	} {

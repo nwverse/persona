@@ -77,9 +77,15 @@ type Change struct {
 	summary  string
 	cardText func(l i18n.Lang) string
 	apply    func(ctx context.Context) (string, error)
+	digest   string
 }
 
 // Parts are the change's summary, the card's text and what approving it applies; each is empty when it has none.
 func (c *Change) Parts() (summary string, cardText func(l i18n.Lang) string, apply func(ctx context.Context) (string, error)) {
 	return c.summary, c.cardText, c.apply
 }
+
+// Digest tells this change from any other (settings.ProposalDigest), by what it stores: the card's text names rulebooks
+// only, and the conversation that leads a direction when the card is shown may lead another when it is approved. Empty
+// for a change that only its card's text tells.
+func (c *Change) Digest() string { return c.digest }

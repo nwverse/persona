@@ -77,12 +77,20 @@ func (h externalDispatch) Select(ctx context.Context, work w.ExternalInboxWork) 
 }
 
 func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRoutingConfiguration) (map[externalTarget]externalCandidateBrief, error) {
+	ids, err := s.directionIdentities(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var records map[string]directionowner.Direction
 	loaded := true
 	if slices.ContainsFunc(config.Lookup.Matches, func(m w.ExternalBindingMatch) bool {
 		return m.TargetKind == w.ExternalTargetDirection
 	}) {
-		records, loaded = s.directions().All(ctx)
+		all, ok := s.directions().All(ctx)
+		loaded = ok
+		if ok {
+			records = source.KeyDirectionRecords(ids, all)
+		}
 	}
 	return source.ExternalTargetBriefs(config, s.book().Now, records, loaded)
 }

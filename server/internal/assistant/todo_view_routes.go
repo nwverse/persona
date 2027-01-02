@@ -497,7 +497,8 @@ func (s *Service) todoReconcileRoutes() {
 func (s *Service) overviewDigestRoutes() *overviewoutline.Trigger {
 	overviewdigest.Register(s, s.handle, func() any { return s.store() }, s.viewBook.Now)
 	return overviewoutline.Register(s.handle, s, s.viewBook.Now, func(ctx context.Context) string { return answerLanguage(string(s.botLang(ctx))) },
-		func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, s.settings(ctx)) }, s.isMain, s.isLeader, s.models().PurposeModel)
+		func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, s.settings(ctx)) }, s.isMain, s.isLeader,
+		s.directionKeys, s.models().PurposeModel)
 }
 
 // OverviewDigestInput implements overviewdigest.Source over the same hydrated read as GET /api/v1/todos.

@@ -504,7 +504,7 @@ func ParseDirectionSessionInfo(machine, sid string, raw json.RawMessage) (proto.
 
 // DirectionFileNodeReply formats the outcome of a local direction.file node RPC.
 func DirectionFileNodeReply(
-	direction, previous *string, changed bool,
+	out FilingReply,
 	hasRefusal bool, refusalStatus int, refusalCode string, refusalErr, refusalCall, err error,
 	isInvalid func(error) bool,
 ) map[string]any {
@@ -530,7 +530,7 @@ func DirectionFileNodeReply(
 		}
 		return map[string]any{"status": status, "error": err.Error()}
 	default:
-		return map[string]any{"status": "ok", "direction": direction, "previous": previous, "changed": changed}
+		return map[string]any{"status": "ok", "direction": out.direction, "previous": out.previous, "changed": out.changed}
 	}
 }
 

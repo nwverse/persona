@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -46,7 +47,10 @@ func EffectiveLinkTime(ctx context.Context, now time.Time) time.Time {
 // UsageMembership joins a batch of local session counts to the manager's
 // directions. Neither a launcher, a directory nor a session ID alone proves
 // ownership. Only registered directions, including ended ones, can own usage.
+// The leader table is by conversation. Every direction here is the id it keeps
+// (#52733): one no seat knows, as it ended before there were any, is its own.
 type UsageMembership struct {
+	keys            supervisionstore.DirectionKeys
 	known           map[string]bool
 	leaders         map[[2]string]wireids.ConversationID
 	filed           map[[2]string]string
@@ -59,14 +63,19 @@ type usageLink struct {
 	from, until                         time.Time
 }
 
-func NewUsageMembership(main string, special map[[2]string]bool, known map[string]bool) *UsageMembership {
-	m := &UsageMembership{known: known, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
+// NewUsageMembership builds the leader table from special conversations and the conversations known to lead or have led
+// a direction.
+func NewUsageMembership(main string, special map[[2]string]bool, known map[string]bool, keys supervisionstore.DirectionKeys) *UsageMembership {
+	m := &UsageMembership{keys: keys, known: map[string]bool{}, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
+	for conversation := range known {
+		m.known[keys.Fixed(conversation)], m.known[keys.Stored(conversation)] = true, true // the one it leads, and the one named after it
+	}
 	for key := range special {
 		switch {
 		case key[1] == main && main != "":
 			m.leaders[key] = devicewire.UsageMain
 		case known[key[1]]:
-			m.leaders[key] = wireids.ConversationID(key[1])
+			m.leaders[key] = wireids.ConversationID(keys.Fixed(key[1]))
 		}
 	}
 	return m
@@ -76,8 +85,8 @@ func NewUsageMembership(main string, special map[[2]string]bool, known map[strin
 // exposes PersonaStartedSessions, loads the recent Persona-started sessions so
 // unassigned usage distinguishes platform-started sessions (unknown) from
 // standalone terminal sessions (manual).
-func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, known map[string]bool, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
-	m := NewUsageMembership(main, special, known)
+func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, known map[string]bool, keys supervisionstore.DirectionKeys, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
+	m := NewUsageMembership(main, special, known, keys)
 	if reader, ok := store.(interface {
 		PersonaStartedSessions(context.Context, time.Time, []string, []string) (map[[2]string]time.Time, error)
 	}); ok {
@@ -119,7 +128,7 @@ func (m *UsageMembership) SetPersonaSessions(sessions map[[2]string]time.Time) {
 	m.personaSessions = cp
 }
 
-// File ignores tombstones retained only for undo.
+// File takes the direction as the filing keeps it. It ignores tombstones retained only for undo.
 func (m *UsageMembership) File(key [2]string, direction string, live bool) {
 	if live {
 		m.filed[key] = direction
@@ -128,9 +137,13 @@ func (m *UsageMembership) File(key [2]string, direction string, live bool) {
 
 // Link includes released assignments so replaying an old minute still
 // finds the worker's then-current task. Only legacy tasks need inference.
+// A direction no one knows stays as it is, and owns nothing (Lookup).
 func (m *UsageMembership) Link(machine, session, task, direction string, stored bool, from time.Time, ends ...*time.Time) {
 	if machine == "" || session == "" || direction == "" && (stored || task == "") {
 		return
+	}
+	if direction != "" { // the to-do's label, whether or not the to-do also marks it as its own
+		direction = m.keys.Stored(direction)
 	}
 	link := usageLink{machine: machine, session: session, direction: direction, legacy: task, from: from}
 	for _, end := range ends {
@@ -181,11 +194,20 @@ func (m *UsageMembership) Lookup(canonical func(string) string, root conversatio
 		}
 	}
 	effective := sync.OnceValue(func() map[string]string {
-		directions := make(map[string]string, len(m.known))
-		for id := range m.known {
-			directions[id] = id
+		// The workspace resolver checks supervisor/origin conversation ids; give it the conversations that lead
+		// known directions, then convert its answers, conversations all, back to stable ids here.
+		conversations := map[string]string{}
+		for key, id := range m.leaders {
+			if id != devicewire.UsageMain {
+				conversations[key[1]] = key[1]
+			}
 		}
-		return legacy(directions)
+		resolved := legacy(conversations)
+		out := make(map[string]string, len(resolved))
+		for todoID, raw := range resolved {
+			out[todoID] = m.keys.Fixed(raw)
+		}
+		return out
 	})
 	roots := map[[2]string][2]string{}
 	hasRoot := map[[2]string]bool{}

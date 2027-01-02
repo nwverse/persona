@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const maxRequestBytes = 256 * 1024
@@ -21,10 +23,11 @@ const maxRequestBytes = 256 * 1024
 // host is what the assistant root lends the routes: its store, clock, the owner's language for model-facing output and
 // the display names of directions ("" is the main conversation).
 type host struct {
-	store  func() any
-	now    func() time.Time
-	lang   func(context.Context) string
-	labels func(context.Context) map[string]string
+	store          func() any
+	now            func() time.Time
+	lang           func(context.Context) string
+	labels         func(context.Context) map[string]string
+	readIdentities func(context.Context) (supervisionstore.DirectionKeys, error)
 }
 
 func (h host) OutlineStore() Store {
@@ -40,6 +43,71 @@ func (h host) OutlineDirectionLabels(ctx context.Context) map[string]string {
 	return h.labels(ctx)
 }
 
+// identities loads the mapping once for a request.
+func (h host) identities(ctx context.Context) (supervisionstore.DirectionKeys, error) {
+	return h.readIdentities(ctx)
+}
+
+// of converts a caller direction id to the stable storage id. Empty is the main conversation.
+func (h host) of(ctx context.Context, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	ids, err := h.identities(ctx)
+	if err != nil {
+		return "", err
+	}
+	return ids.Fixed(raw), nil
+}
+
+// scopeOf converts a prompt scope: "global" is not a direction and stays.
+func (h host) scopeOf(ctx context.Context, scope string) (string, error) {
+	scope = normalizeScope(scope)
+	if scope == assistantwire.OutlinePromptScopeGlobal {
+		return scope, nil
+	}
+	return h.of(ctx, scope)
+}
+
+// promptScopes converts a request scope to its stored scope and the conversation scope used for labels/output.
+func (h host) promptScopes(ctx context.Context, raw string) (fixed, display string, err error) {
+	fixed, err = h.scopeOf(ctx, raw)
+	if err != nil || fixed == assistantwire.OutlinePromptScopeGlobal {
+		return fixed, fixed, err
+	}
+	display, err = h.scopeLead(ctx, fixed)
+	if err != nil {
+		return "", "", err
+	}
+	return fixed, display, nil
+}
+
+// scopeLead converts a stored scope back for output; global stays.
+func (h host) scopeLead(ctx context.Context, scope string) (string, error) {
+	if scope == assistantwire.OutlinePromptScopeGlobal {
+		return scope, nil
+	}
+	return h.leadID(ctx, scope)
+}
+
+// leadID maps one stored direction id to its output conversation id.
+func (h host) leadID(ctx context.Context, stored string) (string, error) {
+	ids, err := h.identities(ctx)
+	if err != nil {
+		return "", err
+	}
+	lead, _ := ids.Filed(stored)
+	return lead, nil
+}
+
+// leadNodes names the directions of nodes, and of those under them, by who leads them.
+func leadNodes(nodes []assistantwire.OutlineNode, leadOf func(string) string) {
+	for i := range nodes {
+		nodes[i].DirectionID = wireids.ConversationID(leadOf(string(nodes[i].DirectionID)))
+		leadNodes(nodes[i].Children, leadOf)
+	}
+}
+
 // Register installs every outline route through the root's routing seam and returns the automatic extraction, a
 // kernel module the root registers (trigger.go). base is the assistant's platform (its store, log and time zone, and
 // the computers a turn is read through), lang the owner's language, labels the directions' display names, isMain and
@@ -47,16 +115,30 @@ func (h host) OutlineDirectionLabels(ctx context.Context) map[string]string {
 // purpose's model (assistantwire.PurposeOverviewOutline).
 func Register(handle func(string, http.HandlerFunc), base platform.Base, now func() time.Time,
 	lang func(context.Context) string, labels func(context.Context) map[string]string,
-	isMain, isLeader func(ctx context.Context, id string) bool, model func(purpose string) *ai.Client) *Trigger {
-	h := host{store: func() any { return base.Store() }, now: now, lang: lang, labels: labels}
+	isMain, isLeader func(ctx context.Context, id string) bool,
+	identities func(context.Context) (supervisionstore.DirectionKeys, error), model func(purpose string) *ai.Client) *Trigger {
+	h := host{store: func() any { return base.Store() }, now: now, lang: lang, labels: labels, readIdentities: identities}
 	handle(assistantwire.RouteOverviewOutline, listHandler(h))
 	handle(assistantwire.RouteOverviewOutlineNodeAdd, func(w http.ResponseWriter, r *http.Request) {
 		var in assistantwire.OutlineNodeAdd
 		if !decode(w, r, &in) {
 			return
 		}
+		fixed, err := h.of(r.Context(), strings.TrimSpace(string(in.DirectionID)))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		in.DirectionID = wireids.ConversationID(fixed)
 		out, err := Add(r.Context(), h.OutlineStore(), in, h.OutlineNow(), zoneOf(r))
-		reply(w, out, err)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if lead, lerr := h.leadID(r.Context(), string(out.DirectionID)); lerr == nil {
+			out.DirectionID = wireids.ConversationID(lead)
+		}
+		reply(w, out, nil)
 	})
 	handle(assistantwire.RouteOverviewOutlineNodeEdit, func(w http.ResponseWriter, r *http.Request) {
 		var in assistantwire.OutlineNodeEdit
@@ -64,7 +146,14 @@ func Register(handle func(string, http.HandlerFunc), base platform.Base, now fun
 			return
 		}
 		out, err := Edit(r.Context(), h.OutlineStore(), r.PathValue("id"), in, h.OutlineNow())
-		reply(w, out, err)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if lead, lerr := h.leadID(r.Context(), string(out.DirectionID)); lerr == nil {
+			out.DirectionID = wireids.ConversationID(lead)
+		}
+		reply(w, out, nil)
 	})
 	ack := func(on bool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -89,8 +178,13 @@ func Register(handle func(string, http.HandlerFunc), base platform.Base, now fun
 		}
 		var direction *string
 		if in.DirectionID != nil {
-			d := strings.TrimSpace(string(*in.DirectionID))
-			direction = &d
+			raw := strings.TrimSpace(string(*in.DirectionID))
+			fixed, err := h.of(r.Context(), raw)
+			if err != nil {
+				reply(w, nil, err)
+				return
+			}
+			direction = &fixed
 		}
 		n, err := ClearRead(r.Context(), h.OutlineStore(), direction, h.OutlineNow())
 		reply(w, map[string]int64{"cleared": n}, err)
@@ -100,37 +194,71 @@ func Register(handle func(string, http.HandlerFunc), base platform.Base, now fun
 		if !decode(w, r, &in) {
 			return
 		}
+		fixed, err := h.of(r.Context(), strings.TrimSpace(string(in.DirectionID)))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		in.DirectionID = wireids.ConversationID(fixed)
 		out, err := Ingest(r.Context(), h.OutlineStore(), in, h.OutlineNow(), zoneOf(r))
 		reply(w, out, err)
 	})
 	handle(assistantwire.RouteOverviewOutlinePromptGet, func(w http.ResponseWriter, r *http.Request) {
-		scope := normalizeScope(r.URL.Query().Get("scope"))
-		out, err := PromptConfig(r.Context(), h.OutlineStore(), scope, h.OutlineLanguage(r.Context()), labelOf(r.Context(), h, scope))
-		reply(w, out, err)
+		fixed, display, err := h.promptScopes(r.Context(), r.URL.Query().Get("scope"))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		out, err := PromptConfig(r.Context(), h.OutlineStore(), fixed, h.OutlineLanguage(r.Context()), labelOf(r.Context(), h, display))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		out.Scope = display
+		reply(w, out, nil)
 	})
 	handle(assistantwire.RouteOverviewOutlinePromptPut, func(w http.ResponseWriter, r *http.Request) {
 		var in assistantwire.OutlinePromptConfig
 		if !decode(w, r, &in) {
 			return
 		}
+		fixed, display, err := h.promptScopes(r.Context(), in.Scope)
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		in.Scope = fixed
 		if err := PutPromptConfig(r.Context(), h.OutlineStore(), in, h.OutlineNow()); err != nil {
 			reply(w, nil, err)
 			return
 		}
-		scope := normalizeScope(in.Scope)
-		out, err := PromptConfig(r.Context(), h.OutlineStore(), scope, h.OutlineLanguage(r.Context()), labelOf(r.Context(), h, scope))
-		reply(w, out, err)
-	})
-	handle(assistantwire.RouteOverviewOutlinePromptDelete, func(w http.ResponseWriter, r *http.Request) {
-		scope := normalizeScope(r.URL.Query().Get("scope"))
-		if err := ResetPromptConfig(r.Context(), h.OutlineStore(), scope); err != nil {
+		out, err := PromptConfig(r.Context(), h.OutlineStore(), fixed, h.OutlineLanguage(r.Context()), labelOf(r.Context(), h, display))
+		if err != nil {
 			reply(w, nil, err)
 			return
 		}
-		out, err := PromptConfig(r.Context(), h.OutlineStore(), scope, h.OutlineLanguage(r.Context()), labelOf(r.Context(), h, scope))
-		reply(w, out, err)
+		out.Scope = display
+		reply(w, out, nil)
 	})
-	return newTrigger(base, now, lang, labels, isMain, isLeader, func() JSONModel {
+	handle(assistantwire.RouteOverviewOutlinePromptDelete, func(w http.ResponseWriter, r *http.Request) {
+		fixed, display, err := h.promptScopes(r.Context(), r.URL.Query().Get("scope"))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		if err := ResetPromptConfig(r.Context(), h.OutlineStore(), fixed); err != nil {
+			reply(w, nil, err)
+			return
+		}
+		out, err := PromptConfig(r.Context(), h.OutlineStore(), fixed, h.OutlineLanguage(r.Context()), labelOf(r.Context(), h, display))
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		out.Scope = display
+		reply(w, out, nil)
+	})
+	return newTrigger(base, now, lang, labels, isMain, isLeader, identities, func() JSONModel {
 		if model == nil {
 			return nil
 		}
@@ -160,17 +288,47 @@ func listHandler(h host) http.HandlerFunc {
 		q := r.URL.Query()
 		var direction *string
 		if q.Has("direction_id") {
-			d := strings.TrimSpace(q.Get("direction_id"))
-			direction = &d
+			fixed, err := h.of(r.Context(), strings.TrimSpace(q.Get("direction_id")))
+			if err != nil {
+				reply(w, nil, err)
+				return
+			}
+			direction = &fixed
 		}
 		rows, err := st.ListOutlineNodes(r.Context(), direction)
 		if err != nil {
 			reply(w, nil, err)
 			return
 		}
+		ids, err := h.identities(r.Context())
+		if err != nil {
+			reply(w, nil, err)
+			return
+		}
+		leadOf := func(stored string) string {
+			lead, _ := ids.Filed(stored)
+			return lead
+		}
 		labels := h.OutlineDirectionLabels(r.Context())
 		ans := build(rows, query{Direction: direction, GroupBy: q.Get("group_by"), View: q.Get("view"), Now: h.OutlineNow(),
-			Zone: zoneOf(r), Label: func(id string) string { return labels[id] }})
+			Zone: zoneOf(r), Label: func(id string) string {
+				lead := leadOf(id)
+				if label := labels[lead]; label != "" {
+					return label
+				}
+				return lead
+			}})
+		if direction != nil {
+			ans.DirectionID = wireids.ConversationID(leadOf(*direction))
+		}
+		if ans.GroupBy == assistantwire.OutlineGroupByDirection {
+			for i := range ans.Sections {
+				ans.Sections[i].Key = leadOf(ans.Sections[i].Key)
+			}
+		}
+		for _, section := range ans.Sections {
+			leadNodes(section.Nodes, leadOf)
+		}
 		w.Header().Set("Cache-Control", "no-store")
 		apierr.WriteJSON(w, ans)
 	}

@@ -132,8 +132,8 @@ func TestAuthorizeDirectionView(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if got != tc.wantTenure {
-				t.Fatalf("tenure = %q, want %q", got, tc.wantTenure)
+			if got.TenureID != tc.wantTenure || got.ID != tc.view.ID {
+				t.Fatalf("authorized %q of %q, want %q of %q", got.TenureID, got.ID, tc.wantTenure, tc.view.ID)
 			}
 		})
 	}
@@ -207,16 +207,16 @@ func TestRapidAuthorizeDirectionView(t *testing.T) {
 			if err != modapi.ErrWorkspaceLeadUnauthorized {
 				rt.Fatalf("err = %v, want ErrWorkspaceLeadUnauthorized for view=%+v call=%+v", err, view, call)
 			}
-			if got != "" {
-				rt.Fatalf("unauthorized call returned tenure %q", got)
+			if got.ID != "" || got.TenureID != "" {
+				rt.Fatalf("unauthorized call returned %+v", got)
 			}
 			return
 		}
 		if err != nil {
 			rt.Fatalf("authorized call err = %v, view=%+v call=%+v", err, view, call)
 		}
-		if got != modapi.WorkspaceTenureID(tenure) {
-			rt.Fatalf("tenure = %q, want authoritative %q", got, tenure)
+		if got.TenureID != modapi.WorkspaceTenureID(tenure) || got.ID != directionID {
+			rt.Fatalf("authorized %q of %q, want %q", got.TenureID, got.ID, tenure)
 		}
 	})
 }

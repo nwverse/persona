@@ -483,16 +483,17 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.supervisionPromptSetting(supervisionprompt.LeaderAcceptanceKey, getSet),
 		s.supervisionPromptSetting(supervisionprompt.AutoReviewFocusKey, getSet),
 		{Setting: settings.ManagerEntry(manualreview.Key, getSet),
-			get: func(ctx context.Context) (string, error) { return manualreview.Document(ctx, s.store()) },
+			get: func(ctx context.Context) (string, error) {
+				return manualreview.Shown(ctx, s.store(), s.supervisors(ctx))
+			},
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-				if _, err := manualreview.Parse(raw); err != nil {
-					return nil, err
-				}
-				before, err := manualreview.Document(ctx, s.store())
+				change, err := manualreview.Prepare(ctx, s.store(), s.supervisors(ctx), raw)
 				if err != nil {
 					return nil, err
 				}
-				return &ownChange{preview: &settingChangePreview{before: before, after: string(raw)}, apply: func(ctx context.Context) (string, error) { return manualreview.Save(ctx, s.store(), raw) }}, nil
+				before, after := change.Preview()
+				return &ownChange{preview: &settingChangePreview{before: before, after: after}, proposalDigest: settingProposalDigest(manualreview.Key, "set", before, change.Stored()),
+					apply: func(ctx context.Context) (string, error) { return change.Save(ctx, s.store()) }}, nil
 			}},
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
@@ -2923,7 +2924,7 @@ func bookChange(c *rulebooks.Change, err error) (*ownChange, error) {
 		return nil, err
 	}
 	summary, cardText, apply := c.Parts()
-	return &ownChange{summary: summary, cardText: cardText, apply: apply}, nil
+	return &ownChange{summary: summary, cardText: cardText, apply: apply, proposalDigest: c.Digest()}, nil
 }
 
 func (s *Service) getPermissionPolicy(ctx context.Context) (string, error) {

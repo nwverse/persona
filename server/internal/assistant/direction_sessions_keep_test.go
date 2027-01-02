@@ -124,14 +124,12 @@ func TestDirectionKeepHoldsTheCurrentDirectionsSessions(t *testing.T) {
 
 // directionKeepBook stores entries as the book and has the manager read it again (a book written by writes the
 // limit would refuse, as an Undo or a filed Agent that stopped following its task can leave it).
-func directionKeepBook(t *testing.T, s *Service, entries map[string]directionFiling) {
+func directionKeepBook(t *testing.T, s *Service, entries map[string]map[string]any) {
 	t.Helper()
 	if err := s.store().PutSetting(context.Background(), directionSessionsSettingKey, entries); err != nil {
 		t.Fatal(err)
 	}
-	s.directionFilings.mu.Lock()
-	s.directionFilings.loaded = false
-	s.directionFilings.mu.Unlock()
+	s.directionFilings.Reread()
 }
 
 // A direction keeps 50: the owner's filings first, newest first, then the conversations its leader opened. Another
@@ -140,13 +138,13 @@ func TestDirectionKeepHoldsFiftyPerDirectionFilingsFirst(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	ctx := context.Background()
 	base := time.Now().Add(-24 * time.Hour).UTC()
-	entries := map[string]directionFiling{
-		archiveread.RuntimeListID("box", "agent-of-b"): {Direction: "conv_lead_b", By: titleByUser, At: base, Title: "B's"},
+	entries := map[string]map[string]any{
+		archiveread.RuntimeListID("box", "agent-of-b"): {"direction": "conv_lead_b", "by": titleByUser, "at": base, "title": "B's"},
 	}
 	file := func(n int) {
 		for i := range n {
 			id := fmt.Sprintf("agent-%02d", i)
-			entries[archiveread.RuntimeListID("box", id)] = directionFiling{Direction: "conv_lead_a", By: titleByUser, At: base.Add(time.Duration(i) * time.Minute), Title: id}
+			entries[archiveread.RuntimeListID("box", id)] = map[string]any{"direction": "conv_lead_a", "by": titleByUser, "at": base.Add(time.Duration(i) * time.Minute), "title": id}
 		}
 		directionKeepBook(t, e.s, entries)
 	}
@@ -194,10 +192,8 @@ func TestProfileLeavesKeepOutWhenPlacementsCannotBeRead(t *testing.T) {
 		key    string
 		reread func(s *Service)
 	}{
-		{directionSessionsKey, func(s *Service) {
-			s.directionFilings.mu.Lock()
-			s.directionFilings.loaded = false
-			s.directionFilings.mu.Unlock()
+		{directionSessionsSettingKey, func(s *Service) {
+			s.directionFilings.Reread()
 		}},
 		{origins.Key, func(s *Service) { s.originsBook.Store(nil) }},
 		{deletedConversationsKey, func(s *Service) {
@@ -331,9 +327,9 @@ func TestAutoArchiveLooksAgainBeforeEachWrite(t *testing.T) {
 	}
 	at := time.Now().UTC()
 	onArchive = func() { // the owner files both, as the book has it once that write is saved
-		directionKeepBook(t, ft.s, map[string]directionFiling{
-			archiveread.RuntimeListID("box", "agent-x"): {Direction: "conv_lead_a", By: titleByUser, At: at, Title: "Agent agent-x"},
-			archiveread.RuntimeListID("box", "agent-y"): {Direction: "conv_lead_a", By: titleByUser, At: at, Title: "Agent agent-y"},
+		directionKeepBook(t, ft.s, map[string]map[string]any{
+			archiveread.RuntimeListID("box", "agent-x"): {"direction": "conv_lead_a", "by": titleByUser, "at": at, "title": "Agent agent-x"},
+			archiveread.RuntimeListID("box", "agent-y"): {"direction": "conv_lead_a", "by": titleByUser, "at": at, "title": "Agent agent-y"},
 		})
 	}
 	n, got := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()), archivedIDs(t, ft.s)
@@ -356,17 +352,15 @@ func TestAutoArchiveArchivesNothingWhenTheBookCannotBeRead(t *testing.T) {
 	ft.f.mu.Unlock()
 	directionFleetComputer(t, ft, "box", directionClosedAgent("agent-filed"), directionClosedAgent("agent-free"))
 	directionFilingMustPut(t, ft.s, "box", "agent-filed", "conv_lead_a")
-	st.FailKey(directionSessionsKey, errors.New("synthetic read failure"))
-	ft.s.directionFilings.mu.Lock()
-	ft.s.directionFilings.loaded = false
-	ft.s.directionFilings.mu.Unlock()
+	st.FailKey(directionSessionsSettingKey, errors.New("synthetic read failure"))
+	ft.s.directionFilings.Reread()
 	if got := ft.s.archives().Candidates(ctx, ft.s.agentArchiveHost(), time.Now()); len(got) != 0 {
 		t.Fatalf("candidates with the book unreadable: %v", got)
 	}
 	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 0 || len(archivedIDs(t, ft.s)) != 0 {
 		t.Fatalf("archived %d with the book unreadable: %v", n, archivedIDs(t, ft.s))
 	}
-	st.FailKey(directionSessionsKey, nil)
+	st.FailKey(directionSessionsSettingKey, nil)
 	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 1 || !archivedIDs(t, ft.s)["agent-free"] {
 		t.Fatalf("archived %d once the book reads: %v", n, archivedIDs(t, ft.s))
 	}

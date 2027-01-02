@@ -1,6 +1,7 @@
 package taskworkspace
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,13 +35,13 @@ type fakeLeadAuthority struct {
 	dir    modapi.WorkspaceDirectionID
 }
 
-func (l *fakeLeadAuthority) AuthorizeDirectionLead(_ context.Context, _ modapi.ToolCall, direction modapi.WorkspaceDirectionID) (modapi.WorkspaceTenureID, error) {
+func (l *fakeLeadAuthority) AuthorizeDirectionLead(_ context.Context, _ modapi.ToolCall, direction modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
 	l.calls++
 	l.dir = direction
 	if l.err != nil {
-		return "", l.err
+		return modapi.WorkspaceDirection{}, l.err
 	}
-	return modapi.WorkspaceTenureID(l.tenure), nil
+	return modapi.WorkspaceDirection{ID: direction, Key: modapi.WorkspaceDirectionKey(direction), TenureID: modapi.WorkspaceTenureID(l.tenure)}, nil
 }
 
 type fakeDirectionReader struct {
@@ -57,13 +58,21 @@ func (f *fakeDirectionReader) Directions(_ context.Context) ([]modapi.WorkspaceD
 		return nil, f.listErr
 	}
 	if f.listed != nil {
-		return f.listed, nil
+		return keyed(f.listed...), nil
 	}
 	out := make([]modapi.WorkspaceDirection, 0, len(f.dirs))
 	for _, view := range f.dirs {
 		out = append(out, view)
 	}
-	return out, nil
+	return keyed(out...), nil
+}
+
+// keyed gives a direction that never changed hands the key such a one has: its id.
+func keyed(views ...modapi.WorkspaceDirection) []modapi.WorkspaceDirection {
+	for i := range views {
+		views[i].Key = cmp.Or(views[i].Key, modapi.WorkspaceDirectionKey(views[i].ID))
+	}
+	return views
 }
 
 func (f *fakeDirectionReader) Direction(_ context.Context, id modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
@@ -71,9 +80,17 @@ func (f *fakeDirectionReader) Direction(_ context.Context, id modapi.WorkspaceDi
 		return modapi.WorkspaceDirection{}, f.err
 	}
 	if d, ok := f.dirs[string(id)]; ok {
-		return d, nil
+		return keyed(d)[0], nil
 	}
 	return modapi.WorkspaceDirection{}, errTestNoDirection
+}
+
+// legacyDir is the direction newTestStore knows, never handed over: its key and id are spelled alike.
+var legacyDir = okrDirection{key: "dir-legacy", id: "dir-legacy", tenure: "tenure-legacy"}
+
+// dirNamed is another direction that was never handed over.
+func dirNamed(id string) okrDirection {
+	return okrDirection{key: modapi.WorkspaceDirectionKey(id), id: id}
 }
 
 func newTestStore(t *testing.T) (*commitCountRecords, *okrStore, *fakeDirectionReader, *fakeLeadAuthority) {
@@ -83,7 +100,7 @@ func newTestStore(t *testing.T) (*commitCountRecords, *okrStore, *fakeDirectionR
 	fixedNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	store.now = func() time.Time { return fixedNow }
 	reader := &fakeDirectionReader{dirs: map[string]modapi.WorkspaceDirection{
-		"dir-legacy": {ID: "dir-legacy", TenureID: "tenure-legacy"},
+		"dir-legacy": {ID: "dir-legacy", Key: "dir-legacy", TenureID: "tenure-legacy"},
 	}}
 	store.directions = reader
 	lead := &fakeLeadAuthority{tenure: "tenure-legacy"}
@@ -174,13 +191,13 @@ func seedEligibleLegacy(t *testing.T, records *commitCountRecords, direction, te
 	})
 
 	ops := []modapi.RecordOperation{
-		seedOpWithData(okrStateCollection, okrActiveKey(direction, tenure), okrActivePrefix(direction), mustMarshal(t, pointer)),
-		seedOpWithData(okrStateCollection, okrCycleKey(direction, tenure, cycleID), okrDirectionCyclePrefix(direction), mustMarshal(t, cycle)),
-		seedOpWithData(okrStateCollection, okrControlsKey(direction, tenure), okrControlsPrefix(direction), mustMarshal(t, controls)),
+		seedOpWithData(okrStateCollection, okrActiveKey(modapi.WorkspaceDirectionKey(direction), tenure), okrActivePrefix(modapi.WorkspaceDirectionKey(direction)), mustMarshal(t, pointer)),
+		seedOpWithData(okrStateCollection, okrCycleKey(modapi.WorkspaceDirectionKey(direction), tenure, cycleID), okrDirectionCyclePrefix(modapi.WorkspaceDirectionKey(direction)), mustMarshal(t, cycle)),
+		seedOpWithData(okrStateCollection, okrControlsKey(modapi.WorkspaceDirectionKey(direction), tenure), okrControlsPrefix(modapi.WorkspaceDirectionKey(direction)), mustMarshal(t, controls)),
 	}
 	for _, obs := range observations {
 		ops = append(ops, seedOpWithData(okrObservationCollection, string(obs.ID),
-			okrObservationPrefix(direction, tenure, cycleID), mustMarshal(t, obs)))
+			okrObservationPrefix(modapi.WorkspaceDirectionKey(direction), tenure, cycleID), mustMarshal(t, obs)))
 	}
 	// Importable KR status evidence.
 	evidence := legacyEvidence{
@@ -188,7 +205,7 @@ func seedEligibleLegacy(t *testing.T, records *commitCountRecords, direction, te
 		Kind: "milestone", Title: "status changed",
 	}
 	ops = append(ops, seedOpWithData(okrEvidenceCollection, "e-key",
-		okrEvidencePrefix(direction, tenure, cycleID), mustMarshal(t, evidence)))
+		okrEvidencePrefix(modapi.WorkspaceDirectionKey(direction), tenure, cycleID), mustMarshal(t, evidence)))
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -199,7 +216,7 @@ func TestLegacyImportMapsEligibleCycleOnce(t *testing.T) {
 	records, store, _, _ := newTestStore(t)
 	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
 
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -288,7 +305,7 @@ func TestLegacyImportMapsEligibleCycleOnce(t *testing.T) {
 	}
 
 	// Second access is idempotent: no second import commit and no legacy_changed for unchanged old collections.
-	again, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	again, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil || again.SourceDigest != receipt.SourceDigest {
 		t.Fatalf("second ensure: %+v %v", again, err)
 	}
@@ -320,7 +337,7 @@ func TestLegacyImportSkipDoesNotFallBackToOtherTenure(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +353,7 @@ func TestLegacyProjectionEnabledAndDisabled(t *testing.T) {
 	records, store, _, _ := newTestStore(t)
 	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
 
-	board, err := store.legacyProjection(t.Context(), "dir-legacy")
+	board, err := store.legacyProjection(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,12 +369,12 @@ func TestLegacyProjectionEnabledAndDisabled(t *testing.T) {
 	}
 
 	// Disable through the new store; projection must hide the cycle while retaining data.
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(false),
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		Enabled: boolPtr(false),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	board, err = store.legacyProjection(t.Context(), "dir-legacy")
+	board, err = store.legacyProjection(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,16 +419,16 @@ func TestOldRouteIgnoresLegacyQueryParameters(t *testing.T) {
 
 func TestNewOKRRouteServesPaginatedResponse(t *testing.T) {
 	_, store, _, _ := newTestStore(t)
-	store.ensureLegacyImport(t.Context(), "dir-legacy")
-	if _, err := store.saveOKR(t.Context(), okrSaveInput{
-		DirectionID: "dir-legacy", Enabled: boolPtr(true), Objective: strPtr("O"),
+	store.ensureLegacyImport(t.Context(), legacyDir)
+	if _, err := store.saveOKR(t.Context(), legacyDir, okrSaveInput{
+		Enabled: boolPtr(true), Objective: strPtr("O"),
 		KeyResults: &[]keyResultPatch{{ID: "kr1", Title: strPtr("KR")}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 4; i++ {
-		if _, err := store.appendNote(t.Context(), okrNoteInput{
-			DirectionID: "dir-legacy", KRID: "kr1", ID: "n" + string(rune('a'+i)), Text: "note",
+		if _, err := store.appendNote(t.Context(), legacyDir, okrNoteInput{
+			KRID: "kr1", ID: "n" + string(rune('a'+i)), Text: "note",
 		}); err != nil {
 			t.Fatal(err)
 		}

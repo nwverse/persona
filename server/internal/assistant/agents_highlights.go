@@ -163,10 +163,10 @@ func (s *Service) highlightsDirectionSessions(ctx context.Context, cfg Settings,
 	if !slices.ContainsFunc(cfg.Leaders, currentDir) {
 		return out
 	}
-	if records, err := s.directionSessionRecords(ctx); err == nil {
-		for k, e := range s.directionEntries(records) {
-			if e.live() && currentDir(e.Direction) {
-				out[k] = e.Direction
+	if filed, err := s.filings(ctx).All(ctx); err == nil {
+		for k, e := range filed {
+			if currentDir(e.Lead()) {
+				out[k] = e.Lead()
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -164,14 +165,19 @@ func (c *Component) PinnedPicks(ctx context.Context, main string, leads []string
 	}
 	marks, _ := c.pickPins(ctx)
 	var dirPins map[string]assistantwire.ModelDirectionPin
+	var ids supervisionstore.Identities
+	var err error
 	dirRead := false
 	for sid, p := range picks {
 		if sid != main && slices.Contains(leads, sid) {
 			if !dirRead {
-				dirPins = c.cachedDirectionPins(ctx)
-				dirRead = true
+				dirPins, dirRead = c.cachedDirectionPins(ctx), true
+				if ids, err = c.directionIdentities(ctx); err != nil {
+					c.host.Logf("direction pins: %v", err)
+					dirPins = nil
+				}
 			}
-			out[sid] = dirPins[sid].Provider != ""
+			out[sid] = dirPins[ids.Led(sid)].Provider != ""
 			continue
 		}
 		m, had := marks[sid]

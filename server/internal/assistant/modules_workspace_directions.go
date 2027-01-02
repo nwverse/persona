@@ -1,7 +1,9 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
@@ -23,24 +25,21 @@ func workspaceDirectionNotes(notes string, at *time.Time) modapi.WorkspaceDirect
 }
 
 func (p workspaceConfigPort) Directions(ctx context.Context) ([]modapi.WorkspaceDirection, error) {
-	list, err := p.s.directionList(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]modapi.WorkspaceDirection, 0, len(list))
-	for _, view := range list {
-		out = append(out, workspaceDirection(view))
-	}
-	return out, nil
+	out, _, err := p.identified(ctx)
+	return out, err
+}
+
+func (p workspaceConfigPort) identified(ctx context.Context) ([]modapi.WorkspaceDirection, supervisionstore.Identities, error) {
+	return supervisionstore.Identify(ctx, p.s.supervisors(ctx), p.s.directionList, func(v leaderView) string { return v.ID }, workspaceDirection)
 }
 
 func (p workspaceConfigPort) Direction(ctx context.Context, id modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
-	list, err := p.s.directionList(ctx)
-	if err != nil {
-		return modapi.WorkspaceDirection{}, err
+	list, ids, err := p.identified(ctx)
+	key := ids.Key(string(id))
+	if i := slices.IndexFunc(list, func(d modapi.WorkspaceDirection) bool { return key != "" && d.Key == key }); i >= 0 {
+		return list[i], nil
 	}
-	view, err := supervisionstore.FindDirection(ctx, p.s.supervisors(ctx), list, func(v leaderView) string { return v.ID }, string(id), directionowner.ErrNoDirection)
-	return workspaceDirection(view), err
+	return modapi.WorkspaceDirection{}, cmp.Or(err, directionowner.ErrNoDirection)
 }
 
 func (p workspaceConfigPort) CreateDirection(ctx context.Context, in modapi.WorkspaceDirectionCreate) (modapi.WorkspaceDirection, error) {
@@ -50,7 +49,7 @@ func (p workspaceConfigPort) CreateDirection(ctx context.Context, in modapi.Work
 	if err != nil {
 		return modapi.WorkspaceDirection{}, err
 	}
-	return workspaceDirection(*view), nil
+	return workspaceDirection(*view, supervisionstore.Begun(view.ID)), nil
 }
 
 func (p workspaceConfigPort) RenameDirection(ctx context.Context, id modapi.WorkspaceDirectionID, name string) (string, error) {
@@ -73,10 +72,10 @@ func (p workspaceConfigPort) EndDirection(ctx context.Context, id modapi.Workspa
 	return p.s.endDirection(ctx, string(id))
 }
 
-func workspaceDirection(view leaderView) modapi.WorkspaceDirection {
+func workspaceDirection(view leaderView, key modapi.WorkspaceDirectionKey) modapi.WorkspaceDirection {
 	out := modapi.WorkspaceDirection{
 		WorkspaceDirectionNotes: workspaceDirectionNotes(view.Notes, view.NotesAt),
-		ID:                      modapi.WorkspaceDirectionID(view.ID), Name: view.Name, Title: view.Title, Project: view.Project, TenureID: modapi.WorkspaceTenureID(view.tenureID),
+		Key:                     key, ID: modapi.WorkspaceDirectionID(view.ID), Name: view.Name, Title: view.Title, Project: view.Project, TenureID: modapi.WorkspaceTenureID(view.tenureID),
 		At: view.At, External: view.External, MachineID: wireids.MachineID(view.MachineID),
 		SessionID: modapi.WorkspaceSessionID(view.SessionID), EndedAt: convpins.DerefTime(view.EndedAt),
 	}

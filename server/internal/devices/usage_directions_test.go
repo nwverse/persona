@@ -254,3 +254,74 @@ func TestUsageDirectionsPostgres(t *testing.T) {
 		t.Fatalf("after pruning: %+v %v", rows, err)
 	}
 }
+
+// fakeUsageIdentity is who leads each stored key; absent, no conversation does.
+type fakeUsageIdentity map[string]string
+
+func (f fakeUsageIdentity) Filed(key string) (string, bool) { lead, ok := f[key]; return lead, ok }
+
+// The report names who leads a direction, never the id it keeps; the buckets of no direction stay as they are.
+func TestUsageDirectionIsShownByItsLead(t *testing.T) {
+	ids := fakeUsageIdentity{"x": "y", "y": "y", "dir-z": "x"}
+	for key, want := range map[wireids.ConversationID]wireids.ConversationID{"x": "y", "y": "y", "dir-z": "x", "ended-x": "",
+		"": "", devicewire.UsageMain: devicewire.UsageMain, devicewire.UsageUnassigned: devicewire.UsageUnassigned} {
+		if got := shownDirection(key, ids); got != want {
+			t.Errorf("%q is shown as %q, want %q", key, got, want)
+		}
+		if got := shownDirection(key, nil); got != key {
+			t.Errorf("without an assistant, %q is shown as %q", key, got)
+		}
+	}
+}
+
+// Real PostgreSQL: one direction is written once under its fixed id and once under the lead conversation id by an
+// older writer; the report merges both rows and names the current lead.
+func TestUsageDirectionsStableIDMergesSpellingsPostgres(t *testing.T) {
+	ctx := t.Context()
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip("test database is required")
+	}
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.TruncateForTest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	identity := fakeUsageIdentity{"x": "y", "y": "y"}
+	d := New(Options{Store: store, UsageOwners: func(context.Context, map[string][]string) (UsageOwnerLookup, error) {
+		return func(_, session string, _ int64) devicewire.UsageOwner {
+			if session == "fixed" {
+				return devicewire.UsageOwner{DirectionID: "x", Role: devicewire.UsageWorker}
+			}
+			return devicewire.UsageOwner{DirectionID: "y", Role: devicewire.UsageWorker}
+		}, nil
+	}, UsageDirectionIdentity: func(context.Context) (UsageDirectionIdentity, error) {
+		return identity, nil
+	}})
+	now := time.Now().UTC().Truncate(time.Minute)
+	writes := []usageWrite{}
+	for _, session := range []string{"fixed", "old"} {
+		bucket := directionBucket(now, proto.UsageDirAssistant, map[string]int64{session: 1})
+		writes = append(writes, usageWrite{machine: "box", add: true, buckets: []proto.UsageBucket{bucket.UsageBucket},
+			sessions: []map[string]proto.UsageCounts{bucket.Sessions}})
+	}
+	d.saveUsage(ctx, usagestore.NewFromDB(store), writes)
+	from, to, _ := directionWindow(now, "24h")
+	got, err := d.usageDirections(ctx, "24h", from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Directions) != 1 {
+		t.Fatalf("want one merged direction, got %+v", got.Directions)
+	}
+	row := got.Directions[0]
+	if row.DirectionID != "y" {
+		t.Fatalf("output direction = %q, want current lead y", row.DirectionID)
+	}
+	if row.Total.Input != directionCounts(2).Input || row.Total.Output != directionCounts(2).Output {
+		t.Fatalf("merged totals wrong: %+v", row.Total)
+	}
+}

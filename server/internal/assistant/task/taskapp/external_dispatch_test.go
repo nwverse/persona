@@ -304,8 +304,10 @@ func (h *fakeDispatchHost) Classify(_ context.Context, _ w.ExternalInboxWork, ti
 	h.classified = append(h.classified, tier)
 	return nil
 }
-func (h *fakeDispatchHost) Active(context.Context, w.ExternalInboxDelivery) bool { return h.active }
-func (h *fakeDispatchHost) TodoExists(w.ExternalTargetID) bool                   { return h.todoExists }
+func (h *fakeDispatchHost) Active(context.Context, w.ExternalInboxDelivery) (bool, error) {
+	return h.active, nil
+}
+func (h *fakeDispatchHost) TodoExists(w.ExternalTargetID) bool { return h.todoExists }
 func (h *fakeDispatchHost) SendOwner(_ context.Context, _ w.ExternalInboxWork, d *w.ExternalInboxDelivery, route w.ExternalDeliveryRoute, _ func() error) error {
 	h.sentOwners = append(h.sentOwners, sentOwnerCall{dest: *d, route: route})
 	return nil

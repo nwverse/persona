@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models/pace"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -81,11 +82,14 @@ type DeviceLayer interface {
 	UsageGatewaySourceForURL(baseURL string) (string, bool)
 }
 
-// DirectionPort supplies direction-lead membership, lead enumeration, and compatibility-checked direction-pin picks.
+// DirectionPort supplies direction-lead membership, lead enumeration, direction identities, and compatibility-checked
+// direction-pin picks.
 type DirectionPort interface {
 	IsDirectionLead(ctx context.Context, sid string) bool
 	DirectionLeads(ctx context.Context) []string
 	DirectionPinPick(ctx context.Context, machine, sid string) (ModelPick, bool)
+	// DirectionIdentities are the directions as the seats name them, read once for a request.
+	DirectionIdentities(ctx context.Context) (supervisionstore.Identities, error)
 }
 
 // ConversationPolicyPort supplies assistant-owned policy gates, conversation switch metadata, and pick-change

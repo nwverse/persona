@@ -136,7 +136,7 @@ type writeResult struct {
 
 // ---- reads ----
 
-func (s *okrStore) loadOKR(ctx context.Context, direction string) (*directionOKR, *modapi.StorageRecord, error) {
+func (s *okrStore) loadOKR(ctx context.Context, direction modapi.WorkspaceDirectionKey) (*directionOKR, *modapi.StorageRecord, error) {
 	record, err := s.get(ctx, directionOKRCollection, okrMainKey(direction))
 	if err != nil {
 		return nil, nil, err
@@ -151,7 +151,7 @@ func (s *okrStore) loadOKR(ctx context.Context, direction string) (*directionOKR
 	return &value, record, nil
 }
 
-func (s *okrStore) loadMetrics(ctx context.Context, direction string) (*directionMetrics, *modapi.StorageRecord, error) {
+func (s *okrStore) loadMetrics(ctx context.Context, direction modapi.WorkspaceDirectionKey) (*directionMetrics, *modapi.StorageRecord, error) {
 	record, err := s.get(ctx, directionMetricsCollection, metricsMainKey(direction))
 	if err != nil {
 		return nil, nil, err
@@ -166,7 +166,7 @@ func (s *okrStore) loadMetrics(ctx context.Context, direction string) (*directio
 	return &value, record, nil
 }
 
-func (s *okrStore) scanNotesPage(ctx context.Context, direction, kr string, limit int, cursor string) ([]progressNote, string, bool, error) {
+func (s *okrStore) scanNotesPage(ctx context.Context, direction modapi.WorkspaceDirectionKey, kr string, limit int, cursor string) ([]progressNote, string, bool, error) {
 	prefix := okrNotePrefix(direction, kr)
 	page, err := s.scanPage(ctx, modapi.RecordScanQuery{
 		Collection: modapi.RecordCollection(directionOKRCollection),
@@ -190,7 +190,7 @@ func (s *okrStore) scanNotesPage(ctx context.Context, direction, kr string, limi
 	return notes, page.NextCursor, page.HasMore, nil
 }
 
-func (s *okrStore) scanPointsPage(ctx context.Context, direction, metric string, limit int, cursor string) ([]metricPoint, string, bool, error) {
+func (s *okrStore) scanPointsPage(ctx context.Context, direction modapi.WorkspaceDirectionKey, metric string, limit int, cursor string) ([]metricPoint, string, bool, error) {
 	prefix := metricPointPrefix(direction, metric)
 	page, err := s.scanPage(ctx, modapi.RecordScanQuery{
 		Collection: modapi.RecordCollection(directionMetricsCollection),
@@ -215,7 +215,7 @@ func (s *okrStore) scanPointsPage(ctx context.Context, direction, metric string,
 }
 
 // latestNotes returns the newest notes for one KR, capped at the default embedded page size.
-func (s *okrStore) latestNotes(ctx context.Context, direction, kr string, n int) ([]progressNote, error) {
+func (s *okrStore) latestNotes(ctx context.Context, direction modapi.WorkspaceDirectionKey, kr string, n int) ([]progressNote, error) {
 	notes, _, _, err := s.scanNotesPage(ctx, direction, kr, n, "")
 	if err != nil {
 		return nil, err
@@ -223,7 +223,7 @@ func (s *okrStore) latestNotes(ctx context.Context, direction, kr string, n int)
 	return notes, nil
 }
 
-func (s *okrStore) latestPoints(ctx context.Context, direction, metric string, n int) ([]metricPoint, error) {
+func (s *okrStore) latestPoints(ctx context.Context, direction modapi.WorkspaceDirectionKey, metric string, n int) ([]metricPoint, error) {
 	points, _, _, err := s.scanPointsPage(ctx, direction, metric, n, "")
 	if err != nil {
 		return nil, err
@@ -243,11 +243,8 @@ func normalizeLimit(limit int) int {
 
 // getOKR is the shared read path for the MCP tool and the HTTP endpoint. Authorization and direction existence are
 // enforced by the callers. The legacy import is idempotent and runs on every authorized first access.
-func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
-	direction := strings.TrimSpace(in.DirectionID)
-	if direction == "" {
-		return nil, okrInvalid("direction_id is required")
-	}
+func (s *okrStore) getOKR(ctx context.Context, at okrDirection, in okrGetInput) (any, error) {
+	direction := at.key
 	switch in.Include {
 	case "", "all", "okr", "metrics":
 	default:
@@ -257,7 +254,7 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 		return nil, okrInvalid("kr_id and metric_id are mutually exclusive")
 	}
 	// Every authorized read triggers the one-time import, including a paginated sub-resource request.
-	if _, err := s.ensureLegacyImport(ctx, direction); err != nil {
+	if _, err := s.ensureLegacyImport(ctx, at); err != nil {
 		return nil, err
 	}
 	if in.KRID != "" {
@@ -265,14 +262,14 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return okrPage[progressNote]{Items: normalizeNotes(notes), NextCursor: cursor}, nil
+		return okrPage[progressNote]{Items: at.notes(notes), NextCursor: cursor}, nil
 	}
 	if in.MetricID != "" {
 		points, cursor, _, err := s.scanPointsPage(ctx, direction, in.MetricID, normalizeLimit(in.Limit), in.Cursor)
 		if err != nil {
 			return nil, err
 		}
-		return okrPage[metricPoint]{Items: normalizePoints(points), NextCursor: cursor}, nil
+		return okrPage[metricPoint]{Items: at.points(points), NextCursor: cursor}, nil
 	}
 
 	legacyChanged, err := s.legacyChanged(ctx, direction)
@@ -289,7 +286,7 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 	}
 
 	resp := okrGetResponse{
-		DirectionID:   direction,
+		DirectionID:   at.id,
 		Notes:         map[string]okrPage[progressNote]{},
 		Points:        map[string]okrPage[metricPoint]{},
 		LegacyChanged: legacyChanged,
@@ -297,13 +294,14 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 	includeOKR := in.Include == "" || in.Include == "all" || in.Include == "okr"
 	includeMetrics := in.Include == "" || in.Include == "all" || in.Include == "metrics"
 	if includeOKR && okrRecord != nil {
+		okrRecord.DirectionID = at.id
 		resp.OKR = okrRecord
 		for _, kr := range okrRecord.KeyResults {
 			notes, cursor, hasMore, err := s.scanNotesPage(ctx, direction, kr.ID, okrDefaultNotesPerKR, "")
 			if err != nil {
 				return nil, err
 			}
-			page := okrPage[progressNote]{Items: normalizeNotes(notes)}
+			page := okrPage[progressNote]{Items: at.notes(notes)}
 			if hasMore {
 				page.NextCursor = cursor
 			}
@@ -311,13 +309,14 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 		}
 	}
 	if includeMetrics && metricsRecord != nil {
+		metricsRecord.DirectionID = at.id
 		resp.Metrics = metricsRecord
 		for _, metric := range metricsRecord.Metrics {
 			points, cursor, hasMore, err := s.scanPointsPage(ctx, direction, metric.ID, okrDefaultPointsPerMetric, "")
 			if err != nil {
 				return nil, err
 			}
-			page := okrPage[metricPoint]{Items: normalizePoints(points)}
+			page := okrPage[metricPoint]{Items: at.points(points)}
 			if hasMore {
 				page.NextCursor = cursor
 			}
@@ -374,7 +373,7 @@ func (s *okrStore) checkMetricsRevision(in *uint64, current *directionMetrics) e
 
 // conflictRevision rereads the main record after a storage CAS failure so the conflict response carries the
 // current application revision. It never overwrites the stored record.
-func (s *okrStore) conflictRevision(ctx context.Context, collection, direction string) (uint64, error) {
+func (s *okrStore) conflictRevision(ctx context.Context, collection string, direction modapi.WorkspaceDirectionKey) (uint64, error) {
 	record, err := s.get(ctx, collection, okrMainKey(direction))
 	if err != nil {
 		return 0, err
@@ -424,12 +423,9 @@ func randomID(prefix string) string {
 
 // ---- OKR save ----
 
-func (s *okrStore) saveOKR(ctx context.Context, in okrSaveInput) (writeResult, error) {
-	direction := strings.TrimSpace(in.DirectionID)
-	if err := validateID("direction_id", direction); err != nil {
-		return writeResult{}, err
-	}
-	if _, err := s.ensureLegacyImport(ctx, direction); err != nil {
+func (s *okrStore) saveOKR(ctx context.Context, dir okrDirection, in okrSaveInput) (writeResult, error) {
+	direction := dir.key
+	if _, err := s.ensureLegacyImport(ctx, dir); err != nil {
 		return writeResult{}, err
 	}
 	current, record, err := s.loadOKR(ctx, direction)
@@ -447,7 +443,7 @@ func (s *okrStore) saveOKR(ctx context.Context, in okrSaveInput) (writeResult, e
 	}
 
 	next := directionOKR{
-		DirectionID: direction,
+		DirectionID: string(direction),
 		Revision:    1,
 		Enabled:     false,
 		Guardrails:  []string{},
@@ -568,7 +564,7 @@ func (s *okrStore) saveOKR(ctx context.Context, in okrSaveInput) (writeResult, e
 
 	if current != nil && sameOKR(*current, next) {
 		return writeResult{
-			DirectionID: direction, Revision: current.Revision, UpdatedAt: current.UpdatedAt, Replayed: true,
+			DirectionID: dir.id, Revision: current.Revision, UpdatedAt: current.UpdatedAt, Replayed: true,
 		}, nil
 	}
 	if !changed {
@@ -602,7 +598,7 @@ func (s *okrStore) saveOKR(ctx context.Context, in okrSaveInput) (writeResult, e
 		}
 		return writeResult{}, err
 	}
-	return writeResult{DirectionID: direction, Revision: next.Revision, UpdatedAt: now}, nil
+	return writeResult{DirectionID: dir.id, Revision: next.Revision, UpdatedAt: now}, nil
 }
 
 func applyKRPatch(kr *keyResult, p keyResultPatch, isNew bool) error {
@@ -812,11 +808,8 @@ func equalStringSlices(a, b []string) bool {
 
 // ---- progress notes ----
 
-func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult, error) {
-	direction := strings.TrimSpace(in.DirectionID)
-	if err := validateID("direction_id", direction); err != nil {
-		return writeResult{}, err
-	}
+func (s *okrStore) appendNote(ctx context.Context, dir okrDirection, in okrNoteInput) (writeResult, error) {
+	direction := dir.key
 	if err := validateID("kr_id", in.KRID); err != nil {
 		return writeResult{}, err
 	}
@@ -840,7 +833,7 @@ func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult
 		at = s.now().UTC()
 	}
 
-	if _, err := s.ensureLegacyImport(ctx, direction); err != nil {
+	if _, err := s.ensureLegacyImport(ctx, dir); err != nil {
 		return writeResult{}, err
 	}
 	okr, okrRecord, err := s.loadOKR(ctx, direction)
@@ -869,7 +862,7 @@ func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult
 			return writeResult{}, okrIDConflictf("note id %q already exists with different content", in.ID)
 		}
 		return writeResult{
-			DirectionID: direction, Revision: okr.Revision, UpdatedAt: okr.UpdatedAt,
+			DirectionID: dir.id, Revision: okr.Revision, UpdatedAt: okr.UpdatedAt,
 			Replayed: true, ID: in.ID,
 		}, nil
 	}
@@ -884,7 +877,7 @@ func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult
 	}
 
 	note := progressNote{
-		ID: in.ID, DirectionID: direction, KRID: in.KRID, Text: text, At: at,
+		ID: in.ID, DirectionID: string(direction), KRID: in.KRID, Text: text, At: at,
 	}
 	if _, err := encodeMainRecord(note, okrNoteMaxBytes); err != nil {
 		return writeResult{}, err
@@ -911,7 +904,7 @@ func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult
 		}
 		return writeResult{}, err
 	}
-	return writeResult{DirectionID: direction, Revision: newRevision, UpdatedAt: now, ID: in.ID}, nil
+	return writeResult{DirectionID: dir.id, Revision: newRevision, UpdatedAt: now, ID: in.ID}, nil
 }
 
 func krExists(krs []keyResult, id string) bool {
@@ -925,12 +918,9 @@ func krExists(krs []keyResult, id string) bool {
 
 // ---- metrics save ----
 
-func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeResult, error) {
-	direction := strings.TrimSpace(in.DirectionID)
-	if err := validateID("direction_id", direction); err != nil {
-		return writeResult{}, err
-	}
-	if _, err := s.ensureLegacyImport(ctx, direction); err != nil {
+func (s *okrStore) saveMetrics(ctx context.Context, dir okrDirection, in metricsSaveInput) (writeResult, error) {
+	direction := dir.key
+	if _, err := s.ensureLegacyImport(ctx, dir); err != nil {
 		return writeResult{}, err
 	}
 	current, record, err := s.loadMetrics(ctx, direction)
@@ -947,7 +937,7 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 	}
 
 	next := directionMetrics{
-		DirectionID: direction,
+		DirectionID: string(direction),
 		Metrics:     []metric{},
 	}
 	storageExpected := modapi.RecordRevision(0)
@@ -1039,7 +1029,7 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 
 	if current != nil && sameMetrics(*current, next) {
 		return writeResult{
-			DirectionID: direction, Revision: current.Revision, UpdatedAt: current.UpdatedAt, Replayed: true,
+			DirectionID: dir.id, Revision: current.Revision, UpdatedAt: current.UpdatedAt, Replayed: true,
 		}, nil
 	}
 	if !changed {
@@ -1072,7 +1062,7 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 		}
 		return writeResult{}, err
 	}
-	return writeResult{DirectionID: direction, Revision: next.Revision, UpdatedAt: now}, nil
+	return writeResult{DirectionID: dir.id, Revision: next.Revision, UpdatedAt: now}, nil
 }
 
 func applyMetricPatch(m *metric, p metricPatch, isNew bool) error {
@@ -1210,11 +1200,8 @@ func sameTable(a, b *plainTable) bool {
 
 // ---- metric points ----
 
-func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (writeResult, error) {
-	direction := strings.TrimSpace(in.DirectionID)
-	if err := validateID("direction_id", direction); err != nil {
-		return writeResult{}, err
-	}
+func (s *okrStore) recordPoint(ctx context.Context, dir okrDirection, in metricRecordInput) (writeResult, error) {
+	direction := dir.key
 	if err := validateID("metric_id", in.MetricID); err != nil {
 		return writeResult{}, err
 	}
@@ -1246,7 +1233,7 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 		at = &t
 	}
 
-	if _, err := s.ensureLegacyImport(ctx, direction); err != nil {
+	if _, err := s.ensureLegacyImport(ctx, dir); err != nil {
 		return writeResult{}, err
 	}
 	metrics, record, err := s.loadMetrics(ctx, direction)
@@ -1275,7 +1262,7 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 			return writeResult{}, okrIDConflictf("point id %q already exists with different content", in.ID)
 		}
 		return writeResult{
-			DirectionID: direction, Revision: metrics.Revision, UpdatedAt: metrics.UpdatedAt,
+			DirectionID: dir.id, Revision: metrics.Revision, UpdatedAt: metrics.UpdatedAt,
 			Replayed: true, ID: in.ID,
 		}, nil
 	}
@@ -1289,7 +1276,7 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 	}
 
 	point := metricPoint{
-		ID: in.ID, DirectionID: direction, MetricID: in.MetricID, Value: *in.Value,
+		ID: in.ID, DirectionID: string(direction), MetricID: in.MetricID, Value: *in.Value,
 		At: at, Note: note,
 	}
 	if _, err := encodeMainRecord(point, okrNoteMaxBytes); err != nil {
@@ -1317,7 +1304,7 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 		}
 		return writeResult{}, err
 	}
-	return writeResult{DirectionID: direction, Revision: newRevision, UpdatedAt: now, ID: in.ID}, nil
+	return writeResult{DirectionID: dir.id, Revision: newRevision, UpdatedAt: now, ID: in.ID}, nil
 }
 
 func metricExists(metrics []metric, id string) bool {

@@ -50,8 +50,9 @@ func (c *Component) LeaderSection(ctx context.Context, machine, session string, 
 	personal := ownersPersonal(ctx, machine, session)
 	now := time.Now()
 	d := prompts.LeaderRulebooks{Language: answerlang.Of(c.host.Hello(ctx).Locale)}
+	led := c.ledBy(ctx, session, books...)
 	for _, cfg := range books {
-		if !cfg.Audience.InjectSnapshot || !rulebookForLeader(cfg.Audience, session, project) {
+		if !cfg.Audience.InjectSnapshot || !rulebookForLeader(cfg.Audience, led, project) {
 			continue
 		}
 		entries, err := c.Entries(ctx, cfg.Slug, personal)
@@ -74,8 +75,8 @@ func (c *Component) LeaderSection(ctx context.Context, machine, session string, 
 	return prompts.RenderLeaderRulebooks(d)
 }
 
-// rulebookForLeader says whether audience a includes the leader conversation session of a direction in project.
-func rulebookForLeader(a assistantwire.RulebookAudience, session, project string) bool {
+// rulebookForLeader says whether audience a includes the leader of the direction kept as key led, in project.
+func rulebookForLeader(a assistantwire.RulebookAudience, led, project string) bool {
 	if a.Project != "" && a.Project != project {
 		return false
 	}
@@ -83,7 +84,7 @@ func rulebookForLeader(a assistantwire.RulebookAudience, session, project string
 		if role == "leader" {
 			return true
 		}
-		if want, ok := strings.CutPrefix(role, "leader:"); ok && want != "" && (want == session || want == project) {
+		if want, ok := strings.CutPrefix(role, "leader:"); ok && want != "" && (want == led || want == project) {
 			return true
 		}
 	}

@@ -263,6 +263,15 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 	})
 }
 
+// directionIdentities tell the ids directions keep from the conversations that lead them.
+func (s *Service) directionIdentities(ctx context.Context) (supervisionstore.Identities, error) {
+	return s.supervisors(ctx).Identities(ctx, nil)
+}
+
+func (s *Service) directionKeys(ctx context.Context) (supervisionstore.DirectionKeys, error) {
+	return s.directionIdentities(ctx)
+}
+
 func (s *Service) migrateSupervisors(ctx context.Context) {
 	s.supervisors(ctx).Migrate(ctx, func(slug string, err error) {
 		s.logf("space supervisor migration %q: %v", slug, err)

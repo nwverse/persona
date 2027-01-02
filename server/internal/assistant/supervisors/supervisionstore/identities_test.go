@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/directionid/directionidadapt"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"pgregory.net/rapid"
 )
 
@@ -34,13 +36,16 @@ func seatDB(t *testing.T) seatStore {
 	if err != nil {
 		t.Fatal(err)
 	}
-	empty := func() {
-		if err := st.TruncateForTest(context.Background()); err != nil {
-			t.Error(err)
-		}
+	if err := st.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	empty()
-	t.Cleanup(func() { empty(); st.Close() })
+	t.Cleanup(func() {
+		defer st.Close()
+		if again, err := db.Open(context.Background(), url, db.ManagerSet); err == nil { // a test may close its own
+			defer again.Close()
+			_ = again.TruncateForTest(context.Background())
+		}
+	})
 	return seatStore{t, st}
 }
 
@@ -146,12 +151,10 @@ func TestDirectionKeepsItsIDAcrossLeads(t *testing.T) {
 	s.handOver("y", "w", "o")
 	s.reaches("and passes it on: y goes back to what it led last", "w:o>w", "o:o>w", "y:x>y")
 
-	missing := errors.New("missing")
-	for id, want := range map[string]string{"y": "y", "x": "x", "o": "w", "nobody": ""} {
-		got, err := FindDirection(t.Context(), Open(s.DB, "main-1", "", nil), []string{"w", "x", "y", "z"}, func(s string) string { return s }, id, missing)
-		if got != want || errors.Is(err, missing) != (want == "") {
-			t.Errorf("find %s: %q %v, want %q", id, got, err, want)
-		}
+	list, _, err := Identify(t.Context(), Open(s.DB, "main-1", "", nil), func(context.Context) ([]string, error) { return []string{"w", "x", "y", "z"}, nil }, func(s string) string { return s },
+		func(lead string, key modapi.WorkspaceDirectionKey) string { return lead + "=" + string(key) })
+	if want := []string{"w=o", "x=" + own, "y=x", "z=z"}; err != nil || !slices.Equal(list, want) {
+		t.Errorf("identified %v (%v), want %v", list, err, want)
 	}
 }
 
@@ -223,21 +226,16 @@ func TestIdentitiesRefuseABrokenSuccession(t *testing.T) {
 			t.Errorf("a takeover without its seats is stored: %v", err)
 		}
 	}
-	missing := errors.New("missing")
 	unreadable := func(when string, ctx context.Context) {
 		t.Helper()
 		d := Open(s.DB, "main-1", "", nil)
 		if ids, err := d.Identities(ctx, []string{"o", "y"}); err == nil || ids.Of("y") != direction("") {
 			t.Errorf("%s: y leads %v (%v)", when, ids.Of("y"), err)
 		}
-		found, err := FindDirection(ctx, d, []string{"o", "y"}, func(s string) string { return s }, "y", missing)
-		if found != "" || err == nil || errors.Is(err, missing) {
-			t.Errorf("%s: found %q, %v", when, found, err)
-		}
 	}
-	gone, cancel := context.WithCancel(t.Context())
-	cancel()
-	unreadable("the read fails", gone)
+	if _, ok := Open(s.DB, "main-1", "", nil).ActiveSupervisor(t.Context(), "y"); !ok {
+		t.Error("no seat to read")
+	}
 	if err := exec(`UPDATE assistant_direction_successions SET direction_id='o'`); err != nil {
 		t.Fatal(err)
 	}
@@ -250,6 +248,8 @@ func TestIdentitiesRefuseABrokenSuccession(t *testing.T) {
 		t.Fatal(err)
 	}
 	unreadable("the seat taken over is no direction's", t.Context())
+	s.Close()
+	unreadable("the read fails", t.Context())
 }
 
 // Without seats every direction is its conversation's.
@@ -262,6 +262,48 @@ func TestIdentitiesWithoutSeats(t *testing.T) {
 		if got, _ := ids.Lead(ids.Of(id)); got != want {
 			t.Errorf("%q reaches %q, want %q", id, got, want)
 		}
+	}
+}
+
+// x handed its direction to y; c gave up its own for d's. What a caller names and what is stored are two readings of the
+// same text, and a key that would come back as another direction's is not shown.
+func TestStoredKeysAreNotReadAsNames(t *testing.T) {
+	s := seatDB(t)
+	s.pin(`["x","d","c"]`, `{}`)
+	s.pin(`["x","d"]`, `{}`)
+	s.handOver("x", "y", "x")
+	s.handOver("d", "c", "d")
+	const none = "-"
+	shown := func(conversation string, ok bool) string {
+		if !ok {
+			return none + conversation
+		}
+		return conversation
+	}
+	check := func(when string, want map[string][5]string) {
+		t.Helper()
+		ids := s.ids()
+		for id, w := range want {
+			if got := [5]string{ids.Fixed(id), ids.Led(id), shown(ids.Current(id)), shown(ids.Shown(id)), shown(ids.Filed(id))}; got != w {
+				t.Errorf("%s: %q is fixed, led, current, shown, filed %q, want %q", when, id, got, w)
+			}
+		}
+	}
+	check("x leads nothing", map[string][5]string{
+		"x": {"x", "", "y", "y", "y"}, "y": {"x", "x", "y", none, "y"},
+		"d": {"d", "", "c", "c", "c"}, "c": {"d", "d", "c", none, none},
+		"main-1": {"main-1", "main-1", "main-1", "main-1", "main-1"}, "A name": {"A name", "A name", "A name", "A name", "A name"}, "": {},
+	})
+	s.pin(`["y","c","x"]`, `{}`)
+	own := directionidadapt.Store(s.ids().Of("x")).ID
+	check("x leads another", map[string][5]string{"x": {own, own, "x", "y", "y"}, own: {own, "", "x", "x", "x"}, "y": {"x", "x", "y", none, "y"}})
+
+	ids, err := ReadIdentities(t.Context(), s.DB)
+	if err != nil || ids.Fixed("y") != "x" {
+		t.Errorf("read from the store alone, y's direction is %q (%v)", ids.Fixed("y"), err)
+	}
+	if ids, err := ReadIdentities(t.Context(), struct{}{}); err != nil || ids.Fixed("y") != "y" {
+		t.Errorf("without seats, y's direction is %q (%v)", ids.Fixed("y"), err)
 	}
 }
 
@@ -305,7 +347,15 @@ func TestIdentitiesProperties(t *testing.T) {
 					rt.Fatalf("active lead %s reaches %q", c, lead)
 				}
 			}
+			shownBy := map[string]string{}
 			for d := range ids.lead {
+				key := directionidadapt.Store(d).ID
+				if lead, ok := ids.Shown(key); ok {
+					if ids.Fixed(lead) != key || shownBy[lead] != "" {
+						rt.Fatalf("%s is shown as %s, as is %q, and saved as %s", key, lead, shownBy[lead], ids.Fixed(lead))
+					}
+					shownBy[lead] = key
+				}
 				if lead, ok := ids.Lead(d); ok && ids.Of(lead) != d {
 					rt.Fatalf("%v is answered with %s, which names %v", d, lead, ids.Of(lead))
 				}

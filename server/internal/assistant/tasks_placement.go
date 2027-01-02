@@ -961,7 +961,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			return err
 		}
 		paramsModel, _ := params["model"].(string)
-		if err := checkStopLossStart(s, ctx, t.TodoID, m.ID, startLauncher, cmp.Or(paramsModel, resolved.EffectiveModel(), t.Model)); err != nil {
+		if err := s.stopLossTargets().CheckStart(ctx, t.TodoID, m.ID, startLauncher, cmp.Or(paramsModel, resolved.EffectiveModel(), t.Model)); err != nil {
 			return err
 		}
 		if !budgetReserved {
@@ -1097,7 +1097,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
 		noteDeferredStart(sess, !live && res.TaskInstructionChannel != "")
-		if err := checkStopLossPostStart(s, ctx, t.TodoID, mid, cmp.Or(sess.Launcher, sess.Agent, startLauncher), cmp.Or(sess.Model, resolved.EffectiveModel(), t.Model), sess.SessionID); err != nil {
+		if err := s.stopLossTargets().CheckPostStart(ctx, t.TodoID, mid, cmp.Or(sess.Launcher, sess.Agent, startLauncher), cmp.Or(sess.Model, resolved.EffectiveModel(), t.Model), sess.SessionID); err != nil {
 			return "", "", err
 		}
 		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(mid, sess, params["tab_name"].(string), t.Title))

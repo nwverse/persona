@@ -34,13 +34,13 @@ func seedLegacyEdgeCycle(t *testing.T, records *commitCountRecords, dir, tenure,
 		Controls: okrwire.Controls{UIVisible: true, TargetAccepted: true},
 	}
 	ops := []modapi.RecordOperation{
-		seedOpWithData(okrStateCollection, okrActiveKey(dir, tenure), okrActivePrefix(dir), mustMarshal(t, pointer)),
-		seedOpWithData(okrStateCollection, okrCycleKey(dir, tenure, cycleID), okrDirectionCyclePrefix(dir), mustMarshal(t, snapshot)),
-		seedOpWithData(okrStateCollection, okrControlsKey(dir, tenure), okrControlsPrefix(dir), mustMarshal(t, controls)),
+		seedOpWithData(okrStateCollection, okrActiveKey(modapi.WorkspaceDirectionKey(dir), tenure), okrActivePrefix(modapi.WorkspaceDirectionKey(dir)), mustMarshal(t, pointer)),
+		seedOpWithData(okrStateCollection, okrCycleKey(modapi.WorkspaceDirectionKey(dir), tenure, cycleID), okrDirectionCyclePrefix(modapi.WorkspaceDirectionKey(dir)), mustMarshal(t, snapshot)),
+		seedOpWithData(okrStateCollection, okrControlsKey(modapi.WorkspaceDirectionKey(dir), tenure), okrControlsPrefix(modapi.WorkspaceDirectionKey(dir)), mustMarshal(t, controls)),
 	}
 	for _, observation := range observations {
 		ops = append(ops, seedOpWithData(okrObservationCollection, string(observation.ID),
-			okrObservationPrefix(dir, tenure, cycleID), mustMarshal(t, observation)))
+			okrObservationPrefix(modapi.WorkspaceDirectionKey(dir), tenure, cycleID), mustMarshal(t, observation)))
 	}
 	if _, err := records.Commit(context.Background(), modapi.RecordCommitRequest{Ops: ops}); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -99,7 +99,7 @@ func TestLegacyMetricDefinitionsSurviveWithoutReadings(t *testing.T) {
 	}
 	seedLegacyEdgeCycle(t, records, "dir-legacy", "tenure-legacy", "cycle-edge", snapshot, observations...)
 
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestLegacyMetricDefinitionsSurviveWithoutReadings(t *testing.T) {
 
 	// Idempotent re-read: the receipt gates the second access and the record is unchanged.
 	before := mustMarshal(t, metrics)
-	again, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	again, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil || again.SourceDigest != receipt.SourceDigest {
 		t.Fatalf("second ensure: %+v %v", again, err)
 	}
@@ -225,7 +225,7 @@ func TestLegacyImportWithoutDefinitionsOrReadingsCreatesNoMetrics(t *testing.T) 
 	}
 	seedLegacyEdgeCycle(t, records, "dir-legacy", "tenure-legacy", "cycle-empty", snapshot)
 
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -258,7 +258,7 @@ func TestLegacyMetricDefinitionCountStaysBelowTheCap(t *testing.T) {
 	}
 	seedLegacyEdgeCycle(t, records, "dir-legacy", "tenure-legacy", "cycle-many", snapshot)
 
-	_, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	_, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	wantOKRCode(t, err, okrCodeTooLarge)
 	if records.commitCount() != 0 {
 		t.Fatalf("oversized definition set must not commit, commits=%d", records.commitCount())
@@ -302,7 +302,7 @@ func TestLegacyOversizedKRTextSplitsIntoOrderedNotes(t *testing.T) {
 	}
 	seedLegacyEdgeCycle(t, records, "dir-legacy", "tenure-legacy", "cycle-big", snapshot)
 
-	receipt, err := store.ensureLegacyImport(t.Context(), "dir-legacy")
+	receipt, err := store.ensureLegacyImport(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatalf("oversized KR must import: %v", err)
 	}
@@ -357,7 +357,7 @@ func TestLegacyOversizedKRTextSplitsIntoOrderedNotes(t *testing.T) {
 	}
 
 	// The mapper is deterministic: rebuilding notes yields the same ids, text and timestamps.
-	winner, _, err := store.selectLegacySource(t.Context(), "dir-legacy")
+	winner, _, err := store.selectLegacySource(t.Context(), legacyDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestLegacyOversizedKRTextSplitsIntoOrderedNotes(t *testing.T) {
 	}
 
 	// A second access is idempotent: the receipt prevents another import and no shards are duplicated.
-	if again, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil ||
+	if again, err := store.ensureLegacyImport(t.Context(), legacyDir); err != nil ||
 		again.SourceDigest != receipt.SourceDigest {
 		t.Fatalf("second ensure: %+v %v", again, err)
 	}

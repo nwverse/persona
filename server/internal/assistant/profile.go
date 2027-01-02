@@ -1799,6 +1799,12 @@ func (s *Service) profileRoutes() {
 				}
 				cfg.Lists.SetPins(pins)
 			}
+			directions, err := s.startDefaultSeats(ctx, cfg.StartDefaults)
+			if err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
+				return
+			}
+			cfg.StartDefaults = cfg.StartDefaults.Shown(directions.Shown)
 			startup := fullRole(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" && settings.StartupProfile(r)
 			out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, !startup, space)
 			if fullRole(r) && !isExt && r.Header.Get(assistantwire.ExtensionHeader) == "" && space == "" && out.MainBackgroundToNotifications {

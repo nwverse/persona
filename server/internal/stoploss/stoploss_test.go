@@ -782,3 +782,20 @@ func TestControllerActivateSubMillisecondTTLClampsToOneMS(t *testing.T) {
 		t.Fatalf("zero TTL passed ttlMillis=%d, want 0", st.lastTTLMillis)
 	}
 }
+
+// A direction scope matches the stable direction id regardless of which conversation now leads it; a different
+// direction with a same-named conversation must not match.
+func TestDirectionScopeMatchesStableIDAcrossLeadChange(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	directives := []proto.StopLossDirective{
+		{ID: "d-x", Scope: proto.StopLossScopeDirection, Target: "dir-x", Action: proto.StopLossActionDrain, State: proto.StopLossStateActive, Revision: 1},
+	}
+	// The target is the stable id the registry resolved after the handover; the lead conversation is not a key.
+	if d := EvaluateSlice(directives, NewTarget().WithDirection("dir-x"), now); !d.Blocked() || d.Directive().ID != "d-x" {
+		t.Fatalf("stable direction did not match after handover: %+v", d)
+	}
+	// A new direction the old conversation now leads has a different id and must not match dir-x's directive.
+	if d := EvaluateSlice(directives, NewTarget().WithDirection("dir-z"), now); d.Blocked() {
+		t.Fatalf("different direction matched dir-x directive: %+v", d)
+	}
+}

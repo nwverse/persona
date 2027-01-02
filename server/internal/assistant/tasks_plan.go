@@ -105,7 +105,7 @@ func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache ma
 }
 
 func (s *Service) enforceReviewParentGate(ctx context.Context, caller string, tasks []PlanTask, starting bool, roles map[string]rolePolicyLookup) ([]string, error) {
-	gate := manualreview.NewGate(s.store(), s.taskTodoForConversation, s.logf).WithParents(s.todo, func() []todobook.Todo { return s.book().OpenWork(true) }, s.openTodoRepositories,
+	gate := manualreview.NewGate(s.store(), s.supervisors(ctx), s.taskTodoForConversation, s.logf).WithParents(s.todo, func() []todobook.Todo { return s.book().OpenWork(true) }, s.openTodoRepositories,
 		func(ids []string) (map[string]bool, error) {
 			verdicts, err := s.todoVerdictsReadFor(ctx, ids, nil, nil, func(p sceneuse.TrackPolicy) bool { return p.DeniesMainRead() })
 			visible := map[string]bool{}

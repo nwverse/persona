@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -42,7 +43,7 @@ const (
 	directionNameMax = 80
 )
 
-// directionFiling is what the triage reads of one entry of the book: the direction ("" keeps the session on its own)
+// directionFiling is what the triage reads of one entry of the book: the direction's key ("" keeps the session on its own)
 // and whether the owner took the filing back.
 type directionFiling struct {
 	Direction string     `json:"direction"`
@@ -172,17 +173,26 @@ func readDirections(ctx context.Context, st settingReader) (directionBook, error
 	if _, err := st.Setting(ctx, directionSessionsKey, &filings); err != nil {
 		return book, err
 	}
+	// A filing names its direction by the id it keeps, the book of directions by who leads each (#52733).
+	var ids supervisionstore.Identities
+	if len(filings) > 0 {
+		var err error
+		if ids, err = supervisionstore.ReadIdentities(ctx, st); err != nil {
+			return book, err
+		}
+	}
 	conflict := map[string]bool{}
 	for key, f := range filings {
 		var at [2]string
-		if f.RemovedAt != nil || !book.active[f.Direction] || json.Unmarshal([]byte(key), &at) != nil {
+		lead, led := ids.Filed(f.Direction)
+		if f.RemovedAt != nil || !led || !book.active[lead] || json.Unmarshal([]byte(key), &at) != nil {
 			continue
 		}
-		book.filed[at] = f.Direction
-		if had, ok := book.bySession[at[1]]; ok && had != f.Direction {
+		book.filed[at] = lead
+		if had, ok := book.bySession[at[1]]; ok && had != lead {
 			conflict[at[1]] = true
 		}
-		book.bySession[at[1]] = f.Direction
+		book.bySession[at[1]] = lead
 	}
 	for s := range conflict {
 		delete(book.bySession, s)

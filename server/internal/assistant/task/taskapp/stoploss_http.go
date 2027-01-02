@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,6 +57,7 @@ func RegisterStopLoss(
 	ctrlFn func() *stoploss.Controller,
 	observeErr func(error),
 	onChange func(context.Context, proto.StopLossDirective, proto.StopLossSnapshot) (interrupted, cancelled int),
+	directionIDs func(context.Context) (supervisionstore.DirectionKeys, error),
 ) {
 	if handle == nil {
 		return
@@ -108,6 +110,23 @@ func RegisterStopLoss(
 		if items == nil {
 			items = []proto.StopLossDirective{}
 		}
+		hasDirection := false
+		for _, item := range items {
+			if item.Scope == proto.StopLossScopeDirection {
+				hasDirection = true
+				break
+			}
+		}
+		if hasDirection {
+			ids, idErr := directionIDs(r.Context())
+			if idErr != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, idErr)
+				return
+			}
+			for i := range items {
+				leadDirectiveTarget(&items[i], ids)
+			}
+		}
 		apierr.WriteJSON(w, wire.StopLossListResponse{Revision: rev, Items: items})
 	})
 
@@ -137,6 +156,20 @@ func RegisterStopLoss(
 			return
 		}
 		ttl := time.Duration(req.TTLSeconds) * time.Second
+		var ids supervisionstore.DirectionKeys
+		if req.Scope == proto.StopLossScopeDirection {
+			loaded, idErr := directionIDs(r.Context())
+			if idErr != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, idErr)
+				return
+			}
+			ids = loaded
+			if !ids.Known(req.Target) {
+				apierr.Write(w, http.StatusBadRequest, errors.New("stoploss: unknown direction target"))
+				return
+			}
+			req.Target = ids.Fixed(req.Target)
+		}
 		created, snap, err := ctrl.Activate(r.Context(), proto.StopLossDirective{
 			ID:        req.ID,
 			Scope:     req.Scope,
@@ -161,6 +194,9 @@ func RegisterStopLoss(
 		if onChange != nil {
 			interrupted, cancelled = onChange(r.Context(), created, snap)
 		}
+		if ids != nil {
+			leadDirectiveTarget(&created, ids)
+		}
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   created,
@@ -182,7 +218,20 @@ func RegisterStopLoss(
 			apierr.Write(w, http.StatusBadRequest, errors.New("stoploss: id is required"))
 			return
 		}
-		prevRev := ctrl.Snapshot().Revision
+		prev := ctrl.Snapshot()
+		prevRev := prev.Revision
+		var ids supervisionstore.DirectionKeys
+		for _, directive := range prev.Directives {
+			if directive.ID == id && directive.Scope == proto.StopLossScopeDirection {
+				loaded, idErr := directionIDs(r.Context())
+				if idErr != nil {
+					apierr.Write(w, http.StatusServiceUnavailable, idErr)
+					return
+				}
+				ids = loaded
+				break
+			}
+		}
 		cleared, snap, found, err := ctrl.Clear(r.Context(), id, "owner")
 		if err != nil {
 			if errors.Is(err, stoploss.ErrInvalidDirective) {
@@ -203,6 +252,9 @@ func RegisterStopLoss(
 		if onChange != nil && cleared.State == proto.StopLossStateCleared && cleared.Revision > prevRev {
 			interrupted, cancelled = onChange(r.Context(), cleared, snap)
 		}
+		if ids != nil {
+			leadDirectiveTarget(&cleared, ids)
+		}
 		apierr.WriteJSON(w, wire.StopLossMutateResponse{
 			Revision:    snap.Revision,
 			Directive:   cleared,
@@ -210,6 +262,14 @@ func RegisterStopLoss(
 			Cancelled:   cancelled,
 		})
 	})
+}
+
+// leadDirectiveTarget rewrites a stored direction scope target to the conversation clients know.
+func leadDirectiveTarget(d *proto.StopLossDirective, ids supervisionstore.DirectionKeys) {
+	if d == nil || d.Scope != proto.StopLossScopeDirection {
+		return
+	}
+	d.Target, _ = ids.Filed(d.Target)
 }
 
 // EnsureStopLossController lazily initializes and hydrates the per-Service stop-loss controller

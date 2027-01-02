@@ -408,11 +408,11 @@ func (p *Client) loadPolicy(ctx context.Context) assistantwire.SecondOpinionPoli
 	return pol
 }
 
-func quotaBucket(directionID assistantwire.SecondOpinionDirectionID, now time.Time, loc *time.Location) (key string, resetsAt time.Time) {
+func quotaBucket(direction string, now time.Time, loc *time.Location) (key string, resetsAt time.Time) {
 	local := now.In(loc)
 	day := local.Format("2006-01-02")
 	nextMidnight := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
-	return string(directionID) + "|" + day, nextMidnight
+	return direction + "|" + day, nextMidnight
 }
 
 func recentQuotas(raw map[string]int, now time.Time, loc *time.Location) map[string]int {

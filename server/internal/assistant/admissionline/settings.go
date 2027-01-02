@@ -333,9 +333,9 @@ func MachineView(id, name, osName string, isHub bool, eff Effective, dedicated [
 	}
 }
 
-// DirectionCap resolves the direction line from the exact conversation id, the direction's
-// displayed name, the knowledge-base project and finally the global value. Empty ids/names skip
-// their map. Nil and zero mean unlimited.
+// DirectionCap resolves the direction line from the conversation that leads the direction (cfg as ShownDirectionCaps
+// gives its lines), the direction's displayed name, the knowledge-base project and finally the global value. Empty
+// ids/names skip their map. Nil and zero mean unlimited.
 func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName, project string) int {
 	if direction != "" {
 		if cap, ok := cfg.DirectionCapByDirection[direction]; ok && cap > 0 {
@@ -354,6 +354,31 @@ func DirectionCap(cfg assistantwire.AdmissionSettings, direction, directionName,
 		return *cfg.DirectionCap
 	}
 	return DefaultDirectionCap
+}
+
+// StoredDirectionCaps are the lines a caller wrote, under the keys fixed gives them (supervisionstore.Identities). Two
+// for one direction are refused.
+func StoredDirectionCaps(caps map[string]int, fixed func(string) string) (map[string]int, error) {
+	out := make(map[string]int, len(caps))
+	for id, limit := range caps {
+		key := fixed(id)
+		if _, twice := out[key]; twice {
+			return nil, fmt.Errorf("direction_cap_by_direction names the direction of %q twice", id)
+		}
+		out[key] = limit
+	}
+	return out, nil
+}
+
+// ShownDirectionCaps are the stored lines under who leads each direction now, without those shown refuses.
+func ShownDirectionCaps(caps map[string]int, shown func(string) (string, bool)) map[string]int {
+	out := make(map[string]int, len(caps))
+	for key, limit := range caps {
+		if id, ok := shown(key); ok {
+			out[id] = limit
+		}
+	}
+	return out
 }
 
 // ValidateDynamic validates the dynamic-slot, spill and repository-path additions. Empty values

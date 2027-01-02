@@ -15,6 +15,6 @@ func SetWindowPolls(cleanup func(func()), poll, busyWait, busyPoll time.Duration
 }
 
 // WithoutOpened is st without the tasks opened (--without-opened).
-func WithoutOpened(st triage.DryStore, opened []string) triage.DryStore {
-	return withoutOpened{DryStore: st, opened: opened}
+func WithoutOpened(st dryStore, opened []string) triage.DryStore {
+	return withoutOpened{dryStore: st, opened: opened}
 }

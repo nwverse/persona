@@ -494,6 +494,7 @@ func (s *Service) models() *models.Component {
 		},
 		DirectionLeads:  func(ctx context.Context) []string { return directionLeads(s, ctx) },
 		IsDirectionLead: s.isLeader, DirectionPinPick: s.leadPinPick,
+		DirectionIdentities:      s.directionIdentities,
 		FollowAcrossAgents:       s.followHandoffOn,
 		WorkflowBudgetController: func() *workflowbudget.Controller { return budgetCtrl(s) },
 		OnWorkflowBudgetResumed:  func(ctx context.Context, wf assistantwire.WorkflowID) { wakeBudgetPausedTasks(s, ctx, wf) },

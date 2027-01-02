@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -48,8 +49,25 @@ func (s *Service) startDefaults(ctx context.Context, facts models.StartFacts) (m
 	if s.startDefaultsFor != nil {
 		return s.startDefaultsFor(ctx, facts)
 	}
-	start, fits := models.FitStartDefaults(s.settings(ctx).StartDefaults.InForce(time.Now().UTC()), facts)
+	policy := s.settings(ctx).StartDefaults.InForce(time.Now().UTC())
+	ids, err := s.startDefaultSeats(ctx, policy)
+	if err != nil {
+		return models.StartDefaults{}, false, err
+	}
+	facts.Direction, _ = ids.Current(facts.Direction)
+	start, fits := models.FitStartDefaults(policy.Shown(ids.Shown), facts)
 	return models.StartDefaultsOf(start), fits, nil
+}
+
+// startDefaultSeats tell the directions that policies name: stored by the ids they keep, read by who leads them now.
+// They are read once for a request, and only when a policy names a direction.
+func (s *Service) startDefaultSeats(ctx context.Context, policies ...interface{ NamesDirections() bool }) (supervisionstore.Identities, error) {
+	for _, policy := range policies {
+		if policy.NamesDirections() {
+			return s.directionIdentities(ctx)
+		}
+	}
+	return supervisionstore.Identities{}, nil
 }
 
 // taskSupervisorClass is the class (dispatch policy's) of the conversation that follows a task up: the one its
@@ -231,7 +249,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 			if todo.Supervision != nil {
 				sup = todo.Supervision.Supervisor
 			}
-			return todo.Project, sup, todo.DirectionID, true
+			return todo.Project, sup, s.supervisors(ctx).Filed(ctx, todo.DirectionID, s.logf), true
 		},
 		func(id string) (string, string, bool) {
 			dID, d, found := s.directionForTodo(ctx, todos[id])

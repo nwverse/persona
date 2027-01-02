@@ -20,6 +20,10 @@ const TaskWorkspacePath = assistantwire.TaskWorkspacePath
 type WorkspaceTenureID string
 
 type WorkspaceDirectionID = wireids.ConversationID
+
+// WorkspaceDirectionKey is the id a direction keeps when another conversation takes it over. It is a type of its own so
+// that no conversation's id is stored or compared in its place; empty is no direction.
+type WorkspaceDirectionKey string
 type WorkspaceRepositoryID = assistantwire.TodoRepositoryID
 
 // WorkspaceBoardQuery selects the matching tasks and the board's child presentation.
@@ -141,10 +145,10 @@ var ErrWorkspaceLeadUnauthorized = errors.New("the calling session is not the cu
 // WorkspaceLeadAuthority verifies live lead-seat calls without changing the frozen WorkspaceConfigPort
 // method set. The manager implements it on its workspace port; modules discover it by interface.
 type WorkspaceLeadAuthority interface {
-	// AuthorizeDirectionLead returns the current tenure of direction after confirming call is the
-	// live lead seat. A direction unknown to this manager, an ended seat, a missing seat, a different
+	// AuthorizeDirectionLead returns direction as it was read to confirm that call is the live lead
+	// seat: a write stores by its Key, so it cannot reach another direction when the lead changes meanwhile. A direction unknown to this manager, an ended seat, a missing seat, a different
 	// session or an empty session fails with ErrWorkspaceLeadUnauthorized (or the lookup error).
-	AuthorizeDirectionLead(ctx context.Context, call ToolCall, direction WorkspaceDirectionID) (WorkspaceTenureID, error)
+	AuthorizeDirectionLead(ctx context.Context, call ToolCall, direction WorkspaceDirectionID) (WorkspaceDirection, error)
 }
 
 // WorkspaceWriteConfirmer is the owner-approval seam for a mutating assistant tool call. It has the
@@ -203,6 +207,9 @@ type WorkspaceDirection struct {
 	// TenureID is manager-scoped and changes when the same conversation returns to office.
 	// Empty means there is no authoritative seat. It is never accepted from client JSON.
 	TenureID WorkspaceTenureID `json:"-"`
+	// Key is the id the direction keeps when another conversation takes it over: what a module stores by, never ID. It is
+	// not sent to anyone.
+	Key WorkspaceDirectionKey `json:"-"`
 	// Lead is the conversation in the seat, the only one that may act for the direction; empty for an external one,
 	// whose seat SessionID holds. It is not ID, which names the direction.
 	Lead      wireids.ConversationID `json:"-"`

@@ -69,10 +69,11 @@ func (c *Component) Request(ctx context.Context, method string, params json.RawM
 			return assistantwire.RulebooksListResult{Rulebooks: []assistantwire.RulebookConfig{}, Factbooks: []assistantwire.FactbookConfig{}}, true, nil
 		}
 		snap := c.host.Settings(ctx)
-		return assistantwire.RulebooksListResult{
-			Rulebooks: filterValidRulebooks(snap.rulebooks),
-			Factbooks: filterValidFactbooks(snap.factbooks),
-		}, true, nil
+		books, err := c.shown(ctx, filterValidRulebooks(snap.rulebooks))
+		if err != nil {
+			return nil, true, err
+		}
+		return assistantwire.RulebooksListResult{Rulebooks: books, Factbooks: filterValidFactbooks(snap.factbooks)}, true, nil
 	case assistantwire.MethodAssistantEntriesWrite:
 		// The entry bytes are decoded apart from the envelope: the outer
 		// decoder's DisallowUnknownFields cannot cross AssistantEntry's custom
@@ -153,7 +154,10 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 		return false
 	}
 	main := c.host.Settings(ctx).main
-	leader := c.host.IsLeader(ctx, session)
+	leader, led := c.host.IsLeader(ctx, session), ""
+	if leader {
+		led = c.ledBy(ctx, session, cfg)
+	}
 	for _, role := range cfg.Writers.Roles {
 		switch {
 		case role == "main":
@@ -166,7 +170,7 @@ func (c *Component) rulebookWriterRole(ctx context.Context, cfg assistantwire.Ru
 			}
 		case strings.HasPrefix(role, "leader:") && leader:
 			want := strings.TrimPrefix(role, "leader:")
-			if want == session {
+			if want == led {
 				return true
 			}
 			if p, _ := c.directionProject(ctx, session); p != "" && p == want {

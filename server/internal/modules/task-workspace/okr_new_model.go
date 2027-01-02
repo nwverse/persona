@@ -199,49 +199,49 @@ type legacyImport struct {
 
 // Key layout for the two new collections. Every identity is hashed in the record key; stable plain IDs remain in
 // the JSON value.
-func okrMainKey(direction string) string {
-	return "d/" + okrIDHash(direction)
+func okrMainKey(direction modapi.WorkspaceDirectionKey) string {
+	return "d/" + okrIDHash(string(direction))
 }
 
-func okrNoteKey(direction, kr, note string) string {
-	return "n/" + okrIDHash(direction) + "/" + okrIDHash(kr) + "/" + okrIDHash(note)
+func okrNoteKey(direction modapi.WorkspaceDirectionKey, kr, note string) string {
+	return "n/" + okrIDHash(string(direction)) + "/" + okrIDHash(kr) + "/" + okrIDHash(note)
 }
 
-func okrNoteSortKey(direction, kr string, at time.Time, note string) []byte {
-	return []byte("n/" + okrIDHash(direction) + "/" + okrIDHash(kr) + "/" + okrTimeKey(at) + "/" + okrIDHash(note))
+func okrNoteSortKey(direction modapi.WorkspaceDirectionKey, kr string, at time.Time, note string) []byte {
+	return []byte("n/" + okrIDHash(string(direction)) + "/" + okrIDHash(kr) + "/" + okrTimeKey(at) + "/" + okrIDHash(note))
 }
 
-func okrNotePrefix(direction, kr string) []byte {
-	return []byte("n/" + okrIDHash(direction) + "/" + okrIDHash(kr) + "/")
+func okrNotePrefix(direction modapi.WorkspaceDirectionKey, kr string) []byte {
+	return []byte("n/" + okrIDHash(string(direction)) + "/" + okrIDHash(kr) + "/")
 }
 
-func okrImportKey(direction string) string {
-	return "i/" + okrIDHash(direction)
+func okrImportKey(direction modapi.WorkspaceDirectionKey) string {
+	return "i/" + okrIDHash(string(direction))
 }
 
-func metricsMainKey(direction string) string {
-	return "d/" + okrIDHash(direction)
+func metricsMainKey(direction modapi.WorkspaceDirectionKey) string {
+	return "d/" + okrIDHash(string(direction))
 }
 
-func metricPointKey(direction, metric, point string) string {
-	return "p/" + okrIDHash(direction) + "/" + okrIDHash(metric) + "/" + okrIDHash(point)
+func metricPointKey(direction modapi.WorkspaceDirectionKey, metric, point string) string {
+	return "p/" + okrIDHash(string(direction)) + "/" + okrIDHash(metric) + "/" + okrIDHash(point)
 }
 
-func metricPointSortKey(direction, metric string, at *time.Time, order *uint64, point string) []byte {
+func metricPointSortKey(direction modapi.WorkspaceDirectionKey, metric string, at *time.Time, order *uint64, point string) []byte {
 	// The lowercase t/ prefix sorts above the legacy m/ mainline-order prefix in descending
 	// scans (ASCII 't' > 'm'), so a timed reading always ranks before an order-only reading.
 	if at != nil && !at.IsZero() {
-		return []byte("p/" + okrIDHash(direction) + "/" + okrIDHash(metric) + "/t/" + okrTimeKey(*at) + "/" + okrIDHash(point))
+		return []byte("p/" + okrIDHash(string(direction)) + "/" + okrIDHash(metric) + "/t/" + okrTimeKey(*at) + "/" + okrIDHash(point))
 	}
 	var ord uint64
 	if order != nil {
 		ord = *order
 	}
-	return []byte(fmt.Sprintf("p/%s/%s/m/%020d/%s", okrIDHash(direction), okrIDHash(metric), ord, okrIDHash(point)))
+	return []byte(fmt.Sprintf("p/%s/%s/m/%020d/%s", okrIDHash(string(direction)), okrIDHash(metric), ord, okrIDHash(point)))
 }
 
-func metricPointPrefix(direction, metric string) []byte {
-	return []byte("p/" + okrIDHash(direction) + "/" + okrIDHash(metric) + "/")
+func metricPointPrefix(direction modapi.WorkspaceDirectionKey, metric string) []byte {
+	return []byte("p/" + okrIDHash(string(direction)) + "/" + okrIDHash(metric) + "/")
 }
 
 // validateID enforces the shared identifier bound: non-empty UTF-8 without NUL, at most 128 bytes.
@@ -370,16 +370,21 @@ func normalizeMetrics(m *directionMetrics) {
 	}
 }
 
-func normalizeNotes(notes []progressNote) []progressNote {
-	if notes == nil {
-		return []progressNote{}
+// notes and points are stored records as an answer gives them: under the id the caller knows.
+func (d okrDirection) notes(stored []progressNote) []progressNote {
+	out := make([]progressNote, len(stored))
+	for i, note := range stored {
+		note.DirectionID = d.id
+		out[i] = note
 	}
-	return notes
+	return out
 }
 
-func normalizePoints(points []metricPoint) []metricPoint {
-	if points == nil {
-		return []metricPoint{}
+func (d okrDirection) points(stored []metricPoint) []metricPoint {
+	out := make([]metricPoint, len(stored))
+	for i, point := range stored {
+		point.DirectionID = d.id
+		out[i] = point
 	}
-	return points
+	return out
 }

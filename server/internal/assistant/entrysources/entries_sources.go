@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -71,7 +72,9 @@ func interactionTodoID(ix proto.Interaction) string {
 	return ""
 }
 
-func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time) {
+// cardDecisionScopeAndMeta fails, writing nothing, when the card's direction cannot be told: its tag stays with the entry,
+// so it names the direction by the id it keeps and never by the conversation of the day.
+func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Interaction) (projects []string, tags []string, expiresAt time.Time, err error) {
 	addProject := func(slug string) {
 		slug = strings.TrimSpace(slug)
 		if slug != "" && !slices.Contains(projects, slug) {
@@ -85,21 +88,20 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 		}
 	}
 
+	var named []string // the conversations that lead the card's directions
 	todoID, project, supervisor, direction := c.cardTodoScope(ctx, interactionTodoID(ix), ix.MachineID, ix.SessionID)
 	if todoID != "" {
 		addTag(TodoTagPrefix + todoID)
 		addProject(project)
 		if sup := strings.TrimSpace(supervisor); sup != "" && c.isLeader(ctx, sup) {
-			addTag(DirectionTagPrefix + sup)
+			named, direction = append(named, sup), ""
 			if len(projects) == 0 {
 				addProject(c.leaderBoundProjectSlug(ctx, sup))
 			}
-		} else if d := strings.TrimSpace(direction); d != "" {
-			addTag(DirectionTagPrefix + d)
 		}
 	}
 	if c.isLeader(ctx, ix.SessionID) {
-		addTag(DirectionTagPrefix + ix.SessionID)
+		named = append(named, ix.SessionID)
 		if len(projects) == 0 {
 			addProject(c.leaderBoundProjectSlug(ctx, ix.SessionID))
 		}
@@ -112,7 +114,19 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 	if !baseAt.IsZero() {
 		expiresAt = baseAt.UTC().Truncate(time.Microsecond).Add(cardDecisionDefaultTTL)
 	}
-	return projects, tags, expiresAt
+	if direction = strings.TrimSpace(direction); direction != "" || len(named) > 0 {
+		ids, err := supervisionstore.ReadIdentities(ctx, c.host.Store())
+		if err != nil {
+			return nil, nil, time.Time{}, err
+		}
+		if direction != "" { // as the to-do keeps it
+			addTag(DirectionTagPrefix + ids.Stored(direction))
+		}
+		for _, id := range named {
+			addTag(DirectionTagPrefix + ids.Fixed(id))
+		}
+	}
+	return projects, tags, expiresAt, nil
 }
 
 // CardDecisions writes the owner's answers to question card ix, resolved as r with status, into the ledger as
@@ -161,7 +175,10 @@ func (c *Component) CardDecisions(ctx context.Context, ix proto.Interaction, r p
 				}
 			}
 		}
-		projects, tags, expiresAt := c.cardDecisionScopeAndMeta(ctx, ix)
+		projects, tags, expiresAt, err := c.cardDecisionScopeAndMeta(ctx, ix)
+		if err != nil {
+			return err
+		}
 		e := proto.AssistantEntry{ID: proto.AssistantEntryID(entrySourceID("card", ix.MachineID, ix.ID, q.Question)), Type: "decision", Text: q.Question + ": " + answer, Quote: answer,
 			OriginSpace: c.entriesSourceSpace(ctx, ix.MachineID, ix.SessionID), Source: proto.AssistantEntrySource{Machine: ix.MachineID, Session: ix.SessionID, Card: proto.AssistantEntryCardID(ix.ID)}, Scope: proto.AssistantEntryScope{Executor: "system", Machine: []string{ix.MachineID}, Project: projects, Personal: true},
 			ExpiresAt: expiresAt, Tag: tags,

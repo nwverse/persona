@@ -95,6 +95,16 @@ func (s *Service) startDefaultsPreviewRoutes() {
 		} else {
 			policy = s.settings(ctx).StartDefaults.InForce(time.Now().UTC())
 		}
+		ids, err := s.startDefaultSeats(ctx, policy)
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		if drafted {
+			policy = policy.Stored(ids.Fixed)
+		}
+		policy = policy.Shown(ids.Shown)
+		facts.Direction, _ = ids.Current(facts.Direction)
 		out, status, err := s.previewStartDefaults(ctx, policy, facts, in.Caller.Launcher, in.Caller.Model, in.Caller.Tier, in.Caller.Effort, in.Caller.Ultracode, callerAgyMode)
 		if err != nil {
 			var re *rpc.Error

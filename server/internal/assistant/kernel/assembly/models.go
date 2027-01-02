@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,6 +41,7 @@ type modelsPorts struct {
 	DirectionLeads           func(ctx context.Context) []string
 	IsDirectionLead          func(ctx context.Context, sid string) bool
 	DirectionPinPick         func(ctx context.Context, machine, sid string) (models.ModelPick, bool)
+	DirectionIdentities      func(ctx context.Context) (supervisionstore.Identities, error)
 	FollowAcrossAgents       func(ctx context.Context) bool
 	WorkflowBudgetController func() *workflowbudget.Controller
 	OnWorkflowBudgetResumed  func(ctx context.Context, wf assistantwire.WorkflowID)
@@ -78,6 +80,7 @@ func requireModelsPorts(base platform.Base, routes platform.Routes, sessions pla
 		portCheck{"IsDirectionLead", p.IsDirectionLead != nil},
 		portCheck{"DirectionLeads", p.DirectionLeads != nil},
 		portCheck{"DirectionPinPick", p.DirectionPinPick != nil},
+		portCheck{"DirectionIdentities", p.DirectionIdentities != nil},
 		portCheck{"WorkflowBudgetController", p.WorkflowBudgetController != nil},
 		portCheck{"OnWorkflowBudgetResumed", p.OnWorkflowBudgetResumed != nil},
 	)
@@ -182,6 +185,10 @@ func (h modelsHost) IsDirectionLead(ctx context.Context, sid string) bool {
 
 func (h modelsHost) DirectionPinPick(ctx context.Context, machine, sid string) (models.ModelPick, bool) {
 	return h.modelsPorts.DirectionPinPick(ctx, machine, sid)
+}
+
+func (h modelsHost) DirectionIdentities(ctx context.Context) (supervisionstore.Identities, error) {
+	return h.modelsPorts.DirectionIdentities(ctx)
 }
 
 func (h modelsHost) FollowAcrossAgents(ctx context.Context) bool {

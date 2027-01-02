@@ -78,7 +78,7 @@ func (c *Component) RunSourceTool(ctx context.Context, call w.ToolCall, raw json
 		if !ok {
 			return proto.TextResult("External source routing is unavailable.", true)
 		}
-		result, err := readExternalSources(ctx, store, raw)
+		result, err := c.readExternalSources(ctx, store, raw)
 		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
@@ -114,7 +114,7 @@ type externalSourcesReadInput struct {
 	TargetID   w.ExternalTargetID   `json:"target_id"`
 }
 
-func readExternalSources(ctx context.Context, store SourceStore, raw json.RawMessage) (any, error) {
+func (c *Component) readExternalSources(ctx context.Context, store SourceStore, raw json.RawMessage) (any, error) {
 	var in *externalSourcesReadInput
 	if err := jsonv2.Unmarshal(raw, &in, jsonv2.RejectUnknownMembers(true)); err != nil || in == nil {
 		return nil, errors.New("invalid external source query")
@@ -142,9 +142,15 @@ func readExternalSources(ctx context.Context, store SourceStore, raw json.RawMes
 			if err != nil {
 				return nil, err
 			}
+			if id, err = c.boundTo(ctx, kind, id); err != nil {
+				return nil, err
+			}
 			in.TargetKind, in.TargetID = kind, id
 		}
 		list, err := store.ListExternalBindings(ctx, in.TargetKind, in.TargetID, "", in.Ref)
+		if err == nil {
+			err = named(ctx, c, list, bindingTarget)
+		}
 		return w.ExternalBindingList{Bindings: list}, err
 	case "inspect":
 		if len(path) == 0 || in.TargetKind != "" || in.TargetID != "" {
@@ -155,6 +161,9 @@ func readExternalSources(ctx context.Context, store SourceStore, raw json.RawMes
 			return nil, err
 		}
 		lookup, err := store.LookupExternalBindings(ctx, path)
+		if err == nil {
+			err = named(ctx, c, lookup.Matches, matchTarget)
+		}
 		return struct {
 			Path      []w.ExternalRef           `json:"path"`
 			Matches   []w.ExternalBindingMatch  `json:"matches"`
@@ -190,7 +199,13 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 	if err != nil {
 		return "", err
 	}
-	shown, err := json.Marshal(map[string]any{"change": in, "previous": change.before})
+	ids, err := c.identitiesOf(ctx, in.TargetKind, change.before) // before the change: its card and its answer name leads, in keeps the direction
+	if err != nil {
+		return "", err
+	}
+	asked := *in
+	asked.TargetID = shownTarget(ids, in.TargetKind, in.TargetID)
+	shown, err := json.Marshal(map[string]any{"change": asked, "previous": told(ids, change.before)})
 	if err != nil {
 		return "", err
 	}
@@ -223,7 +238,7 @@ func (c *Component) writeExternalSources(ctx context.Context, call w.ToolCall, s
 			case err != nil:
 				return "", err
 			}
-			text, err := json.Marshal(map[string]any{"saved": saved, "previous": change.before})
+			text, err := json.Marshal(map[string]any{"saved": told(ids, saved), "previous": told(ids, change.before)})
 			return string(text), err
 		},
 	})
@@ -286,6 +301,9 @@ func (c *Component) prepareExternalSourceChange(ctx context.Context, store exter
 			return change, err
 		}
 		binding = normalized
+		if binding.TargetID, err = c.boundTo(ctx, binding.TargetKind, binding.TargetID); err != nil {
+			return change, err
+		}
 		if err := c.checkExternalTarget(ctx, binding.TargetKind, binding.TargetID); err != nil {
 			return change, err
 		}
@@ -387,8 +405,11 @@ func (c *Component) externalBindingLabel(ctx context.Context, binding w.External
 		if title, ok := c.todoTitle(label); ok && title != "" {
 			label = title
 		}
-	} else if name, exists, loaded := c.directionSnapshot(ctx, label); loaded && exists && name != "" {
-		label = name
+	} else if lead, err := c.leadOf(ctx, label); err == nil {
+		label = lead
+		if name, exists, loaded := c.directionSnapshot(ctx, lead); loaded && exists && name != "" {
+			label = name
+		}
 	}
 	return externalSourceLabel(binding.ExternalRef) + " → " + textfmt.Clip(textfmt.OneLine(label), 120)
 }
@@ -411,8 +432,10 @@ func (c *Component) LookupBindingLabels(ctx context.Context, path []w.ExternalRe
 	for _, m := range res.Matches {
 		label := strings.TrimSpace(m.TargetTitle)
 		if label == "" && m.TargetKind == w.ExternalTargetDirection {
-			if name, exists, loaded := c.directionSnapshot(ctx, string(m.TargetID)); loaded && exists {
-				label = strings.TrimSpace(name)
+			if lead, err := c.leadOf(ctx, string(m.TargetID)); err == nil {
+				if name, exists, loaded := c.directionSnapshot(ctx, lead); loaded && exists {
+					label = strings.TrimSpace(name)
+				}
 			}
 		} else if label == "" && m.TargetKind == w.ExternalTargetTodo {
 			if title, found := c.todoTitle(string(m.TargetID)); found {

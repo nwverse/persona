@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -358,6 +359,11 @@ func (queuedPinPlatform) StandalonePermissionStaleError() error {
 type queuedPinLead struct{ models.DirectionPort }
 
 func (queuedPinLead) IsDirectionLead(_ context.Context, sid string) bool { return sid == "chat" }
+
+// DirectionIdentities: no direction changed hands.
+func (queuedPinLead) DirectionIdentities(context.Context) (supervisionstore.Identities, error) {
+	return supervisionstore.Identities{}, nil
+}
 
 // queuedPinLaunchers are what the computer lists.
 var queuedPinLaunchers = []proto.Launcher{

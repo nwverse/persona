@@ -20,7 +20,13 @@ import (
 func (s *Service) startDefaultsRoutes() {
 	s.startDefaultsPreviewRoutes() // start_defaults_preview.go
 	s.handle("GET /api/v1/assistant/start-defaults", func(w http.ResponseWriter, r *http.Request) {
-		apierr.WriteJSON(w, map[string]any{"start_defaults": s.settings(r.Context()).StartDefaults.InForce(time.Now().UTC())})
+		policy := s.settings(r.Context()).StartDefaults.InForce(time.Now().UTC())
+		ids, err := s.startDefaultSeats(r.Context(), policy)
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]any{"start_defaults": policy.Shown(ids.Shown)})
 	})
 
 	s.handle("PUT /api/v1/assistant/start-defaults", func(w http.ResponseWriter, r *http.Request) {
@@ -68,8 +74,13 @@ func (s *Service) startDefaultsRoutes() {
 			}
 			saved = saved.WrittenBy(author)
 		}
+		ids, err := s.startDefaultSeats(r.Context(), saved)
+		if err != nil {
+			apierr.Write(w, http.StatusServiceUnavailable, err)
+			return
+		}
 		_, err = s.updateSettings(r.Context(), func(v *Settings) error {
-			v.StartDefaults.Save(saved)
+			v.StartDefaults.Save(saved.Stored(ids.Fixed))
 			return nil
 		})
 		if err != nil {
@@ -77,6 +88,6 @@ func (s *Service) startDefaultsRoutes() {
 			return
 		}
 		s.settingsChanged(r.Context())
-		apierr.WriteJSON(w, map[string]any{"start_defaults": saved})
+		apierr.WriteJSON(w, map[string]any{"start_defaults": saved.Stored(ids.Fixed).Shown(ids.Shown)})
 	})
 }

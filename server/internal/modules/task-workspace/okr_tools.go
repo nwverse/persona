@@ -8,26 +8,28 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-// authorizeLead verifies the tool call is the live lead seat of direction before any read or write. A missing
+// authorizeLead verifies the tool call is the live lead seat of direction before any read or write, and returns the
+// direction that check read. A missing
 // authority or failed seat check is unauthorized; an unknown direction is not_found.
-func (s *okrStore) authorizeLead(ctx context.Context, call modapi.ToolCall, direction string) error {
+func (s *okrStore) authorizeLead(ctx context.Context, call modapi.ToolCall, direction string) (okrDirection, error) {
 	if strings.TrimSpace(direction) == "" {
-		return okrInvalid("direction_id is required")
+		return okrDirection{}, okrInvalid("direction_id is required")
 	}
 	if s.lead == nil {
-		return okrUnauthorizedf("no authoritative direction seat is available")
+		return okrDirection{}, okrUnauthorizedf("no authoritative direction seat is available")
 	}
-	if _, err := s.lead.AuthorizeDirectionLead(ctx, call, modapi.WorkspaceDirectionID(direction)); err != nil {
+	view, err := s.lead.AuthorizeDirectionLead(ctx, call, modapi.WorkspaceDirectionID(direction))
+	if err != nil {
 		switch {
 		case errors.Is(err, modapi.ErrWorkspaceLeadUnauthorized):
-			return okrUnauthorizedf("%v", err)
+			return okrDirection{}, okrUnauthorizedf("%v", err)
 		case isDirectionNotFound(err):
-			return okrNotFoundf("%v", err)
+			return okrDirection{}, okrNotFoundf("%v", err)
 		default:
-			return okrFail(okrCodeUnavailable, errOKRUnavailable, "authorize direction lead: %v", err)
+			return okrDirection{}, okrFail(okrCodeUnavailable, errOKRUnavailable, "authorize direction lead: %v", err)
 		}
 	}
-	return nil
+	return okrDirectionOf(view)
 }
 
 func isDirectionNotFound(err error) bool {
@@ -37,38 +39,43 @@ func isDirectionNotFound(err error) bool {
 func okrTools(store *okrStore, prompts modapi.PromptPort) []modapi.MCPTool {
 	return []modapi.MCPTool{
 		workspaceTool(prompts, "workspace_okr_get", func(ctx context.Context, call modapi.ToolCall, _ string, in okrGetInput) (modapi.ToolResult, error) {
-			if err := store.authorizeLead(ctx, call, in.DirectionID); err != nil {
+			direction, err := store.authorizeLead(ctx, call, in.DirectionID)
+			if err != nil {
 				return modapi.ToolResult{}, err
 			}
-			out, err := store.getOKR(ctx, in)
+			out, err := store.getOKR(ctx, direction, in)
 			return toolWorkspaceResult(out, err)
 		}),
 		workspaceTool(prompts, "workspace_okr_save", func(ctx context.Context, call modapi.ToolCall, _ string, in okrSaveInput) (modapi.ToolResult, error) {
-			if err := store.authorizeLead(ctx, call, in.DirectionID); err != nil {
+			direction, err := store.authorizeLead(ctx, call, in.DirectionID)
+			if err != nil {
 				return modapi.ToolResult{}, err
 			}
-			out, err := store.saveOKR(ctx, in)
+			out, err := store.saveOKR(ctx, direction, in)
 			return toolWorkspaceResult(out, err)
 		}),
 		workspaceTool(prompts, "workspace_okr_note", func(ctx context.Context, call modapi.ToolCall, _ string, in okrNoteInput) (modapi.ToolResult, error) {
-			if err := store.authorizeLead(ctx, call, in.DirectionID); err != nil {
+			direction, err := store.authorizeLead(ctx, call, in.DirectionID)
+			if err != nil {
 				return modapi.ToolResult{}, err
 			}
-			out, err := store.appendNote(ctx, in)
+			out, err := store.appendNote(ctx, direction, in)
 			return toolWorkspaceResult(out, err)
 		}),
 		workspaceTool(prompts, "workspace_metrics_save", func(ctx context.Context, call modapi.ToolCall, _ string, in metricsSaveInput) (modapi.ToolResult, error) {
-			if err := store.authorizeLead(ctx, call, in.DirectionID); err != nil {
+			direction, err := store.authorizeLead(ctx, call, in.DirectionID)
+			if err != nil {
 				return modapi.ToolResult{}, err
 			}
-			out, err := store.saveMetrics(ctx, in)
+			out, err := store.saveMetrics(ctx, direction, in)
 			return toolWorkspaceResult(out, err)
 		}),
 		workspaceTool(prompts, "workspace_metrics_record", func(ctx context.Context, call modapi.ToolCall, _ string, in metricRecordInput) (modapi.ToolResult, error) {
-			if err := store.authorizeLead(ctx, call, in.DirectionID); err != nil {
+			direction, err := store.authorizeLead(ctx, call, in.DirectionID)
+			if err != nil {
 				return modapi.ToolResult{}, err
 			}
-			out, err := store.recordPoint(ctx, in)
+			out, err := store.recordPoint(ctx, direction, in)
 			return toolWorkspaceResult(out, err)
 		}),
 	}

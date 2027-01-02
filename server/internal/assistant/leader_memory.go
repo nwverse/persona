@@ -174,6 +174,13 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		return assembled{}
 	}
 	now := time.Now().UTC()
+	// A card's tag names the direction by the id it keeps. Unread, no entry is matched by its direction.
+	led := ""
+	if ids, err := s.directionIdentities(ctx); err != nil {
+		s.logf("decisions of direction lead %s: %v", session, err)
+	} else {
+		led = ids.Led(session)
+	}
 	todosLoaded := false
 	lookupTodo := func(id string) (todobook.Todo, bool) {
 		if id == "" {
@@ -209,7 +216,7 @@ func (s *Service) visibleLedgerUserDecisions(ctx context.Context, machine, sessi
 		dirID := entryDirectionID(e)
 		matchesSession := e.Source.Session == session || slices.Contains(e.RelayedVia, session)
 		matchesProject := projectSlug != "" && slices.Contains(e.Scope.Project, projectSlug)
-		matchesDir := dirID != "" && dirID == session
+		matchesDir := dirID != "" && dirID == led
 		matchesTodo := hasTodo && ((todo.Supervision != nil && todo.Supervision.Supervisor == session) ||
 			todo.Origin == session ||
 			(todo.DirectionID != "" && todo.DirectionID == session) ||
