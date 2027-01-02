@@ -160,7 +160,7 @@ func (f *fakeInputBackend) snapshot() (downKeys, downButtons, events []string, t
 }
 
 func testLookup() elementLookup {
-	el := proto.PersonaControlElement{Ref: "e_1234", Role: "push button", Title: "Save", Enabled: true, X: 10, Y: 20, Width: 100, Height: 40}
+	el := proto.PersonaControlElement{Ref: "e_1234", Role: "entry", Title: "Save", Enabled: true, Settable: true, X: 10, Y: 20, Width: 100, Height: 40}
 	return func(ref string) (proto.PersonaControlElement, bool) {
 		if ref == el.Ref {
 			return el, true
@@ -407,6 +407,62 @@ func TestReleaseFailureRetainsTrackingForRetry(t *testing.T) {
 	backend.mu.Unlock()
 	if mods, _ := ctrl.safeRelease(ctx); strings.Join(mods, ",") != "shift" {
 		t.Fatalf("explicit release retry = %v", mods)
+	}
+}
+
+func TestSetValueFailsClosedForNonSettableElements(t *testing.T) {
+	backend := newFakeInputBackend()
+	ctrl := newInputController(backend)
+	ctx := context.Background()
+	nonSettable := func(ref string) (proto.PersonaControlElement, bool) {
+		if ref != "e_text" {
+			return proto.PersonaControlElement{}, false
+		}
+		return proto.PersonaControlElement{Ref: "e_text", Role: "text", Title: "Document text", Enabled: true, X: 10, Y: 20, Width: 100, Height: 40}, true
+	}
+	cases := []struct {
+		name   string
+		action proto.PersonaControlAction
+	}{
+		{"non-settable ref empty value", proto.PersonaControlAction{Op: "fill", Ref: "e_text", FillMode: proto.ControlFillModeSetValue}},
+		{"non-settable ref text value", proto.PersonaControlAction{Op: "fill", Ref: "e_text", FillMode: proto.ControlFillModeSetValue, Text: "replacement"}},
+		{"missing ref", proto.PersonaControlAction{Op: "fill", FillMode: proto.ControlFillModeSetValue, Text: "replacement"}},
+		{"coordinates only", proto.PersonaControlAction{Op: "fill", X: 5, Y: 5, FillMode: proto.ControlFillModeSetValue}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ctrl.execute(ctx, tc.action, nonSettable)
+			if err == nil {
+				t.Fatalf("set_value %+v succeeded", tc.action)
+			}
+			var ae *actionError
+			if !errors.As(err, &ae) || ae.code != codeInvalidRequest {
+				t.Fatalf("set_value error = %v, want invalid_request actionError", err)
+			}
+			downKeys, downButtons, events, _ := backend.snapshot()
+			if len(downKeys) != 0 || len(downButtons) != 0 || len(events) != 0 {
+				t.Fatalf("failed set_value emitted input: keys=%v buttons=%v events=%v", downKeys, downButtons, events)
+			}
+		})
+	}
+
+	// An explicitly settable element still replaces its value.
+	if err := ctrl.execute(ctx, proto.PersonaControlAction{Op: "fill", Ref: "e_1234", FillMode: proto.ControlFillModeSetValue, Text: "ok"}, testLookup()); err != nil {
+		t.Fatalf("settable set_value: %v", err)
+	}
+}
+
+func TestWindowsWindowGeometryUsesPhysicalPixelSpace(t *testing.T) {
+	window := controlWindowFromWinRect(winRect{Left: -100, Top: 20, Right: 300, Bottom: 220})
+	if window == nil {
+		t.Fatal("controlWindowFromWinRect returned nil")
+	}
+	if window.X != -100 || window.Y != 20 || window.Width != 400 || window.Height != 200 || window.Scale != 1 {
+		t.Fatalf("window geometry = %+v, want physical pixels with scale 1", window)
+	}
+	inverted := controlWindowFromWinRect(winRect{Left: 300, Top: 200, Right: 100, Bottom: 50})
+	if inverted.Width != 0 || inverted.Height != 0 || inverted.Scale != 1 {
+		t.Fatalf("inverted window geometry = %+v", inverted)
 	}
 }
 

@@ -784,11 +784,14 @@ type PersonaControlElement struct {
 	Enabled    bool                    `json:"enabled,omitempty"`
 	Focused    bool                    `json:"focused,omitempty"`
 	Secure     bool                    `json:"secure,omitempty"`
-	X          int                     `json:"x,omitempty"`
-	Y          int                     `json:"y,omitempty"`
-	Width      int                     `json:"width,omitempty"`
-	Height     int                     `json:"height,omitempty"`
-	Children   []string                `json:"children,omitempty"`
+	// Settable reports the element exposes an editable value that a set_value fill may replace. Optional and
+	// additive; platforms that do not report it leave false so callers fail closed.
+	Settable bool     `json:"settable,omitempty"`
+	X        int      `json:"x,omitempty"`
+	Y        int      `json:"y,omitempty"`
+	Width    int      `json:"width,omitempty"`
+	Height   int      `json:"height,omitempty"`
+	Children []string `json:"children,omitempty"`
 }
 
 // PersonaControlTree is the trimmed interactive semantic tree for one target window plus a revision and stable refs.

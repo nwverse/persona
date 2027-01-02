@@ -83,6 +83,8 @@ const (
 	uiaHelpTextPropertyID          = 30013
 	uiaIsPasswordPropertyID        = 30019
 	uiaIsOffscreenPropertyID       = 30022
+	uiaIsValuePatternAvailableID   = 30043
+	uiaValueIsReadOnlyPropertyID   = 30046
 )
 
 var uiaControlTypeRoles = map[int]string{
@@ -162,6 +164,17 @@ func uiaRoleInteractive(role string) bool {
 	return uiaInteractiveRoles[strings.ToLower(strings.TrimSpace(role))]
 }
 
+// uiaControlTypeSupportsValue reports whether a UI Automation control type can expose an editable ValuePattern.
+// Text and document controls are intentionally excluded: they may be readable but are not settable value controls.
+func uiaControlTypeSupportsValue(id int) bool {
+	switch id {
+	case uiaEditControlTypeID, uiaComboBoxControlTypeID, uiaSpinnerControlTypeID:
+		return true
+	default:
+		return false
+	}
+}
+
 // rawNode is one accessibility node from a platform tree source. Value is the node's text content when a source
 // exposes it; it is never emitted into PersonaControlElement and is cleared from every field derived for secure
 // nodes and secure subtrees.
@@ -174,6 +187,7 @@ type rawNode struct {
 	Enabled     bool
 	Focused     bool
 	Secure      bool
+	Settable    bool
 	X           int
 	Y           int
 	Width       int
@@ -379,6 +393,7 @@ func (b *treeBuilder) build(node rawNode, parentPath string, secureAncestor bool
 		Enabled:    node.Enabled,
 		Focused:    node.Focused,
 		Secure:     secure,
+		Settable:   node.Settable && !secure,
 		X:          clampCoordinate(node.X),
 		Y:          clampCoordinate(node.Y),
 		Width:      clampCoordinate(node.Width),
@@ -409,6 +424,7 @@ func elementFingerprint(el proto.PersonaControlElement) string {
 		Enabled    bool
 		Focused    bool
 		Secure     bool
+		Settable   bool
 		X          int
 		Y          int
 		Width      int
@@ -423,6 +439,7 @@ func elementFingerprint(el proto.PersonaControlElement) string {
 		Enabled:    el.Enabled,
 		Focused:    el.Focused,
 		Secure:     el.Secure,
+		Settable:   el.Settable,
 		X:          el.X,
 		Y:          el.Y,
 		Width:      el.Width,

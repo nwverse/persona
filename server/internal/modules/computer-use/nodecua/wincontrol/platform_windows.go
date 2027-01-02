@@ -72,7 +72,10 @@ const (
 	windowsMaxApps     = 64
 )
 
-// UIA COM interface vtable indexes (IUnknown occupies 0..2).
+// UIA COM interface vtable indexes (IUnknown occupies 0..2). In UIAutomationClient.h the IUIAutomation order is
+// CompareElements (3), CompareRuntimeIds (4), GetRootElement (5), ElementFromHandle (6), ElementFromPoint (7),
+// GetFocusedElement (8), build-cache variants (9..12), CreateTreeWalker (13), get_ControlViewWalker (14),
+// get_ContentViewWalker (15), get_RawViewWalker (16).
 const (
 	comReleaseIndex                = 2
 	uiaAutomationElementFromHandle = 6
@@ -103,7 +106,6 @@ var (
 	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
 	procGetWindowTextW             = user32.NewProc("GetWindowTextW")
 	procGetWindowRect              = user32.NewProc("GetWindowRect")
-	procGetDpiForWindow            = user32.NewProc("GetDpiForWindow")
 	procOpenInputDesktop           = user32.NewProc("OpenInputDesktop")
 	procCloseDesktop               = user32.NewProc("CloseDesktop")
 	procGetUserObjectInformationW  = user32.NewProc("GetUserObjectInformationW")
@@ -342,13 +344,6 @@ type winPoint struct {
 	Y int32
 }
 
-type winRect struct {
-	Left   int32
-	Top    int32
-	Right  int32
-	Bottom int32
-}
-
 type winWindowIdentity struct {
 	hwnd      uintptr
 	pid       int
@@ -472,27 +467,7 @@ func windowGeometry(hwnd uintptr) *proto.PersonaControlWindow {
 	if r == 0 {
 		return nil
 	}
-	width := rect.Right - rect.Left
-	height := rect.Bottom - rect.Top
-	if width < 0 {
-		width = 0
-	}
-	if height < 0 {
-		height = 0
-	}
-	scale := 1.0
-	if procGetDpiForWindow.Find() == nil {
-		if dpi, _, _ := procGetDpiForWindow.Call(hwnd); dpi > 0 {
-			scale = float64(dpi) / 96.0
-		}
-	}
-	return &proto.PersonaControlWindow{
-		X:      float64(rect.Left),
-		Y:      float64(rect.Top),
-		Width:  float64(width),
-		Height: float64(height),
-		Scale:  scale,
-	}
+	return controlWindowFromWinRect(rect)
 }
 
 func windowDisplayName(id winWindowIdentity) string {
@@ -807,6 +782,10 @@ func (r *uiaReader) readNode(elem uintptr, depth int, secureAncestor bool) ([]ra
 	}
 	secureSelf := isPassword || roleHasPassword(roleRaw)
 	secure := secureAncestor || secureSelf
+	settable := false
+	if !secure && uiaControlTypeSupportsValue(controlType) {
+		settable = uiaBoolProperty(elem, uiaIsValuePatternAvailableID) && !uiaBoolProperty(elem, uiaValueIsReadOnlyPropertyID)
+	}
 	name, identifier, help := "", "", ""
 	if !secure {
 		name = uiaStringProperty(elem, uiaNamePropertyID)
@@ -829,6 +808,7 @@ func (r *uiaReader) readNode(elem uintptr, depth int, secureAncestor bool) ([]ra
 		Enabled:     enabled,
 		Focused:     focused,
 		Secure:      secure,
+		Settable:    settable,
 		X:           x,
 		Y:           y,
 		Width:       width,

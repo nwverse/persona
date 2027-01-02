@@ -443,7 +443,23 @@ func (c *inputController) execute(ctx context.Context, act proto.PersonaControlA
 		})
 
 	case "fill":
-		if ref := strings.TrimSpace(act.Ref); ref != "" {
+		ref := strings.TrimSpace(act.Ref)
+		if act.FillMode == proto.ControlFillModeSetValue {
+			if ref == "" {
+				return actionErr(codeInvalidRequest, "set_value requires an element ref")
+			}
+			if lookup == nil {
+				return actionErr(codeElementNotFound, "element not found: "+ref)
+			}
+			el, found := lookup(ref)
+			if !found {
+				return actionErr(codeElementNotFound, "element not found: "+ref)
+			}
+			if !el.Settable {
+				return actionErr(codeInvalidRequest, "set_value target is not settable")
+			}
+		}
+		if ref != "" {
 			x, y, ok, err := resolveCoordinates(act, lookup)
 			if err != nil {
 				return err
@@ -695,6 +711,36 @@ func clampInt(v, minVal, maxVal int) int {
 type keyStroke struct {
 	VK       uint16
 	Extended bool
+}
+
+// winRect mirrors Win32 RECT in physical screen pixels.
+type winRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+// controlWindowFromWinRect converts a Win32 window rectangle into the protocol window geometry. Windows uses one
+// DPI-aware physical-pixel coordinate space for GetWindowRect, UI Automation bounds and SendInput virtual-screen
+// normalization, so the reported point geometry is in those same physical pixels with Scale 1. This keeps hub
+// window-local coordinate translation and grounding frame mapping consistent on scaled displays.
+func controlWindowFromWinRect(rect winRect) *proto.PersonaControlWindow {
+	width := rect.Right - rect.Left
+	height := rect.Bottom - rect.Top
+	if width < 0 {
+		width = 0
+	}
+	if height < 0 {
+		height = 0
+	}
+	return &proto.PersonaControlWindow{
+		X:      float64(rect.Left),
+		Y:      float64(rect.Top),
+		Width:  float64(width),
+		Height: float64(height),
+		Scale:  1,
+	}
 }
 
 // newMouseInput builds one tagged mouse INPUT event.

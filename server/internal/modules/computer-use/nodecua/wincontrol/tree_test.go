@@ -395,6 +395,8 @@ func TestUIAControlTypeIDsAndPasswordProperty(t *testing.T) {
 		{uiaHelpTextPropertyID, 30013},
 		{uiaIsPasswordPropertyID, 30019},
 		{uiaIsOffscreenPropertyID, 30022},
+		{uiaIsValuePatternAvailableID, 30043},
+		{uiaValueIsReadOnlyPropertyID, 30046},
 	} {
 		if tc.propertyID != tc.want {
 			t.Fatalf("UI Automation property id = %d, want %d", tc.propertyID, tc.want)
@@ -428,5 +430,22 @@ func TestUIAControlTypeIDsAndPasswordProperty(t *testing.T) {
 	}
 	if !uiaRoleInteractive("push button") || !uiaRoleInteractive("password text") || uiaRoleInteractive("window") {
 		t.Fatal("interactive role classification mismatch")
+	}
+	if !uiaControlTypeSupportsValue(uiaEditControlTypeID) || !uiaControlTypeSupportsValue(uiaComboBoxControlTypeID) ||
+		!uiaControlTypeSupportsValue(uiaSpinnerControlTypeID) {
+		t.Fatal("editable UIA control types not classified as value-capable")
+	}
+	for _, id := range []int{uiaTextControlTypeID, uiaDocumentControlTypeID, uiaButtonControlTypeID} {
+		if uiaControlTypeSupportsValue(id) {
+			t.Fatalf("non-editable UIA control type %d classified as value-capable", id)
+		}
+	}
+	els, _ := buildSemanticTree(treeSnapshot{Roots: []rawNode{
+		{Role: "entry", Name: "Name", Identifier: "name", Enabled: true, Settable: true},
+		{Role: "text", Name: "Read only", Identifier: "ro", Enabled: true},
+		{Role: "entry", Name: "Password", Identifier: "pw", Secure: true, Settable: true},
+	}})
+	if len(els) != 3 || !els[0].Settable || els[1].Settable || els[2].Settable {
+		t.Fatalf("settable propagation = %+v", els)
 	}
 }
