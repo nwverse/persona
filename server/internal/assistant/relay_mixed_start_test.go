@@ -5,8 +5,9 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 )
 
 // A plan can combine new work on the current hand-over with a continuation whose brief still names an older message.

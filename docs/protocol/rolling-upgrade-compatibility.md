@@ -1449,7 +1449,7 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 
 | Pair | Behavior |
 | --- | --- |
-| New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/sessions_sent.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
+| New manager and new node | When the manager holds the node's last list, the node writes `sessions.patch {base, rows, order?}` (the rows that changed and the ids' order when it changed, `server/internal/node/resident/sessionlist/publish.go`), else the whole `sessions.changed`. The manager rebuilds the whole list from the raw rows it kept (`server/internal/devices/session_list_patch.go`); a patch that does not apply goes nowhere and the manager sends `sessions.resync` once, after which the node writes its whole list. |
 | New manager and older node | The node does not read `manager_features` for patches and writes whole lists as before; the manager takes them as before and keeps their rows unused. |
 | Older manager and new node | The manager does not announce `session_list_patch_v1`, so the node writes whole `sessions.changed` lists, byte for byte as before, and never `sessions.patch`. |
 

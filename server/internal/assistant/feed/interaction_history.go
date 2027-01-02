@@ -145,7 +145,7 @@ func (s *Component) ExtensionHidesInteraction(ctx context.Context, rec db.Intera
 		return true
 	}
 	if sid := rec.Interaction.SessionID; sid != "" {
-		if space, ok := s.host.ConversationSpace(ctx, sid, true); ok && s.host.ExtensionHides(ctx, space) {
+		if space, ok := s.host.ConversationSpace(ctx, sid, true); ok && s.extensionHides(ctx, space) {
 			return true
 		}
 	}
@@ -190,7 +190,7 @@ func (s *Component) withoutTodos(ctx context.Context, recs []db.InteractionRecor
 		if err := s.host.EnsureTodosLoaded(ctx); err != nil {
 			return nil, err
 		}
-		hidden = s.host.TodosHidden(ctx, todos)
+		hidden = s.todosHidden(ctx, todos)
 	}
 	shown := func(id wireids.TodoID) bool {
 		hide, judged := hidden[id.String()]
@@ -227,7 +227,7 @@ func (s *Component) hiddenCards(ctx context.Context, ext bool, recs []db.Interac
 	}
 	for i, rec := range recs {
 		ix := rec.Interaction
-		if ix.Private || s.host.ExtensionHides(ctx, identity.SpaceAt(ix.Cwd)) {
+		if ix.Private || s.extensionHides(ctx, identity.SpaceAt(ix.Cwd)) {
 			hidden[i] = true
 			continue
 		}
@@ -238,8 +238,8 @@ func (s *Component) hiddenCards(ctx context.Context, ext bool, recs []db.Interac
 				l.ok = true
 				for _, c := range list {
 					l.title[c.SessionID] = transcript.Title(c.Title) // as a card has it
-					l.hide[c.SessionID] = s.host.ExtensionHides(ctx, spaceOf(c)) ||
-						s.host.ExtensionHides(ctx, identity.SpaceAt(c.Cwd))
+					l.hide[c.SessionID] = s.extensionHides(ctx, spaceOf(c)) ||
+						s.extensionHides(ctx, identity.SpaceAt(c.Cwd))
 				}
 			}
 			machines[ix.MachineID] = l

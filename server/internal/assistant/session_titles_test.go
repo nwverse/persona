@@ -12,6 +12,7 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -42,14 +43,18 @@ func TestResolveInteractionSessionTitlePrioritizesRealTitles(t *testing.T) {
 		m["dir-1"] = &directionowner.Direction{MachineID: "mac", By: directionowner.ByUser, At: time.Now(), Name: "Web approval UX", NameBy: directionowner.ByUser}
 	})
 
-	ft.s.todos.mu.Lock()
-	ft.s.todos.loaded = true
-	ft.s.todos.todos = map[string]*Todo{
-		"todo-1": {ID: "todo-1", Title: "Ship approval targeting", Origin: "dir-1", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Agents: []TodoAgent{{MachineID: "mac", SessionID: "agent-todo", LinkedAt: time.Now().UTC()}}},
-		"todo-2": {ID: "todo-2", Title: "Audit release checklist", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Agents: []TodoAgent{{MachineID: "mac", SessionID: "agent-personal-todo", LinkedAt: time.Now().UTC()}}},
+	seedTodoMap(ft.s, map[string]*todobook.Todo{
+		"todo-1": {ID: "todo-1", Title: "Ship approval targeting", Origin: "dir-1", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "agent-todo", LinkedAt: time.Now().UTC()}}},
+		"todo-2": {ID: "todo-2", Title: "Audit release checklist", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "agent-personal-todo", LinkedAt: time.Now().UTC()}}},
+	})
+	for _, a := range []struct{ id, sid string }{
+		{"todo-1", "agent-todo"},
+		{"todo-2", "agent-personal-todo"},
+	} {
+		if err := ft.s.linkTodoAgentWithSource(context.Background(), a.id, "mac", a.sid, "", "", "", "", "manual", ""); err != nil {
+			t.Fatal(err)
+		}
 	}
-	ft.s.todos.activeBySession = map[[2]string]string{{"mac", "agent-todo"}: "todo-1", {"mac", "agent-personal-todo"}: "todo-2"}
-	ft.s.todos.mu.Unlock()
 	ft.s.fleetTakeSnapshot(ft.s.snapshotWithCards(ctx))
 
 	cases := []struct {

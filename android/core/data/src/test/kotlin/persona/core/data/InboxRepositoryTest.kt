@@ -55,6 +55,7 @@ class InboxRepositoryTest {
             val nullRepository = repository(nullTransport, directory, owner, FakeHub(), snapshots = snapshots)
             val unknown = withTimeout(5_000) { nullRepository.snapshot.first { it.refreshes > 0 } }
             assertNull(unknown.storedSources)
+            nullRepository.refresh()
             assertNull(snapshots.restore<JsonObject>("hub/generation:inbox")!!["stored_sources"])
         } finally {
             owner.coroutineContext[Job]!!.cancelAndJoin()

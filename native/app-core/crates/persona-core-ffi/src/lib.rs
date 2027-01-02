@@ -834,7 +834,7 @@ pub unsafe extern "C" fn persona_core_project_input_clip(input: *const u8, lengt
 
 // Share the rewind replay's pointer and panic boundary; keep every export host/debug only.
 macro_rules! export_replay {
-    ($entry:ident, $domain:ident, $limit:expr) => {
+    ($entry:ident, $($domain:ident)::+, $limit:expr) => {
         /// # Safety
         /// Non-null `input` must be readable and immutable for `length` bytes during the call.
         #[cfg(not(feature = "release-android"))]
@@ -843,7 +843,7 @@ macro_rules! export_replay {
             if input.is_null() || length > $limit {
                 return PersonaCoreBytes::empty();
             }
-            unsafe { replay_json(input, length, persona_core_domain::$domain::project_json) }
+            unsafe { replay_json(input, length, persona_core_domain::$($domain)::+::project_json) }
         }
     };
 }
@@ -859,6 +859,66 @@ export_replay!(
     REPLAY_LIMIT
 );
 export_replay!(persona_core_project_inbox_sources, inbox_sources, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(persona_core_project_bot_sessions, bot_sessions, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(persona_core_project_passed_up_cards, passed_up_cards, REPLAY_LIMIT);
+#[cfg(feature = "chat-replay")]
+export_replay!(
+    persona_core_project_chat_export,
+    chat_export,
+    persona_core_domain::chat_export::MAX_BYTES
+);
+export_replay!(persona_core_project_approval_policy, approval_policy, REPLAY_LIMIT);
+#[cfg(feature = "frame-replay")]
+export_replay!(
+    persona_core_project_screen_link,
+    screen_link,
+    persona_core_domain::screen_link::MAX_BYTES
+);
+#[cfg(feature = "frame-replay")]
+export_replay!(
+    persona_core_project_screen_video,
+    screen_video,
+    persona_core_domain::screen_video::MAX_BYTES
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    persona_core_project_screen_tier_ladder,
+    screen_tiers::ladder,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    persona_core_project_screen_tier_signals,
+    screen_tiers::signals,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "screen-tiers")]
+export_replay!(
+    persona_core_project_screen_tier_policy,
+    screen_tiers::policy,
+    REPLAY_LIMIT
+);
+export_replay!(persona_core_project_todo_writes, todo_writes, REPLAY_LIMIT);
+export_replay!(persona_core_project_comments, comments, REPLAY_LIMIT);
+export_replay!(persona_core_project_map_tiles, map_tiles, REPLAY_LIMIT);
+#[cfg(feature = "meeting-echo")]
+export_replay!(persona_core_project_meeting_echo, meeting_echo, REPLAY_LIMIT);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    persona_core_project_meeting_transcription_problems,
+    meeting_transcription_problems,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "status-replay")]
+export_replay!(persona_core_project_capability_matrix, capability_matrix, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_speakers_align, speakers_align, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_agent_highlights, agent_highlights, REPLAY_LIMIT);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(persona_core_project_todo_push, todo_push, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///
@@ -888,6 +948,36 @@ pub unsafe extern "C" fn persona_core_project_minutes_wait(input: *const u8, len
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_project_prompt_cache(input: *const u8, length: usize) -> PersonaCoreBytes {
     unsafe { replay_json(input, length, persona_core_domain::prompt_cache::project_json) }
+}
+
+/// Project resolved deadlines, join visible rows or compute one boundary wait.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_due_groups(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::due_groups::project_json) }
+}
+
+/// Replay content-free attention statistics or an offline policy decision.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_attention_decay(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::attention_decay::project_json) }
+}
+
+/// Encode or decode a pixel scroll, without sending it.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_screen_input(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::screen_input::project_json) }
 }
 
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or

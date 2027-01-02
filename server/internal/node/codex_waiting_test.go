@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,16 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
-
-	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -136,8 +136,8 @@ func TestCodexFirstMessageFromTheApp(t *testing.T) {
 		t.Errorf("pasted %d bytes, not the message as sent", len(pasted))
 	}
 	mu.Unlock()
-	start := sessionStartParams{SessionID: s.SessionID} // a start still named after the row
-	_, _, err = n.prepareSessionStart(t.Context(), "session.start", &start, nil)
+	start := startflow.SessionStartParams{SessionID: s.SessionID} // a start still named after the row
+	_, err = n.sessionStarts().Start(t.Context(), "session.start", start, nil)
 	if n.panes.View().WaitByID(s.SessionID) != nil || n.panes.View().Attached(s.SessionID) != startThread || err != nil || start.SessionID != startThread {
 		t.Fatal("the row did not become the thread", err, start.SessionID)
 	}

@@ -11,15 +11,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
-
-	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -690,7 +690,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		writeRollout(t, n.home, startThread, req.Plan.RootPath, now, now)
 		recordtest.Put(n.state, startThread, recordtest.Row{Cwd: req.Plan.RootPath, Launcher: "codex", StartedAt: now.Add(-time.Second)})
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: startThread, TaskDispatch: true})
-		if s := byID(listSessions(t, n))[startThread]; s.SourceKind != "codex_history" || s.ReadOnlyReason != stoppedReason {
+		if s := byID(listSessions(t, n))[startThread]; s.SourceKind != "codex_history" || s.ReadOnlyReason != startflow.StoppedReason {
 			t.Fatalf("expected stopped Codex history, got %+v", s)
 		}
 		blocked := func() {
@@ -1174,7 +1174,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "other todo runtime session listed", func() bool {
-			for _, s := range n.sessionList(t.Context(), false) {
+			for _, s := range n.listing().List(t.Context(), false) {
 				if s.SessionID == "agy-other-todo" {
 					return true
 				}
@@ -1214,7 +1214,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, "holder runtime session listed", func() bool {
-			for _, s := range n.sessionList(t.Context(), false) {
+			for _, s := range n.listing().List(t.Context(), false) {
 				if s.SessionID == "agy-holder-1" {
 					return true
 				}

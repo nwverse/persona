@@ -26,7 +26,7 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 	if err != nil {
 		return nil, n.paneless(id, "queue_edit_unsupported", "its queue is on its own screen, in no pane Persona can type in", err)
 	}
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +40,7 @@ func (n *Node) editQueue(ctx context.Context, id string, keep []int, expected []
 		return nil, err
 	}
 	beforeSize, beforeMod := st.Size(), st.ModTime()
-	queue := n.metaNow(p, st).queue
+	queue := n.metadata().Fresh(p, st).Tail().Queue
 	if len(queue) == 0 {
 		return nil, fmt.Errorf("nothing is queued")
 	}
@@ -198,7 +198,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 		if err != nil {
 			return sessionexec.Refusal("send_now_unrecognized", "The queued message cannot be read safely.", nil)
 		}
-		waiting := n.metaNow(p, st).queue
+		waiting := n.metadata().Fresh(p, st).Tail().Queue
 		if len(waiting) == 0 {
 			return sessionexec.Refusal("nothing_queued", "The message is no longer queued.", nil)
 		}
@@ -220,7 +220,7 @@ func (n *Node) sendQueuedNowAt(ctx context.Context, id, expected string) error {
 			return sessionexec.Refusal("send_now_unrecognized", fmt.Sprintf("the screen offers send-now as %q, keys Persona cannot press", hint), nil)
 		}
 		if p != "" {
-			if st, err := os.Stat(p); err == nil && len(n.metaNow(p, st).queue) > 0 {
+			if st, err := os.Stat(p); err == nil && len(n.metadata().Fresh(p, st).Tail().Queue) > 0 {
 				return sessionexec.Refusal("send_now_unrecognized", "messages are queued but the screen shows no send-now hint Persona knows", nil)
 			}
 		}

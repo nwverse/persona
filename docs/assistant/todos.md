@@ -46,6 +46,7 @@ To-dos belong to the assistant (`todos.go`, `todo_decisions.go`, `todo_sessions.
 
 - **Assistant**: storage (the four tables below, still in the hub's Postgres, no migration, read/written only by the assistant process), every to-do API in "API overview" below, automatic project linking and following spawned sessions, reconciliation of herdr markers, snapshots of Agent titles/start errors, decision records, automatic completion and closing Agents for completed tasks.
   When hub receives a computer's session list it emits `sessions.changed`; when the user handles a card it emits `interaction.resolved`. These behaviors come from those two events.
+- **`task/book.Book`** (`server/internal/assistant/task/book`) alone holds the rows, their history and indexes, the supervision ledgers and the locks over them. The service reads detached copies and writes through named operations. What follows a write (notifications, wake-ups, cards) runs in the service, after the locks are free. Lock order: a task's completion lock, the to-do writer, the ledger's writer, then the row lock, which is never held across a store write or a call to a computer.
 - **Hub**: only forwards to-do APIs (`assistantwire.Routes`, carrying caller role; read-only roles still get 403), and uses the assistant's snapshot report for App session lists, question cards and pushes (`todos`: which unfinished to-do each Agent works on and which Agents are quiet, `hub/assistant_todos.go`; quiet reports only cover Agents of unfinished quiet tasks or those completed less than 7 days ago (`quietKeep`), keeping the report small; Agents from older tasks still push normally if they work again);
   `POST /api/v1/sessions` and `POST /api/v1/sessions/{mid}/{sid}/messages` with `todo_id` first ask the assistant (`assistant.todo_handoff`): does the to-do exist, is it done (if handoff is disallowed, it supplies 404/409 and the message, echoed by hub), prepend decisions to the Agent's message and project context for new Agents, all in one call. After handoff, ask assistant to link it (`assistant.todo_link`; assistant determines both linked title and to-do title); workspace renames through hub notify assistant (`todos.space_renamed`). Protocol in `docs/protocol/protocol.md`, "Bus".
 - **When assistant is disconnected** (hub just started, assistant process restarting): to-do APIs return `503 assistant_offline`, "The assistant is temporarily unavailable. Try again later"; create/send with `todo_id` also return 503 (to-do existence unknown). Session-list to-do/quiet markers keep hub's last report (absent in the first second or two after hub starts before assistant reports). Hub emits no events during this period, so automatic linking, marker reconciliation and decision records wait for the next session list or answer after reconnection; workspaces renamed through hub are not migrated.
@@ -579,7 +580,6 @@ write envelopes.
 | GET | `/api/v1/todos/{id}/decisions` | Decision list → `{"decisions": [...]}`, chronological; effective only by default, `?all=1` includes superseded decisions (with `superseded_by`); `[]` when none; missing 404, and so is a to-do an extension's token is not shown (#10941, `docs/extensions/extensions.md` "Never shown to extensions") |
 | POST | `/api/v1/todos/{id}/decisions` | Record manually `{"question", "choice", "reason"?, "supersedes_id"?}` → `{"decision": Decision}`; empty question/choice 400, `supersedes_id` not an earlier decision in this to-do 400; read-only role 403 |
 | POST | `/api/v1/todos/{id}/decisions` (extension, `todos.write`) | An extension's outcome `{"question", "choice", "reason"?, "ref"?}` (e.g. a scheduler's acceptance evidence) → `{"decision": Decision, "inserted"}`; `source` is always `outcome` (`manual` or another source 400), `source_machine` is `extension:<id>`; `ref` (at most 200 characters, no `#`) becomes `source_message` `ext:<id>:<ref>`, so a replay with the same ref and question writes nothing and answers `inserted: false`; `supersedes_id` 400. A full device may also pass `"source": "outcome"`; `ref` is the extension's only |
-| POST | `/api/v1/todos/{id}/decisions` (`"owner_cancel_intent": true`) | Mint a server-authenticated cancellation decision on a received investigation follow-up when no cancellation card exists: `{"owner_cancel_intent": true, "expected_version"?, "idempotency_key"?, "supersedes_id"?, "question"?, "choice"?, "reason"?}` -> `{"decision": Decision, "inserted": bool}`. Requires one of the owner's signed-in full devices (403 otherwise); missing to-do returns 404 before body decode; `expected_version` enforces optimistic CAS (400 if negative, 409 `version_conflict` on mismatch) without advancing `state_revision` while strictly advancing `updated_at`. Omitted `question`/`choice` store language-neutral audit tokens (`owner_cancel_intent` / `cancel_follow_up`). The server snapshots the follow-up's current source findings and `binding_version`s in `source_message`; exact retries reuse the active decision (`inserted: false`), while replacing an active intent requires passing its id in `supersedes_id` so a late retry cannot overwrite another device's newer intent. Non-follow-ups, completed tasks (including legacy reviewed/auto-done rows with leftover `start_error`), stale `idempotency_key`s, and scope mismatches fail closed with 409. |
 | POST | `/api/v1/todos/{id}/decisions` (`"source": "reported"`) | Report a concern's outcome by hand `{"choice", "source": "reported"}` (`choice`: what the owner was told; the question is the concern's title) → `{"todo": Todo, "closed"}`: writes the `reported` decision and closes the concern in one write; already closed: the report is kept and `closed` is false; not a concern or empty `choice` 400; an extension 400; missing 404; read-only role 403 ("Concerns") |
 | PATCH | `/api/v1/todos/{id}/decisions/{did}` | Mark supersession after the fact `{"supersedes_id"}` (empty string undoes) → `{"decision": Decision}`; same rules; missing 404; read-only role 403 |
 | POST | `/api/v1/sessions` | Create session, optional `todo_id`: after successful creation, automatically link within the same request; missing to-do 404, completed 409, read-only role 403 |
@@ -1636,79 +1636,6 @@ A failed check, a cancelled receiving to-do or a missed deadline returns the ori
 with the reason. A receiving Agent stopping by itself leaves the wait in place. New work and later reviews of the
 originating to-do end the old wait. Owner decisions and acceptance keep their existing handling.
 
-## Multi-issue investigation reports
-
-Use `task_plan.multi_issue_report` when the task investigates multiple issues and returns a report. Only that explicit
-opt-in accepts `report_to_supervisor.findings`: an ordinary task refuses non-empty findings and ignores `findings: []`,
-so incidental report fields cannot create a findings gate. Each finding has a stable `id`, a short `summary`, a
-concrete `next` action, and a `source` such as a report section. On an opted-in task, `findings: []` records a report
-with no new findings. Earlier findings stay on the task until they are accounted for.
-
-The supervisor reads the list using `task_review` with `verdict: "findings"`. `todo_get` prints each decision's ID so a
-supervisor can reference it. Submit the displayed version in `findings_review` and record dispositions by ID. This
-confirms the current report without moving the task. A follow-up may use the legacy single `follow_up_todo_id`, or
-`follow_up_todo_ids` for a split; the two are mutually exclusive. Every receiver must be an independent supervised to-do,
-open or already completed, and explicitly bound to the finding by `part_of` equal to the investigation, the exact
-`next` action in its `done_when`, or an explicit copy of that action in its title or notes. This allows a receiver in
-another direction or under another supervisor to use its own criteria without making unrelated to-dos count. A single
-finding may remain on the parked task when its `wait_target` matches the validated external park evidence.
-
-`done_evidence` is recorded directly as a supervisor check once the finding's exact `next` action is in the task's
-current `done_when`; the same evidence does not also need a byte-identical `checks` entry. If the action is not in
-`done_when`, the review names `task_scope` as the fix, unless a completed bound follow-up already proves it. A
-contradictory `checks` entry with `met: false` for that action refuses the findings review.
-
-For an owner decision, add a child to-do with `part_of` set to the investigation, then use `task_review needs_user` on
-that child with the exact `next` action as its reason. Record the child ID as `needs_user_todo_id`. Its card stays
-answerable when the investigation is accepted. An owner's explicit drop can be recorded in the to-do's decision history
-as question `Drop investigation finding <id>?`, choice `Drop`, and a reason, then referenced by
-`owner_drop_decision_id`. One owner answer can drop several findings when the question lists them explicitly,
-`Drop investigation findings <id>, <id>?` (each ID once, at most 30); every listed finding references the same decision
-ID, and a finding the question does not list, including one reported after the answer, stays open. No word stands for
-all findings. An authenticated owner app can answer through `/accept`, the to-do ask route or the explicit
-batch route. An individual Feishu or Lark button works when the active bot connection uses verified TLS from the
-official platform and the server verifies the paired owner and chat. Grouped bot confirmation excludes these cards.
-Unverified answers, chat replies, extensions, `task_decided` and automatic defaults leave the decision open for a
-direct answer. The decision is recorded for the supervisor, and an immediate handoff carries its ID and chosen option.
-
-Manual and automatic parking, acceptance (including `user_check`), owner Pass and other completion paths check the current report. A
-new working turn can mark a recorded report stale while keeping its disposition history. On an open task, the current
-supervisor can review that exact recorded version with the same disposition checks, or cancel the investigation with
-`task_review` and keep the report as history. A follow-up with an outstanding finding stays open until the exact
-action is confirmed complete, its handoff is moved, or its owner explicitly abandons that follow-up.
-
-For the last case, use `task_review` with `verdict: "cancelled"`, `owner_cancel_decision_id` naming the existing owner
-answer on the follow-up, and a `note` explaining why that choice means cancellation. The caller must supervise both
-the follow-up and each source investigation. Agent decisions, defaults, superseded answers and unverified manual
-entries do not authorize abandonment. Each source finding retains its original follow-up binding and records the
-owner decision snapshot in `owner_abandoned_follow_ups`; `todo_get` exposes these source records even when the receiver
-has no investigation report of its own. This is abandonment, never completion evidence or a met criterion. Source
-records are saved before cancellation: a later close failure leaves an auditable record and an open, retryable task.
-When a received investigation follow-up has no cancellation card, one of the owner's signed-in full devices can mint a
-scope-bound cancellation decision via `POST /api/v1/{todos,tasks}/{id}/decisions` with `"owner_cancel_intent": true`
-(and optional `expected_version`, `idempotency_key`, and `supersedes_id` when intentionally replacing an active intent)
-and pass the returned decision ID as `owner_cancel_decision_id` to `POST /cancel`, `PATCH {done: true}`, `DELETE`, or
-`task_review(verdict="cancelled")`. Both direct HTTP execution and `task_review` verify that the follow-up's bound
-source findings and `binding_version`s still match the snapshotted scope, and a newer `owner_cancel_intent` invalidates
-an earlier unconsumed cancellation card consistently across both paths. Once recorded on a cancelled follow-up, an
-ordinary non-superseding manual decision does not revoke the recorded abandonment credential; only reopening, explicit
-supersession, or a source finding change invalidates it.
-Ordinary tasks keep their existing workflow.
-
-### Verified owner chat cancellation
-
-`task_decided` accepts an optional `quote` selecting an owner message ID or exact words from the recording
-conversation, including a verified owner quote it received. The hub verifies the source, requires `said` to match
-the owner's words, and retains both words and source through record-only and relay paths. For a received
-investigation follow-up, its latest effective decision may authorize `owner_cancel_decision_id` only when recorded
-by the main conversation or its current supervisor and backed by that verified owner input. Source findings retain
-owner abandonment rather than invented completion.
-
-An older conversation-recorded manual decision can qualify only if its saved words can still be independently
-verified against an actual owner message. Agent notes and unsupported manual reasons remain insufficient. Reopened
-tasks, newer/superseding decisions, revoked quotes, unrelated conversations and input predating the task or findings
-are refused. Missing old words cannot be reconstructed from an Agent's claim.
-
 ## Parked tasks
 
 **An unrelated turn can restore a park.** When an Agent starts a turn that ends a park, the completion check may
@@ -2715,7 +2642,7 @@ Category writes use the list revision and push so active clients can refresh wit
 When one thing the owner asked for is split into several pieces of work, the pieces say so on the to-dos themselves (`assistant/todo_pieces.go`): `part_of` is the to-do that stands for the request (its root, usually the owner's words as a to-do). `after` is the to-dos a to-do waits for: any to-dos, pieces of the same request or not, with or without `part_of` (#26743: before, `after` named only pieces of the same request, and an assistant asked to make one task wait for another made up a request to hold them). The web's To-dos page draws them as a graph under **By request** (`docs/web/web.md` "Todos").
 
 - **Who writes them**: the assistant through `todo_create` / `todo_update` and each `task_plan` task's `part_of` / `after`, the apps through `PATCH /api/v1/todos/{id}`. The graph is advisory by default; owners can opt into enforcement below.
-- **The manager's checks**, whenever they are written: the to-dos named exist; a to-do names neither itself nor a to-do that is itself a piece (one level: a request's root is no piece, and a to-do with pieces cannot become one); `after` closes no cycle and a piece does not wait for its own request (done only once its pieces are); repeats and blanks are dropped. Changing `part_of` leaves `after` as it is, and a to-do others wait for can move to another request or out of one. A refusal says what is wrong (a tool error, or 400). The write checks them once more while holding the to-dos' write lock (`todoBook.writing`, taken by every link write: `editTodo`, `insertTodo`), so two writes at once that each pass against the graph the other is changing (A after B, B after A) can't both be stored: the later one is refused (#8556 review).
+- **The manager's checks**, whenever they are written: the to-dos named exist; a to-do names neither itself nor a to-do that is itself a piece (one level: a request's root is no piece, and a to-do with pieces cannot become one); `after` closes no cycle and a piece does not wait for its own request (done only once its pieces are); repeats and blanks are dropped. Changing `part_of` leaves `after` as it is, and a to-do others wait for can move to another request or out of one. A refusal says what is wrong (a tool error, or 400). The write checks them once more while holding the to-dos' write lock (the writer of `task/book.Book`, taken by every link write: `editTodo`, `insertTodo`), so two writes at once that each pass against the graph the other is changing (A after B, B after A) can't both be stored: the later one is refused (#8556 review).
 - **A piece that waits** is a to-do with no Agent. Made with `todo_create` and `part_of` by a conversation that may hand out tasks, it is that conversation's (`origin`, as a leader's pieces are, but not supervised until an Agent works on it), so when its turn comes `task_plan` with its `todo_id` runs an Agent on that same to-do: its id, and every `after` naming it, stay. From an Agent's session it is a plain to-do.
 - **`task_plan`** checks a task's links when the plan is made and writes them when the task starts. For advisory requests, a stale link is logged and left out rather than stopping an approved start. The apps' edits of a plan card do not change links.
 - **Deleting** a to-do leaves its id in other to-dos' `part_of` / `after`. The graph cannot draw edges to missing nodes; enforced starts stay blocked until their references are repaired.

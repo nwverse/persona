@@ -6,21 +6,23 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/task/records"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/db"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // Book holds the briefs and each to-do's link to one. Its lock is never held across a call into the to-dos.
 //
 // Locks, outermost first: writeMu serializes one complete brief state transition including its durable write; mu
-// protects the maps and is the cond lock for pending writes. The to-do window takes both in their place among its other
-// locks: its sweep through SweepSection, its publish through TryPromoteCold. The root has no other way to hold them.
+// protects the maps and is the cond lock for pending writes. The to-do history batch takes both in their place among
+// its other locks: its sweep through PruneHistory and its promotion through InstallHistory. The root has no other
+// way to hold them.
 type Book struct {
 	writeMu sync.Mutex // one complete brief state transition, including its durable write, at a time
 	mu      sync.Mutex

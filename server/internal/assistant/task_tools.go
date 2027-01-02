@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -130,7 +131,7 @@ func (s *Service) toolTaskGet(ctx context.Context, self string, args json.RawMes
 }
 
 // taskReviewState is task_get's review hint for open supervised task t, asked from conversation self (#36515).
-func (s *Service) taskReviewState(ctx context.Context, self string, t Todo, outward bool) json.RawMessage {
+func (s *Service) taskReviewState(ctx context.Context, self string, t todobook.Todo, outward bool) json.RawMessage {
 	if v := t.Supervision; v != nil && t.DoneAt == nil && !outward {
 		_, pending := s.tasks.turns.Unconfirmed(ctx, t.ID)
 		_, blocked := s.resumedReview(ctx, t)
@@ -194,7 +195,7 @@ func (s *Service) savedStatus(ctx context.Context, id string) string {
 	return tododir.StatusUnavailable
 }
 
-func (s *Service) taskToolTodo(ctx context.Context, id assistantwire.TaskID) (Todo, error) {
+func (s *Service) taskToolTodo(ctx context.Context, id assistantwire.TaskID) (todobook.Todo, error) {
 	task, found, err := s.todo(ctx, strings.TrimSpace(id.String()))
 	if err == nil && !found {
 		err = db.ErrTodoNotFound

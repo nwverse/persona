@@ -50,6 +50,15 @@ import { bindAgentNamesCore, clearAgentNamesCore } from '../core/AgentNamesProje
 import { bindRewindEditCore, clearRewindEditCore } from '../core/RewindEditProjection';
 import { bindReplyLanguageCore, clearReplyLanguageCore } from '../core/ReplyLanguageProjection';
 import { bindFileTypesCore, clearFileTypesCore } from '../core/FileTypesProjection';
+import { bindBackgroundFoldCore, clearBackgroundFoldCore } from '../core/BackgroundFoldProjection';
+import { bindCardActionsCore, clearCardActionsCore } from '../core/CardActionsProjection';
+import { bindTriageCore, clearTriageCore } from '../core/TriageProjection';
+import { bindChatExportCore, clearChatExportCore } from '../core/ChatExportProjection';
+import { bindDueGroupsCore, clearDueGroupsCore } from '../core/DueGroupsProjection';
+import { bindGraphLayoutCore, clearGraphLayoutCore } from '../core/GraphLayoutProjection';
+import { bindMinutesWaitCore, clearMinutesWaitCore } from '../core/MinutesWaitProjection';
+import { bindInboxSourcesCore, clearInboxSourcesCore } from '../core/InboxSourcesProjection';
+import { bindCountsViewsCore, clearCountsViewsCore } from '../core/CountsViewProjection';
 import type { ProjectionWorker } from '../core/BackgroundProjection';
 
 // Keep the registered functions themselves transferable. Never send the registry, model or a closure to another isolate.
@@ -207,6 +216,87 @@ function projectReplyLanguage(input: string): string {
 }
 
 @Concurrent
+function projectGraphLayout(input: string): string {
+  try {
+    return native.coreProjectGraphLayout(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectBackgroundFold(input: string): string {
+  try {
+    return native.coreProjectBackgroundFold(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectCardActions(input: string): string {
+  try {
+    return native.coreProjectCardActions(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectTriage(input: string): string {
+  try {
+    return native.coreProjectTriage(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectChatExport(input: string): string {
+  try {
+    return native.coreProjectChatExport(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectDueGroups(input: string): string {
+  try {
+    return native.coreProjectDueGroups(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectMinutesWait(input: string): string {
+  try {
+    return native.coreProjectMinutesWait(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectInboxSources(input: string): string {
+  try {
+    return native.coreProjectInboxSources(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectCountsViews(input: string): string {
+  try {
+    return native.coreProjectCountsViews(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
 function projectFileTypesExt(input: string): string {
   try {
     return native.coreProjectFileTypesExt(input);
@@ -296,6 +386,15 @@ function ensureProjectionTargetsAttached(): void {
     bindRewindEditCore(projectionWorker(hooks.coreProjectRewindEdit));
     bindReplyLanguageCore(projectionWorker(hooks.coreProjectReplyLanguage));
     bindFileTypesCore(projectionWorker(hooks.coreProjectFileTypesExt), byteWorker(hooks.coreProjectFileTypes));
+    bindBackgroundFoldCore(projectionWorker(hooks.coreProjectBackgroundFold));
+    bindCardActionsCore(projectionWorker(hooks.coreProjectCardActions));
+    bindTriageCore(projectionWorker(hooks.coreProjectTriage));
+    bindChatExportCore(projectionWorker(hooks.coreProjectChatExport));
+    bindDueGroupsCore(projectionWorker(hooks.coreProjectDueGroups));
+    bindGraphLayoutCore(projectionWorker(hooks.coreProjectGraphLayout));
+    bindMinutesWaitCore(projectionWorker(hooks.coreProjectMinutesWait));
+    bindInboxSourcesCore(projectionWorker(hooks.coreProjectInboxSources));
+    bindCountsViewsCore(projectionWorker(hooks.coreProjectCountsViews));
     if (hooks.coreProjectAgentViews) {
       AgentViewCore.fallback = hooks.coreProjectAgentViews;
     }
@@ -320,6 +419,15 @@ function ensureProjectionTargetsAttached(): void {
     clearRewindEditCore();
     clearReplyLanguageCore();
     clearFileTypesCore();
+    clearBackgroundFoldCore();
+    clearCardActionsCore();
+    clearTriageCore();
+    clearChatExportCore();
+    clearDueGroupsCore();
+    clearGraphLayoutCore();
+    clearMinutesWaitCore();
+    clearInboxSourcesCore();
+    clearCountsViewsCore();
   });
 }
 
@@ -341,8 +449,9 @@ function displayReplay<I>(available: () => boolean, project: (input: I) => strin
 
 function buildNativeCoreHooks(): CoreProjectionHooks {
   const hooks: CoreProjectionHooks = {};
-  hooks.coreProjectBackgroundFold = displayReplay(() => typeof native.coreProjectBackgroundFold === 'function',
-    (input: string): string => native.coreProjectBackgroundFold(input));
+  hooks.coreProjectBackgroundFold = optionalWorker(() => typeof native.coreProjectBackgroundFold === 'function', projectBackgroundFold);
+  hooks.coreProjectCardActions = optionalWorker(() => typeof native.coreProjectCardActions === 'function', projectCardActions);
+  hooks.coreProjectTriage = optionalWorker(() => typeof native.coreProjectTriage === 'function', projectTriage);
   // Probe each replay separately. Neither older symbols nor these new ones may hide a sibling.
   bindLinkRouting(hooks);
   // Register the transferable functions themselves, not the replay wrapper's capturing closure.
@@ -356,8 +465,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectStarPrompt = displayReplay(() => typeof native.coreProjectStarPrompt === 'function',
     (input: string): string => native.coreProjectStarPrompt(input));
   hooks.coreProjectFileKinds = optionalWorker(() => typeof native.coreProjectFileKinds === 'function', projectFileKinds);
-  hooks.coreProjectCountsViews = displayReplay(() => typeof native.coreProjectCountsViews === 'function',
-    (input: string): string => native.coreProjectCountsViews(input));
+  hooks.coreProjectCountsViews = optionalWorker(() => typeof native.coreProjectCountsViews === 'function', projectCountsViews);
   hooks.coreProjectReplyLanguage = optionalWorker(() => typeof native.coreProjectReplyLanguage === 'function', projectReplyLanguage);
   hooks.coreProjectLookColors = displayReplay(() => typeof native.coreProjectLookColors === 'function',
     (rgba: Uint8Array): string => native.coreProjectLookColors(rgba));
@@ -369,18 +477,49 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
   hooks.coreProjectRewindEdit = optionalWorker(() => typeof native.coreProjectRewindEdit === 'function', projectRewindEdit);
-  hooks.coreProjectGraphLayout = displayReplay(() => typeof native.coreProjectGraphLayout === 'function',
-    (input: string): string => native.coreProjectGraphLayout(input));
-  hooks.coreProjectMinutesWait = displayReplay(() => typeof native.coreProjectMinutesWait === 'function',
-    (input: string): string => native.coreProjectMinutesWait(input));
+  hooks.coreProjectGraphLayout = optionalWorker(() => typeof native.coreProjectGraphLayout === 'function', projectGraphLayout);
+  hooks.coreProjectMinutesWait = optionalWorker(() => typeof native.coreProjectMinutesWait === 'function', projectMinutesWait);
   hooks.coreProjectPromptCache = displayReplay(() => typeof native.coreProjectPromptCache === 'function',
     (input: string): string => native.coreProjectPromptCache(input));
   hooks.coreProjectSessionInfo = displayReplay(() => typeof native.coreProjectSessionInfo === 'function',
     (input: string): string => native.coreProjectSessionInfo(input));
   hooks.coreProjectProviderImportLink = displayReplay(() => typeof native.coreProjectProviderImportLink === 'function',
     (input: string): string => native.coreProjectProviderImportLink(input));
-  hooks.coreProjectInboxSources = displayReplay(() => typeof native.coreProjectInboxSources === 'function',
-    (input: string): string => native.coreProjectInboxSources(input));
+  hooks.coreProjectInboxSources = optionalWorker(() => typeof native.coreProjectInboxSources === 'function', projectInboxSources);
+  hooks.coreProjectBotSessions = displayReplay(() => typeof native.coreProjectBotSessions === 'function',
+    (input: string): string => native.coreProjectBotSessions(input));
+  hooks.coreProjectPassedUpCards = displayReplay(() => typeof native.coreProjectPassedUpCards === 'function',
+    (input: string): string => native.coreProjectPassedUpCards(input));
+  hooks.coreProjectChatExport = optionalWorker(() => typeof native.coreProjectChatExport === 'function', projectChatExport);
+  hooks.coreProjectDueGroups = optionalWorker(() => typeof native.coreProjectDueGroups === 'function', projectDueGroups);
+  hooks.coreProjectAttentionDecay = displayReplay(() => typeof native.coreProjectAttentionDecay === 'function',
+    (input: string): string => native.coreProjectAttentionDecay(input));
+  hooks.coreProjectScreenInput = displayReplay(() => typeof native.coreProjectScreenInput === 'function',
+    (input: string): string => native.coreProjectScreenInput(input));
+  hooks.coreProjectApprovalPolicy = displayReplay(() => typeof native.coreProjectApprovalPolicy === 'function',
+    (input: string): string => native.coreProjectApprovalPolicy(input));
+  hooks.coreProjectScreenLink = displayReplay(() => typeof native.coreProjectScreenLink === 'function',
+    (input: string): string => native.coreProjectScreenLink(input));
+  hooks.coreProjectScreenVideo = displayReplay(() => typeof native.coreProjectScreenVideo === 'function',
+    (input: string): string => native.coreProjectScreenVideo(input));
+  hooks.coreProjectScreenTierLadder = displayReplay(() => typeof native.coreProjectScreenTierLadder === 'function',
+    (input: string): string => native.coreProjectScreenTierLadder(input));
+  hooks.coreProjectScreenTierSignals = displayReplay(() => typeof native.coreProjectScreenTierSignals === 'function',
+    (input: string): string => native.coreProjectScreenTierSignals(input));
+  hooks.coreProjectScreenTierPolicy = displayReplay(() => typeof native.coreProjectScreenTierPolicy === 'function',
+    (input: string): string => native.coreProjectScreenTierPolicy(input));
+  hooks.coreProjectTodoWrites = displayReplay(() => typeof native.coreProjectTodoWrites === 'function',
+    (input: string): string => native.coreProjectTodoWrites(input));
+  hooks.coreProjectComments = displayReplay(() => typeof native.coreProjectComments === 'function',
+    (input: string): string => native.coreProjectComments(input));
+  hooks.coreProjectMapTiles = displayReplay(() => typeof native.coreProjectMapTiles === 'function',
+    (input: string): string => native.coreProjectMapTiles(input));
+  hooks.coreProjectSpeakersAlign = displayReplay(() => typeof native.coreProjectSpeakersAlign === 'function',
+    (input: string): string => native.coreProjectSpeakersAlign(input));
+  hooks.coreProjectAgentHighlights = displayReplay(() => typeof native.coreProjectAgentHighlights === 'function',
+    (input: string): string => native.coreProjectAgentHighlights(input));
+  hooks.coreProjectTodoPush = displayReplay(() => typeof native.coreProjectTodoPush === 'function',
+    (input: string): string => native.coreProjectTodoPush(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -441,16 +580,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
-    if (typeof native.coreProjectTriage === 'function') {
-      hooks.coreProjectTriage = (input: string): string => {
-        try {
-          return native.coreProjectTriage(input);
-        } catch (_) {
-          // A failed replay is unavailable, not a successful snapshot with zero tasks.
-          return '';
-        }
-      };
-    }
     if (typeof native.coreProjectSidebarChats === 'function') {
       hooks.coreProjectSidebarChats = projectSidebarChats;
     }
@@ -479,16 +608,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         try {
           return native.coreProjectFoldSources(input);
         } catch (_) {
-          return '';
-        }
-      };
-    }
-    if (typeof native.coreProjectCardActions === 'function') {
-      hooks.coreProjectCardActions = (input: string): string => {
-        try {
-          return native.coreProjectCardActions(input);
-        } catch (_) {
-          // Do not turn a failed replay into a successful result with no card.
           return '';
         }
       };
@@ -591,6 +710,24 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSessionInfo) names.push('coreProjectSessionInfo');
   if (hooks.coreProjectProviderImportLink) names.push('coreProjectProviderImportLink');
   if (hooks.coreProjectInboxSources) names.push('coreProjectInboxSources');
+  if (hooks.coreProjectBotSessions) names.push('coreProjectBotSessions');
+  if (hooks.coreProjectPassedUpCards) names.push('coreProjectPassedUpCards');
+  if (hooks.coreProjectChatExport) names.push('coreProjectChatExport');
+  if (hooks.coreProjectDueGroups) names.push('coreProjectDueGroups');
+  if (hooks.coreProjectAttentionDecay) names.push('coreProjectAttentionDecay');
+  if (hooks.coreProjectScreenInput) names.push('coreProjectScreenInput');
+  if (hooks.coreProjectApprovalPolicy) names.push('coreProjectApprovalPolicy');
+  if (hooks.coreProjectScreenLink) names.push('coreProjectScreenLink');
+  if (hooks.coreProjectScreenVideo) names.push('coreProjectScreenVideo');
+  if (hooks.coreProjectScreenTierLadder) names.push('coreProjectScreenTierLadder');
+  if (hooks.coreProjectScreenTierSignals) names.push('coreProjectScreenTierSignals');
+  if (hooks.coreProjectScreenTierPolicy) names.push('coreProjectScreenTierPolicy');
+  if (hooks.coreProjectTodoWrites) names.push('coreProjectTodoWrites');
+  if (hooks.coreProjectComments) names.push('coreProjectComments');
+  if (hooks.coreProjectMapTiles) names.push('coreProjectMapTiles');
+  if (hooks.coreProjectSpeakersAlign) names.push('coreProjectSpeakersAlign');
+  if (hooks.coreProjectAgentHighlights) names.push('coreProjectAgentHighlights');
+  if (hooks.coreProjectTodoPush) names.push('coreProjectTodoPush');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');

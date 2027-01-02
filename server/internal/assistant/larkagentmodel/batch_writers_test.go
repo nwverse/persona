@@ -15,9 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (*bookHost) LogicalChanged() {}
-func (*bookHost) HistoryWake()    {}
-
 // Hold the four submissions just before the store serializes them. Each book
 // has its own mutex, so the shared setting is their only coordination point.
 type waitingStore struct {
@@ -46,7 +43,7 @@ func TestConcurrentBatchWriters(t *testing.T) {
 	defer cancel()
 	h := newFakeHost(t)
 	newBook := func() *convswitch.Component {
-		return convswitch.New(&bookHost{FakeBase: h.FakeBase})
+		return newTestBook(h.FakeBase)
 	}
 	manual, chat, automatic, prior := newBook(), newBook(), newBook(), newBook()
 	h.SetSessions("server", larkChat, proto.Session{SessionID: "manual", Assistant: true},
@@ -68,7 +65,7 @@ func TestConcurrentBatchWriters(t *testing.T) {
 	done := make(chan error, 4)
 	go func() {
 		a := convswitch.ConversationsSwitchArgs{Machine: "server", ConversationIDs: []string{"manual"}, Launcher: proto.ExternalLauncherPrefix + strings.Repeat("a", 32)}
-		report, _, err := manual.ExecuteSwitches(ctx, a, "", h.ConversationSwitchResolver("server"), func(string) (bool, string, error) { return true, "", nil })
+		report, _, err := manual.ExecuteSwitches(ctx, a, "", h.newComponent().sessionResolver("server"), func(string) (bool, string, error) { return true, "", nil })
 		if err == nil && (len(report.Items) != 1 || report.Items[0].ConversationID != "manual" || report.BatchID == "") {
 			err = errors.New("confirmation returned another batch")
 		}
@@ -82,7 +79,7 @@ func TestConcurrentBatchWriters(t *testing.T) {
 		done <- err
 	}()
 	go func() {
-		done <- New(h).larkAgentStartSwitch(ctx, "server", larkChat.SessionID, models.ConversationExecution{Machine: "server", Launcher: "codex"})
+		done <- h.newComponent().larkAgentStartSwitch(ctx, "server", larkChat.SessionID, models.ConversationExecution{Machine: "server", Launcher: "codex"})
 	}()
 	go func() {
 		b := plan("auto")
@@ -101,7 +98,7 @@ func TestConcurrentBatchWriters(t *testing.T) {
 	// A different manager records progress after all four plans have been read.
 	b := platformtest.NewBase(t)
 	b.SetStore(h.mem)
-	convswitch.New(&bookHost{FakeBase: b}).RecordSummary(ctx, target, proto.HandoffSummaryRuntime, "")
+	newTestBook(b).RecordSummary(ctx, target, proto.HandoffSummaryRuntime, "")
 	close(gate.release)
 	for range 4 {
 		if err := <-done; err != nil {

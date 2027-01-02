@@ -28,7 +28,7 @@ func envOfCreate(p map[string]any) map[string]any {
 	return env
 }
 
-// An Orca start's terminal is made with startShellEnv as terminal.create's env (host.EnvLauncher, #17036): the shell's
+// An Orca start's terminal is made with startShellEnvFor("") as terminal.create's env (host.EnvLauncher, #17036): the shell's
 // startup files see the Agent mark and the frameworks' switches before anything is typed. The typed start line still
 // unsets the switches and keeps the mark (agentCommand), and the create carries no command: the start line is typed
 // through the launch grant as before.

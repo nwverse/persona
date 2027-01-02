@@ -6,11 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
@@ -18,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -257,7 +257,7 @@ func (s *Service) confirmNonChainClose(ctx context.Context, req custodyReleaseRe
 		firstNonEmpty(req.Tool, "agent_archive"), i18n.T(s.lang(ctx), summaryKey, i18n.Args{"agent": agentLabel(c), "machine": am.Name}),
 		req.Args, cwd, time.Now().UTC())
 	r, err := s.Ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed (not archived, not closed).", nil
 	}
 	if err != nil {

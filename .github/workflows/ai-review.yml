@@ -1,11 +1,13 @@
-# Read-only AI code review powered by Ark Managed Agents and the personaside-bot GitHub App (#52660).
+# Read-only AI code review powered by Ark Managed Agents and the personaside-bot GitHub App (#52660, #53167).
 #
 # Security boundary:
 # - Uses pull_request_target + workflow_dispatch so secrets are never exposed to untrusted PR code.
+#   On this public repository, pull_request_target is authorized exclusively for `.github/workflows/ai-review.yml`
+#   by a targeted repository Actions event policy (no other workflow is permitted to use pull_request_target).
 # - Checks out ONLY the repository's trusted default branch to execute scripts/ci/ai_review.py.
 # - Never checks out or executes PR code on the runner; zero GitHub write tokens enter the MA sandbox.
 # - Automatic pull_request_target runs require either repo variable AI_REVIEW_AUTO_ENABLED == 'true'
-#   or the 'ai-review' label on the PR; workflow_dispatch runs on demand for any PR number.
+#   or the 'ai-review' label on the PR; workflow_dispatch runs on demand from the default branch for any PR number.
 name: AI Review
 
 on:

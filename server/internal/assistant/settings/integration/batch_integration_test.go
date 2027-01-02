@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -102,7 +103,7 @@ func (st *durableBatchMemStore) SavePreparedApproval(_ context.Context, interact
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.prepared[interactionID] = durableRecord{
-		state:     db.PreparedApprovalPending,
+		state:     approvalstore.PreparedApprovalPending,
 		createdAt: createdAt,
 		expiresAt: expiresAt,
 		envelope:  slices.Clone(envelope),
@@ -137,10 +138,10 @@ func (st *durableBatchMemStore) ClaimPreparedApprovalExecution(_ context.Context
 	if !ok {
 		return false, "", nil
 	}
-	if rec.state != db.PreparedApprovalPending {
+	if rec.state != approvalstore.PreparedApprovalPending {
 		return false, rec.state, nil
 	}
-	rec.state = db.PreparedApprovalExecuting
+	rec.state = approvalstore.PreparedApprovalExecuting
 	st.prepared[interactionID] = rec
 	return true, rec.state, nil
 }
@@ -680,7 +681,7 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 
 	// Verify durable envelope was persisted.
 	state, _, _, _, found, err := store.GetPreparedApproval(ctx, card.ID)
-	if err != nil || !found || state != db.PreparedApprovalPending {
+	if err != nil || !found || state != approvalstore.PreparedApprovalPending {
 		t.Fatalf("durable batch approval not saved: found=%v state=%q err=%v", found, state, err)
 	}
 	answerCard(t, ctx, s, card.ID, true)
@@ -688,8 +689,8 @@ func TestPersonaSettingsBatchDurableApprovalAndSingleKeyCompat(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("durable batch approval failed: %+v", res)
 	}
-	if stateAfter, _, _, _, _, _ := store.GetPreparedApproval(ctx, card.ID); stateAfter != db.PreparedApprovalCompleted {
-		t.Fatalf("durable batch approval final state = %q, want %q", stateAfter, db.PreparedApprovalCompleted)
+	if stateAfter, _, _, _, _, _ := store.GetPreparedApproval(ctx, card.ID); stateAfter != approvalstore.PreparedApprovalCompleted {
+		t.Fatalf("durable batch approval final state = %q, want %q", stateAfter, approvalstore.PreparedApprovalCompleted)
 	}
 	if got := callSettingsTool(ctx, s, "c1", map[string]any{"action": "get", "key": "assistant.start_requested_tasks"}); got.Content[0].Text != "false" {
 		t.Fatalf("durable batch did not apply start_requested_tasks: %+v", got)

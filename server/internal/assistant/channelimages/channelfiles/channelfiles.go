@@ -264,58 +264,11 @@ func FallbackLine(lang i18n.Lang, label, machineName, address string) string {
 // send is called for each link while fewer than channel.FilesOutMost files have been accepted.
 // Any link not sent is replaced with fallback(label, address).
 func Take(text string, send func(label, address string) (channel.Blob, bool), fallback func(label, address string) string) (string, []channel.Blob) {
-	lines := strings.Split(text, "\n")
-	gone := make([]bool, len(lines))
 	var blobs []channel.Blob
-	changed := false
-	fence := ""
-	para, code := false, false
-	var items []int
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		indent := indentOf(line)
-		base := 0
-		if len(items) > 0 {
-			base = items[len(items)-1]
-		}
-		if fence != "" {
-			if indent < base+4 && strings.HasPrefix(trimmed, fence) && strings.TrimLeft(trimmed, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if trimmed == "" {
-			para = false
-			continue
-		}
-		if !para {
-			for len(items) > 0 && indent < items[len(items)-1] {
-				items = items[:len(items)-1]
-			}
-			base = 0
-			if len(items) > 0 {
-				base = items[len(items)-1]
-			}
-		}
-		if indent >= base+4 && (!para || code) {
-			code = true
-			continue
-		}
-		code, para = false, true
-		if content, ok := listItem(line); ok {
-			for len(items) > 0 && indent < items[len(items)-1] {
-				items = items[:len(items)-1]
-			}
-			items = append(items, content)
-			continue
-		}
-		if mark := fenceOf(trimmed); mark != "" && indent < base+4 {
-			fence, para = mark, false
-			continue
-		}
+	out := channelimages.ScanBlockLines(text, func(trimmed string) (string, bool, bool) {
 		links, ok := blockLinks(trimmed)
 		if !ok {
-			continue
+			return "", false, false
 		}
 		var kept []string
 		for _, link := range links {
@@ -330,12 +283,9 @@ func Take(text string, send func(label, address string) (channel.Blob, bool), fa
 			}
 			blobs = append(blobs, blob)
 		}
-		lines[i], gone[i], changed = strings.Join(kept, "\n"), len(kept) == 0, true
-	}
-	if !changed {
-		return text, nil
-	}
-	return withoutLines(lines, gone), blobs
+		return strings.Join(kept, "\n"), len(kept) == 0, true
+	})
+	return out, blobs
 }
 
 // blockLinks parses a trimmed line that holds only Markdown local-file links (and spaces).
@@ -483,112 +433,4 @@ func detectMIME(name string, data []byte) string {
 		return mediaType
 	}
 	return "application/octet-stream"
-}
-
-func indentOf(line string) int {
-	n := 0
-	for _, c := range line {
-		switch c {
-		case ' ':
-			n++
-		case '\t':
-			n += 4 - n%4
-		default:
-			return n
-		}
-	}
-	return n
-}
-
-func listItem(line string) (int, bool) {
-	col, rest := 0, line
-	for rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
-		if rest[0] == '\t' {
-			col += 4 - col%4
-		} else {
-			col++
-		}
-		rest = rest[1:]
-	}
-	if thematicBreak(rest) {
-		return 0, false
-	}
-	n := 0
-	switch {
-	case rest != "" && strings.IndexByte("-*+", rest[0]) >= 0:
-		n = 1
-	default:
-		for n < len(rest) && n < 9 && rest[n] >= '0' && rest[n] <= '9' {
-			n++
-		}
-		if n == 0 || n >= len(rest) || (rest[n] != '.' && rest[n] != ')') {
-			return 0, false
-		}
-		n++
-	}
-	marker := col + n
-	rest = rest[n:]
-	if rest == "" || strings.TrimSpace(rest) == "" {
-		return marker + 1, true
-	}
-	if rest[0] != ' ' && rest[0] != '\t' {
-		return 0, false
-	}
-	end := marker
-	for rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
-		if rest[0] == '\t' {
-			end += 4 - end%4
-		} else {
-			end++
-		}
-		rest = rest[1:]
-	}
-	if end-marker > 4 {
-		return marker + 1, true
-	}
-	return end, true
-}
-
-func thematicBreak(s string) bool {
-	s = strings.TrimSpace(s)
-	if s == "" || strings.IndexByte("-*_", s[0]) < 0 {
-		return false
-	}
-	n := 0
-	for _, c := range s {
-		switch {
-		case byte(c) == s[0]:
-			n++
-		case c != ' ' && c != '\t':
-			return false
-		}
-	}
-	return n >= 3
-}
-
-func fenceOf(trimmed string) string {
-	for _, c := range []string{"`", "~"} {
-		if strings.HasPrefix(trimmed, c+c+c) {
-			n := len(trimmed) - len(strings.TrimLeft(trimmed, c))
-			return trimmed[:n]
-		}
-	}
-	return ""
-}
-
-func withoutLines(lines []string, gone []bool) string {
-	var out []string
-	dropBlank := false
-	for i, line := range lines {
-		if gone[i] {
-			dropBlank = len(out) == 0 || strings.TrimSpace(out[len(out)-1]) == ""
-			continue
-		}
-		if dropBlank && strings.TrimSpace(line) == "" {
-			continue
-		}
-		dropBlank = false
-		out = append(out, line)
-	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
 }

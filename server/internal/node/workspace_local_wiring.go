@@ -8,16 +8,17 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
-
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	pathgate "github.com/nwverse/persona/server/internal/node/secgate/paths"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -50,21 +51,19 @@ func (n *Node) localWorkspace() *localws.Service {
 		n.workspacePathGuard(), workspaceSessionObserver{n}, workspaceWorktreeOps{n}).
 		WithWorkDirResolved(wd, err, legTW, legRepos).WithProcessBusy(processCwdsIn).
 		WithSessionStarter(workspaceSessionStarter{n}).
-		WithLaunchEvidence(runtimeLaunchSource{n}, launchRecordSource{n}, codexStopSource{n}, stoppedReason)
+		WithLaunchEvidence(runtimeLaunchSource{n}, launchRecordSource{n}, codexStopSource{n}, startflow.StoppedReason)
 }
 
 type workspacePathGuard struct {
+	agentDirectory
 	pathgate.Guard
 	n *Node
 }
 
 func (n *Node) workspacePathGuard() workspacePathGuard {
-	return workspacePathGuard{Guard: n.pathGuard(), n: n}
+	return workspacePathGuard{agentDirectory: n.agentDirectory(), Guard: n.pathGuard(), n: n}
 }
 func (h workspacePathGuard) SessionScopeAllows(path string) bool { return h.n.sessionScopeAllows(path) }
-func (h workspacePathGuard) GuardAgentDirectory(ctx context.Context, path string) error {
-	return h.n.guardAgentDirectory(ctx, path)
-}
 func (h workspacePathGuard) GuardRepoPath(root, path string) error {
 	return gitopsDeps{n: h.n}.GuardRepoPath(root, path)
 }
@@ -99,7 +98,7 @@ func (h workspaceSessionObserver) RuntimeSessions() []proto.Session {
 	return h.n.runtimes.AppendSessions(nil)
 }
 func (h workspaceSessionObserver) Sessions(ctx context.Context, refreshAgents bool) []proto.Session {
-	return h.n.sessionList(ctx, refreshAgents)
+	return h.n.listing().List(ctx, refreshAgents)
 }
 func (h workspaceSessionObserver) AgentCwd(ctx context.Context, id, pane string) (string, bool) {
 	a, live := h.n.agent(id)
@@ -126,24 +125,15 @@ type workspaceSessionStarter struct{ n *Node }
 
 // Keep the complete session.start reply for the caller as raw JSON. Receipt checks need only the session.
 func (h workspaceSessionStarter) StartSession(ctx context.Context, params json.RawMessage) (*proto.Session, json.RawMessage, error) {
-	var p sessionStartParams
+	var p startflow.SessionStartParams
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, nil, fmt.Errorf("bad params: %w", err)
 	}
-	if b := localws.LaunchFrom(ctx); b != nil && !b.TaskDispatch() && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) {
-		return nil, nil, sessionexec.Refusal("backend_workspace_unsupported", "Desktop launchers are unsupported for non-task backend workspaces.", nil)
-	}
-	ctx, release, err := h.n.prepareSessionStart(ctx, "session.start", &p, params)
+	out, err := h.n.sessionStarts().Start(ctx, "session.start", p, params)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer release()
-	out, err := h.n.startSession(ctx, "session.start", p)
-	if err != nil {
-		return nil, nil, err
-	}
-	reply, _ := out.(map[string]any)
-	session, _ := reply["session"].(*proto.Session)
+	session := nodekit.StartResultSession(out, nil)
 	raw, err := json.Marshal(out)
 	return session, raw, err
 }
@@ -269,17 +259,18 @@ func (s launchRecordSource) UnlistedSession(id string) (RecordsLoaded, starting 
 	return true, false, "", desktop
 }
 func (s launchRecordSource) SessionFileCwd(id string) (string, error) {
-	f, err := s.n.file(id)
+	f, err := s.n.files().Open(id)
 	if err != nil {
 		return "", err
 	}
-	s.n.refresh(id, f)
+	s.n.output().Refresh(id, f)
 	return f.Meta().Cwd, nil
 }
 
 func (s launchRecordSource) NotFoundReason(id string, err error) string {
-	if missing := (noTranscript{}); errors.As(err, &missing) {
-		return s.n.readReason(id, missing.id)
+	var missing stream.Missing
+	if errors.As(err, &missing) {
+		return s.n.readReason(id, missing.ID())
 	}
 	return ""
 }
@@ -299,8 +290,8 @@ func (s codexStopSource) UnlistedCodex(id string) (bool, string, bool) {
 
 func (n *Node) codexRolloutFresh(path string) bool {
 	if info, err := os.Stat(path); path != "" && err == nil {
-		m := n.meta(path, info)
-		return localws.FreshOpenTurn(m.turnOpen, m.turnClosed, m.turnActivityAt, time.Now(), codexFreshWorking)
+		m := n.metadata().Read(path, info)
+		return localws.FreshOpenTurn(m.Tail().TurnOpen, m.Tail().TurnClosed, m.Tail().TurnActivityAt, time.Now(), codexFreshWorking)
 	}
 	return false
 }
@@ -311,8 +302,8 @@ func (s codexStopSource) AppServerActive(id string) bool {
 		return false
 	}
 	src, known := n.codexPool.Source(id)
-	if n.codexBlocked(id) || !known {
-		return n.codexBlocked(id)
+	if n.CodexBlocked(id) || !known {
+		return n.CodexBlocked(id)
 	}
 	return n.codexPool.ServerActive(src)
 }
@@ -327,7 +318,7 @@ func (s codexStopSource) StopProof(ctx context.Context, id string, idleDaemon bo
 			return n.stopBaseClear(ctx, id, inWindow)
 		}
 		return !n.switching().UnderWay(id) && !n.startingSessionHoldAfter(id, stopAt) && !n.withinStartWindowAfter(id, stopAt) &&
-			!n.resumePending(id) && !n.uncertainResumes.Settling(id, time.Now()) && !s.AppServerActive(id)
+			!n.resumePending(id) && !n.sessionLaunch.Resumes().Settling(id, time.Now()) && !s.AppServerActive(id)
 	}
 	observe := func(ctx context.Context, fn func(context.Context) bool) bool {
 		return n.execution().ObserveIdle(ctx, id, fn)

@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -173,14 +175,14 @@ func TestClaudeResumeRecordLeavesTheTranscriptMode(t *testing.T) {
 	n, home := testNode(t)
 	recordtest.Put(n.state, startID, recordtest.Row{Pane: "w1:p2", Launcher: "work_claude", Cwd: home, AppMode: proto.ModeBypass, AppModeExplicit: true})
 	n.BindPaneSeen("w1:p2", sidB, time.Now) // also once another session has its pane
-	if mode, _ := n.currentModes(startID, quickMeta{mode: "acceptEdits", modeAt: time.Now()}); mode != "acceptEdits" {
+	if mode, _ := n.currentModes(startID, metadata.FromTail(transcripttail.QuickMeta{Mode: "acceptEdits", ModeAt: time.Now()})); mode != "acceptEdits" {
 		t.Fatalf("mode %q, want the transcript's", mode)
 	}
-	if mode, _ := n.currentModes(startID, quickMeta{}); mode != proto.ModeBypass {
+	if mode, _ := n.currentModes(startID, metadata.Meta{}); mode != proto.ModeBypass {
 		t.Fatalf("mode %q with no transcript mode, want the record's", mode)
 	}
 	recordtest.Put(n.state, sidB, recordtest.Row{Pane: "w1:p3", Launcher: "cx", AppMode: proto.ModeBypass})
-	if mode, _ := n.currentModes(sidB, quickMeta{mode: "acceptEdits", modeAt: time.Now()}); mode != proto.ModeBypass {
+	if mode, _ := n.currentModes(sidB, metadata.FromTail(transcripttail.QuickMeta{Mode: "acceptEdits", ModeAt: time.Now()})); mode != proto.ModeBypass {
 		t.Fatalf("a non-explicit record's AppMode lost: %q", mode)
 	}
 }

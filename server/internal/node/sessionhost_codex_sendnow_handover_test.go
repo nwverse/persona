@@ -5,13 +5,15 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"log"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -86,7 +88,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	}
 
 	// Real runner handoff: applied cursor, then the serialized adapter blob.
-	cursor, ok := p.RunnerProc().HandOff(runnerHandoverWithin)
+	cursor, ok := p.RunnerProc().HandOff(hosted.RunnerHandoverWithin)
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}

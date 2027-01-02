@@ -35,7 +35,7 @@ nonisolated struct ExchangeUsage: Equatable, Sendable {
     var cut: Bool = false
 }
 
-private struct Counts {
+nonisolated private struct Counts {
     var model: String
     var fast: Bool
     var input: Int64 = 0
@@ -75,7 +75,7 @@ private struct Counts {
 
 /// What an exchange's entries add up to by model and speed. A report counts once per model and speed, at the largest
 /// count of each kind; the rest are summed. Models with no tokens are left out.
-func modelTokens(_ entries: [TokenUsage]) -> [ModelTokens] {
+nonisolated func modelTokens(_ entries: [TokenUsage]) -> [ModelTokens] {
     var reports: [String: Counts] = [:]
     var reportOrder: [String] = []
     var models: [String: Counts] = [:]
@@ -114,7 +114,7 @@ func modelTokens(_ entries: [TokenUsage]) -> [ModelTokens] {
 }
 
 /// The usage a reply carries, summed by model. Nil when it used nothing.
-func summarize(_ usage: TurnUsage?) -> UsageSummary? {
+nonisolated func summarize(_ usage: TurnUsage?) -> UsageSummary? {
     let models = usage.map { modelTokens($0.entries) } ?? []
     return models.isEmpty ? nil : UsageSummary(models: models, first: usage?.first == true)
 }
@@ -130,7 +130,7 @@ nonisolated struct ExchangeTotals: Equatable, Sendable {
     var hit: Double?
 }
 
-func usageTotals(_ models: [ModelTokens]) -> ExchangeTotals {
+nonisolated func usageTotals(_ models: [ModelTokens]) -> ExchangeTotals {
     var input: Int64 = 0, output: Int64 = 0, cacheRead: Int64 = 0, cacheWrite: Int64 = 0, cacheWrite1h: Int64 = 0
     for m in models {
         input += m.input
@@ -145,7 +145,7 @@ func usageTotals(_ models: [ModelTokens]) -> ExchangeTotals {
 }
 
 /// A model's cost in USD at `price` (per million tokens). Null when a kind it used has no price, or for the fast speed.
-func modelCost(_ m: ModelTokens, _ price: ModelPrice?) -> Double? {
+nonisolated func modelCost(_ m: ModelTokens, _ price: ModelPrice?) -> Double? {
     guard let price, !m.fast else { return nil }
     if (m.input > 0 && price.input == nil) || (m.output > 0 && price.output == nil) ||
         (m.cacheRead > 0 && price.cacheRead == nil) || (m.cacheWrite > 0 && price.cacheWrite == nil) { return nil }
@@ -168,7 +168,7 @@ nonisolated struct TurnCost: Equatable, Sendable {
 }
 
 /// The exchange's cost, only when every model that used tokens has one. A partial sum is never the whole.
-func turnCost(_ models: [ModelTokens], price: (String) -> ModelPrice?) -> TurnCost? {
+nonisolated func turnCost(_ models: [ModelTokens], price: (String) -> ModelPrice?) -> TurnCost? {
     var out: [ModelShare] = []
     for m in models {
         guard !m.model.isEmpty, let cost = modelCost(m, price(m.model)) else { return nil }
@@ -179,14 +179,14 @@ func turnCost(_ models: [ModelTokens], price: (String) -> ModelPrice?) -> TurnCo
 }
 
 /// Two decimals, "<$0.01" under a cent, "$0.00" for zero.
-func formatCost(_ usd: Double) -> String {
+nonisolated func formatCost(_ usd: Double) -> String {
     if usd == 0 { return "$0.00" }
     if usd >= 0.01 { return "$" + String(format: "%.2f", locale: posix, usd) }
     return "<$0.01"
 }
 
 /// A whole percent when it is close to whole, else one decimal.
-func formatPercent(_ v: Double?) -> String? {
+nonisolated func formatPercent(_ v: Double?) -> String? {
     guard let v, v.isFinite else { return nil }
     let pct = min(100, max(0, v * 100))
     let whole = pct.rounded()
@@ -196,11 +196,11 @@ func formatPercent(_ v: Double?) -> String? {
     return text + "%"
 }
 
-private let lowCacheMinInput: Int64 = 50_000
-private let lowCacheMaxHit = 0.2
+nonisolated private let lowCacheMinInput: Int64 = 50_000
+nonisolated private let lowCacheMaxHit = 0.2
 
 /// A lot of input that mostly missed the cache. Never for a first round, which has nothing cached.
-func lowCache(_ usage: UsageSummary) -> Bool {
+nonisolated func lowCache(_ usage: UsageSummary) -> Bool {
     if usage.first { return false }
     let s = usageTotals(usage.models)
     return s.input + s.cacheRead + s.cacheWrite >= lowCacheMinInput && s.hit != nil && (s.hit ?? 1) < lowCacheMaxHit
@@ -208,9 +208,9 @@ func lowCache(_ usage: UsageSummary) -> Bool {
 
 /// Hour-and-above duration words. Under an hour every language uses "6s", "1m 5s" or "2m".
 /// The translated forms come from the catalog; English is the default the tests use.
-struct UsageDurationText {
-    var hoursMinutes: (Int64, Int64) -> String
-    var daysHoursMinutes: (Int64, Int64, Int64) -> String
+nonisolated struct UsageDurationText: Sendable {
+    var hoursMinutes: @Sendable (Int64, Int64) -> String
+    var daysHoursMinutes: @Sendable (Int64, Int64, Int64) -> String
 
     static let english = UsageDurationText(
         hoursMinutes: { hours, minutes in "\(hours)h \(minutes)m" },
@@ -219,7 +219,7 @@ struct UsageDurationText {
 }
 
 /// How a duration reads on the card. Under an hour it is the same in every language ("1m 5s").
-func usageDuration(_ ms: Int64, text: UsageDurationText = .english) -> String {
+nonisolated func usageDuration(_ ms: Int64, text: UsageDurationText = .english) -> String {
     let seconds = max(1, Int64((Double(ms) / 1000).rounded()))
     if seconds < 60 { return "\(seconds)s" }
     if seconds >= 3600 {
@@ -257,7 +257,7 @@ nonisolated struct ReplyUsageCard: Equatable, Sendable {
     }
 }
 
-func usageCard(_ usage: UsageSummary, cost: TurnCost?, ms: Int64? = nil, text: UsageDurationText = .english) -> ReplyUsageCard {
+nonisolated func usageCard(_ usage: UsageSummary, cost: TurnCost?, ms: Int64? = nil, text: UsageDurationText = .english) -> ReplyUsageCard {
     let totals = usageTotals(usage.models)
     let priced = cost.flatMap { $0.total > 0 ? $0 : nil }
     let breakdown = priced != nil && (priced?.models.count ?? 0) >= 2
@@ -274,15 +274,15 @@ func usageCard(_ usage: UsageSummary, cost: TurnCost?, ms: Int64? = nil, text: U
         lowCache: lowCache(usage))
 }
 
-enum ReplyLabelKind { case worth, tokens, approx }
+nonisolated enum ReplyLabelKind { case worth, tokens, approx }
 
-struct ReplyLabel: Equatable {
+nonisolated struct ReplyLabel: Equatable {
     var kind: ReplyLabelKind
     var amount: String
 }
 
 /// The text after the reply's time. A Persona conversation says nothing without a price.
-func replyLabel(persona: Bool, usage: UsageSummary, cost: TurnCost?) -> ReplyLabel? {
+nonisolated func replyLabel(persona: Bool, usage: UsageSummary, cost: TurnCost?) -> ReplyLabel? {
     let priced = cost.flatMap { $0.total > 0 ? $0 : nil }
     if persona && priced == nil { return nil }
     let total = usageTotals(usage.models).total
@@ -292,7 +292,7 @@ func replyLabel(persona: Bool, usage: UsageSummary, cost: TurnCost?) -> ReplyLab
 }
 
 /// Model ids worth asking the catalog about. Empty when a model has no name or ran at the fast speed.
-func catalogIds(_ summary: UsageSummary) -> [String] {
+nonisolated func catalogIds(_ summary: UsageSummary) -> [String] {
     guard summary.models.allSatisfy({ !$0.model.isEmpty && !$0.fast }) else { return [] }
     var seen: [String] = []
     for m in summary.models where !seen.contains(m.model) { seen.append(m.model) }
@@ -301,7 +301,7 @@ func catalogIds(_ summary: UsageSummary) -> [String] {
 
 // MARK: - Placing reports
 
-private struct Seg {
+nonisolated private struct Seg {
     var entry: String?
     var userIDs: [String] = []
     var items: [Item] = []
@@ -315,7 +315,7 @@ private struct Seg {
 }
 
 /// What each exchange used once reports sit in the exchange that launched them, and which reply the label belongs to.
-func chatUsage(_ items: [Item]) -> [ExchangeUsage] {
+nonisolated func chatUsage(_ items: [Item]) -> [ExchangeUsage] {
     let ordered = readingOrder(items)
     var segs = split(ordered)
     placeReports(&segs, ordered)
@@ -323,7 +323,7 @@ func chatUsage(_ items: [Item]) -> [ExchangeUsage] {
     return segs.map { ExchangeUsage(usage: $0.usage(), answerID: $0.answerID, cut: $0.cut) }
 }
 
-private func readingOrder(_ items: [Item]) -> [Item] {
+nonisolated private func readingOrder(_ items: [Item]) -> [Item] {
     items.enumerated().sorted { a, b in
         if a.element.seq != b.element.seq { return a.element.seq < b.element.seq }
         let pa = a.element.part, pb = b.element.part
@@ -332,8 +332,9 @@ private func readingOrder(_ items: [Item]) -> [Item] {
     }.map(\.element)
 }
 
-private func split(_ items: [Item]) -> [Seg] {
-    let attached = attachedAgentNotices(items)
+nonisolated private func split(_ items: [Item]) -> [Seg] {
+    var calls = TaskCalls(items)
+    let attached = attachedAgentNotices(items, &calls)
     var out: [Seg] = []
     var current: Int?
     for it in items {
@@ -382,7 +383,7 @@ private func split(_ items: [Item]) -> [Seg] {
     return out
 }
 
-private struct ReportAcc {
+nonisolated private struct ReportAcc {
     var id: String
     var model: String?
     var fast: Bool
@@ -408,7 +409,7 @@ private struct ReportAcc {
     }
 }
 
-private func placeReports(_ segs: inout [Seg], _ items: [Item]) {
+nonisolated private func placeReports(_ segs: inout [Seg], _ items: [Item]) {
     guard items.contains(where: { !itemUsage($0, reports: true).isEmpty }) else { return }
     var at: [String: Int] = [:]
     func own(_ id: String?, _ k: Int) {
@@ -434,7 +435,7 @@ private func placeReports(_ segs: inout [Seg], _ items: [Item]) {
         }
         own(seg.answerID, k)
     }
-    let calls = taskCalls(items)
+    var calls = TaskCalls(items)
     var reports: [String: ReportAcc] = [:]
     var reportOrder: [String] = []
     var here = 0
@@ -442,7 +443,7 @@ private func placeReports(_ segs: inout [Seg], _ items: [Item]) {
         if let owned = at[it.id] { here = owned }
         let list = itemUsage(it, reports: true)
         if list.isEmpty { continue }
-        let launch = launchIndex(it, calls, at)
+        let launch = launchIndex(it, &calls, at)
         for u in list {
             guard let id = u.id, !id.isEmpty else { continue }
             let key = id + "\n" + (u.model ?? "") + "\n" + (u.fast ? "1" : "0")
@@ -467,24 +468,24 @@ private func placeReports(_ segs: inout [Seg], _ items: [Item]) {
     }
 }
 
-private func launchIndex(_ it: Item, _ calls: [String: String], _ at: [String: Int]) -> Int? {
-    for call in [it.toolUseID, it.task?.toolUseID, calls[it.id]].compactMap({ $0 }).filter({ !$0.isEmpty }) {
+nonisolated private func launchIndex(_ it: Item, _ calls: inout TaskCalls, _ at: [String: Int]) -> Int? {
+    for call in [it.toolUseID, it.task?.toolUseID, calls.call(of: it)].compactMap({ $0 }).filter({ !$0.isEmpty }) {
         if let k = at["call:" + call] { return k }
     }
     return nil
 }
 
-private func itemUsage(_ it: Item, reports: Bool) -> [TokenUsage] {
+nonisolated private func itemUsage(_ it: Item, reports: Bool) -> [TokenUsage] {
     ((it.usage ?? []) + (it.fold?.usage ?? [])).filter { $0.report == reports }
 }
 
-private func isUserMessage(_ it: Item) -> Bool {
+nonisolated private func isUserMessage(_ it: Item) -> Bool {
     it.role == "user" && (it.kind == .text || (it.kind == .image && it.toolUseID == nil))
 }
 
 /// A background task's notice, or a subagent's report as its call's result, that woke the idle agent: what opens a
 /// turn in `ChatStore.buildRows` / `ChatBlock.build`.
-private func isWake(_ it: Item) -> Bool {
+nonisolated private func isWake(_ it: Item) -> Bool {
     it.wake == true && (it.kind == .notice || (it.kind == .toolResult && it.task?.kind == "agent"))
 }
 
@@ -498,18 +499,18 @@ nonisolated func isTurnInterrupt(_ it: Item) -> Bool {
     return trimmed == "Interrupted" || trimmed.contains("\u{4E2D}\u{65AD}") // i18n-ignore: transcript interrupt notices
 }
 
-private func viewFeedbackOnly(_ it: Item) -> Bool {
+nonisolated private func viewFeedbackOnly(_ it: Item) -> Bool {
     guard it.role == "user", it.kind == .text, let text = it.text, text.contains("<persona-view-errors") else { return false }
     let rest = text.replacingOccurrences(of: #"<persona-view-errors\b[^>]*>[\s\S]*?</persona-view-errors>\s*"#, with: "",
                                          options: .regularExpression)
     return rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 }
 
-private let launchedTaskIDRegex = try! NSRegularExpression(
+nonisolated private let launchedTaskIDRegex = try! NSRegularExpression(
     pattern: #"(?:running in background with ID:?|agentId:|Monitor started \(task:?|moved to the background \(ID:?)\s*([A-Za-z0-9_-]+)"#
 )
 
-private func launchedTaskID(_ text: String?) -> String? {
+nonisolated private func launchedTaskID(_ text: String?) -> String? {
     guard let text else { return nil }
     let range = NSRange(text.startIndex..., in: text)
     guard let match = launchedTaskIDRegex.firstMatch(in: text, range: range),
@@ -517,37 +518,54 @@ private func launchedTaskID(_ text: String?) -> String? {
     return String(text[capture])
 }
 
-private func taskCalls(_ items: [Item]) -> [String: String] {
-    var byTask: [String: String] = [:]
-    for it in items {
-        guard let call = it.toolUseID ?? it.task?.toolUseID, !call.isEmpty else { continue }
-        let task = it.task?.taskID ?? (it.kind == .toolResult ? launchedTaskID(it.text) : nil)
-        if let task { byTask[task] = call }
+/// The call that launched each task's agent. An item's own call, or its task's, says it; only a task that names neither
+/// is looked up by its id in what the tool results say they launched, read once and only then: a regular expression over
+/// every tool output of a long chat was most of the sum (#53195).
+nonisolated private struct TaskCalls {
+    private let items: [Item]
+    private var byTask: [String: String]?
+
+    init(_ items: [Item]) { self.items = items }
+
+    /// The call of `it`'s task; nil for an item without a task, or whose task no call is known for.
+    mutating func call(of it: Item) -> String? {
+        guard let task = it.task else { return nil }
+        if let call = it.toolUseID ?? task.toolUseID { return call.isEmpty ? nil : call }
+        guard let id = task.taskID else { return nil }
+        let known = byTask ?? Self.launched(items)
+        byTask = known
+        return known[id]
     }
-    var calls: [String: String] = [:]
-    for it in items {
-        guard let task = it.task else { continue }
-        let call = it.toolUseID ?? task.toolUseID ?? task.taskID.flatMap { byTask[$0] }
-        if let call, !call.isEmpty { calls[it.id] = call }
+
+    private static func launched(_ items: [Item]) -> [String: String] {
+        var byTask: [String: String] = [:]
+        for it in items {
+            guard let call = it.toolUseID ?? it.task?.toolUseID, !call.isEmpty else { continue }
+            let task = it.task?.taskID ?? (it.kind == .toolResult ? launchedTaskID(it.text) : nil)
+            if let task { byTask[task] = call }
+        }
+        return byTask
     }
-    return calls
 }
 
 /// Agent notices whose launching call is on the page: not a line of their own, and not counted where they sit.
-private func attachedAgentNotices(_ items: [Item]) -> Set<String> {
+nonisolated private func attachedAgentNotices(_ items: [Item], _ calls: inout TaskCalls) -> Set<String> {
+    let notices = items.filter { $0.kind == .notice && $0.task?.kind == "agent" }
+    guard !notices.isEmpty else { return [] }
     let launches = Set(items.compactMap { it -> String? in
         guard it.kind == .toolUse, it.toolName == "Agent" || it.toolName == "Task" else { return nil }
         return it.toolUseID
     })
-    let calls = taskCalls(items)
-    return Set(items.compactMap { it -> String? in
-        guard it.kind == .notice, it.task?.kind == "agent", let call = calls[it.id], launches.contains(call) else { return nil }
-        return it.id
-    })
+    guard !launches.isEmpty else { return [] }
+    var out: Set<String> = []
+    for it in notices {
+        if let call = calls.call(of: it), launches.contains(call) { out.insert(it.id) }
+    }
+    return out
 }
 
 /// The work time under a reply, only when the exchange has exactly one finished work span. Keyed by the reply's id.
-struct ReplyTiming: Sendable {
+nonisolated struct ReplyTiming: Sendable {
     var isUser = false
     var replyID: String?
     var live = false
@@ -555,7 +573,7 @@ struct ReplyTiming: Sendable {
     var workEnd: Date?
 }
 
-func replyUsageMillis(_ lines: [ReplyTiming]) -> [String: Int64] {
+nonisolated func replyUsageMillis(_ lines: [ReplyTiming]) -> [String: Int64] {
     var out: [String: Int64] = [:]
     var pending: [Int64] = []
     for line in lines {
@@ -677,9 +695,25 @@ final class PriceBook: @unchecked Sendable {
         error is PriceCancelled || error.isCancellation
     }
 
+    /// What the book knows now.
+    var known: KnownPrices { KnownPrices(prices: prices, failed: Set(failed.keys), asking: asking) }
+
     func priceOf(_ id: String) -> ModelPrice? { prices[id] ?? nil }
     func answered(_ id: String) -> Bool { prices.keys.contains(id) }
-    func ready(_ ids: [String]) -> Bool { ids.allSatisfy { answered($0) || failed[$0] != nil } && ids.allSatisfy { !asking.contains($0) } }
+    func ready(_ ids: [String]) -> Bool { known.ready(ids) }
+}
+
+/// The prices a `PriceBook` held at one moment, for work off the main actor.
+nonisolated struct KnownPrices: Sendable {
+    var prices: [String: ModelPrice?] = [:]
+    var failed: Set<String> = []
+    var asking: Set<String> = []
+
+    func priceOf(_ id: String) -> ModelPrice? { prices[id] ?? nil }
+    /// Each of `ids` is answered, or could not be, and none is being asked for.
+    func ready(_ ids: [String]) -> Bool {
+        ids.allSatisfy { (prices.keys.contains($0) || failed.contains($0)) && !asking.contains($0) }
+    }
 }
 
 // MARK: - Names
@@ -707,7 +741,7 @@ nonisolated func replyModelName(_ id: String) -> String {
     return name.isEmpty ? bareModel(id) : name
 }
 
-private func modelNames(_ models: [ModelTokens]) -> [String] {
+nonisolated private func modelNames(_ models: [ModelTokens]) -> [String] {
     var names: [String] = []
     for m in models where !m.model.isEmpty {
         let name = replyModelName(m.model)
@@ -716,7 +750,7 @@ private func modelNames(_ models: [ModelTokens]) -> [String] {
     return names
 }
 
-private let posix = Locale(identifier: "en_US_POSIX")
+nonisolated private let posix = Locale(identifier: "en_US_POSIX")
 
 nonisolated private func replace(_ text: String, _ regex: NSRegularExpression) -> String {
     let range = NSRange(text.startIndex..., in: text)

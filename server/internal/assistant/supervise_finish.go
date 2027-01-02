@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -145,7 +146,7 @@ func (s *Service) quietInternalAcceptedReview(ctx context.Context, todoID string
 	if userCheck {
 		return false
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok || t.Supervision == nil {
 		return false
 	}
@@ -161,7 +162,7 @@ func (s *Service) quietInternalAcceptedReview(ctx context.Context, todoID string
 		return true
 	}
 	review := t.Supervision.AutoReview
-	return review != nil && review.Round == t.Supervision.Round && (review.State == autoClean || review.State == autoBlocking)
+	return review != nil && review.Round == t.Supervision.Round && (review.State == autoClean || review.State == todobook.AutoBlocking)
 }
 
 // toolSupervisionFinish records the caller's disposition in its persisted MCP result.

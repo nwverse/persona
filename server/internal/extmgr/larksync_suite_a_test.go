@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -390,7 +389,7 @@ func TestLarkSyncSuiteA(t *testing.T) {
 		defer store.lmu.Unlock()
 		n := 0
 		for _, o := range store.outbox {
-			if o.Kind == db.LarkSyncDoc {
+			if o.Kind == larksyncwire.OutboxDoc {
 				n++
 			}
 		}

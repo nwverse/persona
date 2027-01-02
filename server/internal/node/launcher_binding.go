@@ -2,14 +2,9 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"os"
 	"os/exec"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/node/launchhook"
-	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
@@ -17,8 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -99,11 +98,13 @@ func (LocalCLI) Sandbox(argv, run, env []string) ([]string, []string, sandbox.Ag
 
 type launchDiscovery struct{ n *Node }
 
-func (p launchDiscovery) Kind(ctx context.Context) string    { return p.n.StartKind(ctx) }
-func (p launchDiscovery) Native(kind string) bool            { return nativeHerdrCoreHost(kind) }
-func (p launchDiscovery) AgentType(name, hint string) string { return p.n.startAgentType(name, hint) }
-func (p launchDiscovery) Argv(name string) ([]string, bool)  { return p.n.codexArgv(name) }
-func (p launchDiscovery) Load(ctx context.Context)           { _, _ = p.n.launchers(ctx) }
+func (p launchDiscovery) Kind(ctx context.Context) string { return p.n.StartKind(ctx) }
+func (p launchDiscovery) Native(kind string) bool         { return nativeHerdrCoreHost(kind) }
+func (p launchDiscovery) AgentType(name, hint string) string {
+	return p.n.startAgentType(name, hint)
+}
+func (p launchDiscovery) Argv(name string) ([]string, bool) { return p.n.codexArgv(name) }
+func (p launchDiscovery) Load(ctx context.Context)          { _, _ = p.n.launchers(ctx) }
 func (p launchDiscovery) Probe(ctx context.Context, name string) proto.LauncherDetail {
 	d, _ := p.n.launcherConfig().ProbeCached(ctx, name, p.n.keptProbe)
 	return d

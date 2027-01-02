@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -136,14 +137,13 @@ func checkLeaderReviewDelivery(t *testing.T, status string, confirmed bool) {
 	// profileTaskStore persists settings and plans but not the todo tables.
 	// Seed the new manager with the same todo rows so this fixture exercises
 	// the persisted turn and deduplication ledgers.
-	s.todos.mu.RLock()
-	restarted.todos.todos = make(map[string]*Todo, len(s.todos.todos))
-	for id, row := range s.todos.todos {
-		cloned := copyTodoLocked(row)
-		restarted.todos.todos[id] = &cloned
+	rows := s.book().TreeRows()
+	seed := make(map[string]*todobook.Todo, len(rows))
+	for i := range rows {
+		cloned := rows[i]
+		seed[cloned.ID] = &cloned
 	}
-	restarted.todos.loaded = true
-	s.todos.mu.RUnlock()
+	seedTodoMap(restarted, seed)
 	hub.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle, UpdatedAt: time.Now()},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread, LastText: "做完了，PR https://github.com/o/r/pull/7 已合并", UpdatedAt: time.Now()})

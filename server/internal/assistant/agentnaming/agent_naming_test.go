@@ -209,11 +209,11 @@ func TestAgentNamingCountedUnderItsOwnPurpose(t *testing.T) {
 	}
 	var counted []string
 	for _, l := range s.host.(hostAN1).Logs() {
-		if strings.Contains(l, "model_usage purpose=") {
+		if strings.Contains(l, "model_usage ") {
 			counted = append(counted, l)
 		}
 	}
-	if len(counted) != 1 || !strings.Contains(counted[0], `model_usage purpose=agent.naming `) {
+	if len(counted) != 1 || !strings.Contains(counted[0], `model_usage level=INFO purpose=agent.naming `) {
 		t.Fatalf("model_usage lines: %q", counted)
 	}
 }

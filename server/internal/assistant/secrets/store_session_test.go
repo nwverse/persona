@@ -17,13 +17,11 @@ import (
 // lookup so Store's rejection and error-kind mapping can be observed.
 type storeLookupHost struct {
 	*fakeHost
-	lookup   lookupFake
-	guests   map[string]bool
-	guestErr error
+	lookup lookupFake
 }
 
-func (h *storeLookupHost) IsGuestSession(_ context.Context, _, session string) (bool, error) {
-	return h.guests[session], h.guestErr
+func (h *storeLookupHost) component(book *Approvals) *Component {
+	return New(h, book, h.collaborators())
 }
 
 func (h *storeLookupHost) VerifySession(ctx context.Context, machine, session string, assumePresent bool) (proto.Session, bool, bool, error) {
@@ -70,7 +68,7 @@ func TestStoreRejectsUnknownAndUncertainSessionsBeforeProvider(t *testing.T) {
 			h, provider := newStoreLookupHost(t)
 			h.lookup.probeAbsent = tc.probeAbsent
 			h.lookup.sessionsErr = tc.sessionsErr
-			res := New(h, &Approvals{}).Store(t.Context(), "mac", "caller", storePrepareArgs(t), false)
+			res := h.component(&Approvals{}).Store(t.Context(), "mac", "caller", storePrepareArgs(t), false)
 			if !res.IsError || res.ErrorKind != tc.wantKind {
 				t.Fatalf("Store = %+v, want error kind %q", res, tc.wantKind)
 			}
@@ -90,7 +88,7 @@ func TestStoreAcceptsNodeAttestedFilteredSession(t *testing.T) {
 	h, provider := newStoreLookupHost(t)
 	h.lookup.ledgerOK = true
 	ctx := assistantwire.WithVerifiedSecretStoreCaller(t.Context(), "managed-launcher-session")
-	res := New(h, &Approvals{}).Store(ctx, "mac", "managed-launcher-session", storePrepareArgs(t), false)
+	res := h.component(&Approvals{}).Store(ctx, "mac", "managed-launcher-session", storePrepareArgs(t), false)
 	if !res.IsError || strings.Contains(res.Content[0].Text, "known local Agent session") {
 		t.Fatalf("attested caller did not reach the approval gate: %+v", res)
 	}
@@ -118,8 +116,12 @@ func TestStoreRejectsGuestSessionReachedByAlias(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h, provider := newStoreLookupHost(t)
 			h.lookup.sessions, h.lookup.ledgerOK = []proto.Session{primary}, true
-			h.guests, h.guestErr = map[string]bool{primary.SessionID: true}, tc.guestErr
-			res := New(h, &Approvals{}).Store(t.Context(), "mac", "guest-alias", storePrepareArgs(t), false)
+			if tc.guestErr != nil {
+				h.guests = newGuestPort(t, failingGuestStore{err: tc.guestErr})
+			} else if err := h.guests.GuestSet(t.Context(), "mac", primary.SessionID, []string{"read_only"}); err != nil {
+				t.Fatalf("GuestSet: %v", err)
+			}
+			res := h.component(&Approvals{}).Store(t.Context(), "mac", "guest-alias", storePrepareArgs(t), false)
 			if !res.IsError || res.ErrorKind != tc.wantKind || !strings.Contains(res.Content[0].Text, tc.wantText) {
 				t.Fatalf("Store = %+v, want %q (kind %q)", res, tc.wantText, tc.wantKind)
 			}
@@ -152,7 +154,7 @@ func TestStoreDescribeSurfacesActionableLockAndOfflineErrors(t *testing.T) {
 			h, provider := newStoreLookupHost(t)
 			h.lookup.listed = map[string]proto.Session{"writer": {MachineID: "mac", SessionID: "writer", Title: "Write test"}}
 			provider.err = &extmgr.SecretError{Code: tc.code}
-			res := New(h, &Approvals{}).Store(t.Context(), "mac", "writer", storePrepareArgs(t), false)
+			res := h.component(&Approvals{}).Store(t.Context(), "mac", "writer", storePrepareArgs(t), false)
 			if !res.IsError || res.ErrorKind != tc.wantKind {
 				t.Fatalf("%s: %+v, want ErrorKind %q", tc.code, res, tc.wantKind)
 			}

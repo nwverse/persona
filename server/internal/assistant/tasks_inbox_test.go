@@ -41,7 +41,7 @@ func TestTaskPlanInboxExplicitSourceUsesTheActualHandoff(t *testing.T) {
 	if err != nil || p.Tasks[0].Error != "" {
 		t.Fatalf("handoff admission: %+v %v", p, err)
 	}
-	todo, _ := s.todoNow(p.Tasks[0].TodoID)
+	todo, _ := s.book().Now(p.Tasks[0].TodoID)
 	if todo.InboxItem != it.ID || len(toMain(f)) != 1 ||
 		!strings.Contains(toMain(f)[0], it.ID) {
 		t.Fatalf("handoff source or prompt missing: %+v, %v", todo, toMain(f))
@@ -74,10 +74,10 @@ func TestTaskPlanInboxSourcesPersistWithExplicitItemChoices(t *testing.T) {
 			t.Fatalf("task %d: %+v", i, task)
 		}
 		waitFor(t, "task Agent", func() bool {
-			td, _ := s.todoNow(task.TodoID)
+			td, _ := s.book().Now(task.TodoID)
 			return len(td.Agents) > 0
 		})
-		td, _ := s.todoNow(task.TodoID)
+		td, _ := s.book().Now(task.TodoID)
 		if td.InboxItem != want {
 			t.Fatalf("task %d source %q, want %q", i, td.InboxItem, want)
 		}
@@ -90,7 +90,7 @@ func TestTaskPlanInboxSourcesPersistWithExplicitItemChoices(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, want := range []string{a.ID, b.ID, a.ID} {
-		td, ok := reloaded.todoNow(started.Tasks[i].TodoID)
+		td, ok := reloaded.book().Now(started.Tasks[i].TodoID)
 		if !ok || td.InboxItem != want || len(td.Agents) != 1 {
 			t.Fatalf("reloaded task %d: %+v, want source %q and its Agent", i, td, want)
 		}
@@ -194,7 +194,7 @@ func TestTaskPlanInboxReusePreservesSourceAndCorrectsTheLegacyLink(t *testing.T)
 	if err != nil || p.Tasks[0].TodoID != td.ID {
 		t.Fatalf("reuse: %+v %v", p, err)
 	}
-	current, _ := s.todoNow(td.ID)
+	current, _ := s.book().Now(td.ID)
 	if current.InboxItem != it.ID || todoCount(s) != 2 {
 		t.Fatalf("reuse made another task or lost source: %+v", current)
 	}
@@ -228,7 +228,7 @@ func TestTaskPlanInboxSourceIsPresentWhenCreated(t *testing.T) {
 		t.Fatalf("source was not created atomically: %+v %v", row, err)
 	}
 	waitFor(t, "sourced task Agent", func() bool {
-		td, _ := s.todoNow(row.ID)
+		td, _ := s.book().Now(row.ID)
 		return len(td.Agents) == 1
 	})
 }
@@ -273,7 +273,7 @@ func TestTaskPlanInboxConcurrentWriteCannotLeaveADeletedTarget(t *testing.T) {
 	if row.InboxItem != it.ID || p.Tasks[0].TodoID != id || summary != "A newer user edit must survive" {
 		t.Fatalf("concurrent winner lost its task or user edit: %+v, plan %+v, summary %q", row, p, summary)
 	}
-	if td, _ := s.todoNow(id); len(td.Agents) != 0 || s.tasks.starts.TaskStartOnWay(id) {
+	if td, _ := s.book().Now(id); len(td.Agents) != 0 || s.tasks.starts.TaskStartOnWay(id) {
 		t.Fatal("an unpersisted admission started an Agent")
 	}
 	var retry map[string][]map[string]any
@@ -297,7 +297,7 @@ func TestTaskPlanInboxConcurrentWriteCannotLeaveADeletedTarget(t *testing.T) {
 		}
 	}
 	waitFor(t, "retained task retry", func() bool {
-		td, _ := s.todoNow(id)
+		td, _ := s.book().Now(id)
 		return len(td.Agents) == 1
 	})
 	if todoCount(s) != 1 {

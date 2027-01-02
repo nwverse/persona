@@ -4,7 +4,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // ParseStateScope reads the ?scope= query parameter: one of the stored scopes, or, when allowAll is true, an
@@ -12,7 +12,7 @@ import (
 func ParseStateScope(q url.Values, allowAll bool) (string, bool) {
 	scope := q.Get("scope")
 	switch {
-	case db.ValidArtifactStateScope(scope):
+	case statestore.ValidArtifactStateScope(scope):
 		return scope, true
 	case allowAll && (scope == "" || scope == "all"):
 		return "", true

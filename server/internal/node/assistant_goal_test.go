@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,7 +52,7 @@ func TestAssistantSessionsReportsGoal(t *testing.T) {
 	n.localTranscripts.Paths().SetNow(id, transcriptPath)
 	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "claude", Agent: "claude", LastActive: time.Now()}))
 
-	found := findListedSession(t, "assistantSessionsIn", n.assistantSessionsIn(nil), id)
+	found := findListedSession(t, "assistantSessionsIn", n.AssistantSessionsIn(nil), id)
 	if found.Goal == nil || found.Goal.Objective != "all tests pass" || found.Goal.Status != proto.GoalActive {
 		t.Fatalf("assistantSessionsIn Goal = %+v, want active goal %q", found.Goal, "all tests pass")
 	}
@@ -71,7 +72,7 @@ func TestScanOfflineReportsGoal(t *testing.T) {
 
 	const id = "22222222-2222-4222-8222-222222222222"
 	cwd := identity.AssistantDir(n.home)
-	proj := filepath.Join(n.home, ".claude", "projects", n.assistantProject())
+	proj := filepath.Join(n.home, ".claude", "projects", sessionexec.AssistantProjectName(n.home))
 	if err := os.MkdirAll(proj, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func TestCodexAssistantsAtRestReportsGoal(t *testing.T) {
 	}
 	recordtest.Set(n.state, id, recordtest.Row{Cwd: cwd, Launcher: "codex", StartedAt: time.Now()})
 
-	found := findListedSession(t, "codexAssistantsAtRest", n.codexAssistantsAtRestIn(nil, nil), id)
+	found := findListedSession(t, "codexAssistantsAtRest", (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, nil), id)
 	if found.Goal == nil || found.Goal.Objective != "Keep CI green" || found.Goal.Status != proto.GoalActive {
 		t.Fatalf("codexAssistantsAtRest Goal = %+v, want active goal %q", found.Goal, "Keep CI green")
 	}

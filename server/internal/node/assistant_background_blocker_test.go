@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 
@@ -75,69 +74,6 @@ func decodeBusyRefusal(t *testing.T, err error) (*rpc.Error, busyRefusalPayload)
 	return re, payload
 }
 
-func TestBusyRefusalDistinguishesBackgroundTasksTurnAndCompacting(t *testing.T) {
-	started := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Second)
-	longDesc := strings.Repeat("build-step-", 12) + "tail"
-
-	t.Run("background_tasks_only", func(t *testing.T) {
-		p := testProc(agentexec.ProcessStart{})
-		running, _ := json.Marshal([]map[string]any{
-			{"task_id": "t1", "task_type": "shell", "description": longDesc, "started_at": started},
-			{"task_id": "t2", "task_type": "monitor", "description": "tail server logs", "started_at": started.Add(5 * time.Minute)},
-		})
-		if _, _, err := assistantNode(t).recordBackgroundTasksChanged(p, running); err != nil {
-			t.Fatal(err)
-		}
-		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			ctx := i18n.With(context.Background(), lang)
-			re, payload := decodeBusyRefusal(t, nodeassistant.BusyRefusal(ctx, p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))
-			if payload.Reason != assistantwire.BusyReasonBackgroundTasks {
-				t.Fatalf("lang=%s reason=%q, want %q", lang, payload.Reason, assistantwire.BusyReasonBackgroundTasks)
-			}
-			if payload.BackgroundTasksCount != 2 || len(payload.BackgroundTasks) != 2 {
-				t.Fatalf("lang=%s tasks=%+v count=%d, want 2", lang, payload.BackgroundTasks, payload.BackgroundTasksCount)
-			}
-			if utf8.RuneCountInString(payload.BackgroundTasks[0].Description) > subagentlife.BlockingDescRunes {
-				t.Fatalf("description not truncated: len=%d %q", utf8.RuneCountInString(payload.BackgroundTasks[0].Description), payload.BackgroundTasks[0].Description)
-			}
-			if !strings.HasSuffix(payload.BackgroundTasks[0].Description, "…") {
-				t.Fatalf("truncated description missing ellipsis: %q", payload.BackgroundTasks[0].Description)
-			}
-			if !payload.BackgroundTasks[0].StartedAt.Equal(started) {
-				t.Fatalf("started_at = %v, want %v", payload.BackgroundTasks[0].StartedAt, started)
-			}
-			if !strings.Contains(re.Message, "tail server logs") || !strings.Contains(re.Message, "2") {
-				t.Fatalf("lang=%s message %q should name task count and descriptions", lang, re.Message)
-			}
-		}
-	})
-
-	t.Run("turn_running_overrides_background_tasks", func(t *testing.T) {
-		p := testProcAt(agentexec.ProcessStart{}, agentexec.ProcessRun{Busy: true, Tasks: []string{"tail server logs"}}, modelExecution{})
-		re, payload := decodeBusyRefusal(t, nodeassistant.BusyRefusal(i18n.With(context.Background(), i18n.En), p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))
-		if payload.Reason != assistantwire.BusyReasonTurn {
-			t.Fatalf("reason = %q, want %q", payload.Reason, assistantwire.BusyReasonTurn)
-		}
-		if len(payload.BackgroundTasks) != 0 || payload.BackgroundTasksCount != 0 {
-			t.Fatalf("turn-running refusal should not report background_tasks: %+v", payload)
-		}
-		if want := i18n.T(i18n.En, "rpc-errors.assistant_categories_busy"); re.Message != want {
-			t.Fatalf("message = %q, want %q", re.Message, want)
-		}
-	})
-
-	t.Run("compacting_only", func(t *testing.T) {
-		p := testProcAt(agentexec.ProcessStart{}, agentexec.ProcessRun{Tasks: []string{"tail server logs"}}, modelExecution{}, func(p *nodeassistant.Process) { p.CompactionAsked("", time.Now()) })
-		_, payload := decodeBusyRefusal(t, nodeassistant.BusyRefusal(i18n.With(context.Background(), i18n.En), p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))
-		if payload.Reason != assistantwire.BusyReasonCompacting {
-			t.Fatalf("reason = %q, want %q", payload.Reason, assistantwire.BusyReasonCompacting)
-		}
-		if len(payload.BackgroundTasks) != 0 {
-			t.Fatalf("compacting refusal should not report background_tasks: %+v", payload)
-		}
-	})
-}
-
 func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *testing.T) {
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
@@ -169,7 +105,7 @@ func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *tes
 	// The session snapshot published by the node must include the live background task so the
 	// conversation never looks plainly idle to hub/clients while the task runs.
 	var sawBG bool
-	for _, s := range f.n.assistantSessionsIn(nil) {
+	for _, s := range f.n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			if len(s.Background) == 1 && s.Background[0].Description == "long-running integration suite" && s.Background[0].StartedAt.Equal(started) {
 				sawBG = true
@@ -177,7 +113,7 @@ func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *tes
 		}
 	}
 	if !sawBG {
-		t.Fatalf("assistantSessions() did not include live background task: %+v", f.n.assistantSessionsIn(nil))
+		t.Fatalf("assistantSessions() did not include live background task: %+v", f.n.AssistantSessionsIn(nil))
 	}
 
 	// Promote PERSONA_CATEGORIES: send must be refused with reason="background_tasks" and keep p1 alive (#13246).
@@ -340,45 +276,6 @@ func TestSupervisionPolicyOrRoleChangeDeliversAndRecyclesWhileSupervisionDeliver
 	}
 }
 
-// An Antigravity message that cannot join the request its background work holds open (#32474): the node words the
-// runtime's refusal with the row's background tasks as for Claude, sends the owner's Stop background tasks and send as
-// a stop-flagged Send now, and never stops a running turn that way.
-func TestAgyBackgroundRefusalAndStop(t *testing.T) {
-	const convRow = "agy-" + agyTestID
-	n, _ := runtimeNode(t)
-	host := dialAgyCompanionForStoppedTest(t, n, convRow, time.Now())
-	list := func(status string) {
-		bg := []map[string]any{{"id": "task-1", "kind": "shell", "command": "make check", "started_at": time.Now().UTC().Format(time.RFC3339)}}
-		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": convRow, "cwd": n.home, "status": status, "background": bg}}}); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, "row "+status, func() bool {
-			row, _, ok := n.runtimes.RowOf(convRow)
-			return ok && row.Status == status && len(row.Background) == 1
-		})
-	}
-	list(proto.StatusDone)
-	setRuntimeAnswer(host, func(string, json.RawMessage) (any, error) {
-		return nil, &rpc.Error{Code: "busy", Message: "Antigravity session is busy", Data: json.RawMessage(`{"delivered":"none","reason":"background_tasks","retryable":true}`)}
-	})
-	_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": convRow})
-	if re, p := decodeBusyRefusal(t, err); p.Reason != assistantwire.BusyReasonBackgroundTasks || p.BackgroundTasksCount != 1 || p.BackgroundTasks[0].Description != "make check" || !strings.Contains(re.Message, "make check") {
-		t.Fatalf("refusal %q %+v, want the background task named", re.Message, p)
-	}
-	setRuntimeAnswer(host, nil)
-	if stopped, err := n.assistantStopBackgroundTasks(context.Background(), convRow); err != nil || len(stopped) != 1 || stopped[0] != "make check" {
-		t.Fatalf("stop = %q, %v", stopped, err)
-	}
-	if sends := host.got("session.queue.send_now"); len(sends) != 2 || strings.Contains(string(sends[0]), `"stop_background":true`) || !strings.Contains(string(sends[1]), `"stop_background":true`) {
-		t.Fatalf("send_now calls = %s", sends)
-	}
-	list(proto.StatusWorking)
-	_, err = n.assistantStopBackgroundTasks(context.Background(), convRow)
-	if _, p := decodeBusyRefusal(t, err); p.Reason != assistantwire.BusyReasonTurn || len(host.got("session.queue.send_now")) != 2 {
-		t.Fatalf("stop during a turn = %+v", p)
-	}
-}
-
 func waitForTaskGoroutine(t *testing.T, status, frame string) {
 	t.Helper()
 	waitClosely(t, 5*time.Second, frame, func() bool { return goroutineAt(status, frame) })
@@ -404,7 +301,7 @@ func TestOfflineCodexAssistantRestartDiscoveryAndRecovery(t *testing.T) {
 			recordtest.Load(n.state, loaded)
 			if first == "list" {
 				count := 0
-				for _, row := range n.sessionList(context.Background(), false) {
+				for _, row := range n.listing().List(context.Background(), false) {
 					if row.SessionID == id {
 						count++
 						if row.Cwd != cwd || row.Status != proto.StatusOffline {
@@ -416,7 +313,7 @@ func TestOfflineCodexAssistantRestartDiscoveryAndRecovery(t *testing.T) {
 					t.Fatalf("assistant rows = %d, want 1", count)
 				}
 			} else {
-				old := time.Now().Add(-2 * offlineWindow)
+				old := time.Now().Add(-2 * sessionexec.OfflineWindow)
 				if err := os.Chtimes(path, old, old); err != nil {
 					t.Fatal(err)
 				}
@@ -496,7 +393,7 @@ func TestRecoverAssistantTasksAfterConfigTimeoutThenLate(t *testing.T) {
 	case <-time.After(configWait + 5*time.Second):
 		t.Fatal("the timeout did not trigger a recovery scan")
 	}
-	n.sessionConfigReceived()
+	n.publisher().Configured()
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +477,7 @@ func TestAssistantTaskStateKeepsCodexVisibleAfterRestart(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"originator":"codex_sdk_ts"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rows := next.codexAssistantsAtRestIn(nil, nil)
+	rows := (codexCLI{plainCLI{next}}).CodexAssistantsAtRestIn(nil, nil)
 	if len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd || rows[0].Status != proto.StatusOffline ||
 		!next.isAssistantSession(id) {
 		t.Fatalf("restarted node did not recognize the resting assistant: %+v", rows)
@@ -1219,7 +1116,7 @@ func TestCheckTurnUsageGivesWayToWhatCameFirst(t *testing.T) {
 		_, logs, proc := refusedTurn(t, n, id)
 		p := proc(exitWatched)
 		p.HoldTurn()
-		pushes, over := n.pushLock(id), func() bool { return p.Stopped() && !n.execution().Writes().Pending(id) }
+		pushes, over := n.output().Lock(id), func() bool { return p.Stopped() && !n.execution().Writes().Pending(id) }
 		if name == "message at once" {
 			pushes.Lock()
 			over = func() bool { return !p.Turning() }

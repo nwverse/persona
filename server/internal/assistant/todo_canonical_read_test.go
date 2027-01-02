@@ -111,9 +111,7 @@ func TestTodoDetailIndexRebuildsWithInventoryPostgres(t *testing.T) {
 	if err := st.DeleteTodo(t.Context(), child.ID); err != nil {
 		t.Fatal(err)
 	}
-	e.s.todos.mu.Lock()
-	e.s.todos.loaded = false
-	e.s.todos.mu.Unlock()
+	resetColdBookForTest(e.s)
 	var detail struct{ Todo listedTodo }
 	if err := json.Unmarshal(e.must(http.MethodGet, "/api/v1/todos/"+root.ID, "").Body.Bytes(), &detail); err != nil {
 		t.Fatal(err)

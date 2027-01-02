@@ -13,7 +13,7 @@ import (
 // Native revert changes the durable paginated history and starts another rollout segment. Use that history for
 // both validation and rendering, including the retained prefix and an empty conversation after the first turn.
 func (n *Node) canRewindCodex(id string) bool {
-	if _, _, ok := n.codexPool.EffortThread(id); !ok || n.codexAppHistoryDir() == "" {
+	if _, _, ok := n.codexPool.EffortThread(id); !ok || n.CodexAppHistoryDir() == "" {
 		return false
 	}
 	src, ok := n.codexPool.Source(id)
@@ -52,8 +52,8 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 	return map[string]any{"prompt": prompt, "restore": "conversation", "code_restored": false, "input_cleared": true}, nil
 }
 func (n *Node) Materialize(id string) (*transcript.File, error) {
-	if err := n.refreshCodexAppHistory(id); err != nil {
+	if err := n.RefreshCodexAppHistory(id); err != nil {
 		return nil, err
 	}
-	return n.file(id)
+	return n.files().Open(id)
 }

@@ -3,8 +3,9 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
 
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/db"

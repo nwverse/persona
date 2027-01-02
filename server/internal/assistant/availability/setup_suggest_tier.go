@@ -97,12 +97,16 @@ func (c *Component) SupervisorTier(ctx context.Context, background bool) (model,
 	if !background {
 		return "", "", "", false
 	}
-	b, err := c.host.Models().ResolveModel(ctx, models.PurposeSupervise)
+	m := c.modelsComp()
+	if m == nil {
+		return "", "", "", false
+	}
+	b, err := m.ResolveModel(ctx, models.PurposeSupervise)
 	if err != nil {
 		return "", "", "", false
 	}
 	name, managed := strings.CutPrefix(b.Provider, "launcher.")
-	list, known := c.host.Models().StoredLaunchersKnown(ctx)
+	list, known := m.StoredLaunchersKnown(ctx)
 	if !managed || !known {
 		return "", "", "", false
 	}

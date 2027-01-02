@@ -17,8 +17,6 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
-	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -150,12 +148,6 @@ func (s *Service) directionSessionInfo(ctx context.Context, machine, sid string)
 		return proto.Session{}, "", false
 	}
 	return convpins.ParseDirectionSessionInfo(machine, sid, raw)
-}
-
-func (b *todoBook) openSupervisedTaskID(taskID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenSupervisedTask(b.todos[taskID])
 }
 
 // directionState is what a write's target is: a current direction, an ended one, or none.
@@ -456,7 +448,7 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 			return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 		}
 	}
-	if s.todos.openSupervisedTaskID(ask.taskID) {
+	if s.book().OpenSupervisedTaskID(ask.taskID) {
 		return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 	}
 	if target != "" {
@@ -525,29 +517,6 @@ func (s *Service) directionSpecialSessions(ctx context.Context, cfg Settings) (m
 		out[[2]string{s.canonical(k[0]), k[1]}] = true
 	}
 	return out, knownDirections, nil
-}
-
-// taskFollowers are the sessions placement rule 1 gives to their task: the active Agents of the open supervised tasks,
-// by canonical computer and session. The write, the single-direction read and the tree ask follows, so the three
-// never disagree on which Agents follow a task.
-type taskFollowers map[[2]string]bool
-
-func (b *todoBook) taskFollowers(canonical func(string) string) taskFollowers {
-	b.mu.RLock()
-	gen := b.gen.Load()
-	var indexedIDs []string
-	if gen != 0 {
-		indexedIDs = b.indexCache.SnapshotLocked(gen, func() fleetinventory.TodoIndexSnapshot {
-			return todobook.TodoIndexSnapshot(b.todos)
-		}).OpenOrFailedIDs()
-	}
-	links := todobook.FollowerLinks(b.todos, indexedIDs, gen != 0)
-	b.mu.RUnlock() // resolving an alias can read the store
-	out := make(taskFollowers, len(links))
-	for _, link := range links {
-		out[[2]string{canonical(link[0]), link[1]}] = true
-	}
-	return out
 }
 
 const directionParentDepth = 8
@@ -773,3 +742,8 @@ func (s *Service) dropDirectionSession(ctx context.Context, machine, sid string)
 	s.directionTreeSoon()
 	return nil
 }
+
+// taskFollowers are the sessions placement rule 1 gives to their task: the active Agents of the open supervised tasks,
+// by canonical computer and session. The write, the single-direction read and the tree ask follows, so the three
+// never disagree on which Agents follow a task.
+type taskFollowers map[[2]string]bool

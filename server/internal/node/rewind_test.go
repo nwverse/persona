@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -184,8 +186,8 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 					t.Fatal(err)
 				}
 				n.localTranscripts.Files().Replace(map[string]*transcript.File{"s1": f})
-				n.watchBook.ReplaceActive(map[string]*watch{})
-				n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{})
+				n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
+				n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{})
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -262,7 +264,7 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 				if err := os.WriteFile(transcriptPath, []byte(strings.Join(transcriptLines, "\n")+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if err := n.refresh("s1", f); err != nil {
+				if err := n.output().Refresh("s1", f); err != nil {
 					t.Fatal(err)
 				}
 				items, _, after := f.Page(0, 100)
@@ -565,15 +567,15 @@ func TestQuickMetaAfterATerminalRewindDropsTheRewoundError(t *testing.T) {
 		st, _ := os.Stat(path)
 		return st
 	}
-	prev := readQuickMeta(path, write())
-	if !strings.HasPrefix(prev.lastText, "API Error:") {
-		t.Fatalf("before the rewind: %q", prev.lastText)
+	prev := metadata.Read(path, write())
+	if !strings.HasPrefix(prev.Tail().LastText, "API Error:") {
+		t.Fatalf("before the rewind: %q", prev.Tail().LastText)
 	}
 	// Rewound in the terminal; a while later Claude writes a recap hanging from where the user went back to.
 	lines = append(lines, `{"type":"system","subtype":"away_summary","uuid":"s1","parentUuid":"t1","timestamp":"2026-11-05T12:13:00Z","content":"刚才在做的事"}`)
-	m := readQuickMetaSince(path, write(), prev)
-	if m.lastText != "答一" || !m.lastTextAt.Equal(time.Date(2026, 11, 5, 12, 0, 5, 0, time.UTC)) {
-		t.Fatalf("after the rewind: %q at %v", m.lastText, m.lastTextAt)
+	m := metadata.ReadSince(path, write(), prev)
+	if m.Tail().LastText != "答一" || !m.Tail().LastTextAt.Equal(time.Date(2026, 11, 5, 12, 0, 5, 0, time.UTC)) {
+		t.Fatalf("after the rewind: %q at %v", m.Tail().LastText, m.Tail().LastTextAt)
 	}
 }
 
@@ -596,12 +598,12 @@ func TestSessionListRewindKeepsVisibleFailureWhenHiddenTurnSucceeded(t *testing.
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
 		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 		n.transcriptMetaCache.ClearMetaAndScans()
-		n.watchBook.ReplaceActive(map[string]*watch{})
+		n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 		return n
 	}
 	lastText := func(n *Node) string {
 		t.Helper()
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s.LastText
 			}
@@ -666,17 +668,17 @@ func TestQuickMetaAfterATerminalRewindOverBigLines(t *testing.T) {
 				st, _ := os.Stat(path)
 				return st
 			}
-			prev := readQuickMeta(path, write())
-			if !strings.HasPrefix(prev.lastText, "API Error:") {
-				t.Fatalf("before the rewind: %q", prev.lastText)
+			prev := metadata.Read(path, write())
+			if !strings.HasPrefix(prev.Tail().LastText, "API Error:") {
+				t.Fatalf("before the rewind: %q", prev.Tail().LastText)
 			}
 			lines = append(lines, `{"type":"system","subtype":"away_summary","uuid":"s1","parentUuid":"t1","timestamp":"2026-11-05T12:13:00Z","content":"刚才在做的事"}`)
-			m := readQuickMetaSince(path, write(), prev)
-			if m.lastText != "答一" {
-				t.Fatalf("after the rewind: %q", m.lastText)
+			m := metadata.ReadSince(path, write(), prev)
+			if m.Tail().LastText != "答一" {
+				t.Fatalf("after the rewind: %q", m.Tail().LastText)
 			}
-			if m.lastPromptAt != prev.lastPromptAt || m.activity.Before(prev.activity) {
-				t.Fatalf("prompt at %v (was %v), activity %v (was %v)", m.lastPromptAt, prev.lastPromptAt, m.activity, prev.activity)
+			if m.Tail().LastPromptAt != prev.Tail().LastPromptAt || m.Tail().Activity.Before(prev.Tail().Activity) {
+				t.Fatalf("prompt at %v (was %v), activity %v (was %v)", m.Tail().LastPromptAt, prev.Tail().LastPromptAt, m.Tail().Activity, prev.Tail().Activity)
 			}
 		})
 	}
@@ -698,7 +700,7 @@ func TestAppRewindLeavesTheRewoundTurnOutOfTheSessionList(t *testing.T) {
 		`{"type":"assistant","uuid":"e2","parentUuid":"k2","timestamp":"2026-11-05T12:10:09Z","isApiErrorMessage":true,"message":{"id":"m3","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: the reply ended during reasoning"}]}}`,
 		`{"type":"system","subtype":"turn_duration","uuid":"t2","parentUuid":"e2","timestamp":"2026-11-05T12:10:10Z","durationMs":10000}`,
 	}
-	big := strings.Repeat("x", quickTail+(16<<10))
+	big := strings.Repeat("x", metadata.QuickTail+(16<<10))
 	for name, turn := range map[string][]string{
 		"in the tail": {
 			`{"type":"assistant","uuid":"k2","parentUuid":"u2","timestamp":"2026-11-05T12:10:05Z","message":{"id":"m2","role":"assistant","content":[{"type":"thinking","thinking":"想一想"}]}}`,
@@ -720,10 +722,10 @@ func TestAppRewindLeavesTheRewoundTurnOutOfTheSessionList(t *testing.T) {
 			seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
 			n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 			n.transcriptMetaCache.ClearMetaAndScans()
-			n.watchBook.ReplaceActive(map[string]*watch{})
+			n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 			row := func() proto.Session {
 				t.Helper()
-				for _, s := range n.sessionList(context.Background(), false) {
+				for _, s := range n.listing().List(context.Background(), false) {
 					if s.SessionID == id {
 						return s
 					}
@@ -777,7 +779,7 @@ func TestRewindOverALocalCommand(t *testing.T) {
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
 		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 		n.transcriptMetaCache.ClearMetaAndScans()
-		n.watchBook.ReplaceActive(map[string]*watch{})
+		n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 		return n, sim
 	}
 
@@ -870,7 +872,7 @@ func TestRewindTerminalByTargetItemID(t *testing.T) {
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
 		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 		n.transcriptMetaCache.ClearMetaAndScans()
-		n.watchBook.ReplaceActive(map[string]*watch{})
+		n.watchBook.ReplaceActive(map[string]*stream.Watch[watchCLI]{})
 		return n, sim
 	}
 
@@ -883,7 +885,7 @@ func TestRewindTerminalByTargetItemID(t *testing.T) {
 		if res["prompt"] != "again" || res["input_cleared"] != true || sim.rewound != 1 {
 			t.Fatalf("rewound to %d: %v", sim.rewound, res)
 		}
-		f, err := n.file(id)
+		f, err := n.files().Open(id)
 		if err != nil {
 			t.Fatal(err)
 		}

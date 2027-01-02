@@ -66,7 +66,7 @@ func TestSupervisionMessageWaitsOnADecisionByItsSignals(t *testing.T) {
 		s.superviseTodo(ctx, todo.ID, "conv1", []string{"merged"}, 0)
 		ids = append(ids, todo.ID)
 	}
-	if _, _, err := s.updateSupervision(ctx, ids[0], func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, ids[0], func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})

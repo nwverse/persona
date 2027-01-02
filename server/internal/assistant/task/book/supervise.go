@@ -60,7 +60,7 @@ type Supervision struct {
 	// needs_user, #1277). While it holds, task_review accepted is refused: closing the task would lose the decision.
 	// Its agent working again, or any review, clears it. nil when the last judgment said otherwise.
 	Waits *OwnerWait `json:"waits,omitempty"`
-	// PendingSince: when the task entered pending_review (updateSupervision keeps it: set on the way in, kept while the
+	// PendingSince: when the task entered pending_review (the review update keeps it: set on the way in, kept while the
 	// review waits, gone on the way out). The apps list a review younger than an hour with the tasks in progress, as
 	// its supervisor's to do, and an older one under Needs you (docs/assistant/unified-entry.md "Needs you and In
 	// progress"). nil in every other state, and for a task that waited for review before the hub kept the time.
@@ -79,8 +79,7 @@ type Supervision struct {
 	// Progress: what its agent last reported to the supervisor (report_to_supervisor, agent_control.go). A live
 	// reading kept in memory only (the next report brings it back after a restart), and apart from UpdatedAt, which
 	// names the review a task waits for.
-	Progress      *TaskProgress          `json:"progress,omitempty"`
-	Investigation *InvestigationFindings `json:"investigation_findings,omitempty"`
+	Progress *TaskProgress `json:"progress,omitempty"`
 	// OwnerWork keeps the latest authenticated owner instruction and Persona assignment per linked Agent session.
 	// The instruction excerpts stay private to the ledger.
 	OwnerWork []OwnerSessionWork `json:"-"`
@@ -345,7 +344,6 @@ func (v *Supervision) Clone() *Supervision {
 	out.ResumedAt = taskapp.CloneTime(v.ResumedAt)
 	out.QuietUntil = taskapp.CloneTime(v.QuietUntil)
 	out.QuietSince = taskapp.CloneTime(v.QuietSince)
-	out.Investigation = v.Investigation.Clone()
 	out.Parked = out.ParkedOf()
 	return &out
 }
@@ -470,8 +468,8 @@ func (v *Supervision) Row(todoID string) db.TodoSupervisionRow {
 	if v.AutoReview != nil {
 		auto, _ = json.Marshal(storedReviews{AutoReview: v.AutoReview, WorkerSessionID: v.AutoReview.WorkerSessionID})
 	}
-	waits, investigation := taskapp.MarshalOptionalJSON(v.Waits), taskapp.MarshalOptionalJSON(v.Investigation)
-	row := db.TodoSupervisionRow{TodoID: todoID, InvestigationFindings: investigation, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
+	waits := taskapp.MarshalOptionalJSON(v.Waits)
+	row := db.TodoSupervisionRow{TodoID: todoID, Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, DoneWhen: v.DoneWhen, Criteria: v.Criteria, ExpectMinutes: v.ExpectMinutes,
 		State: v.State, Round: v.Round, Reviews: raw, AutoReview: auto, Waits: waits, OwnerWork: ownerWork,
 		PendingSince: v.PendingSince, CardlessToldAt: v.CardlessToldAt, FollowedUpAt: v.FollowedUpAt, ResumedAt: v.ResumedAt, QuietUntil: v.QuietUntil, QuietSince: v.QuietSince, UpdatedAt: v.UpdatedAt,
 		StateGuard: db.TodoSupervisionGuard{PriorAt: &v.UpdatedAt}}
@@ -559,11 +557,6 @@ func DecodeSupervision(r db.TodoSupervisionRow) *Supervision {
 		v.restorePrivateWork(r.OwnerWork)
 	}
 	v.StalledReworkRounds = v.StalledReworkRoundsOf()
-	if len(r.InvestigationFindings) != 0 {
-		if json.Unmarshal(r.InvestigationFindings, &v.Investigation) != nil || v.Investigation == nil {
-			v.Investigation = &InvestigationFindings{Stale: true}
-		}
-	}
 	if len(r.AutoReview) > 0 {
 		var a storedReviews
 		if json.Unmarshal(r.AutoReview, &a) == nil {

@@ -59,7 +59,7 @@ func deadlineFixture(t *testing.T) integration.Deadline {
 			return out
 		},
 		Follow: func(at time.Time) {
-			_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+			_, _, err := s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool {
 				v.FollowedUpAt = &at
 				return true
 			})
@@ -85,27 +85,60 @@ func deadlineFixture(t *testing.T) integration.Deadline {
 			case "decision":
 				acceptancetest.Put(s.accept, id, acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now})
 			default:
-				s.todos.mu.Lock()
-				defer s.todos.mu.Unlock()
-				task := s.todos.todos[id]
-				v := task.Supervision.Clone()
-				task.Supervision = v
 				switch state {
 				case "parked":
-					v.State = todobook.ReviewParked
-					v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(5 * time.Hour), WaitingOn: todobook.ParkSomeoneElse, Parks: 1})
+					seedCurPark := mustResident(t, s, id)
+
+					ledgerPark := todobook.Supervision{}
+					if seedCurPark.Supervision != nil {
+						ledgerPark = *seedCurPark.Supervision
+					}
+					ledgerPark.State = todobook.ReviewParked
+					ledgerPark.Reviews = append(ledgerPark.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(5 * time.Hour), WaitingOn: todobook.ParkSomeoneElse, Parks: 1})
+					_, _, seedErrPark := seedSupervisionValue(ctx, s, id, ledgerPark)
+					if seedErrPark != nil {
+						t.Fatal(seedErrPark)
+					}
 				case "closed":
-					task.DoneAt = &now
+					bookEditRow(s, id, func(task *todobook.Todo) { task.DoneAt = &now })
 				case "cancelled":
-					task.CancelledAt = &now
+					bookEditRow(s, id, func(task *todobook.Todo) {
+						task.CancelledAt = &now
+						task.DoneAt = &now
+						task.DoneBy = db.DoneByCancelled
+					})
 				case "wait":
-					task.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitUser}
+					bookEditRow(s, id, func(task *todobook.Todo) {
+						task.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitUser}
+					})
 				case "working":
-					task.Agents = []TodoAgent{{MachineID: "box", SessionID: "sample", LinkedAt: now.Add(-time.Minute)}}
+					bookEditRow(s, id, func(task *todobook.Todo) {
+						task.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "sample", LinkedAt: now.Add(-time.Minute)}}
+					})
 				case "progress":
-					v.Progress = &TaskProgress{At: now}
+					seedCurProgress := mustResident(t, s, id)
+
+					ledgerProgress := todobook.Supervision{}
+					if seedCurProgress.Supervision != nil {
+						ledgerProgress = *seedCurProgress.Supervision
+					}
+					ledgerProgress.Progress = &todobook.TaskProgress{At: now}
+					_, _, seedErrProgress := seedSupervisionValue(ctx, s, id, ledgerProgress)
+					if seedErrProgress != nil {
+						t.Fatal(seedErrProgress)
+					}
 				default:
-					v.State = state
+					seedCurDefault := mustResident(t, s, id)
+
+					ledgerDefault := todobook.Supervision{}
+					if seedCurDefault.Supervision != nil {
+						ledgerDefault = *seedCurDefault.Supervision
+					}
+					ledgerDefault.State = state
+					_, _, seedErrDefault := seedSupervisionValue(ctx, s, id, ledgerDefault)
+					if seedErrDefault != nil {
+						t.Fatal(seedErrDefault)
+					}
 				}
 			}
 		},
@@ -113,10 +146,10 @@ func deadlineFixture(t *testing.T) integration.Deadline {
 }
 
 // planOne plans one task from conv1 with the given overrides and returns the receipt and the to-do it started on.
-func planOne(t *testing.T, s *Service, over map[string]any) (string, Todo) {
+func planOne(t *testing.T, s *Service, over map[string]any) (string, todobook.Todo) {
 	t.Helper()
 	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
+	for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 		known[todo.ID] = true
 	}
 	raw, err := json.Marshal(briefTask(over))
@@ -127,9 +160,9 @@ func planOne(t *testing.T, s *Service, over map[string]any) (string, Todo) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var found Todo
+	var found todobook.Todo
 	waitFor(t, "the task's to-do", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
+		for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 			if !known[todo.ID] || over["todo_id"] == todo.ID {
 				if todo.Supervision != nil {
 					found = todo

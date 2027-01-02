@@ -92,9 +92,7 @@ func TestArchivedAgentResumeUsesNodeStopCause(t *testing.T) {
 					t.Fatalf("resume changed launcher, permissions or path: %v", starts)
 				}
 			}
-			s.todos.mu.RLock()
-			count := len(s.todos.todos)
-			s.todos.mu.RUnlock()
+			count := len(s.book().TreeRows())
 			if count != 1 {
 				t.Fatalf("resume replaced the original task: %d todos", count)
 			}

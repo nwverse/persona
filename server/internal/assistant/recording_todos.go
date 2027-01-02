@@ -53,7 +53,7 @@ func (s *Service) actionLines(ctx context.Context, head string, list []kb.Minute
 		if tid == "" {
 			tid = todoID(a.ID) // made, though writing it into the minutes failed
 		}
-		t, ok := s.todoNow(tid)
+		t, ok := s.book().Now(tid)
 		b.WriteString(" → ")
 		switch {
 		case !loaded:

@@ -272,7 +272,7 @@ func readChat(t *testing.T, n *Node, thread string) (string, string) {
 			id = s.SessionID
 		}
 	}
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		return id, ""
 	}

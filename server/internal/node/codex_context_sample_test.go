@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,14 +33,14 @@ func TestCodexContextSampleSurvivesBoundedTailReplay(t *testing.T) {
 	sample := func(total, input int, when time.Time) {
 		appendLine(fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":%d},"last_token_usage":{"input_tokens":%d},"model_context_window":1000000}}}`, when.Format(time.RFC3339), total, input))
 	}
-	var prev quickMeta
+	var prev metadata.Meta
 	check := func(tokens int, when time.Time) {
 		t.Helper()
 		st, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		prev = readQuickMetaSince(path, st, prev)
+		prev = metadata.ReadSince(path, st, prev)
 		var row proto.Session
 		setContext(&row, prev)
 		if int(row.ContextTokens) != tokens || !row.ContextSampleTime().Equal(when) {
@@ -52,7 +53,7 @@ func TestCodexContextSampleSurvivesBoundedTailReplay(t *testing.T) {
 	sample(100000, 90000, at)
 	check(90000, at)
 	// Move the measured request out of the bounded metadata tail.
-	pad := `{"type":"event_msg","payload":{"type":"debug","padding":"` + strings.Repeat("x", int(quickTail)+1024) + `"}}`
+	pad := `{"type":"event_msg","payload":{"type":"debug","padding":"` + strings.Repeat("x", int(metadata.QuickTail)+1024) + `"}}`
 	appendLine(pad)
 	check(90000, at)
 	sample(100000, 90000, at.Add(time.Minute))
@@ -68,8 +69,8 @@ func TestCodexContextSampleSurvivesBoundedTailReplay(t *testing.T) {
 	sample(300000, 80000, at.Add(5*time.Minute))
 	check(80000, at.Add(5*time.Minute))
 	st, _ := os.Stat(path)
-	cold := readQuickMeta(path, st)
-	if !cold.contextAt.Equal(prev.contextAt) || cold.contextTokens != prev.contextTokens {
+	cold := metadata.Read(path, st)
+	if !cold.Tail().ContextAt.Equal(prev.Tail().ContextAt) || cold.Tail().ContextTokens != prev.Tail().ContextTokens {
 		t.Fatal("cold and warm request samples differ")
 	}
 }

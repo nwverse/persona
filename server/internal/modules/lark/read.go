@@ -168,7 +168,7 @@ func (s core) readSendWithWake(ctx context.Context, ev botcard.MessageEvent, tas
 	ext := map[string]string{readChatKey: msg.ChatID}
 	var images []proto.Image
 	if wake != nil {
-		prompt.LarkxChatID, prompt.Quote, prompt.Context, prompt.Synthetic = string(wake.LarkxChatID), wake.Quote, wake.Context, synthetic
+		prompt.SourceChatID, prompt.SourceName, prompt.Quote, prompt.Context, prompt.Synthetic = string(wake.SourceChatID), wake.SourceName, wake.Quote, wake.Context, synthetic
 		images = wake.Images
 		if synthetic {
 			ext[readWakeQuoteKey] = clip(oneLine(task), 300)

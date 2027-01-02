@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -46,12 +47,12 @@ const (
 
 // supervisorRole is which supervisor conversation id is.
 func (c *Component) supervisorRole(ctx context.Context, id string) string {
-	switch {
-	case c.host.IsMain(ctx, id):
+	switch c.host.ConversationRole(ctx, id) {
+	case supervisionrole.RoleMain():
 		return SupervisorMain
-	case c.host.IsBackground(ctx, id):
+	case supervisionrole.RoleBackground():
 		return SupervisorBackground
-	case c.host.IsLeader(ctx, id):
+	case supervisionrole.RoleLeader():
 		return SupervisorLeader
 	}
 	return SupervisorOther
@@ -75,8 +76,10 @@ func (s *Component) SupervisorRuns(ctx context.Context, id, role string) (model,
 		purpose = models.PurposeSupervise
 	}
 	if purpose != "" {
-		if b, err := s.host.Models().ResolveModel(ctx, purpose); err == nil {
-			model, effort = cmp.Or(model, b.Model), cmp.Or(effort, b.Effort)
+		if m := s.modelsComp(); m != nil {
+			if b, err := m.ResolveModel(ctx, purpose); err == nil {
+				model, effort = cmp.Or(model, b.Model), cmp.Or(effort, b.Effort)
+			}
 		}
 	}
 	return model, effort

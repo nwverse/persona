@@ -5,12 +5,13 @@ package assistant
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"testing"
 )
 
 func TestConversationSwitchPreparesClaudeInAssistantProfile(t *testing.T) {

@@ -11,15 +11,22 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (s *Service) archives() *agentarchive.Owner {
-	h := s.agentArchiveHost()
-	return s.agentArchives.Connect(h)
+	return s.agentArchives.Connect(s.agentArchiveHost(), agentarchive.WithCollaborators(
+		func() string { return s.id },
+		func() *managedworkspace.Component { mw := s.managedWorkspace(); return &mw },
+		func() ports.Devices { return s.devs },
+		func() ports.Devices { return s.logicalHistory().PhysicalDevices() },
+		func() any { return s.agentDirs },
+	))
 }
 
 func (s *Service) idleArchives() *agentidle.Owner {
@@ -48,18 +55,6 @@ var (
 	_ agentarchive.EndedHost      = agentArchiveHost{}
 )
 
-func (h agentArchiveHost) Call(ctx context.Context, m, method string, params, out any) error {
-	return h.s.call(ctx, m, method, params, out)
-}
-func (h agentArchiveHost) NodeCall(ctx context.Context, m, method string, params, out any) error {
-	return h.s.nodeCall(ctx, m, method, params, out)
-}
-func (h agentArchiveHost) PhysicalSession(m, id string) (proto.Session, bool) {
-	if d := h.s.logicalHistory().PhysicalDevices(); d != nil {
-		return d.Session(m, id)
-	}
-	return proto.Session{}, false
-}
 func (h agentArchiveHost) MarkSeen(ctx context.Context, m, id string, at time.Time) {
 	h.s.fleet.list.MarkRead(ctx, activityHost{h.s}, m, id, at)
 }
@@ -100,20 +95,18 @@ func (h agentArchiveHost) NodeSession(m, id string) (proto.Session, bool) {
 func (h agentArchiveHost) DecoratedSession(m, id string) (proto.Session, bool) {
 	return h.s.decoratedSession(m, id)
 }
-func (h agentArchiveHost) Visible(m string, rows []proto.Session) []proto.Session {
-	return fleetinventory.WithoutBlockedBots(m, rows, h.s.agentDirs)
-}
 
 func (h agentArchiveHost) PublishList(m string) []proto.Session { return h.s.publishList(m) }
 func (h agentArchiveHost) PublishListAtArchiveMark(m string, mark ...uint64) ([]proto.Session, bool) {
-	return h.s.publishListAtArchiveMark(m, mark...)
+	list, ok := h.s.publishListAtArchiveMark(m, mark...)
+	if len(mark) == 0 {
+		h.s.syncPendingInteractionsToNode(m)
+	}
+	return list, ok
 }
 func (h agentArchiveHost) RefreshDirectionTree(now bool) { h.s.refreshDirectionTree(now) }
 func (h agentArchiveHost) MarkRead(ctx context.Context, row proto.Session) {
 	h.s.fleet.list.MarkArchiveRead(ctx, activityHost{h.s}, row)
-}
-func (h agentArchiveHost) Reclaim(ctx context.Context, m, id, dir string) {
-	h.s.managedWorkspace().ReclaimOnArchiveAsync(ctx, m, id, dir)
 }
 func (h agentArchiveHost) EndDepartedCodexQuestions(m string) { h.s.endDepartedCodexQuestions(m) }
 func (h agentArchiveHost) WithdrawScreenCards(row proto.Session, keep func(proto.Interaction) bool) int {
@@ -154,17 +147,17 @@ func (h agentArchiveHost) ClosesEnded(ctx context.Context) bool {
 }
 
 func (h agentArchiveHost) TodoInputs() ([]archiveread.TodoLinkInput, map[[2]string]bool) {
-	return h.s.todos.archiveInputs()
+	return h.s.book().ArchiveInputs()
 }
 func (h agentArchiveHost) TodosLoaded() bool { return h.s.todosLoaded() }
 func (h agentArchiveHost) EnsureTodosLoaded(ctx context.Context) error {
 	return h.s.ensureTodosLoaded(ctx)
 }
 func (h agentArchiveHost) ResponsibleSessions() []todobook.SessionRef {
-	return h.s.todos.responsibleSessions()
+	return h.s.book().ResponsibleSessions()
 }
 func (h agentArchiveHost) TodoActive(key [2]string) bool {
-	_, ok := h.s.todos.activeTodo(key)
+	_, ok := h.s.book().ActiveTodo(key)
 	return ok
 }
 func (h agentArchiveHost) ReserveIdleClose(mid string, ids []string) (func(), string, bool) {
@@ -177,7 +170,6 @@ func (h agentArchiveHost) CheckOpen(mid string, ids []string) string {
 func (h agentArchiveHost) TodosHidden(ctx context.Context, ids []string) map[string]bool {
 	return h.s.todosHidden(ctx, ids, nil)
 }
-func (h agentArchiveHost) Manager() string { return h.s.id }
 func (h agentArchiveHost) WithExtensionReader(ctx context.Context, ext string) context.Context {
 	return h.s.withExtensionReader(ctx, ext)
 }
@@ -200,10 +192,10 @@ func (h agentArchiveHost) DismissAgentSendReplyTarget(self string, ref todobook.
 }
 
 func (h agentArchiveHost) SupersededAgents() []todobook.AgentLink {
-	return h.s.todos.supersededAgents()
+	return h.s.book().SupersededAgents()
 }
 func (h agentArchiveHost) SupersededCurrent(link todobook.AgentLink) bool {
-	return h.s.todos.supersededLinkCurrent(link)
+	return h.s.book().SupersededLinkCurrent(link)
 }
 func (h agentArchiveHost) DoneTaskAgentRow(ctx context.Context, lists map[string]map[string]proto.Session, link todobook.AgentLink) (proto.Session, bool) {
 	return h.s.doneTaskAgentRow(ctx, lists, supersededAgent(link))

@@ -35,7 +35,6 @@ func outsideDirectionEnv(t *testing.T, st *memStore) *todoEventEnv {
 	s := New(opts)
 	clock := newFakeClock()
 	clock.install(s)
-	s.tevents.after = clock.After
 	directionsOn(s, time.Now, directiontest.After(clock.After))
 	s.dtree.after = clock.After
 	s = withSettings(t, f.Hub.(*fakeHub), s)
@@ -232,10 +231,8 @@ func TestOutsideDirectionSupervisionFallsBackToMain(t *testing.T) {
 	created := outsideLeader(t, outsideRequest(t, e, roleExtension, http.MethodPost, "/api/v1/assistant/directions", `{"name":"Release parity","project":"release"}`))
 	e.f.judge = `{"verdict":"done","reason":"Evidence checked"}`
 	todo := e.create("Check the outside work")
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[todo.ID].Origin = "conv1"
-	e.s.todos.todos[todo.ID].Quiet = true
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, todo.ID, func(t *todobook.Todo) { t.Origin = "conv1" })
+	bookEditFull(e.s, todo.ID, func(t *todobook.Todo) { t.Quiet = true })
 	e.must(http.MethodPut, "/api/v1/todos/"+todo.ID+"/agents/box/s1", "")
 	e.s.superviseTodo(context.Background(), todo.ID, created.ID, []string{"Evidence is checked"}, 30)
 	todo = onlyTodo(e.s)
@@ -294,7 +291,7 @@ func TestAssignedOutsideDirectionReviewFallsBackToMain(t *testing.T) {
 			task := onBoxTask(t, e.s, "worker01", "conv1", false, "Evidence checked")
 			e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "worker01", Agent: "claude", Status: proto.StatusDone})
 			// This ledger predates assignment validation. The worker has finished and is waiting for review.
-			v, _, err := e.s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+			v, _, err := e.s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 				v.Supervisor, v.SupervisorSource, v.State = direction, "explicit", todobook.ReviewPending
 				return true
 			})
@@ -369,7 +366,7 @@ func TestOfflineAssignedSupervisorKeepsReview(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("assigning the offline conversation: %d %s", w.Code, w.Body)
 	}
-	if _, _, err := e.s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
+	if _, _, err := e.s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true }); err != nil {
 		t.Fatal(err)
 	}
 	e.s.superviseWatch(t.Context(), time.Now())

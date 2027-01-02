@@ -1152,6 +1152,9 @@ func (b *feishuBot) downloadImagesByKey(ctx context.Context, caseID string, refs
 			saved[ref.FileKey] = p
 		}
 	}
+	if len(saved) == 0 {
+		_ = os.RemoveAll(destDir)
+	}
 	return saved
 }
 

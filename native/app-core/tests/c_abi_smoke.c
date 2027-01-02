@@ -357,7 +357,8 @@ static JValue *parse_object(Parser *p, int depth) {
         char *key = NULL;
         size_t key_length = 0;
         if (!parse_string_raw(p, &key, &key_length)) { jfree(v); return NULL; }
-        (void)key_length;
+        /* Object lookup uses C strings. Reject keys that would alias a manifest name. */
+        if (memchr(key, 0, key_length)) { free(key); jfree(v); return NULL; }
         skip_ws(p);
         if (p->pos >= p->length || p->text[p->pos] != ':') { free(key); jfree(v); return NULL; }
         p->pos++;
@@ -674,8 +675,8 @@ typedef PersonaCoreBytes (*Projection)(const uint8_t *, size_t);
 static JValue *project_case(Projection projection, const JValue *input) {
     if (!input) return NULL;
     Buffer encoded = {0};
-    /* Tool values in chat search follow wire order, not the canonical comparison order. */
-    write_json(&encoded, input, projection != persona_core_project_chat_search);
+    /* Both chat readers need tool arguments in wire order, not canonical comparison order. */
+    write_json(&encoded, input, projection != persona_core_project_chat_search && projection != persona_core_project_chat_export);
     if (encoded.failed) { buf_free(&encoded); return NULL; }
     PersonaCoreBytes result = projection((const uint8_t *)encoded.data, encoded.length);
     JValue *parsed = NULL;
@@ -4162,25 +4163,29 @@ static void check_rewind_edit(const char *fixtures, const char *manifest_path) {
 
 /* JSON has one number type. Compare all fields, allowing e.g. 2 vs 2.0 in slot coordinates
  * and the binary64 rounding of a dollar difference. Other suites keep exact spelling. */
-static int projection_close(const JValue *got, const JValue *want) {
+static int projection_within(const JValue *got, const JValue *want, double tolerance) {
     if (!got || !want || got->kind != want->kind || jcount(got) != jcount(want)) return 0;
     if (want->kind == J_NUMBER) {
         double a = strtod(got->u.number.text, NULL), b = strtod(want->u.number.text, NULL);
-        return isfinite(a) && isfinite(b) && fabs(a - b) <= 1e-9;
+        return isfinite(a) && isfinite(b) && fabs(a - b) <= tolerance;
     }
     if (want->kind == J_OBJECT) {
         for (size_t i = 0; i < jcount(want); ++i) {
             const JMember *member = &want->u.object.members[i];
-            if (!projection_close(jget(got, member->key), member->value)) return 0;
+            if (!projection_within(jget(got, member->key), member->value, tolerance)) return 0;
         }
         return 1;
     }
     if (want->kind == J_ARRAY) {
         for (size_t i = 0; i < jcount(want); ++i)
-            if (!projection_close(jat(got, i), jat(want, i))) return 0;
+            if (!projection_within(jat(got, i), jat(want, i), tolerance)) return 0;
         return 1;
     }
     return jequal(got, want);
+}
+
+static int projection_close(const JValue *got, const JValue *want) {
+    return projection_within(got, want, 1e-9);
 }
 
 static JValue *pick_fields(const JValue *source, const char *const keys[]) {
@@ -4276,27 +4281,29 @@ static void check_layout_wait_cache(const char *fixtures, const char *manifest_p
     jfree(manifest);
 }
 
-/* One expanded manifest, generated from the original fixtures and pinned names without Rust.
- * Only the request crosses the ABI. Compare all fields, including note order and fragment bytes. */
-static void check_session_provider_inbox(const char *manifest_path) {
-    static const struct {
-        const char *operation;
-        size_t count;
-        Projection project;
-    } suites[] = {
-        {"detail", 21, persona_core_project_session_info},
-        {"errors", 18, persona_core_project_session_info},
-        {"server", 14, persona_core_project_session_info},
-        {"encode", 7, persona_core_project_provider_import_link},
-        {"links", 54, persona_core_project_provider_import_link},
-        {"presence", 6, persona_core_project_inbox_sources},
-        {"options", 1, persona_core_project_inbox_sources},
-    };
+/* Each manifest expands the original fixtures without Rust. Only the request crosses the ABI. */
+typedef struct { const char *operation; size_t count; Projection project; } ReplaySuite;
+
+static int replay_matches(const char *op, const JValue *actual, const JValue *want) {
+    if (!actual || !want) return 0;
+    if (strcmp(op, "gcj02")) return jequal(actual, want);
+    if (jcount(actual) != 2 || jcount(want) != 2) return 0;
+    const char *axes[] = {"lat", "lon"};
+    for (size_t i = 0; i < 2; ++i) {
+        const JValue *a = jget(actual, axes[i]), *b = jget(want, axes[i]);
+        if (!a || !b || a->kind != J_NUMBER || b->kind != J_NUMBER) return 0;
+        double error = fabs(strtod(a->u.number.text, NULL) - strtod(b->u.number.text, NULL));
+        if (!isfinite(error) || error >= 1e-8) return 0;
+    }
+    return 1;
+}
+
+static void check_expanded(const char *domain, const char *manifest_path, const ReplaySuite *suites, size_t count) {
     JValue *doc = load_json(manifest_path);
     const JValue *cases = jget(doc, "cases"), *names = jget(doc, "names");
-    if (jcount(doc) != 2 || jcount(cases) != 7 || jcount(names) != 7)
-        fail("session_provider_inbox", "manifest", "wrong suite set");
-    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+    if (jcount(doc) != 2 || jcount(cases) != count || jcount(names) != count)
+        fail(domain, "manifest", "wrong suite set");
+    for (size_t s = 0; s < count; ++s) {
         const char *op = suites[s].operation;
         const JValue *rows = jget(cases, op), *ordered = jget(names, op);
         Projection project = suites[s].project;
@@ -4310,14 +4317,15 @@ static void check_session_provider_inbox(const char *manifest_path) {
             const JValue *row = jat(rows, i), *request = jget(row, "input"), *want = jget(row, "expected");
             const char *name = jstr(jat(ordered, i));
             JValue *actual = project_case(project, request);
-            if (!text_is(jget(request, "operation"), op) || !actual || !want || !jequal(actual, want)) {
+            if (!text_is(jget(request, "operation"), op) || !replay_matches(op, actual, want)) {
                 fail(op, name, "complete result differs");
             } else {
                 ++matched;
-                JValue *wrong = jclone(want);
+                JValue *wrong = want->kind == J_NULL ? jbool_value(0) : jclone(want);
                 if (wrong && wrong->kind == J_ARRAY) jpush(wrong, jbool_value(0));
-                else if (!jset(wrong, "unexpected", jbool_value(1))) fail(op, name, "cannot mutate expectation");
-                if (!wrong || jequal(actual, wrong)) fail(op, name, "wrong result not detected");
+                else if (want->kind != J_NULL && !jset(wrong, "unexpected", jbool_value(1)))
+                    fail(op, name, "cannot mutate expectation");
+                if (!wrong || replay_matches(op, actual, wrong)) fail(op, name, "wrong result not detected");
                 jfree(wrong);
             }
             jfree(actual);
@@ -4341,13 +4349,535 @@ static void check_session_provider_inbox(const char *manifest_path) {
         }
         buf_free(&over);
     }
-    expect_empty(persona_core_project_session_info, "errors", "bad status",
-        "{\"operation\":\"errors\",\"input\":{\"target\":{\"machine_id\":\"m\",\"session_id\":\"s\"},\"status\":600,\"body\":\"{}\"}}");
     jfree(doc);
 }
 
+static void check_session_provider_inbox(const char *manifest_path) {
+    static const ReplaySuite suites[] = {
+        {"detail", 21, persona_core_project_session_info},
+        {"errors", 18, persona_core_project_session_info},
+        {"server", 14, persona_core_project_session_info},
+        {"encode", 7, persona_core_project_provider_import_link},
+        {"links", 54, persona_core_project_provider_import_link},
+        {"presence", 6, persona_core_project_inbox_sources},
+        {"options", 1, persona_core_project_inbox_sources},
+    };
+    check_expanded("session_provider_inbox", manifest_path, suites, sizeof(suites) / sizeof(*suites));
+    expect_empty(persona_core_project_session_info, "errors", "bad status",
+        "{\"operation\":\"errors\",\"input\":{\"target\":{\"machine_id\":\"m\",\"session_id\":\"s\"},\"status\":600,\"body\":\"{}\"}}");
+}
+
+/* Export shares its meta and words across cases. Neither the fixture's name nor
+ * the expected Markdown is passed into Rust. */
+static JValue *export_request(const JValue *doc, const JValue *row) {
+    const char *const fields[] = {"items", "work", "partial", NULL};
+    JValue *input = pick_fields(row, fields);
+    if (!jset(input, "meta", jclone(jget(doc, "meta"))) || !jset(input, "words", jclone(jget(doc, "words"))) ||
+        !jset(input, "time", jstring("utc"))) {
+        jfree(input);
+        return NULL;
+    }
+    return input;
+}
+
+static void check_chat_projections(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file, *control;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"bot_sessions", "bot-sessions", "state", 30, persona_core_project_bot_sessions},
+        {"passed_up_cards", "passed-up-cards", "main", 13, persona_core_project_passed_up_cards},
+        {"chat_export", "chat-export", NULL, 5, persona_core_project_chat_export},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3) {
+        fail("chat_projections", "manifest", "expected three suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(suites[0]); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        int markdown = project == persona_core_project_chat_export;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if ((!markdown && (!jint(jget(doc, "version"), &version) || version != 1)) ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *want = jget(row, markdown ? "markdown" : "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *input = markdown ? export_request(doc, row) : jclone(jget(row, "input"));
+            JValue *actual = project_case(project, input);
+            if (!actual || !want || !jequal(actual, want)) {
+                fail(kind, name, "complete projection differs");
+            } else {
+                ++matched;
+                JValue *wrong = markdown ? jstring("# Wrong\n") : jclone(want);
+                if (!wrong || (!markdown && !jset(wrong, suites[s].control, jnumber(-1))) || jequal(actual, wrong))
+                    fail(kind, name, "changed expectation not detected");
+                jfree(wrong);
+            }
+            jfree(input);
+            jfree(actual);
+        }
+        if (matched != suites[s].count) fail(kind, "cases", "incomplete replay");
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        printf("c-abi: %s %zu/%zu complete results; swapped manifest rejected\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
+/* The host resolves local days before it invokes this client. The manifest pins fixture
+ * names separately from those expanded requests; none of the answers cross the ABI. */
+static void check_due_decay_scroll(const char *path) {
+    static const struct {
+        const char *suite, *key;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"due_board", "due", 9, persona_core_project_due_groups},
+        {"due_personal", "due", 9, persona_core_project_due_groups},
+        {"due_calendar", "due", 9, persona_core_project_due_groups},
+        {"due_join", "due", 9, persona_core_project_due_groups},
+        {"due_fallback", "due", 9, persona_core_project_due_groups},
+        {"due_wait", "wait", 9, persona_core_project_due_groups},
+        {"stats", "stats", 4, persona_core_project_attention_decay},
+        {"policy", "policy", 11, persona_core_project_attention_decay},
+        {"decode", "valid", 9, persona_core_project_screen_input},
+        {"encode", "valid", 9, persona_core_project_screen_input},
+        {"invalid", "invalid", 6, persona_core_project_screen_input},
+    };
+    JValue *doc = load_json(path);
+    const JValue *all = jget(doc, "cases"), *manifest = jget(doc, "manifest");
+    if (jcount(doc) != 2 || jcount(all) != sizeof(suites) / sizeof(*suites) || jcount(manifest) != 6)
+        fail("due_decay_scroll", "manifest", "wrong suite set");
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *suite = suites[s].suite;
+        const JValue *rows = jget(all, suite), *names = jget(manifest, suites[s].key);
+        if (!ordered_manifest_matches(rows, names, suites[s].count)) {
+            fail("due_decay_scroll", suite, "incomplete or reordered manifest");
+            continue;
+        }
+        reject_swapped_names("due_decay_scroll", suite, rows, names);
+        Projection project = suites[s].project;
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *want = jget(row, "expected");
+            JValue *got = project_case(project, jget(row, "input"));
+            const char *name = jstr(jat(names, i));
+            if (!got || !want || !jequal(got, want)) fail(suite, name, "complete result mismatch");
+            else matched++;
+            if (i == 0 && got && want) {
+                JValue *wrong = want->kind == J_OBJECT ? jclone(want) : jstring("not the expected scalar");
+                if (!wrong || (wrong->kind == J_OBJECT && !jset(wrong, "unexpected", jbool_value(1))) || jequal(got, wrong))
+                    fail(suite, name, "wrong answer not detected");
+                jfree(wrong);
+            }
+            jfree(got);
+        }
+        printf("c-abi: %s %zu/%zu complete results\n", suite, matched, suites[s].count);
+        if (s > 0 && suites[s-1].project == project) continue;
+        check_display_errors(project, suite);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(suite, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+    }
+    expect_empty(persona_core_project_due_groups, "due", "missing clock", "{\"operation\":\"wait\",\"tried\":1}");
+    expect_empty(persona_core_project_attention_decay, "policy", "missing notice", "{\"policy\":{\"config\":{},\"stats\":[]}}");
+    expect_empty(persona_core_project_screen_input, "scroll", "invalid hex", "{\"operation\":\"decode\",\"hex\":\"xx\"}");
+    jfree(doc);
+}
+
+/* Encode the fixture message independently of the decoder output. Unknown link
+ * projections expose just the code; only their opaque body comes from the frame. */
+static int frame_round_trip(Projection project, const JValue *input, const JValue *expected, int exact) {
+    JValue *message = jclone(expected);
+    const char *type = jstr(jget(message, "type"));
+    if (!type) { jfree(message); return 0; }
+    if (project == persona_core_project_screen_link && !strcmp(type, "unknown")) {
+        const char *hex = jstr(jget(input, "frame_hex"));
+        if (!hex || strlen(hex) < 10 || !jset(message, "body_hex", jstring(hex + 10))) {
+            jfree(message);
+            return 0;
+        }
+    }
+    JValue *request = jnew(J_OBJECT);
+    if (!jset(request, "encode", message)) { jfree(request); return 0; }
+    JValue *encoded = project_case(project, request);
+    JValue *decoded = project_case(project, encoded);
+    int ok = decoded && jequal(decoded, expected) && (!exact || jequal(encoded, input));
+    jfree(decoded);
+    jfree(encoded);
+    jfree(request);
+    return ok;
+}
+
+static void check_approval_screen(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file;
+        size_t count, exact;
+        Projection project;
+    } suites[] = {
+        {"ios_current", "approval/ios_current.json", 40, 0, persona_core_project_approval_policy},
+        {"unified", "approval/unified.json", 40, 0, persona_core_project_approval_policy},
+        {"screen_link", "screen-link/messages.json", 17, 14, persona_core_project_screen_link},
+        {"screen_video", "screen-video/messages.json", 20, 8, persona_core_project_screen_video},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 4) {
+        fail("approval_screen", "manifest", "expected four suites");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        int policy = project == persona_core_project_approval_policy;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if (!jint(jget(doc, policy ? "schema_version" : "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, case names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0, byte_exact = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *got = project_case(project, input);
+            int exact = 0;
+            if (!got || !want || !jequal(got, want)) {
+                fail(kind, name, "complete result differs");
+            } else if (!policy && (!jbool(jget(row, "exact"), &exact) || !frame_round_trip(project, input, want, exact))) {
+                fail(kind, name, "encoded frame differs or cannot be decoded");
+            } else {
+                ++matched;
+                if (exact) ++byte_exact;
+                JValue *wrong = jclone(want);
+                if (!jset(wrong, policy ? "actions" : "type", jnew(J_NULL)) || jequal(got, wrong))
+                    fail(kind, name, "changed expectation not detected");
+                jfree(wrong);
+            }
+            jfree(got);
+        }
+        if (matched != suites[s].count || byte_exact != suites[s].exact) fail(kind, "cases", "incomplete replay");
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        if (!policy) {
+            expect_empty(project, kind, "truncated", "{\"frame_hex\":\"0000000201\"}");
+            expect_empty(project, kind, "bad_encode", "{\"encode\":{\"type\":\"unknown\",\"code\":256,\"body_hex\":\"\"}}");
+            expect_empty(project, kind, "unexpected_field", project == persona_core_project_screen_video
+                ? "{\"encode\":{\"type\":\"update\",\"pause\":true}}"
+                : "{\"encode\":{\"type\":\"attach\",\"token\":\"t\",\"extra\":1}}");
+        }
+        printf("c-abi: %s %zu/%zu complete results (%zu byte-exact); swapped manifest rejected\n",
+               kind, matched, suites[s].count, byte_exact);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
+static void check_todo_comments_map(const char *manifest_path) {
+    static const ReplaySuite suites[] = {
+        {"outcome", 24, persona_core_project_todo_writes},
+        {"settle", 3, persona_core_project_todo_writes},
+        {"write", 8, persona_core_project_comments},
+        {"read", 6, persona_core_project_comments},
+        {"descriptor", 9, persona_core_project_map_tiles},
+        {"gcj02", 11, persona_core_project_map_tiles},
+    };
+    check_expanded("todo_comments_map", manifest_path, suites, sizeof(suites) / sizeof(*suites));
+    expect_empty(persona_core_project_todo_writes, "outcome", "missing status",
+        "{\"operation\":\"outcome\",\"input\":{\"op_id\":\"\",\"route\":\"message\"}}");
+    expect_empty(persona_core_project_comments, "write", "positional comment",
+        "{\"operation\":\"write\",\"input\":{\"comments\":[[\"a\",\"b\"]],\"text\":\"\"}}");
+    expect_empty(persona_core_project_map_tiles, "gcj02", "missing longitude",
+        "{\"operation\":\"gcj02\",\"input\":{\"lat\":1}}");
+}
+
+/* Each timeline is one independent request. Strip expected values before the call,
+ * including explicit nulls, then check the complete ordered reply after it. */
+static int replay_tier_case(Projection project, const JValue *doc) {
+    const char *const events[] = {"frame", "decoded", "shown", "pathChanged", "take", NULL};
+    const char *const decisions[] = {"helper", "tick", "path", "setBias", "setBudget", NULL};
+    int ladder = project == persona_core_project_screen_tier_ladder;
+    int policy = project == persona_core_project_screen_tier_policy;
+    JValue *input = ladder ? jclone(jget(doc, "input")) : jnew(J_OBJECT);
+    JValue *want = ladder ? jclone(jget(doc, "expected")) : jnew(policy ? J_OBJECT : J_ARRAY);
+    int ok = input && want;
+    if (ok && !ladder) {
+        const JValue *steps = jget(doc, "steps");
+        ok = steps && steps->kind == J_ARRAY && jset(input, "steps", jnew(J_ARRAY));
+        if (ok && policy) {
+            ok = jset(input, "init", jclone(jget(doc, "init"))) &&
+                 jset(want, "start", jclone(jget(doc, "start"))) && jset(want, "changes", jnew(J_ARRAY));
+        }
+        JValue *queries = jget(input, "steps"), *answers = policy ? jget(want, "changes") : want;
+        for (size_t i = 0; ok && i < jcount(steps); ++i) {
+            const JValue *step = jat(steps, i), *answer = jget(step, "expected");
+            int responds = policy ? !jget(step, "helper") : !!jget(step, "take");
+            JValue *query = pick_fields(step, policy ? decisions : events);
+            ok = jcount(query) == 1 && !!answer == responds && jcount(step) == 1u + responds;
+            jpush(queries, query);
+            if (answer) {
+                size_t before = jcount(answers);
+                jpush(answers, jclone(answer));
+                ok = ok && jcount(answers) == before + 1;
+            }
+            ok = ok && jcount(queries) == i + 1;
+        }
+        ok = ok && (policy || jcount(answers) > 0);
+    }
+    JValue *got = ok ? project_case(project, input) : NULL;
+    ok = projection_within(got, want, 1e-6);
+    if (ok) {
+        JValue *first = policy ? jget(want, "start") : jat(want, 0);
+        ok = jset(first, policy || ladder ? "width" : "frames", jnumber(-1)) && !projection_within(got, want, 1e-6);
+    }
+    if (ok) {
+        /* A valid request with only an injected answer added must fail with the empty sentinel. */
+        Buffer injected = {0};
+        ok = jset(input, "expected", jnew(J_NULL));
+        write_canonical(&injected, input);
+        if (ok && !injected.failed) {
+            expect_empty(project, "screen_tiers", jstr(jget(doc, "name")), injected.data);
+        } else {
+            ok = 0;
+        }
+        buf_free(&injected);
+    }
+    jfree(got);
+    jfree(want);
+    jfree(input);
+    return ok;
+}
+
+static void check_screen_tiers(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *kind; size_t count; Projection project; } suites[] = {
+        {"ladder", 13, persona_core_project_screen_tier_ladder},
+        {"signals", 14, persona_core_project_screen_tier_signals},
+        {"policy", 29, persona_core_project_screen_tier_policy},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != 3 || !jget(manifest, "ladder") || !jget(manifest, "signals") || !jget(manifest, "policy")) {
+        fail("screen_tiers", "manifest", "expected ladder, signals and policy");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        const JValue *names = jget(manifest, kind);
+        if (names->kind != J_ARRAY || jcount(names) != suites[s].count) {
+            fail("screen_tiers", "manifest", "wrong number of scenario files");
+            continue;
+        }
+        size_t matched = 0;
+        const char *previous = "";
+        for (size_t i = 0; i < jcount(names); ++i) {
+            const JValue *entry = jat(names, i);
+            const char *name = jstr(entry);
+            if (!name || strcmp(previous, name) >= 0 ||
+                strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_") != entry->u.string.length) {
+                fail("screen_tiers", "manifest", "invalid, duplicate or unordered scenario name");
+                break;
+            }
+            previous = name;
+            char path[4096];
+            int length = snprintf(path, sizeof(path), "%s/screen-tiers/%s/%s.json", fixtures, kind, name);
+            JValue *doc = length > 0 && (size_t)length < sizeof(path) ? load_json(path) : NULL;
+            if (!jstr(jget(doc, "name")) || !jequal(jget(doc, "name"), entry) || !replay_tier_case(project, doc)) {
+                fail(kind, name, "missing scenario, incorrect reply or missed negative control");
+            } else {
+                ++matched;
+            }
+            jfree(doc);
+        }
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        if (project == persona_core_project_screen_tier_signals)
+            expect_empty(project, kind, "nested_answer", "{\"steps\":[{\"take\":{\"now\":0},\"expected\":null}]}");
+        printf("c-abi: screen_tiers/%s %zu/%zu full scenarios\n", kind, matched, suites[s].count);
+    }
+    jfree(manifest);
+}
+
+static void check_meeting_capabilities(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *directory, *control;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"meeting_echo", "meeting-echo", "echo", 25, persona_core_project_meeting_echo},
+        {"meeting_transcription_problems", "meeting-transcription-problems", "kind", 9,
+         persona_core_project_meeting_transcription_problems},
+        {"capability_matrix", "capability-matrix", "state", 6, persona_core_project_capability_matrix},
+    };
+    const size_t count = sizeof(suites) / sizeof(*suites);
+    JValue *manifest = load_json(manifest_path);
+    /* Several other slots also contain three suites. Require exactly these keys, not just the count. */
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != count ||
+        !jget(manifest, "meeting_echo") || !jget(manifest, "meeting_transcription_problems") ||
+        !jget(manifest, "capability_matrix")) {
+        fail("meeting_capabilities", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < count; ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].directory);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "version, names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i);
+            const char *name = jstr(jat(names, i));
+            /* A job supplies only its extension code. Only the two phone-only rows supply a problem. */
+            int problems = project == persona_core_project_meeting_transcription_problems;
+            const char *const source[] = {jget(row, "extension_code") ? "extension_code" : "problem", NULL};
+            const char *const result[] = {"problem", "kind", NULL};
+            JValue *request = problems ? pick_fields(row, source) : jclone(jget(row, "input"));
+            JValue *want = problems ? pick_fields(row, result) : jclone(jget(row, "expected"));
+            JValue *got = project_case(project, request);
+            if (!got || !want || !jequal(got, want)) {
+                fail(kind, name, "complete result differs");
+            } else {
+                ++matched;
+                if (!jset(want, suites[s].control, jnumber(-1)) || jequal(got, want))
+                    fail(kind, name, "changed expectation not detected");
+            }
+            jfree(got);
+            jfree(request);
+            jfree(want);
+        }
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        printf("c-abi: %s %zu/%zu complete results; swapped names, null and malformed input checked\n",
+               kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
+static void check_snapshot_limits(Projection project, const char *kind, const JValue *request) {
+    check_display_errors(project, kind);
+    PersonaCoreBytes bad = project(NULL, 1);
+    if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted a null pointer");
+    persona_core_bytes_free(bad);
+    const size_t limit = 512 * 1024;
+    Buffer input = {0};
+    write_json(&input, request, 0);
+    while (!input.failed && input.length <= limit) buf_str(&input, "                ");
+    if (input.failed) {
+        fail(kind, "limit", "cannot build padded request");
+    } else {
+        PersonaCoreBytes ok = project((const uint8_t *)input.data, limit);
+        if (!ok.data || !ok.length || ok.capacity < ok.length) fail(kind, "limit", "refused at limit");
+        persona_core_bytes_free(ok);
+        bad = project((const uint8_t *)input.data, limit + 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "limit", "accepted over limit");
+        persona_core_bytes_free(bad);
+    }
+    buf_free(&input);
+}
+
+static void check_alignment_highlights_push(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"speakers_align", "speakers-align/cases.json", 23, persona_core_project_speakers_align},
+        {"agent_highlights", "agent-highlights/ranking.json", 4, persona_core_project_agent_highlights},
+        {"todo_push", "todo-push/todo_decide_push.json", 8, persona_core_project_todo_push},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3 || !jget(manifest, "speakers_align") ||
+        !jget(manifest, "agent_highlights") || !jget(manifest, "todo_push")) {
+        fail("alignment_highlights_push", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *rows = jget(doc, "cases"), *names = jget(manifest, kind);
+        long version = 0;
+        if (!jint(jget(doc, "version"), &version) || version != 1 || !ordered_manifest_matches(rows, names, suites[s].count)) {
+            fail(kind, "manifest", "wrong version or reordered cases");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", rows, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = NULL;
+            if (project == persona_core_project_speakers_align) {
+                request = jnew(J_OBJECT);
+                if (!jset(request, "operation", jclone(jget(row, "kind"))) || !jset(request, "input", jclone(input)))
+                    fail(kind, name, "cannot construct tagged request");
+                input = request;
+            }
+            if (!i) check_snapshot_limits(project, kind, input);
+            JValue *actual = project_case(project, input);
+            if (!projection_close(actual, want)) fail(kind, name, "complete result differs");
+            else ++matched;
+            JValue *wrong = jclone(want);
+            if (!jset(wrong, "unexpected", jbool_value(1)) || projection_close(actual, wrong))
+                fail(kind, name, "changed expectation not detected");
+            jfree(wrong);
+            jfree(actual);
+            jfree(request);
+        }
+        if (matched != suites[s].count) fail(kind, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results; verified input limits and manifest order\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 26) {
+    if (argc != 33) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4356,7 +4886,11 @@ int main(int argc, char **argv) {
                         "<sidebar and usage manifest> <message cases> <message manifest> "
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
                         "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest> "
-                        "<session, provider and Inbox sources manifest>\n");
+                        "<session, provider and Inbox sources manifest> <chat projections manifest> "
+                        "<due, decay and scroll manifest> <approval and frame manifest> "
+                        "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
+                        "<meeting and capability manifest> "
+                        "<alignment, highlights and push manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4384,10 +4918,16 @@ int main(int argc, char **argv) {
         "todo-counts/todo_counts.json", "pref-scope/cases.json",
         "rewind-edit/eligibility.json", "rewind-edit/rewind_points.json", "rewind-edit/branch_view.json",
         "graph-layout/cases.json", "minutes-wait/cases.json", "prompt-cache/cases.json",
+        "due-groups/cases.json", "attention-decay/cases.json", "attention-decay-policy/cases.json", "screen-input/records.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
         "sync-driver/event_cursor.json", "sync-driver/lifecycle.json", "sync-driver/reconnect_backoff.json",
         "agent-bots/rows.json", "agent-bots/order.json", "agent-bots/chats.json", "attention/cases.json",
         "session-info/cases.json", "provider-import-link/cases.json", "inbox-sources/presence.json", "inbox-sources/options.json",
+        "bot-sessions/cases.json", "passed-up-cards/cases.json", "chat-export/cases.json",
+        "approval/ios_current.json", "approval/unified.json", "screen-link/messages.json", "screen-video/messages.json",
+        "todo-writes/outcomes.json", "comments/cases.json", "map-tiles/descriptors.json", "map-tiles/gcj02.json",
+        "meeting-echo/cases.json", "meeting-transcription-problems/cases.json", "capability-matrix/cases.json",
+        "speakers-align/cases.json", "agent-highlights/ranking.json", "todo-push/todo_decide_push.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -4432,6 +4972,13 @@ int main(int argc, char **argv) {
     check_layout_wait_cache(argv[1], argv[23]);
     check_agent_summaries(argv[1], argv[24]);
     check_session_provider_inbox(argv[25]);
+    check_chat_projections(argv[1], argv[26]);
+    check_due_decay_scroll(argv[27]);
+    check_approval_screen(argv[1], argv[28]);
+    check_todo_comments_map(argv[29]);
+    check_screen_tiers(argv[1], argv[30]);
+    check_meeting_capabilities(argv[1], argv[31]);
+    check_alignment_highlights_push(argv[1], argv[32]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

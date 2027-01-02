@@ -64,6 +64,48 @@ struct SDKOperationsTests {
         #expect(k["keys"] as? Int == 3 && k["key_p50"] as? Double == 18 && k["key_max"] as? Double == 30)
     }
 
+    /// The intervals an operation keeps, and their stats, are what the display link's times give, up to the limit; the room
+    /// for them is taken as the operation starts, so no frame of a scroll allocates.
+    @Test func frameIntervalsKeepTheirMeaningAndDoNotGrowWhileRecording() {
+        var frames = SDKOperations.FrameIntervals(counted: true)
+        let room = frames.values.capacity
+        #expect(room >= SDKOperations.FrameIntervals.limit)
+        let times = (0..<2400).map { Double($0 % 7 == 3 ? 50 : 17) }
+        for ms in times { frames.add(ms) }
+        #expect(frames.values == Array(times.prefix(2000)), "the first 2000 are kept, as before")
+        #expect(frames.values.capacity == room, "recording never grew the buffer")
+        #expect(NSDictionary(dictionary: SDKOperations.frameStats(frames.values))
+            == NSDictionary(dictionary: SDKOperations.frameStats(Array(times.prefix(2000)))))
+        #expect(SDKOperations.FrameIntervals(counted: false).values.capacity == 0, "typing counts no frames and takes no room")
+    }
+
+    #if os(iOS) && canImport(Sentry)
+    /// Each display frame gives one interval to the switch and the scroll in progress, from the second frame on, and
+    /// nothing once they have ended.
+    @MainActor @Test func aFrameIsRecordedByEveryOperationInProgress() {
+        let live = SDKOperations.Live()
+        defer { live.stop() }
+        live.frame(at: 1) // no operation: nothing to record on
+        #expect(live.framesForTests.switching == nil && live.framesForTests.scrolling == nil)
+
+        live.scroll(dragging: true, idle: false, lines: 3, streaming: false)
+        live.frame(at: 10)
+        #expect(live.framesForTests.scrolling == [], "the first frame only starts the clock")
+        live.frame(at: 10.016)
+        live.switchBegan("session", kind: "agent")
+        live.frame(at: 10.066)
+        #expect(rounded(live.framesForTests.scrolling) == [16, 50])
+        #expect(rounded(live.framesForTests.switching) == [50], "a switch begun during a scroll counts the frames after it")
+
+        live.scroll(dragging: false, idle: true, lines: 3, streaming: false)
+        live.frame(at: 10.083)
+        #expect(live.framesForTests.scrolling == nil)
+        #expect(rounded(live.framesForTests.switching) == [50, 17], "the other operation goes on")
+    }
+
+    private func rounded(_ intervals: [Double]?) -> [Double]? { intervals?.map { $0.rounded() } }
+    #endif
+
     private func landing(_ at: TimeInterval, main: Double, render: Double = 0, land: String = "sessions") -> SDKOperations.Landing {
         SDKOperations.Landing(source: "ws", land: land, changed: ["sessions"], rows: 3, start: t0.addingTimeInterval(at),
                               mainMS: main, renderMS: render, page: "assistant", bar: true)

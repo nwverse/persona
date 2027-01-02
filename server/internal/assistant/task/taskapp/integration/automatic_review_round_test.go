@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -113,7 +114,7 @@ func (f reviewTurnFixture) supervision(t *testing.T) db.TodoSupervisionRow {
 	return db.TodoSupervisionRow{}
 }
 
-func (f reviewTurnFixture) putReviews(t *testing.T, state string, reviews ...assistant.TaskReview) {
+func (f reviewTurnFixture) putReviews(t *testing.T, state string, reviews ...todobook.TaskReview) {
 	t.Helper()
 	row := f.supervision(t)
 	var err error
@@ -127,16 +128,16 @@ func (f reviewTurnFixture) putReviews(t *testing.T, state string, reviews ...ass
 	}
 }
 
-func (f reviewTurnFixture) reviews(t *testing.T) []assistant.TaskReview {
+func (f reviewTurnFixture) reviews(t *testing.T) []todobook.TaskReview {
 	t.Helper()
-	var reviews []assistant.TaskReview
+	var reviews []todobook.TaskReview
 	if err := json.Unmarshal(f.supervision(t).Reviews, &reviews); err != nil {
 		t.Fatal(err)
 	}
 	return reviews
 }
 
-func (f reviewTurnFixture) checkReview(t *testing.T, by, verdict string, count int, opensRound bool) assistant.TaskReview {
+func (f reviewTurnFixture) checkReview(t *testing.T, by, verdict string, count int, opensRound bool) todobook.TaskReview {
 	t.Helper()
 	reviews := f.reviews(t)
 	if len(reviews) != count {
@@ -255,7 +256,7 @@ func TestPatrolRecoversTurnsAfterAutomaticReviews(t *testing.T) {
 					f := setupReviewTurn(t, judge.reply)
 					// Restore the durable review as a restarted manager reads it. A todo_wait writer requires no links,
 					// so that case represents a historical wait on the now-linked task.
-					review := assistant.TaskReview{At: f.worker.UpdatedAt.Add(time.Microsecond), By: tc.by, Verdict: tc.verdict}
+					review := todobook.TaskReview{At: f.worker.UpdatedAt.Add(time.Microsecond), By: tc.by, Verdict: tc.verdict}
 					if tc.verdict == "parked" {
 						review.Until = review.At.Add(time.Hour)
 						review.WaitingOn, review.Reason = "external_event", "Waiting for upstream deploy"
@@ -346,7 +347,7 @@ func TestPatrolJudgesTurnAfterItsOwnerWaitWasSaved(t *testing.T) {
 	f := setupReviewTurn(t, `{"verdict":"needs_user","reason":"`+reason+`"}`)
 	f.putUnjudgedTurn(t)
 	row := f.supervision(t)
-	wait := assistant.OwnerWait{Work: f.worker.UpdatedAt, At: f.worker.UpdatedAt.Add(time.Microsecond), Reason: reason}
+	wait := todobook.OwnerWait{Work: f.worker.UpdatedAt, At: f.worker.UpdatedAt.Add(time.Microsecond), Reason: reason}
 	raw, err := json.Marshal(wait)
 	if err != nil {
 		t.Fatal(err)
@@ -365,14 +366,14 @@ func TestRecoveredOwnerWaitKeepsAutomaticHold(t *testing.T) {
 	for _, tc := range []struct{ by, state string }{{"closeout", "parked"}, {"system", "timed_out"}} {
 		t.Run(tc.by, func(t *testing.T) {
 			f := setupReviewTurn(t, `{"verdict":"needs_user","reason":"`+reason+`"}`)
-			review := assistant.TaskReview{At: f.worker.UpdatedAt.Add(time.Microsecond), By: tc.by, Verdict: tc.state}
+			review := todobook.TaskReview{At: f.worker.UpdatedAt.Add(time.Microsecond), By: tc.by, Verdict: tc.state}
 			if tc.state == "parked" {
 				review.Until = review.At.Add(time.Hour)
 				review.WaitingOn, review.Reason = "external_event", "Waiting for upstream deploy"
 			}
 			f.putReviews(t, tc.state, review)
 			f.recover(t, "needs_user", tc.state)
-			var wait assistant.OwnerWait
+			var wait todobook.OwnerWait
 			if err := json.Unmarshal(f.supervision(t).Waits, &wait); err != nil || wait.Reason != reason {
 				t.Fatalf("owner wait was not recorded: %+v, %v", wait, err)
 			}
@@ -415,7 +416,7 @@ func TestScheduledProgressEscalationKeepsUnjudgedTurn(t *testing.T) {
 		t.Run(judge.verdict, func(t *testing.T) {
 			f := setupReviewTurn(t, judge.reply)
 			// The task already has an owner verification from before the missed turn.
-			f.putReviews(t, "user_check", assistant.TaskReview{
+			f.putReviews(t, "user_check", todobook.TaskReview{
 				At: f.worker.UpdatedAt.Add(-time.Microsecond), Verdict: "accepted", UserCheck: true,
 			})
 			f.replayProgressCheck(t, false)
@@ -444,7 +445,7 @@ func TestScheduledProgressReplayBackfillsLegacyReview(t *testing.T) {
 	f.recover(t, judge.verdict, "needs_user")
 }
 
-func (f *reviewTurnFixture) replayProgressCheck(t *testing.T, legacy bool) assistant.TaskReview {
+func (f *reviewTurnFixture) replayProgressCheck(t *testing.T, legacy bool) todobook.TaskReview {
 	t.Helper()
 	// Simulate a missing round start so even a Mark without a new round timestamp would capture the unjudged end.
 	f.baseline = reviewRoundStart{}
@@ -453,10 +454,10 @@ func (f *reviewTurnFixture) replayProgressCheck(t *testing.T, legacy bool) assis
 		Repeat: schedule.RepeatInterval, EveryMinutes: 60, Enabled: true, At: runAt.Add(time.Hour), LastRun: runAt}
 	run := schedule.ScheduleRun{ID: "progress-check-run", RefID: task.ID, Kind: task.Kind(), At: runAt, Due: runAt,
 		Status: schedule.RunOK, MachineID: "server", SessionID: "check-session"}
-	var original assistant.TaskReview
+	var original todobook.TaskReview
 	if legacy {
 		run.Phase = assistantwire.ScheduleSucceeded
-		original = assistant.TaskReview{At: f.worker.UpdatedAt.Add(time.Microsecond), Verdict: "needs_user",
+		original = todobook.TaskReview{At: f.worker.UpdatedAt.Add(time.Microsecond), Verdict: "needs_user",
 			Note: "No change since the previous check.\n" + run.ID}
 		f.putReviews(t, "needs_user", original)
 	}

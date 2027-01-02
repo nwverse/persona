@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -263,15 +264,11 @@ func (b *conversationSwitchBook) remember(start, commitSeq uint64, state Convers
 }
 
 func (c *Component) notifyPendingCleared(ctx context.Context, ids []string) {
-	if len(ids) == 0 {
-		return
-	}
-	h, ok := c.host.(pendingClearedHost)
-	if !ok {
+	if len(ids) == 0 || c.pendingCleared == nil {
 		return
 	}
 	for _, id := range ids {
-		h.PendingBatchCleared(ctx, id)
+		c.pendingCleared(ctx, id)
 	}
 }
 
@@ -526,7 +523,11 @@ func Pending(state ConversationSwitchState, machine, id string) bool {
 // freshSegment asks for a new segment even when the execution stays; require, for a restore, is the execution the
 // conversation must still run.
 func (s *Component) PlanItem(ctx context.Context, state ConversationSwitchState, _ ports.LogicalSwitchStore, machine, id string, target models.ConversationExecution, freshSegment bool, require *models.ConversationExecution, resolve Resolver) ConversationSwitchItem {
-	return s.planItem(ctx, state, s.host.ConversationSwitch(), machine, id, target, freshSegment, require, resolve)
+	switches := s.conversationSwitch()
+	if switches == nil {
+		return ConversationSwitchItem{Machine: machine, ConversationID: id, Target: target, FreshSegment: freshSegment, Outcome: Refused, Reason: conversationhistory.LogicalRefusal(ctx, "unavailable").Error()}
+	}
+	return s.planItem(ctx, state, switches, machine, id, target, freshSegment, require, resolve)
 }
 
 func visitorSwitchNeedsNewSegmentOrLauncher(decl models.ExecDecl, before, target models.ConversationExecution, freshSegment bool) bool {
@@ -576,20 +577,23 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 		// record that same effective mode so restore_batch_id's fence matches the prepared segment.
 		item.Target.PermissionMode = cmp.Or(item.Target.PermissionMode, item.Before.PermissionMode)
 	}
-	if source.Visitor() && visitorSwitchNeedsNewSegmentOrLauncher(s.host.Models().ExecDecl(ctx), item.Before, item.Target, item.FreshSegment) {
-		item.Outcome, item.Code, item.Reason = Refused, ReasonVisitorSession, s.host.Refusal(ctx, ReasonVisitorSession).Error()
-		return item
+	if source.Visitor() {
+		decl, ok := s.execDecl(ctx)
+		if !ok || visitorSwitchNeedsNewSegmentOrLauncher(decl, item.Before, item.Target, item.FreshSegment) {
+			item.Outcome, item.Code, item.Reason = Refused, ReasonVisitorSession, conversationhistory.LogicalRefusal(ctx, ReasonVisitorSession).Error()
+			return item
+		}
 	}
 	if source.pending.id != "" {
 		return refuse("another logical switch is still running")
 	}
-	if require != nil && !s.host.Models().SameExecutionNow(ctx, item.Before, *require) {
+	if require != nil && !s.sameExecutionNow(ctx, item.Before, *require) {
 		return refuse(errChanged.Error())
 	}
 	outcome, reason := s.readiness(&item, row)
 	item.Outcome = outcome
 	if item.Outcome == Refused {
-		item.Code, item.Reason = reason, s.host.Refusal(ctx, reason).Error()
+		item.Code, item.Reason = reason, conversationhistory.LogicalRefusal(ctx, reason).Error()
 	}
 	return item
 }
@@ -599,7 +603,7 @@ func (s *Component) planItem(ctx context.Context, state ConversationSwitchState,
 // reason (also the item's code), empty for ready and queued outcomes. With no pending decision, switch or blockage an
 // offline source is fine: the new segment does not resume or depend on its old process, just like the non-fresh path.
 func (s *Component) readiness(item *ConversationSwitchItem, row proto.Session) (outcome, reason string) {
-	blocked, needsYou := s.host.ConversationSwitchBlocked(item.Machine, item.ConversationID, row, item.FreshSegment)
+	blocked, needsYou := s.switchBlocked(item.Machine, item.ConversationID, row, item.FreshSegment)
 	if item.FreshSegment {
 		switch {
 		case row.State == proto.StateNeedsYou || needsYou:
@@ -647,16 +651,20 @@ func checkConversationSwitchUnique(items []ConversationSwitchItem) error {
 // Plan is read-only. In particular, preview neither
 // reconciles old batches nor validates a target by starting a node operation.
 func (c *Component) Plan(ctx context.Context, state ConversationSwitchState, a ConversationsSwitchArgs, resolve Resolver) ([]ConversationSwitchItem, error) {
-	switches := c.host.ConversationSwitch()
+	switches := c.conversationSwitch()
 	if switches == nil {
-		return nil, c.host.Refusal(ctx, "unavailable")
+		return nil, conversationhistory.LogicalRefusal(ctx, "unavailable")
 	}
 	if a.RestoreBatchID == "" {
 		target := models.ConversationExecution{Machine: a.TargetMachine, Runtime: a.Runtime, Channel: a.Channel, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, PermissionMode: a.PermissionMode}
 		if !proto.IsExternalLauncher(a.Launcher) {
+			decl, ok := c.execDecl(ctx)
+			if !ok {
+				return nil, fmt.Errorf("%w: %v", errConversationSwitchInvalid, errModelsUnavailable)
+			}
 			// The target is a spec: its alias and its empty dimensions are filled once, here, for every item.
 			projectMachine := cmp.Or(a.TargetMachine, a.Machine)
-			got, err := c.host.Models().ExecDecl(ctx).ProjectSpec(a.Launcher, proto.ExecutionSpec{Runtime: a.Runtime, Channel: a.Channel, Model: a.Model, Effort: a.Effort}, projectMachine)
+			got, err := decl.ProjectSpec(a.Launcher, proto.ExecutionSpec{Runtime: a.Runtime, Channel: a.Channel, Model: a.Model, Effort: a.Effort}, projectMachine)
 			if err != nil {
 				return nil, fmt.Errorf("%w: %v", errConversationSwitchInvalid, err)
 			}
@@ -719,7 +727,7 @@ func (s *Component) planConversationSwitchCancel(ctx context.Context, switches C
 	if !source.canCancel(key) {
 		return refuse("the original batch item has not completed a switch")
 	}
-	if !s.host.Models().SameExecutionNow(ctx, source.execution, old.Before) {
+	if !s.sameExecutionNow(ctx, source.execution, old.Before) {
 		return refuse(errChanged.Error())
 	}
 	item.Outcome, item.Cancel = Ready, true
@@ -868,7 +876,7 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 			}
 		}
 		if changed {
-			s.host.HistoryWake()
+			s.historyWake()
 		}
 		return changed
 	}
@@ -890,8 +898,10 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 	row, known := s.host.Session(ctx, item.Machine, item.ConversationID)
 	if !known || !row.Assistant || row.PaneID != "" || row.IsDeleted() {
 		// Disconnected nodes can lose their cached row before their next snapshot. An explicit deletion is final.
-		if automaticRestore && !row.IsDeleted() && s.host.LimitRestoreNodeOffline(ctx, item.Machine) {
-			return false
+		if automaticRestore && !row.IsDeleted() {
+			if d, found := s.host.Device(ctx, item.Machine); found && !d.Reachable {
+				return false
+			}
 		}
 		if mf != nil && !known && !row.IsDeleted() {
 			row = offlineRow(key.ref, item.Before)
@@ -911,7 +921,7 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 	}
 	fb := batch.Fallback
 	if fb != nil && fb.PickRevision != 0 && source.pick.Revision+1 != fb.PickRevision ||
-		automaticRestore && !source.ownsFallback(ctx, s.host.Models(), state, batch.RestoreOf) {
+		automaticRestore && !source.ownsFallback(ctx, s.models(), state, batch.RestoreOf) {
 		item.Outcome, item.Phase, item.Reason = Refused, "rejected", errChanged.Error()
 		return true
 	}
@@ -920,7 +930,7 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 		return true
 	}
 	if af := batch.AutoFresh; af != nil {
-		if !s.host.AutoFresh().Valid(ctx, *state, *item, *af) {
+		if !s.autoFreshValid(ctx, *state, *item, *af) {
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the conversation is no longer eligible for automatic rotation"
 			return true
 		}
@@ -934,7 +944,7 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 		case Queued:
 			return false
 		case Refused:
-			item.Outcome, item.Phase, item.Code, item.Reason = Refused, "rejected", reason, s.host.Refusal(ctx, reason).Error()
+			item.Outcome, item.Phase, item.Code, item.Reason = Refused, "rejected", reason, conversationhistory.LogicalRefusal(ctx, reason).Error()
 			return true
 		}
 	}
@@ -944,7 +954,7 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the stopped turn or backup launcher is no longer eligible"
 			return true
 		}
-		allowed, known := s.host.Models().LimitFallbackStillAllowed(ctx, item.Before, item.Target, row)
+		allowed, known := s.limitFallbackStillAllowed(ctx, item.Before, item.Target, row)
 		if known && !allowed {
 			item.Outcome, item.Phase, item.Reason = Refused, "rejected", "the backup launcher is no longer enabled"
 			return true
@@ -953,10 +963,15 @@ func (s *Component) runConversationSwitchItem(ctx context.Context, switches Conv
 			return false
 		}
 	}
-	receipt, err = switches.Apply(ctx, item.conditional(batch, source, s.host.Models().ExecDecl(ctx)))
+	decl, ok := s.execDecl(ctx)
+	if !ok {
+		item.Outcome, item.Phase, item.Reason = Refused, "rejected", errModelsUnavailable.Error()
+		return true
+	}
+	receipt, err = switches.Apply(ctx, item.conditional(batch, source, decl))
 	// The row can still be cached when the original launcher's live check finds its link down.
 	// Keep this automatic return's durable operation and recheck its epoch and settings on the next pass.
-	if automaticRestore && err != nil && s.host.LinkDown(err) {
+	if automaticRestore && err != nil && linkDown(err) {
 		return false
 	}
 	if conversationSwitchBusyError(err) || errors.Is(err, db.ErrConversationSwitchBusy) {
@@ -1346,7 +1361,7 @@ func (c *Component) Tool(ctx context.Context, machine, self string, raw json.Raw
 		return "Preview, nothing done yet\n" + string(encoded), nil
 	}
 	confirm := func(summary string) (bool, string, error) {
-		return c.host.ConfirmOutbound(ctx, machine, self, "conversations_switch", "", summary, raw)
+		return c.confirmOutbound(ctx, machine, self, "conversations_switch", "", summary, raw)
 	}
 	report, outcome, err := c.executeConversationSwitches(ctx, a, space, resolve, confirm)
 	if err != nil {

@@ -51,7 +51,7 @@ var shellProxyEnvClear = []string{
 }
 
 // shellProxyGuardEnv disables interactive startup prompts and auto-updates from oh-my-zsh, oh-my-bash, and
-// powerlevel10k while probing the login shell (mirrors startShellEnv's startup guards without setting agentMarkEnv).
+// powerlevel10k while probing the login shell (mirrors startShellEnvFor("")'s startup guards without setting agentMarkEnv).
 var shellProxyGuardEnv = [][2]string{
 	{"DISABLE_AUTO_UPDATE", "true"},
 	{"DISABLE_UPDATE_PROMPT", "true"},

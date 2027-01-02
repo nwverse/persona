@@ -1055,8 +1055,8 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 	n.home = claudeDir
 	n.sessionScope = &nodeSessionScope{claude: claudeDir}
 
-	const codexThread = "019a1111-1111-7111-8111-111111111111"
-	seedLiveAgent(n, codexThread, host.Agent{Agent: "codex"})
+	const CodexThread = "019a1111-1111-7111-8111-111111111111"
+	seedLiveAgent(n, CodexThread, host.Agent{Agent: "codex"})
 
 	const rawCLI = "aaaa1111-1111-4111-8111-111111111111"
 	const rawDesk = "bbbb2222-2222-4222-8222-222222222222"
@@ -1072,7 +1072,7 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 	}
 
 	envByPID := map[int]map[string]string{
-		200: {"CODEX_THREAD_ID": codexThread},
+		200: {"CODEX_THREAD_ID": CodexThread},
 		300: {agyConversationEnv: rawCLI},
 	}
 	paneEnvOfPID = func(pid int) map[string]string { return envByPID[pid] }
@@ -1097,8 +1097,8 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 	if got := n.agentCallers().A2AAgentCallerOf(101, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName}, "forged-other"); got != "" {
 		t.Fatalf("Claude Code forged claim = %q, want empty", got)
 	}
-	if got := n.agentCallers().A2AAgentCallerOf(201, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, CodexThreadID: codexThread}, ""); got != codexThread {
-		t.Fatalf("Codex caller = %q, want %q", got, codexThread)
+	if got := n.agentCallers().A2AAgentCallerOf(201, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, CodexThreadID: CodexThread}, ""); got != CodexThread {
+		t.Fatalf("Codex caller = %q, want %q", got, CodexThread)
 	}
 
 	// Clear Claude-only sessionScope before publishing runtime sessions so Antigravity sessions are listed normally.

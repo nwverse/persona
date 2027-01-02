@@ -56,9 +56,6 @@ func TestTodoWindowPostgres(t *testing.T) {
 		}
 		must(st.CreateTodo(ctx, row))
 		ledger := db.TodoSupervisionRow{TodoID: id, Supervisor: "example", State: state, Reviews: []byte("[]"), DoneWhen: []string{"Check results"}, UpdatedAt: old}
-		if id == "open" {
-			ledger.InvestigationFindings = []byte(`{"items":[{"disposition":{"follow_up_todo_ids":["followup"]}}]}`)
-		}
 		must(st.PutTodoSupervision(ctx, ledger))
 		if state == "accepted" && id != "unconfirmed" {
 			_, err := st.SeeTodo(ctx, id, &now)
@@ -79,7 +76,7 @@ func TestTodoWindowPostgres(t *testing.T) {
 	must(st.QueryRow(ctx, `INSERT INTO todo_context_handoffs(id,operation_id,todo_id) VALUES ('sample','sample','handoff') RETURNING id`).Scan(&value))
 	ids, err := st.ResidentTodoIDs(ctx, cutoff)
 	must(err)
-	want := []string{"conflict", "dependency", "exact", "failed", "followup", "handoff", "open", "pending", "recent", "shared", "unconfirmed"}
+	want := []string{"conflict", "dependency", "exact", "failed", "handoff", "open", "pending", "recent", "shared", "unconfirmed"}
 	slices.Sort(ids)
 	if !slices.Equal(ids, want) {
 		t.Fatalf("resident %v, want %v", ids, want)
@@ -101,7 +98,7 @@ func TestTodoWindowPostgres(t *testing.T) {
 	}
 	cold, err := st.ColdTodoCount(ctx, ids)
 	must(err)
-	if cold != 6 {
+	if cold != 7 {
 		t.Fatalf("cold count %d", cold)
 	}
 	var all []string
@@ -123,7 +120,7 @@ func TestTodoWindowPostgres(t *testing.T) {
 	}
 	archived := map[string]bool{}
 	must(st.VisitColdTodos(ctx, cutoff, append(all, ids...), func(id string, _ int64, _, _ time.Time, leader bool) { archived[id] = leader }))
-	if !maps.Equal(archived, map[string]bool{"accepted": true, "cancelled": true, "owner": false, "requested": false, "human": false, "other": false}) {
+	if !maps.Equal(archived, map[string]bool{"accepted": true, "cancelled": true, "followup": true, "owner": false, "requested": false, "human": false, "other": false}) {
 		t.Fatal(archived)
 	}
 	got, err := st.TodoGroup(ctx, "accepted")

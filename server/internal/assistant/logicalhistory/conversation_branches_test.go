@@ -17,16 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// branchHost is fakeHost with one machine, whose node reports these branches for every conversation.
-type branchHost struct {
-	fakeHost
-	node *branchNode
-}
-
-func (h branchHost) PhysicalDevices() ports.Devices { return h.node }
-
 type branchNode struct {
-	ports.Devices
+	stubDevices
 	points []proto.BranchPoint
 }
 
@@ -41,7 +33,7 @@ func TestBranchesSuppressInterruptOnlyVersions(t *testing.T) {
 		{RootUUID: "interrupted-partial", AnchorUUID: "anchor", SupersededUUID: "current", Preview: "Other prompt", ItemCount: 3},
 		{RootUUID: "empty-manual", AnchorUUID: "anchor", SupersededUUID: "current", Manual: true},
 	}}
-	c := New(branchHost{fakeHost{platformtest.NewBase(t)}, node})
+	c := New(fakeHost{platformtest.NewBase(t)}, withTestDevices(node))
 	ctx := t.Context()
 	if _, err := c.SnapshotBranch(ctx, db.ConversationBranchSnapshot{
 		ID: "br_empty", GroupID: "bg_edit", MachineID: "server", SessionID: "agent-1",
@@ -78,7 +70,7 @@ func TestBranchesSuppressInterruptOnlyVersions(t *testing.T) {
 // The computer answers a preview by its own transcript's id; the conversation names it under the active segment. What else the
 // preview says goes through as it is, fields this version does not know included.
 func TestPublicRewindPreviewNamesTheActiveSegment(t *testing.T) {
-	c := New(branchHost{fakeHost{platformtest.NewBase(t)}, &branchNode{}})
+	c := New(fakeHost{platformtest.NewBase(t)}, withTestDevices(&branchNode{}))
 	public := func(method string, active logwire.Segment, raw json.RawMessage) json.RawMessage {
 		return c.PublicRewindPreview(t.Context(), method, "server", "chat", active, raw)
 	}
@@ -109,7 +101,7 @@ func TestPublicRewindPreviewNamesTheActiveSegment(t *testing.T) {
 
 // movingNode cuts a rewind to u3 at u2, as Claude Code's does out of a refused turn, and says so; old does not move.
 type movingNode struct {
-	ports.Devices
+	stubDevices
 	old   bool
 	asked []proto.ItemID
 }
@@ -147,11 +139,9 @@ func (n *movingNode) CallNode(_ context.Context, _, method string, raw json.RawM
 
 type movingHost struct {
 	fakeHost
-	node       *movingNode
 	superseded *[]string
 }
 
-func (h movingHost) PhysicalDevices() ports.Devices                            { return h.node }
 func (movingHost) IsMain(context.Context, string, string) bool                 { return true }
 func (h movingHost) SupersedeQuotes(_ context.Context, _ string, ids []string) { *h.superseded = ids }
 func (movingHost) RawFeed(context.Context, string, time.Time) ([]assistantwire.FeedItem, error) {
@@ -174,7 +164,7 @@ func TestRewindArchivesTheActualCut(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			node, superseded := &movingNode{old: tc.old}, []string(nil)
-			c := New(movingHost{fakeHost{platformtest.NewBase(t)}, node, &superseded})
+			c := New(movingHost{fakeHost{platformtest.NewBase(t)}, &superseded}, withTestDevices(node))
 			out, err := c.Rewind(t.Context(), "server", devicewire.NodeCall{MachineID: "server", Method: assistantwire.DeviceSessionRewind,
 				Params: json.RawMessage(`{"session_id":"chat","target_item_id":"u3#0","restore":"conversation","reason":"` + tc.reason + `"}`)})
 			if err != nil {

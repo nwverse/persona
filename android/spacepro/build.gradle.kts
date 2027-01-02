@@ -14,6 +14,14 @@ import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import javax.inject.Inject
+import persona.buildlogic.FileContentProperty
+
+// Optional Web export trace for comparison in the module that owns the clipboard reader.
+providers.gradleProperty("personaChatExportTrace").orNull?.let { trace ->
+    tasks.withType<Test>().configureEach {
+        jvmArgumentProviders.add(FileContentProperty("persona.chat.export.trace", files(trace)))
+    }
+}
 
 abstract class SyncPersonaWebAssetsTask : DefaultTask() {
     @get:Inject

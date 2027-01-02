@@ -77,6 +77,8 @@ final class PersonaCoreCrashSafetyTests: XCTestCase {
     func testAdversarialAndMalformedInputsAcrossClientAndProjectionsDoNotCrash() throws {
         let deepNest = String(repeating: "[", count: 256) + String(repeating: "]", count: 256)
         let hugeString = "\"" + String(repeating: "x", count: 65_536) + "\""
+        let largeArray = "[" + Array(repeating: "0", count: 100_000).joined(separator: ",") + "]"
+        let largeKey = "{\"" + String(repeating: "k", count: 262_144) + "\":1}"
         let adversarialInputs: [String] = [
             "",
             "{",
@@ -84,6 +86,8 @@ final class PersonaCoreCrashSafetyTests: XCTestCase {
             #"{"items":"not-an-array"}"#,
             deepNest,
             hugeString,
+            largeArray,
+            largeKey,
             #"[{"id":null,"seq":-9223372036854775808}]"#,
             "\u{0000}\u{FFFF}\u{2028}\u{2029}",
         ]
@@ -96,6 +100,18 @@ final class PersonaCoreCrashSafetyTests: XCTestCase {
             ("turns", PersonaCoreProjections.turns),
             ("taskIndex", PersonaCoreProjections.taskIndex),
             ("viewedImages", PersonaCoreProjections.viewedImages),
+            ("needsYou", PersonaCoreProjections.needsYou),
+            ("sidebarChats", PersonaCoreProjections.sidebarChats),
+            ("sessionSearch", PersonaCoreProjections.sessionSearch),
+            ("chatSearch", PersonaCoreProjections.chatSearch),
+            ("inbox", PersonaCoreProjections.inbox),
+            ("entries", PersonaCoreProjections.entries),
+            ("triage", PersonaCoreProjections.triage),
+            ("cardActions", PersonaCoreProjections.cardActions),
+            ("backgroundFold", PersonaCoreProjections.backgroundFold),
+            ("sideFold", PersonaCoreProjections.sideFold),
+            ("deepLinks", PersonaCoreProjections.deepLinks),
+            ("rewindEdit", PersonaCoreProjections.rewindEdit),
         ]
         for (name, fn) in projections {
             for payload in adversarialInputs {
@@ -137,6 +153,41 @@ final class PersonaCoreCrashSafetyTests: XCTestCase {
         let patch = try client.drain(chat: "healthy")
         XCTAssertEqual(patch.ops.count, 1)
         XCTAssertEqual(patch.covered, 1)
+    }
+
+    func testSecondBatchProjectionsMapEmptyAndMalformedInputsToExplicitErrors() throws {
+        let boundaries: [(String, (String) throws -> String, [String])] = [
+            ("entries", PersonaCoreProjections.entries, [
+                "", "{}",
+                #"{"conversation":"a","main":"a","now":"invalid","todos":[],"sessions":[],"interactions":[],"plans":{},"feed":[]}"#,
+            ]),
+            ("triage", PersonaCoreProjections.triage, [
+                "", #"{"operation":"triage"}"#,
+                #"{"operation":"groups","input":{"now":"bad","sessions":[],"todos":[],"include_quiet":false}}"#,
+            ]),
+            ("cardActions", PersonaCoreProjections.cardActions, [
+                "", #"{"shape":"interaction","interaction":{}}"#, #"{"shape":"decision","facts":[],"expired":false}"#,
+            ]),
+            ("backgroundFold", PersonaCoreProjections.backgroundFold, [
+                "", "{}", #"{"items":[]}"#, #"{"items":[[]]}"#,
+            ]),
+            ("sideFold", PersonaCoreProjections.sideFold, [
+                "", "{}", "[[],[],false]",
+            ]),
+            ("deepLinks", PersonaCoreProjections.deepLinks, [
+                "", "{}", #"["build",{"page":"persona"}]"#, #"{"operation":"build","page":{"page":"todo"}}"#,
+            ]),
+            ("rewindEdit", PersonaCoreProjections.rewindEdit, [
+                "", "{}", #"["a.rs"]"#, #"{"operation":"edit","input":{}}"#, #"{"operation":"eligibility","input":[]}"#,
+            ]),
+        ]
+        for (name, projection, inputs) in boundaries {
+            for payload in inputs {
+                XCTAssertThrowsError(try projection(payload), "\(name): \(payload)") { error in
+                    XCTAssertEqual(error as? PersonaCoreProjectionError, .emptyResult, "\(name): \(payload)")
+                }
+            }
+        }
     }
 
     func testEndToEndChatLifecyclePushUpdateGapFillAndMultiChatIsolation() throws {

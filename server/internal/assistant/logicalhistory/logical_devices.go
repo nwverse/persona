@@ -4,6 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
@@ -23,11 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"maps"
-	"slices"
-	"strings"
-	"sync"
-	"time"
 )
 
 // The store's logical conversations; a component names them from internal/assistant/ports.
@@ -412,7 +413,7 @@ func (s *Component) SwitchSource(ctx context.Context, st LogicalConversationStor
 	if err != nil {
 		return "", nil, err
 	}
-	c, err := s.host.LogicalConversation(ctx, st, root, session)
+	c, err := s.physicalLogicalConversation(ctx, st, root, session)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1377,7 +1378,7 @@ func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on
 	if parent, agent, ok := splitSubagent(session); ok {
 		return d.followSubagent(ctx, st, machine, session, parent, agent, on)
 	}
-	c, err := d.s.host.LogicalConversation(ctx, st, machine, session)
+	c, err := d.s.physicalLogicalConversation(ctx, st, machine, session)
 	if err != nil {
 		return err
 	}
@@ -1741,7 +1742,7 @@ func (s *Component) IsZeroTurnPlaceholderConversation(ctx context.Context, machi
 	if !ok {
 		return false
 	}
-	c, err := s.host.LogicalConversation(ctx, st, machine, session)
+	c, err := s.physicalLogicalConversation(ctx, st, machine, session)
 	if err != nil || c == nil || c.Deleted || c.MachineID != machine || c.SessionID != session {
 		return false
 	}

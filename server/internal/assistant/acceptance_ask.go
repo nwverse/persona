@@ -21,12 +21,12 @@ import (
 )
 
 // askAcceptance keeps task t's "Please verify" ask once (reply: what its agent said last, on machine/session) and posts its card when the bot can. The ask is a fact of the hub, not of the card: with no card due it is kept all the same (NoCard), and the briefing, the board and the snapshot list it. A card that did not go out (the bot's status unreadable, the send failed) is kept as an ask without one yet, listed the same, and retryAcceptance posts it.
-func (s *Service) askAcceptance(ctx context.Context, t Todo, machine, session, reply string) {
+func (s *Service) askAcceptance(ctx context.Context, t todobook.Todo, machine, session, reply string) {
 	s.askAcceptanceRound(ctx, t, machine, session, reply, false)
 }
 
 // askAcceptanceRound is askAcceptance; again: the owner is to look after all (task_review user_check), so an ask of this round already passed (by the assistant or the supervisor) gives way to a new one, its cards dead from then on. It outlasts its caller, never the stop: the model is not asked, nor the ask kept, once stopped for good (stopTasks).
-func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, session, reply string, again bool) {
+func (s *Service) askAcceptanceRound(ctx context.Context, t todobook.Todo, machine, session, reply string, again bool) {
 	ctx, cancel := s.tasks.judging.Detach(ctx, 2*time.Minute)
 	defer cancel()
 	t = s.withReviewsNow(t)
@@ -34,7 +34,7 @@ func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, sessi
 	if !ok {
 		return
 	}
-	if cur, ok := s.todoNow(t.ID); ok {
+	if cur, ok := s.book().Now(t.ID); ok {
 		t = cur // read any delivery update written just before askAcceptance (advanceTaskReply / deploy_check)
 	}
 	a := s.acceptLines(ctx, t, machine, session, reply)
@@ -46,7 +46,7 @@ func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, sessi
 		}
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.UserCheck {
-		a.Links = append([]visualLink(nil), r.Links...)
+		a.Links = append([]todobook.VisualLink(nil), r.Links...)
 		if r.Link != "" {
 			a.Link = r.Link
 		}
@@ -66,12 +66,12 @@ func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, sessi
 }
 
 // ownerVerifies: deployed task t is the owner's to try (a big feature: a high-priority todo). Any other deployed task is checked and accepted by the supervising assistant (assistantAccepts), so the owner is not asked for each one (#3205): its "Please verify" card is not posted, and nothing waits for the owner.
-func (s *Service) ownerVerifies(t Todo) bool {
+func (s *Service) ownerVerifies(t todobook.Todo) bool {
 	return t.Priority == "high" || s.ownerVerifiesAll || todobook.UserCheckAsked(t)
 }
 
 // assistantAccepts keeps ask a, which task t claimed in the book, card-less and accepted by the supervising assistant (ByAssistant): its stage moves to verified as when the owner passes it.
-func (s *Service) assistantAccepts(ctx context.Context, t Todo, a acceptance.Ask) {
+func (s *Service) assistantAccepts(ctx context.Context, t todobook.Todo, a acceptance.Ask) {
 	kept, ok, err := s.accept.KeepAccepted(ctx, t.ID, a, taskFacts(s.withReviewsNow(t)))
 	if err != nil {
 		s.logf("task %s: accepted by the assistant: %v", t.ID, err)
@@ -86,7 +86,7 @@ func (s *Service) assistantAccepts(ctx context.Context, t Todo, a acceptance.Ask
 }
 
 // postAsk posts the card of ask a, which task t claimed in the book, when the bot can, and keeps a in the claim's place; true when its card went out. No card is due when the bot is off or not paired, or its task reports are off. A status that cannot be read (the manager away) is not that: the card is for later, and the ask waits for it without one (not NoCard), for retryAcceptance.
-func (s *Service) postAsk(ctx context.Context, t Todo, a acceptance.Ask) bool {
+func (s *Service) postAsk(ctx context.Context, t todobook.Todo, a acceptance.Ask) bool {
 	if !a.ForBriefing && (a.Conclusion || t.Supervision.StateOf(t) == todobook.ReviewUserCheck) {
 		prepared, ok, err := s.accept.Prepare(ctx, t.ID, a, taskFacts(s.withReviewsNow(t)))
 		if err != nil {
@@ -142,7 +142,7 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptance.Ask) bool {
 }
 
 // acceptLines are the card's three lines: the small model reads the task and the reply; without it (or when it answers nothing usable) the task's title, its page and a plain check.
-func (s *Service) acceptLines(ctx context.Context, t Todo, machine, session, reply string) acceptance.Ask {
+func (s *Service) acceptLines(ctx context.Context, t todobook.Todo, machine, session, reply string) acceptance.Ask {
 	l := s.botLang(ctx)
 	web := s.webBase(ctx)
 	var links []string
@@ -181,7 +181,7 @@ func (s *Service) acceptLines(ctx context.Context, t Todo, machine, session, rep
 
 // acceptCardWithFallback renders ask a's chat card and fallback summary, replacing sensitive non-decision tasks with a
 // redacted notice so neither the card nor the plain fallback leaks protected content.
-func (s *Service) acceptCardWithFallback(ctx context.Context, t Todo, a acceptance.Ask, again bool) (*botcard.Card, string) {
+func (s *Service) acceptCardWithFallback(ctx context.Context, t todobook.Todo, a acceptance.Ask, again bool) (*botcard.Card, string) {
 	l := s.botLang(ctx)
 	if !a.IsDecision() && s.askPolicyBlocked(ctx, t, &a) {
 		space, _ := s.todoSourceSpace(ctx, t)
@@ -191,18 +191,18 @@ func (s *Service) acceptCardWithFallback(ctx context.Context, t Todo, a acceptan
 	return s.acceptCard(ctx, t, a, again), askSummary(l, &a)
 }
 
-func (s *Service) postAskCard(ctx context.Context, t Todo, a acceptance.Ask, again bool, key string) (string, error) {
+func (s *Service) postAskCard(ctx context.Context, t todobook.Todo, a acceptance.Ask, again bool, key string) (string, error) {
 	originCh, originMsgID := s.taskOriginChannel(t)
 	card, fallback := s.acceptCardWithFallback(ctx, t, a, again)
 	return acceptance.PostCardWithFallback(ctx, s.chat().Post, acceptance.OriginReplyTo(originCh, originMsgID), card, fallback, key, s.logf)
 }
 
-func (s *Service) deliverOwnerResultToOrigin(ctx context.Context, t Todo, d *ownerResultDelivery, in conclusionInput, reviewedAt time.Time) bool {
+func (s *Service) deliverOwnerResultToOrigin(ctx context.Context, t todobook.Todo, d *todobook.OwnerResultDelivery, in conclusionInput, reviewedAt time.Time) bool {
 	originCh, originMsgID := s.taskOriginChannel(t)
 	if originCh != channel.Feishu {
 		return false
 	}
-	summary, detail := acceptance.OwnerDeliveryResultText(d.replyText, in.Note, in.Reason, briefs.RequestMax)
+	summary, detail := acceptance.OwnerDeliveryResultText(d.ReplyText(), in.Note, in.Reason, briefs.RequestMax)
 	ask := acceptance.Ask{Conclusion: true, Outcome: cmp.Or(in.Outcome, acceptance.OutcomeDone), Reason: summary,
 		EvidenceDetail: detail, Link: s.conclusionLink(ctx, t, in), Links: cardreport.NormalizeWithLegacy(in.Link, in.Links),
 		AskedAt: reviewedAt, AcceptedAt: reviewedAt, BySupervisor: true}
@@ -212,7 +212,7 @@ func (s *Service) deliverOwnerResultToOrigin(ctx context.Context, t Todo, d *own
 }
 
 // acceptCard is the "Please verify" card (again: the morning's reminder), or how it ended (accepted): the verdict line on top, then the three lines. A conclusion has its own card (conclusionCard).
-func (s *Service) acceptCard(ctx context.Context, t Todo, a acceptance.Ask, again bool) *botcard.Card {
+func (s *Service) acceptCard(ctx context.Context, t todobook.Todo, a acceptance.Ask, again bool) *botcard.Card {
 	if a.Conclusion {
 		return s.conclusionCard(ctx, t, a)
 	}

@@ -103,7 +103,7 @@ describe("Machines with cloud hosts", () => {
     expect(calls.some((c) => c.path.startsWith("/api/v1/machines/"))).toBe(false);
   });
 
-  it("badges a bound computer with its vendor and last state from the bindings alone", async () => {
+  it("badges a bound computer with its provider and last state from the bindings alone", async () => {
     routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [] });
     routes["GET /api/v1/extensions/-/cloud/bindings"] = () => json({ bindings: [binding] });
     act(() => root.render(<Machines onToggleSidebar={() => {}} />));
@@ -111,7 +111,7 @@ describe("Machines with cloud hosts", () => {
     const badges = [...document.querySelectorAll<HTMLElement>("[data-testid=cloud-badge]")];
     expect(badges).toHaveLength(1);
     expect(badges[0]?.dataset.cloudState).toBe("preempted");
-    expect(badges[0]?.textContent).toBe(`examplecloud${t("machines-cloud.state_preempted")}`);
+    expect(badges[0]?.textContent).toBe(`${t("machines-cloud.state_preempted")} · Example Cloud`);
     expect(calls.some((c) => c.path.endsWith("/cloud/instances")), "no provider: no instances").toBe(false);
   });
 

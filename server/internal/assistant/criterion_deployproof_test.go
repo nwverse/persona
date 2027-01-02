@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -26,7 +27,7 @@ func TestCriterionDeployProofUsesCommitContainment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, task := newSupervisedService(t)
 			task = seedCriterionEvidence(t, s, task)
-			_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+			_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 				v.Criteria[1].Artifacts[0].HeadOid = tc.pin
 				return true
 			})
@@ -75,7 +76,7 @@ func TestCriterionUnchangedDeploymentObservationWaitsForHeartbeat(t *testing.T) 
 	const other = "dddddddddddddddddddddddddddddddddddddddd"
 	start := time.Now().UTC().Add(-time.Minute)
 	proofAt := start.Add(-time.Minute)
-	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		if len(v.Criteria) < 2 {
 			t.Fatalf("expected two criteria, got %d", len(v.Criteria))
 		}
@@ -134,7 +135,7 @@ func TestCriterionDeploymentObservationsArePerCommit(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	task = seedCriterionEvidence(t, s, task)
 	const other = "dddddddddddddddddddddddddddddddddddddddd"
-	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		v.Criteria[0].Artifacts = []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindDeploy, HeadOid: mergeSHA, Build: "old"}}
 		v.Criteria[1].Artifacts = []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindDeploy, HeadOid: other, Build: "old"}}
 		return true

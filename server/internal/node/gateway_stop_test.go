@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -33,9 +34,9 @@ func testGatewayStoppedProvenance(t *testing.T) {
 				RanAt: at.Add(-time.Minute).Unix()})
 			pane := shellPane("w1:p1", "w1:t1", "w1", cwd, sidA)
 			f.reply("session.snapshot", snapshot(nil, nil, nil, []any{pane}))
-			offlineCache.Lock()
-			offlineCache.at = time.Time{}
-			offlineCache.Unlock()
+			sessionlist.CachedScan().Lock()
+			sessionlist.CachedScan().Restamp(time.Time{})
+			sessionlist.CachedScan().Unlock()
 			row := byID(listSessions(t, n))[sidA]
 			// An unknown stop, which the assistant may resume on purpose (#11528), not a gateway one.
 			if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopUnknown || n.stopCause(sidA) != proto.StopUnknown {
@@ -76,11 +77,11 @@ func testGatewayStoppedProvenance(t *testing.T) {
 			}
 			// A later stop always wins, even while the same gateway error remains in history. A later unknown one stays unknown,
 			// and the old error does not authorize a second start while the last one is uncertain.
-			n.uncertainResumes.BeginResume(sidA, time.Now())
+			n.sessionLaunch.Resumes().BeginResume(sidA, time.Now())
 			for _, cause := range []proto.StopCause{proto.StopUser, proto.StopExit, proto.StopUnknown} {
 				n.state.Stopped(sidA, cause)
 				row.Capabilities = nil
-				n.markStoppedIn(&row, nil)
+				n.MarkStoppedIn(&row, nil)
 				if n.stopCause(sidA) != cause || n.supervisorResumeAllowed(sidA, "", "") == nil {
 					t.Fatalf("gateway error overrode %s", cause)
 				}
@@ -96,7 +97,7 @@ func testGatewayStoppedProvenance(t *testing.T) {
 			at := time.Now().Add(-time.Minute)
 			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: home, Pane: "w1:p1", RanAt: time.Now().Unix()})
 			row := proto.Session{SessionID: sidA, Agent: "claude", Status: proto.StatusOffline, TurnError: tc.text, UpdatedAt: at}
-			n.markStoppedIn(&row, nil)
+			n.MarkStoppedIn(&row, nil)
 			if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopUnknown || n.stopCause(sidA) != proto.StopUnknown {
 				t.Fatal("a gateway error authorized a terminal the user closed")
 			}

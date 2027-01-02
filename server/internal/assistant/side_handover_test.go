@@ -7,12 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -173,7 +174,7 @@ func handoverNoticeDelivered(f *fakeHub, conv, id string) bool {
 // sideReviewProductionFixture sets up a side-supervised task matching the real production delivery shape:
 // the worker agent has a non-empty last reply (so e.Last drives the deduplication hash) and the initial supervisequeue.SigReview
 // is delivered to side1 without an explicit To or Recipient field.
-func sideReviewProductionFixture(t *testing.T) (*Service, *fakeHub, Todo, supervisequeue.Signal) {
+func sideReviewProductionFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, supervisequeue.Signal) {
 	t.Helper()
 	st := &memStore{}
 	s, f := newQuietServiceOn(t, st)
@@ -205,7 +206,7 @@ func sideReviewProductionFixture(t *testing.T) (*Service, *fakeHub, Todo, superv
 		LastText:  "Fixed the login crash and added unit tests.",
 		UpdatedAt: time.Now(),
 	})
-	v, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	v, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	})
@@ -367,7 +368,7 @@ func TestRehomeWorkerReviewDeliversAfterLeaderDedup(t *testing.T) {
 			UpdatedAt: time.Now(),
 		},
 	)
-	v, _, err := s.updateSupervision(ctx, worker.ID, func(v *Supervision) bool {
+	v, _, err := s.updateSupervision(ctx, worker.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	})
@@ -416,13 +417,15 @@ func TestSideHandoverSameMicrosecondTurnReceiptDeliversToMain(t *testing.T) {
 	}
 
 	// Hand supervision over to conv1 at the exact same timestamp so reviewKey(&v) equals origKey.
-	v, changed, err := s.updateSupervisionGuardedAt(ctx, todo.ID, origAt, func(cur Todo) bool {
-		return cur.DoneAt == nil
-	}, func(v *Supervision) bool {
-		v.Supervisor = "conv1"
-		return true
-	})
-	failSupervisionIf(t, err != nil || !changed, "updateSupervisionGuardedAt: changed=%v err=%v", changed, err)
+	current, ok := s.book().Now(todo.ID)
+	if !ok || current.DoneAt != nil {
+		t.Fatalf("handover fixture is not an open to-do: ok=%v done_at=%v", ok, current.DoneAt)
+	}
+	ledger := *current.Supervision.Clone()
+	ledger.Supervisor = "conv1"
+	ledger.UpdatedAt = origAt
+	v, changed, err := seedSupervisionValue(ctx, s, todo.ID, ledger)
+	failSupervisionIf(t, err != nil || !changed, "Review: changed=%v err=%v", changed, err)
 	if reviewKey(&v) != origKey {
 		t.Fatalf("same-microsecond reviewKey = %q, want %q", reviewKey(&v), origKey)
 	}
@@ -578,7 +581,7 @@ func TestExternalPRDedupUpgradeCompatibilityPreservesLegacyReceipt(t *testing.T)
 	requireSupervisionEqual(t, reviewSignalsTold(f, "lead1", todo.ID), 0, "post-upgrade watch re-delivered %d external-PR review notice(s) to lead1, want 0")
 
 	// An explicit handover to a new supervisor (conv1, Recipient=conv1) must still deliver once.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.Supervisor = "conv1"
 		v.SupervisorSource = "explicit"
 		return true
@@ -649,7 +652,7 @@ func TestAgySideConversationNotHandedOverWhileAgyRuntimeUnlisted(t *testing.T) {
 	todo1, err := s.createTodo(ctx, "Agy side task", "Verify agy runtime restart", agySide, "")
 	requireSupervisionOK(t, err)
 	mustDo(t, s.superviseTodo(ctx, todo1.ID, agySide, []string{"Verified"}, 30, "plan"))
-	if _, _, err := s.updateSupervision(ctx, todo1.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo1.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {

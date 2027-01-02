@@ -474,11 +474,11 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
         continue;
       }
     }
-    if (cur.kind === "feed" && isInboxAutoForward(cur.item) && isConfirmedInboxAutoForward(cur.item)) {
+    if (cur.kind === "feed" && isInboxAutoForward(cur.item) && isAutomatedBackgroundFeed(cur.item) && cur.item.timeline?.eligibility !== "locked_outside") {
       let j = i + 1;
       while (j < lines.length) {
         const next = lines[j]!;
-        if (next.kind === "feed" && isInboxAutoForward(next.item) && isConfirmedInboxAutoForward(next.item)) j++;
+        if (next.kind === "feed" && isInboxAutoForward(next.item) && isAutomatedBackgroundFeed(next.item) && next.item.timeline?.eligibility !== "locked_outside") j++;
         else break;
       }
       if (j - i >= 2) {

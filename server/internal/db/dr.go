@@ -54,6 +54,10 @@ const (
 	hubDREventsTable         = "hub_dr_events"
 	managerDRQuarantineTable = "manager_dr_quarantine"
 	managerDREventsTable     = "manager_dr_events"
+
+	// preparedApprovalUncertain mirrors approvalstore.PreparedApprovalUncertain locally
+	// so internal/db never reverse-imports assistant/approvaldurable/approvalstore.
+	preparedApprovalUncertain = "uncertain"
 )
 
 var (
@@ -954,7 +958,7 @@ func (d *DB) PromoteManagerDBTx(ctx context.Context, promoteRef, operator, reaso
 			SELECT $1, 'prepared_approvals', m.interaction_id, $3, m.prior_state, 'uncertain',
 				m.family || ':' || m.tool_name || ' (' || m.interaction_id || ')', convert_to(m.envelope::text, 'UTF8') FROM marked m
 			ON CONFLICT (promote_ref, source_table, row_key) DO NOTHING`,
-			promoteRef, PreparedApprovalUncertain, DRUncertainKindPreparedApproval)
+			promoteRef, preparedApprovalUncertain, DRUncertainKindPreparedApproval)
 		if err != nil {
 			return err
 		}

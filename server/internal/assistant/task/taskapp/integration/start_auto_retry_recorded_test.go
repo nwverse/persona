@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -232,7 +233,7 @@ func newAutoRetryService(t *testing.T, h *autoRetryHub, st *autoRetryStore, back
 	return s
 }
 
-func createAndWaitAutoRetryPlan(t *testing.T, s *assistant.Service, st *autoRetryStore, title string) (string, assistant.Todo) {
+func createAndWaitAutoRetryPlan(t *testing.T, s *assistant.Service, st *autoRetryStore, title string) (string, todobook.Todo) {
 	t.Helper()
 	planID := startAutoRetryPlan(t, s, title)
 	var todoID string
@@ -246,7 +247,7 @@ func createAndWaitAutoRetryPlan(t *testing.T, s *assistant.Service, st *autoRetr
 		todoID = planTaskSnapshot(t, st, planID).TodoID
 		return todoID != ""
 	})
-	var settled assistant.Todo
+	var settled todobook.Todo
 	waitWorkspaceCond(t, "auto-retry task start to settle", func() bool {
 		td, ok := todoByID(t, s, todoID)
 		if ok && (len(td.Agents) == 1 || td.StartError != "") {
@@ -322,24 +323,24 @@ func stuckRetryCount(t *testing.T, st *autoRetryStore, todoID string) int {
 	return 0
 }
 
-func todoByID(t *testing.T, s *assistant.Service, todoID string) (assistant.Todo, bool) {
+func todoByID(t *testing.T, s *assistant.Service, todoID string) (todobook.Todo, bool) {
 	t.Helper()
 	code, body := resumeHTTPJSON(t, s, http.MethodGet, "/api/v1/todos", nil)
 	if code != http.StatusOK {
-		return assistant.Todo{}, false
+		return todobook.Todo{}, false
 	}
 	var resp struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}
 	if json.Unmarshal(body, &resp) != nil {
-		return assistant.Todo{}, false
+		return todobook.Todo{}, false
 	}
 	for _, td := range resp.Todos {
 		if td.ID == todoID {
 			return td, true
 		}
 	}
-	return assistant.Todo{}, false
+	return todobook.Todo{}, false
 }
 
 func startAutoRetryPlan(t *testing.T, s *assistant.Service, title string) string {
@@ -614,13 +615,13 @@ func TestStartFailureSettlementMissingPlanMatchesLoadPlanError(t *testing.T) {
 		waitWorkspaceCond(t, "settlement to check missing plan", settlementChecked.Load)
 		s.Close()
 
-		var todos []assistant.Todo
+		var todos []todobook.Todo
 		code, body := resumeHTTPJSON(t, s, http.MethodGet, "/api/v1/todos", nil)
 		if code != http.StatusOK {
 			t.Fatalf("GET /api/v1/todos = %d %s", code, body)
 		}
 		var resp struct {
-			Todos []assistant.Todo `json:"todos"`
+			Todos []todobook.Todo `json:"todos"`
 		}
 		if err := json.Unmarshal(body, &resp); err != nil {
 			t.Fatal(err)
@@ -646,14 +647,14 @@ func TestStartFailureSettlementMissingPlanMatchesLoadPlanError(t *testing.T) {
 		}
 		s := newAutoRetryService(t, h, st, []time.Duration{})
 		_ = startAutoRetryPlan(t, s, "missing plan unkeyed start still fails")
-		var todo assistant.Todo
+		var todo todobook.Todo
 		waitWorkspaceCond(t, "unkeyed start on missing plan to settle", func() bool {
 			code, body := resumeHTTPJSON(t, s, http.MethodGet, "/api/v1/todos", nil)
 			if code != http.StatusOK {
 				return false
 			}
 			var resp struct {
-				Todos []assistant.Todo `json:"todos"`
+				Todos []todobook.Todo `json:"todos"`
 			}
 			if json.Unmarshal(body, &resp) != nil || len(resp.Todos) != 1 {
 				return false
@@ -2022,7 +2023,7 @@ func TestOfflineReconnectMintedKeyReleasesClaimAndReplaysOnce(t *testing.T) {
 		synctest.Wait()
 		// Second reconnect must replay the exact same minted key and link the session once.
 		s.NodeConnected(ctx, "box")
-		var settled assistant.Todo
+		var settled todobook.Todo
 		waitWorkspaceCond(t, "replayed minted key linked once", func() bool {
 			td, ok := todoByID(t, s, snap.TodoID)
 			if ok && (len(td.Agents) > 0 || td.StartError != "") {
@@ -2287,7 +2288,7 @@ func TestOfflineReconnectMintedKeyReleasesClaimAndReplaysOnce(t *testing.T) {
 		// The start behind the claim may still be ending, and this reconnect be refused. Then the sweep of queued starts
 		// has to start the task, as it does in production.
 		s.NodeConnected(ctx, "box")
-		var settled assistant.Todo
+		var settled todobook.Todo
 		waitWorkspaceCond(t, "postgres replayed minted key linked once", func() bool {
 			td, ok := todoByID(t, s, snap.TodoID)
 			if ok && (len(td.Agents) > 0 || td.StartError != "") {

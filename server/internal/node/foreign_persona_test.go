@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,7 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -154,7 +155,7 @@ func TestAnotherPersonasProfileIsNotScanned(t *testing.T) {
 
 // Offline assistant conversations of a non-default manager (<data dir>/assistant-m-<hex> and health-m-<hex>)
 // belong to this node's Persona stack, so scanOffline keeps them in the assistant bucket, isAssistantSession
-// recognizes them, and markStoppedIn leaves them writable rather than marking them as stopped terminal agents.
+// recognizes them, and MarkStoppedIn leaves them writable rather than marking them as stopped terminal agents.
 // Another Persona's non-default manager directory under a different home stays excluded (#22961).
 func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
@@ -176,10 +177,10 @@ func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	writePersonaTranscript(t, projects, projectName(otherMgrDir), foreign, otherMgrDir, "sdk-cli")
 	writePersonaTranscript(t, projects, "-src-app", agent, "/src/app", "cli")
 
-	offlineCache.Lock()
-	offlineCache.at = time.Time{}
-	offlineCache.Unlock()
-	rows := byID(n.sessionList(t.Context(), false))
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Restamp(time.Time{})
+	sessionlist.CachedScan().Unlock()
+	rows := byID(n.listing().List(t.Context(), false))
 	for _, id := range []string{ownMgr, ownHealth} {
 		row, ok := rows[id]
 		if !ok {
@@ -198,12 +199,12 @@ func TestOtherManagerOfflineAssistantNotMarkedStopped(t *testing.T) {
 	if n.isAssistantSession(foreign) {
 		t.Errorf("isAssistantSession(%s) = true, want false for another Persona", foreign)
 	}
-	// Ordinary stopped terminal agent is still marked read-only by markStoppedIn.
+	// Ordinary stopped terminal agent is still marked read-only by MarkStoppedIn.
 	agentRow, ok := rows[agent]
 	if !ok {
 		t.Fatalf("ordinary agent %s missing from sessionList", agent)
 	}
-	if agentRow.Capabilities == nil || agentRow.Capabilities.Send || !agentRow.Capabilities.Terminal || agentRow.ReadOnlyReason != stoppedReason {
+	if agentRow.Capabilities == nil || agentRow.Capabilities.Send || !agentRow.Capabilities.Terminal || agentRow.ReadOnlyReason != startflow.StoppedReason {
 		t.Errorf("ordinary stopped agent must stay read-only: caps=%+v reason=%q", agentRow.Capabilities, agentRow.ReadOnlyReason)
 	}
 }

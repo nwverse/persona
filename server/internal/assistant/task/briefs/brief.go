@@ -5,12 +5,13 @@
 package briefs
 
 import (
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db/todohistory"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"time"
 )
 
 // Package briefs owns the task brief book: the briefs themselves, each to-do's link to one, their locks, the order of

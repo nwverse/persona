@@ -254,13 +254,13 @@ func (s *Service) savePlacement(ctx context.Context, p *placement) {
 		rowMachine = p.Target
 	}
 	row := db.PlacementRow{ID: p.ID, TaskID: p.TaskID, Machine: rowMachine, SessionID: p.SessionID, At: p.At}
-	s.todos.confirmedPlacements.SaveRecord(ctx, s.store(), p.isPending(), row, p, s.logf)
+	s.tasks.confirmedPlacements.SaveRecord(ctx, s.store(), p.isPending(), row, p, s.logf)
 }
 
 // confirmPendingPlacement promotes an unconfirmed placement once a session_id is observed asynchronously.
 func (s *Service) confirmPendingPlacement(ctx context.Context, todoID, machine, sessionID string) {
-	s.todos.confirmedPlacements.Confirm(ctx, todoID, machine, sessionID, func(write context.Context) (bool, error) {
-		todo, ok := s.todoNow(todoID)
+	s.tasks.confirmedPlacements.Confirm(ctx, todoID, machine, sessionID, func(write context.Context) (bool, error) {
+		todo, ok := s.book().Now(todoID)
 		if !ok || todo.PlanID == "" {
 			return false, nil
 		}
@@ -353,7 +353,7 @@ func (s *Service) reportPlacement(ctx context.Context, p *placement, machine, la
 		p.hit(machine, placementrank.UnavailableHit(m.Online, m.StatusTimedOut), nil)
 	}
 	task := PlanTask{TodoID: p.TaskID, Machine: machine, Launcher: launcher}
-	if todo, ok := s.todoNow(p.TaskID); ok {
+	if todo, ok := s.book().Now(p.TaskID); ok {
 		task.Project = todo.Project
 	}
 	s.placeStart(withPlacement(ctx, p), &task, placementReport)
