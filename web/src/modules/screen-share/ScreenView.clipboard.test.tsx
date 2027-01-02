@@ -125,7 +125,7 @@ describe("ScreenView clipboard", () => {
     await act(async () => { await new Promise((res) => setTimeout(res, 600)); });
     expect(clipboard.readText).toHaveBeenCalled();
     expect(r.pasted).toEqual(["local text"]);
-    expect(r.keys).toEqual([[0x76, "KeyV", undefined]]);
+    expect(r.keys).toEqual([[0xffe3, "ControlLeft", true], [0x76, "KeyV", undefined], [0xffe3, "ControlLeft", false]]);
     // any other key still reaches noVNC
     act(() => void r.canvas.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyL", key: "l", ctrlKey: true, bubbles: true, cancelable: true })));
     expect(r.keys.at(-1)).toEqual([0, "KeyL", true]);

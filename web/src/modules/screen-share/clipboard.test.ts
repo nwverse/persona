@@ -14,6 +14,7 @@ class FakeRFB extends EventTarget implements ClipboardRFB {
     this.log.push(`paste:${text}`);
   }
   sendKey(keysym: number, code: string | null, down?: boolean) {
+    if (down !== undefined) return; // the shortcut's modifiers, held and let go: clipboard-node.test.ts
     this.keys.push([keysym, code, down]);
     this.log.push(`key:${keysym.toString(16)}`);
   }
