@@ -187,7 +187,7 @@ public enum ConversationChromePlacement: String, CaseIterable, SecondaryPlacemen
     }
 }
 
-/// The two controls on the line under a message that went to a direction's lead (#52083): the lead's name, which
+/// The two controls on the line under a message that went to a direction lead (#52083): the name of the lead, which
 /// opens its conversation, and Send to Persona instead. The region sits behind the `front_lane` feature, which is
 /// off by default, so both are offered from the start to an owner who turned the lane on. The line has no menu:
 /// any placement but hidden shows the control in place.
