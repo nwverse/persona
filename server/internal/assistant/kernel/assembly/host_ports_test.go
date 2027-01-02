@@ -1239,37 +1239,25 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewAgentNaming", func(t *testing.T) {
 		full := AgentNamingPorts{
-			ArchivedRow: func(context.Context, string, string) (proto.Session, bool, error) { return proto.Session{}, false, nil },
-			Ask:         func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
+			Ask: func(context.Context, proto.Interaction) (proto.Resolution, error) { return proto.Resolution{}, nil },
 			FindAgent: func(context.Context, string, string) (assistantwire.Device, proto.Session, error) {
 				return assistantwire.Device{}, proto.Session{}, nil
 			},
-			FleetMachine:     func(string) (string, func(proto.Session) bool, bool) { return "", nil, false },
-			FleetOn:          func() bool { return false },
-			InteractionPages: func() agentnaming.InteractionPager { return nil },
-			IsMain:           func(context.Context, string) bool { return false },
-			Models:           func() *models.Component { return nil },
-			NamingPrefs:      func(context.Context) (agentnaming.Prefs, bool) { return agentnaming.Prefs{}, false },
-			PublishSessions:  func(string) {},
-			UseHerdrTabName:  func(context.Context) bool { return false },
-			UserSpoke:        func(error) bool { return false },
+			FleetMachine:    func(string) (string, func(proto.Session) bool, bool) { return "", nil, false },
+			IsMain:          func(context.Context, string) bool { return false },
+			NamingPrefs:     func(context.Context) (agentnaming.Prefs, bool) { return agentnaming.Prefs{}, false },
+			PublishSessions: func(string) {},
 		}
 		assertMissingPortPanic(t, "Base", func() { NewAgentNaming(nil, nonNilRoutes, nonNilSessions, full) })
 		assertMissingPortPanic(t, "Routes", func() { NewAgentNaming(nonNilBase, nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewAgentNaming(nonNilBase, nonNilRoutes, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[AgentNamingPorts]{
-			{"ArchivedRow", func(p *AgentNamingPorts) { p.ArchivedRow = nil }},
 			{"Ask", func(p *AgentNamingPorts) { p.Ask = nil }},
 			{"FindAgent", func(p *AgentNamingPorts) { p.FindAgent = nil }},
 			{"FleetMachine", func(p *AgentNamingPorts) { p.FleetMachine = nil }},
-			{"FleetOn", func(p *AgentNamingPorts) { p.FleetOn = nil }},
-			{"InteractionPages", func(p *AgentNamingPorts) { p.InteractionPages = nil }},
 			{"IsMain", func(p *AgentNamingPorts) { p.IsMain = nil }},
-			{"Models", func(p *AgentNamingPorts) { p.Models = nil }},
 			{"NamingPrefs", func(p *AgentNamingPorts) { p.NamingPrefs = nil }},
 			{"PublishSessions", func(p *AgentNamingPorts) { p.PublishSessions = nil }},
-			{"UseHerdrTabName", func(p *AgentNamingPorts) { p.UseHerdrTabName = nil }},
-			{"UserSpoke", func(p *AgentNamingPorts) { p.UserSpoke = nil }},
 		}, func(p AgentNamingPorts) { NewAgentNaming(nonNilBase, nonNilRoutes, nonNilSessions, p) })
 		if NewAgentNaming(nonNilBase, nonNilRoutes, nonNilSessions, full) == nil {
 			t.Fatal("NewAgentNaming returned nil")

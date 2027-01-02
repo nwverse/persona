@@ -1,4 +1,4 @@
-package botguard_test
+package mentions_test
 
 import (
 	"context"
@@ -17,9 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/botport"
-	"github.com/nwverse/persona/server/internal/extmgr/botguard"
-	_ "github.com/nwverse/persona/server/internal/modules/all"
+	"github.com/nwverse/persona/server/internal/modules/lark/feishubot"
+	mentionssvc "github.com/nwverse/persona/server/internal/modules/lark/mentions"
 )
 
 type wakeRequestFixture struct {
@@ -105,27 +104,27 @@ func TestBotMentionWakeCorrelatesEitherArrivalOrder(t *testing.T) {
 	}
 }
 
-func TestBotMentionWakeRequiresRegisteredConnectorAndActiveProcess(t *testing.T) {
+func TestBotMentionWakePostMentionMatchesUnionAndUserID(t *testing.T) {
 	w := newWakeWorld(t)
-	for _, caller := range []struct {
-		extension, channel string
-		active             bool
-	}{
-		{"another-connector", "larkx", true},
-		{"larkx", "another-channel", true},
-		{"larkx", "larkx", false},
-	} {
-		for _, method := range []string{"feishu_bot_identity", "feishu_bot_wake"} {
-			_, handled, err := w.state.WakeChannelCall(w.wakeHost(), caller.extension, caller.channel, method,
-				json.RawMessage(`{}`), func() bool { return caller.active })
-			if !handled || err == nil {
-				t.Fatalf("%s allowed caller %+v", method, caller)
-			}
-		}
+	at := time.Now()
+	post := `{"content":[[{"tag":"at","user_id":"on_bot"},{"tag":"text","text":" check"}]]}`
+	ev := botcard.MessageEvent{}
+	ev.Sender.SenderType, ev.Sender.SenderID.OpenID = "user", "ou_me"
+	ev.Message.ChatID, ev.Message.ChatType, ev.Message.MessageType = askChat, "group", "post"
+	ev.Message.MessageID, ev.Message.CreateTime, ev.Message.Content = "om_post", strconv.FormatInt(at.UnixMilli(), 10), post
+	ev.Message.Mentions = []botcard.Mention{{
+		Key: "@_user_1", Name: "Persona",
+		ID: botcard.UserID{OpenID: "ou_bot", UnionID: "on_bot", UserID: "u_bot"},
+	}}
+
+	// The official post event must be matched through the preserved union/user ids and then
+	// satisfy the wake claim with the original message anchor.
+	w.send(t, ev)
+	req := w.mentionWakeRequest(t, askChat, "check", "already_in_chat", at)
+	if err := w.botWake(req); err != nil {
+		t.Fatal(err)
 	}
-	if w.api.count("/open-apis/") != 0 || len(w.handed()) != 0 {
-		t.Fatal("an unauthorized caller reached the paired bot")
-	}
+	w.checkWakeHandoff(t, "om_post")
 }
 
 func TestBotMentionWakeLeavesNativeGroupRoutesInCharge(t *testing.T) {
@@ -858,7 +857,7 @@ type wakeTestAPI struct {
 	read  map[string]any
 }
 
-func newWakeTestAPI(t *testing.T) (*wakeTestAPI, botport.Client) {
+func newWakeTestAPI(t *testing.T) (*wakeTestAPI, *feishubot.Client) {
 	t.Helper()
 	f := &wakeTestAPI{read: make(map[string]any)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -882,10 +881,7 @@ func newWakeTestAPI(t *testing.T) (*wakeTestAPI, botport.Client) {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	api := botport.New("cli_test", "s3cret", srv.URL)
-	if api == nil {
-		t.Skip("requires the Lark module")
-	}
+	api := feishubot.New("cli_test", "s3cret", srv.URL)
 	return f, api
 }
 
@@ -919,13 +915,13 @@ func (f *wakeTestAPI) sends() string {
 
 type wakeWorld struct {
 	log      func(string, ...any)
-	notice   func(context.Context, botport.Client, string, string, string, string, string)
+	notice   func(context.Context, *feishubot.Client, string, string, string, string, string)
 	clock    func() time.Time
 	wait     func(context.Context, time.Duration) bool
-	target   botguard.WakeTarget
-	state    botguard.WakeState
+	target   mentionssvc.Target
+	service  *mentionssvc.Service
 	api      *wakeTestAPI
-	grants   botguard.WakeGrants
+	grants   mentionssvc.Grants
 	mu       sync.Mutex
 	messages []assistantwire.FeishuMessage
 	sources  []botcard.MessageEvent
@@ -933,6 +929,19 @@ type wakeWorld struct {
 	topic    bool
 	read     bool
 }
+
+type wakeTarget struct {
+	client   *feishubot.Client
+	pairedAt time.Time
+	world    *wakeWorld
+}
+
+func (t wakeTarget) Client() mentionssvc.Client { return t.client }
+func (t wakeTarget) OwnerID() string            { return "ou_me" }
+func (t wakeTarget) OwnerChatID() string        { return "oc_p2p" }
+func (t wakeTarget) PairedAt() time.Time        { return t.pairedAt }
+func (t wakeTarget) Blocked(chatID string) bool { return chatID != "" && chatID == t.world.blocked }
+func (t wakeTarget) Topic(chatID string) bool   { return chatID == topicChat && t.world.topic }
 
 func newWakeWorld(t *testing.T) *wakeWorld {
 	t.Helper()
@@ -943,44 +952,81 @@ func newLoggedWakeWorld(t *testing.T, log *wakeTestLog) *wakeWorld {
 	t.Helper()
 	api, client := newWakeTestAPI(t)
 	w := &wakeWorld{api: api, clock: time.Now, log: log.log}
-	w.target = botguard.NewWakeTarget(client, "ou_me", "oc_p2p", time.Now(),
-		func(chat string) bool { return chat != "" && chat == w.blocked },
-		func(chat string) bool { return chat == topicChat && w.topic },
-	)
-	w.notice = func(ctx context.Context, api botport.Client, _, ownerChat, _, _, uuid string) {
+	w.target = wakeTarget{client: client, pairedAt: time.Now(), world: w}
+	w.notice = func(ctx context.Context, api *feishubot.Client, _, ownerChat, _, _, uuid string) {
 		if _, err := api.Send(ctx, "chat_id", ownerChat, botcard.TypeText, botcard.TextContent("Invitation status"), uuid); err != nil {
 			t.Error(err)
 		}
 	}
+	w.service = mentionssvc.NewService(w)
 	return w
 }
 
-func (w *wakeWorld) wakeHost() botguard.WakeHost {
-	return botguard.NewWakeHost(
-		func() botguard.WakeTarget { return w.target }, w.clock, w.wait, w.log,
-		func(botport.Client) (string, string) { return "ou_bot", "Persona" },
-		func() botguard.WakeGrants { return w.grants }, w.notice,
-		func(_ botport.Client, _ string, _ time.Time, ev botcard.MessageEvent, message assistantwire.FeishuMessage, _ time.Time) error {
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			w.sources = append(w.sources, ev)
-			w.messages = append(w.messages, message)
-			return nil
-		}, 16<<20,
-	)
+// Clock implements the test Host.
+func (w *wakeWorld) Clock() time.Time { return w.clock() }
+
+// Wait implements the test Host with the production timer fallback.
+func (w *wakeWorld) Wait(ctx context.Context, delay time.Duration) bool {
+	if delay == 0 || ctx.Err() != nil {
+		return ctx.Err() == nil
+	}
+	if w.wait != nil {
+		return w.wait(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
+// Logf implements the test Host.
+func (w *wakeWorld) Logf(format string, args ...any) { w.log(format, args...) }
+
+// BotInfo implements the test Host.
+func (w *wakeWorld) BotInfo(mentionssvc.Client) (string, string) { return "ou_bot", "Persona" }
+
+// OwnerGrants implements the test Host.
+func (w *wakeWorld) OwnerGrants() mentionssvc.Grants { return w.grants }
+
+// NativeRoute mirrors the Core /read and /ai classification; opted-in topic groups arrive
+// through the target's Topic callback.
+func (w *wakeWorld) NativeRoute(ev botcard.MessageEvent, bot string, reads bool) bool {
+	msg := ev.Message
+	content := botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions)
+	isBot := func(m botcard.Mention) bool { return m.ID.OpenID == bot }
+	command := content.StripLeadingMentions(msg.Mentions, isBot)
+	_, ai := botcard.AICommand(command)
+	_, read := botcard.ReadCommand(command)
+	return ai || read && reads
+}
+
+// Notice implements the test Host.
+func (w *wakeWorld) Notice(ctx context.Context, api mentionssvc.Client, ownerID, ownerChatID, chatID, status, uuid string) {
+	w.notice(ctx, api.(*feishubot.Client), ownerID, ownerChatID, chatID, status, uuid)
+}
+
+// Accept implements the test Host.
+func (w *wakeWorld) Accept(_ mentionssvc.Client, _ string, _ time.Time, ev botcard.MessageEvent, message assistantwire.FeishuMessage, _ time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sources = append(w.sources, ev)
+	w.messages = append(w.messages, message)
+	return nil
+}
+
+// MaxRequestBytes implements the test Host.
+func (w *wakeWorld) MaxRequestBytes() int { return 16 << 20 }
+
 func (w *wakeWorld) botWake(raw json.RawMessage) error {
-	_, _, err := w.state.WakeChannelCall(w.wakeHost(), "larkx", "larkx", "feishu_bot_wake", raw, func() bool { return true })
-	return err
+	return w.service.Claim(w.target, raw)
 }
 
 func (w *wakeWorld) botWakeIdentity(raw json.RawMessage) (map[string]string, error) {
-	result, _, err := w.state.WakeChannelCall(w.wakeHost(), "larkx", "larkx", "feishu_bot_identity", raw, func() bool { return true })
-	if err != nil {
-		return nil, err
-	}
-	return result.(map[string]string), nil
+	return w.service.Target(w.target, raw)
 }
 
 func (w *wakeWorld) handed() []string {
@@ -1027,23 +1073,5 @@ func askEvent(id, from, text string, mentions []botcard.Mention, fields map[stri
 
 func (w *wakeWorld) send(t *testing.T, ev botcard.MessageEvent) {
 	t.Helper()
-	w.state.ObserveBotMention(w.target, ev, "ou_bot", w.read, time.Now())
-}
-
-func TestTopicsCommandText(t *testing.T) {
-	bot := []botcard.Mention{{Key: "@_user_1", Name: "Persona"}}
-	for _, c := range []struct {
-		text     string
-		on, isIt bool
-	}{
-		{"/topics", true, true}, {"/Topics on", true, true}, {"  /topics off ", false, true}, {"／topics", true, true},
-		{"/话题群", true, true}, {"/话题群 关", false, true}, {"@_user_1 /topics", true, true}, {"@Persona /topics off", false, true},
-		{"/topics now", false, false}, {"/topics off now", false, false}, {"/topicsoff", false, false}, {"topics", false, false},
-		{"@_user_1 请 /topics", false, false}, {"/new", false, false}, {"", false, false},
-	} {
-		cmd, _, isIt := botguard.ParseTopicsCommand(c.text, bot)
-		if on := cmd == "on" || cmd == "home"; on != c.on || isIt != c.isIt { // "home" is on too
-			t.Errorf("topicsCmd(%q) on = %v, %v; want %v, %v", c.text, on, isIt, c.on, c.isIt)
-		}
-	}
+	w.service.Observe(w.target, ev, "ou_bot", w.read, time.Now())
 }
