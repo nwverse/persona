@@ -56,10 +56,10 @@ func TestBusyRefusalDistinguishesBackgroundTasksTurnAndCompacting(t *testing.T) 
 			{"task_id": "t2", "task_type": "monitor", "description": "tail server logs", "started_at": started.Add(5 * time.Minute)},
 		})
 		snapshot := NewTaskSnapshot(running)
+		p.Observe(snapshot, false, false)
 		if _, _, err := snapshot.Outcome(); err != nil {
 			t.Fatalf("task snapshot: %v", err)
 		}
-		p.Observe(snapshot, false, false)
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			ctx := i18n.With(context.Background(), lang)
 			re, payload := decodeBusyRefusal(t, BusyRefusal(ctx, p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))

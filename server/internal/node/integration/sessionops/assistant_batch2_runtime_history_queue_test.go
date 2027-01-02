@@ -84,7 +84,9 @@ func TestResumeOnlyRuntimeSessionAwayBeforeInitialSessionsList(t *testing.T) {
 	conn.tell("runtime.sessions", map[string]any{"sessions": []proto.Session{{
 		SessionID: sid, Cwd: cwd, Status: proto.StatusIdle, Launcher: "agy",
 	}}})
-	n.untilRow("runtime listed session", sid, func(s proto.Session) bool { return s.SessionID == sid })
+	n.untilRow("runtime listed session", sid, func(s proto.Session) bool {
+		return s.SessionID == sid && s.SourceKind == proto.SourceRuntime && s.Status == proto.StatusIdle
+	})
 
 	rep = n.call("assistant.send", map[string]any{
 		"session_id":   sid,
