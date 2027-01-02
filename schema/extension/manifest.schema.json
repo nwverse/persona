@@ -1296,10 +1296,13 @@
         "ledger": {"type": "string", "enum": ["rulebook"], "description": "Its only effect is this hub-guarded ledger (needs reversible and resource_arg)."}
       },
       "required": ["action"],
-      "allOf": [{
-        "if": {"required": ["dry_run_arg"]},
-        "then": {"anyOf": [{"required": ["ledger"]}, {"required": ["internal_only"], "properties": {"internal_only": {"const": true}}}]}
-      }]
+      "anyOf": [
+        {"not": {"required": ["dry_run_arg"]}},
+        {
+          "anyOf": [{"required": ["ledger"]}, {"required": ["internal_only"], "properties": {"internal_only": {"const": true}}}],
+          "properties": {"action": {"not": {"pattern": "(^|[^a-zA-Z0-9])(send|post|reply|forward|comment|publish|share|invite|react|buy|purchase|pay|charge|order|subscribe|delete|remove|destroy|erase|purge|trash|archive|move|close|cancel|revoke|reset|drop|wipe|uninstall|merge|passwords?|credentials?|secrets?|oauth|otp)([^a-zA-Z0-9]|$)"}}}
+        }
+      ]
     },
     "ConnectorItem": {
       "description": "The connector protocol's manifest (docs/protocol/connector-protocol.md).",

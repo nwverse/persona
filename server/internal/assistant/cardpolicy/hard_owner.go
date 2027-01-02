@@ -173,6 +173,10 @@ func OwnCardSource(ix proto.Interaction, outboundVerb bool) string {
 
 // InputCardSourceWithWhy derives the ledger source for an interaction push without Service-owned ask state.
 func InputCardSourceWithWhy(ix proto.Interaction, outboundVerb, escalated bool, whyOwner string) string {
+	// Keep the escalation source for a class stamped from the supervisor's reason.
+	if escalated && ix.Delegate != nil && ix.DecisionClass.Valid() && ix.DecisionClass == AskUserDecisionClass(whyOwner, "") {
+		return EscalatedCardSource(whyOwner)
+	}
 	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		if src := QuestionOwnerSource(ix); src != "" {
 			return src

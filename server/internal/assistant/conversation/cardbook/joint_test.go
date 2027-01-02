@@ -377,6 +377,9 @@ func TestReversibleReviewClimbsToMainAndStops(t *testing.T) {
 	if route != RouteAttached {
 		t.Fatal("not routed")
 	}
+	if _, ok := b.Woken(NewWake(ix.ID, "lead", ix.CreatedAt, start, true), start); !ok {
+		t.Fatal("reviewer could not receive the initial wake")
+	}
 	tick := func(step int) Overdue {
 		return b.AdvanceOverdue(start.Add(time.Duration(step)*2*time.Minute), NewHolds(time.Minute, time.Hour, 2), &sessionList{}, func(string) bool { return false }, "", func(proto.Interaction) bool { return true })
 	}

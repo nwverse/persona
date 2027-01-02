@@ -141,3 +141,24 @@ func TestWithdrawVersusApply(t *testing.T) {
 		}
 	}
 }
+
+func TestWithdrawalDuringClarificationStopsLaterAnswer(t *testing.T) {
+	p, _, ix, d := ownApproval(t, approval.FamilyExtConnector)
+	p.run = "question"
+	var applied atomic.Int32
+	a := cardbook.NewPrepared(t.Context(), applying(d, &applied), false)
+	a.Persisted(d)
+	card := p.register(ix, a)
+	p.cards.StartWait(card, p.Windows())
+	if err := (ClarifyFlow{}).ClarifyAt(p, t.Context(), ix.ID, "What changes?", "question", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.durable.WithdrawOwnCard(t.Context(), ix.ID, "m1", "s1", "obsolete", nil, &ix, nil, p, nil); err != nil {
+		t.Fatal(err)
+	}
+	(ClarifyFlow{}).ChannelEnded(p, ix.ID, "question")
+	_ = (ResolveFlow{}).AnswerPrepared(p, t.Context(), card, allow(), false, false, cardbook.NewAnswerer("", anyCard))
+	if applied.Load() != 0 || p.cards.Has(ix.ID) || p.count("journal aborted") != 1 {
+		t.Fatal("withdrawn clarification resumed")
+	}
+}

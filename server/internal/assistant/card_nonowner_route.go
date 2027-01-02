@@ -481,6 +481,8 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		data.Target = s.outboundCardTarget(ctx, ix, cfg.Main)
 	}
 	msg := routedCardRelay(ix, src, now, data)
+	// Keep the direct answer instructions, but bind this wake to its ladder rung.
+	msg.CardRouted = ix.InternalReversible
 	if goneAnnounceAfterRoute != nil {
 		goneAnnounceAfterRoute()
 	}
