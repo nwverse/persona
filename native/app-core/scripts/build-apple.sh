@@ -121,6 +121,7 @@ KEY=$(
     {
       find "$CORE/crates/persona-core" "$CORE/crates/persona-core-runtime" "$CORE/crates/persona-core-ffi" -type f -print
       printf '%s\n' "$CORE/Cargo.lock" "$CORE/Cargo.toml" "$CORE/rust-toolchain.toml" "$SCRIPT"
+      printf '%s\n' "$ROOT/server/internal/node/preview/local/handoff_custom_schemes.txt"
     } | LC_ALL=C sort | while IFS= read -r source; do
       printf '%s\0' "${source#"$ROOT/"}"
       sha256 < "$source"

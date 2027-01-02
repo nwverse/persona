@@ -24,7 +24,7 @@ agentswitch           4    # embeds platform.Base, platform.SessionLookup
 logicalhistory        6    # embeds platform.Base, platform.Routes
 convswitch            5    # embeds platform.Base, platform.Routes
 trackapi              5    # embeds platform.Base, platform.Routes
-task/supervisionpolicy 20   # embeds nothing
+task/supervisionpolicy 15   # embeds nothing
 feed                  6    # embeds platform.Base
 approvaldurable       4    # embeds platform.Base
 autofresh             4    # embeds platform.Base

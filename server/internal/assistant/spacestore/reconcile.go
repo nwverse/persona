@@ -5,14 +5,14 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	doc "github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 )
 
 // A restart loses the in-flight marker. Reconstruct possible state-only writes
 // from the retained user regions and states before treating a file as a new edit.
-func knownCopy(v db.SpaceDoc, history []db.SpaceDoc, digest, watermark, mid string) bool {
+func knownCopy(v spacedocstore.SpaceDoc, history []spacedocstore.SpaceDoc, digest, watermark, mid string) bool {
 	if digest == v.Digest || digest == watermark || digest == mid {
 		return true
 	}
@@ -36,7 +36,7 @@ func knownCopy(v db.SpaceDoc, history []db.SpaceDoc, digest, watermark, mid stri
 
 // reconcile only imports from previously synchronized computers. A first delivery
 // saves a divergent local copy for recovery, including after explicit adoption.
-func (s *Store) reconcile(ctx context.Context, l *lane, v db.SpaceDoc, m target, cur w.SpaceMD, watermark string, imported *string) (db.SpaceDoc, error) {
+func (s *Store) reconcile(ctx context.Context, l *lane, v spacedocstore.SpaceDoc, m target, cur w.SpaceMD, watermark string, imported *string) (spacedocstore.SpaceDoc, error) {
 	if cur.Digest == v.Digest || cur.Digest == watermark || cur.Digest == l.intermediate[m.id] {
 		return v, nil
 	}
@@ -106,7 +106,7 @@ func (s *Store) synchronize(ctx context.Context, slug string, l *lane, force boo
 			}
 		}
 		err := s.deliver(ctx, l, slug, m, &imported)
-		if errors.Is(err, db.ErrSpaceDocChanged) {
+		if errors.Is(err, spacedocstore.ErrSpaceDocChanged) {
 			return err
 		}
 		l.retry[m.id] = err != nil && l.manual[m.id] == ""

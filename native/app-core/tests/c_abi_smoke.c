@@ -4996,6 +4996,69 @@ static void check_lookup_background_presets(const char *fixtures, const char *ma
     jfree(manifest);
 }
 
+static void check_handoff(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *folder;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"preview_handoff", "preview-handoff", 36, persona_core_project_preview_handoff},
+        {"plan_continuation", "plan-continuation", 37, persona_core_project_plan_continuation},
+        {"persona_cards", "persona-cards", 4, persona_core_project_persona_cards},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (!manifest || manifest->kind != J_OBJECT || jcount(manifest) != 3 || !jget(manifest, "preview_handoff") ||
+        !jget(manifest, "plan_continuation") || !jget(manifest, "persona_cards")) {
+        fail("handoff", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s/cases.json", fixtures, suites[s].folder);
+        JValue *doc = load_json(path);
+        const JValue *rows = jget(doc, "cases"), *names = jget(manifest, kind);
+        const JValue *conversation = jget(doc, "conversation");
+        long version = 0;
+        int plans = project == persona_core_project_plan_continuation;
+        int valid = plans ? jstr(conversation) && *jstr(conversation) : jint(jget(doc, "version"), &version) && version == 1;
+        if (!valid || !ordered_manifest_matches(rows, names, suites[s].count)) {
+            fail(kind, "manifest", "invalid fixture or reordered cases");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, "manifest", rows, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < jcount(rows); ++i) {
+            const JValue *row = jat(rows, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = NULL;
+            if (plans) {
+                request = jnew(J_OBJECT);
+                if (!jset(request, "conversation", jclone(conversation)) || !jset(request, "plans", jclone(jget(row, "plans"))) ||
+                    !jset(request, "todos", jclone(jget(row, "todos")))) fail(kind, name, "cannot build request");
+                input = request;
+            }
+            if (!i) check_snapshot_limits(project, kind, input);
+            JValue *actual = project_case(project, input);
+            if (!actual || !want || !jequal(actual, want)) fail(kind, name, "complete result differs");
+            else ++matched;
+            JValue *wrong = jclone(want);
+            if (!jset(wrong, "unexpected", jbool_value(1)) || jequal(actual, wrong))
+                fail(kind, name, "changed expectation not detected");
+            jfree(wrong);
+            jfree(actual);
+            jfree(request);
+        }
+        if (matched != suites[s].count) fail(kind, "manifest", "incomplete replay");
+        printf("c-abi: %s %zu/%zu complete results; verified input limits and manifest order\n", kind, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 static void check_halfclose_handoff_plan(const char *fixtures, const char *manifest_path) {
     static const struct {
         const char *kind, *file, *section, *operation;
@@ -5077,7 +5140,7 @@ static void check_halfclose_handoff_plan(const char *fixtures, const char *manif
 }
 
 int main(int argc, char **argv) {
-    if (argc != 35) {
+    if (argc != 36) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -5091,7 +5154,7 @@ int main(int argc, char **argv) {
                         "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
                         "<meeting and capability manifest> "
                         "<alignment, highlights and push manifest> <lookup, background and presets manifest> "
-                        "<half-close, handoff and plan manifest>\n");
+                        "<handoff manifest> <half-close, handoff and plan manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -5130,6 +5193,7 @@ int main(int argc, char **argv) {
         "meeting-echo/cases.json", "meeting-transcription-problems/cases.json", "capability-matrix/cases.json",
         "speakers-align/cases.json", "agent-highlights/ranking.json", "todo-push/todo_decide_push.json",
         "people-lookup-bounds/cases.json", "main-chat-background/cases.json", "onboard-presets/cases.json",
+        "preview-handoff/cases.json", "plan-continuation/cases.json", "persona-cards/cases.json",
         "port-halfclose/control_frames.json", "handoff-todo-sync/cases.json", "plan-snapshot/cases.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
@@ -5183,7 +5247,8 @@ int main(int argc, char **argv) {
     check_meeting_capabilities(argv[1], argv[31]);
     check_alignment_highlights_push(argv[1], argv[32]);
     check_lookup_background_presets(argv[1], argv[33]);
-    check_halfclose_handoff_plan(argv[1], argv[34]);
+    check_handoff(argv[1], argv[34]);
+    check_halfclose_handoff_plan(argv[1], argv[35]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

@@ -97,11 +97,17 @@ pub mod passed_up_cards;
 #[cfg(feature = "lookup-background-presets")]
 pub mod people_lookup_bounds;
 pub mod permission_title;
+#[cfg(feature = "handoff-replay")]
+pub mod persona_cards;
+#[cfg(feature = "handoff-replay")]
+pub mod plan_continuation;
 #[cfg(feature = "halfclose-handoff-plan")]
 pub mod plan_snapshot;
 #[cfg(feature = "halfclose-handoff-plan")]
 pub mod port_halfclose;
 pub mod pref_scope;
+#[cfg(feature = "handoff-replay")]
+pub mod preview_handoff;
 pub mod prompt_cache;
 pub mod provider_import_link;
 pub mod recents;

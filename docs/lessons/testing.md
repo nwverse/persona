@@ -866,6 +866,14 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Compare the preview offer before browser parsing (#53351)
+
+The node validates the page with a resolver that never looks up names. A private IP literal needs consent;
+a DNS name has no resolved address at this stage. The client link classifier deliberately treats local names
+more strictly. Share the literal and metadata checks, not the final classification. Compare the raw fields to
+the node first, then pass the event to the Web parser. For example, Go 1.27 accepts a stray closing bracket
+in a DNS name, while the Web URL parser rejects it. Assert both outcomes. Neither result authorizes navigation.
+
 ## Exercise the generated Node-API callbacks without changing device registration (#53152)
 
 A host helper checks computation but not the addon's argument conversion. In a Linux link of the OHOS binding,

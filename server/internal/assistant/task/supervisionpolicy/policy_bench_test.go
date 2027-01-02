@@ -31,7 +31,11 @@ type rapidPolicyBenchHost struct {
 }
 
 func (h rapidPolicyBenchHost) Session(_ context.Context, machine, id string) (proto.Session, bool) {
-	return proto.Session{MachineID: machine, SessionID: id, Assistant: true}, id != ""
+	c := proto.Session{MachineID: machine, SessionID: id, Assistant: true}
+	if h.busy {
+		c.Status = proto.StatusWorking
+	}
+	return c, id != ""
 }
 
 func (rapidPolicyBenchHost) Settings(context.Context) Settings { return rapidPolicyBenchSettings{} }
@@ -46,15 +50,17 @@ func (rapidPolicyBenchHost) SideFacts(context.Context, string, string) (bool, bo
 
 func (rapidPolicyBenchHost) SameMachine(a, b string) bool { return a == b }
 
-func (rapidPolicyBenchHost) DirectionMachine(context.Context, Settings, string) string { return home }
+func (rapidPolicyBenchHost) DirectionTarget(context.Context, Settings, string) (string, bool) {
+	return home, false
+}
 
-func (rapidPolicyBenchHost) IsBackgroundCallerOn(context.Context, string, string) bool { return false }
+func (rapidPolicyBenchHost) BackgroundRole(context.Context, string, string) (bool, bool) {
+	return false, false
+}
 
-func (rapidPolicyBenchHost) IsBackgroundSession(context.Context, string) bool { return false }
-
-func (rapidPolicyBenchHost) GuestOf(context.Context, string, string) (bool, error) { return false, nil }
-
-func (h rapidPolicyBenchHost) LeadIdle(proto.Session, bool) bool { return !h.busy }
+func (rapidPolicyBenchHost) ConversationIdentity(context.Context, string, string) (ConversationIdentity, error) {
+	return ConversationIdentity{}, nil
+}
 
 func (rapidPolicyBenchHost) RecordSupervisionRole(context.Context, string, string, supervisionrole.Role) error {
 	return nil
@@ -68,24 +74,16 @@ func (rapidPolicyBenchHost) DirectionNotesForSend(_ context.Context, _ string, _
 	return "", role, nil
 }
 
-func (rapidPolicyBenchHost) LeaderDirectOn(context.Context, string) bool { return false }
-
 func (rapidPolicyBenchHost) NodeAnnounced(string, string) bool { return false }
-
-func (rapidPolicyBenchHost) ConversationOriginOf(context.Context, string, string) (string, string, string, bool, error) {
-	return "", "", "", false, nil
-}
-
-func (rapidPolicyBenchHost) RunsScheduledTask(context.Context, string) bool { return false }
-
-func (rapidPolicyBenchHost) TwinPlace(string, bool) (assistantwire.TonePlace, proto.ToneCardRef, bool, bool) {
-	return assistantwire.TonePlace{}, proto.ToneCardRef{}, false, false
-}
 
 func (rapidPolicyBenchHost) ToneRevision(context.Context) assistantwire.ToneRevision { return 0 }
 
-func (rapidPolicyBenchHost) ToneBlock(context.Context, tonecards.Session) (string, string, bool, bool) {
-	return "", "", false, false
+func (rapidPolicyBenchHost) ResolveTone(context.Context, string, bool, tonecards.Session) (ToneResolution, bool) {
+	return ToneResolution{}, true
+}
+
+func (rapidPolicyBenchHost) AgentCallTarget(context.Context, string, string, string, string) (AgentCallTarget, bool, error) {
+	return AgentCallTarget{}, false, nil
 }
 
 var (

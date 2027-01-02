@@ -221,6 +221,12 @@ PersonaCoreBytes persona_core_project_people_lookup_bounds(const uint8_t *input,
 PersonaCoreBytes persona_core_project_main_chat_background(const uint8_t *input, size_t length);
 // {preset, enabled?, before?, request_changes?} -> {changes} or {error}. Never applies a change.
 PersonaCoreBytes persona_core_project_onboard_presets(const uint8_t *input, size_t length);
+// {kind, url, allow_private} plus origin for blocked navigations -> node offer only, never permission to open a URL.
+PersonaCoreBytes persona_core_project_preview_handoff(const uint8_t *input, size_t length);
+// {conversation, plans, todos, now?} -> ordered cards keyed by plan ID, including empty lines.
+PersonaCoreBytes persona_core_project_plan_continuation(const uint8_t *input, size_t length);
+// {sessions, interactions, muted?} -> {card_ids} for one manager, in the supplied order.
+PersonaCoreBytes persona_core_project_persona_cards(const uint8_t *input, size_t length);
 // Offline replays only (512 KiB input; empty bytes on refusal; absent from Android Release).
 // {operation: control, input: text} -> {valid}; sequence takes [{kind,payload}] -> {abort,eof_delivered,data}.
 PersonaCoreBytes persona_core_project_port_halfclose(const uint8_t *input, size_t length);

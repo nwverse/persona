@@ -2,6 +2,7 @@ package supervisionpolicy
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -28,6 +29,13 @@ func TestCodeModeGuidanceOnStartAndResume(t *testing.T) {
 		{name: "guest resume", id: main, level: "primary", setup: func(f *fake) { f.guests = map[string]bool{"home/main": true} }},
 		{name: "inbox start", level: "read", params: map[string]any{"origin": "inbox"}},
 		{name: "meeting followup", level: "read", id: main, setup: func(f *fake) { f.origins = map[string]noted{main: {origin: "meeting_followup"}} }},
+		{name: "unreadable origin", level: "read", id: main, setup: func(f *fake) { f.originErr = errors.New("origins unreadable") }},
+		{name: "unreadable guest on ordinary conversation", level: "read", id: "ordinary", setup: func(f *fake) {
+			f.list(assistantRow(home, "ordinary"))
+			f.noSide = map[string]bool{"home/ordinary": true}
+			f.guestErr = errors.New("guests unreadable")
+		}},
+		{name: "scheduled task", level: "read", id: main, setup: func(f *fake) { f.scheduled = map[string]bool{main: true} }},
 		{name: "background", id: bg, level: "primary"},
 		{name: "restricted set", id: main, level: "primary", params: map[string]any{"tool_set": "supervise"}},
 		{name: "routine", id: main, level: "primary", params: map[string]any{"task_execution": true}},
