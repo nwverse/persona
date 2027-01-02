@@ -228,6 +228,46 @@ func (n *Node) autoCompanionsOn() bool {
 	return n.autoCompanions || (n.runtimeHost != nil && n.runtimeHost.autoCompanions)
 }
 
+// resumeRuntime is the connected runtime that takes conversation id of record st, nil when none does, and the launcher
+// the conversation is known by.
+func (n *Node) resumeRuntime(id, launcher string, st record.View) (*runtimeowner.Conn, string) {
+	rl := launcherOr(st.Launcher(), launcher)
+	rt := n.assistantRuntime(rl)
+	if rt == nil && launcher != "" && launcher != rl {
+		rt = n.assistantRuntime(launcher)
+	}
+	if rt == nil && runtimeowner.SessionID(id) {
+		rt, _ = n.runtimes.AssistantRuntimeByPrefix(id)
+	}
+	return rt, rl
+}
+
+// awaitedRuntime names the runtime conversation id waits for when no connected one takes it (resumeRuntime).
+func (n *Node) awaitedRuntime(id, launcher, rl string, st record.View, recorded bool) (string, bool) {
+	ofRuntime := runtimeowner.SessionID(id)
+	starting, pending := "", false
+	if ofRuntime {
+		if starting, pending = n.runtimes.UnlistedAssistantRuntime(); !pending {
+			starting, pending = n.pendingAutoCompanionRuntime(id)
+		}
+	}
+	return nodeassistant.NewRuntimeResume(st, recorded, ofRuntime, rl, launcher).
+		Awaits(n.isManagedRuntimeLauncher(rl), n.isManagedRuntimeLauncher(launcher), starting, pending)
+}
+
+// runtimeTaker is the runtime that is to take a message for conversation id: on, or the one that has the conversation. An
+// error means that one has it and is away.
+func (n *Node) runtimeTaker(ctx context.Context, on *runtimeowner.Conn, id, launcher string) (*runtimeowner.Conn, error) {
+	if on != nil || id == "" {
+		return on, nil
+	}
+	h, label, known := n.runtimes.Belongs(id)
+	if h == nil && known {
+		return nil, n.runtimeAway(ctx, cmp.Or(label, launcher))
+	}
+	return h, nil
+}
+
 // runtimeResumablePending reports whether id looks like an existing runtime conversation whose runtime has not yet
 // connected or finished pushing its first session list after a node restart.
 func (n *Node) runtimeResumablePending(id, launcher string) bool {
@@ -239,32 +279,12 @@ func (n *Node) runtimeResumablePending(id, launcher string) bool {
 	if n.state != nil {
 		st, hasState = n.state.Get(id)
 	}
-	rl := launcherOr(st.Launcher(), launcher)
-	rt := n.assistantRuntime(rl)
-	if rt == nil && launcher != "" && launcher != rl {
-		rt = n.assistantRuntime(launcher)
-	}
-	if rt == nil && runtimeowner.SessionID(id) {
-		rt, _ = n.runtimes.AssistantRuntimeByPrefix(id)
-	}
+	rt, rl := n.resumeRuntime(id, launcher, st)
 	if rt != nil {
 		return !rt.ListedSessions()
 	}
-	if hasState && (runtimeowner.SessionID(id) || st.EngineRuntime() != "" || st.RemoteAgent() || n.isManagedRuntimeLauncher(rl)) {
-		return true
-	}
-	if n.isManagedRuntimeLauncher(launcher) {
-		return true
-	}
-	if runtimeowner.SessionID(id) {
-		if _, pending := n.runtimes.UnlistedAssistantRuntime(); pending {
-			return true
-		}
-		if _, pending := n.pendingAutoCompanionRuntime(id); pending {
-			return true
-		}
-	}
-	return false
+	_, pending := n.awaitedRuntime(id, launcher, rl, st, hasState)
+	return pending
 }
 
 // checkAssistantResumable verifies that a resume_only send may continue conversation id.
@@ -291,27 +311,16 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 	if n.state != nil {
 		st, hasState = n.state.Get(id)
 	}
-	if st.SegmentOperation() != "" && st.AwaitingFirstMessage() && validID(id) && !st.RuntimeAssistant() && n.assistantRuntime(st.Launcher()) == nil {
-		// An empty Claude start has no transcript. Its reserved ID can be opened with --session-id again.
+	if nodeassistant.EmptySegment(st) && validID(id) && n.assistantRuntime(st.Launcher()) == nil {
 		agent, _ := n.assistantAgent(ctx, st.Launcher())
-		switch agent {
-		case "claude":
-			return nil
-		case "codex":
-			return nodeassistant.SegmentMissingGeneration(ctx)
+		if settled, err := nodeassistant.ResumeEmptySegment(ctx, agent); settled {
+			return err
 		}
 	}
 	if n.runtimes == nil {
 		return fmt.Errorf("conversation %s is gone", id)
 	}
-	rl := launcherOr(st.Launcher(), launcher)
-	rt := n.assistantRuntime(rl)
-	if rt == nil && launcher != "" && launcher != rl {
-		rt = n.assistantRuntime(launcher)
-	}
-	if rt == nil && runtimeowner.SessionID(id) {
-		rt, _ = n.runtimes.AssistantRuntimeByPrefix(id)
-	}
+	rt, rl := n.resumeRuntime(id, launcher, st)
 	if rt != nil {
 		probeGen, listed, ok := n.runtimes.ProbeState(rt)
 		if !ok || !listed {
@@ -347,19 +356,8 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 		}
 		return n.runtimeAway(ctx, cmp.Or(rt.Label(), rl))
 	}
-	if hasState && (runtimeowner.SessionID(id) || st.EngineRuntime() != "" || st.RemoteAgent() || n.isManagedRuntimeLauncher(rl)) {
-		return n.runtimeAway(ctx, cmp.Or(rl, st.EngineRuntime()))
-	}
-	if n.isManagedRuntimeLauncher(launcher) {
-		return n.runtimeAway(ctx, launcher)
-	}
-	if runtimeowner.SessionID(id) {
-		if label, pending := n.runtimes.UnlistedAssistantRuntime(); pending {
-			return n.runtimeAway(ctx, cmp.Or(rl, label))
-		}
-		if rtID, pending := n.pendingAutoCompanionRuntime(id); pending {
-			return n.runtimeAway(ctx, cmp.Or(rl, rtID))
-		}
+	if label, away := n.awaitedRuntime(id, launcher, rl, st, hasState); away {
+		return n.runtimeAway(ctx, label)
 	}
 	return fmt.Errorf("conversation %s is gone", id)
 }
@@ -848,22 +846,17 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		}
 		isGuest := guest != nil || infoGuest
 		if isGuest {
-			targetRuntime := onRuntime
-			if targetRuntime == nil && id != "" {
-				var label string
-				var known bool
-				targetRuntime, label, known = n.runtimes.Belongs(id)
-				if targetRuntime == nil && known {
-					return "", n.runtimeAway(ctx, cmp.Or(label, rl))
-				}
+			taker, err := n.runtimeTaker(ctx, onRuntime, id, rl)
+			if err != nil {
+				return "", err
 			}
-			if !n.runtimeSupportsGuest(targetRuntime) {
+			if !n.runtimeSupportsGuest(taker) {
 				return "", assistantguest.ErrAgent
 			}
-			mode = proto.ModeDefault
-		}
-		if visitor && !isGuest {
+		} else if visitor {
 			ctx = nodekit.WithVisitor(ctx)
+		}
+		if isGuest || visitor {
 			mode = proto.ModeDefault
 		}
 		var fileRuntime *runtimeowner.Conn
@@ -875,48 +868,23 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			}
 		}
 		if origin == originInbox && !isGuest {
-			targetRuntime := onRuntime
-			if targetRuntime == nil && id != "" {
-				var label string
-				var known bool
-				targetRuntime, label, known = n.runtimes.Belongs(id)
-				if targetRuntime == nil && known && st.Origin() == originInbox {
-					return "", n.runtimeAway(ctx, cmp.Or(label, rl))
-				}
+			taker, err := n.runtimeTaker(ctx, onRuntime, id, rl)
+			if err != nil && st.Origin() == originInbox {
+				return "", err
 			}
-			if !n.runtimeSupportsInbox(targetRuntime) {
-				// External runtimes and older companions do not attest origin before tool/MCP loading. Refuse rather
-				// than leave an unguarded startup window; verified built-in Antigravity, Claude, and Codex enforce I1-I11.
-				return "", sessionexec.Refusal(
-					proto.CodeLauncherIncompatible,
-					i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-					map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
-				)
+			if mode, err = nodeassistant.RuntimeInboxMode(ctx, mode, n.runtimeSupportsInbox(taker)); err != nil {
+				return "", err
 			}
 			if resume && !originKnown {
 				return "", assistantStartupRefusal(errAssistantOriginUnknown)
 			}
-			if mode == "auto" || mode == proto.ModePlan {
-				mode = proto.ModeDefault
-			}
 		}
-		if startTier != "" {
-			return "", nodeassistant.ServiceTierRefusal(ctx, "assistant_service_tier_unsupported")
-		}
-		if execution.ConfigDir != "" && !isGuest {
-			return "", errors.New(assistantwire.ConfigDirClaudeOnly)
-		}
-		if !execution.Orchestrator.Empty() {
-			if onRuntime == nil {
-				_, label, _ := n.runtimes.Belongs(id)
-				return "", n.runtimeAway(ctx, cmp.Or(rl, label))
-			}
-			if onRuntime.Agent() != agyAgent {
-				return "", sessionexec.Refusal("unsupported", "orchestrator settings require an Antigravity runtime", nil)
-			}
-		}
-		if id != "" && (onRuntime == nil || !runs) && !(runs && launcher == "") { // another kind of agent than its own
-			return "", nodeassistant.AgentSwitchNewConversationRefusal(ctx)
+		route := nodeassistant.NewRuntimeRoute(id, launcher, onRuntime != nil, onRuntime != nil && onRuntime.Agent() == agyAgent, runs)
+		if err := route.Admit(ctx, execution.Execution, startTier, isGuest); errors.Is(err, nodeassistant.ErrRouteAway) {
+			_, label, _ := n.runtimes.Belongs(id)
+			return "", n.runtimeAway(ctx, cmp.Or(rl, label))
+		} else if err != nil {
+			return "", err
 		}
 		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
 			return "", err

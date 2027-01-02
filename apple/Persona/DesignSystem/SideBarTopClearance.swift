@@ -152,7 +152,7 @@ nonisolated struct SideBarTopClearance: Equatable, Sendable {
 extension GeometryProxy {
     /// Active system occlusion regions in window-top coordinates, shifted by `offsetY` when the reader sits
     /// inside a container padded from the window's top edge. Always empty before iOS 27.1 or on Xcode 26.
-    func duoOcclusionFrames(offsetY: CGFloat = 0) -> [CGRect] {
+    nonisolated func duoOcclusionFrames(offsetY: CGFloat = 0) -> [CGRect] {
         #if compiler(>=6.4) && os(iOS)
         if #available(iOS 27.1, *) {
             let dy = (offsetY.isFinite && offsetY > 0) ? offsetY : 0

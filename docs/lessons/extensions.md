@@ -384,6 +384,10 @@
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
 
+- Two different hours can both start at 01:00 when clocks go back (#53241).
+  Group records by the actual start instant and include the offset. Check the
+  same records before and after compaction, including a half-hour clock change.
+
 - Identical usage totals can cover one recorded date or a whole week (#52825).
   Track matching dates in both periods after filtering. Test a day with requests
   and zero tokens alongside a day with no matching records.

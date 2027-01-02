@@ -30,13 +30,7 @@ type Host interface {
 
 	SavedProfile(ctx context.Context) (SavedProfileView, bool)
 	RecordingRetention() RecordingRetentionView
-	PurposeModel(id string) *ai.Client
-	ExtensionGrant(ctx context.Context, ext string) DocGrant
 	OpenTodoProjects(ctx context.Context) ([]string, error)
-	InboxOfKBChat(ctx context.Context, c *kb.Chat) []ChatInboxItem
-	EveningClock() (int, int)
-	FinalPasses(ctx context.Context)
-	TranscriptionReadyCached() bool
 	TaskLessonSources(ctx context.Context, todoIDs []string) (enabled bool, titles map[string]string)
 	HistoryNotice(ctx context.Context, title, body string)
 	OutageNotice(ctx context.Context, id, title, body string) error
@@ -73,6 +67,21 @@ type DocGrant interface {
 	Hides(sensitive bool, category string) bool
 }
 
+// PurposeModeler resolves the AI client configured for a purpose id (satisfied by *models.Component).
+type PurposeModeler interface {
+	PurposeModel(id string) *ai.Client
+}
+
+// ChatInboxLookup reads the Inbox items belonging to one knowledge-base chat (satisfied by *kbchat.Chats).
+type ChatInboxLookup interface {
+	OfChat(ctx context.Context, c *kb.Chat) []ChatInboxItem
+}
+
+// EveningClocker reads the evening routine's time of day (satisfied by *schedule.Component).
+type EveningClocker interface {
+	EveningClock(ctx context.Context) (int, int)
+}
+
 // Options configures the knowledge base and its direct collaborators wired at construction.
 type Options struct {
 	Dir                     string                                         // data directory (~/.persona/data); "": none
@@ -85,6 +94,11 @@ type Options struct {
 	ResidentSpace           ResidentSpaceHost                              // track-owned recordings in phone-sync routes
 	RecordingNowConnections func(context.Context) (map[string]bool, error) // active audio sockets for ?now=1
 	BroadcastEvent          func(context.Context, any)                     // settings-change broadcast; nil skips
+	Models                  func() PurposeModeler                          // purpose-model resolver (*models.Component); nil returns nil
+	InboxChats              func() ChatInboxLookup                         // chat inbox lookup (*kbchat.Chats); nil returns nil
+	EveningClockProvider    func() EveningClocker                          // evening routine clock (*schedule.Component); nil returns (-1, -1)
+	TranscriptionReady      func() bool                                    // cached hub meeting transcription readiness; nil fails closed (false)
+	ExtensionGrant          func(context.Context, string) DocGrant         // extension sensitive-doc grant; nil fails closed (hides all sensitive docs)
 }
 
 // Component is the assistant's knowledge base: its engine, loop, routes and bus methods, with the state that was the
@@ -115,6 +129,11 @@ type Component struct {
 	connectedFn      func() bool
 	eventPublisherFn func() EventPublisher
 	recordingRuntime func() *meetingbook.RecordingRuntime
+	modelsFn         func() PurposeModeler
+	inboxChatsFn     func() ChatInboxLookup
+	eveningClockFn   func() EveningClocker
+	transcriptionRdy func() bool
+	extensionGrantFn func(context.Context, string) DocGrant
 	// daySentHook, topicsOnHook and ownerLangHook are package-internal test overrides; nil in production.
 	daySentHook   func(context.Context, *kb.Engine, assistantwire.KBDayParams) (assistantwire.KBDayResult, error)
 	topicsOnHook  func() bool
@@ -160,5 +179,40 @@ func New(h Host, o Options) *Component {
 	c.residentSpace = o.ResidentSpace
 	c.recordingNowConnections = o.RecordingNowConnections
 	c.broadcastEvent = o.BroadcastEvent
+	c.modelsFn = o.Models
+	c.inboxChatsFn = o.InboxChats
+	c.eveningClockFn = o.EveningClockProvider
+	c.transcriptionRdy = o.TranscriptionReady
+	c.extensionGrantFn = o.ExtensionGrant
 	return c
+}
+
+func (c *Component) extensionGrant(ctx context.Context, ext string) DocGrant {
+	if c.extensionGrantFn == nil {
+		return nil
+	}
+	return c.extensionGrantFn(ctx, ext)
+}
+
+func (c *Component) eveningClock() (int, int) {
+	if c.eveningClockFn == nil {
+		return -1, -1
+	}
+	src := c.eveningClockFn()
+	if src == nil {
+		return -1, -1
+	}
+	parent := context.Background()
+	if c.host != nil {
+		if runCtx := c.host.RunCtx(); runCtx != nil {
+			parent = runCtx
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	return src.EveningClock(ctx)
+}
+
+func (c *Component) transcriptionReadyCached() bool {
+	return c.transcriptionRdy != nil && c.transcriptionRdy()
 }

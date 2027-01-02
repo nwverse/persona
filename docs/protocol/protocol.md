@@ -5789,6 +5789,18 @@ Client sequence:
 3. After changes, fetch `since` with identical filters/summary, follow all delta pages, apply upserts/removals, and **only after the last page** advance to the returned target `revision`. Changes arriving meanwhile belong to the next delta.
 4. On 409, reset and reload; on a changed filter, obtain a new first page. A counts checkpoint alone is not a row baseline.
 
+**Unchanged deltas (#53191).** The first page of a `since` read carries a weak `ETag` over its body without the
+`revision` fields (the page's and its counts'), `X-Persona-List-Revision: <revision>` and `Cache-Control: private, no-store`.
+The same delta at a newer revision (the same rows, removals, `added`, total, counts and space order; typically nothing in
+this view changed) has the same tag. A client that sends `If-None-Match` with the tag of the delta it last applied, while
+its checkpoint is still that delta's revision and that delta had one page, gets **304** with the new revision in
+`X-Persona-List-Revision`: it advances its checkpoint and keeps its rows and counts, since applying the same delta again
+would change nothing. A 304 without that header is treated as an invalid page (read a fresh first page). A page read with
+`with_counts=1` also names its counts in `X-Persona-Counts-Tag` (the counts without `revision`); a `since` read that sends
+the tag of the counts it holds in `X-Persona-Counts-Match` gets the page without `counts` while they are the same, and
+keeps its own. First pages and cursor pages are unchanged. Older hubs ignore both request headers and answer 200 as
+before; the web runtime lists (`web/src/lib/session-list.ts`) send them.
+
 #### Lightweight WebSocket negotiation
 
 `hello.features` advertises **`sessions_list`**. A new runtime-list client requests `?features=sessions_list` (may list other features too). When present, it takes precedence over `sessions_delta`:
@@ -7623,7 +7635,8 @@ Introduced by #52666 (`server/internal/nodeproto/model_relay.go`, `server/intern
 
 - **Capability negotiation**: both sides announce `model_relay_v1` (`nodeproto.ModelRelay`): the node in `node.info` `capabilities` and the manager in `node.info` `manager_features`. Older nodes without `model_relay_v1` never receive `relay_via_hub: true` (fail-closed: loopback-only providers stay rejected with `err_scope_loopback`, and legacy `launchers.managed` omits relayed providers).
 - **RPC & stream namespace**:
-  - `node → manager` RPC `model.relay.dial`: `{id, provider, stream_version}` → `{stream_version}`. `id` starts with `model-n` (`nodeproto.ModelStreamInitiatorPrefix`), opened on the node's `streams.Mux` before calling and started with half-close (`stream_version: 1`) after the reply.
+  - `node → manager` RPC `model.relay.dial`: `{id, provider, stream_version, request_body_encodings?}` → `{stream_version, accepted_body_encoding?}`. `id` starts with `model-n` (`nodeproto.ModelStreamInitiatorPrefix`), opened on the node's `streams.Mux` before calling and started with half-close (`stream_version: 1`) after the reply.
+  - **Hop-by-hop request body buffering and compression (#53158)**: optional `request_body_encodings` (e.g. `["gzip"]`) and `accepted_body_encoding` (`"gzip"`) negotiate transparent hop-by-hop gzip compression for large uncompressed request bodies (`>= 4 KiB`, no client `Content-Encoding`, non-upgrade) carried with internal header `X-Persona-Model-Relay-Encoding: gzip`. The manager always strips the internal header before forwarding upstream, transparently decompresses (with a decompression bomb limit), and buffers bounded request bodies (`32 MiB` per request, `256 MiB` global, falling back to streaming when exceeded) before dialing upstream so slow cross-region uploads never trigger upstream `ReadTimeout`, while preserving `FlushInterval: -1` zero-buffered SSE responses. Older nodes and older managers ignore the optional fields and continue exchanging uncompressed bodies.
   - Reserved stream prefix `model-*` (`nodeproto.ModelStreamPrefix`) and RPC prefix `model.relay.*` (`nodeproto.ModelRelayMethodPrefix`): generic `Devices.Call` / `Devices.CallNode` and hub-relayed `devices.notify` events targeting `model.relay.*` or `model-*` streams are blocked and dropped by the manager, and `model-*` events from a node terminate directly on the manager (never forwarded to the hub).
 - **SSRF prevention**: the node passes only the logical managed provider/alias `provider` name — never a host, IP, port or URL. The manager authorizes the request using the connection's authoritative machine ID (confirmed, not revoked, provider in device scope, and `hub_relay` enabled for that machine), resolves the authoritative upstream `BaseURL` and `Proxy`/`NoProxy` from its own stored provider configuration, and serves HTTP/1.1 + SSE (`httputil.ReverseProxy` with `FlushInterval: -1`) over an in-memory half-close pipe bound to the stream. Path traversal (`..`, encoded slashes/backslashes) and cross-origin 3xx redirects are blocked.
 - **Limits & lifecycle**: independent quotas (`ModelRelayMaxStreamsPerComputer = 64`, `ModelRelayMaxStreams = 256`) separate from `net_tunnel_v1` and port previews. Active streams are torn down when a machine disconnects, is revoked, or the manager stops. On the node, `ModelRelayProxy` listens on `127.0.0.1:0` with per-provider opaque random prefixes `/mr/<token>`, stays alive across manager reconnects in the resident kernel, and automatically dials new requests over the re-established `streams.Mux`.

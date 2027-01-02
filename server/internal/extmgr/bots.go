@@ -42,8 +42,8 @@ type BotsConfig struct {
 	// Endpoints are the explicit Agents → Bots registrations; no structured session is inferred to be a bot. An entry
 	// binds an exact Orca session (session_id) or an Orca bot (bot_id, followed to each new Home Chat).
 	Endpoints []agents.BotRegistration `json:"endpoints,omitempty"`
-	// Discovery is "off" to find no Orca bots on the computers (orcabots.go); anything else, or nothing, finds them
-	// through each computer's local Orca (bots.roster). Endpoints registered by hand are kept either way.
+	// Discovery is "on" (case-insensitive, trimmed) to auto-discover Orca bots on connected computers (orcabots.go, bots.roster);
+	// omitted, "off", or any other value disables discovery. Hand-registered Endpoints are kept either way.
 	Discovery string `json:"discovery,omitempty"`
 }
 

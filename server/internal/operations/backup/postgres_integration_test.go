@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -257,4 +258,83 @@ func TestPostgresUnrecordedManagerKey(t *testing.T) {
 	if _, statErr := os.Stat(wrong); statErr == nil {
 		fatal(t, "an unverifiable bundle was published")
 	}
+}
+
+// TestPostgresAbsentHubKey runs the hub's sealed-value check against the real
+// migrations: each place that needs the hub's key, the manager's tables an
+// upgraded install left in the hub's database included, refuses a backup
+// without it, and an install with none of them round-trips.
+func TestPostgresAbsentHubKey(t *testing.T) {
+	it := newPostgresIntegration(t)
+	managerKey := []byte(strings.Repeat("k", secretkey.Size))
+	for _, item := range []struct {
+		target Target
+		sets   db.Sets
+	}{{it.hub, db.HubSet | db.ManagerSet}, {it.manager, db.ManagerSet}} {
+		migrated, err := db.Open(it.ctx, item.target.URL, item.sets)
+		if err != nil {
+			fatal(t, err)
+		}
+		migrated.Close()
+	}
+	home, output := it.home(t, managerKey)
+	if err := os.Remove(filepath.Join(home, "secret.key")); err != nil {
+		fatal(t, err)
+	}
+	operator := &Operator{backend: it.backend, now: time.Now, random: rand.Reader}
+	for _, item := range []struct{ place, insert, remove string }{
+		{"peers.token", `INSERT INTO peers (hub_id, fp, token, credential_id) VALUES ('h', 'f', 'sealed', 'c')`, `DELETE FROM peers`},
+		{"connector_credentials.token", `INSERT INTO connector_credentials (machine_id, fp, token) VALUES ('m', 'f', 'sealed')`, `DELETE FROM connector_credentials`},
+		{"published_artifacts.token_sealed", `INSERT INTO published_artifacts (artifact_id, issuer, owner_subject, token_hash, token_sealed, title, status, network_level, manifest_json, content_sha256)
+			VALUES ('a', 'i', 'o', 'h', 'sealed', 't', 'active', 'offline', '[]', 'c')`, `DELETE FROM published_artifacts`},
+		{db.HubSharedManagerSecrets, `INSERT INTO connector_secrets (connector, sealed) VALUES ('example', 'sealed')`, `DELETE FROM connector_secrets`},
+		{db.HubSharedManagerSecrets, `INSERT INTO settings (key, value) VALUES ('launchers.managed', '[{"key_sealed": "sealed"}]')
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, `DELETE FROM settings WHERE key = 'launchers.managed'`},
+	} {
+		it.exec(t, it.hub, item.insert)
+		_, err := operator.Create(it.ctx, Options{Home: home, Output: output, WritesQuiesced: true})
+		if err == nil || !strings.Contains(err.Error(), "("+item.place+")") {
+			errorf(t, "create with sealed values in %s = %v", item.place, err)
+		}
+		assertMissing(t, output)
+
+		// A bundle of the same database whose manifest claims that there was no
+		// key is caught by what its dump holds.
+		writeFixtureFile(t, filepath.Join(home, "secret.key"), managerKey)
+		whole := filepath.Join(t.TempDir(), "whole.backup")
+		if _, err := operator.Create(it.ctx, Options{Home: home, Output: whole, WritesQuiesced: true}); err != nil {
+			fatal(t, err)
+		}
+		claimed := rewriteManifest(t, whole, func(m *Manifest) {
+			m.HubKeyAbsent, m.HubKeyFingerprint = true, ""
+			m.Files = slices.DeleteFunc(m.Files, func(entry FileEntry) bool { return entry.Path == hubKeyPath })
+		})
+		_, verifyErr := operator.Verify(it.ctx, Options{Home: home, Bundle: claimed})
+		_, restoreErr := operator.Restore(it.ctx, Options{Home: home, Bundle: claimed, WritesQuiesced: true})
+		for command, err := range map[string]error{"verify": verifyErr, "restore": restoreErr} {
+			if err == nil || !strings.Contains(err.Error(), "("+item.place+")") {
+				errorf(t, "%s of a bundle without the key for %s = %v", command, item.place, err)
+			}
+		}
+		assertFile(t, filepath.Join(home, "secret.key"), managerKey) // the refused restore changed nothing
+		if err := os.Remove(filepath.Join(home, "secret.key")); err != nil {
+			fatal(t, err)
+		}
+		it.exec(t, it.hub, item.remove)
+	}
+
+	if _, err := operator.Create(it.ctx, Options{Home: home, Output: output, WritesQuiesced: true}); err != nil {
+		fatal(t, err)
+	}
+	if _, err := operator.Verify(it.ctx, Options{Home: home, Bundle: output}); err != nil {
+		fatal(t, err)
+	}
+	writeFixtureFile(t, filepath.Join(home, "secret.key"), managerKey)
+	result, err := operator.Restore(it.ctx, Options{Home: home, Bundle: output, WritesQuiesced: true})
+	if err != nil {
+		fatal(t, err)
+	}
+	it.previousNames[it.hub] = append(it.previousNames[it.hub], result.PreviousHubDB)
+	it.previousNames[it.manager] = append(it.previousNames[it.manager], result.PreviousManagerDB)
+	assertMissing(t, filepath.Join(home, "secret.key"))
 }

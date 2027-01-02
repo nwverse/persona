@@ -770,8 +770,13 @@ final class ComposerTextView: UITextView {
             committedHeight = metrics.committedHeight
         }
         exceedsMaxLines = metrics.exceedsMaxLines
-        if textView.showsVerticalScrollIndicator != metrics.exceedsMaxLines {
-            textView.showsVerticalScrollIndicator = metrics.exceedsMaxLines
+        let collapsedSingleLine = !isFocusedState && maximumLines <= 1
+        let wantsIndicator = metrics.exceedsMaxLines && !collapsedSingleLine
+        if textView.showsVerticalScrollIndicator != wantsIndicator {
+            textView.showsVerticalScrollIndicator = wantsIndicator
+        }
+        if collapsedSingleLine, abs(textView.contentOffset.y) > 0.5 {
+            textView.setContentOffset(.zero, animated: false)
         }
 
         guard metrics != lastPublishedMetrics else { return }
@@ -1042,6 +1047,16 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
 
         // Reconcile bounded measurement if inputs changed (no-op when unchanged or inactive).
         container.reconcileMeasurementIfNeeded()
+        // In unfocused single-line capsule mode, hide scroll indicators and pin the preview to the first line
+        // without altering the underlying draft text or saved selection.
+        let collapsedSingleLine = !isFocused && maximumLines <= 1
+        let wantsIndicator = container.exceedsMaxLines && !collapsedSingleLine
+        if textView.showsVerticalScrollIndicator != wantsIndicator {
+            textView.showsVerticalScrollIndicator = wantsIndicator
+        }
+        if collapsedSingleLine, abs(textView.contentOffset.y) > 0.5 {
+            textView.setContentOffset(.zero, animated: false)
+        }
         if appliedExternalText {
             container.settleEditScrollIfNeeded()
         }

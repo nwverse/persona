@@ -10468,6 +10468,7 @@
           "released": {
             "count_rule": "content",
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           },
@@ -10475,6 +10476,7 @@
             "count_rule": "content",
             "limit": 5,
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           }
@@ -10483,6 +10485,7 @@
           "released": {
             "count_rule": "content",
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           },
@@ -10490,6 +10493,7 @@
             "count_rule": "content",
             "limit": 5,
             "order": [
+              "core/navigation.conversation-row-origin",
               "core/navigation.conversation-row-direction-badge"
             ]
           }
@@ -10955,6 +10959,22 @@
         {
           "id": "core/navigation.conversation-row-origin",
           "scopes": {
+            "android:compact": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
+            "android:regular": {
+              "released": {
+                "visibility": "hidden"
+              },
+              "recommended": {
+                "visibility": "hidden"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "hidden"

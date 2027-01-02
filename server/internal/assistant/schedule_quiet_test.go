@@ -421,3 +421,10 @@ func runByID(t *testing.T, s *Service, id string) schedule.ScheduleRun {
 	t.Fatalf("no run %s", id)
 	return schedule.ScheduleRun{}
 }
+
+func endWatchers(t *testing.T) {
+	t.Cleanup(func() {
+		<-time.After(schedule.RunWatchTimeout + time.Hour)
+		synctest.Wait()
+	})
+}

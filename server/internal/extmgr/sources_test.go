@@ -8,27 +8,27 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // mailRows is mail's Records in memory, one per manager (each has its own database).
 type mailRows struct {
 	mu   sync.Mutex
-	rows []db.MailAccountRow
+	rows []mailwire.AccountRow
 }
 
-func (m *mailRows) MailAccounts(context.Context) ([]db.MailAccountRow, error) {
+func (m *mailRows) MailAccounts(context.Context) ([]mailwire.AccountRow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]db.MailAccountRow(nil), m.rows...), nil
+	return append([]mailwire.AccountRow(nil), m.rows...), nil
 }
 
-func (m *mailRows) ReplaceMailAccounts(_ context.Context, rows []db.MailAccountRow) error {
+func (m *mailRows) ReplaceMailAccounts(_ context.Context, rows []mailwire.AccountRow) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.rows = append([]db.MailAccountRow(nil), rows...)
+	m.rows = append([]mailwire.AccountRow(nil), rows...)
 	return nil
 }
 
