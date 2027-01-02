@@ -462,8 +462,9 @@ struct ChatLinesCacheTests {
         #expect(page.projections.count == before + 1, "projected for \(page.reasons.dropFirst(before))")
     }
 
-    /// `U7.LiveTimeline.project` moves the timeline's version on, which is part of the lines' key: read before the
-    /// projection only, every change of an Assistant conversation was projected twice (#53195).
+    /// A message that arrives unsettles the feed until its rows are built, and `U7.LiveTimeline.project` moves the timeline's
+    /// version on: both are in the lines' key, and neither makes the lines on screen wrong (`LinesKey.stands`). The old rows
+    /// used to be projected once more before the new ones (#53195).
     @Test func anAssistantConversationProjectsEachChangeOnce() async throws {
         TasksStore.shared.forget()
         defer { TasksStore.shared.forget() }

@@ -8,8 +8,8 @@ Production samples of `chat.scroll` showed `ChatView.currentLines` projecting th
 had arrived. Its cache compared the right inputs; the key was wrong in three ways.
 
 - **A key read before work that moves it on is stale when it is stored.** `LinesKey.feedU7Version` was read, then
-  `U7.LiveTimeline.project` took in the transcript and advanced that version, then the lines were kept under the old one: each
-  change was projected twice. Keep the result under the version the work left, and check that the same input projected again
+  `U7.LiveTimeline.project` took in the transcript and advanced that version, then the lines were kept under the old one: a
+  conversation opened for the first time was projected twice. Keep the result under the version the work left, and check that the same input projected again
   gives the same result (`projectingTheSameInputAgainGivesTheSameOrder`).
 - **A state that means "keep what is drawn" is not a new input.** A finger on the list sets `frozen`, which is in the key,
   so every drag projected twice to draw what was on screen. When the chat freezes with its lines up to date they are moved
