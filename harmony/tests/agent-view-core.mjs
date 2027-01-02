@@ -166,6 +166,18 @@ export function hostScreenInput(input) {
   return project(12, 'screen_input', input);
 }
 
+export function hostTodoWrites(input) {
+  return project(12, 'todo_writes', input);
+}
+
+export function hostComments(input) {
+  return project(12, 'comments', input);
+}
+
+export function hostMapTiles(input) {
+  return project(12, 'map_tiles', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

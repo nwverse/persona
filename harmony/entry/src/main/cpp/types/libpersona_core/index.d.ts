@@ -65,6 +65,9 @@ export interface PersonaCoreNative {
   coreProjectScreenTierLadder(input: string): string;
   coreProjectScreenTierSignals(input: string): string;
   coreProjectScreenTierPolicy(input: string): string;
+  coreProjectTodoWrites(input: string): string;
+  coreProjectComments(input: string): string;
+  coreProjectMapTiles(input: string): string;
   coreProjectTodoCounts(input: string): string;
   coreProjectPrefScope(input: string): string;
   coreProjectFileTypesExt(input: string): string;

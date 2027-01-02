@@ -194,6 +194,13 @@ PersonaCoreBytes persona_core_project_screen_tier_ladder(const uint8_t *input, s
 PersonaCoreBytes persona_core_project_screen_tier_signals(const uint8_t *input, size_t length);
 // {init, steps} (seconds) -> {start, changes}; one change or null per non-helper step.
 PersonaCoreBytes persona_core_project_screen_tier_policy(const uint8_t *input, size_t length);
+// Offline {operation, input} replays, at most 512 KiB each. Empty bytes indicate failure.
+// outcome | settle: claimed reply or ordered notifications. JSON null for a plain relay without an op ID.
+PersonaCoreBytes persona_core_project_todo_writes(const uint8_t *input, size_t length);
+// write | read: leading message blocks. JSON null means no leading quote, not failure.
+PersonaCoreBytes persona_core_project_comments(const uint8_t *input, size_t length);
+// descriptor | read_base | gcj02 | from_gcj02 | is_shifted: offline replay only. Never fetch or log a source.
+PersonaCoreBytes persona_core_project_map_tiles(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

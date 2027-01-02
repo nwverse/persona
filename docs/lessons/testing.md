@@ -866,6 +866,13 @@ frame one microsecond beyond it: only the Web reader includes that frame in the 
 257 bursts before reading twice, too. Apple keeps the newest 256, Web returns all 257, and both drain on read.
 Keep those distinctions separate from agreement on the original fixtures.
 
+## Keep map source settings distinct from client hints (#52982)
+
+`max_zoom: 0` selects the default upper bound in a manager configuration but means zoom zero in a hub reply.
+Feed both readers the same edge values. Check the original decimal spelling before applying the Web integer
+predicate: a JSON decoder rounding `0.9999999999999999` to `1` turned an invalid zoom hint into a valid limit.
+For coordinate transforms, compare the inclusion decision as well as both axes on either side of every box.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous
