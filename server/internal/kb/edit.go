@@ -720,15 +720,21 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		err = s.beginUnkeyedSummaryWrite(kind, id)
 	}
 	summaryCommitted := false
+	var prev stagedPreviousSummary
 	if err == nil && changed && len(writer) > 0 {
-		err = s.keepPreviousSummary(kind, id, old)
+		prev, err = s.stagePreviousSummary(kind, id, old)
 	}
 	if err == nil && changed {
 		err = s.writeSummaryBytes(kind, id, next)
 		if err == nil {
-			summaryCommitted = true
-			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
-			s.bumpMutationVersion()
+			err = prev.commit()
+			if err == nil {
+				summaryCommitted = true
+				// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
+				s.bumpMutationVersion()
+			}
+		} else {
+			prev.abort()
 		}
 	}
 	if err == nil && (kind == KindRecording || kind == KindTopic) {

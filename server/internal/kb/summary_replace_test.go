@@ -1,7 +1,9 @@
 package kb
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -474,4 +476,257 @@ func TestLinkedSummaryIsRefusedBeforeReading(t *testing.T) {
 			})
 		}
 	}
+}
+
+type failSealOnSubstringCodec struct {
+	*testAEADCodec
+	failIfContains string
+}
+
+func (c *failSealOnSubstringCodec) Seal(ctx context.Context, scope KeyScope, aad, plaintext []byte) ([]byte, error) {
+	if c.failIfContains != "" && strings.Contains(string(plaintext), c.failIfContains) {
+		return nil, errors.New("injected summary write failure")
+	}
+	return c.testAEADCodec.Seal(ctx, scope, aad, plaintext)
+}
+
+// If replacing summary.md fails after the previous version is staged, the prior .summary.prev.md must stay intact and
+// no temporary backup file may be left behind.
+func TestFailedSummaryWritePreservesPreviousSummary(t *testing.T) {
+	first, second, third := fullSummary("Firstborn"), fullSummary("Secondary"), fullSummary("Thirdhand")
+	for _, kind := range []string{KindProject, KindChat} {
+		for name, op := range map[string]string{"unkeyed": "", "keyed": "edit-"} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				e := editEngine(t)
+				codec := &failSealOnSubstringCodec{testAEADCodec: newTestAEADCodec(t, ScopePersonal)}
+				e.Store.SetBlobCodec(codec, nil)
+				summaryEntity(t, e, kind, first)
+
+				save := func(step, text string) error {
+					fields := map[string]any{"summary": text}
+					if op != "" {
+						fields["op_id"] = op + step
+					}
+					return summaryEdit(t, e, kind, "atlas", fields)
+				}
+				if err := save("1", second); err != nil {
+					t.Fatalf("replace with second: %v", err)
+				}
+				prevBefore := previousSummary(t, e, kind)
+				if prevBefore == "" {
+					t.Fatal("missing initial .summary.prev.md")
+				}
+
+				// Fail writeSummaryBytes for third while staging second succeeds.
+				codec.failIfContains = "Thirdhand"
+				if err := save("2", third); err == nil {
+					t.Fatal("expected writeSummaryBytes failure, got nil")
+				}
+				if got := e.Store.Summary(kind, "atlas"); got != second {
+					t.Fatalf("summary changed on failed write: %.80q", got)
+				}
+				if got := previousSummary(t, e, kind); got != prevBefore {
+					t.Fatal("failed writeSummaryBytes overwrote existing .summary.prev.md")
+				}
+
+				// Also verify staging failure leaves both summary.md and .summary.prev.md intact.
+				codec.failIfContains = "Secondary"
+				if err := save("3", third); err == nil {
+					t.Fatal("expected staging failure, got nil")
+				}
+				if got := e.Store.Summary(kind, "atlas"); got != second {
+					t.Fatalf("summary changed on staging failure: %.80q", got)
+				}
+				if got := previousSummary(t, e, kind); got != prevBefore {
+					t.Fatal("staging failure changed existing .summary.prev.md")
+				}
+
+				// No temporary backup files may remain beside summary.md.
+				entries, err := os.ReadDir(e.Store.Path(kind, "atlas"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if strings.Contains(entry.Name(), ".tmp-") {
+						t.Fatalf("leftover temp file on disk: %s", entry.Name())
+					}
+				}
+
+				// Restoring .summary.prev.md over summary.md still recovers first.
+				codec.failIfContains = ""
+				if err := os.WriteFile(e.Store.Path(kind, "atlas", "summary.md"), []byte(prevBefore), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if got := e.Store.Summary(kind, "atlas"); got != first {
+					t.Fatalf("restored previous summary = %.80q, want first", got)
+				}
+			})
+		}
+	}
+}
+
+// If renaming the staged backup onto .summary.prev.md fails after summary.md was replaced, summary.md must roll back
+// to the previous text, emit no summary change notification, clean up its temporary file, and preserve the previous
+// summary when the same update is retried after clearing the obstruction.
+func TestCommitPreviousSummaryFailureRollsBack(t *testing.T) {
+	first, second, third := fullSummary("Firstborn"), fullSummary("Secondary"), fullSummary("Thirdhand")
+	for _, kind := range []string{KindProject, KindChat} {
+		for name, op := range map[string]string{"unkeyed": "", "keyed": "edit-"} {
+			t.Run(kind+"/"+name, func(t *testing.T) {
+				e := editEngine(t)
+				var summaryNotified bool
+				e.Changed = func(c Change) {
+					if c.Kind == kind && c.ID == "atlas" && c.What == "summary" {
+						summaryNotified = true
+					}
+				}
+				e.ObserveChanges()
+				summaryEntity(t, e, kind, first)
+
+				save := func(step, text string) error {
+					fields := map[string]any{"summary": text}
+					if op != "" {
+						fields["op_id"] = op + step
+					}
+					return summaryEdit(t, e, kind, "atlas", fields)
+				}
+				if err := save("1", second); err != nil {
+					t.Fatalf("replace with second: %v", err)
+				}
+				// Obstruct .summary.prev.md with a non-empty directory so os.Rename fails on every OS.
+				prevPath := e.Store.Path(kind, "atlas", previousSummaryTestFile)
+				if err := os.Remove(prevPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(prevPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(prevPath, "blocker"), []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				summaryNotified = false
+				if op == "" {
+					verBefore := e.Store.MutationVersion()
+					if err := e.Store.putSummary(kind, "atlas", third, true, UserWriter); err == nil {
+						t.Fatal("expected putSummary commit rename failure, got nil")
+					}
+					if got := e.Store.MutationVersion(); got != verBefore {
+						t.Fatalf("failed commit bumped MutationVersion from %d to %d", verBefore, got)
+					}
+					if summaryNotified {
+						t.Fatal("failed putSummary commit emitted a summary change notification")
+					}
+					if got := e.Store.Summary(kind, "atlas"); got != second {
+						t.Fatalf("putSummary did not roll back summary.md on commit failure: got %.80q", got)
+					}
+				}
+				if err := save("2", third); err == nil {
+					t.Fatal("expected commit rename failure, got nil")
+				}
+				if got := e.Store.Summary(kind, "atlas"); got != second {
+					t.Fatalf("summary.md was not rolled back on commit failure: got %.80q", got)
+				}
+				if summaryNotified {
+					t.Fatal("failed commit emitted a summary change notification for rolled-back content")
+				}
+				entries, err := os.ReadDir(e.Store.Path(kind, "atlas"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if strings.Contains(entry.Name(), ".tmp-") {
+						t.Fatalf("leftover temp file after rollback: %s", entry.Name())
+					}
+				}
+
+				// Once the obstruction is removed, retrying the same update saves third and keeps second in .summary.prev.md.
+				if err := os.RemoveAll(prevPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := save("2", third); err != nil {
+					t.Fatalf("retry after clearing obstruction: %v", err)
+				}
+				if got := e.Store.Summary(kind, "atlas"); got != third {
+					t.Fatalf("retried summary = %.80q, want third", got)
+				}
+				if got := previousSummary(t, e, kind); got != second {
+					t.Fatalf("retried .summary.prev.md = %.80q, want second", got)
+				}
+			})
+		}
+	}
+}
+
+// When both committing .summary.prev.md and rolling back summary.md fail, the staged temporary file must remain on disk
+// so the previous summary is not lost, and both errors must be reported.
+func TestCommitPreviousSummaryDoubleFailureKeepsTempFile(t *testing.T) {
+	dir := t.TempDir()
+	summaryDir := filepath.Join(dir, "summary.md")
+	prevDir := filepath.Join(dir, previousSummaryTestFile)
+	for _, p := range []string{summaryDir, prevDir} {
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "blocker"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmp, err := writeTempFileRaw(prevDir, []byte("precious old summary\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := stagedPreviousSummary{
+		summaryPath: summaryDir,
+		sealed:      []byte("precious old summary\n"),
+		tmp:         tmp,
+		dest:        prevDir,
+	}
+	err = staged.commit()
+	if err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("double failure error = %v, want combined rollback error", err)
+	}
+	raw, readErr := os.ReadFile(tmp)
+	if readErr != nil || string(raw) != "precious old summary\n" {
+		t.Fatalf("staged temp backup lost on double failure: raw=%q err=%v", raw, readErr)
+	}
+}
+
+// Orphan .summary.prev.md.tmp-* files left by a crash are swept on the next explicit replacement and when forgetting a source.
+func TestOrphanPreviousSummaryTempsAreCleaned(t *testing.T) {
+	t.Run("on next replacement", func(t *testing.T) {
+		e := editEngine(t)
+		summaryEntity(t, e, KindProject, fullSummary("Firstborn"))
+		orphan := e.Store.Path(KindProject, "atlas", previousSummaryTestFile+".tmp-crash1")
+		if err := os.WriteFile(orphan, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		summaryEditOK(t, e, KindProject, "atlas", map[string]any{"summary": fullSummary("Secondary")})
+		if fileExists(orphan) {
+			t.Fatal("stagePreviousSummary did not clean orphan temp file")
+		}
+	})
+	t.Run("on forget source", func(t *testing.T) {
+		e := testEngine(t, nil)
+		if err := e.Store.PutChat(&Chat{ID: "feed-chat", Source: "feed", Name: "Feed", Projects: []string{"atlas"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Store.PutProject(&Project{Slug: "atlas", Name: "Atlas", Status: "active", Chats: []string{"feed-chat"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Store.PutSummary(KindProject, "atlas", fullSummary("Foundation")); err != nil {
+			t.Fatal(err)
+		}
+		summaryEditOK(t, e, KindProject, "atlas", map[string]any{"summary": fullSummary("Handwritten")})
+		orphan := e.Store.Path(KindProject, "atlas", previousSummaryTestFile+".tmp-crash2")
+		if err := os.WriteFile(orphan, []byte("forgotten-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.ForgetSource("feed"); err != nil {
+			t.Fatal(err)
+		}
+		if fileExists(orphan) || previousSummary(t, e, KindProject) != "" {
+			t.Fatal("forgetting a source left .summary.prev.md or orphan temp file behind")
+		}
+	})
 }

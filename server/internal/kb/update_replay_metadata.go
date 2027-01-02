@@ -201,10 +201,15 @@ func (s *Store) prepareReplayMetadata(kind, id string, edit replayMetadataEdit, 
 	}
 	changed := !bytes.Equal(old, next)
 	if changed {
-		if err := s.keepPreviousSummary(kind, id, old); err != nil {
+		prev, err := s.stagePreviousSummary(kind, id, old)
+		if err != nil {
 			return false, err
 		}
 		if err := s.writeSummaryBytes(kind, id, next); err != nil {
+			prev.abort()
+			return false, err
+		}
+		if err := prev.commit(); err != nil {
 			return false, err
 		}
 	}

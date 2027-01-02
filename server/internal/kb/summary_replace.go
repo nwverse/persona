@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // An explicit summary write (kb_update, HTTP PUT, an extension's kb.update) replaces the whole summary.md and, unless
@@ -15,6 +18,7 @@ import (
 // previousSummaryFile, beside summary.md, is the version the last explicit write replaced: one copy, sealed like
 // summary.md, so copying it over summary.md restores it. The leading dot keeps it out of search, like .receipts.json.
 const previousSummaryFile = ".summary.prev.md"
+const previousSummaryTmpPrefix = previousSummaryFile + ".tmp-"
 
 // summaryShrinkFloor is the size under which a page is short enough to be replaced by anything.
 const summaryShrinkFloor = 1024
@@ -68,17 +72,90 @@ func (s *Store) checkSummaryEdit(kind, id, summary string, confirmed bool) error
 		"update with confirm_shrink=true", ErrSummaryShrink, len(old), len(next), instead)
 }
 
-// keepPreviousSummary saves old, the text an explicit write is about to replace, over the copy kept before it. The
-// caller holds metaMu and does not replace summary.md when this fails.
-func (s *Store) keepPreviousSummary(kind, id string, old []byte) error {
+// stagedPreviousSummary holds a sealed copy of the summary being replaced in a temporary file beside summary.md.
+// Committing renames it onto .summary.prev.md only after summary.md has been replaced; if that rename fails, commit
+// rolls summary.md back to the previous bytes before deleting the temporary file (keeping the temporary file if
+// rollback also fails so the previous summary is not lost). Aborting removes the temporary file and leaves any
+// existing .summary.prev.md untouched.
+type stagedPreviousSummary struct {
+	summaryPath string
+	sealed      []byte
+	tmp         string
+	dest        string
+}
+
+// cleanPreviousSummaryTemps removes leftover .summary.prev.md.tmp-* files in the entity directory, such as ones left
+// behind after a crash or a failed rollback.
+func (s *Store) cleanPreviousSummaryTemps(kind, id string) error {
+	dir := filepath.Dir(s.path(kind, id, previousSummaryFile))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), previousSummaryTmpPrefix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// stagePreviousSummary prepares old in a temporary file beside .summary.prev.md without overwriting the existing backup.
+// The caller holds metaMu, does not replace summary.md when staging fails, and commits only after writeSummaryBytes
+// succeeds.
+func (s *Store) stagePreviousSummary(kind, id string, old []byte) (stagedPreviousSummary, error) {
 	if kind != KindProject && kind != KindChat || len(bytes.TrimSpace(old)) == 0 {
-		return nil
+		return stagedPreviousSummary{}, nil
+	}
+	if err := s.cleanPreviousSummaryTemps(kind, id); err != nil {
+		return stagedPreviousSummary{}, err
 	}
 	sealed, err := s.sealBlob(kind, id, "summary.md", old)
 	if err != nil {
-		return err
+		return stagedPreviousSummary{}, err
 	}
-	return writeFileRaw(s.path(kind, id, previousSummaryFile), sealed)
+	dest := s.path(kind, id, previousSummaryFile)
+	tmp, err := writeTempFileRaw(dest, sealed)
+	if err != nil {
+		return stagedPreviousSummary{}, err
+	}
+	return stagedPreviousSummary{
+		summaryPath: s.path(kind, id, "summary.md"),
+		sealed:      sealed,
+		tmp:         tmp,
+		dest:        dest,
+	}, nil
+}
+
+func (p *stagedPreviousSummary) commit() error {
+	if p.tmp == "" {
+		return nil
+	}
+	tmp := p.tmp
+	p.tmp = ""
+	if err := os.Rename(tmp, p.dest); err != nil {
+		if rollbackErr := writeFileRaw(p.summaryPath, p.sealed); rollbackErr != nil {
+			// Keep tmp on disk so the previous summary is not lost when rollback also fails.
+			return fmt.Errorf("keep previous summary: %w (rollback summary.md failed, temporary backup kept at %s: %v)", err, filepath.Base(tmp), rollbackErr)
+		}
+		_ = os.Remove(tmp)
+		return fmt.Errorf("keep previous summary (rolled back summary.md): %w", err)
+	}
+	return nil
+}
+
+func (p *stagedPreviousSummary) abort() {
+	if p.tmp == "" {
+		return
+	}
+	_ = os.Remove(p.tmp)
+	p.tmp = ""
 }
 
 // PreviousSummaryPath is where the version the last explicit write replaced is kept, relative to the data directory;

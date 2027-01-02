@@ -1628,11 +1628,15 @@ leaves it alone. A turn's progress belongs in `log`, which appends to the projec
 - **Refused for every writer**: text over the 14 KiB cap, and a write over a `summary.md` that is a link or not a
   regular file. These checks and the shrink check run before anything is written, so a refused update leaves no lock,
   log line or link, and its `op_id` can be used again.
-- **Previous version**: an explicit write, an extension's included, first saves the text it replaces as
-  `.summary.prev.md` beside `summary.md`. One version is kept, and each replacement overwrites it. Saving the same
-  text again and automatic rewrites leave it alone. Search, `kb_list`, `kb_get` and the apps never read it. It is sealed
-  like `summary.md` when a blob codec is configured, moves to the trash with its project, and is deleted when a source
-  the project used is forgotten.
+- **Previous version**: an explicit write, an extension's included, stages the text it replaces in a temporary file
+  beside `summary.md` and renames it to `.summary.prev.md` only after `summary.md` is written. If writing `summary.md`
+  fails, it removes the temporary file and leaves any existing backup intact; if renaming the backup fails, it rolls
+  `summary.md` back to the previous text before removing the temporary file (keeping the temporary file if rollback also
+  fails so the previous text is not lost). Leftover temporary files are swept on the next replacement and when a source
+  the project used is forgotten. One version is kept, and each replacement overwrites it. Saving the same text again and
+  automatic rewrites leave it alone. Search, `kb_list`, `kb_get` and the apps never read it. It is sealed like
+  `summary.md` when a blob codec is configured, moves to the trash with its project, and is deleted when a source the
+  project used is forgotten.
 - **Restoring**: `kb_update` answers with the file's path. Send its text as `summary`, or copy the file over
   `summary.md` on the hub machine (this also works when it is sealed).
 - **Back to automatic**: `summary_policy: "auto"` from the owner removes `summary` from `locked_fields`, whoever held it,

@@ -252,6 +252,9 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		if err := removeForgottenFile(e.Store.path(KindProject, p.Slug, previousSummaryFile)); err != nil {
 			return out, err
 		}
+		if err := e.Store.cleanPreviousSummaryTemps(KindProject, p.Slug); err != nil {
+			return out, err
+		}
 		if purge {
 			if err := e.invalidateProjectDerivatives(p, unindex); err != nil {
 				return out, err

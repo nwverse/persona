@@ -670,17 +670,8 @@ func writeFile(p string, data []byte) error {
 }
 
 func writeFileRaw(p string, data []byte) error {
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, filepath.Base(p)+".tmp-*")
+	tmp, err := writeTempFileRaw(p, data)
 	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if err := writeTemp(f, data); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, p); err != nil {
@@ -688,6 +679,24 @@ func writeFileRaw(p string, data []byte) error {
 		return err
 	}
 	return nil
+}
+
+// writeTempFileRaw writes data into a private temporary file beside p and returns its path without renaming it into place.
+func writeTempFileRaw(p string, data []byte) (string, error) {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(p)+".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	if err := writeTemp(f, data); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
 }
 
 // writeTemp makes f private (CreateTemp already does on Unix; the explicit mode keeps the other platforms the same),

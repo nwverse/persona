@@ -1,4 +1,4 @@
-summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. dirs machine:path. (Un)merge alone. User-only: parent (""=root), milestones, sources (replaces), mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs.{{template "shared/mcp_language" .}}
+summary replaces/locks page, confirm_shrink; log=progress. dirs machine:path. Merge/unmerge alone. User-only: parent/milestone/urls/mode/policy=auto unlocks/refresh (rewrite now).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -31,7 +31,7 @@ summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. 
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "reviewed timeline_end"
+      "description": "reviewed timeline_end; with ack_timeline_hash"
     },
     "ack_timeline_hash": {
       "type": "string"
@@ -56,7 +56,7 @@ summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. 
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
-        "target": { "type": "string" },
+        "target": { "type": "string", "format": "date" },
         "state": { "type": "string", "enum": ["open", "accepted", "not_accepted"] },
         "remove": { "type": "boolean" }
       }
@@ -76,7 +76,8 @@ summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. 
     },
     "source_urls": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": { "type": "string" },
+      "description": "replace"
     },
     "status": {
       "type": "string",
@@ -149,8 +150,10 @@ summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. 
     },
     "retire_memory": {
       "type": "array",
+      "maxItems": 10,
       "items": {
         "type": "object",
+        "required": ["id"],
         "properties": {
           "id": { "type": "string" },
           "reason": { "type": "string" }

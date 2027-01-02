@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. dirs machine:path. (Un)merge alone. User-only: parent (\"\"=root), milestones, sources (replaces), mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs.",
+  "description": "summary replaces/locks page, confirm_shrink; log=progress. dirs machine:path. Merge/unmerge alone. User-only: parent/milestone/urls/mode/policy=auto unlocks/refresh (rewrite now).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -57,7 +57,7 @@
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "reviewed timeline_end"
+        "description": "reviewed timeline_end; with ack_timeline_hash"
       },
       "ack_timeline_hash": {
         "type": "string"
@@ -87,7 +87,8 @@
             "type": "string"
           },
           "target": {
-            "type": "string"
+            "type": "string",
+            "format": "date"
           },
           "state": {
             "type": "string",
@@ -130,7 +131,8 @@
         "type": "array",
         "items": {
           "type": "string"
-        }
+        },
+        "description": "replace"
       },
       "status": {
         "type": "string",
@@ -242,8 +244,12 @@
       },
       "retire_memory": {
         "type": "array",
+        "maxItems": 10,
         "items": {
           "type": "object",
+          "required": [
+            "id"
+          ],
           "properties": {
             "id": {
               "type": "string"
