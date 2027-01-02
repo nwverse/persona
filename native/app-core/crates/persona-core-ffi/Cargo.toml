@@ -12,7 +12,8 @@ name = "persona_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-echo", "status-replay", "snapshot-replay"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay", "screen-tiers", "meeting-echo", "status-replay", "snapshot-replay", "handoff-replay"]
+handoff-replay = ["persona-core-domain/handoff-replay"]
 meeting-echo = ["persona-core-domain/meeting-echo"]
 status-replay = ["persona-core-domain/status-replay"]
 frame-replay = ["persona-core-domain/frame-replay"]

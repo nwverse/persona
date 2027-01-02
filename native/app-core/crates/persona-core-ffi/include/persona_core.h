@@ -215,6 +215,12 @@ PersonaCoreBytes persona_core_project_speakers_align(const uint8_t *input, size_
 PersonaCoreBytes persona_core_project_agent_highlights(const uint8_t *input, size_t length);
 // {owner, todo} -> {category, mutable_content, todo}. No delivery or authorization.
 PersonaCoreBytes persona_core_project_todo_push(const uint8_t *input, size_t length);
+// {kind, url, origin? (blocked only), allow_private} -> static handoff fields. Not permission to open a URL.
+PersonaCoreBytes persona_core_project_preview_handoff(const uint8_t *input, size_t length);
+// {conversation, plans, todos} -> ordered cards keyed by plan ID, including empty lines.
+PersonaCoreBytes persona_core_project_plan_continuation(const uint8_t *input, size_t length);
+// {sessions, interactions, muted?} -> {card_ids} for one manager, in the supplied order.
+PersonaCoreBytes persona_core_project_persona_cards(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);
