@@ -127,12 +127,12 @@ func (sm *stallModel) replyDuringStall(t *rapid.T) {
 }
 
 // finish ends one outstanding read with outcome: 0 ran out of time (drawn most often, so stalls open), 1 answered,
-// 2 a coded refusal, 3 canceled.
+// 2 a coded refusal, 3 canceled, 4 a relayed deadline (a member hub's or connector's own wait ran out).
 func (sm *stallModel) finish(t *rapid.T) {
 	if len(sm.out) == 0 {
 		t.Skip("no read out")
 	}
-	sm.finishAt(t, rapid.IntRange(0, len(sm.out)-1).Draw(t, "read"), max(0, rapid.IntRange(-4, 3).Draw(t, "outcome")))
+	sm.finishAt(t, rapid.IntRange(0, len(sm.out)-1).Draw(t, "read"), max(0, rapid.IntRange(-4, 4).Draw(t, "outcome")))
 }
 
 func (sm *stallModel) finishAt(t *rapid.T, i, outcome int) {
@@ -149,6 +149,8 @@ func (sm *stallModel) finishAt(t *rapid.T, i, outcome int) {
 		err = &rpc.Error{Code: "not_found"}
 	case 3:
 		err = context.Canceled
+	case 4:
+		err = &rpc.Error{Message: context.DeadlineExceeded.Error()}
 	}
 	act := sm.activity(rd.peer)
 	r := &sm.m
@@ -164,7 +166,7 @@ func (sm *stallModel) finishAt(t *rapid.T, i, outcome int) {
 	switch {
 	case outcome == 1 || outcome == 2:
 		*r = stallRef{peer: rd.peer}
-	case outcome == 0 && (act.IsZero() || act.Before(rd.start)):
+	case (outcome == 0 || outcome == 4) && (act.IsZero() || act.Before(rd.start)):
 		if r.open && !isTrial {
 			break // a straggler from before the stall opened
 		}

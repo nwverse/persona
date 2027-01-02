@@ -82,7 +82,7 @@ func (s *callStall) note(peer *rpc.Peer, start time.Time, trial uint64, err erro
 	if peer == nil {
 		return false, 0
 	}
-	missed := errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten) &&
+	missed := timedOut(err) && !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten) &&
 		(activity.IsZero() || activity.Before(start)) // a reply arrived meanwhile: the node is alive, this method is just slow
 	answered := err == nil || isNodeAnswer(err)
 	s.mu.Lock()
@@ -134,6 +134,14 @@ func (s *callStall) stalled(peer *rpc.Peer, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.peer == peer && !s.until.IsZero() && now.Before(s.until)
+}
+
+// timedOut: the call's wait ran out, here or further on. A member hub or connector relays its own wait running out as
+// an uncoded rpc.Error with the words of context.DeadlineExceeded (pingAnswered and callResult read it the same way).
+func timedOut(err error) bool {
+	var re *rpc.Error
+	return errors.Is(err, context.DeadlineExceeded) ||
+		errors.As(err, &re) && re.Code == "" && re.Message == context.DeadlineExceeded.Error()
 }
 
 // isNodeAnswer: the node (or a relay for it) answered with a coded refusal, so the link works.

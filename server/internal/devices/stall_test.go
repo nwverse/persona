@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"runtime"
 	"sync"
@@ -259,4 +260,26 @@ func TestStallConcurrentReads(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+// Review on #53332: a member hub or connector relays its own wait running out as an uncoded rpc.Error saying
+// "context deadline exceeded". That is a miss like a local deadline (pingAnswered reads it so), unless it was never
+// sent or never written.
+func TestStallCountsRelayedDeadlinesAsMisses(t *testing.T) {
+	var s callStall
+	peer := rpc.New("h", io.Discard)
+	relayed := &rpc.Error{Message: context.DeadlineExceeded.Error()}
+	var quiet time.Time
+	at := time.Unix(1000, 0)
+	for _, err := range []error{rpc.NotSent(relayed), fmt.Errorf("%w: %w", rpc.ErrNotWritten, relayed), &rpc.Error{Message: "other"}} {
+		if s.note(peer, at, 0, err, quiet, at); s.misses != 0 {
+			t.Fatalf("%v counted as a miss", err)
+		}
+	}
+	for i := 0; i < stallMissLimit; i++ {
+		s.note(peer, at, 0, relayed, quiet, at)
+	}
+	if !s.stalled(peer, at) {
+		t.Fatal("relayed deadlines did not open the stall")
+	}
 }
