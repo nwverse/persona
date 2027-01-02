@@ -50,7 +50,7 @@ entrysources          6    # embeds nothing
 agentnaming           6    # embeds platform.Base, platform.Routes, platform.SessionLookup
 larkagentmodel        4    # embeds platform.Base
 aside                 4    # embeds platform.Base, platform.Routes
-mcpdiscovery          11   # embeds nothing
+mcpdiscovery          6    # embeds nothing
 notifygate            10   # embeds platform.Base
 readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base
