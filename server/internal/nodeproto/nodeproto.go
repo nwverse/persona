@@ -429,6 +429,10 @@ const (
 	// HTTPS URLs into the normal nodeupdate transaction state machine, letting the hub skip relaying package
 	// bytes over node.update.chunk. Optional; older nodes omit it and the hub falls back to RPC chunk push.
 	NodeUpdatePull = "node_update_pull_v1"
+	// NodeUpdateLocalMirror: node.update.pull with empty URLs downloads a verified executable from the node's
+	// own opt-in PERSONA_NODE_UPDATE_LOCAL_BASE artifact mirror using the Hub's exact BinarySize and BinarySHA256.
+	// Optional and default-off: announced only when PERSONA_NODE_UPDATE_LOCAL_BASE is validly configured on the node.
+	NodeUpdateLocalMirror = "node_update_local_mirror_v1"
 	// MachineDiagnose: machine.diagnose and machine.cleanup, a computer's bounded self-description (largest process
 	// groups, folders, rebuildable caches, tools) and the emptying of caches from its own catalog
 	// (docs/server/machines.md "Diagnosis and cleanup"). Without it the manager answers node_outdated.

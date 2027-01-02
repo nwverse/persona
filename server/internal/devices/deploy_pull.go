@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -38,6 +41,107 @@ func isHexSHA256(s string) bool {
 	}
 	b, err := hex.DecodeString(s)
 	return err == nil && len(b) == sha256.Size
+}
+
+func normalizeHexCommit40(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) != 40 {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return ""
+		}
+	}
+	return s
+}
+
+func hashLocalBinaryFile(path string) (int64, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return 0, "", err
+	}
+	if !st.Mode().IsRegular() {
+		return 0, "", errors.New("local package is not a regular file")
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return 0, "", err
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// nodeUpdateLocalMirrorPullParams builds node.update.pull parameters (with empty URLs)
+// for a local Hub-side package (pkg.path != "") targeting a node advertising
+// node_update_local_mirror_v1. The Hub remains the sole source of truth for exact
+// BinarySize and BinarySHA256, preferring a matching package-manifest.json entry when
+// its size agrees with the on-disk binary and computing the SHA-256 directly otherwise.
+func nodeUpdateLocalMirrorPullParams(pkg nodePackage) (proto.NodeUpdatePullParams, bool) {
+	if pkg.development != nil || pkg.path == "" {
+		return proto.NodeUpdatePullParams{}, false
+	}
+	version := strings.TrimSpace(pkg.Version)
+	if version == "" {
+		return proto.NodeUpdatePullParams{}, false
+	}
+	st, err := os.Stat(pkg.path)
+	if err != nil || !st.Mode().IsRegular() {
+		return proto.NodeUpdatePullParams{}, false
+	}
+	diskSize := st.Size()
+	if diskSize <= 0 || diskSize > nodeupdate.MaxSize {
+		return proto.NodeUpdatePullParams{}, false
+	}
+
+	var binSHA string
+	var commit string
+	if m := publishedPackageManifest(filepath.Dir(pkg.path)); m != nil && strings.TrimSpace(m.Version) == version {
+		commit = normalizeHexCommit40(m.Commit)
+		plat := ""
+		if pkg.goos != "" && pkg.arch != "" {
+			plat = pkg.goos + "-" + pkg.arch
+		}
+		if plat != "" {
+			if f, ok := m.NodeFile(pkg.Program, plat); ok {
+				candSHA := strings.ToLower(strings.TrimSpace(f.BinarySHA256))
+				if candSHA == "" {
+					candSHA = strings.ToLower(strings.TrimSpace(f.SHA256))
+				}
+				if f.Size == diskSize && isHexSHA256(candSHA) {
+					binSHA = candSHA
+				}
+			}
+		}
+	}
+	size := diskSize
+	if binSHA == "" {
+		hashedSize, computed, hashErr := hashLocalBinaryFile(pkg.path)
+		if hashErr != nil || hashedSize <= 0 || hashedSize > nodeupdate.MaxSize {
+			return proto.NodeUpdatePullParams{}, false
+		}
+		size = hashedSize
+		binSHA = computed
+	}
+	if commit == "" {
+		commit = normalizeHexCommit40(binaryVCSRevision(pkg.path))
+	}
+
+	return proto.NodeUpdatePullParams{
+		Version:      version,
+		BinarySize:   size,
+		BinarySHA256: binSHA,
+		Commit:       commit,
+		Program:      pkg.Program,
+		OS:           pkg.goos,
+		Arch:         pkg.arch,
+	}, true
 }
 
 // nodeUpdatePullParams builds node.update.pull parameters when pkg is a remote gzipped
@@ -117,19 +221,28 @@ func (m *Machine) canPullDeployment(pkg nodePackage, record nodeDeployRecord) bo
 		return false
 	}
 	m.mu.Lock()
-	capable := nodeHas(m.info, nodeproto.NodeUpdatePull)
+	canPublicPull := nodeHas(m.info, nodeproto.NodeUpdatePull)
+	canLocalMirror := nodeHas(m.info, nodeproto.NodeUpdateLocalMirror)
 	m.mu.Unlock()
-	if !capable {
-		return false
+	if canPublicPull {
+		if _, ok := m.directPullParams(pkg, true); ok {
+			return true
+		}
 	}
-	_, ok := m.directPullParams(pkg, true)
-	return ok
+	if canLocalMirror && pkg.path != "" && pkg.development == nil {
+		return true
+	}
+	return false
 }
 
-// uploadOrPullNodeUpdate attempts a direct HTTPS pull first when the node advertises
-// node_update_pull_v1 and pkg is eligible. On any pull failure (except context cancellation
-// or already-running target), it logs the reason and falls back transparently to
-// fetchDeployment + node.update.begin/chunk (using gzip when negotiated).
+// uploadOrPullNodeUpdate attempts a direct pull first when eligible:
+//  1. public HTTPS pull when bin == "" and the node advertises node_update_pull_v1;
+//  2. node-local artifact mirror pull when pkg.path != "" (local Hub build),
+//     pkg.development == nil, and the node advertises node_update_local_mirror_v1.
+//
+// On any pull failure (except context cancellation or already-running target), it logs
+// the reason and falls back transparently to fetchDeployment + node.update.begin/chunk
+// (using gzip when negotiated).
 func (m *Machine) uploadOrPullNodeUpdate(
 	ctx context.Context,
 	pkg nodePackage,
@@ -138,23 +251,39 @@ func (m *Machine) uploadOrPullNodeUpdate(
 	pullAttempted *bool,
 	prepareLocked func(),
 ) (*rpc.Peer, string, string, func(), error) {
-	if bin == "" && (pullAttempted == nil || !*pullAttempted) {
+	if pullAttempted == nil || !*pullAttempted {
 		m.mu.Lock()
-		capable := nodeHas(m.info, nodeproto.NodeUpdatePull)
+		canPublicPull := nodeHas(m.info, nodeproto.NodeUpdatePull)
+		canLocalMirror := nodeHas(m.info, nodeproto.NodeUpdateLocalMirror)
 		m.mu.Unlock()
-		if capable {
-			if params, ok := m.directPullParams(pkg, false); ok {
-				if pullAttempted != nil {
-					*pullAttempted = true
-				}
-				peer, preVersion, txID, abort, pullErr := m.pullNodeUpdate(ctx, params, record, prepareLocked)
-				if pullErr == nil {
-					return peer, preVersion, txID, abort, nil
-				}
-				var alreadyTarget *alreadyRunsTargetError
-				if ctx.Err() != nil || errors.As(pullErr, &alreadyTarget) {
-					return nil, "", "", nil, pullErr
-				}
+
+		var (
+			params      proto.NodeUpdatePullParams
+			ok          bool
+			localMirror bool
+		)
+		if bin == "" && canPublicPull {
+			params, ok = m.directPullParams(pkg, false)
+		}
+		if !ok && canLocalMirror && pkg.path != "" && pkg.development == nil {
+			params, ok = nodeUpdateLocalMirrorPullParams(pkg)
+			localMirror = ok
+		}
+		if ok {
+			if pullAttempted != nil {
+				*pullAttempted = true
+			}
+			peer, preVersion, txID, abort, pullErr := m.pullNodeUpdate(ctx, params, record, prepareLocked)
+			if pullErr == nil {
+				return peer, preVersion, txID, abort, nil
+			}
+			var alreadyTarget *alreadyRunsTargetError
+			if ctx.Err() != nil || errors.As(pullErr, &alreadyTarget) {
+				return nil, "", "", nil, pullErr
+			}
+			if localMirror {
+				m.d.logf("[%s] node update local mirror pull %s failed (%v); falling back to hub RPC transfer", m.cfg.ID, record.Target, pullErr)
+			} else {
 				m.d.logf("[%s] node update direct pull %s failed (%v); falling back to hub RPC transfer", m.cfg.ID, record.Target, pullErr)
 			}
 		}
@@ -231,8 +360,13 @@ func (m *Machine) pullNodeUpdate(
 	if peer == nil {
 		return nil, "", "", nil, errOffline
 	}
-	m.d.logf("[%s] node update direct pull %s: compressed=%d urls=%d",
-		m.cfg.ID, record.Target, params.Size, len(params.URLs))
+	if len(params.URLs) == 0 {
+		m.d.logf("[%s] node update local mirror pull %s: binary_size=%d program=%s %s/%s",
+			m.cfg.ID, record.Target, params.BinarySize, params.Program, params.OS, params.Arch)
+	} else {
+		m.d.logf("[%s] node update direct pull %s: compressed=%d urls=%d",
+			m.cfg.ID, record.Target, params.Size, len(params.URLs))
+	}
 	pullCtx, cancelPull := context.WithTimeout(ctx, nodeUpdatePullTimeout())
 	res, err := buswire.Call(pullCtx, peer, devicewire.NodeUpdatePullMethod, params)
 	cancelPull()

@@ -72,6 +72,15 @@ func (s *Service) ManagedBy() proto.UpdateManagedBy {
 	return s.bundle.ManagedBy()
 }
 
+// AnnouncedCapabilities appends the updater's dynamic optional capabilities (such as
+// mac_bundle_update_v1 and opt-in node_update_local_mirror_v1) to capabilities.
+func (s *Service) AnnouncedCapabilities(capabilities []string) []string {
+	if s.ManagedBy() == proto.UpdateManagedByPersonaLinkApp {
+		capabilities = append(capabilities, nodeproto.MacBundleUpdate)
+	}
+	return nodeproto.WithOptionalCapability(capabilities, nodeupdate.LocalMirrorEnabled(), nodeproto.NodeUpdateLocalMirror)
+}
+
 // LineWritten is the peer's callback that starts an accepted update once its
 // reply has been written; nil on a node without an update manager.
 func (s *Service) LineWritten() func([]byte) {

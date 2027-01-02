@@ -357,14 +357,19 @@ func normalizePullSHA256(s string) (string, bool) {
 	return hex.EncodeToString(b), true
 }
 
-// Pull downloads a gzipped release artifact directly from the candidate HTTPS URLs,
-// verifies archive size and SHA-256, streams decompression up to MaxSize while verifying
-// the unpacked binary SHA-256, and registers the verified executable into the normal
-// nodeupdate transaction state machine ready for Commit.
+// Pull downloads a release artifact directly and registers the verified executable
+// into the normal nodeupdate transaction state machine ready for Commit.
+// When p.URLs is non-empty, it downloads a gzipped release artifact from the
+// public HTTPS candidate URLs with strict SSRF guards.
+// When p.URLs is empty, it falls through to the opt-in node-local artifact mirror
+// configured via PERSONA_NODE_UPDATE_LOCAL_BASE (node_update_local_mirror_v1).
 func (m *Manager) Pull(ctx context.Context, p proto.NodeUpdatePullParams) (proto.NodeUpdatePullResult, error) {
 	version := strings.TrimSpace(p.Version)
 	if version == "" || len(version) > 256 {
 		return proto.NodeUpdatePullResult{}, errors.New("invalid node update pull version")
+	}
+	if len(p.URLs) == 0 {
+		return m.pullLocalMirror(ctx, version, p)
 	}
 	if p.Size <= 0 {
 		return proto.NodeUpdatePullResult{}, errors.New("invalid node update pull size: size must be greater than zero")
@@ -377,7 +382,7 @@ func (m *Manager) Pull(ctx context.Context, p proto.NodeUpdatePullParams) (proto
 	if !okSHA || !okBin {
 		return proto.NodeUpdatePullResult{}, errors.New("invalid node update pull sha256 or binary_sha256")
 	}
-	if len(p.URLs) == 0 || len(p.URLs) > maxPullURLs {
+	if len(p.URLs) > maxPullURLs {
 		return proto.NodeUpdatePullResult{}, fmt.Errorf("invalid node update pull url count: %d", len(p.URLs))
 	}
 	urls := make([]*url.URL, 0, len(p.URLs))
@@ -454,6 +459,15 @@ func (m *Manager) Pull(ctx context.Context, p proto.NodeUpdatePullParams) (proto
 		m.logf("node update: pulled %s (%d -> %d bytes, %.1f%%)", version, p.Size, unpackedSize, pct)
 	}
 
+	res, err := m.registerPulledUpload(version, stagedPath, unpackedSize, binSHA)
+	if err != nil {
+		return proto.NodeUpdatePullResult{}, err
+	}
+	ok = true
+	return res, nil
+}
+
+func (m *Manager) registerPulledUpload(version, stagedPath string, unpackedSize int64, binSHA string) (proto.NodeUpdatePullResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed.Load() {
@@ -488,7 +502,6 @@ func (m *Manager) Pull(ctx context.Context, p proto.NodeUpdatePullParams) (proto
 		At:     time.Now(),
 	}
 	m.armExpiryLocked()
-	ok = true
 	return proto.NodeUpdatePullResult{ID: proto.NodeUpdateID(id), Offset: unpackedSize}, nil
 }
 
