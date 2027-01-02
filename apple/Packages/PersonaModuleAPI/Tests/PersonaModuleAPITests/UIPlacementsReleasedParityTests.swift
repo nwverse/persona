@@ -334,6 +334,6 @@ struct UIPlacementsReleasedParityTests {
         }
 
         #expect(checkedRegions.union(Self.skippedRegions.keys) == Set(UIPlacementsReleasedGen.regions.keys))
-        #expect(checkedRegions.count == 27)
+        #expect(checkedRegions.count == 28)
     }
 }
