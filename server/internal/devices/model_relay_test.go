@@ -1126,11 +1126,49 @@ func TestModelRelayPrecompressedPassthroughAndCompat(t *testing.T) {
 		t.Fatalf("old node dial failed: %v", err)
 	}
 	reply, ok := replyAny.(nodeproto.ModelRelayDialReply)
-	if !ok || reply.AcceptedBodyEncoding != "" {
-		t.Fatalf("old node dial reply = %#v, want empty AcceptedBodyEncoding", replyAny)
+	if !ok || reply.AcceptedBodyEncoding != nodeproto.ModelRelayBodyEncodingNone {
+		t.Fatalf("old node dial reply = %#v, want ModelRelayBodyEncodingNone", replyAny)
 	}
 	// Clean up that manually opened session.
 	if sess := rig.devs.modelRelay.lookup(rig.machine, nodeproto.ModelStreamInitiatorPrefix+"old-node-1"); sess != nil {
+		rig.devs.modelRelay.closeSession(sess, "cleanup")
+	}
+
+	// 3. Future node offering only unknown encodings receives ModelRelayBodyEncodingNone (never accepts unknown).
+	rawFutureDial, _ := json.Marshal(nodeproto.ModelRelayDial{
+		ID:                   nodeproto.ModelStreamInitiatorPrefix + "future-node-1",
+		Provider:             "compat_gw",
+		StreamVersion:        nodeproto.ModelStreamVersion,
+		RequestBodyEncodings: []nodeproto.ModelRelayBodyEncoding{nodeproto.ModelRelayBodyEncoding("zstd"), nodeproto.ModelRelayBodyEncoding("br")},
+	})
+	futureReplyAny, err := rig.machine.onModelRelayDial(context.WithValue(context.Background(), modelRelayPeerKey{}, peer), rawFutureDial)
+	if err != nil {
+		t.Fatalf("future node dial failed: %v", err)
+	}
+	futureReply, ok := futureReplyAny.(nodeproto.ModelRelayDialReply)
+	if !ok || futureReply.AcceptedBodyEncoding != nodeproto.ModelRelayBodyEncodingNone {
+		t.Fatalf("future node dial reply = %#v, want ModelRelayBodyEncodingNone", futureReplyAny)
+	}
+	if sess := rig.devs.modelRelay.lookup(rig.machine, nodeproto.ModelStreamInitiatorPrefix+"future-node-1"); sess != nil {
+		rig.devs.modelRelay.closeSession(sess, "cleanup")
+	}
+
+	// 4. Future node offering [unknown, gzip] still negotiates gzip cleanly.
+	rawMixedDial, _ := json.Marshal(nodeproto.ModelRelayDial{
+		ID:                   nodeproto.ModelStreamInitiatorPrefix + "mixed-node-1",
+		Provider:             "compat_gw",
+		StreamVersion:        nodeproto.ModelStreamVersion,
+		RequestBodyEncodings: []nodeproto.ModelRelayBodyEncoding{nodeproto.ModelRelayBodyEncoding("zstd"), nodeproto.ModelRelayBodyEncodingGzip},
+	})
+	mixedReplyAny, err := rig.machine.onModelRelayDial(context.WithValue(context.Background(), modelRelayPeerKey{}, peer), rawMixedDial)
+	if err != nil {
+		t.Fatalf("mixed node dial failed: %v", err)
+	}
+	mixedReply, ok := mixedReplyAny.(nodeproto.ModelRelayDialReply)
+	if !ok || mixedReply.AcceptedBodyEncoding != nodeproto.ModelRelayBodyEncodingGzip {
+		t.Fatalf("mixed node dial reply = %#v, want ModelRelayBodyEncodingGzip", mixedReplyAny)
+	}
+	if sess := rig.devs.modelRelay.lookup(rig.machine, nodeproto.ModelStreamInitiatorPrefix+"mixed-node-1"); sess != nil {
 		rig.devs.modelRelay.closeSession(sess, "cleanup")
 	}
 }

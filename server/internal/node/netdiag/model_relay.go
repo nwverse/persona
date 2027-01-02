@@ -75,9 +75,14 @@ type ModelRelayConn struct {
 	mux       *streams.Mux
 	peer      *rpc.Peer
 	supported func() bool
-	// bodyGzip caches whether the connected manager negotiated hop-by-hop gzip request body compression on this link
-	// (0 = unknown/probe, 1 = accepted, -1 = unsupported by older manager).
-	bodyGzip atomic.Int32
+	// bodyEnc caches the hop-by-hop request body encoding negotiated on this exact manager connection
+	// (0 = not yet probed, 1 = ModelRelayBodyEncodingGzip, -1 = none/unsupported).
+	bodyEnc atomic.Int32
+
+	// transports holds per-provider HTTP/1.1 connection pools scoped strictly to this ModelRelayConn so a request's
+	// compression decision, pooled keep-alive socket, and fresh dialStreamOnConn calls are bound to the same manager link.
+	trMu       sync.Mutex
+	transports map[string]*http.Transport
 }
 
 // NewModelRelayConn constructs an immutable connection binding for ModelRelayProxy.Bind.
@@ -85,26 +90,80 @@ func NewModelRelayConn(mux *streams.Mux, peer *rpc.Peer, supported func() bool) 
 	return &ModelRelayConn{mux: mux, peer: peer, supported: supported}
 }
 
-func (c *ModelRelayConn) gzipBodyAccepted() bool {
-	return c != nil && c.bodyGzip.Load() > 0
+func (c *ModelRelayConn) negotiatedBodyEncoding() (nodeproto.ModelRelayBodyEncoding, bool) {
+	if c == nil {
+		return nodeproto.ModelRelayBodyEncodingNone, false
+	}
+	switch c.bodyEnc.Load() {
+	case 1:
+		return nodeproto.ModelRelayBodyEncodingGzip, true
+	case -1:
+		return nodeproto.ModelRelayBodyEncodingNone, true
+	default:
+		return nodeproto.ModelRelayBodyEncodingNone, false
+	}
 }
 
-func (c *ModelRelayConn) recordNegotiatedBodyEncoding(enc string) {
+func (c *ModelRelayConn) recordNegotiatedBodyEncoding(enc nodeproto.ModelRelayBodyEncoding) {
 	if c == nil {
 		return
 	}
-	if enc == nodeproto.ModelRelayBodyEncodingGzip {
-		c.bodyGzip.Store(1)
-	} else {
-		c.bodyGzip.Store(-1)
+	switch enc.Normalize() {
+	case nodeproto.ModelRelayBodyEncodingGzip:
+		c.bodyEnc.Store(1)
+	case nodeproto.ModelRelayBodyEncodingNone, nodeproto.ModelRelayBodyEncodingUnknown:
+		// Any absent or unrecognized future encoding falls back safely to plain uncompressed bodies.
+		c.bodyEnc.Store(-1)
+	}
+}
+
+func (c *ModelRelayConn) transportFor(provider string) *http.Transport {
+	c.trMu.Lock()
+	defer c.trMu.Unlock()
+	if tr := c.transports[provider]; tr != nil {
+		return tr
+	}
+	if c.transports == nil {
+		c.transports = make(map[string]*http.Transport)
+	}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if pre, ok := ctx.Value(modelRelayDialedConnKey{}).(func(context.Context, string, string) (net.Conn, error)); ok && pre != nil {
+				return pre(ctx, network, addr)
+			}
+			return dialModelRelayStreamOnConn(ctx, c, provider)
+		},
+		// Never consult node-local HTTP_PROXY/HTTPS_PROXY when dialing the in-memory streams.Mux transport.
+		Proxy:               nil,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
+		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:  true, // preserve upstream encoding / SSE framing transparently
+	}
+	c.transports[provider] = tr
+	return tr
+}
+
+func (c *ModelRelayConn) closeIdleTransports() {
+	if c == nil {
+		return
+	}
+	c.trMu.Lock()
+	trs := make([]*http.Transport, 0, len(c.transports))
+	for _, tr := range c.transports {
+		trs = append(trs, tr)
+	}
+	c.trMu.Unlock()
+	for _, tr := range trs {
+		tr.CloseIdleConnections()
 	}
 }
 
 type modelRelayRoute struct {
-	provider  string
-	token     string
-	transport *http.Transport
-	proxy     *httputil.ReverseProxy
+	provider string
+	token    string
+	proxy    *httputil.ReverseProxy
 }
 
 // ModelRelayProxy is a process-long loopback-only HTTP reverse proxy on persona-node that forwards managed provider
@@ -184,19 +243,11 @@ func (p *ModelRelayProxy) Bind(conn *ModelRelayConn) {
 			p.logf("model relay: restore loopback listener on bind: %v", err)
 		}
 	}
-	routes := make([]*modelRelayRoute, 0, len(p.byProvider))
-	for _, r := range p.byProvider {
-		routes = append(routes, r)
-	}
 	p.mu.Unlock()
 	if persistPort {
 		p.persistCurrent()
 	}
-	for _, r := range routes {
-		if r.transport != nil {
-			r.transport.CloseIdleConnections()
-		}
-	}
+	prev.closeIdleTransports()
 }
 
 // Unbind detaches conn only if it is still the active binding (safe against reconnect races where a newer Node bound
@@ -206,17 +257,7 @@ func (p *ModelRelayProxy) Unbind(conn *ModelRelayConn) {
 		return
 	}
 	if p.conn.CompareAndSwap(conn, nil) {
-		p.mu.Lock()
-		routes := make([]*modelRelayRoute, 0, len(p.byProvider))
-		for _, r := range p.byProvider {
-			routes = append(routes, r)
-		}
-		p.mu.Unlock()
-		for _, r := range routes {
-			if r.transport != nil {
-				r.transport.CloseIdleConnections()
-			}
-		}
+		conn.closeIdleTransports()
 	}
 }
 
@@ -302,26 +343,19 @@ func (p *ModelRelayProxy) Close() error {
 	if p == nil {
 		return nil
 	}
-	p.conn.Store(nil)
+	prev := p.conn.Swap(nil)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		prev.closeIdleTransports()
 		return nil
 	}
 	p.closed = true
 	srv := p.srv
-	routes := make([]*modelRelayRoute, 0, len(p.byProvider))
-	for _, r := range p.byProvider {
-		routes = append(routes, r)
-	}
 	p.byProvider = nil
 	p.byToken = nil
 	p.mu.Unlock()
-	for _, r := range routes {
-		if r.transport != nil {
-			r.transport.CloseIdleConnections()
-		}
-	}
+	prev.closeIdleTransports()
 	if srv == nil {
 		return nil
 	}
@@ -532,24 +566,9 @@ func (p *ModelRelayProxy) writeDiskState(snap modelRelayDiskState) {
 
 func (p *ModelRelayProxy) newRoute(provider, token string) *modelRelayRoute {
 	prefix := modelRelayPathPrefix + token
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if pre, ok := ctx.Value(modelRelayDialedConnKey{}).(func(context.Context, string, string) (net.Conn, error)); ok && pre != nil {
-				return pre(ctx, network, addr)
-			}
-			return p.dialStream(ctx, provider)
-		},
-		// Never consult node-local HTTP_PROXY/HTTPS_PROXY when dialing the in-memory streams.Mux transport.
-		Proxy:               nil,
-		ForceAttemptHTTP2:   false,
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     60 * time.Second,
-		DisableCompression:  true, // preserve upstream encoding / SSE framing transparently
-	}
 	rp := &httputil.ReverseProxy{
 		FlushInterval: -1,
-		Transport:     &modelRelayCompressionTransport{proxy: p, provider: provider, base: tr},
+		Transport:     &modelRelayCompressionTransport{proxy: p, provider: provider},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			cleanRest, rawRest, _ := sanitizeModelRelaySubpath(prefix, pr.In.URL.Path, pr.In.URL.RawPath, pr.In.RequestURI)
 			if cleanRest == "" {
@@ -585,73 +604,90 @@ func (p *ModelRelayProxy) newRoute(provider, token string) *modelRelayRoute {
 		},
 	}
 	return &modelRelayRoute{
-		provider:  provider,
-		token:     token,
-		transport: tr,
-		proxy:     rp,
+		provider: provider,
+		token:    token,
+		proxy:    rp,
 	}
 }
 
 type modelRelayDialedConnKey struct{}
 
-// modelRelayCompressionTransport wraps a route's http.Transport so that when the manager negotiates hop-by-hop gzip
-// request body compression (ModelRelayDialReply.AcceptedBodyEncoding == "gzip"), large uncompressed request bodies are
-// compressed before crossing streams.Mux (#53158). Older managers that do not return AcceptedBodyEncoding receive plain
-// uncompressed bodies on every request, including the very first request on a fresh connection.
+// modelRelayCompressionTransport routes each request through the active ModelRelayConn's own per-provider
+// http.Transport so that hop-by-hop gzip negotiation and the actual stream dial are strictly bound to the exact same
+// manager connection (#53158). If a reconnect swaps p.conn before or during a request, the request never reuses an old
+// connection's positive gzip negotiation on a newly connected older manager.
 type modelRelayCompressionTransport struct {
 	proxy    *ModelRelayProxy
 	provider string
-	base     *http.Transport
 }
 
 func (t *modelRelayCompressionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req.Header.Del(nodeproto.ModelRelayBodyEncodingHeader)
-	if !shouldConsiderModelRelayBodyCompression(req) {
-		return t.base.RoundTrip(req)
-	}
-
 	conn := t.proxy.conn.Load()
 	if conn == nil {
 		return nil, errModelRelayOffline
 	}
-	if conn.bodyGzip.Load() < 0 {
-		// Already confirmed that this manager connection does not support hop-by-hop gzip.
-		return t.base.RoundTrip(req)
+	if !shouldConsiderModelRelayBodyCompression(req) {
+		return conn.transportFor(t.provider).RoundTrip(req)
 	}
 
-	if conn.bodyGzip.Load() == 0 {
-		// First compressible request on a new manager link: dial the stream up front so we know from ModelRelayDialReply
-		// whether the manager accepted gzip before writing HTTP headers, then hand that exact stream conn to base.
-		streamConn, err := t.proxy.dialStream(req.Context(), t.provider)
-		if err != nil {
-			return nil, err
-		}
-		var claimed atomic.Bool
-		defer func() {
-			if !claimed.Load() {
-				_ = streamConn.Close()
-			}
-		}()
-		dialOnce := func(ctx context.Context, _, _ string) (net.Conn, error) {
-			if claimed.CompareAndSwap(false, true) {
-				return streamConn, nil
-			}
-			return t.proxy.dialStream(ctx, t.provider)
-		}
-		req = req.WithContext(context.WithValue(req.Context(), modelRelayDialedConnKey{}, dialOnce))
-		if !conn.gzipBodyAccepted() {
-			t.base.CloseIdleConnections()
-			return t.base.RoundTrip(req)
-		}
-		// Force a fresh dial through dialOnce so http.Transport uses the exact negotiated streamConn instead of an idle
-		// socket (none exists on first call, and CloseIdleConnections guarantees it even under concurrency).
-		return t.roundTripWithGzip(req, true)
-	}
-
-	return t.roundTripWithGzip(req, false)
+	return t.roundTripCompressible(req, conn)
 }
 
-func (t *modelRelayCompressionTransport) roundTripWithGzip(req *http.Request, preDialed bool) (*http.Response, error) {
+func (t *modelRelayCompressionTransport) roundTripCompressible(req *http.Request, conn *ModelRelayConn) (*http.Response, error) {
+	// If the captured connection was already superseded or closed before we compress/dial, re-read the live connection
+	// once so negotiation runs fresh against the replacement manager instead of reusing stale state.
+	if live := t.proxy.conn.Load(); live != conn {
+		if live == nil {
+			return nil, errModelRelayOffline
+		}
+		conn = live
+	}
+
+	tr := conn.transportFor(t.provider)
+	enc, known := conn.negotiatedBodyEncoding()
+	if known {
+		if enc != nodeproto.ModelRelayBodyEncodingGzip {
+			return tr.RoundTrip(req)
+		}
+		return t.roundTripWithGzip(tr, req, false)
+	}
+
+	// First compressible request on this exact manager connection: dial the stream on conn up front so we know from
+	// ModelRelayDialReply whether this manager accepted gzip before writing HTTP headers, then hand that exact stream
+	// net.Conn to conn's own http.Transport.
+	streamConn, err := dialModelRelayStreamOnConn(req.Context(), conn, t.provider)
+	if err != nil {
+		// If conn closed right as a reconnect bound a newer ModelRelayConn, renegotiate once on the fresh connection.
+		if errors.Is(err, errModelRelayOffline) {
+			if replacement := t.proxy.conn.Load(); replacement != nil && replacement != conn {
+				return t.roundTripCompressible(req, replacement)
+			}
+		}
+		return nil, err
+	}
+	var claimed atomic.Bool
+	defer func() {
+		if !claimed.Load() {
+			_ = streamConn.Close()
+		}
+	}()
+	dialOnce := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		if claimed.CompareAndSwap(false, true) {
+			return streamConn, nil
+		}
+		return dialModelRelayStreamOnConn(ctx, conn, t.provider)
+	}
+	req = req.WithContext(context.WithValue(req.Context(), modelRelayDialedConnKey{}, dialOnce))
+	enc, _ = conn.negotiatedBodyEncoding()
+	if enc != nodeproto.ModelRelayBodyEncodingGzip {
+		tr.CloseIdleConnections()
+		return tr.RoundTrip(req)
+	}
+	return t.roundTripWithGzip(tr, req, true)
+}
+
+func (t *modelRelayCompressionTransport) roundTripWithGzip(tr *http.Transport, req *http.Request, preDialed bool) (*http.Response, error) {
 	compressedReq, cleanup, err := compressModelRelayRequestBody(req)
 	if cleanup != nil {
 		defer cleanup()
@@ -660,11 +696,11 @@ func (t *modelRelayCompressionTransport) roundTripWithGzip(req *http.Request, pr
 		return nil, err
 	}
 	if preDialed {
-		// Ensure base transport calls DialContext (and therefore claims the pre-dialed streamConn) if an idle conn existed
-		// from an earlier non-compressible request.
-		t.base.CloseIdleConnections()
+		// Ensure conn's http.Transport calls DialContext (claiming the pre-dialed streamConn) even if an idle socket
+		// existed from an earlier non-compressible request on this same ModelRelayConn.
+		tr.CloseIdleConnections()
 	}
-	return t.base.RoundTrip(compressedReq)
+	return tr.RoundTrip(compressedReq)
 }
 
 func shouldConsiderModelRelayBodyCompression(req *http.Request) bool {
@@ -759,7 +795,7 @@ func compressModelRelayRequestBody(req *http.Request) (*http.Request, func(), er
 			out.ContentLength = int64(len(compBytes))
 			out.TransferEncoding = nil
 			out.Header.Set("Content-Length", strconv.Itoa(len(compBytes)))
-			out.Header.Set(nodeproto.ModelRelayBodyEncodingHeader, nodeproto.ModelRelayBodyEncodingGzip)
+			out.Header.Set(nodeproto.ModelRelayBodyEncodingHeader, string(nodeproto.ModelRelayBodyEncodingGzip))
 			return out, nil, nil
 		}
 		rawBytes := rawPrefix.Bytes()
@@ -811,7 +847,7 @@ func compressModelRelayRequestBody(req *http.Request) (*http.Request, func(), er
 	out.Body = pr
 	out.ContentLength = -1
 	out.Header.Del("Content-Length")
-	out.Header.Set(nodeproto.ModelRelayBodyEncodingHeader, nodeproto.ModelRelayBodyEncodingGzip)
+	out.Header.Set(nodeproto.ModelRelayBodyEncodingHeader, string(nodeproto.ModelRelayBodyEncodingGzip))
 	cleanup := func() {
 		stopCancel()
 		_ = pr.Close()
@@ -867,8 +903,7 @@ func rewriteNodeModelRelayLocation(prefix string, reqURL *url.URL, loc string) (
 	return out.String(), true
 }
 
-func (p *ModelRelayProxy) dialStream(ctx context.Context, provider string) (net.Conn, error) {
-	conn := p.conn.Load()
+func dialModelRelayStreamOnConn(ctx context.Context, conn *ModelRelayConn, provider string) (net.Conn, error) {
 	if conn == nil || conn.mux == nil || conn.peer == nil {
 		return nil, errModelRelayOffline
 	}
@@ -891,7 +926,7 @@ func (p *ModelRelayProxy) dialStream(ctx context.Context, provider string) (net.
 		ID:                   nodeproto.ModelStreamID(id),
 		Provider:             provider,
 		StreamVersion:        nodeproto.ModelStreamVersion,
-		RequestBodyEncodings: []string{nodeproto.ModelRelayBodyEncodingGzip},
+		RequestBodyEncodings: []nodeproto.ModelRelayBodyEncoding{nodeproto.ModelRelayBodyEncodingGzip},
 	}, &reply)
 	if err != nil {
 		conn.mux.Abort(id, err)

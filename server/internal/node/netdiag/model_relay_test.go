@@ -431,7 +431,7 @@ func bindFakeModelRelayManagerWithEncoding(t *testing.T, proxy *ModelRelayProxy,
 		if err := json.Unmarshal(params, &req); err != nil {
 			return nil, &rpc.Error{Code: "bad_request", Message: err.Error()}
 		}
-		offered.Store(req.Provider, append([]string(nil), req.RequestBodyEncodings...))
+		offered.Store(req.Provider, append([]nodeproto.ModelRelayBodyEncoding(nil), req.RequestBodyEncodings...))
 		rawConn, err := net.DialTimeout("tcp", upstream.Listener.Addr().String(), 2*time.Second)
 		if err != nil {
 			return nil, &rpc.Error{Code: "failed", Message: err.Error()}
@@ -512,13 +512,13 @@ func TestModelRelayNodeHopByHopGzipNegotiationAndFallback(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("large POST status=%d, want 200", resp.StatusCode)
 		}
-		if v, ok := offered.Load("gzip_gw"); !ok || !slices.Contains(v.([]string), nodeproto.ModelRelayBodyEncodingGzip) {
+		if v, ok := offered.Load("gzip_gw"); !ok || !slices.Contains(v.([]nodeproto.ModelRelayBodyEncoding), nodeproto.ModelRelayBodyEncodingGzip) {
 			t.Fatalf("expected node to offer gzip in ModelRelayDial, got %#v", v)
 		}
 		mu.Lock()
 		hopEnc, ce, wire := lastHopEnc, lastCE, append([]byte(nil), lastRawBody...)
 		mu.Unlock()
-		if hopEnc != nodeproto.ModelRelayBodyEncodingGzip {
+		if hopEnc != string(nodeproto.ModelRelayBodyEncodingGzip) {
 			t.Fatalf("hop header = %q, want %q", hopEnc, nodeproto.ModelRelayBodyEncodingGzip)
 		}
 		if ce != "" {
@@ -612,4 +612,219 @@ func TestModelRelayNodeHopByHopGzipNegotiationAndFallback(t *testing.T) {
 			t.Fatalf("legacy manager received compressed/altered body: hopEnc=%q len=%d want=%d", hopEnc, len(wire), len(large))
 		}
 	})
+
+	t.Run("unknown_future_encoding_falls_back_plain", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			lastHopEnc  string
+			lastRawBody []byte
+		)
+		hopReceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			lastHopEnc = r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader)
+			lastRawBody = b
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer hopReceiver.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		n2mR, n2mW := io.Pipe()
+		m2nR, m2nW := io.Pipe()
+		nodePeer := rpc.New("node", n2mW)
+		nodeMux := streams.New(nodePeer.Notify)
+		mgrPeer := rpc.New("mgr", m2nW)
+		mgrMux := streams.New(mgrPeer.Notify)
+		mgrPeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+			if method != nodeproto.MethodModelRelayDial {
+				return nil, &rpc.Error{Code: "unknown", Message: method}
+			}
+			var req nodeproto.ModelRelayDial
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, &rpc.Error{Code: "bad_request", Message: err.Error()}
+			}
+			rawConn, err := net.DialTimeout("tcp", hopReceiver.Listener.Addr().String(), 2*time.Second)
+			if err != nil {
+				return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+			}
+			tc := rawConn.(*net.TCPConn)
+			if err := mgrMux.Open(string(req.ID)); err != nil {
+				_ = tc.Close()
+				return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+			}
+			mgrMux.StartHalfClose(string(req.ID), tc, false)
+			// Simulate a newer manager returning an unknown future encoding name.
+			return nodeproto.ModelRelayDialReply{
+				StreamVersion:        nodeproto.ModelStreamVersion,
+				AcceptedBodyEncoding: nodeproto.ModelRelayBodyEncoding("zstd"),
+			}, nil
+		}
+		mgrPeer.OnEvent = func(ev string, p json.RawMessage) { mgrMux.Event(ev, p) }
+		nodePeer.OnEvent = func(ev string, p json.RawMessage) { nodeMux.Event(ev, p) }
+		go func() { _ = nodePeer.Serve(ctx, m2nR) }()
+		go func() { _ = mgrPeer.Serve(ctx, n2mR) }()
+
+		p := NewModelRelayProxy(nil)
+		conn := NewModelRelayConn(nodeMux, nodePeer, func() bool { return true })
+		p.Bind(conn)
+		t.Cleanup(func() {
+			p.Unbind(conn)
+			_ = p.Close()
+			cancel()
+			nodeMux.CloseAll()
+			mgrMux.CloseAll()
+			_ = n2mW.Close()
+			_ = m2nW.Close()
+			_ = n2mR.Close()
+			_ = m2nR.Close()
+		})
+
+		base := p.RouteURL("future_gw")
+		large := bytes.Repeat([]byte(`{"msg":"unknown-future-encoding-plain"}`), 400)
+		resp, err := http.Post(base+"/v1/messages", "application/json", bytes.NewReader(large))
+		if err != nil {
+			t.Fatalf("future encoding POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("future encoding status=%d, want 200", resp.StatusCode)
+		}
+		mu.Lock()
+		hopEnc, wire := lastHopEnc, append([]byte(nil), lastRawBody...)
+		mu.Unlock()
+		if hopEnc != "" || !bytes.Equal(wire, large) {
+			t.Fatalf("unknown future encoding must fall back plain: hopEnc=%q len=%d want=%d", hopEnc, len(wire), len(large))
+		}
+	})
+}
+
+// TestModelRelayReconnectToLegacyManagerNeverSendsStaleGzip verifies the P2-1 fix:
+//  1. A node connected to a gzip-capable manager negotiates gzip and compresses large bodies.
+//  2. When the node reconnects to an older manager that does not accept gzip (both sequentially and mid-request right
+//     after capturing the old conn), the legacy manager NEVER receives a gzip-compressed body or
+//     X-Persona-Model-Relay-Encoding header; it strictly receives the plain uncompressed body.
+func TestModelRelayReconnectToLegacyManagerNeverSendsStaleGzip(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		newMgrHopEnc   string
+		legacyMgrHop   string
+		legacyMgrBody  []byte
+		legacyMgrCalls atomic.Int32
+	)
+	newMgrReceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		newMgrHopEnc = r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"mgr":"new"}`))
+	}))
+	defer newMgrReceiver.Close()
+
+	legacyMgrReceiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		legacyMgrCalls.Add(1)
+		mu.Lock()
+		legacyMgrHop = r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader)
+		legacyMgrBody = b
+		mu.Unlock()
+		if r.Header.Get(nodeproto.ModelRelayBodyEncodingHeader) != "" {
+			http.Error(w, "legacy manager received internal hop encoding header", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"mgr":"legacy"}`))
+	}))
+	defer legacyMgrReceiver.Close()
+
+	p := NewModelRelayProxy(nil)
+	defer p.Close()
+
+	// Step 1: Connect to gzip-capable manager and warm up positive gzip negotiation on conn1.
+	stopNew, _ := bindFakeModelRelayManagerWithEncoding(t, p, newMgrReceiver, true)
+	base := p.RouteURL("reconnect_gw")
+	large := bytes.Repeat([]byte(`{"msg":"reconnect-gzip-to-legacy-payload"}`), 400)
+
+	resp, err := http.Post(base+"/v1/messages", "application/json", bytes.NewReader(large))
+	if err != nil {
+		t.Fatalf("new manager POST: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new manager status=%d, want 200", resp.StatusCode)
+	}
+	mu.Lock()
+	gotNewHop := newMgrHopEnc
+	mu.Unlock()
+	if gotNewHop != string(nodeproto.ModelRelayBodyEncodingGzip) {
+		t.Fatalf("new manager hop header = %q, want %q", gotNewHop, nodeproto.ModelRelayBodyEncodingGzip)
+	}
+	staleConn := p.conn.Load()
+	if enc, ok := staleConn.negotiatedBodyEncoding(); !ok || enc != nodeproto.ModelRelayBodyEncodingGzip {
+		t.Fatalf("staleConn negotiatedBodyEncoding = (%q, %v), want (gzip, true)", enc, ok)
+	}
+
+	// Step 2: Reconnect to legacy manager (AcceptedBodyEncoding == "").
+	stopNew()
+	bindFakeModelRelayManagerWithEncoding(t, p, legacyMgrReceiver, false)
+
+	// Subcase A: Directly simulate the race where a request captured staleConn (gzip=true) right before Bind swapped in
+	// the legacy connection. roundTripCompressible must detect the replacement and send plain bytes to the legacy manager.
+	rt := &modelRelayCompressionTransport{proxy: p, provider: "reconnect_gw"}
+	raceReq, err := http.NewRequest(http.MethodPost, "http://hub-model-stream.local/v1/messages", bytes.NewReader(large))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceReq.Header.Set("Content-Type", "application/json")
+	raceResp, err := rt.roundTripCompressible(raceReq, staleConn)
+	if err != nil {
+		t.Fatalf("race roundTripCompressible failed: %v", err)
+	}
+	_, _ = io.ReadAll(raceResp.Body)
+	_ = raceResp.Body.Close()
+	if raceResp.StatusCode != http.StatusOK {
+		t.Fatalf("race status=%d, want 200", raceResp.StatusCode)
+	}
+	mu.Lock()
+	gotLegacyHop, gotLegacyBody := legacyMgrHop, append([]byte(nil), legacyMgrBody...)
+	mu.Unlock()
+	if gotLegacyHop != "" || !bytes.Equal(gotLegacyBody, large) {
+		t.Fatalf("legacy manager saw stale gzip during race: hop=%q bodyLen=%d want=%d", gotLegacyHop, len(gotLegacyBody), len(large))
+	}
+
+	// Subcase B: Subsequent request over the stable loopback URL also sends plain bytes with no hop header.
+	resp2, err := http.Post(base+"/v1/messages", "application/json", bytes.NewReader(large))
+	if err != nil {
+		t.Fatalf("legacy manager HTTP POST: %v", err)
+	}
+	_, _ = io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("legacy manager HTTP status=%d, want 200", resp2.StatusCode)
+	}
+	mu.Lock()
+	gotLegacyHop, gotLegacyBody = legacyMgrHop, append([]byte(nil), legacyMgrBody...)
+	mu.Unlock()
+	if gotLegacyHop != "" || !bytes.Equal(gotLegacyBody, large) {
+		t.Fatalf("legacy manager saw gzip after reconnect: hop=%q bodyLen=%d want=%d", gotLegacyHop, len(gotLegacyBody), len(large))
+	}
+	if legacyMgrCalls.Load() != 2 {
+		t.Fatalf("expected 2 requests on legacy manager, got %d", legacyMgrCalls.Load())
+	}
+
+	// Subcase C: Even if a caller directly invokes staleConn's transport after reconnect while staleConn is closed,
+	// it fails closed with errModelRelayOffline rather than dialing the live legacy manager with a gzipped body.
+	staleReq, _ := http.NewRequest(http.MethodPost, "http://hub-model-stream.local/v1/messages", bytes.NewReader(large))
+	staleReq.Header.Set(nodeproto.ModelRelayBodyEncodingHeader, string(nodeproto.ModelRelayBodyEncodingGzip))
+	if staleResp, err := staleConn.transportFor("reconnect_gw").RoundTrip(staleReq); err == nil {
+		_ = staleResp.Body.Close()
+		t.Fatal("expected closed staleConn transport to fail, got nil error")
+	}
+	if legacyMgrCalls.Load() != 2 {
+		t.Fatalf("closed staleConn unexpectedly dialed legacy manager: calls=%d, want 2", legacyMgrCalls.Load())
+	}
 }
