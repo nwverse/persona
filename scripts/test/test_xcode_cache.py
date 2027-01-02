@@ -9,13 +9,57 @@ import subprocess
 import sys
 import tempfile
 import unittest
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import fake_exe  # noqa: E402
-
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = Path('scripts/app/xcode_cache.py')
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / HELPER.parent))
+import fake_exe  # noqa: E402
+import xcode_cache  # noqa: E402
+
+
+@unittest.skipIf(os.name == 'nt', 'POSIX paths')
+class PrefixMappingTests(unittest.TestCase):
+    mac_roots = {Path('/var'): Path('/private/var'), Path('/tmp'): Path('/private/tmp')}
+
+    def mappings(self, tree, dd, spm, resolved=None):
+        def resolve(path):
+            return (resolved or {}).get(path, path)
+
+        args = ['-derivedDataPath', dd, '-clonedSourcePackagesDirPath', spm]
+        with patch.object(xcode_cache, '__file__', str(Path(tree) / HELPER)), patch.object(Path, 'resolve', resolve):
+            return xcode_cache.prefix_mappings(args)
+
+    def test_resolved_temp_paths_also_map_the_short_spelling(self):
+        for base in ('/var/folders/example', '/tmp'):
+            with self.subTest(base=base):
+                private = f'/private{base}'
+                mappings = self.mappings(f'{private}/work tree', f'{private}/Derived Data', f'{private}/packages')
+                self.assertEqual(mappings,
+                                 rf'{private}/work\ tree=/^wt {private}/Derived\ Data=/^dd {private}/packages=/^spm '
+                                 rf'{base}/work\ tree=/^wt {base}/Derived\ Data=/^dd {base}/packages=/^spm')
+
+    def test_short_paths_expand_only_when_the_system_roots_are_links(self):
+        paths = ('/tmp/tree', '/var/folders/dd', '/tmp/packages')
+        original = '/tmp/tree=/^wt /var/folders/dd=/^dd /tmp/packages=/^spm'
+        self.assertEqual(self.mappings(*paths), original)
+        # Only the system roots resolve, not the full build paths.
+        self.assertEqual(self.mappings(*paths, resolved=self.mac_roots),
+                         original + ' /private/tmp/tree=/^wt /private/var/folders/dd=/^dd /private/tmp/packages=/^spm')
+
+    def test_aliases_cover_resolved_symlink_targets_without_replacing_the_original(self):
+        resolved = {Path('/checkout'): Path('/private/tmp/tree'), Path('/var'): Path('/private/var')}
+        self.assertEqual(self.mappings('/checkout', '/var/dd', '/tmp/packages', resolved=resolved),
+                         '/private/tmp/tree=/^wt /checkout=/^wt /var/dd=/^dd /tmp/packages=/^spm '
+                         '/tmp/tree=/^wt /private/var/dd=/^dd')
+
+    def test_exact_roots_but_not_similar_names_and_no_duplicate_mappings(self):
+        self.assertEqual(self.mappings('/private/variant', '/private/var', '/private/tmp'),
+                         '/private/variant=/^wt /private/var=/^dd /private/tmp=/^spm /var=/^dd /tmp=/^spm')
+        self.assertEqual(self.mappings('/private/tmp-other', '/var', '/tmp', resolved=self.mac_roots),
+                         '/private/tmp-other=/^wt /private/var=/^dd /var=/^dd /private/tmp=/^spm /tmp=/^spm')
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures')
@@ -61,11 +105,13 @@ sys.exit(37)
         self.assertEqual(flags['COMPILATION_CACHE_ENABLE_CACHING'], 'YES')
         self.assertEqual(flags['COMPILER_INDEX_STORE_ENABLE'], 'NO')
         self.assertEqual(flags['INDEX_ENABLE_DATA_STORE'], 'NO')
+        expected = ['$(inherited)', f'{self.tree}=/^wt']
+        if str(self.tree).startswith(('/private/var/', '/private/tmp/')):
+            expected.append(f'{str(self.tree).removeprefix("/private")}=/^wt')
         for compiler in ('SWIFT', 'CLANG'):
             self.assertEqual(flags[f'{compiler}_ENABLE_PREFIX_MAPPING'], 'YES')
             self.assertEqual(flags[f'{compiler}_ENABLE_PROJECT_PREFIX_MAPPING'], 'YES')
-            self.assertEqual(shlex.split(flags[f'{compiler}_OTHER_PREFIX_MAPPINGS']),
-                             ['$(inherited)', f'{self.tree}=/^wt'])
+            self.assertEqual(shlex.split(flags[f'{compiler}_OTHER_PREFIX_MAPPINGS']), expected)
 
     def test_real_worktree_and_external_roots_in_both_scanners(self):
         link = self.base / 'symlink'

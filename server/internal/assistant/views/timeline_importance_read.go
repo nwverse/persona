@@ -115,7 +115,7 @@ func (c *Component) readLogicalTailItems(ctx context.Context, conv *db.LogicalCo
 	var before *int
 	turnsSeen := 0
 	for pageIdx := 0; pageIdx < timelineImportanceReadPages; pageIdx++ {
-		pageItems, hasMore, err := c.host.LogicalTimelinePage(ctx, conv, before, timelineImportanceReadLimit)
+		pageItems, hasMore, err := c.logicalTimelinePage(ctx, conv, before, timelineImportanceReadLimit)
 		if err != nil || len(pageItems) == 0 {
 			break
 		}

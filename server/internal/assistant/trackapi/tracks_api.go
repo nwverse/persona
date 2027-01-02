@@ -43,11 +43,18 @@ const (
 	trackBodyMax        = 64 << 10
 )
 
+func (c *Component) supervisionDirectory(ctx context.Context) supervisionstore.Directory {
+	if c.supervisors == nil {
+		return supervisionstore.Directory{}
+	}
+	return c.supervisors(ctx)
+}
+
 // Routes binds the tracks and kinds routes and a space's supervisor (PUT and DELETE, supervisionstore.Routes) on the
 // Host's mux. The root binds the rest of the tracks' routes after them (track_space_md.go, track_conversations.go,
 // track_messages.go).
 func (c *Component) Routes() {
-	supervisionstore.Routes(c.host.Handle, c.host.Supervisors, infoaccess.SpacesWriter, func(ctx context.Context, slug string) bool {
+	supervisionstore.Routes(c.host.Handle, c.supervisionDirectory, infoaccess.SpacesWriter, func(ctx context.Context, slug string) bool {
 		e, ok := c.host.Track(ctx, slug)
 		return ok && !e.Builtin()
 	})
@@ -296,7 +303,7 @@ func (c *Component) trackChange(w http.ResponseWriter, r *http.Request) {
 	}
 	if lead != nil {
 		row.Revision = in.Revision
-		err = c.host.Supervisors(ctx).SetSpaceSupervisor(ctx, slug, *lead, &row)
+		err = c.supervisionDirectory(ctx).SetSpaceSupervisor(ctx, slug, *lead, &row)
 	} else {
 		_, err = st.UpdateTrack(ctx, row, in.Revision)
 	}

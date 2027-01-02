@@ -419,6 +419,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_preview_handoff(input: String) -> Result<String> {
+        persona_core::preview_handoff::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_plan_continuation(input: String) -> Result<String> {
+        persona_core::plan_continuation::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_persona_cards(input: String) -> Result<String> {
+        persona_core::persona_cards::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -57,6 +58,7 @@ func (s *memorySettings) PutSetting(_ context.Context, key string, value any) er
 }
 
 type testHost struct {
+	*platformtest.FakeBase
 	mu     sync.Mutex
 	sent   []published
 	untold map[string]bool
@@ -73,9 +75,7 @@ type heldNoticeRecord struct {
 	Params json.RawMessage `json:"params"`
 }
 
-func (h *testHost) RunContext() context.Context { return context.Background() }
-func (h *testHost) Logf(string, ...any)         {}
-func (h *testHost) After(_ time.Duration, f func()) {
+func (h *testHost) after(_ time.Duration, f func()) {
 	h.mu.Lock()
 	h.timers = append(h.timers, f)
 	h.mu.Unlock()
@@ -90,8 +90,7 @@ func (h *testHost) fireTimers() {
 		f()
 	}
 }
-func (h *testHost) Enabled() bool { return true }
-func (h *testHost) Publish(event string, params any) error {
+func (h *testHost) TodoEvent(event string, params any) error {
 	raw, _ := json.Marshal(params)
 	h.mu.Lock()
 	h.sent = append(h.sent, published{event: event, raw: raw})
@@ -111,8 +110,7 @@ func (h *testHost) Visibility(_ context.Context, ids []string, _ map[string]book
 func (h *testHost) LeaderVisibility(context.Context, assistantwire.LeaderReportEvent) (bool, bool) {
 	return false, false
 }
-func (h *testHost) Redact(v any) any                            { return v }
-func (h *testHost) TellDeleted(context.Context, []string) error { return nil }
+func (h *testHost) Redact(v any) any { return v }
 
 func newEnv(t *testing.T, store events.Settings) (*book.Book, *events.Outbox, *testHost) {
 	t.Helper()
@@ -120,8 +118,11 @@ func newEnv(t *testing.T, store events.Settings) (*book.Book, *events.Outbox, *t
 	if _, err := b.LoadInventory(context.Background(), book.InventoryDeps{}); err != nil {
 		t.Fatal(err)
 	}
-	h := &testHost{untold: map[string]bool{}}
-	o := events.New(b, store, h)
+	h := &testHost{FakeBase: platformtest.NewBase(t), untold: map[string]bool{}}
+	o := events.New(b, store, h,
+		events.WithPublisher(func() events.Publisher { return h }),
+		events.WithAfter(h.after),
+	)
 	return b, o, h
 }
 
@@ -238,8 +239,11 @@ func TestHeldDecisionNoticesPersistAcrossRestart(t *testing.T) {
 	}
 
 	// A restart reads the same key; once the verdict is shown, recovery releases the ordered notice.
-	h2 := &testHost{}
-	o2 := events.New(b, st, h2)
+	h2 := &testHost{FakeBase: platformtest.NewBase(t)}
+	o2 := events.New(b, st, h2,
+		events.WithPublisher(func() events.Publisher { return h2 }),
+		events.WithAfter(h2.after),
+	)
 	o2.RecoverNotices(context.Background())
 	h2.fireTimers()
 	got := waitEvents(t, o2, h2, 1)

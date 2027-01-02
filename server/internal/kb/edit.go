@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +79,11 @@ func taggingFieldLocked(t *Tagging, field string) bool { return kbwire.TaggingFi
 // restore locked links or overwrite a hand edit made while a model or connector was running.
 func (s *Store) putEntity(kind, id string, v any, t *Tagging, manual bool, replay ...replayMetadataEdit) error {
 	_, err := s.putEntityOverlayWithWhat(kind, id, v, t, manual, "metadata", nil, replay...)
+	return err
+}
+
+func (s *Store) putEntityContext(ctx context.Context, kind, id string, v any, t *Tagging, manual bool) error {
+	_, err := s.putEntityOverlayContext(ctx, kind, id, v, t, manual, "metadata", nil)
 	return err
 }
 
@@ -261,6 +267,10 @@ func writeFileCreateExcl(p string, data []byte) error {
 }
 
 func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, manual bool, what string, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (written bool, err error) {
+	return s.putEntityOverlayContext(nil, kind, id, v, t, manual, what, overlay, replay...)
+}
+
+func (s *Store) putEntityOverlayContext(ctx context.Context, kind, id string, v any, t *Tagging, manual bool, what string, overlay func(incoming, current map[string]json.RawMessage), replay ...replayMetadataEdit) (written bool, err error) {
 	if what == "" {
 		what = "metadata"
 	}
@@ -302,7 +312,7 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			s.notify(kind, id, "summary")
 		}
 		if metaCommitted || summaryChanged {
-			s.notifyContextPut(kind, id, committedMeta, "", false)
+			s.notifyContextPut(kind, id, committedMeta, "", false, ctx)
 		}
 	}()
 	if kind == KindChat {
@@ -645,6 +655,10 @@ func (s *Store) putSummary(kind, id, text string, manual bool, writer ...string)
 }
 
 func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer ...string) error {
+	return s.saveSummaryContext(nil, kind, id, text, manual, retain, writer...)
+}
+
+func (s *Store) saveSummaryContext(ctx context.Context, kind, id, text string, manual, retain bool, writer ...string) error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
@@ -759,7 +773,7 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		s.notify(kind, id, "summary")
 	}
 	if summaryCommitted {
-		s.notifyContextPut(kind, id, nil, string(next), true)
+		s.notifyContextPut(kind, id, nil, string(next), true, ctx)
 	}
 	if metaChanged {
 		s.notify(kind, id, "metadata")

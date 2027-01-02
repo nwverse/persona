@@ -104,6 +104,7 @@ type kept struct {
 // fakeHost is the tracks API's Host over a fake registry that a write changes at once, as the root's does once the
 // write invalidated what it read.
 type fakeHost struct {
+	platformtest.FakeBase
 	mu       sync.Mutex
 	store    platform.Store
 	tracks   []*fakeTrack
@@ -153,7 +154,10 @@ func newFakeHost(t *testing.T) (*fakeHost, *schedHost) {
 	h.tracks = []*fakeTrack{
 		{slug: "health", kind: "health", builtin: true, revision: 1, template: "health", cats: []string{"health"}},
 	}
-	New(h, WithSchedule(func() *schedule.Component { return h.sched })).Routes()
+	New(h,
+		WithSchedule(func() *schedule.Component { return h.sched }),
+		WithSupervisors(h.supervisors),
+	).Routes()
 	return h, sh
 }
 
@@ -237,8 +241,8 @@ func (h *fakeHost) PrepareTrackSoon(slug string) {
 	h.kept.prepared = append(h.kept.prepared, slug)
 }
 
-// Supervisors is a directory over the fake's store. Only persistentStore reaches a transaction.
-func (h *fakeHost) Supervisors(context.Context) supervisionstore.Directory {
+// supervisors is a directory over the fake's store. Only persistentStore reaches a transaction.
+func (h *fakeHost) supervisors(context.Context) supervisionstore.Directory {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.kept.supervisors++
@@ -1174,6 +1178,93 @@ func TestWithScheduleNilGuardAndManagerIDDefaultDir(t *testing.T) {
 		got := h.take()
 		if len(got.writes) != 1 || got.writes[0].track.DirName != "tracks-work/lisbon" {
 			t.Fatalf("writes = %+v, want DirName tracks-work/lisbon", got.writes)
+		}
+	})
+}
+
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	t.Run("nil or omitted WithSupervisors fails closed without panic", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts []Option
+		}{
+			{name: "omitted"},
+			{name: "explicit nil option", opts: []Option{nil}},
+			{name: "nil callback", opts: []Option{WithSupervisors(nil)}},
+			{name: "callback returns zero directory", opts: []Option{
+				WithSupervisors(func(context.Context) supervisionstore.Directory { return supervisionstore.Directory{} }),
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := &fakeHost{mux: http.NewServeMux()}
+				h.store = &writeStore{h: h}
+				h.kinds = []*fakeKind{{slug: "trip", title: "Trip", revision: 2, config: validTestKindConfig("space")}}
+				h.tracks = []*fakeTrack{trip()}
+				New(h, tc.opts...).Routes()
+
+				// PUT /api/v1/assistant/spaces/{slug}/supervisor fails closed with 503.
+				w := serve(h, http.MethodPut, "/api/v1/assistant/spaces/lisbon/supervisor", `{"conversation_id":"lead1"}`)
+				if w.Code != http.StatusServiceUnavailable || errorOf(t, w) != i18n.Err("http-status.unavailable").Error() {
+					t.Fatalf("PUT supervisor = %d %s, want 503 unavailable", w.Code, w.Body)
+				}
+
+				// DELETE /api/v1/assistant/spaces/{slug}/supervisor fails closed with 503.
+				w = serve(h, http.MethodDelete, "/api/v1/assistant/spaces/lisbon/supervisor", "")
+				if w.Code != http.StatusServiceUnavailable || errorOf(t, w) != i18n.Err("http-status.unavailable").Error() {
+					t.Fatalf("DELETE supervisor = %d %s, want 503 unavailable", w.Code, w.Body)
+				}
+
+				// PUT /api/v1/assistant/tracks/{slug} with supervisor override fails closed with 503 and invalidates registry.
+				w = serve(h, http.MethodPut, "/api/v1/assistant/tracks/lisbon",
+					`{"revision":3,"config_override":{"rhythms":[{"title":"Daily","cron":"0 9 * * *","prompt":"Check in","topic_policy":"new"}],"supervisor":"lead1"}}`)
+				if w.Code != http.StatusServiceUnavailable || errorOf(t, w) != i18n.Err("http-status.unavailable").Error() {
+					t.Fatalf("PUT track supervisor = %d %s, want 503 unavailable", w.Code, w.Body)
+				}
+				h.sameKept(t, kept{changed: 1})
+			})
+		}
+	})
+
+	t.Run("nil WithSchedule and WithMessages fail closed without panic", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts []Option
+		}{
+			{name: "explicit nil callbacks", opts: []Option{WithSchedule(nil), WithMessages(nil), WithSupervisors(nil)}},
+			{name: "schedule callback returns nil", opts: []Option{
+				WithSchedule(func() *schedule.Component { return nil }),
+				WithMessages(nil),
+				WithSupervisors(nil),
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := &fakeHost{mux: http.NewServeMux()}
+				h.store = &writeStore{h: h}
+				tripCfg := validTestKindConfig("space")
+				tripCfg.Rhythms = []assistantwire.TrackRhythm{{Title: "Daily", Cron: "0 9 * * *", Prompt: "p", TopicPolicy: "new", Enabled: true}}
+				h.kinds = []*fakeKind{{slug: "trip", title: "Trip", revision: 1, config: tripCfg}}
+				New(h, tc.opts...).Routes()
+
+				// WithMessages(nil) binds no message routes (404, no panic).
+				w := serve(h, http.MethodGet, "/api/v1/assistant/tracks/trip/conversations/sess-1/messages", "")
+				if w.Code != http.StatusNotFound {
+					t.Fatalf("GET messages = %d %s, want 404", w.Code, w.Body)
+				}
+				w = serve(h, http.MethodPost, "/api/v1/assistant/tracks/trip/conversations/sess-1/messages", `{"text":"hi"}`)
+				if w.Code != http.StatusNotFound {
+					t.Fatalf("POST messages = %d %s, want 404", w.Code, w.Body)
+				}
+
+				// WithSchedule(nil) or nil *schedule.Component logs unavailable and leaves track created without panic.
+				w = serve(h, http.MethodPost, "/api/v1/assistant/tracks", `{"slug":"lisbon","kind":"trip","title":"Lisbon"}`)
+				if w.Code != http.StatusCreated {
+					t.Fatalf("POST track = %d %s, want 201", w.Code, w.Body)
+				}
+				got := h.take()
+				if len(got.logs) != 1 || got.logs[0] != `tracks: "lisbon": rhythms: schedule unavailable` {
+					t.Fatalf("logs = %q, want schedule unavailable", got.logs)
+				}
+			})
 		}
 	})
 }

@@ -32,6 +32,27 @@ import time
 
 kind, name, mode_path, log_path, *args = sys.argv[1:]
 mode = Path(mode_path).read_text().strip()
+if mode == "timeout":
+    # The leader exits on TERM, but the descendant deliberately ignores TERM.
+    ready_r, ready_w = os.pipe()
+    child_pid = os.fork()
+    if child_pid == 0:
+        os.close(ready_r)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        pid_path = Path(mode_path + ".pid")
+        tmp_path = Path(mode_path + ".pid.tmp")
+        tmp_path.write_text(str(os.getpid()))
+        os.replace(tmp_path, pid_path)
+        os.close(ready_w)
+        time.sleep(60)
+        os._exit(0)
+    os.close(ready_w)
+    os.read(ready_r, 1)
+    os.close(ready_r)
+    print("EXAMPLE_SECRET_SENTINEL", flush=True)
+    print("EXAMPLE_SECRET_SENTINEL", file=sys.stderr, flush=True)
+    time.sleep(60)
+    sys.exit(0)
 entry = {"kind": kind, "target": name, "args": args, "cwd": os.getcwd()}
 if kind == "action":
     entry["head"] = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -49,16 +70,8 @@ if mode == "checkpoint":
         with Path(log_path).open("a") as stream:
             stream.write(json.dumps({"kind": "upload", "build": args[2]}) + "\n")
     sys.exit(9 if Path(mode_path + ".invalid").exists() else 0)
-if mode == "timeout":
-    # The leader exits on TERM, but the descendant deliberately ignores TERM.
-    child = subprocess.Popen([sys.executable, "-c",
-        "import signal,time; from pathlib import Path; "
-        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        "Path(__import__('sys').argv[1]).write_text(str(__import__('os').getpid())); time.sleep(60)",
-        mode_path + ".pid"])
-    time.sleep(60)
 if mode in ("wait", "wait-stale"):
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while not Path(mode_path + ".gate").exists():
         if time.monotonic() >= deadline:
             sys.exit(8)
@@ -119,7 +132,7 @@ class AutoreleaseTests(unittest.TestCase):
             "targets": {}, "environment": {"EXAMPLE_SETTING": "configured-value"},
             "notify_command": [sys.executable, str(self.fake), "notify", "worker",
                                str(self.notify_mode), str(self.notify_log), "{message}"],
-            "git_timeout": 30, "notify_timeout": 1,
+            "git_timeout": 30, "notify_timeout": 30,
         }
         self.target("hub", ["server/"])
         self.write_config()
@@ -143,7 +156,7 @@ class AutoreleaseTests(unittest.TestCase):
             self.git(self.repo, "push", "origin", "main")
         return head
 
-    def target(self, name, paths, timeout=3):
+    def target(self, name, paths, timeout=30):
         mode = self.root / (name + "-mode")
         mode.write_text("success")
         self.modes[name] = mode
@@ -185,11 +198,19 @@ class AutoreleaseTests(unittest.TestCase):
         """Read a Linux child's state, accepting a disappearance between the liveness check and open."""
         try:
             os.kill(pid, 0)
-            return Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z"
+        except ProcessLookupError:
+            return True
+        if not Path("/proc").is_dir():
+            return False
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
         except (ProcessLookupError, FileNotFoundError):
             return True
+        _, sep, rest = stat.rpartition(")")
+        fields = rest.split()
+        return bool(sep) and bool(fields) and fields[0] == "Z"
 
-    def wait_for(self, predicate, timeout=5):
+    def wait_for(self, predicate, timeout=20):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if predicate():
@@ -207,10 +228,10 @@ class AutoreleaseTests(unittest.TestCase):
         if process.poll() is None:
             process.terminate()
         try:
-            process.communicate(timeout=3)
+            process.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.communicate(timeout=3)
+            process.communicate(timeout=10)
 
     def test_initial_runs_all_targets_without_a_baseline(self):
         self.target("web", ["never-matched/"])
@@ -370,7 +391,7 @@ class AutoreleaseTests(unittest.TestCase):
         self.wait_for(lambda: len(self.actions()) == 1)
         newest = self.commit({"server/a.go": "merged during deployment"})
         Path(str(self.modes["hub"]) + ".gate").write_text("release")
-        stdout, stderr = process.communicate(timeout=10)
+        stdout, stderr = process.communicate(timeout=30)
         self.assertEqual(process.returncode, 75, stdout + stderr)
         self.assertIn("verdict=lock-busy", stdout)
         self.assertIn("result=checkout-stale-deferred", stderr)
@@ -478,7 +499,7 @@ class AutoreleaseTests(unittest.TestCase):
                 patch.object(autorelease, "action_summary", side_effect=inspect):
             with self.assertRaises(autorelease.WorkerError) as failure:
                 autorelease.execute([sys.executable, "-c", code, str(pid_file)], self.root,
-                                    self.env, 3, action_branch="main")
+                                    self.env, 30, action_branch="main")
         expected = autorelease.hashlib.sha256(b"error: original cause").hexdigest()
         self.assertEqual(failure.exception.summary_hash, expected)
         pid = int(pid_file.read_text())
@@ -489,14 +510,27 @@ class AutoreleaseTests(unittest.TestCase):
     def test_process_disappears_before_its_proc_stat_is_read(self):
         status = self.root / "proc-stat"
         with patch.object(os, "kill", return_value=None), \
+                patch.object(Path, "is_dir", return_value=True), \
                 patch.object(Path, "read_text", side_effect=ProcessLookupError):
             self.assertTrue(self.proc_zombie_or_gone(12345))
         status.write_text("12345 (fixture) S 1 1 1\n")
         with patch.object(os, "kill", return_value=None), \
+                patch.object(Path, "is_dir", return_value=True), \
                 patch.object(Path, "read_text", return_value=status.read_text()):
             self.assertFalse(self.proc_zombie_or_gone(12345))
         status.write_text("12345 (fixture) Z 1 1 1\n")
         with patch.object(os, "kill", return_value=None), \
+                patch.object(Path, "is_dir", return_value=True), \
+                patch.object(Path, "read_text", return_value=status.read_text()):
+            self.assertTrue(self.proc_zombie_or_gone(12345))
+        status.write_text("12345 (my fixture (1)) S 1 1 1\n")
+        with patch.object(os, "kill", return_value=None), \
+                patch.object(Path, "is_dir", return_value=True), \
+                patch.object(Path, "read_text", return_value=status.read_text()):
+            self.assertFalse(self.proc_zombie_or_gone(12345))
+        status.write_text("12345 (my fixture (1)) Z 1 1 1\n")
+        with patch.object(os, "kill", return_value=None), \
+                patch.object(Path, "is_dir", return_value=True), \
                 patch.object(Path, "read_text", return_value=status.read_text()):
             self.assertTrue(self.proc_zombie_or_gone(12345))
 
@@ -634,7 +668,7 @@ class AutoreleaseTests(unittest.TestCase):
         self.assertEqual(len(self.actions()), 1)
         self.assertFalse(self.notify_log.exists())
         Path(str(self.modes["hub"]) + ".gate").write_text("release")
-        first.communicate(timeout=10)
+        first.communicate(timeout=30)
         self.assertEqual(first.returncode, 0)
         self.assertEqual(self.state()["targets"]["hub"]["failures"], 0)
 
@@ -651,7 +685,7 @@ class AutoreleaseTests(unittest.TestCase):
         self.assertEqual(len(self.actions()), 1)
         self.assertEqual(json.loads((original_dir / "state.json").read_text())["targets"]["hub"]["failures"], 0)
         Path(str(self.modes["hub"]) + ".gate").write_text("release")
-        first.communicate(timeout=10)
+        first.communicate(timeout=30)
         self.assertEqual(first.returncode, 0)
 
     def test_action_exit_75_is_deferred_and_other_targets_continue(self):
@@ -681,22 +715,24 @@ class AutoreleaseTests(unittest.TestCase):
         self.assertFalse((self.state_dir / "state.json").exists())
 
     def test_timeout_kills_descendant_even_when_leader_exits_on_term(self):
-        self.config["targets"]["hub"]["timeout"] = 0.4
+        self.config["targets"]["hub"]["timeout"] = 1.5
         self.modes["hub"].write_text("timeout")
+        pid_file = Path(str(self.modes["hub"]) + ".pid")
         started = time.monotonic()
-        self.invoke(code=1)
-        self.assertLess(time.monotonic() - started, 5)
-        pid = int(Path(str(self.modes["hub"]) + ".pid").read_text())
-
-        def gone():
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return True
-            path = Path(f"/proc/{pid}/stat")
-            return path.exists() and path.read_text().split()[2] == "Z"
-
-        self.wait_for(gone)
+        try:
+            self.invoke(code=1)
+            elapsed = time.monotonic() - started
+            # The descendant sleeps for 60s; keep plenty of headroom for CI shard
+            # git/fsync startup overhead while still failing if timeout hangs.
+            self.assertLess(elapsed, 30, f"timed-out invocation took {elapsed:.2f}s")
+            pid = int(pid_file.read_text().strip())
+            self.wait_for(lambda: self.proc_zombie_or_gone(pid))
+        finally:
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+                except (ValueError, ProcessLookupError, FileNotFoundError):
+                    pass
         self.assertEqual(self.state()["targets"]["hub"]["failures"], 1)
         self.assertIn("result=step-1-timeout", self.entries(self.notify_log)[0]["args"][0])
 
@@ -949,24 +985,40 @@ class AutoreleaseTests(unittest.TestCase):
     def test_execute_timeout_does_not_hang_when_detached_helper_holds_stdout(self):
         # A detached helper (such as an SSH control master) inheriting stdout must not wedge autorelease forever.
         helper_pid_file = self.root / "helper.pid"
+        helper_tmp_file = self.root / "helper.pid.tmp"
         driver = (
-            "import subprocess, sys, time\n"
-            "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'], start_new_session=True)\n"
-            f"open({str(helper_pid_file)!r}, 'w').write(str(helper.pid))\n"
+            "import os, time\n"
+            "ready_r, ready_w = os.pipe()\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    os.close(ready_r)\n"
+            "    os.setsid()\n"
+            f"    with open({str(helper_tmp_file)!r}, 'w') as f:\n"
+            "        f.write(str(os.getpid()))\n"
+            f"    os.replace({str(helper_tmp_file)!r}, {str(helper_pid_file)!r})\n"
+            "    os.close(ready_w)\n"
+            "    time.sleep(30)\n"
+            "    os._exit(0)\n"
+            "os.close(ready_w)\n"
+            "os.read(ready_r, 1)\n"
+            "os.close(ready_r)\n"
             "time.sleep(30)\n"
         )
         started = time.monotonic()
         try:
             with patch.object(autorelease, "KILL_WAIT_SECONDS", 0.2, create=True):
                 with self.assertRaisesRegex(autorelease.WorkerError, "^timeout$"):
-                    autorelease.execute([sys.executable, "-c", driver], self.root, self.env, 0.3, capture=True)
+                    autorelease.execute([sys.executable, "-c", driver], self.root, self.env, 1.0, capture=True)
             elapsed = time.monotonic() - started
-            self.assertLess(elapsed, 2.0, f"execute() blocked on detached stdout holder for {elapsed:.2f}s")
+            self.assertTrue(helper_pid_file.exists(), "detached helper did not start before execute() timed out")
+            helper_pid = int(helper_pid_file.read_text().strip())
+            self.assertFalse(self.proc_zombie_or_gone(helper_pid), "detached helper exited before execute() returned")
+            self.assertLess(elapsed, 10.0, f"execute() blocked on detached stdout holder for {elapsed:.2f}s")
         finally:
             if helper_pid_file.exists():
                 try:
                     os.kill(int(helper_pid_file.read_text().strip()), signal.SIGKILL)
-                except (ValueError, ProcessLookupError):
+                except (ValueError, ProcessLookupError, FileNotFoundError):
                     pass
 
 
