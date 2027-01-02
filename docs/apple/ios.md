@@ -2548,7 +2548,7 @@ Apple clients do not draw them as user bubbles or show the model's instructions:
 The front lane (`docs/assistant/assistant.md`, "Front lane") can answer a message the owner types while the main chat
 works, or hand it to a direction's lead. Such a message is in no transcript: one `notice` of the chat's feed carries it
 (`front_lane`, `FrontLaneReceipt` in `Shared/FrontLane.swift`), and `FrontLaneLine` draws it where the feed puts it. The
-words and states are the Web's (`web/src/views/assistant/FrontLaneLine.tsx`).
+words and states are the Web's (its `FrontLaneLine`).
 
 - **What it draws.** The owner's words as their bubble, then either the answer with "Answered while Persona was working",
   or "Handed to <lead>" with what the lead is doing with it (waiting, with busy or offline; working on it; the result is
