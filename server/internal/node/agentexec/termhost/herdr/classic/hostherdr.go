@@ -3,6 +3,8 @@ package classic
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -24,6 +26,13 @@ type Host struct {
 	named *Sessions
 	// listProcs overrides the injected process lister; nil uses deps.procLister.
 	listProcs hostproc.Lister
+
+	// now, sleep, withTimeout, and lookupAgent override wall-clock waits and
+	// pre-paste lookups for deterministic white-box tests.
+	now         func() time.Time
+	sleep       func(ctx context.Context, d time.Duration) error
+	withTimeout func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
+	lookupAgent func(ctx context.Context, t Route) (*herdr.Agent, error)
 
 	deps deps
 }
@@ -236,36 +245,38 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 		return err
 	}
 	if windows {
-		started := time.Now()
-		before, err := agentInHerdrPane(ctx, t)
+		started := h.clockNow()
+		before, err := h.awaitPromptAgent(ctx, t, started)
 		if err != nil {
-			logPromptRefusal(t.c.Log, "before_unverified", nil, nil, started)
+			if ctx.Err() != nil {
+				logPromptRefusalAt(t.c.Log, "before_canceled", nil, nil, started, h.clockNow())
+				return host.Mark(err, host.ErrNotDelivered)
+			}
+			logPromptRefusalAt(t.c.Log, "before_unverified", nil, nil, started, h.clockNow())
 			return herdrBeforeInput(err)
 		}
 		if before == nil || before.Agent == "" {
-			logPromptRefusal(t.c.Log, "before_no_agent", before, nil, started)
+			logPromptRefusalAt(t.c.Log, "before_no_agent", before, nil, started, h.clockNow())
 			return host.ErrNoAgent
 		}
 		if before.AgentStatus == "blocked" {
-			logPromptRefusal(t.c.Log, "before_blocked", before, nil, started)
+			logPromptRefusalAt(t.c.Log, "before_blocked", before, nil, started, h.clockNow())
 			return host.Mark(host.Mark(host.ErrAgentBlocked, host.ErrNotDelivered), host.ErrDialogOpen)
 		}
 		if reason := promptStateRefusal(before); reason != "" {
-			logPromptRefusal(t.c.Log, "before_"+reason, before, nil, started)
+			logPromptRefusalAt(t.c.Log, "before_"+reason, before, nil, started, h.clockNow())
 			return host.ErrNotDelivered
 		}
 		if err := t.c.PaneSendText(ctx, t.id, pasteStart+inertControls(text)+pasteEnd); err != nil {
 			return herdrBeforeInput(HerdrPaneError(err))
 		}
-		select {
-		case <-ctx.Done():
-			logPromptRefusal(t.c.Log, "canceled", before, nil, started)
-			return ctx.Err() // pasted, but not submitted: delivery is unknown
-		case <-time.After(orcaPasteGap(text)):
+		if err := h.waitDelay(ctx, orcaPasteGap(text)); err != nil {
+			logPromptRefusalAt(t.c.Log, "canceled", before, nil, started, h.clockNow())
+			return err // pasted, but not submitted: delivery is unknown
 		}
 		after, err := agentInHerdrPane(ctx, t)
 		if err != nil {
-			logPromptRefusal(t.c.Log, "after_unverified", before, nil, started)
+			logPromptRefusalAt(t.c.Log, "after_unverified", before, nil, started, h.clockNow())
 			unverified := errors.New(i18n.T(i18n.Default, "node-terminal-input.unverified_after_paste", i18n.Args{"reason": err.Error()}))
 			if errors.Is(err, errTerminalFinished) {
 				return host.Mark(unverified, errTerminalFinished)
@@ -273,7 +284,7 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 			return unverified
 		}
 		if reason := promptTransitionRefusal(before, after); reason != "" {
-			logPromptRefusal(t.c.Log, reason, before, after, started)
+			logPromptRefusalAt(t.c.Log, reason, before, after, started, h.clockNow())
 			return errors.New(i18n.T(i18n.Default, "node-terminal-input.changed_after_paste"))
 		}
 		return HerdrPaneError(t.c.PaneSendKeys(ctx, t.id, "enter"))
@@ -295,6 +306,99 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 		return host.Mark(host.Mark(host.Mark(err, host.ErrAgentBlocked), host.ErrNotDelivered), host.ErrDialogOpen)
 	}
 	return herdrBeforeInput(herdrAgentError(err))
+}
+
+func (h *Host) clockNow() time.Time {
+	if h.now != nil {
+		return h.now()
+	}
+	return time.Now()
+}
+
+func (h *Host) waitDelay(ctx context.Context, d time.Duration) error {
+	if h.sleep != nil {
+		return h.sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (h *Host) withAttemptTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if h.withTimeout != nil {
+		return h.withTimeout(ctx, d)
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+func (h *Host) lookupPromptAgent(ctx context.Context, t Route) (*herdr.Agent, error) {
+	if h.lookupAgent != nil {
+		return h.lookupAgent(ctx, t)
+	}
+	return agentInHerdrPane(ctx, t)
+}
+
+func isAttemptTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (h *Host) awaitPromptAgent(ctx context.Context, t Route, started time.Time) (*herdr.Agent, error) {
+	deadline := started.Add(promptBeforeWait)
+	delay := promptBeforePollInitial
+	var (
+		lastBefore *herdr.Agent
+		lastErr    error
+		hasLast    bool
+	)
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		remaining := deadline.Sub(h.clockNow())
+		if remaining <= 0 {
+			if hasLast {
+				return lastBefore, lastErr
+			}
+			return nil, context.DeadlineExceeded
+		}
+		attemptCtx, cancel := h.withAttemptTimeout(ctx, min(remaining, promptBeforeWait))
+		attemptDL, hasAttemptDL := attemptCtx.Deadline()
+		before, err := h.lookupPromptAgent(attemptCtx, t)
+		attemptTimedOut := errors.Is(context.Cause(attemptCtx), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		nowAfter := h.clockNow()
+		if err != nil && (attemptTimedOut || (isAttemptTimeoutError(err) && (!nowAfter.Before(deadline) || (hasAttemptDL && !time.Now().Before(attemptDL))))) {
+			if hasLast {
+				return lastBefore, lastErr
+			}
+			return nil, err
+		}
+		if !promptBeforeRetryable(before, err) {
+			return before, err
+		}
+		lastBefore, lastErr, hasLast = before, err, true
+		remaining = deadline.Sub(nowAfter)
+		if remaining <= 0 || attemptTimedOut {
+			return lastBefore, lastErr
+		}
+		if err := h.waitDelay(ctx, min(delay, remaining)); err != nil {
+			return nil, err
+		}
+		delay = min(delay*2, promptBeforePollMax)
+	}
 }
 
 func (h *Host) PaneProcesses(ctx context.Context, pane host.PaneRef) ([]int, error) {
