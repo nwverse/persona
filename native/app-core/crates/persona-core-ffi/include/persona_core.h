@@ -208,6 +208,13 @@ PersonaCoreBytes persona_core_project_meeting_echo(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_meeting_transcription_problems(const uint8_t *input, size_t length);
 // Six readiness booleans -> {version, state, capabilities}. Does not probe the device or the hub.
 PersonaCoreBytes persona_core_project_capability_matrix(const uint8_t *input, size_t length);
+// Offline snapshots (512 KiB each), not exported on Android Release. Empty bytes on refusal.
+// {operation, input} for number, pair, trim, align, stats or quality on supplied intervals.
+PersonaCoreBytes persona_core_project_speakers_align(const uint8_t *input, size_t length);
+// {now, records} -> rule-ranked groups with lightweight session summaries.
+PersonaCoreBytes persona_core_project_agent_highlights(const uint8_t *input, size_t length);
+// {owner, todo} -> {category, mutable_content, todo}. No delivery or authorization.
+PersonaCoreBytes persona_core_project_todo_push(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);

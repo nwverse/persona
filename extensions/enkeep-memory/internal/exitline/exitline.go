@@ -2139,6 +2139,19 @@ func ReadingFromEntriesResolved(src *ClaimsSource, id string, entries []*entry.E
 	return trimResolvedReadingInput(readingFromEntriesInternal(src, id, entries, base, true))
 }
 
+func skipSelfCorr(selectCorr func(string) []settle.ClaimsCorrection, rootID string) func(string) []settle.ClaimsCorrection {
+	rootID = strings.TrimSpace(rootID)
+	if selectCorr == nil || rootID == "" {
+		return selectCorr
+	}
+	return func(entryID string) []settle.ClaimsCorrection {
+		if strings.TrimSpace(entryID) == rootID {
+			return nil
+		}
+		return selectCorr(entryID)
+	}
+}
+
 func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.Entry, base settle.ClaimsContext, clearBaseCorrections bool) ResolvedReading {
 	if clearBaseCorrections {
 		base.Corrections = nil
@@ -2303,16 +2316,7 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 			entryCtx.ID = id
 		}
 		if settle.EntryIsMemberContainer(e) && (rawLookup != nil || rawHotLookup != nil || src.coldClaimsReady(e)) {
-			var childCorr func(string) []settle.ClaimsCorrection
-			if selectCorr != nil {
-				rootID := strings.TrimSpace(e.ID)
-				childCorr = func(entryID string) []settle.ClaimsCorrection {
-					if rootID != "" && strings.TrimSpace(entryID) == rootID {
-						return nil
-					}
-					return selectCorr(entryID)
-				}
-			}
+			childCorr := skipSelfCorr(selectCorr, e.ID)
 			// A class/abstract container is read exclusively from its members
 			// (never from its own entry-level fields), using the same depth and
 			// cycle-detection contract as multi-entry carriers.
@@ -2340,7 +2344,7 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 		ctx.Corrections = ownCorr
 	}
 	ctx.ID = id
-	members := settle.BuildContractMembersWithMemberSummary(live, rawLookup, rawHotLookup, msOf, selectCorr, entry.ClaimBirthChannel, true)
+	members := settle.BuildContractMembersWithMemberSummary(live, rawLookup, rawHotLookup, msOf, skipSelfCorr(selectCorr, id), entry.ClaimBirthChannel, true)
 	if len(deadMembers) > 0 {
 		members = append(members, deadMembers...)
 	}

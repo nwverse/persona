@@ -389,6 +389,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_speakers_align(input: String) -> Result<String> {
+        persona_core::speakers_align::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_highlights(input: String) -> Result<String> {
+        persona_core::agent_highlights::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_todo_push(input: String) -> Result<String> {
+        persona_core::todo_push::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

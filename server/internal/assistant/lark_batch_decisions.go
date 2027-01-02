@@ -59,8 +59,7 @@ const (
 //   - Concrete non-empty recommended option matching one of the decision's option labels.
 //   - Not acceptance.NeverDefault (irreversible / visible_to_others), not only_owner_knows, not P0
 //     (decisionPushLevel != P0, failing closed on empty/unknown/acceptance/owner_action).
-//   - Reversible (a.Reversible == true), safe askRisk, not a manual terminal resume, and not
-//     an investigation finding-drop decision.
+//   - Reversible (a.Reversible == true), safe askRisk, not a manual terminal resume.
 func batchRecommendEligible(t todobook.Todo, a *acceptance.Ask) bool {
 	if a == nil || t.DoneAt != nil || !a.IsDecision() || !a.AcceptedAt.IsZero() {
 		return false
@@ -80,9 +79,6 @@ func batchRecommendEligible(t todobook.Todo, a *acceptance.Ask) bool {
 		return false
 	}
 	if !a.Reversible || manualTerminalRecommendation(a, t.Agents) {
-		return false
-	}
-	if a.IsFindingDrop() {
 		return false
 	}
 	if a.VisualEvidence.HasAny() || len(a.Links) > 1 {

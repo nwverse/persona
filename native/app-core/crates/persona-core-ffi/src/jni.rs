@@ -824,6 +824,18 @@ export_replay!(
     Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix,
     capability_matrix
 );
+#[cfg(feature = "snapshot-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectSpeakersAlign,
+    speakers_align
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectAgentHighlights,
+    agent_highlights
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoPush, todo_push);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

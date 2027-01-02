@@ -214,7 +214,6 @@ type TodoJourneyDecision struct {
 	SupersededBy  TodoJourneyID
 	GrantsExecute bool
 	ExecutionMode string
-	DropsFindings []string
 	CreatedAt     time.Time
 }
 

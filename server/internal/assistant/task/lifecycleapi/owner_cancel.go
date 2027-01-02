@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -27,45 +24,6 @@ const (
 	// DecisionRefMax bounds an extension's idempotency ref on POST /decisions.
 	DecisionRefMax = 200
 )
-
-var (
-	errOwnerCancelRequiresDevice         = errors.New("owner_cancel_decision_id requires one of the owner's signed-in full devices")
-	errOwnerCancelRequiresDone           = errors.New("owner_cancel_decision_id requires done=true")
-	errOwnerCancelConflictingEdits       = errors.New("owner_cancel_decision_id cannot be combined with other edits")
-	errOwnerCancelIntentRequiresDevice   = errors.New("owner_cancel_intent requires one of the owner's signed-in full devices")
-	errOwnerCancelIntentSource           = errors.New("owner_cancel_intent only supports manual source")
-	errOwnerCancelIntentIdempotencyKey   = errors.New("idempotency_key must be at most 200 characters without control characters")
-	errExpectedVersionNeedsCancelIntent  = errors.New("expected_version requires owner_cancel_intent")
-	errIdempotencyKeyNeedsCancelIntent   = errors.New("idempotency_key requires owner_cancel_intent")
-	errOwnerCancelIntentStoreUnsupported = errors.New("to-do store does not support atomic owner-cancel intent issuance")
-)
-
-type ownerCancelDecisionKey struct{}
-type ownerCancelExpectedVersionKey struct{}
-
-// OwnerCancelIntentStore is the narrow atomic persistence seam satisfied by *db.DB for
-// full-device owner_cancel_intent issuance with optimistic version checking and idempotency.
-type OwnerCancelIntentStore interface {
-	IssueOwnerCancelIntent(
-		ctx context.Context,
-		id string,
-		version *int64,
-		plan func(db.TodoRow, []db.TodoDecisionRow, []db.TodoSupervisionRow) (db.TodoDecisionRow, bool, error),
-	) (db.TodoDecisionRow, bool, error)
-}
-
-// OwnerCancelRecoveryStore is the narrow atomic persistence seam satisfied by *db.DB for
-// direct App/HTTP explicit owner-cancellation recovery (cancel or delete with source audit).
-type OwnerCancelRecoveryStore interface {
-	RecoverTodoCancellation(
-		ctx context.Context,
-		id, reason string,
-		version *int64,
-		at time.Time,
-		remove bool,
-		verify func(db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow, json.RawMessage, []db.TodoSupervisionRow) (db.TodoDecisionRow, map[string][]int, error),
-	) (*db.TodoRow, []db.TodoSupervisionRow, error)
-}
 
 // OwnPersonFullDevice reports whether r was relayed by the hub for one of the owner's own
 // signed-in full devices (matching the hub's PersonHeader contract: never a hub master token,
@@ -113,7 +71,7 @@ func DecisionOrigin(r *http.Request, row *db.TodoDecisionRow, source, ref string
 }
 
 // ServeTodoDecisionCreate handles POST /api/v1/todos/{id}/decisions and POST /api/v1/tasks/{id}/decisions,
-// supporting manual/outcome/reported entries as well as full-device owner_cancel_intent issuance.
+// supporting manual/outcome/reported entries.
 func ServeTodoDecisionCreate(
 	writer func(*http.Request) bool,
 	prepare func(context.Context, http.ResponseWriter) (store any, ok bool),
@@ -123,7 +81,6 @@ func ServeTodoDecisionCreate(
 	now func() time.Time,
 	clipText func(string) string,
 	saveRegular func(context.Context, any, db.TodoDecisionRow) (bool, error),
-	onIntentInserted func(context.Context, db.TodoDecisionRow),
 	writeErr func(http.ResponseWriter, error),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -141,72 +98,15 @@ func ServeTodoDecisionCreate(
 			return
 		}
 		var in struct {
-			Question          string `json:"question"`
-			Choice            string `json:"choice"`
-			Reason            string `json:"reason"`
-			SupersedesID      string `json:"supersedes_id"`
-			Source            string `json:"source"`
-			Ref               string `json:"ref"`
-			OwnerCancelIntent bool   `json:"owner_cancel_intent"`
-			ExpectedVersion   *int64 `json:"expected_version"`
-			IdempotencyKey    string `json:"idempotency_key"`
+			Question     string `json:"question"`
+			Choice       string `json:"choice"`
+			Reason       string `json:"reason"`
+			SupersedesID string `json:"supersedes_id"`
+			Source       string `json:"source"`
+			Ref          string `json:"ref"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		idempotencyKey := strings.TrimSpace(in.IdempotencyKey)
-		if in.OwnerCancelIntent {
-			if !OwnPersonFullDevice(r) {
-				apierr.Write(w, http.StatusForbidden, errOwnerCancelIntentRequiresDevice)
-				return
-			}
-			if in.ExpectedVersion != nil && *in.ExpectedVersion < 0 {
-				apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
-				return
-			}
-			if src := strings.TrimSpace(in.Source); src != "" && src != db.DecisionManual {
-				apierr.Write(w, http.StatusBadRequest, errOwnerCancelIntentSource)
-				return
-			}
-			if strings.TrimSpace(in.Ref) != "" {
-				apierr.Write(w, http.StatusBadRequest, errors.New("ref is an extension's"))
-				return
-			}
-			if !validOwnerCancelIdempotencyKey(idempotencyKey) {
-				apierr.Write(w, http.StatusBadRequest, errOwnerCancelIntentIdempotencyKey)
-				return
-			}
-			intentStore, ok := store.(OwnerCancelIntentStore)
-			if !ok {
-				apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", errOwnerCancelIntentStoreUnsupported)
-				return
-			}
-			supersedesID := strings.TrimSpace(in.SupersedesID)
-			saved, inserted, err := intentStore.IssueOwnerCancelIntent(r.Context(), id, in.ExpectedVersion,
-				func(cur db.TodoRow, decisions []db.TodoDecisionRow, sources []db.TodoSupervisionRow) (db.TodoDecisionRow, bool, error) {
-					return taskapp.PlanOwnerCancelIntent(cur, decisions, sources, newID(), clipText(in.Question), clipText(in.Choice), clipText(in.Reason), supersedesID, idempotencyKey, now())
-				})
-			if err != nil {
-				writeOwnerCancelIntentError(w, err)
-				return
-			}
-			if inserted && onIntentInserted != nil {
-				onIntentInserted(r.Context(), saved)
-			}
-			apierr.WriteJSON(w, map[string]any{"decision": saved, "inserted": inserted})
-			return
-		}
-		if in.ExpectedVersion != nil {
-			if *in.ExpectedVersion < 0 {
-				apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
-				return
-			}
-			apierr.Write(w, http.StatusBadRequest, errExpectedVersionNeedsCancelIntent)
-			return
-		}
-		if idempotencyKey != "" {
-			apierr.Write(w, http.StatusBadRequest, errIdempotencyKeyNeedsCancelIntent)
 			return
 		}
 		if strings.TrimSpace(in.Source) == db.DecisionReported {
@@ -227,13 +127,6 @@ func ServeTodoDecisionCreate(
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		// This legacy manual route has no trusted card options. Never accept a scope from the request.
-		if _, isDrop := taskapp.FindingDropIDs(row.Question); isDrop && OwnPersonFullDevice(r) &&
-			row.Source == db.DecisionManual && row.SourceMachine == "" && row.Choice == "Drop" {
-			// A model can relay an answer and write a manual decision, but this
-			// provenance is minted only for a direct owner-app decision.
-			row.SourceMessage = taskapp.FindingOwnerDecisionPrefix + row.ID
-		}
 		if row.Question == "" || row.Choice == "" {
 			apierr.Write(w, http.StatusBadRequest, errors.New("question and choice cannot be empty"))
 			return
@@ -245,375 +138,6 @@ func ServeTodoDecisionCreate(
 		}
 		apierr.WriteJSON(w, map[string]any{"decision": row, "inserted": inserted})
 	}
-}
-
-func validOwnerCancelIdempotencyKey(key string) bool {
-	if utf8.RuneCountInString(key) > DecisionRefMax {
-		return false
-	}
-	for _, r := range key {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
-func writeOwnerCancelIntentError(w http.ResponseWriter, err error) {
-	if WriteVersionConflict(w, err) {
-		return
-	}
-	switch {
-	case errors.Is(err, db.ErrTodoNotFound):
-		apierr.Write(w, http.StatusNotFound, db.ErrTodoNotFound)
-	case errors.Is(err, db.ErrInvalidExpectedVersion):
-		apierr.Write(w, http.StatusBadRequest, err)
-	case errors.Is(err, db.ErrConcernUnreported):
-		apierr.Write(w, http.StatusConflict, err)
-	case errors.Is(err, db.ErrTodoStateConflict), errors.Is(err, db.ErrTodoSupervisionChanged):
-		apierr.WriteCode(w, http.StatusConflict, "state_conflict", err)
-	default:
-		apierr.Write(w, http.StatusInternalServerError, err)
-	}
-}
-
-// WithOwnerCancelDecision attaches an explicit owner_cancel_decision_id to ctx.
-func WithOwnerCancelDecision(ctx context.Context, decisionID string) context.Context {
-	decisionID = strings.TrimSpace(decisionID)
-	if decisionID == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, ownerCancelDecisionKey{}, decisionID)
-}
-
-// OwnerCancelDecision returns the explicit owner_cancel_decision_id attached to ctx, or "".
-func OwnerCancelDecision(ctx context.Context) string {
-	id, _ := ctx.Value(ownerCancelDecisionKey{}).(string)
-	return id
-}
-
-// WithOwnerCancelExpectedVersion attaches an optional expected_version for delete recovery to ctx.
-func WithOwnerCancelExpectedVersion(ctx context.Context, version *int64) context.Context {
-	if version == nil {
-		return ctx
-	}
-	v := *version
-	return context.WithValue(ctx, ownerCancelExpectedVersionKey{}, &v)
-}
-
-// OwnerCancelExpectedVersion returns the optional expected_version attached for delete recovery.
-func OwnerCancelExpectedVersion(ctx context.Context) *int64 {
-	v, _ := ctx.Value(ownerCancelExpectedVersionKey{}).(*int64)
-	if v == nil {
-		return nil
-	}
-	cp := *v
-	return &cp
-}
-
-func hasNonClosePatchEdits(e db.TodoEdit, project *string, partOf, after json.RawMessage, ownerRequested, ownerPriorityOverride *bool, itemType *string) bool {
-	return e.Title != nil || e.Notes != nil || e.InboxItem != nil || project != nil || len(partOf) > 0 || len(after) > 0 ||
-		e.RequireAcceptedAfter != nil || ownerRequested != nil || ownerPriorityOverride != nil || e.OwnerPriorityOverride != nil ||
-		e.SetResponsible || e.SetDue || e.SetRemind || e.Priority != nil || e.Origin != nil || e.Quiet != nil ||
-		e.PersonalFields != nil || e.RestartWorkAt != nil || e.ConversationID != nil ||
-		e.WaitingKind != nil || e.WaitingOn != nil || itemType != nil || e.ItemType != nil ||
-		e.Audience != nil || e.DirectionID != nil
-}
-
-func parseDeleteOwnerCancel(w http.ResponseWriter, r *http.Request) (decisionID string, expectedVersion *int64, ok bool) {
-	query := r.URL.Query()
-	var qDecision string
-	for _, raw := range query["owner_cancel_decision_id"] {
-		id := strings.TrimSpace(raw)
-		if id == "" {
-			continue
-		}
-		if qDecision != "" && qDecision != id {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
-			return "", nil, false
-		}
-		qDecision = id
-	}
-	var qVersion *int64
-	for _, raw := range query["expected_version"] {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || v < 0 {
-			apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
-			return "", nil, false
-		}
-		if qVersion == nil {
-			qVersion = &v
-		} else if *qVersion != v {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("http-status.bad_request"))
-			return "", nil, false
-		}
-	}
-	var body struct {
-		OwnerCancelDecisionID string `json:"owner_cancel_decision_id"`
-		ExpectedVersion       *int64 `json:"expected_version"`
-	}
-	if r.Body != nil {
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxCancelBodyBytes)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return "", nil, false
-		}
-	}
-	bodyDecision := strings.TrimSpace(body.OwnerCancelDecisionID)
-	if body.ExpectedVersion != nil && *body.ExpectedVersion < 0 {
-		apierr.Write(w, http.StatusBadRequest, db.ErrInvalidExpectedVersion)
-		return "", nil, false
-	}
-	if qDecision != "" && bodyDecision != "" && qDecision != bodyDecision {
-		apierr.Write(w, http.StatusBadRequest, errors.New("conflicting owner_cancel_decision_id in query and body"))
-		return "", nil, false
-	}
-	if qVersion != nil && body.ExpectedVersion != nil && *qVersion != *body.ExpectedVersion {
-		apierr.Write(w, http.StatusBadRequest, errors.New("conflicting expected_version in query and body"))
-		return "", nil, false
-	}
-	decisionID = qDecision
-	if decisionID == "" {
-		decisionID = bodyDecision
-	}
-	expectedVersion = qVersion
-	if expectedVersion == nil {
-		expectedVersion = body.ExpectedVersion
-	}
-	if decisionID != "" {
-		if !OwnPersonFullDevice(r) {
-			apierr.Write(w, http.StatusForbidden, errOwnerCancelRequiresDevice)
-			return "", nil, false
-		}
-		return decisionID, expectedVersion, true
-	}
-	if expectedVersion != nil {
-		apierr.Write(w, http.StatusBadRequest, errors.New("expected_version on delete requires owner_cancel_decision_id"))
-		return "", nil, false
-	}
-	return "", nil, true
-}
-
-// ExecuteOwnerCancelRecovery executes atomic owner-cancellation recovery against OwnerCancelRecoveryStore
-// when supported, fails closed if a DB-backed store lacks atomic recovery, or runs in-memory verification
-// and patching for store-less unit tests.
-func ExecuteOwnerCancelRecovery(
-	ctx context.Context,
-	store any,
-	hasDB bool,
-	id, reason string,
-	expectedVersion *int64,
-	at time.Time,
-	remove bool,
-	decisionID, askPrefix, timeLayout string,
-	loadInMemory func() (db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow, json.RawMessage, []db.TodoSupervisionRow, error),
-) (*db.TodoRow, []db.TodoSupervisionRow, error) {
-	reason = strings.TrimSpace(reason)
-	if utf8.RuneCountInString(reason) > db.MaxTodoWaitingOnLen {
-		return nil, nil, assistantwire.ErrTodoCancelReasonTooLong
-	}
-	verify := func(cur db.TodoRow, childSup *db.TodoSupervisionRow, decisions []db.TodoDecisionRow, askRaw json.RawMessage, sources []db.TodoSupervisionRow) (db.TodoDecisionRow, map[string][]int, error) {
-		return taskapp.VerifyDirectOwnerCancelRecovery(cur, childSup, decisions, askRaw, sources, decisionID, askPrefix, timeLayout)
-	}
-	if st, ok := store.(OwnerCancelRecoveryStore); ok {
-		return st.RecoverTodoCancellation(ctx, id, reason, expectedVersion, at, remove, verify)
-	}
-	if hasDB {
-		return nil, nil, errors.New("to-do store does not support atomic owner-cancellation recovery")
-	}
-	cur, childSup, decisions, askRaw, sources, err := loadInMemory()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := db.CheckExpectedVersion(expectedVersion, cur.StateRevision); err != nil {
-		return nil, nil, err
-	}
-	slices.SortFunc(sources, func(a, b db.TodoSupervisionRow) int { return strings.Compare(a.TodoID, b.TodoID) })
-	decision, items, err := verify(cur, childSup, decisions, askRaw, sources)
-	if err != nil {
-		return nil, nil, err
-	}
-	stamp := db.MonotonicTodoRecoveryTimestamp(at, cur, decisions, decision)
-	updated := make([]db.TodoSupervisionRow, 0, len(sources))
-	for _, src := range sources {
-		patched, err := PatchSourceSupervisionForOwnerCancel(src, items[src.TodoID], id, decision, stamp, remove)
-		if err != nil {
-			return nil, nil, err
-		}
-		updated = append(updated, patched)
-	}
-	if !remove && cur.DoneBy != db.DoneByCancelled {
-		cur.ProjectCancelled(reason, stamp)
-	}
-	return &cur, updated, nil
-}
-
-// PatchSourceSupervisionForOwnerCancel patches only owner_abandoned_follow_ups (and
-// deleted_abandoned_follow_ups when remove is true) on the specified item indexes while
-// preserving all other fields and strictly advancing UpdatedAt.
-func PatchSourceSupervisionForOwnerCancel(src db.TodoSupervisionRow, indexes []int, childID string, decision db.TodoDecisionRow, at time.Time, remove bool) (db.TodoSupervisionRow, error) {
-	var doc map[string]any
-	if err := json.Unmarshal(src.InvestigationFindings, &doc); err != nil {
-		return db.TodoSupervisionRow{}, db.ErrTodoSupervisionChanged
-	}
-	rawItems, ok := doc["items"].([]any)
-	if !ok {
-		return db.TodoSupervisionRow{}, db.ErrTodoSupervisionChanged
-	}
-	decision.CreatedAt = decision.CreatedAt.UTC()
-	decBytes, err := json.Marshal(decision)
-	if err != nil {
-		return db.TodoSupervisionRow{}, err
-	}
-	var decVal any
-	if err := json.Unmarshal(decBytes, &decVal); err != nil {
-		return db.TodoSupervisionRow{}, err
-	}
-	for _, idx := range indexes {
-		if idx < 0 || idx >= len(rawItems) {
-			return db.TodoSupervisionRow{}, db.ErrTodoSupervisionChanged
-		}
-		item, ok := rawItems[idx].(map[string]any)
-		if !ok {
-			return db.TodoSupervisionRow{}, db.ErrTodoSupervisionChanged
-		}
-		abandoned, _ := item["owner_abandoned_follow_ups"].(map[string]any)
-		if abandoned == nil {
-			abandoned = map[string]any{}
-		}
-		abandoned[childID] = decVal
-		item["owner_abandoned_follow_ups"] = abandoned
-		if remove {
-			deleted, _ := item["deleted_abandoned_follow_ups"].(map[string]any)
-			if deleted == nil {
-				deleted = map[string]any{}
-			}
-			deleted[childID] = decision.ID
-			item["deleted_abandoned_follow_ups"] = deleted
-		} else if deleted, ok := item["deleted_abandoned_follow_ups"].(map[string]any); ok {
-			delete(deleted, childID)
-			if len(deleted) == 0 {
-				delete(item, "deleted_abandoned_follow_ups")
-			} else {
-				item["deleted_abandoned_follow_ups"] = deleted
-			}
-		}
-	}
-	nextRaw, err := json.Marshal(doc)
-	if err != nil {
-		return db.TodoSupervisionRow{}, err
-	}
-	stamp := at.UTC().Truncate(time.Microsecond)
-	if !stamp.After(src.UpdatedAt) {
-		stamp = src.UpdatedAt.Add(time.Microsecond)
-	}
-	src.InvestigationFindings = nextRaw
-	src.UpdatedAt = stamp
-	return src, nil
-}
-
-// RunOwnerCancelRecovery executes the full direct owner-cancellation recovery flow
-// (load, warm, CAS, concern check, manual-close guard, outward delete guard, outside
-// withdrawal commit/rollback, atomic persistence, and publish) with narrow callbacks.
-func RunOwnerCancelRecovery[T any](
-	ctx context.Context,
-	store any,
-	hasDB bool,
-	id, reason string,
-	expectedVersion *int64,
-	decisionID, askPrefix, timeLayout string,
-	remove, checkManualClose bool,
-	prepare func() (T, func(), func(context.Context) error, func(context.Context), func(context.Context), error),
-	lock func() (unlockSupervise, unlockWriting func()),
-	readBase func() (T, int64, bool, bool, bool),
-	evalClose func(T) (string, bool, error),
-	checkOutward func(T) error,
-	loadInMemory func(T) (db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow, json.RawMessage, []db.TodoSupervisionRow, error),
-	publish func(T, *db.TodoRow, []db.TodoSupervisionRow, string, time.Time, func(), func()) (T, error),
-) (T, error) {
-	var zero T
-	cur, releaseOW, commitOW, rollbackOW, notifyOW, err := prepare()
-	if err != nil {
-		return zero, err
-	}
-	defer releaseOW()
-	unlockSupRaw, unlockWriteRaw := lock()
-	supUnlocked, writeUnlocked := false, false
-	unlockSup := func() {
-		if !supUnlocked {
-			supUnlocked = true
-			unlockSupRaw()
-		}
-	}
-	unlockWrite := func() {
-		if !writeUnlocked {
-			writeUnlocked = true
-			unlockWriteRaw()
-		}
-	}
-	safeUnlock := func() {
-		unlockSup()
-		unlockWrite()
-	}
-	base, rev, isConcern, open, ok := readBase()
-	if !ok {
-		safeUnlock()
-		return zero, db.ErrTodoNotFound
-	}
-	if err := CheckCancelCAS(ctx, store, id, expectedVersion, rev); err != nil {
-		safeUnlock()
-		return zero, err
-	}
-	if isConcern {
-		safeUnlock()
-		if open {
-			return zero, db.ErrConcernUnreported
-		}
-		return zero, db.ErrTodoStateConflict
-	}
-	if checkManualClose {
-		forcedReason, forced, err := evalClose(base)
-		if err != nil {
-			safeUnlock()
-			return zero, err
-		}
-		if forced {
-			reason = forcedReason
-		}
-	}
-	if remove {
-		if err := checkOutward(base); err != nil {
-			safeUnlock()
-			return zero, err
-		}
-	}
-	if err := commitOW(ctx); err != nil {
-		safeUnlock()
-		return zero, err
-	}
-	row, updatedSources, err := ExecuteOwnerCancelRecovery(ctx, store, hasDB, id, reason, expectedVersion, time.Time{}, remove, decisionID, askPrefix, timeLayout, func() (db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow, json.RawMessage, []db.TodoSupervisionRow, error) {
-		return loadInMemory(base)
-	})
-	if err != nil {
-		rollbackOW(ctx)
-		safeUnlock()
-		return zero, err
-	}
-	publishedAt := time.Now().UTC()
-	if row != nil && !row.UpdatedAt.IsZero() && !publishedAt.After(row.UpdatedAt) {
-		publishedAt = row.UpdatedAt.UTC()
-	}
-	if !remove && row != nil && row.DoneAt != nil && !row.DoneAt.IsZero() {
-		publishedAt = row.DoneAt.UTC()
-	}
-	out, err := publish(cur, row, updatedSources, reason, publishedAt, unlockSup, unlockWrite)
-	safeUnlock()
-	releaseOW()
-	notifyOW(ctx)
-	return out, err
 }
 
 // RunDirectCancel executes the direct cancellation flow (load, outside withdrawal, CAS,
@@ -658,7 +182,7 @@ func RunDirectCancel[T any](
 		safeUnlock()
 		return zero, db.ErrConcernUnreported
 	}
-	if !closedForGood {
+	if !closedForGood && checkReceived != nil {
 		if err := checkReceived(base); err != nil {
 			safeUnlock()
 			return zero, err
@@ -669,9 +193,13 @@ func RunDirectCancel[T any](
 		return zero, err
 	}
 	now := time.Now().UTC()
+	var cancelGuard func(context.Context, db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow) error
+	if guard != nil {
+		cancelGuard = guard(base)
+	}
 	row, err := ExecuteCancelGuarded(ctx, store, id, reason, expectedVersion, now, func() (db.TodoRow, bool, bool) {
 		return readRow(base)
-	}, guard(base))
+	}, cancelGuard)
 	if err != nil {
 		rollbackOW(ctx)
 		safeUnlock()
@@ -684,38 +212,13 @@ func RunDirectCancel[T any](
 	return out, nil
 }
 
-// CollectUniqueSourceRows deduplicates source parent IDs and collects their supervision rows.
-func CollectUniqueSourceRows(parentIDs []string, read func(string) (db.TodoSupervisionRow, bool)) []db.TodoSupervisionRow {
-	seen, out := make(map[string]bool, len(parentIDs)), []db.TodoSupervisionRow(nil)
-	for _, pid := range parentIDs {
-		if seen[pid] {
-			continue
-		}
-		seen[pid] = true
-		if row, ok := read(pid); ok {
-			out = append(out, row)
-		}
-	}
-	return out
-}
-
-// MarshalOptionalJSON marshals v to JSON when ok is true, or returns nil otherwise.
-func MarshalOptionalJSON(v any, ok bool) (json.RawMessage, error) {
-	if !ok {
-		return nil, nil
-	}
-	raw, err := json.Marshal(v)
-	return raw, err
-}
-
 // ServePatch handles the HTTP request/error boundary for PATCH /api/v1/todos/{id} and PATCH /api/v1/tasks/{id}.
 func ServePatch(
 	writer func(*http.Request) bool,
 	readable func(context.Context, http.ResponseWriter) bool,
 	readMeta func(string) (ownerRequested bool, waitingKind, waitingOn string, ok bool),
-	apply func(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, e db.TodoEdit, project *string, partOf, after json.RawMessage, ownerCancelID string, closeWarnings *[]assistantwire.TodoCloseBlocker) (handled bool, err error),
+	apply func(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, e db.TodoEdit, project *string, partOf, after json.RawMessage, closeWarnings *[]assistantwire.TodoCloseBlocker) (handled bool, err error),
 	isStoreErr, isOutsidePending, isCloseHold, isPieceErr func(error) bool,
-	notifyBlocked func(context.Context, *http.Request, string, *bool, error),
 	sanitizePiece func(context.Context, http.ResponseWriter, *http.Request, string, json.RawMessage, json.RawMessage) (error, bool),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -732,7 +235,7 @@ func ServePatch(
 			routes.WriteTaskItemNotFound(w, r)
 			return
 		}
-		e, inProject, inPartOf, inAfter, inForce, inForceReason, ownerCancelID, inRequireGuard, parsed := ParsePatchRequest(
+		e, inProject, inPartOf, inAfter, inForce, inForceReason, inRequireGuard, parsed := ParsePatchRequest(
 			w, r, requestrole.Full(r), ownerReq, waitKind, waitOn)
 		if !parsed {
 			return
@@ -753,12 +256,11 @@ func ServePatch(
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		handled, err := apply(ctx, w, r, id, e, inProject, inPartOf, inAfter, ownerCancelID, &closeWarnings)
+		handled, err := apply(ctx, w, r, id, e, inProject, inPartOf, inAfter, &closeWarnings)
 		if handled || err == nil {
 			return
 		}
 		WritePatchError(w, r, err, isStoreErr, isOutsidePending, isCloseHold, isPieceErr,
-			func() { notifyBlocked(ctx, r, id, e.Done, err) },
 			func() (error, bool) { return sanitizePiece(ctx, w, r, id, inPartOf, inAfter) })
 	}
 }

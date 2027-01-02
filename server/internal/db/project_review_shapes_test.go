@@ -33,16 +33,4 @@ func TestProjectReviewAndInvestigationStorageShapes(t *testing.T) {
 		t.Error("an unknown project-review outcome was accepted")
 	}
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	if err := d.CreateTodo(ctx, TodoRow{ID: "investigation", Title: "Investigate", Origin: "main", CreatedAt: now, UpdatedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutTodoSupervision(ctx, TodoSupervisionRow{TodoID: "investigation", Supervisor: "main",
-		InvestigationFindings: json.RawMessage(`{"version":1,"items":[]}`), UpdatedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutTodoSupervision(ctx, TodoSupervisionRow{TodoID: "investigation", Supervisor: "main",
-		InvestigationFindings: json.RawMessage(`[]`), UpdatedAt: now}); err == nil {
-		t.Error("an array investigation report was accepted")
-	}
 }

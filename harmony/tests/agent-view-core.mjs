@@ -190,6 +190,18 @@ export function hostCapabilityMatrix(input) {
   return project(12, 'capability_matrix', input);
 }
 
+export function hostSpeakersAlign(input) {
+  return project(12, 'speakers_align', input);
+}
+
+export function hostAgentHighlights(input) {
+  return project(12, 'agent_highlights', input);
+}
+
+export function hostTodoPush(input) {
+  return project(12, 'todo_push', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

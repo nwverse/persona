@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -718,9 +719,25 @@ func (s *Service) todoRunsForRows(ctx context.Context, list []listedTodo) todoRu
 	return runs
 }
 
+// markOutsideCloseBlocker surfaces a pending external decision on the task's generic close guard.
+func (s *Service) markOutsideCloseBlocker(ctx context.Context, f *projection.Facts, listed todobook.Todo) {
+	if listed.Historical != nil && listed.ClosedForGood() {
+		return
+	}
+	live, ok := s.book().Now(listed.ID)
+	if !ok {
+		live = listed
+	}
+	if live.ClosedForGood() {
+		return
+	}
+	if !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.accept.OutsideWaits(live.ID) {
+		f.OutsideDecisionPending = true
+	}
+}
+
 func (s *Service) todoFactsWithRuns(ctx context.Context, list []listedTodo, loc *time.Location, runs todoRunInputs) []projection.Facts {
 	facts := make([]projection.Facts, len(list))
-	guardCtx, received := s.closeGuardInputs(ctx, list)
 	inFlight := todolist.ObserveInFlight(ctx, list, func(r listedTodo) (string, bool) { return r.ID, r.DoneAt == nil && !r.Cancelled() }, s.taskStartInFlight)
 	dismissed := todolist.LookupDismissedAgents(list, func(r listedTodo) string { return r.ID }, func(r listedTodo) bool { return r.HasDismissedAgents }, func(r listedTodo) bool { return r.DoneAt == nil && len(r.Agents) == 0 }, func(id string) bool {
 		t, ok := s.book().Resident(id)
@@ -732,7 +749,7 @@ func (s *Service) todoFactsWithRuns(ctx context.Context, list []listedTodo, loc 
 		t.Agents = s.taskRunLinks(ctx, t.Agents)
 		facts[i] = projectionFacts(*t, runs.sessions, loc)
 		facts[i].StartInFlight, facts[i].HasDismissedAgents = inFlight[t.ID], dismissed[i]
-		s.markCloseBlockers(guardCtx, &facts[i], t.Todo, received)
+		s.markOutsideCloseBlocker(ctx, &facts[i], t.Todo)
 		if t.DoneAt != nil && t.StartError == "" {
 			continue
 		}

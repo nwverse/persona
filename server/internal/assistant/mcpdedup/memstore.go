@@ -88,13 +88,14 @@ func (m *MemStore) BeginMCPCallOp(_ context.Context, op db.MCPCallOp) (*db.MCPCa
 	m.evictLocked()
 	now := m.nowTime()
 	stored := db.MCPCallOp{
-		MachineID: op.MachineID,
-		SessionID: op.SessionID,
-		OpID:      op.OpID,
-		Digest:    op.Digest,
-		State:     db.MCPCallOpPending,
-		CreatedAt: now,
-		UpdatedAt: now,
+		MachineID:   op.MachineID,
+		SessionID:   op.SessionID,
+		OpID:        op.OpID,
+		Digest:      op.Digest,
+		AuthzDigest: op.AuthzDigest,
+		State:       db.MCPCallOpPending,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	m.ops[key] = stored
 	return cloneOp(stored), true, nil

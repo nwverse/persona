@@ -384,18 +384,15 @@ func runtimeCloseoutPark(t todobook.Todo, now time.Time) (todobook.Parked, bool)
 }
 
 // A third unchanged attempt goes to the supervisor. Replaying one stopped turn never spends another attempt.
-// closeoutParkHost supplies the external target and investigation gates that
-// stay in the root while Book owns the park ledger write boundary.
+// closeoutParkHost supplies the external park target check that stays in the root while
+// Book owns the park ledger write boundary.
 type closeoutParkHost struct {
 	s      *Service
 	target todobook.ParkTarget
 }
 
 func (h closeoutParkHost) CheckParkCloseout(ctx context.Context, cur todobook.Todo, evidence *todobook.ParkEvidence) error {
-	if err := verifyParkTarget(cur, h.target); err != nil {
-		return err
-	}
-	return h.s.investigationTransitionError(ctx, cur, cur.Supervision, evidence)
+	return verifyParkTarget(cur, h.target)
 }
 
 func (s *Service) parkCloseout(ctx context.Context, t todobook.Todo, c proto.Session, now time.Time) bool {

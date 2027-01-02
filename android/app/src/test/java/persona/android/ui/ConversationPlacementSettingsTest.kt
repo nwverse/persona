@@ -889,6 +889,22 @@ class ConversationPlacementSettingsTest {
         }
     }
 
+    // Web's existing placement (#50400), not a switch of Android's own: the same edit as every other inline row mark.
+    @Test fun originMarkReusesTheSharedPlacementInline() {
+        showSecondaryPages(secondarySnapshot("old", accepted = false))
+        open("Conversation list")
+        row("Source icon", "Hide").assertIsEnabled()
+        open("Source icon")
+        choice("Move to More").assertDoesNotExist()
+        choice("Show").performClick()
+        rule.runOnIdle {
+            val (_, change) = editor.visibilityEdits.single()
+            assertEquals("core/navigation.conversation-row-origin", change.target.id?.raw)
+            assertEquals(phone, change.target.scope)
+            assertEquals(UIPlacementVisibility.Pinned, change.visibility)
+        }
+    }
+
     @Test fun shippedHeaderOverflowActionsAreListedUnderTheHeaderGroup() {
         showSecondaryPages(secondarySnapshot("old", accepted = false))
         rule.onNodeWithText("Conversation header actions").performScrollTo()

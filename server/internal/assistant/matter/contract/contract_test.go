@@ -66,30 +66,6 @@ func TestContinuationAcceptTellsEachContinuation(t *testing.T) {
 	}
 }
 
-func TestTheZeroFindingsIsADefect(t *testing.T) {
-	var zero contract.Findings
-	raises(t, "contract.Findings.Accept: the zero Findings", func() { zero.Accept(nil) })
-}
-
-// findingsNames is the test's own visitor: it keeps the name of each findings it is told.
-type findingsNames struct{ names []string }
-
-func (r *findingsNames) VisitOrdinary()   { r.names = append(r.names, "ordinary") }
-func (r *findingsNames) VisitMissing()    { r.names = append(r.names, "missing") }
-func (r *findingsNames) VisitClean()      { r.names = append(r.names, "clean") }
-func (r *findingsNames) VisitUnresolved() { r.names = append(r.names, "unresolved") }
-func (r *findingsNames) VisitResolved()   { r.names = append(r.names, "resolved") }
-
-func TestFindingsAcceptTellsEachFindings(t *testing.T) {
-	var got findingsNames
-	for _, x := range []contract.Findings{contract.FindingsOrdinary(), contract.FindingsMissing(), contract.FindingsClean(), contract.FindingsUnresolved(), contract.FindingsResolved()} {
-		x.Accept(&got)
-	}
-	if want := []string{"ordinary", "missing", "clean", "unresolved", "resolved"}; !slices.Equal(got.names, want) {
-		t.Errorf("Accept told %q, want %q", got.names, want)
-	}
-}
-
 func TestTheZeroWaitIsADefect(t *testing.T) {
 	var zero contract.Wait
 	raises(t, "contract.Wait.Accept: the zero Wait", func() { zero.Accept(nil) })
@@ -115,8 +91,5 @@ func TestMatterTransitions(t *testing.T) {
 	ok := contract.InvariantStateOk()
 	if ok.AfterAcceptance(contract.ContinuationSingle()) != contract.InvariantStateClosed() || ok.CanAccept(contract.ContinuationAbsent()) || !contract.InvariantStateClosed().CanAccept(contract.ContinuationAbsent()) || contract.InvariantStateViolation().AfterAcceptance(contract.ContinuationActive()) != ok {
 		t.Fatal("invalid acceptance transition")
-	}
-	if contract.FindingsMissing().CanClose() || contract.FindingsUnresolved().CanClose() || !contract.FindingsClean().CanClose() || !contract.FindingsResolved().CanClose() {
-		t.Fatal("invalid report decision")
 	}
 }

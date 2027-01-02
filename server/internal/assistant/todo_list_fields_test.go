@@ -138,7 +138,7 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 		parked.Notes = notes
 		ledger := parked.Supervision
 		ledger.State, ledger.Round, ledger.UpdatedAt = todobook.ReviewParked, 4, last
-		ledger.AutoReview, ledger.Waits, ledger.Investigation = &todobook.AutoReview{Judged: long}, &todobook.OwnerWait{Reason: long}, &todobook.InvestigationFindings{Version: 1}
+		ledger.AutoReview, ledger.Waits = &todobook.AutoReview{Judged: long}, &todobook.OwnerWait{Reason: long}
 		ledger.Progress = &todobook.TaskProgress{At: at, Kind: "progress", Step: 2, Steps: 5, Line: long, Text: "Agent's own wording", Detail: long, Evidence: []string{long}}
 		ledger.Reviews = []todobook.TaskReview{
 			{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "older owner question"},
@@ -288,7 +288,7 @@ func TestTodosListFieldsProjectsRowsAfterRead(t *testing.T) {
 	if item.Notes != notes || item.Brief == nil || item.Brief.Request.Text != long || len(item.Brief.Log) == 0 ||
 		item.Brief.Result == nil || len(item.Lineage) != 2 || item.Supervision == nil || len(item.Supervision.Reviews) != 4 ||
 		len(item.Supervision.Criteria) == 0 || item.Supervision.AutoReview == nil || item.Supervision.Progress.Detail != long ||
-		len(item.Supervision.Progress.Evidence) != 1 || item.Supervision.Waits == nil || item.Supervision.Investigation == nil {
+		len(item.Supervision.Progress.Evidence) != 1 || item.Supervision.Waits == nil {
 		t.Fatal("detail lost full row data after a list read")
 	}
 }
