@@ -467,7 +467,11 @@ fi
     stop_watcher() {
       local code=$?
       local immediate="${1:-0}"
-      trap - EXIT TERM INT
+      set +m
+      trap - EXIT
+      if [ "$immediate" != 0 ]; then
+        trap - TERM INT
+      fi
       [ -n "$watcher" ] || watcher="${!:-}"
       if [ -n "$watcher" ]; then
         : > "$watch_log/stop"
@@ -476,13 +480,19 @@ fi
           # already counting down its SIGKILL grace window, so reap immediately.
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             kill -0 "$watcher" 2>/dev/null || break
-            sleep 0.05
+            sleep 0.05 || true
           done
         fi
-        kill -KILL "-$watcher" 2>/dev/null || true
+        trap - TERM INT
+        # Kill the watcher before its process group so it cannot fork another
+        # collector between the two kills, then sweep the process group again
+        # after wait so no mid-fork child survives.
         kill -KILL "$watcher" 2>/dev/null || true
+        kill -KILL -- "-$watcher" 2>/dev/null || true
         wait "$watcher" || true
+        kill -KILL -- "-$watcher" 2>/dev/null || true
       fi
+      trap - TERM INT
       if [ "$immediate" != 0 ]; then
         [ -n "$build" ] || [ "${!:-}" = "$watcher" ] || build="${!:-}"
         if [ -n "$build" ]; then
@@ -493,10 +503,16 @@ fi
     }
     trap "stop_watcher 0" EXIT
     trap "stop_watcher 1" TERM INT
+    # Noninteractive Bash gives the build watcher its own process group only
+    # with job control enabled. Putting the watcher in PGID $watcher lets both
+    # normal-exit and timeout cleanup reap its collector children even though
+    # apple_build_watch.py never calls setsid/setpgid itself.
+    set -m
     python3 "$ci_root/scripts/ci/apple_build_watch.py" \
       --output "$watch_log" --stop "$watch_log/stop" --seconds "$seconds" \
       --derived-data "$output/ios-tests" &
     watcher=$!
+    set +m
     "$@" &
     build=$!
     wait "$build"
@@ -594,14 +610,16 @@ fi
       # This observer has its own process group, so the readiness timeout does
       # not kill its evidence. Send the stop to that group explicitly: waiting
       # without it would leave the observer collecting until the full horizon.
-      kill -TERM "-$watcher" 2>/dev/null || kill -TERM "$watcher" 2>/dev/null || true
+      kill -TERM -- "-$watcher" 2>/dev/null || kill -TERM "$watcher" 2>/dev/null || true
       # The observer stops polling after its bounded product phase, then
       # completes final evidence. The outer 900-second deadline still owns a
       # stuck watcher; never kill it before that final collection.
       wait "$watcher" || true
       # Close any remaining descendant after the watcher has finished.
-      kill -KILL "-$watcher" 2>/dev/null || true
+      kill -KILL "$watcher" 2>/dev/null || true
+      kill -KILL -- "-$watcher" 2>/dev/null || true
       wait "$watcher" || true
+      kill -KILL -- "-$watcher" 2>/dev/null || true
       exit "$code"
     }
     trap stop_watcher EXIT TERM INT
@@ -703,14 +721,15 @@ fi
         : > "$watch_log/observer.stop"
         # Signal the independent observer group explicitly; otherwise the
         # stop-file cannot end its polling after the readiness shell is gone.
-        kill -TERM "-$watcher" 2>/dev/null || kill -TERM "$watcher" 2>/dev/null || true
+        kill -TERM -- "-$watcher" 2>/dev/null || kill -TERM "$watcher" 2>/dev/null || true
         # Let the stop-aware observer finish bounded final evidence. The
         # existing readiness deadline remains the hard outer bound.
         wait "$watcher" || true
-        if kill -0 "$watcher" 2>/dev/null; then
-          kill -KILL "-$watcher" 2>/dev/null || kill -KILL "$watcher" 2>/dev/null || true
-        fi
+        # Close any remaining descendant after the watcher has finished.
+        kill -KILL "$watcher" 2>/dev/null || true
+        kill -KILL -- "-$watcher" 2>/dev/null || true
         wait "$watcher" || true
+        kill -KILL -- "-$watcher" 2>/dev/null || true
         if [ "$lane" = ios-ipad-diagnostic ]; then
           # Bounded by GNU timeout where there is one (coreutils on Linux, gtimeout on macOS), else unbounded under
           # the deadline of this step. A failed collection is printed with its exit code; it never changes the verdict.
