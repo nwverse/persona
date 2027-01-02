@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -41,7 +42,7 @@ func taskHTTP(t *testing.T, mux http.Handler, method, path, token, manager, op, 
 func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = newMemManagerStore()
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	mux := h.routes()
 	srv := httptest.NewServer(mux)
@@ -261,7 +262,7 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	}
 	assertReceipt := func(op, raw string) {
 		t.Helper()
-		saved, err := hubStore.ClientOp(ctx, op)
+		saved, err := clientopstore.NewFromDB(hubStore).ClientOp(ctx, op)
 		if err != nil || saved == nil || saved.State != "done" {
 			t.Fatalf("durable receipt %s: %+v (%v)", op, saved, err)
 		}
@@ -304,7 +305,7 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	if err := json.Unmarshal([]byte(harmony), &legacy); err != nil || !strings.HasPrefix(legacy.Todo.ID, "todo_") || legacy.Todo.Notes != "Shared content" {
 		t.Fatalf("legacy text create: %s", harmony)
 	}
-	if receipt, err := hubStore.ClientOp(ctx, textOp); err != nil || receipt != nil {
+	if receipt, err := clientopstore.NewFromDB(hubStore).ClientOp(ctx, textOp); err != nil || receipt != nil {
 		t.Fatalf("legacy text create claimed an operation receipt: %+v (%v)", receipt, err)
 	}
 	const imageOp = "d0000000-0000-4000-8000-000000000023"

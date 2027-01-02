@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,13 +28,13 @@ import (
 type clientOpsStore struct {
 	sharedStore
 	mu         sync.Mutex
-	ops        map[string]db.ClientOp
+	ops        map[string]clientopstore.ClientOp
 	read       chan struct{}
 	failFinish error
 	failClaim  error
 }
 
-func (s *clientOpsStore) BeginClientOp(_ context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
+func (s *clientOpsStore) BeginClientOp(_ context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, ok := s.ops[op.ID]; ok {
@@ -44,7 +45,7 @@ func (s *clientOpsStore) BeginClientOp(_ context.Context, op db.ClientOp) (*db.C
 	return &op, true, nil
 }
 
-func (s *clientOpsStore) ClientOp(_ context.Context, id string) (*db.ClientOp, error) {
+func (s *clientOpsStore) ClientOp(_ context.Context, id string) (*clientopstore.ClientOp, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.read != nil {
@@ -91,10 +92,10 @@ func (s *clientOpsStore) ClaimSend(ctx context.Context, id, machine, session str
 
 // SettleClientOps does what db.SettleClientOps does to the receipts kept here: the unknown ones of kinds whose result
 // keeps manager's settle with ref take state.
-func (s *clientOpsStore) SettleClientOps(_ context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error) {
+func (s *clientOpsStore) SettleClientOps(_ context.Context, kinds []string, manager, ref, state string) ([]clientopstore.SettledOp, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var settled []db.SettledOp
+	var settled []clientopstore.SettledOp
 	for id, op := range s.ops {
 		var result struct{ Settle *todoSettle }
 		if op.State != "unknown" || !slices.Contains(kinds, op.Kind) || json.Unmarshal(op.Result, &result) != nil ||
@@ -103,22 +104,22 @@ func (s *clientOpsStore) SettleClientOps(_ context.Context, kinds []string, mana
 		}
 		op.State = state
 		s.ops[id] = op
-		settled = append(settled, db.SettledOp{ID: id, Todo: result.Settle.Todo})
+		settled = append(settled, clientopstore.SettledOp{ID: id, Todo: result.Settle.Todo})
 	}
 	return settled, nil
 }
 
 func TestClientOps(t *testing.T) {
-	store := &clientOpsStore{ops: map[string]db.ClientOp{}, read: make(chan struct{}, 1)}
+	store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}, read: make(chan struct{}, 1)}
 	clientoptest.CheckMessage(t, func(next http.HandlerFunc) http.HandlerFunc {
 		return (&Hub{store: store}).withClientOp("message", next)
 	}, store.read)
-	failStore := &clientOpsStore{ops: map[string]db.ClientOp{}, failFinish: errors.New("db timeout")}
+	failStore := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}, failFinish: errors.New("db timeout")}
 	clientoptest.CheckFinishPersistFailure(t, func(next http.HandlerFunc) http.HandlerFunc {
 		return (&Hub{store: failStore}).withClientOp("message", next)
 	})
 	h := newTestHub(t)
-	h.store = &clientOpsStore{sharedStore: newMemStore(), ops: map[string]db.ClientOp{}, failClaim: errors.New("db timeout")}
+	h.store = &clientOpsStore{sharedStore: newMemStore(), ops: map[string]clientopstore.ClientOp{}, failClaim: errors.New("db timeout")}
 	var sends atomic.Int32
 	pipeNode(t, h, "box", func(context.Context) error { sends.Add(1); return nil })
 	postTo := func(h *Hub, mux http.Handler, body string) *httptest.ResponseRecorder {
@@ -132,7 +133,7 @@ func TestClientOps(t *testing.T) {
 	clientoptest.CheckClaimSendFailClosed(t, func(body string) *httptest.ResponseRecorder { return postTo(h, mux, body) }, sends.Load)
 	// Assistant/main conversation must also fail closed on ClaimSend error and never deliver unguarded.
 	hAsst := newTestHub(t)
-	hAsst.store = &clientOpsStore{sharedStore: newMemStore(), ops: map[string]db.ClientOp{}, failClaim: errors.New("db timeout")}
+	hAsst.store = &clientOpsStore{sharedStore: newMemStore(), ops: map[string]clientopstore.ClientOp{}, failClaim: errors.New("db timeout")}
 	var asstSends atomic.Int32
 	pipeNode(t, hAsst, "box", func(context.Context) error { asstSends.Add(1); return nil })
 	editSessions(hAsst.reg().MachineByID("box"), func([]proto.Session) []proto.Session { return []proto.Session{{SessionID: "s1", Assistant: true}} })
@@ -187,7 +188,7 @@ func TestClientOpRetryNodeGotNothing(t *testing.T) {
 func newGroupReceiptHub(t *testing.T) (*Hub, *receiptStore) {
 	t.Helper()
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: make(map[string]db.ClientOp)}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: make(map[string]clientopstore.ClientOp)}}
 	h.store = store
 	return h, store
 }

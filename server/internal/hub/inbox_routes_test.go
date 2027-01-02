@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
@@ -234,23 +235,23 @@ func (m *inboxFakeManager) setHTTPOK(body string) *atomic.Int32 {
 
 func newReceiptHub(t *testing.T) (*Hub, *receiptStore, http.Handler) {
 	t.Helper()
-	h, s := newTestHub(t), &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	h, s := newTestHub(t), &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = s
 	return h, s, h.routes()
 }
 
 func (s *receiptStore) count() int { s.ops.mu.Lock(); defer s.ops.mu.Unlock(); return len(s.ops.ops) }
 
-func (s *receiptStore) BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
+func (s *receiptStore) BeginClientOp(ctx context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {
 	return s.ops.BeginClientOp(ctx, op)
 }
-func (s *receiptStore) ClientOp(ctx context.Context, id string) (*db.ClientOp, error) {
+func (s *receiptStore) ClientOp(ctx context.Context, id string) (*clientopstore.ClientOp, error) {
 	return s.ops.ClientOp(ctx, id)
 }
 func (s *receiptStore) FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error {
 	return s.ops.FinishClientOp(ctx, id, state, result)
 }
-func (s *receiptStore) SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error) {
+func (s *receiptStore) SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]clientopstore.SettledOp, error) {
 	return s.ops.SettleClientOps(ctx, kinds, manager, ref, state)
 }
 func (s *receiptStore) ForgetClientOp(_ context.Context, id string) error {

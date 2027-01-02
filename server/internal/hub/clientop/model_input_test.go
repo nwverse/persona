@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -25,7 +25,7 @@ func TestMessageOperationShowsModelInputSeparatelyFromTransport(t *testing.T) {
 	store := &modelInputReceiptStore{}
 	const id = "abc10000-0000-4000-8000-000000000001"
 	ctx := context.Background()
-	op := &db.ClientOp{ID: id, Kind: "message", State: "done", Target: devicewire.ClientOpTarget("/api/v1/sessions/m1/s1/messages", "")}
+	op := &clientopstore.ClientOp{ID: id, Kind: "message", State: "done", Target: devicewire.ClientOpTarget("/api/v1/sessions/m1/s1/messages", "")}
 	for _, tc := range []struct {
 		reported, want devicewire.ModelInputState
 		notice         bool

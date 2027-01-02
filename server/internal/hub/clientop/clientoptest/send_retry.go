@@ -10,14 +10,14 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const sendPath = "/api/v1/sessions/box/s1/messages"
 
 type OpReader interface {
-	ClientOp(context.Context, string) (*db.ClientOp, error)
+	ClientOp(context.Context, string) (*clientopstore.ClientOp, error)
 }
 
 type ConnectManager func(func(string, json.RawMessage) (any, error))

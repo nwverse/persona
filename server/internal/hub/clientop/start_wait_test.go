@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -18,7 +18,7 @@ import (
 type startWaitStore struct{ fenceConvergeStore }
 
 func (*startWaitStore) ForgetClientOpFenced(context.Context, string, time.Time) (bool, error) {
-	return false, db.ErrClientOpFenceMismatch
+	return false, clientopstore.ErrClientOpFenceMismatch
 }
 
 // One HTTP reply, one fenced receipt. A timeout must not freeze the receipt at
@@ -26,7 +26,7 @@ func (*startWaitStore) ForgetClientOpFenced(context.Context, string, time.Time) 
 func TestStartWaitKeepsOriginalReceipt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		op := db.ClientOp{ID: "00000000-0000-4000-8000-000000045349", Kind: "assistant_start", State: "pending", UpdatedAt: start}
+		op := clientopstore.ClientOp{ID: "00000000-0000-4000-8000-000000045349", Kind: "assistant_start", State: "pending", UpdatedAt: start}
 		store := &startWaitStore{fenceConvergeStore{op: op}}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()

@@ -16,8 +16,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -141,7 +144,7 @@ func State(kind string, status int, body []byte) string {
 const LateFinish = 30 * time.Second
 
 // MayStillFinish reports whether the original executor can still save a result.
-func MayStillFinish(receipt *db.ClientOp, now time.Time) bool {
+func MayStillFinish(receipt *clientopstore.ClientOp, now time.Time) bool {
 	return receipt.State == "unknown" && len(receipt.Result) == 0 && receipt.RecoveredAt != nil &&
 		now.Sub(*receipt.RecoveredAt) < LateFinish
 }
@@ -306,6 +309,26 @@ func cloneOutboxResult(result assistantwire.NotifyResult) assistantwire.NotifyRe
 // UnknownOutboxResult is a duplicate acknowledgment that does not pretend the original notification was released.
 func UnknownOutboxResult() assistantwire.NotifyResult {
 	return assistantwire.NotifyResult{OK: true, Unknown: true}
+}
+
+// ReplayResultWriter builds the localized HTTP response body for a replayed client operation receipt.
+func LocalizeReplayBody(kind string, status int, body []byte, lang i18n.Lang) []byte {
+	localized := body
+	if !IsGroup(kind) {
+		localized = i18n.InboxJSON(lang, body)
+	}
+	if (kind == "modes" || kind == "message") && status >= 400 {
+		localized = apierr.LocalizeErrorJSON(lang, localized)
+	}
+	return localized
+}
+
+// ReplayUnknownKind reports whether kind replays a recorded result when its receipt state is unknown.
+func ReplayUnknownKind(kind string, featureReplayUnknown bool) bool {
+	return featureReplayUnknown || IsGroup(kind) ||
+		kind == "start" || kind == "assistant_start" || kind == "worktree_create" ||
+		kind == "lark_send" || kind == "inbox_reply" || kind == "inbox_handoff" || kind == "lark_thread_reply" ||
+		kind == "todo_answer" || kind == "todo_route" || kind == "todo_create"
 }
 
 // Retry reports whether a failed operation receipt should be forgotten so a safe retry can run again.

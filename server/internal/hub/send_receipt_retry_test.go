@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 )
 
@@ -20,13 +20,13 @@ type receiptSentStore struct {
 }
 
 func newReceiptSentStore() *receiptSentStore {
-	return &receiptSentStore{sentStore: newSentStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	return &receiptSentStore{sentStore: newSentStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 }
 
-func (s *receiptSentStore) BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
+func (s *receiptSentStore) BeginClientOp(ctx context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {
 	return s.ops.BeginClientOp(ctx, op)
 }
-func (s *receiptSentStore) ClientOp(ctx context.Context, id string) (*db.ClientOp, error) {
+func (s *receiptSentStore) ClientOp(ctx context.Context, id string) (*clientopstore.ClientOp, error) {
 	return s.ops.ClientOp(ctx, id)
 }
 func (s *receiptSentStore) FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error {
@@ -84,11 +84,11 @@ func TestMessageReceiptDoesNotReopenUnknownOrDelivered(t *testing.T) {
 	})
 	store := newReceiptSentStore()
 	h := &Hub{store: store}
-	store.ops.ops["x"] = db.ClientOp{ID: "x", Kind: "message", State: "unknown"}
-	if _, ok := h.reopenMessageOp(&db.ClientOp{ID: "x", Kind: "message", State: "unknown"}); ok {
+	store.ops.ops["x"] = clientopstore.ClientOp{ID: "x", Kind: "message", State: "unknown"}
+	if _, ok := h.reopenMessageOp(&clientopstore.ClientOp{ID: "x", Kind: "message", State: "unknown"}); ok {
 		t.Fatal("reopened a receipt with no recorded answer")
 	}
-	if _, ok := h.reopenMessageOp(&db.ClientOp{ID: "x", Kind: "message", State: "done", Result: json.RawMessage(`{"status":200,"body":"e30="}`)}); ok {
+	if _, ok := h.reopenMessageOp(&clientopstore.ClientOp{ID: "x", Kind: "message", State: "done", Result: json.RawMessage(`{"status":200,"body":"e30="}`)}); ok {
 		t.Fatal("reopened a delivered message")
 	}
 }

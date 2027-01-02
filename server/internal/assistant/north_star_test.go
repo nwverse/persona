@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -401,13 +402,13 @@ func TestNorthStarCommandReadsReadOnly(t *testing.T) {
 	var latestMessageAt time.Time
 	for _, op := range ops {
 		target, _ := json.Marshal(map[string]string{"path": op.path, "query": ""})
-		stored, _, err := hubDB.BeginClientOp(ctx, db.ClientOp{ID: op.id, DeviceID: "phone", Kind: "message", Target: target, Digest: "d"})
+		stored, _, err := clientopstore.NewFromDB(hubDB).BeginClientOp(ctx, clientopstore.ClientOp{ID: op.id, DeviceID: "phone", Kind: "message", Target: target, Digest: "d"})
 		mustDo(t, err)
 		if stored.CreatedAt.After(latestMessageAt) {
 			latestMessageAt = stored.CreatedAt
 		}
 		result, _ := json.Marshal(map[string]any{"status": 200, "body": []byte(op.body)})
-		mustDo(t, hubDB.FinishClientOp(ctx, op.id, op.state, result))
+		mustDo(t, clientopstore.NewFromDB(hubDB).FinishClientOp(ctx, op.id, op.state, result))
 	}
 	ro, err := db.AttachReadOnly(ctx, dsn, db.ManagerSet)
 	mustDo(t, err)
@@ -418,8 +419,7 @@ func TestNorthStarCommandReadsReadOnly(t *testing.T) {
 	if err := ro.PutSetting(ctx, "north-star-write-probe", 1); !refusedAsReadOnly(err) {
 		t.Fatalf("the command's connection could write: %v", err)
 	}
-	// Postgres timestamps the messages on its own clock, which may be ahead of the test host's. The command only
-	// counts records up to its supplied time, so wait until all fixture messages are inside that window.
+	// Wait until all fixture messages (timestamped by Postgres's clock) are inside the command's window.
 	waitFor(t, "the command clock to reach the hub message timestamps", func() bool {
 		return !time.Now().Before(latestMessageAt)
 	})

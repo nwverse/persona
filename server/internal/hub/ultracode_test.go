@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -316,7 +316,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+			store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 			h := newTestHub(t)
 			h.store = store
 			modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
@@ -352,7 +352,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 	// marks retryable=false so clients do not automatically replay settings that already took effect.
 	t.Run("timeout preserves partial flag and non-retryable", func(t *testing.T) {
 		const opID = "00000000-0000-4000-8000-000000000604"
-		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 		h := newTestHub(t)
 		h.store = store
 		modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
@@ -381,7 +381,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 
 	t.Run("offline second RPC clears retryable on partial response", func(t *testing.T) {
 		const opID = "00000000-0000-4000-8000-000000000609"
-		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 		h := newTestHub(t)
 		h.store = store
 		modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
@@ -429,7 +429,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+			store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 			h := newTestHub(t)
 			h.store = store
 			modelsNode(t, h, MachineConfig{ID: "box"}, func(method string, _ map[string]any) (any, error) {
@@ -461,7 +461,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 	// request without rerunning the operation or changing the stored receipt.
 	t.Run("replay localizes stored refusal in current request language", func(t *testing.T) {
 		const opID = "00000000-0000-4000-8000-000000000608"
-		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 		h := newTestHub(t)
 		h.store = store
 		calls := 0

@@ -8,13 +8,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // Exercise the real mounted route, including its legacy branch/path validation and receipt wrapper.
 func TestWorktreeComposerMountedRoutesAndReceipt(t *testing.T) {
 	h := newTestHub(t)
-	h.store = &clientOpsStore{ops: map[string]db.ClientOp{}}
+	h.store = &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 	var creates atomic.Int32
 	var params map[string]any
 	boardNode(t, h, "machine", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
@@ -81,7 +81,7 @@ func TestWorktreeComposerMountedRoutesAndReceipt(t *testing.T) {
 
 func TestWorktreeComposerReceiptUnknownDoesNotCreateAgain(t *testing.T) {
 	h := newTestHub(t)
-	h.store = &clientOpsStore{ops: map[string]db.ClientOp{}}
+	h.store = &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 	var creates atomic.Int32
 	boardNode(t, h, "machine", func(_ context.Context, _ string, _ json.RawMessage) (any, error) {
 		creates.Add(1)
@@ -98,7 +98,7 @@ func TestWorktreeComposerReceiptUnknownDoesNotCreateAgain(t *testing.T) {
 	if creates.Load() != 1 {
 		t.Fatalf("ambiguous create retried: %d", creates.Load())
 	}
-	op, err := h.store.ClientOp(context.Background(), worktreeReceiptID)
+	op, err := h.clientOpStore().ClientOp(context.Background(), worktreeReceiptID)
 	if err != nil || op == nil || op.State != "unknown" {
 		t.Fatalf("ambiguous receipt: %+v %v", op, err)
 	}

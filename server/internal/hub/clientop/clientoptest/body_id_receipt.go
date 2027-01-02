@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // BodyIDWrapper is the Hub's receipt wrapper for routes whose body names the operation.
@@ -209,7 +209,7 @@ func (s *ReclaimStore) ReclaimClientOp(ctx context.Context, id string) (bool, er
 
 // CheckReclaim pins when an operation is taken back to run again: only an unknown one of a kind that may run again,
 // only when the store took it, asked once with five seconds. reclaim gets a nil store for one that cannot reclaim.
-func CheckReclaim(t *testing.T, rerunKind, onceKind string, reclaim func(store *ReclaimStore, op *db.ClientOp) bool) {
+func CheckReclaim(t *testing.T, rerunKind, onceKind string, reclaim func(store *ReclaimStore, op *clientopstore.ClientOp) bool) {
 	t.Helper()
 	for _, c := range []struct {
 		name, kind, state string
@@ -226,7 +226,7 @@ func CheckReclaim(t *testing.T, rerunKind, onceKind string, reclaim func(store *
 		{"a kind that runs once", onceKind, "unknown", &ReclaimStore{Taken: true}, 0, false},
 		{"a store that cannot reclaim", rerunKind, "unknown", nil, 0, false},
 	} {
-		if got := reclaim(c.store, &db.ClientOp{ID: "op-1", Kind: c.kind, State: c.state}); got != c.want {
+		if got := reclaim(c.store, &clientopstore.ClientOp{ID: "op-1", Kind: c.kind, State: c.state}); got != c.want {
 			t.Errorf("%s: taken back = %v, want %v", c.name, got, c.want)
 		}
 		if c.store == nil {

@@ -45,14 +45,15 @@ func setDisplayMirrorOrigin(r *http.Request, origin, suffix string) {
 // changing the path, so mirror-then-original retries keep one digest.
 func (h *Hub) normalizeRecordedDisplayMirror(r *http.Request) {
 	id := r.PathValue("id")
-	if h.store == nil {
+	opStore := h.clientOpStore()
+	if opStore == nil {
 		return
 	}
 	opID := strings.ToLower(r.Header.Get("X-Persona-Op-Id"))
 	if opID == "" {
 		return
 	}
-	op, err := h.store.ClientOp(r.Context(), opID)
+	op, err := opStore.ClientOp(r.Context(), opID)
 	if err != nil || op == nil {
 		return
 	}

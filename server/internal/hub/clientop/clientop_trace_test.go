@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -77,7 +78,7 @@ type traceManagerKey struct{}
 // FinishClientOp, ReopenClientOp, RecoverClientOps, model-input proofs) so the
 // real clientop functions can run against deterministic state.
 type traceOpLedger struct {
-	op          db.ClientOp
+	op          clientopstore.ClientOp
 	present     bool
 	owner       string
 	executions  int
@@ -86,7 +87,7 @@ type traceOpLedger struct {
 	modelInput  devicewire.ModelInputState
 }
 
-func (l *traceOpLedger) ClientOp(_ context.Context, id string) (*db.ClientOp, error) {
+func (l *traceOpLedger) ClientOp(_ context.Context, id string) (*clientopstore.ClientOp, error) {
 	if !l.present || id != l.op.ID {
 		return nil, nil
 	}
@@ -129,7 +130,7 @@ func (l *traceOpLedger) begin(owner, kind, digest string) string {
 	if !l.present {
 		l.present = true
 		l.owner = owner
-		l.op = db.ClientOp{
+		l.op = clientopstore.ClientOp{
 			ID:        "op1",
 			Kind:      kind,
 			Target:    devicewire.ClientOpTarget("/api/v1/sessions/m1/s1/messages", ""),
@@ -178,7 +179,7 @@ func (l *traceOpLedger) reopen() bool {
 	return true
 }
 
-func (l *traceOpLedger) snapshot() *db.ClientOp {
+func (l *traceOpLedger) snapshot() *clientopstore.ClientOp {
 	if !l.present {
 		return nil
 	}

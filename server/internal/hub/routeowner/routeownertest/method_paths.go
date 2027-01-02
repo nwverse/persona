@@ -11,8 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // MethodPathFixture is a Hub's prefix router with its reports and receipt store. The callbacks keep this package
@@ -22,7 +22,7 @@ type MethodPathFixture struct {
 	ExtensionAPIs func(next http.Handler, mux *http.ServeMux) http.Handler
 	Report        func(manager string, report *extwire.Report) *extwire.Report
 	Store         interface {
-		ClientOp(context.Context, string) (*db.ClientOp, error)
+		ClientOp(context.Context, string) (*clientopstore.ClientOp, error)
 	}
 }
 

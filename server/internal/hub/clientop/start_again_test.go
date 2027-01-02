@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -60,26 +60,26 @@ func TestStartInDoubt(t *testing.T) {
 		`{"code":"internal"}`, `{"code":"deadline","delivered":"yes"}`
 	for _, tc := range []struct {
 		name string
-		op   db.ClientOp
+		op   clientopstore.ClientOp
 		want bool
 	}{
-		{"the computer dropped out", db.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 502, doubt, false)}, true},
-		{"reply lost", db.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 502, lost, true)}, true},
-		{"timed out", db.ClientOp{State: "unknown", Target: marked, Result: timeoutResultJSON()}, true},
-		{"hub restarted", db.ClientOp{State: "unknown", Target: marked, RecoveredAt: &old}, true},
-		{"restored without a result", db.ClientOp{State: "unknown", Target: marked}, true},
-		{"the slot switched away from may still finish", db.ClientOp{State: "unknown", Target: marked, RecoveredAt: &recent}, false},
-		{"an older hub's lost reply", db.ClientOp{State: "unknown", Target: plain, Result: startResult(t, 502, lost, true)}, true},
-		{"legacy lost reply", db.ClientOp{State: "unknown", Target: plain, Result: startResult(t, 502, lost, false)}, false},
-		{"legacy doubt", db.ClientOp{State: "unknown", Target: plain, Result: startResult(t, 502, doubt, false)}, false},
-		{"legacy timeout", db.ClientOp{State: "unknown", Target: plain, Result: timeoutResultJSON()}, false},
-		{"legacy restart", db.ClientOp{State: "unknown", Target: plain, RecoveredAt: &old}, false},
-		{"a refusal that says nothing of delivery", db.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 500, refused, false)}, false},
-		{"accepted and then failed", db.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 504, started, false)}, false},
-		{"unreadable result", db.ClientOp{State: "unknown", Target: marked, Result: json.RawMessage(`[]`)}, false},
-		{"pending", db.ClientOp{State: "pending", Target: marked}, false},
-		{"done", db.ClientOp{State: "done", Target: marked, Result: startResult(t, 200, `{}`, false)}, false},
-		{"failed", db.ClientOp{State: "failed", Target: marked, Result: startResult(t, 503, `{"delivered":"none"}`, false)}, false},
+		{"the computer dropped out", clientopstore.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 502, doubt, false)}, true},
+		{"reply lost", clientopstore.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 502, lost, true)}, true},
+		{"timed out", clientopstore.ClientOp{State: "unknown", Target: marked, Result: timeoutResultJSON()}, true},
+		{"hub restarted", clientopstore.ClientOp{State: "unknown", Target: marked, RecoveredAt: &old}, true},
+		{"restored without a result", clientopstore.ClientOp{State: "unknown", Target: marked}, true},
+		{"the slot switched away from may still finish", clientopstore.ClientOp{State: "unknown", Target: marked, RecoveredAt: &recent}, false},
+		{"an older hub's lost reply", clientopstore.ClientOp{State: "unknown", Target: plain, Result: startResult(t, 502, lost, true)}, true},
+		{"legacy lost reply", clientopstore.ClientOp{State: "unknown", Target: plain, Result: startResult(t, 502, lost, false)}, false},
+		{"legacy doubt", clientopstore.ClientOp{State: "unknown", Target: plain, Result: startResult(t, 502, doubt, false)}, false},
+		{"legacy timeout", clientopstore.ClientOp{State: "unknown", Target: plain, Result: timeoutResultJSON()}, false},
+		{"legacy restart", clientopstore.ClientOp{State: "unknown", Target: plain, RecoveredAt: &old}, false},
+		{"a refusal that says nothing of delivery", clientopstore.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 500, refused, false)}, false},
+		{"accepted and then failed", clientopstore.ClientOp{State: "unknown", Target: marked, Result: startResult(t, 504, started, false)}, false},
+		{"unreadable result", clientopstore.ClientOp{State: "unknown", Target: marked, Result: json.RawMessage(`[]`)}, false},
+		{"pending", clientopstore.ClientOp{State: "pending", Target: marked}, false},
+		{"done", clientopstore.ClientOp{State: "done", Target: marked, Result: startResult(t, 200, `{}`, false)}, false},
+		{"failed", clientopstore.ClientOp{State: "failed", Target: marked, Result: startResult(t, 503, `{"delivered":"none"}`, false)}, false},
 	} {
 		tc.op.Kind = "assistant_start"
 		if got := StartInDoubt(&tc.op, now); got != tc.want {
@@ -134,7 +134,7 @@ func (s *takeBackStore) ReopenClientOp(_ context.Context, id, state string) (boo
 }
 
 func TestTakeBackNeedsTheStoreToTakeTheReceipt(t *testing.T) {
-	op := &db.ClientOp{ID: "op-1", State: "unknown"}
+	op := &clientopstore.ClientOp{ID: "op-1", State: "unknown"}
 	store := &takeBackStore{taken: true}
 	if !TakeBack(store, op) || store.id != "op-1" || store.state != "unknown" {
 		t.Fatalf("taken with %+v", store)
@@ -147,7 +147,7 @@ func TestTakeBackNeedsTheStoreToTakeTheReceipt(t *testing.T) {
 // The mark belongs to the stored receipt: the apps read the target they sent.
 func TestReadViewStripsTheClaimMark(t *testing.T) {
 	plain := devicewire.ClientOpTarget("/api/v1/assistant/conversations", "manager=assistant")
-	op := &db.ClientOp{ID: "op-1", Kind: "assistant_start", State: "unknown", Target: ClaimTarget("assistant_start", plain, true),
+	op := &clientopstore.ClientOp{ID: "op-1", Kind: "assistant_start", State: "unknown", Target: ClaimTarget("assistant_start", plain, true),
 		Result: startResult(t, 502, `{"delivered":"unknown"}`, false)}
 	raw, err := json.Marshal(ReadView(context.Background(), nil, op, i18n.En, time.Now()))
 	if err != nil {
@@ -162,7 +162,7 @@ func TestReadViewStripsTheClaimMark(t *testing.T) {
 	if !startDedup(op.Target) {
 		t.Fatal("reading the receipt changed the stored target")
 	}
-	unmarked := &db.ClientOp{Kind: "assistant_start", State: "done", Target: plain}
+	unmarked := &clientopstore.ClientOp{Kind: "assistant_start", State: "done", Target: plain}
 	if stripStartDedup(unmarked) != unmarked {
 		t.Fatal("an unmarked receipt was copied")
 	}

@@ -66,6 +66,13 @@ func (h SQLHandle) Attached() bool {
 	return h.db != nil && h.db.pool != nil
 }
 
+// HasHubSet reports whether exec is backed by a *DB whose migration sets include HubSet.
+// Returns false for nil, detached, manager-only, or non-SQLHandle executors.
+func HasHubSet(exec Executor) bool {
+	d := sqlHandleDB(exec)
+	return d != nil && d.sets&HubSet != 0
+}
+
 // Exec runs one statement on the guarded pool selected by ctx's PoolRole.
 func (h SQLHandle) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	if h.db == nil || h.db.pool == nil {

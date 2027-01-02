@@ -11,14 +11,14 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestBrowserAnnotationTargetsAndReceipts(t *testing.T) {
 	h := newTestHub(t)
-	h.store = &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+	h.store = &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 	var sends atomic.Int32
 	pipeNodeRPC(t, h, "box", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method != "session.send" {

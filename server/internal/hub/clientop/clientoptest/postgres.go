@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // DeliveryHub binds the public HTTP tests to the Hub's real manager link.
@@ -126,10 +127,10 @@ func (f *groupDeliveryFixture) request(ctx context.Context, method, path, op, bo
 	return w
 }
 
-func (f *groupDeliveryFixture) readReceipt(t *testing.T, op string) db.ClientOp {
+func (f *groupDeliveryFixture) readReceipt(t *testing.T, op string) clientopstore.ClientOp {
 	t.Helper()
 	raw := taskHTTP(t, f.Handler, http.MethodGet, "/api/v1/ops/"+op, f.Owner, "", "", "", http.StatusOK)
-	var row db.ClientOp
+	var row clientopstore.ClientOp
 	requireNoError(t, json.Unmarshal([]byte(raw), &row))
 	return row
 }
@@ -271,7 +272,7 @@ func CheckManagerDelivery(t *testing.T, open OpenDelivery) {
 		if first.Code != http.StatusServiceUnavailable || body.Code != assistantwire.CodeAssistantOffline || f.gate.calls.Load() != 0 || grouptest.ObservedPair(t, f.observer) != before {
 			t.Fatalf("undispatched rename: %d %s, calls=%d", first.Code, first.Body, f.gate.calls.Load())
 		}
-		row, err := f.store.ClientOp(t.Context(), op)
+		row, err := clientopstore.NewFromDB(f.store).ClientOp(t.Context(), op)
 		requireNoError(t, err)
 		if row != nil {
 			t.Errorf("undispatched rename kept a %s receipt", row.State)

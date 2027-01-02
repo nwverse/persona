@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // A slot switch behind the hub edge: this hub's start made a receipt unknown while the slot it took over from was still
@@ -19,7 +19,7 @@ import (
 func TestClientOpRetryWaitsForTheSlotSwitchedAwayFrom(t *testing.T) {
 	const id = "00000000-0000-4000-8000-0000000000b1"
 	const body = "{\"ok\":true}\n"
-	store := &clientOpsStore{ops: map[string]db.ClientOp{}, read: make(chan struct{}, 1)}
+	store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}, read: make(chan struct{}, 1)}
 	h := &Hub{store: store}
 	var runs int
 	handler := h.withClientOp("message", func(w http.ResponseWriter, r *http.Request) {

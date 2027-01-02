@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // A card's answer (resolve) keeps no filled-in value in its operation receipt: the digest is stored, and the sha256 of
@@ -45,7 +45,7 @@ func checkResolveReceipt(t *testing.T, store Store, id string) func(body string)
 	if w := post(`{"allow":true,"values":{"password":"` + receiptPassword + `"}}`); w.Code != http.StatusOK {
 		t.Fatalf("answer: %d %s", w.Code, w.Body)
 	}
-	op, err := store.ClientOp(context.Background(), id)
+	op, err := (&Hub{store: store}).clientOpStore().ClientOp(context.Background(), id)
 	if err != nil || op == nil {
 		t.Fatalf("receipt: %v %v", op, err)
 	}
@@ -64,7 +64,7 @@ func checkResolveReceipt(t *testing.T, store Store, id string) func(body string)
 // The same answer with another value is the same operation (its receipt replays), whatever case its field names are
 // in; other fields or another choice are not; nothing stored carries the value.
 func TestResolveReceiptLeavesFieldValuesOut(t *testing.T) {
-	post := checkResolveReceipt(t, &clientOpsStore{ops: map[string]db.ClientOp{}}, "00000000-0000-4000-8000-0000000011aa")
+	post := checkResolveReceipt(t, &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}, "00000000-0000-4000-8000-0000000011aa")
 	if w := post(`{"Allow":true,"Values":{"password":"third-SECRET-pw"}}`); w.Code != http.StatusOK || w.Body.String() != `{"ok":true}` {
 		t.Fatalf("the same answer with Values: %d %s", w.Code, w.Body)
 	}

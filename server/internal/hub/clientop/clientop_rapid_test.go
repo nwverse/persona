@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -657,7 +658,7 @@ func TestRapidDeadlineAndSendOutcomeClassification(t *testing.T) {
 // Converge, terminal projection, staleness and recovery grace.
 
 type rapidConvergeStore struct {
-	op           db.ClientOp
+	op           clientopstore.ClientOp
 	present      bool
 	finishCalls  int
 	failFinish   error
@@ -665,7 +666,7 @@ type rapidConvergeStore struct {
 	beforeFinish func()
 }
 
-func (s *rapidConvergeStore) ClientOp(_ context.Context, id string) (*db.ClientOp, error) {
+func (s *rapidConvergeStore) ClientOp(_ context.Context, id string) (*clientopstore.ClientOp, error) {
 	if s.readErr != nil {
 		return nil, s.readErr
 	}
@@ -698,7 +699,7 @@ func (s *rapidConvergeStore) FinishClientOp(_ context.Context, id, state string,
 }
 
 type rapidFinishOnlyStore struct {
-	op          db.ClientOp
+	op          clientopstore.ClientOp
 	finishCalls int
 }
 
@@ -717,7 +718,7 @@ func (s *rapidFinishOnlyStore) FinishClientOp(_ context.Context, id, state strin
 	return nil
 }
 
-func rapidOracleActivityAt(op *db.ClientOp) time.Time {
+func rapidOracleActivityAt(op *clientopstore.ClientOp) time.Time {
 	if op == nil {
 		return time.Time{}
 	}
@@ -741,7 +742,7 @@ func rapidOracleHasPendingSettle(result []byte) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-func rapidOracleStalePending(op *db.ClientOp, now time.Time) bool {
+func rapidOracleStalePending(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil || op.State != "pending" {
 		return false
 	}
@@ -749,7 +750,7 @@ func rapidOracleStalePending(op *db.ClientOp, now time.Time) bool {
 	return !ref.IsZero() && now.Sub(ref) >= clientop.PendingStaleAfter
 }
 
-func rapidOracleStaleRecovered(op *db.ClientOp, now time.Time) bool {
+func rapidOracleStaleRecovered(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil || op.State != "unknown" || len(op.Result) != 0 || op.RecoveredAt == nil {
 		return false
 	}
@@ -760,12 +761,12 @@ func rapidOracleStaleRecovered(op *db.ClientOp, now time.Time) bool {
 	return !ref.IsZero() && now.Sub(ref) >= clientop.PendingStaleAfter
 }
 
-func rapidOracleMayStillFinish(op *db.ClientOp, now time.Time) bool {
+func rapidOracleMayStillFinish(op *clientopstore.ClientOp, now time.Time) bool {
 	return op != nil && op.State == "unknown" && len(op.Result) == 0 && op.RecoveredAt != nil &&
 		now.Sub(*op.RecoveredAt) < clientop.LateFinish
 }
 
-func rapidOracleIsTerminal(op *db.ClientOp, now time.Time) bool {
+func rapidOracleIsTerminal(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil {
 		return false
 	}
@@ -806,7 +807,7 @@ func rapidOracleTimeoutResult(result []byte) (status int, code, delivered string
 	return res.Status, body.Code, body.Delivered, true
 }
 
-func rapidConvergeFixture(caseID int, now time.Time) (db.ClientOp, string) {
+func rapidConvergeFixture(caseID int, now time.Time) (clientopstore.ClientOp, string) {
 	fresh := now.Add(-time.Minute)
 	stale := now.Add(-clientop.PendingStaleAfter - time.Second)
 	boundary := now.Add(-clientop.PendingStaleAfter)
@@ -816,8 +817,8 @@ func rapidConvergeFixture(caseID int, now time.Time) (db.ClientOp, string) {
 	settleResult := json.RawMessage(`{"status":200,"body":"e30=","settle":{"manager":"m","ref":"r"}}`)
 	doneResult := json.RawMessage(`{"status":200,"body":"eyJvayI6dHJ1ZX0="}`)
 	unknownResult := json.RawMessage(`{"status":502,"body":"eyJkZWxpdmVyZWQiOiJ1bmtub3duIn0="}`)
-	base := db.ClientOp{ID: "op1", Kind: "message", Target: devicewire.ClientOpTarget("/api/v1/sessions/m1/s1/messages", "")}
-	with := func(state string, createdAt, updatedAt time.Time, result json.RawMessage, recovered *time.Time) db.ClientOp {
+	base := clientopstore.ClientOp{ID: "op1", Kind: "message", Target: devicewire.ClientOpTarget("/api/v1/sessions/m1/s1/messages", "")}
+	with := func(state string, createdAt, updatedAt time.Time, result json.RawMessage, recovered *time.Time) clientopstore.ClientOp {
 		op := base
 		op.State = state
 		op.CreatedAt = createdAt
@@ -1913,7 +1914,7 @@ func rapidCheckRecordModelInput(t *testing.T, hits map[string]int, caseID int, l
 
 func rapidCheckWithModelInput(t *testing.T, hits map[string]int, caseID int) {
 	t.Helper()
-	op := &db.ClientOp{
+	op := &clientopstore.ClientOp{
 		ID:     "op1",
 		Kind:   "message",
 		State:  "done",

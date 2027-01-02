@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // startDedupKey marks, in the stored target of an assistant_start receipt, that the request was claimed for a manager
@@ -47,7 +47,7 @@ func startDedup(target json.RawMessage) bool {
 // every earlier dispatch went to a manager that deduplicates by operation id, which only the claim's mark or an older
 // receipt's reconcile_start can show. A receipt with neither is replayed for good: its manager may have started a
 // conversation it kept no record of, and a later upgrade does not change that.
-func StartInDoubt(op *db.ClientOp, now time.Time) bool {
+func StartInDoubt(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil || op.Kind != "assistant_start" || op.State != "unknown" || MayStillFinish(op, now) {
 		return false
 	}
@@ -92,8 +92,8 @@ type clientOpReopener interface {
 
 // TakeBack takes a finished receipt back to pending for its operation to run again. Only the retry that took it,
 // atomically and in the state it read, may contact the manager; false when another retry was first.
-func TakeBack(store any, op *db.ClientOp) bool {
-	re, ok := store.(clientOpReopener)
+func TakeBack(store any, op *clientopstore.ClientOp) bool {
+	re, ok := clientopstore.Resolve[clientOpReopener](store)
 	if !ok {
 		return false
 	}
@@ -104,7 +104,7 @@ func TakeBack(store any, op *db.ClientOp) bool {
 }
 
 // stripStartDedup removes the claim's mark from the target the apps read.
-func stripStartDedup(op *db.ClientOp) *db.ClientOp {
+func stripStartDedup(op *clientopstore.ClientOp) *clientopstore.ClientOp {
 	if op == nil || !startDedup(op.Target) {
 		return op
 	}

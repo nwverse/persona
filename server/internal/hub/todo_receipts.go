@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/todoids"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -268,9 +269,15 @@ func (h *Hub) busTodoAnswerDelivery(c *busConn, params json.RawMessage) {
 	}
 	manager := c.ident.ID
 	go func() {
+		settler, ok := clientopstore.Resolve[interface {
+			SettleClientOps(context.Context, []string, string, string, string) ([]clientopstore.SettledOp, error)
+		}](h.store)
+		if !ok {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		settled, err := h.store.SettleClientOps(ctx, []string{todoAnswerOp, todoRouteOp}, manager, in.Ref, receipt)
+		settled, err := settler.SettleClientOps(ctx, []string{todoAnswerOp, todoRouteOp}, manager, in.Ref, receipt)
 		if err != nil {
 			h.logf("todo receipts: settle %s from %s: %v", in.Ref, manager, err)
 			return

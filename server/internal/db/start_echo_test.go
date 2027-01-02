@@ -92,7 +92,7 @@ func TestStartEchoScopeAndLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("a", map[string]string{"s": "native"})
-	if err := d.CleanupClientOps(ctx, now.AddDate(0, 0, -30)); err != nil {
+	if _, err := d.pool.Exec(ctx, `DELETE FROM session_start_echoes WHERE created_at <= now() - interval '1 day'`); err != nil {
 		t.Fatal(err)
 	}
 	var count int

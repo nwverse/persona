@@ -24,6 +24,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -71,13 +72,14 @@ func (w socketSendLog) Write(raw []byte) (int, error) {
 // JSON decoding. This is not a fake Store or an admission bypass.
 type socketSendStore struct {
 	*db.DB
+	*clientopstore.Store
 	times *socketSendTimes
 }
 
-func (s socketSendStore) BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
+func (s socketSendStore) BeginClientOp(ctx context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {
 	trace := proto.SendTraceID(op.ID)
 	s.times.mark(trace, "sql.admission_start", time.Now())
-	out, claimed, err := s.DB.BeginClientOp(ctx, op)
+	out, claimed, err := s.Store.BeginClientOp(ctx, op)
 	s.times.mark(trace, "sql.admission_done", time.Now())
 	return out, claimed, err
 }
@@ -131,7 +133,7 @@ func TestSendReceiptOverHTTPAndWebSocket(t *testing.T) {
 	original.Close() // replace only the HTTP listener wrapper, retaining the same real routes
 	times := &socketSendTimes{byTrace: map[string]map[string]time.Time{}, byKind: map[string]map[string]time.Time{}}
 	h.logger = log.New(socketSendLog{times: times, source: "hub"}, "", 0)
-	h.store = socketSendStore{DB: store, times: times}
+	h.store = socketSendStore{DB: store, Store: clientopstore.NewFromDB(store), times: times}
 	routes := h.routes()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {

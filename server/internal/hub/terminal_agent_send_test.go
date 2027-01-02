@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentsend"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -37,7 +38,7 @@ func TestTerminalAgentSendWithPersistedHubReceipt(t *testing.T) {
 	const message = "Synthetic task message"
 	const ownToken = "fixture-own-token"
 	const otherToken = "fixture-other-token"
-	var store Store = &clientOpsStore{ops: map[string]db.ClientOp{}}
+	var store Store = &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 	if dsn := os.Getenv("PERSONA_TEST_DATABASE_URL"); dsn != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		persisted, err := db.Open(ctx, dsn, db.HubSet)
@@ -168,7 +169,7 @@ func TestTerminalAgentSendWithPersistedHubReceipt(t *testing.T) {
 		if err != agentsend.ErrUnconfirmed || direct != checked {
 			t.Fatalf("receipt differs from the refusal: %q vs %q (%v)", checked, direct, err)
 		}
-		ledger, err := store.ClientOp(context.Background(), request)
+		ledger, err := h.clientOpStore().ClientOp(context.Background(), request)
 		if err != nil || ledger == nil || ledger.State != "unknown" {
 			t.Fatalf("fixture did not exercise the unknown ledger envelope: %+v %v", ledger, err)
 		}
@@ -192,7 +193,7 @@ func TestTerminalAgentSendWithPersistedHubReceipt(t *testing.T) {
 }
 
 func TestTerminalAgentSendRejectsOtherActorsOrTargetsBeforeClaim(t *testing.T) {
-	store := &clientOpsStore{ops: map[string]db.ClientOp{}}
+	store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 	h := withHubRoster(&Hub{store: store}, map[string]*Machine{}, nil)
 	node := newMachine(h, MachineConfig{ID: "computer"})
 	node.sessions = []proto.Session{
@@ -249,7 +250,7 @@ func (f terminalSendLog) Write(p []byte) (int, error) {
 func TestTerminalAgentSendRejectsTargetChangedAfterAdmission(t *testing.T) {
 	for _, scenario := range []string{"becomes Persona", "row removed"} {
 		t.Run(scenario, func(t *testing.T) {
-			store := &clientOpsStore{ops: map[string]db.ClientOp{}}
+			store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 			h := withHubRoster(&Hub{store: store}, map[string]*Machine{}, nil)
 			m := newMachine(h, MachineConfig{ID: "computer"})
 			m.sessions = []proto.Session{{MachineID: "computer", SessionID: "agent", Agent: "claude"}}
