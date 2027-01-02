@@ -57,7 +57,7 @@ func newHostPressureTestRig(t *testing.T, convs ...string) (*Component, *recordi
 	h := &recordingLogHost{testHost: newTestHost(t, list...)}
 	feed := newTestFeed()
 	st := newMemIndexStore()
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	fastPacing(c)
 	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)

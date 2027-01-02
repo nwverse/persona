@@ -595,7 +595,7 @@ func indexRig(t testing.TB, convs ...string) (*Component, *testHost, *testFeed, 
 	h := newTestHost(t, list...)
 	feed := newTestFeed()
 	st := newMemIndexStore()
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	fastPacing(c)
 	return c, h, feed, st
@@ -1209,7 +1209,7 @@ func BenchmarkForegroundSearchDuringStagedRebuild(b *testing.B) {
 	feed.history["long"] = "h1"
 	feed.items["long"] = longConversation(600, "benchold")
 	st := newMemIndexStore()
-	c := New(h)
+	c := newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	fastPacingBench(c)
 	for i := 0; i < 1000; i++ {

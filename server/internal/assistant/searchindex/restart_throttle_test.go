@@ -206,7 +206,7 @@ func TestRestartRecheckThrottlesAndYieldsByBatch(t *testing.T) {
 
 	h := &syncFakeHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), list: sessions}}
 	st := newRecordingSearchStore(seed...)
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.recheckBatch = 2
@@ -308,7 +308,7 @@ func TestLiveUpdatePreemptsRestartRecheckWithZeroDelay(t *testing.T) {
 
 	h := &syncFakeHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), list: sessions}}
 	st := newRecordingSearchStore(seed...)
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.recheckBatch = 2
@@ -465,7 +465,7 @@ func TestSearchReadSkipsRedundantEmptyPageWrites(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &fakeHost{FakeBase: platformtest.NewBase(t)}
 			st := newRecordingSearchStore()
-			c := New(h)
+			c := newTestComponent(h)
 			c.search.init()
 			c.search.waitGap = func(context.Context, time.Duration) error { return nil }
 			idx := 0
@@ -564,7 +564,7 @@ func TestRestartRecheckCancelDuringThrottle(t *testing.T) {
 
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), list: sessions}
 	st := newRecordingSearchStore(seed...)
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.recheckBatch = 4
@@ -617,7 +617,7 @@ func TestRestartRecheckConcurrentSafety(t *testing.T) {
 
 	h := &syncFakeHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), list: sessions}}
 	st := newRecordingSearchStore(seed...)
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.recheckBatch = 3
@@ -680,7 +680,7 @@ func TestHistoryResetWriteFailureDoesNotAdvanceCursor(t *testing.T) {
 	st.rows[k] = []db.SearchItemRow{{Seq: 5, ItemID: "old", Role: "user", Body: "old transcript", Folded: "old transcript"}}
 	st.failedResets = 1
 
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.now = func() time.Time { return t0.Add(time.Hour) }
@@ -738,7 +738,7 @@ func TestRestartRecheckFailureKeepsRetryWhenVersionChanges(t *testing.T) {
 	h := &syncFakeHost{fakeHost: &fakeHost{FakeBase: platformtest.NewBase(t), list: sessions}}
 	st := newRecordingSearchStore(seed...)
 	now := t0.Add(time.Hour)
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.recheckBatch = 1
@@ -803,7 +803,7 @@ func TestRestartRecheckCancelBetweenPagesKeepsProgressWithoutRetry(t *testing.T)
 	session := proto.Session{SessionID: "chat", MachineID: "server", Assistant: true, Rev: 7, UpdatedAt: t0}
 	h := &fakeHost{FakeBase: platformtest.NewBase(t), list: []proto.Session{session}}
 	st := newRecordingSearchStore(db.SearchCursorRow{MachineID: "server", SessionID: "chat", History: "h", AfterSeq: 1})
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.init()
 	c.search.store = st
 	c.search.now = func() time.Time { return t0.Add(time.Hour) }

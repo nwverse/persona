@@ -609,10 +609,10 @@ func (s *Component) reconcileHistory(ctx context.Context, st indexStore, c proto
 }
 
 func (s *Component) pruneTail(ctx context.Context, st indexStore, c proto.Session, history string, divergeSeq int, prefixHash string, staging bool) error {
-	fence := s.host.DeletionFence()
+	fence := s.deletionFence()
 	fence.Lock()
 	defer fence.Unlock()
-	if err := s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID); err != nil {
+	if err := s.conversationAvailable(ctx, c.MachineID, c.SessionID); err != nil {
 		return err
 	}
 	writeCtx, cancel := backgroundWriteCtx(ctx)
@@ -715,9 +715,9 @@ func (s *Component) applyPageChunksCursor(ctx context.Context, st indexStore, c 
 		after := max(cur.afterSeq, last)
 		skipWrite := hasCursor && !cur.reconcilePending && len(rows) == 0 && after == cur.afterSeq && history == cur.history
 		if !skipWrite {
-			fence := s.host.DeletionFence()
+			fence := s.deletionFence()
 			fence.Lock()
-			err := s.host.ConversationAvailable(ctx, c.MachineID, c.SessionID)
+			err := s.conversationAvailable(ctx, c.MachineID, c.SessionID)
 			if err == nil {
 				writeCtx, cancel := backgroundWriteCtx(ctx)
 				if staging {
@@ -726,7 +726,7 @@ func (s *Component) applyPageChunksCursor(ctx context.Context, st indexStore, c 
 					err = st.PutSearchPage(writeCtx, c.MachineID, c.SessionID, history, after, chain, rows)
 				}
 				if err == nil {
-					s.host.OwnerLines(writeCtx, c, rows, chunkFiltered)
+					s.ownerLines(writeCtx, c, rows, chunkFiltered)
 				}
 				cancel()
 			}
@@ -772,7 +772,7 @@ func (s *Component) searchReadIncrementalCursor(ctx context.Context, st searchSt
 		if err := s.pauseReason(ctx); err != nil {
 			return cur, false, err
 		}
-		if err := s.host.ConversationAvailable(ctx, machine, session); err != nil {
+		if err := s.conversationAvailable(ctx, machine, session); err != nil {
 			return cur, false, err
 		}
 		var page searchPage

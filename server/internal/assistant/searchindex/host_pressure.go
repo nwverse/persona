@@ -169,7 +169,7 @@ func (c *Component) hostPressureReader() func(string) ([]byte, error) {
 	if runtime.GOOS != "linux" || hasFakes || c.host == nil {
 		return nil
 	}
-	if _, ok := c.host.Store().(interface{ PoolStats() db.PoolStatsReport }); !ok {
+	if _, ok := c.hostStore().(interface{ PoolStats() db.PoolStatsReport }); !ok {
 		return nil
 	}
 	return os.ReadFile
@@ -242,19 +242,17 @@ func (c *Component) hostPressurePaused(ctx context.Context) bool {
 	}
 	c.search.mu.Unlock()
 
-	if c.host != nil {
-		if shouldLogBackoff {
-			availMB := uint64(0)
-			if sample.memAvailOK {
-				availMB = sample.memAvailBytes / (1 << 20)
-			}
-			c.host.Logf(
-				"assistant: search index: host pressure backoff active backoff=%s reason=%s io_some10=%.2f io_full10=%.2f mem_some10=%.2f mem_full10=%.2f mem_avail_mb=%d",
-				backoff, reason, sample.ioSome10, sample.ioFull10, sample.memSome10, sample.memFull10, availMB,
-			)
-		} else if shouldLogResume {
-			c.host.Logf("assistant: search index: host pressure cleared; resuming incremental indexing")
+	if shouldLogBackoff {
+		availMB := uint64(0)
+		if sample.memAvailOK {
+			availMB = sample.memAvailBytes / (1 << 20)
 		}
+		c.hostLogf(
+			"assistant: search index: host pressure backoff active backoff=%s reason=%s io_some10=%.2f io_full10=%.2f mem_some10=%.2f mem_full10=%.2f mem_avail_mb=%d",
+			backoff, reason, sample.ioSome10, sample.ioFull10, sample.memSome10, sample.memFull10, availMB,
+		)
+	} else if shouldLogResume {
+		c.hostLogf("assistant: search index: host pressure cleared; resuming incremental indexing")
 	}
 	return high
 }
@@ -270,8 +268,8 @@ func (c *Component) resetHostPressureBackoff(logResume bool) {
 	hp.loggedStart = false
 	hp.lastLogAt = time.Time{}
 	c.search.mu.Unlock()
-	if logResume && wasActive && c.host != nil {
-		c.host.Logf("assistant: search index: host pressure cleared; resuming incremental indexing")
+	if logResume && wasActive {
+		c.hostLogf("assistant: search index: host pressure cleared; resuming incremental indexing")
 	}
 }
 

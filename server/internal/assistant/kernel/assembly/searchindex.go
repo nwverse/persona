@@ -34,12 +34,17 @@ type searchIndexPorts struct {
 // collaborator ports are verified at construction time so none can be silently dropped.
 func NewSearchIndex(base platform.Base, routes platform.Routes, p SearchIndexPorts, opts ...searchindex.Option) *searchindex.Component {
 	requireSearchIndexPorts(base, routes, p)
-	allOpts := make([]searchindex.Option, 0, len(opts)+1)
+	allOpts := make([]searchindex.Option, 0, len(opts)+4)
+	allOpts = append(allOpts,
+		searchindex.WithDeletionGate(p.ConversationAvailable, p.ConversationDeleted, p.DeletionFence, p.DeletionLedger),
+		searchindex.WithConversations(p.Conversations, p.MachineID),
+		searchindex.WithIndexPolicy(p.StoreDurable, p.OwnerLines),
+	)
 	if p.PressureCheck != nil {
 		allOpts = append(allOpts, searchindex.WithPressureCheck(p.PressureCheck))
 	}
 	allOpts = append(allOpts, opts...)
-	return searchindex.NewWithOwners(searchIndexHost{Base: base, Routes: routes, searchIndexPorts: p},
+	return searchindex.NewWithOwners(searchIndexHost{Base: base, Routes: routes},
 		p.LogicalIndexCached, p.PhysicalAliases, allOpts...)
 }
 
@@ -63,31 +68,9 @@ func requireSearchIndexPorts(base platform.Base, routes platform.Routes, p Searc
 type searchIndexHost struct {
 	platform.Base
 	platform.Routes
-	searchIndexPorts
 }
 
 var _ searchindex.Host = searchIndexHost{}
-
-func (h searchIndexHost) ConversationAvailable(ctx context.Context, machine, id string) error {
-	return h.searchIndexPorts.ConversationAvailable(ctx, machine, id)
-}
-func (h searchIndexHost) ConversationDeleted(ctx context.Context, machine, id string) (bool, error) {
-	return h.searchIndexPorts.ConversationDeleted(ctx, machine, id)
-}
-func (h searchIndexHost) Conversations(ctx context.Context) ([]proto.Session, string) {
-	return h.searchIndexPorts.Conversations(ctx)
-}
-func (h searchIndexHost) DeletionFence() sync.Locker { return h.searchIndexPorts.DeletionFence() }
-func (h searchIndexHost) DeletionLedger(ctx context.Context) func(machine, session string) bool {
-	return h.searchIndexPorts.DeletionLedger(ctx)
-}
-func (h searchIndexHost) MachineID(ctx context.Context) string {
-	return h.searchIndexPorts.MachineID(ctx)
-}
-func (h searchIndexHost) OwnerLines(ctx context.Context, c proto.Session, rows []db.SearchItemRow, items []proto.Item) {
-	h.searchIndexPorts.OwnerLines(ctx, c, rows, items)
-}
-func (h searchIndexHost) StoreDurable() bool { return h.searchIndexPorts.StoreDurable() }
 
 // RegisterSearchIndex registers the search route and the index sweep through the kernel.
 func RegisterSearchIndex(reg *seam.Registry, component *searchindex.Component) {

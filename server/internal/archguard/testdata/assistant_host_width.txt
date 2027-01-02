@@ -61,7 +61,7 @@ task/taskfiles        9    # embeds nothing
 infoaccess            9    # embeds nothing
 kbtools               0    # embeds platform.Base
 ownerwords/progress   8    # embeds triage.Host
-searchindex           8    # embeds platform.Base, platform.Routes
+searchindex           0    # embeds platform.Base, platform.Routes
 suggestnext           0    # embeds platform.Base
 task/routes           8    # embeds platform.Base, platform.Routes
 tonecards             8    # embeds nothing

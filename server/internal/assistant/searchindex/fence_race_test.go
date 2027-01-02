@@ -110,7 +110,7 @@ func TestRebuildFenceOutDeletion(t *testing.T) {
 	}
 	h := &blockingAvailHost{testHost: newTestHost(t, proto.Session{MachineID: "server", SessionID: "rebuilt", Assistant: true}),
 		entered: make(chan struct{}, 1), release: make(chan struct{})}
-	c := New(h)
+	c := newTestComponent(h)
 
 	done := make(chan bool, 1)
 	go func() { done <- c.searchLoadIncremental(context.Background(), st, st, 1, false) }()

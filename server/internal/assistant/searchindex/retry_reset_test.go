@@ -89,7 +89,7 @@ func TestSearchFetchPassesBackfillLimitAndLazyImages(t *testing.T) {
 		}
 		return searchPage{}, nil
 	})
-	c := New(&fakeHost{FakeBase: base})
+	c := newTestComponent(&fakeHost{FakeBase: base})
 	if _, err := c.searchFetch(context.Background(), "m1", "s1", 42); err != nil {
 		t.Fatalf("searchFetch failed: %v", err)
 	}
@@ -146,7 +146,7 @@ func TestSearchSweepTreatsMissingMachineAsPermanentBackoff(t *testing.T) {
 			},
 		},
 	}
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.store = emptyIndex{}
 	c.search.fetch = func(_ context.Context, machine, _ string, _ int) (searchPage, error) {
 		calls++
@@ -215,7 +215,7 @@ func TestSearchSweepKeepsBareNoDeviceTransientWhenInventoryIncomplete(t *testing
 			UpdatedAt: time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC),
 		}},
 	}
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.store = emptyIndex{}
 	c.search.fetch = func(_ context.Context, machine, _ string, _ int) (searchPage, error) {
 		return searchPage{}, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, machine)
@@ -252,7 +252,7 @@ func TestSearchSweepPreservesOtherManagerRefusalWithoutInventoryCall(t *testing.
 			UpdatedAt: time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC),
 		}},
 	}
-	c := New(h)
+	c := newTestComponent(h)
 	c.search.store = emptyIndex{}
 	c.search.fetch = func(_ context.Context, _, _ string, _ int) (searchPage, error) {
 		return searchPage{}, fmt.Errorf("read: %w", otherManagersMachine{})
@@ -282,7 +282,7 @@ func TestSearchRefusalSurvivesRestartUntilVersionChanges(t *testing.T) {
 		now = now.Add(gap)
 		c.searchSweep(ctx)
 	}
-	c = New(h)
+	c = newTestComponent(h)
 	c.UseIndexFakes(feed.fetch, st)
 	c.searchSweep(ctx)
 	if got := feed.attemptCount("trip"); got != 1 || len(h.Logs()) != 0 {
@@ -302,7 +302,7 @@ func TestSearchRefusalRechecksOnlyChangedOwner(t *testing.T) {
 	}
 	cached := func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation) { return nil, owners }
 	aliases := func(machine string) []string { return []string{machine} }
-	c := NewWithOwners(h, cached, aliases)
+	c := newTestComponentWithOwners(h, cached, aliases)
 	c.UseIndexFakes(feed.fetch, st)
 	feed.items["trip"] = longConversation(1, "weekend")
 	c.searchSweep(t.Context())
@@ -310,7 +310,7 @@ func TestSearchRefusalRechecksOnlyChangedOwner(t *testing.T) {
 	feed.fail = &rpc.Error{Code: "private_segment"}
 	c.searchSweep(t.Context())
 	before := feed.attemptCount("trip")
-	c = NewWithOwners(h, cached, aliases)
+	c = newTestComponentWithOwners(h, cached, aliases)
 	c.UseIndexFakes(feed.fetch, st)
 	c.searchSweep(t.Context())
 	c.ForgetRefusals()
@@ -343,7 +343,7 @@ func TestSearchRefusalDoesNotBlockRebuild(t *testing.T) {
 	}, nil)
 	st.RequestResetAt(time.Now())
 	runSweeps(t, c, func() bool { return st.swaps == 1 })
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(c.search.fetch, st)
 	restarted.searchSweep(t.Context())
 	if refused != 1 || len(st.rows(true, "trip")) != 1 || len(st.rows(true, "other")) != 2 {
@@ -354,7 +354,7 @@ func TestSearchRefusalDoesNotBlockRebuild(t *testing.T) {
 	if err := st.DropSearchConversation(t.Context(), "server", "trip"); err != nil {
 		t.Fatal(err)
 	}
-	restarted = New(h)
+	restarted = newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(t.Context())
 	if len(st.rows(true, "trip")) != 1 {
@@ -378,7 +378,7 @@ func TestSearchMissingTranscriptWithoutCursorSurvivesRestart(t *testing.T) {
 	}
 
 	// Across restart: zero re-reads, no synthetic cursor, progress stays complete.
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	restarted.searchSweep(ctx)
@@ -427,7 +427,7 @@ func TestSearchMissingTranscriptWithCursorSurvivesRestartAndInvalidatesOnChange(
 	before := feed.attemptCount("trip")
 
 	// Restart: live cursor matches persisted (h1, 2) and version matches -> zero re-reads.
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if got := feed.attemptCount("trip"); got != before {
@@ -439,7 +439,7 @@ func TestSearchMissingTranscriptWithCursorSurvivesRestartAndInvalidatesOnChange(
 		t.Fatal(err)
 	}
 	feed.missing["trip"] = false
-	restarted = New(h)
+	restarted = newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if cur, ok := st.cursor(true, "trip"); !ok || cur.AfterSeq != 2 || feed.attemptCount("trip") != before+1 {
@@ -453,7 +453,7 @@ func TestSearchMissingTranscriptWithCursorSurvivesRestartAndInvalidatesOnChange(
 	restarted.searchSweep(ctx)
 	before = feed.attemptCount("trip")
 
-	restarted = New(h)
+	restarted = newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if got := feed.attemptCount("trip"); got != before {
@@ -493,7 +493,7 @@ func TestSearchMissingTranscriptClearedByDropAndReset(t *testing.T) {
 		t.Fatalf("attempts after re-sweep = %d, want 2", got)
 	}
 	st.RequestResetAt(time.Now())
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if got := feed.attemptCount("ghost"); got != 3 {
@@ -524,7 +524,7 @@ func TestSearchMissingTranscriptStagedRebuildSurvivesRestart(t *testing.T) {
 	before := feed.attemptCount("missing")
 
 	// Restart after swap: missing's preserved live index is intact and its persisted missing entry matches the reloaded live cursor -> zero re-reads.
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if got := feed.attemptCount("missing"); got != before {
@@ -563,7 +563,7 @@ func TestSearchRefusalSnapshotLegacyJSONWithoutMissingField(t *testing.T) {
 	}
 
 	// Restart loads both the preserved legacy refusal and the newly persisted missing record.
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if feed.attemptCount("refused") != 0 || feed.attemptCount("missing") != 1 {
@@ -665,7 +665,7 @@ func TestSearchMissingZeroVersionAndEmptyCursorInvalidation(t *testing.T) {
 	h.list = append(h.list, proto.Session{SessionID: "zero-fresh", MachineID: "server", Assistant: true, Rev: 0, UpdatedAt: time.Unix(0, 0).UTC()})
 	h.mu.Unlock()
 	feed.items["zero-fresh"] = longConversation(1, "fresh")
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if feed.attemptCount("zero-missing") != 1 || feed.attemptCount("empty-cur") != 1 || feed.attemptCount("zero-fresh") != 1 {
@@ -680,7 +680,7 @@ func TestSearchMissingZeroVersionAndEmptyCursorInvalidation(t *testing.T) {
 	feed.missing["empty-cur"] = false
 	feed.history["empty-cur"] = "h1"
 	feed.items["empty-cur"] = longConversation(1, "reborn")
-	restarted = New(h)
+	restarted = newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	restarted.searchSweep(ctx)
 	if cur, ok := st.cursor(true, "empty-cur"); !ok || cur.AfterSeq != 1 || feed.attemptCount("empty-cur") != 2 {
@@ -698,7 +698,7 @@ func TestSearchMissingDeletedBeforeLoadAndConcurrentDropSave(t *testing.T) {
 	// Simulate restart: before first sweep (!loaded), Drop is called for ghost-del and its deletion tombstone exists.
 	// Drop must not overwrite the persisted snapshot with an empty one while !loaded, and restoreRefusals must filter
 	// ghost-del out once loaded, keeping ghost-keep intact.
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(feed.fetch, st)
 	h.mu.Lock()
 	h.deleted["ghost-del"] = true
@@ -775,7 +775,7 @@ func TestSearchRestoreRefusalsTransientLedgerErrorPreservesSnapshot(t *testing.T
 	h.deletedErr = errors.New("transient deletion ledger read error")
 	h.mu.Unlock()
 
-	restarted := New(h)
+	restarted := newTestComponent(h)
 	restarted.UseIndexFakes(c.search.fetch, st)
 	if delay := restarted.searchSweep(ctx); delay != searchRetryAfter {
 		t.Fatalf("sweep during transient ledger error returned delay %v, want %v", delay, searchRetryAfter)

@@ -735,9 +735,11 @@ func TestWorkoutsExplicitPorts(t *testing.T) {
 	}
 }
 
-// Verify NewSearchIndex validates all required platform and collaborator ports fail-fast at construction time and
-// accepts an explicit optional PressureCheck hook without implicit host type assertions.
+// Verify NewSearchIndex validates all required platform and collaborator ports fail-fast at construction time,
+// wires collaborator ports via searchindex options without host forwarding methods, and accepts an explicit optional
+// PressureCheck hook without implicit host type assertions.
 func TestSearchIndexExplicitPorts(t *testing.T) {
+	ctx := t.Context()
 	expectPanic := func(name, wantSub string, fn func()) {
 		t.Helper()
 		defer func() {
@@ -752,7 +754,7 @@ func TestSearchIndexExplicitPorts(t *testing.T) {
 		fn()
 	}
 
-	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilBase platform.Base = stubAssemblyBase{}
 	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
 	var mu sync.Mutex
 	fullPorts := func() SearchIndexPorts {
@@ -800,11 +802,92 @@ func TestSearchIndexExplicitPorts(t *testing.T) {
 		})
 	}
 
+	var (
+		listCalls    int
+		machineCalls int
+		availCalls   int
+		deletedCalls int
+		fenceCalls   int
+		durableCalls int
+	)
 	p := fullPorts()
+	p.Conversations = func(context.Context) ([]proto.Session, string) {
+		listCalls++
+		return []proto.Session{{SessionID: "chat-1", Title: "Weekend trip", Assistant: true}}, "main-chat"
+	}
+	p.MachineID = func(context.Context) string {
+		machineCalls++
+		return "mac-1"
+	}
+	p.ConversationAvailable = func(_ context.Context, machine, id string) error {
+		availCalls++
+		if machine == "mac-1" && id == "blocked" {
+			return db.ErrConversationDeleted
+		}
+		return nil
+	}
+	p.ConversationDeleted = func(_ context.Context, machine, id string) (bool, error) {
+		deletedCalls++
+		return machine == "mac-1" && id == "deleted", nil
+	}
+	p.DeletionFence = func() sync.Locker {
+		fenceCalls++
+		return &mu
+	}
+	p.StoreDurable = func() bool {
+		durableCalls++
+		return false
+	}
 	p.PressureCheck = func(context.Context) bool { return true }
-	if NewSearchIndex(nonNilBase, nonNilRoutes, p, searchindex.WithPressureCheck(func(context.Context) bool { return false })) == nil {
+
+	comp := NewSearchIndex(nonNilBase, nonNilRoutes, p, searchindex.WithPressureCheck(func(context.Context) bool { return false }))
+	if comp == nil {
 		t.Fatal("NewSearchIndex returned nil with all required ports")
 	}
+	list, mainID := comp.Conversations(ctx)
+	if listCalls != 1 || machineCalls != 1 || mainID != "main-chat" || len(list) != 1 || list[0].MachineID != "mac-1" {
+		t.Fatalf("NewSearchIndex Conversations delegation failed: listCalls=%d machineCalls=%d main=%q list=%+v",
+			listCalls, machineCalls, mainID, list)
+	}
+	_ = comp.SweepIndex(ctx)
+	if durableCalls == 0 {
+		t.Fatal("NewSearchIndex did not delegate StoreDurable option")
+	}
+	if _, _, err := comp.ReadIntoIndex(ctx, nil, proto.Session{MachineID: "mac-1", SessionID: "blocked"}, searchindex.IndexCursor{}, false); !errors.Is(err, db.ErrConversationDeleted) || availCalls != 1 {
+		t.Fatalf("NewSearchIndex did not delegate ConversationAvailable option: err=%v calls=%d", err, availCalls)
+	}
+	var gotHandler http.HandlerFunc
+	comp.RoutesOn(stubRoutesFunc(func(_ string, fn http.HandlerFunc) { gotHandler = fn }))
+	if gotHandler == nil {
+		t.Fatal("NewSearchIndex RoutesOn did not register search handler")
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/assistant/search?q=trip", nil)
+	rw := newStubResponseWriter()
+	gotHandler(rw, req)
+	if fenceCalls == 0 || deletedCalls == 0 {
+		t.Fatalf("NewSearchIndex search route did not delegate DeletionFence/ConversationDeleted: fence=%d deleted=%d", fenceCalls, deletedCalls)
+	}
+}
+
+type stubRoutesFunc func(pattern string, fn http.HandlerFunc)
+
+func (f stubRoutesFunc) Handle(pattern string, fn http.HandlerFunc) { f(pattern, fn) }
+
+type stubResponseWriter struct {
+	header http.Header
+	status int
+	body   []byte
+}
+
+func newStubResponseWriter() *stubResponseWriter {
+	return &stubResponseWriter{header: make(http.Header)}
+}
+
+func (w *stubResponseWriter) Header() http.Header  { return w.header }
+func (w *stubResponseWriter) WriteHeader(code int) { w.status = code }
+func (w *stubResponseWriter) Write(p []byte) (int, error) {
+	w.body = append(w.body, p...)
+	return len(p), nil
 }
 
 // Verify NewMemoryDream validates all required platform and collaborator ports fail-fast at construction time.
