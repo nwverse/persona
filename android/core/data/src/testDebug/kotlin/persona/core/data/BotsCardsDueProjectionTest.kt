@@ -65,6 +65,41 @@ class BotsCardsDueProjectionTest {
         assertEquals(rule, last?.rule)
     }
 
+    @Test fun orderSkipsUnrepresentableWaitingRowsAfterFiltering() {
+        val pinned = bot.copy(id = "pinned", pinned = true)
+        val away = bot.copy(botId = null, status = AgentBotStatus.Unavailable, needsYou = 1, machineId = "other")
+        val rows = listOf(pinned, away)
+        val settings = AgentListSettings(now = clock)
+        val reports = mutableListOf<ProjectionDiagnostic>()
+        var calls = 0
+        ShadowProjectionWorker { reports.add(it) }.use { worker ->
+            val adapter = ShadowAgentBotsAdapter(worker) { raw -> calls++; RustCoreProjections.agentBots(raw) }
+            val all = agentBotRows(rows, settings)
+            val waiting = agentBotRows(rows, settings.copy(quick = AgentQuickFilter.NeedsYou))
+            assertEquals(listOf(away, pinned), all)
+            assertEquals(listOf(away), waiting)
+            adapter.order(rows, all) // Incorrect rank if the pin wins.
+            adapter.order(rows, waiting) // Same rank, incorrect waiting count.
+            worker.awaitIdle()
+            assertEquals(listOf(ProjectionRule.Unsupported, ProjectionRule.Unsupported), reports.map { it.rule })
+            assertEquals(0, calls)
+            assertEquals(2, reports.last().skipped)
+            assertEquals(0, reports.last().compared)
+            assertEquals(0, reports.last().mismatches)
+            assertEquals(0, reports.last().failures)
+
+            adapter.order(rows, agentBotRows(rows, settings.copy(machineFilter = pinned.machineId)))
+            for (representable in listOf(away.copy(needsYou = 0), away.copy(status = AgentBotStatus.NeedsYou),
+                away.copy(botId = "known"))) {
+                val input = listOf(pinned, representable)
+                adapter.order(input, agentBotRows(input, settings))
+            }
+            worker.awaitIdle()
+            assertEquals(4, calls)
+            assertEquals(List(4) { ProjectionRule.Match }, reports.drop(2).map { it.rule })
+        }
+    }
+
     @Test fun publishedLinesAndOrderingWithFiltersPinsAndTies() {
         val reports = mutableListOf<ProjectionDiagnostic>()
         ShadowProjectionWorker { reports.add(it) }.use { worker ->

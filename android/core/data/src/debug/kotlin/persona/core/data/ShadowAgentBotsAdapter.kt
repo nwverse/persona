@@ -26,6 +26,8 @@ internal class ShadowAgentBotsAdapter(
         val rows = input.filter { (it.machineId to it.id) in keys }
         if (rows.size != local.size || keys.size != local.size || rows.any { it.id.isBlank() } ||
             rows.mapTo(HashSet()) { it.id }.size != rows.size) return@submit ProjectionRule.Unsupported
+        // Native ordering sees only status. A row without a bot ID can still wait on the user.
+        if (rows.any { it.waitsForYou != (it.status == AgentBotStatus.NeedsYou) }) return@submit ProjectionRule.Unsupported
         val request = buildJsonObject {
             put("operation", "order")
             put("rows", JsonArray(rows.map { bot -> buildJsonObject {
