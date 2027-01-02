@@ -118,6 +118,21 @@ of computers on that date, use `usage_top` with the same range and date and
 reporting time zone. A result with `recorded_days: 0` means no matching records
 were found. History may be incomplete or the date may be outside retention.
 
+For “When did usage peak that day?”, call `usage_summary` with
+`{"range":"date","date":"2026-11-11","group_by":"hour"}`. Keep any filters.
+`today` and `yesterday` also support this grouping. Each row in `by_hour`
+gives the local `start` with its UTC offset, `token_count`, the four token
+counts and `req`. Rows follow elapsed time. A fall clock change can produce
+two rows labelled 01:00 with different offsets. A short hour can start at 02:30.
+
+The breakdown uses the same clock boundaries as stored hourly totals. A row
+can have requests and zero tokens. Missing hours have no matching records.
+When `compacted` is true, the row includes a saved hourly total. The original
+minutes and time zone are unavailable, so the start describes the saved interval.
+After a time zone change it may differ from the hour when usage occurred.
+If saved records cross dates or no longer align with hour boundaries in the
+reporting time zone, the tool declines the breakdown. Daily summaries still work.
+
 For “How many tokens did I use from March 7 through March 9, and which model led?”,
 call `usage_summary` once with
 `{"range":"custom","start_date":"2026-03-07","end_date":"2026-03-09","group_by":"model"}`.

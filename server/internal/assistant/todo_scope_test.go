@@ -21,6 +21,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -545,7 +546,7 @@ func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
 	e.sessions("server", append(scopeListed(), lead,
 		scopeSession("u1", "Invoices", "/home/owner/invoices"),
 		scopeSession("h9", "Lab results", health))...)
-	e.clock.advance(todoRetryAfter)
+	e.clock.advance(todoevents.RetryAfter)
 	var retried []assistantwire.LeaderReportEvent
 	for _, ev := range e.told() {
 		if ev.name != assistantwire.EventLeaderReport {

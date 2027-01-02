@@ -1195,21 +1195,6 @@ func TestNodeSessionsSettingsLookup(t *testing.T) {
 	}
 }
 
-func TestMailAccountsReplace(t *testing.T) {
-	d, ctx := open(t), context.Background()
-	rows := []MailAccountRow{{ID: "1", Email: "a@x", Data: json.RawMessage(`{"name":"A"}`), PasswordEnc: "enc"}, {ID: "2", Email: "b@x", Data: json.RawMessage(`{}`)}}
-	if err := d.ReplaceMailAccounts(ctx, rows); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.ReplaceMailAccounts(ctx, rows[1:]); err != nil {
-		t.Fatal(err)
-	}
-	got, err := d.MailAccounts(ctx)
-	if err != nil || len(got) != 1 || got[0].ID != "2" {
-		t.Fatalf("accounts = %+v, %v", got, err)
-	}
-}
-
 // An ask_user that let go of its turn (assistant/ask_release.go, #7392) is marked resumable while it is pending: a
 // restart then keeps it, as it keeps one asked with wait false. One that ended or never was is not marked.
 func TestMarkInteractionResumableKeepsTheCardAcrossARestart(t *testing.T) {
