@@ -8,61 +8,43 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// FleetLivePorts are the root questions the fleet-live component asks. The exported alias names an unexported
-// constructor record, keeping the composition API explicit without adding an exported-field record to the domain
-// ratchet.
+// FleetLivePorts are the root questions the fleet-live component asks beyond platform.Base and its direct
+// collaborators. The exported alias names an unexported constructor record, keeping the composition API explicit
+// without adding an exported-field record to the domain ratchet.
 type FleetLivePorts = fleetLivePorts
 
 type fleetLivePorts struct {
-	Computers                 func() ports.Devices
-	Cutoffs                   func() map[[2]string]time.Time
-	DecoratedInto             func(machine string, buf []proto.Session, cutoffs map[[2]string]time.Time) []proto.Session
-	FleetMachines             func() []fleetlive.Machine
-	FleetOn                   func() bool
-	ForgetCountsTold          func()
-	HideAgentIntroducedUnread func(context.Context) bool
-	Hub                       func() ports.Hub
-	MachineName               func(id string) string
-	MutedAs                   func(machineID, sessionID, space string) bool
-	PruneRemovedFoldMachines  func()
-	TellCounts                func(assistantwire.CountsView)
-	TellTrays                 func(agents, quiet []fleetlive.Input, ixs []proto.Interaction)
-	TodoCounts                func() opt.Option[assistantwire.TodoCounts]
-	TurnStarts                func() func(key string) time.Time
-	VisiblePendingCards       func(cutoffs map[[2]string]time.Time) ([]proto.Interaction, map[string]bool)
+	Cutoffs                  func() map[[2]string]time.Time
+	DecoratedInto            func(machine string, buf []proto.Session, cutoffs map[[2]string]time.Time) []proto.Session
+	FleetMachines            func() []fleetlive.Machine
+	MutedAs                  func(machineID, sessionID, space string) bool
+	PruneRemovedFoldMachines func()
+	TellCounts               func(assistantwire.CountsView)
+	TellTrays                func(agents, quiet []fleetlive.Input, ixs []proto.Interaction)
+	VisiblePendingCards      func(cutoffs map[[2]string]time.Time) ([]proto.Interaction, map[string]bool)
 }
 
-// NewFleetLive constructs the live-content component on the root's narrow fleet ports.
-func NewFleetLive(base platform.Base, p FleetLivePorts) *fleetlive.Component {
+// NewFleetLive constructs the live-content component on the root's narrow fleet ports and wired collaborators.
+func NewFleetLive(base platform.Base, p FleetLivePorts, opts ...fleetlive.Option) *fleetlive.Component {
 	requirePorts("NewFleetLive",
 		portCheck{"Base", base != nil},
-		portCheck{"Computers", p.Computers != nil},
 		portCheck{"Cutoffs", p.Cutoffs != nil},
 		portCheck{"DecoratedInto", p.DecoratedInto != nil},
 		portCheck{"FleetMachines", p.FleetMachines != nil},
-		portCheck{"FleetOn", p.FleetOn != nil},
-		portCheck{"ForgetCountsTold", p.ForgetCountsTold != nil},
-		portCheck{"HideAgentIntroducedUnread", p.HideAgentIntroducedUnread != nil},
-		portCheck{"Hub", p.Hub != nil},
-		portCheck{"MachineName", p.MachineName != nil},
 		portCheck{"MutedAs", p.MutedAs != nil},
 		portCheck{"PruneRemovedFoldMachines", p.PruneRemovedFoldMachines != nil},
 		portCheck{"TellCounts", p.TellCounts != nil},
 		portCheck{"TellTrays", p.TellTrays != nil},
-		portCheck{"TodoCounts", p.TodoCounts != nil},
-		portCheck{"TurnStarts", p.TurnStarts != nil},
 		portCheck{"VisiblePendingCards", p.VisiblePendingCards != nil},
 	)
-	return fleetlive.New(fleetLiveHost{Base: base, fleetLivePorts: p})
+	return fleetlive.New(fleetLiveHost{Base: base, fleetLivePorts: p}, opts...)
 }
 
 type fleetLiveHost struct {
@@ -70,20 +52,13 @@ type fleetLiveHost struct {
 	fleetLivePorts
 }
 
-func (h fleetLiveHost) Computers() ports.Devices { return h.fleetLivePorts.Computers() }
+var _ fleetlive.Host = fleetLiveHost{}
 
 func (h fleetLiveHost) ReadRound() fleetlive.RoundReader {
 	return &liveInventory{cutoffs: h.Cutoffs(), decoratedInto: h.DecoratedInto, visiblePendingCards: h.VisiblePendingCards}
 }
 
 func (h fleetLiveHost) FleetMachines() []fleetlive.Machine { return h.fleetLivePorts.FleetMachines() }
-func (h fleetLiveHost) FleetOn() bool                      { return h.fleetLivePorts.FleetOn() }
-func (h fleetLiveHost) ForgetCountsTold()                  { h.fleetLivePorts.ForgetCountsTold() }
-func (h fleetLiveHost) HideAgentIntroducedUnread(ctx context.Context) bool {
-	return h.fleetLivePorts.HideAgentIntroducedUnread(ctx)
-}
-func (h fleetLiveHost) Hub() ports.Hub               { return h.fleetLivePorts.Hub() }
-func (h fleetLiveHost) MachineName(id string) string { return h.fleetLivePorts.MachineName(id) }
 func (h fleetLiveHost) MutedAs(machine, session, space string) bool {
 	return h.fleetLivePorts.MutedAs(machine, session, space)
 }
@@ -92,10 +67,6 @@ func (h fleetLiveHost) TellCounts(v assistantwire.CountsView) { h.fleetLivePorts
 func (h fleetLiveHost) TellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interaction) {
 	h.fleetLivePorts.TellTrays(agents, quiet, ixs)
 }
-func (h fleetLiveHost) TodoCounts() opt.Option[assistantwire.TodoCounts] {
-	return h.fleetLivePorts.TodoCounts()
-}
-func (h fleetLiveHost) TurnStarts() func(key string) time.Time { return h.fleetLivePorts.TurnStarts() }
 
 type liveInventory struct {
 	cutoffs             map[[2]string]time.Time

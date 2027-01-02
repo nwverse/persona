@@ -189,7 +189,7 @@ func (c *Component) Advance(ctx context.Context, state *ConversationSwitchState)
 	if len(state.Batches) == 0 {
 		return nil
 	}
-	switches := c.host.ConversationSwitch()
+	switches := c.conversationSwitch()
 	if switches == nil {
 		return nil
 	}
@@ -220,7 +220,7 @@ func (c *Component) Advance(ctx context.Context, state *ConversationSwitchState)
 		return err
 	}
 	for _, b := range changes.rotations {
-		c.host.AutoFresh().Committed(b)
+		c.autoFreshCommitted(b)
 	}
 	return nil
 }

@@ -106,7 +106,7 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 	s.applyLoadedA2ALaunches(machine, missing, rows)
 }
 
-func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []db.A2ARow) {
+func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []assistantwire.A2ARow) {
 	seenTarget := map[string]bool{}
 	for i := range rows {
 		t, err := a2ahop.DecodeA2A(&rows[i], nil)

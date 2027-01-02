@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -86,6 +87,7 @@ type ReceiptFixture struct {
 	*Engine
 	deps *receiptDeliveryDeps
 	st   *db.DB
+	a2a  *a2astore.Store
 	cfg  assistantwire.A2AConfig
 	task *Task
 	i    int
@@ -94,12 +96,13 @@ type ReceiptFixture struct {
 func NewReceiptFixture(t *testing.T, st *db.DB, host Host, rows map[Ref]proto.Session, parent, child Ref) *ReceiptFixture {
 	t.Helper()
 	h := receiptHistory{st: st}
+	a2a := a2astore.NewFromDB(st)
 	d := &receiptDeliveryDeps{newAdmissionTestDeps(nil, 1), host, logicalhistory.New(h, logicalhistory.WithDeviceServices(h), logicalhistory.WithHistoryFeedServices(h)), rows}
 	f := &ReceiptFixture{
-		Engine: New(d, &WakeBook{NowFn: time.Now}, nil), deps: d, st: st,
+		Engine: New(d, &WakeBook{NowFn: time.Now}, nil), deps: d, st: st, a2a: a2a,
 		cfg: assistantwire.A2AConfig{Machines: []string{parent.Machine, child.Machine}, PublicURL: "https://persona.example.com"},
 	}
-	task, err := f.A2AStart(t.Context(), st, f.cfg, a2aSessionCaller(parent), child, "request", "", "Work.", true, nil)
+	task, err := f.A2AStart(t.Context(), a2a, f.cfg, a2aSessionCaller(parent), child, "request", "", "Work.", true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +110,7 @@ func NewReceiptFixture(t *testing.T, st *db.DB, host Host, rows map[Ref]proto.Se
 	if started := f.process(t, f.cfg); started.State != Working || started.Events[0].Delivery != a2aDelivered {
 		t.Fatalf("request did not reach child: %+v", started)
 	}
-	f.task, err = f.A2AMutate(t.Context(), st, f.cfg, a2aSessionCaller(child), task.ID, func(task *Task) (bool, error) {
+	f.task, err = f.A2AMutate(t.Context(), a2a, f.cfg, a2aSessionCaller(child), task.ID, func(task *Task) (bool, error) {
 		return Report(task, child, "done", Complete, "Finished.")
 	})
 	if err != nil {
@@ -120,13 +123,13 @@ func NewReceiptFixture(t *testing.T, st *db.DB, host Host, rows map[Ref]proto.Se
 func (f *ReceiptFixture) process(t *testing.T, cfg assistantwire.A2AConfig) *Task {
 	t.Helper()
 	read := func() *Task {
-		task, err := DecodeA2A(f.st.A2AGet(t.Context(), f.task.ID))
+		task, err := DecodeA2A(f.a2a.A2AGet(t.Context(), f.task.ID))
 		if err != nil || task == nil {
 			t.Fatalf("get task %s: %v %v", f.task.ID, task, err)
 		}
 		return task
 	}
-	if err := f.A2AProcess(t.Context(), f.st, cfg, read()); err != nil {
+	if err := f.A2AProcess(t.Context(), f.a2a, cfg, read()); err != nil {
 		t.Fatal(err)
 	}
 	return read()
@@ -149,7 +152,7 @@ func (f *ReceiptFixture) CheckRefused(t *testing.T, aged bool) {
 	}
 	if aged {
 		task.Events[i].WaitingSince = time.Now().Add(-a2aConfirmFor - time.Minute)
-		if err := f.A2ASave(t.Context(), f.st, task); err != nil {
+		if err := f.A2ASave(t.Context(), f.a2a, task); err != nil {
 			t.Fatal(err)
 		}
 		if task = f.process(t, refused); task.Events[i].Delivery != a2aExpired || task.State != Complete {

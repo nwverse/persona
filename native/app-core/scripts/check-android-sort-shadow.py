@@ -101,6 +101,13 @@ SHADOW_SYMBOLS = {
     "persona_core_project_comments": "comment blocks C replay",
     "Java_persona_core_rustcore_NativeBridge_projectMapTiles": "map tiles replay",
     "persona_core_project_map_tiles": "map tiles C replay",
+
+    "Java_persona_core_rustcore_NativeBridge_projectDueGroups": "due groups replay",
+    "persona_core_project_due_groups": "due groups C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectAttentionDecay": "attention decay replay",
+    "persona_core_project_attention_decay": "attention decay C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectScreenInput": "pixel scroll replay",
+    "persona_core_project_screen_input": "pixel scroll C replay",
     "Java_persona_core_rustcore_NativeBridge_projectTodoCounts": "filed to-do counts replay",
     "persona_core_project_todo_counts": "filed to-do counts C replay",
     "Java_persona_core_rustcore_NativeBridge_projectPrefScope": "preference scope replay",

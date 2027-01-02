@@ -42,8 +42,7 @@ func (s *Service) fleetLive() *fleetlive.Component {
 		return c
 	}
 	l.component.CompareAndSwap(nil, assembly.NewFleetLive(s, assembly.FleetLivePorts{
-		Computers: func() ports.Devices { return s.devs },
-		Cutoffs:   func() map[[2]string]time.Time { return s.supersededCutoffs() },
+		Cutoffs: func() map[[2]string]time.Time { return s.supersededCutoffs() },
 		DecoratedInto: func(machine string, buf []proto.Session, cutoffs map[[2]string]time.Time) []proto.Session {
 			return s.decoratedInto(machine, buf, inventoryOption{round: &roundCutoffs{m: cutoffs}})
 		},
@@ -55,21 +54,21 @@ func (s *Service) fleetLive() *fleetlive.Component {
 			}
 			return out
 		},
-		FleetOn:                   s.fleetOn,
-		ForgetCountsTold:          l.counts.view.ForgetTold,
-		HideAgentIntroducedUnread: s.hideAgentIntroducedUnread,
-		Hub:                       func() ports.Hub { return s.hub },
-		MachineName:               s.machineName,
-		MutedAs:                   s.mutedAs,
-		PruneRemovedFoldMachines:  s.pruneRemovedFoldMachines,
-		TellCounts:                s.tellCounts,
-		TellTrays:                 s.tellTrays,
-		TodoCounts:                l.counts.todos.tracker.Kept,
-		TurnStarts:                func() func(key string) time.Time { return s.fleet.done.StartOf },
+		MutedAs:                  s.mutedAs,
+		PruneRemovedFoldMachines: s.pruneRemovedFoldMachines,
+		TellCounts:               s.tellCounts,
+		TellTrays:                s.tellTrays,
 		VisiblePendingCards: func(cutoffs map[[2]string]time.Time) ([]proto.Interaction, map[string]bool) {
 			return s.visiblePendingCards(inventoryOption{round: &roundCutoffs{m: cutoffs}})
 		},
-	}))
+	}, fleetlive.WithCollaborators(
+		func() ports.Devices { return s.devs },
+		func() ports.Hub { return s.hub },
+		func() fleetlive.DisplayPrefs { return s.agentPrefs() },
+		l.counts.view.ForgetTold,
+		l.counts.todos.tracker.Kept,
+		&s.fleet.done,
+	)))
 	return l.component.Load()
 }
 

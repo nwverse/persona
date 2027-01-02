@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -38,6 +39,7 @@ type usageStore = usagestore.Store
 type workflowBudgetStore = budgetstore.Store
 type sentStore = sentstore.Store
 type subStore = substore.Store
+type a2aStore = a2astore.Store
 
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
@@ -51,6 +53,7 @@ type Store struct {
 	*workflowBudgetStore
 	*sentStore
 	*subStore
+	*a2aStore
 
 	repoListGen atomic.Uint64
 	repoListMu  sync.RWMutex
@@ -91,7 +94,7 @@ func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []str
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), a2aStore: a2astore.NewFromDB(database)}
 }
 
 // The database carries binding and link provenance alongside the existing wire fields.
