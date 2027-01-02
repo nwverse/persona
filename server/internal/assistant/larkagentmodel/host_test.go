@@ -182,10 +182,6 @@ type modelsHost struct {
 
 type nilModelsHost struct{ models.Host }
 
-func (h *modelsHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
-
 // AdmissionLauncherGroups is none: no launcher group is saved.
 func (h *modelsHost) AdmissionLauncherGroups(context.Context) ([]models.LauncherGroup, bool) {
 	return nil, false

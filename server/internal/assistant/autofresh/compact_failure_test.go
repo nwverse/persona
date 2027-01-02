@@ -98,8 +98,16 @@ type recoveryModels struct {
 func (recoveryModels) Canonical(machine string) string { return machine }
 func (m recoveryModels) Store() platform.Store         { return m.store }
 func (recoveryModels) HistoryTimeout() time.Duration   { return time.Second }
-func (recoveryModels) NodeSessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, int) {
-	return nil, 0
+func (recoveryModels) DeviceLayer() models.DeviceLayer { return nil }
+func (recoveryModels) PhysicalDeviceLayer() models.DeviceLayer {
+	return nil
+}
+func (m recoveryModels) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	if m.store == nil || m.store.conversation == nil {
+		return nil, nil, nil
+	}
+	c := m.store.conversation
+	return []db.LogicalConversation{*c}, map[[2]string]*db.LogicalConversation{{c.MachineID, c.SessionID}: c}, nil
 }
 func (recoveryModels) AdmissionLauncherGroups(context.Context) ([]models.LauncherGroup, bool) {
 	return nil, true
@@ -109,10 +117,6 @@ func (recoveryModels) DeviceList(context.Context) []assistantwire.Device { retur
 func (recoveryModels) Lang(context.Context) i18n.Lang                    { return i18n.Lang("en") }
 func (recoveryModels) Settings(context.Context) models.SettingsView      { return models.SettingsView{} }
 func (recoveryModels) Logf(string, ...any)                               {}
-func (recoveryModels) SameConversationMachine(_, a, b string) bool       { return a == b }
-func (m recoveryModels) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return m.store.conversation, nil
-}
 
 // Exercise the real switch book through settlement. The node refuses at the last step.
 type unusedSwitchPorts struct{ convswitch.Host }

@@ -300,16 +300,6 @@ func (h *modelsHostST) Settings(ctx context.Context) models.SettingsView {
 	return models.NewSettingsView(v.MachineID, v.Main, v.MachineID, v.Launcher, "", nil, false)
 }
 
-// TaskModelOn is the schedule's own, as the root's modelsHost answers it.
-func (h *modelsHostST) TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return h.schedule.TaskModelOn(ctx, machine, inherited)
-}
-
-// TaskTierCandidates is the schedule's own, as the root's modelsHost answers it.
-func (h *modelsHostST) TaskTierCandidates(ctx context.Context, tier, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
-	return h.schedule.TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
-}
-
 // A tier pick with one candidate reads that candidate's cached headroom (#31225), which asks the three below.
 
 // AdmissionLauncherGroups is the root's admissionLauncherGroups with no admission setting saved: no groups, gate on.

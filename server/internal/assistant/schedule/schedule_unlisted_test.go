@@ -11,10 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (h *modelsHostST) NodeSessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, int) {
-	return nil, 0
-}
-
 func scheduledCatalogFixture(t *testing.T, primaryCatalog, backupCatalog string) *Component {
 	t.Helper()
 	f := newFakeHubST().withMachine()

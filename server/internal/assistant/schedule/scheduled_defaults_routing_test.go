@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,10 +16,6 @@ import (
 
 type scheduledDefaultsModelsHost struct {
 	*modelsHostSK
-}
-
-func (*scheduledDefaultsModelsHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
 }
 
 func (*scheduledDefaultsModelsHost) LogicalUpdatePick(context.Context, string, func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {

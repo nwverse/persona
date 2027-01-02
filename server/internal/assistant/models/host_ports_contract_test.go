@@ -313,11 +313,21 @@ func (s narrowContractStore) LogicalConversation(_ context.Context, machine, sid
 }
 
 type narrowContractDevs struct {
-	DeviceLayer
 	canonical map[string]string
 	aliases   map[string][]string
 	summaries map[string]devices.Summary
 	sessions  map[string][]proto.Session
+}
+
+var _ DeviceLayer = narrowContractDevs{}
+
+func (d narrowContractDevs) Has(id string) bool {
+	_, ok := d.summaries[id]
+	return ok
+}
+
+func (d narrowContractDevs) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
 }
 
 func (d narrowContractDevs) Canonical(id string) string {
@@ -326,6 +336,8 @@ func (d narrowContractDevs) Canonical(id string) string {
 	}
 	return id
 }
+
+func (d narrowContractDevs) ConnectedAt(string) time.Time { return time.Time{} }
 
 func (d narrowContractDevs) PhysicalAliases(id string) []string {
 	if a, ok := d.aliases[id]; ok {
@@ -350,6 +362,18 @@ func (d narrowContractDevs) SessionsWhere(id string, keep func(*proto.Session) b
 	return out, true
 }
 
+func (d narrowContractDevs) CapacitySnapshot(context.Context) proto.CapacitySnapshot {
+	return proto.CapacitySnapshot{}
+}
+
+func (d narrowContractDevs) UsageAccounts(context.Context) []proto.UsageAccount { return nil }
+
+func (d narrowContractDevs) UsageGatewayAccounts() proto.GatewayAccounts {
+	return proto.GatewayAccounts{}
+}
+
+func (d narrowContractDevs) UsageGatewaySourceForURL(string) (string, bool) { return "", false }
+
 type narrowContractHost struct {
 	*serviceHost
 	st   platform.Store
@@ -367,6 +391,19 @@ func (h *narrowContractHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[
 func TestNarrowedHostHelpers(t *testing.T) {
 	ctx := t.Context()
 	c, f, st := modelService(t)
+	t.Cleanup(func() {
+		c.health.Mu.Lock()
+		var pending []chan struct{}
+		for _, rc := range c.health.Recheck {
+			if rc != nil && rc.done != nil {
+				pending = append(pending, rc.done)
+			}
+		}
+		c.health.Mu.Unlock()
+		for _, done := range pending {
+			<-done
+		}
+	})
 
 	conv := db.LogicalConversation{
 		MachineID: "mac-root",

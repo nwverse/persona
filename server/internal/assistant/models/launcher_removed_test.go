@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -407,10 +406,6 @@ func (h sideHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
 		tasks = append(tasks, assistantwire.TaskView{ID: "report", RunMachineID: "server", RunSessionID: "side"})
 	}
 	return tasks
-}
-
-func (sideHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
 }
 
 // sideFixture is one conversation that never switched, "side", on the deleted "own" with a model and effort of its own.

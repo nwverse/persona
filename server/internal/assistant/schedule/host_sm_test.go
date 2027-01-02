@@ -147,12 +147,6 @@ func (h *modelsHostSM) TaskViews(ctx context.Context) []assistantwire.TaskView {
 // Service is given no extensions, SetExtensions).
 func (h *modelsHostSM) SecretRefs() models.LauncherSecrets { return nil }
 
-// NodeSessionsWhere is the root's nodeSessionsWhere with no device layer (Service.devs nil, as the root's tests'
-// Service has; DeviceLayer here is none too): no sessions.
-func (h *modelsHostSM) NodeSessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, int) {
-	return nil, 0
-}
-
 // MachinePending is the root's machinePending with no machine trust list (Options.Trust nil, as the root's tests'
 // Service has): no computer waits to be confirmed.
 func (h *modelsHostSM) MachinePending(context.Context, string) bool { return false }

@@ -27,10 +27,6 @@ type inheritanceTestHost struct {
 
 func (h *inheritanceTestHost) AssistantID() string { return h.manager }
 
-func (h *inheritanceTestHost) TaskModelOn(_ context.Context, _ string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return b, nil // The fixture tasks run on the Assistant's computer.
-}
-
 func (h *inheritanceTestHost) AppCall(ctx context.Context, app, method string, params, out any) error {
 	if app != assistantwire.AppPlugins || method != assistantwire.PluginsVoice {
 		return h.serviceHost.AppCall(ctx, app, method, params, out)

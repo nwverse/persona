@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,10 +19,6 @@ func (h *overrideTestHost) StoreInstalled() bool { return false }
 
 func (h *overrideTestHost) LogicalUpdatePick(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	return false, nil
-}
-
-func (h *overrideTestHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
 }
 
 func (r *overrideRig) switchAll(in assistantwire.ModelSwitchAllRequest) *httptest.ResponseRecorder {

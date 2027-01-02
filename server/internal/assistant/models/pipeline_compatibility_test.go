@@ -32,8 +32,6 @@ type pipelineCompatHost struct {
 
 func (h *pipelineCompatHost) DeviceLayer() DeviceLayer { return h.devs }
 
-func (*pipelineCompatHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
-
 func (h *pipelineCompatHost) PlacementCandidate(string, *int) {}
 
 func (h *pipelineCompatHost) PlacementHit(machine, key string, args i18n.Args) {

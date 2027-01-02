@@ -44,9 +44,6 @@ func (h *healthCleanupHost) Settings(context.Context) SettingsView              
 func (h *healthCleanupHost) TaskViews(context.Context) []assistantwire.TaskView { return nil }
 func (h *healthCleanupHost) DeviceLayer() DeviceLayer                           { return nil }
 func (h *healthCleanupHost) PhysicalDeviceLayer() DeviceLayer                   { return nil }
-func (h *healthCleanupHost) NodeSessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, int) {
-	return nil, 0
-}
 
 func (h *healthCleanupHost) setInventory(devices []assistantwire.Device, complete bool, others ...string) {
 	h.SetDevices(devices...)

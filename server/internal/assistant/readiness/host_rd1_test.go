@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -502,17 +501,6 @@ func (h *modelsHostRD1) Settings(ctx context.Context) models.SettingsView {
 	roles := v.CollaborationRoles != nil && *v.CollaborationRoles
 	return models.NewSettingsView(v.MachineID, v.Main, cmp.Or(v.MainMachineID, v.MachineID), v.Launcher, v.DefaultPermissionMode,
 		v.LimitFallbacks, roles)
-}
-
-// LogicalPickConversation is the root's logicalPickConversation: the store (the root's memStore) keeps no logical
-// conversations, so there is none.
-func (h *modelsHostRD1) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
-
-// NodeSessionsWhere is the root's nodeSessionsWhere with no device layer: no session listed.
-func (h *modelsHostRD1) NodeSessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, int) {
-	return nil, 0
 }
 
 // InRequestDeviceMemo and WithoutRequestDeviceMemo are the root's for a request relayed as these tests make one: no

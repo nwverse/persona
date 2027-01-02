@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
@@ -38,10 +37,6 @@ type proofNode struct {
 
 // proofModels is the launcher catalog of proofNode, whose conversations have no pick of their own.
 type proofModels struct{ fallbackModelsHost }
-
-func (proofModels) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
 
 func (h *proofNode) readContext(machine, session string) {
 	if !h.c.OwnerRunOmitsSnapshot(context.Background(), machine, session) {

@@ -12,13 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// profileHost is the fixture's host where every conversation runs on its own machine (LogicalExecutionMachine) and no
-// external adapter refuses a launcher (LogicalAdapterPick).
+// profileHost is the fixture's host where no external adapter refuses a launcher (LogicalAdapterPick).
 type profileHost struct{ *serviceHost }
-
-func (profileHost) LogicalExecutionMachine(_ context.Context, machine, _ string) string {
-	return machine
-}
 
 func (profileHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
 	return nil

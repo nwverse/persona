@@ -9,21 +9,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// pinTestHost is the override rig's host with the root's answers PUT …/model needs on a store that keeps no logical conversations:
-// the named machine, and no logical conversation.
+// pinTestHost is the override rig's host with the root's answers PUT …/model needs on a store with no logical conversations.
 type pinTestHost struct{ *overrideTestHost }
 
 func (h pinTestHost) ConversationMachine(_ context.Context, _, machine string) string { return machine }
-func (h pinTestHost) LogicalExecutionMachine(_ context.Context, machine, _ string) string {
-	return machine
-}
-func (h pinTestHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
 func (h pinTestHost) LogicalUpdatePick(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	return false, nil
 }
