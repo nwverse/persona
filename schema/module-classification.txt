@@ -1018,6 +1018,7 @@ go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kb/kbdocadapt core
 go server/internal/kb/kblexicon core
 go server/internal/kb/kbrel core
+go server/internal/kb/spibridge core
 go server/internal/kbcli core
 go server/internal/kbwire core
 go server/internal/keyqueue core

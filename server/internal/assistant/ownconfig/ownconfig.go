@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kb/spibridge"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
@@ -112,6 +114,9 @@ type Config struct {
 		ProjectsExistingOnly bool `json:"projects_existing_only,omitempty"`
 		// AliasExpand enables .lexicon.json alias OR groups in kb_search; default false.
 		AliasExpand bool `json:"alias_expand,omitempty"`
+		// SPI configures optional, file-only local Unix-socket / loopback HTTP runtime bridges for
+		// kbwire.BlobCodec and kbwire.ContextBackend. Never carried over hub hello or writable via app APIs.
+		SPI *kbwire.SPIConfig `json:"spi,omitempty"`
 	} `json:"kb"`
 	AI *aiwire.Config `json:"ai"`
 	// Inbox: of it the hello carried the models and the AI twin's machine, each replaced only when it is there (the
@@ -230,6 +235,13 @@ func Read(file string, maxSupervisionBatchMinutes int) (Config, error) {
 			return c, err
 		}
 	}
+	spi, err := decodeKBSPIFromSections(b)
+	if err != nil {
+		return c, err
+	}
+	if c.KB != nil {
+		c.KB.SPI = spi
+	}
 	return c, c.ProjectReview.validate()
 }
 
@@ -337,6 +349,46 @@ func ReadCommandGatePolicy(file string, maxSupervisionBatchMinutes int) (proto.C
 		return proto.CommandGatePolicy{}, err
 	}
 	return c.Assistant.CommandGate.Clone(), nil
+}
+
+// decodeKBSPIFromSections strictly decodes the optional kb.spi object from managerconf.Sections output.
+// Unknown keys (for example a misspelled "blobCodec" or "tokenFile") and empty kb.spi objects fail closed
+// so a typo can never silently disable BlobCodec sealing or authentication.
+func decodeKBSPIFromSections(b []byte) (*kbwire.SPIConfig, error) {
+	var doc struct {
+		KB *struct {
+			SPI json.RawMessage `json:"spi"`
+		} `json:"kb"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	if doc.KB == nil || len(doc.KB.SPI) == 0 {
+		return nil, nil
+	}
+	return spibridge.DecodeConfig(doc.KB.SPI)
+}
+
+// ReadKBSPIConfig reads the file-only kb.spi section from manager.json.
+// A missing file or omitted/null kb.spi section returns the zero SPIConfig with a nil error.
+// An unreadable file, malformed JSON, unknown key under kb.spi, empty kb.spi object, or invalid
+// endpoint fails closed with an error.
+func ReadKBSPIConfig(file string) (kbwire.SPIConfig, error) {
+	if file == "" {
+		return kbwire.SPIConfig{}, nil
+	}
+	b, err := managerconf.Sections(file, "kb.spi")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return kbwire.SPIConfig{}, nil
+		}
+		return kbwire.SPIConfig{}, err
+	}
+	spi, err := decodeKBSPIFromSections(b)
+	if err != nil || spi == nil {
+		return kbwire.SPIConfig{}, err
+	}
+	return spi.Clone(), nil
 }
 
 // positiveDays is m without its non-positive values (a source with 0 days keeps attachment_days); nil when none is

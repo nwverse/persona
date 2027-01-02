@@ -456,7 +456,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	bh.initDRQuarantine(ctx)
 	svc = New(Options{Hub: bh, Store: func() Store { return assistantStore }, Logf: logf, Devices: devs,
 		ModulesOff: modulesOff,
-		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
+		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir, ConfigFile: o.ConfigFile}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
 		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
 	// Bind document delivery before exposing the service to requests or reconnects.

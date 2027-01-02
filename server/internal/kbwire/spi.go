@@ -250,3 +250,37 @@ func (NoopContextBackend) DeleteEntity(context.Context, EntityRef) error { retur
 func (NoopContextBackend) SearchContext(context.Context, ContextQuery) ([]ContextHit, error) {
 	return nil, nil
 }
+
+// SPIEndpointConfig configures one local Unix-socket or loopback HTTP runtime SPI sidecar
+// in manager.json (file-only; never writable via hub hello, settings API, or client UI).
+type SPIEndpointConfig struct {
+	Endpoint  string `json:"endpoint"`
+	TokenFile string `json:"token_file,omitempty"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+}
+
+// SPIConfig is the file-only kb.spi section of manager.json.
+// Both blocks are optional and disabled by default when nil or when their Endpoint is empty.
+type SPIConfig struct {
+	BlobCodec      *SPIEndpointConfig `json:"blob_codec,omitempty"`
+	ContextBackend *SPIEndpointConfig `json:"context_backend,omitempty"`
+}
+
+// Clone returns a deep copy of c.
+func (c SPIConfig) Clone() SPIConfig {
+	var out SPIConfig
+	if c.BlobCodec != nil {
+		cp := *c.BlobCodec
+		out.BlobCodec = &cp
+	}
+	if c.ContextBackend != nil {
+		cp := *c.ContextBackend
+		out.ContextBackend = &cp
+	}
+	return out
+}
+
+// IsZero reports whether neither SPI endpoint block is configured.
+func (c SPIConfig) IsZero() bool {
+	return c.BlobCodec == nil && c.ContextBackend == nil
+}
