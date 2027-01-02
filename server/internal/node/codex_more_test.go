@@ -230,11 +230,11 @@ func TestCodexRolloutNoLongerHeldGoesOffline(t *testing.T) {
 			t.Fatalf("held: %q", got)
 		}
 		held, complete = false, false
-		if got := status(); got != want || !n.sessionListIncomplete(nil, true) || !n.handoff().QuitBlocked(n.codexPool.Register(home, remoteRaw, path)) {
+		if got := status(); got != want || !n.listing().Incomplete(nil, true) || !n.handoff().QuitBlocked(n.codexPool.Register(home, remoteRaw, path)) {
 			t.Fatalf("partial discovery lost hold: %q", got)
 		}
 		complete = true
-		if got := status(); got != proto.StatusOffline || n.sessionListIncomplete(nil, true) {
+		if got := status(); got != proto.StatusOffline || n.listing().Incomplete(nil, true) {
 			t.Fatalf("let go: %q", got)
 		}
 	}

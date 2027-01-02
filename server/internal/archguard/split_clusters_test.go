@@ -310,6 +310,14 @@ var movedClusters = []struct {
 	{"node", "node/workspace", nil, nil},
 	// Transcript index store (#33309) and tail reader (#8026) extracted while the root transcript files remain callers.
 	{"node", "node/transcriptindex", nil, nil},
+	// The connection owns claims and the ordered list pass. Transcript metadata
+	// and the live stream have separate lifetimes from terminal execution.
+	{"node", "node/resident/sessionlist", []string{"sessions.go", "sessions_", "session_routes.go", "list_round.go"},
+		[]string{"unplaced", "sessionList", "sessionListIn", "offlineCache", "forgetOfflineScan", "searchSlot", "listFS", "markInterrupted", "liveTaken"}},
+	{"node", "node/transcriptindex/metadata", []string{"bgscan.go", "session_meta.go", "model_refusal.go", "meta_prune.go", "toolloop.go"},
+		[]string{"quickMeta", "turnFailure", "bgScan", "bgSeen", "readQuickMeta", "metaPruneAt", "toolLoopScan", "snippet"}},
+	{"node", "node/transcriptindex/stream", []string{"echo.go", "transcript_files.go", "session_watch.go", "text_lang.go"},
+		[]string{"echoAfter", "echoCheck", "noTranscript", "recordEchoStart", "markTextLang", "watch", "rolloutReader"}},
 	// Live reply batches and their machine switches (#33387) own their state and rules in the application
 	// livereply package; the root keeps livereply_wire.go with the Node hook/push wiring only.
 	{"node", "node/transcriptindex/livereply", []string{"livereply.go"}, nil},

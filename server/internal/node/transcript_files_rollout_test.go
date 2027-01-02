@@ -9,15 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 )
 
-// age makes the path transcriptPath found for id older than pathRecheck, so the next lookup looks again.
+// age makes the path transcriptPath found for id older than stream.PathRecheck, so the next lookup looks again.
 func age(n *Node, id string) {
 	n.mu.Lock()
-	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-2*pathRecheck))
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-2*stream.PathRecheck))
 	n.mu.Unlock()
 }
 
@@ -119,12 +119,12 @@ func TestSessionListOfParkedRolloutRowsReadsProjectsOnce(t *testing.T) {
 		seedLiveAgent(n, id, host.Agent{Agent: traexAgent, AgentStatus: "offline"})
 		ids = append(ids, id)
 	}
-	n.sessionList(context.Background(), false) // finds every path
+	n.listing().List(context.Background(), false) // finds every path
 	for _, id := range ids {
 		age(n, id)
 	}
 	before := n.projectGlobs.Load()
-	n.sessionList(context.Background(), false)
+	n.listing().List(context.Background(), false)
 	if read := n.projectGlobs.Load() - before; read > 2 {
 		t.Fatalf("a list of %d parked rollout rows read the projects directories %d times, want at most 2 (the offline scan)", len(ids), read)
 	}

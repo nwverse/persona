@@ -7,15 +7,15 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
-
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -34,7 +34,7 @@ import (
 // setManaged is launchers.managed (an older manager): every entry with its secrets.
 func (n *Node) setManaged(list []proto.ManagedLauncher) func() {
 	n.managed.SetManaged(list)
-	forgetOfflineScan() // cached transcript rows include the launcher's context window
+	sessionlist.ForgetOfflineScan() // cached transcript rows include the launcher's context window
 	return n.cursor.EnsureHooksAsync(n.cursorHookSettings(), n.logf)
 }
 
@@ -42,7 +42,7 @@ func (n *Node) setManaged(list []proto.ManagedLauncher) func() {
 // away, one after another in the background.
 func (n *Node) setCatalog(list []proto.ManagedLauncher) func() {
 	prefetch := n.managed.SetCatalog(list)
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	wait := n.cursor.EnsureHooksAsync(n.cursorHookSettings(), n.logf)
 	n.launcherConfig().Prefetch(prefetch, n)
 	return wait

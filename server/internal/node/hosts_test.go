@@ -143,7 +143,7 @@ func TestLiveHostScreenCapabilities(t *testing.T) {
 		n.hosts = host.NewRegistry(h)
 		a := host.Agent{Agent: "claude", AgentStatus: "idle", PaneID: host.PaneRef{Kind: h.Kind(), ID: "p1"}.String()}
 		seedLiveAgents(n, map[string]host.Agent{sidA: a})
-		s, found := byID(n.sessionList(context.Background(), false))[sidA]
+		s, found := byID(n.listing().List(context.Background(), false))[sidA]
 		if !found {
 			t.Fatalf("missing session for %s", h.Kind())
 		}

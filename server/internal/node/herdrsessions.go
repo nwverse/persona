@@ -6,17 +6,18 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 )
 
 func (n *Node) setBlockedHerdrSessions(names []string) {
 	if n.namedSessions.At(n.dir, n.logger).Apply(names, n.hosts, &n.panes, &n.terms, n.peer) {
-		forgetOfflineScan()
+		sessionlist.ForgetOfflineScan()
 	}
 }
 
 func (n *Node) noteHerdrSessionID(sid, sess string) {
 	if n.namedSessions.At(n.dir, n.logger).Note(sid, sess) {
-		forgetOfflineScan()
+		sessionlist.ForgetOfflineScan()
 	}
 }
 

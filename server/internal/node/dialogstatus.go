@@ -3,12 +3,12 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -22,27 +22,6 @@ import (
 
 // paneDialogEvery is the normal interval between dialog reads. Tests doctor.Shorten it.
 var paneDialogEvery = 5 * time.Second
-
-// oscRestingDialogEvery catches terminal-only dialogs and rewinds that Claude has no OSC 7501 report for.
-const oscRestingDialogEvery = 30 * time.Second
-
-type paneDialog struct {
-	at      time.Time // when the last read was started
-	head    string    // the dialog's first line on the last read, "" when none
-	reading bool
-	session string // the session in the pane, for terminalrewind.go
-	report  dialogwire.OSC7501Status
-	pid     int
-	// rewindLooked: what the last look for a rewind in the terminal was made on (terminalrewind.go): the same is not
-	// looked at again.
-	rewindLooked string
-}
-
-// paneDialogs remembers, per pane, the dialog its last screen read showed.
-type paneDialogs struct {
-	mu sync.Mutex
-	m  map[string]*paneDialog
-}
 
 // dialogOn is the first line of the dialog the pane showed when last read, "" when none (or not read yet). The first
 // read comes once the pane has rested paneDialogEvery (a turn that just ended is not read at once), then each read
@@ -65,42 +44,12 @@ func (n *Node) claudeDialogOn(id string, a host.Agent, resting bool) string {
 }
 
 func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Status, resting, codex bool) string {
-	d := &n.dialogs
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	blocked := report.State == dialogwire.OSC7501Blocked
-	if report.State == dialogwire.OSC7501Working || !resting && !blocked {
-		delete(d.m, pane)
-		return ""
-	}
-	if d.m == nil {
-		d.m = map[string]*paneDialog{}
-	}
-	now := time.Now()
-	p := d.m[pane]
-	if p == nil || p.session != "" && p.session != id || p.pid != pid ||
-		p.report.State != report.State || p.report.Kind != report.Kind {
-		p = &paneDialog{at: now, session: id, report: report, pid: pid}
-		if blocked {
-			p.at = time.Time{} // the report can arrive before the choices are drawn, so retry on the regular cadence
-		}
-		d.m[pane] = p
-	}
-	if p.session == "" {
-		p.session = id
-	}
-	every := paneDialogEvery
-	if report.Authoritative && !blocked && p.head == "" {
-		every = oscRestingDialogEvery
-	}
-	if !p.reading && now.Sub(p.at) >= every {
-		p.reading, p.at = true, now
-		go n.readDialogFor(pane, p, codex)
-	}
-	return p.head
+	return n.listPolicy.PollDialog(id, pane, pid, report, resting, paneDialogEvery, time.Now(), func(p *sessionlist.Dialog) {
+		n.readDialogFor(pane, p, codex)
+	})
 }
 
-func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
+func (n *Node) readDialogFor(pane string, p *sessionlist.Dialog, codex bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	before := n.books().Picks().BeforeRead(pane)
 	text, err := n.DialogScreen(ctx, pane)
@@ -110,9 +59,9 @@ func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 		head = codexask.RestingDialogHead(text)
 	} else if err == nil {
 		n.correctMode(pane, before, text)
-		n.seePluginAsk(p.session, pane, text) // "Turn on the plugin …?" for this build's plugin (claudeplugin_ask.go)
-		if p.report.State == dialogwire.OSC7501Blocked &&
-			(p.report.Kind == dialogwire.OSC7501Permission || p.report.Kind == dialogwire.OSC7501Question) {
+		n.seePluginAsk(p.Session(), pane, text) // "Turn on the plugin …?" for this build's plugin (claudeplugin_ask.go)
+		if p.Report().State == dialogwire.OSC7501Blocked &&
+			(p.Report().Kind == dialogwire.OSC7501Permission || p.Report().Kind == dialogwire.OSC7501Question) {
 			if dialog := screen.ParseDialog(text); dialog != nil && len(dialog.Options) > 0 {
 				head = dialog.Question
 			}
@@ -121,25 +70,13 @@ func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 			head = screen.DialogHead(text)
 		}
 	}
-	if !codex && err == nil && head == "" && p.report.State != dialogwire.OSC7501Blocked {
-		n.dialogs.mu.Lock()
-		current := n.dialogs.m[pane] == p
-		n.dialogs.mu.Unlock()
+	if !codex && err == nil && head == "" && p.Report().State != dialogwire.OSC7501Blocked {
+		current := n.listPolicy.Dialog(pane) == p
 		if current {
-			n.seeTerminalRewind(p.session, pane, text, p) // a rewind done in the terminal leaves its prompt in the box
+			n.seeTerminalRewind(p.Session(), pane, text, p) // a rewind done in the terminal leaves its prompt in the box
 		}
 	}
-	n.dialogs.mu.Lock()
-	p.reading = false
-	if n.dialogs.m[pane] != p {
-		n.dialogs.mu.Unlock()
-		return // the report or occupant changed while the read was in flight
-	}
-	changed := err == nil && head != p.head
-	if err == nil {
-		p.head = head
-	}
-	n.dialogs.mu.Unlock()
+	changed := n.listPolicy.FinishDialog(pane, p, head, err)
 	if changed && n.events != nil {
 		n.events.Poke(true) // a list rebuild carries it to the hub
 	}
@@ -147,21 +84,8 @@ func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 
 // forgetDialog drops what a pane's last read showed: keys went into it (the dialog may be gone).
 func (n *Node) ForgetDialog(pane string) {
-	n.dialogs.mu.Lock()
-	delete(n.dialogs.m, pane)
-	n.dialogs.mu.Unlock()
+	n.listPolicy.ForgetDialog(pane)
 	n.ForgetAllowDialog(pane)
-}
-
-// forgetDialogs drops the panes no longer live.
-func (n *Node) forgetDialogs(live map[string]bool) {
-	n.dialogs.mu.Lock()
-	for pane, p := range n.dialogs.m {
-		if !live[pane] && (!p.reading || p.report.Authoritative) {
-			delete(n.dialogs.m, pane)
-		}
-	}
-	n.dialogs.mu.Unlock()
 }
 
 // waitsOnUser rechecks whether the host reports the Agent blocked or its terminal shows a wait the list or force-close

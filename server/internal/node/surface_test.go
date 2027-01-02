@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -22,8 +23,8 @@ func TestQuickMetaReadsTheSurface(t *testing.T) {
 		if err := os.WriteFile(p, []byte(c.body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if st, _ := os.Stat(p); readQuickMeta(p, st).surface != c.want {
-			t.Errorf("%s: surface %q, want %q", name, readQuickMeta(p, st).surface, c.want)
+		if st, _ := os.Stat(p); metadata.Read(p, st).Tail().Surface != c.want {
+			t.Errorf("%s: surface %q, want %q", name, metadata.Read(p, st).Tail().Surface, c.want)
 		}
 	}
 }

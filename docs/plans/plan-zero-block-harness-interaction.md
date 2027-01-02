@@ -137,7 +137,7 @@ To prevent merge conflicts and cross-cutting regressions across concurrent worke
 | **Claude Bridge & Outside** | `server/internal/node/agentexec/claude/ccplugin/delivery.go`<br>`server/internal/node/agentexec/claude/ccplugin/review.go`<br>`server/internal/node/claudebg.go`<br>`server/internal/node/claudeoutside_ask.go`<br>`server/internal/node/agent_status.go`<br>`server/internal/node/claudestatus.go`<br>`integrations/claude-code-plugin/**` | Claude Track (`w1-claude-bridge`) |
 | **Codex Harness** | `server/internal/node/codex*.go`<br>`server/internal/node/appserver*.go`<br>`integrations/codex/**` | Codex Track (`w1-codex`) |
 | **Antigravity (AGY)** | `server/internal/node/hostherdrcore.go`<br>`server/internal/node/agypresence*.go`<br>`server/internal/node/agentexec/agy/transcript/transcript.go`<br>`server/internal/node/runtimehost/companions/agy.go`<br>`integrations/antigravity/**` | AGY Track (`w1-agy`) |
-| **Shared Composition** | `server/internal/node/sessions.go` (isolated sections only) | Handled with minimal surgical diffs |
+| **Shared Composition** | `server/internal/node/resident/sessionlist/merge.go` (isolated sections only) | Handled with minimal surgical diffs |
 
 ---
 

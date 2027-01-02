@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,7 +19,7 @@ func TestCodexQueueFirstActiveProjection(t *testing.T) {
 	q.BeforeList = func() { <-release }
 	row := func() proto.Session {
 		s := proto.Session{SessionID: q.id, Agent: "codex", Capabilities: &proto.SessionCapabilities{}}
-		n.codexPaneControls(&s, quickMeta{})
+		n.codexPaneControls(&s, metadata.Meta{})
 		return s
 	}
 	for range 3 {
@@ -38,7 +39,7 @@ func TestCodexQueueIdleDiscovery(t *testing.T) {
 	f, _ := connectRemoteFixture(t, n, home, "one", remoteRaw)
 	id := n.codexPool.Register(home, remoteRaw, "")
 	s := proto.Session{SessionID: id, Agent: "codex", Capabilities: &proto.SessionCapabilities{}}
-	n.codexPaneControls(&s, quickMeta{})
+	n.codexPaneControls(&s, metadata.Meta{})
 	if s.Capabilities.QueueUnverified || f.Count("thread/queue/list") != 0 {
 		t.Fatal("discovering idle history triggered a queue read")
 	}

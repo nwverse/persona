@@ -51,7 +51,7 @@ func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) 
 	recordtest.Load(node.state, map[string]recordtest.Row{row.SessionID: {Launcher: "agy@work"}})
 	node.decorateState(&offline, false)
 	live := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
-	history := firstRow(node.normalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil))
+	history := firstRow(node.NormalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil))
 	row.Launcher, row.TurnErrorKind = "", ""
 	recovered := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
 	for _, session := range []proto.Session{offline, live, history, recovered} {

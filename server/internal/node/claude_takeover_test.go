@@ -173,7 +173,7 @@ func TestClaudeDesktopForkStartsInAManagedTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	found := false
-	for _, s := range n.appendOffline(nil, map[string]bool{}) {
+	for _, s := range (claudeCLI{plainCLI{n}}).Offline().AppendOffline(nil, map[string]bool{}) {
 		if s.SessionID == newID {
 			found = true
 			if s.SourceKind != "" || s.AgentSurface != "" {

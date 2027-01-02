@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -25,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -83,9 +83,9 @@ func (n *Node) agyCompanionRowDriving(s *proto.Session, owner *runtimeowner.Conn
 	return (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) && (!source.ACPKnown || source.ACPActive)
 }
 
-// agyClaimedByRuntime reports whether a local Antigravity companion row should be suppressed in favor of a local
+// AgyClaimedByRuntime reports whether a local Antigravity companion row should be suppressed in favor of a local
 // runtime session claiming its conversation through agy_conversation.
-func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]runtimewire.AgyClaim, companion map[string]runtimewire.AgyCompanionRow, pass *listRound) bool {
+func (n *Node) AgyClaimedByRuntime(s *proto.Session, claims map[string]runtimewire.AgyClaim, companion map[string]runtimewire.AgyCompanionRow, pass *listRound) bool {
 	if len(claims) == 0 || s == nil || s.PaneID != "" || s.Assistant || s.SourceKind != proto.SourceRuntime || s.SourceInstanceID != agyRuntimeID {
 		return false
 	}
@@ -109,23 +109,6 @@ func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]runtimewi
 		return true
 	}
 	return !n.agyCompanionRowDriving(s, owner, source)
-}
-
-// reparentClaimedAgy redirects Antigravity subagent links (ParentSessionID, RootSessionID, and AskingParentSessionID)
-// from a suppressed agy-<conversation> row to the live herdr pane or runtime session owning that conversation, before
-// hierarchy resolution propagates RootSessionID and space metadata.
-func reparentClaimedAgy(sessions []proto.Session, claims map[string]runtimewire.AgyClaim, agyRuntimeIDs map[string]string) {
-	if (len(claims) == 0 && len(agyRuntimeIDs) == 0) || len(sessions) == 0 {
-		return
-	}
-	var mapped map[string]agysubagent.Claim
-	if len(claims) > 0 {
-		mapped = make(map[string]agysubagent.Claim, len(claims))
-		for conv, claim := range claims {
-			mapped[conv] = agysubagent.NewClaim(claim.Session, claim.Live)
-		}
-	}
-	agysubagent.ReparentSessions(sessions, mapped, agyRuntimeIDs)
 }
 
 // agyRuntimeColdCallTimeout bounds node → Antigravity companion calls (session.send, /compact, session.modes) that may cold-start an agy acp worker through agy_cold_start_gate, initialize, origin attestation and loadSession.
@@ -348,7 +331,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 				u.Compactions(), u.Turns(), u.ContextTokens(), u.OutputTokens(), u.HasUsage(), row.ContextBreakdown(),
 			), true
 		},
-		promptTitle,
+		metadata.PromptTitle,
 		func(id string) bool { return n.runtimeAssistant(id) || n.isAssistantSession(id) },
 		func(id string) string { return runtimeextras.AgyShownMode("", n.agyRuntimeMode(id)) },
 	)
