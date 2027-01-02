@@ -212,7 +212,7 @@ func (c *Component) quietRunTurn(ctx context.Context, machine string, sess proto
 			return quietRunCall{}, false
 		}
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	if !known || !assistantwire.QuietTaskFinish(sess, main) {
 		return quietRunCall{}, false
 	}
@@ -329,7 +329,7 @@ func (c *Component) RecordQuietRun(run ScheduleRun, call quietRunCall, machine s
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	archived, err := c.host.ArchiveQuietScheduledConversation(ctx, machine, sess.SessionID, sess.Rev, sess.UpdatedAt)
+	archived, err := c.archiveQuietScheduledConversation(ctx, machine, sess.SessionID, sess.Rev, sess.UpdatedAt)
 	if err != nil {
 		c.host.Logf("archive quiet scheduled conversation %s: %v", run.ID, err)
 		return false, err

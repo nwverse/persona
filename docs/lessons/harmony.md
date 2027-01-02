@@ -1,5 +1,13 @@
 # HarmonyOS client lessons
 
+## A recognized template is not proof of authorship (#53433)
+
+`isAgentInput` also guards draft restoration. Never promote an unmarked task header that the cold
+reader left as user text. Check app and peer markers before every cache lookup and admit only an
+exact legacy reply, not just a matching kind. Extension task links parse as To-do pages, but the
+widget and Live View writers have no shared page equivalent. Main-chat evidence decides one opening;
+live and owner vetoes for the entire round must still run on a hit.
+
 ## Equal JSON objects need not produce equal video bytes (#53314)
 
 Start writes `display` in a different position on the two hosts. Compare every byte, including the
