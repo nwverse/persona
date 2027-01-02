@@ -104,6 +104,10 @@ export interface CoreProjectionHooks {
   coreProjectPeopleLookupBounds?: (input: string) => string;
   coreProjectMainChatBackground?: (input: string) => string;
   coreProjectOnboardPresets?: (input: string) => string;
+  /** Offline conformance only. No socket actions, list refreshes or live plan reconstruction. */
+  coreProjectPortHalfclose?: ReplayHook;
+  coreProjectHandoffTodoSync?: ReplayHook;
+  coreProjectPlanSnapshot?: ReplayHook;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -199,6 +203,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectPeopleLookupBounds) next.coreProjectPeopleLookupBounds = source.coreProjectPeopleLookupBounds;
   if (source.coreProjectMainChatBackground) next.coreProjectMainChatBackground = source.coreProjectMainChatBackground;
   if (source.coreProjectOnboardPresets) next.coreProjectOnboardPresets = source.coreProjectOnboardPresets;
+  if (source.coreProjectPortHalfclose) next.coreProjectPortHalfclose = source.coreProjectPortHalfclose;
+  if (source.coreProjectHandoffTodoSync) next.coreProjectHandoffTodoSync = source.coreProjectHandoffTodoSync;
+  if (source.coreProjectPlanSnapshot) next.coreProjectPlanSnapshot = source.coreProjectPlanSnapshot;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -321,6 +328,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (people) merged.coreProjectPeopleLookupBounds = people;
   if (background) merged.coreProjectMainChatBackground = background;
   if (presets) merged.coreProjectOnboardPresets = presets;
+  const halfclose = optionalReplay(() => hooks.coreProjectPortHalfclose);
+  const handoff = optionalReplay(() => hooks.coreProjectHandoffTodoSync);
+  const plan = optionalReplay(() => hooks.coreProjectPlanSnapshot);
+  if (halfclose) merged.coreProjectPortHalfclose = halfclose;
+  if (handoff) merged.coreProjectHandoffTodoSync = handoff;
+  if (plan) merged.coreProjectPlanSnapshot = plan;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -555,6 +568,21 @@ export function projectMainChatBackgroundOrFallback<T>(input: string, decode: (j
 export function projectOnboardPresetsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
   pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectOnboardPresets, input, decode, pureTS);
+}
+
+export function projectPortHalfcloseOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPortHalfclose, input, decode, pureTS);
+}
+
+export function projectHandoffTodoSyncOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectHandoffTodoSync, input, decode, pureTS);
+}
+
+export function projectPlanSnapshotOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPlanSnapshot, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

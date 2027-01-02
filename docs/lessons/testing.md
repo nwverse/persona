@@ -903,6 +903,13 @@ Keep receipt tokens raw until the field's required type is known. With the raw-v
 nested object to a generic JSON value can reinterpret its first key as a serialization marker and turn an
 object into `true`. An internal-action flag must be a literal boolean, never that object.
 
+## Validate a control frame before decoding it as a map (#53398)
+
+A JSON map collapses duplicate keys, even when one spelling uses an escape. A derived struct can also accept
+an array of field values. Decode a single object directly from the original bytes, forbid unknown fields and
+exercise both traps. For the sequence test, wait for the real bridge to acknowledge the first EOF before
+sending a violation. A connection reset alone cannot prove whether the first EOF was delivered.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

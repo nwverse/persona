@@ -151,6 +151,7 @@ emulator results never fill the physical-device column.
 | `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
 | `meeting_echo` / `meeting_transcription_problems` / `capability_matrix` | [25 echo decisions](../../spec/fixtures/meeting-echo/README.md), [9 transcription problems](../../spec/fixtures/meeting-transcription-problems/README.md), [6 snapshots](../../spec/fixtures/capability-matrix/cases.json) and bounded matrices | All 40 under CheckJNI, test declarations only | All 40, independent C11 client | | All 40 through the helper and explicitly registered hooks | Compile and declaration checks only | Offline replay only (#53189) | No device run |
 | `people_lookup_bounds` / `main_chat_background` / `onboard_presets` | [30 lookup boundaries](../../spec/fixtures/people-lookup-bounds/README.md), [46 detachment decisions](../../spec/fixtures/main-chat-background/cases.json), [7 preset previews](../../spec/fixtures/onboard-presets/cases.json) and bounded matrices | All 83 under CheckJNI, test declarations only | All 83, independent C11 client | | All 83 through the helper and optional hooks | Generated callbacks on Linux via Node-API, not a device | Offline replay only (#53266) | No device run |
+| `port_halfclose` / `handoff_todo_sync` / `plan_snapshot` | [20 controls and 5 sequences](../../spec/fixtures/port-halfclose/README.md), [11 proofs](../../spec/fixtures/handoff-todo-sync/README.md), [7 streams](../../spec/fixtures/plan-snapshot/README.md) and bounded properties | All 43 under CheckJNI, test declarations only | All 43, independent C11 client | | All 43 through the helper and optional hooks | Generated callbacks on Linux via Node-API, not a device | Offline replay only (#53398) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
@@ -1371,6 +1372,42 @@ PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test te
 On Linux, `bash tests/snapshot_napi.sh` also exercises all 83 cases through the generated Node-API callbacks
 and the registry. Use the same host prerequisites as for speaker alignment above. No device library is loaded.
 
+## Half-close frames, handoff sync and plan snapshots (#53398)
+
+For native maintainers comparing existing contracts off the UI thread. The `halfclose-handoff-plan` feature
+is on for default host builds and the HarmonyOS adapter, off for Android Release. The
+[manifest](tests/halfclose_handoff_plan_manifest.json) pins names and order only. No page consumes the hooks.
+A malformed request or input over 512 KiB returns empty C bytes, an empty JNI string or a NAPI error.
+
+- `port_halfclose` takes `{operation, input}` after negotiation. `control` takes the original text message,
+  not a decoded object. Invalid JSON **inside** it is a successful `{valid:false}`. `sequence` takes complete
+  `{kind, payload}` messages in one direction, with binary payloads represented as fixture strings. It returns
+  `{data, eof_delivered, abort}`. The first violation stops delivery; this projection never touches a socket.
+- `handoff_todo_sync` takes the fixture's flat `input` for an absent row and returns `{state, gone}`.
+  Placement waits come first. A loaded, idle list must reach the entry's write sequence. If either watermark
+  is missing or zero, require a completed refetch and at least 2,000 supplied milliseconds instead.
+- `plan_snapshot` takes `{calls}` in order. Each `tool_use_id`, `tool` and `input` is paired with its own
+  `result` (absent or `null` when unanswered) and optional `is_error`. Replay one transcript at a time:
+  `TaskCreate`, `TaskUpdate`, `TaskList` and `TodoWrite` consume result text; `update_plan` and
+  `functions.update_plan` also accept an output object with `content` and optional `success`. The latter
+  require a `Plan updated` receipt and suppress duplicate normalized checklists. As in `ParseLine`, once a
+  rollout starts, later task-tool records cannot overwrite its plan. This is not a raw event log reader.
+  The node remains authoritative for pairing calls, native events and publishing the live plan.
+  Each `plan_snapshots` element is a complete revision or `null`, not a delta. A confirmed clear produces
+  an empty revision. As on the node, counts include items beyond the first 100; display text keeps up to
+  400 Unicode scalars and the current line up to 120. Repeated full revisions can amplify the request;
+  a reply over 8 MiB fails the whole replay rather than returning only a prefix.
+
+From `native/app-core`, the optional [differential](tests/halfclose_handoff_plan_differential.mjs) runs the
+actual Web watermark reader and a test-only Go overlay. Only the reference test opens loopback WebSockets;
+no live hub, client or stored transcript is needed. The Linux Node-API pass uses the prerequisites above.
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/halfclose_handoff_plan_differential.mjs
+bash tests/snapshot_napi.sh
+```
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1954,6 +1991,8 @@ nine classifications, `persona_core_project_capability_matrix` for six readiness
 and `persona_core_project_todo_push` for eight decisions,
 `persona_core_project_people_lookup_bounds` for 30 queries, `persona_core_project_main_chat_background` for
 46 rounds and `persona_core_project_onboard_presets` for seven previews,
+`persona_core_project_port_halfclose` for 20 controls and five sequences, `persona_core_project_handoff_todo_sync`
+for 11 missing-row decisions and `persona_core_project_plan_snapshot` for seven streams,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
