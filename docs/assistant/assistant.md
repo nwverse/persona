@@ -2721,6 +2721,13 @@ operation then read as accepted and the bubble waited for the transcript and wen
   It shows "Waits for this conversation's current work to finish" (`wait_idle`): a session list that still shows the
   conversation working does not wake it, one that shows it settled sends it at once, and that send resolves the role
   again, so it starts the process on the new role. Other 409 refusals are answered as before.
+- **Waking an idle conversation (#53222).** A direct send to an idle conversation whose runtime is not loaded is refused
+  with the same `busy` code and the reason `waking` (`assistantwire.BusyReasonWaking`), as the app's answer must not wait
+  for the runtime to start. No work will end there, so the message does not wait for the backoff or for a settled session
+  list: the manager sends it at once, in the background, and that send starts the runtime. Until the send ends, the row
+  says "Waking session — will send shortly" with `blocker: "waking"` and stays queued. Web, Android and Harmony offer no Send now
+  on it, as the turn it would interrupt is the message's own. Another conversation's slow wake does not hold it up. A try
+  that is refused again or is in doubt goes on as any other. An older manager ignores the reason and waits as for `busy`.
 - **Shown everywhere.** The row's `undelivered` (`proto.Session.Undelivered`) lists them; web, iOS and Android draw each as the
   owner's bubble marked "Not delivered", with why and "It will be sent automatically", and Delete; one that gave up
   in red with Retry and Delete. Every device sees it, not only the one that sent it (`web/src/lib/undelivered.ts`;

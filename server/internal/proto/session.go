@@ -1087,7 +1087,8 @@ type UndeliveredMessage struct {
 	Error      string     `json:"error,omitempty"`       // why the last try did not go in, in the owner's language
 	DeleteOnly bool       `json:"delete_only,omitempty"` // a failure the owner can delete but cannot retry
 	// Queued is true when a waiting kept message is queued behind active conversation work (busy, compacting,
-	// engine switch, or earlier queued messages) rather than delayed by an offline computer or startup failure.
+	// engine switch, or earlier queued messages), or goes in as its idle conversation wakes (Blocker ==
+	// UndeliveredBlockerWaking), rather than delayed by an offline computer or startup failure.
 	// Clients render it with a neutral queued style instead of an undelivered warning while keeping Delete available.
 	Queued bool `json:"queued,omitempty"`
 	// Computer is set on a message held for an Agent while its computer was away (#10661, internal/devices held.go):
@@ -1131,10 +1132,13 @@ const (
 	// UndeliveredBlockerBackgroundTasks: the conversation's turn ended, and only running background tasks or monitors
 	// keep its process from restarting for this message (e.g. stricter PERSONA_CATEGORIES or a role change).
 	UndeliveredBlockerBackgroundTasks UndeliveredBlocker = "background_tasks"
+	// UndeliveredBlockerWaking: the conversation was idle with its runtime unloaded, and this message's own delivery
+	// starts it. There is no current work for the owner to interrupt.
+	UndeliveredBlockerWaking UndeliveredBlocker = "waking"
 )
 
 func (b UndeliveredBlocker) Valid() bool {
-	return b == UndeliveredBlockerBackgroundTasks
+	return b == UndeliveredBlockerBackgroundTasks || b == UndeliveredBlockerWaking
 }
 
 // UndeliveredMessage states.

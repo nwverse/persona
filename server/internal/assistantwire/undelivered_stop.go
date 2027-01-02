@@ -26,11 +26,14 @@ const (
 	BusyReasonTurn BusyReason = "turn"
 	// BusyReasonCompacting: a context compaction is running.
 	BusyReasonCompacting BusyReason = "compacting"
+	// BusyReasonWaking: nothing is at work. The idle conversation's runtime is not loaded, and the node left starting
+	// it to the kept message's own delivery.
+	BusyReasonWaking BusyReason = "waking"
 )
 
 func (r BusyReason) Valid() bool {
 	switch r {
-	case BusyReasonBackgroundTasks, BusyReasonTurn, BusyReasonCompacting:
+	case BusyReasonBackgroundTasks, BusyReasonTurn, BusyReasonCompacting, BusyReasonWaking:
 		return true
 	}
 	return false

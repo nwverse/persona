@@ -413,6 +413,9 @@ if (mode === 'runtime') {
 		if !errors.As(err, &re) || re.Code != assistantwire.CodeConversationBusy || !bytes.Contains(re.Data, []byte(`"delivered":"none"`)) {
 			t.Fatalf("direct send = %v, want a definite pre-write refusal", err)
 		}
+		if !bytes.Contains(re.Data, []byte(`"reason":"waking"`)) {
+			t.Fatalf("direct send refused with %s, want it told apart from a conversation at work", re.Data)
+		}
 		// The devices manager strips the direct-device mark on a kept send.
 		delete(p, "owner_input")
 		go func() { result <- call("session.send", p, nil) }()

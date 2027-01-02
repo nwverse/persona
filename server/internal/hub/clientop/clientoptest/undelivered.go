@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -299,15 +300,18 @@ func CheckSendBehindAndMigrateKept(t *testing.T, open OpenUndeliveredSend) {
 // ReadSetting reads the manager's persisted state at the time of the HTTP response.
 type ReadSetting func(context.Context, string, any) (bool, error)
 
-// OpenRealManagerSend connects the real manager to a refusing node and reports direct send attempts.
-type OpenRealManagerSend func(*testing.T, error) (func(string) *httptest.ResponseRecorder, ReadSetting, func() int)
+// OpenRealManagerSend connects the real manager, with or without its own loops, to a node that answers each send with
+// what the function returns. It also reports the sends that reached the node.
+type OpenRealManagerSend func(*testing.T, bool, func() error) (func(string) *httptest.ResponseRecorder, ReadSetting, func() int)
 
 // The owner's message to the main conversation while its runtime compacts (node: runtimeCompactingRefusal) goes
 // through the real manager's assistant.send_params and assistant.keep_undelivered: the hub answers 202 delivered
 // "later" with the kept message, never a plain 409 compacting refusal.
 func CheckCompactionReceipt(t *testing.T, open OpenRealManagerSend) {
 	t.Helper()
-	send, _, _ := open(t, &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: "compacting", Data: json.RawMessage(`{"delivered":"none"}`)})
+	send, _, _ := open(t, false, func() error {
+		return &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: "compacting", Data: json.RawMessage(`{"delivered":"none"}`)}
+	})
 	const id = "00000000-0000-4000-8000-0000000000bb"
 	w := send(`{"text":"hello","client_msg_id":"` + id + `"}`)
 	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) || !strings.Contains(w.Body.String(), id) {
@@ -319,7 +323,9 @@ func CheckCompactionReceipt(t *testing.T, open OpenRealManagerSend) {
 // turn. The response must have a matching stored message, including the image.
 func CheckColdAssistantBusyReceipt(t *testing.T, open OpenRealManagerSend) {
 	t.Helper()
-	send, setting, attempts := open(t, &rpc.Error{Code: assistantwire.CodeConversationBusy, Data: json.RawMessage(`{"delivered":"none"}`)})
+	send, setting, attempts := open(t, false, func() error {
+		return &rpc.Error{Code: assistantwire.CodeConversationBusy, Data: json.RawMessage(`{"delivered":"none"}`)}
+	})
 	const first = `{"text":"Check this image","client_msg_id":"cold-input","images":[{"mime":"image/png","data":"aW1hZ2U="}]}`
 	for _, body := range []string{first, first, `{"text":"Follow up","client_msg_id":"next-input"}`} {
 		w := send(body)
@@ -341,5 +347,32 @@ func CheckColdAssistantBusyReceipt(t *testing.T, open OpenRealManagerSend) {
 	}
 	if got := attempts(); got != 1 {
 		t.Fatalf("got %d direct sends, want one", got)
+	}
+}
+
+// The node leaves a direct send to an idle, unloaded conversation for its kept delivery. The app has its 202 at once,
+// and the manager's own send reaches the node right after, well before the first busy retry at 15 seconds (#53222).
+func CheckWakingSendFollowsItsReceipt(t *testing.T, open OpenRealManagerSend) {
+	t.Helper()
+	var calls atomic.Int32
+	send, setting, sends := open(t, true, func() error {
+		if calls.Add(1) == 1 {
+			return &rpc.Error{Code: assistantwire.CodeConversationBusy, Data: json.RawMessage(`{"delivered":"none","reason":"waking"}`)}
+		}
+		return nil
+	})
+	w := send(`{"text":"hello","client_msg_id":"cold-input"}`)
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) || !strings.Contains(w.Body.String(), `"blocker":"waking"`) {
+		t.Fatalf("answer: %d %s, want 202 with the message kept as waking", w.Code, w.Body)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var saved map[string][]struct{ ID string }
+		ok, err := setting(t.Context(), "assistant.undelivered", &saved)
+		if ok && err == nil && len(saved["main-0001"]) == 0 && sends() == 2 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the kept message was not delivered: %d sends, kept %+v, %v", sends(), saved, err)
+		}
 	}
 }

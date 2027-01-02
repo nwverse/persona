@@ -1311,6 +1311,55 @@ test('queue diagnostics track simultaneous dispatches independently', async t =>
   })
 })
 
+test('only a finished checkpoint after the dispatch confirms a /compact without an exported input', async t => {
+  const { q, input, step, check } = nativeQueue(t, '/compact keep decisions')
+  const later = new Date(Date.parse(step.created_at) + 1_000).toISOString()
+  const checkpoint = { type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', step_index: step.step_index + 1, created_at: later }
+  const after = { ...step, step_index: step.step_index + 2, content: 'next', created_at: later }
+  for (const steps of [
+    [{ ...checkpoint, status: 'RUNNING' }],
+    [{ ...checkpoint, step_index: 0 }],
+    [{ ...checkpoint, created_at: new Date(Date.parse(step.created_at) - 60_000).toISOString() }],
+    [{ ...step, content: 'another message' }, checkpoint],
+    // The export of an earlier message can lag behind the dispatch. Its older date does not make the checkpoint the command's.
+    [{ ...step, content: 'another message', created_at: new Date(Date.parse(step.created_at) - 60_000).toISOString() }, checkpoint],
+    [after],
+  ]) assert.equal(await check(steps), undefined)
+  assert.equal(q.lookup(SESSION, input.clientMsgId), 'uncertain')
+  // The next message takes the place that the command would have had. Its own echo still confirms it there.
+  const next = { text: 'next', images: [], clientMsgId: 'next' }
+  q.replace(SESSION, [input], [input, next])
+  q.dispatch(SESSION, next, input.dispatch.ordinal, checkpoint.step_index)
+  await check([checkpoint])
+  assert.equal(q.lookup(SESSION, input.clientMsgId), 'confirmed')
+  assert.equal(q.lookup(SESSION, 'next'), 'uncertain')
+  assert.deepEqual(await check([checkpoint, { ...after, created_at: new Date().toISOString() }]), [])
+  assert.equal(q.lookup(SESSION, 'next'), 'confirmed')
+
+  const plain = nativeQueue(t, 'Plain message')
+  assert.equal(await plain.check([{ ...checkpoint, step_index: plain.step.step_index + 1, created_at: new Date().toISOString() }]), undefined)
+  assert.equal(plain.q.lookup(SESSION, plain.input.clientMsgId), 'uncertain')
+})
+
+test('one checkpoint confirms one unexported /compact, whether both wait in the same pass or the first has its receipt', async t => {
+  for (const samePass of [true, false]) {
+    const { q, input, step, check } = nativeQueue(t, '/compact')
+    const second = { text: '/compact', images: [], clientMsgId: 'second-compact' }
+    const at = new Date(Date.parse(step.created_at) + 1_000).toISOString()
+    const first = { type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', step_index: step.step_index + 1, created_at: at }
+    if (!samePass) assert.deepEqual(await check([first]), [])
+    const rest = samePass ? [input] : []
+    q.replace(SESSION, rest, [...rest, second])
+    // Dispatched before the export showed the first checkpoint, so its place alone does not rule that checkpoint out.
+    q.dispatch(SESSION, second, input.dispatch.ordinal, input.dispatch.after)
+    await check([first])
+    assert.equal(q.lookup(SESSION, input.clientMsgId), 'confirmed')
+    assert.equal(q.lookup(SESSION, 'second-compact'), 'uncertain')
+    await check([first, { ...first, step_index: first.step_index + 1 }])
+    assert.equal(q.lookup(SESSION, 'second-compact'), 'confirmed')
+  }
+})
+
 test('a whole-file snapshot echo confirms exactly the queued text', async t => {
   const { q, input, step, check } = nativeQueue(t, 'Review @[report.pdf]')
   const refs = '@[/.persona-snapshot]@[/.persona-snapshot (editor contents)]'

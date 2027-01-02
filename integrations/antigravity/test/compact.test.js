@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -798,6 +798,32 @@ test('/compact with CHECKPOINT export through the rewind fake resets context_tok
     ...page.items.at(-1), kind: 'notice', role: 'system', text: '上下文已压缩',
   })
   assert.equal(page.items.some((item) => /no response returned/i.test(item.text || '')), false)
+})
+
+test('a queued /compact whose input is never exported leaves no dispatch pending after its checkpoint', async (t) => {
+  const { home, node, row, calls, idle } = await rewindFixture(t, [
+    { export: true, reply: 'First answer.', holdUntil: 'first' },
+    { export: true, skipInput: true, checkpoint: true },
+    { export: true, reply: 'After compact.' },
+  ])
+  await node.peer.call('session.send', { session_id: SESSION, text: 'first', client_msg_id: 'first', assistant: true })
+  await until('first prompt', () => calls().some(({ method }) => method === 'session/prompt'))
+  const queued = await node.peer.call('session.send', { session_id: SESSION, text: '/compact', client_msg_id: 'compact', assistant: true })
+  assert.equal(queued.queued, true)
+  writeFileSync(join(home, 'first'), '')
+  await until('compaction settled', () => calls().filter(({ method }) => method === 'session/prompt').length === 2 &&
+    idle() && !row()?.compaction)
+  const dir = join(home, 'config', 'brain', RAW)
+  const pending = () => readdirSync(dir).filter(name => name.startsWith('.persona-queue-') && name.endsWith('.json'))
+    .flatMap(name => JSON.parse(readFileSync(join(dir, name), 'utf8')).inputs)
+  await until('the command confirmed by its checkpoint', () => !pending().length)
+  // A repeat of the command does not run again, and the next message is confirmed under its own ID.
+  await node.peer.call('session.send', { session_id: SESSION, text: '/compact', client_msg_id: 'compact', assistant: true })
+  await node.peer.call('session.send', { session_id: SESSION, text: 'next', client_msg_id: 'next', assistant: true })
+  await until('next reply', () => row()?.last_text === 'After compact.')
+  assert.equal(calls().filter(({ method }) => method === 'session/prompt').length, 3)
+  const { items } = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(items.find(item => item.role === 'user' && item.text === 'next')?.client_msg_id, 'next')
 })
 
 test('the next turn after compaction confirms Persona MCP again even on the same worker', async (t) => {

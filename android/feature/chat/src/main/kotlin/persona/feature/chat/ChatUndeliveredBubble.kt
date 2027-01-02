@@ -30,6 +30,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import persona.core.moduleapi.SecondaryAction
 import persona.core.contracts.Session
+import persona.core.contracts.UndeliveredBlocker
 import persona.core.contracts.UndeliveredMessage
 import persona.core.contracts.UndeliveredReason
 import persona.core.designsystem.JAction
@@ -77,7 +78,9 @@ internal fun undeliveredBubbleActions(
     val queued = message.isQueued && !backgroundBlocked
     val canStopBackground = includeStopBackground && backgroundBlocked &&
         DeliveryAction.StopBackgroundAndSend.available(canSend)
+    // Send now interrupts the current turn: for a message waking its idle conversation that turn would be its own.
     val canSendQueuedNow = queued && canSendNow && message.computer.isNullOrBlank() &&
+        message.blocker != UndeliveredBlocker.WAKING &&
         DeliveryAction.SendNow.available(canSend)
     val canRetry = message.canRetry && DeliveryAction.Retry.available(canSend)
     val canDelete = message.canDelete

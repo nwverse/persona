@@ -72,7 +72,7 @@ func TestMessageRetryAfterRefusalWithOpIDIsSent(t *testing.T) {
 }
 
 func TestMessageReceiptDoesNotReopenUnknownOrDelivered(t *testing.T) {
-	hub, node := quietRelayHub(t)
+	hub, node := quietRelayHub(t, false)
 	clientoptest.CheckOwnerInputMark(t, func(device, extension, body string) map[string]any {
 		who := principal{ID: device, Role: roleFull, Extension: extension}
 		r := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/server/main-0001/messages", strings.NewReader(body))

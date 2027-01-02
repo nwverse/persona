@@ -33,7 +33,7 @@ func (s *quietRelayHubStore) SettleSend(ctx context.Context, id, state string) e
 	return s.sends.SettleSend(ctx, id, state)
 }
 
-func quietRelayHub(t *testing.T) (*Hub, *assistantNode) {
+func quietRelayHub(t *testing.T, loops bool) (*Hub, *assistantNode) {
 	t.Helper()
 	h := newTestHub(t)
 	h.store = &quietRelayHubStore{
@@ -59,7 +59,7 @@ func quietRelayHub(t *testing.T) (*Hub, *assistantNode) {
 	for _, s := range list {
 		n.known[s.SessionID] = true
 	}
-	connectAssistant(t, h)
+	connectAssistantWithModulesOff(t, h, loops, nil)
 	eventually(t, 5*time.Second, "main conversation reported", func() bool { return h.isMainOn("server", "main-0001") })
 	return h, n
 }
@@ -79,7 +79,7 @@ func postUserMessage(h *Hub, m *Machine, sid, body string) *httptest.ResponseRec
 //     without swallowing a quiet relay that arrived in between.
 //   - A user message to an ordinary Agent session is completely unaffected.
 func TestUserSendDrainsQuietRelayEndToEnd(t *testing.T) {
-	h, n := quietRelayHub(t)
+	h, n := quietRelayHub(t, false)
 
 	// Another conversation sends a wake:false message to the main conversation.
 	out, isErr := tool(t, h, n, "lead-0002", "conversation_send", `{"id":"main-0001","text":"Quiet sync #1.","wake":false}`)
