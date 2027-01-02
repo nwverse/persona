@@ -1090,25 +1090,34 @@ export function extractShellGates(tools) {
   return out
 }
 
-const EXEC_PREFIX = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'timeout', 'sudo', 'xargs', '!', '{', 'then', 'do', 'else', 'elif'])
+const EXEC_PREFIX = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'timeout', 'sudo', 'xargs', 'if', 'while', 'until', 'coproc', 'builtin', '!', '{', 'then', 'do', 'else', 'elif'])
 const PREFIX_ARG_FLAGS = {
-  env: new Set(['-u', '-C', '-S', '-P', '--unset', '--chdir', '--split-string', '--argv0', '--block-signal', '--default-signal', '--ignore-signal']),
+  env: new Set(['-u', '-C', '-S', '-P', '-a', '--unset', '--chdir', '--split-string', '--argv0', '--block-signal', '--default-signal', '--ignore-signal']),
   exec: new Set(['-a']),
-  nice: new Set(['-n']),
-  timeout: new Set(['-s', '-k']),
-  sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-t']),
+  nice: new Set(['-n', '--adjustment']),
+  timeout: new Set(['-s', '-k', '--signal', '--kill-after']),
+  sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-t', '-r', '-U', '-D', '-R', '-T', '--user', '--group', '--close-from', '--host', '--prompt', '--type', '--role', '--other-user', '--chdir', '--chroot', '--command-timeout']),
   xargs: new Set(['-I', '-L', '-n', '-P', '-s', '-E', '-d', '-a', '-R', '-S', '-J', '--arg-file', '--delimiter', '--max-args', '--max-procs', '--max-chars', '--process-slot-var']),
 }
 const XARGS_CLUSTER_ARG_RE = /^-[0tprxov]*[ILnPsEdaRSJ]$/
+const ENV_VAR_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/
 
 function splitEnvString(str) {
-  const out = []
+  const args = []
+  const emptyArgs = []
   let cur = ''
+  let emptyCur = ''
   let hasTok = false
+  const appendBoth = (s) => {
+    cur += s
+    emptyCur += s
+  }
   const flush = () => {
     if (!hasTok) return
-    out.push(cur)
+    args.push(cur)
+    emptyArgs.push(emptyCur)
     cur = ''
+    emptyCur = ''
     hasTok = false
   }
   const n = str.length
@@ -1123,7 +1132,7 @@ function splitEnvString(str) {
     if (ch === "'") {
       hasTok = true
       i++
-      while (i < n && str[i] !== "'") cur += str[i++]
+      while (i < n && str[i] !== "'") appendBoth(str[i++])
       if (i < n) i++
       continue
     }
@@ -1135,19 +1144,27 @@ function splitEnvString(str) {
           const next = str[i + 1]
           if (next === 'c') {
             flush()
-            return out
+            return { args, emptyArgs }
           }
-          if (next === '_') cur += ' '
-          else if (next === 't') cur += '\t'
-          else if (next === 'n') cur += '\n'
-          else if (next === 'r') cur += '\r'
-          else if (next === 'f') cur += '\f'
-          else if (next === 'v') cur += '\v'
-          else cur += next
+          if (next === '_') appendBoth(' ')
+          else if (next === 't') appendBoth('\t')
+          else if (next === 'n') appendBoth('\n')
+          else if (next === 'r') appendBoth('\r')
+          else if (next === 'f') appendBoth('\f')
+          else if (next === 'v') appendBoth('\v')
+          else appendBoth(next)
           i += 2
           continue
         }
-        cur += str[i++]
+        if (str[i] === '$') {
+          const m = ENV_VAR_RE.exec(str.slice(i))
+          if (m) {
+            cur += m[0]
+            i += m[0].length
+            continue
+          }
+        }
+        appendBoth(str[i++])
       }
       if (i < n) i++
       continue
@@ -1156,7 +1173,7 @@ function splitEnvString(str) {
       const next = str[i + 1]
       if (next === 'c') {
         flush()
-        return out
+        return { args, emptyArgs }
       }
       if (next === '_') {
         flush()
@@ -1164,21 +1181,30 @@ function splitEnvString(str) {
         continue
       }
       hasTok = true
-      if (next === 't') cur += '\t'
-      else if (next === 'n') cur += '\n'
-      else if (next === 'r') cur += '\r'
-      else if (next === 'f') cur += '\f'
-      else if (next === 'v') cur += '\v'
-      else cur += next
+      if (next === 't') appendBoth('\t')
+      else if (next === 'n') appendBoth('\n')
+      else if (next === 'r') appendBoth('\r')
+      else if (next === 'f') appendBoth('\f')
+      else if (next === 'v') appendBoth('\v')
+      else appendBoth(next)
       i += 2
       continue
     }
+    if (ch === '$') {
+      const m = ENV_VAR_RE.exec(str.slice(i))
+      if (m) {
+        hasTok = true
+        cur += m[0]
+        i += m[0].length
+        continue
+      }
+    }
     hasTok = true
-    cur += ch
+    appendBoth(ch)
     i++
   }
   flush()
-  return out
+  return { args, emptyArgs }
 }
 
 const ENV_LONG_VALUE_FLAGS = new Set(['--unset', '--chdir', '--argv0', '--block-signal', '--default-signal', '--ignore-signal'])
@@ -1186,31 +1212,28 @@ const ENV_SHORT_VALUE_FLAGS = new Set(['u', 'C', 'a', 'P'])
 
 function envSplitExpansions(cmdArgs, envIdx, vanishSkip, scriptArgs = cmdArgs) {
   if (!isShellPrefix(cmdArgs, envIdx, vanishSkip)) return []
-  const build = (str, restStart) => {
-    const parts = splitEnvString(str)
+  const build = (argStr, scriptStr, restStart) => {
+    const parts = splitEnvString(argStr)
+    const scriptParts = argStr === scriptStr ? parts : splitEnvString(scriptStr)
+    const aligned = parts.args.length === scriptParts.args.length
     const tailArgs = cmdArgs.slice(restStart)
     const tailScriptArgs = scriptArgs.slice(restStart)
     const tailSkip = vanishSkip ? vanishSkip.slice(restStart) : tailArgs.map(() => 0)
     return {
-      args: ['env', ...parts, ...tailArgs],
-      scriptArgs: ['env', ...parts, ...tailScriptArgs],
-      vanishSkip: [0, ...parts.map(() => 0), ...tailSkip],
+      args: ['env', ...parts.args, ...tailArgs],
+      emptyArgs: ['env', ...parts.emptyArgs, ...tailArgs],
+      scriptArgs: ['env', ...(aligned ? scriptParts.args : parts.args), ...tailScriptArgs],
+      forceScriptPrefixOnly: !aligned,
+      vanishSkip: [0, ...parts.args.map(() => 0), ...tailSkip],
     }
   }
   const collectSplit = (argStart) => {
     const results = []
     for (let m = argStart; m < cmdArgs.length; ) {
       const skip = vanishSkip?.[m] ?? 0
-      const parts = splitEnvString(scriptArgs[m])
-      if (parts.length > 0 || !skip) {
-        const tailArgs = cmdArgs.slice(m + 1)
-        const tailScriptArgs = scriptArgs.slice(m + 1)
-        const tailSkip = vanishSkip ? vanishSkip.slice(m + 1) : tailArgs.map(() => 0)
-        results.push({
-          args: ['env', ...parts, ...tailArgs],
-          scriptArgs: ['env', ...parts, ...tailScriptArgs],
-          vanishSkip: [0, ...parts.map(() => 0), ...tailSkip],
-        })
+      const entry = build(cmdArgs[m], scriptArgs[m], m + 1)
+      if (entry.args.length - (cmdArgs.length - (m + 1)) > 1 || !skip) {
+        results.push(entry)
       }
       if (!skip) break
       m += skip
@@ -1231,9 +1254,10 @@ function envSplitExpansions(cmdArgs, envIdx, vanishSkip, scriptArgs = cmdArgs) {
     }
     if (arg.startsWith('--')) {
       if (arg.startsWith('--split-string=')) {
+        const argStr = arg.slice('--split-string='.length)
         const rawArg = scriptArgs[j]
         const eq = rawArg.indexOf('=')
-        return [build(eq >= 0 ? rawArg.slice(eq + 1) : arg.slice('--split-string='.length), j + 1)]
+        return [build(argStr, eq >= 0 ? rawArg.slice(eq + 1) : argStr, j + 1)]
       }
       if (arg === '--split-string') {
         return collectSplit(j + 1)
@@ -1245,9 +1269,10 @@ function envSplitExpansions(cmdArgs, envIdx, vanishSkip, scriptArgs = cmdArgs) {
       const ch = arg[k]
       if (ch === 'S') {
         if (k + 1 < arg.length) {
+          const argStr = arg.slice(k + 1)
           const rawArg = scriptArgs[j]
-          const attached = rawArg.startsWith(arg.slice(0, k + 1)) ? rawArg.slice(k + 1) : arg.slice(k + 1)
-          return [build(attached, j + 1)]
+          const attached = rawArg.startsWith(arg.slice(0, k + 1)) ? rawArg.slice(k + 1) : argStr
+          return [build(argStr, attached, j + 1)]
         }
         return collectSplit(j + 1)
       }
@@ -1475,24 +1500,24 @@ function matchCommand(cmdArgs, stdins, gates, depth, vanishSkip, prefixOnly = fa
       if (sub) return sub
     } else if (base === 'env') {
       for (const expanded of envSplitExpansions(cmdArgs, i, vanishSkip, scriptArgs)) {
+        const nextScriptPrefixOnly = scriptPrefixOnly || expanded.forceScriptPrefixOnly
         if (!prefixOnly) {
           const direct = matchTokens(expanded.args, gates)
           if (direct) return direct
         }
-        const expKey = JSON.stringify(['E', prefixOnly ? 1 : 0, scriptPrefixOnly ? 1 : 0, expanded.args, expanded.scriptArgs, expanded.vanishSkip, stdins])
+        const expKey = JSON.stringify(['E', prefixOnly ? 1 : 0, nextScriptPrefixOnly ? 1 : 0, expanded.args, expanded.scriptArgs, expanded.vanishSkip, stdins])
         const prevExp = visited.get(expKey)
         if (prevExp === undefined || prevExp > depth + 1) {
           visited.set(expKey, depth + 1)
-          const sub = matchCommand(expanded.args, stdins, gates, depth + 1, expanded.vanishSkip, prefixOnly, expanded.scriptArgs, visited, scriptPrefixOnly)
+          const sub = matchCommand(expanded.args, stdins, gates, depth + 1, expanded.vanishSkip, prefixOnly, expanded.scriptArgs, visited, nextScriptPrefixOnly)
           if (sub) return sub
         }
-        const envEmptyArgs = expanded.args.map((a) => a.replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g, ''))
-        if (envEmptyArgs.some((a, idx) => a !== expanded.args[idx])) {
-          const emptyKey = JSON.stringify(['E', 1, scriptPrefixOnly ? 1 : 0, envEmptyArgs, expanded.scriptArgs, expanded.vanishSkip, stdins])
+        if (expanded.emptyArgs.some((a, idx) => a !== expanded.args[idx])) {
+          const emptyKey = JSON.stringify(['E', 1, nextScriptPrefixOnly ? 1 : 0, expanded.emptyArgs, expanded.scriptArgs, expanded.vanishSkip, stdins])
           const prevEmpty = visited.get(emptyKey)
           if (prevEmpty === undefined || prevEmpty > depth + 1) {
             visited.set(emptyKey, depth + 1)
-            const emptySub = matchCommand(envEmptyArgs, stdins, gates, depth + 1, expanded.vanishSkip, true, expanded.scriptArgs, visited, scriptPrefixOnly)
+            const emptySub = matchCommand(expanded.emptyArgs, stdins, gates, depth + 1, expanded.vanishSkip, true, expanded.scriptArgs, visited, nextScriptPrefixOnly)
             if (emptySub) return emptySub
           }
         }
