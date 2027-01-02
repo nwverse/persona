@@ -740,6 +740,12 @@ func recoverManagedProfile(ctx context.Context, profileDir string) error {
 			return fmt.Errorf("managed browser profile %s process marker pid %d has no verified process start identity; refusing to stop or replace it", profileDir, pid)
 		}
 		if canonical.StillIs(pid) {
+			if err := validateManagedSignalTarget(pid, canonical); err != nil {
+				return err
+			}
+			if err := managedProcessOwnsProfile(pid, profileDir); err != nil {
+				return fmt.Errorf("managed browser profile %s process marker pid %d: %w; refusing to stop or replace it", profileDir, pid, err)
+			}
 			if err := stopManagedOrphanProcessGroup(pid, canonical); err != nil {
 				return err
 			}
@@ -781,6 +787,44 @@ func recoverManagedProfile(ctx context.Context, profileDir string) error {
 	return nil
 }
 
+func managedProcessExited(exited <-chan struct{}) bool {
+	select {
+	case <-exited:
+		return true
+	default:
+		return false
+	}
+}
+
+func stopManagedChildProcess(pid int, procID osproc.ProcIdentity, exited <-chan struct{}, afterExit func()) {
+	if !managedProcessExited(exited) {
+		if validateManagedSignalTarget(pid, procID) == nil {
+			_ = osproc.StopGroup(pid, false)
+		}
+		select {
+		case <-exited:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if !managedProcessExited(exited) {
+		if validateManagedSignalTarget(pid, procID) == nil {
+			_ = osproc.StopGroup(pid, true)
+		}
+		select {
+		case <-exited:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	// Only sweep while the exact child identity is still verified and its exit has not been observed. After Wait
+	// reaps the leader, the PID and process-group ID may be reused, so never signal them again.
+	if !managedProcessExited(exited) && validateManagedSignalTarget(pid, procID) == nil {
+		_ = osproc.SweepGroup(pid, 2*time.Second)
+	}
+	if managedProcessExited(exited) && afterExit != nil {
+		afterExit()
+	}
+}
+
 func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, args []string, profileDir string) (*managedBrowser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -801,36 +845,23 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 		_ = cmd.Wait()
 		close(b.exited)
 	}()
-	if err := writeManagedProcessMarker(profileDir, cmd.Process.Pid); err != nil {
-		_ = osproc.StopGroup(cmd.Process.Pid, true)
+	pid := cmd.Process.Pid
+	procID := osproc.Identify(pid).Canonical()
+	if err := writeManagedProcessMarker(profileDir, pid); err != nil {
+		if !managedProcessExited(b.exited) && validateManagedSignalTarget(pid, procID) == nil {
+			_ = osproc.StopGroup(pid, true)
+		}
 		select {
 		case <-b.exited:
 		case <-time.After(2 * time.Second):
 		}
-		_ = osproc.SweepGroup(cmd.Process.Pid, 2*time.Second)
 		removeManagedProcessMarker(profileDir)
 		return nil, &managedProcessError{err: fmt.Errorf("record %s managed browser process: %w", bin.Name(), err)}
 	}
 	var stopOnce sync.Once
 	stopProc := func() {
 		stopOnce.Do(func() {
-			pid := cmd.Process.Pid
-			_ = osproc.StopGroup(pid, false)
-			select {
-			case <-b.exited:
-			case <-time.After(2 * time.Second):
-				_ = osproc.StopGroup(pid, true)
-				select {
-				case <-b.exited:
-				case <-time.After(2 * time.Second):
-				}
-			}
-			_ = osproc.SweepGroup(pid, 2*time.Second)
-			select {
-			case <-b.exited:
-				removeManagedProcessMarker(profileDir)
-			default:
-			}
+			stopManagedChildProcess(pid, procID, b.exited, func() { removeManagedProcessMarker(profileDir) })
 		})
 	}
 	b.stopProc = stopProc

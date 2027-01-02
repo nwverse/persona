@@ -621,6 +621,11 @@ func TestManagedLinuxCDPRecoversLiveProfileOrphan(t *testing.T) {
 
 	// A live orphan left by an abnormal node exit holds the profile marker and singleton lock; recovery stops its
 	// process group before clearing the port file so a replacement browser can acquire the profile lock.
+	oldCmdline := managedProcessCmdline
+	defer func() { managedProcessCmdline = oldCmdline }()
+	managedProcessCmdline = func(int) ([]string, error) {
+		return []string{"sleep", "--user-data-dir=" + dir, "30"}, nil
+	}
 	cmd := exec.Command("sleep", "30")
 	cmd.SysProcAttr = osproc.GroupAttr()
 	if err := cmd.Start(); err != nil {
@@ -862,6 +867,78 @@ func TestManagedLinuxCDPRecoveryLockRequiresProfileOwnership(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("matching-profile recovery left %s (%v)", name, err)
 		}
+	}
+}
+
+func TestManagedLinuxCDPRecoveryMarkerRequiresProfileOwnership(t *testing.T) {
+	pid, done := startManagedSleepFixture(t, true)
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedProcessMarker(dir, pid); err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, pid)
+	oldCmdline := managedProcessCmdline
+	defer func() { managedProcessCmdline = oldCmdline }()
+
+	managedProcessCmdline = func(int) ([]string, error) {
+		return nil, errors.New("permission denied")
+	}
+	if err := recoverManagedProfile(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "command line") {
+		t.Fatalf("marker unreadable cmdline error = %v, want fail-closed refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("marker owner with unreadable cmdline was signaled")
+	}
+	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
+
+	managedProcessCmdline = func(int) ([]string, error) {
+		return []string{"/opt/chromium", "--user-data-dir=" + filepath.Join(dir, "another-profile")}, nil
+	}
+	if err := recoverManagedProfile(context.Background(), dir); err == nil || !strings.Contains(err.Error(), "does not own profile") {
+		t.Fatalf("marker different-profile error = %v, want fail-closed refusal", err)
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("marker owner with a different user-data-dir was signaled")
+	}
+	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
+
+	managedProcessCmdline = func(int) ([]string, error) {
+		return []string{"/opt/chromium", "--user-data-dir=" + dir}, nil
+	}
+	if err := recoverManagedProfile(context.Background(), dir); err != nil {
+		t.Fatalf("matching marker recovery: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("matching-marker orphan still running")
+	}
+	for _, name := range []string{managedProcessMarker, filepath.Base(lock), filepath.Base(port)} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("matching marker recovery left %s (%v)", name, err)
+		}
+	}
+}
+
+func TestManagedStopChildProcessSkipsExitedProcess(t *testing.T) {
+	pid, _ := startManagedSleepFixture(t, true)
+	procID := osproc.Identify(pid).Canonical()
+	if procID.Start == "" {
+		t.Fatal("sleep fixture has no start identity")
+	}
+	exited := make(chan struct{})
+	close(exited)
+	called := false
+	stopManagedChildProcess(pid, procID, exited, func() { called = true })
+	if !called {
+		t.Fatal("afterExit cleanup was not called for an exited child")
+	}
+	if !osproc.AliveMine(pid) {
+		t.Fatal("exited child path signaled a live process with a reused PID")
 	}
 }
 

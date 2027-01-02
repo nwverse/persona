@@ -672,11 +672,11 @@ func (t *cdpCallTabs) sessionFor(ctx context.Context, alias string) (string, err
 	if t.dlDir != "" {
 		cdpConfigureDownloads(ctx, t.client, sid, t.dlDir)
 	}
+	t.markManagedSession(sid)
 	if err := t.guard.attachTab(ctx, sid); err != nil {
 		t.reapIfDetached(tid, sid)
 		return "", err
 	}
-	t.markManagedSession(sid)
 	if err := cdpEnableManagedProxyAuth(ctx, t.client, sid); err != nil {
 		t.reapIfDetached(tid, sid)
 		return "", err
@@ -699,11 +699,11 @@ func (t *cdpCallTabs) newPage(ctx context.Context) (string, error) {
 	if t.dlDir != "" {
 		cdpConfigureDownloads(ctx, t.client, sid, t.dlDir)
 	}
+	t.markManagedSession(sid)
 	if err := t.guard.attachTab(ctx, sid); err != nil {
 		t.reapIfDetached(tid, sid)
 		return "", err
 	}
-	t.markManagedSession(sid)
 	if err := cdpEnableManagedProxyAuth(ctx, t.client, sid); err != nil {
 		t.reapIfDetached(tid, sid)
 		return "", err
