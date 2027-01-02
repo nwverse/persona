@@ -1,45 +1,120 @@
 """Tests mock_hub's GET /api/v1/assistant/directions/tree (#4352): the leaders' open to-dos, the secretary's group last;
 and its `direction_sessions` (#11516, scripts/mock/direction_sessions_mock.py): the tree's live filed sessions, the
 single read with every standing, the filing write and its Undo, and the switch for a hub without the routes."""
+import gc
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
-import socket
+import re
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
+from unittest import mock
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
+import warnings
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 import mock_process
 
+MOCK_HUB = HERE / "mock_hub.py"
+# Loopback requests must bypass any proxy configured in the environment.
+OPENER = build_opener(ProxyHandler({}))
+# Contended CI runners can stall for >30s under shard load; match test_todo_view_mock's 60s budget.
+STARTUP_TIMEOUT_SECONDS = 60
+STOP_TIMEOUT_SECONDS = 15
+HEALTH_PROBE_TIMEOUT_SECONDS = 5
+REQUEST_TIMEOUT_SECONDS = 15
 
-def start(env):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    log = tempfile.TemporaryFile()
-    process = subprocess.Popen(["python3", "-I", str(Path(__file__).with_name("mock_hub.py"))],
-                               env=dict(os.environ, PORT=str(port), **env), stdout=log, stderr=log)
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        if process.poll() is not None:
-            raise RuntimeError("mock hub did not start")
+
+def _read_log(log):
+    name = getattr(log, "name", None)
+    if isinstance(name, str) and name:
         try:
-            with urlopen(base + "/api/v1/health", timeout=1):
-                return base, process, log
-        except (URLError, TimeoutError):
-            time.sleep(0.1)
-    raise RuntimeError("mock hub start timed out")
+            return Path(name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+    try:
+        log.flush()
+        log.seek(0)
+        return log.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def start(env, *, startup_timeout=STARTUP_TIMEOUT_SECONDS, script=MOCK_HUB):
+    # PORT=0 lets mock_hub bind an ephemeral loopback port directly instead of racing concurrent
+    # CI shard suites over a pre-probed port. delete=False keeps the log readable by path on
+    # Windows while the child writes it; stop() closes and removes it.
+    log = tempfile.NamedTemporaryFile(prefix="direction-tree-mock-", suffix=".log", delete=False)
+    process = None
+    try:
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
+        # -u: -I ignores PYTHONUNBUFFERED, so unbuffered stdio keeps port and error lines visible.
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-u", str(script)],
+            env=dict(clean, PORT="0", **env),
+            stdout=log,
+            stderr=log,
+        )
+        base = None
+        last_err = None
+        deadline = time.monotonic() + startup_timeout
+        while time.monotonic() < deadline:
+            code = process.poll()
+            if code is not None:
+                output = _read_log(log)[-2000:].strip()
+                raise RuntimeError(f"mock hub exited before startup (code {code}): {output}")
+            if base is None:
+                match = re.search(r"^mock hub on 127\.0\.0\.1:(\d+)$", _read_log(log), re.M)
+                if match:
+                    base = f"http://127.0.0.1:{match.group(1)}"
+            if base is not None:
+                probe_floor = min(1.0, max(0.1, startup_timeout))
+                remaining = max(probe_floor, min(HEALTH_PROBE_TIMEOUT_SECONDS, deadline - time.monotonic()))
+                try:
+                    with OPENER.open(base + "/api/v1/health", timeout=remaining):
+                        return base, process, log
+                except HTTPError as err:
+                    last_err = f"HTTP {err.code}"
+                    err.close()
+                except (URLError, TimeoutError, OSError) as err:
+                    last_err = repr(err)
+            sleep_for = min(0.1, deadline - time.monotonic())
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+        code = process.poll()
+        output = _read_log(log)[-2000:].strip()
+        if code is not None:
+            raise RuntimeError(f"mock hub exited before startup (code {code}): {output}")
+        detail = f" (last probe error: {last_err})" if last_err else ""
+        raise RuntimeError(f"mock hub start timed out after {startup_timeout}s{detail}: {output}")
+    except BaseException:
+        stop(process, log)
+        raise
 
 
 def stop(process, log):
-    mock_process.stop(process)
-    log.close()
+    try:
+        if process is not None:
+            mock_process.stop(process, timeout=STOP_TIMEOUT_SECONDS)
+    finally:
+        if log is not None:
+            log.close()
+            name = getattr(log, "name", None)
+            if isinstance(name, str) and name:
+                mock_process.remove_log(name)
 
 
 def get(base, path):
-    with urlopen(Request(base + path, headers={"Authorization": "Bearer mock"}), timeout=3) as response:
+    req = Request(base + path, headers={"Authorization": "Bearer mock"})
+    with OPENER.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.load(response)
 
 
@@ -49,16 +124,17 @@ def put(base, path, body, lang=""):
         headers["Accept-Language"] = lang
     req = Request(base + path, data=json.dumps(body).encode(), headers=headers, method="PUT")
     try:
-        with urlopen(req, timeout=3) as response:
+        with OPENER.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             return response.status, json.load(response)
     except HTTPError as e:
-        return e.code, json.load(e)
+        with e:
+            return e.code, json.load(e)
 
 
 def post(base, path):
     req = Request(base + path, data=b"{}", method="POST",
                   headers={"Authorization": "Bearer mock", "Content-Type": "application/json"})
-    with urlopen(req, timeout=3) as response:
+    with OPENER.open(req, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.load(response)
 
 
@@ -174,18 +250,29 @@ class DirectionTreeMockTests(unittest.TestCase):
         self.addCleanup(stop, process, log)
         with self.assertRaises(HTTPError) as err:
             get(base, "/api/v1/assistant/directions/tree")
-        self.assertEqual(err.exception.code, 404)
+        with err.exception:
+            self.assertEqual(err.exception.code, 404)
 
     def test_an_older_hub_has_none(self):
         base, process, log = start({"MOCK_LEGACY_HUB": "1"})
         self.addCleanup(stop, process, log)
         with self.assertRaises(HTTPError) as err:
             get(base, "/api/v1/assistant/directions/tree")
-        self.assertEqual(err.exception.code, 404)
+        with err.exception:
+            self.assertEqual(err.exception.code, 404)
 
 
 class DirectionSessionsMockTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        base, process, log = start({"MOCK_LEADERS": "1", "MOCK_DIRECTION_SESSIONS": "1"})
+        cls._default_base = base
+        cls.addClassCleanup(stop, process, log)
+
     def start(self, mode="1", **env):
+        if mode == "1" and not env:
+            get(self._default_base, "/mock/reset")
+            return self._default_base
         base, process, log = start({"MOCK_LEADERS": "1", "MOCK_DIRECTION_SESSIONS": mode, **env})
         self.addCleanup(stop, process, log)
         return base
@@ -391,9 +478,143 @@ class DirectionSessionsMockTests(unittest.TestCase):
         get(base, "/mock/direction_sessions?read=fail")
         with self.assertRaises(HTTPError) as err:
             get(base, "/api/v1/assistant/directions/" + first)
-        self.assertEqual(err.exception.code, 503)
+        with err.exception:
+            self.assertEqual(err.exception.code, 503)
         get(base, "/mock/reset")
         self.assertNotIn("sessions_unavailable", get(base, "/api/v1/assistant/directions/" + first))
+
+
+class StartHarnessTests(unittest.TestCase):
+    def test_start_cleans_up_process_and_log_on_early_exit(self):
+        spawned = []
+        opened = []
+        real_popen = subprocess.Popen
+        real_tmp = tempfile.NamedTemporaryFile
+
+        def track_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        def track_tmp(*args, **kwargs):
+            handle = real_tmp(*args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "exit_early.py"
+            script.write_text(
+                "import sys\nprint('early exit diagnostic', file=sys.stderr, flush=True)\nsys.exit(2)\n",
+                encoding="utf-8",
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with mock.patch.object(subprocess, "Popen", side_effect=track_popen), \
+                        mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=track_tmp):
+                    with self.assertRaises(RuntimeError) as err:
+                        start({}, startup_timeout=5, script=script)
+                self.assertIn("early exit diagnostic", str(err.exception))
+                self.assertEqual(len(spawned), 1)
+                self.assertEqual(spawned[0].poll(), 2)
+                self.assertEqual(len(opened), 1)
+                self.assertTrue(opened[0].closed)
+                self.assertFalse(Path(opened[0].name).exists())
+                spawned.clear()
+                opened.clear()
+                gc.collect()
+            self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+
+    def test_start_cleans_up_process_and_log_on_timeout(self):
+        spawned = []
+        opened = []
+        real_popen = subprocess.Popen
+        real_tmp = tempfile.NamedTemporaryFile
+
+        def track_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        def track_tmp(*args, **kwargs):
+            handle = real_tmp(*args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "hang_startup.py"
+            script.write_text(
+                "import sys, time\nprint('slow boot diagnostic', file=sys.stderr, flush=True)\ntime.sleep(60)\n",
+                encoding="utf-8",
+            )
+            real_monotonic = time.monotonic
+            wall_start = real_monotonic()
+            calls = 0
+
+            def fake_monotonic():
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return 0.0
+                if opened and "slow boot diagnostic" in _read_log(opened[0]):
+                    return 100.0 + (real_monotonic() - wall_start)
+                if real_monotonic() - wall_start >= 10.0:
+                    return 100.0 + (real_monotonic() - wall_start)
+                return 0.0
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with mock.patch.object(subprocess, "Popen", side_effect=track_popen), \
+                        mock.patch.object(tempfile, "NamedTemporaryFile", side_effect=track_tmp), \
+                        mock.patch.object(time, "monotonic", side_effect=fake_monotonic):
+                    with self.assertRaises(RuntimeError) as err:
+                        start({}, startup_timeout=0.5, script=script)
+                self.assertIn("timed out", str(err.exception))
+                self.assertIn("slow boot diagnostic", str(err.exception))
+                self.assertEqual(len(spawned), 1)
+                self.assertIsNotNone(spawned[0].poll())
+                self.assertEqual(len(opened), 1)
+                self.assertTrue(opened[0].closed)
+                self.assertFalse(Path(opened[0].name).exists())
+                spawned.clear()
+                opened.clear()
+                gc.collect()
+            self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+
+    def test_loopback_opener_bypasses_proxies(self):
+        # Exercise real loopback requests with unreachable proxy env vars and empty NO_PROXY so
+        # proxy bypass is verified behaviorally rather than via OpenerDirector internals.
+        class OkHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                payload = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), OkHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_port}"
+        proxy_env = {
+            "HTTP_PROXY": "http://127.0.0.1:9",
+            "http_proxy": "http://127.0.0.1:9",
+            "ALL_PROXY": "http://127.0.0.1:9",
+            "all_proxy": "http://127.0.0.1:9",
+            "NO_PROXY": "",
+            "no_proxy": "",
+        }
+        with mock.patch.dict(os.environ, proxy_env):
+            self.assertEqual(get(base, "/api/v1/health"), {"ok": True})
+            fresh = build_opener(ProxyHandler({}))
+            with fresh.open(base + "/api/v1/health", timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                self.assertEqual(json.load(response), {"ok": True})
 
 
 if __name__ == "__main__":
