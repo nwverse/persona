@@ -62,7 +62,7 @@ func (c *Component) TaskSpaceAllowed(ctx context.Context, space string) bool {
 	if space == identity.SpaceHealth {
 		return !spaceDisabled(c.host, space)
 	}
-	return c.host.CheckSpaceTaskCwd(ctx, "", space, "") == nil
+	return c.checkSpaceTaskCwd(ctx, "", space, "") == nil
 }
 
 // applyTaskSpace applies space from a task body to t. Absent keeps the task's track, so an app that does not know

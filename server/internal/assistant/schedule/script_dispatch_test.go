@@ -75,6 +75,9 @@ func newScriptScheduleHarness(t *testing.T, machine string) (*Component, *script
 		WithTaskKnowledge(h.TaskKnowledge),
 		WithWorkoutCollaborators(h.KeepWorkoutReceipt, nil),
 		WithRuntimeCallbacks(nil, nil, h.SnapshotOld, nil, nil, nil, nil),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSpaceWorkspace(h.PrepareSpace, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, nil, nil, h.ScheduleFailureTarget),
 	)
 	c.sched.Loaded = true
 	c.SetScriptManagerID("mgr-test")

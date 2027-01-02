@@ -607,6 +607,14 @@ var movedClusters = []struct {
 		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
 		"ActiveStopLossSnapshot", "ListStopLossDirectives",
 	}},
+	// Project review delivery persistence (#34788, #53491): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/projectreview/projectreviewstore", []string{"project_review.go"}, []string{
+		"ProjectReviewDelivery",
+		"RecordProjectReview", "NextProjectReview", "RetryProjectReview", "SettleProjectReview",
+		"ReserveProjectReviewHistory", "DowngradeProjectReview",
+		"BeginProjectReviewSend", "ConfirmProjectReviewSend", "AdvanceProjectReviewHistory",
+	}},
 	// Client operation idempotency receipt persistence (#34788, #53514): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
 	{"db", "hub/clientop/clientopstore", []string{"client_ops.go"}, []string{

@@ -359,7 +359,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}
 		binding = resolved
 	}
-	if machine != "" && machine == c.host.SettingsMachineID(ctx) && t.SessionID == "" && t.Tier == "" && model.override == (assistantwire.ModelBinding{}) && !model.hasDefaultRouteOverride() {
+	if machine != "" && machine == c.settingsMachineID(ctx) && t.SessionID == "" && t.Tier == "" && model.override == (assistantwire.ModelBinding{}) && !model.hasDefaultRouteOverride() {
 		// Recover only an inherited launcher at dispatch, not when reading settings or continuing a source chat.
 		resolved, err := c.recoverTaskLauncher(ctx, machine, binding)
 		if err != nil {
@@ -386,7 +386,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// Prepare once per run so the canonical node directory is part of compatibility. Space tasks always start in
 	// the Space directory, including when they also carry a separate target work folder.
 	if t.Space != "" || t.Cwd == "" {
-		ex.Cwd, err = c.host.PrepareSpace(ctx, here, t.Space)
+		ex.Cwd, err = c.prepareSpace(ctx, here, t.Space)
 		if err != nil {
 			return taskAttemptResult{task: t, run: run, err: err}
 		}

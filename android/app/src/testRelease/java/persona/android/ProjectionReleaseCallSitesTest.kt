@@ -19,6 +19,8 @@ class ProjectionReleaseCallSitesTest {
 
     @Test fun unshrunkReleaseContainsNoCallsToObservers() {
         for (name in listOf("persona/core/data/AnsweredSessionsKt", "persona/feature/assistant/AssistantFullSearchKt",
+            "persona/core/data/KotlinAgentListAdapter", "persona/core/domain/answer/AnswerBuilder",
+            "persona/core/domain/tasks/AssistantConversation", "persona/core/domain/tasks/BackgroundRoundsKt",
             "persona/feature/agents/AgentHistoryKt", "persona/feature/chat/ChatPageStateKt", "persona/feature/chat/ChildSessionCardsKt",
             "persona/core/domain/rewind/RewindEligibilityKt", "persona/core/domain/rewind/Rewind", "persona/core/domain/rewind/BranchView",
             "persona/feature/chat/InPlaceEditStateKt", "persona/feature/chat/BranchHistoryController",
@@ -61,7 +63,9 @@ class ProjectionReleaseCallSitesTest {
             for (file in classes) {
                 val code = checkNotNull(javaClass.getResourceAsStream("/$file")).use { it.readBytes().toString(Charsets.ISO_8859_1) }
                 for (ref in listOf("persona/core/data/ProjectionAdapters", "persona/core/rustcore/RustCoreProjections",
-                    "persona/core/data/ShadowSidebarChatsAdapter", "persona/core/data/ShadowChatSearchAdapter",
+                    "persona/core/data/ShadowAnswerStepAdapter", "persona/core/data/ShadowBackgroundFoldAdapter",
+                    "persona/core/data/ShadowSortOrderAdapter", "projectAnswer", "projectBackgroundFold", "projectSort",
+                    "answerStep", "sortOrder", "persona/core/data/ShadowSidebarChatsAdapter", "persona/core/data/ShadowChatSearchAdapter",
                     "persona/core/data/ShadowFileKindsAdapter", "projectSidebarChats", "projectChatSearch", "projectFileKinds",
                     "observeChatSearch", "sidebarChats", "persona/core/data/ShadowEntriesAdapter", "persona/core/data/ShadowTriageAdapter",
                     "persona/core/data/ShadowDeepLinksAdapter", "persona/core/data/ShadowProjectionWorker",
