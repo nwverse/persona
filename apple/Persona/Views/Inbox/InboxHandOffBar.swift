@@ -217,22 +217,19 @@ struct InboxHandOffBar: View {
 
     private var chips: some View {
         let asks = handOff.asks
+        let draftAfter = asks.firstIndex(where: { $0.id == "summarize" }) ?? asks.indices.last
         return SidewaysScroll {
             HStack(spacing: Theme.Space.s) {
-                ForEach(Array(asks.enumerated()), id: \.offset) { _, a in
+                ForEach(Array(asks.enumerated()), id: \.offset) { offset, a in
                     FilterChip(title: a.title, symbol: a.symbol, on: false) { queue(a.ask, typed: false) }
                         .accessibilityIdentifier("handoff-chip-\(a.id)")
                         #if os(iOS)
                         .disabled(!handOff.canSubmit)
                         #endif
-                    if a.id == "summarize", let draft {
+                    if offset == draftAfter, let draft {
                         FilterChip(title: draftTitle, symbol: Theme.Icon.draftReply, on: false, action: draft)
                             .accessibilityIdentifier("handoff-chip-draft")
                     }
-                }
-                if !asks.contains(where: { $0.id == "summarize" }), let draft {
-                    FilterChip(title: draftTitle, symbol: Theme.Icon.draftReply, on: false, action: draft)
-                        .accessibilityIdentifier("handoff-chip-draft")
                 }
             }
         }
