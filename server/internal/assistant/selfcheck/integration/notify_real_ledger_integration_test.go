@@ -358,6 +358,82 @@ func startRealManager(t *testing.T, hubURL, token, id string, store assistant.St
 	return m
 }
 
+type outboxResultSaver interface {
+	OutboxSaveResults(ctx context.Context, results []assistantwire.OutboxNotificationResult) error
+}
+
+type cardAttemptWriter interface {
+	AppendInteractionAttempt(context.Context, string, assistantwire.CardAttempt) error
+}
+
+type gatedOutbox struct {
+	assistant.OutboxStore
+	ready <-chan struct{}
+}
+
+func (g *gatedOutbox) OutboxItemsAfter(ctx context.Context, after int64, limit int) ([]db.OutboxItem, error) {
+	select {
+	case <-g.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return g.OutboxStore.OutboxItemsAfter(ctx, after, limit)
+}
+
+type gatedOutboxWithSaver struct {
+	*gatedOutbox
+	outboxResultSaver
+}
+
+type gatedOutboxWithAttempt struct {
+	*gatedOutbox
+	cardAttemptWriter
+}
+
+type gatedOutboxWithReceipts struct {
+	*gatedOutbox
+	outboxResultSaver
+	cardAttemptWriter
+}
+
+// gateOutbox holds outbox replay until ready closes while preserving the exact optional receipt and
+// attempt-audit interfaces implemented by outbox.
+func gateOutbox(outbox assistant.OutboxStore, ready <-chan struct{}) assistant.OutboxStore {
+	base := &gatedOutbox{OutboxStore: outbox, ready: ready}
+	saver, hasSaver := outbox.(outboxResultSaver)
+	writer, hasWriter := outbox.(cardAttemptWriter)
+	switch {
+	case hasSaver && hasWriter:
+		return &gatedOutboxWithReceipts{gatedOutbox: base, outboxResultSaver: saver, cardAttemptWriter: writer}
+	case hasSaver:
+		return &gatedOutboxWithSaver{gatedOutbox: base, outboxResultSaver: saver}
+	case hasWriter:
+		return &gatedOutboxWithAttempt{gatedOutbox: base, cardAttemptWriter: writer}
+	default:
+		return base
+	}
+}
+
+// startRealManagerWithApp connects the default manager so the Hub's initial-hello gate admits
+// GET /api/v1/ws, connects the app through client_hello_ack, and only then releases outbox replay
+// so queued notifications cannot race ahead of the app's ws_notify subscription.
+func startRealManagerWithApp(t *testing.T, hubURL, appToken, mgrToken, id string, store assistant.Store, outbox assistant.OutboxStore, logf func(string, ...any)) (*realApp, *runningRealManager) {
+	t.Helper()
+	ready := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(ready) }) }
+	defer release()
+	mgr := startRealManager(t, hubURL, mgrToken, id, store, gateOutbox(outbox, ready), logf)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := mgr.bh.WaitConnected(waitCtx); err != nil {
+		t.Fatalf("manager %s did not connect: %v", id, err)
+	}
+	app := dialRealApp(t, hubURL, appToken)
+	release()
+	return app, mgr
+}
+
 func realLedgerRows(t *testing.T, st assistant.Store) map[string]assistantwire.CardLedgerCount {
 	t.Helper()
 	var ledger map[string][]assistantwire.CardLedgerCount
@@ -446,9 +522,8 @@ func TestRealHubManagerPostgresLedgerFailureThenHubRestartSettlesLocallyOnce(t *
 	noticeID := queueNotifyWhileHubAway(t, managerDB, realManagerID, realManagerToken, "sub-conv", title, nil)
 
 	hubProc.start()
-	firstApp := dialRealApp(t, hubProc.url, realOwnerToken)
 	logs := &capturedLog{}
-	mgr := startRealManager(t, hubProc.url, realManagerToken, realManagerID, mgrStore, mgrStore, logs.Logf)
+	firstApp, mgr := startRealManagerWithApp(t, hubProc.url, realOwnerToken, realManagerToken, realManagerID, mgrStore, mgrStore, logs.Logf)
 
 	select {
 	case <-mgrStore.attempt:
@@ -473,8 +548,7 @@ func TestRealHubManagerPostgresLedgerFailureThenHubRestartSettlesLocallyOnce(t *
 	}
 	mgrStore.failCard.Store(false)
 	hubProc.start()
-	secondApp := dialRealApp(t, hubProc.url, realOwnerToken)
-	mgr2 := startRealManager(t, hubProc.url, realManagerToken, realManagerID, mgrStore, mgrStore, (&capturedLog{}).Logf)
+	secondApp, mgr2 := startRealManagerWithApp(t, hubProc.url, realOwnerToken, realManagerToken, realManagerID, mgrStore, mgrStore, (&capturedLog{}).Logf)
 	waitForCondition(t, "outbox settles from the persisted local receipt", func() bool {
 		return len(outboxRows(t, managerDB)) == 0 && realLedgerRows(t, mgrStore)["notify_scheduled"].N == 1
 	})
@@ -519,11 +593,10 @@ func TestRealHubTransientReceiptReadFailureKeepsQueuedNotification(t *testing.T)
 	})
 
 	hubProc.start()
-	app := dialRealApp(t, hubProc.url, realOwnerToken)
 	baseStore := repositorystore.New(managerDB)
 	limited := &storeWithoutResultSave{Store: baseStore, OutboxStore: managerDB, batch: baseStore}
 	logs := &capturedLog{}
-	mgr := startRealManager(t, hubProc.url, realManagerToken, realManagerID, limited, limited, logs.Logf)
+	app, mgr := startRealManagerWithApp(t, hubProc.url, realOwnerToken, realManagerToken, realManagerID, limited, limited, logs.Logf)
 	waitForCondition(t, "Hub receipt read failure reached the manager", func() bool {
 		return logs.contains("handover result read failed")
 	})
@@ -631,8 +704,7 @@ func TestRealHubCorruptReceiptDoesNotBlockOutboxBatchReplay(t *testing.T) {
 	}
 
 	hubProc.start()
-	app := dialRealApp(t, hubProc.url, realOwnerToken)
-	mgr := startRealManager(t, hubProc.url, realManagerToken, realManagerID, store, store, (&capturedLog{}).Logf)
+	app, mgr := startRealManagerWithApp(t, hubProc.url, realOwnerToken, realManagerToken, realManagerID, store, store, (&capturedLog{}).Logf)
 	waitForConditionTimeout(t, "corrupt receipt does not block batch replay", 15*time.Second, func() bool {
 		return len(outboxRows(t, managerDB)) == 0 && realLedgerRows(t, store)["notify_scheduled"].N == 1
 	})
