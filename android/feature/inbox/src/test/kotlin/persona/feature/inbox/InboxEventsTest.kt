@@ -217,11 +217,52 @@ class InboxEventsTest {
         val terminal = suggestionAttemptPresentation(reply, attempts[1].copy(retryable = false, retryAfter = 0))
         assertEquals(SuggestionAttemptKind.FailedTerminal, terminal.kind)
         assertFalse(terminal.canRetry)
+        assertFalse(terminal.canRecover)
         assertNull(terminal.retryAfterSeconds)
+
+        val targetChanged = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = false, code = REPLY_TARGET_CHANGED_CODE, retryAfter = 0),
+        )
+        assertEquals(SuggestionAttemptKind.FailedTargetChanged, targetChanged.kind)
+        assertEquals("Edited draft", targetChanged.displayText)
+        assertEquals(R.string.inbox_suggestion_attempt_target_changed_hint, targetChanged.hintLabel)
+        assertFalse(targetChanged.canRetry)
+        assertTrue(targetChanged.canRecover)
+        assertNull(targetChanged.retryAfterSeconds)
+        // Even if retryable were set on reply_target_changed, direct retry stays disabled while recovery stays enabled.
+        val targetChangedRetryable = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = true, code = REPLY_TARGET_CHANGED_CODE),
+        )
+        assertEquals(SuggestionAttemptKind.FailedTargetChanged, targetChangedRetryable.kind)
+        assertFalse(targetChangedRetryable.canRetry)
+        assertTrue(targetChangedRetryable.canRecover)
+        // Done item or non-failed status does not offer target-change recovery; mail target conflict stays terminal.
+        val targetChangedDone = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = false, code = REPLY_TARGET_CHANGED_CODE),
+            itemDone = true,
+        )
+        assertEquals(SuggestionAttemptKind.FailedTerminal, targetChangedDone.kind)
+        assertFalse(targetChangedDone.canRecover)
+        assertFalse(
+            suggestionAttemptPresentation(
+                reply,
+                attempts[1].copy(status = "unknown", retryable = false, code = REPLY_TARGET_CHANGED_CODE),
+            ).canRecover,
+        )
+        val mailTargetChanged = suggestionAttemptPresentation(
+            reply,
+            attempts[1].copy(retryable = false, code = "mail_reply_target_changed"),
+        )
+        assertEquals(SuggestionAttemptKind.FailedTerminal, mailTargetChanged.kind)
+        assertFalse(mailTargetChanged.canRecover)
 
         val doneItem = suggestionAttemptPresentation(reply, attempts[1], itemDone = true)
         assertEquals(SuggestionAttemptKind.FailedTerminal, doneItem.kind)
         assertFalse(doneItem.canRetry)
+        assertFalse(doneItem.canRecover)
 
         val sent = suggestionAttemptPresentation(reply, InboxSuggestionAttempt(version = 2L, status = "sent", text = "Sent draft"))
         assertEquals(SuggestionAttemptKind.Sent, sent.kind)

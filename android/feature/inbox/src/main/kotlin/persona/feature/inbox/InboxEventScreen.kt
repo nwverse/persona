@@ -602,7 +602,13 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
     }
     fun act(action: SuggestionAction, text: String?) {
         if (busy != null) return
-        if (presentation != null && (action != SuggestionAction.Confirm || !presentation.canRetry)) return
+        if (presentation != null) {
+            val allowed = when (action) {
+                SuggestionAction.Confirm -> presentation.canRetry
+                SuggestionAction.Reject, SuggestionAction.Instruct -> presentation.canRecover
+            }
+            if (!allowed) return
+        }
         if (action == SuggestionAction.Confirm && !senderSelection.canSend) return
         val chosenSender = if (action == SuggestionAction.Confirm && senderSelection.hasOptions) senderSelection.effectiveKey else null
         val baselineAttempt = attempt
@@ -646,7 +652,9 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
                 val senderInvalidated = action == SuggestionAction.Confirm && isInboxSenderInvalidation(e, chosenSender != null)
                 val lockedLocally = isReplyConfirm &&
                     uncertainStore.snapshot.value.uncertain.containsKey(suggestionAttemptLockKey(itemId, manager, suggestion.version))
-                if (cardGone || latestAttempt != null || lockedLocally) editing = false
+                val keepsRecoveryEditor = action == SuggestionAction.Instruct &&
+                    latestAttempt?.let { suggestionAttemptPresentation(suggestion, it, itemDone = latest?.item?.isDone == true).canRecover } == true
+                if (cardGone || (latestAttempt != null && !keepsRecoveryEditor) || lockedLocally) editing = false
                 if (senderInvalidated) {
                     last = null
                     senders.refreshAfterInvalidation()
@@ -665,9 +673,11 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
         }
     }
     val showSenders = (presentation == null ||
-        (presentation.kind != SuggestionAttemptKind.Sent && presentation.kind != SuggestionAttemptKind.FailedTerminal)) &&
+        (presentation.kind != SuggestionAttemptKind.Sent &&
+            presentation.kind != SuggestionAttemptKind.FailedTargetChanged &&
+            presentation.kind != SuggestionAttemptKind.FailedTerminal)) &&
         (senderSelection.hasOptions || senderSelection.loading)
-    JCard(modifier, status = if (needsYou && (presentation == null || presentation.canRetry)) Status.NeedsYou else null) {
+    JCard(modifier, status = if (needsYou && (presentation == null || presentation.canRetry || presentation.canRecover)) Status.NeedsYou else null) {
         if (presentation == null) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
                 JIcon(PhIcons.Sparkle, null, size = Tokens.Space.l, tint = palette.accent, decorative = true)
@@ -680,7 +690,9 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
             }
         } else {
             val statusColor = when (presentation.kind) {
-                SuggestionAttemptKind.FailedRetryable, SuggestionAttemptKind.FailedTerminal -> palette.danger.text
+                SuggestionAttemptKind.FailedRetryable,
+                SuggestionAttemptKind.FailedTargetChanged,
+                SuggestionAttemptKind.FailedTerminal -> palette.danger.text
                 SuggestionAttemptKind.Sent -> palette.done.text
                 SuggestionAttemptKind.Sending, SuggestionAttemptKind.Unknown -> palette.ink2
             }
@@ -698,7 +710,9 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
                         tint = palette.caution,
                         decorative = true,
                     )
-                    SuggestionAttemptKind.FailedRetryable, SuggestionAttemptKind.FailedTerminal -> JIcon(
+                    SuggestionAttemptKind.FailedRetryable,
+                    SuggestionAttemptKind.FailedTargetChanged,
+                    SuggestionAttemptKind.FailedTerminal -> JIcon(
                         PhIcons.WarningCircle,
                         null,
                         size = Tokens.Space.l,
@@ -749,31 +763,34 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
             OutboundSenderPicker(senders, enabled = busy == null && (presentation == null || presentation.canRetry))
         }
         notice?.let { JNotice(it, Modifier.padding(top = Tokens.Space.s), status = Status.NeedsYou) }
-        if (presentation == null || presentation.canRetry) {
+        if (presentation == null || presentation.canRetry || presentation.canRecover) {
             Spacer(Modifier.padding(top = Tokens.Space.s))
             Row(
                 Modifier.fillMaxWidth(),
-                horizontalArrangement = if (presentation == null) Arrangement.spacedBy(Tokens.Space.s) else Arrangement.End,
+                horizontalArrangement = if (presentation == null || presentation.canRecover) Arrangement.spacedBy(Tokens.Space.s) else Arrangement.End,
             ) {
-                val confirmLabel = if (presentation != null) stringResource(R.string.inbox_retry) else stringResource(buttons.confirm)
-                val confirmPayload = if (presentation != null) retryConfirmText(suggestion, presentation.attempt) else null
-                JButton(
-                    confirmLabel,
-                    { act(SuggestionAction.Confirm, confirmPayload) },
-                    if (presentation == null) Modifier.weight(1f) else Modifier,
-                    size = JButtonSize.Small,
-                    enabled = busy == null && senderSelection.canSend,
-                    loading = busy == SuggestionAction.Confirm,
-                )
-                if (presentation == null && buttons.editable) JButton(
-                    stringResource(R.string.inbox_suggestion_edit),
+                if (presentation == null || presentation.canRetry) {
+                    val confirmLabel = if (presentation != null) stringResource(R.string.inbox_retry) else stringResource(buttons.confirm)
+                    val confirmPayload = if (presentation != null) retryConfirmText(suggestion, presentation.attempt) else null
+                    JButton(
+                        confirmLabel,
+                        { act(SuggestionAction.Confirm, confirmPayload) },
+                        if (presentation == null) Modifier.weight(1f) else Modifier,
+                        size = JButtonSize.Small,
+                        enabled = busy == null && senderSelection.canSend,
+                        loading = busy == SuggestionAction.Confirm,
+                    )
+                }
+                if ((presentation == null || presentation.canRecover) && buttons.editable) JButton(
+                    stringResource(if (presentation?.canRecover == true) R.string.inbox_suggestion_say else R.string.inbox_suggestion_edit),
                     { notice = null; editing = true },
                     Modifier.weight(1f),
-                    kind = JButtonKind.Secondary,
+                    kind = if (presentation?.canRecover == true) JButtonKind.Primary else JButtonKind.Secondary,
                     size = JButtonSize.Small,
                     enabled = busy == null,
+                    loading = presentation?.canRecover == true && busy == SuggestionAction.Instruct,
                 )
-                if (presentation == null) JButton(
+                if (presentation == null || presentation.canRecover) JButton(
                     stringResource(R.string.inbox_suggestion_reject),
                     { act(SuggestionAction.Reject, null) },
                     Modifier.weight(1f),
@@ -785,10 +802,19 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
             }
         }
     }
-    if (editing && presentation == null) SuggestionEditor(itemId, suggestion, buttons, senders, busy, notice = notice,
+    if (editing && (presentation == null || presentation.canRecover)) SuggestionEditor(
+        itemId = itemId,
+        suggestion = suggestion,
+        buttons = buttons,
+        senders = senders,
+        busy = busy,
+        notice = notice,
+        allowConfirm = presentation == null,
+        initialText = presentation?.displayText ?: suggestion.text,
         onConfirm = { text -> act(SuggestionAction.Confirm, confirmText(suggestion, text)) },
         onInstruct = { words -> act(SuggestionAction.Instruct, words.trim()) },
-        onDismiss = { if (busy == null) { editing = false; notice = null } })
+        onDismiss = { if (busy == null) { editing = false; notice = null } },
+    )
 }
 
 /** Edit: the suggestion's text to change and confirm, or "Say something" to tell the processing conversation instead. */
@@ -800,25 +826,41 @@ private fun SuggestionEditor(
     senders: OutboundSenderPickerState,
     busy: SuggestionAction?,
     notice: String? = null,
+    allowConfirm: Boolean = true,
+    initialText: String = suggestion.text,
     onConfirm: (String) -> Unit,
     onInstruct: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var text by rememberSaveable(itemId, suggestion.version) { mutableStateOf(suggestion.text) }
+    var text by rememberSaveable(itemId, suggestion.version) { mutableStateOf(initialText) }
     var words by rememberSaveable(itemId, suggestion.version) { mutableStateOf("") }
     val senderSelection = senders.selection
-    JSheet(onDismiss = onDismiss, title = stringResource(R.string.inbox_suggestion_editor_title), dismissible = busy == null, scrollable = true) {
+    val titleRes = if (allowConfirm) R.string.inbox_suggestion_editor_title else R.string.inbox_suggestion_say
+    JSheet(onDismiss = onDismiss, title = stringResource(titleRes), dismissible = busy == null, scrollable = true) {
         Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-            if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = busy == null)
-            JTextField(text, { text = it }, Modifier.fillMaxWidth(), label = stringResource(suggestionKindLabel(suggestion)), minLines = 3, maxLines = 10)
+            if (allowConfirm) {
+                if (senderSelection.hasOptions || senderSelection.loading) OutboundSenderPicker(senders, enabled = busy == null)
+                JTextField(text, { text = it }, Modifier.fillMaxWidth(), label = stringResource(suggestionKindLabel(suggestion)), minLines = 3, maxLines = 10)
+            } else {
+                Text(initialText, style = PersonaTheme.type.body, color = PersonaTheme.palette.ink2)
+            }
             notice?.let { JNotice(it, status = Status.NeedsYou) }
-            JButton(stringResource(buttons.confirm), { onConfirm(text) }, Modifier.fillMaxWidth(), size = JButtonSize.Medium,
-                enabled = busy == null && text.isNotBlank() && senderSelection.canSend, loading = busy == SuggestionAction.Confirm)
+            if (allowConfirm) {
+                JButton(stringResource(buttons.confirm), { onConfirm(text) }, Modifier.fillMaxWidth(), size = JButtonSize.Medium,
+                    enabled = busy == null && text.isNotBlank() && senderSelection.canSend, loading = busy == SuggestionAction.Confirm)
+            }
             JDivider()
             JTextField(words, { words = it }, Modifier.fillMaxWidth(), label = stringResource(R.string.inbox_suggestion_say),
                 placeholder = stringResource(R.string.inbox_suggestion_say_hint), minLines = 2)
-            JButton(stringResource(R.string.inbox_suggestion_say_send), { onInstruct(words) }, Modifier.fillMaxWidth(), kind = JButtonKind.Secondary,
-                size = JButtonSize.Medium, enabled = busy == null && words.isNotBlank(), loading = busy == SuggestionAction.Instruct)
+            JButton(
+                stringResource(R.string.inbox_suggestion_say_send),
+                { onInstruct(words) },
+                Modifier.fillMaxWidth(),
+                kind = if (allowConfirm) JButtonKind.Secondary else JButtonKind.Primary,
+                size = JButtonSize.Medium,
+                enabled = busy == null && words.isNotBlank(),
+                loading = busy == SuggestionAction.Instruct,
+            )
         }
     }
 }

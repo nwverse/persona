@@ -979,4 +979,73 @@ class InboxEventDetailTest {
         rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
         rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
     }
+
+    @Test fun replyTargetChangedKeepsSendLockedWhileAllowingRejectAndRedraftInstruction() {
+        val targetChangedAttempt = InboxSuggestionAttempt(
+            version = 2L,
+            status = "failed",
+            retryable = false,
+            code = "reply_target_changed",
+            text = "Edited draft before conflict",
+            at = "2026-11-18T13:00:00Z",
+        )
+        val repo = SuggestionRepo(
+            replyRecord(version = 2L, text = "Original draft", attempts = listOf(targetChangedAttempt)),
+        )
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                Box { InboxEventScreen(repo, InboxEventRoute("reply-1"), navigator) }
+            }
+        }
+
+        // Direct Send and Retry remain hidden; frozen draft and target-changed guidance are shown.
+        rule.onNodeWithText("Reply not sent", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Edited draft before conflict", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Original draft", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText(
+            "New messages arrived in this conversation. Review them and update the draft before sending.",
+            useUnmergedTree = true,
+        ).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+
+        // Recovery via "Tell the AI" opens the sheet without a Send button and submits SuggestionAction.Instruct.
+        rule.onNodeWithText("Tell the AI").performClick()
+        rule.waitForIdle()
+        rule.onNode(hasText("Send") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        rule.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("Update with latest messages")
+        rule.onNode(hasText("Tell AI") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        rule.waitForIdle()
+        assertEquals(1, repo.requests.size)
+        assertEquals(2L, repo.requests[0].version)
+        assertEquals(SuggestionAction.Instruct, repo.requests[0].action)
+        assertEquals("Update with latest messages", repo.requests[0].text)
+
+        // Recovery via "Reject" dismisses the outdated draft via SuggestionAction.Reject.
+        rule.onNodeWithText("Reject").performClick()
+        rule.waitForIdle()
+        assertEquals(2, repo.requests.size)
+        assertEquals(2L, repo.requests[1].version)
+        assertEquals(SuggestionAction.Reject, repo.requests[1].action)
+        assertEquals(null, repo.requests[1].text)
+
+        // Ordinary non-retryable terminal failure stays locked with no recovery actions.
+        repo.snapshot.value = InboxSnapshot(
+            records = listOf(
+                replyRecord(
+                    version = 2L,
+                    text = "Original draft",
+                    attempts = listOf(
+                        targetChangedAttempt.copy(code = "inbox_send_denied"),
+                    ),
+                ),
+            ),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("Open the Inbox or the source to see what needs attention.", useUnmergedTree = true).assertExists()
+        rule.onNodeWithText("Send", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Retry", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Tell the AI", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("Reject", useUnmergedTree = true).assertDoesNotExist()
+    }
 }

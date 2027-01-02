@@ -317,6 +317,7 @@
     <string name="inbox_suggestion_attempt_failed">回复未发送</string>
     <string name="inbox_suggestion_attempt_retry_hint">重试会发送上次确认的同一条回复。</string>
     <string name="inbox_suggestion_attempt_failed_hint">请在收件箱或原会话查看需要处理的问题。</string>
+    <string name="inbox_suggestion_attempt_target_changed_hint">会话有新消息，原回复建议已过期，请先查看或重新起草。</string>
     <plurals name="inbox_suggestion_attempt_retry_after">
         <item quantity="other">来源建议在 %1$d 秒后重试。</item>
     </plurals>

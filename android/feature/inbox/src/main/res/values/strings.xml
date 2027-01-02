@@ -335,6 +335,7 @@
     <string name="inbox_suggestion_attempt_failed">Reply not sent</string>
     <string name="inbox_suggestion_attempt_retry_hint">Retry sends the same reply you confirmed before.</string>
     <string name="inbox_suggestion_attempt_failed_hint">Open the Inbox or the source to see what needs attention.</string>
+    <string name="inbox_suggestion_attempt_target_changed_hint">New messages arrived in this conversation. Review them and update the draft before sending.</string>
     <plurals name="inbox_suggestion_attempt_retry_after">
         <item quantity="one">The source suggests retrying after %1$d second.</item>
         <item quantity="other">The source suggests retrying after %1$d seconds.</item>

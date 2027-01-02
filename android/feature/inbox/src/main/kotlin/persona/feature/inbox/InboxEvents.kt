@@ -142,8 +142,11 @@ internal fun suggestionButtons(suggestion: InboxSuggestion): SuggestionButtons =
 internal fun confirmText(suggestion: InboxSuggestion, edited: String?): String? =
     edited?.trim()?.takeIf { it.isNotEmpty() && it != suggestion.text.trim() }
 
+/** Hub failure code indicating the reply target changed before delivery and the draft expects rejection or redrafting. */
+internal const val REPLY_TARGET_CHANGED_CODE = "reply_target_changed"
+
 /** Visual and action state of a hub-retained reply attempt for the current suggestion version. */
-internal enum class SuggestionAttemptKind { Sending, Unknown, FailedRetryable, FailedTerminal, Sent }
+internal enum class SuggestionAttemptKind { Sending, Unknown, FailedRetryable, FailedTargetChanged, FailedTerminal, Sent }
 
 internal data class SuggestionAttemptPresentation(
     val attempt: InboxSuggestionAttempt,
@@ -153,6 +156,7 @@ internal data class SuggestionAttemptPresentation(
     @StringRes val hintLabel: Int?,
     val retryAfterSeconds: Int?,
     val canRetry: Boolean,
+    val canRecover: Boolean = false,
 )
 
 /** The hub-retained reply attempt matching [suggestion]'s version, or null when none applies. */
@@ -167,7 +171,8 @@ internal fun suggestionAttemptFor(
 /**
  * Presentation and send-lock rules for [attempt] on [suggestion]:
  * - `sending` and `unknown` (including unrecognized future statuses) show the frozen attempted text and lock sending.
- * - `failed` allows Retry only when [InboxSuggestionAttempt.retryable] is true and the item is still open.
+ * - `failed` with `reply_target_changed` on an open item locks direct sending while keeping recovery actions (Reject / Tell the AI) available.
+ * - other `failed` attempts allow Retry only when [InboxSuggestionAttempt.retryable] is true and the item is still open.
  * - `sent` shows the frozen attempted text as already sent without send or retry actions.
  */
 internal fun suggestionAttemptPresentation(
@@ -176,10 +181,15 @@ internal fun suggestionAttemptPresentation(
     itemDone: Boolean = false,
 ): SuggestionAttemptPresentation {
     val displayText = attempt.text.ifBlank { suggestion.text }
+    val targetChanged = attempt.status == "failed" && attempt.code == REPLY_TARGET_CHANGED_CODE && !itemDone
     val kind = when (attempt.status) {
         "sending" -> SuggestionAttemptKind.Sending
         "sent" -> SuggestionAttemptKind.Sent
-        "failed" -> if (attempt.retryable && !itemDone) SuggestionAttemptKind.FailedRetryable else SuggestionAttemptKind.FailedTerminal
+        "failed" -> when {
+            targetChanged -> SuggestionAttemptKind.FailedTargetChanged
+            attempt.retryable && !itemDone -> SuggestionAttemptKind.FailedRetryable
+            else -> SuggestionAttemptKind.FailedTerminal
+        }
         else -> SuggestionAttemptKind.Unknown
     }
     return when (kind) {
@@ -209,6 +219,16 @@ internal fun suggestionAttemptPresentation(
             hintLabel = R.string.inbox_suggestion_attempt_retry_hint,
             retryAfterSeconds = attempt.retryAfter?.takeIf { it > 0 },
             canRetry = true,
+        )
+        SuggestionAttemptKind.FailedTargetChanged -> SuggestionAttemptPresentation(
+            attempt = attempt,
+            kind = kind,
+            displayText = displayText,
+            statusLabel = R.string.inbox_suggestion_attempt_failed,
+            hintLabel = R.string.inbox_suggestion_attempt_target_changed_hint,
+            retryAfterSeconds = null,
+            canRetry = false,
+            canRecover = true,
         )
         SuggestionAttemptKind.FailedTerminal -> SuggestionAttemptPresentation(
             attempt = attempt,
