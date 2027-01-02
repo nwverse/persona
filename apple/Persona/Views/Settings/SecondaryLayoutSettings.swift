@@ -184,6 +184,7 @@ extension SecondaryPlacementRegion {
         case .headerActions: "Header Actions"
         case .headerOverflow: "Conversation Overflow Menu"
         case .conversationChrome: "Conversation Status Bars"
+        case .frontLaneReceipt: "Message Handed to a Lead"
         case .sidebarFooter: "Sidebar Footer"
         case .inboxList: "List Controls"
         case .inboxDetail: "Item Actions"
@@ -211,6 +212,8 @@ extension SecondaryPlacementRegion {
         case .headerActions: HeaderActionPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .headerOverflow: HeaderOverflowPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .conversationChrome: ConversationChromePlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
+        // Named for a layout preview. No page lists the region while its feature is a Lab (#52083).
+        case .frontLaneReceipt: FrontLaneReceiptPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .sidebarFooter: SidebarFooterPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .inboxList: InboxListPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
         case .inboxDetail: InboxDetailPlacement.allCases.map { LayoutAction(action: $0, title: $0.title) }
@@ -351,6 +354,15 @@ private extension ConversationChromePlacement {
     var title: LocalizedStringResource {
         switch self {
         case .goalBar: "Goal Bar"
+        }
+    }
+}
+
+private extension FrontLaneReceiptPlacement {
+    var title: LocalizedStringResource {
+        switch self {
+        case .leadChat: "Open the Lead's Conversation"
+        case .takeBack: "Send to Persona instead"
         }
     }
 }

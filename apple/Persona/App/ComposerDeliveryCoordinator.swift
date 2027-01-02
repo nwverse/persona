@@ -665,6 +665,7 @@ final class ComposerDeliveryCoordinator {
         #if canImport(PersonaAgentSwitch)
         _ = model.applySwitchPlan(to: &msg, key: key, isOwnerComposer: isOwnerComposer)
         #endif
+        if isOwnerComposer, via == nil { model.offerToFrontLane(&msg, in: key) }
         store.pending.append(msg)
         model.saveSent()
         Haptics.tap()
@@ -778,7 +779,8 @@ final class ComposerDeliveryCoordinator {
     func undoDiscard(_ key: SessionKey, _ msg: PendingMessage, at i: Int, in model: AppModel) {
         let store = model.chat(key)
         guard !store.pending.contains(where: { $0.id == msg.id }),
-              !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }) else { return }
+              !store.items.contains(where: { PendingMessage.tied($0, to: msg.id) == true }),
+              !model.frontLaneShows(msg.id, in: key.sessionID) else { return } // the feed's line is its one copy by now
         store.pending.insert(msg, at: min(i, store.pending.count))
         model.saveSent()
         if msg.state == .waiting { model.flushOutbox() }

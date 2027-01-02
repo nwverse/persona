@@ -277,7 +277,15 @@ extension AppModel {
                 return try await api.sendReply(key, text: msg.text, images: msg.images, launcher: delivery.launcher, model: delivery.model,
                                         clientMsgID: msg.id.uuidString, clearDraft: effectiveClearDraft, via: msg.via, opID: msg.id,
                                         holdsAgentMessages: holds, waitForEffort: session.agent == "claude", steer: delivery.steer,
-                                        editGroupID: msg.editGroupID, reuseImagesFromItemID: msg.reuseImagesFromItemID)
+                                        editGroupID: msg.editGroupID, reuseImagesFromItemID: msg.reuseImagesFromItemID,
+                                        showsFrontLane: Self.declaresFrontLane(msg, to: session),
+                                        frontLaneFollows: msg.frontLaneFollows, frontLaneBack: msg.frontLaneBack,
+                                        frontLaneBackPart: msg.frontLaneBackPart)
+            }
+            if reply.answeredBeside {
+                // The front lane has it (#52083): nothing went to the conversation, and its feed shows the message.
+                frontLaneTook(key, msg)
+                return .taken
             }
             if reply.kept {
                 // The manager kept it. Its row now carries its status to every device.

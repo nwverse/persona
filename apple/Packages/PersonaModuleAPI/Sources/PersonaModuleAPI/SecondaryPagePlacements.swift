@@ -34,6 +34,7 @@ public enum SecondaryPlacementRegion: String, CaseIterable, Sendable {
     case headerActions = "core/conversation.header-actions"
     case headerOverflow = "core/conversation.header-overflow"
     case conversationChrome = "core/conversation.chrome"
+    case frontLaneReceipt = "core/conversation.front-lane-receipt"
     case sidebarFooter = "core/navigation.sidebar-footer"
     case inboxList = "core/inbox.list-toolbar"
     case inboxDetail = "core/inbox.detail-toolbar"
@@ -72,6 +73,7 @@ public enum SecondaryPlacementRegion: String, CaseIterable, Sendable {
         case .headerActions: HeaderActionPlacement.allCases
         case .headerOverflow: HeaderOverflowPlacement.allCases
         case .conversationChrome: ConversationChromePlacement.allCases
+        case .frontLaneReceipt: FrontLaneReceiptPlacement.allCases
         case .sidebarFooter: SidebarFooterPlacement.allCases
         case .inboxList: InboxListPlacement.allCases
         case .inboxDetail: InboxDetailPlacement.allCases
@@ -179,6 +181,23 @@ public enum ConversationChromePlacement: String, CaseIterable, SecondaryPlacemen
     public static let region = SecondaryPlacementRegion.conversationChrome
     public var defaultVisibility: UIPlacementVisibility { .hidden }
     public var nativeVisibility: UIPlacementVisibility { .pinned }
+
+    public func shows(in projection: UIPlacementProjection?) -> Bool {
+        visibility(in: projection, native: nativeVisibility) != .hidden
+    }
+}
+
+/// The two controls on the line under a message that went to a direction lead (#52083): the name of the lead, which
+/// opens its conversation, and Send to Persona instead. The region sits behind the `front_lane` feature, which is
+/// off by default, so both are offered from the start to an owner who turned the lane on. The line has no menu:
+/// any placement but hidden shows the control in place.
+public enum FrontLaneReceiptPlacement: String, CaseIterable, SecondaryPlacementAction {
+    case leadChat = "core/conversation.front-lane-lead-chat"
+    case takeBack = "core/conversation.front-lane-take-back"
+
+    public static let region = SecondaryPlacementRegion.frontLaneReceipt
+    public var defaultVisibility: UIPlacementVisibility { .more }
+    public var isHostedOnMac: Bool { true }
 
     public func shows(in projection: UIPlacementProjection?) -> Bool {
         visibility(in: projection, native: nativeVisibility) != .hidden

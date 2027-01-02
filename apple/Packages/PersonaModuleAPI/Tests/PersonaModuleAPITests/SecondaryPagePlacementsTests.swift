@@ -13,16 +13,50 @@ struct SecondaryPagePlacementsTests {
         let regular = SecondaryPlacementRegion.registrations(on: .iPad)
         #expect(compact.map(\.id) == regular.map(\.id))
         #expect(compact.map(\.entries) == regular.map(\.entries))
-        #expect(compact.map { $0.entries.count } == [1, 7, 1, 2, 1, 1, 6, 5, 3, 3, 8, 9, 13, 8, 1, 8, 10, 6, 6, 2, 1])
-        #expect(Set(compact.flatMap(\.entries)).count == 102)
+        #expect(compact.map { $0.entries.count } == [1, 7, 1, 2, 1, 2, 1, 6, 5, 3, 3, 8, 9, 13, 8, 1, 8, 10, 6, 6, 2, 1])
+        #expect(Set(compact.flatMap(\.entries)).count == 104)
 
         let mac = SecondaryPlacementRegion.registrations(on: .mac)
         #expect(mac.map(\.id) == [SecondaryPlacementRegion.sidebarConversations.id,
+                                    SecondaryPlacementRegion.frontLaneReceipt.id,
                                     SecondaryPlacementRegion.inboxList.id, SecondaryPlacementRegion.agentDirectory.id])
         #expect(Set(mac.flatMap(\.entries)) == [SidebarConversationPlacement.directionBadge.id, InboxListPlacement.history.id,
-                                                AgentDirectoryPlacement.search.id, AgentDirectoryPlacement.filters.id])
+                                                AgentDirectoryPlacement.search.id, AgentDirectoryPlacement.filters.id,
+                                                FrontLaneReceiptPlacement.leadChat.id, FrontLaneReceiptPlacement.takeBack.id])
         #expect(AgentDirectoryPlacement.search.defaultVisibility(on: .mac) == .pinned)
         #expect(AgentDirectoryPlacement.search.defaultVisibility(on: .iPad) == .hidden)
+    }
+
+    @Test(arguments: AppleUIPlacementScope.allCases)
+    func frontLaneReceiptControlsShowUntilThisDeviceHidesThem(_ scope: AppleUIPlacementScope) throws {
+        let region = try #require(SecondaryPlacementRegion.registrations(on: scope).first {
+            $0.id == SecondaryPlacementRegion.frontLaneReceipt.id
+        })
+        #expect(region.entries == Set(FrontLaneReceiptPlacement.allCases.map(\.id)))
+        let host = scope == .mac ? "macos" : "ios"
+        let baseline = UIPlacementBucket(
+            scope: .init("global"), regionId: region.id,
+            entries: FrontLaneReceiptPlacement.allCases.map {
+                UIPlacementEntry(id: $0.id, binding: .init(hosts: [host]), visibility: .more)
+            }
+        )
+        func projection(hiding hidden: FrontLaneReceiptPlacement?) -> UIPlacementProjection {
+            let overrides = hidden.map {
+                [UIPlacementBucket(scope: .init(scope.rawValue), regionId: region.id,
+                                   entries: [UIPlacementEntry(id: $0.id, visibility: .hidden)])]
+            } ?? []
+            return UIPlacementProjection(layout: .init(baseline: [baseline], overrides: overrides),
+                                         recommendation: .init(baseline: [baseline]), scope: scope, region: region)
+        }
+        for action in FrontLaneReceiptPlacement.allCases {
+            #expect(action.defaultVisibility(on: scope) == .more)
+            // Before placements are read, on a hub that does not publish the region, and with no choice made here.
+            #expect(action.shows(in: nil))
+            #expect(action.shows(in: projection(hiding: nil)))
+            #expect(!action.shows(in: projection(hiding: action)))
+            let other = try #require(FrontLaneReceiptPlacement.allCases.first { $0 != action })
+            #expect(action.shows(in: projection(hiding: other)))
+        }
     }
 
     @Test func conversationMenuKeepsShippedNativePositionUntilAdoption() throws {

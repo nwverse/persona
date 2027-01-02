@@ -1119,6 +1119,8 @@ final class AppModel {
     @ObservationIgnored var echoed: [SessionKey: [PendingMessage]] = [:]
     /// Messages the hub took to send by itself later (`keptUndelivered`), for whoever still follows one by its id.
     @ObservationIgnored var keptSends: Set<UUID> = []
+    /// Which of the owner's composer messages came right after another (`front_lane_follows`, #52083).
+    @ObservationIgnored var frontLaneGrouping = FrontLaneGrouping()
     /// One selective shell-question resend per conversation; ordinary outbox flushing remains independent.
     @ObservationIgnored var resendingShellStarts = Set<SessionKey>()
     #if DEBUG

@@ -4245,6 +4245,54 @@
             ]
           }
         },
+        "ios:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
+        "ios:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
+        "macos:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
         "web:compact": {
           "released": {
             "count_rule": "none",
@@ -4298,6 +4346,30 @@
                 "visibility": "more"
               }
             },
+            "ios:compact": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "ios:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "macos:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
             "web:compact": {
               "released": {
                 "visibility": "pinned"
@@ -4328,6 +4400,30 @@
               }
             },
             "android:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "ios:compact": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "ios:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "macos:regular": {
               "released": {
                 "visibility": "more"
               },

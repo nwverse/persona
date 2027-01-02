@@ -861,6 +861,10 @@ final class TasksStore {
             }
             return
         }
+        // A message the front lane took is in no transcript (#52083): its receipt is its one copy, so its bubble goes,
+        // also when the app never heard how its send ended.
+        let taken = FrontLaneReceipt.wholeMessages(in: accepted)
+        if !taken.isEmpty { AppModel.shared.frontLaneShown(taken, in: conversation) }
         var list = feeds[conversation] ?? []
         let existingIDs = Set(list.map(\.id))
         // Replace complete items, including receipt updates (#3834) and fields removed by draft Undo.

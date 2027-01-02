@@ -1364,8 +1364,11 @@ struct FeedLine: View {
                 }
             }
         case .notice:
-            // A line the hub wrote (a routine running again once the computer and model are ready, #4305).
-            if let text = item.noticeText {
+            // A message the front lane took, with its answer or the lead that has it (#52083); else a line the hub wrote
+            // (a routine running again once the computer and model are ready, #4305).
+            if let receipt = item.frontLane {
+                FrontLaneLine(receipt: receipt, conversation: item.conversation, group: group)
+            } else if let text = item.noticeText {
                 Text(text)
                     .font(Theme.Font.caption)
                     .foregroundStyle(.secondary)

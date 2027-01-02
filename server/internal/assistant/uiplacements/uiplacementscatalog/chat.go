@@ -284,10 +284,12 @@ func chatRegionDecls() []regionDecl {
 		{
 			id: "core/conversation.front-lane-receipt", domain: "chat", countRule: CountRuleNone,
 			entries: []entryDecl{
-				// Android draws both in the receipt itself. Its scopes of this region have no pinned budget, so
-				// they are shown as `more` there, as the sidebar's search is: Settings offers Show and Hide.
-				hostedEntry("core/conversation.front-lane-lead-chat", pinned, "web", "android").recAtBoth("android", more),
-				hostedEntry("core/conversation.front-lane-take-back", pinned, "web", "android").recAtBoth("android", more),
+				// The native apps draw both in the receipt itself. Their scopes of this region have no pinned budget,
+				// so they are shown as `more` there, as the sidebar's search is: in place unless the layout hides them.
+				hostedEntry("core/conversation.front-lane-lead-chat", pinned, "web", "android", "ios", "macos").
+					recAtBoth("android", more).recAtBoth("ios", more).recAt("macos:regular", more),
+				hostedEntry("core/conversation.front-lane-take-back", pinned, "web", "android", "ios", "macos").
+					recAtBoth("android", more).recAtBoth("ios", more).recAt("macos:regular", more),
 			},
 		},
 		{
