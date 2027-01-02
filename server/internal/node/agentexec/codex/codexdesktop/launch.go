@@ -88,10 +88,8 @@ func Prepare(ctx context.Context, home, projectID, first, requestedModel, reques
 func (n *Driver) Create(ctx context.Context, start *Start, dir, title, first string, store *record.Store, media Attachments, publicIDFor func(string, string) string, pathFor func(string, string) string) (*proto.Session, error) {
 	home, projectID, cli, model, effort, winQueue := start.home, start.project, start.cli, start.model, start.effort, start.windowsQueue
 	backend := localws.LaunchFrom(ctx)
-	if backend != nil {
-		if err := backend.BeforeDispatch(""); err != nil {
-			return nil, err
-		}
+	if err := sessionexec.BeforeWorkspaceDispatch(backend, ""); err != nil {
+		return nil, err
 	}
 	var err error
 	var thread string

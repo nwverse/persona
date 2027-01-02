@@ -689,7 +689,7 @@ func TestResumeWaitsForASwitch(t *testing.T) {
 	sent := make(chan struct{})
 	go func() { // a message on the next Node waits as well
 		defer close(sent)
-		if unlock, err := next.execution().InputTurn(context.Background(), sidA, &next.starts, next.books().Switches()); err == nil {
+		if unlock, err := next.execution().InputTurn(context.Background(), sidA, &next.sessionLaunch, next.books().Switches()); err == nil {
 			unlock()
 		}
 	}()

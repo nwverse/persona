@@ -499,11 +499,12 @@ func TestPowerShell7PanePolicyAndExitEvidence(t *testing.T) {
 	if err := windowsPaneShellError(windowsPaneShellDecision(true, "pwsh.exe", nil, "")...); err != nil {
 		t.Fatal(err)
 	}
-	p := &startProbe{startFile: `C:\node\agent-start-one.ps1`, launcher: "custom"}
-	if err, _ := p.verdict("__PERSONA_START_EXIT__:agent-start-one.ps1:23", func() bool { return true }); err == nil {
+	p := testShellProbe("", "", "custom", "", nil)
+	p.TypedLine(`C:\node\agent-start-one.ps1`, "")
+	if err, _ := p.Verdict("__PERSONA_START_EXIT__:agent-start-one.ps1:23", func() bool { return true }); err == nil {
 		t.Fatal("exited CLI still waits for readiness")
 	}
-	if err, _ := p.verdict("__PERSONA_START_EXIT__:agent-start-other.ps1:23", func() bool { return true }); err != nil {
+	if err, _ := p.Verdict("__PERSONA_START_EXIT__:agent-start-other.ps1:23", func() bool { return true }); err != nil {
 		t.Fatal("old evidence ended current start")
 	}
 }

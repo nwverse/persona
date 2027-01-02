@@ -296,7 +296,7 @@ func startFailureReason(text, id string) string {
 
 // Terminal-profile forks continue with the managed terminal even when the machine's default engine is a runtime.
 func (n *Node) ForkTerminal(ctx context.Context, id string) (context.Context, error) {
-	if st, ok := n.state.Get(id); ok && st.ConfigDir() != "" && n.freshFork(id) && !n.isAssistantSession(id) {
+	if st, ok := n.state.Get(id); ok && st.ConfigDir() != "" && n.sessionLaunch.Branches(&n.mu, n.state).Pending(id) && !n.isAssistantSession(id) {
 		return n.takeoverHost(ctx)
 	}
 	return ctx, nil
@@ -545,10 +545,7 @@ func (n *Node) forkMade(newID, dst string) {
 		n.forked = map[string]bool{}
 	}
 	n.forked[newID] = true // listed however short it is (scanOffline skips files under 2 KB)
-	if n.freshForks == nil {
-		n.freshForks = map[string]bool{}
-	}
-	n.freshForks[newID] = true // its first message starts it (stopped.go)
+	n.sessionLaunch.BranchCreatedLocked(newID)
 	n.mu.Unlock()
 	// and so after a node restart too: the mark goes with the branch's state (#23004). An assistant conversation's
 	// branch is its manager's to resume and is never taken for a stopped Agent: no mark to keep there.

@@ -46,7 +46,7 @@ func (n *Node) SameHome(home string) bool {
 	return nodeassistant.SameScopePath(home, n.sessionScope.codex)
 }
 func (n *Node) Take(ctx context.Context, id string) (func(), error) {
-	return n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	return n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 }
 func (n *Node) Restrictions(ctx context.Context, id string) (bool, bool) {
 	_, a2a := termflow.RelayWake(ctx)

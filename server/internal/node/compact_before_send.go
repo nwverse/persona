@@ -161,7 +161,7 @@ func (n *Node) sendCompacting(ctx context.Context, id, text string, images []pro
 		n.enqueueSendAfterTurn(id, text, images, opts)
 		return nil
 	case compactliveness.PlanThenSend:
-		unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+		unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -252,7 +252,7 @@ func (n *Node) sendAfterTurnLocked(id, text string, images []proto.Image, opts i
 	err := compactliveness.RunHeldSend(ctx, func(wctx context.Context) error {
 		return n.waitTurnEnd(wctx, id)
 	}, func(actx context.Context) error {
-		unlock, err := n.execution().InputTurn(actx, id, &n.starts, n.books().Switches())
+		unlock, err := n.execution().InputTurn(actx, id, &n.sessionLaunch, n.books().Switches())
 		if err != nil {
 			return err
 		}

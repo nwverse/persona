@@ -69,7 +69,7 @@ func (n *Node) checkSwitchLauncher(ctx context.Context, id, launcher, model stri
 	if rid != "" {
 		return "", false, sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s belongs to a runtime, not to Claude Code", launcher), nil)
 	}
-	if isDesktopLauncher(launcher) {
+	if desktopLauncher(launcher) {
 		return "", false, sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s starts a new session in Claude's desktop app, not this one in its terminal", launcher), nil)
 	}
 	if agent := n.launcherModelsAgent(ctx, launcher, ""); agent != "claude" {
@@ -175,11 +175,11 @@ func pickModelRefusal(launcher string) error {
 // last switched to from the app (model_switch.go's /model, kept for the node's lifetime), else the record's (prev; ""
 // lets --resume bring back the model the conversation last ran), and the mode a plan goes on in. Not the transcript's
 // model: a gateway may answer under another name than the id it takes.
-func (n *Node) ranExecution(id string, prev *record.LaunchRestore) modelExecution {
-	return modelExecution{Execution: modelswitch.RanExecution(modelswitch.SourceModel{
+func (n *Node) ranExecution(id string, prev *record.LaunchRestore) modelswitch.Execution {
+	return modelswitch.RanExecution(modelswitch.SourceModel{
 		ModelSource: prev.ModelSource(), Model: prev.Model(), ModelFingerprint: prev.ModelFingerprint(),
 		PlanThen: prev.PlanThen(), DispatchReadonly: prev.DispatchReadonly(),
-	}, n.pickedModel(id))}
+	}, n.pickedModel(id))
 }
 
 func (c claudeCLI) Own(id string) (string, bool) { return c.n.ownLauncher(id) }
@@ -202,7 +202,7 @@ func (c claudeCLI) CheckBack(ctx context.Context, id, own string) error {
 
 func (c claudeCLI) RanWith(id string, prev record.View) switchflow.Ran {
 	r := c.n.resumeWith(id, inputwire.SendOptions{})
-	return switchflow.NewRan(r.mode, r.effort, claudeRelaunch{c.n.ranExecution(id, prev.LaunchRestore()).Execution}, r.mode)
+	return switchflow.NewRan(r.mode, r.effort, claudeRelaunch{c.n.ranExecution(id, prev.LaunchRestore())}, r.mode)
 }
 
 // ComeBack brings the agent back as a launcher switch does (#5035): the model it last switched to, its modes, and the
@@ -322,7 +322,7 @@ func (c claudeCLI) AcceptedModel(m *switchflow.Move, newID string) {
 	switchConnection{c.n}.NoteSwitchedModel(newID, m.Pick())
 }
 
-func (c claudeCLI) Off(id string) bool { return c.n.offLauncher(id) }
+func (c claudeCLI) Off(id string) bool { return c.n.OffLauncher(id) }
 
 // PlanLauncher works out the conversation's directory, the launcher's checks, and the model to start with when none was
 // picked.
@@ -340,7 +340,7 @@ func (c claudeCLI) PlanLauncher(ctx context.Context, id string, site switchflow.
 	}
 	st, _ := n.state.Get(id)
 	run := modelswitch.Execution{Source: st.ModelSource(), Model: ps.Model, PlanThen: n.planThen(id)}
-	if run.Model == "" && st.Launcher() == ps.Launcher && n.offLauncher(id) {
+	if run.Model == "" && st.Launcher() == ps.Launcher && n.OffLauncher(id) {
 		run.Model = st.Model()
 	}
 	if run.Model == "" {
@@ -375,7 +375,7 @@ func (c claudeCLI) Relaunch(ctx context.Context, id, launcher, cwd, workspace st
 // Starting again for a mode no key reaches (switchflow.Restarter).
 
 func (c claudeCLI) Turn(ctx context.Context, id string) (func(), error) {
-	return c.n.execution().InputTurn(ctx, id, &c.n.starts, c.n.books().Switches())
+	return c.n.execution().InputTurn(ctx, id, &c.n.sessionLaunch, c.n.books().Switches())
 }
 
 func (c claudeCLI) Process(ctx context.Context, id string) switchflow.Process {
@@ -412,7 +412,7 @@ func (c claudeCLI) Allowed(id string) error {
 
 func (c claudeCLI) SignedIn(ctx context.Context, id, own string) error {
 	prev, _ := c.n.state.Get(id)
-	return c.n.claudeStartSignInRefusal(ctx, own, modelExecution{Execution: c.n.ranExecution(id, prev.LaunchRestore()).Execution})
+	return c.n.claudeStartSignInRefusal(ctx, own, modelExecution{Execution: c.n.ranExecution(id, prev.LaunchRestore())})
 }
 
 func (c claudeCLI) AtRest(ctx context.Context, id, pane string) error {

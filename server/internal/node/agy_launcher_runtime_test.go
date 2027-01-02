@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
@@ -445,7 +447,7 @@ func TestAgyStartResolvesSuffixedModelEffort(t *testing.T) {
 	n, _, home := herdrNode(t)
 	catalog, _ := fakeAgyModels(t, home)
 	writeFile(t, catalog, "example-medium\tExample (Medium)\nexample-high\tExample (High)\nexample-xhigh\tExample (XHigh)\n")
-	ctx := withStartHost(t.Context(), proto.EngineHerdr)
+	ctx := startflow.WithHost(t.Context(), proto.EngineHerdr)
 	model, err := n.agyPaneStartModel(ctx, agyAgent, "example-medium", "high")
 	if err != nil || model != "example-high" {
 		t.Fatalf("mismatched effort did not select its advertised variant: %q, %v", model, err)
@@ -866,7 +868,7 @@ func TestDiscoveredAgyWrappersUseAssistantRuntimeChannels(t *testing.T) {
 			t.Fatalf("%s: assistantRuntime != nil, want nil", name)
 		}
 		if ch, err := n.agyChannelForRuntime(t.Context(), companion, name); err != nil || ch != nil {
-			t.Fatalf("%s: agyChannelFor = (%+v, %v), want (nil, nil)", name, ch, err)
+			t.Fatalf("%s: AgyChannelFor = (%+v, %v), want (nil, nil)", name, ch, err)
 		}
 	}
 

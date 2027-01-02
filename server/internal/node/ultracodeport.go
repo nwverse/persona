@@ -45,7 +45,7 @@ func (p ultracodePort) IsGuest(ctx context.Context, id string) (bool, error) {
 }
 
 func (p ultracodePort) InputTurn(ctx context.Context, id string) (func(), error) {
-	return p.n.execution().InputTurn(ctx, id, &p.n.starts, p.n.books().Switches())
+	return p.n.execution().InputTurn(ctx, id, &p.n.sessionLaunch, p.n.books().Switches())
 }
 
 func (p ultracodePort) Pane(ctx context.Context, id string) (string, error) {

@@ -1,11 +1,10 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
 
 const (

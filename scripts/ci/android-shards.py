@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to thirty-four balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to thirty-seven balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across thirty-four lanes to keep the critical path <=3m30s even on
+# balanced by measured task time across thirty-seven lanes to keep the critical path <=3m30s even on
 # partial/cold PR cache misses: nine disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
 # `:feature:agents`, `:feature:assistant`, `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback
 # modules run in `lint-platform`), split
-# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), eighteen disjoint unit-test lanes
-# splitting `:feature:chat`, `:app` debug, and `:app` release into complementary Shots/Core
-# shards (`testDebugUnitTestShots` / `testDebugUnitTestCore` and `testReleaseUnitTestShots` /
-# `testReleaseUnitTestCore`), splitting `:feature:settings` and `:feature:assistant` into three strictly complementary
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), twenty disjoint unit-test lanes
+# splitting `:feature:chat` into complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`),
+# splitting `:app` debug and release into three strictly complementary shards (`Shots`, `CoreA`, and `CoreB`),
+# splitting `:feature:settings` and `:feature:assistant` into three strictly complementary
 # shards (`testDebugUnitTestShotsA`, `testDebugUnitTestShotsB`, and `testDebugUnitTestCore`), isolating `:feature:agents`,
-# `:core:hub`, the remaining `:core:*` modules, and `:module:*`, split empty-module-list test (Shots/Core) and lint
+# `:core:hub`, the remaining `:core:*` modules, and `:module:*`, split empty-module-list test (Shots/CoreA/CoreB) and lint
 # lanes, and two parallel disposable real-hub client lanes (core-only and full).
 PARTS = {
     "lint-core-module": ("lint-core", "lint-module"),
@@ -43,12 +43,15 @@ PARTS = {
     "test-core-other": ("core-other",),
     "test-modules": ("module",),
     "test-app-debug-shots": ("app-debug-shots",),
-    "test-app-debug-core": ("app-debug-core",),
+    "test-app-debug-core-1": ("app-debug-core-1",),
+    "test-app-debug-core-2": ("app-debug-core-2",),
     "test-app-release-shots": ("app-release-shots",),
-    "test-app-release-core": ("app-release-core",),
+    "test-app-release-core-1": ("app-release-core-1",),
+    "test-app-release-core-2": ("app-release-core-2",),
     "test-platform-spacepro": ("platform-other",),
     "core-alone-test-shots": (),
-    "core-alone-test-core": (),
+    "core-alone-test-core-1": (),
+    "core-alone-test-core-2": (),
     "core-alone-lint": (),
     "hub-edition-core-only": (),
     "hub-edition-full": (),
@@ -245,12 +248,16 @@ def part_tasks(projects, part, *, lint_projects=None):
         ]
     if part == "app-debug-shots":
         return [":app:testDebugUnitTestShots"] if ":app" in projects else []
-    if part == "app-debug-core":
-        return [":app:testDebugUnitTestCore"] if ":app" in projects else []
+    if part == "app-debug-core-1":
+        return [":app:testDebugUnitTestCoreA"] if ":app" in projects else []
+    if part == "app-debug-core-2":
+        return [":app:testDebugUnitTestCoreB"] if ":app" in projects else []
     if part == "app-release-shots":
         return [":app:testReleaseUnitTestShots"] if ":app" in projects else []
-    if part == "app-release-core":
-        return [":app:testReleaseUnitTestCore"] if ":app" in projects else []
+    if part == "app-release-core-1":
+        return [":app:testReleaseUnitTestCoreA"] if ":app" in projects else []
+    if part == "app-release-core-2":
+        return [":app:testReleaseUnitTestCoreB"] if ":app" in projects else []
     if part == "platform-other":
         return [
             project + ":test"

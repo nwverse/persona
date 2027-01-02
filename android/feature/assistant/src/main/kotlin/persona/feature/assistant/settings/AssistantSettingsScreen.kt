@@ -590,13 +590,24 @@ private fun SettingsHome(
         }
         if (config != null) {
             val unifiedTier = config.effectivePermissionTier
+            val permissionPolicy = config.permissionPolicy
+            // Older hubs only report permission_tier; a 3+1 hub is managed from Permissions home even if
+            // the legacy tier field is absent.
+            val managedTier = unifiedTier ?: permissionPolicy?.policy?.workspace?.tier?.let { tier ->
+                when (tier) {
+                    persona.core.contracts.api.PermissionWorkspaceTier.AskEveryTime -> persona.core.contracts.api.PermissionTier.Default
+                    persona.core.contracts.api.PermissionWorkspaceTier.AutoEdit -> persona.core.contracts.api.PermissionTier.AcceptEdits
+                    persona.core.contracts.api.PermissionWorkspaceTier.FullAccess -> persona.core.contracts.api.PermissionTier.FullAccess
+                    else -> null
+                }
+            }
             item("default-permission") {
                 AssistantDefaultPermission(
                     mode = config.defaultPermissionMode ?: "default",
                     enabled = ready,
                     supported = state.permissionSupported && config.manager == owner,
                     onPick = permission,
-                    unifiedTier = unifiedTier,
+                    unifiedTier = managedTier,
                     onOpenPermissions = onStandingAuthorizations,
                 )
             }
@@ -740,15 +751,17 @@ private fun SettingsHome(
             // #4927 / #5084 / #16475 / #18766: task follow-up (main supervises own tasks, orchestration policy, automatic supervision mode, background supervisor model).
             val supervisionMode = config.effectiveSupervisionMode
             val policy = config.effectiveOrchestrationPolicy
-            val showOrchestrationRow = unifiedTier != null || policy != null
+            val managedPermissions = managedTier != null || permissionPolicy != null
+            val showOrchestrationRow = managedPermissions || policy != null
             if (config.mainSupervisesOwnTasks != null || supervisionMode != null || showOrchestrationRow) {
                 item("supervise") { JSectionHeader(stringResource(R.string.assistant_settings_supervise_header)) }
-                if (unifiedTier != null) {
+                if (managedPermissions) {
                     item("orchestration-policy") {
                         val slims = PromptSlimSwitch.entries.mapNotNull { switch -> switch.value(config)?.let { switch to it } }
                         AssistantOrchestrationPolicyManagedCard(
-                            unifiedTier = unifiedTier,
-                            autonomous = policy == OrchestrationPolicy.Autonomous || unifiedTier == persona.core.contracts.api.PermissionTier.FullAccess,
+                            unifiedTier = managedTier,
+                            policy = permissionPolicy,
+                            autonomous = policy == OrchestrationPolicy.Autonomous || managedTier == persona.core.contracts.api.PermissionTier.FullAccess,
                             enabled = ownerReady,
                             onOpenPermissions = onStandingAuthorizations,
                             slims = slims,

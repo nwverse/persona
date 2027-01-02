@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,16 +21,7 @@ func (n *Node) observedRunning(id string) {
 		return // Never clear a user stop while its close/quit is still in progress.
 	}
 	defer release()
-	n.recordRunning(id)
-}
-
-func (n *Node) recordRunning(id string) {
-	now := time.Now()
-	n.uncertainResumes.Seen(id)
-	n.mu.Lock()
-	delete(n.freshForks, id) // a branch seen running has run, whichever way it started (a Resume as well as a message)
-	n.mu.Unlock()
-	n.state.ObserveRunning(id, now)
+	n.sessionLaunch.Branches(&n.mu, n.state).Running(id)
 }
 
 // restartWindow: how long before this node started an Agent
@@ -164,7 +154,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 				"non-user stop; stop cause is unknown. Use the owner's Resume.", nil)
 		}
 	}
-	if cause == proto.StopUnknown && n.uncertainResumes.Settling(id, time.Now()) {
+	if cause == proto.StopUnknown && n.sessionLaunch.Resumes().Settling(id, time.Now()) {
 		// An earlier start of it ended uncertain (a line typed into a shell, a stalled Agent, an unanswered call): it may
 		// still come up, and a second resume must not start it twice (#8214).
 		return sessionexec.Refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+

@@ -332,7 +332,7 @@ func orcaNode(t *testing.T) (*Node, *fakeHerdr, *orcarttest.Fake, *fakeProcs, st
 	h.scan = procs.scan
 	n.hosts = host.NewRegistry(h)
 	n.eng.name = proto.EngineOrca
-	t.Cleanup(n.starts.close) // before the fake Orca runtime closes
+	t.Cleanup(n.sessionLaunch.Close) // before the fake Orca runtime closes
 	return n, f, o, procs, home
 }
 
@@ -508,7 +508,7 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 		cancel()           // assertions are finished; do not wait out recovery on a fake that never writes a transcript
 		n.firstWait.Wait() // before restoring waits or closing the socket used by an in-flight check
 	})
-	t.Cleanup(n.starts.close) // before firstWait, caches and the fake socket: starts can still use all of them
+	t.Cleanup(n.sessionLaunch.Close) // before firstWait, caches and the fake socket: starts can still use all of them
 	return n, f, home
 }
 
@@ -860,18 +860,16 @@ func withPaneShell(t *testing.T, shell string) {
 
 func waitAsyncStart(t *testing.T, n *Node) error {
 	t.Helper()
-	rec := n.starts.get(startID)
+	rec := n.sessionLaunch.Attempt(startID)
 	if rec == nil {
 		t.Fatal("no async start")
 	}
 	select {
-	case <-rec.done:
+	case <-rec.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("the async start did not end")
 	}
-	n.starts.mu.Lock()
-	defer n.starts.mu.Unlock()
-	return rec.err
+	return rec.Result()
 }
 
 // downHerdrNode is a node on herdr whose socket nothing serves (herdr not running), under /tmp (socket path limit).
