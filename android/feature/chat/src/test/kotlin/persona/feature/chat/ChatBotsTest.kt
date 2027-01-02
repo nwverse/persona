@@ -98,6 +98,7 @@ class ChatBotsTest {
 
     private fun menuHas(entry: Boolean) {
         rule.onNodeWithContentDescription("More actions").performClick(); rule.waitForIdle()
+        rule.onNodeWithText("More").performClick(); rule.waitForIdle()
         if (entry) rule.onNodeWithText("Bot chats").assertIsDisplayed() else rule.onNodeWithText("Bot chats").assertDoesNotExist()
     }
 

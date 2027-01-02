@@ -75,7 +75,7 @@ class AgentsCodexTakeoverMenuTest {
                     onHandoff = {},
                     onClose = {},
                     takeoverActions = actions,
-                )
+                ).more
             }
         }
         val labels = items.map { it.label }
@@ -112,12 +112,12 @@ class AgentsCodexTakeoverMenuTest {
                     row = AgentSession(continueOnly), pinned = false, muted = false, busy = false,
                     onOpen = {}, onPin = {}, onMute = {}, onRead = {}, onRename = {}, onStopLoop = {}, onHandoff = {}, onClose = {},
                     takeoverActions = codexTakeoverMenuActions(continueOnly, coord, enabled = true),
-                ).map { it.label }
+                ).more.map { it.label }
                 ordinaryLabels = AgentSessionMenuItems(
                     row = AgentSession(ordinary), pinned = false, muted = false, busy = false,
                     onOpen = {}, onPin = {}, onMute = {}, onRead = {}, onRename = {}, onStopLoop = {}, onHandoff = {}, onClose = {},
                     takeoverActions = codexTakeoverMenuActions(ordinary, coord, enabled = true),
-                ).map { it.label }
+                ).more.map { it.label }
             }
         }
         assertTrue("Take over" !in continueLabels)

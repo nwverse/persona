@@ -81,6 +81,7 @@ class AgentArchivesFlowTest {
         rule.waitUntil(5_000) { model.page.value.loaded }
         rule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText(session.displayTitle))
         rule.onNodeWithText(session.displayTitle).performTouchInput { longClick() }
+        rule.onNode(hasText("More") and hasClickAction()).performClick()
         rule.onNode(hasText("Archive session") and hasClickAction()).performClick()
         rule.onNodeWithText("Archive “${session.displayTitle}”?", substring = true).assertIsDisplayed()
         rule.onNode(hasText("Archive session") and hasClickAction()).performClick()

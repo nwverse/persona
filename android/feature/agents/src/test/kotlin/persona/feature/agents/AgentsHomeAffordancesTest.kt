@@ -165,7 +165,7 @@ class AgentsHomeAffordancesTest {
     @Test fun anUnreadRowOffersNoInterrupt() {
         showScreen(rows = listOf(Session("box", "done", title = "Done task", state = "unread")))
         rule.onNodeWithText("Done task").performTouchInput { longClick() }
-        rule.onNodeWithText("Mute").assertIsDisplayed()
+        rule.onNodeWithText("More").assertIsDisplayed()
         rule.onAllNodesWithText("Interrupt").assertCountEquals(0)
     }
 
@@ -184,7 +184,7 @@ class AgentsHomeAffordancesTest {
     @Test fun aRuntimeRowFromAnOlderNodeOffersNeither() {
         showScreen(rows = listOf(runtimeRow(SessionCapabilities(read = true, send = true))))
         rule.onNodeWithText("Runtime task").performTouchInput { longClick() }
-        rule.onNodeWithText("Mute").assertIsDisplayed()
+        rule.onNodeWithText("More").assertIsDisplayed()
         rule.onNodeWithText("Rename").assertDoesNotExist()
         rule.onNodeWithText("Close agent").assertDoesNotExist()
     }
@@ -246,7 +246,7 @@ class AgentsHomeAffordancesTest {
     private fun menuOf(title: String) {
         rule.onNodeWithText("Subtasks (1)").performClick()
         rule.onNodeWithText(title).performTouchInput { longClick() }
-        rule.onNodeWithText("Mute").assertIsDisplayed()
+        rule.onNodeWithText("More").assertIsDisplayed()
     }
 
     @Test fun aRowUnderSubtasksOffersNoPin() {

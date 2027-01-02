@@ -113,6 +113,8 @@ class SideSessionsShotsTest {
             rule.waitForIdle()
             rule.onNodeWithContentDescription("More actions").performClick()
             rule.waitForIdle()
+            rule.onNodeWithText("More").performClick()
+            rule.waitForIdle()
             repeat(4) { rule.mainClock.advanceTimeByFrame(); rule.waitForIdle() }
             rule.onNodeWithText("Side sessions (3)").assertExists()
             rule.onNodeWithText("A side session needs you").assertExists()
@@ -172,6 +174,8 @@ class SideSessionsShotsTest {
             rule.waitForIdle()
             rule.onNodeWithContentDescription("More actions").performClick()
             rule.waitForIdle()
+            rule.onNodeWithText("More").performClick()
+            rule.waitForIdle()
             repeat(4) { rule.mainClock.advanceTimeByFrame(); rule.waitForIdle() }
             rule.onNodeWithText("Branch to new chat").assertExists()
             val bmp = rule.onNode(isDialog()).captureToImage().asAndroidBitmap()
@@ -187,6 +191,8 @@ class SideSessionsShotsTest {
         rule.runOnIdle { style = AppStyle.Glass; dark = false; sessionState = "working" }
         rule.waitForIdle()
         rule.onNodeWithContentDescription("More actions").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("More").performClick()
         rule.waitForIdle()
         repeat(4) { rule.mainClock.advanceTimeByFrame(); rule.waitForIdle() }
         rule.onNodeWithText("Branch to new chat").assertExists()

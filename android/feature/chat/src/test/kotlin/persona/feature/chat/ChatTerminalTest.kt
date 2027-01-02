@@ -135,6 +135,8 @@ class ChatTerminalTest {
         assertEquals(1, opened)
         rule.onNodeWithContentDescription("More actions").performClick()
         repeat(5) { rule.mainClock.advanceTimeBy(200) }
+        rule.onNode(hasText("More") and hasAnyAncestor(isDialog())).performClick()
+        repeat(5) { rule.mainClock.advanceTimeBy(200) }
         rule.onNode(hasText("Terminal") and hasAnyAncestor(isDialog())).performClick()
         rule.mainClock.advanceTimeByFrame()
         assertEquals(2, opened)
@@ -150,6 +152,8 @@ class ChatTerminalTest {
         assertEquals(1, opened)
         rule.onNodeWithContentDescription("More actions").performClick()
         repeat(5) { rule.mainClock.advanceTimeBy(200) }
+        rule.onNode(hasText("More") and hasAnyAncestor(isDialog())).performClick()
+        repeat(5) { rule.mainClock.advanceTimeBy(200) }
         rule.onNode(hasText("Terminal") and hasAnyAncestor(isDialog())).performClick()
         rule.mainClock.advanceTimeByFrame()
         assertEquals(2, opened)
@@ -163,6 +167,8 @@ class ChatTerminalTest {
         rule.mainClock.advanceTimeByFrame()
         assertEquals(1, opened)
         rule.onNodeWithContentDescription("More actions").performClick()
+        repeat(5) { rule.mainClock.advanceTimeBy(200) }
+        rule.onNode(hasText("More") and hasAnyAncestor(isDialog())).performClick()
         repeat(5) { rule.mainClock.advanceTimeBy(200) }
         rule.onNode(hasText("Terminal") and hasAnyAncestor(isDialog())).performClick()
         rule.mainClock.advanceTimeByFrame()
@@ -180,6 +186,8 @@ class ChatTerminalTest {
         waitForWorkLine()
         rule.onAllNodesWithContentDescription("Open terminal").assertCountEquals(0)
         rule.onNodeWithContentDescription("More actions").performClick()
+        repeat(5) { rule.mainClock.advanceTimeBy(200) }
+        rule.onNode(hasText("More") and hasAnyAncestor(isDialog())).performClick()
         repeat(5) { rule.mainClock.advanceTimeBy(200) }
         rule.onAllNodes(hasText("Terminal") and hasAnyAncestor(isDialog())).assertCountEquals(0)
     }
