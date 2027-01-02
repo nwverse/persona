@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/nwverse/persona/sdk/go/textfmt"
 )
@@ -24,8 +25,8 @@ const (
 )
 
 var (
-	chatLinkRe  = regexp.MustCompile(`https?://[A-Za-z0-9._~:/?#@!$&'*+,;=%-]+`)
-	scopeNameRe = regexp.MustCompile(`[a-z][a-z0-9_]*:[a-z0-9_.:-]+`)
+	chatLinkRe  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`https?://[A-Za-z0-9._~:/?#@!$&'*+,;=%-]+`) })
+	scopeNameRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`[a-z][a-z0-9_]*:[a-z0-9_.:-]+`) })
 )
 
 var feishuDocHosts = []string{"feishu.cn", "larksuite.com", "larkoffice.com"}
@@ -247,7 +248,7 @@ func parseMeetingChatPayload(rawContent, imageKey, fileKey, fileName, explicitUR
 	}
 
 	if out.text != "" {
-		for _, m := range chatLinkRe.FindAllString(out.text, -1) {
+		for _, m := range chatLinkRe().FindAllString(out.text, -1) {
 			addLink(m)
 		}
 	}
@@ -654,7 +655,7 @@ func ClassifyMaterialError(kind string, code int, hasAPI bool, msg string, tooLa
 }
 
 func extractScopeHint(msg, kind string) string {
-	if found := scopeNameRe.FindAllString(msg, 3); len(found) > 0 {
+	if found := scopeNameRe().FindAllString(msg, 3); len(found) > 0 {
 		var dedup []string
 		for _, s := range found {
 			if !slices.Contains(dedup, s) {
