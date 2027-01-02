@@ -689,6 +689,13 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 		}
 		return nil
 	})
+	mux.SetOnRetire(func(string) {
+		// Invoked strictly after streams.Mux.retire has sent any final stream.close (including one deferred behind
+		// an in-flight credit ACK) or determined that no outbound close frame remains (e.g. peer-initiated close).
+		if s := sessPtr.Load(); s != nil {
+			s.markTerminalQueued()
+		}
+	})
 	if err := mux.Open(streamID); err != nil {
 		return refuse(nodeproto.ModelRelayCodeFailed, err.Error())
 	}
@@ -803,9 +810,9 @@ func (m *Machine) onModelRelayDial(ctx context.Context, params json.RawMessage) 
 	trackedMuxSide := &modelRelayTrackedConn{
 		HalfCloseConn: muxSide,
 		onClose: func() {
-			// When streams.Mux finishes closing muxSide (including peer-initiated abort/close without an outbound
-			// EventEOF/EventClose), ensure drain waiters are never left blocked on terminalQueued.
-			sess.markTerminalQueued()
+			// Do not signal terminalQueued here: streams.Mux.finish closes the conn before retire() sends any final
+			// stream.close (and an in-flight credit ACK can defer retire further). mux.SetOnRetire signals the
+			// fallback strictly after retire finishes.
 			closeRelay()
 		},
 	}
