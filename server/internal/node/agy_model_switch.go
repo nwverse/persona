@@ -123,7 +123,7 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 
 	d.Conversation = n.agyConversation
 	d.RuntimeModel = func(conversation string) (string, bool) {
-		row, _, ok := n.runtimes.rowOf(conversation)
+		row, _, ok := n.runtimes.RowOf(conversation)
 		return row.Model, ok
 	}
 	d.TranscriptMetaModel = func(conversation string) string {
@@ -191,12 +191,12 @@ func (n *Node) agyCatalogFor(launcher, model string) (agyCatalogEntry, bool) {
 }
 
 func (n *Node) agyRuntimeCatalogLookup(name, model string) (agyCatalogEntry, bool) {
-	h := n.runtimes.launcherRuntime(name)
+	h := n.runtimes.LauncherRuntime(name)
 	res, ok := launcherModelsOf(h, name)
 	if !ok || (res.Agent != "" && res.Agent != agyAgent) || len(res.Models) == 0 {
 		return agyCatalogEntry{}, false
 	}
-	if name == agyAgent && (n.isBuiltinAgyRuntime(h) || h.localAgyRuntime()) {
+	if name == agyAgent && (n.isBuiltinAgyRuntime(h) || h.LocalAgyRuntime()) {
 		return lookupAgyCatalogEntry(agy.NormalizePaneModels(res.Models), model)
 	}
 	return lookupAgyCatalogEntry(res.Models, model)
@@ -216,11 +216,11 @@ func (n *Node) agyCatalogModels(launcher string) []proto.AgentModel {
 		return cached.Models
 	}
 	if n.runtimes != nil {
-		if res, ok := launcherModelsOf(n.runtimes.launcherRuntime(name), name); ok && (res.Agent == "" || res.Agent == agyAgent) && len(res.Models) > 0 {
+		if res, ok := launcherModelsOf(n.runtimes.LauncherRuntime(name), name); ok && (res.Agent == "" || res.Agent == agyAgent) && len(res.Models) > 0 {
 			return res.Models
 		}
 		if name != agyAgent {
-			if res, ok := launcherModelsOf(n.runtimes.launcherRuntime(agyAgent), agyAgent); ok && len(res.Models) > 0 {
+			if res, ok := launcherModelsOf(n.runtimes.LauncherRuntime(agyAgent), agyAgent); ok && len(res.Models) > 0 {
 				return res.Models
 			}
 		}

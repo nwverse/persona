@@ -2,7 +2,9 @@ package codexhistory
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -280,6 +282,91 @@ func ReadSessionMeta(path string, open RolloutOpener) (Meta, bool) {
 // ReadMeta reads one header through the cache's opener.
 func (c *MetaCache) ReadMeta(path string) (Meta, bool) {
 	return ReadSessionMeta(path, c.open)
+}
+
+var errInvalidRolloutHeader = errors.New("invalid rollout header")
+
+// ReadSessionMetaStrict reads a rollout's first line directly from disk without
+// consulting MetaCache, returning any open, decompression, read, or corrupt-header
+// error so stop-proof callers fail closed instead of treating read failures as misses.
+// Only identity fields (type and payload.id) are decoded so unrelated malformed fields
+// in a session_meta object never hide its real thread ID; a session_meta object with a
+// missing, non-string, or non-UUID payload.id fails closed with errInvalidRolloutHeader.
+func ReadSessionMetaStrict(path string, open RolloutOpener) (Meta, bool, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Meta{}, false, false, err
+	}
+	defer f.Close()
+	if open == nil {
+		open = defaultOpen
+	}
+	reader, closeReader, err := open(f)
+	if err != nil {
+		return Meta{}, false, false, err
+	}
+	defer closeReader()
+	r := metaLineReaders.Get().(*bufio.Reader)
+	r.Reset(io.LimitReader(reader, headerLineMax))
+	line, readErr := r.ReadBytes('\n')
+	r.Reset(nil)
+	metaLineReaders.Put(r)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return Meta{}, false, false, readErr
+	}
+	if len(line) == 0 || (errors.Is(readErr, io.EOF) && len(line) >= headerLineMax) {
+		return Meta{}, false, false, nil
+	}
+	trimmed := bytes.TrimSpace(line)
+	var env struct {
+		Type    string          `json:"type"`
+		Payload json.RawMessage `json:"payload"`
+	}
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(trimmed, &env) != nil {
+		if readErr == nil {
+			return Meta{}, false, false, errInvalidRolloutHeader
+		}
+		return Meta{}, false, false, nil
+	}
+	if env.Type == "session_meta" {
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(env.Payload, &p); err != nil || !codexrewrite.IsUUID(p.ID) {
+			return Meta{}, false, false, errInvalidRolloutHeader
+		}
+		return Meta{threadID: p.ID, valid: true}, true, true, nil
+	}
+	if readErr != nil {
+		return Meta{}, false, false, nil
+	}
+	return Meta{}, true, false, nil
+}
+
+// ResolveRolloutThreadStrict resolves a rollout file's authoritative thread ID directly
+// from its header without touching MetaCache. Any open, decompression, read, truncation,
+// corrupt-JSON, malformed session_meta, or indeterminate continuation-header case returns
+// ok=false (fail-closed). A valid session_meta header thread ID always takes precedence
+// over the filename, including continuation filenames like rollout-...-<parent>_<child>.jsonl.
+func ResolveRolloutThreadStrict(path string, open RolloutOpener) (string, bool) {
+	fnThread := codexrewrite.RolloutID(path)
+	if fnThread == "" {
+		return "", false
+	}
+	meta, whole, recognized, err := ReadSessionMetaStrict(path, open)
+	if err != nil || !whole {
+		return "", false
+	}
+	if recognized {
+		if hdr := meta.ThreadID(); hdr != "" {
+			return hdr, true
+		}
+		return "", false
+	}
+	if strings.HasSuffix(strings.TrimSuffix(path, ".zst"), fnThread+".jsonl") {
+		return fnThread, true
+	}
+	return "", false
 }
 
 // RolloutBefore is the live index's newest-first order including the

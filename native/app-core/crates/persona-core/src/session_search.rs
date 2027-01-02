@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 mod document;
-mod markdown;
 mod model;
 
 use std::cmp::Reverse;
@@ -14,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
-use crate::projection_input::{Record, Time};
+use crate::projection_input::{Record, Time, web_whitespace};
 use crate::state::AgentState;
 use document::Session;
 
@@ -146,11 +145,6 @@ struct Query<'a> {
     terms: Vec<&'a str>,
     phrase: String,
     empty: bool,
-}
-
-// ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
-fn web_whitespace(c: char) -> bool {
-    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
 }
 
 impl<'a> Query<'a> {

@@ -166,9 +166,9 @@ func (h Deletions) Hide(ctx context.Context, machine string, s proto.Session, fo
 		return http.StatusBadRequest, errDeleteAssistant
 	case s.Starting || s.Status == proto.StatusWorking || (s.Status == proto.StatusBlocked && !s.IsUnanswerableExternalClaude()):
 		return http.StatusConflict, errDeleteRunning
-	case holdsMessages(s):
-		// Its computer's manager would send them once the computer is back, and the first would start it again: the
-		// owner deletes those first (#10661).
+	case holdsMessages(s) || proto.WaitingQueuedCount(s) > 0:
+		// A finished turn can leave input waiting in the runtime. Like offline holds (#10661),
+		// it can start another turn. An unconfirmed write may linger indefinitely.
 		return http.StatusConflict, errDeleteHeld
 	}
 	if err := h.Note(ctx, machine, s.ConversationID(), time.Now().UTC()); err != nil {

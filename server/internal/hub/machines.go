@@ -25,7 +25,7 @@ type pathInfo = devicewire.PathInfo
 func (h *Hub) machineIDs() []string {
 	out := []string{}
 	for _, m := range h.reg().MachinesNow() {
-		if !h.machineUntrusted(m.cfg.ID) && !h.isRevokedID(m.cfg.ID) {
+		if !h.machineAccess().Blocked(m.cfg.ID) {
 			out = append(out, m.cfg.ID)
 		}
 	}
@@ -35,7 +35,7 @@ func (h *Hub) machineIDs() []string {
 			absorbed = append(absorbed, from)
 		}
 	}
-	absorbed = slices.DeleteFunc(absorbed, func(from string) bool { return h.machineUntrusted(from) || h.isRevokedID(from) })
+	absorbed = slices.DeleteFunc(absorbed, func(from string) bool { return h.machineAccess().Blocked(from) })
 	slices.Sort(absorbed) // the same order every time: the hello is compared with the last one
 	return append(out, absorbed...)
 }
@@ -133,11 +133,11 @@ func (h *Hub) MachinesWithSession(sid string) []*Machine {
 func (h *Hub) MachineID(m *Machine) string { return m.cfg.ID }
 
 func (h *Hub) HubIdentity() (string, string)                  { return h.hubID(), h.hubName() }
-func (h *Hub) MachineLeaving(id string) bool                  { return h.machineLeaving(id) }
+func (h *Hub) MachineLeaving(id string) bool                  { return h.trust.Leaving(id) }
 func (h *Hub) MachineSnapshot(m *Machine) proto.Machine       { return m.snapshot() }
 func (h *Hub) MachineKind(m *Machine) string                  { return m.kind() }
 func (h *Hub) MachineOwnerOrCarrier(m *Machine) string        { return m.ownerOrCarrier() }
-func (h *Hub) WithMachineTrust(s *proto.Machine, kind string) { h.withTrust(s, kind) }
+func (h *Hub) WithMachineTrust(s *proto.Machine, kind string) { h.trust.Decorate(s, kind, h.userLang) }
 
 func (h *Hub) BroadcastMachines()              { h.broadcastMachines() }
 func (h *Hub) SessionsChanged(m *Machine)      { h.sessionsChanged(m) }
@@ -145,7 +145,7 @@ func (h *Hub) Logf(format string, args ...any) { h.logf(format, args...) }
 
 func (h *Hub) BroadcastMachinesEvent(event any) { h.broadcast(event) }
 
-func (h *Hub) SetLeaving(id string, leaving bool) { h.setLeaving(id, leaving) }
-func (h *Hub) DevicesConfigChanged()              { h.devicesConfigChanged() }
-func (h *Hub) FleetClientsRefresh()               { h.fleetClientsRefresh() }
-func (h *Hub) MeshTouch()                         { h.peerComponent().MeshTouch() }
+func (h *Hub) ClearLeaving(id string) { h.trust.ClearLeaving(id) }
+func (h *Hub) DevicesConfigChanged()  { h.devicesConfigChanged() }
+func (h *Hub) FleetClientsRefresh()   { h.fleetClientsRefresh() }
+func (h *Hub) MeshTouch()             { h.peerComponent().MeshTouch() }

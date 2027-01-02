@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/mailwire"
+
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -26,7 +28,7 @@ func TestInboxMailStoredMultipartPreview(t *testing.T) {
 		{"Content-Type: text/plain", "Content-Type: text/plain"},
 	} {
 		it := record.InboxItem{Source: "mail", Kind: record.KindMail, Mail: &record.InboxMail{}, Preview: tc.preview,
-			Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, Via: "mail", Messages: []assistant.InboxChainMessage{{Text: tc.preview}, {Text: "Keep"}}}}}
+			Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, Via: "mail", Messages: []assistantwire.InboxChainMessage{{Text: tc.preview}, {Text: "Keep"}}}}}
 		c := it.Listed()
 		if c.Preview != tc.want || c.Chain[0].Messages[0].Text != tc.want || c.Chain[0].Messages[1].Text != "Keep" {
 			t.Errorf("listed %q, received %q, want %q", c.Preview, c.Chain[0].Messages[0].Text, tc.want)
@@ -144,8 +146,8 @@ func TestInboxMailMergedPreview(t *testing.T) {
 	it := record.InboxItem{ID: "chat:current", Source: "chat", Kind: assistant.KindDM, Preview: rawMailPreview, UpdatedAt: now,
 		MergedFrom: []assistant.InboxMergeRef{{ID: "mail:member", Source: "mail"}},
 		Chain: []record.InboxChainEntry{
-			{Kind: record.ChainReceived, Via: "chat", At: now.Add(-time.Minute), Messages: []assistant.InboxChainMessage{{Text: rawMailPreview}}},
-			{Kind: record.ChainReceived, Via: "mail", At: now, Messages: []assistant.InboxChainMessage{{Text: rawMailPreview}, {Text: "Readable"}}},
+			{Kind: record.ChainReceived, Via: "chat", At: now.Add(-time.Minute), Messages: []assistantwire.InboxChainMessage{{Text: rawMailPreview}}},
+			{Kind: record.ChainReceived, Via: "mail", At: now, Messages: []assistantwire.InboxChainMessage{{Text: rawMailPreview}, {Text: "Readable"}}},
 		}}
 	check := func(t *testing.T, got record.InboxItem) {
 		t.Helper()
@@ -211,7 +213,7 @@ func TestInboxMailManualMergeKeepsChatAndCleansReceivedMail(t *testing.T) {
 	earlier := now.Add(-time.Minute)
 	mail := record.InboxItem{ID: "mail:one", Source: "mail", Kind: record.KindMail, Mail: &record.InboxMail{UIDs: []uint32{1}},
 		StartedAt: earlier, UpdatedAt: earlier, Last: "1", Title: "Notice", Preview: rawMailPreview,
-		Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, At: earlier, Via: "mail", Messages: []assistant.InboxChainMessage{{Text: rawMailPreview}, {Text: "Readable"}}}}}
+		Chain: []record.InboxChainEntry{{Kind: record.ChainReceived, At: earlier, Via: "mail", Messages: []assistantwire.InboxChainMessage{{Text: rawMailPreview}, {Text: "Readable"}}}}}
 	seedItems(t, st, chat, mail)
 	s := newService(st)
 	got := request[struct{ Item record.InboxItem }](t, s, "POST", "/api/v1/inbox/merge", `{"items":[{"id":"chat:one"},{"id":"mail:one"}]}`, "", 200)
@@ -251,7 +253,7 @@ func TestInboxMailPreviewUsesReceivedSource(t *testing.T) {
 			it := record.InboxItem{ID: "chat:row", Source: "chat", Kind: assistant.KindDM, Title: "Thread", Preview: rawMailPreview, StartedAt: at.Add(-time.Hour), UpdatedAt: at, Last: "8",
 				MergedFrom: []assistant.InboxMergeRef{{ID: "mail:other", Source: "mail"}},
 				Chain: []record.InboxChainEntry{
-					{Kind: record.ChainReceived, At: at, Via: tc.via, Link: tc.link, Messages: []assistant.InboxChainMessage{{Text: rawMailPreview}, {Text: "Notes"}}},
+					{Kind: record.ChainReceived, At: at, Via: tc.via, Link: tc.link, Messages: []assistantwire.InboxChainMessage{{Text: rawMailPreview}, {Text: "Notes"}}},
 					{Kind: record.ChainReceived, At: at.Add(-time.Minute), Via: "mail"},
 				}}
 			if tc.mailRow {

@@ -290,13 +290,25 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// lock released for every call to the knowledge base: ioCtx is this goroutine's own and never a worker's.
 	ioCtx := withStoreIO(ctx, sio)
 	s1Ctx := withStage1ReadBudget(ioCtx, day, c.stage1ReadTimeout())
+	srcCfgHash := stage1SourceConfigHash(c.St.S, c.Config(), c.recordingsEnabled())
+	var s1Sources *stage1SourceCache
 	var daySince, dayUntil string
 	if ds, perr := time.ParseInLocation("2006-01-02", day, c.loc()); perr == nil {
 		de := ds.AddDate(0, 0, 1)
 		daySince = ds.UTC().Format(time.RFC3339)
 		dayUntil = de.UTC().Format(time.RFC3339)
 		if !dry && cp != nil {
-			s1Ctx = withStage1SourceCache(s1Ctx, cp.openStage1Sources(ds, de, schema.DailyPrompt, schema.Ruleset))
+			sio.do(func() {
+				s1Sources = cp.openStage1Sources(ds, de, schema.DailyPrompt, schema.Ruleset, srcCfgHash, c.HubBuild)
+			})
+			s1Ctx = withStage1SourceCache(s1Ctx, s1Sources)
+			defer func() {
+				if stLocked {
+					sio.do(s1Sources.flush)
+				} else {
+					s1Sources.flush()
+				}
+			}()
 		}
 	}
 	clearProbe := func() {
@@ -353,7 +365,6 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		}
 	}
 	forcedRun := slices.Contains(c.St.S.ForceReruns, day)
-	srcCfgHash := stage1SourceConfigHash(c.St.S, c.Config(), c.recordingsEnabled())
 	retryExp := stage1RefusalRetryExpectation{
 		PromptVersion:    schema.DailyPrompt,
 		Ruleset:          schema.Ruleset,
@@ -1123,6 +1134,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	cp.complete(DailyStageS1)
 	if cp != nil {
 		cp.removeStage1RefusalRetrySnapshot()
+		if s1Sources != nil {
+			sio.do(s1Sources.flush)
+		}
 		cp.removeStage1Sources()
 	}
 	clearProbe()

@@ -48,6 +48,7 @@ if [ "$RUN_SHARED_GROUP_A" -eq 1 ] || [ "$RUN_SHARED_GROUP_B" -eq 1 ]; then
       ci_run 'Extension package script syntax' 30 bash -n scripts/extensions/package.sh || rc=1
       ci_run 'Website worker, release and bilingual page tests' 180 node --test site/worker.test.mjs site/releases.test.mjs site/i18n.test.mjs site/home-layout.test.mjs || rc=1
       ci_run 'Browser extension unit tests' 60 node --test browser-extension/test/*.test.mjs || rc=1
+      ci_run 'Browser session sync extension unit tests' 60 node --test browser-extension-session-sync/test/*.test.mjs || rc=1
     fi
     if [ "$RUN_SHARED_GROUP_B" -eq 1 ]; then
       ci_run 'Android translations' 180 python3 scripts/app/android_i18n_check.py || rc=1

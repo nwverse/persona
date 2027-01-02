@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ const (
 	planCodeProtected    = "protected_app"
 	planCodeUnsupported  = "unsupported_step"
 	planCodeInvalid      = "invalid_steps"
+	planCodeCoordinate   = "coordinate_unmapped"
 	nativeApprovalRev    = int64(1)
 	nativeReleaseTimeout = 5 * time.Second
 )
@@ -378,7 +381,11 @@ func (b *stepBuilder) addFill(stepNo int, tool string, args rawObject, timeout i
 			return planErr(planCodeInvalid, true, "step %d: %v", stepNo, err)
 		}
 	}
-	action := proto.PersonaControlAction{Op: "fill", Text: text}
+	mode := proto.ControlFillModeTypeText
+	if tool == "set_value" {
+		mode = proto.ControlFillModeSetValue
+	}
+	action := proto.PersonaControlAction{Op: "fill", Text: text, FillMode: mode}
 	return b.emitAction(stepNo, action, lk.ref, lk, hasLookup, timeout)
 }
 
@@ -730,6 +737,158 @@ func optInt(m rawObject, key string) (int, bool, error) {
 	return int(n), true, nil
 }
 
+// ValidateObserve checks computer_run's observe options for the native write path. The native kernel supports only
+// the empty object {} (a follow-up semantic tree read after the batch); any other option is rejected before a lease
+// opens so observe is never silently dropped.
+func ValidateObserve(raw json.RawMessage) error {
+	if !hasObserve(raw) {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return errors.New("persona_native observe must be a JSON object ({} for a follow-up semantic tree read)")
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return fmt.Errorf("persona_native observe supports only {} (a follow-up semantic tree read); unsupported observe options: %s", strings.Join(keys, ", "))
+}
+
+func hasObserve(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+// NativeScreenCheck decodes a native screen snapshot and decides one native write against protectedapps.NativeCheck.
+// A missing or unreadable snapshot fails closed with the unchecked refusal text.
+func NativeScreenCheck(where string, res *proto.ComputerResult, tool string, args json.RawMessage) (protectedapps.Verdict, []protectedapps.App) {
+	unchecked := func(cause string) (protectedapps.Verdict, []protectedapps.App) {
+		return protectedapps.Verdict{Why: protectedapps.UncheckedBecause(cause), Rule: "unchecked"}, nil
+	}
+	out, err := decodeControl(res)
+	if err != nil {
+		return unchecked(err.Error())
+	}
+	if !out.OK {
+		code := out.Code
+		if code == "" {
+			code = "refused"
+		}
+		reason := "persona_native screen read refused (" + code + ")"
+		if out.Reason != "" {
+			reason += ": " + out.Reason
+		}
+		return unchecked(reason)
+	}
+	if out.Screen == nil {
+		return unchecked("persona_native screen read returned no screen snapshot")
+	}
+	var snap struct {
+		Apps    []protectedapps.App    `json:"apps"`
+		Windows []protectedapps.Window `json:"windows"`
+	}
+	raw, err := json.Marshal(out.Screen)
+	if err != nil {
+		return unchecked(err.Error())
+	}
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return unchecked(err.Error())
+	}
+	v := protectedapps.NativeCheck(where, snap.Apps, snap.Windows, tool, args)
+	return v, snap.Apps
+}
+
+func refusalResult(op, code, reason string) *proto.ComputerResult {
+	b, _ := json.Marshal(proto.PersonaControlResult{OK: false, Op: op, Code: code, Reason: reason})
+	return &proto.ComputerResult{Output: b}
+}
+
+func cloneBatch(in proto.ControlBatch) proto.ControlBatch {
+	out := in
+	out.Steps = make([]proto.ControlBatchStep, len(in.Steps))
+	for i := range in.Steps {
+		out.Steps[i] = in.Steps[i]
+		if in.Steps[i].Action != nil {
+			act := *in.Steps[i].Action
+			if act.Modifiers != nil {
+				act.Modifiers = append([]string(nil), act.Modifiers...)
+			}
+			out.Steps[i].Action = &act
+		}
+	}
+	return out
+}
+
+func actionHasCoordinates(a *proto.PersonaControlAction) bool {
+	if a == nil || !a.HasAnyCoordinate() {
+		return false
+	}
+	switch a.Op {
+	case "click", "double_click", "right_click", "focus":
+		return true
+	default:
+		return false
+	}
+}
+
+func validWindow(w *proto.PersonaControlWindow) bool {
+	if w == nil {
+		return false
+	}
+	for _, v := range []float64{w.X, w.Y, w.Width, w.Height, w.Scale} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return w.Width > 0 && w.Height > 0 && w.Scale > 0
+}
+
+// bindBatch translates window-local screenshot pixel coordinates into global display points using the target
+// window's resolved origin and display scale, failing closed when any coordinate action's window cannot be mapped.
+func bindBatch(in proto.ControlBatch, tree *proto.PersonaControlTree) (proto.ControlBatch, *proto.PersonaControlResult) {
+	batch := cloneBatch(in)
+	needsWindow := false
+	for i := range batch.Steps {
+		if actionHasCoordinates(batch.Steps[i].Action) {
+			needsWindow = true
+			break
+		}
+	}
+	if !needsWindow {
+		return batch, nil
+	}
+	var w *proto.PersonaControlWindow
+	if tree != nil {
+		w = tree.Window
+	}
+	if !validWindow(w) {
+		return batch, &proto.PersonaControlResult{OK: false, Op: "batch", Code: planCodeCoordinate,
+			Reason: "persona_native cannot map window-local coordinates: the target window origin and scale could not be resolved"}
+	}
+	for i := range batch.Steps {
+		act := batch.Steps[i].Action
+		if !actionHasCoordinates(act) {
+			continue
+		}
+		x, y := float64(act.X), float64(act.Y)
+		if x < 0 || y < 0 || x > w.Width*w.Scale || y > w.Height*w.Scale {
+			return batch, &proto.PersonaControlResult{OK: false, Op: "batch", Code: planCodeCoordinate,
+				Reason: fmt.Sprintf("persona_native cannot map window-local coordinates (%d,%d): outside the target window image %.0fx%.0f", act.X, act.Y, w.Width*w.Scale, w.Height*w.Scale)}
+		}
+		act.X = int(math.Round(w.X + x/w.Scale))
+		act.Y = int(math.Round(w.Y + y/w.Scale))
+		// A negative display origin can put a valid positive window-local coordinate exactly on global zero; record
+		// the resolved axes so validation and JSON encoding preserve the explicit zero.
+		act.PreserveCoordinates()
+	}
+	return batch, nil
+}
+
 // RunWrite opens the node-side persona_native lease and tree revision, executes the bound ControlBatch and releases
 // the lease. A node refusal (ok:false) is returned as its raw ComputerResult so Failure preserves its stable code.
 func RunWrite(call func(tool string, args map[string]any) (*proto.ComputerResult, error), plan *WritePlan, observe json.RawMessage) (*proto.ComputerResult, error) {
@@ -749,6 +908,9 @@ func RunWriteWithContext(ctx context.Context, call func(ctx context.Context, too
 	}
 	if plan == nil || call == nil {
 		return nil, errors.New("persona_native write plan is missing")
+	}
+	if err := ValidateObserve(observe); err != nil {
+		return nil, err
 	}
 	leaseArgs := map[string]any{"approval_revision": nativeApprovalRev}
 	if plan.app != "" {
@@ -812,19 +974,70 @@ func RunWriteWithContext(ctx context.Context, call func(ctx context.Context, too
 	if tree.Tree == nil || tree.Tree.Revision <= 0 {
 		return nil, errors.New("persona_native tree read returned no semantic tree revision")
 	}
-	batch := plan.batch
-	batch.ApprovalRevision = approval
-	batch.LeaseEpoch = lease.LeaseEpoch
-	batch.TreeRevision = tree.Tree.Revision
+	// Validate the window-local input batch before rebinding. Translation can place a valid positive local
+	// coordinate exactly on global zero, so the bound batch gets its own validation after PreserveCoordinates marks
+	// the resolved axes.
+	bound := plan.batch
+	bound.ApprovalRevision = approval
+	bound.LeaseEpoch = lease.LeaseEpoch
+	bound.TreeRevision = tree.Tree.Revision
+	if err := bound.Validate(); err != nil {
+		return nil, fmt.Errorf("persona_native batch is invalid: %w", err)
+	}
+	batch, refusal := bindBatch(bound, tree.Tree)
+	if refusal != nil {
+		return refusalResult("batch", refusal.Code, refusal.Reason), nil
+	}
 	if err := batch.Validate(); err != nil {
 		return nil, fmt.Errorf("persona_native batch is invalid: %w", err)
 	}
 	args := cloneArgs(targetArgs)
 	args["batch"] = batch
-	if len(observe) > 0 {
-		args["observe"] = json.RawMessage(observe)
+	batchRes, err := call(ctx, "batch", args)
+	if err != nil {
+		return nil, err
 	}
-	return call(ctx, "batch", args)
+	if !hasObserve(observe) {
+		return batchRes, nil
+	}
+	out, err := decodeControl(batchRes)
+	if err != nil {
+		return nil, err
+	}
+	if !out.OK {
+		return batchRes, nil
+	}
+	obsRes, obsErr := call(ctx, "tree", cloneArgs(targetArgs))
+	switch {
+	case obsErr != nil:
+		out.ObservationFailure = "observe read failed: " + obsErr.Error()
+	default:
+		obs, err := decodeControl(obsRes)
+		switch {
+		case err != nil:
+			out.ObservationFailure = "observe read failed: " + err.Error()
+		case !obs.OK:
+			code := obs.Code
+			if code == "" {
+				code = "refused"
+			}
+			out.ObservationFailure = "observe read refused (" + code + ")"
+			if obs.Reason != "" {
+				out.ObservationFailure += ": " + obs.Reason
+			}
+		case obs.Tree == nil:
+			out.ObservationFailure = "observe read returned no semantic tree"
+		default:
+			out.Observation = obs.Tree
+		}
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	res := *batchRes
+	res.Output = raw
+	return &res, nil
 }
 
 func cloneArgs(in map[string]any) map[string]any {

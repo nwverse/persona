@@ -70,7 +70,7 @@ func TestTaskStrictBusyExecutionNeverAdoptsOldModel(t *testing.T) {
 							start.TUI, start.Effort = true, "high"
 						}
 						if change == "round model" {
-							start.Round, start.ToolSet = true, nodeassistant.W123RoundToolSet
+							start.Round, start.ToolSet = true, nodeassistant.RoundToolSet
 						}
 						run := agentexec.ProcessRun{Busy: !background}
 						if background {

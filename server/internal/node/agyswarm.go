@@ -8,46 +8,32 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func (h *runtimeConn) agyDataDir() string {
-	if h == nil {
-		return ""
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.daemon != "" || h.hello.Caps.RemoteAgent {
-		return ""
-	}
-	return agyswarm.CleanDataDir(h.hello.DataDir)
-}
-
-func (n *Node) agyRuntimeConversation(h *runtimeConn, sessionID string) (conv, prefix string, ok bool) {
+func (n *Node) agyRuntimeConversation(h *runtimeowner.Conn, sessionID string) (conv, prefix string, ok bool) {
 	if h == nil {
 		return "", "", false
 	}
-	h.mu.Lock()
-	blocked, mapped := h.daemon != "" || h.hello.Caps.RemoteAgent, h.agyConversations[sessionID]
-	h.mu.Unlock()
-	if blocked {
+	if at := h.Facts(); at.Daemon() != "" || at.Hello().Caps.RemoteAgent {
 		return "", "", false
 	}
-	if mapped != "" && validID(mapped) {
+	if mapped := h.AgyConversation(sessionID); mapped != "" && validID(mapped) {
 		return mapped, "", true
 	}
-	if h.agent() != agyAgent {
+	if h.Agent() != agyAgent {
 		return "", "", false
 	}
-	return agyswarm.ExtractConversationID(sessionID, h.id())
+	return agyswarm.ExtractConversationID(sessionID, h.ID())
 }
 
 func (n *Node) agyAnyConversationID(id string) (string, bool) {
 	if conv, ok := agyConversationID(id); ok {
 		return conv, true
 	}
-	if h := n.runtimes.ownerOf(id); h != nil {
+	if h := n.runtimes.OwnerOf(id); h != nil {
 		if conv, _, ok := n.agyRuntimeConversation(h, id); ok {
 			return conv, true
 		}
@@ -79,16 +65,14 @@ func (n *Node) agySwarmTasks(id, pane string, now time.Time) []proto.BackgroundT
 	if pane != "" {
 		return n.agyRoots.swarms.Tasks(n.agyRootKnownFor(pane), pane, now, nil, n.agyCandidateDataRoots)
 	}
-	h := n.runtimes.ownerOf(id)
+	h := n.runtimes.OwnerOf(id)
 	conversation, _, _ := n.agyRuntimeConversation(h, id)
-	root := h.agyDataDir()
+	root := h.AgyDataDir()
 	if !agyHasConversation(root, conversation) {
 		root = n.agyRootKnownFor(conversation)
 	}
 	return n.agyRoots.swarms.Tasks(root, conversation, now, func() bool {
-		h.mu.Lock()
-		active, known := h.agyACPActive[id]
-		h.mu.Unlock()
+		active, known := h.ACPActive(id)
 		lock := agyLockUnknown
 		if known && !active {
 			lock = agyPresenceLockProbe(filepath.Join(root, "presence", conversation+".lock"))
@@ -100,20 +84,20 @@ func (n *Node) agySwarmTasks(id, pane string, now time.Time) []proto.BackgroundT
 // agySwarmWorks: a worker of runtime session id's Swarm works. The runtime's own row does not say.
 func (n *Node) agySwarmWorks(id string) bool { return len(n.agySwarmTasks(id, "", time.Now())) > 0 }
 
-func (n *Node) agySwarmBoardFor(h *runtimeConn, sessionID, conversation, prefix, rootDir string, q proto.SwarmQuery) proto.SwarmBoard {
+func (n *Node) agySwarmBoardFor(h *runtimeowner.Conn, sessionID, conversation, prefix, rootDir string, q proto.SwarmQuery) proto.SwarmBoard {
 	if prefix == "" && rootDir != "" {
 		prefix = n.agyPrefixForRoot(rootDir)
 	}
 	var hasSession func(string) bool
 	if h != nil {
-		hasSession = func(id string) bool { _, ok := h.row(id); return ok }
+		hasSession = func(id string) bool { _, ok := h.Row(id); return ok }
 	}
 	return agyswarm.ReadBoard(func(conv string) (*os.Root, error) { return agyBrain(rootDir, conv) }, conversation, sessionID, q, func(workerConv string) string {
 		return agyswarm.ResolveWorkerSession(conversation, sessionID, prefix, rootDir, workerConv, hasSession)
 	})
 }
 
-func (n *Node) runtimeSessionSwarm(_ context.Context, h *runtimeConn, sessionID string, raw json.RawMessage) (proto.SwarmBoard, error) {
+func (n *Node) runtimeSessionSwarm(_ context.Context, h *runtimeowner.Conn, sessionID string, raw json.RawMessage) (proto.SwarmBoard, error) {
 	q, err := agyswarm.ParseRPCQuery(raw)
 	if err != nil {
 		return proto.SwarmBoard{}, err

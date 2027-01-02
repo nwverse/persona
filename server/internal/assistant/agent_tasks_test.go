@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -183,7 +184,7 @@ func TestAgentStartIsATaskFromAnyConversation(t *testing.T) {
 	if !strings.Contains(res, startToldMain) || todoCount(s) != 2 || feedKinds(s, "conv2") != "task" {
 		t.Fatalf("side: %q, %d todos, feed %q", res, todoCount(s), feedKinds(s, "conv2"))
 	}
-	for _, todo := range s.todosOf(ctx, "*") {
+	for _, todo := range s.book().ConversationHistory(ctx, "*") {
 		if todo.Supervision == nil || todo.Supervision.Supervisor != "conv1" {
 			t.Fatalf("untracked start: %+v", todo)
 		}
@@ -318,7 +319,7 @@ func TestReportFromAnUnsupervisedTodoReachesTheMainConversation(t *testing.T) {
 func TestLinkedTodoGetsASupervisor(t *testing.T) {
 	ctx := context.Background()
 	var f *fakeHub
-	link := func(s *Service, origin string) Todo {
+	link := func(s *Service, origin string) todobook.Todo {
 		t.Helper()
 		todo, err := s.createTodo(ctx, "自己记的", "x", origin, "")
 		if err != nil {
@@ -380,7 +381,7 @@ func TestAgentTaskWorkerCannotHandOutTasks(t *testing.T) {
 		t.Fatalf("%d todos", todoCount(s))
 	}
 	var sessions []string
-	for _, todo := range s.todosOf(ctx, "*") {
+	for _, todo := range s.book().ConversationHistory(ctx, "*") {
 		sessions = append(sessions, todo.Agents[0].SessionID)
 	}
 	for _, sid := range sessions {

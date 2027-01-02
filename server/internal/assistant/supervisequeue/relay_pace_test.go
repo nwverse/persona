@@ -123,6 +123,7 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		"usage_limit":     {0, none, none, time.Hour},                                    // its owner hears of the limit itself
 		"codex_writer_busy": {0, 62*time.Minute + 30*time.Second, 24*time.Hour + 2*time.Minute + 30*time.Second,
 			5 * time.Minute},
+		"codex_home_mismatch": {0, 0, none, supervisequeue.PausedWait},
 	}
 	for _, code := range []string{"claude_missing", "launcher_missing", "no_device", "node_outdated", "launcher_out_of_scope", "launcher_own_service",
 		"launcher_other_kind", "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable", "agy_not_logged_in",
@@ -143,7 +144,7 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 		"steer_interrupt_failed", "rewind_busy", "fork_turn_running", "node_restarting", "node_reconnecting", "node_closed", "deadline", "rpc_limit_exceeded"} {
 		want[code] = brief
 	}
-	for _, code := range slices.Concat(supervisequeue.RelayBusyCodes, supervisequeue.RelayWaitCodes, supervisequeue.RelaySetupCodes, supervisequeue.RelayToolSetupCodes) {
+	for _, code := range slices.Concat(supervisequeue.RelayBusyCodes, supervisequeue.RelayWaitCodes, supervisequeue.RelaySetupCodes, supervisequeue.RelayToolSetupCodes, supervisequeue.RelayPausedSetupCodes) {
 		if _, ok := want[code]; !ok {
 			t.Errorf("%s has no pace here", code)
 		}
@@ -181,6 +182,9 @@ func TestPaceOfEveryRefusal(t *testing.T) {
 				}
 			}
 			got.gap = max(got.gap, wait)
+			if wait >= supervisequeue.PausedWait {
+				break
+			}
 			now = now.Add(wait)
 		}
 		if got != want {
@@ -597,7 +601,7 @@ func TestEarlierVersionReadsTheMarks(t *testing.T) {
 // wait for it, and never one of which an earlier try may have arrived.
 func TestOnlyChangeHelps(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
-	for code, want := range map[string]bool{"": false, "supervision_model_incompatible": false, "launcher_missing": true, "agy_not_logged_in": true, "explicit_switch_required": true, "bad_request": false, "usage_limit": true,
+	for code, want := range map[string]bool{"": false, "supervision_model_incompatible": false, "launcher_missing": true, "agy_not_logged_in": true, "explicit_switch_required": true, "codex_home_mismatch": true, "bad_request": false, "usage_limit": true,
 		"machine_offline": true, "agy_mcp_unavailable": false, "busy": false, "cursor_acp_unavailable": false, "internal": false} {
 		for _, doubt := range []bool{false, true} {
 			h := &hub{queues: map[string][]queuedMessage{"chat": {{from: "lead", tool: "conversation_send", queued: now}, {from: "lead", tool: "conversation_send", mayBeThere: doubt, queued: now}}}}
@@ -607,8 +611,9 @@ func TestOnlyChangeHelps(t *testing.T) {
 			if got := supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now); got != (want && !doubt) {
 				t.Errorf("%q, in doubt %v: %v", code, doubt, got)
 			}
-			if code != "" && supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now.Add(4*time.Hour)) {
-				t.Errorf("%q, refused four hours ago: a message that is only next in line does not keep the conversation there", code)
+			wantAfterFourHours := supervisequeue.PausedSetupCode(code) && !doubt
+			if code != "" && supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now.Add(4*time.Hour)) != wantAfterFourHours {
+				t.Errorf("%q, refused four hours ago: got %v, want %v", code, !wantAfterFourHours, wantAfterFourHours)
 			}
 			if h.fail("chat", "box", "", "busy", now); supervisequeue.OnlyChangeHelps(h.holds(), "chat", h.queues["chat"], queuedMessage.sentBy, now) {
 				t.Errorf("%q, then busy: still not blocked", code)
@@ -643,7 +648,7 @@ func TestSenderOfAMessageThatWasTried(t *testing.T) {
 // else does so for what has to be put right, and leaves alone what passes by itself.
 func TestWhatEndsAWait(t *testing.T) {
 	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
-	for code, broad := range map[string]bool{"launcher_missing": true, "agy_not_logged_in": true, "machine_offline": false, "agy_mcp_unavailable": false, "codex_writer_busy": false} {
+	for code, broad := range map[string]bool{"launcher_missing": true, "agy_not_logged_in": true, "codex_home_mismatch": true, "machine_offline": false, "agy_mcp_unavailable": false, "codex_writer_busy": false} {
 		waits := func(h *hub) bool { return max(h.setup.Remaining("chat", now), h.offline.Remaining("chat", now)) > 0 }
 		start := func() *hub {
 			h := &hub{queues: map[string][]queuedMessage{"chat": {{from: "lead", tool: "conversation_send", queued: now}}}}
@@ -654,10 +659,10 @@ func TestWhatEndsAWait(t *testing.T) {
 		}
 		h := start()
 		h.holds().RetryNow("other")
-		if h.holds().RetryNow("chat"); waits(h) {
+		if h.holds().RetryNow("chat"); waits(h) || h.setup.Paused("chat") {
 			t.Errorf("%s: still waits after the owner wrote", code)
 		}
-		if wait, owner, senders, _ := h.fail("chat", "box", "", code, now); owner != 0 || len(senders) != 0 || wait > 10*time.Minute {
+		if wait, owner, senders, _ := h.fail("chat", "box", "", code, now); owner != 0 || len(senders) != 0 || (!supervisequeue.PausedSetupCode(code) && wait > 10*time.Minute) || (supervisequeue.PausedSetupCode(code) && wait != supervisequeue.PausedWait) {
 			t.Errorf("%s: after the owner wrote, a new failure waits %v and tells %d, %v", code, wait, owner, senders)
 		}
 		same := func(a, b string) bool { return a == b }
@@ -707,7 +712,7 @@ func TestExpiredNoticeOncePerComputer(t *testing.T) {
 func TestHeldNoticeByProblem(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		titles := map[string]string{}
-		for _, code := range []string{"launcher_missing", "agy_not_logged_in", "spending_cap_exceeded", "node_outdated", "launcher_out_of_scope", "launcher_incompatible", "agy_mcp_unavailable", "busy"} {
+		for _, code := range []string{"launcher_missing", "agy_not_logged_in", "spending_cap_exceeded", "node_outdated", "launcher_out_of_scope", "launcher_incompatible", "codex_home_mismatch", "agy_mcp_unavailable", "busy"} {
 			n := supervisequeue.SetupHeldNotice(lang, "box", "chat", "Research", code, "gw")
 			if other, ok := titles[n.Title]; ok || !strings.Contains(n.Body, "Research") || strings.Contains(n.Title+n.Body, "relay_") || strings.Contains(n.Body, "{") {
 				t.Errorf("%s %s: %q, %q (as %s)", lang, code, n.Title, n.Body, other)

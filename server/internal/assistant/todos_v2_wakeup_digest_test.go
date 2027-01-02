@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,7 @@ func TestTodosV2WakeupUnblockedDigest(t *testing.T) {
 		s, f := newQuietServiceTimed(t, store, heldSuperviseTimings())
 		setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOutcomes })
 		waiter := createRequestAndPiece(t, s, "conv1", "Verify downstream changes", "", "", nil)
-		upstreams := map[string]Todo{}
+		upstreams := map[string]todobook.Todo{}
 		for i, url := range []string{
 			"https://github.com/example/app/pull/461",
 			"https://github.com/example/app/pull/462",

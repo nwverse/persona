@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
+
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"maps"
-	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
@@ -98,6 +98,14 @@ func (s *Service) directionSessionNames(ctx context.Context, cfg Settings, title
 	return s.directionNames(ctx, cfg, titles, false)
 }
 
+func (s *Service) activeDirectionName(ctx context.Context, cfg Settings, id, live string) string {
+	if !s.supervisionRoleOf(ctx, id).IsLeader() {
+		return ""
+	}
+	titles, _ := s.titles.Snapshot()
+	return s.directionNames(ctx, Settings{Main: cfg.Main, Leaders: []string{id}}, titles, false, live)[id]
+}
+
 // todoDirectionLabels includes recorded directions even after they stop receiving new work.
 func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[string]string {
 	titles, ok := s.titles.Snapshot()
@@ -108,7 +116,7 @@ func (s *Service) todoDirectionLabels(ctx context.Context, cfg Settings) map[str
 }
 
 // directionNames can include ended directions for to-do attribution. Only cfg.Leaders are current leaders.
-func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]titlebook.View, includeEnded bool) map[string]string {
+func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[string]titlebook.View, includeEnded bool, live ...string) map[string]string {
 	leaders := cfg.Leaders
 	if !includeEnded && len(leaders) == 0 {
 		return nil
@@ -120,31 +128,10 @@ func (s *Service) directionNames(ctx context.Context, cfg Settings, titles map[s
 			return nil
 		}
 	}
-	records := make(map[string]directionowner.Direction, len(leaders))
-	for _, id := range leaders {
-		records[id] = all[id] // none: the title is the only available fallback
-	}
-	if includeEnded {
-		maps.Copy(records, all)
-	}
-	delete(records, "")
-	delete(records, cfg.Main)
-
-	// A list validator needs only projects that supply a direction's fallback name.
 	opened := s.knowledge.Current()
 	available := opened != nil && s.knowledge.On(ctx)
-	projects := map[string]string{}
-	names := make(map[string]string, len(records))
-	for id, d := range records {
-		if _, known := projects[d.Project]; available && d.Name == "" && d.Project != "" && !known {
-			projects[d.Project] = ""
-			if project, ok := opened.Store.Project(d.Project); ok {
-				projects[d.Project] = project.Name
-			}
-		}
-		names[id] = d.ShownName(titles[id].Title(), projects, available)
-	}
-	return names
+	return directionowner.DisplayNames(all, leaders, cfg.Main, includeEnded, func(id string) string { return titles[id].Title() }, available,
+		directionowner.StoreOf(opened), cmp.Or(live...))
 }
 
 // leaderNames are what the directions of leaders ids are called now (directionName), read once for all of them; a
@@ -196,20 +183,8 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 	return s.supervisorSummaries(ctx, now, false)
 }
 
-func (b *todoBook) openSupervisorIDs() []string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenSupervisorIDs(b.todos)
-}
-
-func (b *todoBook) supervisorGroups(ids map[string]bool) map[string][]Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SupervisorGroups(b.todos, ids)
-}
-
 func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, base []string, hidden map[string]bool, maxExtra int) []string {
-	taskSups := s.todos.openSupervisorIDs()
+	taskSups := s.book().OpenSupervisorIDs()
 	return convpins.ActiveConversationIDs(cfg.Main, cfg.BackgroundSupervisor, base, cfg.Lists.Pins(), taskSups, hidden, func(id string) bool {
 		if s.archive().Has(id) {
 			return false
@@ -244,7 +219,7 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 	for _, id := range ids {
 		supervisors[id] = true
 	}
-	todos := s.todos.supervisorGroups(supervisors)
+	todos := s.book().SupervisorGroups(supervisors)
 	names := s.leaderNames(ctx, ids)
 	for _, id := range ids {
 		seat, hasSeat := s.activeSupervisor(ctx, id)

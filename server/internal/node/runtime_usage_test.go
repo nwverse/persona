@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/usagemeter"
@@ -18,12 +19,9 @@ func TestRuntimeUsageReport(t *testing.T) {
 	n, _ := testNode(t)
 	var out bytes.Buffer
 	n.peer = rpc.New("test", &out)
-	n.runtimes = newRuntimeRegistry()
-	h := n.runtimes.add(nil)
-	h.ready = true
-	h.hello.Runtime = "toy"
-	h.hello.Agent = "grok"
-	n.runtimes.setSessions(h, []proto.Session{{SessionID: "s1", Agent: "grok"}, {SessionID: "s2", Agent: "grok"}})
+	n.runtimes = newRuntimeDir()
+	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "toy", Agent: "grok"})
+	n.runtimes.SetSessions(h, []proto.Session{{SessionID: "s1", Agent: "grok"}, {SessionID: "s2", Agent: "grok"}})
 	host := &RuntimeHost{reg: n.runtimes}
 	host.hub.Bind(n)
 	stamp := time.Now().UTC().Format(time.RFC3339Nano)
@@ -55,14 +53,15 @@ func TestRuntimeUsageReport(t *testing.T) {
 	}
 	out.Reset()
 	for _, agent := range usagemeter.FileAgents() {
-		h.hello.Agent = agent
-		n.runtimes.setSessions(h, []proto.Session{{SessionID: "s1", Agent: agent}})
-		push(report("s1", agent))
+		fh := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "toy-" + agent, Agent: agent})
+		n.runtimes.SetSessions(fh, []proto.Session{{SessionID: "s1", Agent: agent}})
+		b, _ := json.Marshal(report("s1", agent))
+		host.event(fh, "usage.report", b)
+		n.runtimes.Remove(fh)
 	}
-	h.hello.Agent = "grok"
-	n.runtimes.setSessions(h, []proto.Session{{SessionID: "s1", Agent: "unregistered"}})
+	n.runtimes.SetSessions(h, []proto.Session{{SessionID: "s1", Agent: "unregistered"}})
 	push(report("s1", "unregistered"))
-	n.runtimes.setSessions(h, []proto.Session{{SessionID: "s1", Agent: "grok"}})
+	n.runtimes.SetSessions(h, []proto.Session{{SessionID: "s1", Agent: "grok"}})
 	push(report("s2", "removed"))
 	push(report("someone-elses", "foreign"))
 	for _, change := range []func(map[string]any){func(p map[string]any) { p["input"] = -1 }, func(p map[string]any) { p["input"] = 1.5 }, func(p map[string]any) { p["input"] = int64(1 << 53) }, func(p map[string]any) { p["reasoning"] = 21 }, func(p map[string]any) { p["ts"] = time.Now().Add(-27 * time.Hour).Format(time.RFC3339) }, func(p map[string]any) { p["ts"] = time.Now().Add(time.Hour).Format(time.RFC3339) }, func(p map[string]any) { p["model"] = "" }} {
@@ -70,9 +69,10 @@ func TestRuntimeUsageReport(t *testing.T) {
 		change(p)
 		push(p)
 	}
-	h.ready = false
-	push(report("s1", "before-hello"))
-	h.ready = true
+	unready := n.runtimes.Add(nil)
+	ub, _ := json.Marshal(report("s1", "before-hello"))
+	host.event(unready, "usage.report", ub)
+	n.runtimes.Remove(unready)
 	n.flushRuntimeUsage()
 	if out.Len() != 0 {
 		t.Fatalf("inadmissible usage: %s", out.String())
@@ -84,10 +84,8 @@ func TestRuntimeUsageReport(t *testing.T) {
 		t.Fatalf("reports without request ids: %s", out.String())
 	}
 	out.Reset()
-	reconnected := n.runtimes.add(nil)
-	reconnected.ready = true
-	reconnected.acceptHello(h.hello)
-	n.runtimes.setSessions(reconnected, []proto.Session{{SessionID: "s1", Agent: "grok"}})
+	reconnected := linkRuntime(t, n.runtimes, nil, 0, h.Facts().Hello())
+	n.runtimes.SetSessions(reconnected, []proto.Session{{SessionID: "s1", Agent: "grok"}})
 	body, _ := json.Marshal(report("s1", "r1"))
 	host.event(reconnected, "usage.report", body)
 	n.flushRuntimeUsage()

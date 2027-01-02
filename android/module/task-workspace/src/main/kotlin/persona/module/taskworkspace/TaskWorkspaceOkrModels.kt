@@ -1,505 +1,393 @@
 package persona.module.taskworkspace
 
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import persona.core.contracts.JsonCodec
-import persona.core.contracts.api.ExtensionView
-import persona.core.contracts.api.ExtensionViewItem
 import java.text.NumberFormat
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.floor
 
-private const val MAX_FALLBACK_CODE_POINTS = 2_000
-private const val MAX_JSON_DEPTH = 32
+/**
+ * Lightweight, read-only OKR domain models for the new Direction OKR contract
+ * (`GET /directions/{id}/okr` and `GET /okr/overview`, Refs #51120).
+ *
+ * The server owns every status, scale and value: the client never computes completion
+ * percentages, scores or red/yellow/green direction health. These models only normalize the
+ * wire payloads and merge paginated note/point pages.
+ */
 
-/** Immutable snapshot/layout anchor pinning same-snapshot pagination across requests. */
-data class OkrPresentationAnchor(
-    val observationId: String = "",
-    val factDigest: String = "",
-    val layoutRevision: Long = 0L,
-    val contractFingerprint: String = "",
-)
+enum class OkrKrStatus(val wire: String) {
+    Met("met"),
+    Partial("partial"),
+    NotMet("not_met"),
+    Paused("paused"),
+    Unknown("");
 
-/** 1-indexed pagination bounds and completeness metadata for an active OKR presentation page. */
-data class OkrPresentationPageRange(
-    val page: Int,
-    val pageSize: Int,
-    val totalRows: Int,
-    val totalPages: Int,
-    val startRow: Int,
-    val endRow: Int,
-    val isCompleteScope: Boolean,
-    val hasPrev: Boolean,
-    val hasNext: Boolean,
-)
-
-enum class OkrPresentationDriftKind {
-    SnapshotChanged,
-    LayoutChanged,
+    companion object {
+        fun parse(raw: String?): OkrKrStatus =
+            entries.firstOrNull { it != Unknown && it.wire == raw?.trim() } ?: Unknown
+    }
 }
 
-enum class OkrPresentationDegradeReason {
-    MissingPayload,
-    UnsupportedComponent,
-    RendererUnavailable,
-    ParseFailed,
+data class OkrKeyResult(
+    val id: String,
+    val title: String,
+    val scale: String? = null,
+    val status: OkrKrStatus = OkrKrStatus.Unknown,
+    val criteria: List<String> = emptyList(),
+    val linkedTaskIds: List<String> = emptyList(),
+)
+
+data class DirectionOkrContent(
+    val directionId: String,
+    val enabled: Boolean,
+    val objective: String,
+    val guardrails: List<String>,
+    val outOfScope: List<String>,
+    val keyResults: List<OkrKeyResult>,
+    val updatedAt: String? = null,
+)
+
+data class OkrProgressNote(
+    val id: String,
+    val krId: String,
+    val text: String,
+    val at: String? = null,
+)
+
+data class OkrMetric(
+    val id: String,
+    val title: String,
+    val unit: String? = null,
+    val baseline: Double? = null,
+    val target: Double? = null,
+)
+
+data class OkrMetricPoint(
+    val id: String,
+    val metricId: String,
+    val value: Double,
+    val at: String? = null,
+    val order: Long? = null,
+    val note: String? = null,
+)
+
+data class OkrMetricTable(
+    val title: String? = null,
+    val columns: List<String> = emptyList(),
+    val rows: List<List<String>> = emptyList(),
+)
+
+data class DirectionMetricsContent(
+    val directionId: String,
+    val enabled: Boolean,
+    val metrics: List<OkrMetric>,
+    val table: OkrMetricTable? = null,
+    val updatedAt: String? = null,
+)
+
+data class OkrNotePage(
+    val items: List<OkrProgressNote>,
+    val nextCursor: String? = null,
+)
+
+data class OkrPointPage(
+    val items: List<OkrMetricPoint>,
+    val nextCursor: String? = null,
+)
+
+data class DirectionOkrSnapshot(
+    val directionId: String,
+    val okr: DirectionOkrContent? = null,
+    val notes: Map<String, OkrNotePage> = emptyMap(),
+    val metrics: DirectionMetricsContent? = null,
+    val points: Map<String, OkrPointPage> = emptyMap(),
+    val legacyChanged: Boolean = false,
+) {
+    val okrVisible: Boolean get() = okr?.enabled == true
+    val metricsVisible: Boolean get() = metrics?.enabled == true
+    val hasAnyContent: Boolean get() = okrVisible || metricsVisible
 }
+
+data class OkrOverviewKeyResult(
+    val id: String,
+    val title: String,
+    val scale: String? = null,
+    val status: OkrKrStatus = OkrKrStatus.Unknown,
+)
+
+data class OkrOverviewItem(
+    val directionId: String,
+    val directionName: String,
+    val objective: String,
+    val keyResults: List<OkrOverviewKeyResult>,
+    val updatedAt: String? = null,
+    val legacyChanged: Boolean = false,
+)
+
+/** Cross-direction overview state. The overview and the single-direction snapshot are mutually exclusive. */
+data class OkrOverviewState(
+    val loading: Boolean = false,
+    val refreshing: Boolean = false,
+    val unavailable: Boolean = false,
+    val items: List<OkrOverviewItem> = emptyList(),
+)
 
 /**
- * Result of atomically validating a server-projected `presentation.view` payload.
- * [view] is non-null ONLY when every section and every visible component is display-only, supported,
- * and decodes without loss; otherwise the entire view degrades atomically to [fallback].
+ * Single-direction OKR UI state. Page accumulators hold the embedded first pages plus any
+ * pages loaded on demand; identities and cursors are keyed by KR/metric id.
  */
-data class OkrValidatedPresentationView(
-    val view: ExtensionView? = null,
-    val sanitizedJson: String? = null,
-    val fallback: String? = null,
-    val degradeReason: OkrPresentationDegradeReason? = null,
-)
-
-/** Read-only Direction OKR UI state scoped to a single `(accountScope, manager, directionId)`. */
 data class DirectionOkrUiState(
+    val scopeKey: String = "",
     val directionId: String? = null,
     val loading: Boolean = false,
     val refreshing: Boolean = false,
-    val boardOutcome: TaskWorkspaceOutcome<OkrBoardWire>? = null,
-    val lastBoard: OkrBoardWire? = null,
-    val selectedMetricId: String? = null,
-    val presentationExpanded: Boolean = false,
-    val presentationLoaded: Boolean = false,
-    val presentationLoading: Boolean = false,
-    val presentation: OkrPresentationViewWire? = null,
-    val presentationAnchor: OkrPresentationAnchor? = null,
-    val presentationErrorOutcome: TaskWorkspaceOutcome<Nothing>? = null,
-    val presentationDrift: OkrPresentationDriftKind? = null,
+    /** True for a legacy hub / disabled module (404/501/503): the panel must stay hidden. */
+    val unavailable: Boolean = false,
+    /** Initial or refresh load failed for a transient reason (offline/5xx/validation); retry is offered. */
+    val loadError: Boolean = false,
+    val snapshot: DirectionOkrSnapshot? = null,
+    val expandedKrIds: Set<String> = emptySet(),
+    val notesByKr: Map<String, List<OkrProgressNote>> = emptyMap(),
+    val noteCursorsByKr: Map<String, String> = emptyMap(),
+    val loadingNotesKrIds: Set<String> = emptySet(),
+    val pointsByMetric: Map<String, List<OkrMetricPoint>> = emptyMap(),
+    val pointCursorsByMetric: Map<String, String> = emptyMap(),
+    val loadingPointsMetricIds: Set<String> = emptySet(),
+    /** Live task details fetched on demand for KR-linked ids absent from the workspace map. */
+    val linkedTaskDetails: Map<String, OkrLinkedTask> = emptyMap(),
+    val loadingLinkedTaskIds: Set<String> = emptySet(),
+    /** Monotonic snapshot generation; in-flight pages/details bind to this value. */
+    val okrSnapshotGen: Long = 0L,
 ) {
-    val effectiveBoard: OkrBoardWire?
-        get() = (boardOutcome as? TaskWorkspaceOutcome.Loaded)?.value ?: lastBoard
+    val visible: Boolean get() = snapshot?.hasAnyContent == true
 
-    val activeMetricBoard: OkrMetricBoardWire?
-        get() {
-            val metrics = effectiveBoard?.metrics.orEmpty()
-            if (metrics.isEmpty()) return null
-            val targetId = selectedMetricId?.trim().orEmpty()
-            if (targetId.isNotEmpty()) {
-                metrics.firstOrNull { it.metric.id == targetId }?.let { return it }
-            }
-            return metrics.first()
-        }
+    fun notesFor(krId: String): List<OkrProgressNote> =
+        notesByKr[krId] ?: snapshot?.notes?.get(krId)?.items ?: emptyList()
 
-    val activeSeries: OkrSeriesStateWire?
-        get() = activeMetricBoard?.let(TaskWorkspaceOkrProjection::selectPrimarySeries)
+    fun nextNoteCursor(krId: String): String? = noteCursorsByKr[krId]
+
+    fun pointsFor(metricId: String): List<OkrMetricPoint> =
+        pointsByMetric[metricId] ?: snapshot?.points?.get(metricId)?.items ?: emptyList()
+
+    fun nextPointCursor(metricId: String): String? = pointCursorsByMetric[metricId]
 }
 
 /**
- * Pure projection, formatting, drift-detection, pagination, and atomic read-only view validation
- * helpers for Direction OKR (`okr-android-host`, Refs #41219).
- *
- * Never computes business completion rates on the client: every numeric progress/status value comes
- * directly from authoritative server fields.
+ * Defensive mapping from the wire contract to immutable UI models. Malformed individual
+ * entries are dropped instead of failing the whole panel; unknown enum values collapse to
+ * [OkrKrStatus.Unknown] and optional numbers are preserved verbatim, including zero.
  */
-object TaskWorkspaceOkrProjection {
+object OkrMapper {
+    private val knownStatuses = OkrKrStatus.entries.filter { it != OkrKrStatus.Unknown }.associateBy { it.wire }
+
+    private fun cleanStrings(raw: List<String>?): List<String> =
+        raw?.mapNotNull { it.trim().takeIf(String::isNotEmpty) } ?: emptyList()
+
+    private fun status(raw: String?): OkrKrStatus = knownStatuses[raw?.trim()] ?: OkrKrStatus.Unknown
+
+    private fun optionalText(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun keyResult(wire: OkrKeyResultWire): OkrKeyResult? {
+        val id = wire.id.trim()
+        val title = wire.title.trim()
+        if (id.isEmpty() || title.isEmpty()) return null
+        return OkrKeyResult(
+            id = id,
+            title = title,
+            scale = optionalText(wire.scale),
+            status = status(wire.status),
+            criteria = cleanStrings(wire.criteria),
+            linkedTaskIds = cleanStrings(wire.linkedTaskIds),
+        )
+    }
+
+    fun okr(wire: DirectionOkrWire?): DirectionOkrContent? {
+        if (wire == null) return null
+        return DirectionOkrContent(
+            directionId = wire.directionId.trim(),
+            enabled = wire.enabled,
+            objective = wire.objective.trim(),
+            guardrails = cleanStrings(wire.guardrails),
+            outOfScope = cleanStrings(wire.outOfScope),
+            keyResults = wire.keyResults.mapNotNull(::keyResult),
+            updatedAt = optionalText(wire.updatedAt),
+        )
+    }
+
+    fun note(wire: OkrProgressNoteWire): OkrProgressNote? {
+        val id = wire.id.trim()
+        val krId = wire.krId.trim()
+        if (id.isEmpty() || krId.isEmpty()) return null
+        return OkrProgressNote(
+            id = id,
+            krId = krId,
+            text = wire.text.trim(),
+            at = optionalText(wire.at),
+        )
+    }
+
+    fun metric(wire: OkrMetricWire): OkrMetric? {
+        val id = wire.id.trim()
+        val title = wire.title.trim()
+        if (id.isEmpty() || title.isEmpty()) return null
+        return OkrMetric(
+            id = id,
+            title = title,
+            unit = optionalText(wire.unit),
+            baseline = wire.baseline?.takeIf { it.isFinite() },
+            target = wire.target?.takeIf { it.isFinite() },
+        )
+    }
+
+    fun point(wire: OkrMetricPointWire): OkrMetricPoint? {
+        val id = wire.id.trim()
+        val metricId = wire.metricId.trim()
+        if (id.isEmpty() || metricId.isEmpty() || !wire.value.isFinite()) return null
+        return OkrMetricPoint(
+            id = id,
+            metricId = metricId,
+            value = wire.value,
+            at = optionalText(wire.at),
+            order = wire.order?.takeIf { it >= 0L },
+            note = optionalText(wire.note),
+        )
+    }
+
+    fun table(wire: OkrMetricTableWire?): OkrMetricTable? {
+        if (wire == null) return null
+        // Preserve column positions, including empty cells/headings: dropping blanks would shift
+        // later values under the wrong heading. Only non-array rows are discarded.
+        val columns = wire.columns.map { it.trim() }
+        val rows = wire.rows
+            .map { row -> row.map { it.trim() } }
+            .filter { it.isNotEmpty() }
+        if (columns.isEmpty() && rows.isEmpty()) return null
+        return OkrMetricTable(
+            title = optionalText(wire.title),
+            columns = columns,
+            rows = rows,
+        )
+    }
+
+    fun metrics(wire: DirectionMetricsWire?): DirectionMetricsContent? {
+        if (wire == null) return null
+        return DirectionMetricsContent(
+            directionId = wire.directionId.trim(),
+            enabled = wire.enabled,
+            metrics = wire.metrics.mapNotNull(::metric),
+            table = table(wire.table),
+            updatedAt = optionalText(wire.updatedAt),
+        )
+    }
+
+    fun snapshot(wire: DirectionOkrSnapshotWire, fallbackDirectionId: String = ""): DirectionOkrSnapshot {
+        val directionId = wire.directionId.trim().ifEmpty { fallbackDirectionId.trim() }
+        val notes = wire.notes.mapNotNull { (krId, page) ->
+            val key = krId.trim()
+            if (key.isEmpty()) return@mapNotNull null
+            val items = page.items.mapNotNull(::note)
+            key to OkrNotePage(items, optionalText(page.nextCursor))
+        }.toMap()
+        val points = wire.points.mapNotNull { (metricId, page) ->
+            val key = metricId.trim()
+            if (key.isEmpty()) return@mapNotNull null
+            val items = page.items.mapNotNull(::point)
+            key to OkrPointPage(items, optionalText(page.nextCursor))
+        }.toMap()
+        return DirectionOkrSnapshot(
+            directionId = directionId,
+            okr = okr(wire.okr),
+            notes = notes,
+            metrics = metrics(wire.metrics),
+            points = points,
+            legacyChanged = wire.legacyChanged,
+        )
+    }
+
+    fun overviewKeyResult(wire: OkrOverviewKeyResultWire): OkrOverviewKeyResult? {
+        val id = wire.id.trim()
+        val title = wire.title.trim()
+        if (id.isEmpty() || title.isEmpty()) return null
+        return OkrOverviewKeyResult(
+            id = id,
+            title = title,
+            scale = optionalText(wire.scale),
+            status = status(wire.status),
+        )
+    }
+
+    fun overviewItem(wire: OkrOverviewItemWire): OkrOverviewItem? {
+        val directionId = wire.directionId.trim()
+        if (directionId.isEmpty()) return null
+        return OkrOverviewItem(
+            directionId = directionId,
+            directionName = wire.directionName.trim().ifEmpty { directionId },
+            objective = wire.objective.trim(),
+            keyResults = wire.keyResults.mapNotNull(::overviewKeyResult),
+            updatedAt = optionalText(wire.updatedAt),
+            legacyChanged = wire.legacyChanged,
+        )
+    }
+
+    fun overview(wire: OkrOverviewResponseWire): List<OkrOverviewItem> =
+        wire.items.mapNotNull(::overviewItem)
+}
+
+/** Pagination merge helpers: pages arrive newest-first; duplicates by id keep the first occurrence. */
+object OkrPageMerge {
+    fun mergeNotes(existing: List<OkrProgressNote>, incoming: List<OkrProgressNote>): List<OkrProgressNote> {
+        if (incoming.isEmpty()) return existing
+        val seen = HashSet<String>(existing.size + incoming.size)
+        val out = ArrayList<OkrProgressNote>(existing.size + incoming.size)
+        for (note in existing) {
+            if (seen.add(note.id)) out += note
+        }
+        for (note in incoming) {
+            if (note.id.isNotEmpty() && seen.add(note.id)) out += note
+        }
+        return out
+    }
+
+    fun mergePoints(existing: List<OkrMetricPoint>, incoming: List<OkrMetricPoint>): List<OkrMetricPoint> {
+        if (incoming.isEmpty()) return existing
+        val seen = HashSet<String>(existing.size + incoming.size)
+        val out = ArrayList<OkrMetricPoint>(existing.size + incoming.size)
+        for (point in existing) {
+            if (seen.add(point.id)) out += point
+        }
+        for (point in incoming) {
+            if (point.id.isNotEmpty() && seen.add(point.id)) out += point
+        }
+        return out
+    }
+}
+
+/** Display formatting that never treats a real `0` as a missing value. */
+object OkrFormat {
     const val UNAVAILABLE_VALUE: String = "—"
 
-    private val supportedDisplayTypes = setOf(
-        "text", "metric", "progress", "row", "chart", "stat_grid", "markdown", "table",
-        "empty", "loading", "header", "breadcrumb", "code", "image", "grid", "carousel",
-        "graph", "cell_strip", "matrix_grid", "diagram", "formula",
-    )
-
-    private val forbiddenActiveKeys = setOf(
-        "__proto__", "constructor", "prototype", "\$expr", "action", "actions", "model",
-        "pages", "push", "pop", "set", "button", "buttons", "control", "expand", "load",
-        "comment", "reply", "context", "mark_viewed", "draft", "navigate", "line_url",
-    )
-
-    private val mediaKeys = setOf("avatar", "thumbnail", "image", "src")
-
-    fun selectPrimarySeries(metricBoard: OkrMetricBoardWire): OkrSeriesStateWire? {
-        if (metricBoard.series.isEmpty()) return null
-        val primaryId = metricBoard.primarySeriesId?.trim().orEmpty()
-        if (primaryId.isNotEmpty()) {
-            metricBoard.series.firstOrNull { it.series.id == primaryId }?.let { return it }
-        }
-        return metricBoard.series.firstOrNull { it.series.role == OkrSeriesRole.Primary }
-            ?: metricBoard.series.first()
-    }
-
-    fun extractAnchor(pv: OkrPresentationViewWire?): OkrPresentationAnchor? {
-        if (pv == null || pv.status != OkrPresentationStatus.Active) return null
-        val obs = pv.observationId.orEmpty()
-        val digest = pv.factDigest.orEmpty()
-        val rev = pv.layoutRevision ?: 0L
-        val fp = pv.contractFingerprint.orEmpty()
-        if (obs.isEmpty() && digest.isEmpty() && rev <= 0L && fp.isEmpty()) return null
-        return OkrPresentationAnchor(
-            observationId = obs,
-            factDigest = digest,
-            layoutRevision = rev,
-            contractFingerprint = fp,
-        )
-    }
-
-    fun detectDrift(
-        anchor: OkrPresentationAnchor?,
-        incoming: OkrPresentationViewWire?,
-    ): OkrPresentationDriftKind? {
-        if (anchor == null || incoming == null) return null
-        if (incoming.status == OkrPresentationStatus.ContractChanged) {
-            return OkrPresentationDriftKind.LayoutChanged
-        }
-        if (incoming.status == OkrPresentationStatus.CoherenceConflict) {
-            return OkrPresentationDriftKind.SnapshotChanged
-        }
-        if (incoming.status != OkrPresentationStatus.Active) return null
-
-        val incomingRev = incoming.layoutRevision
-        if ((anchor.layoutRevision > 0L && incomingRev != null && incomingRev != anchor.layoutRevision) ||
-            (anchor.contractFingerprint.isNotEmpty() &&
-                !incoming.contractFingerprint.isNullOrEmpty() &&
-                incoming.contractFingerprint != anchor.contractFingerprint)
-        ) {
-            return OkrPresentationDriftKind.LayoutChanged
-        }
-
-        if ((anchor.observationId.isNotEmpty() &&
-                !incoming.observationId.isNullOrEmpty() &&
-                incoming.observationId != anchor.observationId) ||
-            (anchor.factDigest.isNotEmpty() &&
-                !incoming.factDigest.isNullOrEmpty() &&
-                incoming.factDigest != anchor.factDigest)
-        ) {
-            return OkrPresentationDriftKind.SnapshotChanged
-        }
-        return null
-    }
-
-    fun computePageRange(pv: OkrPresentationViewWire): OkrPresentationPageRange {
-        val page = (pv.page ?: 1).coerceAtLeast(1)
-        val pageSize = (pv.pageSize ?: 1).coerceAtLeast(1)
-        val totalRows = (pv.totalRows ?: 0).coerceAtLeast(0)
-        val totalPages = if (totalRows > 0) {
-            ceil(totalRows.toDouble() / pageSize.toDouble()).toInt().coerceAtLeast(1)
-        } else {
-            1
-        }
-        val startRow = if (totalRows > 0) minOf(totalRows, (page - 1) * pageSize + 1) else 0
-        val endRow = if (totalRows > 0) minOf(totalRows, startRow + pageSize - 1) else 0
-        val hasPrev = page > 1
-        val hasNext = pv.hasMore || (totalRows > 0 && endRow < totalRows)
-        val isCompleteScope = totalRows > 0 && startRow == 1 && endRow == totalRows && !hasNext
-        return OkrPresentationPageRange(
-            page = page,
-            pageSize = pageSize,
-            totalRows = totalRows,
-            totalPages = totalPages,
-            startRow = startRow,
-            endRow = endRow,
-            isCompleteScope = isCompleteScope,
-            hasPrev = hasPrev,
-            hasNext = hasNext,
-        )
-    }
-
-    fun extractFallback(rawView: JsonObject?): String? {
-        val raw = (rawView?.get("fallback") as? JsonPrimitive)
-            ?.takeIf { it.isString }
-            ?.contentOrNull
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: return null
-        return truncateCodePoints(raw, MAX_FALLBACK_CODE_POINTS)
-    }
-
-    /**
-     * Atomically validates [rawView] as a static read-only `ExtensionView`.
-     * Fail-closed: any malformed section (even hidden), unsupported component type, active key,
-     * expression payload, or silently dropped item triggers whole-view degradation to [fallback].
-     */
-    fun validatePresentationView(rawView: JsonObject?): OkrValidatedPresentationView {
-        if (rawView == null) {
-            return OkrValidatedPresentationView(degradeReason = OkrPresentationDegradeReason.MissingPayload)
-        }
-        val fallback = extractFallback(rawView)
-        if (!isDisplayOnlyData(rawView, depth = 0)) {
-            return OkrValidatedPresentationView(
-                fallback = fallback,
-                degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-            )
-        }
-        val rawSections = rawView["sections"] as? JsonArray ?: return OkrValidatedPresentationView(
-            fallback = fallback,
-            degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-        )
-        var expectedVisibleItems = 0
-        val sanitizedSections = mutableListOf<JsonObject>()
-        for (secElement in rawSections) {
-            val secObj = secElement as? JsonObject ?: return OkrValidatedPresentationView(
-                fallback = fallback,
-                degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-            )
-            val itemsArray = secObj["items"] as? JsonArray ?: return OkrValidatedPresentationView(
-                fallback = fallback,
-                degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-            )
-            val secVisible = (secObj["visible"] as? JsonPrimitive)?.booleanOrNull
-            if (secVisible == false) continue
-
-            val keptItems = mutableListOf<JsonObject>()
-            for (itemElement in itemsArray) {
-                val itemObj = itemElement as? JsonObject ?: return OkrValidatedPresentationView(
-                    fallback = fallback,
-                    degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-                )
-                val itemVisible = (itemObj["visible"] as? JsonPrimitive)?.booleanOrNull
-                if (itemVisible == false) continue
-                val type = (itemObj["type"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-                if (type == null || type !in supportedDisplayTypes) {
-                    return OkrValidatedPresentationView(
-                        fallback = fallback,
-                        degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-                    )
-                }
-                keptItems += sanitizeDisplayItem(itemObj, type)
-                expectedVisibleItems += 1
-            }
-
-            val sanitizedSec = buildMap<String, JsonElement> {
-                secObj["key"]?.let { put("key", it) }
-                secObj["title"]?.let { put("title", it) }
-                secObj["footer"]?.let { put("footer", it) }
-                put("items", JsonArray(keptItems))
-            }
-            sanitizedSections += JsonObject(sanitizedSec)
-        }
-
-        if (expectedVisibleItems == 0) {
-            return OkrValidatedPresentationView(
-                fallback = fallback,
-                degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-            )
-        }
-
-        val viewTitle = (rawView["title"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-        val dedupedSections = if (viewTitle != null && sanitizedSections.size == 1) {
-            val only = sanitizedSections.single()
-            val secTitle = (only["title"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-            if (secTitle == viewTitle) {
-                listOf(JsonObject(only - "title"))
-            } else {
-                sanitizedSections
-            }
-        } else {
-            sanitizedSections
-        }
-
-        val sanitizedRoot = JsonObject(
-            buildMap {
-                if (viewTitle != null) put("title", JsonPrimitive(viewTitle))
-                put("sections", JsonArray(dedupedSections))
-            },
-        )
-
-        val decoded = runCatching {
-            JsonCodec.decodeFromJsonElement(ExtensionView.serializer(), sanitizedRoot)
-        }.getOrNull() ?: return OkrValidatedPresentationView(
-            fallback = fallback,
-            degradeReason = OkrPresentationDegradeReason.ParseFailed,
-        )
-
-        val decodedItems = decoded.sections.flatMap { it.items }
-        if (decodedItems.size != expectedVisibleItems || decodedItems.any { !isRenderableItem(it) }) {
-            return OkrValidatedPresentationView(
-                fallback = fallback,
-                degradeReason = OkrPresentationDegradeReason.UnsupportedComponent,
-            )
-        }
-
-        val sanitizedJson = runCatching {
-            TaskWorkspaceJson.encodeToString(JsonObject.serializer(), sanitizedRoot)
-        }.getOrNull()
-
-        return OkrValidatedPresentationView(
-            view = decoded,
-            sanitizedJson = sanitizedJson,
-            fallback = fallback,
-            degradeReason = null,
-        )
-    }
-
-    private fun isDisplayOnlyData(element: JsonElement, depth: Int): Boolean {
-        if (depth > MAX_JSON_DEPTH) return false
-        return when (element) {
-            is JsonNull -> true
-            is JsonPrimitive -> {
-                if (element.isString || element.booleanOrNull != null) {
-                    true
-                } else {
-                    element.doubleOrNull?.isFinite() == true
-                }
-            }
-            is JsonArray -> element.all { isDisplayOnlyData(it, depth + 1) }
-            is JsonObject -> element.entries.all { (key, value) ->
-                key.lowercase(Locale.ROOT) !in forbiddenActiveKeys && isDisplayOnlyData(value, depth + 1)
-            }
-        }
-    }
-
-    private fun sanitizeDisplayItem(item: JsonObject, type: String): JsonObject {
-        if (type == "image") {
-            val desc = listOfNotNull(
-                (item["alt"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() },
-                (item["caption"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() },
-            ).joinToString("\n")
-            return JsonObject(mapOf("type" to JsonPrimitive("text"), "text" to JsonPrimitive(desc)))
-        }
-        val filtered = LinkedHashMap<String, JsonElement>(item.size)
-        for ((k, v) in item) {
-            if (k in mediaKeys) continue
-            if (type == "table" && k == "sortable") continue
-            if (type == "graph" && (k == "key" || k == "steps")) continue
-            filtered[k] = v
-        }
-        if (type == "carousel") {
-            filtered["type"] = JsonPrimitive("grid")
-        }
-        val tiles = filtered["tiles"] as? JsonArray
-        if (tiles != null) {
-            filtered["tiles"] = JsonArray(
-                tiles.mapNotNull { entry ->
-                    (entry as? JsonObject)?.let { obj ->
-                        JsonObject(obj.filterKeys { it !in mediaKeys })
-                    }
-                },
-            )
-        }
-        if (type == "graph") {
-            val nodes = filtered["nodes"] as? JsonArray
-            if (nodes != null) {
-                filtered["nodes"] = JsonArray(
-                    nodes.mapNotNull { entry ->
-                        (entry as? JsonObject)?.let { obj ->
-                            JsonObject(obj - "links")
-                        }
-                    },
-                )
-            }
-        }
-        return JsonObject(filtered)
-    }
-
-    private fun isRenderableItem(item: ExtensionViewItem): Boolean = when (item.type) {
-        "text", "metric", "progress", "row", "loading" -> true
-        "markdown" -> !item.text.isNullOrBlank()
-        "table" -> !item.columns.isNullOrEmpty()
-        "empty" -> !item.title.isNullOrBlank()
-        "chart" -> item.series.orEmpty().any { s -> s.points.isNotEmpty() }
-        "stat_grid" -> !item.stats.isNullOrEmpty()
-        "header" -> !item.title.isNullOrBlank()
-        "breadcrumb" -> !item.crumbs.isNullOrEmpty()
-        "code" -> item.text != null
-        "grid", "carousel" -> item.tiles.orEmpty().any { it.title.isNotBlank() }
-        "graph" -> !item.nodes.isNullOrEmpty()
-        "cell_strip" -> !item.cellStrip?.cells.isNullOrEmpty()
-        "matrix_grid" -> {
-            val mg = item.matrixGrid
-            mg != null && mg.columns in 1..16 && mg.cells.isNotEmpty() && mg.cells.size <= 256
-        }
-        "diagram" -> !item.diagram?.nodes.isNullOrEmpty()
-        "formula" -> !item.formula?.terms.isNullOrEmpty()
-        else -> false
-    }
-
-    /**
-     * Returns true only when [series] carries a real current measurement rather than an absent
-     * server value (or a legacy server's baseline/zero fallback when no comparable current
-     * observation exists, including definition-migration fallbacks without a backing observation).
-     */
-    fun hasCurrentMeasurement(series: OkrSeriesStateWire): Boolean {
-        val current = series.current
-        if (current == null || !current.isFinite()) return false
-        if (series.measurementTrust == OkrMeasurementTrust.Missing) return false
-        if (series.targetStatus == OkrTargetStatus.NoMeasurement ||
-            series.targetStatus == OkrTargetStatus.NoBaseline
-        ) {
-            return false
-        }
-        if ((series.measurementTrust == OkrMeasurementTrust.Untrusted ||
-                series.measurementTrust == OkrMeasurementTrust.DefinitionChanged) &&
-            series.currentObservationId.isNullOrBlank()
-        ) {
-            return false
-        }
-        if (series.measurementTrust == OkrMeasurementTrust.Unknown &&
-            series.currentObservationId.isNullOrBlank() &&
-            series.lastMeasuredAt.isNullOrBlank() &&
-            series.freshnessState == OkrFreshnessState.Missing
-        ) {
-            return false
-        }
-        return true
-    }
-
-    /**
-     * Returns true when [series] has a configured baseline, a recorded baseline observation, or a
-     * settled current measurement (otherwise `series.baseline` is an uninitialized zero fallback).
-     */
-    fun hasBaselineValue(metric: OkrMetricSpecWire, series: OkrSeriesStateWire): Boolean {
-        if (series.targetStatus == OkrTargetStatus.NoBaseline) return false
-        if (metric.baseline != null) return true
-        if (!series.baselineObservationId.isNullOrBlank()) return true
-        return hasCurrentMeasurement(series)
-    }
-
-    fun formatCurrentValue(
-        series: OkrSeriesStateWire,
-        unit: String?,
-        locale: Locale = Locale.getDefault(),
-    ): String {
-        val current = series.current
-        return if (hasCurrentMeasurement(series) && current != null) {
-            formatValue(current, unit, locale)
-        } else {
-            UNAVAILABLE_VALUE
-        }
-    }
-
-    fun formatBaselineValue(
-        metric: OkrMetricSpecWire,
-        series: OkrSeriesStateWire,
-        unit: String?,
-        locale: Locale = Locale.getDefault(),
-    ): String = if (hasBaselineValue(metric, series)) {
-        formatValue(series.baseline, unit, locale)
-    } else {
-        UNAVAILABLE_VALUE
-    }
-
-    fun formatNetChange(
-        metric: OkrMetricSpecWire,
-        series: OkrSeriesStateWire,
-        unit: String?,
-        locale: Locale = Locale.getDefault(),
-    ): String {
-        val delta = series.netChange
-        return if (hasCurrentMeasurement(series) && hasBaselineValue(metric, series) && delta != null) {
-            formatDelta(delta, unit, locale)
-        } else {
-            UNAVAILABLE_VALUE
-        }
-    }
-
-    fun formatValue(value: Double, unit: String?, locale: Locale = Locale.getDefault()): String {
+    fun number(value: Double, locale: Locale = Locale.getDefault()): String {
         if (!value.isFinite()) return UNAVAILABLE_VALUE
-        val formatted = formatNumericScalar(value, locale)
+        val absVal = abs(value)
+        val isWhole = abs(value - floor(value)) < 1e-9
+        val maxFractionDigits = when {
+            absVal >= 100.0 || isWhole -> 0
+            absVal >= 10.0 -> 1
+            else -> 2
+        }
+        return NumberFormat.getNumberInstance(locale).apply {
+            maximumFractionDigits = maxFractionDigits
+            minimumFractionDigits = 0
+        }.format(value)
+    }
+
+    fun value(value: Double?, unit: String?, locale: Locale = Locale.getDefault()): String {
+        if (value == null || !value.isFinite()) return UNAVAILABLE_VALUE
+        val formatted = number(value, locale)
         val cleanUnit = unit?.trim().orEmpty()
         return when {
             cleanUnit.isEmpty() -> formatted
@@ -508,84 +396,37 @@ object TaskWorkspaceOkrProjection {
         }
     }
 
-    fun formatDelta(delta: Double, unit: String?, locale: Locale = Locale.getDefault()): String {
-        if (!delta.isFinite()) return UNAVAILABLE_VALUE
-        val cleanUnit = unit?.trim().orEmpty()
-        if (abs(delta) < 1e-9) {
-            return when {
-                cleanUnit.isEmpty() -> "0"
-                cleanUnit == "%" -> "0%"
-                else -> "0 $cleanUnit"
-            }
-        }
-        val sign = if (delta > 0) "+" else "−"
-        val formatted = formatNumericScalar(abs(delta), locale)
-        return when {
-            cleanUnit.isEmpty() -> "$sign$formatted"
-            cleanUnit == "%" -> "$sign$formatted%"
-            else -> "$sign$formatted $cleanUnit"
-        }
-    }
+    private val dateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
-    /** Formats server-provided `progress_ratio` only; never computes completion rate on the client. */
-    fun formatServerProgressPercent(progressRatio: Double?): String? {
-        if (progressRatio == null || !progressRatio.isFinite()) return null
-        val pct = Math.round(progressRatio * 100.0)
-        return "$pct%"
-    }
-
-    fun formatPeriodRange(periodStart: String, periodEnd: String): String? {
-        val start = shortIsoDate(periodStart)
-        val end = shortIsoDate(periodEnd)
-        return when {
-            start != null && end != null -> "$start – $end"
-            start != null -> start
-            end != null -> end
-            else -> null
-        }
-    }
-
-    fun shortIsoTimestamp(raw: String?): String? {
+    /**
+     * Formats an RFC3339 instant in the device time zone. UTC clock digits are never copied
+     * verbatim; the calendar date rolls over with the zone (DESIGN_SYSTEM 5.8). Values without
+     * an offset or that cannot be parsed fall back to their leading date/time digits.
+     */
+    fun timestamp(raw: String?, zone: ZoneId = ZoneId.systemDefault()): String? {
         val clean = raw?.trim().orEmpty()
         if (clean.length < 10) return null
+        val instant = parseInstant(clean) ?: return legacyTimestamp(clean)
+        return dateTimeFormatter.withZone(zone).format(instant)
+    }
+
+    private fun parseInstant(raw: String): Instant? = try {
+        OffsetDateTime.parse(raw).toInstant()
+    } catch (_: DateTimeParseException) {
+        try {
+            Instant.parse(raw)
+        } catch (_: DateTimeParseException) {
+            null
+        }
+    }
+
+    private fun legacyTimestamp(clean: String): String? {
         val date = clean.substring(0, 10)
-        if (clean.length >= 16 && (clean[10] == 'T' || clean[10] == ' ')) {
-            val time = clean.substring(11, 16)
-            return "$date $time"
+        if (date.length != 10 || date[4] != '-' || date[7] != '-') return null
+        return if (clean.length >= 16 && (clean[10] == 'T' || clean[10] == ' ')) {
+            "$date ${clean.substring(11, 16)}"
+        } else {
+            date
         }
-        return date
-    }
-
-    private fun shortIsoDate(raw: String): String? {
-        val clean = raw.trim()
-        if (clean.length < 10) return null
-        val prefix = clean.substring(0, 10)
-        return prefix.takeIf { it[4] == '-' && it[7] == '-' }
-    }
-
-    private fun formatNumericScalar(value: Double, locale: Locale): String {
-        val absVal = abs(value)
-        val isWhole = abs(value - floor(value)) < 1e-9
-        val maxFrac = when {
-            absVal >= 100.0 || isWhole -> 0
-            absVal >= 10.0 -> 1
-            else -> 2
-        }
-        val nf = NumberFormat.getNumberInstance(locale).apply {
-            maximumFractionDigits = maxFrac
-            minimumFractionDigits = 0
-        }
-        return nf.format(value)
-    }
-
-    private fun truncateCodePoints(text: String, maxCodePoints: Int): String {
-        if (text.length <= maxCodePoints) return text
-        var cpCount = 0
-        var idx = 0
-        while (idx < text.length && cpCount < maxCodePoints) {
-            idx = text.offsetByCodePoints(idx, 1)
-            cpCount++
-        }
-        return text.substring(0, idx)
     }
 }

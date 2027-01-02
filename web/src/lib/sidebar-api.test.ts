@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { prepareNavPush, prepareNavReplace, resetNavHistory, setCurrentNavTitle } from "./nav-stack";
+import { prepareNavPush, prepareNavReplace, resetNavHistory } from "./nav-stack";
 import {
   AGENTS_FOLD,
   agentsFoldAction,
@@ -171,16 +171,12 @@ describe("sidebar todo scroll hold and async redirect carry", () => {
       onNavigate,
     );
     expect(onNavigate).toHaveBeenCalledTimes(1);
-    // Title updates on the same nav entry do not invalidate the pending redirect carry.
-    setCurrentNavTitle("Loading task");
 
     const later = Date.now() + 5_000;
     expect(sidebarScrollHeld("personal-todos", later)).toBe(false);
     const replace = vi.fn(() => { prepareNavReplace("/personal-todos/items/todo_slow", null); });
     expect(carrySidebarTodoScrollHold(route, replace, later)).toBe(true);
     expect(replace).toHaveBeenCalledTimes(1);
-    // Title updates on the destination entry keep the carried hold alive.
-    setCurrentNavTitle("Personal item");
     expect(sidebarScrollHeld("personal-todos", later + 500)).toBe(true);
     expect(sidebarScrollHeld("tasks", later + 500)).toBe(true);
     // Any subsequent navigation clears the carried hold immediately within the 2s TTL.
@@ -197,7 +193,6 @@ describe("sidebar todo scroll hold and async redirect carry", () => {
     const route = { name: "tasks", id: "todo_direct", manager: "assistant" } as const;
     const now = Date.now();
     openSidebarTodoRoute(route, () => { prepareNavPush("/tasks/todo_direct?manager=assistant", null); });
-    setCurrentNavTitle("Direct task");
     expect(sidebarScrollHeld("tasks", now + 100)).toBe(true);
     expect(sidebarScrollHeld("personal-todos", now + 100)).toBe(true);
 

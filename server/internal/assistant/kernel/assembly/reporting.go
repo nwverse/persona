@@ -9,12 +9,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/skillimport"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,46 +22,30 @@ type AvailabilityPorts = availabilityPorts
 
 type availabilityPorts struct {
 	AssistantConversation func(machine, session string) bool
-	CloseRound            func(machine, session string) (string, time.Time, bool)
 	ConversationMachine   func(ctx context.Context, id string) string
-	IsBackground          func(ctx context.Context, id string) bool
-	IsLeader              func(ctx context.Context, id string) bool
-	IsMain                func(ctx context.Context, id string) bool
-	Models                func() *models.Component
-	OpenRound             func(machine, session string) (string, time.Time, bool)
+	ConversationRole      func(ctx context.Context, id string) supervisionrole.Role
 	OpenTasks             func() int
 	QueuedConversations   func(ctx context.Context, now time.Time) []availability.QueuedNow
-	RenameRound           func(machine, session, from, to string) bool
-	StartRound            func(machine, session, source string, at time.Time)
 	TaskAsks              func(ctx context.Context, since time.Time) []availability.TaskAsk
 	WorkEvent             func(machine, session, kind string, detail map[string]any)
-	WorkEvents            func(ctx context.Context, since time.Time) ([]db.WorkEvent, bool, error)
 }
 
-// NewAvailability constructs the availability metrics component on the root's narrow ports.
+// NewAvailability constructs the availability metrics component on the root's narrow ports and wired collaborators.
 func NewAvailability(base platform.Base, routes platform.Routes, sessions platform.SessionLookup,
-	p AvailabilityPorts) *availability.Component {
+	p AvailabilityPorts, opts ...availability.Option) *availability.Component {
 	requirePorts("NewAvailability",
 		portCheck{"Base", base != nil},
 		portCheck{"Routes", routes != nil},
 		portCheck{"SessionLookup", sessions != nil},
 		portCheck{"AssistantConversation", p.AssistantConversation != nil},
-		portCheck{"CloseRound", p.CloseRound != nil},
 		portCheck{"ConversationMachine", p.ConversationMachine != nil},
-		portCheck{"IsBackground", p.IsBackground != nil},
-		portCheck{"IsLeader", p.IsLeader != nil},
-		portCheck{"IsMain", p.IsMain != nil},
-		portCheck{"Models", p.Models != nil},
-		portCheck{"OpenRound", p.OpenRound != nil},
+		portCheck{"ConversationRole", p.ConversationRole != nil},
 		portCheck{"OpenTasks", p.OpenTasks != nil},
 		portCheck{"QueuedConversations", p.QueuedConversations != nil},
-		portCheck{"RenameRound", p.RenameRound != nil},
-		portCheck{"StartRound", p.StartRound != nil},
 		portCheck{"TaskAsks", p.TaskAsks != nil},
 		portCheck{"WorkEvent", p.WorkEvent != nil},
-		portCheck{"WorkEvents", p.WorkEvents != nil},
 	)
-	return availability.New(availabilityHost{Base: base, Routes: routes, SessionLookup: sessions, availabilityPorts: p})
+	return availability.New(availabilityHost{Base: base, Routes: routes, SessionLookup: sessions, availabilityPorts: p}, opts...)
 }
 
 type availabilityHost struct {
@@ -72,46 +55,26 @@ type availabilityHost struct {
 	availabilityPorts
 }
 
+var _ availability.Host = availabilityHost{}
+
 func (h availabilityHost) AssistantConversation(machine, session string) bool {
 	return h.availabilityPorts.AssistantConversation(machine, session)
-}
-func (h availabilityHost) CloseRound(machine, session string) (string, time.Time, bool) {
-	return h.availabilityPorts.CloseRound(machine, session)
 }
 func (h availabilityHost) ConversationMachine(ctx context.Context, id string) string {
 	return h.availabilityPorts.ConversationMachine(ctx, id)
 }
-func (h availabilityHost) IsBackground(ctx context.Context, id string) bool {
-	return h.availabilityPorts.IsBackground(ctx, id)
-}
-func (h availabilityHost) IsLeader(ctx context.Context, id string) bool {
-	return h.availabilityPorts.IsLeader(ctx, id)
-}
-func (h availabilityHost) IsMain(ctx context.Context, id string) bool {
-	return h.availabilityPorts.IsMain(ctx, id)
-}
-func (h availabilityHost) Models() *models.Component { return h.availabilityPorts.Models() }
-func (h availabilityHost) OpenRound(machine, session string) (string, time.Time, bool) {
-	return h.availabilityPorts.OpenRound(machine, session)
+func (h availabilityHost) ConversationRole(ctx context.Context, id string) supervisionrole.Role {
+	return h.availabilityPorts.ConversationRole(ctx, id)
 }
 func (h availabilityHost) OpenTasks() int { return h.availabilityPorts.OpenTasks() }
 func (h availabilityHost) QueuedConversations(ctx context.Context, now time.Time) []availability.QueuedNow {
 	return h.availabilityPorts.QueuedConversations(ctx, now)
-}
-func (h availabilityHost) RenameRound(machine, session, from, to string) bool {
-	return h.availabilityPorts.RenameRound(machine, session, from, to)
-}
-func (h availabilityHost) StartRound(machine, session, source string, at time.Time) {
-	h.availabilityPorts.StartRound(machine, session, source, at)
 }
 func (h availabilityHost) TaskAsks(ctx context.Context, since time.Time) []availability.TaskAsk {
 	return h.availabilityPorts.TaskAsks(ctx, since)
 }
 func (h availabilityHost) WorkEvent(machine, session, kind string, detail map[string]any) {
 	h.availabilityPorts.WorkEvent(machine, session, kind, detail)
-}
-func (h availabilityHost) WorkEvents(ctx context.Context, since time.Time) ([]db.WorkEvent, bool, error) {
-	return h.availabilityPorts.WorkEvents(ctx, since)
 }
 
 // HealthTellPorts are the root questions Tell Health asks.

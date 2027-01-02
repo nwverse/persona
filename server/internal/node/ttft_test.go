@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -110,7 +111,7 @@ func TestTurnTTFTTrackerRawRuntimeAnnotation(t *testing.T) {
 func TestLiveReplyHooksMeasureTTFT(t *testing.T) {
 	const sid = "11111111-0000-4000-8000-000000000011"
 	n := &Node{state: newRecords()}
-	n.liveTurnHook(hookInput{HookEventName: "UserPromptSubmit", SessionID: sid, PromptID: "prompt-1"})
+	n.LiveTurnHook(hookwire.Input{HookEventName: "UserPromptSubmit", SessionID: sid, PromptID: "prompt-1"})
 	displayRaw, _ := json.Marshal(map[string]any{"hook_event_name": "MessageDisplay", "session_id": sid, "prompt_id": "prompt-1", "message_id": "m1", "index": 0, "final": true, "delta": "x"})
 	n.displayHook(displayRaw)
 
@@ -173,7 +174,7 @@ func TestRuntimeSendArmsBeforeRPCAndDisarmsOnRefusal(t *testing.T) {
 		{"session_id": queuedID, "status": "working"},
 	}})
 	waitFor(t, "runtime sessions listed", func() bool {
-		return n.runtimes.ownerOf(fastID) != nil && n.runtimes.ownerOf(refusedID) != nil && n.runtimes.ownerOf(queuedID) != nil
+		return n.runtimes.OwnerOf(fastID) != nil && n.runtimes.OwnerOf(refusedID) != nil && n.runtimes.OwnerOf(queuedID) != nil
 	})
 
 	rt.answer = func(method string, params json.RawMessage) (any, error) {
@@ -200,7 +201,7 @@ func TestRuntimeSendArmsBeforeRPCAndDisarmsOnRefusal(t *testing.T) {
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": fastID, "text": "go"}); err != nil {
 		t.Fatalf("fast runtime send: %v", err)
 	}
-	if h := n.runtimes.ownerOf(fastID); h != nil {
+	if h := n.runtimes.OwnerOf(fastID); h != nil {
 		n.noteRuntimeWorking(h, fastID, nil)
 	}
 	fastItems := []proto.Item{{ID: "r1#0", Seq: 1, TS: time.Now(), Role: "assistant", Kind: proto.KindText, Text: "Early token"}}

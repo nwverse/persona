@@ -143,7 +143,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	if outward {
 		preview, complete, editField, editText := outwardwrite.PreviewWithEdit(name, extName, approvedArgs, mcpOutwardFields(t.item), t.item.VisibleTextFields)
 		textField = editField
-		ix.OutwardWrite, ix.EditableText = true, editText
+		ix.OutwardWrite, ix.OutboundReviewState, ix.EditableText = true, proto.OutboundReviewStateMessage, editText
 		if !complete && len(t.item.VisibleTextFields) > 0 {
 			return proto.TextResult(name+": "+i18n.T(h.userLang(), "extmgr-assistant_tools.text_fields_unreadable"), true)
 		}

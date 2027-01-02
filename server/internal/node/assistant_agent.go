@@ -2,13 +2,11 @@ package node
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,19 +42,7 @@ func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, err
 		return "codex", nil
 	}
 	d, err := n.launcherConfig().ProbeCached(ctx, launcher, n.keptProbe)
-	if err != nil { // the caller's or the probe's: one that ran out of time sent nothing, a coded, retryable refusal
-		return "", nodekit.PreparationFailed(fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", launcher, err))
-	}
-	if d.Error != "" {
-		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %s", launcher, d.Error)
-	}
-	switch d.Agent {
-	case "claude":
-		return "claude", nil
-	case "codex", traexAgent:
-		return d.Agent, nil
-	}
-	return "", fmt.Errorf("启动器 %s 跑的是 %s，Persona 助手只能用启动 Claude Code、Codex、TRAE CLI 或能当助手的 runtime 的启动器（比如 DSH 插件的）：在 设置 › 助手 换一个", launcher, d.Agent)
+	return nodeassistant.ProbedAgent(launcher, d, err)
 }
 
 // assistantResumeLauncher is what an existing conversation id resumes on when launcher was asked for. A conversation keeps the
@@ -85,27 +71,7 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 		}
 		return launcher, false, nil
 	}
-	kind := n.conversationAgent(id)
-	if kind == "" {
-		return launcher, false, nil
-	}
-	askedKind, err := n.assistantAgent(ctx, launcher)
-	if err != nil {
-		return "", false, err
-	}
-	if askedKind == kind {
-		return launcher, false, nil
-	}
-	if st.Launcher() != "" {
-		storedKind, err := n.assistantAgent(ctx, st.Launcher())
-		if err != nil {
-			return "", false, err
-		}
-		if storedKind == kind {
-			return st.Launcher(), true, nil
-		}
-	}
-	return kind, true, nil
+	return nodeassistant.ResumeLauncher(ctx, n.conversationAgent(id), launcher, st.Launcher(), n.assistantAgent)
 }
 
 // conversationAgent preserves the engine that owns a conversation across a cold resume.

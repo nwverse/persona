@@ -1,10 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="assistant_governance_tasks_header">任务治理</string>
-    <string name="assistant_governance_readonly_mode">只读 Agent 模式</string>
-    <string name="assistant_governance_readonly_sandbox">沙箱</string>
-    <string name="assistant_governance_readonly_prompt">仅提示词</string>
-    <string name="assistant_governance_readonly_caption">控制只读任务的执行约束方式：沙箱在系统与工具层限制写入，仅提示词依赖指令约束。</string>
     <string name="assistant_governance_start_requested">自动启动我明确要求的任务</string>
     <string name="assistant_governance_start_requested_caption">对你明确要求发起的 Agent 任务直接启动，不再弹出额外确认卡。</string>
     <string name="assistant_governance_delivery_gate">完成验收门槛</string>

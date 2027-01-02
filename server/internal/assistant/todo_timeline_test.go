@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
@@ -469,9 +470,7 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 			// The same leader agent also worked in the health space on another task: every link counts, so the hidden
 			// one decides the composite ref however the todo map is ordered (#35958).
 			at := time.Now().UTC()
-			e.s.todos.mu.Lock()
-			e.s.todos.todos["todo_hotfix"] = &Todo{ID: "todo_hotfix", Title: "Ship the hotfix", CreatedAt: at, UpdatedAt: at, DoneAt: &at, Spaces: []TodoSpace{}, Agents: []TodoAgent{{MachineID: "server", SessionID: "lead1", Cwd: health, Source: sourceLeader, LinkedAt: at, ReleasedAt: &at}}}
-			e.s.todos.mu.Unlock()
+			putTodoAt(e.s, "todo_hotfix", todobook.Todo{ID: "todo_hotfix", Title: "Ship the hotfix", CreatedAt: at, UpdatedAt: at, DoneAt: &at, Spaces: []todobook.TodoSpace{}, Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Cwd: health, Source: sourceLeader, LinkedAt: at, ReleasedAt: &at}}})
 			ctx := context.Background()
 			if got := e.s.unshownConversations(ctx, []string{leaderRef("server", "lead1")}); !got["server/lead1"] {
 				t.Fatalf("a hidden linked space must block the composite ref: %v", got)
@@ -530,7 +529,7 @@ func TestTodoTimelineHiddenFromAnExtension(t *testing.T) {
 			} else {
 				b := &e.s.deletedConversations
 				b.mu.Lock()
-				b.rows, b.loaded = map[string]deletedConversation{runtimeListID("server", "c0"): row}, true
+				b.rows, b.loaded = map[string]deletedConversation{archiveread.RuntimeListID("server", "c0"): row}, true
 				b.mu.Unlock()
 			}
 			e.sessions("server", without("c0")...)

@@ -32,9 +32,7 @@ func TestOwnerStepKeepsTheCard(t *testing.T) {
 			if strings.Contains(res, "without asking") || !strings.Contains(res, "card") {
 				t.Fatalf("%s %s: the plan did not wait on its card: %s", self, step, res)
 			}
-			s.todos.mu.RLock()
-			started := len(s.todos.todos)
-			s.todos.mu.RUnlock()
+			started := len(s.book().TreeRows())
 			if started != 0 {
 				t.Fatalf("%s %s: %d task(s) started before the owner's Start", self, step, started)
 			}

@@ -41,3 +41,12 @@ type ExtensionInstructionsIndex struct {
 	ViewsGuideMD string                       `json:"views_guide_md,omitempty"`
 	NonClaude    AssistantInstructionVariants `json:"non_claude_instructions,omitzero"`
 }
+
+// WorkspaceInstructions carries the optional shared portion of assistant.prepare.
+// WorkspaceRules binds each approved skill name to its exact source hash.
+// With an older manager the zero value promotes no excerpts or live updates.
+type WorkspaceInstructions struct {
+	WorkspaceBaseline string            `json:"workspace_baseline,omitempty"`
+	WorkspaceRules    map[string]string `json:"workspace_rules,omitempty"`
+	WorkspaceLanguage string            `json:"workspace_language,omitempty"`
+}

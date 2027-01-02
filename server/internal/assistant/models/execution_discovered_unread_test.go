@@ -128,7 +128,7 @@ func TestUnreadSettingsRemoveNothing(t *testing.T) {
 				slices.Sort(out)
 				return out
 			}
-			c := New(h)
+			c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 			if got := names(c.HealthRecords(t.Context(), "", "")); !slices.Equal(got, tc.records) {
 				t.Errorf("records = %v, want %v", got, tc.records)
 			}
@@ -170,7 +170,7 @@ func TestOptInIsMadeUpOnlyFromWhatWasRead(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := New(h)
+			c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 			h.unread = unread
 			if got := c.HealthRecords(t.Context(), "", ""); len(got) != 2 {
 				t.Errorf("records = %+v while %s is unread", got, unread)
@@ -260,7 +260,7 @@ func TestCheckKeepsRecordsWhileSettingsAreUnread(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c := New(h)
+			c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 			for _, launcher := range []string{"managed", "opted-in", "uninstalled"} {
 				c.RecordHealth(t.Context(), "box", launcher, HealthResult{Kind: ErrKindAuth, Err: "refused", Source: HealthSourceCheck})
 			}

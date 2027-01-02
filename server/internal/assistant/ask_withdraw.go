@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
@@ -18,7 +20,8 @@ var (
 )
 
 func (qs *questions) recordTerminalLocked(ix proto.Interaction, status, reason string) {
-	if ix.ID == "" || ix.ToolName != "ask_user" && !approvaldurable.ParkWatchOwnCard(ix) || status == "" || status == "pending" {
+	class := toolcaps.ForQuestion(ix.ToolName)
+	if ix.ID == "" || !class.Ask() && !(class.Park() && ix.Kind == proto.IxPermission) || status == "" || status == "pending" {
 		return
 	}
 	qs.terminal.Record(ix, status, reason)

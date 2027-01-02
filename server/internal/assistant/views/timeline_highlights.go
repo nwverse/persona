@@ -322,7 +322,7 @@ func (c *Component) OverlayTimelineHighlights(ctx context.Context, machine, sess
 					}
 				}
 			}
-			if c.host.TimelineHighlightsEnabled(ctx) && c.timelineImportanceEligible(ctx, machine, session) {
+			if c.host.ViewSettings(ctx).timelineHighlightsOn() && c.timelineImportanceEligible(ctx, machine, session) {
 				var tailIDs []proto.UserInputItemID
 				for _, pos := range index.Inputs {
 					if pos.Origin == "" && pos.ID != "" {

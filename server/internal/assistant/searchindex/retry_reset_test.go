@@ -2,6 +2,7 @@ package searchindex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -740,4 +741,75 @@ func TestSearchMissingDeletedBeforeLoadAndConcurrentDropSave(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestSearchRestoreRefusalsTransientLedgerErrorPreservesSnapshot(t *testing.T) {
+	c, h, feed, st := indexRig(t, "refused", "ghost")
+	ctx := t.Context()
+	cs := &countingSettingStore{MemStore: h.MemStore()}
+	h.SetStore(cs)
+
+	// Persist one permanent refusal (Rows) and one cursorless missing entry (Missing).
+	c.UseIndexFakes(func(ctx context.Context, machine, session string, after int) (searchPage, error) {
+		if session == "refused" {
+			feed.mu.Lock()
+			feed.attempts[session]++
+			feed.mu.Unlock()
+			return searchPage{}, &rpc.Error{Code: "private_segment"}
+		}
+		return feed.fetch(ctx, machine, session, after)
+	}, st)
+	feed.missing["ghost"] = true
+	c.searchSweep(ctx)
+	if feed.attemptCount("refused") != 1 || feed.attemptCount("ghost") != 1 {
+		t.Fatalf("initial attempts: refused=%d ghost=%d, want 1/1", feed.attemptCount("refused"), feed.attemptCount("ghost"))
+	}
+	putsBeforeRestart := cs.puts
+	if putsBeforeRestart == 0 {
+		t.Fatal("expected initial snapshot to be persisted")
+	}
+
+	// Restart while ConversationDeleted returns a transient DB read error: restoreRefusals must abort without
+	// dropping persisted Rows/Missing, without marking refusalsDirty, and without overwriting the snapshot.
+	h.mu.Lock()
+	h.deletedErr = errors.New("transient deletion ledger read error")
+	h.mu.Unlock()
+
+	restarted := New(h)
+	restarted.UseIndexFakes(c.search.fetch, st)
+	if delay := restarted.searchSweep(ctx); delay != searchRetryAfter {
+		t.Fatalf("sweep during transient ledger error returned delay %v, want %v", delay, searchRetryAfter)
+	}
+	if cs.puts != putsBeforeRestart {
+		t.Fatalf("transient ledger error overwrote persisted snapshot: puts %d -> %d", putsBeforeRestart, cs.puts)
+	}
+	if feed.attemptCount("refused") != 1 || feed.attemptCount("ghost") != 1 {
+		t.Fatalf("transient ledger error caused re-reads: refused=%d ghost=%d", feed.attemptCount("refused"), feed.attemptCount("ghost"))
+	}
+	var snap refusalSnapshot
+	if ok, err := h.Store().Setting(ctx, refusalSetting, &snap); err != nil || !ok {
+		t.Fatalf("read snapshot after transient error: ok=%v err=%v", ok, err)
+	}
+	if _, ok := snap.Rows["server"]["refused"]; !ok {
+		t.Fatalf("persisted refusal row was lost: %+v", snap.Rows)
+	}
+	if _, ok := snap.Missing["server"]["ghost"]; !ok {
+		t.Fatalf("persisted missing entry was lost: %+v", snap.Missing)
+	}
+
+	// Once the deletion ledger recovers, the next sweep restores both entries with zero re-reads and no rewrite.
+	h.mu.Lock()
+	h.deletedErr = nil
+	h.mu.Unlock()
+	restarted.searchSweep(ctx)
+	if cs.puts != putsBeforeRestart {
+		t.Fatalf("clean recovery sweep unexpectedly rewrote snapshot: puts %d -> %d", putsBeforeRestart, cs.puts)
+	}
+	if feed.attemptCount("refused") != 1 || feed.attemptCount("ghost") != 1 {
+		t.Fatalf("recovery sweep re-read persisted entries: refused=%d ghost=%d, want 1/1",
+			feed.attemptCount("refused"), feed.attemptCount("ghost"))
+	}
+	if ans := restarted.AnswerQuery(ctx, ""); ans.Indexed.Done != 1 || ans.Indexed.Total != 2 {
+		t.Fatalf("progress after recovery = %+v, want done=1/2 (missing counts as done, refused does not)", ans.Indexed)
+	}
 }

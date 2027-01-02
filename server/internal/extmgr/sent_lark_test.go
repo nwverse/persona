@@ -602,32 +602,32 @@ func TestSentLedgerRecordsEntityObservationsIndependentlyOfVoiceGate(t *testing.
 	// github connector autolinks # refs while flagging !258.
 	stAuth := newSentLedgerStore()
 	h.store = stAuth
-	h.writeSentRow(context.Background(), db.SentAsUser{
+	h.writeSentRow(context.Background(), connectorwire.SentAsUser{
 		Connector: "examplechat",
 		Action:    sentMessageAction,
 		Text:      "Cluster 501410382 recovered.",
 		Authored:  proto.SentAuthoredModel,
 	}, "inbox draft test")
-	h.writeSentRow(context.Background(), db.SentAsUser{
+	h.writeSentRow(context.Background(), connectorwire.SentAsUser{
 		Connector: "examplechat",
 		Action:    sentMessageAction,
 		Text:      "All green now.",
 		Authored:  proto.SentAuthoredModel,
 	}, "inbox clean test")
-	h.writeSentRow(context.Background(), db.SentAsUser{
+	h.writeSentRow(context.Background(), connectorwire.SentAsUser{
 		Connector: "examplechat",
 		Action:    sentMessageAction,
 		Text:      "Cluster 501410382 owner typed.",
 		Authored:  proto.SentAuthoredOwner,
 	}, "inbox owner test")
-	h.writeSentRow(context.Background(), db.SentAsUser{
+	h.writeSentRow(context.Background(), connectorwire.SentAsUser{
 		Connector: "larkcli",
 		Action:    sentMessageAction,
 		Target:    json.RawMessage(`{"chat":"ch_1","identity":"bot"}`),
 		Text:      "Cluster 501410382 bot message.",
 		Authored:  proto.SentAuthoredModel,
 	}, "inbox bot test")
-	h.writeSentRow(context.Background(), db.SentAsUser{
+	h.writeSentRow(context.Background(), connectorwire.SentAsUser{
 		Connector: "github",
 		Action:    sentMessageAction,
 		Text:      "Linked org/repo#120853343.",

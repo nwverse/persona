@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"sync"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // A Claude Code dialog that is not a tool's question can hold its terminal while herdr calls the agent done or idle:
@@ -66,15 +64,6 @@ func (n *Node) claudeDialogOn(id string, a host.Agent, resting bool) string {
 	return n.pollDialog(id, a.PaneID, 0, dialogwire.OSC7501Status{}, resting, false)
 }
 
-// codexDialogDue uses the program's state for screen cards, with the legacy host status as fallback.
-// Rollout and app-server questions do not depend on the screen.
-func codexDialogDue(a host.Agent) bool {
-	if a.OSC7501 != nil && a.OSC7501.Authoritative {
-		return a.OSC7501.State == dialogwire.OSC7501Blocked
-	}
-	return a.AgentStatus == proto.StatusBlocked
-}
-
 func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Status, resting, codex bool) string {
 	d := &n.dialogs
 	d.mu.Lock()
@@ -114,7 +103,7 @@ func (n *Node) pollDialog(id, pane string, pid int, report dialogwire.OSC7501Sta
 func (n *Node) readDialogFor(pane string, p *paneDialog, codex bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	before := n.books().Picks().BeforeRead(pane)
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	cancel()
 	head := ""
 	if err == nil && codex {
@@ -161,7 +150,7 @@ func (n *Node) ForgetDialog(pane string) {
 	n.dialogs.mu.Lock()
 	delete(n.dialogs.m, pane)
 	n.dialogs.mu.Unlock()
-	n.forgetAllowDialog(pane)
+	n.ForgetAllowDialog(pane)
 }
 
 // forgetDialogs drops the panes no longer live.
@@ -213,14 +202,7 @@ func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent,
 	hasCodexQID := codexask.HasCodexQuestionParams(params)
 	turnWorking, hasOpenAsync := false, false
 	if status == proto.StatusIdle || status == proto.StatusDone {
-		if tail := n.cx.tail(id, n.codexPath(id)); tail != nil {
-			tail.mu.Lock()
-			if tail.read() {
-				turnWorking = tail.asks.TurnWorking()
-				hasOpenAsync = slices.ContainsFunc(tail.asks.Open(), func(q transcript.CodexAsk) bool { return q.Async })
-			}
-			tail.mu.Unlock()
-		}
+		turnWorking, hasOpenAsync = n.questionBook.TurnState(id, n.identityReader().Path(id))
 	}
 	hasRef := hasCodexQID || hasOpenAsync
 	if !hasRef || status != proto.StatusIdle && status != proto.StatusDone {
@@ -231,18 +213,18 @@ func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent,
 	if turnWorking || appWorking {
 		return false
 	}
-	s, serr := n.codexScreen(ctx, a.PaneID)
+	s, serr := n.composer().Screen(ctx, a.PaneID)
 	return codexask.ForceCloseRestingCodex(codexask.NewForceCloseCodexInput(a.Agent, status, false, false, turnWorking, appWorking, serr == nil, s, hasRef))
 }
 
 // dialogShown reads the pane now: a forced close must not act on a dialog already gone.
 func (n *Node) dialogShown(ctx context.Context, pane string) bool {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	return err == nil && screen.DialogHead(text) != ""
 }
 
 func (n *Node) codexHooksShown(ctx context.Context, pane string) bool {
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	return err == nil && codexask.RestingDialogHead(text) != ""
 }
 

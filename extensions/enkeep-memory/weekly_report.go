@@ -258,17 +258,15 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	return rep
 }
 
-// weeklyTick sends the report of the week before, by the hub's time zone, once its weekly pass and its overview have
-// run. A week is looked at once: with nothing new it is not pushed; a failed notify is noted and not retried every
+// weeklyTick sends the given week's report, by the hub's time zone, once its weekly pass and overview have run.
+// A week is looked at once: with nothing new it is not pushed; a failed notify is noted and not retried every
 // minute (enkeep_overview_run report sends it again).
-func (a *app) weeklyTick(ctx context.Context, now time.Time) error {
+func (a *app) weeklyTick(ctx context.Context, now time.Time, week string) error {
 	loc := a.hubLoc
 	if loc == nil {
 		loc = a.c.Loc
 	}
 	now = now.In(loc)
-	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
-	week := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
 	if !a.ran("weekly", week) || !a.overviewSettled(week) {
 		return nil
 	}

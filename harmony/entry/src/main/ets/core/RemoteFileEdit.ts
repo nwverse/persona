@@ -7,6 +7,8 @@
  * Zero ArkUI or platform dependencies so host `node --test` suites can import directly.
  */
 
+import { warmRichFileKind } from './RichFileTypes.ts';
+
 export const FILE_WRITE_FEATURE = 'file_write';
 export const FILE_ZIP_FEATURE = 'file_zip';
 export const FILE_COPY_FEATURE = 'file_copy';
@@ -556,7 +558,7 @@ export function parseMachineFileWriteResponse(raw: Record<string, Object>): Mach
 
 export function parseMachineFilePreviewResponse(raw: Record<string, Object>): MachineFilePreviewResult {
   const obj = asObj(raw);
-  return {
+  const preview: MachineFilePreviewResult = {
     path: asStr(obj, 'path'),
     canonical_path: asStr(obj, 'canonical_path'),
     name: asStr(obj, 'name'),
@@ -577,6 +579,8 @@ export function parseMachineFilePreviewResponse(raw: Record<string, Object>): Ma
     truncated: asBool(obj, 'truncated', false),
     max_bytes: asNum(obj, 'max_bytes', FILE_EDIT_MAX_BYTES)
   };
+  if (!preview.sensitive && !preview.truncated) warmRichFileKind(preview.name, preview.mime, !preview.binary);
+  return preview;
 }
 
 export function parseFileConflictDetail(status: number, code: string, body: Record<string, Object>): FileConflictDetail {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -220,8 +221,8 @@ func TestTodoRecoverySweepAndExternalInboxLeaseUnderMaxConns1(t *testing.T) {
 	s.logicalChanged()
 	s.logicalHistory().RefreshLogicalIndex()
 	row, closed, err := database.AutoDoneTodo(ctx, autoTodo, "done", now.Add(time.Second), now, func() error {
-		if tItem, ok := s.todoNow(autoTodo); ok {
-			tItem.Agents = []TodoAgent{{MachineID: "m1", SessionID: "s-auto"}}
+		if tItem, ok := s.book().Now(autoTodo); ok {
+			tItem.Agents = []todobook.TodoAgent{{MachineID: "m1", SessionID: "s-auto"}}
 			return s.taskCloseSnapshotError(tItem, now.Add(time.Second))
 		}
 		return nil
@@ -240,18 +241,16 @@ func TestTodoRecoverySweepAndExternalInboxLeaseUnderMaxConns1(t *testing.T) {
 	s.logicalChanged()
 	s.logicalHistory().RefreshLogicalIndex()
 	revRow, revClosed, err := database.ReviewTodo(ctx, revTodo, "accepted", true, now.Add(2*time.Second), nil, nil, db.TodoReviewGuard{}, func() error {
-		if tItem, ok := s.todoNow(revTodo); ok {
-			tItem.Agents = []TodoAgent{{MachineID: "m1", SessionID: "s-auto"}}
-			if err := s.taskCloseSnapshotErrorExcept(tItem, now.Add(2*time.Second), taskCloseExempt{}); err != nil {
+		if tItem, ok := s.book().Now(revTodo); ok {
+			tItem.Agents = []todobook.TodoAgent{{MachineID: "m1", SessionID: "s-auto"}}
+			if err := s.taskCloseSnapshotErrorExcept(tItem, now.Add(2*time.Second), todobook.NewTaskCloseExempt(SessionRef{}, false, false)); err != nil {
 				return err
 			}
 			// Also verify ownerResultDelivery.current never queries DB when logical cache is stale.
-			d := &ownerResultDelivery{
-				replyID: "msg-1",
-				task:    tItem,
-				agents:  []turns.TurnLook{{Machine: "m1", Session: "s-auto"}},
-			}
-			_ = d.current(s, tItem)
+			d := todobook.NewOwnerResultDelivery(tItem, time.Time{})
+			d.SetReply("msg-1", "")
+			d.AddAgent(turns.TurnLook{Machine: "m1", Session: "s-auto"})
+			_ = ownerDeliveryCurrent(s, d, tItem)
 		}
 		return nil
 	})

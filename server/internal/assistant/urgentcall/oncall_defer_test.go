@@ -67,7 +67,7 @@ func newDeferTestEnv(t *testing.T) (*Component, *deferFlakyHost) {
 	_, inner := newProactiveTestEnv(t)
 	st := &deferFlakyStore{fakeStoreWithCalls: inner.store}
 	h := &deferFlakyHost{proactiveTestHost: inner, flaky: st}
-	c := New(h)
+	c := New(h, WithRinger(func() CallRinger { return h.ringer }))
 
 	set := defaultSettings()
 	set.Enabled = true

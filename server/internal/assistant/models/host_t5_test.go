@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // The host's device layer and the root's test helpers that the models' device tests use (models_via, launcher_model_quota
@@ -33,9 +31,7 @@ func (h *serviceHost) setDevsT5(d DeviceLayer) {
 }
 
 // deviceSessionsHostT5 is the nil Host with the root's nodeSessionsWhere (fleet_machines.go): the sessions of machine
-// keep accepts, read from a device layer that keeps the machines' session lists, and how many its node listed. Every
-// other method is the nil Host's, and so is this one for a device layer that keeps no lists (the root's viaDevs, whose
-// nil Devices would panic there too).
+// keep accepts, read from a device layer that keeps the machines' session lists, and how many its node listed.
 type deviceSessionsHostT5 struct {
 	Host
 	h *serviceHost
@@ -74,72 +70,11 @@ type sessionListsT5 interface {
 	SessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, bool)
 }
 
-// The root's placement notes (placement.go): each notes on the placement ctx carries, and does nothing on a context
-// that carries none. The root's placement is its own, so no test here can hand one in: these answer as the root does
-// for a context.Background().
-
 func (h *serviceHost) PlacementHit(context.Context, string, string, i18n.Args) {}
 
 func (h *serviceHost) PlacementCandidate(context.Context, string, *int) {}
 
 func (h *serviceHost) PlacementReason(context.Context, string) {}
-
-// LatestTurnError is the root's latestTurnError (fleet.go): the error a session's last turn ended on and its kind.
-func (h *serviceHost) LatestTurnError(sess proto.Session) (text, kind string) {
-	return latestTurnErrorT5(sess)
-}
-
-// LimitOfTurn is the root's limitOfTurn (limit_fallback.go): what a session's last turn says of a usage limit.
-func (h *serviceHost) LimitOfTurn(sess proto.Session) proto.Session {
-	out := proto.Session{TurnErrorResetsAt: sess.TurnErrorResetsAt, UpdatedAt: sess.UpdatedAt}
-	out.TurnError, out.TurnErrorKind = latestTurnErrorT5(sess)
-	decorateLimitT5(&out)
-	return out
-}
-
-func latestTurnErrorT5(sess proto.Session) (text, kind string) {
-	kind = strings.TrimSpace(sess.TurnErrorKind)
-	if text := strings.TrimSpace(sess.TurnError); text != "" {
-		return text, kind
-	}
-	if text := strings.TrimSpace(sess.LastText); assistantwire.CutOff(text) {
-		return text, kind
-	}
-	if kind != "" {
-		return "", kind
-	}
-	return "", ""
-}
-
-// decorateLimitT5 is limitwait.DecorateLimit (the root's decorateLimit), with its usageLimitTurnText.
-func decorateLimitT5(sess *proto.Session) {
-	if sess.TurnErrorKind == "" {
-		if kind, _ := transcript.GatewayErrorKind(sess.TurnError, sess.UpdatedAt); kind != "" {
-			sess.TurnErrorKind = kind
-		} else if usageLimitTurnTextT5(sess.TurnError) {
-			sess.TurnErrorKind = proto.TurnErrorUsageLimit
-		}
-	}
-	if sess.TurnError == "" || sess.TurnErrorKind != proto.TurnErrorUsageLimit {
-		sess.TurnErrorResetsAt, sess.TurnErrorResumes, sess.TurnErrorAfterWork = nil, false, false
-		return
-	}
-	if sess.TurnErrorResetsAt == nil {
-		if t, ok := UsageLimitResetText(sess.TurnError, sess.UpdatedAt); ok {
-			sess.TurnErrorResetsAt = &t
-		}
-	}
-}
-
-func usageLimitTurnTextT5(text string) bool {
-	if transcript.UsageLimitText(text) {
-		return true
-	}
-	if kind, _ := proto.CLIErrorKind(text); kind != "" {
-		return kind == proto.CLIErrorQuota
-	}
-	return ClassifyLauncherError(text) == ErrKindUsageLimit
-}
 
 func (d *viaDevs) setErr(err error) { d.viaMu.Lock(); d.err = err; d.viaMu.Unlock() }
 

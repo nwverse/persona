@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -295,12 +300,6 @@ func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
 	return nil
 }
 
-func lookupTestRuntime(reg *runtimeRegistry, id string) *runtimeConn {
-	reg.mu.Lock()
-	defer reg.mu.Unlock()
-	return reg.byRuntime(id)
-}
-
 // sharedHost is a resident node's runtime host on a short temp socket, listening until the test ends.
 func sharedHost(t *testing.T) *RuntimeHost {
 	t.Helper()
@@ -436,19 +435,9 @@ func (f *fakeRuntime) drivenSessions() []string {
 	return slices.Clone(f.driven)
 }
 
-// W10-1e2 closure batch 2 (Refs #33387).
-
-// W10-1e2 closure batch 2 (Refs #33387).
-
 func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
-	rh := NewRuntimeHost(n.Version, n.dir, path)
-	rh.logger, rh.autoCompanions = n.logger, n.autoCompanions
-	if n.runtimes != nil {
-		rh.reg = n.runtimes
-	}
-	if rh.reg.logf == nil && n.logger != nil {
-		rh.reg.logf = n.logger.Printf
-	}
+	rh := &RuntimeHost{version: n.Version, dataDir: n.dir, path: path, logger: n.logger, reg: n.runtimes, autoCompanions: n.autoCompanions}
+	rh.initBridges(companionEnv{}, companions.AgySettings{})
 	return rh
 }
 
@@ -541,8 +530,8 @@ func (r *runtimeRepo) manageAnswers(t *testing.T, archiveErr error) {
 				return nil, archiveErr
 			}
 			for _, w := range r.n.runtimeWorkspaces() {
-				if w.ID == str(p["workspace_id"]) && w.Owned {
-					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd); err != nil {
+				if w.ID() == str(p["workspace_id"]) && w.Owned() {
+					if _, err := git(context.Background(), r.repo, "worktree", "remove", "--force", w.Cwd()); err != nil {
 						return nil, err
 					}
 				}
@@ -563,13 +552,12 @@ func (r *runtimeRepo) tellSessions(t *testing.T, sessions ...map[string]any) {
 	_ = r.rt.peer.Notify("runtime.sessions", map[string]any{"sessions": list})
 	h, _, _ := r.n.runtimeEngine(proto.EnginePaseo)
 	waitFor(t, "the sessions", func() bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if len(h.sessions) != len(sessions) {
+		rows := h.Rows()
+		if len(rows) != len(sessions) {
 			return false
 		}
 		for i, s := range sessions {
-			if h.sessions[i].SessionID != s["session_id"] || h.sessions[i].Status != s["status"] || h.sessions[i].Starting != (s["starting"] == true) {
+			if rows[i].SessionID != s["session_id"] || rows[i].Status != s["status"] || rows[i].Starting != (s["starting"] == true) {
 				return false
 			}
 		}
@@ -591,11 +579,11 @@ type runtimeRepo struct {
 // W10-1e2 universal callers of test-only methods on shared/production types (Refs #33387).
 
 // runtimeWorkspaces is every workspace of the machine's engine runtimes (tests).
-func (n *Node) runtimeWorkspaces() []runtimeWorkspace {
+func (n *Node) runtimeWorkspaces() []runtimeowner.Workspace {
 	runtimes, _ := n.catalogRuntimes()
-	var out []runtimeWorkspace
+	var out []runtimeowner.Workspace
 	for _, h := range runtimes {
-		out = append(out, h.workspacesCopy()...)
+		out = append(out, h.WorkspacesCopy()...)
 	}
 	return out
 }
@@ -610,9 +598,7 @@ func runModelWithNode(t *testing.T, n *Node, p proto.ModelRunParams) (any, error
 
 // runtimeGone: no connection of runtime rt is left.
 func runtimeGone(n *Node, rt string) bool {
-	n.runtimes.mu.Lock()
-	defer n.runtimes.mu.Unlock()
-	return n.runtimes.byRuntime(rt) == nil
+	return n.runtimes.Runtime(rt) == nil
 }
 
 func setModel(t *testing.T, n *Node, id, model string) error {
@@ -650,15 +636,141 @@ func runtimeCompactFixture(t *testing.T) (*Node, *fakeRuntime, func(string, int6
 }
 
 // listNode is a node with one connected runtime and nothing else to list: no engine, no running Claude, no Codex.
-func listNode(tb testing.TB) (*Node, *runtimeConn) {
+func listNode(tb testing.TB) (*Node, *runtimeowner.Conn) {
 	tb.Helper()
 	n, _ := testNode(tb)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	testConfigDirs(n, nil)
 	n.transcriptMetaCache.ClearMetaAndScans()
 	resetSettingsBook(n)
-	return n, n.runtimes.add(nil)
+	return n, linkRuntime(tb, n.runtimes, nil, 0, runtimewire.Hello{})
 }
 
 // listID is the fixtures' session id number i.
 func listID(i int) string { return fmt.Sprintf("0e000000-0000-4000-8000-%012d", i) }
+
+// assistantRuntimeHello is a runtime whose launcher can run the assistant (caps.assistant).
+func assistantRuntimeHello() map[string]any {
+	return map[string]any{"runtime": "dsh", "name": "DSH", "launcher": "dsh",
+		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "assistant": true}}
+}
+
+type hubCalls struct {
+	mu    sync.Mutex
+	tools []json.RawMessage
+	calls []json.RawMessage
+}
+
+// assistantHub answers what the hub answers an assistant on a runtime: the snapshot, its tools, their calls.
+func assistantHub(hub *runtimeHub) *hubCalls {
+	c := &hubCalls{}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		switch method {
+		case "assistant.context":
+			return map[string]any{"text": "- 现在：测试时间\n- 在线电脑：测试机"}, nil, true
+		case "assistant.lark":
+			return map[string]any{}, nil, true
+		case "mcp.tools":
+			c.tools = append(c.tools, params)
+			var p struct {
+				Assistant bool `json:"assistant"`
+			}
+			_ = json.Unmarshal(params, &p)
+			tools := []proto.Tool{{Name: "phone_contacts", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+			if p.Assistant {
+				tools = append(tools, proto.Tool{Name: "ask_user", InputSchema: json.RawMessage(`{"type":"object"}`)})
+			}
+			return map[string]any{"tools": tools}, nil, true
+		case "mcp.call":
+			c.calls = append(c.calls, params)
+			return proto.TextResult("ok", false), nil, true
+		}
+		return nil, nil, false
+	}
+	return c
+}
+
+func startedAssistant(t *testing.T, n *Node, host *fakeRuntime) string {
+	t.Helper()
+	host.answer = func(method string, params json.RawMessage) (any, error) {
+		if method == "session.start" {
+			return map[string]any{"session": map[string]any{"session_id": "session-a1", "cwd": filepath.Join(n.home, ".persona", "assistant"), "status": "idle"}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	raw, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": "dsh", "cwd": filepath.Join(n.home, ".persona", "assistant"), "text": "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(raw, &res)
+	if res.SessionID != "session-a1" {
+		t.Fatalf("assistant.send %s", raw)
+	}
+	return res.SessionID
+}
+
+func toolList(ts []proto.Tool) string {
+	var out []string
+	for _, x := range ts {
+		out = append(out, x.Name)
+	}
+	return strings.Join(out, ",")
+}
+
+// testToneCard stands for the manager's rendered tone card block (style_instructions); the node treats it as opaque.
+const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings.\n</tone-card>"
+
+func assistantNode(t *testing.T) *Node {
+	t.Helper()
+	return &Node{home: t.TempDir(), panes: boundPanes(nil), state: newRecords(), logger: log.New(io.Discard, "", 0)} // a model recovery reads the transcript's meta (#10277)
+}
+
+// tasksHub stands in for the hub's copy of the session state: what a node writes (state.put) is what the next
+// connection's node loads (state.load).
+func tasksHub(t *testing.T, n *Node, hub map[string]recordtest.Row) {
+	t.Helper()
+	recordtest.OnSave(n.state, func(id string, v recordtest.Row) { hub[id] = v })
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// ownAssistantDir makes and returns n's own assistant directory, in its state directory (PERSONA_HOME for the test),
+// with links resolved so the fake CLI's $PWD matches it. Since #22244 a cold send or recovery resumes a Claude
+// conversation only from a directory the node owns (ownedCodexAssistantDir): a ".persona/assistant" anywhere else is no
+// longer this node's assistant, and session.send refuses it as a stopped Agent.
+func ownAssistantDir(t *testing.T, n *Node) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(n.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.dir = dir
+	t.Setenv("PERSONA_HOME", dir)
+	cwd := filepath.Join(dir, "assistant")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return cwd
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

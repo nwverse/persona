@@ -61,10 +61,71 @@ const NON_PERSON_SHAPE_RE = /^(?:\d+|[0-9a-f]{7,40}|v\d+(?:\.\d+)+)$/i;
 /** Multi-segment dotted paths/domains (2+ dots like a.b.c or example.com.cn). */
 const MULTI_DOT_RE = /\..*\./;
 
-/** Explicit persona://person/<source>/<id> or persona://person/<id> URL. */
-const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,128})$/i;
+/** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
+ *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
+export function isValidPeopleLookupQuery(q: string): boolean {
+  return Boolean(q) && ![...q].slice(128).length && !/[\r\n\0]/.test(q);
+}
 
-/** Parse an explicit persona://person/... URI. Returns null for any other URI. */
+/** Explicit persona://person/<source>/<id> or persona://person/<id> URL.
+ *  Allows up to 128 * 12 = 1536 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+ *  before enforcing the decoded 128-code-point bound (full query for source-scoped URIs, bare ID for
+ *  source-less URIs so older-hub bare-ID fallback in `resolveBatch` stays reachable). */
+const PERSONA_PERSON_RE = /^persona:\/\/person\/(?:([a-z0-9][a-z0-9_-]{0,31})\/)?([^/?#\s]{1,1536})$/i;
+
+/** Generic `<prefix>:<id>` shorthand syntax in inline code. The prefix itself is validated
+ *  strictly against the active provider-declared prefixes from `GET /api/v1/people-lookup/state`
+ *  so no vendor IDs are hardcoded in client code and ordinary `host:port`, `type:string`,
+ *  `http://...`, or JSON/YAML `key:val` code tokens are never treated as person candidates. */
+const EXPLICIT_PREFIX_RE = /^([a-z0-9][a-z0-9_-]{0,31}):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$/i;
+
+/** Manifest-valid `people_lookup` source prefix (`^[a-z0-9][a-z0-9_-]{0,31}$`). */
+const VALID_PREFIX_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** Canonicalize raw provider-declared prefixes from `/api/v1/people-lookup/state` into a
+ *  deduplicated, sorted lowercase list (the single normalization helper shared by Web callers). */
+export function normalizePeopleLookupPrefixes(rawPrefixes?: Iterable<string>): string[] {
+  if (!rawPrefixes) return [];
+  const set = new Set<string>();
+  for (const raw of rawPrefixes) {
+    const p = raw.trim().toLowerCase();
+    if (p && VALID_PREFIX_RE.test(p)) set.add(p);
+  }
+  return [...set].sort();
+}
+
+function prefixSetOf(allowedPrefixes?: Iterable<string>): Set<string> | null {
+  if (!allowedPrefixes) return null;
+  const list = normalizePeopleLookupPrefixes(allowedPrefixes);
+  return list.length > 0 ? new Set(list) : null;
+}
+
+/** Parse an explicit `<prefix>:<id>` shorthand when `<prefix>` is declared by an active provider. */
+function parseExplicitPrefixPerson(raw: string, allowedPrefixes?: ReadonlySet<string> | null): { query: string; source: string } | null {
+  if (!allowedPrefixes || allowedPrefixes.size === 0) return null;
+  const m = EXPLICIT_PREFIX_RE.exec(raw);
+  if (!m) return null;
+  const source = m[1].toLowerCase();
+  if (!allowedPrefixes.has(source)) return null;
+  const id = m[2];
+  if (id.includes("..") || id.includes("__") || id.includes("--")) return null;
+  return { query: `${source}:${id}`, source };
+}
+
+/** Extract `<id>` from a source-less `persona://person/<id>` query, or null for source-scoped URIs / other strings. */
+export function sourcelessPersonaPersonID(query: string): string | null {
+  if (!query.toLowerCase().startsWith("persona://person/")) return null;
+  const rest = query.slice("persona://person/".length);
+  if (!rest || rest.includes("/")) return null;
+  const id = rest.trim();
+  return id || null;
+}
+
+/** Parse an explicit persona://person/... URI. Preserves the full URI (including source-less
+ *  `persona://person/<id>`) so providers retain explicit person intent. Source-scoped URIs enforce
+ *  the 128-code-point full-query bound immediately; source-less URIs enforce the 128-code-point bare
+ *  ID bound here so older hubs (which fall back to bare `<id>` in `resolveBatch`) still resolve
+ *  112–128-code-point IDs, while `resolveBatch` enforces the 128-code-point wire bound after fallback. */
 export function parsePersonaPersonHref(href: string): { query: string; source?: string } | null {
   const m = PERSONA_PERSON_RE.exec(href.trim());
   if (!m) return null;
@@ -75,18 +136,25 @@ export function parsePersonaPersonHref(href: string): { query: string; source?: 
   } catch {
     id = m[2].trim();
   }
-  if (!id || id.length > 128 || /[\r\n\0]/.test(id)) return null;
-  return { query: source ? `persona://person/${source}/${id}` : id, source };
+  if (!id) return null;
+  const query = source ? `persona://person/${source}/${id}` : `persona://person/${id}`;
+  return isValidPeopleLookupQuery(source ? query : id) ? { query, source } : null;
 }
 
-/** Whether a bare inline `<code>` token is a plausible person handle candidate (strict filter to avoid code noise). */
-export function codePersonCandidate(raw: string): { query: string; source?: string } | null {
+/** Whether a bare inline `<code>` token is a plausible person handle candidate (strict filter to avoid code noise).
+ *  When `allowedPrefixes` is supplied (from active `people_lookup` provider state), also accepts `<prefix>:<id>`
+ *  shorthands whose prefix is declared by a running provider. */
+export function codePersonCandidate(
+  raw: string,
+  allowedPrefixes?: Iterable<string>,
+): { query: string; source?: string } | null {
   const s = raw.trim();
   if (!s || s.length < 2 || s.length > 64) return null;
-  // Never match whitespace, paths, URLs, flags, env vars, or punctuation-heavy expressions.
+  // Never match whitespace, paths, URLs, flags, env vars, or punctuation-heavy expressions,
+  // except explicit `persona://person/...` URIs and provider-declared `<prefix>:<id>` shorthands.
   if (/[\s/\\:=<>()[\]{};,'"`!?*#$%^&+|~]/.test(s)) {
-    const explicit = parsePersonaPersonHref(s);
-    return explicit;
+    const allowed = prefixSetOf(allowedPrefixes);
+    return parsePersonaPersonHref(s) ?? parseExplicitPrefixPerson(s, allowed);
   }
   const hasAt = s.startsWith("@");
   const core = hasAt ? s.slice(1) : s;
@@ -148,14 +216,15 @@ export function splitTextPersonRefs(
 
 /** Quick raw-string scan of Markdown source to collect unique candidate queries for batch prefetch.
  *  Skips fenced code blocks so code examples never trigger lookups. */
-export function extractMarkdownPersonCandidates(source: string): string[] {
+export function extractMarkdownPersonCandidates(source: string, allowedPrefixes?: Iterable<string>): string[] {
   if (!source) return [];
+  const allowed = prefixSetOf(allowedPrefixes);
   const queries = new Set<string>();
   // Strip fenced code blocks (```...``` or ~~~...~~~) before scanning.
   const withoutFences = source.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*$|\Z)/gm, "\n");
 
   // 1. Explicit persona://person/... links anywhere outside fences.
-  const personaLinkRe = /persona:\/\/person\/(?:[a-z0-9][a-z0-9_-]{0,31}\/)?[^/?#\s)"'`<>]{1,128}/gi;
+  const personaLinkRe = /persona:\/\/person\/(?:[a-z0-9][a-z0-9_-]{0,31}\/)?[^/?#\s)"'`<>]+/gi;
   for (const m of withoutFences.matchAll(personaLinkRe)) {
     const parsed = parsePersonaPersonHref(m[0]);
     if (parsed) queries.add(parsed.query);
@@ -164,7 +233,7 @@ export function extractMarkdownPersonCandidates(source: string): string[] {
   // 2. Inline code spans `token`.
   const inlineCodeRe = /(?<!`)`([^`\n]{2,64})`(?!`)/g;
   for (const m of withoutFences.matchAll(inlineCodeRe)) {
-    const cand = codePersonCandidate(m[1]);
+    const cand = codePersonCandidate(m[1], allowed ?? undefined);
     if (cand) queries.add(cand.query);
   }
 

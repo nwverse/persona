@@ -286,6 +286,8 @@ func (e *Engine) WriteHistory(ctx context.Context, c *Chat, msgs []SourceMessage
 				e.Store.syncIndexIfExists()
 			}
 		}()
+		e.Store.enterContextDefer()
+		defer e.Store.leaveContextDefer()
 		e.Store.chatMu.Lock()
 		defer e.Store.chatMu.Unlock()
 		if err := e.Store.recoverIngest(id); err != nil {

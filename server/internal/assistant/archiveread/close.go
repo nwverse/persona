@@ -65,7 +65,7 @@ func (p *Publication) All() Part {
 	if records == nil {
 		return Part{}
 	}
-	return Part{Publication: p, Records: *records, Of: records}
+	return Part{pub: p, records: *records, of: records}
 }
 
 type settingWriter interface {

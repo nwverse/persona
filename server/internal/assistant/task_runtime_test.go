@@ -276,7 +276,7 @@ func TestCloseoutParkUsesReportedWait(t *testing.T) {
 	}
 }
 
-func runtimeTodoJSON(t *testing.T, todo Todo) map[string]any {
+func runtimeTodoJSON(t *testing.T, todo todobook.Todo) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(todo)
 	if err != nil {
@@ -307,8 +307,8 @@ func TestStaleRuntimeExternalWaitClearedOnParkMergeAndReload(t *testing.T) {
 	e := db.SessionWork{MachineID: a.MachineID, SessionID: a.SessionID, TurnAt: now, Work: w}
 	startRuntimeCIWatch(todoNow(s, task.ID), &e, now, now.Add(10*time.Minute))
 	s.putWork(ctx, e)
-	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.State, v.Reviews = todobook.ReviewParked, append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Reason: "PR checks pending"})
+	_, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
+		v.State, v.Reviews = todobook.ReviewParked, append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Reason: "PR checks pending"})
 		return true
 	})
 	mustDo(t, err)

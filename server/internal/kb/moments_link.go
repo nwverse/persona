@@ -195,6 +195,8 @@ func (e *Engine) judgeMoments(ctx context.Context, p *Project, cands []*MomentPo
 		prompts.RenderKBMomentsLinkInput(in), 3000, &d); err != nil {
 		return 0, err
 	}
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	byID := map[string]*MomentPost{}

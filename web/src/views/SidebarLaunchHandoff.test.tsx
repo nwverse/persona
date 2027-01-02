@@ -5,7 +5,7 @@
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -33,6 +33,7 @@ import { deliverLaunch, launchAgent } from "../lib/new-agent";
 import { connect, flushPushes, getState, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { loadSidebarParts } from "../test/sidebar-parts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -62,6 +63,8 @@ const flush = async () => {
 };
 const todoNoneRow = () => host.querySelector('[data-tree-branch="todo:none"] [data-tree-branch-row]')?.textContent ?? "";
 const startingSection = () => [...host.querySelectorAll("[data-sidebar-group-heading]")].find((el) => el.textContent?.includes("正在启动"));
+
+beforeAll(loadSidebarParts, 60_000);
 
 beforeEach(() => {
   (globalThis as unknown as { __socks: Sock[] }).__socks.length = 0;

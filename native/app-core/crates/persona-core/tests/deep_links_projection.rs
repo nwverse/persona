@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 const CASES: &str = include_str!("../../../../../spec/fixtures/deep-links/cases.json");
 const MANIFEST: &str = include_str!("../../../tests/deep_links_manifest.json");
+const OWNERS: &str = include_str!("../../../../../spec/fixtures/deep-links/owner-paths.json");
 const SUITES: [(&str, usize); 3] = [("build", 28), ("links", 4), ("parse", 78)];
 const HOME: &str = "https://hub.example.com";
 
@@ -153,6 +154,245 @@ const VALUES: [(&str, &str, &str, &str); 11] = [
 
 fn parse(url: &str) -> Value {
     json!({"operation":"parse","url":url,"desktop":true,"hubs":[{"id":"home","addresses":[HOME]}]})
+}
+
+#[test]
+fn review_unknown_knowledge_kind_cannot_build_a_non_page() {
+    for kind in ["not-a-kind", "Docs", "docs/entry", "docs@work", "empty "] {
+        for page in [
+            json!({"page":"knowledge","kind":kind}),
+            json!({"page":"knowledge-entry","kind":kind,"id":"x"}),
+        ] {
+            for request in [
+                json!({"operation":"build","page":page}),
+                json!({"operation":"links","base":HOME,"page":page}),
+            ] {
+                // The typed decoder retains new wire values; both writers must reject a non-page.
+                let input: Input = serde_json::from_value(request.clone()).unwrap();
+                assert!(project(&input).is_err(), "built {request}");
+                assert_eq!(
+                    project_json(&request.to_string()).unwrap_err(),
+                    "deep_links: invalid knowledge kind"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn review_settings_tabs_distinguish_integration_and_unknown_query_values() {
+    for (tab, canonical) in [
+        ("plugins", "extensions"),
+        ("channels", "channels"),
+        ("sent", "connectors"),
+        ("general", "general"),
+        ("future", ""),
+    ] {
+        let url = format!("persona://open/settings?tab={tab}&manager=&manager=a&manager=a&manager=b&manager=c");
+        let mut page = json!({"page":"settings","manager":"a"});
+        if !canonical.is_empty() {
+            page["tab"] = json!(canonical);
+        }
+        if matches!(canonical, "extensions" | "channels" | "connectors") {
+            page["otherManager"] = json!("b");
+        }
+        if tab == "sent" {
+            page["item"] = json!("-sent");
+        }
+        assert_eq!(run(&parse(&url))["page"], page, "{tab}");
+    }
+}
+
+fn owner_paths() -> Vec<(Value, Value)> {
+    let doc: Value = serde_json::from_str(OWNERS).unwrap();
+    assert_eq!(doc["version"], 1);
+    let rows = doc["parse"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    rows.iter()
+        .map(|case| {
+            let input = json!({"operation":"parse","url":case["url"],"hubs":[]});
+            let mut expected = json!({"page":case.get("page").unwrap()});
+            if let Some(reason) = case.get("reason") {
+                expected["reason"] = reason.clone();
+            }
+            (input, expected)
+        })
+        .collect()
+}
+
+#[test]
+fn review_settings_path_owners_match_web() {
+    for (input, expected) in owner_paths() {
+        assert_eq!(run(&input), expected, "{input}");
+    }
+}
+
+const KINDS: [&str; 8] = [
+    "projects",
+    "topics",
+    "chats",
+    "people",
+    "docs",
+    "meetings",
+    "events",
+    "recordings",
+];
+const TABS: [(&str, &str); 21] = [
+    ("general", ""),
+    ("appearance", ""),
+    ("messaging", ""),
+    ("persona", ""),
+    ("prompts", ""),
+    ("notifications", ""),
+    ("models", "purpose"),
+    ("agents", ""),
+    ("integrations", "integration"),
+    ("channels", "channel"),
+    ("connectors", "connector"),
+    ("sources", "state"),
+    ("extensions", "extension"),
+    ("shortcuts", ""),
+    ("advanced", ""),
+    ("devices", ""),
+    ("hub", ""),
+    ("managers", ""),
+    ("knowledge", ""),
+    ("avatar", ""),
+    ("labs", ""),
+];
+
+type Checks = Vec<(Value, Value)>;
+
+fn vocabulary() -> (Checks, Checks) {
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+    let mut check = |page: Value, path: String, expected: Value| {
+        writes.push((json!({"operation":"build","page":page}), json!({"path":path})));
+        writes.push((
+            json!({"operation":"links","page":page,"base":HOME}),
+            json!({"web":format!("{HOME}{path}"),"app":format!("persona://open{path}")}),
+        ));
+        for url in [format!("persona://open{path}"), carried(&path)] {
+            reads.push((
+                json!({"operation":"parse","url":url,"hubs":[]}),
+                json!({"page":expected}),
+            ));
+        }
+    };
+    check(
+        json!({"page":"knowledge","kind":""}),
+        "/kb".to_owned(),
+        json!({"page":"knowledge"}),
+    );
+    for kind in KINDS {
+        let page = json!({"page":"knowledge","kind":kind});
+        check(page.clone(), format!("/kb/{kind}"), page);
+        for (raw, segment, _, _) in VALUES {
+            let page = json!({"page":"knowledge-entry","kind":kind,"id":format!("x{raw}y")});
+            check(page.clone(), format!("/kb/{kind}/x{segment}y"), page);
+        }
+    }
+    for (tab, key) in TABS
+        .into_iter()
+        .chain([("", ""), ("future", ""), ("sent", ""), ("plugins", "")])
+    {
+        for item in ["", "a /+"] {
+            let mut path = "/settings".to_owned();
+            let mut expected = json!({"page":"settings"});
+            if !tab.is_empty() {
+                path.push_str(&format!("?tab={tab}"));
+            }
+            match tab {
+                "" | "future" => (),
+                "plugins" => expected["tab"] = json!("extensions"),
+                "sent" => expected = json!({"page":"settings","tab":"connectors","item":"-sent"}),
+                _ => expected["tab"] = json!(tab),
+            }
+            if !item.is_empty() && matches!(key, "purpose" | "channel" | "connector" | "extension") {
+                path.push_str(&format!("&{key}=a+%2F%2B"));
+                expected["item"] = json!(item);
+            }
+            check(json!({"page":"settings","tab":tab,"item":item}), path, expected);
+        }
+    }
+    (writes, reads)
+}
+
+fn owned_settings() -> Checks {
+    let mut cases = Vec::new();
+    for tab in ["channels", "connectors", "extensions", "integrations", "sources"] {
+        for (suffix, owner) in [("", ""), ("@", ""), ("@work", "work"), ("%40a%40b", "a@b")] {
+            for (tail, decoded, slot) in [
+                ("", "", None),
+                ("/item", "item", Some(0)),
+                ("/item@other", "item@other", None),
+                ("/-market/m/item", "-market/m/item", Some(2)),
+                ("/-channels/c", "-channels/c", Some(1)),
+                ("/-sent", "-sent", Some(0)),
+                ("/-internal", "-internal", None),
+                ("/item%2Fui//x/", "item/ui//x", Some(0)),
+                ("/-sources/a%2Fb", "-sources/a/b", Some(0)),
+            ] {
+                for (query, first, second) in [
+                    ("", owner, ""),
+                    ("?manager=q&manager=q", "q", owner),
+                    ("?manager=&manager=q&manager=r", "q", "r"),
+                ] {
+                    let path = format!("/settings/{tab}{suffix}{tail}{query}");
+                    let mut page = json!({"page":"settings","tab":tab});
+                    // Older push URLs are canonicalized by the native reader, but
+                    // the Web router first exposes the legacy tab, then redirects it.
+                    if tab == "extensions" && suffix.is_empty() && tail == "/-market/m/item" {
+                        page["tab"] = json!("integrations");
+                    }
+                    if !first.is_empty() {
+                        page["manager"] = json!(first);
+                    }
+                    if !second.is_empty() {
+                        page["otherManager"] = json!(second);
+                    }
+                    if !decoded.is_empty() {
+                        let mut item = decoded.to_owned();
+                        if tab == "sources" {
+                            if tail.ends_with('/') {
+                                item.push('/');
+                            }
+                        } else if let Some(index) = slot {
+                            if tab == "integrations" && decoded == "-sources/a/b" {
+                                item = "-sources/a%2Fb".to_owned();
+                            }
+                            if !owner.is_empty() {
+                                let mut parts: Vec<_> = item.split('/').map(str::to_owned).collect();
+                                parts[index].push_str(&format!("@{owner}"));
+                                item = parts.join("/");
+                            }
+                        }
+                        page["item"] = json!(item);
+                    }
+                    for url in [
+                        format!("persona://open{path}"),
+                        format!("persona:/{path}"),
+                        carried(&path),
+                    ] {
+                        cases.push((json!({"operation":"parse","url":url,"hubs":[]}), json!({"page":page})));
+                    }
+                    page["hub"] = json!("home");
+                    cases.push((parse(&format!("{HOME}{path}")), json!({"page":page})));
+                }
+            }
+        }
+    }
+    cases
+}
+
+#[test]
+fn bounded_vocabulary_roundtrips_and_path_owner_precedence() {
+    let (writes, reads) = vocabulary();
+    let owners = owned_settings();
+    assert_eq!((writes.len(), reads.len(), owners.len()), (294, 294, 2160));
+    for (input, expected) in writes.into_iter().chain(reads).chain(owners) {
+        assert_eq!(run(&input), expected, "{input}");
+    }
 }
 
 fn writers() -> Vec<(Value, Value)> {
@@ -547,6 +787,50 @@ fn differential_against_go_web_and_desktop() {
         refusals.push(parse(url));
     }
     assert_eq!((writes.len(), reads.len(), refusals.len()), (600, 948, 114));
+    let (more_writes, more_reads) = vocabulary();
+    writes.extend(more_writes.into_iter().map(|(input, _)| input));
+    for (mut input, _) in more_reads.into_iter().chain(owned_settings()).chain(owner_paths()) {
+        input["desktop"] = json!(true);
+        reads.push(input);
+    }
+    for path in [
+        "settings?tab=plugins&manager=&manager=a&manager=a&manager=b&manager=c",
+        "settings?tab=future&manager=a&manager=b",
+        "settings/extensions/-market/catalog/tools",
+        "settings/integrations@work/-sources:in@other/a%252Fb//",
+        "settings/sources@work?state=a%2Fb",
+        "settings/channels@work?channel=item",
+        "settings/connectors@work/item@",
+        "settings/plugins/item",
+        "settings/@work/item",
+        "settings//connectors@work",
+        "settings/general@work",
+        "settings/sent/extra",
+        "settings/connectors%2540work",
+        "settings/extensions?extension=&plugin=x",
+        "settings/extensions?plugin=x",
+        "settings/sources@work/%20",
+        "settings/connectors@work/m%2Fn%20%20/ui/%20",
+        "settings/integrations@work/-sources/🧭%2F%25",
+        "settings/integrations@work/-sources%3Arules%40other/a%2Fb/",
+        "settings/integrations@work/-channels/%40home",
+        "settings/extensions@work/-market/catalog/item@home",
+        "settings/sources@work/a//x///",
+    ] {
+        reads.push(parse(&format!("persona://open/{path}")));
+    }
+    // Go accepts any segment. Test the boundary explicitly: the Go-written path for an
+    // unknown kind is not a Web page, so a typed native writer must not issue that link.
+    let mut invalid = Vec::new();
+    for kind in ["not-a-kind", "Docs", "docs/entry", "docs@work", "empty "] {
+        for page in [
+            json!({"page":"knowledge","kind":kind}),
+            json!({"page":"knowledge-entry","kind":kind,"id":"x"}),
+        ] {
+            invalid.push(json!({"operation":"links","base":HOME,"page":page}));
+        }
+    }
+    assert_eq!((writes.len(), reads.len(), invalid.len()), (894, 3436, 10));
     let mut child = Command::new("node")
         .env("VITEST", "true")
         .args([
@@ -559,7 +843,7 @@ fn differential_against_go_web_and_desktop() {
         .unwrap();
     serde_json::to_writer(
         child.stdin.take().unwrap(),
-        &json!({"writes":writes,"reads":reads,"refusals":refusals}),
+        &json!({"writes":writes,"reads":reads,"refusals":refusals,"invalid":invalid}),
     )
     .unwrap();
     let output = child.wait_with_output().unwrap();
@@ -569,6 +853,27 @@ fn differential_against_go_web_and_desktop() {
         output.status
     );
     let reference: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reference["kinds"], json!(KINDS));
+    let tabs: Value = TABS
+        .iter()
+        .map(|&(tab, key)| (tab.to_owned(), json!((!key.is_empty()).then_some(key))))
+        .collect();
+    assert_eq!(reference["tabs"], tabs);
+    assert_eq!(reference["marketAliases"], 13); // 3 owner queries x 4 routes plus an old push
+    let unknown = reference["invalid"].as_array().unwrap();
+    assert_eq!(unknown.len(), invalid.len());
+    for (request, row) in invalid.iter().zip(unknown) {
+        assert!(project_json(&request.to_string()).is_err());
+        let url = row["app"].as_str().unwrap();
+        assert!(url.starts_with("persona://open/kb/"));
+        assert_eq!(row.get("page"), Some(&Value::Null));
+        assert_eq!(run(&parse(url))["reason"], "not-a-page");
+    }
+    println!(
+        "unknown kinds: {}/{} Go links refused by both readers",
+        invalid.len(),
+        unknown.len()
+    );
     let schemes = reference["schemes"].as_array().unwrap();
     assert_eq!(schemes.len(), 2);
     for case in schemes {

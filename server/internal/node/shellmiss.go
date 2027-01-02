@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -147,7 +148,7 @@ func (n *Node) launcherListed(ctx context.Context, name string) bool {
 	if _, ok := n.managed.Launcher(name); ok {
 		return true
 	}
-	if n.runtimes.launcherRuntime(name) != nil {
+	if n.runtimes.LauncherRuntime(name) != nil {
 		return true
 	}
 	list, err := n.launchers(ctx)
@@ -251,7 +252,7 @@ func (n *Node) shellBackOrUnknown(ctx context.Context, pane string) bool {
 		return true
 	}
 	for _, name := range names {
-		if !paneShellProgram(name) {
+		if !termherdr.PaneShellProgram(name) {
 			return false
 		}
 	}

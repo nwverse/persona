@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autofresh"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -19,25 +21,22 @@ import (
 // so each use can make it, also on a Service a test builds as a literal.
 func (s *Service) autoFresh() *autofresh.Component {
 	return assembly.NewAutoFresh(s, assembly.AutoFreshPorts{
-		ConversationSwitchBusy: s.logicalHistory().ConversationSwitchBusy,
-		Convswitch:             s.convswitch,
-		HasPendingMainInteraction: func(machine, sid string) bool {
-			return s.autoCompact().HasPendingInteraction(machine, sid)
-		},
-		HistoryTimeout:  func() time.Duration { return historyTimeout },
-		IsGuest:         s.isGuest,
-		IsStopping:      s.isStopping,
-		LogicalHistory:  s.logicalHistory,
-		MainAutoCompact: &s.mainAutoCompact,
-		MeetingTurnNow:  s.meetingHooks().TurnNow,
-		Models:          s.models,
-		Policy:          s.autoFreshSegmentPolicy,
-		QueuedFor:       func(id string) int { return s.relays.QueueCount(id) },
-		Roles:           s.autoFreshRoles,
-		Rotates:         s.autoFreshRotates,
-		SegmentsEnabled: s.segmentsEnabled,
-		TargetMachine:   s.autoFreshTargetMachine,
-	})
+		Policy:        s.autoFreshSegmentPolicy,
+		Roles:         s.autoFreshRoles,
+		Rotates:       s.autoFreshRotates,
+		TargetMachine: s.autoFreshTargetMachine,
+	}, autofresh.WithCollaborators(
+		s.convswitch,
+		s.logicalHistory,
+		s.models,
+		&s.mainAutoCompact,
+		s.autoCompact,
+		func() *relay.Ledger { return s.relays },
+		func() *meetingbook.Hooks { h := s.meetingHooks(); return &h },
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		&s.stopping,
+		func() time.Duration { return historyTimeout },
+	))
 }
 
 func readAutoFreshSegmentConfig(file string) (segmentrotate.Config, error) {

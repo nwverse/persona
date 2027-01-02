@@ -18,9 +18,9 @@ import (
 func TestMarkSideKeepsTheRecord(t *testing.T) {
 	n, _ := testNode(t)
 	recordtest.Put(n.state, "fork", recordtest.Row{Cwd: "/work", Launcher: "claude-max"})
-	n.markSide("fork", "parent")
-	n.markSide("runtime-fork", "parent")
-	n.markSide("parent", "parent") // never its own side
+	n.markSide("fork", "parent", "")
+	n.markSide("runtime-fork", "parent", "")
+	n.markSide("parent", "parent", "") // never its own side
 	if st, _ := recordtest.Get(n.state, "fork"); st.SideOf != "parent" || st.Cwd != "/work" || st.Launcher != "claude-max" {
 		t.Fatalf("fork's record %+v", st)
 	}

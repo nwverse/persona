@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -255,9 +255,9 @@ func TestCodexTerminalControlsWithAppServerLease(t *testing.T) {
 		}
 	})
 	t.Run("a runtime claim does not override the new terminal lease", func(t *testing.T) {
-		defer func(previous *runtimeRegistry) { n.runtimes = previous }(n.runtimes)
-		n.runtimes = newRuntimeRegistry()
-		n.runtimes.claim(n.runtimes.add(nil), remoteRaw)
+		defer func(previous *runtimeowner.Directory) { n.runtimes = previous }(n.runtimes)
+		n.runtimes = newRuntimeDir()
+		n.runtimes.Claim(n.runtimes.Add(nil), remoteRaw)
 		n.execution().Routes().Advance(remoteRaw, term, "manager:2")
 		h.reset()
 		assertStaleRouteNone(t, answer(t, app, "manager:1"))

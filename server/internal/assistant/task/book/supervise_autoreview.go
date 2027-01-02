@@ -8,7 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-const AutoRunning = "running"
+const (
+	AutoRunning   = "running"
+	AutoBlocking  = "blocking"
+	AutoCancelled = "cancelled"
+)
 
 // SourceReview is the todo_agents source of a reviewer.
 const SourceReview = "review"
@@ -63,8 +67,10 @@ func (a *AutoReview) ViewInput(todoID string, now time.Time) assistantwire.AutoR
 	}
 }
 
-// StoredAutoReview adds the internal source session to the existing ledger JSON.
-type StoredAutoReview struct {
-	AutoReview
-	WorkerSessionID string `json:"worker_session_id,omitempty"`
+// Keep the original flat auto-review fields in the ledger JSON. A manual-only
+// document must decode without inventing an automatic review.
+type storedReviews struct {
+	*AutoReview
+	ReviewSlots     []ManualReviewSlot `json:"review_slots,omitempty"`
+	WorkerSessionID string             `json:"worker_session_id,omitempty"`
 }

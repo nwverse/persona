@@ -79,7 +79,7 @@ func (n *Node) ompOfflineCalls(ctx context.Context, method, id string, params js
 		// it started, rather than opening a second tab with another omp on the same session file.
 		release := n.execution().Recovery().Take(id)
 		defer release()
-		if r, owner, ok := n.runtimes.rowOf(id); ok && owner != nil && r.Status != proto.StatusOffline {
+		if r, owner, ok := n.runtimes.RowOf(id); ok && owner != nil && r.Status != proto.StatusOffline {
 			res, err, _ := n.runtimeHandle(ctx, owner, "session.send", params)
 			return res, err, true
 		}

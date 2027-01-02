@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -16,7 +18,7 @@ import (
 
 type kbSentFailure struct{ *kbStore }
 
-func (*kbSentFailure) SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]db.SentAsUser, error) {
+func (*kbSentFailure) SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]connectorwire.SentAsUser, error) {
 	return nil, errors.New("ledger unavailable")
 }
 
@@ -51,15 +53,16 @@ func TestKBDaySentDatabaseAndTimezone(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	id, err := database.RecordSentAsUser(context.Background(), db.SentAsUser{At: at.Add(-15 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "unique content"})
+	ss := sentstore.NewFromDB(database)
+	id, err := ss.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: at.Add(-15 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "unique content"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.MarkSentAsUserRecalled(context.Background(), id, at.Add(time.Hour)); err != nil {
+	if _, err := ss.MarkSentAsUserRecalled(context.Background(), id, at.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	for _, text := range []string{"boundary duplicate", "someone else"} {
-		if _, err := database.RecordSentAsUser(context.Background(), db.SentAsUser{At: at.Add(-15 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: text}); err != nil {
+		if _, err := ss.RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: at.Add(-15 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: text}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -103,7 +106,7 @@ func TestKBDaySentStoreFailure(t *testing.T) {
 		if err := e.Store.AppendMessages(chat, []kb.Line{{At: at, Sender: "Example", Text: "content"}}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := s.host.DaySent(context.Background(), e, assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.In(e.Store.Zone()).Format("2006-01-02")})
+		got, err := s.daySent(context.Background(), e, assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.In(e.Store.Zone()).Format("2006-01-02")})
 		_, failure := store.(*kbSentFailure)
 		if failure && err == nil || !failure && (err != nil || got.SentOrigin != "unavailable") {
 			t.Fatalf("got=%+v err=%v", got, err)
@@ -114,19 +117,19 @@ func TestKBDaySentStoreFailure(t *testing.T) {
 // kbSentLedgerStore is a store with a sent-as-user ledger: the rows it was given, by connector and time.
 type kbSentLedgerStore struct {
 	*kbStore
-	rows   []db.SentAsUser
+	rows   []connectorwire.SentAsUser
 	fail   bool   // the ledger does not answer
 	onRead func() // runs as the ledger is read
 }
 
-func (st *kbSentLedgerStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *kbSentLedgerStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	if st.onRead != nil {
 		st.onRead()
 	}
 	if st.fail {
 		return nil, errors.New("ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range st.rows {
 		if row.Connector == connector && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -151,7 +154,7 @@ func sentLedgerDay(t *testing.T, s *Component, st *kbSentLedgerStore) assistantw
 	if err := e.Store.AppendMessages(chat, []kb.Line{{At: at, Sender: owner, Text: "sent from Persona"}, {At: at.Add(time.Minute), Sender: owner, Text: "typed by hand"}}); err != nil {
 		t.Fatal(err)
 	}
-	st.rows = []db.SentAsUser{{ID: 7, At: at.Add(10 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "sent from Persona"}}
+	st.rows = []connectorwire.SentAsUser{{ID: 7, At: at.Add(10 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "sent from Persona"}}
 	params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.Format("2006-01-02")})
 	out, ok, err := s.Request(context.Background(), assistantwire.MethodKBExtensionDay, params)
 	if err != nil || !ok {
@@ -205,7 +208,7 @@ func TestKBDaySentIngestedReference(t *testing.T) {
 	if err != nil || n != 2 {
 		t.Fatalf("ingest %d: %v", n, err)
 	}
-	id, err := database.RecordSentAsUser(context.Background(), db.SentAsUser{At: at, Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "ledger words", MessageRef: "assistant-ref"})
+	id, err := sentstore.NewFromDB(database).RecordSentAsUser(context.Background(), connectorwire.SentAsUser{At: at, Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "ledger words", MessageRef: "assistant-ref"})
 	if err != nil {
 		t.Fatal(err)
 	}

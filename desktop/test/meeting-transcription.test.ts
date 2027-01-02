@@ -346,6 +346,432 @@ test("seeded interleavings: every retired meeting helper exits cleanly or receiv
   }
 });
 
+test("stdout readline error fails active meeting transcription cleanly, releases occupancy for immediate restart, cancels pending timers, and ignores late old-helper events", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const children: FakeChild[] = [];
+  const events: object[] = [];
+  const controller = new DesktopMeetingTranscription(
+    e => events.push(e),
+    "helper",
+    () => {
+      const child = new FakeChild();
+      children.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    () => true,
+  );
+
+  // 1. Active helper stdout error must not throw, must fail once, kill helper, allow immediate restart,
+  //    and isolate the new session from late events on the retired helper.
+  assert.equal(controller.start("zh-CN"), true);
+  const first = children[0]!;
+  first.emitEvent({ type: "interim", start: 0, end: 1.2, text: "partial" });
+  assert.doesNotThrow(() => {
+    first.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+  });
+  assert.deepEqual(events, [
+    { type: "interim", start: 0, end: 1.2, text: "partial" },
+    { type: "error", code: "failed" },
+  ]);
+  assert.equal(first.killed, true);
+  assert.deepEqual(first.signals, ["SIGKILL"]);
+
+  events.length = 0;
+  assert.equal(controller.start("zh-CN"), true, "controller occupancy must be released after stdout error");
+  const second = children[1]!;
+  assert.doesNotThrow(() => {
+    first.stdout.emit("error", Object.assign(new Error("late EIO"), { code: "EIO" }));
+    first.emit("error", new Error("late child error"));
+    first.emitEvent({ type: "ended" });
+    first.emit("exit", 1, null);
+    first.emit("close", 1, null);
+  });
+  t.mock.timers.tick(3500);
+  assert.deepEqual(events, []);
+  second.emitEvent({ type: "line", start: 0, end: 2, text: "fresh" });
+  second.emitEvent({ type: "ended" });
+  assert.deepEqual(events, [
+    { type: "line", start: 0, end: 2, text: "fresh" },
+    { type: "ended" },
+  ]);
+
+  // 2. Stdout error while stop() fallback timer is pending cancels the 3000ms timer and emits only failed.
+  events.length = 0;
+  assert.equal(controller.start("zh-CN"), true);
+  const stoppingChild = children[2]!;
+  controller.stop();
+  assert.doesNotThrow(() => {
+    stoppingChild.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+  });
+  t.mock.timers.tick(3500);
+  assert.equal(stoppingChild.killed, true);
+  assert.deepEqual(stoppingChild.signals, ["SIGKILL"]);
+  assert.deepEqual(events, [{ type: "error", code: "failed" }]);
+
+  // 3. Stdout error during the 200ms exit drain window cancels the drain timer and skips SIGKILL on exited helper.
+  events.length = 0;
+  assert.equal(controller.start("zh-CN"), true);
+  const drainingChild = children[3]!;
+  drainingChild.emit("exit", 0, null);
+  assert.doesNotThrow(() => {
+    drainingChild.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+  });
+  t.mock.timers.tick(500);
+  assert.equal(drainingChild.killed, false);
+  assert.deepEqual(drainingChild.signals, []);
+  assert.deepEqual(events, [{ type: "error", code: "failed" }]);
+
+  // 4. Unterminated buffered stdout line before stdout error is dropped rather than flushed as ended.
+  events.length = 0;
+  assert.equal(controller.start("zh-CN"), true);
+  const partialChild = children[4]!;
+  partialChild.stdout.write(JSON.stringify({ type: "ended" }));
+  assert.doesNotThrow(() => {
+    partialChild.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+  });
+  assert.deepEqual(events, [{ type: "error", code: "failed" }]);
+
+  // 5. Late stdout error after cancel() must not throw or emit events.
+  events.length = 0;
+  assert.equal(controller.start("zh-CN"), true);
+  const cancelledChild = children[5]!;
+  controller.cancel();
+  assert.doesNotThrow(() => {
+    cancelledChild.stdout.emit("error", Object.assign(new Error("after cancel"), { code: "EIO" }));
+  });
+  assert.deepEqual(events, []);
+
+  // 6. Synchronous restart from send() and throwing send() on stdout error must not wedge transcription.
+  const syncChildren: FakeChild[] = [];
+  let restartedInSend = false;
+  const syncController = new DesktopMeetingTranscription(
+    event => {
+      if (event.type === "error" && syncChildren.length === 1) {
+        restartedInSend = syncController.start("zh-CN");
+      }
+    },
+    "helper",
+    () => {
+      const child = new FakeChild();
+      syncChildren.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    () => true,
+  );
+  assert.equal(syncController.start("zh-CN"), true);
+  syncChildren[0]!.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+  assert.equal(restartedInSend, true, "error listener must be able to synchronously restart meeting transcription");
+  assert.equal(syncChildren[0]!.killed, true);
+  assert.equal(syncChildren.length, 2);
+  syncController.cancel();
+
+  let failSend = true;
+  const throwingChildren: FakeChild[] = [];
+  const resilient = new DesktopMeetingTranscription(
+    () => { if (failSend) throw new Error("renderer gone"); },
+    "helper",
+    () => {
+      const child = new FakeChild();
+      throwingChildren.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    () => true,
+  );
+  assert.equal(resilient.start("zh-CN"), true);
+  assert.throws(() => {
+    throwingChildren[0]!.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+  }, /renderer gone/);
+  assert.equal(throwingChildren[0]!.killed, true);
+  failSend = false;
+  assert.equal(resilient.start("zh-CN"), true, "throwing send during stdout error must not wedge meeting transcription");
+  resilient.cancel();
+});
+
+test("destroyed stdout stream fails active meeting transcription cleanly and allows immediate restart", async () => {
+  const children: FakeChild[] = [];
+  const events: object[] = [];
+  const controller = new DesktopMeetingTranscription(
+    e => events.push(e),
+    "helper",
+    () => {
+      const child = new FakeChild();
+      children.push(child);
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+    () => true,
+  );
+  assert.equal(controller.start("zh-CN"), true);
+  const first = children[0]!;
+  first.stdout.destroy(Object.assign(new Error("read EIO"), { code: "EIO" }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(events, [{ type: "error", code: "failed" }]);
+  assert.equal(first.killed, true);
+  assert.deepEqual(first.signals, ["SIGKILL"]);
+
+  assert.equal(controller.start("zh-CN"), true);
+  const second = children[1]!;
+  second.emitEvent({ type: "ended" });
+  assert.deepEqual(events, [
+    { type: "error", code: "failed" },
+    { type: "ended" },
+  ]);
+});
+
+test("bounded seeded model-based interleavings preserve invariants across stdout errors, timers, restarts, and retired helpers", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let completedSessions = 0;
+  let stdoutErrors = 0;
+  let stdoutErrorsWhileStopping = 0;
+  let stdoutErrorsDuringExitDrain = 0;
+  let restartsAfterStdoutError = 0;
+  let lateRetiredStdoutErrors = 0;
+  let childErrors = 0;
+
+  interface ActiveModel {
+    id: number;
+    child: FakeChild;
+    exited: boolean;
+    exitCode: number | null;
+    stopping: boolean;
+    stopDeadlineMs: number | null;
+    drainDeadlineMs: number | null;
+  }
+
+  for (let seed = 1; seed <= 80; seed++) {
+    let rng = (seed * 0x9e3779b1) >>> 0;
+    const nextInt = (max: number): number => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+      return rng % max;
+    };
+
+    let nowMs = 0;
+    let nextId = 1;
+    let active: ActiveModel | undefined;
+    let lastEndedByStdoutError = false;
+    const retired: { id: number; child: FakeChild; exited: boolean }[] = [];
+    const trace: string[] = [];
+    const stepTerminals: object[] = [];
+    let stepNonTerminals = 0;
+    const spawned: FakeChild[] = [];
+
+    const retireActive = () => {
+      if (!active) return;
+      retired.push({ id: active.id, child: active.child, exited: active.exited });
+      active = undefined;
+    };
+
+    const controller = new DesktopMeetingTranscription(
+      event => {
+        if (event.type === "ended" || event.type === "error") {
+          stepTerminals.push(event);
+        } else {
+          stepNonTerminals += 1;
+        }
+      },
+      "helper",
+      () => {
+        const child = new FakeChild();
+        spawned.push(child);
+        return child as unknown as ChildProcessWithoutNullStreams;
+      },
+      () => true,
+    );
+
+    for (let step = 0; step < 24; step++) {
+      stepTerminals.length = 0;
+      stepNonTerminals = 0;
+      const expectedTerminals: object[] = [];
+      let op = nextInt(14);
+      if (!active && op !== 0 && op !== 11 && op < 12 && nextInt(3) !== 0) op = 0;
+
+      if (op === 0) {
+        trace.push(`s${step}:start`);
+        const beforeCount = spawned.length;
+        const started = controller.start(step % 2 === 0 ? "zh-CN" : "en-US");
+        assert.equal(started, !active, `seed=${seed} trace=${trace.join(" -> ")}`);
+        if (started) {
+          assert.equal(spawned.length, beforeCount + 1);
+          active = {
+            id: nextId++,
+            child: spawned.at(-1)!,
+            exited: false,
+            exitCode: null,
+            stopping: false,
+            stopDeadlineMs: null,
+            drainDeadlineMs: null,
+          };
+          if (lastEndedByStdoutError) {
+            restartsAfterStdoutError += 1;
+            lastEndedByStdoutError = false;
+          }
+        }
+      } else if (op === 1 && active) {
+        trace.push(`s${step}:line(${active.id})`);
+        active.child.emitEvent({ type: "line", start: step, end: step + 1, text: `l-${step}` });
+        assert.equal(stepNonTerminals, 1, `seed=${seed} trace=${trace.join(" -> ")}`);
+      } else if (op === 2) {
+        trace.push(`s${step}:stop`);
+        controller.stop();
+        if (active && active.stopDeadlineMs === null) {
+          active.stopping = true;
+          active.stopDeadlineMs = nowMs + 3000;
+        }
+      } else if (op === 3) {
+        trace.push(`s${step}:cancel`);
+        controller.cancel();
+        if (active) {
+          lastEndedByStdoutError = false;
+          retireActive();
+        }
+      } else if (op === 4) {
+        trace.push(`s${step}:pause`);
+        controller.pause((step & 1) === 0);
+      } else if (op === 5 && active) {
+        trace.push(`s${step}:ended(${active.id})`);
+        active.child.emitEvent({ type: "ended" });
+        expectedTerminals.push({ type: "ended" });
+        completedSessions += 1;
+        lastEndedByStdoutError = false;
+        retireActive();
+      } else if (op === 6 && active) {
+        trace.push(`s${step}:jsonErr(${active.id})`);
+        active.child.emitEvent({ type: "error", code: "audio-capture" });
+        expectedTerminals.push({ type: "error", code: "audio-capture" });
+        completedSessions += 1;
+        lastEndedByStdoutError = false;
+        retireActive();
+      } else if (op === 7 && active) {
+        const target = active;
+        trace.push(`s${step}:stdoutErr(${target.id},stopping=${target.stopping},exited=${target.exited})`);
+        stdoutErrors += 1;
+        if (target.stopping) stdoutErrorsWhileStopping += 1;
+        if (target.drainDeadlineMs !== null) stdoutErrorsDuringExitDrain += 1;
+        assert.doesNotThrow(() => {
+          target.child.stdout.emit("error", Object.assign(new Error("read EIO"), { code: "EIO" }));
+        }, `seed=${seed} trace=${trace.join(" -> ")}`);
+        expectedTerminals.push({ type: "error", code: "failed" });
+        completedSessions += 1;
+        if (!target.exited) {
+          assert.equal(target.child.signals.includes("SIGKILL"), true, `seed=${seed} trace=${trace.join(" -> ")}`);
+        } else {
+          assert.equal(target.child.signals.includes("SIGKILL"), false, `seed=${seed} trace=${trace.join(" -> ")}`);
+        }
+        lastEndedByStdoutError = true;
+        retireActive();
+      } else if (op === 8 && active) {
+        const target = active;
+        trace.push(`s${step}:childErr(${target.id})`);
+        childErrors += 1;
+        target.child.emit("error", new Error("pipe broken"));
+        expectedTerminals.push({ type: "error", code: "failed" });
+        completedSessions += 1;
+        if (!target.exited) {
+          assert.equal(target.child.signals.includes("SIGKILL"), true, `seed=${seed} trace=${trace.join(" -> ")}`);
+        }
+        lastEndedByStdoutError = false;
+        retireActive();
+      } else if (op === 9 && active) {
+        const code = nextInt(2);
+        trace.push(`s${step}:exit(${active.id},${code})`);
+        active.child.emit("exit", code, null);
+        active.exited = true;
+        active.exitCode = code;
+        if (active.drainDeadlineMs === null) {
+          active.drainDeadlineMs = nowMs + 200;
+        }
+      } else if (op === 10 && active) {
+        const code = nextInt(2);
+        trace.push(`s${step}:close(${active.id},${code})`);
+        active.exited = true;
+        if (active.exitCode === null) active.exitCode = code;
+        const expected = active.stopping || active.exitCode === 0
+          ? { type: "ended" }
+          : { type: "error", code: "failed" };
+        active.child.emit("close", code, null);
+        expectedTerminals.push(expected);
+        completedSessions += 1;
+        lastEndedByStdoutError = false;
+        retireActive();
+      } else if (op === 11) {
+        const durations = [100, 250, 3100] as const;
+        const dt = durations[nextInt(durations.length)]!;
+        trace.push(`s${step}:tick(${dt})`);
+        const targetMs = nowMs + dt;
+        if (active) {
+          const stopAt = active.stopDeadlineMs;
+          const drainAt = active.drainDeadlineMs;
+          const earliest = stopAt !== null && drainAt !== null
+            ? Math.min(stopAt, drainAt)
+            : (stopAt ?? drainAt);
+          if (earliest !== null && earliest <= targetMs) {
+            const expected = drainAt !== null && (stopAt === null || drainAt <= stopAt)
+              ? (active.stopping || active.exitCode === 0
+                ? { type: "ended" }
+                : { type: "error", code: "failed" })
+              : { type: "ended" };
+            expectedTerminals.push(expected);
+            completedSessions += 1;
+            lastEndedByStdoutError = false;
+            retireActive();
+          }
+        }
+        t.mock.timers.tick(dt);
+        nowMs = targetMs;
+      } else if (op >= 12 && retired.length > 0) {
+        const item = retired[nextInt(retired.length)]!;
+        const lateKind = nextInt(6);
+        trace.push(`s${step}:late(${item.id},k=${lateKind})`);
+        assert.doesNotThrow(() => {
+          if (lateKind === 0) {
+            lateRetiredStdoutErrors += 1;
+            item.child.stdout.emit("error", Object.assign(new Error("late EIO"), { code: "EIO" }));
+          } else if (lateKind === 1) {
+            item.child.emit("error", new Error("late child err"));
+          } else if (lateKind === 2) {
+            item.exited = true;
+            item.child.emit("exit", 1, null);
+          } else if (lateKind === 3) {
+            item.exited = true;
+            item.child.emit("close", 1, null);
+          } else if (lateKind === 4) {
+            item.child.emitEvent({ type: "ended" });
+          } else {
+            item.child.emitEvent({ type: "error", code: "unavailable" });
+          }
+        }, `seed=${seed} trace=${trace.join(" -> ")}`);
+        assert.equal(stepNonTerminals, 0, `seed=${seed} trace=${trace.join(" -> ")}`);
+      }
+
+      assert.deepEqual(
+        stepTerminals,
+        expectedTerminals,
+        `seed=${seed} trace=${trace.join(" -> ")}`,
+      );
+    }
+
+    controller.cancel();
+    if (active) retireActive();
+    t.mock.timers.tick(4000);
+    for (const item of retired) {
+      if (!item.exited) {
+        assert.equal(
+          item.child.signals.includes("SIGKILL"),
+          true,
+          `seed=${seed} child=${item.id} trace=${trace.join(" -> ")}: non-exited retired helper must receive SIGKILL, saw ${JSON.stringify(item.child.signals)}`,
+        );
+      }
+    }
+  }
+
+  assert.ok(completedSessions >= 100, `expected >=100 completed sessions, got ${completedSessions}`);
+  assert.ok(stdoutErrors >= 20, `expected >=20 active stdout errors, got ${stdoutErrors}`);
+  assert.ok(stdoutErrorsWhileStopping >= 3, `expected >=3 stdout errors while stopping, got ${stdoutErrorsWhileStopping}`);
+  assert.ok(stdoutErrorsDuringExitDrain >= 3, `expected >=3 stdout errors during exit drain, got ${stdoutErrorsDuringExitDrain}`);
+  assert.ok(restartsAfterStdoutError >= 15, `expected >=15 restarts after stdout error, got ${restartsAfterStdoutError}`);
+  assert.ok(lateRetiredStdoutErrors >= 15, `expected >=15 late retired stdout errors, got ${lateRetiredStdoutErrors}`);
+  assert.ok(childErrors >= 15, `expected >=15 active child errors, got ${childErrors}`);
+});
+
 const hasSwift = process.platform === "darwin" && spawnSync("xcrun", ["--find", "swiftc"], { stdio: "ignore" }).status === 0;
 
 // Neither command needs a microphone or a privacy permission, so this runs on any Mac with Apple's toolchain.

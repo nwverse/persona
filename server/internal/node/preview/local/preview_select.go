@@ -413,6 +413,9 @@ func (t *previewTab) captureStill(gen uint64) {
 			t.stillSentPNG = true
 		}
 		t.sendFrame(uint16(vp.w), uint16(vp.h), img)
+		if !asPNG {
+			t.deliverVideoFrame(uint16(vp.w), uint16(vp.h), img)
+		}
 		t.runPendingStill()
 	})
 }

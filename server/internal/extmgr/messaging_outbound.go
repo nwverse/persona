@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -48,9 +49,8 @@ type messagingOutboundResponse struct {
 	LedgerRow       int64                         `json:"ledger_row,omitempty"`
 }
 
-type messagingOutboundAuditStore interface {
-	sendStore
-	RecordSentAsUser(ctx context.Context, s db.SentAsUser) (int64, error)
+type messagingOutboundSentStore interface {
+	RecordSentAsUser(ctx context.Context, s connectorwire.SentAsUser) (int64, error)
 }
 
 type messagingSendStateReader interface {
@@ -66,10 +66,11 @@ type messagingOutboundOutcomeStore interface {
 }
 
 var (
-	_ messagingOutboundAuditStore      = (*db.DB)(nil)
+	_ sendStore                        = (*db.DB)(nil)
+	_ messagingOutboundSentStore       = (*sentstore.Store)(nil)
 	_ messagingSendStateReader         = (*db.DB)(nil)
-	_ messagingOutboundSettlementStore = (*db.DB)(nil)
-	_ messagingOutboundOutcomeStore    = (*db.DB)(nil)
+	_ messagingOutboundSettlementStore = (*sentstore.Store)(nil)
+	_ messagingOutboundOutcomeStore    = (*sentstore.Store)(nil)
 )
 
 func (h *Manager) messagingOwnerOutboundIdentity(ctx context.Context) string {
@@ -257,14 +258,11 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	st, ok := h.store.(messagingOutboundAuditStore)
-	if !ok {
-		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{
-			"code":      assistantwire.CodeInboxSendUnrecorded,
-			"error":     i18n.T(lang, "inbox-errors.send_unrecorded"),
-			"delivered": "none",
-			"retryable": true,
-		})
+	st, ok := h.store.(sendStore)
+	sentRaw := h.sentLedgerStore()
+	sentRecorder, sentOK := sentRaw.(messagingOutboundSentStore)
+	if !ok || !sentOK {
+		writeErrorBody(w, http.StatusServiceUnavailable, map[string]any{"code": assistantwire.CodeInboxSendUnrecorded, "error": i18n.T(lang, "inbox-errors.send_unrecorded"), "delivered": "none", "retryable": true})
 		return
 	}
 
@@ -428,7 +426,7 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		"device_id": p.ID,
 	}
 	auditText := cutRunes(cleanText(sendText), connector.SentTextMost)
-	sentRow := db.SentAsUser{
+	sentRow := connectorwire.SentAsUser{
 		At:              sentLedgerNow(),
 		Connector:       chosen.Connector,
 		Action:          "message_send",
@@ -455,10 +453,10 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		ledgerID int64
 		existing bool
 	)
-	if is, ok := h.store.(sentIntentStore); ok {
+	if is, ok := sentRaw.(sentIntentStore); ok {
 		ledgerID, existing, err = is.RecordSentAsUserIntent(r.Context(), sentRow)
 	} else {
-		ledgerID, err = st.RecordSentAsUser(r.Context(), sentRow)
+		ledgerID, err = sentRecorder.RecordSentAsUser(r.Context(), sentRow)
 	}
 	if err != nil {
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
@@ -543,12 +541,12 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 		settledSeq   int64
 		transitioned = true
 	)
-	if ss, ok := h.store.(sentSettlementSeqStore); ok {
+	if ss, ok := sentRaw.(sentSettlementSeqStore); ok {
 		settledSeq, transitioned, saveErr = ss.SetSentAsUserSettlementSeq(saveCtx, ledgerID, auditOutcome, ref, recallAction, targetMerge)
-	} else if ss, ok := h.store.(messagingOutboundSettlementStore); ok {
+	} else if ss, ok := sentRaw.(messagingOutboundSettlementStore); ok {
 		saveErr = ss.SetSentAsUserSettlement(saveCtx, ledgerID, auditOutcome, ref, recallAction, targetMerge)
 		settledSeq = ledgerID
-	} else if os, ok := h.store.(messagingOutboundOutcomeStore); ok {
+	} else if os, ok := sentRaw.(messagingOutboundOutcomeStore); ok {
 		saveErr = os.SetSentAsUserOutcome(saveCtx, ledgerID, auditOutcome)
 		settledSeq = ledgerID
 	}
@@ -576,7 +574,7 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 	releaseInFlight()
 	if transitioned {
 		if len(targetMerge) > 0 {
-			sentRow.Target = db.MergeSentAsUserTargetAddOnly(sentRow.Target, targetMerge)
+			sentRow.Target = sentstore.MergeSentAsUserTargetAddOnly(sentRow.Target, targetMerge)
 		}
 		sentRow.MessageRef = ref
 		sentRow.SettledSeq = settledSeq

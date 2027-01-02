@@ -23,20 +23,20 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 	s := newTestService(t, f)
 	listRows(s, "mac", f.sessions["mac"])
 
-	todo := Todo{
+	todo := todobook.Todo{
 		ID:        "todo_compact_1",
 		Title:     "Investigate failing CI suite",
 		CreatedAt: now,
-		Agents: []TodoAgent{
+		Agents: []todobook.TodoAgent{
 			{MachineID: "mac", SessionID: "worker-272k", Title: "worker", LinkedAt: now},
 		},
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Round:      1,
 			Supervisor: "conv1",
 			State:      todobook.ReviewPending,
-			AutoReview: &AutoReview{
+			AutoReview: &todobook.AutoReview{
 				Round:    1,
-				State:    autoBlocking,
+				State:    todobook.AutoBlocking,
 				Count:    3,
 				Blocking: 1,
 				Findings: "HEAD_FINDING: bad index\n" + strings.Repeat("middle noisy diff line\n", 300) + "TAIL_FINDING: fix migration.sql",
@@ -75,11 +75,11 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 		t.Fatalf("rendered findings lost the head or tail, or exceeded the budget:\n%s", rendered)
 	}
 
-	handoffText := handoffResultDetail(&taskHandoff{
+	handoffText := handoffResultDetail(&todobook.TaskHandoff{
 		ArtifactRef: "/tmp/artifacts/diag-report.log",
 		Result:      "received",
 		Detail:      "HEAD_HANDOFF: schema ready\n" + strings.Repeat("verbose table dump\n", 300) + "TAIL_HANDOFF: verify complete",
-		Target: taskHandoffTarget{
+		Target: todobook.TaskHandoffTarget{
 			TodoID: "todo_child",
 			Title:  "Child task",
 			Check:  "schema verified",

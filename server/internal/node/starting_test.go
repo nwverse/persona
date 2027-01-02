@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -47,7 +49,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 	if err := n.starts.add(sessions["a start that just failed"], failed); err != nil {
 		t.Fatal(err)
 	}
-	_, done := n.beginExternalStartup(context.Background(), sessions["an external start under way"])
+	_, done := n.processes.BeginExternalStart(context.Background(), sessions["an external start under way"])
 	defer done()
 	for what, id := range sessions {
 		res, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
@@ -245,7 +247,7 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	empty("a Codex thread an app-server has loaded", thread)
 
 	// A Codex waiting row long open, which no host refresh has registered again yet; once it left its pane, gone.
-	row := codexWaitID()
+	row := codexask.WaitID()
 	recordtest.Put(n.state, row, recordtest.Row{Pane: "w1:p1", Launcher: "codex", Cwd: home, StartedAt: long})
 	empty("a Codex waiting row", row)
 	n.state.DetachPane(row)

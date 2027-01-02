@@ -140,7 +140,7 @@ func TestInboxReplyPolicyInstructionSurvivesReportedStepLegacySchema(t *testing.
 	if _, err := suggestTool(t, h, `{"reported":{"text":"Synthetic non-reply progress entry"}}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := lastChain(h, it).Kind; got != ChainReported {
+	if got := lastChain(h, it).Kind; got != record.ChainReported {
 		t.Fatalf("test did not place a reported step after the instruction: %q", got)
 	}
 	generated := "Synthetic approval generated after the reported step"
@@ -246,7 +246,7 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraftLegacySchema(t *t
 	}
 	model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 	h.in.model = model
-	h.Service.classifyInboxReplyPolicies(t.Context(), legacyReplyPolicyTestConfig())
+	h.Service.inbox.replyPolicy.ClassifyPending(t.Context(), legacyReplyPolicyTestConfig())
 	if got := len(calls()); got != 0 {
 		t.Fatalf("truncated followMerged context made %d model calls, want fail-closed classification without one", got)
 	}
@@ -391,7 +391,7 @@ func TestInboxReplyPolicyInstructionSurvivesReportedStep(t *testing.T) {
 	if _, err := suggestTool(t, h, `{"reported":{"text":"Synthetic non-reply progress entry"}}`); err != nil {
 		t.Fatal(err)
 	}
-	if got := lastChain(h, it).Kind; got != ChainReported {
+	if got := lastChain(h, it).Kind; got != record.ChainReported {
 		t.Fatalf("test did not place a reported step after the instruction: %q", got)
 	}
 	generated := "Synthetic approval generated after the reported step"
@@ -470,7 +470,7 @@ func TestInboxReplyPolicyFollowMergedTruncationInvalidatesDraft(t *testing.T) {
 	}
 	model, calls := captureModel(t, `{"category":"ordinary_coordination"}`)
 	h.in.model = model
-	h.Service.gateReplyPolicyQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
+	h.Service.inbox.replyPolicy.GateQueue(t.Context(), record.CompileReplyPolicy(replyPolicyTestConfig()), time.Time{})
 	if got := len(calls()); got != 0 {
 		t.Fatalf("truncated followMerged context made %d model calls, want fail-closed classification without one", got)
 	}

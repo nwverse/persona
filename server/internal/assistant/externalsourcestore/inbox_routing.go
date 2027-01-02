@@ -259,6 +259,61 @@ func (s *Store) ReadyExternalInboxEvents(ctx context.Context, now time.Time, lim
 	return work, err
 }
 
+// PendingExternalInboxEventsForScope reads one keyset-paginated slice of incomplete durable outbox rows
+// belonging strictly to scope, ordered chronologically by (received_at, id). It uses a limit+1 peek so
+// callers can scan one chat's complete pending tail in bounded pages without touching unrelated chats.
+func (s *Store) PendingExternalInboxEventsForScope(
+	ctx context.Context,
+	scope assistantwire.ExternalDebounceScope,
+	afterReceivedAt time.Time,
+	afterID string,
+	limit int,
+) ([]assistantwire.ExternalInboxWork, bool, error) {
+	if limit <= 0 {
+		limit = 256
+	}
+	var work []assistantwire.ExternalInboxWork
+	var hasMore bool
+	err := db.ReadSnapshot(ctx, s.database, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT input, received_at, plan, watch_only
+			FROM assistant_external_inbox_events
+			WHERE NOT completed
+			  AND external_ref->>'provider' = $1
+			  AND COALESCE(external_ref->>'channel', '') = $2
+			  AND COALESCE(external_ref->'container'->>'kind', '') = $3
+			  AND COALESCE(external_ref->'container'->>'id', '') = $4
+			  AND ($5::text = '' OR btrim(COALESCE(input->'tags'->'chat'->>0, '')) = $5::text)
+			  AND ($6::text = '' OR (btrim(COALESCE(input->'tags'->'chat'->>0, '')) = '' AND COALESCE(input->>'inbox_id', '') = $6::text))
+			  AND ($7::text = '' OR (btrim(COALESCE(input->'tags'->'chat'->>0, '')) = '' AND COALESCE(input->>'inbox_id', '') = '' AND id = $7::text))
+			  AND ($8::text = '' OR (received_at, id) > ($9::timestamptz, $8::text))
+			ORDER BY received_at ASC, id ASC
+			LIMIT $10`,
+			string(scope.Provider), string(scope.Channel), string(scope.ContainerKind), string(scope.ContainerID),
+			scope.ChatTag, string(scope.InboxID), scope.EventKey,
+			afterID, afterReceivedAt.UTC(), limit+1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row assistantwire.ExternalInboxWork
+			var watchOnly bool
+			if err := rows.Scan(&row.ExternalInboxEvent, &row.ReceivedAt, &row.Plan, &watchOnly); err != nil {
+				return err
+			}
+			row.WatchOnly = row.WatchOnly || watchOnly
+			if len(work) == limit {
+				hasMore = true
+				break
+			}
+			work = append(work, row)
+		}
+		return rows.Err()
+	})
+	return work, hasMore, err
+}
+
 // RecentExternalInboxOwners includes reserved decisions as well as completed ones.
 // Completed receipts keep only the owner, and discard the source content.
 func (s *Store) RecentExternalInboxOwners(ctx context.Context, ref assistantwire.ExternalRef, except string) ([]assistantwire.ExternalInboxDelivery, error) {

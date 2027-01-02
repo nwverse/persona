@@ -14,11 +14,13 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // Plain string outcome codes for same-origin message_send withdrawal (no named primitive types).
@@ -128,7 +130,7 @@ type logicalConversationReader interface {
 }
 
 type sentAsUserInteractionReader interface {
-	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]connectorwire.SentAsUser, error)
 }
 
 type logicalInteractionFinisher interface {
@@ -146,7 +148,7 @@ func sameInteractionOrigin(a, b proto.Interaction) bool {
 
 // ParkWatchOwnCard reports whether ix is a watch command approval card its asker may withdraw.
 func ParkWatchOwnCard(ix proto.Interaction) bool {
-	return ix.ToolName == "park_watch" && ix.Kind == proto.IxPermission
+	return toolcaps.ForQuestion(ix.ToolName).Park() && ix.Kind == proto.IxPermission
 }
 
 // MessageSendOwnCard reports whether ix is a message_send approval card whitelisted for
@@ -176,7 +178,7 @@ func ValidateAskUserOrigin(ix proto.Interaction, machine, self string) error {
 		}
 		return nil
 	}
-	if ix.Kind != proto.IxQuestion || ix.ToolName != "ask_user" {
+	if ix.Kind != proto.IxQuestion || !toolcaps.ForQuestion(ix.ToolName).Ask() {
 		if ix.Kind != proto.IxQuestion {
 			return fmt.Errorf("interaction %s is a %s, not an ask_user question; only the user can decide it", ix.ID, ix.Kind)
 		}
@@ -1598,7 +1600,7 @@ func (c *Component) lookupOutboundEventID(ctx context.Context, id string, row *d
 			}
 		}
 	}
-	sentStore, ok := c.host.Store().(sentAsUserInteractionReader)
+	sentStore, ok := c.sentStore().(sentAsUserInteractionReader)
 	if !ok {
 		return ""
 	}

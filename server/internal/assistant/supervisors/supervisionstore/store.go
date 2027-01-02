@@ -57,6 +57,17 @@ func (d Directory) role(id string, v Record) s.Role {
 }
 
 func (d Directory) SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
+	self := conversation(id)
+	var absent s.SeatConversationID
+	if self == absent {
+		return supervisionrole.RoleSide()
+	}
+	switch s.RoleOf(self, conversation(d.main), conversation(d.background), opt.None[s.Seat]()) {
+	case s.RoleMain():
+		return supervisionrole.RoleMain()
+	case s.RoleBackground():
+		return supervisionrole.RoleBackground()
+	}
 	snap, _ := d.read(ctx)
 	v := snap.byID[id]
 	switch d.role(id, v) {

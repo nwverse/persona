@@ -72,7 +72,7 @@ func TestPublishingHandoffAndRestart(test *testing.T) {
 			stop()
 		}
 		market.host, stop = integration.Start(test, store, dir, ca)
-		port = webpublishadapt.Bind(newFakeHost(hub), func() any { return market.host }, func(_ context.Context, app, method string, _ any, out any) error {
+		port = bindTestPort(newFakeHost(hub), func() any { return market.host }, func(_ context.Context, app, method string, _ any, out any) error {
 			if app != assistantwire.AppReviews || method != assistantwire.ReviewsList {
 				return fmt.Errorf("unexpected app call %s %s", app, method)
 			}

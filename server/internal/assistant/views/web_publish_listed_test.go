@@ -33,21 +33,30 @@ type webPublishPageRoutines struct {
 	h webPublishViewsHost
 }
 
-func (h webPublishViewsHost) AssistantID() string { return h.assistantID }
-func (h webPublishViewsHost) DashboardsSetting(context.Context) bool {
-	return false
+func (h webPublishViewsHost) ViewSettings(context.Context) SettingsView {
+	return SettingsView{}
 }
-func (h webPublishViewsHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
-	return nil, h.guest, h.guestErr
+func (h webPublishViewsHost) PageCallerBlock(_ context.Context, _, _ string, listing, full bool) PageCallerGuard {
+	if h.guestErr != nil || h.guest {
+		return PageCallerGuest
+	}
+	var outward, startingRoutine, starting bool
+	if listing {
+		outward, startingRoutine, starting = h.startingOutward, h.startingRoutine, h.starting
+	}
+	if outward || !starting && h.outward {
+		return PageCallerOutward
+	}
+	if full && startingRoutine {
+		return PageCallerStartingRoutine
+	}
+	return PageCallerAllowed
 }
-func (h webPublishViewsHost) OutwardReader(context.Context, string, string) bool {
-	return h.outward
-}
-func (h webPublishViewsHost) StartingPageScope(context.Context, string, string) (outward, routine, starting bool) {
-	return h.startingOutward, h.startingRoutine, h.starting
-}
-func (h webPublishViewsHost) PageRoutines() PageRoutines {
-	return webPublishPageRoutines{h: h}
+func (h webPublishViewsHost) newComponent() *Component {
+	return New(h,
+		WithAssistantID(func() string { return h.assistantID }),
+		WithPageRoutines(func() PageRoutines { return webPublishPageRoutines{h: h} }),
+	)
 }
 func (r webPublishPageRoutines) Of(context.Context, string, string) (string, string, bool, error) {
 	if r.h.routineErr != nil {
@@ -143,14 +152,14 @@ func TestPageToolListedFiltersWebPublishForExcludedConversations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			st := &fakeViewsStore{}
-			c := New(webPublishViewsHost{
+			c := (webPublishViewsHost{
 				onStore:     onStore{fakeHub: f, store: st},
 				assistantID: tc.assistantID,
 				guest:       tc.guest,
 				guestErr:    tc.guestErr,
 				outward:     tc.outward,
 				pageRoutine: tc.pageRoutine,
-			})
+			}).newComponent()
 			got := c.PageToolListed(context.Background(), tc.machine, tc.session, baseTools)
 			if hasToolNamed(got, assistantwire.ArtifactToolName) != tc.wantListed {
 				t.Fatalf("web_publish listed=%v, want %v (tools=%v)", hasToolNamed(got, assistantwire.ArtifactToolName), tc.wantListed, got)
@@ -168,8 +177,8 @@ func TestPageToolListedIdentityFailureKeepsOtherTools(t *testing.T) {
 	for _, name := range []string{"kb_search", PageToolName, "notify_user", "inbox_post", "phone_notify", assistantwire.ArtifactToolName, "todo_list"} {
 		tools = append(tools, proto.Tool{Name: name})
 	}
-	c := New(webPublishViewsHost{onStore: onStore{fakeHub: newFakeHub().withMachine(), store: &fakeViewsStore{}},
-		assistantID: assistantwire.AssistantID, routineErr: identityErr})
+	c := (webPublishViewsHost{onStore: onStore{fakeHub: newFakeHub().withMachine(), store: &fakeViewsStore{}},
+		assistantID: assistantwire.AssistantID, routineErr: identityErr}).newComponent()
 	ctx := context.Background()
 	got, err := c.PageToolListedChecked(ctx, "mac-1", "conv-1", tools)
 	var names []string
@@ -215,10 +224,10 @@ func TestReadViewHTMLExtractsHTMLAndChecksVersionAndOwnership(t *testing.T) {
 		UpdatedAt:    now,
 	}, db.FeedRow{})
 
-	c := New(webPublishViewsHost{
+	c := (webPublishViewsHost{
 		onStore:     onStore{fakeHub: f, store: st},
 		assistantID: assistantwire.AssistantID,
-	})
+	}).newComponent()
 
 	htmlDoc, title, err := c.ReadViewHTML(context.Background(), "mac-1", "conv-1", "view_chart01", 2)
 	if err != nil {

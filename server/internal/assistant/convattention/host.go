@@ -1,7 +1,7 @@
 // Package convattention is the main conversation's silent-round unread cache: whether the latest finished revision of
 // the owner's main conversation ended in a silent supervision round (and, if so, when the owner's last visible round
 // ended), read off the node's read loop by a bounded scan of the conversation's tail, kept per revision in
-// persona_settings assistant.conversation_attention.v2, and applied to the main conversation's row in the inventory.
+// persona_settings assistant.conversation_attention.v3, and applied to main and tracked assistant rows in the inventory.
 // It moved out of the root package as one component (#7891): it reaches the rest of the assistant only through its
 // Host, and the root reaches it only through its exported methods.
 //

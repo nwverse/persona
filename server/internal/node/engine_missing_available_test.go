@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -25,8 +26,8 @@ func TestEngineMissingNamesTheEnginesThisComputerHas(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		n, _ := downHerdrNode(t)
 		withLaunchHerdr(t, &fakeLaunch{})
-		findHerdr = func(context.Context, string) string { return "" }
-		n.engRep.said([]proto.Engine{
+		termherdr.Find = func(context.Context, string) string { return "" }
+		n.engRep.Said([]proto.Engine{
 			// herdr's binary may be on PATH with its server down: it is the engine refused, never one offered.
 			{ID: proto.EngineHerdr, Name: proto.EngineNames[proto.EngineHerdr], Available: true},
 			{ID: proto.EngineOrca, Name: proto.EngineNames[proto.EngineOrca]},
@@ -58,8 +59,8 @@ func TestEngineMissingWithNoOtherEngineKeepsItsWords(t *testing.T) {
 	for _, report := range [][]proto.Engine{nil, {{ID: proto.EngineHerdr, Available: true}, {ID: proto.EngineT3Code}}} {
 		n, _ := downHerdrNode(t)
 		withLaunchHerdr(t, &fakeLaunch{})
-		findHerdr = func(context.Context, string) string { return "" }
-		n.engRep.said(report)
+		termherdr.Find = func(context.Context, string) string { return "" }
+		n.engRep.Said(report)
 		ctx := i18n.With(context.Background(), i18n.En)
 		_, err := requestCtx(t, ctx, n, "session.start", map[string]any{"cwd": n.home})
 		var re *rpc.Error
@@ -80,7 +81,7 @@ func TestEngineMissingWithNoOtherEngineKeepsItsWords(t *testing.T) {
 func TestEngineStartFailedNamesTheEnginesThisComputerHas(t *testing.T) {
 	n, _ := downHerdrNode(t)
 	withLaunchHerdr(t, &fakeLaunch{fail: errors.New("exit status 1: config.toml: parse error")})
-	n.engRep.said([]proto.Engine{{ID: proto.EngineT3Code, Name: proto.EngineNames[proto.EngineT3Code], Available: true}})
+	n.engRep.Said([]proto.Engine{{ID: proto.EngineT3Code, Name: proto.EngineNames[proto.EngineT3Code], Available: true}})
 	_, err := requestCtx(t, i18n.With(context.Background(), i18n.En), n, "session.start", map[string]any{"cwd": n.home})
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != engineMissing {

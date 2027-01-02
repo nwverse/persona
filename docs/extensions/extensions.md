@@ -34,7 +34,7 @@ Contributors and Core reviewers use these questions to decide where a feature be
 The implementation surface follows this ladder; take the first rung that fits and do not skip to Core. The rungs are
 bullets on purpose so the numbered questions that follow stay their own list and restart at 1:
 
-- **Rung 1 — Standalone extension under top-level `extensions/<id>/` (published to `github:nwverse/persona-extensions`), default first choice.** Every new vertical business feature ships here as an isolated extension package using the existing extension points and granted scopes (zero root dependencies; no imports of `server/internal/**` or sibling extensions). Persona Core (`server/`, client core) is not the default home for new plugins.
+- **Rung 1 — Standalone extension under top-level `extensions/<id>/` (published to `github:nwverse/persona@catalog`), default first choice.** Every new vertical business feature ships here as an isolated extension package using the existing extension points and granted scopes (zero root dependencies; no imports of `server/internal/**` or sibling extensions). Persona Core (`server/`, client core) is not the default home for new plugins.
 - **Rung 2 — Thin Core seam + standalone extension.** When no extension point covers the need, Core adds the smallest domain-neutral hook (a single-domain hook is allowed only under the controlled *experimental thin seam* rules in the "Is a public capability missing?" question below), and the business rules, data and vendor specifics stay in `extensions/<id>/`.
 - **Rung 3 — Bundled extension (`server/extensions/<id>`), exception only.** Permitted solely for a hard requirement an external package cannot meet, such as offline first use, startup before installation is possible, or migration of an existing installation. Bundling needs Core approval and an entry on the `builtin_standard` allowlist. It is not the default place for a new plugin.
 - **Built-in module (`server/internal/modules/<id>`), after rung 3 and before rung 4.** Permitted only when all three conditions in [How to add a module](../architecture/core-and-modules.md#how-to-add-a-module) hold, for a new feature and for one moved out of Core alike. It is not the default place for a new business feature. It has no number so that existing references to rungs 1–4 stay valid.
@@ -43,7 +43,7 @@ bullets on purpose so the numbered questions that follow stay their own list and
 The questions below are the detailed version of the same decision; answer them in order.
 
 1. **Can a standalone extension deliver the feature?** Develop new vertical features under top-level `extensions/<id>/`
-   (distributed via the [official marketplace](#official-marketplace) `github:nwverse/persona-extensions`) by default.
+   (distributed via the [official marketplace](#official-marketplace) `github:nwverse/persona@catalog`) by default.
    Use existing extension points and granted scopes. Keep business rules in the extension.
 2. **Must it ship with Persona?** Document why an external package cannot meet a hard requirement such as
    offline first use, startup before installation is possible, or migration of an existing installation.
@@ -262,7 +262,7 @@ The hub lists the feature `text_lookup`. When the dictionary comes or goes (the 
 
 ### Looking up people (#51808)
 
-A `people_lookup` contribution resolves exact, unambiguous person identifiers found in message text (such as `` `handle` ``, `@handle`, or explicit `persona://person/<prefix>/<id>` links) into inline person pills (avatar + display `name`) and click-to-open profile cards. The manager aggregates all enabled, compatible, running providers in deterministic order (extension id, then contribution id), caches positive results (5 minutes) and negative misses (45 seconds) with in-flight coalescing, and rewrites every provider `avatar_ref` into the safe `/api/v1/avatars/{source}/{value}` proxy path:
+A `people_lookup` contribution resolves exact, unambiguous person identifiers found in message text (such as `` `handle` ``, `` `prefix:handle` `` using any prefix declared by an active provider in `GET /api/v1/people-lookup/state`, `@handle`, or explicit `persona://person/<id>` / `persona://person/<prefix>/<id>` links) into inline person pills (avatar + display `name`) and click-to-open profile cards. The manager aggregates all enabled, compatible, running providers in deterministic priority order: messaging/directory providers (those declaring a `messaging` contribution) run before non-messaging providers (such as public connectors), ordered by extension id then contribution id within each group. For source-less `persona://person/<id>` URIs and bare queries in source-scoped `POST /api/v1/people-lookup/resolve` requests, the manager forwards `persona://person/<prefix>/<id>` to providers that declare `prefixes` (keeping pre-upgrade extensions compatible) and bare `<id>` to providers without `prefixes` (never fabricating unsupported prefixes), while returning the caller's original `query` in responses. `GET /api/v1/people-lookup/state` sets `supports_sourceless_uri: true` so newer clients can safely fall back to bare `<id>` when talking to an older hub. Providers that search global public namespaces (such as GitHub) should only resolve queries with explicit person intent (`persona://person/...`, a source prefix, or leading `@`) during `people_lookup.resolve`, while still accepting bare IDs in `people_lookup.card`. The manager caches positive results (5 minutes) and negative misses (45 seconds) with in-flight coalescing, and rewrites every provider `avatar_ref` into the safe `/api/v1/avatars/{source}/{value}` proxy path:
 
 - `people_lookup.resolve` `{contribution, queries, ui_lang?}` → `{matches: [{query, id, name, handle?, subtitle?, avatar_ref?, url?, source_label?, card_fields?: [{label, value}], actions?: [{kind, label, url?, value?, messaging_source?, user_id?}], has_card?}]}`. At most 30 queries per batch; providers must return only exact unique hits (no fuzzy guesses).
 - `people_lookup.card` `{contribution, id, ui_lang?}` → `{found, id?, name?, handle?, subtitle?, avatar_ref?, url?, source_label?, card_fields?, actions?}` for on-demand profile card detail.
@@ -271,7 +271,7 @@ Only devices with full credentials may call the manager routes (no extension sco
 
 | Method | Path | Body | Answer |
 | --- | --- | --- | --- |
-| GET | `/api/v1/people-lookup/state` | — | `{available, providers: [{extension, contribution, name, prefixes?}]}` |
+| GET | `/api/v1/people-lookup/state` | — | `{available, supports_sourceless_uri?, providers: [{extension, contribution, name, prefixes?}]}` |
 | POST | `/api/v1/people-lookup/resolve` | `{queries: string[], source?}` | `{matches: [{query, extension, contribution, id, name, handle?, subtitle?, avatar_url?, url?, source_label, card_fields?, actions?, has_card?}]}` |
 | POST | `/api/v1/people-lookup/card` | `{extension, contribution, id}` | `{found, extension?, contribution?, id?, name?, handle?, subtitle?, avatar_url?, url?, source_label?, card_fields?, actions?}` |
 
@@ -656,6 +656,10 @@ elsewhere. Its lifetime is one `browser.run` call: it covers navigations that sc
 runs, not page timers or redirects scheduled after the call returns. A popup can begin loading before
 `waitForEvent("popup")` returns it, so popups are outside this slice's site boundary; extensions should navigate with
 `task.newPage()` and `page.goto()` instead.
+
+A new task space's first tab may open on the browser's own new tab page. While it has been nowhere else, the node empties
+it to `about:blank` before the script runs. Every other address outside the declared sites is refused, internal browser
+pages included.
 
 **Compatibility:** a `browser.run` grant with no `permissions.browser.sites` keeps today's all-site behavior for one
 compatibility release. Its install and extension pages show a visible warning that the access is not limited to
@@ -1046,7 +1050,7 @@ a field the user (or another extension) holds refuses the whole update with `con
 The locked fields it writes become its own with `evidence` (`[{chat, day, n?, note?}]`, at most 20, kept in the entity's `meta.provenance`, visible in `kb.get`); `lock: false` holds nothing; `unlock: [fields]` hands back fields it holds.
 `before` is each written field's previous value (`null` when unset, the old `summary` text), for the extension's undo. Rules and how this sits with the built-in pipeline: [Knowledge base](../assistant/knowledge.md#who-holds-a-field-6100).
 
-The update fields follow the existing knowledge base update API, plus `pinned`, `lock` and `remove_people/remove_chats/remove_aliases/remove_projects`.
+The update fields follow the existing knowledge base update API, plus `pinned`, `lock` and `remove_people/remove_chats/remove_aliases/remove_dirs/remove_projects`.
 A link the user removed (`excluded` in the entity's meta, `removed` in `kb.get`) is not made again: it is dropped from `people` / `chats` / `projects` and named in `ignored`, and the rest applies ("Removed links" in `docs/assistant/knowledge.md`).
 
 ### Writing recordings and minutes
@@ -1870,12 +1874,16 @@ The contribution (extension point `memory_sources`, version 1, namespace `memory
 
 | Method | Parameters → answer | Notes |
 | --- | --- | --- |
-| `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Read-only: answering changes nothing in the program's state. |
+| `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?, standing_first?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Optional `standing_first: true` on a page explicitly promises that all earlier pages contained only standing entries and that this page's standing rows precede its non-standing rows. Only with that declaration may the manager stop at the first non-standing row; omitted or false keeps full pagination, and older hubs ignore the unknown field. A zero-standing result without the promise is not a confirmed empty set: it neither replaces the last confirmed standing snapshot nor marks the source ready. Read-only: answering changes nothing in the program's state. |
 
 **Host configuration for scoped recall.** Without a primary in `extension_memory_engines` in `manager.json`, the
 manager discovers enabled memory sources as usual. Selecting a primary switches reads to scoped engines
 in primary and supplemental order. The owner can read the installation time and approved permission digest in the
-`memory_installation` object of the extension's existing detail response.
+`memory_installation` object of the extension's existing detail response. For a legacy standing source that object also
+carries `standing_ready`, `standing_entries`, `standing_age_ms` and `standing_refreshing`. Extension readiness and a
+detail poll start at most one detached standing-prefix preheat; a cut-over check can poll
+`memory_installation.standing_ready == true` on `GET /api/v1/extensions/{id}` before sending traffic. A change, restart,
+purge or TTL expiry makes it false until a newly fenced read completes.
 
 ```json
 {
@@ -2018,11 +2026,28 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
 - **Errors**: the base error codes, or `not_ready` (the entries are not loaded yet) and `failed` with a one-line
   message. A timeout, an answer that is too large, a page whose own fields (`entries` as an array, `tagged`, `has_more`,
   `after`, `standing_bytes`) do not hold to the schema, or a program that does not run fails that contribution.
-  The manager logs the failure and uses only providers that answered this read. It never substitutes an earlier batch.
+  The manager logs the failure and uses only providers that answered this read, except for the narrow standing-only
+  last-known-good reuse described below.
 - **Who calls**: the manager only, for the owner's personal assemblies; no other extension, device or token can.
 - **How often**: the manager reads standing entries on demand. An assembly may wait for the provider.
-  `memory.changed` is accepted for compatibility and does not cancel or schedule reads. An in-flight read
-  can return a snapshot taken before a concurrent withdrawal. The next read asks the provider again.
+  `memory.changed` does not cancel or schedule a provider call, but it immediately invalidates the previous snapshot
+  and prevents an in-flight read from publishing one. An in-flight read can still return a snapshot taken before a
+  concurrent withdrawal; the generation check makes the assistant discard a batch crossed by the notification. The
+  next read asks the provider again.
+  For a standing read whose source declares `standing_first: true` on the page, the manager stops following cursors
+  after the page that crosses from the ordered standing prefix into ranked non-standing rows; undeclared sources keep
+  full pagination. A complete healthy prefix read with `standing_first: true` and an active standing entry may be retained
+  in process memory for at most 15 minutes; an omitted/false declaration cannot publish, clear or mark that snapshot ready.
+  A later deadline, temporary transport failure or local read backoff may reuse those raw pages only with the same
+  process generation, settings/grant epoch and purge epoch. Every reuse still runs the conversation's current
+  applicability, visibility and permission filtering. If the foreground attempt fails, at most one detached
+  completion per source continues under the original page/total bounds and can publish for later turns; there is no
+  timer, polling loop or blocked wait for that completion. `memory.changed`, restart, disable or settings/grant
+  changes, purge, a confirmed empty read and TTL expiry discard the snapshot instead. Nothing is persisted or shared
+  across hub processes. During a context stand-in, the live resolver keeps its usual bounded pass; a miss gets one
+  cache-only render pass, and an unavailable or invalid snapshot leaves the old standing section stripped. The logs
+  report `standing_lkg_live`, `standing_lkg_served`, `standing_lkg_refresh_started`, `standing_lkg_refresh_stored` and
+  `standing_lkg_invalidated` with the invalidation reason, latency, age and entry counts, never entry text.
   Several memory extensions are merged: an untagged
   one's entries are in no track (the strictest rule), a tagged one's keep theirs, and an id another one gave first is
   dropped.
@@ -3399,11 +3424,18 @@ Older hubs have none of this: they preview synchronously as before and wait for 
 
 ### Official marketplace
 
-(#2351) The public repo `github:nwverse/persona-extensions` is the official marketplace. Every hub has it without registering it by hand (`extension.Official`, `server/internal/extension/official.go`):
+(#2351) The public repo `github:nwverse/persona@catalog` (an orphan `catalog` branch of the monorepo; legacy `github:nwverse/persona-extensions` remains recognized in `Official.LegacySpecs` during transition) is the official marketplace. Every hub has it without registering it by hand (`extension.Official`, `server/internal/extension/official.go`):
 
 - **When it is added**: the first time the hub loads marketplaces (same for a fresh install and for an upgrade from a version without this feature), it registers it and reads the index once in the background;
   the setting `extension_official_market` records that it has been added (it records the spec), so it is **added only once**: if the user deletes it, it does not come back by itself; to have it again, add it by hand.
-  If the official spec changes later, it is added once more under the new spec.
+  During the rolling-upgrade transition window (`Official.LegacySpecs` non-empty), both upgraded hubs and newly seeded
+  hubs keep the downgrade-compatible persisted spec (`Official.SeedSpec()`, `github:nwverse/persona-extensions`) and
+  marker in Postgres so rolling back to an N-1 binary remains lossless (preserving official identity, compiled-in pin,
+  provenance and removal choices without seeding duplicates). At runtime, `Market.FetchSigned` reads `Official.Spec`
+  (`github:nwverse/persona@catalog`) first for every legacy official alias (`github:`, `git:`, and direct HTTPS) and
+  falls back to the stored legacy spec only on unavailability. Once `Official.LegacySpecs` is retired after the N-1
+  window, fresh hubs seed `Official.Spec` directly. If the owner previously removed that legacy official marketplace,
+  their choice is preserved and the market is not re-added.
   Until that first read ends the market only has a "not verified yet" placeholder, which the apps show as unreachable, so the catalog
   and markets endpoints wait for a first read in flight of a market this hub has never read, at most 10 seconds or until the request
   ends (#5626, `awaitFirstReads`): a newcomer's first look at the marketplace is the catalog. A market read before, even one whose
@@ -3439,7 +3471,7 @@ Nonofficial catalogs normally publish a plain index with **no `signatures` field
 
 Postgres retains the complete envelope and payload string, not a regenerated index. Every manager restart re-verifies cached envelopes. Legacy official caches that cannot be verified remain isolated and refresh in the background. Unknown saved owner pins remain unchanged and isolated until an approved migration; failed database operations remain retryable. The once-added marker prevents deleted official marketplaces from being silently re-added.
 
-Release integration fixes the official key id at `3cce0f471911a1cf` and the final source address at `https://github.com/nwverse/persona-extensions`. Embedding signatures does not rotate that key. Publishing private keys stay outside repository files, logs and tests and are available only to the signing step. Repository cutover, package publication and visibility changes are separate release gates; a passing fixture is not final-key or production verification.
+Release integration fixes the official key id at `3cce0f471911a1cf` and the canonical source address at `https://github.com/nwverse/persona` (with legacy `https://github.com/nwverse/persona-extensions` packages verified during transition). Embedding signatures does not rotate that key. Publishing private keys stay outside repository files, logs and tests and are available only to the signing step. Repository cutover, package publication and visibility changes are separate release gates; a passing fixture is not final-key or production verification.
 
 ### Private market keys
 
@@ -4061,7 +4093,7 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   older skill that still says it keeps working unchanged.
 - `instructions`: a markdown file in the package, appended after the assistant's CLAUDE.md (starting with `<!-- plugin <id> -->`).
 - `gate`: a JSON file in the package, a **command gate** (#1468): a command in the extension's skills that calls an HTTP API as the user (`<command> METHOD PATH [BODY] [curl args]`; the command carries its own credentials).
-  Every time the assistant calls it via Bash, the node reads the command and, call by call, allows / asks for confirmation on the phone / denies by rule (`node/larkgate.go`), the same gate as lark-cli:
+  Every time the assistant calls it via Bash, the node reads the command and, call by call, allows / asks for confirmation on the phone / denies by rule (`node/larkgate/approval/review.go`), the same gate as lark-cli:
 
   | Field | Meaning |
   | --- | --- |
@@ -4090,8 +4122,33 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
     The call needs no manifest or gate-file declaration. An older extension's `unknown_method` or `no_contribution` answer quietly selects the static rules. Dynamic evaluation for one `assistant.lark` response has a three-second total budget (also bounding each contribution call); an exhausted budget, RPC error, malformed response, unknown response field, missing or null `rules`, any invalid rule (including a null `body`), or more than 256 rules rejects the **whole dynamic batch** and selects the static rules. The static gate must therefore remain a conservative fallback on its own; a dynamic failure never produces a partially applied rule set.
     Saving settings, enabling or disabling, upgrading, rolling back or removing an extension with an assistant gate invalidates connected nodes' `assistant.lark` caches after the runtime change is applied. A current node discards old allow rules at once and fails closed until a fresh same-generation pull succeeds; reconnect and transport resume follow the same rule. An ordinary TTL refresh failure without an explicit invalidation still keeps the last good configuration. Older nodes answer `unknown method` and retain their existing lazy refresh.
   - **Card**: the confirmation card's title is `title`; the extension can answer `assistant.summary {contribution, summary}` → `{summary}` to replace ids in the card with names (left as-is if they cannot be resolved).
-  - **Space** (#6003): every assistant process has `PERSONA_SPACE` in its environment: `health` in the health space (`docs/assistant/health.md`), `main` everywhere else, decided by the conversation's directory when the node starts the process (`assistantSpace` in `node/larkgate_env.go`). An extension's skills and commands reach every space; a command meant for one space checks this rather than its working directory, which a `cd` in front of the command changes without a confirmation. Overriding it takes `PERSONA_SPACE=… <command>`, which the gate does not let through unless the gate lists the variable in `allowed_env`, so it goes to the normal permission prompt. Next to it, `PERSONA_TRACK_KIND` names the kind of the conversation's track (#13472, `docs/assistant/health.md` "Tracks and kinds"): `orchestration` in the main space, `space` in the health space and a domain space, a user's kind in a track of that kind; a command may serve some kinds only. It is missing when the node was not told the kind (an older node or manager, or a process resumed before its directory was prepared since the node started), which such a command takes as unknown. Beside both, `PERSONA_CATEGORIES` carries the conversation's sorted comma-separated information categories (#13246, `docs/assistant/health.md` "Information categories"): empty (`PERSONA_CATEGORIES=`) for general, `health` in the health space, or comma-separated names such as `emotion,finance`. It is omitted when unknown (an older node or manager, a directory not prepared since the node started, a turn waiting to be tagged, or an unreadable store), which a command treats as sensitive. Agents never inherit `PERSONA_TRACK_KIND` or `PERSONA_CATEGORIES`.
+  - **Space** (#6003): every assistant process has `PERSONA_SPACE` in its environment: `health` in the health space (`docs/assistant/health.md`), `main` everywhere else, decided by the conversation's directory when the node starts the process (`assistantSpace` in `node/larkgate/approval/launch.go`). An extension's skills and commands reach every space; a command meant for one space checks this rather than its working directory, which a `cd` in front of the command changes without a confirmation. Overriding it takes `PERSONA_SPACE=… <command>`, which the gate does not let through unless the gate lists the variable in `allowed_env`, so it goes to the normal permission prompt. Next to it, `PERSONA_TRACK_KIND` names the kind of the conversation's track (#13472, `docs/assistant/health.md` "Tracks and kinds"): `orchestration` in the main space, `space` in the health space and a domain space, a user's kind in a track of that kind; a command may serve some kinds only. It is missing when the node was not told the kind (an older node or manager, or a process resumed before its directory was prepared since the node started), which such a command takes as unknown. Beside both, `PERSONA_CATEGORIES` carries the conversation's sorted comma-separated information categories (#13246, `docs/assistant/health.md` "Information categories"): empty (`PERSONA_CATEGORIES=`) for general, `health` in the health space, or comma-separated names such as `emotion,finance`. It is omitted when unknown (an older node or manager, a directory not prepared since the node started, a turn waiting to be tagged, or an unreadable store), which a command treats as sensitive. Agents never inherit `PERSONA_TRACK_KIND` or `PERSONA_CATEGORIES`.
   - The gate file is read in strict mode and checked at install time (the script must be inside a skill); credentials cannot start with `PERSONA_` / `PERSONA_` or be `PATH`.
+
+### Shared operating rules in a packaged skill
+
+Extension authors can keep a short operating procedure in the skill itself. Mark one excerpt in the packaged
+`SKILL.md` with the installed extension ID and one required capability. Keep role-specific policies, such as how
+the main assistant handles the Inbox, in the separate `instructions` file. Never put private context in the skill.
+
+```markdown
+<!-- persona:shared example gate:lookup -->
+Use the selected account. Run each read separately and verify the source before quoting it.
+<!-- /persona:shared -->
+```
+
+Use `gate:lookup` for the extension's enabled command whose script belongs to this skill, or
+`tool:example_lookup` for its own enabled MCP tool. The block is plain Markdown of at most 2 KiB.
+Each delimiter occupies a separate line. Duplicate blocks, embedded comments and malformed boundaries
+are ignored. Unmarked skills keep their existing behavior. See the English collaboration, messaging and
+usage examples in `server/internal/extmgr/skillrules/testdata/`.
+
+The manager checks the effective contribution, command ownership or live tool offer on each prepare.
+Data-directory skills and memory sources cannot contribute these excerpts. The assistant separately checks
+the directory's authorization, including connector sign-in where required. The node verifies the installed
+extension, full skill digest and exact source in both runtime trees. A missing copy or a personal override
+suppresses the excerpt. A directory can receive up to 8 KiB including attribution, in skill order.
+These instructions confer no authority. Calls still pass the existing policy and confirmation checks.
 
 ### Assistant tools (`mcp_tools`, #13401)
 
@@ -7434,7 +7491,7 @@ The cases run in order, and each starts from the state the one before leaves. Wh
       1. Install the extension from the official marketplace, and set `proxy` again (#6107).
       2. Remove the marketplace. An extension installed from it stops counting as a trusted marketplace's, and starts in the sandbox from its next start, unless a sandbox choice is recorded for it.
       3. `show github` reports the sandbox at once, but the running program changes only at its next start. Restart, then record whether it still syncs.
-      4. A removed official marketplace is not added back by itself: add `github:nwverse/persona-extensions` again by hand.
+      4. A removed official marketplace is not added back by itself: add `github:nwverse/persona@catalog` again by hand.
     - **A package.**
       1. Install it from a package: `file:`, made with `personad extension pack`, or a release asset checked against its sha256.
       2. Switch the sandbox off and set `proxy` again.

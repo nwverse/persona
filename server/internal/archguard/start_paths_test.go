@@ -56,7 +56,7 @@ var startWrappers = map[string]string{
 	// runTaskOnce opens its conversation through these two since #29249 (scheduled briefing pushes): its own start, and
 	// a briefing's start in the node's native session that it then resumes with the prompt.
 	"startScheduledConversation":     "a scheduled task's run start (schedule/schedule_execution_dispatch.go), called by runTaskOnce",
-	"startBriefingInNativeSession":   "a scheduled briefing's start in a native session (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
+	"startEmptyThreadThenSend":       "a scheduled briefing or trusted round's start in an empty native thread (schedule/schedule_execution_dispatch.go), called by startScheduledConversation",
 	"launchWorkTurn1PlanReplacement": "a planned task's Turn-1 zero-progress 503/529 failover replacement start (agents_work_turns.go), called only by tryWorkTurn1Failover",
 }
 
@@ -113,6 +113,7 @@ var startOptOuts = map[string]string{
 	"startInboxAgentAuthorized": "an inbox event's policy-authorized agent: its result is the draft in the inbox, which the user reviews",
 	"draftReplyWithAgent":       "an inbox event's on-demand drafting agent: its result is the draft in the inbox, which the user reviews",
 	"runTaskOnce":               "a scheduled task's own conversation: its runs report through notify_user, and the schedule follows them (schedule/schedule.go)",
+	"startManualReview":         "the original task supervisor receives this read-only review through the reserved slot and released reviewer link",
 	"runAutoReview":             "an independent reviewer of a supervised task: the review is part of that task's supervision",
 	"startSessionReview":        "an explicit independent reviewer: its source session's owner asked for it and answers its result card",
 	"deliverSessionReview":      "the owner chose Send on a finished review card: an explicit message or resume of the source session",
@@ -139,7 +140,7 @@ var startOptOuts = map[string]string{
 }
 
 // supervisionCalls make or keep a ledger.
-var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor"}
+var supervisionCalls = []string{"superviseTodo", "supervisePlanTask", "updateSupervision", "adoptAgent", "adoptAgentAs", "quietAgentTask", "ensureSupervisor", "ClearTimedOut"}
 
 func TestEveryStartPathIsSupervisedOrOptedOut(t *testing.T) {
 	t.Parallel()
@@ -306,6 +307,14 @@ func readPackageFuncs(dir string) (map[string]pkgFunc, error) {
 						}
 						if recv, ok := fn.X.(*ast.Ident); ok && (recv.Name == "s" || recv.Name == self) {
 							f.calls[fn.Sel.Name], f.ownCalls[fn.Sel.Name] = true, true
+						}
+						// A ledger write moved to Book keeps its named supervision call visible to this guard.
+						if book, ok := fn.X.(*ast.CallExpr); ok {
+							if owner, ok := book.Fun.(*ast.SelectorExpr); ok && owner.Sel.Name == "book" {
+								if recv, ok := owner.X.(*ast.Ident); ok && (recv.Name == "s" || recv.Name == self) {
+									f.calls[fn.Sel.Name] = true
+								}
+							}
 						}
 						// A component starts through its Host (c.host.StartResolvedFrom, s.h.StartSignedIn, host.X): the
 						// Host method only forwards to the root function of that name, so the call counts as that one

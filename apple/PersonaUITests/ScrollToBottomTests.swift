@@ -404,8 +404,9 @@ final class ScrollToBottomTests: XCTestCase {
         let hub = try hub("PERSONA_TALL_HUB")
         launch(hub, chat: Self.widget, assistant: false, ["-scrollTrace", "YES"])
         // A little way up, a work line opened to see what the agent did, and folded again, as one does in such a chat.
-        // From then on SwiftUI's stored position names the row the user's own scrolling leaves on screen
-        // (`ChatPin.letGo`); on the phone ↓ was put back on that row (#4788). Without it nothing put the list back.
+        // `ChatPin.letGo` clears `ScrollPosition` without `idType: String.self` (#52531), so subsequent user scrolling
+        // never stores a stale row ID in SwiftUI's position (which used to pull ↓ back on #4788 and step the newest
+        // end into the footer after overscroll bounces).
         for _ in 0..<2 { drag(from: 0.25, to: 0.8, rest: 0.4) }
         sleep(1)
         let screen = Int(app.frame.height)
@@ -435,7 +436,7 @@ final class ScrollToBottomTests: XCTestCase {
         let r0 = try XCTUnwrap(read.last?.r)
         XCTAssertEqual(r0.mode, "reading", "read up, let go:\n\(describe(read))")
         XCTAssertGreaterThan(r0.listGap ?? 0, screen * 3 / 2, "far enough up that ↓ leaps a screen short of the newest first")
-        XCTAssertEqual(r0.storedRow, true, "the scrolling stored a row in SwiftUI's position, as after a row was opened on the phone")
+        XCTAssertEqual(r0.storedRow, false, "clearing ScrollPosition without idType must keep user scrolling from storing a stale row ID (#52531)")
         // A reply streams in at the newest end (a delta every 80 ms for about 3 s) and is still being written when ↓ is
         // tapped, as on the phone: nothing new is written meanwhile. A written line took the list to the newest end, and
         // hid the bug: the list was put back where the user read, and 0.65 s later the reply, written, brought it down.

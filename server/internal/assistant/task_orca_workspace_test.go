@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,7 +38,7 @@ func TestPlannedOrcaTaskGroupsWorkersAndClosesAfterAcceptance(t *testing.T) {
 	}
 	ctx := t.Context()
 	reportCleanFindings(t, s, reader)
-	for _, child := range []Todo{writer, reader} {
+	for _, child := range []todobook.Todo{writer, reader} {
 		accept, _ := json.Marshal(map[string]any{"todo_id": child.ID, "verdict": "accepted",
 			"note": "Verified", "checks": completeReviewChecks(todoNow(s, child.ID))})
 		if r := s.mcpCall(ctx, "box", "s1", "task_review", accept, false); r.IsError {

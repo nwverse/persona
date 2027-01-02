@@ -121,7 +121,10 @@ func (w *phoneWorld) ask(t *testing.T, params map[string]any) (map[string]any, e
 	if err != nil {
 		return nil, err
 	}
-	m, _ := out.(map[string]any)
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("unmarshal phone reply %q: %v", string(out), err)
+	}
 	return m, nil
 }
 

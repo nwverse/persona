@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
@@ -83,7 +85,7 @@ func TestNewAgentWithTheCodexAppLauncherStartsTheChatInTheApp(t *testing.T) {
 	if in := req["input"].([]any)[0].(map[string]any); req["threadId"] != thread || in["text"] != "Fix the CSV export\nand test it" {
 		t.Fatalf("turn %v", req)
 	}
-	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(n.codexHome(), thread, rolloutPath(n.codexHome(), thread))) {
+	if !(*codexRound)(nil).Chat(codexdaemon.NewSource(n.codexHome(), thread, codexhistory.RolloutPath(n.codexHome(), thread))) {
 		t.Fatal("not listed as one of the App's chats")
 	}
 }

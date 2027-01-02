@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -18,7 +19,7 @@ import (
 // session.stop; continues must fall back to session.close (matching supervise_leader.go) while staying fail-closed
 // on any close or non-no_terminal refusal and never relaxing #16119's taskapp.StopErrSaysSessionGone guards.
 func TestStopContinuedTaskAgentsNoTerminalCloseFallback(t *testing.T) {
-	newFixture := func(t *testing.T, sid, agent string, listed []proto.Session, nodeFn func(method string, params json.RawMessage) (any, error)) (*threadEnv, Todo) {
+	newFixture := func(t *testing.T, sid, agent string, listed []proto.Session, nodeFn func(method string, params json.RawMessage) (any, error)) (*threadEnv, todobook.Todo) {
 		t.Helper()
 		e := newThreadEnv(t, nil)
 		ctx := context.Background()

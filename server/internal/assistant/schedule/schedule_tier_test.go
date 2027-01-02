@@ -141,7 +141,7 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 			t.Fatalf("resolve tier %q: %v", tier, err)
 		}
 		host.started = TaskExecution{}
-		_, _, err = dispatch.startScheduledConversation(ctx, task, task, "Summarize", ex, false, false, &scheduledDispatchTracker{})
+		_, _, err = dispatch.startScheduledConversation(ctx, task, task, "Summarize", ex, "claude", &scheduledDispatchTracker{})
 		if err != nil || host.started.Model != "sample-medium" || host.started.Effort != "" {
 			t.Fatalf("start tier %q: %+v, %v", tier, host.started, err)
 		}

@@ -202,7 +202,7 @@ var errPhoneHelper = errors.New("phone screen: the helper stopped answering")
 
 // call sends one request and returns the helper's answer; an answer with ok false becomes an rpc.Error with the
 // helper's code.
-func (s *phoneSession) call(req map[string]any) (map[string]any, error) {
+func (s *phoneSession) call(req map[string]any) (json.RawMessage, error) {
 	s.calls.Lock()
 	defer s.calls.Unlock()
 	line, err := json.Marshal(req)
@@ -225,21 +225,28 @@ func (s *phoneSession) call(req map[string]any) (map[string]any, error) {
 		_ = s.Close()
 		return nil, errPhoneHelper
 	}
-	var out map[string]any
-	if json.Unmarshal(answer, &out) != nil {
+	var out map[string]json.RawMessage
+	if json.Unmarshal(answer, &out) != nil || out == nil {
 		_ = s.Close()
 		return nil, errPhoneHelper
 	}
-	if ok, _ := out["ok"].(bool); !ok {
-		code, _ := out["error"].(string)
-		msg, _ := out["message"].(string)
+	var ok bool
+	_ = json.Unmarshal(out["ok"], &ok)
+	if !ok {
+		var code, msg string
+		_ = json.Unmarshal(out["error"], &code)
+		_ = json.Unmarshal(out["message"], &msg)
 		if code == "" {
 			code = "failed"
 		}
 		return nil, &rpc.Error{Code: code, Message: msg}
 	}
 	delete(out, "ok")
-	return out, nil
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(raw), nil
 }
 
 // session is the pair's live session, nil when there is none.
@@ -304,7 +311,7 @@ func (p *phoneScreens) open(ctx context.Context, pair string) (*phoneSession, er
 // displays, windows, placed). Errors: unavailable (no helper that can, or not a Mac), permission (no Accessibility),
 // not_signed_in, busy (another pair's session), no_session (windows / place before start), and the helper's own
 // (display, window_gone, not_responding, no_display, bad_request).
-func (s *Service) Phone(ctx context.Context, params json.RawMessage) (any, error) {
+func (s *Service) Phone(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
 	var p struct {
 		Pair   string  `json:"pair"`
 		Op     string  `json:"op"`
@@ -354,7 +361,7 @@ func (s *Service) Phone(ctx context.Context, params json.RawMessage) (any, error
 				s.logf("phone screen: stop: %v", err)
 			}
 		}
-		return map[string]any{}, nil
+		return json.RawMessage(`{}`), nil
 	}
 	return nil, &rpc.Error{Code: "bad_request", Message: "screen.phone: unknown op " + p.Op}
 }

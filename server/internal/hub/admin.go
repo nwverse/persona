@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -277,7 +278,8 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		RequestLang:    h.requestLang,
 		DeviceCaller: func(r *http.Request) httpauth.DeviceCaller {
 			p := principalOf(r.Context())
-			return httpauth.DeviceCaller{Actor: trustActor(p), Full: mayTrust(p), Master: p.ID == ""}
+			caller := p.machineCaller()
+			return httpauth.DeviceCaller{Actor: caller.Actor, Full: caller.Allowed, Master: p.ID == ""}
 		},
 		SourceLoopback: func(r *http.Request) bool { return h.sourceOf(r) == sourceLoopback },
 
@@ -290,9 +292,9 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 					return err
 				}
 				full.ID, full.Name, full.Kind, full.Icon = mc.ID, mc.Name, mc.Kind, mc.Icon
-				return h.addOwnedLocalMachine(ctx, full, manager)
+				return h.enrollment().AddOwnedLocal(ctx, full, manager)
 			}
-			return h.addOwnedLocalMachine(ctx, machineConfigFromHTTP(mc), manager)
+			return h.enrollment().AddOwnedLocal(ctx, machineConfigFromHTTP(mc), manager)
 		},
 		AddSSHMachine: func(ctx context.Context, mc *httpauth.MachineConfigView, actor string) (string, error) {
 			cfg := machineConfigFromHTTP(mc)
@@ -300,12 +302,12 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			return cfg.ID, err
 		},
 		AddMachine: func(ctx context.Context, mc *httpauth.MachineConfigView, by string) error {
-			return h.addMachine(machineConfigFromHTTP(mc), by)
+			return h.enrollment().Add(machineConfigFromHTTP(mc), by)
 		},
-		RenameMachine: h.renameMachine,
+		RenameMachine: h.naming().Rename,
 		ServeRemove:   h.serveMachineRemove,
 		TestSSH:       h.testMachineSSH,
-		PairConnector: h.pairConnector,
+		PairConnector: h.connectors().Pair,
 		NewPairCode: func(ctx context.Context, machine string) (httpauth.PairInfo, error) {
 			p, err := h.newPairCode(ctx, machine)
 			if err != nil {
@@ -313,11 +315,11 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			}
 			return httpauth.PairInfo{Token: p.Token, ExpiresAt: p.ExpiresAt, URL: p.URL, FP: p.FP, PairURL: p.PairURL}, nil
 		},
-		EditKept:     h.editKeptMachine,
+		EditKept:     h.machineTrust().EditKept,
 		KeeperErr:    keeperErr,
-		RefuseAdd:    func(status int, code string, err error) error { return refuseAdd(status, code, err) },
+		RefuseAdd:    func(status int, code string, err error) error { return trust.Refuse(status, code, err) },
 		WriteAddErr:  writeAddMachineErr,
-		MachineAudit: h.machineAudit,
+		MachineAudit: h.machineTrust().Audit,
 		Reconnect: func(id string) {
 			if m := h.reg().MachineByID(id); m != nil {
 				m.reconnect()

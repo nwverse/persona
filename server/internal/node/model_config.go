@@ -68,7 +68,7 @@ func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
 	// Use an existing inventory only. A refusal must not start engines or shell discovery.
 	list := mprobe.DefaultDiscovery.List()
 	if n.runtimes != nil {
-		list = n.runtimes.withShell(n.runtimes.launchers(), list)
+		list = n.runtimes.WithShell(n.runtimes.Launchers(), list)
 	}
 	list = append(list, n.managed.Infer()...)
 	names := proto.SupervisionLauncherNames(list)
@@ -99,17 +99,6 @@ func (n *Node) fingerprintOf(launcher string, m modelExecution, turn bool) strin
 	m = fingerprintFields(m, turn)
 	l, ok := n.managed.Catalog(launcher)
 	return modelswitch.FingerprintBytes(m.Execution, model, l, ok)
-}
-func (n *Node) processKeyDiff(launcher string, before, after modelExecution) string {
-	b, a := fingerprintFields(before, false), fingerprintFields(after, false)
-	if b.Fingerprint != a.Fingerprint {
-		return "proc_fingerprint"
-	}
-	if names, changed := nodekit.ChangedFields(b, a); changed {
-		return "execution_fields" + names
-	}
-	l, ok := n.managed.Catalog(launcher)
-	return modelswitch.ProcessKeyDiffCategory(b.Execution, a.Execution, b.Fingerprint, a.Fingerprint, "", l, ok)
 }
 func executionOption(options []modelExecution) modelExecution {
 	if len(options) > 0 {

@@ -5,7 +5,7 @@
 // badge at all, nor a task whose Agent the To-dos page knows from the list's task rows (#11838). The data is made up.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -25,6 +25,9 @@ import type { AssistantInfo, Session } from "../lib/types";
 import { initI18n, t } from "../i18n";
 import { NavGrid, Sidebar, SidebarRail, useNavPages, type NavPage } from "./shell/navigation/Sidebar";
 import { PagesTally } from "./shell/navigation/SidebarRail";
+import { preloadSidebarPageList } from "./SidebarPageListLazy";
+
+beforeAll(() => preloadSidebarPageList());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

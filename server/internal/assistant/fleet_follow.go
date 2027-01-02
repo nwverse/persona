@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -90,7 +91,7 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 	}
 	dc.ObserveSettled(parent, s.store(), machine, session, s.followed(machine, session),
 		func(m, sid string) (dc.SettledTodo, bool) {
-			t, ok := s.todos.activeTodo([2]string{m, sid})
+			t, ok := s.book().ActiveTodo([2]string{m, sid})
 			return settledTodoView(t), ok
 		},
 		func(ctx context.Context, m, sid string) (dc.SettledPage, error) {
@@ -104,7 +105,7 @@ func (s *Service) observeSettledToolItems(parent context.Context, machine, sessi
 		func(m string, page dc.SettledPage) { s.observeToolItems(m, nil, page) },
 		s.logf)
 }
-func settledTodoView(t Todo) dc.SettledTodo {
+func settledTodoView(t todobook.Todo) dc.SettledTodo {
 	v := dc.NewSettledTodo(t.ID, t.Project, t.DoneAt != nil, string(t.Phase)).WithWaitState(t.WaitState != nil)
 	if s := t.Supervision; s != nil {
 		var lastReviewAt time.Time

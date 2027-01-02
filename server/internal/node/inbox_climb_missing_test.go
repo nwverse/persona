@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +36,7 @@ func TestInboxPathChecksRefuseALinkClimbingOutOfAMissingFolder(t *testing.T) {
 			if f.n.inboxReadOnlyPathAllowed(path, f.repo, false) {
 				t.Errorf("%s: the read-only Bash path check allows %s", when, path)
 			}
-			if !f.n.inboxSecretPathDeniedWithMode(path, f.repo, false) {
+			if !f.n.inboxPolicyEngine().SecretPathDeniedFor(inboxpolicy.OwnSteps{}, path, f.repo, false) {
 				t.Errorf("%s: the secret-path check lets %s through", when, path)
 			}
 		}
@@ -44,7 +45,7 @@ func TestInboxPathChecksRefuseALinkClimbingOutOfAMissingFolder(t *testing.T) {
 
 	t.Run("read-only Bash command", func(t *testing.T) {
 		needsLarkGate(t)
-		dec, reason, err := f.n.larkCheck(context.Background(), testThread, f.repo, "cat notes/config",
+		dec, reason, err := f.n.commandGate().Check(context.Background(), testThread, f.repo, "cat notes/config",
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
 			t.Fatal(err)

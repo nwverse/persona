@@ -8,6 +8,7 @@ package nodecua
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -27,6 +28,7 @@ type batchStepOutcome struct {
 	code        string
 	reason      string
 	resolvedRef string
+	grounding   string
 }
 
 type batchExecState struct {
@@ -34,6 +36,8 @@ type batchExecState struct {
 	target            controlTarget
 	secrets           map[string]string
 	boundRefs         map[string]string
+	grounded          map[string]groundedTarget
+	groundSeq         int
 	lastTree          *proto.PersonaControlTree
 	treeRevision      int64
 	batchTreeRevision int64
@@ -73,6 +77,9 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 		return batchFailureResult(req.Op, controlCodeInvalidRequest, "batch is required", nil, start), nil
 	}
 	if err := batch.Validate(); err != nil {
+		return batchFailureResult(req.Op, controlCodeInvalidRequest, err.Error(), nil, start), nil
+	}
+	if err := validateGroundingMode(req.Grounding); err != nil {
 		return batchFailureResult(req.Op, controlCodeInvalidRequest, err.Error(), nil, start), nil
 	}
 	if req.ApprovalRevision != 0 && req.ApprovalRevision != batch.ApprovalRevision {
@@ -118,6 +125,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 		target:            target,
 		secrets:           secretValues,
 		boundRefs:         map[string]string{},
+		grounded:          map[string]groundedTarget{},
 		treeRevision:      batch.TreeRevision,
 		batchTreeRevision: batch.TreeRevision,
 		deadline:          start.Add(time.Duration(batch.TotalTimeoutMS) * time.Millisecond),
@@ -149,6 +157,18 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 			})
 			break
 		}
+		if guardAct := batchStepWriteAction(step, prevFailed); guardAct != nil {
+			budget := state.remainingTimeout(batchGuardTimeoutMS(step))
+			if code, reason := s.batchProtectedScreen(ctx, req, guardAct, budget); code != "" {
+				halted = true
+				failCode, failReason = code, reason
+				receipts = append(receipts, proto.ControlBatchStepReceipt{
+					Index: i, ID: step.ID, Kind: step.Kind, Status: proto.ControlBatchStatusFailed,
+					Code: code, Reason: reason, TreeRevision: state.treeRevision, LeaseEpoch: req.LeaseEpoch,
+				})
+				break
+			}
+		}
 		if step.Kind == proto.ControlBatchKindRecover {
 			if !prevFailed {
 				receipts = append(receipts, proto.ControlBatchStepReceipt{
@@ -162,11 +182,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 			// applied to this execution only: an explicit shorter fallback timeout wins, otherwise the recover
 			// timeout is used; executeBatchStep still clamps both against the remaining batch budget.
 			fallback := *step.Fallback
-			if step.TimeoutMS > 0 {
-				if fallback.TimeoutMS <= 0 || fallback.TimeoutMS > step.TimeoutMS {
-					fallback.TimeoutMS = step.TimeoutMS
-				}
-			}
+			fallback.TimeoutMS = recoverFallbackTimeoutMS(step)
 			out := s.executeBatchStep(ctx, state, fallback)
 			status := proto.ControlBatchStatusOK
 			if !out.ok {
@@ -175,7 +191,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 			receipts = append(receipts, proto.ControlBatchStepReceipt{
 				Index: i, ID: step.ID, Kind: step.Kind, Status: status, Code: out.code, Reason: out.reason,
 				ElapsedMS: time.Since(stepStart).Milliseconds(), TreeRevision: state.treeRevision,
-				LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef, RecoverUsed: true,
+				LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef, RecoverUsed: true, Grounding: out.grounding,
 			})
 			executed++
 			if !out.ok {
@@ -195,7 +211,7 @@ func (s *controlService) executeBatch(ctx context.Context, req proto.PersonaCont
 		receipts = append(receipts, proto.ControlBatchStepReceipt{
 			Index: i, ID: step.ID, Kind: step.Kind, Status: status, Code: out.code, Reason: out.reason,
 			ElapsedMS: time.Since(stepStart).Milliseconds(), TreeRevision: state.treeRevision,
-			LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef,
+			LeaseEpoch: req.LeaseEpoch, ResolvedRef: out.resolvedRef, Grounding: out.grounding,
 		})
 		executed++
 		if !out.ok {
@@ -332,15 +348,126 @@ func resolveBatchSecrets(secrets *proto.ComputerSecretFill, batch *proto.Control
 	return out, nil
 }
 
+// ticketedFill reports whether a fill action resolves its value from the one-time fill ticket: an explicit
+// fill_mode "secret", or the N-1 legacy fill shape with omitted fill_mode and empty text (old hubs and clients sent
+// that shape for ticketed secret fills). Explicit type_text and set_value fills, including empty set_value, never
+// match and stay isolated from secret tickets.
+func ticketedFill(act proto.PersonaControlAction) bool {
+	return act.Op == "fill" && (act.FillMode == proto.ControlFillModeSecret ||
+		(act.FillMode == "" && act.Text == ""))
+}
+
 func collectControlBatchFillActions(steps []proto.ControlBatchStep, out *[]proto.PersonaControlAction) {
 	for _, step := range steps {
-		if step.Action != nil && step.Action.Op == "fill" {
+		if step.Action != nil && ticketedFill(*step.Action) {
 			*out = append(*out, *step.Action)
 		}
 		if step.Fallback != nil {
 			collectControlBatchFillActions([]proto.ControlBatchStep{*step.Fallback}, out)
 		}
 	}
+}
+
+// batchStepWriteAction returns the write primitive a step will execute (an act step, or a recover fallback act
+// that will run because the previous step failed). Read-only find/wait/assert steps return nil.
+func batchStepWriteAction(step proto.ControlBatchStep, prevFailed bool) *proto.PersonaControlAction {
+	switch step.Kind {
+	case proto.ControlBatchKindAct:
+		return step.Action
+	case proto.ControlBatchKindRecover:
+		if prevFailed && step.Fallback != nil && step.Fallback.Kind == proto.ControlBatchKindAct {
+			return step.Fallback.Action
+		}
+	}
+	return nil
+}
+
+// recoverFallbackTimeoutMS is the effective timeout executeBatchStep applies to a recover step's fallback: an
+// explicit shorter fallback timeout wins, otherwise the recover step timeout is used.
+func recoverFallbackTimeoutMS(step proto.ControlBatchStep) int {
+	timeoutMS := 0
+	if step.Fallback != nil {
+		timeoutMS = step.Fallback.TimeoutMS
+	}
+	if step.TimeoutMS > 0 && (timeoutMS <= 0 || timeoutMS > step.TimeoutMS) {
+		timeoutMS = step.TimeoutMS
+	}
+	return timeoutMS
+}
+
+// batchGuardTimeoutMS returns the step timeout that bounds a step's protected-screen read: a recover fallback uses
+// the same effective timeout as its execution.
+func batchGuardTimeoutMS(step proto.ControlBatchStep) int {
+	if step.Kind == proto.ControlBatchKindRecover {
+		return recoverFallbackTimeoutMS(step)
+	}
+	return step.TimeoutMS
+}
+
+// batchProtectedScreen re-reads the native screen snapshot before a batch write step and applies the native
+// protected-screen rules. The read is bounded by budget (the remaining batch and step budget) so a stalled helper can
+// neither exceed total_timeout_ms nor the step timeout. Any protected UI on screen or frontmost, an unreadable
+// snapshot or a timeout halts fail-closed with the protected_app code.
+func (s *controlService) batchProtectedScreen(ctx context.Context, req proto.PersonaControlRequest, act *proto.PersonaControlAction, budget time.Duration) (string, string) {
+	if budget <= 0 {
+		return controlCodeTimeout, "no remaining batch timeout budget"
+	}
+	screenCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	screenReq := proto.PersonaControlRequest{Op: "screen", Session: req.Session}
+	resp, _, err := s.callHelper(screenCtx, screenReq)
+	if err != nil {
+		return controlCodeProtected, "protected screen could not be verified: " + err.Error()
+	}
+	if resp == nil || !resp.OK || resp.Screen == nil {
+		reason := "protected screen could not be verified"
+		if resp != nil {
+			if resp.Code != "" {
+				reason += " (" + resp.Code + ")"
+			}
+			if resp.Reason != "" {
+				reason += ": " + resp.Reason
+			}
+		}
+		return controlCodeProtected, reason
+	}
+	return protectedScreenVerdict(req, resp.Screen, act)
+}
+
+// batchActionGuardJSON converts one native write primitive into the protectedapps action shape for NativeCheck.
+func batchActionGuardJSON(req proto.PersonaControlRequest, act *proto.PersonaControlAction) (string, json.RawMessage) {
+	args := map[string]any{}
+	if req.App != "" {
+		args["app"] = req.App
+	}
+	if req.PID != 0 {
+		args["pid"] = req.PID
+	}
+	if req.WindowID != 0 {
+		args["window_id"] = req.WindowID
+	}
+	tool := act.Op
+	switch act.Op {
+	case "fill":
+		if act.FillMode == proto.ControlFillModeSetValue {
+			tool = "set_value"
+		} else {
+			tool = "type_text"
+		}
+	case "press":
+		tool = "press_key"
+		args["key"] = act.Key
+	case "scroll":
+		args["direction"] = act.Direction
+		args["amount"] = act.Amount
+	case "click", "double_click", "right_click", "focus":
+		if act.HasAnyCoordinate() {
+			args["x"] = act.X
+			args["y"] = act.Y
+		}
+	}
+	raw, _ := json.Marshal(args)
+	return tool, raw
 }
 
 func (s *controlService) executeBatchStep(ctx context.Context, state *batchExecState, step proto.ControlBatchStep) batchStepOutcome {
@@ -403,13 +530,21 @@ func (s *controlService) batchFind(ctx context.Context, state *batchExecState, s
 		return batchStepOutcome{code: code, reason: reason}
 	}
 	ref, _, code, reason := controlBatchResolveTarget(step, tree, state.boundRefs)
-	if code != "" {
+	grounding := ""
+	if code == "element_not_found" && state.req.Grounding == personaGroundingV1 {
+		target, gcode, greason := s.groundBatchTarget(ctx, state, step)
+		if gcode != "" {
+			return batchStepOutcome{code: gcode, reason: greason}
+		}
+		ref = target.Ref
+		grounding = personaGroundingV1
+	} else if code != "" {
 		return batchStepOutcome{code: code, reason: reason}
 	}
 	if step.ID != "" {
 		state.boundRefs[string(step.ID)] = ref
 	}
-	return batchStepOutcome{ok: true, resolvedRef: ref}
+	return batchStepOutcome{ok: true, resolvedRef: ref, grounding: grounding}
 }
 
 func (s *controlService) batchAct(ctx context.Context, state *batchExecState, step proto.ControlBatchStep) batchStepOutcome {
@@ -423,19 +558,43 @@ func (s *controlService) batchAct(ctx context.Context, state *batchExecState, st
 		}
 		act.Ref = ref
 	}
-	if act.Op == "fill" && act.Text == "" {
-		// The fill action may reference a find binding ($id) while the ticket was issued for that raw binding, or it
-		// may name the resolved element ref directly. Match both, then consume once so the value cannot be replayed.
-		v := state.secrets[rawRef]
-		if v == "" {
-			v = state.secrets[act.Ref]
+	resolvedRef := act.Ref
+	grounding := ""
+	if strings.HasPrefix(act.Ref, groundingRefPrefix) {
+		target, ok := state.grounded[act.Ref]
+		if !ok {
+			return batchStepOutcome{code: "element_unavailable", reason: "grounded target is unavailable"}
 		}
-		if v == "" {
+		if !groundedActionSupportsCoordinates(act.Op) {
+			return batchStepOutcome{code: controlCodeGroundingAction, reason: "visual grounding supports coordinate actions only"}
+		}
+		if act.HasAnyCoordinate() {
+			return batchStepOutcome{code: controlCodeInvalidRequest, reason: "action cannot mix a grounded target and explicit coordinates"}
+		}
+		act.Ref = ""
+		act.X, act.Y = target.X, target.Y
+		act.PreserveCoordinates()
+		grounding = personaGroundingV1
+		// Re-check the protected-app guard with the grounded coordinates BEFORE dispatching the act.
+		if code, reason := s.batchProtectedScreen(ctx, state.req, &act, groundingBudget(ctx, state)); code != "" {
+			return batchStepOutcome{code: code, reason: reason}
+		}
+	}
+	if ticketedFill(act) {
+		// Secret-ticket fills only: explicit fill_mode "secret" plus the legacy omitted-mode empty-text shape.
+		// Plain type_text and set_value (including an empty value) never reach this branch. Match the raw find
+		// binding ($id) or the resolved ref, then consume once so it cannot replay.
+		v, ok := state.secrets[rawRef]
+		if !ok || v == "" {
+			v, ok = state.secrets[act.Ref]
+		}
+		if !ok || v == "" {
 			return batchStepOutcome{code: "secret_unavailable", reason: "no approved value for target element"}
 		}
 		delete(state.secrets, rawRef)
 		delete(state.secrets, act.Ref)
 		act.Text = v
+		act.FillMode = proto.ControlFillModeTypeText
 	}
 	d := s.arbiter.BeginAction(state.req.LeaseEpoch, state.req.ApprovalRevision, state.treeRevision,
 		state.target, state.req.App, state.req.PID, state.req.WindowID, act)
@@ -486,7 +645,7 @@ func (s *controlService) batchAct(ctx context.Context, state *batchExecState, st
 		s.arbiter.SetTreeRevision(resp.TreeRevision)
 		state.treeRevision = resp.TreeRevision
 	}
-	return batchStepOutcome{ok: true, resolvedRef: act.Ref}
+	return batchStepOutcome{ok: true, resolvedRef: resolvedRef, grounding: grounding}
 }
 
 func (s *controlService) batchAssert(ctx context.Context, state *batchExecState, step proto.ControlBatchStep) batchStepOutcome {

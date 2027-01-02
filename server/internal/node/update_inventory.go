@@ -5,15 +5,13 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/nwverse/persona/server/internal/osproc"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -78,16 +76,14 @@ func (o inventoryOwners) Runtimes(add func(ready, updateOnly, hostRead bool)) (d
 		return 0, false
 	}
 	orcaBridge, orcaRead := n.runtimeHost.orcaBridgeInstance(), n.orcaUpdateRead()
-	n.runtimes.mu.Lock()
-	for _, c := range n.runtimes.conns {
-		c.mu.Lock()
-		add(c.ready, c.updateOnly, orcaRead && orcaBridge != "" && c.hello.Runtime == orcaRuntimeID && c.hello.Instance == orcaBridge)
-		c.mu.Unlock()
+	conns, known := n.runtimes.Holders()
+	for _, at := range conns {
+		hello := at.Hello()
+		add(at.Ready(), at.UpdateOnly(), orcaRead && orcaBridge != "" && hello.Runtime == orcaRuntimeID && hello.Instance == orcaBridge)
 	}
-	for _, k := range n.runtimes.known {
-		add(true, false, orcaRead && k.runtime == orcaRuntimeID)
+	for _, runtime := range known {
+		add(true, false, orcaRead && runtime == orcaRuntimeID)
 	}
-	n.runtimes.mu.Unlock()
 	if n.runtimeHost != nil {
 		n.runtimeHost.dmu.Lock()
 		daemons = len(n.runtimeHost.daemons)
@@ -112,7 +108,7 @@ func (o inventoryOwners) CodexServers() (proto.CodexConfig, map[string]doctor.In
 func (o inventoryOwners) Hosts() (hosts []host.Host, settled, configured bool) {
 	n := o.n
 	n.eng.mu.Lock()
-	ready, chosen := n.eng.ready, n.eng.botmux != nil
+	ready, chosen := n.eng.ready, n.eng.botmux.Chosen()
 	n.eng.mu.Unlock()
 	if ready != nil && chosen {
 		select {

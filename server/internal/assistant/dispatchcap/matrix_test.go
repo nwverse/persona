@@ -102,18 +102,24 @@ func TestPurposeMatrix(t *testing.T) {
 }
 
 func TestSpawnModeWithinCeiling(t *testing.T) {
-	for _, tc := range []struct{ ceiling, session, assignment, want string }{
-		{"workspace", "default", "bypassPermissions", "default"},
-		{"workspace", "bypassPermissions", "", "default"},
-		{"workspace", "", "bypassPermissions", "default"},
-		{"readonly", "bypassPermissions", "", "plan"},
-		{"full", "plan", "bypassPermissions", "plan"},
-		{"full", "", "", "plan"},
-		{"full", "", "bypassPermissions", "bypassPermissions"},
-		{"unknown", "default", "", "plan"},
+	for _, tc := range []struct{ ceiling, current, cap, mode, wantCap, want string }{
+		{"workspace", "default", "", "", "workspace", "default"},
+		{"workspace", "plan", "", "", "workspace", "plan"},
+		{"readonly", "plan", "", "", "readonly", "plan"},
+		{"full", "bypassPermissions", "", "", "full", "bypassPermissions"},
+		{"full", "bypassPermissions", "workspace", "", "workspace", "acceptEdits"},
+		{"full", "bypassPermissions", "plan", "", "workspace", "plan"},
+		{"full", "bypassPermissions", "", "plan", "readonly", "plan"},
+		{"workspace", "default", "full", "", "", ""},
+		{"workspace", "default", "", "acceptEdits", "", ""},
+		{"workspace", "plan", "", "default", "", ""},
+		{"readonly", "plan", "plan", "", "", ""},
+		{"full", "", "", "", "", ""},
+		{"unknown", "default", "", "", "", ""},
 	} {
-		if got := SpawnMode(tc.ceiling, tc.session, tc.assignment); got != tc.want {
-			t.Errorf("%+v got %q", tc, got)
+		level, mode, err := SpawnMode(tc.ceiling, tc.current, tc.cap, tc.mode)
+		if level != tc.wantCap || mode != tc.want || (err != nil) != (tc.want == "") {
+			t.Errorf("%+v got %q/%q %v", tc, level, mode, err)
 		}
 	}
 }
