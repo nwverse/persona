@@ -1,7 +1,6 @@
 package kb
 
 import (
-	"context"
 	"errors"
 	"path/filepath"
 	"testing"
