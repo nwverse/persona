@@ -1248,7 +1248,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	if out, ok, err := c.scheduleOwn(ctx, machine, sessionID, a.Title, a.Tags, a.Prompt, prompt, a.At, at, every, rule, push, inbox, a.taskInboxDestination, a.FreshEachRun, a.CatchUp, a.Until, a.Launcher, a.Model, a.Effort, tier, link, delivery, hasDelivery, wakeOn); ok || err != nil {
 		return out, err
 	}
-	space, _ := c.host.SelfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
+	space, _ := c.selfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Tags: tags, Prompt: prompt, Repeat: RepeatOnce, At: at.UTC(), Enabled: true,
 		MachineID: machine, OriginMachineID: machine, OriginSessionID: sessionID, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.isInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
 		Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
@@ -1636,13 +1636,13 @@ func (c *Component) ScheduleTaskAccess(ctx context.Context, machine, self, calle
 	if !ok {
 		return nil
 	}
-	if c.host.CrossSpaceDenied(ctx, callerSpace, t.Space) || requestrole.Visitor(ctx) != "" && t.DMVisitor != requestrole.Visitor(ctx) {
+	if c.crossSpaceDenied(ctx, callerSpace, t.Space) || requestrole.Visitor(ctx) != "" && t.DMVisitor != requestrole.Visitor(ctx) {
 		return fmt.Errorf("no task %q", id) // a visitor's tree has its own alone
 	}
 	if t.Space == callerSpace {
 		return nil
 	}
-	return c.host.ConfirmOutboundOrErr(ctx, machine, self, "", "", tool, t.Title, tool+" "+textfmt.FirstNonEmpty(t.Title, id), args, "nothing changed")
+	return c.confirmOutboundOrErr(ctx, machine, self, "", "", tool, t.Title, tool+" "+textfmt.FirstNonEmpty(t.Title, id), args, "nothing changed")
 }
 
 // DeleteTask removes a task (the app, or the hub undoing one it just made); false when there is none.
@@ -1719,7 +1719,7 @@ func (sc *Schedule) noteDeletionLocked(id, sessionID string, now time.Time) {
 }
 
 func (c *Component) scheduleSpaceVisible(ctx context.Context, caller string, scope spaceprofile.ListScope, task string) bool {
-	return spaceprofileadapt.CheckListScope(scope, task) == nil && !c.host.CrossSpaceDenied(ctx, caller, task)
+	return spaceprofileadapt.CheckListScope(scope, task) == nil && !c.crossSpaceDenied(ctx, caller, task)
 }
 
 func (c *Component) DescribeSchedule(ctx context.Context, space string) string {
@@ -1914,7 +1914,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if a.Cron != "" && (a.Time != "" || a.Weekdays != nil) {
 		return "", errors.New("cron replaces time and weekdays: give either cron, or time (and weekdays)")
 	}
-	space, _ := s.host.SelfSpace(ctx, self) // a new routine runs in the space it was asked from (docs/assistant/health.md)
+	space, _ := s.selfSpace(ctx, self) // a new routine runs in the space it was asked from (docs/assistant/health.md)
 	var push *string
 	if a.Push != nil {
 		p, err := pushArg(*a.Push)
@@ -1974,7 +1974,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	}
 	unchangedRunIf := false
 	if a.ID != "" {
-		if prev, ok := s.PeekTask(ctx, a.ID); ok && !s.host.CrossSpaceDenied(ctx, space, prev.Space) {
+		if prev, ok := s.PeekTask(ctx, a.ID); ok && !s.crossSpaceDenied(ctx, space, prev.Space) {
 			if a.PageID != nil && strings.TrimSpace(*a.PageID) != prev.PageID {
 				return "", errors.New("page_id: a routine's page_id cannot be changed")
 			}
@@ -1992,7 +1992,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if a.ExecutionMachineID == nil && a.ID != "" && (changesRun || a.Enabled != nil || a.Title != "") {
 		// Refuse before model validation or pre-run command approval. Recheck
 		// under the schedule lock in case the owner edits the task meanwhile.
-		if prev, ok := s.TaskView(ctx, a.ID); ok && !s.host.CrossSpaceDenied(ctx, space, prev.Space) {
+		if prev, ok := s.TaskView(ctx, a.ID); ok && !s.crossSpaceDenied(ctx, space, prev.Space) {
 			unchangedRunIf = runIf != nil && sameRoutineCheck(prev.RunIf, runIf)
 			if requiresOwner(prev) {
 				return "", ErrTaskSelectionsOwner
@@ -2141,7 +2141,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	newID := ""
 	if a.ID != "" {
 		i := sc.IndexLocked(a.ID)
-		if i < 0 || s.host.CrossSpaceDenied(ctx, space, sc.Tasks[i].Space) {
+		if i < 0 || s.crossSpaceDenied(ctx, space, sc.Tasks[i].Space) {
 			sc.Mu.Unlock()
 			return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
 		}
@@ -2213,7 +2213,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		if approveNotice { // the briefing notice is granted only to a routine of the caller's own space
 			return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
 		}
-		if err := s.host.ConfirmOutboundOrErr(ctx, machine, self, "", "", "schedule_routine", strings.TrimSpace(a.Title+"\n"+a.Prompt), "update routine "+textfmt.FirstNonEmpty(title, old.Title, old.ID), args, "the routine was not changed"); err != nil {
+		if err := s.confirmOutboundOrErr(ctx, machine, self, "", "", "schedule_routine", strings.TrimSpace(a.Title+"\n"+a.Prompt), "update routine "+textfmt.FirstNonEmpty(title, old.Title, old.ID), args, "the routine was not changed"); err != nil {
 			return "", err
 		}
 	}
@@ -2233,7 +2233,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		var t, prev Task
 		i := -1
 		if a.ID != "" {
-			if i = sc.IndexLocked(a.ID); i < 0 || s.host.CrossSpaceDenied(ctx, space, sc.Tasks[i].Space) {
+			if i = sc.IndexLocked(a.ID); i < 0 || s.crossSpaceDenied(ctx, space, sc.Tasks[i].Space) {
 				sc.Mu.Unlock()
 				return "", fmt.Errorf("no task %q (list_followups lists them)", a.ID)
 			}
@@ -3054,7 +3054,7 @@ func (c *Component) DeliverScheduleFailure(ctx context.Context, t Task, run Sche
 	l := c.host.Lang(ctx)
 	name := t.LabelIn(l)
 	if !t.Facts && !t.Report {
-		if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok {
+		if to, ok := c.scheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, run.ID, body)
 			if _, kept := c.keepNoticeLater(to, src, title, text); kept {
 				c.host.Publish(ctx)
@@ -3064,8 +3064,8 @@ func (c *Component) DeliverScheduleFailure(ctx context.Context, t Task, run Sche
 		}
 	}
 	// the lock screen does not name a task whose push says something sensitive (sceneuse, scene 4)
-	if c.host.ExitRedact(ctx, name+"\n"+body, run.SessionID, t.Space) {
-		name, _ = c.host.RedactedNotice(ctx, l, t.Space)
+	if c.exitRedact(ctx, name+"\n"+body, run.SessionID, t.Space) {
+		name, _ = c.redactedNotice(ctx, l, t.Space)
 		title = i18n.T(l, "assistant-schedule.run_failed", i18n.Args{"name": name})
 		if run.Phase.Unresolved() {
 			title = i18n.T(l, "assistant-schedule.run_unconfirmed", i18n.Args{"name": name})
@@ -3287,13 +3287,13 @@ func (s *Component) tellWaitingNotice(ctx context.Context, t Task, m assistantwi
 	l := s.host.Lang(ctx)
 	name := t.LabelIn(l)
 	// the lock screen does not name a task whose name says something sensitive (sceneuse, scene 4)
-	redacted := s.host.ExitRedact(ctx, name, t.RunSessionID, t.Space)
+	redacted := s.exitRedact(ctx, name, t.RunSessionID, t.Space)
 	if redacted {
-		name, _ = s.host.RedactedNotice(ctx, l, t.Space)
+		name, _ = s.redactedNotice(ctx, l, t.Space)
 	}
 	link := waitingSkipLink(m.ID, t.RunSessionID, sess, t.ContinuesSource())
 	title := i18n.T(l, titleKey, i18n.Args{"name": name})
-	body := waitingNoticeBody(ctx, s.host, l, t, key, link, redacted, bodyKey)
+	body := s.waitingNoticeBody(ctx, l, t, key, link, redacted, bodyKey)
 	notifID := waitingSkipNotifID(runID)
 	_ = s.pushRoutine(ctx, cardScheduleSkipped, assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
 		Title: title, Body: body, Link: link}, t.ID, name, runID, status, t.Space, true) // the task's own space: "" is the main one
@@ -4601,7 +4601,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	if m := c.modelsComp(); m != nil {
 		lang = m.RequestCtxLang(sctx)
 	}
-	machine := c.host.SettingsMachineID(sctx)
+	machine := c.settingsMachineID(sctx)
 	read(-1)
 	now := time.Now()
 	_, supportsSkip := c.host.Store().(scheduleSkipStore)
