@@ -314,7 +314,8 @@ pub(super) fn record<'a, T: Deserialize<'a>>(json: &'a str) -> Option<T> {
     Some(value)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 pub(super) struct Record<T>(T);
 
 impl<T> Deref for Record<T> {

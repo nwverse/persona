@@ -852,6 +852,13 @@ Checking just the archive flag and IDs misses the required scalars and zero time
 both complete bodies against the Go reader. For a byte-limited binding, pad a valid multilingual request
 using its UTF-8 size, not the JVM string length; otherwise even the supposed at-limit control can be over budget.
 
+## Compare frame bytes separately from the projected message (#53038)
+
+An unknown link message projects only its type code. A fixed example payload can pass the shared case but
+lose every other unknown body. Vary the opaque bytes and supply them separately when testing the encoder.
+For JSON measurements, an internally tagged enum can round a number before the field decoder sees it.
+Read the original token before that step and compare the result through the other client's real decoder.
+
 ## Stream a large projection batch into Node (#52648)
 
 A Rust test can fill the stdin pipe while sending thousands of JSON cases. On Node 24 the synchronous

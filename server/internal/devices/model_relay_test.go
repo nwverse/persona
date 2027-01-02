@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -386,6 +387,72 @@ func TestModelRelayReconnectRecovery(t *testing.T) {
 	}
 	if code, body, err := callOnce(); err != nil || code != http.StatusOK || !strings.Contains(body, `"hit":2`) {
 		t.Fatalf("post-reconnect call: code=%d body=%q err=%v", code, body, err)
+	}
+}
+
+// Simulates a full persona-node hot-upgrade / process restart: the old ModelRelayProxy closes and a brand-new
+// ModelRelayProxy starts from the same persisted model-relay.json. Without calling RouteURL on the new proxy,
+// an already-running Agent client keeps hitting its original loopback URL transparently once the manager reconnects
+// (#53041).
+func TestModelRelayHotRestartPreservesPortAndTokenWithoutRouteURL(t *testing.T) {
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"hit":%d,"path":%q}`, n, r.URL.Path)
+	}))
+	defer upstream.Close()
+
+	statePath := filepath.Join(t.TempDir(), "run", netdiag.ModelRelayStateFile)
+	rig := newModelRelayRig(t, func(_ context.Context, _, _ string) (ModelRelayTarget, error) {
+		return NewModelRelayTarget(upstream.URL, "", ""), nil
+	}, nil)
+
+	// Swap rig.proxy to a state-backed generation-1 proxy and bind the manager link.
+	_ = rig.proxy.Close()
+	rig.proxy = netdiag.NewModelRelayProxyWithState(statePath, nil)
+	rig.connect(true)
+
+	base := rig.proxy.RouteURL("claude_gw")
+	if base == "" {
+		t.Fatal("gen1 RouteURL returned empty")
+	}
+
+	callOnce := func() (int, string, error) {
+		client := &http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Get(base + "/v1/messages")
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b), nil
+	}
+
+	if code, body, err := callOnce(); err != nil || code != http.StatusOK || !strings.Contains(body, `"hit":1`) {
+		t.Fatalf("gen1 call: code=%d body=%q err=%v", code, body, err)
+	}
+
+	// Simulate persona-node hot-upgrade: disconnect, close old proxy (releasing 127.0.0.1:<port>),
+	// construct fresh generation-2 proxy from statePath, reconnect manager link, and NEVER call RouteURL.
+	rig.disconnect()
+	if err := rig.proxy.Close(); err != nil {
+		t.Fatalf("gen1 proxy.Close: %v", err)
+	}
+	rig.proxy = netdiag.NewModelRelayProxyWithState(statePath, nil)
+	t.Cleanup(func() { _ = rig.proxy.Close() })
+
+	// While unbound before manager reconnects, the restored listener answers 503 (fail-closed, not ECONNREFUSED).
+	if code, _, err := callOnce(); err != nil || code != http.StatusServiceUnavailable {
+		t.Fatalf("unbound gen2 call: code=%d err=%v, want 503", code, err)
+	}
+
+	rig.connect(true)
+	if code, body, err := callOnce(); err != nil || code != http.StatusOK || !strings.Contains(body, `"hit":2`) {
+		t.Fatalf("gen2 call before RouteURL: code=%d body=%q err=%v", code, body, err)
+	}
+	if same := rig.proxy.RouteURL("claude_gw"); same != base {
+		t.Fatalf("gen2 RouteURL drifted: got %q, want %q", same, base)
 	}
 }
 

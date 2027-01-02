@@ -2032,9 +2032,6 @@ type question struct {
 	releaseCheck *time.Timer
 }
 
-// errUserSpoke is what ask returns for a question withdrawn because the user wrote in the conversation.
-var errUserSpoke = errors.New("the user wrote in the conversation")
-
 // questions are the questions out to the user, by interaction id: they go to the hub in the snapshot.
 type questions struct {
 	mu       sync.Mutex
@@ -2158,7 +2155,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		return text, err
 	}
 	r, err := s.Ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return prompts.RenderQuestionUserSpoke(), nil
 	}
 	if errors.Is(err, errWithdrawnByOrigin) {
@@ -2251,7 +2248,7 @@ func (s *Service) Ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 		reason := q.withdrawnReason
 		s.questions.mu.Unlock()
 		if spoke && r.Dismiss && r.Reason == proto.DismissedInChat { // not an answer that got in first
-			return r, errUserSpoke
+			return r, cardanswer.ErrUserSpoke
 		}
 		if withdrawn && r.Cancel {
 			r.Reason = reason

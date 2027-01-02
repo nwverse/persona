@@ -47,12 +47,12 @@ secrets               4    # embeds platform.Base
 task/recovery         13   # embeds platform.Base
 task/workspace        13   # embeds platform.Base, platform.Routes
 entrysources          6    # embeds nothing
-agentnaming           12   # embeds platform.Base, platform.Routes, platform.SessionLookup
-larkagentmodel        12   # embeds platform.Base
-aside                 11   # embeds platform.Base, platform.Routes
+agentnaming           6    # embeds platform.Base, platform.Routes, platform.SessionLookup
+larkagentmodel        4    # embeds platform.Base
+aside                 4    # embeds platform.Base, platform.Routes
 mcpdiscovery          11   # embeds nothing
 notifygate            10   # embeds platform.Base
-readiness             11   # embeds platform.Base, platform.Routes
+readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base
 durablehistory        9    # embeds platform.Base, platform.Routes
 pageroutine           9    # embeds platform.Base

@@ -123,8 +123,8 @@ header of `muted_and_quiet_agents_are_rows_but_not_on_the_badge` and `a_quiet_ta
 a held-question mark on `a_held_card_is_listed_but_counts_nowhere`. The two lanes still differ on the hidden case alone.
 Routed terminal questions bring the fixture to 17 cases: iOS leaves a card its task's
 supervisor holds out of every row (`a_routed_terminal_question_is_held`,
-`a_supervisor_held_card_beside_an_open_one_leaves_the_row`), Android marks both as known differences, so the lanes differ on
-those two cases as well.
+`a_supervisor_held_card_beside_an_open_one_leaves_the_row`), and Android follows the same rule, so both lanes agree
+on those two cases.
 `scripts/test/test_counts_agreement.py` holds the differ to these rules, and reads the real fixture's marks as known
 differences.
 
