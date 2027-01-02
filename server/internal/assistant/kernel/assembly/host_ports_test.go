@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/autofresh"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
@@ -1110,16 +1111,15 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewNotifyGate", func(t *testing.T) {
 		quiet := &notifygate.Quiet{}
+		quotes := &notifygate.Quotes{}
 		full := NotifyGatePorts{
 			AttentionNow:                 func(context.Context) assistantwire.Attention { return assistantwire.Attention{} },
 			ConversationSpace:            func(context.Context, string) (string, bool) { return "", false },
-			InboxOrigin:                  func(context.Context, string, string) (bool, bool) { return false, false },
-			IsMain:                       func(context.Context, string) bool { return false },
 			MainAndSupervisor:            func(context.Context) (string, string) { return "", "" },
 			OwnerSubscribedExternalWatch: func(context.Context, string, string, time.Time) bool { return false },
-			Quotes:                       func() *notifygate.Quotes { return &notifygate.Quotes{} },
+			Origins:                      func() *origins.Book { return nil },
+			Quotes:                       quotes,
 			Schedule:                     func() *schedule.Component { return nil },
-			TaskOrigin:                   func(string, string) string { return "" },
 			Tracks:                       func(context.Context) []notifygate.Track { return nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewNotifyGate(nil, full, quiet, "sched", "asked", time.Minute) })
@@ -1127,13 +1127,11 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 		assertRequiredPorts(t, full, []portDrop[NotifyGatePorts]{
 			{"AttentionNow", func(p *NotifyGatePorts) { p.AttentionNow = nil }},
 			{"ConversationSpace", func(p *NotifyGatePorts) { p.ConversationSpace = nil }},
-			{"InboxOrigin", func(p *NotifyGatePorts) { p.InboxOrigin = nil }},
-			{"IsMain", func(p *NotifyGatePorts) { p.IsMain = nil }},
 			{"MainAndSupervisor", func(p *NotifyGatePorts) { p.MainAndSupervisor = nil }},
 			{"OwnerSubscribedExternalWatch", func(p *NotifyGatePorts) { p.OwnerSubscribedExternalWatch = nil }},
+			{"Origins", func(p *NotifyGatePorts) { p.Origins = nil }},
 			{"Quotes", func(p *NotifyGatePorts) { p.Quotes = nil }},
 			{"Schedule", func(p *NotifyGatePorts) { p.Schedule = nil }},
-			{"TaskOrigin", func(p *NotifyGatePorts) { p.TaskOrigin = nil }},
 			{"Tracks", func(p *NotifyGatePorts) { p.Tracks = nil }},
 		}, func(p NotifyGatePorts) { NewNotifyGate(nonNilBase, p, quiet, "sched", "asked", time.Minute) })
 		if NewNotifyGate(nonNilBase, full, quiet, "sched", "asked", time.Minute) == nil {

@@ -32,7 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -61,7 +61,7 @@ var (
 type heldStartKey struct{ machine, opID string }
 
 type heldStartRow struct {
-	db.HeldOperation
+	heldstore.HeldOperation
 	meta        devicewire.HeldStartMeta
 	busy        bool
 	checked     time.Time
@@ -71,7 +71,7 @@ type heldStartRow struct {
 	staleOwn    bool
 }
 
-func newHeldStartRow(op db.HeldOperation) *heldStartRow {
+func newHeldStartRow(op heldstore.HeldOperation) *heldStartRow {
 	r := &heldStartRow{HeldOperation: op}
 	if len(op.Meta) > 0 {
 		_ = json.Unmarshal(op.Meta, &r.meta)
@@ -81,9 +81,11 @@ func newHeldStartRow(op db.HeldOperation) *heldStartRow {
 	return r
 }
 
-func (r *heldStartRow) unclear() bool { return r.State == db.HeldFailed && r.Failure == db.HeldUnclear }
+func (r *heldStartRow) unclear() bool {
+	return r.State == heldstore.HeldFailed && r.Failure == heldstore.HeldUnclear
+}
 func (r *heldStartRow) checkFirst() bool {
-	return r.State == db.HeldWaiting && r.Failure == db.HeldUnclear
+	return r.State == heldstore.HeldWaiting && r.Failure == heldstore.HeldUnclear
 }
 func (r *heldStartRow) taken() bool { return r.busy || r.checking }
 func (r *heldStartRow) expired(now time.Time) bool {
@@ -149,24 +151,24 @@ func (r *heldStartRow) wire(lang i18n.Lang, computer string) proto.HeldStart {
 		HeldAt:      r.HeldAt,
 	}
 	switch {
-	case r.State == db.HeldSending || r.checking:
+	case r.State == heldstore.HeldSending || r.checking:
 		hs.State = proto.HeldStartStarting
 		hs.Error = i18n.T(lang, "devices-held-starts.starting")
-	case r.State == db.HeldFailed:
+	case r.State == heldstore.HeldFailed:
 		hs.State = proto.HeldStartFailed
 		hs.Failure = r.Failure
 		switch r.Failure {
-		case db.HeldRefused:
+		case heldstore.HeldRefused:
 			reason := r.Error
 			if reason == "" {
 				reason = i18n.T(lang, "devices-held-starts.no_reason")
 			}
 			hs.Error = i18n.T(lang, "devices-held-starts.refused", i18n.Args{"reason": reason})
-		case db.HeldExpired:
+		case heldstore.HeldExpired:
 			hs.Error = i18n.T(lang, "devices-held-starts.expired", i18n.Args{"name": computer})
-		case db.HeldUnconfirmed:
+		case heldstore.HeldUnconfirmed:
 			hs.Error = i18n.T(lang, "devices-held-starts.unconfirmed")
-		case db.HeldSignedOut:
+		case heldstore.HeldSignedOut:
 			hs.Error = i18n.T(lang, "devices-held-starts.signed_out")
 			hs.DeleteOnly = true
 		default:
@@ -177,8 +179,8 @@ func (r *heldStartRow) wire(lang i18n.Lang, computer string) proto.HeldStart {
 	default:
 		hs.Error = i18n.T(lang, "devices-held-starts.waiting", i18n.Args{"name": computer})
 	}
-	hs.CanCancel = r.State != db.HeldSending && !r.busy
-	hs.CanRetry = r.State == db.HeldFailed && !r.taken() && r.Failure != db.HeldSignedOut
+	hs.CanCancel = r.State != heldstore.HeldSending && !r.busy
+	hs.CanRetry = r.State == heldstore.HeldFailed && !r.taken() && r.Failure != heldstore.HeldSignedOut
 	return hs
 }
 
@@ -223,12 +225,12 @@ func (d *Devices) heldStartLoad(ctx context.Context) bool {
 	}
 	sctx, cancel := heldStoreCtx(ctx)
 	defer cancel()
-	if n, err := st.RecoverHeldOperations(sctx, db.HeldKindStart); err != nil {
+	if n, err := st.RecoverHeldOperations(sctx, heldstore.HeldKindStart); err != nil {
 		return fail(err)
 	} else if n > 0 {
 		d.logf("held starts: %d left starting by a stopped manager, marked unclear", n)
 	}
-	ops, err := st.HeldOperations(sctx, db.HeldKindStart)
+	ops, err := st.HeldOperations(sctx, heldstore.HeldKindStart)
 	if err != nil {
 		return fail(err)
 	}
@@ -375,8 +377,8 @@ func (d *Devices) holdStart(ctx context.Context, req devicewire.HoldStartRequest
 	sctx, cancel := heldStoreCtx(ctx)
 	defer cancel()
 	st := d.heldStore()
-	op, fresh, err := st.HoldOperation(sctx, db.HeldOperation{
-		Kind:      db.HeldKindStart,
+	op, fresh, err := st.HoldOperation(sctx, heldstore.HeldOperation{
+		Kind:      heldstore.HeldKindStart,
 		OpID:      c.OpID,
 		MachineID: c.MachineID,
 		SessionID: "",
@@ -387,7 +389,7 @@ func (d *Devices) holdStart(ctx context.Context, req devicewire.HoldStartRequest
 	})
 	if err != nil {
 		lctx, lcancel := heldStoreCtx(ctx)
-		kept, found, lerr := st.HeldOperationOf(lctx, db.HeldKindStart, c.MachineID, "", c.OpID)
+		kept, found, lerr := st.HeldOperationOf(lctx, heldstore.HeldKindStart, c.MachineID, "", c.OpID)
 		lcancel()
 		if lerr != nil {
 			h.mu.Lock()
@@ -443,7 +445,7 @@ const (
 // starts on the same computer do not block each other when one fails or awaits the owner.
 func (h *heldStartBook) nextLocked(machine string, connAt time.Time, ready bool, now time.Time, skipped map[int64]bool) (*heldStartRow, heldStartAction) {
 	for _, r := range h.rows[machine] {
-		if r.taken() || r.stale || r.State == db.HeldSending || skipped[r.Seq] {
+		if r.taken() || r.stale || r.State == heldstore.HeldSending || skipped[r.Seq] {
 			continue
 		}
 		switch {
@@ -451,11 +453,11 @@ func (h *heldStartBook) nextLocked(machine string, connAt time.Time, ready bool,
 			if ready && !connAt.IsZero() && !connAt.Equal(r.checked) {
 				return r, heldStartDoCheck
 			}
-		case r.State == db.HeldWaiting && r.checkFirst():
+		case r.State == heldstore.HeldWaiting && r.checkFirst():
 			if ready {
 				return r, heldStartDoCheck
 			}
-		case r.State == db.HeldWaiting && !r.expired(now):
+		case r.State == heldstore.HeldWaiting && !r.expired(now):
 			if ready {
 				return r, heldStartDoStart
 			}
@@ -554,7 +556,7 @@ func (d *Devices) heldStartRun(ctx context.Context, machine string) {
 		if dec.Blocked() {
 			if dec.CancelsActive() {
 				sctx, cancel := heldStoreCtx(ctx)
-				ok, serr := st.SettleHeldOperation(sctx, seq, fromState, db.HeldFailed, db.HeldRefused, dec.Reason())
+				ok, serr := st.SettleHeldOperation(sctx, seq, fromState, heldstore.HeldFailed, heldstore.HeldRefused, dec.Reason())
 				cancel()
 				var failedSnap heldStartRow
 				changed := false
@@ -562,7 +564,7 @@ func (d *Devices) heldStartRun(ctx context.Context, machine string) {
 				if row := h.rowLocked(machine, seq); row != nil {
 					row.busy = false
 					if ok {
-						row.State, row.Failure, row.Error = db.HeldFailed, db.HeldRefused, dec.Reason()
+						row.State, row.Failure, row.Error = heldstore.HeldFailed, heldstore.HeldRefused, dec.Reason()
 						failedSnap, changed = *row, true
 					}
 				}
@@ -590,7 +592,7 @@ func (d *Devices) heldStartRun(ctx context.Context, machine string) {
 		}
 		h.mu.Lock()
 		row := h.rowLocked(machine, seq)
-		if row == nil || row.stale || row.State != db.HeldWaiting {
+		if row == nil || row.stale || row.State != heldstore.HeldWaiting {
 			if row != nil {
 				row.busy = false
 			}
@@ -598,7 +600,7 @@ func (d *Devices) heldStartRun(ctx context.Context, machine string) {
 			continue
 		}
 		row.busy = false
-		row.State = db.HeldSending
+		row.State = heldstore.HeldSending
 		h.mu.Unlock()
 		sctx, cancel := heldStoreCtx(ctx)
 		claim, claimed, err := st.ClaimHeldOperation(sctx, seq, now)
@@ -606,7 +608,7 @@ func (d *Devices) heldStartRun(ctx context.Context, machine string) {
 		if err != nil || !claimed {
 			h.mu.Lock()
 			if row := h.rowLocked(machine, seq); row != nil {
-				row.State = db.HeldWaiting
+				row.State = heldstore.HeldWaiting
 				if err != nil {
 					row.TriedAt = now
 				}
@@ -652,14 +654,14 @@ func (d *Devices) heldStartCheck(ctx context.Context, m *Machine, machine string
 		revoke := false
 		if r := h.rowLocked(machine, seq); r != nil {
 			r.checking = false
-			revoke = r.CredentialID != "" && h.revoked[r.CredentialID] && !r.busy && !r.stale && r.State != db.HeldSending && r.Failure != db.HeldSignedOut
+			revoke = r.CredentialID != "" && h.revoked[r.CredentialID] && !r.busy && !r.stale && r.State != heldstore.HeldSending && r.Failure != heldstore.HeldSignedOut
 			snap, has = *r, true
 		}
 		h.mu.Unlock()
 		if revoke {
 			d.heldStartFailRevoked(ctx)
 			h.mu.Lock()
-			if r := h.rowLocked(machine, seq); r != nil && r.Failure != db.HeldSignedOut {
+			if r := h.rowLocked(machine, seq); r != nil && r.Failure != heldstore.HeldSignedOut {
 				snap, has = *r, true
 			} else {
 				has = false
@@ -745,7 +747,7 @@ func (d *Devices) heldStartReconcile(ctx context.Context, machine string, seq in
 	st := d.heldStore()
 	sctx, cancel := heldStoreCtx(ctx)
 	defer cancel()
-	op, found, err := st.HeldOperationOf(sctx, db.HeldKindStart, machine, "", opID)
+	op, found, err := st.HeldOperationOf(sctx, heldstore.HeldKindStart, machine, "", opID)
 	if err == nil && found && len(op.Call) > 0 && d.opts.Hub != nil {
 		var call devicewire.HeldStartCall
 		if json.Unmarshal(op.Call, &call) == nil {
@@ -759,7 +761,7 @@ func (d *Devices) heldStartReconcile(ctx context.Context, machine string, seq in
 			lcancel()
 		}
 	}
-	ok, err := st.DeleteHeldOperation(sctx, seq, db.HeldFailed, db.HeldWaiting)
+	ok, err := st.DeleteHeldOperation(sctx, seq, heldstore.HeldFailed, heldstore.HeldWaiting)
 	if err != nil {
 		d.logf("[%s] held start %s reconciled to %s, store delete failed: %v", machine, opID, sessionID, err)
 		return
@@ -787,12 +789,12 @@ func (d *Devices) heldStartReconcile(ctx context.Context, machine string, seq in
 }
 
 func (d *Devices) heldStartUnconfirmed(ctx context.Context, machine string, seq int64, retried bool) {
-	from := db.HeldFailed
+	from := heldstore.HeldFailed
 	if retried {
-		from = db.HeldWaiting
+		from = heldstore.HeldWaiting
 	}
 	sctx, cancel := heldStoreCtx(ctx)
-	ok, err := d.heldStore().SettleHeldOperation(sctx, seq, from, db.HeldFailed, db.HeldUnconfirmed, "")
+	ok, err := d.heldStore().SettleHeldOperation(sctx, seq, from, heldstore.HeldFailed, heldstore.HeldUnconfirmed, "")
 	cancel()
 	switch {
 	case err != nil:
@@ -803,7 +805,7 @@ func (d *Devices) heldStartUnconfirmed(ctx context.Context, machine string, seq 
 		h := &d.heldStarts
 		h.mu.Lock()
 		if r := h.rowLocked(machine, seq); r != nil {
-			r.State, r.Failure, r.Error = db.HeldFailed, db.HeldUnconfirmed, ""
+			r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldUnconfirmed, ""
 		}
 		h.mu.Unlock()
 		d.logf("[%s] held start outcome unconfirmed: left to owner", machine)
@@ -914,16 +916,16 @@ func (d *Devices) heldStartSettle(ctx context.Context, machine string, seq int64
 		}
 		return true
 	}
-	state, failure := db.HeldFailed, ""
+	state, failure := heldstore.HeldFailed, ""
 	switch outcome {
 	case devicewire.ReplayOutcomeNotSent:
-		state, reason = db.HeldWaiting, ""
+		state, reason = heldstore.HeldWaiting, ""
 	case devicewire.ReplayOutcomeRefused:
-		failure = db.HeldRefused
+		failure = heldstore.HeldRefused
 	case devicewire.ReplayOutcomeSignedOut:
-		failure, reason = db.HeldSignedOut, ""
+		failure, reason = heldstore.HeldSignedOut, ""
 	default:
-		failure, reason = db.HeldUnclear, ""
+		failure, reason = heldstore.HeldUnclear, ""
 	}
 	ok, err := st.SettleHeldTry(sctx, seq, attempts, state, failure, reason)
 	var after heldStartRow
@@ -950,13 +952,13 @@ func (d *Devices) heldStartSettle(ctx context.Context, machine string, seq int64
 	if hasAfter {
 		d.pushHeldStartRow(after)
 	}
-	if state == db.HeldWaiting {
+	if state == heldstore.HeldWaiting {
 		d.logf("[%s] held start waits again", machine)
 		return false // computer went offline again
 	}
-	if failure == db.HeldRefused {
+	if failure == heldstore.HeldRefused {
 		d.logf("[%s] held start refused: %s", machine, reason)
-	} else if failure == db.HeldUnclear {
+	} else if failure == heldstore.HeldUnclear {
 		d.logf("[%s] held start outcome unclear: left to owner", machine)
 	}
 	return true // independent held starts on the same computer may still proceed
@@ -975,7 +977,7 @@ func (d *Devices) heldStartExpire(ctx context.Context) {
 	h.mu.Lock()
 	for machine, rows := range h.rows {
 		for _, r := range rows {
-			if r.State == db.HeldWaiting && !r.checkFirst() && !r.taken() && !r.stale && r.expired(now) {
+			if r.State == heldstore.HeldWaiting && !r.checkFirst() && !r.taken() && !r.stale && r.expired(now) {
 				r.busy = true
 				dues = append(dues, due{machine, r.Seq})
 			}
@@ -984,7 +986,7 @@ func (d *Devices) heldStartExpire(ctx context.Context) {
 	h.mu.Unlock()
 	for _, e := range dues {
 		sctx, cancel := heldStoreCtx(ctx)
-		ok, err := d.heldStore().SettleHeldOperation(sctx, e.seq, db.HeldWaiting, db.HeldFailed, db.HeldExpired, "")
+		ok, err := d.heldStore().SettleHeldOperation(sctx, e.seq, heldstore.HeldWaiting, heldstore.HeldFailed, heldstore.HeldExpired, "")
 		cancel()
 		var before heldStartRow
 		hasBefore := false
@@ -1004,7 +1006,7 @@ func (d *Devices) heldStartExpire(ctx context.Context) {
 			switch {
 			case err != nil:
 			case ok:
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldExpired, ""
+				r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldExpired, ""
 				snap, changed = *r, true
 			default:
 				if !hasBefore || r.State != before.State || r.Failure != before.Failure || r.Error != before.Error || !r.HeldAt.Equal(before.HeldAt) {
@@ -1046,10 +1048,10 @@ func (d *Devices) heldStartFailRevoked(ctx context.Context) {
 		h.mu.Unlock()
 		return
 	}
-	var rows []db.HeldOperation
+	var rows []heldstore.HeldOperation
 	for _, machineRows := range h.rows {
 		for _, r := range machineRows {
-			if r.CredentialID != "" && h.revoked[r.CredentialID] && !r.taken() && !r.stale && r.State != db.HeldSending && r.Failure != db.HeldSignedOut {
+			if r.CredentialID != "" && h.revoked[r.CredentialID] && !r.taken() && !r.stale && r.State != heldstore.HeldSending && r.Failure != heldstore.HeldSignedOut {
 				r.busy = true
 				rows = append(rows, r.HeldOperation)
 			}
@@ -1063,7 +1065,7 @@ func (d *Devices) heldStartFailRevoked(ctx context.Context) {
 	defer cancel()
 	st := d.heldStore()
 	for _, row := range rows {
-		ok, err := st.SettleHeldOperation(sctx, row.Seq, row.State, db.HeldFailed, db.HeldSignedOut, "")
+		ok, err := st.SettleHeldOperation(sctx, row.Seq, row.State, heldstore.HeldFailed, heldstore.HeldSignedOut, "")
 		if err != nil {
 			d.logf("fail held start from signed-out device: %v", err)
 		} else if !ok {
@@ -1075,7 +1077,7 @@ func (d *Devices) heldStartFailRevoked(ctx context.Context) {
 		if r := h.rowLocked(row.MachineID, row.Seq); r != nil {
 			r.busy = false
 			if ok {
-				r.State, r.Failure, r.Error = db.HeldFailed, db.HeldSignedOut, ""
+				r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldSignedOut, ""
 				snap, changed = *r, true
 			}
 		}
@@ -1099,7 +1101,7 @@ func (d *Devices) heldStartSync(ctx context.Context, machine string, seq int64) 
 		return
 	}
 	sctx, cancel := heldStoreCtx(ctx)
-	op, found, err := d.heldStore().HeldOperationOf(sctx, db.HeldKindStart, key.MachineID, "", key.OpID)
+	op, found, err := d.heldStore().HeldOperationOf(sctx, heldstore.HeldKindStart, key.MachineID, "", key.OpID)
 	cancel()
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -1107,11 +1109,11 @@ func (d *Devices) heldStartSync(ctx context.Context, machine string, seq int64) 
 	switch {
 	case r == nil:
 	case err != nil:
-		r.State, r.Failure, r.Error = db.HeldFailed, db.HeldUnclear, ""
+		r.State, r.Failure, r.Error = heldstore.HeldFailed, heldstore.HeldUnclear, ""
 	case !found:
 		h.dropLocked(machine, seq)
-	case op.State == db.HeldSending:
-		r.State, r.Failure, r.Error, r.stale, r.staleOwn = db.HeldFailed, db.HeldUnclear, "", true, false
+	case op.State == heldstore.HeldSending:
+		r.State, r.Failure, r.Error, r.stale, r.staleOwn = heldstore.HeldFailed, heldstore.HeldUnclear, "", true, false
 		r.Attempts = op.Attempts
 		if !op.TriedAt.IsZero() {
 			r.TriedAt = op.TriedAt
@@ -1156,7 +1158,7 @@ func (d *Devices) heldStartRepair(ctx context.Context) {
 	st := d.heldStore()
 	for _, u := range unsure {
 		sctx, cancel := heldStoreCtx(ctx)
-		ok, err := st.DeleteUnsureHeld(sctx, db.HeldKindStart, u.key.machine, "", u.key.opID)
+		ok, err := st.DeleteUnsureHeld(sctx, heldstore.HeldKindStart, u.key.machine, "", u.key.opID)
 		cancel()
 		h.mu.Lock()
 		delete(h.repairing, u.key)
@@ -1211,7 +1213,7 @@ func (h *heldStartBook) find(machine, opID string, deleting bool) (*heldStartRow
 		if r.OpID != opID {
 			continue
 		}
-		if r.State == db.HeldSending || r.busy || (r.checking && !deleting) {
+		if r.State == heldstore.HeldSending || r.busy || (r.checking && !deleting) {
 			return nil, errHeldStartStartingNow
 		}
 		r.busy = true
@@ -1224,7 +1226,7 @@ func (h *heldStartBook) find(machine, opID string, deleting bool) (*heldStartRow
 func (d *Devices) heldStartMirror(ctx context.Context, r *heldStartRow) (held, stale bool, attempts int, err error) {
 	sctx, cancel := heldStoreCtx(ctx)
 	defer cancel()
-	op, found, err := d.heldStore().HeldOperationOf(sctx, db.HeldKindStart, r.MachineID, "", r.OpID)
+	op, found, err := d.heldStore().HeldOperationOf(sctx, heldstore.HeldKindStart, r.MachineID, "", r.OpID)
 	if err != nil {
 		return true, false, 0, err
 	}
@@ -1236,7 +1238,7 @@ func (d *Devices) heldStartMirror(ctx context.Context, r *heldStartRow) (held, s
 	case !found:
 		h.dropLocked(r.MachineID, r.Seq)
 		return false, false, 0, nil
-	case op.State == db.HeldSending:
+	case op.State == heldstore.HeldSending:
 		own := row != nil && row.stale && row.staleOwn && row.Attempts == op.Attempts
 		if !h.running[r.MachineID] && (own || heldTryOver(op.TriedAt, h.clock())) {
 			return true, true, op.Attempts, nil
@@ -1259,7 +1261,7 @@ func (d *Devices) heldStartRetry(ctx context.Context, machine, opID string) (boo
 		return err != nil, err
 	}
 	h.mu.Lock()
-	signedOut := r.Failure == db.HeldSignedOut || (r.CredentialID != "" && h.revoked[r.CredentialID])
+	signedOut := r.Failure == heldstore.HeldSignedOut || (r.CredentialID != "" && h.revoked[r.CredentialID])
 	if row := h.rowLocked(r.MachineID, r.Seq); signedOut && row != nil {
 		row.busy = false
 	}
@@ -1269,7 +1271,7 @@ func (d *Devices) heldStartRetry(ctx context.Context, machine, opID string) (boo
 	}
 	now := h.clock()
 	held, wrote, check := true, false, false
-	if r.State != db.HeldWaiting {
+	if r.State != heldstore.HeldWaiting {
 		held, wrote, check, err = d.heldStartRetryStore(ctx, r, now)
 	}
 	var snap heldStartRow
@@ -1279,9 +1281,9 @@ func (d *Devices) heldStartRetry(ctx context.Context, machine, opID string) (boo
 		row.busy = false
 		row.checked, row.failedReads = time.Time{}, 0
 		if wrote {
-			row.State, row.Failure, row.Error, row.HeldAt, row.stale = db.HeldWaiting, "", "", now, false
+			row.State, row.Failure, row.Error, row.HeldAt, row.stale = heldstore.HeldWaiting, "", "", now, false
 			if check {
-				row.Failure = db.HeldUnclear
+				row.Failure = heldstore.HeldUnclear
 			}
 		}
 		snap, hasSnap = *row, true
@@ -1317,11 +1319,11 @@ func (d *Devices) heldStartRetryStore(ctx context.Context, r *heldStartRow, now 
 	if err != nil || !stale {
 		return held, false, false, err
 	}
-	failure := db.HeldUnclear
-	if r.stale && r.staleOwn && r.Attempts == attempts && r.Failure != db.HeldUnclear {
+	failure := heldstore.HeldUnclear
+	if r.stale && r.staleOwn && r.Attempts == attempts && r.Failure != heldstore.HeldUnclear {
 		failure = r.Failure
 	}
-	settled, err := st.SettleHeldTry(sctx, r.Seq, attempts, db.HeldFailed, failure, "")
+	settled, err := st.SettleHeldTry(sctx, r.Seq, attempts, heldstore.HeldFailed, failure, "")
 	if err == nil && settled {
 		if ok, check, err = st.RetryHeldOperation(sctx, r.Seq, now); err == nil && ok {
 			return true, true, check, nil
