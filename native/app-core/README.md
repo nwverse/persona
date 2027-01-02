@@ -1387,7 +1387,9 @@ A malformed request or input over 512 KiB returns empty C bytes, an empty JNI st
   Placement waits come first. A loaded, idle list must reach the entry's write sequence. If either watermark
   is missing or zero, require a completed refetch and at least 2,000 supplied milliseconds instead.
 - `plan_snapshot` takes `{calls}` in order. Each `tool_use_id`, `tool` and `input` is paired with its own
-  `result` (absent or `null` when unanswered) and optional `is_error`. Replay one transcript at a time:
+  `result` (absent or `null` when unanswered) and optional `is_error`. In this paired format `is_error: true`
+  vetoes the result even if it says `Plan updated`. The differential maps this bit to Claude's `tool_result.is_error`
+  or Codex's `output.success: false`, not a field on the outer Codex event. Replay one transcript at a time:
   `TaskCreate`, `TaskUpdate`, `TaskList` and `TodoWrite` consume result text; `update_plan` and
   `functions.update_plan` also accept an output object with `content` and optional `success`. The latter
   require a `Plan updated` receipt and suppress duplicate normalized checklists. As in `ParseLine`, once a

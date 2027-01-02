@@ -143,6 +143,16 @@ function* plans() {
   yield numbered([rollout, create]);
   yield numbered([create, rollout, update, call('TodoWrite', { todos: [] }, 'ok')]);
   yield numbered([call('update_plan', { plan: [{ step: 'bad', status: 'other' }], PLAN: [{ step: 'new', status: 'completed' }] }, 'Plan updated')]);
+  for (const result of ['Plan updated', { content: 'Plan updated', success: true }]) {
+    const initial = call('update_plan', { plan: [{ step: 'Keep', status: 'in_progress' }] }, 'Plan updated');
+    // A paired failure overrides even an apparent success. Repeating the original revision
+    // must still be a duplicate, and a later genuine clear must still be accepted.
+    yield numbered([initial, call('functions.update_plan', { plan: [] }, result, true), initial,
+      call('update_plan', { plan: [] }, 'Plan updated')]);
+  }
+  for (const list of ['[null]', '{"tasks":[{"id":1,"subject":"new"},null]}', '{"tasks":null}']) {
+    yield numbered([create, call('TaskList', {}, list), call('TaskUpdate', { taskId: 'a', status: 'in_progress' }, 'ok')]);
+  }
   for (let i = 0; i < 5000; ++i) {
     yield numbered([call('TaskCreate', { subject: 'first', activeForm: 'working' }, 'Task #1 created successfully'),
       ...Array.from({ length: 9 }, taskCall), call('TaskUpdate', { taskId: '1', status: 'in_progress' }, 'ok')]);
@@ -154,7 +164,8 @@ function* plans() {
     const plan = checklist();
     yield numbered(Array.from({ length: 8 }, () => call(pick(['functions.update_plan', 'update_plan']),
       { plan: pick([plan, plan, [], checklist(), null]) }, pick(['Plan updated', ' Plan updated\n', null, 'Invalid request',
-        { success: false, content: 'Plan updated' }, { success: true, content: 'Plan updated' }, { Content: 'Plan updated' }]))));
+        { success: false, content: 'Plan updated' }, { success: true, content: 'Plan updated' }, { Content: 'Plan updated' }]),
+      pick([false, false, false, true]))));
   }
 }
 

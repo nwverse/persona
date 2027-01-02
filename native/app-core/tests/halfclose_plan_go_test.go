@@ -115,6 +115,22 @@ type replayPlanCall struct {
 	IsError bool `json:"is_error"`
 }
 
+// The paired replay format has one failure bit. Claude carries it on tool_result;
+// Codex carries it on the output object, never alongside function_call_output.
+// Preserve a conflicting acknowledgement so the real reader must check success.
+func (c replayPlanCall) codexOutput() any {
+	if !c.IsError {
+		return c.Result
+	}
+	var content string
+	if json.Unmarshal(c.Result, &content) != nil {
+		var out struct{ Content string }
+		_ = json.Unmarshal(c.Result, &out)
+		content = out.Content
+	}
+	return map[string]any{"content": content, "success": false}
+}
+
 // Format calls as transcript lines. ParseLine performs the pairing, success checks, input
 // clipping, updates and counting; the overlay never constructs a snapshot or infers a status.
 func replayPlanStream(t *testing.T, calls []replayPlanCall) []*proto.PlanSnapshot {
@@ -143,7 +159,7 @@ func replayPlanStream(t *testing.T, calls []replayPlanCall) []*proto.PlanSnapsho
 		case "update_plan", "functions.update_plan":
 			codex(map[string]any{"type": "function_call", "name": c.Tool, "call_id": c.ID, "arguments": string(c.Input)})
 			if answered {
-				items = codex(map[string]any{"type": "function_call_output", "call_id": c.ID, "output": c.Result})
+				items = codex(map[string]any{"type": "function_call_output", "call_id": c.ID, "output": c.codexOutput()})
 			}
 		default:
 			claude("assistant", map[string]any{"type": "tool_use", "id": c.ID, "name": c.Tool, "input": c.Input})
