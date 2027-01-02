@@ -9,6 +9,20 @@ use persona_core_domain as domain;
 #[path = "../../../tests/hotpath_readers.rs"]
 mod readers;
 
+#[cfg(all(feature = "frame-replay", feature = "screen-tiers"))]
+#[path = "../../../tests/hotpath_projections.rs"]
+mod projections;
+
+#[cfg(all(feature = "frame-replay", feature = "screen-tiers"))]
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn batch_hotpaths() {
+    projections::measure("ffi_codec", |project, input| {
+        let bytes = black_box(input.as_bytes());
+        project(std::str::from_utf8(bytes).unwrap()).unwrap().into_bytes()
+    });
+}
+
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]
 fn reader_hotpaths() {

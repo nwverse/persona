@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/builtinext"
+	"github.com/nwverse/persona/server/internal/connector/accountstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -99,7 +100,7 @@ func seedRetiredEvidence(t *testing.T, d *db.DB, id string, proofs []extension.R
 		case extension.RetiredEvidenceAccountTable:
 			switch proof.Ref() {
 			case "mail_accounts":
-				if err := d.ReplaceMailAccounts(ctx, []db.MailAccountRow{{
+				if err := accountstore.NewFromDB(d).ReplaceMailAccounts(ctx, []accountstore.MailAccountRow{{
 					ID: "acc-" + id, Email: "me@example.com",
 					Data: []byte(`{"id":"acc-` + id + `"}`), PasswordEnc: "synthetic-sealed",
 				}}); err != nil {
@@ -228,7 +229,7 @@ func TestRetiredBuiltinMarketUninstallBlocksRestart(t *testing.T) {
 			// Mail's legacy global account table is outside the scoped storage
 			// deletion, so its evidence also survives a discard-data uninstall.
 			if id == "mail" {
-				accounts, err := d.MailAccounts(ctx)
+				accounts, err := accountstore.NewFromDB(d).MailAccounts(ctx)
 				if err != nil {
 					t.Fatal(err)
 				}

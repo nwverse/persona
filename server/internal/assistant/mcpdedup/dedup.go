@@ -169,7 +169,7 @@ func New(opts ...Option) *Deduper {
 }
 
 type flight struct {
-	digest    string
+	id        identity
 	done      chan struct{}
 	outcome   Outcome
 	hasResult bool
@@ -410,6 +410,43 @@ func Digest(machine string, req Request) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// authzDigestVersion prefixes authzDigest. Change it with what the digest binds: a receipt of another version is not
+// compared, so retries keep working across an upgrade or a rollback.
+const authzDigestVersion = "v1:"
+
+// authzDigest fingerprints what the node attested about the caller beyond Digest. Digest cannot take these fields: the
+// previous release compares it byte for byte, so its receipts and this release's would refuse each other's retries.
+//
+// The node attests origin anew on every try of one op_id. A conversation the owner started says "user" until its next
+// send and "" from then on (ManagerOriginDecision), and every origin check treats the two alike, so they are one value
+// here. Bind no field that can change between two tries of a call, such as the session profile.
+func authzDigest(req Request) string {
+	origin := req.origin
+	if origin == "user" {
+		origin = ""
+	}
+	raw, _ := json.Marshal(struct {
+		Origin                    string `json:"origin"`
+		VerifiedSecretStoreCaller bool   `json:"verified_secret_store_caller"`
+	}{origin, req.VerifiedSecretStoreCaller()})
+	sum := sha256.Sum256(raw)
+	return authzDigestVersion + hex.EncodeToString(sum[:])
+}
+
+// identity is what a call must share with the receipt or the running call it is answered from.
+type identity struct{ digest, authz string }
+
+func identityOf(machine string, req Request) identity {
+	return identity{digest: Digest(machine, req), authz: authzDigest(req)}
+}
+
+// owns reports whether the stored receipt op is this call's. A receipt with no authz digest, or one of another version,
+// is from another release and is matched on digest alone until it expires.
+func (id identity) owns(op *db.MCPCallOp) bool {
+	return op.Digest == id.digest &&
+		(op.AuthzDigest == id.authz || !strings.HasPrefix(op.AuthzDigest, authzDigestVersion))
+}
+
 func canonicalArgs(raw json.RawMessage) any {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -452,13 +489,13 @@ func (d *Deduper) Do(
 	}
 
 	key := opKey{machine: machine, session: req.sessionID, opID: opID}
-	digest := Digest(machine, req)
+	id := identityOf(machine, req)
 	backing := d.storeOrMem(st)
 
 	// Fast local single-flight: attach to an active in-process execution or become the sole local coordinator.
 	d.mu.Lock()
 	if existing := d.inflight[key]; existing != nil {
-		if existing.digest != digest {
+		if existing.id != id {
 			d.mu.Unlock()
 			return conflictResult(), nil
 		}
@@ -469,7 +506,7 @@ func (d *Deduper) Do(
 	}
 	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
 	f := &flight{
-		digest:      digest,
+		id:          id,
 		done:        make(chan struct{}),
 		waiters:     1,
 		execCancel:  execCancel,
@@ -500,7 +537,7 @@ func (d *Deduper) Do(
 				d.finishFlight(key, f, Outcome{}, false)
 			}
 		}()
-		out := d.coordinate(execCtx, backing, key, digest, &claimed, run)
+		out := d.coordinate(execCtx, backing, key, id, &claimed, run)
 		settled = true
 		d.finishFlight(key, f, out, true)
 		return out
@@ -583,7 +620,7 @@ func (d *Deduper) coordinate(
 	ctx context.Context,
 	st Store,
 	key opKey,
-	digest string,
+	id identity,
 	claimedFlag *bool,
 	run func(context.Context) Outcome,
 ) Outcome {
@@ -592,10 +629,11 @@ func (d *Deduper) coordinate(
 			return Outcome{err: ctx.Err()}
 		}
 		stored, claimed, err := st.BeginMCPCallOp(ctx, db.MCPCallOp{
-			MachineID: key.machine,
-			SessionID: key.session,
-			OpID:      key.opID,
-			Digest:    digest,
+			MachineID:   key.machine,
+			SessionID:   key.session,
+			OpID:        key.opID,
+			Digest:      id.digest,
+			AuthzDigest: id.authz,
 		})
 		if err != nil {
 			if ctx.Err() != nil {
@@ -611,7 +649,7 @@ func (d *Deduper) coordinate(
 			// Concurrent ForgetMCPCallOp removed the row between INSERT and SELECT: re-claim cleanly.
 			continue
 		}
-		if stored.Digest != digest {
+		if !id.owns(stored) {
 			return Done(conflictResult())
 		}
 		if d.isExpired(stored) {
@@ -628,7 +666,7 @@ func (d *Deduper) coordinate(
 			// Another caller already reclaimed or deleted it; re-check once on the next iteration.
 			continue
 		}
-		out, retryClaim := d.resolveExisting(ctx, st, key, digest, stored)
+		out, retryClaim := d.resolveExisting(ctx, st, key, id, stored)
 		if retryClaim {
 			continue
 		}
@@ -737,7 +775,7 @@ func (d *Deduper) resolveExisting(
 	ctx context.Context,
 	st Store,
 	key opKey,
-	digest string,
+	id identity,
 	op *db.MCPCallOp,
 ) (out Outcome, retryClaim bool) {
 	waitCtx, cancel := context.WithTimeout(ctx, d.waitTimeout())
@@ -746,7 +784,7 @@ func (d *Deduper) resolveExisting(
 	defer ticker.Stop()
 
 	for {
-		if op.Digest != digest {
+		if !id.owns(op) {
 			return Done(conflictResult()), false
 		}
 		switch op.State {

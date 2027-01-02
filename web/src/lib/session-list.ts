@@ -9,6 +9,13 @@ export const SESSIONS_LIST_FEATURE = "sessions_list";
  *  and which rows changed (`changed`), so an open chat reads its row only when it is one of them (#6685). */
 export const SESSIONS_LIST_CHANGES_FEATURE = "sessions_list_changes";
 export const PAGE_SIZE = 50;
+/** The revision a `since` read's 304 reaches (#53191): the same delta as the one its validator came with, at a newer
+ *  revision. */
+export const LIST_REVISION_HEADER = "X-Persona-List-Revision";
+/** A with_counts page's counts validator, and the request header naming the counts a `since` read holds: the hub then
+ *  leaves them out while they are the same (#53191). */
+export const COUNTS_TAG_HEADER = "X-Persona-Counts-Tag";
+export const COUNTS_MATCH_HEADER = "X-Persona-Counts-Match";
 /** UTF-8 lexical order follows Unicode code points, not locale or JavaScript's surrogate-unit order. */
 export function compareListIds(a: string, b: string): number {
   let left = 0, right = 0;
@@ -171,8 +178,11 @@ export interface PageRider { query(): Record<string, string>; take(page: Readonl
  *  the one it reaches, and the rows changed in between as `[machine_id, session_id]`. */
 export interface ListChangeHint { revision?: unknown; since?: unknown; changed?: unknown }
 
-type PreparedDelta<T> = { overlay: Map<string, T | null>; changes: Map<string, T | null>; added?: Set<string>; revision: string; total: number; counts?: ListCounts };
-type Work = { generation: number; load: boolean; more: boolean; kind: "load" | "more" | null; promise?: Promise<void> };
+type PreparedDelta<T> = { overlay: Map<string, T | null>; changes: Map<string, T | null>; added?: Set<string>; revision: string; total: number; counts?: ListCounts; tag?: string; countsTag?: string };
+/** A read's validators: `tag` the last delta's, `counts` the held counts' (with them), and `seen` its response headers. */
+type Conditional = { tag?: string; counts?: { tag: string; counts: ListCounts }; seen?: (headers?: Headers) => void };
+// asked: a refresh someone asked for (load()), not only a hint's trailing read, which may find the hint already read
+type Work = { generation: number; load: boolean; more: boolean; kind: "load" | "more" | null; asked?: boolean; promise?: Promise<void> };
 class Rebaseline extends Error {}
 
 /** A lazy, bounded window over either session collection. Rows and snapshots are structurally shared.
@@ -201,6 +211,14 @@ export class SessionList<T> {
   /** When the last invalidation's read went out, then when it came back (0 when none): a hint inside the window waits
    *  for the window's end. */
   protected invalidatedAt = 0;
+  /** The last hint's revision, and whether an invalidation without one (a card, a setting) waits for a read: a read
+   *  that finds the checkpoint at that revision with none waiting would only repeat the last one (#53191). */
+  private hinted?: string;
+  private unhinted = false;
+  /** The last single-page delta's validator and the revision it brought: sent while the list still stands there. */
+  private deltaTag?: { tag: string; at: string };
+  /** The published counts and their validator, while the counts on screen are the ones it names. */
+  private countsTag?: { tag: string; counts: ListCounts };
   private hiddenWait: number;
   private offVis?: () => void;
   private lastFailure: "load" | "more" = "load";
@@ -333,8 +351,14 @@ export class SessionList<T> {
    *  passes over hints naming none of its rows (lib/section-list.ts, #9176). Nobody looking at the page (pageAway): the
    *  window is AWAY_HINT_MS, or hiddenWait while it is hidden, until it is looked at again. */
   invalidate(hint?: ListChangeHint): void {
-    const rev = hint?.revision;
-    if (typeof rev === "string" && rev && this.checkpoint === rev && this.snapshot.loaded && !this.snapshot.error && !this.work.promise && !this.work.load) return;
+    this.note(hint);
+    this.queueRead();
+  }
+
+  /** The window's read for the hints noted so far; its timers come back here, not to invalidate, which would count
+   *  them as an invalidation without a revision. */
+  private queueRead(): void {
+    if (this.caughtUp() && !this.work.promise) return;
     if (this.invalidationQueued) return;
     this.invalidationQueued = true;
     const generation = this.generation;
@@ -352,7 +376,7 @@ export class SessionList<T> {
             clearTimeout(this.invalidationTimer);
             this.invalidationTimer = undefined;
             this.invalidationQueued = false;
-            this.invalidate();
+            this.queueRead();
           };
           this.offVis = onPageBack(wake);
         }
@@ -360,16 +384,30 @@ export class SessionList<T> {
           this.invalidationTimer = setTimeout(() => {
             this.invalidationTimer = undefined;
             this.invalidationQueued = false;
-            this.invalidate();
+            this.queueRead();
           }, wait);
         }
         return;
       }
       this.invalidationQueued = false;
+      // a read that came back inside the window may have reached every hint in it
+      if (this.caughtUp() && !this.work.promise) return;
       this.invalidatedAt = Date.now();
       if (this.work.promise) this.work.load = true; // a window that ends during a read: one trailing read after it
       else this.load().catch(() => {});
     });
+  }
+
+  /** Records what `hint` asks a read to reach, for a list that holds it before passing it on. */
+  protected note(hint?: ListChangeHint): void {
+    const rev = hint?.revision;
+    if (typeof rev === "string" && rev) this.hinted = rev;
+    else this.unhinted = true;
+  }
+
+  /** Whether the list already stands at the last hint's revision with no unhinted invalidation waiting. */
+  private caughtUp(): boolean {
+    return !this.unhinted && !!this.hinted && this.checkpoint === this.hinted && this.snapshot.loaded && !this.snapshot.error && !this.work.load;
   }
 
   reset(): void {
@@ -385,6 +423,8 @@ export class SessionList<T> {
     clearTimeout(this.invalidationTimer); // undefined (none pending) is a no-op
     this.invalidationTimer = undefined;
     this.invalidatedAt = 0;
+    this.hinted = undefined;
+    this.unhinted = false;
     this.clearBaseline();
   }
 
@@ -397,6 +437,8 @@ export class SessionList<T> {
   }
 
   private clearBaseline(): void {
+    this.deltaTag = undefined;
+    this.countsTag = undefined;
     this.cursor = undefined;
     this.frozenRevision = undefined;
     this.checkpoint = undefined;
@@ -423,7 +465,10 @@ export class SessionList<T> {
 
   private enqueue(kind: "load" | "more"): Promise<void> {
     const work = this.work;
-    if (work.kind !== kind) work[kind] = true;
+    if (work.kind !== kind) {
+      work[kind] = true;
+      if (kind === "load") work.asked = true;
+    }
     if (work.promise) return work.promise;
     // Defer startup so callers in the same turn share the promise, including subscriber callbacks.
     work.promise = Promise.resolve().then(async () => {
@@ -434,6 +479,12 @@ export class SessionList<T> {
           // a page someone asked for goes before a refresh: the frozen cursor does not depend on the checkpoint
           const next = work.more ? "more" : "load";
           work[next] = false;
+          if (next === "load") {
+            const asked = work.asked;
+            work.asked = false;
+            // a trailing read for hints the read before it already reached (a hint that lands while a read is out)
+            if (!asked && this.caughtUp()) continue;
+          }
           work.kind = next;
           this.publish({ loadingMore: next === "more" });
           if (next === "more") await this.readMore(work.generation);
@@ -505,13 +556,25 @@ export class SessionList<T> {
     this.cursor = undefined;
     this.frozenRevision = undefined;
     this.checkpoint = undefined;
+    this.deltaTag = undefined;
   }
 
-  private async page(generation: number, extra: Record<string, string> = {}, ride = false): Promise<ListPage<T> | null> {
+  /** A page, conditional on `cond` for a `since` read's first page: a 304 is the last delta again, whose rows, removals
+   *  and counts the list already holds, at the revision the header names; a page without counts whose counts tag is
+   *  the held one's comes with the held counts. */
+  private async page(generation: number, extra: Record<string, string> = {}, ride = false, cond?: Conditional): Promise<ListPage<T> | null> {
     const rider = ride ? this.rider : undefined;
     let response: Partial<ListPage<T>>;
+    let status = 0, headers: Headers | undefined;
+    const sent: Record<string, string> = {};
+    if (cond?.tag) sent["If-None-Match"] = cond.tag;
+    if (cond?.counts) sent[COUNTS_MATCH_HEADER] = cond.counts.tag;
     try {
-      response = await api<Partial<ListPage<T>>>(this.query({ summary: this.summary ? "1" : "0", limit: String(PAGE_SIZE), ...extra, ...rider?.query() }), { signal: this.signal() });
+      response = await api<Partial<ListPage<T>>>(this.query({ summary: this.summary ? "1" : "0", limit: String(PAGE_SIZE), ...extra, ...rider?.query() }), {
+        signal: this.signal(),
+        ...(cond?.tag || cond?.counts ? { headers: sent } : {}),
+        ...(cond?.seen && { onResponse: (h: Headers, code: number) => { status = code; headers = h; } }),
+      });
     } catch (error) {
       if (!this.current(generation)) return null;
       if (!this.unsupported(error)) throw error;
@@ -519,6 +582,13 @@ export class SessionList<T> {
       return null;
     }
     if (!this.current(generation)) return null;
+    cond?.seen?.(headers);
+    if (cond?.tag && status === 304) {
+      const revision = headers?.get(LIST_REVISION_HEADER);
+      if (!revision) throw new Rebaseline();
+      return { sessions: [], remove: [], added: [], has_more: false, revision, total: this.snapshot.total, ...(this.snapshot.counts && { counts: this.snapshot.counts }) };
+    }
+    if (cond?.counts && !response.counts && headers?.get(COUNTS_TAG_HEADER) === cond.counts.tag) response = { ...response, counts: cond.counts.counts };
     if (typeof response.has_more !== "boolean" || typeof response.revision !== "string" || typeof response.total !== "number" || !Array.isArray(response.remove)) {
       const rows = Array.isArray(response.sessions) ? response.sessions : [];
       this.publish({ rows: this.complete(rows), loaded: true, supported: false, total: rows.length, hasMore: false });
@@ -562,6 +632,7 @@ export class SessionList<T> {
 
   private async runRefresh(generation: number, retry: boolean): Promise<void> {
     if (!this.current(generation)) return;
+    this.unhinted = false; // this read answers every invalidation made before it
     this.onRefresh?.();
     const withCounts = this.counted && this.pageCounts();
     const results = await Promise.allSettled([
@@ -588,17 +659,20 @@ export class SessionList<T> {
   }
 
   private async readFirst(generation: number, withCounts = false): Promise<void> {
-    const page = await this.page(generation, withCounts ? { with_counts: "1" } : {}, true);
+    let countsTag: string | null | undefined;
+    const page = await this.page(generation, withCounts ? { with_counts: "1" } : {}, true, withCounts ? { seen: (h) => { countsTag = h?.get(COUNTS_TAG_HEADER); } } : undefined);
     if (!page || !this.current(generation)) return;
     const counts = withCounts ? await this.pageCountsOrRead(generation, page) : undefined;
     if (!this.current(generation)) return;
     this.frozen = new Map(page.sessions.map((row) => [this.identity(row), row]));
     this.overlay = new Map();
+    this.deltaTag = undefined;
     this.prefixSize = PAGE_SIZE;
     this.cursor = page.has_more ? page.next_cursor : undefined;
     this.frozenRevision = page.revision;
     this.checkpoint = page.revision;
     this.publish({ rows: this.visible(true), loaded: true, supported: this.snapshot.supported !== false, total: page.total, hasMore: !!this.cursor, ...(counts ? { counts } : {}) });
+    this.holdCountsTag(counts && countsTag);
     // A baseline carries rows no delta callback ever delivered (startup, reconnect without resume, 409 rebaseline):
     // give the consumer the same chance to follow unlisted conversations (#31841).
     if (this.current(generation)) this.baselineListener?.(page.sessions);
@@ -614,9 +688,18 @@ export class SessionList<T> {
     let first = true;
     let total = this.snapshot.total;
     let counts: ListCounts | undefined;
+    let tag: string | null | undefined, countsTag: string | null | undefined;
     const cursors = new Set<string>();
+    const held = this.countsTag && this.countsTag.counts === this.snapshot.counts ? this.countsTag : undefined;
+    const cond: Conditional = {
+      tag: this.deltaTag?.at === since ? this.deltaTag.tag : undefined,
+      counts: withCounts ? held : undefined,
+      seen: (h) => { tag = h?.get("ETag"); countsTag = h?.get(COUNTS_TAG_HEADER); },
+    };
     do {
-      const page = await this.page(generation, { since, ...(cursor ? { cursor } : {}), ...(first && withCounts ? { with_counts: "1" } : {}) }, first);
+      const page = first
+        ? await this.page(generation, { since, ...(withCounts ? { with_counts: "1" } : {}) }, true, cond)
+        : await this.page(generation, { since, ...(cursor ? { cursor } : {}) });
       if (!page || !this.current(generation)) return null;
       if (first && withCounts) {
         counts = await this.pageCountsOrRead(generation, page);
@@ -645,7 +728,14 @@ export class SessionList<T> {
       if (cursor && cursors.has(cursor)) throw new Error(t("paged-agents.repeated_cursor"));
       if (cursor) cursors.add(cursor);
     } while (cursor);
-    return { overlay, changes, added, revision: target, total, counts };
+    // only a one-page delta's validator stands for the whole delta; both are set by the first page's callback
+    const found = tag as string | null | undefined, foundCounts = countsTag as string | null | undefined;
+    return { overlay, changes, added, revision: target, total, counts, ...(found && !cursors.size ? { tag: found } : {}), ...(counts && foundCounts ? { countsTag: foundCounts } : {}) };
+  }
+
+  /** Keep `tag` for the counts just published (none: their validator is unknown). */
+  private holdCountsTag(tag: string | null | undefined): void {
+    this.countsTag = tag && this.snapshot.counts ? { tag, counts: this.snapshot.counts } : undefined;
   }
 
   private commitDelta(generation: number, delta: PreparedDelta<T>): void {
@@ -653,8 +743,10 @@ export class SessionList<T> {
     if (!this.current(generation)) return;
     this.overlay = delta.overlay;
     this.checkpoint = delta.revision;
+    this.deltaTag = delta.tag ? { tag: delta.tag, at: delta.revision } : undefined;
     const rows = this.visible(false, delta.added);
     this.publish({ rows, total: delta.total, hasMore: !!this.cursor || this.candidateCount() > this.prefixSize, ...(delta.counts ? { counts: delta.counts } : {}) });
+    if (delta.counts) this.holdCountsTag(delta.countsTag);
     // Publishing may synchronously reset/switch the list through onRows or a subscriber.
     if (!this.current(generation) || !this.onDelta) return;
     const upsert: T[] = [];
@@ -710,6 +802,7 @@ export class SessionList<T> {
     if (!first || !this.current(generation)) return;
     this.frozen = frozen;
     this.overlay = new Map();
+    this.deltaTag = undefined;
     this.cursor = cursor;
     this.frozenRevision = this.checkpoint = first.revision;
     this.prefixSize = depth;

@@ -119,7 +119,7 @@ func TestJourneyRouteServesTheVisualAndTheJourneyOnTheViewsClock(t *testing.T) {
 func TestJourneyRouteScopedWithholdsStoryDetailsAndFullReads(t *testing.T) {
 	base := platformtest.NewBase(t)
 	st := &traceStore{MemStore: &platformtest.MemStore{}, decisions: []db.TodoDecisionRow{{ID: "d1", Question: "Choose", Choice: "A", Source: "manual",
-		Reason: "private owner reason", SourceSession: "private-session", SourceMessage: "private-message", DropsFindings: []string{"private-finding"}, CreatedAt: time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)}}}
+		Reason: "private owner reason", SourceSession: "private-session", SourceMessage: "private-message", CreatedAt: time.Date(2026, 12, 3, 8, 0, 0, 0, time.UTC)}}}
 	base.SetStore(st)
 	h := newHost(base)
 	h.tasks["t1"] = fakeTask{id: "t1", title: "Scoped task", dto: map[string]any{"id": "t1", "title": "Scoped task",
@@ -138,7 +138,7 @@ func TestJourneyRouteScopedWithholdsStoryDetailsAndFullReads(t *testing.T) {
 		t.Fatalf("scoped Story details/full reads leaked: task_full=%v ask_full=%v story=%+v", h.lastTaskFull, h.lastAskFull, story)
 	}
 	if len(story.PriorDecisions) != 1 || story.PriorDecisions[0].Reason != "" || story.PriorDecisions[0].SourceSession != "" ||
-		story.PriorDecisions[0].SourceMessage != "" || len(story.PriorDecisions[0].DropsFindings) != 0 {
+		story.PriorDecisions[0].SourceMessage != "" {
 		t.Fatalf("scoped decision evidence leaked: %+v", story.PriorDecisions)
 	}
 	for _, private := range []string{"private-category", "private goal", "private trigger", "private criterion", "private progress", "private owner reason", "private-session", "private-message", "private-finding"} {

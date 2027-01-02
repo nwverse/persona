@@ -165,11 +165,6 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	} else if e.SetResponsible && e.Responsible != nil && e.Responsible.Kind == db.ResponsibleSession && e.Responsible.SessionID != "" {
 		fencedSessions = [][2]string{{e.Responsible.MachineID, e.Responsible.SessionID}}
 	}
-	var staleChecked []todobook.TodoAgent
-	var staleGone bool
-	if e.Done != nil && *e.Done && !cur.ClosedForGood() {
-		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, cur)
-	}
 	var ow *acceptance.OutsideClosing
 	if e.Done != nil && *e.Done && !cur.ClosedForGood() && !cur.IsConcern() && lifecycleapi.HasOwnerOutsideWithdraw(ctx) {
 		var err error
@@ -181,9 +176,7 @@ func (s *Service) editTodoIn(ctx context.Context, id string, e db.TodoEdit, chec
 	var closeGuard func(todobook.Todo) error
 	var categoryBefore todobook.Todo
 	closedCtx := ctx // the close as the owner pressed it, for what follows the write
-	result, editErr := s.book().Edit(ctx, todobook.NewEditRequest(todobook.WithEditRequestID(id), todobook.WithEditRequestEdit(e), todobook.WithEditRequestBlockers([]string(blockers)), todobook.WithEditRequestSessions(fencedSessions), todobook.WithEditRequestFence(s.idleCloseFenceForSessions), todobook.WithEditRequestMemory(s.todoDB() == nil), todobook.WithEditRequestCurrent(s.book().Now), todobook.WithEditRequestPersonal(check), todobook.WithEditRequestCloseCheck(func(ctx context.Context, current todobook.Todo) error {
-		return s.investigationCloseErrorWithProbe(ctx, current, staleChecked, staleGone)
-	}), todobook.WithEditRequestRecheck(func(ctx context.Context, id string, edit db.TodoEdit) (db.TodoEdit, error) {
+	result, editErr := s.book().Edit(ctx, todobook.NewEditRequest(todobook.WithEditRequestID(id), todobook.WithEditRequestEdit(e), todobook.WithEditRequestBlockers([]string(blockers)), todobook.WithEditRequestSessions(fencedSessions), todobook.WithEditRequestFence(s.idleCloseFenceForSessions), todobook.WithEditRequestMemory(s.todoDB() == nil), todobook.WithEditRequestCurrent(s.book().Now), todobook.WithEditRequestPersonal(check), todobook.WithEditRequestRecheck(func(ctx context.Context, id string, edit db.TodoEdit) (db.TodoEdit, error) {
 		return s.recheckPieces(id, edit)
 	}), todobook.WithEditRequestPrepareStore(func(ctx context.Context, e db.TodoEdit) (context.Context, db.TodoEdit, error) {
 		if e.Done != nil && *e.Done {
@@ -583,12 +576,8 @@ func (s *Service) cancelTodo(ctx context.Context, id, reason string, expectedVer
 	}), todobook.WithCancelDepsReadBase(func() (todobook.Todo, int64, bool, bool, bool, bool) {
 		b, ok := s.book().Now(id)
 		return b, b.StateRevision, b.IsConcern(), b.DoneAt == nil, b.ClosedForGood(), ok
-	}), todobook.WithCancelDepsCheckReceived(func(t todobook.Todo) error { return s.receivedFindingsCancelError(ctx, t) }), todobook.WithCancelDepsReadRow(func(base todobook.Todo) (db.TodoRow, bool, bool) {
+	}), todobook.WithCancelDepsReadRow(func(base todobook.Todo) (db.TodoRow, bool, bool) {
 		return todobook.RowFromTodo(base), base.IsConcern(), true
-	}), todobook.WithCancelDepsGuard(func(base todobook.Todo) func(context.Context, db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow) error {
-		return lifecycleapi.WrapCancelDecisionGuard(id, func(gctx context.Context, cur db.TodoRow, sup *db.TodoSupervisionRow) error {
-			return s.receivedFindingsCancelError(gctx, refreshCancelTodo(base, cur, sup))
-		})
 	}), todobook.WithCancelDepsFinish(func(cur todobook.Todo, row db.TodoRow, now time.Time, effects todobook.RowEffects, applied, wasOpen bool) todobook.Todo {
 		out := formatOwnedTodo(effects.Out())
 		effects.SetOut(out)

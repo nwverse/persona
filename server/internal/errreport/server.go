@@ -179,9 +179,10 @@ var (
 	// failed", "10 failed" and "failed=0.5" stay, and a field's 0 is never read as a count ("error=0 failure=0")
 	zeroCount = lazyre.New(`(?i)(^|[^\w.=])(?:0 (?:failed|failures?|errors?)\b|(?:failed|failures?|errors?)=0($|[\s,;)\]]))`)
 	// a level the line states: a leading level word as log/slog writes one, after a component name, or a logfmt line's
-	// own level field (first, or after its time), never "level=" further on, in a quoted reason or another field's text
+	// own level field (first, after its time, or after a leading event token such as "model_usage"), never "level="
+	// further on, in a quoted reason or another field's text
 	levelWord  = lazyre.New(`^(?:[\w.-]{1,40}: )?(DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|FATAL|PANIC|CRITICAL)(?::? |$)`)
-	levelField = lazyre.New(`(?i)^(?:[\w.-]{1,40}: )?(?:time=\S+ )?level="?(debug|info|notice|warn|warning|error|fatal|panic|critical)"?(?:\s|$)`)
+	levelField = lazyre.New(`(?i)^(?:[\w.-]{1,40}: )?(?:time=\S+ |[\w.-]{1,40} )?level="?(debug|info|notice|warn|warning|error|fatal|panic|critical)"?(?:\s|$)`)
 	// an extension program's own line as its host passes it on ("plugin <id>: warn …", extension/host): the level word
 	// the program's logger starts it with, in either case
 	pluginLevel   = lazyre.New(`(?i)^(?:[\w.-]{1,40}: )?plugin [\w.-]{1,64}: (debug|info|notice|warn|warning|error|fatal|panic|critical)\b`)

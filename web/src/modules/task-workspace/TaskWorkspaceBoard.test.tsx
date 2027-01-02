@@ -17,6 +17,7 @@ import {
   TASKS_SPLIT_WIDTH_KEY,
 } from "../../views/tasks/tasks-split-layout";
 import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
+import { readTasksViewPref } from "../../views/tasks/TasksViewSwitcher";
 import {
   clearWorkspaceCache,
   fetchWorkspaceBoard,
@@ -5376,5 +5377,39 @@ describe("TaskWorkspaceDetailContext", () => {
     renderBoard({ selectedId: undefined, narrow: false });
     await flush();
     expect(host.querySelector<HTMLElement>(".tw-board-pane")?.getAttribute("data-collapsed")).toBe("false");
+  });
+
+  it("always shows By request switcher on TaskWorkspaceBoard even without split pieces and switches preference to request", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      if (input.includes("/modules/task-workspace/board")) {
+        return json({ status_groups: [], direction_groups: [], project_groups: [], pending_decisions: [], counts: { open: 0, done: 0, cancelled: 0 } });
+      }
+      if (input.includes("/modules/task-workspace/directions")) return json({ directions: [] });
+      if (input.includes("/modules/task-workspace/repositories")) return json({ repositories: [] });
+      if (input.includes("/modules/task-workspace/write-conflicts")) return json({ conflicts: [] });
+      return json({});
+    }));
+
+    act(() => root.render(
+      <TaskWorkspaceBoard
+        manager="team-mgr"
+        detailManager="team-mgr"
+        tasks={[]}
+        canWrite
+        narrow={false}
+        refreshTick={0}
+        onSelectTask={vi.fn()}
+        onSwitchToBasic={vi.fn()}
+        onRefresh={vi.fn()}
+        onNewTask={vi.fn()}
+        detailPane={null}
+      />,
+    ));
+    await flush();
+
+    const reqBtn = host.querySelector<HTMLButtonElement>('[data-testid="tasks-switch-request"]');
+    expect(reqBtn).not.toBeNull();
+    act(() => reqBtn!.click());
+    expect(readTasksViewPref()).toBe("request");
   });
 });

@@ -26,10 +26,19 @@ import PersonaWire
     }
     /// Names the current `rows` (`SessionListStamp`).
     @ObservationIgnored private(set) var rowsStamp = SessionListStamp.next()
-    private(set) var counts: SessionListCounts?
+    /// The hub's last counts. Only their numbers are observed: the revision they were counted at moves with every answer
+    /// and is drawn nowhere, so an answer with the same numbers redraws nothing.
+    var counts: SessionListCounts? {
+        var counts = countedNumbers
+        counts?.revision = countsRevision
+        return counts
+    }
+    /// `counts` without its revision.
+    private var countedNumbers: SessionListCounts?
+    @ObservationIgnored private var countsRevision = ""
     /// Incremented whenever `counts` is replaced by a hub answer or cleared, so views can key local adjustments
-    /// to the exact counts snapshot (#13524).
-    private(set) var countsGeneration: UInt64 = 0
+    /// to the exact counts snapshot (#13524). Not observed: what such a view draws changes with the rows or the numbers.
+    @ObservationIgnored private(set) var countsGeneration: UInt64 = 0
     /// IDs whose rows arrived in the same answer as `counts`; nil means a separate, authoritative counts read.
     @ObservationIgnored private var countRowIDs: Set<String>?
     private(set) var total = 0
@@ -61,9 +70,17 @@ import PersonaWire
     // Only an unambiguous row revision can be covered by the baseline that is still in flight.
     private final class PendingHint {
         var revision: String?
+        /// How long after the last hint read this one may wait, past the window (`HintWindow.enter`).
+        var within: Duration
         var task: Task<Void, Never>?
+        init(revision: String?, within: Duration) {
+            self.revision = revision
+            self.within = within
+        }
     }
     @ObservationIgnored private var hint: PendingHint?
+    /// `hurryHints` was called since the last hint read started.
+    @ObservationIgnored private var hurried = false
     @ObservationIgnored private let waitForHints: @MainActor () async throws -> Void
     /// The list's hint reads, one per window (#9487). Zero-length unless the owner passes one (the hub's live lists do,
     /// while no Agents list is in sight).
@@ -77,6 +94,10 @@ import PersonaWire
     /// removed some. When set, a window's delta calls this alone, in place of `changed` with every loaded row and
     /// `outside`, so what lands costs what came and not what is held (#50715). A whole answer still calls `changed`.
     @ObservationIgnored var changedRows: (([Row]) -> Void)?
+    /// What a delta touched in a complete copy: the rows it changed or brought, and those it removed as they were last
+    /// held. When set, a complete copy's delta calls this alone, in place of `changed`, so the owner can land the
+    /// computers it touched and not the whole collection.
+    @ObservationIgnored var changedCopy: (([Row]) -> Void)?
     /// A complete row/count publication landed, including a delta that changed only counts.
     @ObservationIgnored var published: (() -> Void)?
     /// Rows a delta brought that are not in the window (sessions started after it was read, or further down): they
@@ -108,7 +129,23 @@ import PersonaWire
     func cancel() { reset(query) }
 
     /// The list came into sight: a hint read waiting for its window goes now.
-    func releaseHintWindow() { hintWindow.release() }
+    func releaseHintWindow() {
+        hint?.within = .zero
+        hintWindow.release()
+    }
+
+    /// Something the user may be waiting for changed: a hint read that could wait past its window no longer does, nor does
+    /// the next one. The hub tells a question before the hint that names its session.
+    func hurryHints() {
+        hurried = true
+        keepToWindow()
+    }
+
+    private func keepToWindow() {
+        guard let hint, hint.within > .zero else { return }
+        hint.within = .zero
+        hintWindow.hurry()
+    }
 
     private func reset(_ query: SessionListQuery) {
         recoveries = 0
@@ -116,6 +153,7 @@ import PersonaWire
         refreshes.reset()
         hint?.task?.cancel()
         hint = nil
+        hurried = false
         hintWindow.reset()
         task?.cancel()
         task = nil
@@ -185,24 +223,28 @@ import PersonaWire
     /// and starts no read, unless the space order changed (`spaceOrder`: a pin, no row changed) and the list reads the
     /// order (the owner decides, by the hub's features): then a `since` read at that revision brings the new order, the
     /// hints of a burst sharing it. Manual refreshes, pages and query changes never wait for the window.
-    func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false) {
+    /// `within`: how long after the last hint read this hint's may start, where its owner knows that nothing on screen
+    /// follows what it names closely; the first hint that says nothing of it takes the wait back to the window.
+    func invalidate(revision hinted: String? = nil, spaceOrder reordered: Bool = false, within: Duration = .zero) {
         if let hinted, loaded, paged || complete, hinted == revision, !reordered { return }
         let candidate = reordered ? nil : hinted
+        let within = hurried ? .zero : within
         if let hint {
             if candidate != hint.revision { hint.revision = nil }
+            if within <= .zero { keepToWindow() }
             return
         }
-        let pending = PendingHint()
-        pending.revision = candidate
+        let pending = PendingHint(revision: candidate, within: within)
         hint = pending
         let gen = generation
         pending.task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.waitForHints()
-                try await self.hintWindow.enter()
+                try await self.hintWindow.enter(within: pending.within)
             } catch { return }
             guard self.generation == gen, !Task.isCancelled else { return }
+            self.hurried = false
             self.refreshes.invalidate { [weak self] in
                 guard let self, self.hint === pending else { return }
                 self.hint = nil
@@ -412,6 +454,8 @@ import PersonaWire
                 self.uncommitted = [:]
                 if !self.complete, let changedRows = self.changedRows {
                     if merged.rows != nil || !beyond.isEmpty { changedRows(merged.changed + beyond) }
+                } else if self.complete, let changedCopy = self.changedCopy {
+                    if merged.rows != nil { changedCopy(merged.changed + beyond + merged.gone) }
                 } else {
                     if merged.rows != nil { self.changed?(self.rows) }
                     if !self.complete, !beyond.isEmpty { self.outside?(beyond) }
@@ -420,9 +464,10 @@ import PersonaWire
                     for key in removals { self.overlays[key] = nil; self.removed.insert(key) }
                     for (key, row) in upserts where !removals.contains(key) { self.overlays[key] = row; self.removed.remove(key) }
                 }
-                self.total = self.complete ? self.rows.count : total
+                let counted = self.complete ? self.rows.count : total
+                if self.total != counted { self.total = counted }
                 self.revision = target // only the last successful delta page advances the checkpoint
-                self.error = nil
+                if self.error != nil { self.error = nil }
                 self.recoveries = 0
                 self.published?()
             } catch {
@@ -450,27 +495,28 @@ import PersonaWire
     }
 
     /// A delta laid over the held rows. `rows` is nil when none of them changed: an empty delta looks at no row at all
-    /// (#41917). `changed` are the held rows it replaced, `beyond` the ones not held (a complete copy takes them in).
-    private func merging(_ upserts: [String: Row], removals: Set<String>) -> (rows: [Row]?, changed: [Row], beyond: [Row]) {
-        guard !upserts.isEmpty || !removals.isEmpty else { return (nil, [], []) }
+    /// (#41917). `changed` are the held rows it replaced, `gone` the held ones it removed, `beyond` the ones not held (a
+    /// complete copy takes them in).
+    private func merging(_ upserts: [String: Row],
+                         removals: Set<String>) -> (rows: [Row]?, changed: [Row], gone: [Row], beyond: [Row]) {
+        guard !upserts.isEmpty || !removals.isEmpty else { return (nil, [], [], []) }
         var next: [Row] = []
         next.reserveCapacity(rows.count + upserts.count)
-        var changed: [Row] = []
+        var changed: [Row] = [], gone: [Row] = []
         var held = Set<String>()
         for row in rows {
             let key = id(row)
-            if removals.contains(key) { continue }
+            if removals.contains(key) { gone.append(row); continue }
             guard let new = upserts[key] else { next.append(row); continue }
             held.insert(key)
             if new != row { changed.append(new) }
             next.append(new)
         }
-        let removed = next.count != rows.count
         let beyond = upserts.filter { !held.contains($0.key) && !removals.contains($0.key) }
             .sorted { $0.key < $1.key }.map { $0.value }
         if complete { next += beyond } // a new session belongs to the whole collection
-        let same = changed.isEmpty && !removed && (!complete || beyond.isEmpty)
-        return (same ? nil : next, changed, beyond)
+        let same = changed.isEmpty && gone.isEmpty && (!complete || beyond.isEmpty)
+        return (same ? nil : next, changed, gone, beyond)
     }
 
     /// A fresh frozen window at least `depth` rows deep (or all there is), swapped in at once: the rows on screen stay
@@ -528,8 +574,11 @@ import PersonaWire
     }
 
     private func setHubCounts(_ value: SessionListCounts?) {
-        counts = value
         countsGeneration &+= 1
+        countsRevision = value?.revision ?? ""
+        var numbers = value
+        numbers?.revision = ""
+        if numbers != countedNumbers { countedNumbers = numbers }
     }
 
     private func unique(_ rows: [Row]) -> [Row] {

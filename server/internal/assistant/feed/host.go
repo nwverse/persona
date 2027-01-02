@@ -36,13 +36,9 @@ type Host interface {
 	ConversationMachine(ctx context.Context, sid string, machine string) string
 	ConversationSpace(ctx context.Context, id string, notedOnly bool) (string, bool)
 	EnsureTodosLoaded(ctx context.Context) error
-	InteractionStore(machine string) (InteractionStore, string)
 	LaterTodos(ctx context.Context) (map[string]string, bool)
-	MachineAllowed(ctx context.Context, machine string, id string) bool
 	PendingInteractions() []proto.Interaction
 	PresentItem(ctx context.Context, item assistantwire.FeedItem) assistantwire.FeedItem
-	SessionTodos(want map[[2]string]bool) map[[2]string][]string
-	Todo(id string) (kept, open bool)
 }
 
 // InteractionStore is a store of the cards and how each ended (db.DB): the newest of a computer's, or of one of its

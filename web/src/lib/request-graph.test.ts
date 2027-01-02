@@ -5,6 +5,7 @@ import {
   roundedPath, subagentLink, TREE_HEAD_H, TREE_ROW_H, treeHeight, type GraphData, type GraphNode, type GraphRequest,
 } from "./request-graph";
 import { caseKey, caseName, caseTodos, MERGE_CASES, PIECES, ROOTS, type PieceKind, type RootKind } from "./request-graph-merge-cases";
+import { t } from "../i18n";
 import type { PlanTask, TaskPlan } from "./feed";
 import { makeSessionLookup, todoStatus, type Todo } from "./todos";
 import type { DirectionAgent, DirectionTree } from "./direction-tree";
@@ -658,5 +659,32 @@ describe("geometry with Agent trees and quotes", () => {
       expect(p.x + CARD_W <= q.x || q.x + CARD_W <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y, `${p.key} / ${q.key}`).toBe(true);
     }
     expect(lay.height).toBeGreaterThanOrEqual(Math.max(...boxes.map((b) => b.y + b.h)));
+  });
+});
+
+describe("Core /tasks planning compatibility", () => {
+  it("handles hidden empty blockers, resolves cross-request titles via waits_for, and hides raw todo_ ids", () => {
+    const todos = [
+      todo("req"),
+      todo("piece", {
+        part_of: "req",
+        prerequisite_blockers: ["", "todo_ext_named", "todo_ext_unnamed"],
+        waits_for: [{ id: "todo_ext_named", title: "External prerequisite" }],
+      }),
+    ];
+    const req = graph(todos).active.find((r) => r.key === "todo:req")!;
+    expect(node(req, "piece").waitsFor).toEqual([
+      { key: "hidden", title: t("request-graph.hidden_blocker") },
+      { key: "todo:todo_ext_named", title: "External prerequisite" },
+      { key: "todo:todo_ext_unnamed", title: t("request-graph.hidden_blocker") },
+    ]);
+  });
+
+  it("groups Core summaries by plan via feed plans reverse lookup when plan_id is omitted", () => {
+    const p = plan("p1", "started", [task("Step 1", { todo_id: "t1" }), task("Step 2", { todo_id: "t2" })]);
+    const result = graph([todo("t1", { title: "Step 1" }), todo("t2", { title: "Step 2" })], [], { p1: p });
+    expect(result.active).toHaveLength(1);
+    expect(result.active[0]).toMatchObject({ key: "plan:p1", kind: "plan" });
+    expect(result.active[0].nodes.map((n) => n.key)).toEqual(["todo:t1", "todo:t2"]);
   });
 });

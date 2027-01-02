@@ -36,5 +36,16 @@
   "rpc_linux_cdp_unconfigured": "Linux Chromium CDP is not configured or has not reported ready yet. Set PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL to a loopback Chromium endpoint and recheck.",
   "rpc_linux_cdp_unreachable": "Local Chromium CDP at {url} is unreachable ({detail}). Start Chromium with --remote-debugging-port={port} --remote-debugging-address=127.0.0.1 and recheck.",
   "rpc_linux_cdp_config": "Invalid Linux Chromium CDP configuration: {detail}",
-  "rpc_linux_cdp_lifecycle": "Linux nodes use a local loopback Chromium CDP browser configured via PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL, not ego lite installation"
+  "rpc_linux_cdp_lifecycle": "Linux nodes use a local loopback Chromium CDP browser configured via PERSONA_BROWSER_CDP_PORT or PERSONA_BROWSER_CDP_URL, not ego lite installation",
+  "rpc_windows_missing": "ego lite is not installed on this Windows computer",
+  "rpc_windows_already_installed": "ego lite is already installed",
+  "rpc_windows_desktop_locked": "This Windows desktop is locked, so ego lite cannot run. Unlock the desktop on that computer, then try again",
+  "rpc_windows_desktop_away": "No one is logged in to this Windows desktop, so ego lite cannot run. Sign in to the desktop on that computer, then try again",
+  "rpc_windows_install_step": "Installing ego lite with winget",
+  "rpc_windows_winget_missing": "winget is not available on this Windows computer. Install ego lite manually from https://lite.ego.app/ and finish its first-time setup, then check again",
+  "rpc_windows_install_manual": "Could not install ego lite on Windows: {detail}. Install ego lite manually from https://lite.ego.app/ and finish its first-time setup, then check again",
+  "rpc_windows_open_step": "Opening ego lite on that Windows computer",
+  "rpc_windows_ego_browser_missing": "ego-browser is not installed on this Windows computer: install ego lite and finish its first-time setup first",
+  "rpc_windows_cookies_unreadable": "Could not read ego sign-in data on this Windows computer. Try again; if it keeps failing, reopen ego lite on that computer",
+  "rpc_windows_secret_fill": "browser.call: op:// secret fill is not supported on Windows yet"
 }

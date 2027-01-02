@@ -344,6 +344,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_ladder(input: String) -> Result<String> {
+        persona_core::screen_tiers::ladder::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_signals(input: String) -> Result<String> {
+        persona_core::screen_tiers::signals::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_policy(input: String) -> Result<String> {
+        persona_core::screen_tiers::policy::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_writes(input: String) -> Result<String> {
         persona_core::todo_writes::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
@@ -356,6 +371,36 @@ mod binding {
     #[napi(catch_unwind)]
     pub fn core_project_map_tiles(input: String) -> Result<String> {
         persona_core::map_tiles::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_meeting_echo(input: String) -> Result<String> {
+        persona_core::meeting_echo::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_meeting_transcription_problems(input: String) -> Result<String> {
+        persona_core::meeting_transcription_problems::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_capability_matrix(input: String) -> Result<String> {
+        persona_core::capability_matrix::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_speakers_align(input: String) -> Result<String> {
+        persona_core::speakers_align::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_agent_highlights(input: String) -> Result<String> {
+        persona_core::agent_highlights::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_todo_push(input: String) -> Result<String> {
+        persona_core::todo_push::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }
 
     #[napi(catch_unwind)]

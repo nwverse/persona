@@ -88,6 +88,9 @@ type switchItem struct {
 // AgentsSwitch is the agents_switch tool: it moves the agents args names, or those its filters keep, to another
 // launcher, each as its state allows, after one confirmation for the whole batch, and answers with a line per agent.
 func (s *Component) AgentsSwitch(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+	if s == nil || s.host == nil {
+		return "", errors.New("agent switch host unavailable")
+	}
 	var a agentsSwitchArgs
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
@@ -254,6 +257,9 @@ func (s *Component) stoppedOnLimit(c proto.Session) bool {
 // selected. Its switch goes on to the node, which answers the question with that choice (#6242): the switch is what
 // moves the agent off its limit, and it grants or dismisses nothing the owner was asked (#21797).
 func (s *Component) switchAwaitsOwner(c proto.Session) bool {
+	if s == nil || s.host == nil {
+		return true
+	}
 	pending := s.host.PendingInteractions()
 	return permconfirm.SessionUnresolvedApproval(c, pending) && !limitQuestionOnlyIn(c, pending)
 }
@@ -262,6 +268,9 @@ func (s *Component) switchAwaitsOwner(c proto.Session) bool {
 // reset" selected (its screen card, read as the node reads it) and on nothing else. Another choice selected, any
 // other dialog, or another card beside it: false.
 func (s *Component) limitQuestionOnly(c proto.Session) bool {
+	if s == nil || s.host == nil {
+		return false
+	}
 	return limitQuestionOnlyIn(c, s.host.PendingInteractions())
 }
 
@@ -401,6 +410,9 @@ func switchKey(machine, session string) string { return machine + "/" + session 
 
 // loadSwitchQueue reads the queued switches once; without a store they live in memory only.
 func (c *Component) loadSwitchQueue(ctx context.Context) {
+	if c == nil || c.host == nil || c.q == nil {
+		return
+	}
 	q := c.q
 	q.mu.Lock()
 	loaded := q.loaded
@@ -440,6 +452,9 @@ func (c *Component) loadSwitchQueue(ctx context.Context) {
 
 // saveSwitchQueue writes the queue as it is now.
 func (c *Component) saveSwitchQueue(ctx context.Context) {
+	if c == nil || c.host == nil || c.q == nil {
+		return
+	}
 	st := c.host.Store()
 	if st == nil {
 		return
@@ -461,6 +476,12 @@ func (c *Component) saveSwitchQueue(ctx context.Context) {
 
 // queueSwitch queues it for the end of its turn; switchQueued, or switchRefused when it cannot be kept.
 func (s *Component) queueSwitch(ctx context.Context, it *switchItem, t switchTarget, self string) string {
+	if s == nil || s.host == nil || s.q == nil {
+		if it != nil {
+			it.why = "switch queue unavailable"
+		}
+		return switchRefused
+	}
 	s.loadSwitchQueue(ctx)
 	q := s.q
 	k := switchKey(it.m.ID, it.c.SessionID)
@@ -480,6 +501,9 @@ func (s *Component) queueSwitch(ctx context.Context, it *switchItem, t switchTar
 
 // QueuedLauncher is the launcher session id on machine is queued to switch to, "" when none.
 func (c *Component) QueuedLauncher(machine, id string) string {
+	if c == nil || c.q == nil {
+		return ""
+	}
 	q := c.q
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -488,6 +512,9 @@ func (c *Component) QueuedLauncher(machine, id string) string {
 
 // Listed follows machine's new session list: a queued agent whose turn ended is switched now.
 func (c *Component) Listed(machine string) {
+	if c == nil || c.host == nil || c.q == nil {
+		return
+	}
 	q := c.q
 	q.mu.Lock()
 	loaded := q.loaded
@@ -502,6 +529,9 @@ func (c *Component) Listed(machine string) {
 // runSwitchQueue carries out machine's queued switches whose agents are no longer busy, and drops the ones that no
 // longer apply.
 func (s *Component) runSwitchQueue(ctx context.Context, machine string) {
+	if s == nil || s.host == nil || s.q == nil {
+		return
+	}
 	s.loadSwitchQueue(ctx)
 	q := s.q
 	now := time.Now()

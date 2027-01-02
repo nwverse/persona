@@ -11,11 +11,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-
-	"github.com/nwverse/persona/server/internal/larkmeetingwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
-	"github.com/nwverse/persona/server/internal/mailwire"
-	"github.com/nwverse/persona/server/internal/meetingwire"
 )
 
 // The manager's secrets sealed with its secret.key (internal/secretkey), where they are in its database: the built-in
@@ -69,15 +64,19 @@ var sealedSettings = []SealedSetting{
 	{Key: "launchers.managed", List: true, Fields: []string{"key_sealed", "headers_sealed", "env_sealed"}},     // internal/assistant storedLauncher
 	{Key: "launchers.machine_keys", List: true, Fields: []string{"key_sealed"}},                                // internal/assistant machineKey
 	{Key: "bots.feishu", Fields: []string{"secret_enc", "registration_device_enc", "registration_secret_enc"}}, // internal/extmgr FeishuBotSettings
-	{Key: mailwire.MicrosoftClientSetting, Fields: []string{mailwire.MicrosoftClientSealedField}},              // internal/extmgr/mailhost Microsoft setting
+	// internal/extmgr/mailhost Microsoft setting (mailwire.MicrosoftClientSetting / MicrosoftClientSealedField; locked by mailhost/sealed_settings_test.go).
+	{Key: "mail.microsoft_client", Fields: []string{"enc"}},
 	// internal/modules/lark/larksync: the user sync's primary-bot state, its extra bots and its bindings' user tokens.
-	{Key: larksyncwire.SettingPrefs, Fields: larksyncwire.SealedPrefsFields},
-	{Key: larksyncwire.SettingBots, List: true, Fields: larksyncwire.SealedBotsFields},
-	{Key: larksyncwire.SettingBindings, List: true, Fields: larksyncwire.SealedBindingsFields},
-	// internal/modules/lark/meetingbot: the joins the owner picked that wait for their meeting, with its password.
-	{Key: larkmeetingwire.SettingMeetingJoins, List: true, Fields: larkmeetingwire.SealedMeetingJoinFields},
-	// internal/meetings: the meetings the owner booked the assistant into ahead, with their passcode.
-	{Key: meetingwire.SettingBookings, List: true, Fields: meetingwire.SealedBookingFields},
+	// Checked against larksyncwire.Setting* / Sealed*Fields by extmgr/larksync_module_test.go and larksync/service_sealed_test.go.
+	{Key: "bots.feishu.sync", Fields: []string{"registration_device_enc"}},
+	{Key: "bots.feishu.sync.bots", List: true, Fields: []string{"secret_enc", "registration_device_enc"}},
+	{Key: "bots.feishu.sync.bindings", List: true, Fields: []string{"access_token_enc", "refresh_token_enc", "auth_verifier_enc", "auth_device_enc", "auth_link_enc"}},
+	// internal/modules/lark/meetingbot: the joins the owner picked that wait for their meeting, with its password
+	// (larkmeetingwire.SettingMeetingJoins / SealedMeetingJoinFields; locked by db/sealed_test.go and meetingbot/meeting_join_kept_test.go).
+	{Key: "bots.feishu.meeting_joins", List: true, Fields: []string{"password_enc"}},
+	// internal/meetings: the meetings the owner booked the assistant into ahead, with their passcode
+	// (meetingwire.SettingBookings / SealedBookingFields; locked by meetings/sealed_settings_test.go).
+	{Key: "meetings.bookings", List: true, Fields: []string{"passcode_enc"}},
 	// internal/assistant: the managed channels (storedChannel), the channel ledger's points (ledgerChannel) and the
 	// launchers a channel replaced, kept for a rollback (ledgerLauncher).
 	{Key: "execution.channels", List: true, Fields: []string{"key_sealed", "headers_sealed", "key_reference_sealed", "env_sealed"}},
@@ -452,11 +451,58 @@ func (d *DB) SealedValues(ctx context.Context) ([]SealedValue, error) {
 }
 
 func BackupSealedValues(ctx context.Context, conn *pgx.Conn) ([]SealedValue, error) {
-	return readSealedValues(ctx, conn, func(table, column string) (bool, error) {
+	return readSealedValues(ctx, conn, columnsOf(ctx, conn))
+}
+
+// columnsOf tells whether the database conn is on has a table with a column: a backup may be of an older schema.
+func columnsOf(ctx context.Context, conn *pgx.Conn) func(table, column string) (bool, error) {
+	return func(table, column string) (bool, error) {
 		var ok bool
 		err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND attnum > 0 AND NOT attisdropped)`, table, column).Scan(&ok)
 		return ok, err
-	})
+	}
+}
+
+// hubSealedColumns are the hub's own columns sealed with the secret.key in its data directory, or with a key derived
+// from it. That key is never rotated, so nothing re-seals them. The hub's other derived keys (review invites, preview
+// origins) seal nothing that is stored. archguard's TestPlacesThatSealAreKnown lists the code that seals them.
+var hubSealedColumns = []struct{ table, column string }{
+	{"peers", "token"},                      // internal/hub/federation
+	{"connector_credentials", "token"},      // internal/hub devices_service.go
+	{"published_artifacts", "token_sealed"}, // internal/hub/artifacts
+}
+
+// HubSharedManagerSecrets is how BackupHubSealedPlaces names the manager's secrets in the hub's database: the copy a
+// move to the manager's own database left there, as it was then (docs/assistant/managers.md "Its own secret.key").
+const HubSharedManagerSecrets = "the built-in manager's old tables"
+
+// BackupHubSealedPlaces names where the hub's database holds values that need the hub's secret.key: its columns
+// ("peers.token") and HubSharedManagerSecrets, never a value. None means that a hub without the key has lost nothing.
+func BackupHubSealedPlaces(ctx context.Context, conn *pgx.Conn) ([]string, error) {
+	var places []string
+	hasColumn := columnsOf(ctx, conn)
+	for _, c := range hubSealedColumns {
+		if ok, err := hasColumn(c.table, c.column); err != nil {
+			return nil, err
+		} else if !ok {
+			continue
+		}
+		var sealed bool
+		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+c.table+` WHERE `+c.column+` <> '')`).Scan(&sealed); err != nil {
+			return nil, err
+		}
+		if sealed {
+			places = append(places, c.table+"."+c.column)
+		}
+	}
+	shared, err := BackupSealedValues(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if len(shared) > 0 {
+		places = append(places, HubSharedManagerSecrets)
+	}
+	return places, nil
 }
 
 type sealedReader interface {

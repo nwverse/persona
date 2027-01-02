@@ -516,11 +516,11 @@ func TestBackfillRetiredBuiltinAccountTableEvidence(t *testing.T) {
 	d := retiredBackfillDB(t)
 	ctx := t.Context()
 	mailManifest := retiredFrozenManifest(t, "mail")
-	accounts := []MailAccountRow{{
+	accounts := []testMailAccountRow{{
 		ID: "acc-synthetic", Email: "me@example.com",
 		Data: []byte(`{"id":"acc-synthetic"}`), PasswordEnc: "synthetic-sealed",
 	}}
-	if err := d.ReplaceMailAccounts(ctx, accounts); err != nil {
+	if err := testReplaceMailAccounts(ctx, d, accounts); err != nil {
 		t.Fatalf("seed mail accounts: %v", err)
 	}
 

@@ -49,9 +49,15 @@ typedef PersonaCoreBytes (*Project)(const uint8_t *, size_t);
 typedef struct { const char *name; Project project; } Reader;
 #define READER(name) {#name, persona_core_project_ ## name}
 static const Reader readers[] = {
+#ifdef PROJECTION_BATCHES /* hotpath_projections.py */
+    READER(approval_policy), READER(screen_link), READER(screen_video),
+    READER(todo_writes), READER(comments), READER(map_tiles),
+    READER(screen_tier_ladder), READER(screen_tier_signals), READER(screen_tier_policy)
+#else
     READER(session_info), READER(provider_import_link), READER(inbox_sources),
     READER(bot_sessions), READER(passed_up_cards), READER(chat_export),
     READER(due_groups), READER(attention_decay), READER(screen_input)
+#endif
 };
 
 typedef struct { uint8_t *data; size_t size; } Request;

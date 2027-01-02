@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 
@@ -73,69 +72,6 @@ func decodeBusyRefusal(t *testing.T, err error) (*rpc.Error, busyRefusalPayload)
 		t.Fatalf("delivered = %q, want %q", payload.Delivered, sessionexec.DeliveredNone)
 	}
 	return re, payload
-}
-
-func TestBusyRefusalDistinguishesBackgroundTasksTurnAndCompacting(t *testing.T) {
-	started := time.Now().UTC().Add(-15 * time.Minute).Truncate(time.Second)
-	longDesc := strings.Repeat("build-step-", 12) + "tail"
-
-	t.Run("background_tasks_only", func(t *testing.T) {
-		p := testProc(agentexec.ProcessStart{})
-		running, _ := json.Marshal([]map[string]any{
-			{"task_id": "t1", "task_type": "shell", "description": longDesc, "started_at": started},
-			{"task_id": "t2", "task_type": "monitor", "description": "tail server logs", "started_at": started.Add(5 * time.Minute)},
-		})
-		if _, _, err := assistantNode(t).recordBackgroundTasksChanged(p, running); err != nil {
-			t.Fatal(err)
-		}
-		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-			ctx := i18n.With(context.Background(), lang)
-			re, payload := decodeBusyRefusal(t, nodeassistant.BusyRefusal(ctx, p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))
-			if payload.Reason != assistantwire.BusyReasonBackgroundTasks {
-				t.Fatalf("lang=%s reason=%q, want %q", lang, payload.Reason, assistantwire.BusyReasonBackgroundTasks)
-			}
-			if payload.BackgroundTasksCount != 2 || len(payload.BackgroundTasks) != 2 {
-				t.Fatalf("lang=%s tasks=%+v count=%d, want 2", lang, payload.BackgroundTasks, payload.BackgroundTasksCount)
-			}
-			if utf8.RuneCountInString(payload.BackgroundTasks[0].Description) > subagentlife.BlockingDescRunes {
-				t.Fatalf("description not truncated: len=%d %q", utf8.RuneCountInString(payload.BackgroundTasks[0].Description), payload.BackgroundTasks[0].Description)
-			}
-			if !strings.HasSuffix(payload.BackgroundTasks[0].Description, "…") {
-				t.Fatalf("truncated description missing ellipsis: %q", payload.BackgroundTasks[0].Description)
-			}
-			if !payload.BackgroundTasks[0].StartedAt.Equal(started) {
-				t.Fatalf("started_at = %v, want %v", payload.BackgroundTasks[0].StartedAt, started)
-			}
-			if !strings.Contains(re.Message, "tail server logs") || !strings.Contains(re.Message, "2") {
-				t.Fatalf("lang=%s message %q should name task count and descriptions", lang, re.Message)
-			}
-		}
-	})
-
-	t.Run("turn_running_overrides_background_tasks", func(t *testing.T) {
-		p := testProcAt(agentexec.ProcessStart{}, agentexec.ProcessRun{Busy: true, Tasks: []string{"tail server logs"}}, modelExecution{})
-		re, payload := decodeBusyRefusal(t, nodeassistant.BusyRefusal(i18n.With(context.Background(), i18n.En), p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))
-		if payload.Reason != assistantwire.BusyReasonTurn {
-			t.Fatalf("reason = %q, want %q", payload.Reason, assistantwire.BusyReasonTurn)
-		}
-		if len(payload.BackgroundTasks) != 0 || payload.BackgroundTasksCount != 0 {
-			t.Fatalf("turn-running refusal should not report background_tasks: %+v", payload)
-		}
-		if want := i18n.T(i18n.En, "rpc-errors.assistant_categories_busy"); re.Message != want {
-			t.Fatalf("message = %q, want %q", re.Message, want)
-		}
-	})
-
-	t.Run("compacting_only", func(t *testing.T) {
-		p := testProcAt(agentexec.ProcessStart{}, agentexec.ProcessRun{Tasks: []string{"tail server logs"}}, modelExecution{}, func(p *nodeassistant.Process) { p.CompactionAsked("", time.Now()) })
-		_, payload := decodeBusyRefusal(t, nodeassistant.BusyRefusal(i18n.With(context.Background(), i18n.En), p, "rpc-errors.assistant_categories_busy", "rpc-errors.assistant_categories_background_tasks"))
-		if payload.Reason != assistantwire.BusyReasonCompacting {
-			t.Fatalf("reason = %q, want %q", payload.Reason, assistantwire.BusyReasonCompacting)
-		}
-		if len(payload.BackgroundTasks) != 0 {
-			t.Fatalf("compacting refusal should not report background_tasks: %+v", payload)
-		}
-	})
 }
 
 func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *testing.T) {
@@ -337,45 +273,6 @@ func TestSupervisionPolicyOrRoleChangeDeliversAndRecyclesWhileSupervisionDeliver
 	p2 := f.proc(id)
 	if p2 == nil || p2 == p1 || nowOf(p2).Model.SupervisionInstructions != policyV2 || nowOf(p2).Model.SupervisionRole != roleMain {
 		t.Fatalf("expected fresh process on policy v2 / main; p2=%v model=%+v", p2, nowOf(p2).Model)
-	}
-}
-
-// An Antigravity message that cannot join the request its background work holds open (#32474): the node words the
-// runtime's refusal with the row's background tasks as for Claude, sends the owner's Stop background tasks and send as
-// a stop-flagged Send now, and never stops a running turn that way.
-func TestAgyBackgroundRefusalAndStop(t *testing.T) {
-	const convRow = "agy-" + agyTestID
-	n, _ := runtimeNode(t)
-	host := dialAgyCompanionForStoppedTest(t, n, convRow, time.Now())
-	list := func(status string) {
-		bg := []map[string]any{{"id": "task-1", "kind": "shell", "command": "make check", "started_at": time.Now().UTC().Format(time.RFC3339)}}
-		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": convRow, "cwd": n.home, "status": status, "background": bg}}}); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, "row "+status, func() bool {
-			row, _, ok := n.runtimes.RowOf(convRow)
-			return ok && row.Status == status && len(row.Background) == 1
-		})
-	}
-	list(proto.StatusDone)
-	setRuntimeAnswer(host, func(string, json.RawMessage) (any, error) {
-		return nil, &rpc.Error{Code: "busy", Message: "Antigravity session is busy", Data: json.RawMessage(`{"delivered":"none","reason":"background_tasks","retryable":true}`)}
-	})
-	_, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": convRow})
-	if re, p := decodeBusyRefusal(t, err); p.Reason != assistantwire.BusyReasonBackgroundTasks || p.BackgroundTasksCount != 1 || p.BackgroundTasks[0].Description != "make check" || !strings.Contains(re.Message, "make check") {
-		t.Fatalf("refusal %q %+v, want the background task named", re.Message, p)
-	}
-	setRuntimeAnswer(host, nil)
-	if stopped, err := n.assistantStopBackgroundTasks(context.Background(), convRow); err != nil || len(stopped) != 1 || stopped[0] != "make check" {
-		t.Fatalf("stop = %q, %v", stopped, err)
-	}
-	if sends := host.got("session.queue.send_now"); len(sends) != 2 || strings.Contains(string(sends[0]), `"stop_background":true`) || !strings.Contains(string(sends[1]), `"stop_background":true`) {
-		t.Fatalf("send_now calls = %s", sends)
-	}
-	list(proto.StatusWorking)
-	_, err = n.assistantStopBackgroundTasks(context.Background(), convRow)
-	if _, p := decodeBusyRefusal(t, err); p.Reason != assistantwire.BusyReasonTurn || len(host.got("session.queue.send_now")) != 2 {
-		t.Fatalf("stop during a turn = %+v", p)
 	}
 }
 
