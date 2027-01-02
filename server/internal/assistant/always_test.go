@@ -208,7 +208,7 @@ func TestKeepAlwaysDoesNotResolveReplacementOccurrence(t *testing.T) {
 	allow := true
 	done := make(chan struct{})
 	go func() {
-		ft.s.keepAlways(source, proto.Resolution{Allow: &allow, Always: true})
+		ft.s.KeepAlways(source, proto.Resolution{Allow: &allow, Always: true})
 		close(done)
 	}()
 	<-alwaysStarted

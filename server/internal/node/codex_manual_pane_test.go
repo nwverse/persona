@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,8 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -22,9 +27,9 @@ import (
 func TestManualCodexPaneOwnsItsFirstConversation(t *testing.T) {
 	n, f, home := herdrNode(t)
 	withCodexWaits(t)
-	n.codices = newCodexRegistry()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.configureCodex(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{filepath.Join(home, ".codex")}})
 	cwd := realPath(mkdir(t, filepath.Join(home, "Playground")))
 	const old = "01a19a00-0000-7000-8000-0000000000f1"
 	const next = "01a19a00-0000-7000-8000-0000000000f2"
@@ -57,7 +62,7 @@ func TestManualCodexPaneOwnsItsFirstConversation(t *testing.T) {
 		t.Fatalf("new tab listed as %+v", rows)
 	}
 	waiting := rows[0]
-	if !isCodexWaitID(waiting.SessionID) || !waiting.AwaitingFirstMessage || waiting.Title != "test agent" || waiting.SpaceName != "Playground" || waiting.StartedByPersona || !waiting.UpdatedAt.After(history.UpdatedAt) {
+	if !codexask.IsWaitID(waiting.SessionID) || !waiting.AwaitingFirstMessage || waiting.Title != "test agent" || waiting.SpaceName != "Playground" || waiting.StartedByPersona || !waiting.UpdatedAt.After(history.UpdatedAt) {
 		t.Fatalf("new tab: id=%q awaiting=%v title=%q was_started_by_persona=%v updated=%v; finished id=%s", waiting.SessionID, waiting.AwaitingFirstMessage, waiting.Title, waiting.StartedByPersona, waiting.UpdatedAt, old)
 	}
 	items := func(id string) string {
@@ -75,7 +80,7 @@ func TestManualCodexPaneOwnsItsFirstConversation(t *testing.T) {
 	snapshotOf(next, true)
 	listSessions(t, n)
 	if w := n.panes.View().WaitByID(waiting.SessionID); w != nil {
-		n.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{w}, true)
+		n.waitDriver().Probe(context.Background(), []*panes.Wait{w}, true)
 	}
 	foundOld, foundNew := false, false
 	for _, row := range listSessions(t, n) {
@@ -94,7 +99,7 @@ func TestManualCodexPaneOwnsItsFirstConversation(t *testing.T) {
 	if page := items(old); !strings.Contains(page, "Earlier prompt") || strings.Contains(page, "First words in this tab") {
 		t.Fatalf("finished transcript changed: %s", page)
 	}
-	if _, owned := n.state.get(next); owned || len(f.trace("pane.report_metadata", "pane.report_agent_session")) > 0 {
+	if _, owned := recordtest.Get(n.state, next); owned || len(f.trace("pane.report_metadata", "pane.report_agent_session")) > 0 {
 		t.Fatal("discovering a manual Codex claimed its launch or changed the user's tab metadata")
 	}
 	if page := items(waiting.SessionID); !strings.Contains(page, "First words in this tab") || strings.Contains(page, "Earlier prompt") {
@@ -132,16 +137,18 @@ func TestManualCodexPaneNeedsAnUnambiguousThread(t *testing.T) {
 	if !n.panes.Claim("w1:p9", first) {
 		t.Fatal("could not reserve a thread for a concurrent app start")
 	}
-	if n.attachCodexWait(context.Background(), a, first, "same thread") || n.attachCodexWait(context.Background(), b, reported, "runs in w1:p4") {
+	if n.waitDriver().Attach(context.Background(), a, first, "same thread") || n.waitDriver().Attach(context.Background(), b, reported, "runs in w1:p4") {
 		t.Fatal("a manual pane took another start's in-flight claim, or a thread that runs in another pane")
 	}
 	n.panes.Unclaim(first)
-	n.panes.Bind(n.paneGrants(), "w1:p77", first) // a previous app start is remembered for restore, but its tab is closed
+	n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), "w1:p77", first) // a previous app start is remembered for restore, but its tab is closed
 	// Both panes can hear the same thread before a refresh has published its owner.
 	var group sync.WaitGroup
 	var attached [2]bool
 	for i, w := range []*panes.Wait{a, b} {
-		group.Go(func() { attached[i] = n.attachCodexWait(context.Background(), w, first, "simultaneous observation") })
+		group.Go(func() {
+			attached[i] = n.waitDriver().Attach(context.Background(), w, first, "simultaneous observation")
+		})
 	}
 	group.Wait()
 	if attached[0] == attached[1] {
@@ -163,20 +170,20 @@ func TestManualCodexPanesKeepTheirIdentityAcrossRefreshAndRestart(t *testing.T) 
 	second := host.Agent{Agent: "codex", PaneID: secondPane, TabID: "w1:t3", Cwd: cwd, AgentStatus: proto.StatusIdle}
 	agents := []host.Agent{first, second}
 	n.peer = rpc.New("node", io.Discard)
-	n.state.beginLoad()
+	n.state.BeginLoad()
 	n.setAgents(agents)
-	if n.panes.View().AgentCount() != 0 || len(n.state.Sessions) != 0 {
+	if n.panes.View().AgentCount() != 0 || len(n.state.SessionIDs()) != 0 {
 		t.Fatal("observed a new binding before the manager returned this computer's saved bindings")
 	}
-	n.state.endLoad()
+	n.state.EndLoad()
 	var group sync.WaitGroup
 	for range 8 {
 		group.Go(func() { n.setAgents(agents) })
 	}
 	group.Wait()
 	a, b := n.codexWaitOf(firstPane), n.codexWaitOf(secondPane)
-	if a == nil || b == nil || a.ID() == b.ID() || len(n.state.Sessions) != 2 {
-		t.Fatalf("one record per live pane: %v", n.state.panes())
+	if a == nil || b == nil || a.ID() == b.ID() || len(n.state.SessionIDs()) != 2 {
+		t.Fatalf("one record per live pane: %v", n.state.Panes())
 	}
 	if firstRow, ok := n.agent(a.ID()); !ok || firstRow.PaneID != firstPane {
 		t.Fatal("a concurrent refresh hid the first live pane")
@@ -186,22 +193,18 @@ func TestManualCodexPanesKeepTheirIdentityAcrossRefreshAndRestart(t *testing.T) 
 	}
 	n.peer.Close(io.EOF)
 	waitFor(t, "the disconnected node to stop scanning for rollouts", func() bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return !n.codexWaitLooking
+		return !n.waitScan.Active()
 	})
 
 	// A new connection has only the state.load JSON and the same computer's herdr socket.
 	restarted, _, _ := herdrNode(t)
 	restarted.home, restarted.hosts = home, n.hosts
-	wire, err := json.Marshal(n.state.Sessions)
-	mustNoErr(t, err)
-	mustNoErr(t, json.Unmarshal(wire, &restarted.state.Sessions))
-	restarted.panes = boundPanes(restarted.state.panes())
-	restarted.codices = newCodexRegistry()
+	recordtest.Load(restarted.state, recordtest.All(n.state))
+	restarted.panes = boundPanes(restarted.state.Panes())
+	resetCodexPool(restarted)
 	codeHome := filepath.Join(home, ".codex")
-	restarted.configureCodex(proto.CodexConfig{Homes: []string{codeHome}})
-	restarted.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	restarted.codexPool.Configure(proto.CodexConfig{Homes: []string{codeHome}})
+	setCheckedProcesses(restarted, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	publish := func(firstID, secondID string, showSecond bool) {
 		rows := []any{agentOf("codex", firstID, proto.StatusIdle, firstPane, first.TabID, "w1", cwd, "Playground")}
 		if showSecond {
@@ -221,25 +224,25 @@ func TestManualCodexPanesKeepTheirIdentityAcrossRefreshAndRestart(t *testing.T) 
 	const threadB = "01a19a00-0000-7000-8000-0000000000c2"
 	path := writeWaitRollout(t, home, cwd, threadA, time.Now(), "A's work")
 	pid := holdOpenPID(t, path)
-	restarted.codices.checked = func() ([]codexProcess, bool) {
-		return []codexProcess{{pid: pid, home: codeHome, pane: firstPane}}, true
-	}
-	restarted.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{againB, againA}, true)
+	setCheckedProcesses(restarted, func() ([]codexdiscovery.Process, bool) {
+		return []codexdiscovery.Process{{PID: pid, Home: codeHome, Pane: firstPane}}, true
+	})
+	restarted.waitDriver().Probe(context.Background(), []*panes.Wait{againB, againA}, true)
 	if restarted.panes.View().Attached(a.ID()) != threadA || restarted.panes.View().WaitByID(b.ID()) != againB {
 		t.Fatal("the directory shared by two live Codex panes determined their ownership")
 	}
 	// The other pane's stale report cannot claim the thread even when its TUI no longer keeps the file open.
-	restarted.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	setCheckedProcesses(restarted, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	publish(threadA, threadA, true)
-	restarted.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{againB}, true)
+	restarted.waitDriver().Probe(context.Background(), []*panes.Wait{againB}, true)
 	if restarted.panes.View().WaitByID(b.ID()) != againB {
 		t.Fatal("two panes attached the same thread")
 	}
 	writeWaitRollout(t, home, cwd, threadB, time.Now(), "B's work")
 	publish(threadA, threadB, true)
-	restarted.lookForCodexThreadsOnce(context.Background(), []*panes.Wait{againB}, true)
+	restarted.waitDriver().Probe(context.Background(), []*panes.Wait{againB}, true)
 	if restarted.panes.View().Attached(a.ID()) != threadA || restarted.panes.View().Attached(b.ID()) != threadB {
-		t.Fatal("the original rows did not resolve to their own threads")
+		t.Fatalf("the original rows did not resolve to their own threads: %q %q", restarted.panes.View().Attached(a.ID()), restarted.panes.View().Attached(b.ID()))
 	}
 	publish(threadA, "", false)
 	publish(threadA, "", true)

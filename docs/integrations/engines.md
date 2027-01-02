@@ -55,7 +55,7 @@ that the other engines are turned off by a pick outside the set (Android `Engine
   desktop app (`docs/integrations/claude-integration.md`, "New sessions in the desktop app"), and with `codex-app` a chat in the Codex App
   (`docs/integrations/codex.md`, "New chats in the Codex App").
 - **One session live in two hosts** (say herdr `--resume`d a session that is still open in Orca): it is listed once and owned by one host
-  (`node/ownership.go`). The owner is, in order: (1) the pane whose claude process runs it (`~/.claude/sessions/<pid>.json`); (2) the pane whose last
+  (`node/resident/sessionlist/ownership.go`). The owner is, in order: (1) the pane whose claude process runs it (`~/.claude/sessions/<pid>.json`); (2) the pane whose last
   SessionStart hook named it; (3) the default engine's pane; (4) otherwise herdr, Herdr App, Orca, Tern in that order. Messages, keys and interrupts go to
   the owner only, and its state is the only one used; the row's `also_open_in` lists the other hosts that have it open, so clients can warn of the
   conflict (the web and iOS do, #17056; Android does not yet). Two panes of the same host, or a live pane and an offline row, behave as before.
@@ -433,7 +433,7 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   for an answer, background work, running subagents or workflows, a `/loop`, queued messages, a server it runs), assistant
   conversations, other tools' sessions, Agents Persona did not start, panes without Persona's mark for the session. An
   Agent that quit can have its shell closed on Herdr or Orca. The transcript stays and Resume opens a new tab
-  (`server/internal/assistant/agent_terminal_close.go`).
+  (`server/internal/assistant/agent/archive/agent_terminal_close.go`).
 - **Closing one task's tab after acceptance** (#10201): the owner can opt in when starting a new planned task. After
   `task_review` saves its acceptance as done, or the owner passes a task it accepted with `user_check`, Persona can
   close the original Herdr or Orca tab of that task's Claude Code or Codex Agent. It checks the tab and running process from dispatch, the current layout and focus, open terminal views,
@@ -451,14 +451,14 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   during lookup leaves the old tab and its expiry intact; the retry uses a fresh tab, as when recovery is seen
   earlier. An actual close failure still fails the retry without a replacement. The check and engine request
   remain separate operations; this is not an atomic guard against recovery after the final check.
-- **A stopped Agent is read-only** (#4754): an Agent of a terminal engine that is not running, stopped by Persona or by the user, exited by itself or cut off by a restart, keeps its conversation and its terminal (the session's terminal opens the shell it left), and takes no messages: node `session.send` refuses it as `agent_stopped` with nothing typed, before any resume, and its row's `capabilities` have `read` and `terminal` without `send` (`server/internal/node/stopped.go`). The assistant's `agent_send` and `agent_interrupt` refuse a plain message too. Two things start it again, both through the same node call, `session.start` with `resume_session_id`: the user's **Resume** on its terminal page, and the assistant's explicit resume, `agent_send` with `resume: true` and `resume_why` (#8099, `docs/assistant/todos.md` "How to reuse"). The call types the session's launcher with `--resume` into the shell the Agent left when that shell is at rest in the session's directory (on Orca, in the worktree holding it: Orca's start changes to the directory itself), else it opens a new tab. Not covered: assistant conversations, Claude's desktop-app sessions, runtimes and engines that run Agents themselves, and a branch nothing has started yet (its first message starts it).
+- **A stopped Agent is read-only** (#4754): an Agent of a terminal engine that is not running, stopped by Persona or by the user, exited by itself or cut off by a restart, keeps its conversation and its terminal (the session's terminal opens the shell it left), and takes no messages: node `session.send` refuses it as `agent_stopped` with nothing typed, before any resume, and its row's `capabilities` have `read` and `terminal` without `send` (`server/internal/node/resume_status.go`). The assistant's `agent_send` and `agent_interrupt` refuse a plain message too. Two things start it again, both through the same node call, `session.start` with `resume_session_id`: the user's **Resume** on its terminal page, and the assistant's explicit resume, `agent_send` with `resume: true` and `resume_why` (#8099, `docs/assistant/todos.md` "How to reuse"). The call types the session's launcher with `--resume` into the shell the Agent left when that shell is at rest in the session's directory (on Orca, in the worktree holding it: Orca's start changes to the directory itself), else it opens a new tab. Not covered: assistant conversations, Claude's desktop-app sessions, runtimes and engines that run Agents themselves, and a branch nothing has started yet (its first message starts it).
 - **Resume in Terminal** (#5521): the chat's ⋯ on iPhone and the web offers it for a stopped Agent, the same rule on both (`Session.terminalResume(on:)`, web `terminalResume` in `web/src/lib/agent-resume.ts`). It opens the session's terminal page and runs the user's Resume there. This covers a Claude Code typed into a terminal of the user's own (a plain terminal, an SSH login) that has closed since: the node lists it stopped like any other, and resumes it in a new tab in its folder. A Codex thread nothing has open is a stopped Agent too (`node/codex_registry.go` gives it `terminal` and the stopped reason while its source stays `codex_history`), with the same line and the same Resume.
   - **The node decides**: it marks a row stopped only where a terminal engine can host the resume, so the clients add nothing of their own beyond the row and the computer's engine set.
   - **No terminal engine** (the empty set, #3302): an Agent that isn't running gets the item disabled, with "No terminal engine on <computer>". Its terminal page says the same and offers no Resume.
   - **Never offered**: while the session runs, in Persona's terminal or in one of the user's own (`claude_cli`: a second `claude --resume` would write the same transcript, and the node refuses it as `open_elsewhere`); while it starts; for assistant conversations; for the desktop apps' sessions (a message reopens those in the app, #4300); for rows of older nodes, which carry no capabilities.
   - **Tests**: `server/internal/node/outside_resume_test.go` (herdr: a new tab with `--resume`; no engine: no terminal and `engine_missing`; open elsewhere: no terminal and `open_elsewhere`, nothing opened), `TerminalResumeTests`, `ResumeInTerminalTests` and `web/e2e/resume-in-terminal.mjs` (mock `MOCK_RESUME_TERMINAL=1`).
 - **A task goes on with a new Agent**: when every Agent of a task has stopped, the user's message on the task's card or its Retry starts a new Agent for the task (same computer, directory and launcher as its latest Agent, linked to the to-do; `server/internal/assistant/tasks_successor.go`), its first message the user's after who worked on it before and that Agent's last reply. Persona's own follow-ups to a stopped task (relayed answers and other supervision) start nothing and are refused. The one task-scoped exception is rework of a retired classic herdr or Orca leader with recorded placement: it resumes the same session in its task workspace.
-- **Finished terminals close after a grace period** (#10111, `server/internal/node/finished_close.go`): the node closes a terminal a stopped Agent left once it has sat unchanged for `PERSONA_AGENT_TERMINAL_GRACE` (a Go duration in the node's environment, default `30m`; `0` or `off` keeps them until the user closes them, as before). It looks every minute, on a fresh snapshot, and closes a pane only when all of these hold, checked again under the session's recovery lock right before closing:
+- **Finished terminals close after a grace period** (#10111, `server/internal/node/agentexec/termhost/reclaim/finished_close.go`): the node closes a terminal a stopped Agent left once it has sat unchanged for `PERSONA_AGENT_TERMINAL_GRACE` (a Go duration in the node's environment, default `30m`; `0` or `off` keeps them until the user closes them, as before). It looks every minute, on a fresh snapshot, and closes a pane only when all of these hold, checked again under the session's recovery lock right before closing:
   - Persona opened it for an Agent: herdr's `persona_tab` mark, or on Orca, the live record or the original terminal identity saved with the session. A matching saved record survives a node restart;
   - no Agent is in it or bound to it (working, idle or waiting for an answer), no start is in flight, no failed start keeps it for a retry and no Codex waits for its thread there;
   - only a shell is in front (herdr `pane.process_info`), and on Orca nothing else is in the terminal at all: Orca's `terminal.inspectProcess`, fenced to the terminal's incarnation, proves the shell idle (`idleShellProven`: no program in front, no job behind the shell or stopped, no output since it looked). A quiet dev server, an editor, a CLI Persona doesn't recognize (pi, opencode), a background job, an answer Orca marks unverifiable and an Orca without the call all keep the terminal (#17039; before, "no agent process carries the pane's key" let those count as only a shell). No client has its terminal open;
@@ -494,9 +494,9 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 ## Optional terminal drivers
 
 Maintainers can omit Tern and Rex from the node build. Both ship as trusted in-process drivers by default.
-Their CLI clients, `terncli` and `rexcli`, share a standalone Go 1.25 module in `server/extensions/engines-extra`
-and depend only on the standard library. The `ternhost` and `rexhost` adapters in `server/internal/modules/engines-extra`
-keep terminal access inside the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
+Their CLI clients (`terncli` and `rexcli`, depending only on the Go standard library) and trusted host adapters
+(`ternhost` and `rexhost`) live under `server/internal/modules/engines-extra`, keeping terminal access inside
+the node. **Neither driver counts as a zero-glue marketplace extension.** Both build tags
 (`persona_without_engines_extra` and `persona_core_only`) omit the adapters and clients from server commands.
 Herdr and Orca remain available in both builds.
 
@@ -526,9 +526,9 @@ process-control methods.
 ## Tern
 
 [Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` CLI (#2154).
-The client in `server/extensions/engines-extra/terncli` uses only the Go standard library. Maintainers can build
-and test it offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/ternhost` uses the same client through the existing node registration.
+The client in `server/internal/modules/engines-extra/terncli` uses only the Go standard library and can be tested
+offline from `server/`. The trusted adapter in `server/internal/modules/engines-extra/ternhost` uses the same
+client through the existing node registration.
 
 The client looks for `tern` on PATH, then in `~/.local/bin`, then on macOS in the system or user Tern app bundle.
 This lets a node running under launchd or systemd find Tern even with only the system PATH.
@@ -558,9 +558,9 @@ This lets a node running under launchd or systemd find Tern even with only the s
 ## Rex
 
 Rex is a multiplexing terminal driven through its `rex` CLI and server control API (#12334). The client in
-`server/extensions/engines-extra/rexcli` uses only the Go standard library. Maintainers can build and test it
-offline from `server/extensions/engines-extra` with Go 1.25. The trusted adapter in
-`server/internal/modules/engines-extra/rexhost` uses that same client and keeps the terminal host contract inside the node.
+`server/internal/modules/engines-extra/rexcli` uses only the Go standard library and can be tested offline from
+`server/`. The trusted adapter in `server/internal/modules/engines-extra/rexhost` uses that same client and keeps
+the terminal host contract inside the node.
 
 The client looks for `rex` on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
@@ -731,7 +731,7 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   (`orchestration_v2_projection_threads`, falling back safely to the project root when absent or unreadable) and keeps newly launched
   worktree paths in memory until listed, so `session.cwd` reflects the real worktree directory while `space_id` keeps grouping under the
   parent T3 project.
-- **Calls from a thread** (`node/clicall.go`, `claudeCallerSession`, `t3codeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
+- **Calls from a thread** (`node/secgate/tools/agent.go`, `claudeCallerSession`, `T3CodeCodexCaller`; `node/runtimetranscript.go`, `t3codeThreadOf`;
   `node/runtimecodex.go`, `t3codeCodexThreadOf`): a thread on Claude or Codex has no Persona MCP tools, so its Agent runs
   `personad tool <name>`, as terminal Codex does. For a Claude thread, its claude is in no pane and no Codex thread, and its Claude session
   is not one Persona lists: Persona lists the thread, whose row names that session as its transcript (above). The node binds such a call
@@ -908,7 +908,7 @@ terminal and stays read-only, with one exception: its approval can be answered f
 
 Claude Code writes the pane it runs in into its own `sessions/<pid>.json` (`"tmux": "work:@11.%11"`), so no process environment is scanned. When a
 dialog holds that pane (a permission prompt, a question, a picker), the session lists as Needs you and gets a screen card on web, Android and iOS.
-An answer presses the keys in the pane through the tmux command (`server/internal/node/hosttmux.go`, `server/internal/tmux`); a dialog that changed
+An answer presses the keys in the pane through the tmux command (`server/internal/node/agentexec/termhost/tmux.go`, `server/internal/tmux`); a dialog that changed
 since the card was made is refused without a keypress (`prompt_changed`).
 
 Nothing else comes from this host: no spaces, slots, terminal tab, live stream or starting sessions. A message still goes through the session's peer
@@ -1082,7 +1082,7 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
 
   fish gets the directory only. A shell that takes no assignments (csh, nu, pwsh), and Windows, get the command as before. An Agent that should have `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or `ENABLE_TOOL_SEARCH` gets it from its launcher or from Claude Code's settings, not from the pane.
   The generated `mcp.json` (the server's `env`) and the hook commands (`PERSONA_HOME=… personad hook`) name the directory as well, so they work even when the start command could not carry it.
-- **What a start tab's shell starts with** (#10365, `node/startenv.go`): what a start types comes after the shell has read its startup files, too late for the questions those files ask (oh-my-zsh's "Would you like to update? [Y/n]" reads a key while `~/.zshrc` loads). So the tab a start opens (`newTab`, pi's resume tab) is created with `DISABLE_AUTO_UPDATE=true`, `DISABLE_UPDATE_PROMPT=true` (always together: the second alone means a silent update, a `git pull` in the tab), `ZSH_DISABLE_COMPFIX=true` (oh-my-zsh's insecure-directories check) and `POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true` in its shell's environment, next to the Agent mark `PERSONA_AGENT=1` (`startShellEnv`, one create through `host.EnvLauncher`), where the engine takes one:
+- **What a start tab's shell starts with** (#10365, `node/terminal_launch_env.go`): what a start types comes after the shell has read its startup files, too late for the questions those files ask (oh-my-zsh's "Would you like to update? [Y/n]" reads a key while `~/.zshrc` loads). So the tab a start opens (`newTab`, pi's resume tab) is created with `DISABLE_AUTO_UPDATE=true`, `DISABLE_UPDATE_PROMPT=true` (always together: the second alone means a silent update, a `git pull` in the tab), `ZSH_DISABLE_COMPFIX=true` (oh-my-zsh's insecure-directories check) and `POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true` in its shell's environment, next to the Agent mark `PERSONA_AGENT=1` (`startShellEnv`, one create through `host.EnvLauncher`), where the engine takes one:
   - herdr: `tab.create` / `workspace.create` `env` (an object of strings; the CLI's `--env KEY=VALUE`; herdr 0.9.5). A herdr that refuses the field (one from before environment support) gets the create again without it (`createWithEnv` in `server/internal/herdr/herdr.go`), and the tab opens without the variables. Never in `herdrServerEnv`: the user's own tabs keep updating.
   - the Herdr App: merged into `terminal.run`'s `env` with the app's terminal identity (which wins on a clash).
   - Orca: `terminal.create`'s `env` (an object of strings; checked on Orca 1.4.277, #17036). An Orca whose schema refuses the field (`invalid_argument`, answered before anything is made) gets the same create again without it (`orcart.WithEnv`, `server/internal/orcart/api.go`), and the terminal opens without the variables; an older one that does not know the field drops it the same way.
@@ -1118,7 +1118,7 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
 
 ### When herdr is not installed
 
-New computers often lack herdr (#2847); previously Start only said "herdr not installed," requiring someone to log in and install it. Node now installs it (`node/herdrinstall.go`):
+New computers often lack herdr (#2847); previously Start only said "herdr not installed," requiring someone to log in and install it. Node now installs it (`node/agentexec/termhost/herdr/herdrinstall.go`):
 
 - **What**: official herdr release binary for OS / CPU (linux / macos × x86_64 / aarch64), **version pinned** to match other computers
   (currently 0.8.0, not `latest.json`). Verify hardcoded sha256 before installing to `~/.local/bin/herdr` (no sudo, on node PATH).
@@ -1201,7 +1201,7 @@ Audience: everyone with Orca enabled on a computer (#17037). Orca is a desktop a
   reader's language) or `missing`. A stopped Orca keeps the version the macOS app's `Info.plist` says.
 - **Kept current**: while the node is connected it asks Orca again every 10 seconds (`orcaEngineEvery`: one `status.get` on the local
   socket, or only a look for the metadata file when there is none) and sends `engines.changed` when Orca's row changed
-  (`node/orcaengine.go`); the manager puts the engines on the machine and the apps get it as on any change
+  (`node/agentexec/termhost/orca/orcaengine.go`); the manager puts the engines on the machine and the apps get it as on any change
   (`devices/engines_changed.go`). So opening or quitting Orca reaches the engine pickers, the web's Orca worktree actions and the
   notice below within about 10 seconds, without the node reconnecting. Older nodes send no `state` and no `engines.changed`.
 - **The notice**: the Agents list shows "Orca isn't running on <computer>" with what to do ("Open Orca on that computer…") for an
@@ -1214,7 +1214,7 @@ Audience: everyone with Orca enabled on a computer (#17037). Orca is a desktop a
 - **A start Orca cannot take** is refused `engine_missing` naming Orca, with `engine: "orca"` and `reason` `not_running` ("Open Orca on
   it and try again"), `not_installed` (install it, or choose another engine) or `incompatible` (update Orca and Persona); the hub words
   it in the reader's language (`rpc-errors.engine_<reason>`), and Orca's own error is the detail, never herdr's
-  (`node/orcaengine.go` `orcaMissing`). Nothing is created or typed.
+  (`node/agentexec/termhost/orca/errors.go` `EngineMissingError`). Nothing is created or typed.
 - **Doctor and health**: `personad node doctor` has an `orca` line where Orca is installed (running is OK with its version; stopped or
   incompatible is a warning saying what to do); a machine without Orca gets no line. The machine page's "Terminal and engine" stands on
   herdr's line where herdr is enabled and on Orca's where Orca is, so an Orca-only computer is not reported as having its engine off
@@ -1234,11 +1234,11 @@ hubs and logs (`docs/protocol/rolling-upgrade-compatibility.md`, "Orca refusals 
 | `runtime_session` | | a resume of a session another app's runtime owns, an Orca chat's (`node/control.go`) |
 | `codex_launch_preferences` | `unreadable`, `custom`, `shell`, `quoting` | Orca's Codex launch settings a stock Codex start cannot follow (`node/codex_orca_launch_defaults.go`) |
 | `engine_missing` | `not_running`, `not_installed`, `incompatible`, `unavailable`, `start_failed`, `resume_unavailable`, `not_enabled`, `none` | the engine could not take the start or resume; `engine` names it, except for `none` (no engine turned on). For `unavailable` and `start_failed` of a start, `available` lists the other engines the computer was found to have (node.info's `engines`), and the words name them and where to switch (Settings › Computers › this computer › Engine) instead of only installing the missing one (`node/control.go` workspaceFor, #31300) |
-| `not_running` | `engine`, `directory_gone`, `resume_timeout`, `agent_exited` | a message to a session that is not running (`node/sendsafe.go`, `node/pi.go`) |
-| `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed; a `screen_unreadable` from a failed read also names its class in `read_error` (`unsupported`, `truncated`, `terminal_finished`, `timeout`, `canceled`, `failed`), and the node logs the read's error with the pane and its host (`node/sendsafe.go`, #36072) |
-| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/close_occupant.go`, #22965) |
+| `not_running` | `engine`, `directory_gone`, `resume_timeout`, `agent_exited` | a message to a session that is not running (`node/sessionexec/terminal/input.go`, `node/pi.go`) |
+| `not_delivered` | `terminal_refused`, `terminal_finished`, `screen_unreadable` | nothing was typed; a `screen_unreadable` from a failed read also names its class in `read_error` (`unsupported`, `truncated`, `terminal_finished`, `timeout`, `canceled`, `failed`), and the node logs the read's error with the pane and its host (`node/sessionexec/terminal/input.go`, #36072) |
+| `agent_busy` | `terminal_changed` | a Close of a stopped Agent whose terminal changed (`node/orca_terminal_close.go`); for a herdr terminal that holds something else, `occupant` (`agent`, `command`, `shell`) with `program`, `title`, `folder`, `working` and a `close_token` the user's confirmation sends back as `terminal_token` (`node/agentexec/termhost/reclaim/occupant.go`, #22965) |
 | `terminal_open_failed`, `tab_close_failed`, `pane_close_failed`, `pane_split_failed` | | the engine would not open, close or split; its words in the summary (`detail`) |
-| `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/panes_actions.go`) |
+| `tab_name_invalid`, `tab_gone`, `pane_gone` | | the terminal browser's checks (`node/agentexec/termhost/scan/panes_actions.go`) |
 | `pane_has_agent`, `pane_not_at_prompt`, `pane_foreground_unknown`, `pane_directory_unknown` | `unreadable` (the last but one) | Run Agent Here's checks |
 | `close_not_in_terminal` | | a Close of an Agent that runs in no terminal of the computer |
 | `unsupported` | `engine_unsupported`, the bridge's `orca_*` | a capability the engine lacks (the words stay `unsupported: <engine> cannot do this`), or an Orca chat's |

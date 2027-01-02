@@ -12,8 +12,8 @@ func TestSessionLookupsCopyNoList(t *testing.T) {
 		return
 	}
 	h := syntheticAgentHub(t)
-	m := h.byID["demo-3"]
-	if s, ok := h.decoratedSession(m, "session-1999"); !ok || s.Manager != h.machineOwner(m.cfg.ID) || m.sessions[1999].Manager != "" {
+	m := h.reg().MachineByID("demo-3")
+	if s, ok := h.decoratedSession(m, "session-1999"); !ok || s.Manager != h.reg().MachineOwner(m.cfg.ID) || m.sessions[1999].Manager != "" {
 		t.Fatalf("decoratedSession = %q %v, kept %q: want it stamped, the kept list not", s.Manager, ok, m.sessions[1999].Manager)
 	}
 	for _, c := range []struct {

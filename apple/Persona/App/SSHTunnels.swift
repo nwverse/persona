@@ -98,6 +98,20 @@ final class SSHTunnels {
     /// Tests supply a throwaway identity; production keeps the existing device-only keychain identity.
     init(identity: @escaping @MainActor () throws -> SSHIdentity = SSHKeys.identity) { self.identity = identity }
 
+    /// A WebSocket redial alone reuses the listener and the SSH connection behind it.
+    /// Scope a failed path probe to the pairing and transport that carried the socket.
+    func pathRecovery(for config: ServerConfig) -> (@MainActor () -> Void)? {
+        guard let id = config.routeID, let entry = tunnels[id], entry.hub == config.url,
+              let local = entry.tunnel.localURL, HubTransport.via(entry.hub, pairing: id) == local,
+              let drop = entry.tunnel.silentSessionRecovery() else { return nil }
+        let hub = entry.hub
+        return { [weak self, weak tunnel = entry.tunnel] in
+            guard let tunnel, self?.tunnels[id]?.tunnel === tunnel,
+                  HubTransport.via(hub, pairing: id) == local else { return }
+            drop()
+        }
+    }
+
     /// The tunnel for a hub, up: the one that is there when it goes to the same place, else a new one. Routes the
     /// hub's requests through it. `carrier`: the in-app route whose core dials the server, for a route set to go
     /// through the in-app tunnel (`SSHRoute.viaInAppTunnel`).
@@ -116,7 +130,7 @@ final class SSHTunnels {
                 try Task.checkCancellation()
                 guard owner == nil || tunnels[id]?.owner == owner else { throw CancellationError() }
             }
-            HubTransport.route(hub, via: url)
+            HubTransport.route(hub, via: url, pairing: id)
             routed.insert(id)
             return url
         }
@@ -181,7 +195,7 @@ final class SSHTunnels {
                 throw CancellationError()
             }
             ports[id] = port
-            HubTransport.route(hub, via: url)
+            HubTransport.route(hub, via: url, pairing: id)
             routed.insert(id)
             recent.insert(id)
             states[id] = .up
@@ -213,9 +227,10 @@ final class SSHTunnels {
         routed.remove(id)
         if forget { recent.remove(id) }
         guard let t = tunnels.removeValue(forKey: id) else { states[id] = nil; return }
+        let local = t.tunnel.localURL
         t.tunnel.stop()
         if let relayID = t.relayID { releaseRelay(relayID) }
-        if let url = t.tunnel.localURL { HubTransport.unroute(t.hub, from: url) }
+        if let local { HubTransport.unroute(t.hub, from: local, pairing: id) }
         states[id] = nil
     }
 
@@ -273,6 +288,10 @@ final class SSHTunnels {
         guard from != id, let t = tunnels.removeValue(forKey: from) else { return }
         close(id)
         tunnels[id] = t
+        if let local = t.tunnel.localURL {
+            HubTransport.route(t.hub, via: local, pairing: id)
+            HubTransport.unroute(t.hub, from: local, pairing: from)
+        }
         states[id] = states.removeValue(forKey: from)
         if routed.remove(from) != nil { routed.insert(id) }
         if recent.remove(from) != nil { recent.insert(id) }

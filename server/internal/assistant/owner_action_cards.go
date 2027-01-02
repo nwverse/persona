@@ -5,8 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
@@ -219,14 +220,14 @@ func (s *Service) completeOwnerProposalClaim(card *cardbook.Card, r proto.Resolu
 	ix, by := s.fleet.cards.SettleProposal(card, r)
 	status := endStatus(r)
 	told := redacted(ix, r)
-	if err := s.recordEndOccurrenceStrictBy(ix, status, by, &told); err != nil {
+	if err := s.RecordEndOccurrenceStrictBy(ix, status, by, &told); err != nil {
 		s.logf("record owner-action proposal outcome: %v", err)
 	}
-	s.channelsEnded(ix, &told)
+	s.ChannelsEnded(ix, &told)
 	go s.InteractionResolved(context.Background(), InteractionResolved{Interaction: ix, Resolution: told, Status: status})
 	s.fleet.cards.ProposalSaved(card)
 	s.fleet.cards.Deliver(card, r)
-	s.finishPending(card)
+	s.FinishPending(card)
 }
 
 func ownerProposalDefinitiveError(err error) bool {

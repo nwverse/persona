@@ -3,6 +3,7 @@ import Network
 import Synchronization
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The app riding out a hub restart (docs/operations/hub-restart.md, #1634): where the broadcasts left off and the resume URL,
 /// how long a drop stays invisible and how fast it retries, what a resumed reconnect leaves alone, and writes that go

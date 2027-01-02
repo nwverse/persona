@@ -169,7 +169,7 @@ export function ConfigurationFormView({
   return (
     <section ref={form} tabIndex={labCard ? -1 : undefined} aria-label={doc.title} data-configuration={doc.id}>
       {(!labCard || doc.description || Boolean(ctl.guidance?.notes?.length)) && <div className="mb-1.5 px-1">
-        {!labCard && <h2 ref={heading} tabIndex={-1} className="text-label font-medium text-ink-3">{doc.title}</h2>}
+        {!labCard && <h2 ref={heading} tabIndex={-1} className="text-body font-semibold text-ink">{doc.title}</h2>}
         {doc.description && <p className="mt-0.5 text-submeta leading-relaxed text-ink-3">{doc.description}</p>}
         <Notes notes={ctl.guidance?.notes} />
       </div>}
@@ -275,7 +275,9 @@ function FieldRow({ ctl, s, field, badge, extra, foldDetails = false, hideDefaul
   const count = known?.kind === "text" && known.text.max_length !== undefined ? t("settings-configuration.count", { n: scalarLength(text), max: known.text.max_length }) : undefined;
   const invalid = !!known && value === undefined;
   const described = [field.description ? descId : undefined, count !== undefined ? countId : undefined, invalid ? invalidId : undefined].filter(Boolean).join(" ") || undefined;
-  const resettable = !!known && editable && !selectionDirty && !marks?.ownDefault && (value === undefined || !sameValue(value, known.default));
+  const resettable = !!known && editable && !selectionDirty && (
+    ctl.source.hasOverride?.(doc, field.id) ?? (!marks?.ownDefault && (value === undefined || !sameValue(value, known.default)))
+  );
 
   const details = field.details?.length || marks?.details ? (
     <>

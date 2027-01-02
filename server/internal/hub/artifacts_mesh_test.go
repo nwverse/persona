@@ -26,13 +26,18 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node"
@@ -41,11 +46,11 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *ArtifactsConfig) (center, member *artifactMeshNode, memberStore *meshStore) {
+func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *artifactowner.ArtifactsConfig) (center, member *artifactMeshNode, memberStore *meshStore) {
 	t.Helper()
 	memberStore = newMeshStore()
 
-	startOne := func(id, name, publicURL, masterToken string, st Store, artCfg *ArtifactsConfig) *artifactMeshNode {
+	startOne := func(id, name, publicURL, masterToken string, st Store, artCfg *artifactowner.ArtifactsConfig) *artifactMeshNode {
 		t.Helper()
 		dir := t.TempDir()
 		cfg := defaultConfig()
@@ -62,14 +67,12 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *Ar
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
-			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
-			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
 		})
-		h.push.hubID = h.hubID
+		testPush(h)
 		h.public.id = id
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 		srv := httptest.NewTLSServer(h.routes())
 		port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -133,7 +136,7 @@ func assertNoHubTopologyLeak(t *testing.T, label, text string) {
 
 func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	store := setupTestDB(t)
-	center, member, memberStore := startArtifactMeshPair(t, store, &ArtifactsConfig{
+	center, member, memberStore := startArtifactMeshPair(t, store, &artifactowner.ArtifactsConfig{
 		PublicOrigin: "https://pages.example.com",
 	})
 	ctx := t.Context()
@@ -151,7 +154,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	makeEnrolled := func(subject string) string {
 		t.Helper()
 		id := "dev_" + randomHex(6)
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Name: "web", Kind: "web", Role: roleFull}, hashToken(raw)); err != nil {
 			t.Fatalf("CreateDeviceToken: %v", err)
 		}
@@ -166,7 +169,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	watchTok := artifactTestDevice(t, store, db.DeviceToken{Name: "watch", Kind: "watch", Role: roleAnswer})
 
 	// Local token present ONLY in member's store (not handed over / unknown to center).
-	memberOnlyTok := "jd_" + randomToken()
+	memberOnlyTok := "jd_" + httpauth.RandomToken()
 	if err := memberStore.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_local_" + randomHex(4), Name: "local-only", Kind: "web", Role: roleFull}, hashToken(memberOnlyTok)); err != nil {
 		t.Fatalf("member CreateDeviceToken: %v", err)
 	}
@@ -176,7 +179,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("member GET /api/v1/artifacts/config = %d %s", resp.StatusCode, raw)
 	}
-	var cfgOut artifactConfigResponse
+	var cfgOut artifactapp.ConfigResponse
 	_ = json.Unmarshal(raw, &cfgOut)
 	if !cfgOut.Enabled || cfgOut.PublicOrigin != "https://pages.example.com" {
 		t.Fatalf("member config = %+v, want enabled=true origin=https://pages.example.com", cfgOut)
@@ -213,7 +216,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("member create draft v1 = %d %s", resp.StatusCode, raw)
 	}
-	var d1Out artifactDraftDetailResponse
+	var d1Out artifactapp.DraftDetailResponse
 	_ = json.Unmarshal(raw, &d1Out)
 	if !strings.HasPrefix(d1Out.PreviewURL, "https://pages.example.com/p/") {
 		t.Fatalf("preview URL = %q, want https://pages.example.com/p/...", d1Out.PreviewURL)
@@ -244,7 +247,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("member publish v1 = %d %s", resp.StatusCode, raw)
 	}
-	var art1 artifactSingleResponse
+	var art1 artifactapp.SingleResponse
 	_ = json.Unmarshal(raw, &art1)
 	if !strings.HasPrefix(art1.Artifact.URL, "https://pages.example.com/s/") {
 		t.Fatalf("published URL = %q, want center publishing origin", art1.Artifact.URL)
@@ -254,14 +257,14 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	// List on member hub matches center hub identically, and Owner B cannot see Owner A's page.
 	_, mListRaw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/artifacts", tokA, "", nil, nil)
 	_, cListRaw := doArtifactNodeReq(t, center, "center.example.com", http.MethodGet, "/api/v1/artifacts", tokA, "", nil, nil)
-	var mList, cList artifactListResponse
+	var mList, cList artifactapp.ListResponse
 	_ = json.Unmarshal(mListRaw, &mList)
 	_ = json.Unmarshal(cListRaw, &cList)
 	if len(mList.Artifacts) != 1 || len(cList.Artifacts) != 1 || mList.Artifacts[0].ArtifactID != cList.Artifacts[0].ArtifactID {
 		t.Fatalf("member/center lists diverged: member=%+v center=%+v", mList, cList)
 	}
 	_, bListRaw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/artifacts", tokB, "", nil, nil)
-	var bList artifactListResponse
+	var bList artifactapp.ListResponse
 	_ = json.Unmarshal(bListRaw, &bList)
 	if len(bList.Artifacts) != 0 {
 		t.Fatalf("owner B saw owner A's pages through member: %+v", bList)
@@ -278,7 +281,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("member upload new version ZIP = %d %s", resp.StatusCode, raw)
 	}
-	var d2Out artifactDraftDetailResponse
+	var d2Out artifactapp.DraftDetailResponse
 	_ = json.Unmarshal(raw, &d2Out)
 	pub2Body, _ := json.Marshal(map[string]any{
 		"expected_revision": d2Out.Draft.Revision,
@@ -289,7 +292,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("member publish v2 = %d %s", resp.StatusCode, raw)
 	}
-	var art2 artifactSingleResponse
+	var art2 artifactapp.SingleResponse
 	_ = json.Unmarshal(raw, &art2)
 	if art2.Artifact.URL != art1.Artifact.URL || art2.Artifact.CurrentVersion != 2 {
 		t.Fatalf("v2 url=%q ver=%d, want same %q v2", art2.Artifact.URL, art2.Artifact.CurrentVersion, art1.Artifact.URL)
@@ -311,7 +314,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("member versions = %d %s", resp.StatusCode, raw)
 	}
-	var vers artifactVersionsResponse
+	var vers artifactapp.VersionsResponse
 	_ = json.Unmarshal(raw, &vers)
 	if len(vers.Versions) != 2 || vers.Versions[0].ByKind != "owner" {
 		t.Fatalf("member versions = %+v, want 2 owner versions", vers.Versions)
@@ -321,7 +324,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("member restore v1 = %d %s", resp.StatusCode, raw)
 	}
-	var art3 artifactSingleResponse
+	var art3 artifactapp.SingleResponse
 	_ = json.Unmarshal(raw, &art3)
 	if art3.Artifact.CurrentVersion != 3 {
 		t.Fatalf("restored version = %d, want 3", art3.Artifact.CurrentVersion)
@@ -362,7 +365,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("unconfigured member /artifacts/config = %d %s", resp.StatusCode, raw)
 	}
-	var cfgOff artifactConfigResponse
+	var cfgOff artifactapp.ConfigResponse
 	_ = json.Unmarshal(raw, &cfgOff)
 	if cfgOff.Enabled {
 		t.Fatalf("unconfigured member config enabled=true, want false")
@@ -378,6 +381,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 // memberBusWebPublishHost wires a real webpublishadapt.Port to a member hub's bus.Client
 // and a local mock computer (for source_path reads) that the center hub has NO connection to.
 type memberBusWebPublishHost struct {
+	platform.Base
 	busClient *bus.Client
 	hubClient webpublishadapt.HubClient
 	machineID string
@@ -389,30 +393,25 @@ type memberBusWebPublishHost struct {
 	waiters map[string]chan proto.Resolution
 }
 
-func (h *memberBusWebPublishHost) AssistantID() string              { return assistantwire.AssistantID }
-func (h *memberBusWebPublishHost) CanonicalMachine(m string) string { return m }
-func (h *memberBusWebPublishHost) ExecutionMachine(_ context.Context, m, _ string, _ bool) string {
-	return m
+func (h *memberBusWebPublishHost) portOptions() []webpublishadapt.Option {
+	if h.Base == nil {
+		h.Base = &platformtest.FakeBase{}
+	}
+	return []webpublishadapt.Option{
+		webpublishadapt.WithAssistantID(func() string { return assistantwire.AssistantID }),
+		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return h.hubClient }),
+		webpublishadapt.WithCollaborators(nil, nil, nil, func(context.Context, string) error { return nil }, h.nodeCall),
+	}
 }
 func (h *memberBusWebPublishHost) Session(_ context.Context, _, id string) (proto.Session, bool) {
 	s, ok := h.sessions[id]
 	return s, ok
 }
-func (h *memberBusWebPublishHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
-	return nil, false, nil
+func (h *memberBusWebPublishHost) SessionOriginTrust(context.Context, string, string, bool, bool, bool) (webpublishadapt.SessionOriginTrust, error) {
+	return webpublishadapt.SessionOriginTrust{}, nil
 }
-func (h *memberBusWebPublishHost) OutwardReader(context.Context, string, string) bool { return false }
-func (h *memberBusWebPublishHost) ConversationOrigin(context.Context, string, string) (string, string, string, string, bool, error) {
-	return "", "", "", "", false, nil
-}
-func (h *memberBusWebPublishHost) IsReporter(context.Context, string) (bool, error) {
-	return false, nil
-}
-func (h *memberBusWebPublishHost) ExternalAgentOrigin(context.Context, string, string) (string, string, bool, error) {
-	return "", "", false, nil
-}
-func (h *memberBusWebPublishHost) InboxSessionLinked(context.Context, string, string, bool) (bool, error) {
-	return false, nil
+func (h *memberBusWebPublishHost) AssistantActivity(context.Context, string, string) (bool, bool, bool, error) {
+	return false, false, false, nil
 }
 func (h *memberBusWebPublishHost) AgentTodoLinks(_ context.Context, _, session, _ string) ([]webpublishadapt.TodoOriginInfo, error) {
 	if session == "ag-entry-1" {
@@ -425,26 +424,13 @@ func (h *memberBusWebPublishHost) AgentTodoLinks(_ context.Context, _, session, 
 func (h *memberBusWebPublishHost) AgentParentSession(context.Context, string, string) (string, string, string, bool, error) {
 	return "", "", "", false, nil
 }
-func (h *memberBusWebPublishHost) PageRoutineOf(context.Context, string, string) (string, string, bool, error) {
-	return "", "", false, nil
-}
-func (h *memberBusWebPublishHost) RoutineConversation(context.Context, string, string) (bool, error) {
-	return false, nil
-}
-func (h *memberBusWebPublishHost) IsBackground(context.Context, string) bool         { return false }
-func (h *memberBusWebPublishHost) SupervisionHoldKey(context.Context, string) string { return "" }
 func (h *memberBusWebPublishHost) ConfirmOutboundOrErr(context.Context, string, string, string, string, string, string, string, json.RawMessage, string) error {
 	return nil
-}
-func (h *memberBusWebPublishHost) ReadViewHTML(context.Context, string, string, string, int64) (string, string, error) {
-	return "", "", errors.New("unused")
 }
 func (h *memberBusWebPublishHost) DeviceList(context.Context) []assistantwire.Device {
 	return []assistantwire.Device{{ID: h.machineID, Name: "Entry Workstation", Online: true}}
 }
-func (h *memberBusWebPublishHost) PhysicalDevices() filetransfer.Physical     { return nil }
-func (h *memberBusWebPublishHost) MachineTrust(context.Context, string) error { return nil }
-func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string, params, out any) error {
+func (h *memberBusWebPublishHost) nodeCall(_ context.Context, device, method string, params, out any) error {
 	if device != h.machineID {
 		return errors.New("unknown device " + device)
 	}
@@ -473,7 +459,6 @@ func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string,
 		return errors.New("unexpected node method " + method)
 	}
 }
-func (h *memberBusWebPublishHost) HubClient() webpublishadapt.HubClient { return h.hubClient }
 func (h *memberBusWebPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	ch := make(chan proto.Resolution, 1)
 	h.mu.Lock()
@@ -506,7 +491,6 @@ func (h *memberBusWebPublishHost) DismissQuestion(_ context.Context, id string) 
 	_ = h.busClient.Notify(assistantwire.EventFleetResolved, assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(id)})
 }
 func (h *memberBusWebPublishHost) Lang(context.Context) i18n.Lang { return i18n.En }
-func (h *memberBusWebPublishHost) Now() time.Time                 { return time.Now().UTC() }
 
 type busClientProvider struct{ c *bus.Client }
 
@@ -514,7 +498,7 @@ func (p busClientProvider) Client() *bus.Client { return p.c }
 
 func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 	store := setupTestDB(t)
-	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{
+	center, member, _ := startArtifactMeshPair(t, store, &artifactowner.ArtifactsConfig{
 		PublicOrigin: "https://pages.example.com",
 	})
 	ctx := t.Context()
@@ -527,7 +511,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -618,7 +602,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 			},
 		},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := webpublishadapt.NewPort(host, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -730,7 +714,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 
 		// 3. Published pages list via member hub preserves all provenance fields.
 		_, listRaw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/artifacts", ownerTok, "", nil, nil)
-		var listResp artifactListResponse
+		var listResp artifactapp.ListResponse
 		_ = json.Unmarshal(listRaw, &listResp)
 		if len(listResp.Artifacts) != 1 {
 			t.Fatalf("expected 1 artifact, got %+v", listResp.Artifacts)
@@ -773,12 +757,12 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 		v3Bytes := []byte("<!doctype html><html><body>Center Local Hijack</body></html>")
 		v3Sum := sha256.Sum256(v3Bytes)
 		v3SHA := hex.EncodeToString(v3Sum[:])
-		if _, err := center.h.busArtifactsBlobPut(ctx, localCenterMgr, assistantwire.ArtifactBlobPutParams{
+		if _, err := center.h.artifactOwner().BusArtifactsBlobPut(ctx, localCenterMgr, assistantwire.ArtifactBlobPutParams{
 			SHA256: v3SHA, TotalBytes: int64(len(v3Bytes)), Offset: 0, Data: v3Bytes, Done: true,
 		}); err != nil {
 			t.Fatalf("center local blob put: %v", err)
 		}
-		hijackRes, err := center.h.busArtifactsDraftSubmit(ctx, localCenterMgr, assistantwire.ArtifactDraftSubmitParams{
+		hijackRes, err := center.h.artifactOwner().BusArtifactsDraftSubmit(ctx, localCenterMgr, assistantwire.ArtifactDraftSubmitParams{
 			SourceKind:       assistantwire.ArtifactSourceAgentSession,
 			MachineID:        "machine-entry",
 			ConversationID:   "ag-entry-1",
@@ -882,7 +866,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("publish assistant draft via member = %d %s", resp.StatusCode, raw)
 	}
-	var asstArt artifactSingleResponse
+	var asstArt artifactapp.SingleResponse
 	_ = json.Unmarshal(raw, &asstArt)
 	unpubRes, err := p.Execute(ctx, asstCaller, assistantwire.WebPublishRequest{
 		Action:           assistantwire.WebPublishActionUnpublish,
@@ -975,7 +959,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		t.Skip("unix peercred lineage test")
 	}
 	store := setupTestDB(t)
-	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{
+	center, member, _ := startArtifactMeshPair(t, store, &artifactowner.ArtifactsConfig{
 		PublicOrigin: "https://pages.example.com",
 	})
 	ctx := t.Context()
@@ -987,7 +971,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -1059,7 +1043,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		},
 	}
 	manager := integration.Manager(t)
-	p := webpublishadapt.Bind(host, func() any { return manager }, nil)
+	p := webpublishadapt.Bind(host, func() any { return manager }, nil, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -1422,7 +1406,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 // (503) for storage, never as a missing page, in words that name no hub.
 func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	store := setupTestDB(t)
-	center, member, _ := startArtifactMeshPair(t, store, &ArtifactsConfig{PublicOrigin: "https://pages.example.com"})
+	center, member, _ := startArtifactMeshPair(t, store, &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"})
 	tok := artifactTestDevice(t, store, db.DeviceToken{Name: "web", Kind: "web", Role: roleFull})
 
 	// Publish through the entry hub.
@@ -1431,21 +1415,21 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("draft = %d %s", resp.StatusCode, raw)
 	}
-	var draft artifactDraftDetailResponse
+	var draft artifactapp.DraftDetailResponse
 	_ = json.Unmarshal(raw, &draft)
 	pubBody, _ := json.Marshal(map[string]any{"expected_revision": draft.Draft.Revision, "content_sha256": draft.Draft.ContentSHA256, "confirmed": true, "expires_in_days": 7})
 	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifact-drafts/"+draft.Draft.DraftID+"/publish", tok, "application/json", pubBody, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("publish = %d %s", resp.StatusCode, raw)
 	}
-	var art artifactSingleResponse
+	var art artifactapp.SingleResponse
 	_ = json.Unmarshal(raw, &art)
 	sitePath := strings.TrimPrefix(art.Artifact.URL, "https://pages.example.com")
 
 	// Sign in through the entry hub: the owner API mints, the publishing origin claims.
 	mintBody, _ := json.Marshal(map[string]any{"artifact_id": art.Artifact.ArtifactID})
 	resp, raw = doArtifactNodeReq(t, member, "entry.example.com", http.MethodPost, "/api/v1/artifacts/owner-session", tok, "application/json", mintBody, nil)
-	var minted artifactOwnerSessionResponse
+	var minted artifactapp.OwnerSessionResponse
 	if err := json.Unmarshal(raw, &minted); err != nil || resp.StatusCode != http.StatusOK || !strings.HasPrefix(minted.ClaimURL, "https://pages.example.com"+sitePath+"__persona/claim?c=") {
 		t.Fatalf("owner-session via entry = %d %s", resp.StatusCode, raw)
 	}
@@ -1492,7 +1476,7 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	if resp.StatusCode != http.StatusFound || !strings.HasPrefix(resp.Header.Get("Location"), "https://entry.example.com/artifacts/sign-in?return_to=") {
 		t.Fatalf("login via entry = %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
-	resp, _ = doArtifactNodeReq(t, center, "pages.example.com", http.MethodGet, sitePath+"__persona/login", "", "", nil, map[string]string{hdrArtifactAppOrigin: "https://entry.example.com"})
+	resp, _ = doArtifactNodeReq(t, center, "pages.example.com", http.MethodGet, sitePath+"__persona/login", "", "", nil, map[string]string{artifactowner.HeaderAppOrigin: "https://entry.example.com"})
 	if !strings.HasPrefix(resp.Header.Get("Location"), "https://center.example.com/artifacts/sign-in?return_to=") {
 		t.Fatalf("login on the center with a client-sent app origin = %q", resp.Header.Get("Location"))
 	}
@@ -1525,7 +1509,7 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	if n := failures(); n != 0 {
 		t.Fatalf("visitor 401s counted as %d token guesses", n)
 	}
-	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + randomToken()}); code != http.StatusUnauthorized || failures() != 1 {
+	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + httpauth.RandomToken()}); code != http.StatusUnauthorized || failures() != 1 {
 		t.Fatalf("a wrong token = %d, counted %d", code, failures())
 	}
 
@@ -1571,13 +1555,12 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Key:              "streak",
 		Value:            assistantwire.ArtifactStateValue(`{"days":7}`),
 	})
-	if err != nil || setMine.Status != assistantwire.WebPublishOutcomeStateWritten ||
-		setMine.DataTrust != assistantwire.ArtifactStateDataTrust ||
-		setMine.StateItem == nil || setMine.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+	if err != nil || setMine.Status != assistantwire.WebPublishOutcomeStateWritten || setMine.DataTrust != assistantwire.ArtifactStateDataTrust || setMine.StateItem == nil || setMine.StateItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 		t.Fatalf("member agent mine state_set = (%+v, %v)", setMine, err)
 	}
-	dbItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), db.ArtifactStateMine, "streak")
-	if err != nil || !ok || dbItem.UpdatedBy != db.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
+	ss := statestore.NewFromDB(store)
+	dbItem, ok, err := ss.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), statestore.ArtifactStateMine, "streak")
+	if err != nil || !ok || dbItem.UpdatedBy != statestore.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
 		t.Fatalf("center DB item = (%+v, %v, %v)", dbItem, ok, err)
 	}
 
@@ -1588,8 +1571,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Scope:            assistantwire.ArtifactStateScopeMine,
 		IncludeValues:    true,
 	})
-	if err != nil || listMine.Status != assistantwire.WebPublishOutcomeStateListed ||
-		listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
+	if err != nil || listMine.Status != assistantwire.WebPublishOutcomeStateListed || listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
 		t.Fatalf("member assistant state_list = (%+v, %v)", listMine, err)
 	}
 	getMine, err := p.Execute(ctx, asstCaller, assistantwire.WebPublishRequest{
@@ -1598,8 +1580,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Scope:            assistantwire.ArtifactStateScopeMine,
 		Key:              "streak",
 	})
-	if err != nil || getMine.Status != assistantwire.WebPublishOutcomeStateRead ||
-		getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
+	if err != nil || getMine.Status != assistantwire.WebPublishOutcomeStateRead || getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
 		t.Fatalf("member assistant state_get = (%+v, %v)", getMine, err)
 	}
 
@@ -1617,7 +1598,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	}
 	// 2b. Center's local manager claiming ("machine-entry", "ag-entry-1") CANNOT access member Agent's page!
 	localCenterMgr := &busConn{ident: db.BusIdentity{ID: assistantwire.AssistantID, Role: bus.RoleManager}}
-	_, hijackErr := center.h.busArtifactsStateGet(ctx, localCenterMgr, assistantwire.ArtifactStateGetParams{
+	_, hijackErr := center.h.artifactOwner().BusArtifactsStateGet(ctx, localCenterMgr, assistantwire.ArtifactStateGetParams{
 		ArtifactStateCaller: assistantwire.ArtifactStateCaller{
 			SourceKind:     assistantwire.ArtifactSourceAgentSession,
 			MachineID:      "machine-entry",
@@ -1700,7 +1681,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/interactions", ownerTok, "", nil, nil)
 		return resp.StatusCode == http.StatusOK && strings.Contains(string(raw), "artstate_")
 	})
-	if _, exists, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); exists {
+	if _, exists, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); exists {
 		t.Fatal("public-read key must not exist in center DB before owner confirms")
 	}
 
@@ -1709,14 +1690,14 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case out := <-pubSetDone:
 		if out.err != nil || out.res.Status != assistantwire.WebPublishOutcomeStateWritten ||
 			out.res.DataTrust != assistantwire.ArtifactStateDataTrust ||
-			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 			t.Fatalf("member public-read state_set outcome = (%+v, %v)", out.res, out.err)
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_set settlement across mesh")
 	}
-	pubItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule")
-	if err != nil || !ok || pubItem.UpdatedBy != db.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
+	pubItem, ok, err := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule")
+	if err != nil || !ok || pubItem.UpdatedBy != statestore.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
 		t.Fatalf("center DB public-read item after confirm = (%+v, %v, %v)", pubItem, ok, err)
 	}
 
@@ -1746,7 +1727,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_delete decline across mesh")
 	}
-	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); !ok {
+	if _, ok, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); !ok {
 		t.Fatal("declined public-read delete must keep key in center DB")
 	}
 
@@ -1775,7 +1756,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_delete confirm across mesh")
 	}
-	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); ok {
+	if _, ok, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); ok {
 		t.Fatal("confirmed public-read delete must remove key from center DB")
 	}
 

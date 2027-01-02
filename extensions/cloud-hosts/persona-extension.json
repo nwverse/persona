@@ -2,9 +2,9 @@
   "manifest_version": 1,
   "id": "cloud-hosts",
   "name": "Cloud Hosts",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "icon": "assets/icon.png",
-  "description": "Puts your rented servers and serverless containers on the computers' page: lists your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render, Lightning AI Studios and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the hub's sealed secrets and never leave this extension.",
+  "description": "Puts your rented servers and serverless containers on the computers' page: lists your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render, Lightning AI Studios, LiveTerminal and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the hub's sealed secrets and never leave this extension.",
   "publisher": "nwverse",
   "homepage": "https://github.com/nwverse/persona-extensions/blob/main/docs/extensions/cloud-hosts.md",
   "tags": ["cloud", "servers", "serverless", "containers", "VPS", "AWS", "GCP", "OCI"],
@@ -104,6 +104,7 @@
         ]
       },
       {"id": "lightning", "name": "Lightning AI", "vendor": "lightning"},
+      {"id": "liveterminal", "name": "LiveTerminal", "vendor": "liveterminal"},
       {
         "id": "custom",
         "name": "Custom hosts",
@@ -245,7 +246,7 @@
       "custom_hosts": {
         "type": "array",
         "title": "Custom hosts",
-        "description": "One server without an API per line, as key=value pairs separated by semicolons: name=free-vps; address=203.0.113.10; probe=tcp:22; start=/free-vps/start; stop=/free-vps/stop; console=https://panel.example.com/vps/1; expires=2027-01-31; term_days=30. See the extension's guide for every key.",
+        "description": "One server without an API per line, as key=value pairs separated by semicolons: name=free-vps; address=203.0.113.10; probe=tcp:22; start=/free-vps/start; stop=/free-vps/stop; console=https://panel.example.com/vps/1; expires=2027-01-31; term_days=30. With only a probe Persona can tell whether it answers, not turn it on or off; allow the probed address under this extension's Network and isolation.",
         "items": {"type": "string", "maxLength": 2000},
         "maxItems": 64,
         "uniqueItems": true
@@ -261,7 +262,7 @@
     {
       "name": "gcp_service_account",
       "title": "Google Cloud service account key",
-      "description": "The JSON key file of a service account with the Compute Instance Admin and/or Cloud Run Admin roles. Paste several keys one after another for several projects."
+      "description": "The JSON key file of a service account. The Compute Viewer role is enough to see your VMs; Compute Instance Admin also starts, stops and snapshots them, and Cloud Run Admin covers Cloud Run. Paste several keys one after another for several projects."
     },
     {
       "name": "oci_config",
@@ -337,6 +338,12 @@
       "hint": "last4"
     },
     {
+      "name": "liveterminal_api_token",
+      "title": "LiveTerminal API token",
+      "description": "An API token made in the LiveTerminal dashboard under API tokens, or with: lt auth token create --name persona --role read. A read token only shows your machines and their snapshots; one with the write role also starts and stops them. For several accounts, one name=token per line.",
+      "hint": "last4"
+    },
+    {
       "name": "custom_webhook_token",
       "title": "Custom hosts: webhook token",
       "description": "Optional. At least 8 characters, sent as a Bearer token with every webhook call of the custom hosts.",
@@ -356,6 +363,7 @@
       "api.machines.dev",
       "api.render.com",
       "platform.lightning.ai",
+      "app.liveterminal.ai",
       "config:pterodactyl_url",
       "config:solusvm_url",
       "config:solusvm2_url",

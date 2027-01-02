@@ -242,13 +242,11 @@ func removeTestClient(h *Hub, c *client) {
 	delete(h.clients, c)
 }
 
-// addCfgMachines adds hub.json entries to a test hub whose managers are already connected. Until startDevices, which
-// most test hubs never call, entryOwner and cfgEntries read h.cfg.Machines under h.devices.mu from the hub's goroutines
-// (a manager's bus event, an HTTP handler), so the write takes the same lock (#8639).
+// Publish a new entry list through the registry while connected managers
+// can read it. The startup configuration stays read-only.
 func addCfgMachines(h *Hub, machines ...MachineConfig) {
-	h.devices.mu.Lock()
-	defer h.devices.mu.Unlock()
-	h.cfg.Machines = append(h.cfg.Machines, machines...)
+	entries := append(h.reg().ConfigEntries(), machines...)
+	h.reg().ReplaceConfigEntries(entries, true)
 }
 
 // newTestHub builds a Hub with no machines, no clients and push disabled, so interaction logic can be exercised offline.
@@ -267,18 +265,12 @@ func newTestHubWithDeployCtx(t *testing.T, deployCtx context.Context) *Hub {
 	cfg.dir = shortTempDir(t)
 	h := withLive(&Hub{
 		deployCtx: deployCtx, cfg: cfg, version: "test", logger: log.New(io.Discard, "", 0),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		push: newPusher(cfg.dir, nil, func(string, ...any) {}),
+		clients: map[*client]struct{}{},
 		// fake nodes start sessions they never list: do not wait the full listedWaitMax on each start
 		listedWait: 50 * time.Millisecond,
 	})
+	testPush(h)
 	playManagerAsks(h) // its own cards wait for h.resolve (fleet_helpers_test.go)
-	h.push.quiesce = &h.quiesce
-	h.push.revoked = h.devtok.devices.Revoked
-	h.push.web.quiesce = &h.quiesce
-	h.push.web.revoked = h.devtok.devices.Revoked
-	h.push.hubID = h.hubID
-	h.push.onZeroAccepted = h.pushZeroAccepted
 	h.upd = newUpdater(h)
 	h.upd.Dir = filepath.Join(cfg.dir, "update")
 	h.upd.Exec = func(string) error { return errors.New("exec is not run in tests") }
@@ -322,6 +314,10 @@ func TestPhoneToolsPersist(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
+	// Other socket tests persist registrations into the same test database.
+	if err := database.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	h := newTestHub(t)
 	h.store = database
 	tools := []proto.Tool{{Name: "phone_device_info", Description: "info", InputSchema: json.RawMessage(`{"type":"object"}`)}}
@@ -404,7 +400,7 @@ func TestPhoneToolsDeviceRouting(t *testing.T) {
 	h.mu.Lock()
 	delete(h.clients, iphone)
 	h.mu.Unlock()
-	h.revoked(iphone.device)
+	h.devtok.devices.RevokeCredential(iphone.device, h.revocationDeps())
 	if len(h.phoneToolList()) != 0 {
 		t.Fatal("revoked credential retained tools")
 	}

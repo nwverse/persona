@@ -7,7 +7,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 type agyTitleBook = panebind.AgyTitleBook
@@ -18,15 +20,15 @@ func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *agyRo
 		conversation,
 		agyAgent,
 		panebind.StandInTitle,
-		isStartScriptTitle,
+		transcript.IsStartScriptTitle,
 		func(string) (proto.Session, bool) {
-			r, _, ok := n.runtimes.rowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
+			r, _, ok := n.runtimes.RowOf(cmp.Or(n.agyPrefixForRoot(n.agyRootKnownFor(conversation)), agyAgent+"-") + conversation)
 			return r, ok
 		},
 		func() string { return n.agyNativeTitleIn(conversation, pass) },
 		func() string {
 			if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
-				return promptTitle(u.First())
+				return metadata.PromptTitle(u.First())
 			}
 			return ""
 		},
@@ -34,8 +36,8 @@ func (n *Node) agyPaneTitleIn(s *proto.Session, conversation string, pass *agyRo
 			if n.state == nil {
 				return ""
 			}
-			if st, ok := n.state.get(s.SessionID); ok {
-				return st.StartTitle
+			if st, ok := n.state.Get(s.SessionID); ok {
+				return st.StartTitle()
 			}
 			return ""
 		},
@@ -49,7 +51,7 @@ func (n *Node) syncAgyHerdrTitle(id, pane, conversation string, s proto.Session)
 	if pane == "" || ref.Kind != host.Herdr {
 		return
 	}
-	title := panebind.AgyHerdrSyncTitle(s, panebind.StandInTitle, agyAgent, isStartScriptTitle)
+	title := panebind.AgyHerdrSyncTitle(s, panebind.StandInTitle, agyAgent, transcript.IsStartScriptTitle)
 	if title == "" {
 		return
 	}

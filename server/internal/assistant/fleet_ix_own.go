@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // ---- the interaction queue as the assistant's own (its interaction_answer tool, the channels) ----
@@ -130,7 +131,7 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		q := &askedOne{cancel: cancel}
-		if ix.ToolName == sessionReviewTool {
+		if toolcaps.ForQuestion(ix.ToolName).Review() {
 			q.ready = make(chan struct{})
 		}
 		f.asked[ix.ID] = q
@@ -160,7 +161,7 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 			if r.Dismiss && ctx.Err() != nil {
 				return // withdrawn: it knows
 			}
-			if ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+			if toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 				return // delivered in the authenticated resolve request before its outcome was recorded
 			}
 			if r.Dismiss && r.Reason == "" && r.AnsweredBy == "" && len(r.Answers) == 0 && s.ownQuestionExpired(ix) {

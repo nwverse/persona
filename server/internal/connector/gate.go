@@ -413,6 +413,30 @@ func outboundPrivacy(ctx context.Context) func(context.Context) bool {
 	return fn
 }
 
+type outboundPreviewKey struct{}
+
+// WithOutboundPreviewCheck lets the host inspect a connector's canonical outbound message preview
+// before an otherwise authorized write executes immediately (Allow rule, live batch, or guarded
+// auto-confirm). Returning true requires a fresh owner confirmation card.
+func WithOutboundPreviewCheck(ctx context.Context, needsOwner func(context.Context, *proto.ApprovalMessagePreview) bool) context.Context {
+	return context.WithValue(ctx, outboundPreviewKey{}, needsOwner)
+}
+
+func outboundPreviewCheck(ctx context.Context) func(context.Context, *proto.ApprovalMessagePreview) bool {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(outboundPreviewKey{}).(func(context.Context, *proto.ApprovalMessagePreview) bool)
+	return fn
+}
+
+type describedAction struct {
+	ok               bool
+	act              Action
+	summary          string
+	summaryTruncated bool
+}
+
 func confirmsEach(ctx context.Context) bool {
 	if ctx == nil {
 		return false
@@ -429,12 +453,77 @@ func ConfirmsEach(ctx context.Context) bool { return confirmsEach(ctx) }
 const cardMost = 16000
 
 // card is Describe's words as the card shows them: at most cardMost runes, saying how much was left out.
-func card(summary string) string {
+// The bool reports whether the card cap cut the summary, so the caller can downgrade the review state.
+func card(summary string) (text string, truncated bool) {
 	r := []rune(summary)
 	if len(r) <= cardMost {
-		return summary
+		return summary, false
 	}
-	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost)
+	return string(r[:cardMost]) + fmt.Sprintf("\n\n（后面还有 %d 字，卡片只显示前 %d 字）", len(r)-cardMost, cardMost), true
+}
+
+// resolveActionOutboundReviewState resolves a connector action's additive outbound review state declaration
+// with the server precedence: outward message channels, canonical previews and explicit message declarations
+// are message; an absent (legacy connector) or unrecognized declaration is unknown (fail closed); and an
+// external_operation_complete is downgraded to external_operation_incomplete when the server card cap
+// truncated or blanked the summary.
+func resolveActionOutboundReviewState(name string, act Action, summary string, summaryTruncated bool) proto.OutboundReviewState {
+	declared := proto.ParseOutboundReviewState(string(act.OutboundReviewState))
+	if act.Preview != nil || proto.OutwardMessageChannel(name) || declared == proto.OutboundReviewStateMessage {
+		return proto.OutboundReviewStateMessage
+	}
+	switch declared {
+	case proto.OutboundReviewStateExternalOperationComplete:
+		if summaryTruncated || strings.TrimSpace(summary) == "" {
+			return proto.OutboundReviewStateExternalOperationIncomplete
+		}
+		return proto.OutboundReviewStateExternalOperationComplete
+	case proto.OutboundReviewStateExternalOperationIncomplete, proto.OutboundReviewStateOpaqueAgentProxy, proto.OutboundReviewStateUnknown:
+		return declared
+	default:
+		return proto.OutboundReviewStateUnknown
+	}
+}
+
+// actionOutboundReviewState evaluates the review floor an action's resolved outbound review state would
+// require if the action were prepared as a card. It is used by the persisted-UserRule path so a direct
+// ThroughRule decision cannot bypass a non-message state or the review floor.
+func actionOutboundReviewState(name string, act Action, summary string, summaryTruncated bool) (proto.OutboundReviewState, bool) {
+	state := resolveActionOutboundReviewState(name, act, summary, summaryTruncated)
+	ix := proto.Interaction{
+		Kind: proto.IxPermission, ToolName: name, Summary: summary,
+		OutboundReviewState: state, MessagePreview: act.Preview,
+	}
+	if state == proto.OutboundReviewStateMessage {
+		ix.OutwardWrite = true
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	return ix.OutboundReviewState, ix.RequiresReview
+}
+
+// ActionOutboundReviewState resolves an action's outbound review state and review floor after applying the
+// server card cap to summary, for callers deciding whether a card may offer persistent auto-allow options.
+func ActionOutboundReviewState(name string, act Action, summary string) (proto.OutboundReviewState, bool) {
+	text, truncated := card(summary)
+	return actionOutboundReviewState(name, act, text, truncated)
+}
+
+// guardedAutoConfirmFloorOK reports whether the resolved outbound review state satisfies the cardless guarded
+// auto-confirm floor: only a complete canonical message preview or a complete, untruncated external operation
+// summary qualifies. opaque_agent_proxy, incomplete or unknown states, an absent declaration, a missing or
+// truncated preview and a truncated summary all fall back to the phone confirmation card.
+func guardedAutoConfirmFloorOK(state proto.OutboundReviewState, summary string, summaryTruncated bool, preview *proto.ApprovalMessagePreview) bool {
+	if summaryTruncated {
+		return false
+	}
+	switch state {
+	case proto.OutboundReviewStateMessage:
+		return preview != nil && !preview.Truncated && strings.TrimSpace(preview.Body) != ""
+	case proto.OutboundReviewStateExternalOperationComplete:
+		return strings.TrimSpace(summary) != ""
+	default:
+		return false
+	}
 }
 
 // gatePlan is the result of evaluating the write gate before asking the owner on the phone:
@@ -449,9 +538,13 @@ type gatePlan struct {
 	summary     string
 	// preview is the optional canonical outbound message preview described by the connector.
 	preview *proto.ApprovalMessagePreview
+	// outboundReviewState is the server-resolved outbound review state of the prepared card.
+	outboundReviewState proto.OutboundReviewState
+	cardTruncated       bool
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
-	format string
-	batch  *batchOwner
+	format    string
+	batch     *batchOwner
+	ownerOnly bool
 }
 
 // prepareGate evaluates the write gate up to (but not including) displaying the phone approval card.
@@ -459,24 +552,45 @@ type gatePlan struct {
 func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPolicy, pol gatePolicy, c Connector, a Actions, name string, args json.RawMessage, onUsed func(ctx context.Context, id string, used int)) gatePlan {
 	each := confirmsEach(ctx)
 	privacy := outboundPrivacy(ctx)
+	previewCheck := outboundPreviewCheck(ctx)
+	hasPrecheck := privacy != nil || previewCheck != nil
 	cc, _ := CallContextOf(ctx)
 	call := gateCall{conversation: cc.ConversationID, owner: OwnerCallerOf(ctx), roles: cc.CallerRoles}
-	d, rule, used := decide(rules, c.Manifest(), c.ID(), name, args, !each && privacy == nil, call)
+	d, rule, _ := decide(rules, c.Manifest(), c.ID(), name, args, false, call)
 	if d == Allow && each {
 		d = Confirm
 	}
-	if d == Allow && privacy != nil {
-		if privacy(ctx) {
-			d = Confirm
-		} else {
-			privacy = nil
-			if rule != nil && rule.use != nil {
-				d, rule, used = decide(rules, c.Manifest(), c.ID(), name, args, true, call)
-			}
+	var (
+		desc    describedAction
+		clamped bool
+	)
+	describeOnce := func() (describedAction, *proto.ToolResult) {
+		if desc.ok {
+			return desc, nil
 		}
+		act, summary, err := a.Describe(ctx, name, args)
+		if err != nil {
+			res := proto.TextResult(err.Error(), true)
+			return describedAction{}, &res
+		}
+		text, truncated := card(summary)
+		desc = describedAction{ok: true, act: act, summary: text, summaryTruncated: truncated}
+		return desc, nil
 	}
-	if d == Allow && rule != nil && rule.use != nil && used > 0 && onUsed != nil && rule.use.id != "" {
-		onUsed(ctx, rule.use.id, used)
+	if d == Allow && hasPrecheck {
+		needsOwner := privacy != nil && privacy(ctx)
+		if !needsOwner && previewCheck != nil {
+			got, errRes := describeOnce()
+			if errRes != nil {
+				return gatePlan{result: errRes}
+			}
+			needsOwner = (got.act.Preview != nil && len(got.act.Preview.Attachments) > 0) || previewCheck(ctx, got.act.Preview)
+		}
+		if needsOwner {
+			d, clamped = Confirm, true
+		} else {
+			privacy, previewCheck = nil, nil
+		}
 	}
 	switch d {
 	case Deny:
@@ -488,8 +602,29 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		res := proto.ErrorResult(proto.ToolErrorDeclined, text, 0)
 		return gatePlan{result: &res}
 	case Allow:
+		if rule != nil && rule.fromUser {
+			got, errRes := describeOnce()
+			if errRes != nil {
+				return gatePlan{result: errRes}
+			}
+			state, requiresReview := actionOutboundReviewState(name, got.act, got.summary, got.summaryTruncated)
+			if state != proto.OutboundReviewStateMessage || requiresReview {
+				return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+			}
+		}
 		if rule != nil && rule.matchedRole != "" && !emitCallerRoleAudit(ctx, pol.callerRoleAudit, newCallerRoleAudit(c, rule, cc, name, args)) {
-			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, "")
+			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+		}
+		// Consume a turn-limited or TTL user rule only once every fallback has been ruled out and this
+		// call really returns ThroughRule, so a card fallback never spends a use or persists used_count.
+		if rule != nil && rule.use != nil {
+			used, ok := rule.use.tryConsume(userRuleNow())
+			if !ok {
+				return prepareCardFor(ctx, nil, autoConfirm, c, a, name, args, privacy, previewCheck, "", clamped, desc)
+			}
+			if used > 0 && onUsed != nil && rule.use.id != "" {
+				onUsed(ctx, rule.use.id, used)
+			}
 		}
 		if rule != nil && rule.scope != "" && pol.autoAllowed != nil {
 			pol.autoAllowed(ctx, rule.ruleID, c.ID(), name)
@@ -511,40 +646,52 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 			}
 		}
 		notice := ""
-		if hasPolicy && w.batchable() && pol.batches != nil && (privacy == nil || !privacy(ctx)) {
-			key := batchKey{conversation: w.conversation, connector: c.ID(), action: name, resource: w.resource}
-			for batch == nil {
-				t, wait, ok := pol.batches.take(key, batchNow())
-				switch {
-				case ok:
-					return gatePlan{through: t}
-				case wait != nil:
-					batchWaiting()
-					select {
-					case <-wait.done:
-						if wait.grant.refused { // the batch's card was not allowed: this write goes with it
-							res := proto.ErrorResult(proto.ToolErrorDeclined, "The user did not allow the batch "+name+" belongs to.", 0)
-							return gatePlan{result: &res}
-						}
-						if wait.grant.detached {
-							res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-								Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
-							return gatePlan{result: &res}
-						}
-					case <-ctx.Done():
-						res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-							Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
-						return gatePlan{result: &res}
-					}
-				default:
-					if g := pol.batches.open(key); g != nil {
-						batch = &batchOwner{key: key, grant: g}
-					}
+		if hasPolicy && w.batchable() && pol.batches != nil {
+			batchBlocked := clamped || (privacy != nil && privacy(ctx))
+			if !batchBlocked && previewCheck != nil {
+				got, errRes := describeOnce()
+				if errRes != nil {
+					return gatePlan{result: errRes}
+				}
+				batchBlocked = (got.act.Preview != nil && len(got.act.Preview.Attachments) > 0) || previewCheck(ctx, got.act.Preview)
+				if batchBlocked {
+					clamped = true
 				}
 			}
-			notice = batchNotice(ctx, name, w.resource)
+			if !batchBlocked {
+				key := batchKey{conversation: w.conversation, connector: c.ID(), action: name, resource: w.resource}
+				for batch == nil {
+					t, wait, ok := pol.batches.take(key, batchNow())
+					switch {
+					case ok:
+						return gatePlan{through: t}
+					case wait != nil:
+						batchWaiting()
+						select {
+						case <-wait.done:
+							if wait.grant.refused { // the batch's card was not allowed: this write goes with it
+								res := proto.ErrorResult(proto.ToolErrorDeclined, "The user did not allow the batch "+name+" belongs to.", 0)
+								return gatePlan{result: &res}
+							}
+							if wait.grant.detached {
+								res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
+									Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
+								return gatePlan{result: &res}
+							}
+						case <-ctx.Done():
+							res := proto.TextResult(fmt.Sprintf("%s did not run: stopped waiting for an earlier confirmation (%v).", name, ctx.Err()), true)
+							return gatePlan{result: &res}
+						}
+					default:
+						if g := pol.batches.open(key); g != nil {
+							batch = &batchOwner{key: key, grant: g}
+						}
+					}
+				}
+				notice = batchNotice(ctx, name, w.resource)
+			}
 		}
-		plan := prepareCardFor(ctx, rule, autoConfirm, c, a, name, args, privacy, notice)
+		plan := prepareCardFor(ctx, rule, autoConfirm, c, a, name, args, privacy, previewCheck, notice, clamped, desc)
 		if plan.needsCard {
 			plan.batch = batch
 			return plan
@@ -572,11 +719,12 @@ type gatePolicy struct {
 
 // prepareCardFor evaluates guarded auto-confirm and otherwise describes the action for an approval card.
 func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPolicy, c Connector, a Actions, name string, args json.RawMessage,
-	privacy func(context.Context) bool, notice string) gatePlan {
+	privacy func(context.Context) bool, previewCheck func(context.Context, *proto.ApprovalMessagePreview) bool, notice string, clamped bool, desc describedAction) gatePlan {
 	var (
-		act     Action
-		summary string
-		err     error
+		act              Action
+		summary          string
+		summaryTruncated bool
+		err              error
 	)
 	// Guarded conditional auto-confirm requires ALL of:
 	//  1. no explicit Confirm rule in connector_gate (rule == nil)
@@ -586,7 +734,7 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 	//  5. an enabled hub-side AutoConfirmPolicy matching that extension, connector and exact action
 	//  6. a valid, unexpired, TTL-bounded AutoConfirmGrant returned from negotiated actions.describe
 	// If any condition is unmet, fall back to the ordinary phone confirmation card.
-	if rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
+	if !clamped && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
 		if aa, ok := a.(ApprovalActions); ok {
 			if ic, ok := c.(IdentifiedConnector); ok {
 				if ident, ok := ic.ExtensionIdentity(); ok {
@@ -597,8 +745,13 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 							res := proto.TextResult(err.Error(), true)
 							return gatePlan{result: &res}
 						}
-						summary = card(summary)
-						if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) && (privacy == nil || !privacy(ctx)) {
+						summary, summaryTruncated = card(summary)
+						state := resolveActionOutboundReviewState(name, act, summary, summaryTruncated)
+						if validateAutoConfirmGrant(grant, autoConfirmNow(), match.maxTTL) &&
+							guardedAutoConfirmFloorOK(state, summary, summaryTruncated, act.Preview) &&
+							(act.Preview == nil || len(act.Preview.Attachments) == 0) &&
+							(privacy == nil || !privacy(ctx)) &&
+							(previewCheck == nil || !previewCheck(ctx, act.Preview)) {
 							return gatePlan{
 								through: LetThrough{
 									Kind:    ThroughAutoConfirm,
@@ -627,12 +780,16 @@ func prepareCardFor(ctx context.Context, rule *Rule, autoConfirm []AutoConfirmPo
 			}
 		}
 	}
-	act, summary, err = a.Describe(ctx, name, args)
-	if err != nil {
-		res := proto.TextResult(err.Error(), true)
-		return gatePlan{result: &res}
+	if desc.ok {
+		act, summary, summaryTruncated = desc.act, desc.summary, desc.summaryTruncated
+	} else {
+		act, summary, err = a.Describe(ctx, name, args)
+		if err != nil {
+			res := proto.TextResult(err.Error(), true)
+			return gatePlan{result: &res}
+		}
+		summary, summaryTruncated = card(summary)
 	}
-	summary = card(summary)
 confirmCard:
 	through := LetThrough{Kind: ThroughCard, Summary: summary}
 	if act.Visible != "" {
@@ -641,7 +798,17 @@ confirmCard:
 	if notice != "" {
 		summary += "\n\n" + notice
 	}
-	return gatePlan{through: through, needsCard: true, summary: summary, preview: act.Preview, format: cardFormat(act.Format)}
+	wp, declared := c.Manifest().WritePolicyFor(name)
+	return gatePlan{
+		through:             through,
+		needsCard:           true,
+		summary:             summary,
+		preview:             act.Preview,
+		outboundReviewState: resolveActionOutboundReviewState(name, act, summary, summaryTruncated),
+		cardTruncated:       summaryTruncated,
+		format:              cardFormat(act.Format),
+		ownerOnly:           declared && wp.Ledger != "",
+	}
 }
 
 // cardFormat is a connector's Action.Format as the card takes it: Markdown when it says so, literal text otherwise

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -267,7 +268,7 @@ func TestExtensionReadAuthorizationUsesCurrentAssistant(t *testing.T) {
 	h, srv, _ := managersHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Kind: "local"}, {ID: "mb", Kind: "local"}}
 	builtin := assistantwire.AssistantID
-	aToken, bToken := extTokenPrefix+randomToken(), extTokenPrefix+randomToken()
+	aToken, bToken := extTokenPrefix+httpauth.RandomToken(), extTokenPrefix+httpauth.RandomToken()
 	legacy := &extwire.Authorized{OK: true, Extension: trustExtension}
 	var reply atomic.Pointer[extwire.Authorized]
 	answer := func(token string, result func() *extwire.Authorized) func(string, json.RawMessage) (any, error) {
@@ -292,7 +293,7 @@ func TestExtensionReadAuthorizationUsesCurrentAssistant(t *testing.T) {
 	a := connectGuardManager(t, h, srv.URL, builtin, answer(aToken, func() *extwire.Authorized { return legacy }))
 	bAnswer := answer(bToken, reply.Load)
 	b := connectGuardManager(t, h, srv.URL, trustManager, bAnswer)
-	if _, err := h.moveMachine(t.Context(), "mb", trustManager); err != nil {
+	if _, err := h.reg().MoveMachine(t.Context(), "mb", trustManager); err != nil {
 		t.Fatal(err)
 	}
 	for _, pair := range []struct {
@@ -301,7 +302,7 @@ func TestExtensionReadAuthorizationUsesCurrentAssistant(t *testing.T) {
 	}{{a, "ma"}, {b, "mb"}} {
 		id := pair.machine
 		pair.m.report(t, devicewire.State{Machine: proto.Machine{ID: id, Name: id}})
-		eventually(t, 5*time.Second, id+" in the hub", func() bool { return h.localMachine(id) != nil })
+		eventually(t, 5*time.Second, id+" in the hub", func() bool { return h.reg().MachineByID(id) != nil })
 		h.takeFleetSessions(assistantwire.FleetSessions{MachineID: wireids.MachineID(id), Sessions: []proto.Session{
 			{MachineID: id, SessionID: "regular", Title: "REGULAR", Cwd: "/work/project"},
 			{MachineID: id, SessionID: "track", Title: "TRACK-" + id, Space: "health"},

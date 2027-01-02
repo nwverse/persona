@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop/a2astore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 )
 
 // A2A protocol and JSON-RPC admission rules for the session A2A endpoint (#34788, Lane C2). The root HTTP handler
@@ -132,7 +132,7 @@ func RPCFailure(err error, errs RPCErrors) (code int, message string) {
 		code = CodeTaskCancel
 	case errors.Is(err, ErrPush):
 		code = CodePushUnsupported
-	case errors.Is(err, ErrUnsupported), errors.Is(err, db.ErrA2ATargetBusy):
+	case errors.Is(err, ErrUnsupported), errors.Is(err, a2astore.ErrA2ATargetBusy):
 		code = CodeOperationBusy
 	case errors.Is(err, ErrContent):
 		code = CodeContentRejected

@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 )
 
 // Tests in agyoutside_test.go replace this read; production queries conversation_summaries.db.
@@ -16,7 +17,7 @@ func (c agyCLI) status(id string, a host.Agent, now time.Time, _ *listRound) str
 	n := c.n
 	return agy.ResolveLiveStatus(
 		a.AgentStatus,
-		n.workSent.recent(a.PaneID, now),
+		n.workSent.Recent(a.PaneID, now),
 		func() string { return n.agySelfHealBlocked(id, a, now) },
 		func() { n.noteBlockedAt(id, false, now) },
 	)
@@ -38,7 +39,7 @@ func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string
 		func(ctx context.Context, conv string) bool {
 			return agySummaryIdle(ctx, n.agyRootKnownFor(conv), conv)
 		},
-		n.dialogScreen,
+		n.DialogScreen,
 		func() bool {
 			view := n.panes.View()
 			return view.AgyReport(a.PaneID) == report && view.AgyReported(panebind.PaneRow(a)).Agreed() == conversation
@@ -52,5 +53,5 @@ func agySummaryIdle(ctx context.Context, root, conversation string) bool {
 }
 
 func readAgySummaryStatus(ctx context.Context, root, conversation string) (string, bool, error) {
-	return agy.ReadSummaryStatus(ctx, codexSQLiteProgram, root, conversation)
+	return agy.ReadSummaryStatus(ctx, codexhistory.SQLiteProgram, root, conversation)
 }

@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/publicpage"
 )
@@ -39,17 +39,17 @@ func ValidToken(token string) bool { return reviewTokenPattern.MatchString(token
 func ValidAssetID(id string) bool  { return reviewAssetIDPattern.MatchString(id) }
 
 type Store interface {
-	UpdateReviewReviewerName(ctx context.Context, snapshotID, reviewerID, displayName string) (*db.ReviewReviewerIdentity, error)
-	CreateReviewComment(ctx context.Context, comment db.ReviewComment) (db.ReviewComment, error)
-	ReviewSnapshotByTokenHash(ctx context.Context, tokenHash string) (*db.ReviewSnapshot, error)
-	ReviewSnapshotAssetsMeta(ctx context.Context, snapshotID string) ([]db.ReviewSnapshotAsset, error)
-	ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string) (*db.ReviewSnapshotAsset, error)
-	ReviewReviewerByCookieHash(ctx context.Context, cookieHash string) (*db.ReviewReviewerIdentity, error)
-	CreateReviewReviewer(ctx context.Context, id, cookieHash string) (*db.ReviewReviewerIdentity, error)
+	UpdateReviewReviewerName(ctx context.Context, snapshotID, reviewerID, displayName string) (*reviewstore.ReviewReviewerIdentity, error)
+	CreateReviewComment(ctx context.Context, comment reviewstore.ReviewComment) (reviewstore.ReviewComment, error)
+	ReviewSnapshotByTokenHash(ctx context.Context, tokenHash string) (*reviewstore.ReviewSnapshot, error)
+	ReviewSnapshotAssetsMeta(ctx context.Context, snapshotID string) ([]reviewstore.ReviewSnapshotAsset, error)
+	ReviewSnapshotAsset(ctx context.Context, snapshotID, assetID string) (*reviewstore.ReviewSnapshotAsset, error)
+	ReviewReviewerByCookieHash(ctx context.Context, cookieHash string) (*reviewstore.ReviewReviewerIdentity, error)
+	CreateReviewReviewer(ctx context.Context, id, cookieHash string) (*reviewstore.ReviewReviewerIdentity, error)
 	IsReviewUnlocked(ctx context.Context, snapshotID, reviewerID string, passcodeVersion int) (bool, error)
 	RecordReviewUnlock(ctx context.Context, snapshotID, reviewerID string, passcodeVersion int, inviteID string) error
-	ReviewComments(ctx context.Context, snapshotID, viewerReviewerID string) ([]db.ReviewComment, error)
-	ReviewInviteByID(ctx context.Context, snapshotID, inviteID string) (*db.ReviewSnapshotInvite, error)
+	ReviewComments(ctx context.Context, snapshotID, viewerReviewerID string) ([]reviewstore.ReviewComment, error)
+	ReviewInviteByID(ctx context.Context, snapshotID, inviteID string) (*reviewstore.ReviewSnapshotInvite, error)
 	MarkReviewInviteUsed(ctx context.Context, inviteID string, at time.Time) error
 }
 
@@ -121,7 +121,7 @@ func NewID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func Status(snapshot db.ReviewSnapshot, now time.Time) assistantwire.ReviewShareStatus {
+func Status(snapshot reviewstore.ReviewSnapshot, now time.Time) assistantwire.ReviewShareStatus {
 	if snapshot.RevokedAt != nil {
 		return assistantwire.ReviewShareStatusRevoked
 	}
@@ -173,7 +173,7 @@ func (access *Access) Serve(w http.ResponseWriter, r *http.Request, store Store,
 	r = r.WithContext(ctx)
 
 	snap, err := store.ReviewSnapshotByTokenHash(ctx, tokenHash)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		NotFound(w)
 		return
 	}
@@ -190,7 +190,7 @@ func (access *Access) Serve(w http.ResponseWriter, r *http.Request, store Store,
 		return
 	}
 
-	var inv *db.ReviewSnapshotInvite
+	var inv *reviewstore.ReviewSnapshotInvite
 	if rawInv := extractReviewInviteParam(r); rawInv != "" {
 		verified, errCode, errMsg, status := verifyReviewInvite(ctx, store, gateway, snap.ID, rawInv, now)
 		if errCode != "" {
@@ -247,7 +247,7 @@ func extractReviewInviteParam(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("inv"))
 }
 
-func verifyReviewInvite(ctx context.Context, store Store, gateway Gateway, snapshotID, rawInv string, now time.Time) (*db.ReviewSnapshotInvite, string, string, int) {
+func verifyReviewInvite(ctx context.Context, store Store, gateway Gateway, snapshotID, rawInv string, now time.Time) (*reviewstore.ReviewSnapshotInvite, string, string, int) {
 	if len(rawInv) > 256 {
 		return nil, "invalid_invite", "Invalid review invite", http.StatusForbidden
 	}
@@ -260,7 +260,7 @@ func verifyReviewInvite(ctx context.Context, store Store, gateway Gateway, snaps
 		return nil, "invalid_invite", "Invalid review invite", http.StatusForbidden
 	}
 	inv, err := store.ReviewInviteByID(ctx, snapshotID, inviteID)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		return nil, "invalid_invite", "Invalid review invite", http.StatusForbidden
 	}
 	if err != nil {

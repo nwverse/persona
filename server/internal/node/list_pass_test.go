@@ -12,7 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/resident/listpush"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,9 +41,9 @@ func TestSessionListPassMatchesPerRowLookups(t *testing.T) {
 		t.Run(layout, func(t *testing.T) {
 			t.Setenv("PERSONA_HOME", "")
 			n, _, home := herdrNode(t)
-			n.codices = newCodexRegistry()
-			n.codices.scan = func() []codexProcess { return nil }
-			n.configureCodex(proto.CodexConfig{})
+			resetCodexPool(n)
+			setProcesses(n, func() []codexdiscovery.Process { return nil })
+			n.codexPool.Configure(proto.CodexConfig{})
 			current, former := filepath.Join(home, ".persona"), filepath.Join(home, compat.StateDir)
 			switch layout {
 			case "former":
@@ -73,7 +78,7 @@ func TestSessionListPassMatchesPerRowLookups(t *testing.T) {
 
 			list := func(pass *listRound) string {
 				t.Helper()
-				b, err := json.Marshal(n.sessionListIn(context.Background(), false, pass))
+				b, err := json.Marshal(n.BuildRows(context.Background(), false, pass))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -101,8 +106,8 @@ func TestSessionListPassMatchesPerRowLookups(t *testing.T) {
 					t.Errorf("%s is not listed: %s", id, want)
 				}
 			}
-			if pass.persona == nil || !pass.persona.assistantProject(n.assistantProject()) {
-				t.Errorf("the pass did not keep this node's assistant directories (%v), want %q among them", pass.persona, n.assistantProject())
+			if pass.persona == nil || !pass.persona.assistantProject(sessionexec.AssistantProjectName(n.home)) {
+				t.Errorf("the pass did not keep this node's assistant directories (%v), want %q among them", pass.persona, sessionexec.AssistantProjectName(n.home))
 			}
 		})
 	}
@@ -124,8 +129,8 @@ func TestDecorateFindsTheAssistantProjectThroughThePass(t *testing.T) {
 		s := proto.Session{SessionID: id, Agent: "claude", Status: proto.StatusOffline, Cwd: work}
 		n.decorateIn(&s, pass)
 	}
-	if pass.persona == nil || !pass.persona.assistantProject(n.assistantProject()) {
-		t.Fatalf("the pass did not keep this node's assistant directories (%v), want %q among them", pass.persona, n.assistantProject())
+	if pass.persona == nil || !pass.persona.assistantProject(sessionexec.AssistantProjectName(n.home)) {
+		t.Fatalf("the pass did not keep this node's assistant directories (%v), want %q among them", pass.persona, sessionexec.AssistantProjectName(n.home))
 	}
 }
 
@@ -135,8 +140,8 @@ func TestTranscriptPathTakesTheRolloutStatFromThePass(t *testing.T) {
 	n := remoteTestNode(t)
 	const thread = "0e000000-0000-4000-8000-000000000021"
 	writeRollout(t, n.home, thread, "/work/app", time.Now(), time.Now(), event("task_started"))
-	path := rolloutPath(n.codexHome(), thread)
-	id := n.registerCodex(n.codexHome(), thread, path)
+	path := codexhistory.RolloutPath(n.codexHome(), thread)
+	id := n.codexPool.Register(n.codexHome(), thread, path)
 	if path == "" || id == "" {
 		t.Fatalf("rollout %q registered as %q", path, id)
 	}
@@ -150,7 +155,7 @@ func TestTranscriptPathTakesTheRolloutStatFromThePass(t *testing.T) {
 	if got := n.transcriptPathIn(id, pass); got != path {
 		t.Fatalf("within the pass the transcript is %q, want the rollout it stat'ed %q", got, path)
 	}
-	if got := n.transcriptPath(id); got != "" {
+	if got := n.TranscriptPath(id); got != "" {
 		t.Fatalf("without a pass the removed rollout is still found: %q", got)
 	}
 }
@@ -161,19 +166,18 @@ func TestSessionListMixesEverySource(t *testing.T) {
 	const pre = "0e000000-0000-4000-8000-00000000003"
 	const claude, codex, trae, cursor, plugin, pi, resting, stopped = pre + "1", pre + "2", pre + "3", pre + "4", pre + "5", pre + "6", pre + "7", pre + "8"
 	n, _, home := herdrNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	n.codexPool.Configure(proto.CodexConfig{})
 	work := t.TempDir()
 	writeDrift(t, home, claude, work, work)
 	writeDrift(t, home, resting, work, work)
 	for _, id := range []string{codex, stopped} {
 		writeRollout(t, home, id, work, time.Now(), time.Now().Add(-time.Hour), event("task_started"), event("task_complete"))
 	}
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime = true, agyAgent
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle},
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: "agy-" + agyTestID, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle},
 		{SessionID: "desktop-agy-" + agyOtherTestID, Agent: "renamed-desktop", Status: proto.StatusIdle}})
 	for id, agent := range map[string]string{claude: "claude", codex: "codex", trae: traexAgent, cursor: cursorAgent, plugin: opencodeAgent,
 		pi: piAgent, "agy-w1-agy": agyAgent, "gemini-w1-gemini": "gemini"} {
@@ -182,12 +186,12 @@ func TestSessionListMixesEverySource(t *testing.T) {
 
 	list := func(pass *listRound) (map[string]proto.Session, string) {
 		t.Helper()
-		rows := n.sessionListIn(context.Background(), false, pass)
+		rows := n.BuildRows(context.Background(), false, pass)
 		byID := map[string]proto.Session{}
 		for _, s := range rows {
 			byID[s.SessionID] = s
 		}
-		if len(byID) != len(rows) || pass != nil && n.sessionListIncomplete(pass, false) {
+		if len(byID) != len(rows) || pass != nil && n.listing().Incomplete(pass, false) {
 			t.Fatalf("an id is listed twice, or a list that read every source is incomplete: %+v", rows)
 		}
 		b, _ := json.Marshal(rows)
@@ -208,7 +212,7 @@ func TestSessionListMixesEverySource(t *testing.T) {
 	if app := rows["desktop-agy-"+agyOtherTestID]; app.Cwd != home || rows[codex].Status != proto.StatusDone {
 		t.Errorf("an Antigravity app row under another name is in %q; a Codex whose rollout ended its turn is %q", app.Cwd, rows[codex].Status)
 	}
-	if rows[trae].CodexRoute != codexRouteTerminal || rows[codex].CodexRoute == "" || rows[claude].CodexRoute != "" {
+	if rows[trae].CodexRoute != codexdaemon.RouteTerminal || rows[codex].CodexRoute == "" || rows[claude].CodexRoute != "" {
 		t.Errorf("routes: trae %q, codex %q, claude %q", rows[trae].CodexRoute, rows[codex].CodexRoute, rows[claude].CodexRoute)
 	}
 	cur, ag := rows[cursor].Capabilities, rows["agy-w1-agy"].Capabilities
@@ -228,7 +232,7 @@ func TestSessionListSameIDFromPaneAndTranscriptIsOneRow(t *testing.T) {
 	writeDrift(t, home, id, home, home)
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", AgentStatus: proto.StatusIdle, Cwd: home})
 	for range 2 { // the offline scan cold, then cached
-		if rows := n.sessionListIn(t.Context(), false, newListRound()); len(rows) != 1 || rows[0].SessionID != id {
+		if rows := n.BuildRows(t.Context(), false, newListRound()); len(rows) != 1 || rows[0].SessionID != id {
 			t.Fatalf("session %s: want exactly one row: %+v", id, rows)
 		}
 	}
@@ -258,9 +262,9 @@ func BenchmarkGuestDirChecks(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				dirs := newListRound().guestDirs()
+				dirs := n.guestPaths(newListRound())
 				for _, cwd := range cwds {
-					if !dirs.ext(n, cwd) || dirs.room(n, cwd) {
+					if !dirs.Extension(cwd) || dirs.Room(cwd) {
 						b.Fatalf("%q should be an extension guest directory", cwd)
 					}
 				}
@@ -270,4 +274,4 @@ func BenchmarkGuestDirChecks(b *testing.B) {
 }
 
 // listKey computes the same key when there is no previous size to reuse.
-func listKey(list []proto.Session) string { return nodekit.ListKey(list, 0) }
+func listKey(list []proto.Session) string { return listpush.ListKey(list, 0) }

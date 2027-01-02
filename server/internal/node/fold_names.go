@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,6 +27,6 @@ func canonicalizeFoldInteraction(ix *proto.Interaction) {
 	ix.ToolName = compat.FoldCanonicalName(ix.ToolName, ix.ToolInput)
 	ix.ToolInput = innerArgs
 	if strings.TrimSpace(ix.Summary) == "" {
-		ix.Summary = toolSummary(inner, innerArgs)
+		ix.Summary = hooks.ToolSummary(inner, innerArgs)
 	}
 }

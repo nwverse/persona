@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 func TestReadyPollKeepsFixtureAndProductionCadence(t *testing.T) {
@@ -102,7 +103,7 @@ func TestClaudeStartupFailureBeforeReady(t *testing.T) {
 func TestClaudeRestoreRetainsExplicitModelAndEffort(t *testing.T) {
 	n, _ := testNode(t)
 	for _, effort := range []string{"xhigh", "max", effortAuto} {
-		argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", Model: "gateway-model", Effort: effort}, startID)
+		argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude", Model: "gateway-model", Effort: effort}, startID)
 		if !ok || !strings.Contains(argv[1], "--model gateway-model") || !strings.Contains(argv[1], "--resume "+startID) {
 			t.Fatalf("resume command lost its model or session: %q", argv)
 		}
@@ -126,7 +127,9 @@ func TestClaudeDetectsShellReturnBeforeAgentDiscovery(t *testing.T) {
 			frames: []string{"a launcher quit immediately\n$ "}, missing: true}}
 		n.hosts = host.NewRegistry(h)
 		started := time.Now()
-		_, err := n.waitReady(t.Context(), "orca:t1:l1", &startProbe{startFile: consumed})
+		probe := testShellProbe("", "", "", "", nil)
+		probe.TypedLine(consumed, "")
+		_, err := n.waitReady(t.Context(), "orca:t1:l1", probe)
 		if err == nil || !strings.Contains(err.Error(), "a launcher quit immediately") || time.Since(started) > 4*time.Second {
 			t.Fatalf("launcher exit took %s: %v", time.Since(started), err)
 		}

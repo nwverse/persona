@@ -14,11 +14,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Close a space (#19120, docs/protocol/protocol.md "Close a space"): the user closes a whole space from its menu. Each
@@ -151,6 +155,21 @@ func spaceCloseRefusal(status int, code, key string) error {
 	return &spaceCloseError{status: status, code: code, err: i18n.Err("hub-space_close." + key)}
 }
 
+func archiveUnavailable() error {
+	return &spaceCloseError{status: http.StatusServiceUnavailable, err: i18n.Err("hub-agent_archives.storage")}
+}
+
+func requestArchiveSource(r *http.Request, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context {
+	return idleclose.WithArchiveSource(r.Context(), idleclose.RequestArchiveSource(r, kind, action, textfmt.Clip))
+}
+
+func ensureArchiveSource(ctx context.Context, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context {
+	if idleclose.ArchiveSourceFrom(ctx) != nil {
+		return ctx
+	}
+	return idleclose.WithArchiveSource(ctx, &proto.ArchiveSource{Kind: kind, Action: action})
+}
+
 func (c *Component) Routes() {
 	c.host.Handle(assistantwire.RouteSpaceClose, c.spaceCloseHTTP)
 }
@@ -177,10 +196,10 @@ func (c *Component) spaceCloseHTTP(w http.ResponseWriter, r *http.Request) {
 	case req.Preview && req.Token == "" && req.UndoToken == "":
 		out, err = c.previewSpaceClose(r.Context(), lang, mid, req, now)
 	case !req.Preview && req.Token != "" && req.UndoToken == "":
-		cctx := c.host.RequestArchiveSource(r, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceClose)
+		cctx := requestArchiveSource(r, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceClose)
 		out, err = c.confirmSpaceClose(cctx, lang, mid, req.Token, now)
 	case !req.Preview && req.Token == "" && req.UndoToken != "":
-		uctx := c.host.RequestArchiveSource(r, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceCloseUndo)
+		uctx := requestArchiveSource(r, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceCloseUndo)
 		out, err = c.undoSpaceClose(uctx, lang, mid, req.UndoToken, now)
 	default:
 		err = spaceCloseRefusal(http.StatusBadRequest, "", "bad_request")
@@ -191,7 +210,12 @@ func (c *Component) spaceCloseHTTP(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteCode(w, refusal.status, refusal.code, refusal.err)
 			return
 		}
-		c.host.WriteAgentArchiveError(w, err)
+		if arch := c.archives(); arch != nil {
+			arch.WriteError(w, err)
+			return
+		}
+		c.host.Logf("space close: %v", err)
+		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("hub-agent_archives.storage"))
 		return
 	}
 	apierr.WriteJSON(w, out)
@@ -199,9 +223,13 @@ func (c *Component) spaceCloseHTTP(w http.ResponseWriter, r *http.Request) {
 
 // spaceCloseRows is the machine's list as the archive sees it, by session id: the rows to look the request's up in.
 func (c *Component) spaceCloseRows(ctx context.Context, machine string) (map[string]proto.Session, error) {
+	arch := c.archives()
+	if arch == nil {
+		return nil, archiveUnavailable()
+	}
 	look, cancel := context.WithTimeout(ctx, c.archiveTimeout)
 	defer cancel()
-	list, _, err := c.host.ArchivedInventory(look, machine)
+	list, _, err := arch.Inventory(look, machine)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +259,7 @@ func (c *Component) spaceCloseBusyKey(row proto.Session) string {
 	switch {
 	case row.Status == proto.StatusBlocked || row.State == proto.StateNeedsYou || row.PendingInteractions > 0:
 		return "hub-space_close.agent_waiting"
-	case !c.host.AgentArchiveBusy(row):
+	case !archiveread.ArchiveBusy(row):
 		return "hub-space_close.agent_keeps"
 	}
 	return "hub-space_close.agent_working"
@@ -265,7 +293,7 @@ func (c *Component) previewSpaceClose(ctx context.Context, lang i18n.Lang, machi
 		switch {
 		case !spaceCloseListed(row, ok):
 			agent.Outcome = spaceCloseGone
-		case c.host.AgentCloseBusy(row):
+		case archiveread.CloseBusy(row):
 			agent.Outcome, agent.Reason = Blocked, i18n.T(lang, c.spaceCloseBusyKey(row))
 			out.Ready = false
 		case spaceCloseRunning(row):
@@ -338,7 +366,11 @@ func compactSessionIDs(in []string) []string {
 }
 
 func (c *Component) confirmSpaceClose(ctx context.Context, lang i18n.Lang, machine, token string, now time.Time) (spaceCloseDone, error) {
-	ctx = c.host.EnsureArchiveSource(ctx, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceClose)
+	ctx = ensureArchiveSource(ctx, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceClose)
+	arch := c.archives()
+	if arch == nil {
+		return spaceCloseDone{}, archiveUnavailable()
+	}
 	plan, err := c.book.take(token, machine, now)
 	if err != nil {
 		return spaceCloseDone{}, err
@@ -348,7 +380,7 @@ func (c *Component) confirmSpaceClose(ctx context.Context, lang i18n.Lang, machi
 		return spaceCloseDone{}, err
 	}
 	for _, id := range plan.sessions {
-		if row, ok := rows[id]; spaceCloseListed(row, ok) && c.host.AgentCloseBusy(row) {
+		if row, ok := rows[id]; spaceCloseListed(row, ok) && archiveread.CloseBusy(row) {
 			return spaceCloseDone{}, spaceCloseRefusal(http.StatusConflict, "agent_busy", "busy")
 		}
 	}
@@ -392,13 +424,18 @@ func (c *Component) confirmSpaceClose(ctx context.Context, lang i18n.Lang, machi
 // closeSpaceAgent archives and closes one Agent, as "Archive and close" does.
 func (c *Component) closeSpaceAgent(ctx context.Context, lang i18n.Lang, machine, id string, row proto.Session) spaceCloseAgent {
 	agent := spaceCloseAgent{SessionID: id, Title: row.Title}
-	outcome, reasonKey, detail, err := c.host.ArchiveAndClose(ctx, machine, id)
-	status, code, refused := c.host.ArchiveRefusal(err)
+	arch := c.archives()
+	if arch == nil {
+		agent.Outcome, agent.Reason = c.failed, i18n.T(lang, "hub-agent_archives.storage")
+		return agent
+	}
+	res, err := arch.ArchiveAndClose(ctx, machine, id)
+	status, code, refused := agentarchive.Refusal(err)
 	switch {
 	case err == nil:
-		agent.Archived, agent.Outcome, agent.Detail = true, outcome, detail
-		if reasonKey != "" {
-			agent.Reason = i18n.T(lang, reasonKey)
+		agent.Archived, agent.Outcome, agent.Detail = true, res.Outcome(), res.Detail()
+		if res.ReasonKey() != "" {
+			agent.Reason = i18n.T(lang, res.ReasonKey())
 		}
 	case refused && status == http.StatusNotFound:
 		agent.Outcome = spaceCloseGone
@@ -464,16 +501,20 @@ func spaceCloseWorkspaceFailed(out *spaceCloseWorkspace, lang i18n.Lang, err err
 }
 
 func (c *Component) undoSpaceClose(ctx context.Context, lang i18n.Lang, machine, token string, now time.Time) (spaceCloseUndone, error) {
-	ctx = c.host.EnsureArchiveSource(ctx, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceCloseUndo)
+	ctx = ensureArchiveSource(ctx, proto.ArchiveSourceSpaceClose, proto.ArchiveActionSpaceCloseUndo)
+	arch := c.archives()
+	if arch == nil {
+		return spaceCloseUndone{}, archiveUnavailable()
+	}
 	undo, err := c.book.takeUndo(token, machine, now)
 	if err != nil {
 		return spaceCloseUndone{}, err
 	}
 	out := spaceCloseUndone{Restored: []string{}}
 	for _, id := range undo.sessions {
-		if _, err := c.host.SetAgentArchive(ctx, machine, id, false); err != nil {
+		if _, err := arch.Set(ctx, machine, id, false); err != nil {
 			agent := spaceCloseAgent{SessionID: id, Outcome: c.failed, Reason: i18n.T(lang, "hub-space_close.undo_failed")}
-			if status, _, refused := c.host.ArchiveRefusal(err); refused && status == http.StatusNotFound {
+			if status, _, refused := agentarchive.Refusal(err); refused && status == http.StatusNotFound {
 				agent.Outcome, agent.Reason = spaceCloseGone, ""
 			}
 			out.Failed = append(out.Failed, agent)

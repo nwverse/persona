@@ -256,7 +256,7 @@ func TestWakeByMultiMessageShortenAndCoalesce(t *testing.T) {
 	})
 }
 
-// A deadline that matures while the target is running a turn promotes into relayState.Queue and waits
+// A deadline that matures while the target is running a turn promotes into relay.state.Queue and waits
 // (drainRelays busy gate); once the target is idle and a drain is triggered, the message is delivered once.
 func TestWakeByDeadlineHitsBusyTargetAndDrainsOnIdle(t *testing.T) {
 	shortDeadlineFloor(t)

@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -218,7 +220,7 @@ func TestWSNotifyMuteWhileLinkDesktop(t *testing.T) {
 	phone := &client{device: "test-device", out: make(chan []byte, 16)}
 	addTestClient(h, phone)
 	h.onClientMessage(context.Background(), phone, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
-	if err := h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways, MuteWhileDesktop: true}); err != nil {
+	if err := setPrefs(h.push, phone.device, push.NotifyPrefs{Input: true, Done: push.DoneAlways, MuteWhileDesktop: true}); err != nil {
 		t.Fatal(err)
 	}
 	kinds := func() []string {
@@ -239,10 +241,10 @@ func TestWSNotifyMuteWhileLinkDesktop(t *testing.T) {
 	ix := proto.Interaction{ID: "ix1", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "Pick one"}
 	everything := func() {
 		h.notifyInteraction(assistantwire.AssistantID, ix, "box", true)
-		h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "Done", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
+		h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "Done", "", push.Wants{Kind: "done", Took: time.Hour, Long: time.Minute})
 		h.notifyReply(assistantwire.AssistantID, "m", "box", "s", "Still waiting", "")
-		alert := notifyPayload(notifyRequest{Title: "t", Level: levelActive}, "", "")
-		h.notifyWSFrom("", kindAlert, func(i18n.Lang) map[string]any { return alert }, pushWants{Kind: "input"}.fn(), quietNone)
+		alert := pushburst.NotifyPayload(extwire.NotifyRequest{Title: "t", Level: extwire.LevelActive}, "", "")
+		h.notifyWSFrom("", push.KindAlert, func(i18n.Lang) map[string]any { return alert }, push.Wants{Kind: "input"}.Takes(), push.QuietNone)
 	}
 	kinds()
 	everything()
@@ -263,15 +265,17 @@ func TestWSNotifyMuteWhileLinkDesktop(t *testing.T) {
 		t.Fatalf("a card Persona Link does not ring for, with a Persona Link desktop: %v", got)
 	}
 	// Another manager's card: that Persona Link shows only its own manager's summary.
-	h.notifyInteraction("m-other", ix, "box", true)
+	other := ix
+	other.ID, other.MachineID, other.SessionID = "ix2", "", ""
+	h.notifyInteraction("m-other", other, "box", true)
 	if got := kinds(); len(got) != 1 || got[0] != "interaction" {
 		t.Fatalf("another manager's card with a Persona Link desktop: %v", got)
 	}
 
-	if err := h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefs(h.push, phone.device, push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
-	moveGradingClock(h, h.push.now().Add(pushburst.DefaultWindow)) // ix1 rang twice: a third would hit the per-card cap
+	moveGradingClock(h, pushNow(h).Add(pushburst.DefaultWindow)) // ix1 rang twice: a third would hit the per-card cap
 	everything()
 	if got := kinds(); len(got) != 4 {
 		t.Fatalf("Phone Muted off: %v", got)
@@ -282,11 +286,10 @@ func TestWSNotifyMuteWhileLinkDesktop(t *testing.T) {
 // not; and with no desktop the card goes.
 func TestPushMuteWhileLinkDesktop(t *testing.T) {
 	h, f := testLive(t)
-	h.push.desktopOnline, h.push.desktopOpen = h.desktopOnline, h.desktopOpen
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneAlways, MuteWhileDesktop: true}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneAlways, MuteWhileDesktop: true}); err != nil {
 		t.Fatal(err)
 	}
-	input := pushWants{Kind: "input"}
+	input := push.Wants{Kind: "input"}
 	card := func(id string, covered bool) {
 		h.notifyInteraction(assistantwire.AssistantID, proto.Interaction{ID: id, MachineID: "m1", SessionID: "s1", Kind: proto.IxPermission, Summary: "ls"},
 			"Laptop", covered)
@@ -300,7 +303,7 @@ func TestPushMuteWhileLinkDesktop(t *testing.T) {
 	setLinkDesktops([]linkDesktop{{owner: assistantwire.AssistantID, machine: "lap", name: "Laptop", since: time.Now(),
 		until: time.Now().Add(time.Minute)}})
 	card("ix1", true)
-	h.push.notifyDone("m1", "Laptop", "s1", "Done", "", input.fn())
+	pushDone(h.push, "m1", "Laptop", "s1", "Done", "", input.Takes())
 	if got := pushedTo(t, f, 0, 1); !same(got, "devtok") {
 		t.Fatalf("with a Persona Link desktop: %v, want the finished turn only", got)
 	}

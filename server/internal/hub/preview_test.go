@@ -94,7 +94,7 @@ func previewNode(t *testing.T, h *Hub, sessions []proto.Session, open func(param
 	m.peer, m.online, m.streams = hubSide, true, hubMux
 	m.sessions = sessions
 	m.info = proto.NodeInfo{Version: "test", Protocol: 1, Capabilities: []string{nodeproto.Sessions, nodeproto.Preview}}
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	return m, calls
 }
 

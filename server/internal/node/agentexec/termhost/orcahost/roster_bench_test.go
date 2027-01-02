@@ -11,7 +11,8 @@ import (
 // eight bots among sixty chats. Before #41188 it did nothing for them there.
 func BenchmarkTellBots(b *testing.B) {
 	told := 0
-	bridge := NewBridge(nil, nil, changedLocal{told: &told}, b.Logf)
+	c := changedLocal{told: &told}
+	bridge := NewBridge(nil, nil, testBridgeDeps(c, c), b.Logf)
 	meta := &botChatMeta{homes: map[string]bool{}}
 	var chats []orcaChat
 	orcaOf := map[string]string{}
@@ -24,7 +25,7 @@ func BenchmarkTellBots(b *testing.B) {
 			meta.homes[c.orca] = true
 		}
 	}
-	bridge.bots.setMeta(meta)
+	bridge.bots.setMeta(meta, 0)
 	b.ReportAllocs()
 	for b.Loop() {
 		bridge.tellBots(chats, orcaOf)

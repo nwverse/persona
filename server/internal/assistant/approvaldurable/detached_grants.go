@@ -58,13 +58,6 @@ type settingStore interface {
 	PutSetting(ctx context.Context, key string, v any) error
 }
 
-// Lock serializes grant consumption with the approval result handoff. Callers
-// that read or rewrite the book across a handoff hold it with Unlock.
-func (b *DetachedGrantBook) Lock() { b.mu.Lock() }
-
-// Unlock releases the book lock.
-func (b *DetachedGrantBook) Unlock() { b.mu.Unlock() }
-
 func (b *DetachedGrantBook) loadLocked(ctx context.Context, st settingStore) error {
 	if b.loaded {
 		return nil
@@ -354,13 +347,13 @@ func (b *DetachedGrantBook) Revoke(ctx context.Context, st settingStore, id stri
 	return nil
 }
 
-// ContinuationPendingLocked reports whether the exact retry is still available.
+// continuationPendingLocked reports whether the exact retry is still available.
 // The caller holds b.mu across the result handoff too, so a matching call either
 // consumes first (and the message becomes a no-retry notice) or the continuation
 // reaches the conversation first. New relays carry the journal's canonical
 // digest; legacy relays use their result timestamp as a conservative cutoff
 // instead of accepting any grant that later reused the ID.
-func (b *DetachedGrantBook) ContinuationPendingLocked(ctx context.Context, st settingStore, id, digest string, cutoff time.Time) (bool, error) {
+func (b *DetachedGrantBook) continuationPendingLocked(ctx context.Context, st settingStore, id, digest string, cutoff time.Time) (bool, error) {
 	if err := b.loadLocked(ctx, st); err != nil {
 		return false, err
 	}
@@ -385,22 +378,4 @@ func (b *DetachedGrantBook) Has(ctx context.Context, st settingStore, id string)
 	}
 	_, ok := b.grants[id]
 	return ok, nil
-}
-
-// Contains reports whether the in-memory book currently holds id. It does not
-// load from the store; callers that need the durable state use Has. It serves
-// the root package's white-box assertions after a Service operation.
-func (b *DetachedGrantBook) Contains(id string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	_, ok := b.grants[id]
-	return ok
-}
-
-// EditedFingerprint returns the stored edited-input fingerprint for id ("" when
-// absent or unset). It serves the root package's white-box assertions.
-func (b *DetachedGrantBook) EditedFingerprint(id string) string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.grants[id].EditedFingerprint
 }

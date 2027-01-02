@@ -34,6 +34,9 @@ extension AppModel {
         await signingOut([hub], scope: .hub(id)) { $0.removeHub(id) }
         guard wasFirst, !registry.hubs.contains(where: { $0.id == id }), link(hub.group) != nil else { return }
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
         await upgradeCredentials()
     }
 

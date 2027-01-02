@@ -48,6 +48,9 @@ type AskBook interface {
 	SetAsks([]*channel.Ask)
 	NoteEndedLocked(*channel.Ask)
 	SaveStateLocked(ctx context.Context) error
+	// A nonzero OwnerGeneration says that the answers come from the owner of a channel that can change hands: SaveStateLocked saves for that owner
+	// alone, and an answer that is not saved is not taken.
+	OwnerGeneration() int64
 	BindingCurrent(Binding) bool
 	EndedAsks(id string) []*channel.Ask    // that ended just now without being answered in the channel
 	ForgetEnded(id string, a *channel.Ask) // nil: all of them
@@ -73,7 +76,7 @@ const notOpen = "assistant-codex_delivery.gone"
 // (or what waited was answered elsewhere), so the message is then ordinary. singleUseCheckpoint is nil when there is
 // no delivery in flight; reply delivers the localized text to the caller's note sink or delivery notice.
 func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Message, text, action string, reply func(string), singleUseCheckpoint func() error) (bool, error) {
-	if text == "" {
+	if text == "" || b.OwnerGeneration() != 0 && (m.ChatKind == channel.ChatKindGroup || m.ChatKind == channel.ChatKindTopic) {
 		return false, nil
 	}
 	id := binding.Channel()
@@ -201,12 +204,7 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 		reply(channel.AskHead(l, a) + why)
 		return true, nil
 	}
-	if singleUseCheckpoint != nil {
-		if err := singleUseCheckpoint(); err != nil {
-			b.Unlock()
-			return true, err
-		}
-	}
+	undo := takeBack(a)
 	// A question ask can sit at its final step while it is otherwise still pending: after a crash between ReadAnswer
 	// and its resolve, or while the final resolve is still in flight. ReadAnswer only says "answer it in the app"
 	// there, so step its last question back first, letting this reply finish it.
@@ -227,7 +225,20 @@ func AnswerAsk(ctx context.Context, b AskBook, binding Binding, m channel.Messag
 	var next nextAskStep
 	if !done && again == "" {
 		a.At = b.Now() // asked now: what ended before this is not what a number answers
+		a.OwnerGeneration = b.OwnerGeneration()
 		next = prepareNextAskLocked(l, a)
+	}
+	// Where the channel has an owner, the checkpoint keeps what the answer changed too, or neither.
+	if singleUseCheckpoint != nil {
+		err := error(NewRetry(errors.New("the channel state is being read again")))
+		if b.StateLoaded() || b.OwnerGeneration() == 0 {
+			err = singleUseCheckpoint()
+		}
+		if err != nil {
+			undo()
+			b.Unlock()
+			return true, err
+		}
 	}
 	askID, createdAt := a.ID, a.CreatedAt
 	_ = b.SaveStateLocked(ctx)

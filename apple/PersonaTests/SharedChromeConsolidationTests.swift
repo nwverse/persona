@@ -95,7 +95,6 @@ struct SharedChromeConsolidationTests {
                 "Persona/Views/Chat/CompactFloatingChrome.swift",
                 [
                     "ChromeCircleLabel(symbol: symbol, tint: tint, style: .bare",
-                    "style: .tinted",
                     "style: .glass",
                     ".chromeCircleControl(",
                 ]

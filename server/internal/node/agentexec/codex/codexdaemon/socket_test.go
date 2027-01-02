@@ -1,4 +1,4 @@
-package codexdaemon_test
+package codexdaemon
 
 import (
 	"context"
@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -64,18 +63,18 @@ func rpcErrorCode(err error) string {
 func TestSocketGoneLiveAndStoppedDaemon(t *testing.T) {
 	root := t.TempDir()
 	codex := filepath.Join(root, ".codex")
-	if err := codexdaemon.SocketGone(codex, nil); err != nil {
+	if err := SocketGone(codex, nil); err != nil {
 		t.Fatalf("no daemon: %v", err)
 	}
 	daemonSocketHome(t, root)
 	writeDaemonFile(t, filepath.Join(codex, "app-server-daemon", "daemon.pid"),
 		fmt.Sprintf(`{"pid":%d,"processStartTime":"x"}`, os.Getpid()))
-	err := codexdaemon.SocketGone(codex, nil)
-	if err == nil || rpcErrorCode(err) != codexdaemon.SocketGoneCode || !strings.Contains(err.Error(), "codex app-server daemon restart") {
+	err := SocketGone(codex, nil)
+	if err == nil || rpcErrorCode(err) != SocketGoneCode || !strings.Contains(err.Error(), "codex app-server daemon restart") {
 		t.Fatalf("running daemon without its socket: %v", err)
 	}
 	writeDaemonFile(t, filepath.Join(codex, "app-server-daemon", "daemon.pid"), `{"pid":2147483600}`)
-	if err := codexdaemon.SocketGone(codex, nil); err != nil {
+	if err := SocketGone(codex, nil); err != nil {
 		t.Fatalf("stopped daemon: %v", err)
 	}
 }
@@ -99,7 +98,7 @@ func TestCodexDaemonSocketGoneStandalone(t *testing.T) {
 				writeDaemonFile(t, filepath.Join(state, "daemon.pid"), tc.primary)
 			}
 			writeDaemonFile(t, filepath.Join(state, "app-server.pid"), tc.standalone)
-			if err := codexdaemon.SocketGone(codex, nil); (err != nil) != tc.wantHint || (err != nil && rpcErrorCode(err) != codexdaemon.SocketGoneCode) {
+			if err := SocketGone(codex, nil); (err != nil) != tc.wantHint || (err != nil && rpcErrorCode(err) != SocketGoneCode) {
 				t.Fatalf("restart hint = %v, want hint %t", err, tc.wantHint)
 			}
 		})
@@ -116,76 +115,53 @@ func TestHealSocketRateLimitAliasAndCancellation(t *testing.T) {
 	}
 	writeDaemonFile(t, filepath.Join(realHome, "app-server-daemon", "daemon.pid"), fmt.Sprintf(`{"pid":%d}`, os.Getpid()))
 
-	var mu sync.Mutex
-	restarts := map[string]time.Time{}
-	now := time.Unix(1700000000, 0)
+	r := remoteTestNode(t)
 	calls := 0
-	healed := 0
-	ports := codexdaemon.HealPorts{
-		CanonicalHome: func(h string) string {
-			if r, err := filepath.EvalSymlinks(h); err == nil {
-				return r
-			}
-			return h
-		},
-		HasActiveTurn: func(string) bool { return false },
-		ReserveRestart: func(h string, interval time.Duration) bool {
-			mu.Lock()
-			defer mu.Unlock()
-			if last, ok := restarts[h]; ok && now.Sub(last) < interval {
-				return false
-			}
-			restarts[h] = now
-			return true
-		},
-		Restart: func(ctx context.Context, got string) error {
-			calls++
-			if got != realHome {
-				t.Errorf("restart home = %q, want %q", got, realHome)
-			}
-			deadline, ok := ctx.Deadline()
-			if !ok || time.Until(deadline) > 10*time.Second {
-				t.Error("unbounded restart")
-			}
-			return errors.New("fixture restart failed")
-		},
-		OnHealed: func(string) { healed++ },
+	r.restart = func(ctx context.Context, got string) error {
+		calls++
+		if got != realHome {
+			t.Errorf("restart home = %q, want %q", got, realHome)
+		}
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > 10*time.Second {
+			t.Error("unbounded restart")
+		}
+		return errors.New("fixture restart failed")
 	}
-
 	for range 3 {
-		if err := codexdaemon.HealSocket(context.Background(), realHome, ports); rpcErrorCode(err) != codexdaemon.SocketGoneCode {
+		if err := r.HealDaemonSocket(context.Background(), realHome); rpcErrorCode(err) != SocketGoneCode {
 			t.Fatal(err)
 		}
 	}
-	if calls != 1 || healed != 0 {
-		t.Fatalf("restart loop: %d attempts, healed=%d", calls, healed)
+	if calls != 1 || len(r.reconnect) != 0 {
+		t.Fatalf("restart loop: %d attempts, healed=%d", calls, len(r.reconnect))
 	}
 	alias := filepath.Join(t.TempDir(), "codex-home")
 	if err := os.Symlink(realHome, alias); err != nil {
 		t.Fatal(err)
 	}
-	if err := codexdaemon.HealSocket(context.Background(), alias, ports); rpcErrorCode(err) != codexdaemon.SocketGoneCode || calls != 1 {
+	if err := r.HealDaemonSocket(context.Background(), alias); rpcErrorCode(err) != SocketGoneCode || calls != 1 {
 		t.Fatalf("home alias bypassed rate limit: %v calls=%d", err, calls)
 	}
 
 	// Advancing past RestartInterval allows a retry; a canceled context still skips restart.
-	now = now.Add(codexdaemon.RestartInterval + time.Second)
+	r.daemonRestarts[realHome] = time.Now().Add(-RestartInterval - time.Second)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := codexdaemon.HealSocket(ctx, realHome, ports); rpcErrorCode(err) != codexdaemon.SocketGoneCode || calls != 1 {
+	if err := r.HealDaemonSocket(ctx, realHome); rpcErrorCode(err) != SocketGoneCode || calls != 1 {
 		t.Fatalf("canceled restart: %v calls=%d", err, calls)
 	}
 
-	// A successful restart that clears daemon.pid heals the socket and invokes OnHealed.
-	ports.Restart = func(_ context.Context, got string) error {
+	// A successful restart that clears daemon.pid heals the socket and wakes the connection loop.
+	r.restart = func(_ context.Context, got string) error {
 		calls++
 		return os.Remove(filepath.Join(got, "app-server-daemon", "daemon.pid"))
 	}
-	if err := codexdaemon.HealSocket(context.Background(), realHome, ports); err != nil {
+	if err := r.HealDaemonSocket(context.Background(), realHome); err != nil {
 		t.Fatalf("healed restart failed: %v", err)
 	}
-	if calls != 2 || healed != 1 {
-		t.Fatalf("calls=%d healed=%d, want 2 and 1", calls, healed)
+	if calls != 2 || len(r.reconnect) != 1 {
+		t.Fatalf("calls=%d healed=%d, want 2 and 1", calls, len(r.reconnect))
 	}
 }
 
@@ -195,32 +171,18 @@ func TestHealSocketConcurrentAttemptsAndHomeIsolation(t *testing.T) {
 	home := daemonSocketHome(t, root)
 	writeDaemonFile(t, filepath.Join(home, "app-server-daemon", "daemon.pid"), fmt.Sprintf(`{"pid":%d}`, os.Getpid()))
 
-	var mu sync.Mutex
-	restarts := map[string]time.Time{}
 	var calls atomic.Int32
-	ports := codexdaemon.HealPorts{
-		HasActiveTurn: func(string) bool { return false },
-		ReserveRestart: func(h string, interval time.Duration) bool {
-			mu.Lock()
-			defer mu.Unlock()
-			if time.Since(restarts[h]) < interval {
-				return false
-			}
-			restarts[h] = time.Now()
-			return true
-		},
-		Restart: func(context.Context, string) error {
-			calls.Add(1)
-			return errors.New("fixture unavailable")
-		},
+	r := remoteTestNode(t)
+	r.restart = func(context.Context, string) error {
+		calls.Add(1)
+		return errors.New("fixture unavailable")
 	}
-
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := codexdaemon.HealSocket(context.Background(), home, ports); rpcErrorCode(err) != codexdaemon.SocketGoneCode {
+			if err := r.HealDaemonSocket(context.Background(), home); rpcErrorCode(err) != SocketGoneCode {
 				t.Errorf("refusal: %v", err)
 			}
 		}()
@@ -232,7 +194,7 @@ func TestHealSocketConcurrentAttemptsAndHomeIsolation(t *testing.T) {
 
 	other := daemonSocketHome(t, t.TempDir())
 	writeDaemonFile(t, filepath.Join(other, "app-server-daemon", "daemon.pid"), fmt.Sprintf(`{"pid":%d}`, os.Getpid()))
-	if err := codexdaemon.HealSocket(context.Background(), other, ports); rpcErrorCode(err) != codexdaemon.SocketGoneCode || calls.Load() != 2 {
+	if err := r.HealDaemonSocket(context.Background(), other); rpcErrorCode(err) != SocketGoneCode || calls.Load() != 2 {
 		t.Fatalf("another home's rate limit: %v attempts=%d", err, calls.Load())
 	}
 }

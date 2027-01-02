@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -117,7 +118,7 @@ func TestInboxPolicyNeverBeforeQueueAdmission(t *testing.T) {
 				it.Agent.RetryAfter, it.Agent.Attempts = &retry, 1
 			case "full":
 				busy := &record.InboxItem{ID: "busy", Tier: record.TierAction, Agent: &record.InboxAgent{State: record.AgentRunning, SessionID: "busy-session"},
-					Handling: &InboxHandling{State: record.HandlingLooking}}
+					Handling: &assistantwire.InboxHandling{State: record.HandlingLooking}}
 				h.Service.inbox.look().Items()[busy.ID] = busy
 			case "adoption":
 				h.Service.originSet(context.Background(), "server", "found-session", conversationhistory.OriginInbox, it.ID, "")
@@ -235,7 +236,7 @@ func TestInboxPolicyNeverQueueReload(t *testing.T) {
 	h.enableTwin()
 	it := queuePolicyItem(t, h, "queued")
 	ctx := context.Background()
-	h.Service.inbox.Save(ctx, []*record.InboxItem{it})
+	h.Service.inbox.Save(ctx, h.Service.inbox.inboxRefs([]*record.InboxItem{it}))
 	setPolicyFor(t, h, ledger.InboxPolicy{Source: "example", Tag: connector.TagChat, Value: "chat", Twin: TwinNever})
 	reloaded := New(Options{Hub: h.f, Store: func() Store { return h.st }, Logf: testLogf(t)})
 	if err := reloaded.inboxReady(ctx); err != nil {

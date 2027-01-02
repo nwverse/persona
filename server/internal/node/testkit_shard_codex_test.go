@@ -4,16 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/codexapptest"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -23,15 +14,35 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask/codexdialog"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
-// Universal codex helpers for every node compile shard. Mechanically split from the former
-// monolithic testkit_node_shard_test.go (Refs #33387); helpers only, no Test/Benchmark/Fuzz/Example.
-
-// ageTraexStatus makes every remembered a compatible CLI status older than its 2 s cache.
+// Universal codex helpers for every node compile shard (Refs #33387).
 func ageTraexStatus() {
 	traexCache.Lock()
 	for p, s := range traexCache.status {
@@ -41,14 +52,12 @@ func ageTraexStatus() {
 	traexCache.Unlock()
 }
 
-// seedTraexPane stands for HERDR_PANE_ID in a live process's environment (read with ps / /proc otherwise).
 func seedTraexPane(pid int, pane string) {
 	traexCache.Lock()
 	traexCache.panes[pid] = pane
 	traexCache.Unlock()
 }
 
-// writeTraexOwner writes the thread-writer lock naming the pid that writes thread.
 func writeTraexOwner(t *testing.T, home, thread string, pid int) {
 	t.Helper()
 	dir := filepath.Join(home, ".trae", "cli", "thread-writer-locks")
@@ -85,10 +94,10 @@ env_http_headers = { "X-Extra" = "EXAMPLE_EXTRA", "x-persona-routine" = "OLD_ROU
 // own scan would; meta is what each thread's session_meta says beyond its id. It returns the home.
 func codexRollouts(t *testing.T, n *Node, threads map[string]map[string]any) string {
 	t.Helper()
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
 	n.dir = filepath.Join(n.home, ".persona")
-	n.configureCodex(proto.CodexConfig{})
+	n.codexPool.Configure(proto.CodexConfig{})
 	home := canonicalCodexHome(t.TempDir(), n.home)
 	for id, meta := range threads {
 		payload := map[string]any{"id": id, "originator": "codex_cli_rs", "cwd": "/w/app"}
@@ -103,7 +112,7 @@ func codexRollouts(t *testing.T, n *Node, threads map[string]map[string]any) str
 		if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n.registerCodex(home, id, path)
+		n.codexPool.Register(home, id, path)
 	}
 	return home
 }
@@ -112,8 +121,8 @@ func serveFakeCodexAppServer(t *testing.T, openThread func() *nodekit.CodexError
 	codexapptest.Serve(t, openThread, func(path, thread, cwd string) {
 		writeOfflineAssistantHeaderAt(t, path, thread, cwd, nil)
 	}, func(home, id string) (string, string) {
-		path := rolloutPath(home, id)
-		return path, rolloutThreadID(home, path)
+		path := codexhistory.RolloutPath(home, id)
+		return path, codexhistory.RolloutThreadID(home, path)
 	})
 }
 
@@ -139,15 +148,15 @@ func offlineCodexWithHub(t *testing.T, raw string) (*Node, string, *fakeHub) {
 	t.Setenv("PERSONA_FAKE_CODEX_LOOKUP_HOME", "1")
 	n := codexTestNode(t)
 	n.dir = filepath.Join(n.home, ".persona")
-	n.codices = newCodexRegistry()
-	n.codices.scan = func() []codexProcess { return nil }
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
+	resetCodexPool(n)
+	setProcesses(n, func() []codexdiscovery.Process { return nil })
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
 	hub := withFakeHub(t, n)
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(n.stopAllAssistants)
+	t.Cleanup(func() { n.seat().ReapConnection(n.execution(), restartRecords{}, keeperStopGrace, keeperKillWait) })
 	return n, trace, hub
 }
 
@@ -177,22 +186,22 @@ func requireOfflineCodexFrame(t *testing.T, trace, method string, want map[strin
 	}
 }
 
-func installCodexTaskFixture(t *testing.T, n *Node, started ...func(*procNow)) (*nodeassistant.Process, *nodeassistant.CodexConn, *fakeAppServer, map[string]sessionState) {
+func installCodexTaskFixture(t *testing.T, n *Node, started ...func(*procNow)) (*nodeassistant.Process, *nodeassistant.CodexConn, *fakeAppServer, map[string]recordtest.Row) {
 	t.Helper()
 	return installCodexTaskFixtureOn(t, n, agentexec.CodexLink{Thread: testThread}, started...)
 }
 
 // installCodexTaskFixtureOn is installCodexTaskFixture with a connection that begins from link.
-func installCodexTaskFixtureOn(t *testing.T, n *Node, link agentexec.CodexLink, started ...func(*procNow)) (*nodeassistant.Process, *nodeassistant.CodexConn, *fakeAppServer, map[string]sessionState) {
+func installCodexTaskFixtureOn(t *testing.T, n *Node, link agentexec.CodexLink, started ...func(*procNow)) (*nodeassistant.Process, *nodeassistant.CodexConn, *fakeAppServer, map[string]recordtest.Row) {
 	t.Helper()
 	cwd := identity.AssistantDir(n.home)
 	p, conn, server := newFakeCodexOn(t, n, cwd, link, append([]func(*procNow){func(v *procNow) {
 		v.ID, v.Tasks, v.TasksObserved = testThread, []string{"watch CI"}, true
 	}}, started...)...)
 	n.processes.Register(p.ID(), "", p)
-	hub := map[string]sessionState{}
+	hub := map[string]recordtest.Row{}
 	tasksHub(t, n, hub)
-	n.state.put(p.ID(), sessionState{Cwd: cwd, Launcher: p.StartedWith().Launcher, Tasks: []string{"watch CI"}})
+	recordtest.Put(n.state, p.ID(), recordtest.Row{Cwd: cwd, Launcher: p.StartedWith().Launcher, Tasks: []string{"watch CI"}})
 	return p, conn, server, hub
 }
 
@@ -230,7 +239,6 @@ func redirectFrames(p *nodeassistant.Process, taken func(frame []byte) error) {
 	s.taken = taken
 }
 
-// pendingAsk has Codex wait for an answer that does not come until end.
 func pendingAsk(c *nodeassistant.CodexConn, id string) (end func()) {
 	ended := make(chan struct{})
 	c.Serve(context.Background(), func() {}, agentexec.CodexMessage{ID: agentexec.CodexRequestID(json.RawMessage(strconv.Quote(id)))}, nil, func(context.Context, string, json.RawMessage) (any, error) {
@@ -240,7 +248,6 @@ func pendingAsk(c *nodeassistant.CodexConn, id string) (end func()) {
 	return sync.OnceFunc(func() { close(ended) })
 }
 
-// editing has Codex say that item changes paths.
 func editing(n *Node, c *nodeassistant.CodexConn, item string, paths ...string) {
 	changes := make([]map[string]string, len(paths))
 	for i, path := range paths {
@@ -256,6 +263,12 @@ func captureCodexTaskRequests(p *nodeassistant.Process) <-chan agentexec.CodexMe
 		var message agentexec.CodexMessage
 		if err := json.Unmarshal(frame, &message); err != nil {
 			return err
+		}
+		if message.Method == "thread/queue/list" {
+			if c := p.Codex(); c != nil {
+				go c.Receive(agentexec.CodexMessage{ID: message.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[]}`))})
+			}
+			return nil
 		}
 		requests <- message
 		return nil
@@ -286,11 +299,11 @@ func awaitCodexTaskSync(t *testing.T, done <-chan struct{}) {
 	}
 }
 
-func assertCodexTaskInventory(t *testing.T, n *Node, p *nodeassistant.Process, hub map[string]sessionState, want []string, observed bool, revision uint64) {
+func assertCodexTaskInventory(t *testing.T, n *Node, p *nodeassistant.Process, hub map[string]recordtest.Row, want []string, observed bool, revision uint64) {
 	t.Helper()
 	_, run, _ := p.Stands()
 	_, got, _ := p.ObservedTasks()
-	state, _ := n.state.get(p.ID())
+	state, _ := recordtest.Get(n.state, p.ID())
 	if run.TasksObserved != observed || got != revision || !slices.Equal(run.Tasks, want) ||
 		!slices.Equal(state.Tasks, want) || !slices.Equal(hub[p.ID()].Tasks, want) {
 		t.Fatalf("observed=%t (want %t) revision=%d (want %d), memory=%v state=%v hub=%v (want %v)",
@@ -311,11 +324,8 @@ func (c *taskInventoryWaitContext) Done() <-chan struct{} {
 
 func resetTUICooldown(t *testing.T) {
 	t.Helper()
-	reset := func() {
-		tuiCooldown.Hold("", time.Time{})
-	}
-	reset()
-	t.Cleanup(reset)
+	tui.Cooldown().Hold("", time.Time{})
+	t.Cleanup(func() { tui.Cooldown().Hold("", time.Time{}) })
 }
 
 func clearCodexNode(t *testing.T) (*Node, *fakeHerdr, string, string) {
@@ -324,11 +334,13 @@ func clearCodexNode(t *testing.T) (*Node, *fakeHerdr, string, string) {
 	withShortCodexWaits(t, time.Second, time.Second)
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
 	n, f, home, cwd, _ := codexSwitchNode(t)
+	resetCodexPool(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	if runtime.GOOS == "windows" {
 		f.reply("pane.process_info", foreground([2]string{"pwsh.exe", "pwsh.exe"}))
 	}
 	withShellLaunchers(t, "codex")
-	n.state.update(sidB, func(st *sessionState) bool {
+	recordtest.Edit(n.state, sidB, func(st *recordtest.Row) bool {
 		st.Pane, st.Model, st.ModelEffort, st.AppMode = clearPaneID, "gpt-6", "high", proto.ModeBypass
 		return true
 	})
@@ -356,9 +368,9 @@ func setupTaskCodexCLI(t *testing.T, n *Node) string {
 // withShortCodexWaits shortens how long a Codex start waits for its thread and how long a switch looks for a late one.
 func withShortCodexWaits(t *testing.T, start, late time.Duration) {
 	t.Helper()
-	oldStart, oldLate := codexStartWait, lateCodexWait
-	codexStartWait, lateCodexWait = start, late
-	t.Cleanup(func() { codexStartWait, lateCodexWait = oldStart, oldLate })
+	oldStart, oldLate := codexterminal.StartWait, lateCodexWait
+	codexterminal.StartWait, lateCodexWait = start, late
+	t.Cleanup(func() { codexterminal.StartWait, lateCodexWait = oldStart, oldLate })
 }
 
 // codexSwitchNode is switchNode after a switch to Codex: Claude Code session sidA (its transcript in ~/proj, its
@@ -368,7 +380,7 @@ func codexSwitchNode(t *testing.T) (n *Node, f *fakeHerdr, home, cwd string, unt
 	t.Helper()
 	n, f, home, cwd, _ = switchNode(t, proto.StatusIdle, longTurn)
 	until = time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
-	n.state.put(sidB, sessionState{Launcher: "codex", Cwd: cwd, StartedAt: until,
+	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "codex", Cwd: cwd, StartedAt: until,
 		EngineHistory: []proto.EngineLeg{{SessionID: sidA, Agent: "claude", Until: until}}})
 	// the Codex stretch's own words: what a switch back hands over (engineHandoff reads them)
 	writeRollout(t, home, sidB, cwd, until, until.Add(time.Minute),
@@ -384,10 +396,10 @@ func codexSwitchNode(t *testing.T) (n *Node, f *fakeHerdr, home, cwd string, unt
 // codexComesUp plays Codex in pane: once codex-start is typed there, it keeps what the file held (the words, message
 // and directory), and, when up, the thread shows: a new one (switchedThread, its rollout beginning with the file's
 // message) or the one resumed, listed in the pane from then on.
-func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func() []codexStartFile {
+func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func() []codexstart.StartFile {
 	t.Helper()
 	var mu sync.Mutex
-	var files []codexStartFile
+	var files []codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != pane {
 			return
@@ -396,7 +408,7 @@ func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func()
 		if path == "" {
 			return
 		}
-		var file codexStartFile
+		var file codexstart.StartFile
 		if b, err := os.ReadFile(path); err != nil || json.Unmarshal(b, &file) != nil {
 			return
 		}
@@ -414,18 +426,18 @@ func codexComesUp(t *testing.T, f *fakeHerdr, home, pane string, up bool) func()
 		}
 		f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", thread, proto.StatusIdle, pane, "w1:t1", "w1", file.Dir, "")}, nil))
 	})
-	return func() []codexStartFile {
+	return func() []codexstart.StartFile {
 		mu.Lock()
 		defer mu.Unlock()
-		return append([]codexStartFile(nil), files...)
+		return append([]codexstart.StartFile(nil), files...)
 	}
 }
 
 // effortPane is daemonPane on a node that keeps the phone's choices (as New's does).
-func effortPane(t *testing.T) (*Node, *remoteFixture, *codexRemote) {
+func effortPane(t *testing.T) (*Node, *codexdriver.Server, *codexdaemon.Remote) {
 	t.Helper()
 	n, f, c, _ := daemonPane(t)
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	return n, f, c
 }
 
@@ -454,15 +466,13 @@ func writeCodexTestRollout(t *testing.T, home, thread, cwd, originator string, s
 	return path
 }
 
-func rewindTurn(id string, texts ...string) codexRewindTurn {
+func rewindTurn(id string, texts ...string) json.RawMessage {
 	items := []json.RawMessage{}
 	for _, text := range texts {
 		items = append(items, json.RawMessage(userItem("u-"+id, text)[1]))
 	}
 	b, _ := json.Marshal(map[string]any{"id": id, "status": "completed", "items": items})
-	var turn codexRewindTurn
-	_ = json.Unmarshal(b, &turn)
-	return turn
+	return b
 }
 
 func listenCodexControlSocket(t *testing.T, socket string) *net.UnixListener {
@@ -503,7 +513,7 @@ func event(typ string) string {
 }
 
 // resumeFile answers the tab the resume opens: it records what codex-start was given and lists the Codex in its pane.
-func resumeFile(f *fakeHerdr, cwd string) func() codexStartFile {
+func resumeFile(f *fakeHerdr, cwd string) func() codexstart.StartFile {
 	f.reply("workspace.list", map[string]any{"workspaces": []any{map[string]any{"workspace_id": "w1", "label": "proj"}}})
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
@@ -511,7 +521,7 @@ func resumeFile(f *fakeHerdr, cwd string) func() codexStartFile {
 	// startup failure can still replace this screen on their own fake host.
 	f.setScreen("w1:p2", cxReady)
 	var mu sync.Mutex
-	var file codexStartFile
+	var file codexstart.StartFile
 	f.after(func(c herdrCall) {
 		if c.Method != "pane.send_input" {
 			return
@@ -524,7 +534,7 @@ func resumeFile(f *fakeHerdr, cwd string) func() codexStartFile {
 			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", "", proto.StatusWorking, "w1:p2", "w1:t2", "w1", cwd, "")}, nil))
 		}
 	})
-	return func() codexStartFile { mu.Lock(); defer mu.Unlock(); return file }
+	return func() codexstart.StartFile { mu.Lock(); defer mu.Unlock(); return file }
 }
 
 func stalledCodexNode(t *testing.T) (*Node, *fakeHerdr) {
@@ -537,9 +547,9 @@ func stalledCodexNode(t *testing.T) (*Node, *fakeHerdr) {
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.reply("agent.get", map[string]any{"agent": agentOf("codex", "", proto.StatusBlocked, "w1:p2", "w1:t2", "w1", cwd, "")})
 	f.setScreen("w1:p2", "Codex is waiting for setup\n")
-	old := codexStartWait
-	codexStartWait = 0
-	t.Cleanup(func() { codexStartWait = old })
+	old := codexterminal.StartWait
+	codexterminal.StartWait = 0
+	t.Cleanup(func() { codexterminal.StartWait = old })
 	return n, f
 }
 
@@ -595,12 +605,12 @@ func codexWaitHerdr(t *testing.T) (*Node, *fakeHerdr, string, *[]string) {
 
 func withCodexWaits(t *testing.T) {
 	t.Helper()
-	oldTick, oldBox, oldFirst, oldGone, oldStartPoll, oldPause := codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone, codexStartPoll, codexDialogPause
-	codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone = time.Hour, 5*time.Second, 5*time.Second, 2
-	codexStartPoll, codexDialogPause = 20*time.Millisecond, 20*time.Millisecond
+	oldTick, oldBox, oldFirst, oldGone, oldStartPoll, oldPause := codexterminal.WaitTick, codexterminal.BoxWait, codexterminal.FirstWait, codexterminal.WaitGone, codexterminal.StartPoll, codexdialog.DialogPause
+	codexterminal.WaitTick, codexterminal.BoxWait, codexterminal.FirstWait, codexterminal.WaitGone = time.Hour, 5*time.Second, 5*time.Second, 2
+	codexterminal.StartPoll, codexdialog.DialogPause = 20*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() {
-		codexWaitTick, codexBoxWait, codexFirstWait, codexWaitGone = oldTick, oldBox, oldFirst, oldGone
-		codexStartPoll, codexDialogPause = oldStartPoll, oldPause
+		codexterminal.WaitTick, codexterminal.BoxWait, codexterminal.FirstWait, codexterminal.WaitGone = oldTick, oldBox, oldFirst, oldGone
+		codexterminal.StartPoll, codexdialog.DialogPause = oldStartPoll, oldPause
 	})
 }
 
@@ -631,15 +641,7 @@ func writeWaitRollout(t *testing.T, home, cwd, thread string, at time.Time, firs
 }
 
 func clearRolloutCache(home string) {
-	rolloutCaches.Lock()
-	for h, c := range rolloutCaches.byHome {
-		if h == home || strings.HasPrefix(h, home) || strings.HasPrefix(home, h) {
-			c.lock("test-expire-waiting-rollouts")
-			c.at = time.Time{}
-			c.unlock()
-		}
-	}
-	rolloutCaches.Unlock()
+	codexhistory.Expire(home, false)
 }
 
 const (
@@ -667,9 +669,9 @@ func cxBox(text string) string {
 // codexNode is a node on a fake herdr with one live Codex session whose rollout holds lines.
 func codexNode(t *testing.T, status string, lines ...string) (*Node, *fakeHerdr, string) {
 	t.Helper()
-	oldStep, oldPoll, oldConfirm := codexStep, codexPoll, codexConfirm
-	codexStep, codexPoll, codexConfirm = 5*time.Millisecond, 10*time.Millisecond, time.Second
-	t.Cleanup(func() { codexStep, codexPoll, codexConfirm = oldStep, oldPoll, oldConfirm })
+	oldStep, oldPoll, oldConfirm := codexdialog.Step, codexdialog.Poll, codexdialog.Confirm
+	codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = 5*time.Millisecond, 10*time.Millisecond, time.Second
+	t.Cleanup(func() { codexdialog.Step, codexdialog.Poll, codexdialog.Confirm = oldStep, oldPoll, oldConfirm })
 	n, f, home := herdrNode(t)
 	day := time.Now()
 	dir := filepath.Join(home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
@@ -742,20 +744,30 @@ const codexHooksReviewScreen = "  Hooks need review\n  8 hooks are new or change
 // blockCodexGlobsFor holds the given filesystem hooks for home inside a synctest bubble.
 func blockCodexGlobsFor(t *testing.T, n *Node, home string, globs ...*func(string) ([]string, error)) (<-chan struct{}, func()) {
 	t.Helper()
+	return holdCodexGlobs(t, home, synctest.Wait, globs...)
+}
+
+func holdCodexGlobs(t *testing.T, home string, settle func(), globs ...*func(string) ([]string, error)) (<-chan struct{}, func()) {
+	t.Helper()
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var activeGlobs atomic.Int32
 	markEntered := sync.OnceFunc(func() { close(entered) })
 	closeRelease := sync.OnceFunc(func() { close(release) })
 	unblock := func() {
 		closeRelease()
-		waitCodexIndexIdle(n)
+		waitFor(t, "blocked Codex globs returned", func() bool { return activeGlobs.Load() == 0 })
 		// The worker returns its slot after publishing the result.
-		synctest.Wait()
+		if settle != nil {
+			settle()
+		}
 	}
 	prefix := filepath.Clean(home) + string(filepath.Separator)
 	for _, glob := range globs {
 		old := *glob
 		*glob = func(pattern string) ([]string, error) {
+			activeGlobs.Add(1)
+			defer activeGlobs.Add(-1)
 			if strings.HasPrefix(filepath.Clean(pattern), prefix) {
 				markEntered()
 				<-release
@@ -770,22 +782,8 @@ func blockCodexGlobsFor(t *testing.T, n *Node, home string, globs ...*func(strin
 	return entered, unblock
 }
 
-const sampleCodexConfig = `# my codex
-model = "gpt-old"   # the default one
-model_reasoning_effort = 'high'
-hide_agent_reasoning = false
-notify = ["a", "b"]
-
-[model_providers.example]
-name = "example"
-model = "not-top-level"
-
-[projects."/home/me/code"]
-trust_level = "trusted"
-`
-
 // cxToday moves the fixtures' timestamps (2026-11-01 13:40 on) to an hour ago, keeping their order: async questions
-// older than codexAskMaxAge are dropped, and with the fixed day every test that lists one failed from 2026-11-02
+// older than codexask.AskMaxAge are dropped, and with the fixed day every test that lists one failed from 2026-11-02
 // 01:40 UTC on.
 func cxToday(lines string) string {
 	shift := time.Since(time.Date(2026, 11, 1, 13, 40, 0, 0, time.UTC)) - time.Hour
@@ -815,49 +813,129 @@ func catalogJSON(entries ...map[string]any) string {
 	return string(b)
 }
 
-func waitCodexIndexIdle(n *Node) {
-	for {
-		n.codices.index.mu.Lock()
-		var waits []chan struct{}
-		for _, s := range n.codices.index.homes {
-			if s != nil && s.run != nil {
-				waits = append(waits, s.run.done)
-			}
-		}
-		for _, p := range n.codices.index.probes {
-			if p != nil {
-				waits = append(waits, p.done)
-			}
-		}
-		n.codices.index.mu.Unlock()
-		if len(waits) == 0 {
-			return
-		}
-		for _, ch := range waits {
-			<-ch
-		}
-	}
-}
-
-func connectFixtureEndpoint(t *testing.T, n *Node, home, id, endpoint string) *codexRemote {
+func connectFixtureEndpoint(t *testing.T, n *Node, home, id, endpoint string) *codexdaemon.Remote {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	spec := proto.CodexServer{ID: id, Home: canonicalCodexHome(home, n.home), Endpoint: endpoint}
-	n.ensureCodexRemote(ctx, spec)
+	bus := fixtureTransport(t, n)
+	n.codexPool.AttachServers(ctx, []proto.CodexServer{spec})
 	waitFor(t, "remote connected", func() bool {
-		n.codices.mu.Lock()
-		c := n.codices.remotes[id]
-		n.codices.mu.Unlock()
-		if c == nil {
-			return false
-		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.ready
+		r := fixtureRemote(n, id)
+		return r != nil && r.Spec() == spec && r.LoadedThreads() != nil
 	})
-	n.codices.mu.Lock()
-	c := n.codices.remotes[id]
-	n.codices.mu.Unlock()
-	t.Cleanup(func() { cancel(); c.close(); c.refreshWG.Wait() })
+	c := fixtureRemote(n, id)
+	wire := <-bus.opened
+	wire.cancel = cancel
+	fixtureWires.Store(c, wire)
+	t.Cleanup(func() {
+		fixtureWires.Delete(c)
+		cancel()
+		waitFor(t, "remote closed", func() bool { return fixtureRemote(n, id) != c })
+	})
 	return c
+}
+
+// Exercise the real connection and the same notification handler as the reader.
+// Multiple connections on a node share the resident answer book.
+type fixtureBus struct {
+	appServerWire
+	*Node
+	opened   chan *fixtureWire
+	kept     codexask.KeptAnswers
+	reloaded chan string
+}
+type fixtureWire struct {
+	bus    *fixtureBus
+	notify func(agentexec.CodexMessage)
+	ended  <-chan struct{}
+	cancel context.CancelFunc
+	broken atomic.Bool
+}
+
+var fixtureWires sync.Map
+var fixtureBuses sync.Map
+
+func fixtureTransport(t *testing.T, n *Node) *fixtureBus {
+	r := n.codexPool
+	if v, ok := fixtureBuses.Load(r); ok {
+		return v.(*fixtureBus)
+	}
+	b := &fixtureBus{Node: n, opened: make(chan *fixtureWire, 64), reloaded: make(chan string, 64)}
+	r.Connect(n.peer, n.state, n.execution())
+	r.BindResident(&b.kept, r.Archives())
+	r.Transcripts(n, n, b, n)
+	r.Execution(b, n.codexApp, (*codexRound)(nil), n)
+	fixtureBuses.Store(r, b)
+	t.Cleanup(func() { fixtureBuses.Delete(r) })
+	return b
+}
+func (b *fixtureBus) Reload(id string) {
+	b.Node.Reload(id)
+	select {
+	case b.reloaded <- id:
+	default:
+	}
+}
+func (b *fixtureBus) Open(ended <-chan struct{}, write func([]byte) error, notify func(agentexec.CodexMessage)) codexdaemon.Wire {
+	w := &fixtureWire{bus: b, notify: notify, ended: ended}
+	b.opened <- w
+	return appServerWire{}.Open(ended, func(data []byte) error {
+		if w.broken.Load() {
+			return io.ErrClosedPipe
+		}
+		return write(data)
+	}, notify)
+}
+func testWireFor(c *codexdaemon.Remote) *fixtureWire {
+	v, _ := fixtureWires.Load(c)
+	return v.(*fixtureWire)
+}
+func fixtureNotice(c *codexdaemon.Remote, m agentexec.CodexMessage) { testWireFor(c).notify(m) }
+func fixtureDisconnect(c *codexdaemon.Remote)                       { w := testWireFor(c); w.cancel(); <-w.ended }
+func fixtureEvent(c *codexdaemon.Remote, thread, method string, params map[string]any) {
+	params["threadId"] = thread
+	data, _ := json.Marshal(params)
+	fixtureNotice(c, agentexec.CodexMessage{Method: method, Params: data})
+}
+func fixtureTurn(c *codexdaemon.Remote, thread, turn string) {
+	fixtureEvent(c, thread, "turn/started", map[string]any{"turn": map[string]string{"id": turn}})
+}
+func fixtureStatus(c *codexdaemon.Remote, thread, status string) {
+	s := map[string]any{"type": "idle"}
+	switch status {
+	case proto.StatusWorking:
+		s["type"] = "active"
+	case proto.StatusBlocked:
+		s["type"] = "active"
+		s["activeFlags"] = []string{"waitingOnApproval"}
+	}
+	fixtureEvent(c, thread, "thread/status/changed", map[string]any{"status": s})
+}
+func fixtureRefresh(c *codexdaemon.Remote) error {
+	w := testWireFor(c)
+	for id, th := range c.LoadedThreads() {
+		for len(w.bus.reloaded) > 0 {
+			<-w.bus.reloaded
+		}
+		fixtureEvent(c, id, "thread/reverted", map[string]any{})
+		deadline := time.After(15 * time.Second)
+		for {
+			select {
+			case public := <-w.bus.reloaded:
+				if public == th.PublicID() {
+					return nil
+				}
+			case <-deadline:
+				return fmt.Errorf("no reload for %s", id)
+			case <-w.ended:
+				return io.ErrClosedPipe
+			}
+		}
+	}
+	return errors.New("no loaded thread to refresh")
+}
+
+func codexRemoteAskMessage(method string, params map[string]any) agentexec.CodexMessage {
+	data, _ := json.Marshal(params)
+	return agentexec.CodexMessage{ID: agentexec.CodexRequestID(json.RawMessage(`17`)), Method: method, Params: data}
 }

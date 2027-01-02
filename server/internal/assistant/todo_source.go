@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/sourcereport"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -27,10 +29,6 @@ import (
 // started) or the user accepts it, the outcome is told there, once: a reply to the message that asked. "Don't report
 // back" in the topic stops it. That it was told is kept with the todo, so a restart does not tell it again.
 
-// TodoSource is where a todo came from: the channel, chat and message of the request, and whether the report back was
-// stopped or made.
-type TodoSource = db.TodoSource
-
 const (
 	// sourceReportWait is how long a closed todo waits for its outcome (todo_outcome.go reads the Agents' last replies
 	// and asks a model; both have their own timeouts, together at most about two and a half minutes) before the report is
@@ -40,9 +38,8 @@ const (
 	// are also looked at when the todos are loaded, sourceReportSweepWait after (the bot may not be connected yet).
 	sourceReportSweepWait = 30 * time.Second
 	// sourceReportKeep is how long after a todo is done it is still reported (a report the bot could not make for longer
-	// is let go), and sourceReportTries how many tries a report has in all: the hub allows a source two replies.
-	sourceReportKeep  = 7 * 24 * time.Hour
-	sourceReportTries = 2
+	// is let go), and sourcereport.Tries how many tries a report has in all: the hub allows a source two replies.
+	sourceReportKeep = 7 * 24 * time.Hour
 	// sourceReportMax bounds the report, in runes: one short line.
 	sourceReportMax = 600
 )
@@ -53,28 +50,23 @@ const (
 var sourceChannels = []string{channel.Feishu}
 
 // setTodoSource records where todo id came from, in the store and in memory.
-func (s *Service) setTodoSource(ctx context.Context, id string, src TodoSource) error {
+func (s *Service) setTodoSource(ctx context.Context, id string, src db.TodoSource) error {
 	var sourceChanged bool
 	defer func() {
 		if sourceChanged {
 			s.categoryAfterTodoWrite(ctx, id)
 		}
 	}()
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	if st := s.todoDB(); st != nil {
-		if err := st.SetTodoSource(ctx, id, src); err != nil {
-			return err
+	sourceChanged, err := s.book().AttachSource(id, src, func() error {
+		st := s.todoDB()
+		if st == nil {
+			return nil
 		}
+		return st.SetTodoSource(ctx, id, src)
+	})
+	if err != nil {
+		return err
 	}
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	t, ok := s.todos.todos[id]
-	if !ok {
-		return db.ErrTodoNotFound
-	}
-	sourceChanged = t.Source == nil && t.Origin == "" && t.InboxItem == ""
-	t.Source = &src
 	return nil
 }
 
@@ -89,152 +81,85 @@ func (s *Service) stopSourceReport(ctx context.Context, id string) (changed bool
 }
 
 func (s *Service) writeSourceStop(ctx context.Context, id string) (changed bool, err error) {
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	s.todos.mu.RLock()
-	t, ok := s.todos.todos[id]
-	has := ok && t.Source != nil && !t.Source.NoReport
-	s.todos.mu.RUnlock()
-	if !ok {
-		return false, db.ErrTodoNotFound
-	}
-	if !has {
-		return false, nil
-	}
-	at := decisionNow()
-	if st := s.todoDB(); st != nil {
-		if changed, err = st.StopTodoSourceReport(ctx, id, at); err != nil {
-			return false, err
+	return s.book().StopSource(id, decisionNow, func(at time.Time) (bool, error) {
+		st := s.todoDB()
+		if st == nil {
+			return true, nil
 		}
-	} else {
-		changed = true
-	}
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[id]; ok && t.Source != nil {
-		t.Source.NoReport = true
-		if changed && at.After(t.UpdatedAt) {
-			t.UpdatedAt = at
-		}
-	}
-	s.todos.mu.Unlock()
-	return changed, nil
+		return st.StopTodoSourceReport(ctx, id, at)
+	})
 }
 
 // planSourceReport records what will be told for todo id and when, in the store and in memory; false when it was planned
 // already, stopped or told (the caller that wins shows the topic the plan).
-func (s *Service) planSourceReport(ctx context.Context, todo Todo, text string, due time.Time, fullReply bool) (bool, error) {
+func (s *Service) planSourceReport(ctx context.Context, todo book.Todo, text string, due time.Time, fullReply bool) (bool, error) {
 	id := todo.ID
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	s.todos.mu.RLock()
-	t, ok := s.todos.todos[id]
-	can := ok && t.DoneAt != nil && t.DoneAt.Equal(*todo.DoneAt) &&
-		t.Source != nil && !t.Source.NoReport && t.Source.ReportedAt == "" && t.Source.ReportDueAt == ""
-	s.todos.mu.RUnlock()
-	if !can {
-		return false, nil
-	}
-	if st := s.todoDB(); st != nil {
-		planned, err := st.PlanTodoSourceReport(ctx, id, text, due, fullReply, todo.DoneAt)
-		if err != nil || !planned {
-			return false, err
+	return s.book().PlanSourceReport(id, todo, text, due, fullReply, func() (bool, error) {
+		st := s.todoDB()
+		if st == nil {
+			return true, nil
 		}
-	}
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[id]; ok && t.Source != nil {
-		t.Source.ReportText, t.Source.ReportDueAt = text, due.UTC().Format(time.RFC3339Nano)
-		t.Source.ReportFullReply = fullReply
-	}
-	s.todos.mu.Unlock()
-	return true, nil
+		return st.PlanTodoSourceReport(ctx, id, text, due, fullReply, todo.DoneAt)
+	})
 }
 
 // claimSourceReport takes one try at the report back of todo id, written down before it is sent: it is the guard against
 // telling twice, across a restart and across assistants on one store. ok is false for a todo with no source, one the user
 // stopped, one told, one not planned and one that used its tries; attempts is which try this is.
-func (s *Service) claimSourceReport(ctx context.Context, id string) (src TodoSource, attempts int, ok bool) {
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	s.todos.mu.RLock()
-	t, found := s.todos.todos[id]
-	if !found || t.Source == nil || t.Source.NoReport || t.Source.ReportedAt != "" || t.Source.ReportDueAt == "" || t.Source.Attempts >= sourceReportTries {
-		s.todos.mu.RUnlock()
-		return TodoSource{}, 0, false
-	}
-	src = *t.Source
-	attempts = src.Attempts + 1
-	s.todos.mu.RUnlock()
-	at := s.tposts.clock().UTC()
+func (s *Service) claimSourceReport(ctx context.Context, id string) (src db.TodoSource, attempts int, ok bool) {
+	var claim func(at time.Time) (book.SourceClaim, error)
 	if st := s.todoDB(); st != nil {
-		// The store says whether it is time and what is to be told: another assistant may have planned it afresh since.
-		n, text, fullReply, claimed, err := st.ClaimTodoSourceReport(ctx, id, at, sourceReportTries)
-		if err != nil {
-			s.logf("todo %s: claim the report back: %v", id, err)
-			return TodoSource{}, 0, false
+		claim = func(at time.Time) (book.SourceClaim, error) {
+			// The store says whether it is time and what is to be told: another assistant may have planned it afresh since.
+			n, text, fullReply, claimed, err := st.ClaimTodoSourceReport(ctx, id, at, sourcereport.Tries)
+			if err != nil {
+				s.logf("todo %s: claim the report back: %v", id, err)
+				return book.NewSourceClaim(), err
+			}
+			return book.NewSourceClaim(book.WithSourceClaimAttempts(n), book.WithSourceClaimText(text), book.WithSourceClaimFullReply(fullReply), book.WithSourceClaimClaimed(claimed)),
+				nil
 		}
-		if !claimed {
-			return TodoSource{}, 0, false // told, or stopped, by another assistant on the store
-		}
-		attempts, src.ReportText, src.ReportFullReply = n, text, fullReply
 	}
-	src.ReportedAt, src.Attempts = at.Format(time.RFC3339Nano), attempts
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[id]; ok && t.Source != nil {
-		t.Source.ReportedAt, t.Source.Attempts = src.ReportedAt, attempts
-	}
-	s.todos.mu.Unlock()
-	return src, attempts, true
+	return s.book().ClaimSourceReport(id, func() time.Time { return s.tposts.clock().UTC() }, claim)
 }
 
 // dropSourcePlan cancels the report planned for todo id, if it was not told yet: the todo was reopened, so the text the topic
 // was shown may no longer be what it comes to. When it is closed again the report is planned afresh: a new text, a new
-// notice, a new wait. Called by the writer of the todo, which may hold todoBook.writing: it takes only the memory lock.
+// notice, a new wait. Called by the writer of the todo, which may hold the book's writer: it takes only the memory lock.
 func (s *Service) dropSourcePlan(id string) {
-	s.todos.mu.RLock()
-	t, ok := s.todos.todos[id]
-	planned := ok && t.Source != nil && t.Source.ReportDueAt != "" && t.Source.ReportedAt == ""
-	s.todos.mu.RUnlock()
-	if !planned {
-		return
-	}
-	if st := s.todoDB(); st != nil {
+	s.book().DropSourcePlan(id, func() error {
+		st := s.todoDB()
+		if st == nil {
+			return nil
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if _, err := st.ClearTodoSourcePlan(ctx, id); err != nil {
 			s.logf("todo %s: drop the report back's plan: %v", id, err)
-			return
+			return err
 		}
-	}
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[id]; ok && t.Source != nil && t.Source.ReportedAt == "" {
-		t.Source.ReportText, t.Source.ReportDueAt, t.Source.ReportFullReply = "", "", false
-	}
-	s.todos.mu.Unlock()
+		return nil
+	})
 }
 
 // releaseSourceReport gives a claim back, for a report that did not go out (the try stays counted).
 func (s *Service) releaseSourceReport(ctx context.Context, id string) {
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	if st := s.todoDB(); st != nil {
+	s.book().ReleaseSourceReport(id, func() error {
+		st := s.todoDB()
+		if st == nil {
+			return nil
+		}
 		if err := st.ReleaseTodoSourceReport(ctx, id); err != nil {
 			s.logf("todo %s: release the report back: %v", id, err)
-			return
+			return err
 		}
-	}
-	s.todos.mu.Lock()
-	if t, ok := s.todos.todos[id]; ok && t.Source != nil {
-		t.Source.ReportedAt = ""
-	}
-	s.todos.mu.Unlock()
+		return nil
+	})
 }
 
 // reportable says whether todo id has a report back still to make.
 func (s *Service) reportable(id string) bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t, ok := s.todos.todos[id]
-	return ok && t.Source != nil && !t.Source.NoReport && t.Source.ReportedAt == "" && t.Source.Attempts < sourceReportTries
+	return s.book().Reportable(id)
 }
 
 // sourceReportSoon looks at the report of todo id after wait: the todo closed (or was accepted), or its plan is due. Several
@@ -243,27 +168,8 @@ func (s *Service) sourceReportSoon(id string, wait time.Duration) {
 	if !s.reportable(id) {
 		return
 	}
-	b := &s.todos
-	when := s.tposts.clock().Add(wait)
-	b.reportMu.Lock()
-	if scheduled, ok := b.reporting[id]; ok && !when.Before(scheduled) {
-		b.reportMu.Unlock()
-		return
-	}
-	if b.reporting == nil {
-		b.reporting = map[string]time.Time{}
-	}
-	b.reporting[id] = when
-	b.reportMu.Unlock()
-	s.tposts.later(wait, func() {
-		b.reportMu.Lock()
-		if !b.reporting[id].Equal(when) {
-			b.reportMu.Unlock()
-			return
-		}
-		delete(b.reporting, id)
-		b.reportMu.Unlock()
-		s.sourceReportNow(id)
+	s.book().ScheduleSourceReport(id, wait, s.tposts.clock, s.tposts.later, func(id string) {
+		s.sourceReportStep(id, false)
 	})
 }
 
@@ -290,20 +196,7 @@ func (s *Service) sourceReportLoop(ctx context.Context) {
 // sourceReportEvery.
 func (s *Service) sweepSourceReports() {
 	now := s.tposts.clock()
-	s.todos.mu.RLock()
-	waits := map[string]time.Duration{}
-	for id, t := range s.todos.todos {
-		src := t.Source
-		if src == nil || src.NoReport || src.ReportedAt != "" || src.Attempts >= sourceReportTries || t.DoneAt == nil || time.Since(*t.DoneAt) > sourceReportKeep {
-			continue
-		}
-		wait := sourceReportSweepWait
-		if due, err := time.Parse(time.RFC3339Nano, src.ReportDueAt); err == nil && due.After(now) {
-			wait = due.Sub(now)
-		}
-		waits[id] = wait
-	}
-	s.todos.mu.RUnlock()
+	waits := s.book().ReportWaits(now, sourceReportKeep, sourceReportSweepWait)
 	ids := make([]string, 0, len(waits))
 	for id := range waits {
 		ids = append(ids, id)
@@ -314,82 +207,61 @@ func (s *Service) sweepSourceReports() {
 	}
 }
 
-// sourceReportNow takes the next step of todo id's report back: plan it (with a preview when the delay is positive), or, when
-// the time has come, tell the source what came of it. Nothing for a todo that was reopened since, or done longer ago than
-// sourceReportKeep.
-func (s *Service) sourceReportNow(id string) {
-	s.sourceReportStep(id, false)
+func (s *Service) sourceReportStep(id string, finalOnly bool) {
+	s.book().RunSourceReport(id, finalOnly, s.reportable, s.prepareDueReport,
+		s.claimSourceReport, s.sendSourceReport, s.releaseSourceReport,
+		permanentReportError, s.logf)
 }
 
-func (s *Service) sourceReportStep(id string, finalOnly bool) {
-	s.todos.runMu.Lock()
-	defer s.todos.runMu.Unlock()
-	if !s.reportable(id) {
-		s.forgetSourceWait(id)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	t, ok := s.todoNow(id)
+// prepareDueReport runs the pre-claim segment of a report step in its original order. It returns true only when the
+// report is due and claimable; the returned callback performs the unreachable topic notice with the captured todo and
+// status when the send ultimately fails permanently.
+func (s *Service) prepareDueReport(ctx context.Context, id string, finalOnly bool) (bool, func(error)) {
+	t, ok := s.book().Now(id)
 	if !ok || t.Source == nil {
-		return
+		return false, nil
 	}
 	now := s.tposts.clock()
 	if t.DoneAt == nil || time.Since(*t.DoneAt) > sourceReportKeep { // reopened since, or too long ago
-		s.forgetSourceWait(id)
-		return
+		s.book().ForgetSourceReportWait(id)
+		return false, nil
 	}
 	if !slices.Contains(sourceChannels, t.Source.Channel) {
 		s.logf("todo %s: no way back to channel %q", id, t.Source.Channel)
-		return
+		return false, nil
 	}
 	// The bot must be there: with it away nothing is planned or claimed, so a later sweep still can.
 	// Read the current setting when planning; a saved plan keeps its announced deadline.
 	st, err := s.chat().Status(ctx)
 	if err != nil || !st.Ready {
 		s.logf("todo %s: not reporting back yet: the bot is not ready (%v)", id, err)
-		return
+		return false, nil
 	}
 	if t.Source.ReportDueAt == "" {
 		s.prepareSourceReport(ctx, t, st, finalOnly)
-		return
+		return false, nil
 	}
 	if finalOnly {
-		return
+		return false, nil
 	}
 	due, err := time.Parse(time.RFC3339Nano, t.Source.ReportDueAt)
 	if err != nil {
 		s.logf("todo %s: the report's time %q: %v", id, t.Source.ReportDueAt, err)
-		return
+		return false, nil
 	}
 	if due.After(now) {
 		s.sourceReportSoon(id, due.Sub(now))
-		return
+		return false, nil
 	}
 	if t.Thread == nil && t.Source.Anchor == "" {
 		// The owner can cancel in the topic or, for a todo with an anchor, in their private chat.
 		s.logf("todo %s: not reporting back: it is no longer bound to its topic", id)
-		return
+		return false, nil
 	}
-	src, attempts, ok := s.claimSourceReport(ctx, id)
-	if !ok {
-		return
+	notify := func(sendErr error) {
+		s.tellOwner(ctx, t, st, "source_report_unreachable", i18n.Args{"error": clip(oneLine(sendErr.Error()), 200)}, "sx:"+id, false)
 	}
-	err = s.sendSourceReport(ctx, src, id)
-	if err == nil {
-		s.logf("todo %s: reported back to its source", id)
-		return
-	}
-	s.logf("todo %s: report back (try %d): %v", id, attempts, err)
-	if !permanentReportError(err) && attempts < sourceReportTries {
-		// A failure that may pass: the claim is given back and the next sweep tries again. The same key makes the second
-		// try land once at Feishu even if the first had gone out.
-		s.releaseSourceReport(context.WithoutCancel(ctx), id)
-		return
-	}
-	// It will not go (the chat refuses, the original is gone) or it has used its tries: the claim stays, so it is not tried
-	// again, and the topic is told.
-	s.tellOwner(ctx, t, st, "source_report_unreachable", i18n.Args{"error": clip(oneLine(err.Error()), 200)}, "sx:"+id, false)
+	return true, notify
 }
 
 // permanentReportError says whether a failed report can never go: the hub refuses the chat or the message, or Feishu gave a
@@ -405,7 +277,7 @@ func permanentReportError(err error) bool {
 
 // prepareSourceReport previews delayed replies where the owner can cancel with "/noreply", then persists the
 // deadline and schedules delivery. A zero delay uses the same plan and send path without a preview.
-func (s *Service) prepareSourceReport(ctx context.Context, t Todo, st FeishuStatus, finalOnly bool) {
+func (s *Service) prepareSourceReport(ctx context.Context, t book.Todo, st FeishuStatus, finalOnly bool) {
 	th := t.Thread
 	if t.Source.Anchor == "" && (th == nil || th.Channel != channel.Feishu || !slices.Contains(st.Chats, th.ChatID)) {
 		s.logf("todo %s: not reporting back: no eligible topic for the source report", t.ID)
@@ -419,7 +291,7 @@ func (s *Service) prepareSourceReport(ctx context.Context, t Todo, st FeishuStat
 			s.sourceReportSoon(t.ID, min(remaining, taskapp.AnswerPoll(since, sourceReportWait)))
 			return
 		}
-		s.forgetSourceWait(t.ID)
+		s.book().ForgetSourceReportWait(t.ID)
 		text = reply
 	}
 	fullReply := text != ""
@@ -476,7 +348,7 @@ func (s *Service) prepareSourceReport(ctx context.Context, t Todo, st FeishuStat
 // latest message known there (the bot's lines to a topic, the lark module's thread_posts.go), or, for a todo that has no topic (its
 // source has an anchor), into the owner's private chat as a reply under the anchor. key makes the same line, sent again,
 // land once. false when it could not be written.
-func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key string, args i18n.Args, uuid string, fullReply bool) bool {
+func (s *Service) tellOwner(ctx context.Context, t book.Todo, st FeishuStatus, key string, args i18n.Args, uuid string, fullReply bool) bool {
 	if t.Source != nil && t.Source.Anchor != "" {
 		text := i18n.T(s.botLang(ctx), "assistant-feishu."+key, args)
 		// no_detour: with the anchor gone the line is lost rather than posted as a message of its own, which could not be
@@ -507,7 +379,7 @@ func (s *Service) tellOwner(ctx context.Context, t Todo, st FeishuStatus, key st
 
 // sendSourceReport writes text under the message that asked, through the channel it came in by. Feishu: a reply to the
 // message in its chat (the only place the hub lets the bot write in a group that is not opted in, docs/extensions/bots.md).
-func (s *Service) sendSourceReport(ctx context.Context, src TodoSource, todoID string) error {
+func (s *Service) sendSourceReport(ctx context.Context, src db.TodoSource, todoID string) error {
 	switch src.Channel {
 	case channel.Feishu:
 		if !larkhost.InBuild(s.moduleSwitch) {
@@ -540,7 +412,7 @@ func reportKey(parts ...string) string {
 // of the todo (the first line of the "#o" row todo_outcome.go writes: the sentence, never its links), else only that it is
 // done, or, when it never started, only that it could not be done. Nothing else leaves the todo: not its decisions, the
 // Agents' replies, the judge's reason or the error of a start that failed; by default the owner sees the text before it goes out.
-func (s *Service) sourceReportText(ctx context.Context, t Todo) string {
+func (s *Service) sourceReportText(ctx context.Context, t book.Todo) string {
 	l := s.botLang(ctx)
 	if t.StartError != "" {
 		return i18n.T(l, "assistant-feishu.source_report_failed")
@@ -610,7 +482,7 @@ func noReplyCommand(text string) bool {
 }
 
 // chatNoReply answers "/noreply" said in the owner's private chat as a reply to the first message of a to-do that has no
-// topic (TodoSource.Anchor), or to anything the bot said under it: the run's answer, the notice before the report. It
+// topic (db.TodoSource.Anchor), or to anything the bot said under it: the run's answer, the notice before the report. It
 // says whether it took the message; one that is no reply to such a message is nothing of its business and goes on as it
 // was. Recorded as a decision of the todo, not passed to any Agent, like the topic's.
 func (s *Service) chatNoReply(ctx context.Context, ev botcard.MessageEvent) bool {
@@ -630,25 +502,13 @@ func (s *Service) chatNoReply(ctx context.Context, ev botcard.MessageEvent) bool
 }
 
 // todoOfAnchor is the to-do whose first message in the owner's private chat is one of ids ("" is none).
-func (s *Service) todoOfAnchor(ids ...string) (Todo, bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.Source == nil || t.Source.Anchor == "" {
-			continue
-		}
-		for _, id := range ids {
-			if id != "" && id == t.Source.Anchor {
-				return copyTodoLocked(t), true
-			}
-		}
-	}
-	return Todo{}, false
+func (s *Service) todoOfAnchor(ids ...string) (book.Todo, bool) {
+	return s.book().TodoOfAnchor(ids...)
 }
 
 // stopReportOf is "don't report back" for todo t, said in message messageID: the answer goes to `to`, and the decision
 // that records it is the user's, of the kind source, with the question the language file calls questionKey.
-func (s *Service) stopReportOf(ctx context.Context, messageID string, t Todo, to larkhost.Target, questionKey, source string) {
+func (s *Service) stopReportOf(ctx context.Context, messageID string, t book.Todo, to larkhost.Target, questionKey, source string) {
 	l := s.botLang(ctx)
 	say := func(key string, args ...i18n.Args) {
 		s.chat().Note(ctx, to, messageID, i18n.T(l, "assistant-feishu."+key, args...))

@@ -51,7 +51,7 @@ func TestOrcaIsolatedItemAnswerOnce(t *testing.T) {
 		return n
 	}
 	answer := func(chat, card, words string) error {
-		return NewBridge(o.Client, nil, startLocal{}, t.Logf).postItemMessage(ctx, orcawire.BotAnswer{Card: card, Chat: chat, Words: words})
+		return NewBridge(o.Client, nil, startDeps(), t.Logf).postItemMessage(ctx, orcawire.BotAnswer{Card: card, Chat: chat, Words: words})
 	}
 	errCode := func(err error) string {
 		var e *orcart.Error

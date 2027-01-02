@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -96,14 +98,9 @@ func TestSpawnedConversationSilentEndTellsParent(t *testing.T) {
 func TestSpawnedConversationNoticeKeepsHopLimit(t *testing.T) {
 	atLastHop := func(t *testing.T) (*spawnHarness, string) {
 		h := newSpawnHarness(t)
-		b := &h.s.relays
-		b.mu.Lock()
-		if !h.s.relayLocked(context.Background()) {
-			b.mu.Unlock()
-			t.Fatal("relay state")
-		}
-		b.st.Hops["parent-1"] = relayHop{Hop: relayMaxHops - 1, At: time.Now().UTC()} // the parent works on a relayed message
-		b.mu.Unlock()
+		editRelay(t, h.s, func(st *savedRelay) {
+			st.Hops = map[string]savedHop{"parent-1": {Hop: autonomy.DefaultRelayMaxHops - 1, At: time.Now().UTC()}} // the parent works on a relayed message
+		})
 		return h, h.spawn(t) // the child is at the last hop
 	}
 	failed := func(id string) proto.Session {
@@ -172,7 +169,7 @@ func TestGoldenSpawnAndTaskEndNotices(t *testing.T) {
 		Last: "查完了：三家都按席位收费。"}))
 	for _, l := range []string{"en", "zh-Hans", "ja"} { // the main conversation supervised one, a named conversation the other
 		golden(t, "task_ended.accepted."+l, prompts.RenderTaskEnded(prompts.TaskEnded{ID: "todo_1", Title: "修登录崩溃",
-			Link: "https://hub.example.com/todos?id=todo_1", Verdict: reviewAccepted, Note: "PR 已合并", Language: l}))
-		golden(t, "task_ended.cancelled."+l, prompts.RenderTaskEnded(prompts.TaskEnded{ID: "todo_1", Title: "修登录崩溃", Verdict: reviewCancelled, Supervisor: "Research", Language: l}))
+			Link: "https://hub.example.com/todos?id=todo_1", Verdict: todobook.ReviewAccepted, Note: "PR 已合并", Language: l}))
+		golden(t, "task_ended.cancelled."+l, prompts.RenderTaskEnded(prompts.TaskEnded{ID: "todo_1", Title: "修登录崩溃", Verdict: todobook.ReviewCancelled, Supervisor: "Research", Language: l}))
 	}
 }

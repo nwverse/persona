@@ -12,44 +12,17 @@ import (
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
-// autohandoffMarketIDs are the same 15 published standard extensions as in
-// server/internal/modules/all/autohandoff_test.go. The extmgr white-box test
-// registers the real server/extensions/<id>/manifest.json through the same
-// addStandardBuiltin path the composition root uses and feeds the published
-// extensions/<id>/persona-extension.json through the real market-upgrade
-// predicates.
-var autohandoffMarketIDs = []string{
-	"briefing",
-	"cache-monitor",
-	"deepseek-speech",
-	githubHandoffID,
-	imessageExtensionID,
-	"knowledge-history",
-	mailID,
-	"openai-speech",
-	"outbound-style",
-	"proposal-brief",
-	"recording",
-	"second-opinion",
-	"volc",
-	"web-publishing",
-	"weekly-review",
-}
+// autohandoffMarketIDs are the compiled published standard extensions as in
+// server/internal/modules/all/autohandoff_test.go. All previously bundled
+// standard extensions have been retired into standalone extensions/* packages
+// (#51770).
+var autohandoffMarketIDs []string
 
 // autohandoffConsentOnly lists the packages whose published manifest asks for
 // a capability the compiled predecessor's stored grant does not cover, so the
 // first handoff is deliberately owner-confirmed rather than unattended. The
 // unattended candidate state and the install guard both fail closed.
-var autohandoffConsentOnly = map[string]bool{
-	// The A2 GitHub package adds the CI-log host and the two UI surfaces.
-	githubHandoffID: true,
-	// The compiled Messages reader is host-trusted and its built-in grant is
-	// projected empty; the standalone node package asks for machines:read and
-	// the node's files/macOS-privacy permissions through normal consent.
-	imessageExtensionID: true,
-	// The market package adds assistant tools absent from the built-in grant.
-	"weekly-review": true,
-}
+var autohandoffConsentOnly = map[string]bool{}
 
 // realAutoHandoffHub registers one real standard built-in with the requested
 // AutoHandoff policy and creates a finalized, enabled persisted row, mirroring
@@ -63,9 +36,9 @@ func realAutoHandoffHub(t *testing.T, id string, optIn bool) (h *Manager, old *e
 	store := &marketTestStore{extensionStore: newExtensionStore()}
 	h.store = store
 	h.opts.Store = store
-	raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
+	raw, err := os.ReadFile(filepath.Join("../../../extensions", id, "persona-extension.json"))
 	if err != nil {
-		t.Fatalf("read built-in manifest %s: %v", id, err)
+		t.Fatalf("read package manifest %s: %v", id, err)
 	}
 	desc := builtinext.StandardExtension{Module: id, Subcommand: id, Manifest: raw, AutoHandoff: optIn}
 	reg, ctx := restartWithBuiltin(t, h, id, desc), t.Context()

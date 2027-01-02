@@ -55,7 +55,7 @@ func seed(a *app) map[string]string {
 	put("ask", &entry.Entry{Facet: entry.Interaction, Text: "浇花要赶在清晨，不能拖到正午", Status: entry.Stable, Type: "options",
 		Impact: entry.Impact{Moment: "ask_user", Action: "water before noon"}, Evidence: ev(entry.SrcAssistant, "2026-11-03", "浇花别拖到正午")})
 	put("tool", &entry.Entry{Facet: entry.Tools, Text: "host-a 的 SSH 不在默认端口", Status: entry.Stable, Object: "host-a", Pitfall: "default port refused", Fix: "use the configured port",
-		Impact: entry.Impact{Moment: "use_object", Action: "use the right port", Object: "host-a"}, Evidence: ev(entry.SrcTools, "2026-11-04", "port 22 refused")})
+		Impact: entry.Impact{Moment: "use_object", Action: "use the right port", Object: "host-a"}, Evidence: append(ev(entry.SrcTools, "2026-11-04", "port 22 refused"), ev(entry.SrcTools, "2026-11-05", "port 22 refused")...)})
 	put("judge", &entry.Entry{Facet: entry.Judgement, Grain: entry.Class, Type: "deploy", Text: "上线前先灰度", Situation: "要上线", Choice: "先灰度", Rejected: "全量",
 		Status: entry.Candidate, Count: 3, Impact: entry.Impact{Moment: "ask_user", Action: "suggest a canary"}, Evidence: ev(entry.SrcAssistant, "2026-11-05", "先灰度再说")})
 	put("work", &entry.Entry{Facet: entry.Workflow, Type: "review", Text: "评审前先自己跑一遍测试", Status: entry.Candidate,
@@ -467,7 +467,7 @@ func TestWeeklyReport(t *testing.T) {
 	now := time.Date(2026, 11, 16, 1, 0, 0, 0, time.UTC)
 	a.c.St.S.Runs = append(a.c.St.S.Runs, &store.Run{ID: "w45", Kind: "weekly", Period: "2026-W45", Finished: "x"})
 	// Nothing took effect in W45: no push.
-	if err := a.weeklyTick(context.Background(), now); err != nil {
+	if err := a.weeklyTick(context.Background(), now, "2026-W45"); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.sent) != 0 {
@@ -482,7 +482,7 @@ func TestWeeklyReport(t *testing.T) {
 	a.c.St.S.Entries[ids["ask"]].Effective = "2026-11-12T20:00:00Z"
 	a.c.St.S.Readings = append(a.c.St.S.Readings, entry.Reading{Code: "R1", Period: "2026-11-15", Num: 2, Den: 5, Measure: false})
 	next := time.Date(2026, 11, 17, 9, 0, 0, 0, time.UTC)
-	if err := a.weeklyTick(context.Background(), next); err != nil {
+	if err := a.weeklyTick(context.Background(), next, "2026-W46"); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.sent) != 1 {
@@ -512,7 +512,7 @@ func TestWeeklyReport(t *testing.T) {
 		t.Errorf("the report page does not show the full text: %s", v)
 	}
 	// Looked at once a week.
-	if err := a.weeklyTick(context.Background(), next.Add(time.Hour)); err != nil || len(h.sent) != 1 {
+	if err := a.weeklyTick(context.Background(), next.Add(time.Hour), "2026-W46"); err != nil || len(h.sent) != 1 {
 		t.Errorf("sent again: %d %v", len(h.sent), err)
 	}
 	// Chinese, by build: the cards note only once.

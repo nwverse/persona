@@ -20,7 +20,7 @@ func TestRapidModesStateReconcile(t *testing.T) {
 		isInbox := rapid.Bool().Draw(rt, "inbox")
 		isGuest := rapid.Bool().Draw(rt, "guest")
 
-		got, degraded := reconcileRuntimeMode(reply, requested, current, isInbox, isGuest)
+		got, degraded := ReconcileRuntimeMode(reply, requested, current, isInbox, isGuest)
 
 		// The effective mode is always a known permission mode or the unchanged current.
 		if got != current && !containsMode(got) {
@@ -39,8 +39,8 @@ func TestRapidModesStateReconcile(t *testing.T) {
 			}
 		}
 		// Guest escalation predicate is total and exact.
-		if guestModeEscalation(reply) != (reply != "" && reply != proto.ModeDefault) {
-			rt.Fatalf("guestModeEscalation(%q) mismatch", reply)
+		if GuestModeEscalation(reply) != (reply != "" && reply != proto.ModeDefault) {
+			rt.Fatalf("GuestModeEscalation(%q) mismatch", reply)
 		}
 	})
 }
@@ -52,78 +52,6 @@ func containsMode(m string) bool {
 		}
 	}
 	return false
-}
-
-// TestRapidModesStateStoppedPatch checks the diff predicate against an independent comparison of the same inputs.
-func TestRapidModesStateStoppedPatch(t *testing.T) {
-	modes := []string{"", "plan", "auto", proto.ModeBypass}
-	efforts := []string{"", "low", "high", "auto"}
-	models := []string{"", "sonnet", "opus"}
-	rapid.Check(t, func(rt *rapid.T) {
-		mode := rapid.SampledFrom(modes).Draw(rt, "mode")
-		effort := rapid.SampledFrom(efforts).Draw(rt, "effort")
-		reqModel := rapid.SampledFrom(models).Draw(rt, "reqModel")
-		storedModel := rapid.SampledFrom(models).Draw(rt, "storedModel")
-		prevMode := rapid.SampledFrom(modes).Draw(rt, "prevMode")
-		prevEffort := rapid.SampledFrom(efforts).Draw(rt, "prevEffort")
-		prevModel := rapid.SampledFrom(models).Draw(rt, "prevModel")
-		now := rapid.IntRange(1, 1<<62).Draw(rt, "now")
-
-		p := newStoppedSettingsPatch(mode, effort, reqModel, storedModel, int64(now), prevMode, prevEffort, prevModel)
-		wantChanged := (mode != "" && mode != prevMode) ||
-			(effort != "" && effort != prevEffort) ||
-			(reqModel != "" && storedModel != prevModel)
-		if p.ChangedAny() != wantChanged {
-			rt.Fatalf("ChangedAny=%v want %v", p.ChangedAny(), wantChanged)
-		}
-		if p.SetMode() != (mode != "") || p.Mode() != mode || p.ModeAt() != int64(now) {
-			rt.Fatalf("mode patch wrong: %+v", p)
-		}
-		if p.SetEffort() != (effort != "") || p.Effort() != effort {
-			rt.Fatalf("effort patch wrong: %+v", p)
-		}
-		if p.SetModel() != (reqModel != "") || p.Model() != storedModel {
-			rt.Fatalf("model patch wrong: %+v", p)
-		}
-	})
-}
-
-// TestRapidModesStateWritePatch verifies the field-diff patch only marks a field changed when the current value
-// differs and the requested write is non-empty.
-func TestRapidModesStateWritePatch(t *testing.T) {
-	strings := []string{"", "a", "b", "plan", "high"}
-	rapid.Check(t, func(rt *rapid.T) {
-		curCwd := rapid.SampledFrom(strings).Draw(rt, "curCwd")
-		curMode := rapid.SampledFrom(strings).Draw(rt, "curMode")
-		curExplicit := rapid.Bool().Draw(rt, "curExplicit")
-		curEffort := rapid.SampledFrom(strings).Draw(rt, "curEffort")
-		curModelEffort := rapid.SampledFrom(strings).Draw(rt, "curModelEffort")
-		cwd := rapid.SampledFrom(strings).Draw(rt, "cwd")
-		mode := rapid.SampledFrom(strings).Draw(rt, "mode")
-		effort := rapid.SampledFrom(strings).Draw(rt, "effort")
-		explicit := rapid.Bool().Draw(rt, "explicit")
-		modelEffort := rapid.Bool().Draw(rt, "modelEffort")
-
-		p := PlanModesWrite(curCwd, curMode, curExplicit, curEffort, curModelEffort, cwd, mode, effort, explicit, modelEffort)
-
-		wantChanged := (curCwd == "" && cwd != "") ||
-			(mode != "" && curMode != mode) ||
-			(explicit && mode != "" && !curExplicit) ||
-			(effort != "" && curEffort != effort) ||
-			(modelEffort && effort != "" && curModelEffort != effort)
-		if p.Changed() != wantChanged {
-			rt.Fatalf("Changed=%v want %v patch=%+v", p.Changed(), wantChanged, p)
-		}
-		if p.SetCwd() && (curCwd != "" || cwd == "") {
-			rt.Fatal("SetCwd inconsistent")
-		}
-		if p.SetAppMode() && (mode == "" || curMode == mode) {
-			rt.Fatal("SetAppMode inconsistent")
-		}
-		if p.SetExplicit() && !(explicit && mode != "" && !curExplicit) {
-			rt.Fatal("SetExplicit inconsistent")
-		}
-	})
 }
 
 // TestRapidModesStateMerge checks timestamp precedence: a strictly newer memory value wins, and dispatch readonly

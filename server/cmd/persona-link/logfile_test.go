@@ -42,6 +42,76 @@ func (w *notifyWriter) Len() int {
 	return w.buf.Len()
 }
 
+func TestRotatingLogRetriesBlockedRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "link.log")
+	r, err := openRotating(path, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	const first, next = "first entry\n", "next record\n"
+	if _, err := r.Write([]byte(first)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Block only the rename. The active file is still writable.
+	if err := os.MkdirAll(filepath.Join(path+".1", "keep"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if n, err := r.Write([]byte(next)); n != 0 || err == nil {
+			t.Errorf("blocked write %d = (%d, %v), want (0, error)", i+1, n, err)
+		}
+	}
+	// The supervisor must keep draining child stderr while rotation is blocked.
+	stderr := childStderr{r}
+	if n, err := io.Copy(stderr, strings.NewReader(next)); err != nil || n != int64(len(next)) {
+		t.Errorf("stderr copy stopped at (%d, %v)", n, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != first {
+		t.Fatalf("active log after failed rotations = (%q, %v), want %q", got, err, first)
+	}
+
+	if err := os.Remove(filepath.Join(path+".1", "keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".1"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := stderr.Write([]byte(next)); err != nil || n != len(next) {
+		t.Fatalf("retry = (%d, %v), want (%d, nil)", n, err, len(next))
+	}
+	for name, want := range map[string]string{path: next, path + ".1": first} {
+		if got, err := os.ReadFile(name); err != nil || string(got) != want {
+			t.Errorf("%s after recovery = (%q, %v), want %q", name, got, err, want)
+		}
+	}
+}
+
+func TestRotatingLogRecreatesRemovedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not allow removing the open log")
+	}
+	path := filepath.Join(t.TempDir(), "link.log")
+	r, err := openRotating(path, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Write([]byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "next" {
+		t.Fatalf("recreated log = (%q, %v), want next", got, err)
+	}
+}
+
 func TestRotatingLogRecoversAfterReopenFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "link.log")
@@ -72,9 +142,12 @@ func TestRotatingLogRecoversAfterReopenFailure(t *testing.T) {
 		}
 	}
 
-	// Rotation closes the old descriptor and fails to reopen r.path.
+	// Rotation closes the old descriptor. The next write must try to reopen the blocked path.
 	if _, err := r.Write([]byte("123456789012\n")); err == nil {
-		t.Fatal("expected rotation reopen failure while path is blocked")
+		t.Fatal("expected rotation failure while path is blocked")
+	}
+	if _, err := r.Write([]byte("ok\n")); err == nil {
+		t.Fatal("expected reopen failure while path is blocked")
 	}
 
 	// Restore filesystem state; a subsequent short write must reopen and succeed.

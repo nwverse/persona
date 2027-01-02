@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -20,7 +21,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const advisorEnv = "PERSONA_RULE_ADVISOR"
+const (
+	advisorEnv = "PERSONA_RULE_ADVISOR"
+	// auditAnswerTokens is the output budget of one audit answer. Thinking is off for the request, so the budget goes
+	// to the verdict and its findings rather than to reasoning that would cut the JSON off (#51035).
+	auditAnswerTokens = 2048
+)
 
 type auditConfig struct {
 	Enabled         bool   `json:"enabled,omitempty"`
@@ -37,7 +43,7 @@ type auditRouter interface {
 }
 
 type evaluator interface {
-	JSON(context.Context, string, string, any) error
+	JSONMaxNoThinking(context.Context, string, string, int, any) error
 }
 
 type advisor struct {
@@ -99,8 +105,9 @@ func (c *Component) auditLoop(ctx context.Context) {
 			next, err := c.auditTick(run, now)
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				// Provider errors may contain excerpts. Never log the payload.
-				c.host.Logf("rulebooks: audit unavailable, retrying at the next interval")
+				// Provider errors may contain excerpts, in an HTTP body or a stream error message alike. ai.LogReason
+				// keeps the payload out of the log.
+				c.host.Logf("rulebooks: audit unavailable, retrying at the next interval: %s", ai.LogReason(err))
 			}
 			timer.Reset(max(time.Minute, time.Until(next)))
 		}
@@ -115,7 +122,7 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 		return now.Add(time.Hour), nil
 	}
 	retry := now.Add(time.Minute)
-	if !c.host.StoreInstalled() {
+	if !c.storeInstalled() {
 		return retry, nil
 	}
 	interval := time.Duration(a.cfg.IntervalMinutes) * time.Minute
@@ -128,7 +135,7 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 	if !ok {
 		return retry, errors.New("direction inventory unavailable")
 	}
-	ids = append(slices.Clone(ids), c.host.MainConversation(ctx))
+	ids = append(slices.Clone(ids), c.host.Settings(ctx).main)
 	slices.Sort(ids)
 	ids = slices.DeleteFunc(slices.Compact(ids), func(id string) bool { return id == "" || len(id) > 256 })
 	var session string
@@ -167,11 +174,11 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 func (c *Component) target(ctx context.Context, session string) (auditTarget, bool) {
 	a := c.advisor
 	t := auditTarget{Machine: a.machine(ctx, session), Session: session}
-	if t.Machine == "" || len(t.Machine) > 256 || !c.host.OwnerReader(ctx, t.Machine, session) || a.outward(ctx, t.Machine, session) {
+	if t.Machine == "" || len(t.Machine) > 256 || !c.ownerReader(ctx, t.Machine, session) || a.outward(ctx, t.Machine, session) {
 		return t, false
 	}
-	if session != c.host.MainConversation(ctx) {
-		if _, open := c.host.DirectionProject(ctx, session); !open || !c.host.IsLeader(ctx, session) {
+	if session != c.host.Settings(ctx).main {
+		if _, open := c.directionProject(ctx, session); !open || !c.host.IsLeader(ctx, session) {
 			return t, false
 		}
 		t.Direction = session
@@ -183,18 +190,23 @@ func (c *Component) target(ctx context.Context, session string) (auditTarget, bo
 // Apply the audience and reply timestamp before spending the evaluator's budget.
 // A reminder only checks the sampled IDs against current visibility.
 func (c *Component) auditRules(ctx context.Context, t auditTarget, now, asOf time.Time, findings []finding) (map[assistantwire.LedgerEntryID]string, error) {
-	personal := t.Machine == c.host.OwnMachine(ctx)
+	snap := c.host.Settings(ctx)
+	personal := t.Machine == snap.ownMachine
 	project := ""
 	if t.Direction != "" {
 		var open bool
-		project, open = c.host.DirectionProject(ctx, t.Direction)
+		project, open = c.directionProject(ctx, t.Direction)
 		if !open {
 			return nil, nil
 		}
 	}
 	rules := map[assistantwire.LedgerEntryID]string{}
 	budget := 24000
-	for _, b := range c.LoadRulebooks(ctx) {
+	var books []assistantwire.RulebookConfig
+	if c.storeInstalled() {
+		books = filterValidRulebooks(snap.rulebooks)
+	}
+	for _, b := range books {
 		if t.Direction == "" {
 			if b.Audience.Project != "" || !slices.Contains(b.Audience.Roles, "main") {
 				continue
@@ -283,8 +295,11 @@ func (c *Component) auditReply(ctx context.Context, st auditStore, t auditTarget
 	a := c.advisor
 	var page transcriptPage
 	params := map[string]any{"session_id": t.Session, "limit": 32, "lazy_images": true}
-	if err := c.host.NodeCall(ctx, t.Machine, assistantwire.DeviceSessionItems, params, &page); err != nil || page.Partial {
-		return err
+	if err := c.host.NodeCall(ctx, t.Machine, assistantwire.DeviceSessionItems, params, &page); err != nil {
+		return fmt.Errorf("transcript read: %w", err)
+	}
+	if page.Partial {
+		return nil
 	}
 	reply, request := recentReply(page.Items, now)
 	if reply.ID == "" {
@@ -295,8 +310,11 @@ func (c *Component) auditReply(ctx context.Context, st auditStore, t auditTarget
 		return nil
 	}
 	rules, err := c.auditRules(ctx, t, now, reply.TS, nil)
-	if err != nil || len(rules) == 0 {
-		return err
+	if err != nil {
+		return fmt.Errorf("rules: %w", err)
+	}
+	if len(rules) == 0 {
+		return nil
 	}
 	input, err := json.Marshal(auditInput{Rules: rules, Request: request, Reply: reply.Text})
 	if err != nil {
@@ -306,8 +324,8 @@ func (c *Component) auditReply(ctx context.Context, st auditStore, t auditTarget
 		Verdict  string    `json:"verdict,omitempty"`
 		Findings []finding `json:"findings,omitempty"`
 	}
-	if err := a.model.JSON(ctx, prompts.RenderRuleAudit(), string(input), &answer); err != nil {
-		return err
+	if err := a.model.JSONMaxNoThinking(ctx, prompts.RenderRuleAudit(), string(input), auditAnswerTokens, &answer); err != nil {
+		return fmt.Errorf("model: %w", err)
 	}
 	s := sample{Target: t, Message: message, At: now.Unix(), Verdict: answer.Verdict}
 	seen := map[assistantwire.LedgerEntryID]bool{}

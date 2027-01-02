@@ -235,7 +235,7 @@ func (r Routing) policyKeys(m channel.Message) Keys {
 	perChat := cfg.private == channel.PrivatePolicyPerChat()
 	var topic string
 	if (kind != channel.ChatKindDirect || perChat) && chatID != "" && topicID != "" {
-		topic = TopicKey(chatID, topicID)
+		topic = channel.TopicKey(chatID, topicID)
 	}
 
 	groupPolicy := cfg.group
@@ -255,7 +255,7 @@ func (r Routing) policyKeys(m channel.Message) Keys {
 			case topicID != "" || chatID == "":
 				primary = legacy
 			default:
-				primary = DirectKey(chatID)
+				return bareDirectKeys(m, chatID, legacy)
 			}
 		}
 		// target policy: direct chats follow the channel destination, matching the legacy modes that leave DMs

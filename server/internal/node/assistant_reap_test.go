@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +53,7 @@ func TestSweepAssistantsDoesNotReapAfterConcurrentActivity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := assistantNode(t)
-			n.state.put(compactID, sessionState{IsMain: true})
+			recordtest.Put(n.state, compactID, recordtest.Row{IsMain: true})
 			pCompact, compactIn := reapTestProc(compactID, nodeassistant.IdleTimeout+time.Minute, atCompactSize)
 
 			pIdle, idleIn := reapTestProc(idleID, nodeassistant.IdleTimeout+time.Minute)
@@ -106,13 +107,13 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		p, in := reapTestProc(sid, nodeassistant.IdleTimeout+time.Minute)
 		n.mu.Lock()
 		n.processes.Register(sid, "", p)
-		n.recoveryReg().Replace(map[string]*assistantTurnRecovery{sid: {proc: p}})
+		n.retried(p)
 		n.mu.Unlock()
 		n.sweepAssistants()
 
 		n.mu.Lock()
 		got := n.processes.Session(sid)
-		rec := n.recoveryReg().Lookup(sid)
+		rec := n.processes.Recoveries().Of(sid)
 		n.mu.Unlock()
 		if got != p || rec == nil {
 			t.Fatalf("process or recovery dropped during active recovery: proc=%v rec=%v", got != nil, rec != nil)
@@ -127,7 +128,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		n.mu.Lock()
 		n.processes.Register(sid, "", p)
 		n.mu.Unlock()
-		leave := n.hookFlights.enter(sid)
+		leave := n.flow.EnterFlight(sid)
 		defer leave()
 
 		n.sweepAssistants()
@@ -159,12 +160,12 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		}},
 		{name: "active recovery", set: func(n *Node, p *nodeassistant.Process) func() {
 			n.mu.Lock()
-			n.recoveryReg().Replace(map[string]*assistantTurnRecovery{p.ID(): {proc: p}})
+			n.retried(p)
 			n.mu.Unlock()
 			return func() {}
 		}},
 		{name: "active hook flight", set: func(n *Node, p *nodeassistant.Process) func() {
-			return n.hookFlights.enter(p.ID())
+			return n.flow.EnterFlight(p.ID())
 		}},
 	} {
 		t.Run("compactIdle skips "+tc.name, func(t *testing.T) {
@@ -195,7 +196,7 @@ func TestStopLossSweepStopsTheCurrentOfTwoKeyedGenerations(t *testing.T) {
 		current := testProc(agentexec.ProcessStart{ID: id, Agent: "codex", Launcher: "codex-work"})
 		n.processes.Register(id, "proc-old", old)
 		n.processes.Register(id, "proc-new", current)
-		n.stopLoss.ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{
+		n.processes.StopLoss().ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{
 			ID: "sl-1", Scope: proto.StopLossScopeLauncher, Target: "codex-work",
 			Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 1,
 		}}})

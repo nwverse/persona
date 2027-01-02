@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The Side Sessions chip in row two of a parent's chat header (#7944, docs/apple/ios.md "Side sessions"): the side

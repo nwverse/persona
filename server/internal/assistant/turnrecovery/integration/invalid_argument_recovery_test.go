@@ -256,8 +256,12 @@ func (s *recoveryStore) drainPuts() {
 	}
 }
 
-func newService(t *testing.T, hub assistant.Hub, st assistant.Store) *assistant.Service {
+func newService(t *testing.T, hub assistant.Hub, st assistant.Store, own ...assistant.Devices) *assistant.Service {
 	t.Helper()
+	var devs assistant.Devices // the manager's own connections to the computers, when the test has them
+	if len(own) > 0 {
+		devs = own[0]
+	}
 	var logMu sync.Mutex
 	closed := false
 	t.Cleanup(func() {
@@ -268,6 +272,7 @@ func newService(t *testing.T, hub assistant.Hub, st assistant.Store) *assistant.
 	return assistant.New(assistant.Options{
 		ID:      "assistant",
 		Hub:     hub,
+		Devices: devs,
 		Store:   func() assistant.Store { return st },
 		Modules: []modapi.Module{},
 		Logf: func(format string, args ...any) {
@@ -307,6 +312,8 @@ func seedConfig(t *testing.T, st assistant.Store, policy string, transientRetry 
 
 func bareSession(sid string, turnOffset int, fix func(*proto.Session)) proto.Session {
 	c := proto.Session{
+		StartedByPersona: true,
+
 		MachineID:     "box",
 		SessionID:     sid,
 		Title:         sid,
@@ -629,6 +636,23 @@ func TestAutonomousInvalidArgumentStopsWhenNoHealthyAlternativeExists(t *testing
 			t.Fatalf("after alternative vanished: sends=%v entry=%+v; want no send and fallback card", sends, eStop)
 		}
 	})
+}
+
+func TestUnownedInvalidArgumentKeepsDecisionCard(t *testing.T) {
+	t.Parallel()
+	hub, st := newRecoveryHub(nil), newRecoveryStore()
+	seedConfig(t, st, permissions.OrchestrationAutonomous, true, nil)
+	c := bareSession("outside-ide", 0, func(c *proto.Session) {
+		c.StartedByPersona = false
+		c.SourceKind, c.SourceInstanceID = proto.SourceRuntime, "antigravity-desktop"
+		c.Capabilities = &proto.SessionCapabilities{Send: true}
+	})
+	e := triggerAndWaitTriage(t, hub, st, c)
+	wantAsk := i18n.T(i18n.En, "assistant-agents_work.upstream_invalid_argument_ask", i18n.Args{"error": bare400Err})
+	if sends := hub.takeSends(); len(sends) != 0 || e.WakeAt != nil || !e.Work.WakeAt.IsZero() ||
+		e.Work.On != proto.WaitUser || e.InteractionID == "" || len(e.Work.Questions) != 1 || e.Work.Questions[0].Question != wantAsk {
+		t.Fatalf("sends=%v entry=%+v, want Switch model / Retry card without automatic continuation", sends, e)
+	}
 }
 
 // Default tier (empty, guided, legacy model_led) and autonomous with transient_retry disabled must never auto-continue.

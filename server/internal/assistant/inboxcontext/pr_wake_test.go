@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -93,6 +95,54 @@ func TestConflictEpisodeReceipt(t *testing.T) {
 	}
 }
 
+func TestConflictCanceledCleanReplay(t *testing.T) {
+	const url = "https://github.com/example/repo/pull/17"
+	for _, tc := range []struct {
+		name   string
+		offset int
+		want   bool
+	}{
+		{"delayed", 1, false},
+		{"retry", 2, false},
+		{"equal to cancellation", 3, false},
+		{"fresh", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, st := t.Context(), conflictReceipts{}
+			at := func(i int) time.Time { return time.Unix(int64(i), 0).UTC() }
+			publish := func(i int, base string, want bool) {
+				t.Helper()
+				event := connector.InboxThing{Kind: "review_conflict", Last: "head", HeadOID: "head", Thread: "thread", At: at(i)}
+				added, err := PublishSynthetic(ctx, st, url+"\nhead", base, event, func(connector.InboxThing) error { return nil })
+				if err != nil || added != want {
+					t.Fatalf("conflict at %d added=%t want=%t err=%v", i, added, want, err)
+				}
+			}
+			clean := func(i int) {
+				t.Helper()
+				if err := ObserveClean(ctx, st, url, "head", "base", at(i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publish(0, "base", true)
+			clean(2)
+			publish(3, "base", false)
+
+			// Reload only the serialized settings before another worker reports.
+			data, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st = nil
+			if err := json.Unmarshal(data, &st); err != nil {
+				t.Fatal(err)
+			}
+			clean(tc.offset)
+			publish(5, "next", tc.want)
+		})
+	}
+}
+
 func TestConflictSameTimeDisagreement(t *testing.T) {
 	at := time.Now()
 	for _, firstClean := range []bool{true, false} {
@@ -147,4 +197,71 @@ func TestScopedConflictRecoveryReceipt(t *testing.T) {
 	}
 	publish(true, false)
 	publish(false, false)
+}
+
+func TestConflictNewHeadWithoutState(t *testing.T) {
+	at := time.Now()
+	var latest LatestPR
+	latest.Observe("", "b", false, true, at.Add(time.Second))
+	stale := func(head string) bool {
+		return latest.Stale(t.Context(), nil, "review_conflict", "url", head, at)
+	}
+	if !stale("a") || stale("b") || stale("") {
+		t.Fatal("only the previous conflict head should be rejected")
+	}
+	latest.Observe("", "a", false, true, at.Add(time.Second))
+	if stale("a") {
+		t.Fatal("equal-time disagreement cannot disprove the conflict")
+	}
+}
+
+func TestConflictRearmProperty(t *testing.T) {
+	ctx := t.Context()
+	const url = "https://github.com/example/repo/pull/17"
+	rapid.Check(t, func(t *rapid.T) {
+		st := conflictReceipts{}
+		// One boundary covers both a published conflict and a same-base
+		// cancellation. A run of clean reports starts at its first observation.
+		boundary, candidate, cleanBase := 0, 0, ""
+		report := func(clean bool, tick int, base string) {
+			at := time.Unix(int64(tick), 0).UTC()
+			if clean {
+				if err := ObserveClean(ctx, st, url, "head", base, at); err != nil {
+					t.Fatal(err)
+				}
+				if tick > max(boundary, candidate) && base != cleanBase {
+					candidate, cleanBase = tick, base
+				}
+				return
+			}
+			rearm := candidate != 0 && tick > candidate
+			want := boundary == 0 || rearm && base != cleanBase
+			event := connector.InboxThing{Kind: "review_conflict", Last: "head", Thread: "thread", At: at}
+			saved := 0
+			got, err := PublishSynthetic(ctx, st, url+"\nhead", base, event, func(connector.InboxThing) error { saved++; return nil })
+			if err != nil || got != want || saved > 1 || (saved == 1) != want {
+				t.Fatalf("conflict %s at %d after boundary %d, clean %s at %d: got=%t saved=%d want=%t err=%v", base, tick, boundary, cleanBase, candidate, got, saved, want, err)
+			}
+			if want || rearm {
+				boundary, candidate, cleanBase = tick, 0, ""
+			}
+		}
+		report(false, 1, "a")
+		for range 30 {
+			if rapid.IntRange(0, 3).Draw(t, "reload") == 0 {
+				data, err := json.Marshal(st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st = nil
+				if err := json.Unmarshal(data, &st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			report(rapid.Bool().Draw(t, "clean"), rapid.IntRange(1, 12).Draw(t, "time"), rapid.SampledFrom([]string{"a", "b"}).Draw(t, "base"))
+		}
+		// Always probe liveness after the random prefix.
+		report(true, 13, "c")
+		report(false, 14, "d")
+	})
 }

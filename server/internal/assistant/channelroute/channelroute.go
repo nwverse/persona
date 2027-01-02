@@ -6,7 +6,6 @@
 package channelroute
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/channel"
@@ -44,6 +43,8 @@ type Keys struct {
 	// directChat is the chat id of a bare top-level direct message (no topic) resolved under the empty legacy mode,
 	// whose primary is the producer's unique per-message thread. It enables a pinned stable direct-chat route.
 	directChat string
+	// legacyDirect is a lookup candidate for a bare direct message under the per-chat policy, never a saved alias.
+	legacyDirect string
 }
 
 // Primary is the key the message's conversation is bound by; "" sends it to the channel's target.
@@ -101,7 +102,7 @@ func (r Routing) legacyKeys(m channel.Message) Keys {
 	var topic string
 	perChat := r.mode == channel.ThreadModePerChatAndTopic
 	if (kind != channel.ChatKindDirect || perChat) && chatID != "" && topicID != "" {
-		topic = TopicKey(chatID, topicID)
+		topic = channel.TopicKey(chatID, topicID)
 	}
 	var primary, directChat string
 	switch r.mode {
@@ -139,7 +140,7 @@ func (r Routing) legacyKeys(m channel.Message) Keys {
 		case kind == channel.ChatKindGroup:
 			primary = GroupKey(chatID)
 		case kind == channel.ChatKindDirect:
-			primary = DirectKey(chatID)
+			return bareDirectKeys(m, chatID, legacy)
 		default:
 			primary = legacy
 		}
@@ -192,17 +193,24 @@ func markRootAnchor(keys *Keys, m channel.Message, chatID, topic, chatKey string
 	keys.rootChatKey = chatKey
 }
 
-// TopicKey is the route key of the topic topicID in the chat chatID. The length prefix keeps chat and topic identifiers
-// unambiguous even when they contain colons.
-func TopicKey(chatID, topicID string) string {
-	return "v2:topic:" + strconv.Itoa(len(chatID)) + ":" + chatID + ":" + topicID
+func bareDirectKeys(m channel.Message, chatID, legacy string) Keys {
+	keys := Keys{primary: DirectKey(chatID)}
+	if m.Guest == nil && !m.GuestWindowRoute && !strings.HasPrefix(legacy, routeKeyPrefix) {
+		keys.legacyDirect = legacy
+	}
+	return keys
 }
 
+const (
+	routeKeyPrefix  = "v2:"
+	directKeyPrefix = routeKeyPrefix + "direct:"
+)
+
 // GroupKey is the route key of the group chat chatID.
-func GroupKey(chatID string) string { return "v2:group:" + chatID }
+func GroupKey(chatID string) string { return routeKeyPrefix + "group:" + chatID }
 
 // DirectKey is the route key of the direct chat chatID.
-func DirectKey(chatID string) string { return "v2:direct:" + chatID }
+func DirectKey(chatID string) string { return directKeyPrefix + chatID }
 
 // GuestThreadMessage is the owner-style message a full-session visitor answer roots in: the answer topic root is
 // rootID (the visitor request id, or an extension-verified older topic root), so the owner's in-topic reply resolves

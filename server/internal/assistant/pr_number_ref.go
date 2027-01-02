@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -109,7 +110,7 @@ func replyNamesOtherPR(text, pr string, aliases ...string) bool {
 			return true
 		}
 	}
-	known := ciPRURL.FindStringSubmatch(pr)
+	known := todobook.CiPRURL.FindStringSubmatch(pr)
 	for _, ref := range replyPRNumber.FindAllStringSubmatch(text, -1) {
 		if ref[1] != "" { // build #1234
 			continue
@@ -123,7 +124,7 @@ func replyNamesOtherPR(text, pr string, aliases ...string) bool {
 
 // ownedReplyPR selects delivery evidence without changing the to-do or importing repository links.
 // Its saved PR is already eligible. Any new PR must pass the same ownership check as a report.
-func (s *Service) ownedReplyPR(ctx context.Context, t Todo, machine, session, text string, at time.Time) string {
+func (s *Service) ownedReplyPR(ctx context.Context, t todobook.Todo, machine, session, text string, at time.Time) string {
 	urls := prLink.FindAllString(text, -1)
 	if closeout.DeliveryBlock(text) != "" {
 		urls = taskRepositoryReportLinks(text)
@@ -168,7 +169,7 @@ func githubRepoIn(texts ...string) string {
 }
 
 // prFromNumber is the full URL of the PR text names by number alone, when the repository is known (above); "" else.
-func (s *Service) prFromNumber(ctx context.Context, t Todo, machine, session, text string) string {
+func (s *Service) prFromNumber(ctx context.Context, t todobook.Todo, machine, session, text string) string {
 	pr, err := s.numberedPR(ctx, t, machine, session, text)
 	if err != nil {
 		s.logf("task %s: numbered PR could not be confirmed: %v", t.ID, err)
@@ -176,13 +177,13 @@ func (s *Service) prFromNumber(ctx context.Context, t Todo, machine, session, te
 	return pr
 }
 
-func (s *Service) numberedPR(ctx context.Context, t Todo, machine, session, text string) (string, error) {
+func (s *Service) numberedPR(ctx context.Context, t todobook.Todo, machine, session, text string) (string, error) {
 	return s.numberedPRPreferred(ctx, t, machine, session, text, "")
 }
 
 // numberedPRPreferred resolves a numbered artifact with an optional repository established by its own reply. Ordinary
 // number-only resolution keeps the saved-history order above; ownership-sensitive recovery puts that reply evidence first.
-func (s *Service) numberedPRPreferred(ctx context.Context, t Todo, machine, session, text, preferred string) (string, error) {
+func (s *Service) numberedPRPreferred(ctx context.Context, t todobook.Todo, machine, session, text, preferred string) (string, error) {
 	n := prNumberIn(text)
 	if n == "" {
 		return "", nil
@@ -233,7 +234,7 @@ func (s *Service) numberedPRPreferred(ctx context.Context, t Todo, machine, sess
 // (the supervised agent's own final report). clipped reports a paged preview whose
 // full item must be re-fetched with taskAnswer; attribution still holds for it,
 // unlike a pre-link reply. Callers that cannot re-fetch stay conservative on clipped. readErr: the transcript read failed.
-func (s *Service) attributedTaskTurn(ctx context.Context, t Todo, a TodoAgent) (items []proto.Item, replyAt time.Time, clipped bool, ok bool, readErr error) {
+func (s *Service) attributedTaskTurn(ctx context.Context, t todobook.Todo, a todobook.TodoAgent) (items []proto.Item, replyAt time.Time, clipped bool, ok bool, readErr error) {
 	if _, items, readErr = fetchLastTurns(ctx, s, a.MachineID, a.SessionID, 1); readErr != nil {
 		return nil, time.Time{}, false, false, readErr
 	}
@@ -258,7 +259,7 @@ func (s *Service) attributedTaskTurn(ctx context.Context, t Todo, a TodoAgent) (
 
 // reportedTaskPR reads explicit delivery artifacts hidden by clipped session previews. noPR is true only when
 // every active agent's own final closeout explicitly reports a finished, non-PR deliverable.
-func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (pr string, noPR bool, err error) {
+func (s *Service) reportedTaskPR(ctx context.Context, t todobook.Todo, current string) (pr string, noPR bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	active := 0
@@ -313,7 +314,7 @@ func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (p
 		pr = prLink.FindString(ref)
 		if pr == "" {
 			replyRepo := githubRepoIn(text)
-			m, qualified := ciPRURL.FindStringSubmatch(current), ciArtifactRepo.FindStringSubmatch(ref)
+			m, qualified := todobook.CiPRURL.FindStringSubmatch(current), ciArtifactRepo.FindStringSubmatch(ref)
 			if m != nil && prNumberIn(text) == m[2] && (qualified == nil || strings.EqualFold(qualified[1], m[1])) &&
 				(replyRepo == "" || strings.EqualFold(replyRepo, m[1])) {
 				pr = current // let the existing gate use local deployment proof without an extra forge dependency
@@ -323,7 +324,7 @@ func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (p
 					return "", false, fmt.Errorf("the reported delivery PR could not be confirmed: %w", err)
 				}
 			}
-		} else if m := ciPRURL.FindStringSubmatch(pr); m != nil && !sameReplyPR(pr, current) {
+		} else if m := todobook.CiPRURL.FindStringSubmatch(pr); m != nil && !sameReplyPR(pr, current) {
 			number, err := strconv.Atoi(m[2])
 			if err != nil {
 				return "", false, err

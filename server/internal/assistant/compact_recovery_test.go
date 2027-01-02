@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -40,24 +41,22 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	todo := &Todo{
+	todo := &todobook.Todo{
 		ID:        "primary",
 		Title:     "Ship the fix",
 		Stage:     "verify",
 		UpdatedAt: time.Unix(2, 0),
 		Project:   project.Slug,
-		Agents:    []TodoAgent{{MachineID: "server", SessionID: "worker"}},
-		Supervision: &Supervision{
+		Agents:    []todobook.TodoAgent{{MachineID: "server", SessionID: "worker"}},
+		Supervision: &todobook.Supervision{
 			State:    "pending_review",
 			DoneWhen: []string{"Check the build", "Record the result"},
 		},
 	}
 	siblingTitle := strings.Repeat("Sibling task. ", 27) + "Sibling checkpoint."
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID] = todo
-	s.todos.todos["sibling"] = &Todo{ID: "sibling", Title: siblingTitle, Stage: "develop", UpdatedAt: time.Unix(1, 0)}
-	s.todos.activeBySession[[2]string{"server", "worker"}] = todo.ID
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{todo.ID: todo})
+	seedTodoMap(s, map[string]*todobook.Todo{"sibling": &todobook.Todo{ID: "sibling", Title: siblingTitle, Stage: "develop", UpdatedAt: time.Unix(1, 0)}})
+	bookSetActiveSession(s, "server", "worker", todo.ID)
 
 	const special = `<&"'`
 	const operational = "[active | todo/primary]\nShip the fix\nstage=verify\ndone_when: Check the build; Record the result\nstate=pending_review\nsession=server/worker\n"
@@ -74,9 +73,7 @@ func TestCompactRecoveryTodoNotes(t *testing.T) {
 		{"escape-only overflow", "Note " + strings.Repeat(special, 12), "Note " + strings.Repeat(special, 10) + "…"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.todos.mu.Lock()
-			todo.Notes = tc.notes
-			s.todos.mu.Unlock()
+			bookEditFull(s, todo.ID, func(cur *todobook.Todo) { cur.Notes = tc.notes })
 
 			wantTodo := operational
 			if tc.preview != "" {
@@ -160,9 +157,7 @@ func TestCompactRecoverySourceScopeAndVerbatimDecisions(t *testing.T) {
 	if project == nil {
 		t.Fatal("missing project")
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Project = project.Slug
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Project = project.Slug })
 	if err := os.WriteFile(e.Store.Path(kb.KindProject, project.Slug, "STATE.md"), []byte("STATE_FROM_PROJECT"+strings.Repeat("状态", 2000)), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -296,10 +291,10 @@ func TestCompactRecoveryOrdinaryConversationScope(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
 	f.setSessions("server", proto.Session{SessionID: "main", Assistant: true}, proto.Session{SessionID: "room", Assistant: true},
 		proto.Session{SessionID: "agent"})
-	putTodo(s, Todo{ID: "todo_room", Title: "ROOM_TODO", Origin: "room", UpdatedAt: time.Now()})
-	putTodo(s, Todo{ID: "todo_main", Title: "MAIN_TODO", Origin: "main", UpdatedAt: time.Now()})
+	putTodo(s, todobook.Todo{ID: "todo_room", Title: "ROOM_TODO", Origin: "room", UpdatedAt: time.Now()})
+	putTodo(s, todobook.Todo{ID: "todo_main", Title: "MAIN_TODO", Origin: "main", UpdatedAt: time.Now()})
 	f.setItems(proto.Item{ID: "latest", Seq: 3, Role: "user", Kind: proto.KindText, Text: "ROOM_LATEST_WORDS"})
-	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "room", RecoveryID: "room-checkpoint", Checkpoint: `{"profile":"open_discussion","Question":["ROOM_SCOPE"],"Corrections":["ROOM_CORRECTION"]}`})
+	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "room", RecoveryID: "room-checkpoint", Checkpoint: `{"profile":"ops_delivery","Question":["ROOM_SCOPE"],"Corrections":["ROOM_CORRECTION"]}`})
 	for _, want := range []string{"room-checkpoint", "ROOM_TODO", "ROOM_SCOPE", "ROOM_CORRECTION"} {
 		if !strings.Contains(got.Recovery, want) {
 			t.Errorf("room recovery lacks %q: %s", want, got.Recovery)
@@ -392,8 +387,8 @@ func TestCompactRecoveryUnreachableWorker(t *testing.T) {
 	e.f.mu.Lock()
 	e.f.sessionsFail["box"] = 100
 	e.f.mu.Unlock()
-	todo := Todo{ID: "task", Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}}}
-	p := truth.Read(t.Context(), waitHost{s: e.s, machine: "server", sid: "main", todos: []Todo{todo}})
+	todo := todobook.Todo{ID: "task", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}}}
+	p := truth.Read(t.Context(), waitHost{s: e.s, machine: "server", sid: "main", todos: []todobook.Todo{todo}})
 	var d prompts.CompactRecovery
 	p.Apply(&d)
 	got := truth.Assemble("zh-Hans", "checkpoint", d, 6144, false)
@@ -462,7 +457,7 @@ func prepareRecovery(t *testing.T, s *Service, machine, sid string, data compact
 
 func TestCompactRecoveryRetiresHistoricalCardlessReview(t *testing.T) {
 	old := time.Now().AddDate(0, 0, -9)
-	todo := Todo{DoneAt: &old, DoneBy: db.DoneByReview, Supervision: &Supervision{State: reviewAccepted}}
+	todo := todobook.Todo{DoneAt: &old, DoneBy: db.DoneByReview, Supervision: &todobook.Supervision{State: todobook.ReviewAccepted}}
 	ask := acceptance.Ask{AskedAt: old, NoCard: true, Conclusion: true}
 	for _, policy := range []string{"", "guided", "autonomous"} {
 		if ask.Waits(taskFacts(todo), policy, false) || !ask.AcceptedAt.IsZero() {
@@ -483,7 +478,7 @@ func TestCompactRecoveryLiveReceipts(t *testing.T) {
 	scope := fmt.Sprintf("%x", sha256.Sum256([]byte("server/main")))
 	mustDo(t, st.ApplyPromiseReceipts(ctx, scope, "main", map[string]string{strings.Repeat("a", 64): "weekly check"}, nil))
 	p := ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "latest", RecoveryOnly: true}
-	for _, got := range []string{s.compactRecoveryContext(ctx, p).Recovery, s.handoffOpenTodos(ctx, "main")} {
+	for _, got := range []string{s.compactRecoveryContext(ctx, p).Recovery, s.segmentTodos(ctx, "main", s.settings(ctx).MachineID, "")} {
 		if !strings.Contains(got, "aaaaaaaaaaaa") {
 			t.Fatalf("missing live receipt: %s", got)
 		}

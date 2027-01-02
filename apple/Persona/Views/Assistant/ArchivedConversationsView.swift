@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// Archived: the conversations swiped out of the sidebar (or archived by Persona), newest first. A tap opens one, a swipe

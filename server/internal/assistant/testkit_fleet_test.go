@@ -15,8 +15,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -382,18 +388,6 @@ func (d *fleetDevs) SetAttention(a link.Attention) {
 	d.attention = append(d.attention, a)
 }
 
-// confirmCards: the Persona Link desktop's app confirms it handed these cards' notifications to Notification Center.
-func confirmCards(d *fleetDevs, cards ...string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.confirmed == nil {
-		d.confirmed = map[string]bool{}
-	}
-	for _, c := range cards {
-		d.confirmed[c] = true
-	}
-}
-
 // LinkRang is the devices' (internal/devices LinkRang): true once the desktop's app confirmed card, false at once
 // without a desktop, and when the time is up or ctx ends.
 func (d *fleetDevs) LinkRang(ctx context.Context, card string, within time.Duration) bool {
@@ -515,7 +509,7 @@ func (m *fleetMem) SavePreparedApproval(_ context.Context, interactionID string,
 		m.preparedRows = map[string]*memPreparedApproval{}
 	}
 	if old, ok := m.preparedRows[interactionID]; ok {
-		if old.state == db.PreparedApprovalPending || old.state == db.PreparedApprovalExecuting || !createdAt.After(old.createdAt) {
+		if old.state == approvalstore.PreparedApprovalPending || old.state == approvalstore.PreparedApprovalExecuting || !createdAt.After(old.createdAt) {
 			return errors.New("prepared approval already active")
 		}
 	}
@@ -527,7 +521,7 @@ func (m *fleetMem) SavePreparedApproval(_ context.Context, interactionID string,
 	m.preparedRows[interactionID] = &memPreparedApproval{
 		interactionID: interactionID, createdAt: createdAt.UTC(), expiresAt: expiresAt.UTC(), family: family,
 		toolName: toolName, machineID: machineID, sessionID: sessionID, idempotencyToken: idempotencyToken,
-		state: db.PreparedApprovalPending, envelope: append([]byte(nil), envelope...),
+		state: approvalstore.PreparedApprovalPending, envelope: append([]byte(nil), envelope...),
 	}
 	return nil
 }
@@ -536,7 +530,7 @@ func (m *fleetMem) UpdatePreparedApprovalExpiry(_ context.Context, interactionID
 	m.fmu.Lock()
 	defer m.fmu.Unlock()
 	row := m.preparedRows[interactionID]
-	if row == nil || !row.createdAt.Equal(createdAt.UTC()) || row.state != db.PreparedApprovalPending {
+	if row == nil || !row.createdAt.Equal(createdAt.UTC()) || row.state != approvalstore.PreparedApprovalPending {
 		return errors.New("prepared approval not pending")
 	}
 	row.expiresAt = expiresAt.UTC()
@@ -563,8 +557,8 @@ func (m *fleetMem) ClaimPreparedApprovalExecution(_ context.Context, interaction
 	if row == nil || !row.createdAt.Equal(createdAt.UTC()) {
 		return false, "", nil
 	}
-	if row.state == db.PreparedApprovalPending && row.expiresAt.After(now.UTC()) {
-		row.state = db.PreparedApprovalExecuting
+	if row.state == approvalstore.PreparedApprovalPending && row.expiresAt.After(now.UTC()) {
+		row.state = approvalstore.PreparedApprovalExecuting
 		return true, row.state, nil
 	}
 	return false, row.state, nil
@@ -577,7 +571,7 @@ func (m *fleetMem) FinishPreparedApproval(_ context.Context, interactionID strin
 	if row == nil || !row.createdAt.Equal(createdAt.UTC()) {
 		return nil
 	}
-	if row.state == db.PreparedApprovalPending || row.state == db.PreparedApprovalExecuting {
+	if row.state == approvalstore.PreparedApprovalPending || row.state == approvalstore.PreparedApprovalExecuting {
 		row.state = state
 	}
 	return nil
@@ -1280,9 +1274,9 @@ type unpinEnv struct {
 	s                                 *Service
 	f                                 *fakeHub
 	database                          Store
-	planned, transferred, failed      Todo // lead1's open tasks
-	cancelled, other, mainOwn, worker Todo // not lead1's open tasks
-	leadNotices                       int  // what lead1 was sent before its direction ended
+	planned, transferred, failed      todobook.Todo // lead1's open tasks
+	cancelled, other, mainOwn, worker todobook.Todo // not lead1's open tasks
+	leadNotices                       int           // what lead1 was sent before its direction ended
 }
 
 const (
@@ -1292,7 +1286,7 @@ const (
 
 // planTitled has conversation plan one read-only task titled title (at most 20 characters: a plan clips a longer one), in
 // a directory of its own, and waits for its Agent.
-func planTitled(t *testing.T, s *Service, conversation, title string) Todo {
+func planTitled(t *testing.T, s *Service, conversation, title string) todobook.Todo {
 	t.Helper()
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
 		"title": title, "prompt": title + ": fix it and add a test", "machine": "box", "cwd": "/code/" + strings.ToLower(strings.ReplaceAll(title, " ", "-")), "readonly": true,
@@ -1302,7 +1296,7 @@ func planTitled(t *testing.T, s *Service, conversation, title string) Todo {
 	if err != nil {
 		t.Fatalf("%s plans %q: %s %v", conversation, title, out, err)
 	}
-	var todo Todo
+	var todo todobook.Todo
 	waitFor(t, title+"'s Agent", func() bool {
 		var ok bool
 		todo, ok = todoByTitle(s, title)
@@ -1334,7 +1328,7 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 	e.other = planTitled(t, s, "lead2", "The other lead's")
 	e.mainOwn = planTitled(t, s, "conv1", "Main's own")
 	var agents []proto.Session
-	for _, task := range []Todo{e.planned, e.transferred, e.cancelled, e.other, e.mainOwn} {
+	for _, task := range []todobook.Todo{e.planned, e.transferred, e.cancelled, e.other, e.mainOwn} {
 		a := task.Agents[0]
 		agents = append(agents, proto.Session{SessionID: a.SessionID, MachineID: a.MachineID, Status: proto.StatusWorking})
 	}
@@ -1379,18 +1373,18 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 	settleService(t, s)
 	// lead1 is at work: the moved task's report waits in its queue.
 	e.conversations(proto.StatusWorking)
-	s.signal(superviseSignal{Todo: e.transferred.ID, Kind: sigReport, Report: upReportQuestion, Key: "unpin-report", Detail: unpinReport})
-	waitFor(t, "lead1's queued report", func() bool { return s.queuedFor("lead1") == 1 })
+	s.signal(supervisequeue.Signal{Todo: e.transferred.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "unpin-report", Detail: unpinReport})
+	waitFor(t, "lead1's queued report", func() bool { return s.relays.QueueCount("lead1") == 1 })
 	settleService(t, s)
 
 	e.failed, e.cancelled, e.worker = todoNow(s, failed.ID), todoNow(s, e.cancelled.ID), todoNow(s, worker.ID)
 	e.planned, e.transferred = todoNow(s, e.planned.ID), todoNow(s, e.transferred.ID)
-	for _, task := range []Todo{e.planned, e.transferred, e.failed, e.cancelled} {
+	for _, task := range []todobook.Todo{e.planned, e.transferred, e.failed, e.cancelled} {
 		if task.Supervision.Supervisor != "lead1" {
 			t.Fatalf("%q is not lead1's to begin with: %+v", task.Title, task.Supervision)
 		}
 	}
-	if !e.failed.failedStart() || !e.cancelled.closedForGood() {
+	if !e.failed.FailedStart() || !e.cancelled.ClosedForGood() {
 		t.Fatal("the failed start and the cancelled task are not what they should be")
 	}
 	e.leadNotices = len(f.noticesTo("lead1"))
@@ -1409,27 +1403,27 @@ func (e *unpinEnv) conversations(lead1Status string) {
 func (e *unpinEnv) handedBack(s *Service) {
 	e.t.Helper()
 	cfg := s.settings(e.t.Context())
-	for _, task := range []Todo{e.planned, e.transferred, e.failed} {
+	for _, task := range []todobook.Todo{e.planned, e.transferred, e.failed} {
 		v := todoNow(s, task.ID).Supervision
 		if v == nil || v.Supervisor != "conv1" || v.SupervisorSource != "explicit" {
 			e.t.Errorf("%q was not handed to main: %+v", task.Title, v)
 		}
-		for _, kind := range []string{sigReport, sigIdle, sigReview, sigFailed, sigStarted, sigAllStopped} {
-			if got := s.digestTo(e.t.Context(), cfg, superviseSignal{Todo: task.ID, Kind: kind}); got != "conv1" {
+		for _, kind := range []string{supervisequeue.SigReport, supervisequeue.SigIdle, supervisequeue.SigReview, supervisequeue.SigFailed, supervisequeue.SigStarted, supervisequeue.SigAllStopped} {
+			if got := s.digestTo(e.t.Context(), cfg, supervisequeue.Signal{Todo: task.ID, Kind: kind}); got != "conv1" {
 				e.t.Errorf("%q's %s goes to %s", task.Title, kind, got)
 			}
 		}
 	}
-	for _, task := range []Todo{e.cancelled, e.other, e.mainOwn, e.worker} {
+	for _, task := range []todobook.Todo{e.cancelled, e.other, e.mainOwn, e.worker} {
 		got, want := todoNow(s, task.ID).Supervision, task.Supervision
 		if got == nil || got.Supervisor != want.Supervisor || got.SupervisorSource != want.SupervisorSource {
 			e.t.Errorf("%q changed supervisor: %+v, was %+v", task.Title, got, want)
 		}
 	}
-	if got := s.digestTo(e.t.Context(), cfg, superviseSignal{Todo: e.other.ID, Kind: sigIdle}); got != "lead2" {
+	if got := s.digestTo(e.t.Context(), cfg, supervisequeue.Signal{Todo: e.other.ID, Kind: supervisequeue.SigIdle}); got != "lead2" {
 		e.t.Errorf("the other lead's task goes to %s", got)
 	}
-	if s.queuedFor("lead1") != 0 {
+	if s.relays.QueueCount("lead1") != 0 {
 		e.t.Error("lead1's queue kept the moved task's report")
 	}
 }
@@ -1569,4 +1563,17 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		}
 	})
 	return e
+}
+
+func switchComponent(ft *fleetTest) *agentswitch.Component {
+	return ft.s.agentSwitch()
+}
+
+func listRows(s *Service, machine string, rows []proto.Session) {
+	s.setSessionsFromNode(machine, rows, logicalhistory.FullProjection())
+}
+
+// keepRows runs the card idle recheck and swaps the session list snapshot under the card lock.
+func keepRows(s *Service, machine string, rows []proto.Session) {
+	s.fleet.cards.RecheckIdle(fleetinventory.Observe(machine, rows, time.Time{}, nil, fleetinventory.Previous{}, false), &s.fleet.list)
 }

@@ -140,7 +140,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		project = p.Projects[0]
 	}
 	outward := isOutwardReader(ctx) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), s.settings(ctx).MachineID, session)
-	bg := s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session) || s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)
+	bg := s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session) || s.runsScheduledTask(ctx, session)
 	f.Scene = memoryapp.NewScene(sp, p.Domain, p.Projects, p.Assembly).WithQuery(f.Query).WithCallerScene(memoryapp.ResolveAssemblyCallerScene(f.Role, role, sp, spKnown, p.Domain, outward, bg)).WithRecallTopic(f.Role, f.TopicKnown, f.Topic)
 	if taskContext && f.Role == memoryapp.RoleStanding {
 		f.Scene = f.Scene.ForTask()
@@ -158,19 +158,19 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	f.MemoryTodoState = func(ref string) int { return memoryapp.TodoState(ctx, s.store(), ref, time.Now().In(s.location(ctx))) }
 }
 
-// journalMemory records one section's extension ids; off/no-DB/no-entry is a no-op and errors never change memory.
-func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, extra ...string) {
+// journalMemory records one section's extension ids and rendered byte counts; no-DB/no-entry is a no-op and errors never change memory.
+func (s *Service) journalMemory(ctx context.Context, session, role, scene string, entries []proto.AssistantEntry, rendered map[string]int, extra ...string) {
 	if len(entries) == 0 {
 		return
+	}
+	if rendered == nil {
+		rendered = memoryapp.RenderedBytes(scene, entries)
 	}
 	taskID := ""
 	if len(extra) > 1 {
 		taskID = extra[1]
 	}
 	deliveries := memorylab.RecordTaskInjections(os.Getenv, taskID, scene, entries, time.Now().UTC())
-	if !s.memoryApplicabilityOn(ctx) {
-		return
-	}
 	var f assembleFor
 	p := ""
 	if len(extra) > 0 {
@@ -191,7 +191,7 @@ func (s *Service) journalMemory(ctx context.Context, session, role, scene string
 	err := memoryapp.RecordDeliveries(ctx, st, proto.AssistantMemoryDelivery{
 		DeliveredAt: time.Now().UTC(), ConversationID: proto.AssistantMemoryConversationID(session), Actor: proto.AssistantMemoryRole(f.MemoryRole), Scene: scene,
 		Space: f.MemoryPlace[memoryapp.PlaceSpace], Project: f.MemoryPlace[memoryapp.PlaceProject],
-	}, deliveries)
+	}, deliveries, rendered)
 	if err != nil {
 		s.logf("memory: delivery journal: %v", err)
 	}

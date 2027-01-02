@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -24,18 +26,19 @@ func TestInboxAssociationWaitLinkWakesAgent(t *testing.T) {
 			forwardInbox(t, s, f, nil)
 			todo := agentTask(t, s, f)
 			now := time.Now().UTC()
-			s.todos.mu.Lock()
-			row := s.todos.todos[todo.ID]
 			if tc.mode == "" {
-				row.Phase, row.runtimeAt = assistantwire.TaskPhaseWaiting, now.Add(-time.Minute)
-				row.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
-					Target: assistantwire.TaskWaitTarget{Ref: tc.source}, Reason: "Waiting for a change"}
+				bookEditRuntime(s, todo.ID, func(st *stages.TodoStage) {
+					st.Phase, st.RuntimeAt = assistantwire.TaskPhaseWaiting, now.Add(-time.Minute)
+					st.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
+						Target: assistantwire.TaskWaitTarget{Ref: tc.source}, Reason: "Waiting for a change"}
+				})
 			} else {
-				row.Supervision = &Supervision{Supervisor: "conv1", State: reviewParked,
-					Reviews: []TaskReview{{At: now.Add(-time.Minute), Verdict: reviewParked, Until: now.Add(time.Hour),
-						WaitingOn: parkExternalEvent, Evidence: &ParkEvidence{Kind: parkExternalEvent, URL: tc.source, PREvent: tc.mode}}}}
+				bookEditFull(s, todo.ID, func(row *todobook.Todo) {
+					row.Supervision = &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewParked,
+						Reviews: []todobook.TaskReview{{At: now.Add(-time.Minute), Verdict: todobook.ReviewParked, Until: now.Add(time.Hour),
+							WaitingOn: todobook.ParkExternalEvent, Evidence: &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, URL: tc.source, PREvent: tc.mode}}}}
+				})
 			}
-			s.todos.mu.Unlock()
 
 			it := &record.InboxItem{ID: "test:comment", Kind: KindBot, Sender: "maintainer-bot", Last: "event-17",
 				UpdatedAt: now, Connector: &InboxConnector{URL: tc.source + tc.event}}
@@ -49,7 +52,7 @@ func TestInboxAssociationWaitLinkWakesAgent(t *testing.T) {
 			if tc.mode != "" {
 				// The PR poll wakes a wait on a PR event on that event alone (park_external_pr.go): a comment on the PR
 				// reaches neither the worker nor the supervisor, and the park stays (#33392).
-				if got != 0 || it.TodoForward != nil || todoNow(s, todo.ID).Supervision.parking() == nil {
+				if got != 0 || it.TodoForward != nil || todoNow(s, todo.ID).Supervision.Parking() == nil {
 					t.Fatalf("a comment on the waited PR was forwarded: %d to the worker, receipt %+v", got, it.TodoForward)
 				}
 				return

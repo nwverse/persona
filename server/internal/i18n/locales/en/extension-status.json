@@ -1,4 +1,5 @@
 {
+  "schema_header_secret": "Enter credentials in the secret field. Remove credential headers from the extra headers.",
   "exclusive_conflict": "Multiple extensions would provide {point} ({ids}). Keep only one enabled. Restart after resolving a startup conflict.",
   "direct_usage_needs_url": "Save an HTTPS address for the direct usage source before setting its key.",
   "no_auth": "no sign-in",
@@ -64,6 +65,7 @@
   "crash_paused": "auto-restart paused after {count} crashes within {window}; inspect logs or restart manually",
   "restart_disabled": "Extension {id} is turned off; enable it before restarting",
   "connection_closed": "the connection closed: {err}",
+  "cleanup_pending": "The previous program is still stopping.",
   "not_answering": "not answering",
   "missed_health": "missed {count} health checks",
   "health_timeout": "not answering /health within {duration}",

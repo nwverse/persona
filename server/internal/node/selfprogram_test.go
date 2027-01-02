@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -53,14 +56,14 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), exe: exe, bin: agentProgram(exe, home, filepath.Join(home, ".persona"))}
 	n.setManaged([]proto.ManagedLauncher{{Name: "gw", BaseURL: "http://gw.example.com", Model: "m1", APIKey: "k"},
 		{Name: "cx", Agent: "codex", BaseURL: "http://gw.example.com/v1", APIKey: "k"}})
-	if cmd := n.launcherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
+	if cmd := n.launcherConfig().LauncherCommand("gw"); cmd != n.bin+" launch gw" || strings.Contains(cmd, real) {
 		t.Fatalf("managed launcher command %q names the resolved path (bin %q)", cmd, n.bin)
 	}
 	p := n.probeFor(t.Context(), probeID, "gw", []string{"/bin/bash"})
-	if p.program != n.bin {
-		t.Fatalf("probe program %q, bin %q", p.program, n.bin)
+	if p.Program() != n.bin {
+		t.Fatalf("probe program %q, bin %q", p.Program(), n.bin)
 	}
-	refused, _ := p.verdict(typed("$ ", n.bin+" launch gw")+"\nbash: "+n.bin+": No such file or directory\n$ ", shellBack)
+	refused, _ := p.Verdict(typed("$ ", n.bin+" launch gw")+"\nbash: "+n.bin+": No such file or directory\n$ ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing || !strings.Contains(string(re.Data), n.bin) {
 		t.Fatalf("a terminal without the program is the launcher missing there: %v %s", refused, refusalJSON(refused))
@@ -69,7 +72,7 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 	if !ok || len(argv) != 3 || argv[0] != n.bin || argv[1] != "launch" || argv[2] != "cx" {
 		t.Fatalf("managed codex argv = %v", argv)
 	}
-	if n.codexOnSharedDaemon(argv) {
+	if codexdaemon.UsesSharedDaemon(argv, n.bin) {
 		t.Fatalf("the managed wrapper was taken for a codex on the shared daemon: %v", argv)
 	}
 }
@@ -127,7 +130,7 @@ func TestDoctorAgreesWithNodeOnProgramSpelling(t *testing.T) {
 	if opts.Bin != bin || opts.Dir != dir {
 		t.Fatalf("doctor bin %q dir %q, node bin %q dir %q", opts.Bin, opts.Dir, bin, dir)
 	}
-	for _, c := range checkGenerated(DoctorOptions{Dir: opts.Dir, Bin: opts.Bin}) {
+	for _, c := range checkGeneratedTest(doctor.Options{Dir: opts.Dir, Bin: opts.Bin}) {
 		if c.State != "current" && c.Name != agentPluginGroup {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}

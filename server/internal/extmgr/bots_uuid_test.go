@@ -12,10 +12,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/botport"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -112,8 +112,8 @@ func TestBotPostJSONUUIDs(t *testing.T) {
 			}
 		}
 		got := f.uuids()
-		wantA := feishuReplyUUID("om_p", "c", cardA)
-		wantB := feishuReplyUUID("om_p", "c", cardB)
+		wantA := botguard.ReplyUUID("om_p", "c", cardA, false)
+		wantB := botguard.ReplyUUID("om_p", "c", cardB, false)
 		if len(got) != 3 || got[0] != wantA || got[1] != wantA || got[2] != wantB || got[0] == got[2] {
 			t.Fatalf("uuids %v want [%s %s %s]", got, wantA, wantA, wantB)
 		}
@@ -130,8 +130,8 @@ func TestBotPostJSONUUIDs(t *testing.T) {
 			}
 		}
 		got := f.uuids()
-		cardKey := feishuReplyUUID("om_p", "c", cardA)
-		fbKey := feishuReplyUUID("om_p", "f", "fallback text")
+		cardKey := botguard.ReplyUUID("om_p", "c", cardA, false)
+		fbKey := botguard.ReplyUUID("om_p", "f", "fallback text", false)
 		if len(got) != 4 || got[0] != cardKey || got[1] != fbKey || got[2] != cardKey || got[3] != fbKey {
 			t.Fatalf("uuids %v, want card/fallback keys alternating", got)
 		}
@@ -147,7 +147,7 @@ func TestBotPostJSONUUIDs(t *testing.T) {
 		}
 		resolved := i18n.T(h.botLang(context.Background()), "hub-bots_chat.card_refused")
 		got := f.uuids()
-		want := feishuReplyUUID("om_p", "f", resolved)
+		want := botguard.ReplyUUID("om_p", "f", resolved, false)
 		if len(got) != 2 || got[1] != want {
 			t.Fatalf("uuids %v, last key must hash the resolved fallback %q", got, want)
 		}
@@ -178,7 +178,7 @@ func TestBotNoteReplyUUID(t *testing.T) {
 	h.botNote(context.Background(), api, "chat", "om_n", "cannot send")
 	h.botNote(context.Background(), api, "chat", "om_n", "cannot send")
 	got := f.uuids()
-	want := feishuReplyUUID("om_n", "n", "cannot send")
+	want := botguard.ReplyUUID("om_n", "n", "cannot send", false)
 	if len(got) != 2 || got[0] != want || got[1] != want {
 		t.Fatalf("uuids %v want %q twice", got, want)
 	}
@@ -223,7 +223,7 @@ func TestChannelFeishuTextUUID(t *testing.T) {
 		}
 	}
 	w.api.mu.Unlock()
-	want := feishuReplyUUID("om_4077", "t", text)
+	want := botguard.ReplyUUID("om_4077", "t", text, false)
 	if len(replyKeys) != 2 || replyKeys[0] != want || replyKeys[1] != want {
 		t.Fatalf("reply keys %v want %q twice", replyKeys, want)
 	}
@@ -288,7 +288,7 @@ func TestChannelFeishuTextCallerKey(t *testing.T) {
 		}
 	}
 	w.api.mu.Unlock()
-	want := []string{"tp:aaaa", "tp:bbbb", strings.Repeat("u", feishuMaxUUID), feishuReplyUUIDIn("om_5279k", "t", text, true)}
+	want := []string{"tp:aaaa", "tp:bbbb", strings.Repeat("u", botguard.MaxUUID), botguard.ReplyUUID("om_5279k", "t", text, true)}
 	if len(keys) != 4 || keys[0] != want[0] || keys[1] != want[1] || keys[2] != want[2] || keys[3] != want[3] {
 		t.Fatalf("keys %v, want %v", keys, want)
 	}
@@ -307,7 +307,7 @@ func TestBotPostJSONKeyedReply(t *testing.T) {
 		}
 	}
 	got := f.uuids()
-	if len(got) != 3 || got[0] != "k:k1:c" || got[1] != "k:k2:c" || got[2] != feishuReplyUUIDIn("om_parent", "c", card, true) {
+	if len(got) != 3 || got[0] != "k:k1:c" || got[1] != "k:k2:c" || got[2] != botguard.ReplyUUID("om_parent", "c", card, true) {
 		t.Fatalf("uuids %v", got)
 	}
 }
@@ -351,11 +351,11 @@ func TestChannelFeishuNoDetourReplyToGoneParentFails(t *testing.T) {
 // at most 50 characters.
 func TestChannelFeishuCallerKeyIsChecked(t *testing.T) {
 	needsLarkModule(t)
-	if got := cutUTF8("ab你好", 3); got != "ab" {
-		t.Fatalf("cutUTF8 split a character: %q", got)
+	if got := botguard.CutUTF8("ab你好", 3); got != "ab" {
+		t.Fatalf("botguard.CutUTF8 split a character: %q", got)
 	}
-	if got := cutUTF8("ab你好", 5); got != "ab你" || cutUTF8("abc", 5) != "abc" {
-		t.Fatalf("cutUTF8: %q", got)
+	if got := botguard.CutUTF8("ab你好", 5); got != "ab你" || botguard.CutUTF8("abc", 5) != "abc" {
+		t.Fatalf("botguard.CutUTF8: %q", got)
 	}
 	for _, bad := range []string{"", "tp:你好", "has space", "a.b", "a/b", "tp:ok\n", "k\"q"} {
 		if got := callerKey(bad, 50); got != "" {
@@ -386,13 +386,13 @@ func TestChannelFeishuCallerKeyIsChecked(t *testing.T) {
 		}
 	}
 	w.api.mu.Unlock()
-	wantText := []string{"tp:good1", feishuReplyUUID("om_5279c", "t", text), strings.Repeat("z", 50)}
-	wantCard := []string{"k:tp:good1:c", feishuReplyUUID("om_5279c", "c", card), "k:" + strings.Repeat("z", 46) + ":c"}
+	wantText := []string{"tp:good1", botguard.ReplyUUID("om_5279c", "t", text, false), strings.Repeat("z", 50)}
+	wantCard := []string{"k:tp:good1:c", botguard.ReplyUUID("om_5279c", "c", card, false), "k:" + strings.Repeat("z", 46) + ":c"}
 	if !slices.Equal(textKeys, wantText) || !slices.Equal(cardKeys, wantCard) {
 		t.Fatalf("text keys %v want %v; card keys %v want %v", textKeys, wantText, cardKeys, wantCard)
 	}
 	for _, k := range append(textKeys, cardKeys...) {
-		if len(k) > feishuMaxUUID {
+		if len(k) > botguard.MaxUUID {
 			t.Errorf("key %q is %d long", k, len(k))
 		}
 	}

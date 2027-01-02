@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 	"github.com/nwverse/persona/server/internal/botport"
+	botsyncstore "github.com/nwverse/persona/server/internal/botport/syncstore"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -41,7 +43,7 @@ func (h *switchHost) Setting(ctx context.Context, key string, out any) (bool, er
 func (h *switchHost) PutSetting(ctx context.Context, key string, v any) error {
 	return h.d.PutSetting(ctx, key, v)
 }
-func (h *switchHost) SyncStore() larksyncwire.Store           { return h.d }
+func (h *switchHost) SyncStore() larksyncwire.Store           { return botsyncstore.NewFromDB(h.d) }
 func (h *switchHost) SealSecret(plain string) (string, error) { return h.box.Seal(plain) }
 func (h *switchHost) OpenSecret(s string) (string, error)     { return h.box.Open(s) }
 func (h *switchHost) PrimaryApp(context.Context) (appID, secret, domain string) {
@@ -64,20 +66,20 @@ func (h *switchHost) PushLocalized(func(i18n.Lang) map[string]any, string)      
 func (h *switchHost) IsMember() bool                                            { return false }
 func (h *switchHost) SyncSuccessor(context.Context) (larksync.Successor, error) { return h, nil }
 
-func (h *switchHost) VerifyToken(context.Context) (larksyncwire.SuccessorExtensionID, error) {
-	return larksyncwire.SuccessorExtensionID(h.next.scope.PublicID), nil
+func (h *switchHost) VerifyToken(context.Context) (capabilitywire.SuccessorID, error) {
+	return capabilitywire.SuccessorID(h.next.scope.PublicID), nil
 }
 
 // Every start and stop is another process of the extension's storage: the one before can no longer write.
-func (h *switchHost) Stop(ctx context.Context) (larksyncwire.SyncRecords, error) {
+func (h *switchHost) Stop(ctx context.Context) (capabilitywire.Records, error) {
 	next, err := h.next.restart(ctx)
 	h.next = next
 	return pgWireRecords{next}, err
 }
-func (h *switchHost) Start(ctx context.Context) (larksyncwire.SyncRecords, error) {
+func (h *switchHost) Start(ctx context.Context) (capabilitywire.Records, error) {
 	return h.Stop(ctx)
 }
-func (h *switchHost) Records(context.Context) (larksyncwire.SyncRecords, error) {
+func (h *switchHost) Records(context.Context) (capabilitywire.Records, error) {
 	return pgWireRecords{h.next}, nil
 }
 
@@ -85,7 +87,7 @@ func (h *switchHost) Records(context.Context) (larksyncwire.SyncRecords, error) 
 type pgWireRecords struct{ *extensionRecords }
 
 func (w pgWireRecords) RecordsCommit(ctx context.Context, p wire.RecordsCommitParams) (wire.RecordsCommitResult, error) {
-	return w.extensionRecords.RecordsCommit(ctx, ext.RecordBatch{RequestID: p.RequestID, Guards: p.Guards, Ops: p.Ops})
+	return w.extensionRecords.RecordsCommit(ctx, ext.RecordBatch{RequestID: string(p.RequestID), Guards: p.Guards, Ops: p.Ops})
 }
 
 // sums reads both sides' stores to the same kind of digest.
@@ -116,11 +118,12 @@ func TestTheSyncGoesAndComesBackOnTheRealStorage(t *testing.T) {
 	}
 	h := &switchHost{d: d, box: secretkey.New(filepath.Join(t.TempDir(), "key")), next: records}
 	svc := larksync.NewService(h)
+	ss := botsyncstore.NewFromDB(d)
 	var last int64 // the tables' sequence, which goes on from one test to the next
 	tablesHold := func() string {
 		t.Helper()
 		var sum syncstore.Digest
-		if err := d.ReadLarkSync(ctx, hubSaved{&sum, &last}); err != nil {
+		if err := ss.ReadLarkSync(ctx, hubSaved{&sum, &last}); err != nil {
 			t.Fatal(err)
 		}
 		return sum.String()
@@ -158,7 +161,7 @@ func TestTheSyncGoesAndComesBackOnTheRealStorage(t *testing.T) {
 	if got := recordsHold(); got != was {
 		t.Fatalf("the extension has %s, the tables %s", got, was)
 	}
-	if err := (tables{d, "b"}).Commit(ctx, cursors, nil, nil); !errors.Is(err, larksyncwire.ErrNotOwner) {
+	if err := (tables{d, "b"}).Commit(ctx, cursors, nil, nil); !errors.Is(err, capabilitywire.ErrNotOwner) {
 		t.Fatalf("a late run of the built-in: %v", err)
 	}
 	stopped := h.next
@@ -178,14 +181,14 @@ func TestTheSyncGoesAndComesBackOnTheRealStorage(t *testing.T) {
 	if err := syncstore.New(stopped, time.Now).For("b").Commit(ctx, cursors, nil, nil); err == nil {
 		t.Fatal("the stopped process of the extension stored a run")
 	}
-	held, err := d.LarkSyncTenure(ctx)
-	if err != nil || held != (larksyncwire.Tenure{Owner: larksyncwire.OwnerBuiltin, Generation: 3}) {
+	held, err := ss.LarkSyncTenure(ctx)
+	if err != nil || held != (capabilitywire.Tenure{Owner: capabilitywire.OwnerBuiltin, Generation: 3}) {
 		t.Fatalf("%+v, %v", held, err)
 	}
-	if err := d.CommitLarkSyncRun(ctx, held, "b", nil, nil, []larksyncwire.OutboxRow{{Kind: larksyncwire.OutboxDoc, CanonicalKey: "next", Payload: larksyncwire.OutboxPayload(`{}`)}}); err != nil {
+	if err := ss.CommitLarkSyncRun(ctx, held, "b", nil, nil, []larksyncwire.OutboxRow{{Kind: larksyncwire.OutboxDoc, CanonicalKey: "next", Payload: larksyncwire.OutboxPayload(`{}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	next, err := d.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxDoc, last, 10)
+	next, err := ss.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxDoc, last, 10)
 	if err != nil || len(next) != 1 || next[0].Seq != last+1 {
 		t.Fatalf("after row %d come %d rows, %v", last, len(next), err)
 	}

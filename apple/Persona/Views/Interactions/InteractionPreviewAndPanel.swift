@@ -91,8 +91,14 @@ extension Interaction {
         return session.agentLabel
     }
 
-    /// The line under a card's title in a list: its session's title; a sessionless card says where it comes from.
+    /// The line under a card's title in a list: its session's title; a sessionless card says where it comes from. A bot's
+    /// says which of its chats asks (#50237), by the caller's name for it from the session's own row when it has one.
     func placeLine(machine: String?, sessionTitleOverride: String? = nil) -> String {
+        if botName != nil {
+            let chat = sessionTitleOverride ?? botChatName(nil)
+            if requestHomeKey != sessionKey, let chat { return botPlace(in: chat) }
+            return [chat, machine].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         if requestHomeKey != sessionKey {
             let title = sessionTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if foldedAs == SideFold.side || foldedSide != nil, !title.isEmpty {
@@ -443,7 +449,8 @@ extension InteractionPreviewCard {
     var title: String {
         if interaction.heldMessage != nil { return HeldMessage.kicker }
         if interaction.kind == .screen, let d = interaction.screenDialog {
-            return d.commandAsk != nil ? String(localized: "\(agentLabel) Is Waiting for Your Approval") : String(localized: "\(agentLabel) Has a Question")
+            let who = interaction.botName ?? agentLabel
+            return d.commandAsk != nil ? String(localized: "\(who) Is Waiting for Your Approval") : String(localized: "\(who) Has a Question")
         }
         return interaction.title
     }
@@ -749,7 +756,8 @@ extension InteractionPanel {
             return String(localized: "The Agent Has Several Questions")
         }
         if interaction.kind == .screen, let d = interaction.screenDialog {
-            let name = model.session(interaction.sessionKey)?.agentLabel ?? "Claude"
+            let session = model.session(interaction.sessionKey)
+            let name = interaction.botName ?? session?.botName ?? session?.agentLabel ?? "Claude"
             return d.commandAsk != nil ? String(localized: "\(name) Is Waiting for Your Approval") : String(localized: "\(name) Has a Question")
         }
         return interaction.title(session: interaction.namesOnlyEngine ? model.session(interaction.sessionKey) : nil)

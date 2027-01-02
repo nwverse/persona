@@ -61,10 +61,10 @@ func SocketPath(path string) (string, error) {
 }
 
 // ValidateEndpoint parses and hardens an app-server endpoint. Unix endpoints
-// are checked through privateSocket (platform ownership/permission rules);
+// are checked by PrivateSocket (platform ownership/permission rules);
 // WebSocket endpoints must be loopback. It returns the dial target and a
 // per-attempt HTTP client.
-func ValidateEndpoint(endpoint string, privateSocket func(string) error) (string, *http.Client, error) {
+func ValidateEndpoint(endpoint string) (string, *http.Client, error) {
 	parse := endpoint
 	if rest, ok := strings.CutPrefix(endpoint, "unix://"); ok && runtime.GOOS == "windows" {
 		parse = "unix:///" + filepath.ToSlash(rest) // C:\… is no URL; the checks below want only its query and the like
@@ -82,7 +82,7 @@ func ValidateEndpoint(endpoint string, privateSocket func(string) error) (string
 		if err != nil {
 			return "", nil, err
 		}
-		if err := privateSocket(path); err != nil {
+		if err := PrivateSocket(path); err != nil {
 			return "", nil, err
 		}
 		tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -107,7 +107,7 @@ func ValidateEndpoint(endpoint string, privateSocket func(string) error) (string
 // a refusal is dated when it happened. The client is made per attempt, so its
 // idle connections are closed here: a refused handshake's connection would
 // otherwise sit in that unreachable pool for the life of the process, one per
-// retry (5 s for a WebSocket endpoint, codex_backoff.go).
+// retry (5 s for a WebSocket endpoint, backoff.go).
 func Dial(ctx context.Context, target string, client *http.Client) (socket *websocket.Conn, status int, returned time.Time, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	socket, resp, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: client})

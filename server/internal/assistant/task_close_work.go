@@ -6,8 +6,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -31,7 +35,7 @@ func (w *taskCloseWork) stillRunning() *assistantwire.TodoStillRunning {
 
 // taskCloseWorkSnapshot reads only live node inventory and the manager's work snapshot.
 // It is also called at the close transaction's commit boundary.
-func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
+func (s *Service) taskCloseWorkSnapshot(t todobook.Todo, now time.Time) *taskCloseWork {
 	if t.DoneAt != nil || s.devs == nil {
 		return nil
 	}
@@ -56,9 +60,9 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		if len(items) != 0 {
 			b := &s.taskActivity
 			b.mu.Lock()
-			quote := b.ownerExcerpt[runtimeListID(a.MachineID, a.SessionID)]
+			quote := b.ownerExcerpt[archiveread.RuntimeListID(a.MachineID, a.SessionID)]
 			b.mu.Unlock()
-			return &taskCloseWork{session: runtimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(sessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
+			return &taskCloseWork{session: archiveread.RuntimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(fleetlive.SessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
 				machine: a.MachineID, sessionID: a.SessionID, kinds: strings.Join(kinds, ","), wakeAt: wakeAt}
 		}
 	}
@@ -77,7 +81,7 @@ func (s *Service) rememberTaskCloseExcerpt(ref SessionRef, text string) {
 	if b.ownerExcerpt == nil || len(b.ownerExcerpt) >= 512 {
 		b.ownerExcerpt = make(map[string]string)
 	}
-	b.ownerExcerpt[runtimeListID(ref.MachineID, ref.SessionID)] = textfmt.Cut(text, 200)
+	b.ownerExcerpt[archiveread.RuntimeListID(ref.MachineID, ref.SessionID)] = textfmt.Cut(text, 200)
 }
 
 type taskCloseToolRefusal struct {
@@ -99,7 +103,7 @@ var (
 )
 
 func taskCloseReviewGuidance(verdict string) taskCloseGuidance {
-	if verdict == reviewAccepted {
+	if verdict == todobook.ReviewAccepted {
 		return taskCloseGuideAccepted
 	}
 	return taskCloseGuideComplete
@@ -140,7 +144,7 @@ type ownerCloseConfirmation struct {
 
 type ownerCloseKey struct{}
 
-func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWork {
+func (s *Service) unconfirmedTaskClose(ctx context.Context, t todobook.Todo) *taskCloseWork {
 	work := s.taskCloseWorkSnapshot(t, time.Now())
 	if work == nil {
 		return nil
@@ -159,7 +163,7 @@ func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWo
 func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acceptResult, error) {
 	var work *taskCloseWork
 	if nextCtx := ownerPassContext(s, ctx, id, "", askedAt); nextCtx != ctx {
-		if t, ok := s.todoNow(id); ok {
+		if t, ok := s.book().Now(id); ok {
 			work = s.taskCloseWorkSnapshot(t, time.Now())
 		}
 		ctx = nextCtx
@@ -172,10 +176,10 @@ func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acc
 // ownerPassContext records ownerPressedClose when an owner presses or replies Pass on an active
 // verification round, matching acceptTryFromApp for Feishu cards, briefing buttons, and card text replies.
 func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string) context.Context {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	a, found := s.accept.Ask(id)
 	if !ok || !found || !acceptlanding.ShouldConfirmOwnerPass(
-		t.DoneAt != nil, userCheckAsked(t), a.AcceptedAt.IsZero(), a.Stale(taskFacts(t)),
+		t.DoneAt != nil, todobook.UserCheckAsked(t), a.AcceptedAt.IsZero(), a.Stale(taskFacts(t)),
 		a.AskedAt, a.MessageID, a.Messages, card, askedAt, timeKeyLayout,
 	) {
 		return ctx
@@ -185,56 +189,6 @@ func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string)
 
 // ownerPressedClose is the proof that the owner pressed Done or Pass on task t in an app (#25811, replacing a permission
 // card in the main chat and a 45 s wait): it closes t's current round whatever its Agent runs; private to this request.
-func ownerPressedClose(ctx context.Context, t Todo) context.Context {
+func ownerPressedClose(ctx context.Context, t todobook.Todo) context.Context {
 	return context.WithValue(ctx, ownerCloseKey{}, ownerCloseConfirmation{todo: t.ID, reopened: t.ReopenedAt, pressed: true})
-}
-
-// Close declines live alongside the turn ledger so a restart cannot erase them
-// while the same Agent round still awaits review.
-func (s *Service) recordTodoCloseDecline(ctx context.Context, id string, at time.Time, clearBefore ...time.Time) error {
-	b := &s.tasks.turns
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if at.IsZero() && !b.loaded && s.store() == nil {
-		return nil
-	}
-	if !s.turnsReadLocked(ctx) {
-		return errors.New("task turn ledger unavailable")
-	}
-	prev := b.doc.CloseDeclines[id]
-	if at.IsZero() {
-		if prev.IsZero() || len(clearBefore) > 0 && !clearBefore[0].IsZero() && !prev.Before(clearBefore[0]) {
-			return nil
-		}
-		delete(b.doc.CloseDeclines, id)
-	} else {
-		if b.doc.CloseDeclines == nil {
-			b.doc.CloseDeclines = make(map[string]time.Time)
-		}
-		b.doc.CloseDeclines[id] = at
-	}
-	if err := s.saveTurnsLocked(ctx); err != nil {
-		// A failed write is never permission to accept a recently declined close.
-		if at.IsZero() {
-			b.doc.CloseDeclines[id] = prev
-		}
-		return err
-	}
-	return nil
-}
-
-func (s *Service) todoCloseDeclineError(ctx context.Context, t Todo) error {
-	if t.DoneAt != nil {
-		return nil
-	}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.turnsReadLocked(ctx) {
-		return errors.New("the task turn ledger could not be read; retry before accepting the task")
-	}
-	if !b.doc.CloseDeclines[t.ID].IsZero() {
-		return errors.New("the user declined closing this task. Keep it open until its Agent takes another turn, or use needs_user to ask the owner")
-	}
-	return nil
 }

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { isChunkError, reloadForStaleChunk, reloadIfStaleBuild, setBuildWaiting, SHELL_CACHE_NAME, trackReloads } from "./chunk-recovery";
+import { isChunkError, reloadClearingShell, reloadForStaleChunk, reloadIfStaleBuild, setBuildWaiting, SHELL_CACHE_NAME, trackReloads } from "./chunk-recovery";
 import { isStartupLoadError, recoverStartup, renderStartupFallback } from "./startup-recovery";
 import { SHELL_CACHE } from "./sw-routes";
 
@@ -63,7 +63,13 @@ describe("startup and stale-chunk recovery", () => {
     const err = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/App-abc.js");
     // the server out of reach while the browser reports itself online, the file there, a server error: the reload goes
     // ahead and finds the service worker's cached shell, which stays
-    for (const answer of [() => Promise.reject(new TypeError("Failed to fetch")), async () => new Response(null), async () => new Response(null, { status: 502 })]) {
+    for (const answer of [
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      async () => new Response(null),
+      async () => new Response(null, { status: 502 }),
+      async () => new Response(null, { status: 302 }),
+      async () => new Response(null, { status: 401 }),
+    ]) {
       sessionStorage.clear();
       const fetcher = vi.fn<typeof fetch>(answer);
       vi.stubGlobal("fetch", fetcher);
@@ -71,7 +77,7 @@ describe("startup and stale-chunk recovery", () => {
       expect(reloadForStaleChunk(err, reload)).toBe(true);
       await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
       expect(fetcher.mock.calls[0]?.[0]).toEqual(new URL("https://hub.example.com/assets/App-abc.js"));
-      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ method: "HEAD", cache: "no-store", credentials: "same-origin" });
+      expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ method: "HEAD", cache: "no-store", credentials: "same-origin", redirect: "manual" });
     }
     expect(deleted).toEqual([]);
     // a new build (the file is gone): drops the cached shell, then reloads, as before
@@ -81,6 +87,24 @@ describe("startup and stale-chunk recovery", () => {
     expect(reloadForStaleChunk(err, reload)).toBe(true);
     await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
     expect(deleted).toEqual([SHELL_CACHE]);
+  });
+
+  it.each([404, 410])("keeps the offline shell when a sign-in redirect ends in %i", async (status) => {
+    const err = new TypeError("Failed to fetch dynamically imported module: /assets/App-old.js");
+    const remove = vi.fn();
+    vi.stubGlobal("caches", { delete: remove });
+    vi.stubGlobal("fetch", async () => Object.defineProperty(new Response(null, { status }), "redirected", { value: true }));
+
+    const reload = vi.fn();
+    const skip = vi.fn();
+    expect(reloadIfStaleBuild(err, reload, undefined, skip)).toBe(true);
+    await vi.waitFor(() => expect(skip).toHaveBeenCalledOnce());
+    expect(reload).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem("persona.chunkReload")).toBeNull();
+
+    expect(reloadForStaleChunk(err, reload)).toBe(true);
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledOnce());
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it("still reloads a startup that failed with the server out of reach, keeping the cached shell", async () => {
@@ -185,6 +209,19 @@ describe("startup and stale-chunk recovery", () => {
     const reload = vi.fn();
     expect(reloadForStaleChunk(new TypeError("Importing a module script failed."), reload)).toBe(false);
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("honors the boot retry marker when session storage is blocked on a fresh navigation", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
+    vi.spyOn(performance, "getEntriesByType").mockReturnValue([{ type: "navigate" } as PerformanceNavigationTiming]);
+    history.replaceState(null, "", "/?_boot_r=1");
+    try {
+      const reload = vi.fn();
+      expect(reloadForStaleChunk(new TypeError("Importing a module script failed."), reload)).toBe(false);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      history.replaceState(null, "", "/");
+    }
   });
 
   it("renders a non-empty recovery screen on fatal startup errors without reloading", () => {
@@ -325,6 +362,76 @@ describe("startup and stale-chunk recovery", () => {
       expect(deleted).toEqual([SHELL_CACHE]);
     } finally {
       setBuildWaiting(false);
+    }
+  });
+
+  it("treats concurrent chunk errors while a reload is in flight as already recovering", async () => {
+    let resolveProbe!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { resolveProbe = resolve; })));
+    vi.stubGlobal("caches", { delete: async () => true });
+    const reload1 = vi.fn();
+    const reload2 = vi.fn();
+    const err1 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/PageA-old.js");
+    const err2 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/PageB-old.js");
+
+    expect(reloadForStaleChunk(err1, reload1)).toBe(true);
+    // While reload1 is still clearing/waiting for probe, a concurrent chunk error from another boundary returns true without starting a second reload.
+    expect(reloadForStaleChunk(err2, reload2)).toBe(true);
+    expect(reloadIfStaleBuild(err2, reload2)).toBe(true);
+    expect(reloadForStaleChunk(new Error("non-chunk"), reload2)).toBe(false);
+
+    resolveProbe(new Response(null, { status: 404 }));
+    await vi.waitFor(() => expect(reload1).toHaveBeenCalledOnce());
+    expect(reload2).not.toHaveBeenCalled();
+  });
+
+  it("allows another automatic reload within 60s when the page switched to a newer entry script, while blocking loops on the same entry", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 404 })));
+    vi.stubGlobal("caches", { delete: async () => true });
+    const entry = Object.assign(document.createElement("script"), { type: "module", src: "/assets/main-v1.js" });
+    document.head.appendChild(entry);
+    try {
+      const err1 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/Route-v1.js");
+      const reload1 = vi.fn();
+      expect(reloadForStaleChunk(err1, reload1)).toBe(true);
+      await vi.waitFor(() => expect(reload1).toHaveBeenCalledOnce());
+
+      // Still on the same entry within 60s: reload did not advance the build, so block looping.
+      const reloadSame = vi.fn();
+      expect(reloadForStaleChunk(err1, reloadSame)).toBe(false);
+      expect(reloadSame).not.toHaveBeenCalled();
+
+      // After the reload actually booted a new entry script, a subsequent deploy within 60s recovers automatically.
+      entry.src = "/assets/main-v2.js";
+      const err2 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/Route-v2.js");
+      const reload2 = vi.fn();
+      expect(reloadForStaleChunk(err2, reload2)).toBe(true);
+      await vi.waitFor(() => expect(reload2).toHaveBeenCalledOnce());
+    } finally {
+      entry.remove();
+    }
+  });
+
+  it("reloadClearingShell triggers a bounded Service Worker update check alongside clearing the stale shell", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const deleted: string[] = [];
+    vi.stubGlobal("caches", { delete: async (name: string) => { deleted.push(name); return true; } });
+    const update = vi.fn(() => new Promise<void>(() => {})); // stalled SW update must not block reload
+    vi.stubGlobal("navigator", {
+      onLine: true,
+      serviceWorker: { getRegistration: vi.fn(async () => ({ update })) },
+    });
+    try {
+      const reload = vi.fn();
+      reloadClearingShell(reload, "test-reason");
+      await vi.advanceTimersByTimeAsync(1_900);
+      expect(update).toHaveBeenCalledOnce();
+      expect(deleted).toEqual([SHELL_CACHE]);
+      expect(reload).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

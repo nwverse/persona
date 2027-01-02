@@ -2,6 +2,7 @@ package source
 
 import (
 	"cmp"
+	"context"
 	"maps"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -28,11 +30,19 @@ const (
 
 // Host is what the sources need of the flows around them. Its methods are called under the ledger's hold.
 type Host interface {
+	platform.Base
+
 	// OwnerActive notes that the owner wrote in a chat themselves.
 	OwnerActive(chat string, at, now time.Time)
 	// Claim is the stable id of an event a source tells more than once.
 	Claim(event string) string
 }
+
+// ConfigFunc reads the hub's current Inbox configuration, fresh.
+type ConfigFunc func(context.Context) assistantwire.InboxConfig
+
+// EntityContextFunc reads the current visibility and agent-enabled facts for external entity reconciliation.
+type EntityContextFunc func(context.Context) EntityStates
 
 // What a desk and a pass can do includes the directory's and the step's, whose fields stay their own.
 type (
@@ -44,8 +54,11 @@ type (
 // ledger's.
 type Desk struct {
 	*directory
-	book *ledger.Book
-	host Host
+	book   *ledger.Book
+	host   Host
+	rules  SourceRulesFunc
+	config ConfigFunc
+	entity EntityContextFunc
 
 	mu       sync.Mutex
 	states   EntityStates // the running round's
@@ -64,11 +77,28 @@ type Desk struct {
 	dirty     bool
 
 	settling settling
+
+	// watchWakes: session id -> WatchWakeMark, active same-chat or dedicated external watch wake.
+	watchWakes sync.Map
 }
 
-func NewDesk(book *ledger.Book, host Host) *Desk {
-	return &Desk{directory: NewDirectory(), book: book, host: host, asked: map[string]time.Time{}, baselines: map[string]uint32{},
+func NewDesk(book *ledger.Book, host Host, rules SourceRulesFunc) *Desk {
+	return &Desk{directory: NewDirectory(), book: book, host: host, rules: rules, asked: map[string]time.Time{}, baselines: map[string]uint32{},
 		settling: settling{asked: map[string]time.Time{}, seen: map[string]string{}}}
+}
+
+// WithFacts supplies the hub facts the desk reads fresh: the Inbox configuration and the external entity
+// reconciliation context. Either nil leaves its zero value, which is what a desk without a hub (unit tests) gets.
+func (d *Desk) WithFacts(config ConfigFunc, entity EntityContextFunc) *Desk {
+	d.config, d.entity = config, entity
+	return d
+}
+
+func (d *Desk) inboxConfig(ctx context.Context) assistantwire.InboxConfig {
+	if d.config == nil {
+		return assistantwire.InboxConfig{}
+	}
+	return d.config(ctx)
 }
 
 // Pass is one step of a collection at the desk.
@@ -134,9 +164,10 @@ func (d *Directory) RuleTier(it *record.InboxItem) string {
 
 // Things takes a connector's things: moved are a migrated connector's that keep the items' own blocks, the others become
 // generic items.
-func (d *Desk) Things(source, name string, things, moved []connector.InboxThing, now time.Time, trusted bool) (changed []*record.InboxItem) {
+func (d *Desk) Things(source, name string, things, moved []connector.InboxThing, now time.Time, trusted bool) (changed []ledger.Ref) {
 	d.collect(func(b *Pass) {
-		changed = append(b.ApplyConnector(source, name, things, now, trusted), b.ApplyMigrated(source, moved, now)...)
+		items := append(b.ApplyConnector(source, name, things, now, trusted), b.ApplyMigrated(source, moved, now)...)
+		changed = refsOf(b, items)
 	})
 	return changed
 }
@@ -153,8 +184,9 @@ func (d *Desk) OpenThreads(source string) (threads []string) {
 	return threads
 }
 
-func (d *Desk) Over(source string, why map[string]string, now time.Time) (changed []*record.InboxItem) {
+func (d *Desk) Over(source string, why map[string]string, now time.Time) (changed []ledger.Ref) {
 	d.collect(func(b *Pass) {
+		var items []*record.InboxItem
 		b.Kept(func(it *record.InboxItem) {
 			if it.Source != source || it.Connector == nil || !it.Open() {
 				return
@@ -163,9 +195,10 @@ func (d *Desk) Over(source string, why map[string]string, now time.Time) (change
 				b.RoundWrite(it)
 				b.File(it, now, "read")
 				it.Reason = reason
-				changed = append(changed, it)
+				items = append(items, it)
 			}
 		})
+		changed = refsOf(b, items)
 	})
 	return changed
 }
@@ -187,4 +220,23 @@ func (d *Desk) ReadErrors() (sources map[string]string, mail map[string]assistan
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return maps.Clone(d.readErrs), maps.Clone(d.mailErrs)
+}
+
+// refsOf and itemsOf convert between the ledger's identity credentials and the live items only inside a step.
+func refsOf(b *Pass, items []*record.InboxItem) []ledger.Ref {
+	out := make([]ledger.Ref, len(items))
+	for i, it := range items {
+		out[i] = b.Ref(it)
+	}
+	return out
+}
+
+func itemsOf(b *Pass, refs []ledger.Ref) []*record.InboxItem {
+	out := make([]*record.InboxItem, 0, len(refs))
+	for _, r := range refs {
+		if it := b.Of(r); it != nil {
+			out = append(out, it)
+		}
+	}
+	return out
 }

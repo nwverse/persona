@@ -298,6 +298,15 @@ type Verdict struct {
 	Disposition *DispositionRecord `json:"disposition,omitempty"`
 }
 
+// LedgerMapSuggestion records what one daily ledger-map pass actually decided
+// about an entry. Action is attach, new, or skip; Day is the map as-of day.
+type LedgerMapSuggestion struct {
+	Action string `json:"action"`
+	RuleID string `json:"rule_id,omitempty"`
+	Scope  string `json:"scope,omitempty"`
+	Day    string `json:"day,omitempty"`
+}
+
 // DispositionRecord records where one correction was sent and the operation
 // that decided it. Landed is the supervisor's confirmation of the actual
 // destination write, never a claim that this extension wrote it.
@@ -309,6 +318,7 @@ type DispositionRecord struct {
 	Reason      string `json:"reason,omitempty"`
 	Landed      string `json:"landed,omitempty"`
 	PendingDay  string `json:"pending_day,omitempty"`
+	Repeat      bool   `json:"repeat,omitempty"`
 	At          string `json:"at"`
 }
 
@@ -324,6 +334,21 @@ func (e *Entry) LatestDisposition() *DispositionRecord {
 		}
 	}
 	return nil
+}
+
+// SupervisorRepeatDay returns the newest repeat-mark day matching day; an empty day matches any occurrence.
+func SupervisorRepeatDay(e *Entry, day string) string {
+	latest := ""
+	if e == nil {
+		return latest
+	}
+	for _, v := range e.Verdicts {
+		d := v.Disposition
+		if d != nil && d.Repeat && (day == "" || (d.PendingDay != "" && strings.HasPrefix(day, d.PendingDay))) && d.PendingDay > latest {
+			latest = d.PendingDay
+		}
+	}
+	return latest
 }
 
 // ResolvedDisposition returns the current destination only when no newer
@@ -530,7 +555,11 @@ type Entry struct {
 	Clock           ClockKind `json:"clock,omitempty"`
 	GuardrailExempt bool      `json:"guardrail_exempt,omitempty"`
 	LedgerRef       string    `json:"ledger_ref,omitempty"`
-	TrustLevel      string    `json:"trust_level,omitempty"`
+	// MapSuggestion is a recomputable daily-map cache, not part of the lossless
+	// event/compact commitment. If absent after replay or compaction, the list
+	// reports that daily mapping has not produced a suggestion yet.
+	MapSuggestion *LedgerMapSuggestion `json:"ledger_map_suggestion,omitempty"`
+	TrustLevel    string               `json:"trust_level,omitempty"`
 
 	// v0.6 forward-compatible classification and persisted provenance sets (all omitempty; never mutates 0.5.4 MemoryClass).
 	MemoryClassV06     MemoryClass `json:"memory_class_v06,omitempty"`
@@ -771,4 +800,17 @@ type TypeDef struct {
 	Origin  string `json:"origin"` // seed (the first-run starter pack), model (seen ≥2 times), user
 	Seen    int    `json:"seen"`
 	Renamed string `json:"renamed,omitempty"` // the user renamed or merged it into this one
+}
+
+// RedactSecretQuotes applies redact to any inline evidence quote matching
+// isSecret on a newly constructed or hydrated Entry.
+func (e *Entry) RedactSecretQuotes(isSecret func(string) bool, redact func(string) string) {
+	if e == nil || isSecret == nil || redact == nil {
+		return
+	}
+	for i := range e.Evidence {
+		if e.Evidence[i].Quote != "" && isSecret(e.Evidence[i].Quote) {
+			e.Evidence[i].Quote = redact(e.Evidence[i].Quote)
+		}
+	}
 }

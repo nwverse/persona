@@ -13,6 +13,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// SameOccurrence distinguishes a resumed card from a later operation whose runtime reused its ID.
+func SameOccurrence(a, b proto.Interaction) bool {
+	if a.ID != b.ID || a.MachineID != b.MachineID || a.SessionID != b.SessionID {
+		return false
+	}
+	if a.Detachable || b.Detachable {
+		if !a.Detachable || !b.Detachable {
+			return false
+		}
+		af, aerr := Fingerprint(a)
+		bf, berr := Fingerprint(b)
+		return aerr == nil && berr == nil && af == bf
+	}
+	return !a.CreatedAt.IsZero() && a.CreatedAt.Equal(b.CreatedAt)
+}
+
 // Fingerprint compares the complete canonical input value, not a parsed
 // command or a route. Object key order and formatting are not identity: a
 // PostgreSQL JSONB round trip may change both. The command and every other value

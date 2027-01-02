@@ -8,14 +8,15 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A turn whose end the node never saw (#14351). A conversation's row says working while its process works
-// (assistantSessionsIn: busy, or a round's process that has not settled), and everything that waits for the
+// (AssistantSessionsIn: busy, or a round's process that has not settled), and everything that waits for the
 // conversation reads that row: the manager holds the messages other conversations send it until the row stops saying
 // working (assistant/conversations.go drainRelays), and a deployment waits for the main conversation to be idle. The
-// stream's lines are what clear it (readAssistant: the turn's result; commandLifecycle), and a line that never comes or
+// stream's lines are what clear it (AssistantLine: the turn's result; commandLifecycle), and a line that never comes or
 // comes in an order the node does not expect leaves working behind for good: the main conversation once said working
 // for hours with no turn running, and its next turn's result was what ended it.
 //
@@ -31,7 +32,7 @@ import (
 // claudeSessionFileTurn reads p's sessions/<pid>.json in the config directories Claude Code writes to (claudebg.go),
 // the one of this process only (sameProcess: a pid can be reused).
 func (n *Node) claudeSessionFileTurn(p *nodeassistant.Process) (string, time.Time, bool) {
-	return nodeassistant.ClaudeSessionFileTurn(w12ClaudeFileDeps{n: n, p: p})
+	return nodeassistant.ClaudeSessionFileTurn(claudeSessionFileDeps{n: n, p: p})
 }
 
 // reconcileStaleTurn ends p's turn when the node missed its end (see above): true when it did.
@@ -43,15 +44,27 @@ func (n *Node) reconcileStaleTurnWith(p *nodeassistant.Process, timing nodeassis
 	if p == nil || !p.Alive() {
 		return false
 	}
-	if p.StartedWith().Agent == "codex" && p.Codex() != nil {
-		n.maybeProbeStaleCodexTurn(p, timing)
-		return false
+	cli, ok := n.cli(p.StartedWith().Agent).(quietTurns)
+	return ok && cli.reconcileQuiet(p, timing, claudeTurn)
+}
+
+// quietTurns is a CLI that can say of a process that printed nothing for long whether its turn is over.
+type quietTurns interface {
+	reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, claudeTurn func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool
+}
+
+// Codex is asked, and says so later.
+func (c codexCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, _ func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool {
+	if p.Codex() != nil {
+		c.n.maybeProbeStaleCodexTurn(p, timing)
 	}
-	if p.StartedWith().Agent != "claude" {
-		return false
-	}
+	return false
+}
+
+func (c claudeCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, claudeTurn func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool {
+	n := c.n
 	n.mu.Lock()
-	_, recovering := n.recoveryReg().Get(p.ID())
+	recovering := n.processes.Recoveries().Of(p.ID()) != nil
 	n.mu.Unlock()
 	now := time.Now()
 	reason, quiet, out := p.LookStale(recovering, now, timing)
@@ -60,7 +73,7 @@ func (n *Node) reconcileStaleTurnWith(p *nodeassistant.Process, timing nodeassis
 		return false
 	}
 	status, since, ok := claudeTurn(n, p)
-	if reason := nodeassistant.ClaudeEvidenceRejection(status, since, now, ok, timing, p.ID(), n.transcriptPath); reason != nodeassistant.StaleAllowed {
+	if reason := nodeassistant.ClaudeEvidenceRejection(status, since, now, ok, timing, p.ID(), n.TranscriptPath); reason != nodeassistant.StaleAllowed {
 		nodeassistant.LogStaleRejection(p.ID(), reason, quiet, n.logf)
 		return false
 	}
@@ -88,7 +101,7 @@ func (n *Node) maybeProbeStaleCodexTurn(p *nodeassistant.Process, timing nodeass
 
 // codexTurnOwned: p is its conversation's process and no recovery has its turn (n.mu held).
 func (n *Node) codexTurnOwned(p *nodeassistant.Process) bool {
-	return n.processes.Session(p.ID()) == p && n.recoveryReg().Lookup(p.ID()) == nil
+	return n.processes.Session(p.ID()) == p && n.processes.Recoveries().Of(p.ID()) == nil
 }
 
 func (n *Node) probeStaleCodexTurn(p *nodeassistant.Process, turn agentexec.QuietTurn) {
@@ -116,7 +129,7 @@ func (n *Node) probeStaleCodexTurnWith(p *nodeassistant.Process, turn agentexec.
 	case decision.Recycle():
 		n.recycleQuietCodexTurnWith(p, turn, timing)
 	case decision.LogError():
-		n.logf("assistant codex %s: thread/read failed during stale-turn probe: %s", short(p.ID()), redactCheck(err.Error()))
+		n.logf("assistant codex %s: thread/read failed during stale-turn probe: %s", short(p.ID()), launchers.RedactCheck(err.Error()))
 	}
 }
 
@@ -159,7 +172,7 @@ func (n *Node) recycleQuietCodexTurnWith(p *nodeassistant.Process, turn agentexe
 		return
 	}
 	p.Stop()
-	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, nil)
+	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, p, true)
 	n.clearTasks(p.ID())
 	n.logf("assistant codex %s: thread/read timed out after %s of inactivity; recycled process with empty background inventory",
 		short(p.ID()), p.Quiet().Round(time.Second))
@@ -175,27 +188,25 @@ func (n *Node) endQuietCodexTurn(p *nodeassistant.Process, turn agentexec.QuietT
 		return false
 	}
 	if recycle {
-		keepLaunch(&n.policy, p)
-		n.retireAuthority(true, p, false) // n->k while Node.mu is held; p and c locks are released
+		p.KeepLaunch(n.commands.Policy())
+		n.seat().Forget(p, false) // n->k while Node.mu is held; p and c locks are released
 	}
 	return true
 }
 
-// ---- W12-2 adapters merged from assistant_w12_2_stale_forward.go ----
-
-// w12ClaudeFileDeps gives the read of Claude's session file the node's config directories and file parser.
-type w12ClaudeFileDeps struct {
+// claudeSessionFileDeps gives the read of Claude's session file the node's config directories and file parser.
+type claudeSessionFileDeps struct {
 	n *Node
 	p *nodeassistant.Process
 }
 
-func (d w12ClaudeFileDeps) ProcessPID() int { return d.p.PID() }
+func (d claudeSessionFileDeps) ProcessPID() int { return d.p.PID() }
 
-func (d w12ClaudeFileDeps) ClaudeConfigDirs() []string {
-	return d.n.claudeConfigDirs()
+func (d claudeSessionFileDeps) ClaudeConfigDirs() []string {
+	return d.n.claudeDirsOwner().ConfigDirs()
 }
 
-func (d w12ClaudeFileDeps) ParseSessionFile(path string, info os.FileInfo) (status, procStart string, updatedAt int64, ok bool) {
+func (d claudeSessionFileDeps) ParseSessionFile(path string, info os.FileInfo) (status, procStart string, updatedAt int64, ok bool) {
 	c, parsed := d.n.cfiles.parse(path, info)
 	if !parsed {
 		return "", "", 0, false
@@ -203,8 +214,8 @@ func (d w12ClaudeFileDeps) ParseSessionFile(path string, info os.FileInfo) (stat
 	return c.Status, c.ProcStart, c.StatusUpdatedAt, true
 }
 
-func (d w12ClaudeFileDeps) SameClaudeProcess(pid int, procStart string) bool {
+func (d claudeSessionFileDeps) SameClaudeProcess(pid int, procStart string) bool {
 	return sameProcess(pid, claudeFileStart(procStart))
 }
 
-var _ nodeassistant.ClaudeSessionFileDeps = w12ClaudeFileDeps{}
+var _ nodeassistant.ClaudeSessionFileDeps = claudeSessionFileDeps{}

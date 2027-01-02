@@ -53,7 +53,7 @@ func TestBotRowShape(t *testing.T) {
 	raw, _ := json.Marshal(list[0])
 	want := `{"id":"` + src.Name() + `:endpoint","source":"` + src.Name() + `","sessionKey":"endpoint","accountId":"` + strings.TrimPrefix(src.Name(), "bot_") +
 		`","provider":"bot","title":"Helper","kind":"bot","canSend":true,"unreadCount":0,"rankTimeMs":1795756238978,"previewText":"Done the fix is ready",` +
-		`"bot":{"machineId":"studio","machineName":"Studio","sessionId":"6f1e2d3c-4b5a-4c69-8d7e-0a1b2c3d4e5f","agent":"antigravity",` +
+		`"bot":{"botId":"bot-1","machineId":"studio","machineName":"Studio","sessionId":"6f1e2d3c-4b5a-4c69-8d7e-0a1b2c3d4e5f","agent":"antigravity",` +
 		`"agentLabel":"Antigravity","purpose":"Reviews pull requests","status":"needs_you","needsYou":1,"openItems":3,"ask":"Merge the fix today?"}}`
 	if string(raw) != want {
 		t.Errorf("row\n%s\nwant\n%s", raw, want)
@@ -63,6 +63,22 @@ func TestBotRowShape(t *testing.T) {
 	}
 	if len(caller.calls) != 0 {
 		t.Errorf("the row asked the computer: %+v", caller.calls)
+	}
+}
+
+// An older node's roster has none of the newer facts: its bots' rows say what it knows, and no more.
+func TestBotRowWithAnOlderNode(t *testing.T) {
+	bot := proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", Specialty: "Tidies the workspace.", HomeSessionID: "chat-home", HomeTitle: "Home",
+		LastActiveMs: 1795756238978, Folder: "/home/example/.orca/bots/helper", NeedsYou: 1, Open: 1}
+	src, _ := lastRead(t, bot, "Machine B", true)
+	list, err := src.Sessions(t.Context())
+	if err != nil || len(list) != 1 || list[0].Bot == nil {
+		t.Fatalf("rows %+v %v", list, err)
+	}
+	raw, _ := json.Marshal(list[0].Bot)
+	if want := `{"botId":"bot-1","machineId":"studio","machineName":"Machine B","agent":"claude","purpose":"Tidies the workspace.",` +
+		`"status":"needs_you","needsYou":1,"openItems":1}`; string(raw) != want {
+		t.Errorf("bot %s, want %s", raw, want)
 	}
 }
 
@@ -79,6 +95,7 @@ func TestBotRowFixtures(t *testing.T) {
 			ID        string `json:"id"`
 			Name      string `json:"name"`
 			Reachable bool   `json:"reachable"`
+			Chats     bool   `json:"chats"`
 		} `json:"computer"`
 		Roster proto.OrcaBot  `json:"roster"`
 		Row    map[string]any `json:"row"`
@@ -89,6 +106,9 @@ func TestBotRowFixtures(t *testing.T) {
 	statuses := map[proto.BotStatus]bool{}
 	for _, c := range cases {
 		src, _ := lastRead(t, c.Roster, c.Computer.Name, c.Computer.Reachable)
+		src.last = func(string, string) (BotRow, bool) {
+			return RowOfBot("studio", c.Computer.Name, c.Roster, c.Computer.Reachable).WithChats(c.Computer.Chats), true
+		}
 		list, err := src.Sessions(t.Context())
 		if err != nil || len(list) != 1 || c.Computer.ID != "studio" {
 			t.Fatalf("%s: %+v %v", c.Name, list, err)

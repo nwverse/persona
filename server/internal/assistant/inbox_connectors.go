@@ -4,15 +4,14 @@ import (
 	"context"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	inboxsource "github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,31 +24,11 @@ import (
 // InboxConnector is the wire shape kept in assistantwire.
 type InboxConnector = assistantwire.InboxConnector
 
-// settleConnector files the connector's open items its rules now leave out (made under older rules, a muted
-// source…) as done, with why; nothing is deleted. The hub asks the connector (inbox.settle).
-func (s *Service) settleConnector(ctx context.Context, id string) []*record.InboxItem {
-	threads := s.inbox.sources.OpenThreads(id)
-	if len(threads) == 0 {
-		return nil
-	}
-	var res struct {
-		Over map[string]string `json:"over"`
-	}
-	if err := s.appCall(ctx, AppInbox, inboxSettle, map[string]any{"source": id, "threads": threads}, &res); err != nil {
-		s.logf("inbox: %s: settle: %v", id, err)
-		return nil
-	}
-	if len(res.Over) == 0 {
-		return nil
-	}
-	return s.inbox.sources.Over(id, res.Over, time.Now())
-}
-
 // replyConnectorItem sends the user's reply to a connector's item, to its thread through the connector (the hub's);
 // the same text on an item already replied to went out already.
 func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (already bool, err error) {
-	c := r.item
-	if s.repeatedReply(ctx, r, r.text) {
+	c := r.Item()
+	if s.inbox.replyFlow.Repeated(ctx, r, r.Text()) {
 		return true, nil
 	}
 	if !c.Connector.CanReply {
@@ -62,12 +41,12 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	// A transport duplicate may be this manager's first delivered receipt.
 	// Only the local repeat above can skip sent/waiting bookkeeping.
 	if err = s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
-		_, err := s.ConnectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text, Mentions: r.mentions}, r.sendID)
+		_, err := s.ConnectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.Text(), Mentions: r.Mentions()}, r.SendID())
 		return err
 	}); err != nil {
 		return false, err
 	}
-	r.once.SetClientID(r.text)
+	r.Once().SetClientID(r.Text())
 	return false, nil
 }
 
@@ -131,11 +110,6 @@ func (s *Service) setDocStatus(ctx context.Context, id string, ch DocChange) (re
 	return s.migratedDocStatus(ctx, &it, ch)
 }
 
-func inboxSourceFilter(q url.Values) (db.InboxSourceFilter, error) {
-	filter := db.InboxSourceFilter{Source: strings.TrimSpace(q.Get("source")), SourceLabel: strings.TrimSpace(q.Get("source_label"))}
-	return filter, assistantwire.CheckInboxSourceLabel(filter.SourceLabel)
-}
-
 func (s *Service) inboxSourceRoutes() {
 	s.handle("GET /api/v1/inbox/sources", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -165,7 +139,7 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		switch {
 		case label != "":
 			option.Name = i18n.InboxSourceLabelName(lang, label)
-		case source == inboxPostSource:
+		case source == inboxsource.PostSource:
 			option.Name = i18n.T(lang, "assistant-inbox_post.label")
 		}
 		seen[key] = option
@@ -174,13 +148,13 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 	for _, option := range cfg.SourceOptions {
 		seen[db.InboxSourceLabel{Source: option.Source}] = option
 	}
-	for _, source := range []string{inboxPostSource, "lark", "mail"} {
+	for _, source := range []string{inboxsource.PostSource, "lark", "mail"} {
 		add(source, "")
 	}
 	for _, source := range cfg.Extensions {
 		add(source, "")
 	}
-	add(inboxPostSource, i18n.InboxScheduledSourceLabel)
+	add(inboxsource.PostSource, i18n.InboxScheduledSourceLabel)
 	for _, pair := range s.inbox.SourceLabels() {
 		add(pair[0], "")
 		add(pair[0], pair[1])
@@ -206,33 +180,8 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		return nil, err
 	}
 	for _, task := range sc.Tasks {
-		add(inboxPostSource, task.InboxSource)
+		add(inboxsource.PostSource, task.InboxSource)
 	}
 	sc.Mu.Unlock()
 	return slices.SortedFunc(maps.Values(seen), assistantwire.CompareInboxSourceOptions), nil
-}
-
-func (s *Service) inboxPresence(r *http.Request) *assistantwire.InboxStoredSources {
-	stored, known := s.inboxStoredSources(r.Context())
-	if !known {
-		return nil
-	}
-	return &stored
-}
-
-// inboxStoredSources reports every built-in source the manager retains, not only the sources in the bounded list.
-// Memory covers changes not saved yet; the store also covers completed history memory no longer holds. A failed store
-// read makes the answer unknown, never an empty archive, so clients keep their previous source entries visible.
-func (s *Service) inboxStoredSources(ctx context.Context) (assistantwire.InboxStoredSources, bool) {
-	out := s.inbox.SourcePresence()
-	if st := s.inboxDB(); st != nil {
-		stored, err := ledger.StoredSourcesFromStore(ctx, st)
-		if err != nil {
-			s.logf("inbox: stored sources: %v", err)
-			return assistantwire.InboxStoredSources{}, false
-		}
-		out.Lark = out.Lark || stored.Lark
-		out.Mail = out.Mail || stored.Mail
-	}
-	return out, true
 }

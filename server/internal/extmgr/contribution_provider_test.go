@@ -54,7 +54,19 @@ func loadProviders(t *testing.T, h *Manager, compiled ...string) *extension.Regi
 
 func providerManifest(t *testing.T, id string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("../../extensions", id, "manifest.json"))
+	for _, path := range []string{
+		filepath.Join("../../extensions", id, "manifest.json"),
+		filepath.Join("../modules/all/retired_manifests", id+".json"),
+	} {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			return raw
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join("../../../extensions", id, "persona-extension.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,10 +77,15 @@ func providerManifest(t *testing.T, id string) []byte {
 // provenance. No process is started by the registry in these contract tests.
 func signedProvider(t *testing.T, h *Manager, key marketKey, id, version string, manifest []byte) *extension.Extension {
 	t.Helper()
-	ctx, reg := t.Context(), h.extensions.reg
 	dir := declarativePackage(t, string(manifest))
 	writePackageFile(t, dir, id, "#!/bin/sh\nexit 0\n")
 	setVersion(t, dir, version)
+	return installSignedDir(t, h, key, id, dir)
+}
+
+func installSignedDir(t *testing.T, h *Manager, key marketKey, id, dir string) *extension.Extension {
+	t.Helper()
+	ctx, reg := t.Context(), h.extensions.reg
 	pkg := tarDir(t, dir)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(pkg) }))
 	t.Cleanup(server.Close)
@@ -304,7 +321,7 @@ func TestProviderBuiltinHandoffPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	builtin, err := h.BuiltinInstallation(ctx, reviewAlias)
-	if err != nil || builtin.FreshOfficial() || !builtin.provider.Record.TrustedBuiltin() {
+	if err != nil || builtin.FreshOfficial() || !builtin.provider.Record.TrustedBuiltin() || !builtin.AppointmentRevision(t.Context()).ReviewOwner {
 		t.Fatalf("built-in: %v", err)
 	}
 	first := builtin.provider.Record
@@ -328,7 +345,7 @@ func TestProviderBuiltinHandoffPostgres(t *testing.T) {
 	}
 	reg := loadProviders(t, h)
 	slot, err := h.BuiltinInstallation(ctx, reviewAlias)
-	if err != nil || slot.FreshOfficial() || !slot.AppointmentRevision().TrustedBuiltin {
+	if err != nil || slot.FreshOfficial() || !slot.AppointmentRevision(t.Context()).TrustedBuiltin || !slot.AppointmentRevision(t.Context()).ReviewOwner {
 		t.Fatalf("successor without shell: %v", err)
 	}
 	if data, err := store.ExtensionStorage(ctx, scope(slot.provider.Record), json.RawMessage(`{}`), read); err != nil || !sameValue([]byte(data.(string)), history) {
@@ -365,7 +382,7 @@ func TestProviderBuiltinHandoffPostgres(t *testing.T) {
 	reduced := bytes.Replace(manifest, []byte(`"appointments.read",`), nil, 1)
 	fresh := signedProvider(t, h, key, reviewAlias, "1.2.0", reduced)
 	slot, err = h.BuiltinInstallation(ctx, reviewAlias)
-	if err != nil || !slot.FreshOfficial() || slot.AppointmentRevision().TrustedBuiltin || fresh.Record.InstalledAt.Equal(first.InstalledAt) || slices.Contains(fresh.Record.Granted.Hub, extension.ScopeAppointmentsRead) {
+	if err != nil || !slot.FreshOfficial() || slot.AppointmentRevision(t.Context()).TrustedBuiltin || fresh.Record.InstalledAt.Equal(first.InstalledAt) || slices.Contains(fresh.Record.Granted.Hub, extension.ScopeAppointmentsRead) {
 		t.Fatalf("reinstall inherited an old grant or generation: %v", err)
 	}
 	if secrets, err := store.ExtensionSecrets(ctx, reviewAlias); err != nil || len(secrets) != 0 {

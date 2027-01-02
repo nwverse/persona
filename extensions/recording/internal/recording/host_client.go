@@ -53,6 +53,7 @@ type runtimeApp struct {
 	hub            *ext.Hub
 	apiBroadcast   func(context.Context, string, any) error
 	finalKick      func(context.Context, string)
+	logf           func(string, ...any)
 	policySnapshot func(context.Context, string) (sessionport.PolicySnapshot, error)
 	phoneMu        sync.Mutex
 	phones         map[string]*phoneAudioSocket

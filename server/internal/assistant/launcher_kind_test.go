@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -42,9 +43,9 @@ func TestSendRefusesALauncherOfAnotherAgentKind(t *testing.T) {
 			return nil, err
 		}
 		if p.Launcher == "unknown-rt" {
-			return segmentTarget{Registered: true, Prepare: true, Engine: "unknown|runtime:example-runtime", ResumeSession: "rt-side"}, nil
+			return devicewire.SegmentTarget{Registered: true, Prepare: true, Engine: "unknown|runtime:example-runtime", ResumeSession: "rt-side"}, nil
 		}
-		return segmentTarget{Registered: true, Prepare: true, Engine: "agy|runtime:agy", ResumeSession: "rt-side"}, nil
+		return devicewire.SegmentTarget{Registered: true, Prepare: true, Engine: "agy|runtime:agy", ResumeSession: "rt-side"}, nil
 	})
 	send := func(sid, launcher, lang string) (map[string]any, error) {
 		p := map[string]any{"text": "hi"}

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant"
@@ -25,11 +26,10 @@ import (
 
 type standingPinTestExt struct {
 	assistant.ExtensionTools
-	mu       sync.Mutex
-	gen      uint64
-	reads    []extmgr.MemorySourceRead
-	onRead   func(ctx context.Context) []extmgr.MemorySourceRead
-	onChange func(context.Context)
+	mu     sync.Mutex
+	gen    uint64
+	reads  []extmgr.MemorySourceRead
+	onRead func(ctx context.Context) []extmgr.MemorySourceRead
 }
 
 func (e *standingPinTestExt) MemorySourceReads(ctx context.Context, _ extmgr.MemoryReadBounds) []extmgr.MemorySourceRead {
@@ -49,26 +49,11 @@ func (e *standingPinTestExt) MemorySourcesGeneration() uint64 {
 	return e.gen
 }
 
-func (e *standingPinTestExt) OnMemorySourcesChanged(fn func(context.Context)) {
-	e.mu.Lock()
-	e.onChange = fn
-	e.mu.Unlock()
-}
-
 func (e *standingPinTestExt) setReads(reads []extmgr.MemorySourceRead, hook func(context.Context) []extmgr.MemorySourceRead) {
 	e.mu.Lock()
 	e.reads = reads
 	e.onRead = hook
 	e.mu.Unlock()
-}
-
-func (e *standingPinTestExt) notifyChanged(ctx context.Context) {
-	e.mu.Lock()
-	fn := e.onChange
-	e.mu.Unlock()
-	if fn != nil {
-		fn(ctx)
-	}
 }
 
 type standingPinTestStore struct {
@@ -211,28 +196,11 @@ func promoteChatToMain(t *testing.T, ctx context.Context, svc *assistant.Service
 	svc.ProfileChanged(ctx)
 }
 
-// syncCache waits deterministically (without sleep) until BatchCache has committed
-// the current generation/invalidation read by invoking decisions_query (BatchCache.Get),
-// which does not touch standing pins.
-func syncCache(t *testing.T, ctx context.Context, svc *assistant.Service) {
-	t.Helper()
-	res := svc.Tool(ctx, assistant.ToolCall{
-		Name:      "decisions_query",
-		Arguments: json.RawMessage(`{"tag":"sync-cache"}`),
-		MachineID: "qa-machine",
-		SessionID: "qa-main",
-	})
-	if res.IsError {
-		t.Fatalf("syncCache decisions_query failed: %+v", res.Content)
-	}
-}
-
 func TestStandingPartialFailureNonStandingDoesNotBlockHealthyTurn(t *testing.T) {
 	ctx := t.Context()
 	svc, ext, st := newStandingPinFixture(t, ctx)
 
 	ext.setReads(healthyTwoStandingReads(), nil)
-	syncCache(t, ctx, svc)
 
 	// Service.Context calls ConversationSpaces twice for a turn:
 	//   #1 inside contextSpace (before standingMemorySectionWith)
@@ -260,7 +228,7 @@ func TestStandingPartialFailureNonStandingDoesNotBlockHealthyTurn(t *testing.T) 
 	}()
 	<-turn1Entered
 
-	// While Turn 1 is paused after Select, switch cache to partial failure:
+	// While Turn 1 is paused after Select, switch source to partial failure:
 	// source 1 fails, source 2 succeeds with ONLY a non-standing entry.
 	ext.setReads([]extmgr.MemorySourceRead{
 		{
@@ -277,8 +245,6 @@ func TestStandingPartialFailureNonStandingDoesNotBlockHealthyTurn(t *testing.T) 
 			}},
 		},
 	}, nil)
-	ext.notifyChanged(ctx)
-	syncCache(t, ctx, svc)
 
 	// Turn 2 runs to completion against the partial-failure non-standing batch.
 	// It renders empty standing and must NOT advance the turn watermark or block Turn 1.
@@ -297,8 +263,6 @@ func TestStandingPartialFailureNonStandingDoesNotBlockHealthyTurn(t *testing.T) 
 	// Restore healthy standing batch and promote qa-chat to main so both entries are visible.
 	// If Turn 1's pin for rule-anchor succeeded, Select orders unpinned rule-main-high BEFORE pinned rule-anchor.
 	ext.setReads(healthyTwoStandingReads(), nil)
-	ext.notifyChanged(ctx)
-	syncCache(t, ctx, svc)
 	st.setSpacesHook(nil)
 	promoteChatToMain(t, ctx, svc, st)
 
@@ -313,90 +277,6 @@ func TestStandingPartialFailureNonStandingDoesNotBlockHealthyTurn(t *testing.T) 
 	}
 }
 
-func TestStandingInvalidatedEmptyCacheRefreshInFlightDoesNotBlockHealthyTurn(t *testing.T) {
-	ctx := t.Context()
-	svc, ext, st := newStandingPinFixture(t, ctx)
-
-	ext.setReads(healthyTwoStandingReads(), nil)
-	syncCache(t, ctx, svc)
-
-	// Pause Turn 1 on call #2 (inside standingMemorySectionWith, after turn.Select and before Remember).
-	turn1Entered := make(chan struct{})
-	turn1Release := make(chan struct{})
-	var turn1Calls atomic.Int32
-	st.setSpacesHook(func(_ context.Context, ids []string) map[string]string {
-		for _, id := range ids {
-			if id == "qa-chat" {
-				if turn1Calls.Add(1) == 2 {
-					close(turn1Entered)
-					<-turn1Release
-				}
-			}
-		}
-		return map[string]string{}
-	})
-
-	turn1Done := make(chan string, 1)
-	go func() {
-		res := svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-chat"})
-		turn1Done <- res.Text
-	}()
-	<-turn1Entered
-
-	// Cache first commits a healthy empty read on generation 1.
-	ext.setReads([]extmgr.MemorySourceRead{{
-		Extension: "ext-primary",
-		Pages:     []wire.MemoryEntriesResult{{Tagged: true}},
-	}}, nil)
-	ext.notifyChanged(ctx)
-	syncCache(t, ctx, svc)
-
-	// Now trigger a same-generation memory.changed invalidation whose refresh pauses in-flight.
-	refreshStarted := make(chan struct{})
-	refreshRelease := make(chan struct{})
-	var refreshBlocked atomic.Bool
-	ext.setReads(nil, func(context.Context) []extmgr.MemorySourceRead {
-		if refreshBlocked.CompareAndSwap(false, true) {
-			close(refreshStarted)
-			<-refreshRelease
-		}
-		return healthyTwoStandingReads()
-	})
-	ext.notifyChanged(ctx)
-	<-refreshStarted
-
-	// Turn 2 reads Cached() while the same-generation invalidation refresh is still in-flight.
-	// It receives the stale pre-invalidation empty cache and must NOT advance the turn watermark.
-	turn2Text := svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-chat"}).Text
-	if strings.Contains(turn2Text, "qa-standing-anchor") {
-		t.Fatalf("turn 2 unexpectedly saw standing entries during empty stale-while-revalidate:\n%s", turn2Text)
-	}
-
-	// Release Turn 1 so it commits its healthy pin for rule-anchor.
-	close(turn1Release)
-	turn1Text := <-turn1Done
-	if !strings.Contains(turn1Text, "qa-standing-anchor") || strings.Contains(turn1Text, "qa-standing-main-high") {
-		t.Fatalf("turn 1 expected only rule-anchor, got:\n%s", turn1Text)
-	}
-
-	// Release the in-flight invalidation refresh and wait for it to commit.
-	close(refreshRelease)
-	syncCache(t, ctx, svc)
-
-	// Verify Turn 1's pin was preserved (unpinned rule-main-high appears before pinned rule-anchor).
-	st.setSpacesHook(nil)
-	promoteChatToMain(t, ctx, svc, st)
-	turn3Text := svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-chat"}).Text
-	idxMainHigh := strings.Index(turn3Text, "qa-standing-main-high")
-	idxAnchor := strings.Index(turn3Text, "qa-standing-anchor")
-	if idxMainHigh < 0 || idxAnchor < 0 {
-		t.Fatalf("turn 3 missing standing entries:\n%s", turn3Text)
-	}
-	if idxMainHigh > idxAnchor {
-		t.Fatalf("stale pre-invalidation empty cache blocked healthy turn 1 pin (mainHigh=%d > anchor=%d):\n%s", idxMainHigh, idxAnchor, turn3Text)
-	}
-}
-
 func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.T) {
 	t.Run("preserves existing pin after timed-out stand-in resolver completes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -406,7 +286,6 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 
 			// Turn 0 via contextbudget.Book + NodeAnswer: warms Book.last and pins rule-anchor.
 			ext.setReads(healthyTwoStandingReads(), nil)
-			syncCache(t, ctx, svc)
 
 			rawReq := json.RawMessage(`{"session_id":"qa-chat","prepare_recovery":true}`)
 			out0, handled0, err0 := book.Answer(ctx, "qa-machine", rawReq, t.Logf, func(c context.Context) (any, bool, error) {
@@ -420,13 +299,11 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 				t.Fatalf("turn 0 expected only pinned rule-anchor, got %T: %+v", out0, out0)
 			}
 
-			// Switch cache to healthy empty so the stand-in resolver sees a healthy empty batch.
+			// Switch source to healthy empty so the stand-in resolver sees a healthy empty batch.
 			ext.setReads([]extmgr.MemorySourceRead{{
 				Extension: "ext-primary",
 				Pages:     []wire.MemoryEntriesResult{{Tagged: true}},
 			}}, nil)
-			ext.notifyChanged(ctx)
-			syncCache(t, ctx, svc)
 
 			// Next Book.Answer:
 			//   Call #1 (primary Context -> contextSpace) blocks until primaryRelease (past 3.3s waitStandIn).
@@ -480,8 +357,6 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 			synctest.Wait()
 
 			ext.setReads(healthyTwoStandingReads(), nil)
-			ext.notifyChanged(ctx)
-			syncCache(t, ctx, svc)
 			st.setSpacesHook(nil)
 			promoteChatToMain(t, ctx, svc, st)
 
@@ -511,7 +386,6 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 				Extension: "ext-primary",
 				Pages:     []wire.MemoryEntriesResult{{Tagged: true}},
 			}}, nil)
-			syncCache(t, ctx, svc)
 
 			rawReq := json.RawMessage(`{"session_id":"qa-chat","prepare_recovery":true}`)
 			if _, handled, err := book.Answer(ctx, "qa-machine", rawReq, t.Logf, func(c context.Context) (any, bool, error) {
@@ -523,8 +397,6 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 			// Load healthy two-entry batch and start an earlier healthy turn that pauses AFTER Select
 			// and BEFORE Remember (ConversationSpaces call #2 of that Context pass).
 			ext.setReads(healthyTwoStandingReads(), nil)
-			ext.notifyChanged(ctx)
-			syncCache(t, ctx, svc)
 
 			earlierEntered := make(chan struct{})
 			earlierRelease := make(chan struct{})
@@ -569,14 +441,12 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 			}()
 			<-earlierEntered
 
-			// Switch cache to healthy empty, then run a slow Book.Answer whose stand-in resolver
+			// Switch source to healthy empty, then run a slow Book.Answer whose stand-in resolver
 			// reads the healthy empty batch and times out past 200ms.
 			ext.setReads([]extmgr.MemorySourceRead{{
 				Extension: "ext-primary",
 				Pages:     []wire.MemoryEntriesResult{{Tagged: true}},
 			}}, nil)
-			ext.notifyChanged(ctx)
-			syncCache(t, ctx, svc)
 
 			if _, handled, err := book.Answer(ctx, "qa-machine", rawReq, t.Logf, func(c context.Context) (any, bool, error) {
 				return svc.NodeAnswer(c, "qa-machine", "assistant.context", rawReq)
@@ -598,8 +468,6 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 
 			// Verify the earlier healthy turn's pin for rule-anchor was NOT blocked by the discarded resolver.
 			ext.setReads(healthyTwoStandingReads(), nil)
-			ext.notifyChanged(ctx)
-			syncCache(t, ctx, svc)
 			st.setSpacesHook(nil)
 			promoteChatToMain(t, ctx, svc, st)
 
@@ -617,4 +485,71 @@ func TestStandingDiscardedStandInResolverDoesNotMutatePinOrWatermark(t *testing.
 			synctest.Wait()
 		})
 	})
+}
+
+func TestStandingSlowExtensionLeavesTimeForMainFacts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	svc, ext, _ := newStandingPinFixture(t, ctx)
+	t.Cleanup(svc.Close)
+	var budget time.Duration
+	ext.setReads(nil, func(read context.Context) []extmgr.MemorySourceRead {
+		end, _ := read.Deadline()
+		budget = time.Until(end)
+		<-read.Done()
+		return []extmgr.MemorySourceRead{{Err: read.Err()}}
+	})
+	_ = svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "Check the release"})
+	if budget <= 0 || budget > memrecall.UnifiedRecallTurnOpenTimeout || ctx.Err() != nil {
+		t.Fatalf("standing budget %v, parent error %v", budget, ctx.Err())
+	}
+}
+
+func TestContextStandingMemory(t *testing.T) {
+	ctx := t.Context()
+	svc, ext, _ := newStandingPinFixture(t, ctx)
+	t.Cleanup(svc.Close)
+	reads := healthyTwoStandingReads()
+	page := &reads[0].Pages[0]
+	page.Entries = append(page.Entries, wire.MemoryEntry{ID: "private", Text: "private finance", Status: "active", Standing: true, OriginSpace: "qa-finance", Categories: []string{"finance"}})
+	ext.setReads(reads, nil)
+	p := assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main"}
+	if got := svc.Context(ctx, p).Text; !strings.Contains(got, "qa-standing-main-high") || strings.Contains(got, "private finance") {
+		t.Fatalf("context = %q", got)
+	}
+	p.MachineID = "qa-other"
+	if got := svc.Context(ctx, p).Text; strings.Contains(got, "qa-standing-main-high") {
+		t.Fatalf("another computer = %q", got)
+	}
+}
+
+func TestStandingWithdrawalOnNextRead(t *testing.T) {
+	ctx := t.Context()
+	svc, ext, _ := newStandingPinFixture(t, ctx)
+	t.Cleanup(svc.Close)
+	p := assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main"}
+	ext.setReads(healthyTwoStandingReads(), nil)
+	if !strings.Contains(svc.Context(ctx, p).Text, "qa-standing-anchor") {
+		t.Fatal("missing initial entry")
+	}
+	ext.setReads(nil, nil)
+	if strings.Contains(svc.Context(ctx, p).Text, "qa-standing-anchor") {
+		t.Fatal("withdrawn entry reused")
+	}
+}
+
+func TestDirectStandingDropsChangedSettings(t *testing.T) {
+	ctx := memrecall.WithStandingTracker(t.Context())
+	svc, ext, _ := newStandingPinFixture(t, ctx)
+	t.Cleanup(svc.Close)
+	ext.setReads(nil, func(context.Context) []extmgr.MemorySourceRead {
+		ext.mu.Lock()
+		ext.gen++
+		ext.mu.Unlock()
+		return healthyTwoStandingReads()
+	})
+	got := svc.Context(ctx, assistant.ContextParams{MachineID: "qa-machine", SessionID: "qa-main"})
+	if strings.Contains(got.Text, "qa-standing-anchor") || memrecall.StandingEmptyConfirmed(ctx, false) {
+		t.Fatal("returned entries or confirmed an empty read across a settings change")
+	}
 }

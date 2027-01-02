@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -68,9 +69,9 @@ func TestScheduledTodoTaskLeaderEscalation(t *testing.T) {
 		t.Run(supervisor, func(t *testing.T) {
 			s, _, worker := scheduledTodoFixture(t)
 			ctx := t.Context()
-			leader := Todo{ID: "task-leader", Origin: supervisor,
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "leader", Source: sourceLeader}},
-				Supervision: &Supervision{Supervisor: supervisor}}
+			leader := todobook.Todo{ID: "task-leader", Origin: supervisor,
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "leader", Source: sourceLeader}},
+				Supervision: &todobook.Supervision{Supervisor: supervisor}}
 			putTodo(s, leader)
 			worker.Origin = leaderRef("box", "leader")
 			worker.Supervision.Supervisor = worker.Origin
@@ -87,9 +88,9 @@ func TestScheduledTodoTaskLeaderEscalation(t *testing.T) {
 			}
 			_, second := assessTodoRun(t, s, task.ID, nil)
 			current, _ := taskByID(s, task.ID)
-			cur, _ := s.todoNow(worker.ID)
+			cur, _ := s.book().Now(worker.ID)
 			if second.State != "no_progress" || second.NoProgress != 2 || !current.TodoProgress.Escalated ||
-				cur.Supervision.State != reviewNeedsUser || len(cur.Supervision.Reviews) != 1 {
+				cur.Supervision.State != todobook.ReviewNeedsUser || len(cur.Supervision.Reviews) != 1 {
 				t.Fatalf("the worker did not escalate: %+v %+v", current.TodoProgress, cur.Supervision)
 			}
 			if cur.Supervision.Supervisor != worker.Origin || cur.DoneAt != nil {
@@ -112,7 +113,7 @@ func TestScheduledTodoTaskLeaderEscalation(t *testing.T) {
 				t.Fatalf("the worker lacks the existing actionable owner decision: %+v", ask)
 			}
 			assessTodoRun(t, s, task.ID, nil)
-			cur, _ = s.todoNow(worker.ID)
+			cur, _ = s.book().Now(worker.ID)
 			if len(cur.Supervision.Reviews) != 1 {
 				t.Fatal("a later no-progress run repeated the worker's owner decision")
 			}
@@ -150,8 +151,8 @@ func TestScheduledTodoEscalationMarkerRecovery(t *testing.T) {
 			assessTodoBaseline(t, s, task.ID)
 			assessTodoRun(t, s, task.ID, nil)
 			run, _ := assessTodoRun(t, s, task.ID, nil)
-			original, _ := s.todoNow(task.TodoID)
-			if original.Supervision.State != reviewNeedsUser || len(original.Supervision.Reviews) != 1 {
+			original, _ := s.book().Now(task.TodoID)
+			if original.Supervision.State != todobook.ReviewNeedsUser || len(original.Supervision.Reviews) != 1 {
 				t.Fatalf("the review was not created before the failed marker write: %+v", original.Supervision)
 			}
 			review := original.Supervision.Reviews[0]
@@ -180,9 +181,9 @@ func TestScheduledTodoEscalationMarkerRecovery(t *testing.T) {
 				}
 			}
 			if tc.other {
-				if _, _, err := s.updateSupervision(ctx, task.TodoID, func(v *Supervision) bool {
-					v.Reviews = append(v.Reviews, TaskReview{
-						At: time.Now().UTC(), Verdict: reviewNeedsUser, Note: "An unrelated owner question",
+				if _, _, err := s.updateSupervision(ctx, task.TodoID, func(v *todobook.Supervision) bool {
+					v.Reviews = append(v.Reviews, todobook.TaskReview{
+						At: time.Now().UTC(), Verdict: todobook.ReviewNeedsUser, Note: "An unrelated owner question",
 					})
 					return true
 				}); err != nil {
@@ -220,7 +221,7 @@ func TestScheduledTodoEscalationMarkerRecovery(t *testing.T) {
 			if current.TodoProgress.Escalated == tc.other {
 				t.Fatalf("incorrect repaired escalation marker: %+v", current.TodoProgress)
 			}
-			cur, _ := s.todoNow(task.TodoID)
+			cur, _ := s.book().Now(task.TodoID)
 			wantReviews := 1
 			if tc.other {
 				wantReviews = 2
@@ -253,7 +254,7 @@ func TestScheduledTodoEscalationIdentityResetsWithProgress(t *testing.T) {
 	assessTodoRun(t, s, task.ID, nil)
 	first, _ := assessTodoRun(t, s, task.ID, nil)
 	assessTodoRun(t, s, task.ID, func() {
-		cur, _ := s.todoNow(todo.ID)
+		cur, _ := s.book().Now(todo.ID)
 		cur.Supervision.State = ""
 		cur.Supervision.Criteria[0].State = "met"
 		putTodo(s, cur)
@@ -264,7 +265,7 @@ func TestScheduledTodoEscalationIdentityResetsWithProgress(t *testing.T) {
 	}
 	assessTodoRun(t, s, task.ID, nil)
 	second, _ := assessTodoRun(t, s, task.ID, nil)
-	cur, _ := s.todoNow(todo.ID)
+	cur, _ := s.book().Now(todo.ID)
 	if len(cur.Supervision.Reviews) != 2 || first.ID == second.ID {
 		t.Fatal("a new no-progress streak did not create its own decision")
 	}
@@ -277,19 +278,21 @@ func TestScheduledTodoEscalationIdentityResetsWithProgress(t *testing.T) {
 // A to-do its supervisor parked on something external is quiet as expected: under autonomous the check tells the
 // supervisor and leaves the park, whose watch and time the owner's question would end.
 func TestScheduledTodoParkedExternallyStaysWithSupervisor(t *testing.T) {
-	external := func(r *TaskReview) { r.Evidence = &ParkEvidence{Kind: parkExternalEvent, NextActor: nextActorExternal} }
+	external := func(r *todobook.TaskReview) {
+		r.Evidence = &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, NextActor: todobook.NextActorExternal}
+	}
 	for _, tc := range []struct {
 		name, policy, waiting string
 		until                 time.Duration
-		park                  func(*TaskReview)
+		park                  func(*todobook.TaskReview)
 		asks                  bool
 	}{
 		{"autonomous, external", permissions.OrchestrationAutonomous, "", time.Hour, external, false},
 		{"autonomous, external wait recorded", permissions.OrchestrationAutonomous, db.WaitingKindExternal, time.Hour, external, false},
 		{"autonomous, the park's time came", permissions.OrchestrationAutonomous, "", -time.Minute, external, true},
-		{"autonomous, no evidence", permissions.OrchestrationAutonomous, "", time.Hour, func(*TaskReview) {}, true},
-		{"autonomous, the owner acts next", permissions.OrchestrationAutonomous, "", time.Hour, func(r *TaskReview) {
-			r.Evidence = &ParkEvidence{Kind: parkExternalEvent, NextActor: "owner"}
+		{"autonomous, no evidence", permissions.OrchestrationAutonomous, "", time.Hour, func(*todobook.TaskReview) {}, true},
+		{"autonomous, the owner acts next", permissions.OrchestrationAutonomous, "", time.Hour, func(r *todobook.TaskReview) {
+			r.Evidence = &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, NextActor: "owner"}
 		}, true},
 		{"autonomous, owner decision", permissions.OrchestrationAutonomous, db.WaitingKindOwnerDecision, time.Hour, external, true},
 		{"autonomous, owner action", permissions.OrchestrationAutonomous, db.WaitingKindOwnerAction, time.Hour, external, true},
@@ -299,11 +302,11 @@ func TestScheduledTodoParkedExternallyStaysWithSupervisor(t *testing.T) {
 			s, _, todo := scheduledTodoFixture(t)
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", tc.policy) })
 			now := time.Now().UTC()
-			park := TaskReview{Verdict: reviewParked, At: now.Add(-time.Hour), Reason: "The upstream release is not out",
-				WaitingOn: parkExternalEvent, Until: now.Add(tc.until)}
+			park := todobook.TaskReview{Verdict: todobook.ReviewParked, At: now.Add(-time.Hour), Reason: "The upstream release is not out",
+				WaitingOn: todobook.ParkExternalEvent, Until: now.Add(tc.until)}
 			tc.park(&park)
 			todo.WaitingKind = tc.waiting
-			todo.Supervision.State, todo.Supervision.Reviews = reviewParked, []TaskReview{park}
+			todo.Supervision.State, todo.Supervision.Reviews = todobook.ReviewParked, []todobook.TaskReview{park}
 			putTodo(s, todo)
 			task := todoProgressTask(todo.ID)
 			setTasks(s, task)
@@ -313,14 +316,14 @@ func TestScheduledTodoParkedExternallyStaysWithSupervisor(t *testing.T) {
 				t.Fatalf("second assessment: %+v", second)
 			}
 			current, _ := taskByID(s, task.ID)
-			cur, _ := s.todoNow(todo.ID)
+			cur, _ := s.book().Now(todo.ID)
 			if !current.TodoProgress.Signaled {
 				t.Fatal("the supervisor was not told of the stall")
 			}
-			if asked := cur.Supervision.State == reviewNeedsUser; asked != tc.asks || current.TodoProgress.Escalated != tc.asks {
+			if asked := cur.Supervision.State == todobook.ReviewNeedsUser; asked != tc.asks || current.TodoProgress.Escalated != tc.asks {
 				t.Fatalf("asked the owner = %v (escalated %v), want %v", asked, current.TodoProgress.Escalated, tc.asks)
 			}
-			if held := cur.Supervision.parking(); !tc.asks && (held == nil || !held.ParkEndedAt.IsZero() || !held.Until.Equal(park.Until)) {
+			if held := cur.Supervision.Parking(); !tc.asks && (held == nil || !held.ParkEndedAt.IsZero() || !held.Until.Equal(park.Until)) {
 				t.Fatalf("the check ended the park: %+v", cur.Supervision)
 			}
 		})

@@ -11,74 +11,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// A fresh Assistant start with an explicit named model passes --model even when the local Claude profile settings
-// default to another model (such as Fable), including when the first message carries an image (#13567).
-func TestAssistantFreshStartPinsNamedModelOverLocalSettings(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		model string
-	}{
-		{"named tier", "opus"},
-		{"concrete model id", "claude-opus-5-5"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fakeClaudeHome(t, `case " $* " in *" auth status "*) echo '{"loggedIn":true}'; exit 0 ;; esac
-read line
-printf '%s\n' '{"type":"system","subtype":"init"}'
-sleep 30
-`)
-			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
-				t.Setenv(k, "")
-			}
-			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
-			claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-			t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
-
-			n := codexTestNode(t)
-			n.home = os.Getenv("HOME")
-			n.dir = t.TempDir()
-			withFakeHub(t, n)
-
-			// Seed the local Claude settings profile with Fable so omitting --model would fall back to Fable.
-			profile := n.assistantConfigDir("claude", "")
-			if err := os.MkdirAll(profile, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(profile, "settings.json"), []byte(`{"model":"fable"}`), 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			cwd := t.TempDir()
-			images := []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgo="}}
-			id, err := n.assistantSend(context.Background(), "", cwd, "claude", "describe this image", images, "", "",
-				modelExecution{Model: tc.model, Fingerprint: "fp-pinned", IsMain: true})
-			if err != nil {
-				t.Fatalf("assistantSend(%q): %v", tc.model, err)
-			}
-			defer n.stopAssistant(id)
-
-			n.mu.Lock()
-			p := n.processes.Session(id)
-			n.mu.Unlock()
-			if p == nil {
-				t.Fatal("expected running claude process")
-			}
-			i := indexOf(nowOf(p).Cmd.Args, "--model")
-			if i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != tc.model {
-				t.Fatalf("spawned args missing --model %q: %q", tc.model, nowOf(p).Cmd.Args)
-			}
-			st, ok := n.state.get(id)
-			if !ok || st.Model != tc.model {
-				t.Fatalf("persisted state model = %q (ok=%v), want %q", st.Model, ok, tc.model)
-			}
-		})
-	}
-}
 
 // An explicit tier that a gateway provider cannot translate must stop delivery with a coded, actionable refusal before
 // spawning Claude, instead of silently dropping --model and falling back to a default (#13567). Explicit follow-default
@@ -106,8 +41,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 		t.Run("unresolvable_"+tier, func(t *testing.T) {
 			n, marker := setupNode(t, unmapped)
 			ctx := i18n.With(context.Background(), i18n.En)
-			_, err := n.assistantSend(ctx, "", t.TempDir(), unmapped.Name, "hello", nil, "", "",
-				modelExecution{Model: tier, Fingerprint: "fp-unmapped"})
+			_, err := n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: unmapped.Name, text: "hello"}, modelExecution{Model: tier, Fingerprint: "fp-unmapped"})
 			if err == nil {
 				t.Fatalf("expected refusal for unresolvable tier %q", tier)
 			}
@@ -146,7 +80,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 	t.Run("follow launcher default on gateway succeeds without --model", func(t *testing.T) {
 		n, _ := setupNode(t, unmapped)
 		for _, def := range []string{"", "default", "inherit"} {
-			got, err := n.resolveClaudeModelArg(context.Background(), unmapped.Name, def)
+			got, err := n.launcherConfig().ResolveClaudeModelArg(context.Background(), unmapped.Name, def)
 			if err != nil || got != "" {
 				t.Fatalf("resolveClaudeModelArg(%q) = (%q, %v), want (\"\", nil)", def, got, err)
 			}
@@ -165,7 +99,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 	t.Run("managed gateway tier default accepts matching tier and refuses other unmapped tiers", func(t *testing.T) {
 		n, _ := setupNode(t, tierDefault)
 		for _, match := range []string{"opus", "Opus", "opus[1m]"} {
-			got, err := n.resolveClaudeModelArg(context.Background(), tierDefault.Name, match)
+			got, err := n.launcherConfig().ResolveClaudeModelArg(context.Background(), tierDefault.Name, match)
 			if err != nil || got != "" {
 				t.Fatalf("resolveClaudeModelArg(%q) = (%q, %v), want (\"\", nil)", match, got, err)
 			}
@@ -184,11 +118,10 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 			t.Run("refuses_"+other, func(t *testing.T) {
 				n2, marker := setupNode(t, tierDefault)
 				ctx := i18n.With(context.Background(), i18n.En)
-				_, err := n2.assistantSend(ctx, "", t.TempDir(), tierDefault.Name, "hello", nil, "", "",
-					modelExecution{Model: other, Fingerprint: "fp-other-tier"})
+				_, err := n2.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: tierDefault.Name, text: "hello"}, modelExecution{Model: other, Fingerprint: "fp-other-tier"})
 				var re *rpc.Error
 				if !errors.As(err, &re) || re.Code != "assistant_model_unresolved" {
-					t.Fatalf("assistantSend(%q) = %v, want assistant_model_unresolved", other, err)
+					t.Fatalf("admitAssistant(%q) = %v, want assistant_model_unresolved", other, err)
 				}
 				if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 					t.Fatalf("claude process was spawned despite unmapped tier %q", other)

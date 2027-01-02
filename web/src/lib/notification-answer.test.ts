@@ -2,6 +2,7 @@
 // Allow / Deny on a permission card's system notification (#4464): which card a click from the service worker is about,
 // what it sends (the card's own body, through the card's own answer), and when the page leaves it to the worker.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setConfirmationEnabled } from "./approval-confirmation";
 import type { CardAnswer } from "./card-answer";
 import type { Interaction } from "./types";
 
@@ -30,6 +31,19 @@ const deliver = (data: unknown) => {
   return port;
 };
 const settle = () => new Promise((r) => setTimeout(r, 0));
+const CONFIRM_KEY = "persona.confirmOutwardActions";
+function withOutwardConfirmationOff(run: () => void) {
+  const previous = localStorage.getItem(CONFIRM_KEY);
+  localStorage.setItem(CONFIRM_KEY, "0");
+  setConfirmationEnabled(false);
+  try {
+    run();
+  } finally {
+    setConfirmationEnabled(previous !== "0");
+    if (previous === null) localStorage.removeItem(CONFIRM_KEY);
+    else localStorage.setItem(CONFIRM_KEY, previous);
+  }
+}
 
 beforeEach(() => {
   interactions = [perm, ask];
@@ -196,4 +210,87 @@ it("blocks a review card's Allow from the notification but keeps quick Deny (#44
   expect(answerCard).toHaveBeenCalledWith(top, denyBody());
   answers[0]!({ ok: true, already: false });
   await settle();
+});
+
+it("opens the card for Allow on every outward card, complete or not, and keeps Deny quick", () => {
+  const missing: Interaction = { ...perm, tool_name: "message_send" };
+  const truncated: Interaction = { ...perm, tool_name: "Bash", outward_write: true, message_preview: { body: "prefix", truncated: true, truncation_reason: "preview_cap", original_runes: 900 } };
+  const blankDraft: Interaction = { ...perm, outward_write: true, editable_text: "   " };
+  const tainted: Interaction = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, requires_review: true, tool_input: { command: "git push origin main" } };
+  const gatedLark: Interaction = { ...perm, id: "p_gated_lark", tool_name: "Bash", outward_write: true, gated_command: { risk: "write", references: ["lark"], line_count: 1 } };
+  const mcpConnector: Interaction = { ...perm, id: "p_mcp", tool_name: "mcp__feishu__send_message", outward_write: true };
+  const proposal: Interaction = { ...perm, id: "p_proposal", tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1" };
+  const complete: Interaction = { ...perm, tool_name: "message_send", message_preview: { body: "Ship it" } };
+  for (const ix of [missing, truncated, blankDraft, tainted, gatedLark, mcpConnector, proposal, complete]) {
+    expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
+    expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
+  }
+  withOutwardConfirmationOff(() => {
+    expect(planClick(note("allow", complete.id), [complete], Date.now())).toBeUndefined();
+    expect(planClick(note("deny", complete.id), [complete], Date.now())).toEqual({ ix: complete, allow: false, body: denyBody() });
+  });
+});
+
+it("opens the card for Allow on any card declaring an outbound review state, even a complete external operation, and keeps Deny quick", async () => {
+  withOutwardConfirmationOff(() => {
+    const plain: Interaction = {
+      ...perm, id: "p_external_plain", tool_name: "monday_create_item",
+      summary: "Create item in board 7\nTitle: Ship the release",
+    };
+    // Without the declaration and with confirmation off this card would still allow from the notification; the
+    // declared state alone is what holds Allow back.
+    expect(planClick(note("allow", plain.id), [plain], Date.now())).toEqual({ ix: plain, allow: true, body: allowBody() });
+    for (const outbound_review_state of [
+      "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown", "vendor_future", null,
+    ]) {
+      const ix: Interaction = { ...plain, id: `p_external_${String(outbound_review_state)}`, outbound_review_state };
+      expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
+      expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
+    }
+  });
+  const declared: Interaction = {
+    ...perm, id: "p_external_complete", tool_name: "monday_create_item",
+    summary: "Create item in board 7\nTitle: Ship the release", outbound_review_state: "external_operation_complete",
+  };
+  interactions = [declared];
+  answerCard.mockClear();
+  const port = deliver(note("allow", declared.id));
+  expect(port.postMessage).toHaveBeenCalledWith(false);
+  expect(answerCard).not.toHaveBeenCalled();
+});
+
+it("keeps notification Allow fail-closed for connector and proxy writes without a canonical preview", async () => {
+  for (const tool_name of [
+    "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",
+    "monday_create_item", "monday_update_status",
+  ]) {
+    const ix: Interaction = {
+      ...perm, id: `p_${tool_name}`, tool_name, outward_write: true,
+      summary: "Create item in board 7\nTitle: Ship the release",
+    };
+    expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
+    expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
+    interactions = [ix];
+    answerCard.mockClear();
+    const port = deliver(note("allow", ix.id));
+    expect(port.postMessage).toHaveBeenCalledWith(false);
+    expect(answerCard).not.toHaveBeenCalled();
+  }
+});
+
+it("opens the card for Allow on every outward card even when outward confirmation is explicitly off", () => {
+  withOutwardConfirmationOff(() => {
+    const missing: Interaction = { ...perm, id: "p_missing", tool_name: "message_send" };
+    const truncated: Interaction = { ...perm, id: "p_truncated", tool_name: "Bash", outward_write: true, message_preview: { body: "prefix", truncated: true, truncation_reason: "preview_cap", original_runes: 900 } };
+    const blankDraft: Interaction = { ...perm, id: "p_blank", outward_write: true, editable_text: "   " };
+    const tainted: Interaction = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, requires_review: true, tool_input: { command: "git push origin main" } };
+    const gatedLark: Interaction = { ...perm, id: "p_gated_lark", tool_name: "Bash", outward_write: true, gated_command: { risk: "write", references: ["lark"], line_count: 1 } };
+    const mcpConnector: Interaction = { ...perm, id: "p_mcp", tool_name: "mcp__feishu__send_message", outward_write: true };
+    const proposal: Interaction = { ...perm, id: "p_proposal", tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1" };
+    const complete: Interaction = { ...perm, id: "p_complete", tool_name: "message_send", message_preview: { body: "Ship it" } };
+    for (const ix of [missing, truncated, blankDraft, tainted, gatedLark, mcpConnector, proposal, complete]) {
+      expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
+      expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
+    }
+  });
 });

@@ -6,8 +6,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 type reviewInviteSummaryPayload struct {
@@ -31,7 +31,7 @@ type reviewInvitesResponse struct {
 	Invites []reviewInviteSummaryPayload `json:"invites"`
 }
 
-func reviewInviteStatus(inv db.ReviewSnapshotInvite, now time.Time) string {
+func reviewInviteStatus(inv reviewstore.ReviewSnapshotInvite, now time.Time) string {
 	if inv.RevokedAt != nil {
 		return "revoked"
 	}
@@ -41,7 +41,7 @@ func reviewInviteStatus(inv db.ReviewSnapshotInvite, now time.Time) string {
 	return "active"
 }
 
-func (owner Owner) reviewInviteSummary(inv db.ReviewSnapshotInvite, now time.Time) reviewInviteSummaryPayload {
+func (owner Owner) reviewInviteSummary(inv reviewstore.ReviewSnapshotInvite, now time.Time) reviewInviteSummaryPayload {
 	return reviewInviteSummaryPayload{
 		ID:             inv.ID,
 		SnapshotID:     inv.SnapshotID,
@@ -56,7 +56,7 @@ func (owner Owner) reviewInviteSummary(inv db.ReviewSnapshotInvite, now time.Tim
 	}
 }
 
-func (owner Owner) reviewInviteSummaries(invites []db.ReviewSnapshotInvite, now time.Time) []reviewInviteSummaryPayload {
+func (owner Owner) reviewInviteSummaries(invites []reviewstore.ReviewSnapshotInvite, now time.Time) []reviewInviteSummaryPayload {
 	out := make([]reviewInviteSummaryPayload, 0, len(invites))
 	for _, inv := range invites {
 		out = append(out, owner.reviewInviteSummary(inv, now))
@@ -101,14 +101,14 @@ func (owner Owner) CreateInvite(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, http.StatusInternalServerError, "internal", err)
 		return
 	}
-	created, err := owner.store.CreateReviewInvite(r.Context(), db.ReviewSnapshotInvite{
+	created, err := owner.store.CreateReviewInvite(r.Context(), reviewstore.ReviewSnapshotInvite{
 		ID:             invID,
 		SnapshotID:     id,
 		ReviewerLabel:  label,
 		BypassPasscode: bypassPasscode,
 		ExpiresAt:      expiresAt,
 	})
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	}
@@ -122,7 +122,7 @@ func (owner Owner) CreateInvite(w http.ResponseWriter, r *http.Request) {
 
 func (owner Owner) ListInvites(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, _, _, err := owner.store.ReviewSnapshotByID(r.Context(), id); errors.Is(err, db.ErrReviewNotFound) {
+	if _, _, _, err := owner.store.ReviewSnapshotByID(r.Context(), id); errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review snapshot not found"))
 		return
 	} else if err != nil {
@@ -141,7 +141,7 @@ func (owner Owner) RevokeInvite(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	inviteID := r.PathValue("invite_id")
 	revoked, err := owner.store.RevokeReviewInvite(r.Context(), id, inviteID)
-	if errors.Is(err, db.ErrReviewNotFound) {
+	if errors.Is(err, reviewstore.ErrReviewNotFound) {
 		apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("review invite not found"))
 		return
 	}

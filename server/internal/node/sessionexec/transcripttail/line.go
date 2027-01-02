@@ -15,8 +15,9 @@ func Line(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 	// summary or a meta line: no prompt (Claude Code compacts on its own while idle, and its 17 KB summary read as one
 	// left the session working for hours, #5967); the parser reads them as what they are. Nor a prompt of an Orca chat:
 	// most are that long, and who wrote one is in what Orca put in front.
-	if bytes.Contains(line, []byte(`"type":"user"`)) && len(line) > 8<<10 && !notAPrompt(line) && !transcript.OrcaPrompt(line) {
+	if isSkippedLargeUserLine(line) {
 		tm.ObserveSkippedUserLine(line)
+		tm.ObserveSkippedUserSDK(line)
 		ts := LineTime(line)
 		if ts.After(tm.LastActivity) {
 			tm.LastActivity = ts

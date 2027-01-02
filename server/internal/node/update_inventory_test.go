@@ -9,9 +9,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/proto"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -22,10 +27,9 @@ func updateInventoryFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarg
 	n.machineID, n.uid = "fixture-machine", "fixture-uid"
 	n.stateReady = make(chan struct{})
 	close(n.stateReady)
-	n.runtimes = newRuntimeRegistry()
+	n.runtimes = newRuntimeDir()
 	n.configured()
-	off := false
-	n.eng.botmux = &off
+	n.eng.botmux.Choose(false, false)
 	n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
 	return n, nodeclient.UpdateInventoryTarget{Manager: "m-fixture", Main: remoteRaw, Machine: n.machineID, MachineUID: n.uid, AuthorityRevision: strings.Repeat("a", 64)}
 }
@@ -33,75 +37,40 @@ func emptyUpdateCensus(context.Context) ([]doctor.UpdateProcess, error) {
 	return []doctor.UpdateProcess{}, nil
 }
 
-func TestUpdateInventoryProducerCoversUnloadedMainWithoutDisplayHistory(t *testing.T) {
-	n, target := updateInventoryFixture(t)
-	before := n.state.Sessions
-	out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
-	if err != nil || !out.Complete || len(out.Revision) != 64 || len(out.Rows) != 1 || out.Rows[0].Session != target.Main || out.Rows[0].Live || out.Rows[0].Source != "not-loaded" {
-		t.Fatalf("unloaded main coverage: %+v %v", out, err)
-	}
-	if len(before) != len(n.state.Sessions) {
-		t.Fatal("read created persisted state")
-	}
-	again, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
-	if err != nil || again.Revision != out.Revision {
-		t.Fatalf("observation clock changed activity revision: %v", err)
-	}
-}
-func TestUpdateInventoryProducerRejectsIdentityUnknownAndPartialSources(t *testing.T) {
-	for _, name := range []string{"machine", "uid", "authority", "loading", "scope", "runtime", "host", "process", "cancel"} {
+// Each owner's answer reaches the read from this node's own state; what the answers mean is machineops/doctor's.
+func TestUpdateInventoryReadsThisNodesOwners(t *testing.T) {
+	for name, change := range map[string]func(n *Node){
+		"":                 func(*Node) {},
+		"another machine":  func(n *Node) { n.machineID = "foreign" },
+		"no uid":           func(n *Node) { n.uid = "" },
+		"state loading":    func(n *Node) { n.state.BeginLoad() },
+		"state never came": func(n *Node) { n.stateReady = make(chan struct{}) },
+		"scoped":           func(n *Node) { n.sessionScope = &nodeSessionScope{} },
+		"starting":         func(n *Node) { _, _ = n.sessionLaunch.Track(proto.Session{SessionID: "s"}) },
+		"runtime":          func(n *Node) { n.runtimes.Open(runtimeowner.OpenConn{}) },
+		"no runtimes":      func(n *Node) { n.runtimes = nil },
+		"no hosts":         func(n *Node) { n.hosts = nil },
+		"host choice":      func(n *Node) { n.eng.botmux = scan.BotmuxChoice{} },
+		"host fails": func(n *Node) {
+			n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}, snapshotErr: errors.New("unavailable")})
+		},
+		"no codex registry": func(n *Node) { n.codexPool = nil },
+	} {
 		t.Run(name, func(t *testing.T) {
 			n, target := updateInventoryFixture(t)
-			census := emptyUpdateCensus
-			ctx := context.Background()
-			switch name {
-			case "machine":
-				target.Machine = "foreign"
-			case "uid":
-				target.MachineUID = "foreign"
-			case "authority":
-				target.AuthorityRevision = ""
-			case "loading":
-				n.state.beginLoad()
-			case "scope":
-				n.sessionScope = &nodeSessionScope{}
-			case "runtime":
-				n.runtimes.conns = map[int]*runtimeConn{1: {}}
-			case "host":
-				n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}, snapshotErr: errors.New("unavailable")})
-			case "process":
-				census = func(context.Context) ([]doctor.UpdateProcess, error) {
-					return []doctor.UpdateProcess{{PID: 123, Signature: "foreign"}}, nil
-				}
-			case "cancel":
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithCancel(ctx)
-				cancel()
+			sessions := len(n.state.SessionIDs())
+			change(n)
+			out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
+			if complete := name == ""; out.Complete != complete || (err == nil) != complete {
+				t.Fatalf("%+v %v", out, err)
 			}
-			out, err := n.collectUpdateInventory(ctx, target, census)
-			if err == nil || out.Complete {
-				t.Fatalf("unknown/partial source became complete: %+v %v", out, err)
+			if len(n.state.SessionIDs()) != sessions {
+				t.Fatal("read created persisted state")
 			}
 		})
 	}
 }
-func TestUpdateInventoryProducerRechecksSourceIdentity(t *testing.T) {
-	n, target := updateInventoryFixture(t)
-	calls := 0
-	census := func(context.Context) ([]doctor.UpdateProcess, error) {
-		calls++
-		if calls == 2 {
-			n.mu.Lock()
-			n.machineID = "changed"
-			n.mu.Unlock()
-		}
-		return []doctor.UpdateProcess{}, nil
-	}
-	out, err := n.collectUpdateInventory(context.Background(), target, census)
-	if err == nil || out.Complete {
-		t.Fatal("machine identity change was accepted")
-	}
-}
+
 func TestUpdateInventoryProducerIncludesStartingAssistantKeysAndSpare(t *testing.T) {
 	for _, name := range []string{"key", "spare", "resident"} {
 		t.Run(name, func(t *testing.T) {
@@ -116,7 +85,7 @@ func TestUpdateInventoryProducerIncludesStartingAssistantKeysAndSpare(t *testing
 				p.Lives()
 				defer p.Gone()
 			}
-			out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
+			out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
 			if err == nil || out.Complete {
 				t.Fatal("starting/unobservable process omitted from complete inventory")
 			}
@@ -154,40 +123,33 @@ func TestUpdateInventoryExemptsUpdateOnlyExternalAgyConnections(t *testing.T) {
 	if err := extPeer.Call(ctx, "runtime.package", map[string]any{"name": agyPackage}, nil); err != nil {
 		t.Fatalf("update-only runtime.package: %v", err)
 	}
-	n.runtimes.mu.Lock()
-	connCount := len(n.runtimes.conns)
-	n.runtimes.mu.Unlock()
-	if connCount != 1 {
+	if connCount := n.runtimes.ConnCount(); connCount != 1 {
 		t.Fatalf("expected 1 open update-only conn in registry, got %d", connCount)
 	}
-	out, err := n.collectUpdateInventory(ctx, target, emptyUpdateCensus)
+	out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus)
 	if err != nil || !out.Complete {
 		t.Fatalf("update-only external agy connection blocked update inventory: %+v %v", out, err)
 	}
 
 	// Unregistered non-update-only connections (pre-hello) and ready connections still fail closed.
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1<<20] = &runtimeConn{}
-	n.runtimes.mu.Unlock()
-	if out, err := n.collectUpdateInventory(ctx, target, emptyUpdateCensus); err == nil || out.Complete {
+	preHello := n.runtimes.Open(runtimeowner.OpenConn{})
+	if out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatalf("pre-hello connection alongside update-only conn became complete: %+v", out)
 	}
-	n.runtimes.mu.Lock()
-	n.runtimes.conns[1<<20] = &runtimeConn{ready: true, updateOnly: true}
-	n.runtimes.mu.Unlock()
-	if out, err := n.collectUpdateInventory(ctx, target, emptyUpdateCensus); err == nil || out.Complete {
+	n.runtimes.Remove(preHello)
+	readyUpdateOnly := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "ready-update-only"})
+	if n.runtimes.GrantUpdateOnly(readyUpdateOnly, runtimewire.Hello{Runtime: "ready-update-only", Package: &runtimewire.HelloPackage{Name: agyPackage}}) {
+		t.Fatal("ready connection accepted grantUpdateOnly")
+	}
+	if out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatalf("ready connection with updateOnly flag became complete: %+v", out)
 	}
-	n.runtimes.mu.Lock()
-	delete(n.runtimes.conns, 1<<20)
-	n.runtimes.mu.Unlock()
+	n.runtimes.Remove(readyUpdateOnly)
 
 	// Once the companion restarts on the matching hash and registers, the fail-closed gate applies again.
 	_ = extConn.Close()
 	waitFor(t, "update-only conn removed", func() bool {
-		n.runtimes.mu.Lock()
-		defer n.runtimes.mu.Unlock()
-		return len(n.runtimes.conns) == 0
+		return n.runtimes.ConnCount() == 0
 	})
 	matchedPeer, _ := dialAgyPeer(t, ctx, host)
 	if err := matchedPeer.Call(ctx, "runtime.hello", map[string]any{
@@ -198,7 +160,7 @@ func TestUpdateInventoryExemptsUpdateOnlyExternalAgyConnections(t *testing.T) {
 	}, nil); err != nil {
 		t.Fatalf("matching external hello: %v", err)
 	}
-	if out, err := n.collectUpdateInventory(ctx, target, emptyUpdateCensus); err == nil || out.Complete {
+	if out, err := doctor.CollectUpdateInventory(ctx, inventoryOwners{n}, target, emptyUpdateCensus); err == nil || out.Complete {
 		t.Fatalf("registered external agy companion became complete: %+v", out)
 	}
 }

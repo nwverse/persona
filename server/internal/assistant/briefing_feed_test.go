@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -62,10 +63,8 @@ func TestBriefItemIsWrittenWithoutLark(t *testing.T) {
 func TestBriefRowsNameTheChatTheyCameFrom(t *testing.T) {
 	e := newBriefRunEnvWith(t, true, func(e *briefRunEnv) {
 		e.later("1", "todo_a", "新接口用 snake_case 还是 camelCase？", time.Hour)
-		e.s.fleet.mu.Lock()
 		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}})
-		e.s.fleet.mu.Unlock()
 	})
 	items := e.briefItems()
 	var b briefBody
@@ -170,7 +169,7 @@ func TestBriefRetryAddsNoSecondItem(t *testing.T) {
 func TestBriefAcceptAfterARestart(t *testing.T) {
 	e := newBriefEnv(t)
 	asked := time.Now().Add(-30 * time.Hour).UTC()
-	e.s.todos.todos["todo_v1"] = &Todo{ID: "todo_v1", Title: "修登录崩溃", Origin: "conv1"}
+	seedTodoMap(e.s, map[string]*todobook.Todo{"todo_v1": {ID: "todo_v1", Title: "修登录崩溃", Origin: "conv1"}})
 	if err := e.st.PutSetting(context.Background(), acceptancetest.Key, map[string]*acceptance.Ask{"todo_v1": {MessageID: "om_v1", Messages: []string{"om_v1"}, AskedAt: asked}}); err != nil {
 		t.Fatal(err)
 	}
@@ -189,22 +188,21 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos = map[string]*Todo{
+	todos := map[string]*todobook.Todo{
 		"closed":    {ID: "closed", DoneAt: &closed},
 		"again":     {ID: "again", ReopenedAt: &closed},
 		"reopened":  {ID: "reopened", ReopenedAt: &closed},
 		"accepted":  {ID: "accepted"},
 		"automatic": {ID: "automatic", DoneAt: &closed, DoneBy: db.DoneByAuto},
-		"retry":     {ID: "retry", Supervision: &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{At: old, Verdict: reviewAccepted, UserCheck: true}}}},
+		"retry":     {ID: "retry", Supervision: &todobook.Supervision{State: todobook.ReviewUserCheck, Reviews: []todobook.TaskReview{{At: old, Verdict: todobook.ReviewAccepted, UserCheck: true}}}},
 	}
 	// An old closed task, including one that still has a verification ask, can fall
 	// outside the actual list the web reads when the page opens.
 	for i := range 50 {
 		id := "recent-" + strconv.Itoa(i)
-		s.todos.todos[id] = &Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
+		todos[id] = &todobook.Todo{ID: id, CreatedAt: fresh, DoneAt: &fresh}
 	}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, todos)
 	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{
 		"closed": {AskedAt: old}, "again": {AskedAt: fresh}, "reopened": {AskedAt: old},
 		"accepted": {AskedAt: old, AcceptedAt: closed}, "automatic": {AskedAt: old},

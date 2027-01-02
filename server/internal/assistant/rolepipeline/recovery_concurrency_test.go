@@ -165,7 +165,7 @@ func TestRecoveryDeliverySurvivesLostSettlementAcrossRestart(t *testing.T) {
 				NotesFn:    func(string) string { return "" },
 				DeliveryFn: func(string) DeliveryHost { return delivery },
 				UnknownFn:  func(error) bool { return false },
-				StartWorkerFn: func(_ context.Context, _ string, _ assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
+				StartWorkerFn: func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, _ assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
 					starts.Add(1)
 					return proto.Session{SessionID: "new", MachineID: "box", Agent: "codex"}, nil
 				},
@@ -258,7 +258,7 @@ func TestRecoveryRestartBetweenClaimAndStartRPC(t *testing.T) {
 						UnknownFn:  func(error) bool { return false },
 						LogfFn:     t.Logf,
 						DeliveryFn: func(string) DeliveryHost { return h },
-						StartWorkerFn: func(_ context.Context, _ string, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, got proto.StartIdempotencyKey) (proto.Session, error) {
+						StartWorkerFn: func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, got proto.StartIdempotencyKey) (proto.Session, error) {
 							starts.Add(1)
 							if string(got) != key || launch.Workdir != "/work" || launch.Machine != "box" {
 								t.Errorf("replayed a different start: key=%s launch=%+v", got, launch)

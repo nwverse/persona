@@ -13,8 +13,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -94,7 +96,7 @@ func TestQueuedChannelDeliveryKeepsRouteAndTTLWhenProfileIsCold(t *testing.T) {
 		t.Fatal("could not seed a settled binding")
 	}
 	msg := channel.Message{ID: "in-flight", Text: "Continue the topic.", Thread: "opaque-topic"}
-	accepted, err := s.channels().Admit(t.Context(), "examplechat", msg, "")
+	accepted, err := s.channels().Admit(t.Context(), "examplechat", msg, "", 0)
 	if err != nil || accepted == nil {
 		t.Fatalf("admission: %v", err)
 	}
@@ -182,7 +184,7 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 			t.Fatalf("%s: route %q, want identity for %q, err=%v", s.id, binding.Topic(), key, err)
 		}
 	}
-	topic := channelroute.TopicKey("chat", "topic")
+	topic := channel.TopicKey("chat", "topic")
 	seedIntegrationsV2Preference(t, a, false)
 	check(a, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
 	check(b, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
@@ -219,7 +221,7 @@ func TestMentionChannelRoutingAndIdleHoursHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitAdmissionDrained(t, s)
-	if got := boundThreadFor(s, "mention", channelroute.TopicKey("chat", "topic")); got == "" {
+	if got := boundThreadFor(s, "mention", channel.TopicKey("chat", "topic")); got == "" {
 		t.Fatal("owner mention did not start a topic conversation")
 	}
 }
@@ -234,7 +236,10 @@ func TestFeishuTopicRoutingAcrossSavedIntegrationsPreferences(t *testing.T) {
 			"target_overrides": map[string]*channel.TargetOverride{channel.Feishu: {Mode: channel.TargetOverrideTopics}},
 		}, nil
 	})
-	putTodo(e.s, Todo{ID: "topic-todo", Title: "Topic", Origin: "c1x1x1", Thread: &TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread}})
+	putTodo(e.s, todobook.Todo{ID: "topic-todo", Title: "Topic", Origin: "c1x1x1"})
+	if _, err := e.s.bindThread(context.Background(), "topic-todo", db.TodoThread{Channel: channel.Feishu, ChatID: testChat, ThreadID: testThread}, nil); err != nil {
+		t.Fatal(err)
+	}
 	for i, on := range []bool{false, true} {
 		seedIntegrationsV2Preference(t, e.s, on)
 		rec := channelAPIRequest(t, e.s, http.MethodGet, "/api/v1/channels/feishu", "full", "")
@@ -292,7 +297,7 @@ func TestPerChatAndTopicDeliversEachChatToItsOwnConversation(t *testing.T) {
 	dmA := first(channel.Message{ID: "a1", Text: "first in A", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, Thread: "dm-a:a1"}, channelroute.DirectKey("dm-a"))
 	dmB := first(channel.Message{ID: "b1", Text: "first in B", ChatID: "dm-b", ChatKind: channel.ChatKindDirect, Thread: "dm-b:b1"}, channelroute.DirectKey("dm-b"))
 	group := first(channel.Message{ID: "g1", Text: "in the group", ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: "group:g1"}, channelroute.GroupKey("group"))
-	topic := first(channel.Message{ID: "t1", Text: "in a topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, channelroute.TopicKey("dm-a", "root"))
+	topic := first(channel.Message{ID: "t1", Text: "in a topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, channel.TopicKey("dm-a", "root"))
 	seen := map[string]bool{}
 	for _, session := range []string{dmA, dmB, group, topic} {
 		if seen[session] {

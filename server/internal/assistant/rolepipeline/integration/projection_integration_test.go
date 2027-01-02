@@ -123,6 +123,8 @@ func (h *roleTestHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (jso
 		return json.Marshal(map[string]any{"sessions": sessions})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": []proto.Item{}})
+	case proto.MethodGitStatus: // a clean checkout at the commit under review
+		return json.Marshal(map[string]any{"is_repo": true, "root": "/code/app", "head": map[string]any{"hash": strings.Repeat("a", 40)}, "files": []any{}})
 	case assistantwire.DeviceSessionSend:
 		var params struct {
 			SessionID   string `json:"session_id"`
@@ -366,7 +368,7 @@ func TestTodoListProjectsAuthoritativePipelineEffectiveState(t *testing.T) {
 		todos = append(todos, row)
 		sid := "sess_" + sd.id
 		agents = append(agents, db.TodoAgentRow{TodoID: sd.id, MachineID: "server", SessionID: sid, LinkedAt: now})
-		pipelines[sd.id] = toReviewPipeline(t, sd.id, sid, now)
+		pipelines[sd.id] = toReviewPipeline(t, sd.id, sid, now.Add(-time.Hour))
 		session := sd.session
 		session.MachineID, session.SessionID = "server", sid
 		session.Title, session.Cwd = "Task", "/code"

@@ -4,7 +4,7 @@
 // "not split"; none from an older hub) and by kind; the calendar card's line opens it in a dialog.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const hub = vi.hoisted(() => ({
   calls: [] as string[],
@@ -163,6 +163,9 @@ const PROJECT_DETAIL_FIXTURE = {
 
 let root: Root;
 let host: HTMLDivElement;
+
+// An info button's panel is a chunk of its own, loaded when it first opens.
+beforeAll(() => import("../../ui/InfoTipPanel"), 60_000);
 
 beforeEach(() => {
   hub.calls = [];

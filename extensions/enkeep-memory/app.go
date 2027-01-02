@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,63 +42,66 @@ import (
 )
 
 type app struct {
-	mu             sync.Mutex
-	c              *curate.Curator
-	hub            *ext.Hub
-	running        string // the run in progress, if any
-	lastErr        string
-	paused         []string     // a.tried keys of passes that found the model unavailable: tried again after the pause
-	tried          []string     // days a daily run started since this process did
-	member         bool         // a member hub of a group: the curator runs only on the centre
-	changed        int          // kb.changed events since start
-	dataDir        string       // the extension's data directory (trials leave their report there)
-	asOfDay        string       // optional explicit as-of day (YYYY-MM-DD) from `serve -as-of`; never read from env
-	lastTrial      string       // the last trial's summary (dryrun_hub.go)
-	source         kbsrc.Source // tests can inject a source before init; production uses the hub
-	hubAPI         hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
-	hubLoc         *time.Location
-	readLoc        atomic.Pointer[time.Location]         // hot override for localDay; collectors keep their startup clock
-	hubCaps        atomic.Pointer[[]string]              // immutable snapshot of hub capabilities reported at initialize
-	wireAuditEpoch atomic.Uint64                         // monotonic epoch bumped on cache invalidation to reject stale in-flight audit writes
-	wireAudit      atomic.Pointer[wireAuditBoard]        // latest snapshot-scoped per-pool wire applicability audits
-	wirePlaceIndex atomic.Pointer[memsrc.WirePlaceIndex] // latest immutable coordinate alignment snapshot for memory.entries
-	wireReader     memsrc.WireEntriesReader              // immutable after construction; nil in production (defaults to exitline.ReadingFromEntriesResolved)
-	wireReaderKey  string                                // immutable after construction; optional cache key paired with wireReader in tests
-	rt             string                                // the assistant's runtime, cached (page_v4.go)
-	rtAt           time.Time
-	exitDir        string           // where the exit files are when not in the store's directory (the page subcommand)
-	route          *model.Route     // initial model route (runtime readers use currentRoute())
-	routeRef       *model.RouteRef  // atomic active model route swapped by UpdateConfig without disturbing in-flight calls
-	routeStats     *model.Stats     // shared model-routes.json stats preserved across hot route rebuilds
-	curationLimit  model.Limiter    // pass-scoped curation concurrency; the shared limiter keeps the process RPM
-	recalls        *store.RecallLog // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
-	marksMu        sync.Mutex       // the queued marks' file (marks.go)
-	rerunsMu       sync.Mutex       // the queued reruns' file (rerun_queue.go)
-	rerunsApplyMu  sync.Mutex       // one applyReruns at a time: it releases the store lock while saving
-	writes         map[string]*writeResult
-	done           []string         // completed actions.do request IDs in eviction order
-	ov             *overview.Holder // the periodic overview's state (overview_app.go); nil: off
-	ovRefreshMu    sync.Mutex       // protects ovRefreshValid/ovRefreshKey for immutable-snapshot dedup
-	ovRefreshValid bool
-	ovRefreshKey   overviewRefreshKey
-	ledMu          sync.RWMutex          // guards lazy init/reads of led across warmMemoryPoolAsync and UI/RPC goroutines
-	led            *ledger.Holder        // v0.5 rule & anti-misread guardrail ledger (ledger-state.json); nil: off
-	portraitIOMu   sync.Mutex            // serializes portrait.json disk reads/writes with snapshot swaps; never blocks portraitLoadedSnapshot()
-	portraitMu     sync.RWMutex          // protects portraitSnap and its disk/refresh tracking state
-	portraitSnap   *portrait.Portrait    // cached portrait.json snapshot for lock-free UI & memory.entries reads
-	portraitSeq    uint64                // monotonic sequence bumped on every snapshot swap or config reset for CAS validation
-	portraitDiskFP store.FileFingerprint // fingerprint of portrait.json matching portraitSnap
-	portraitHasFP  bool                  // true once portraitDiskFP has been recorded for portraitDir
-	portraitDir    string                // directory for which portraitDiskFP was recorded
-	portraitRefOK  bool                  // true when portraitRefKey already ran on an immutable projection
-	portraitRefKey portraitLightRefreshKey
-	memCacheMu     sync.RWMutex          // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
-	viewMu         sync.Mutex            // protects recentServedViews
-	recentViews    []servedView          // recently read room/verification views to prebuild before a swap
-	memCache       memorySourceCache     // immutable snapshot-keyed cache (memory_source.go)
-	memoryNotify   memoryChangedNotifier // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
-	ppSF           personPortraitsSF     // singleflight guard for cold PersonPortraits rebuilds
-	extrasSF       extrasBuildSF         // singleflight guard for cold buildExtras rebuilds
+	mu              sync.Mutex
+	c               *curate.Curator
+	hub             *ext.Hub
+	running         string // the run in progress, if any
+	lastErr         string
+	paused          []string     // a.tried keys of passes that found the model unavailable: tried again after the pause
+	tried           []string     // days a daily run started since this process did
+	member          bool         // a member hub of a group: the curator runs only on the centre
+	changed         int          // kb.changed events since start
+	dataDir         string       // the extension's data directory (trials leave their report there)
+	asOfDay         string       // optional explicit as-of day (YYYY-MM-DD) from `serve -as-of`; never read from env
+	lastTrial       string       // the last trial's summary (dryrun_hub.go)
+	source          kbsrc.Source // tests can inject a source before init; production uses the hub
+	hubAPI          hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
+	hubLoc          *time.Location
+	readLoc         atomic.Pointer[time.Location]         // hot override for localDay; collectors keep their startup clock
+	hubCaps         atomic.Pointer[[]string]              // immutable snapshot of hub capabilities reported at initialize
+	wireAuditEpoch  atomic.Uint64                         // monotonic epoch bumped on cache invalidation to reject stale in-flight audit writes
+	wireAudit       atomic.Pointer[wireAuditBoard]        // latest snapshot-scoped per-pool wire applicability audits
+	wirePlaceIndex  atomic.Pointer[memsrc.WirePlaceIndex] // latest immutable coordinate alignment snapshot for memory.entries
+	spaceDomainsMu  sync.RWMutex
+	hubSpaceDomains map[string]string
+	spaceDomainsFP  string
+	wireReader      memsrc.WireEntriesReader // immutable after construction; nil in production (defaults to exitline.ReadingFromEntriesResolved)
+	wireReaderKey   string                   // immutable after construction; optional cache key paired with wireReader in tests
+	rt              string                   // the assistant's runtime, cached (page_v4.go)
+	rtAt            time.Time
+	exitDir         string           // where the exit files are when not in the store's directory (the page subcommand)
+	route           *model.Route     // initial model route (runtime readers use currentRoute())
+	routeRef        *model.RouteRef  // atomic active model route swapped by UpdateConfig without disturbing in-flight calls
+	routeStats      *model.Stats     // shared model-routes.json stats preserved across hot route rebuilds
+	curationLimit   model.Limiter    // pass-scoped curation concurrency; the shared limiter keeps the process RPM
+	recalls         *store.RecallLog // the old enkeep_recall's counts (recall.json, up to 0.2.0-beta.43), with their own lock
+	marksMu         sync.Mutex       // the queued marks' file (marks.go)
+	rerunsMu        sync.Mutex       // the queued reruns' file (rerun_queue.go)
+	rerunsApplyMu   sync.Mutex       // one applyReruns at a time: it releases the store lock while saving
+	writes          map[string]*writeResult
+	done            []string         // completed actions.do request IDs in eviction order
+	ov              *overview.Holder // the periodic overview's state (overview_app.go); nil: off
+	ovRefreshMu     sync.Mutex       // protects ovRefreshValid/ovRefreshKey for immutable-snapshot dedup
+	ovRefreshValid  bool
+	ovRefreshKey    overviewRefreshKey
+	ledMu           sync.RWMutex          // guards lazy init/reads of led across warmMemoryPoolAsync and UI/RPC goroutines
+	led             *ledger.Holder        // v0.5 rule & anti-misread guardrail ledger (ledger-state.json); nil: off
+	portraitIOMu    sync.Mutex            // serializes portrait.json disk reads/writes with snapshot swaps; never blocks portraitLoadedSnapshot()
+	portraitMu      sync.RWMutex          // protects portraitSnap and its disk/refresh tracking state
+	portraitSnap    *portrait.Portrait    // cached portrait.json snapshot for lock-free UI & memory.entries reads
+	portraitSeq     uint64                // monotonic sequence bumped on every snapshot swap or config reset for CAS validation
+	portraitDiskFP  store.FileFingerprint // fingerprint of portrait.json matching portraitSnap
+	portraitHasFP   bool                  // true once portraitDiskFP has been recorded for portraitDir
+	portraitDir     string                // directory for which portraitDiskFP was recorded
+	portraitRefOK   bool                  // true when portraitRefKey already ran on an immutable projection
+	portraitRefKey  portraitLightRefreshKey
+	memCacheMu      sync.RWMutex          // protects snapshot-keyed PersonPortraits, extras, and ExitTrace caches
+	viewMu          sync.Mutex            // protects recentServedViews
+	recentViews     []servedView          // recently read room/verification views to prebuild before a swap
+	memCache        memorySourceCache     // immutable snapshot-keyed cache (memory_source.go)
+	memoryNotify    memoryChangedNotifier // coalesced, non-blocking memory.changed delivery (memory_changed_notify.go)
+	ppSF            personPortraitsSF     // singleflight guard for cold PersonPortraits rebuilds
+	extrasSF        extrasBuildSF         // singleflight guard for cold buildExtras rebuilds
 	// Frozen self-card/atlas surface: selfCardFreezeMu serializes compilation and the
 	// freeze sidecar writes so concurrent memory.entries pages (the hub pages
 	// the pool) cannot race the ledger or rebuild the surface per page.
@@ -460,10 +464,14 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	route := a.buildRoute(cfg, dir, loc)
 	a.route = route
 	a.routeRef = model.NewRouteRef(route)
+	hubBuild := ""
+	if in.Hub.Build != 0 {
+		hubBuild = strconv.FormatInt(in.Hub.Build, 10)
+	}
 	a.c = &curate.Curator{Src: src, Model: model.Hub{H: hub, Extension: info.ID, Route: route, RouteRef: a.routeRef,
 		SupportsCandidateEffort: model.SupportsCandidateEffort(a.hubCapabilities()),
 		SupportsCacheSystem:     model.SupportsCacheSystem(a.hubCapabilities())}, St: st, Cfg: cfg, Loc: loc,
-		Lang: in.Hub.Locale, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
+		Lang: in.Hub.Locale, HubBuild: hubBuild, Extension: info.ID, Logf: func(f string, args ...any) { log.Printf(f, args...) }, Live: &curate.Live{},
 		Collect: collect, Hub: a.hubAPI, Cards: curate.PeopleCards{}, Workers: cfg.CurationConcurrency}
 	if hub != nil {
 		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without
@@ -1305,6 +1313,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	a.c.SetPauseBackground(cfg.PauseBackground)
 	a.mu.Lock()
 	old := a.cfg()
+	fastMinutesChanged := old.FastMinutes != cfg.FastMinutes
+	if old.FastMinutes == 0 && cfg.FastMinutes > 0 {
+		a.c.ArmFastNextRun()
+	}
 	dailyAtChanged := old.DailyAt != cfg.DailyAt
 	curationConcurrencyChanged := old.CurationConcurrency != cfg.CurationConcurrency
 	languageChanged := old.Language != cfg.Language
@@ -1398,6 +1410,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelEffort = cfg.ModelEffort
 		cf.Sources = cfg.Sources
 		cf.FastIncludeAgents = cfg.FastIncludeAgents
+		cf.FastMinutes = cfg.FastMinutes
 		cf.IncludeMachines = cfg.IncludeMachines
 		cf.ExcludeMachines = cfg.ExcludeMachines
 	})
@@ -1406,6 +1419,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	}
 	if timezoneChanged {
 		a.readLoc.Store(readLoc)
+	}
+	if fastMinutesChanged {
+		a.fastFailures = 0
+		a.fastBackoffUntil = time.Time{}
 	}
 	if dailyAtChanged || (wasPaused && !cfg.PauseBackground) {
 		clear(a.dailyBackoff)
@@ -1721,7 +1738,11 @@ func (a *app) ensurePostWeeklyHooks() {
 
 func (a *app) tick(ctx context.Context) {
 	c := a.c
-	if c == nil || a.backgroundPaused() {
+	if c == nil {
+		return
+	}
+	backgroundPaused := a.backgroundPaused()
+	if backgroundPaused && c.Config().FastMinutes <= 0 {
 		return
 	}
 	if ctx == nil {
@@ -1775,7 +1796,9 @@ func (a *app) tick(ctx context.Context) {
 		return
 	}
 	startupYield := firstTick && a.startupDailyShouldYield(now, yesterday)
-	a.retryAfterPause()
+	if !backgroundPaused {
+		a.retryAfterPause()
+	}
 	// Fast-Path runs lock-free via LiveDelta / fast-seen.json and MUST NOT be blocked by Daily/Weekly/Backfill.
 	if every := time.Duration(c.Config().FastMinutes) * time.Minute; every > 0 {
 		a.mu.Lock()
@@ -1797,6 +1820,10 @@ func (a *app) tick(ctx context.Context) {
 			}
 			a.scheduleFast(ctx, delay)
 		}
+	}
+	if backgroundPaused {
+		// Only the independent fast correction lane runs while paused; every primary pass stays stopped.
+		return
 	}
 	// Only one primary pass may run at a time; return immediately while a primary pass is active so schedule()
 	// never blocks on a.c.St.Lock() and keeps firing RunFast on cadence.
@@ -1831,8 +1858,8 @@ func (a *app) tick(ctx context.Context) {
 	// days, and a newly due yesterday. Dedup and sort oldest first; each tick
 	// starts at most one pass and start()/runMu keep execution single-flight.
 	dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc)
-	yesterdayDue := dailyEnabled && !now.Before(dailyAt) &&
-		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	yesterdayPending := dailyEnabled && (!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	yesterdayDue := yesterdayPending && !now.Before(dailyAt)
 	dailySet := map[string]bool{}
 	for _, day := range a.pendingUnfinishedDailyDays(now) {
 		dailySet[day] = true
@@ -1849,9 +1876,8 @@ func (a *app) tick(ctx context.Context) {
 	}
 	slices.Sort(dailyDays)
 	for _, day := range dailyDays {
-		// A day that is temporarily waiting never blocks another date. The
-		// queue is revisited on the next tick, and yesterday's due slot keeps
-		// its old priority for weekly work only while it remains runnable.
+		// A day temporarily waiting never blocks another date; the queue is revisited
+		// next tick. Yesterday also gates its own week's start until it finishes.
 		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
@@ -1861,81 +1887,98 @@ func (a *app) tick(ctx context.Context) {
 	if yesterdayDue && !pressureBlocked {
 		return
 	}
-	// The weekly pass, once due, goes before the reruns (reruns are the low-priority queue; a long
-	// backfill must not hold the week's consolidation back). If weekly-checkpoint.json still exists for lastWeek
-	// (e.g. crash between S11 and S12c), weeklyDone stays false even though S11 wrote Runs, guaranteeing S12 resumes.
+	a.applyReruns()
+	// Weekly work goes before the low-priority reruns. An unfinished weekly
+	// checkpoint resumes first; finish that week's overview, month and report
+	// before opening the next one.
 	monday := now.AddDate(0, 0, -int((now.Weekday()+6)%7))
 	lastWeek := curate.ISOWeek(monday.AddDate(0, 0, -1).Format("2006-01-02"))
+	today := now.Format("2006-01-02")
 	weeklyAt, weeklyEnabled := curate.ParseScheduleTime(weeklyAtStr, now, c.Loc)
-	weeklyDue := weeklyEnabled && (now.Weekday() != time.Monday || !now.Before(weeklyAt))
-	weeklyDone := a.ran("weekly", lastWeek) && !a.hasPendingWeeklyCheckpoint(lastWeek)
-	if weeklyDue && !weeklyDone && !pressureBlocked {
-		a.startPass(ctx, "weekly", lastWeek)
-		return
+	done, stateOK := a.latestCompletedWeek(lastWeek)
+	next, after := lastWeek, time.Time{}
+	if !stateOK {
+		next = ""
 	}
-	// The periodic overview (overview_app.go): the week's cross-event synthesis once the week's pass has run, and on
-	// the first Monday of a month the month's consolidation; before the report, which carries them, and the reruns.
-	if weeklyDue && weeklyDone && a.overviewDue(lastWeek) && !pressureBlocked {
-		a.startPass(withBackgroundCuration(ctx), kindOverview, lastWeek)
-		return
+	if done != "" {
+		next, after = nextWeek(done)
 	}
-	if weeklyDue {
-		if month := a.monthDue(monday, lastWeek); month != "" {
-			if !pressureBlocked {
-				a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
-			}
+	pending := done != "" && a.hasPendingWeeklyCheckpoint(done)
+	weeklyBackoff := done != "" && a.dailyInBackoff(triedKey("weekly", done), nowFn())
+	if weeklyEnabled {
+		if pending && !weeklyBackoff && !pressureBlocked {
+			a.startPass(ctx, "weekly", done)
 			return
+		}
+		if !pending && done != "" && a.overviewDue(done) && !pressureBlocked {
+			a.startPass(withBackgroundCuration(ctx), kindOverview, done)
+			return
+		}
+		if !pending && done != "" {
+			if month := a.monthDue(after, done); month != "" {
+				if !pressureBlocked {
+					a.startPass(withBackgroundCuration(ctx), kindOverviewMonth, month)
+				}
+				return
+			}
 		}
 	}
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
-	// The weekly report to the user, once the week's pass has run (weekly_report.go): not held back by reruns either.
-	if err := a.weeklyTick(tickCtx, time.Now()); err != nil {
-		log.Printf("enkeep-memory: weekly report: %v", err)
+	if !pending {
+		if err := a.weeklyTick(tickCtx, time.Now(), done); err != nil {
+			log.Printf("enkeep-memory: weekly report: %v", err)
+		}
 	}
-	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
-		return
+	gaps := a.dailyGapPlan(now, false)
+	if weeklyEnabled {
+		nextDue := next != "" && next <= lastWeek && !pending && !weeklyBackoff &&
+			!a.dailyInBackoff(triedKey("weekly", next), nowFn()) &&
+			(done == "" || a.overviewSettled(done)) &&
+			(next != lastWeek || now.Weekday() != time.Monday || !now.Before(weeklyAt))
+		if nextDue && !pressureBlocked && !a.isDraining() && !a.closing.Load() && tickCtx.Err() == nil {
+			if yesterdayPending {
+				dailySet[yesterday] = true
+			}
+			rerun, _, locked := a.rerunTickDays(today)
+			for _, day := range slices.Concat(gaps.waiting, rerun) {
+				dailySet[day] = true
+			}
+			if ready, missing := a.weeklyDaysReady(next, dailySet); locked && ready {
+				if len(missing) > 0 {
+					log.Printf("enkeep-memory: weekly %s starts with missing daily days: %v", next, missing)
+				}
+				a.startPass(ctx, "weekly", next)
+				return
+			}
+		}
 	}
-	// Merge any enkeep_rerun requests persisted while a previous pass held the lock before choosing the next day
-	// (so force-queued days jump ahead before the next normal day starts).
-	a.applyReruns()
 	if a.isDraining() || a.closing.Load() || tickCtx.Err() != nil {
 		return
 	}
 	// rerun_range: only completed local days are rerun, one at a time with the current daily prompt. An early daily
 	// must not suppress the formal pass after the day ends. Each day runs only once per prompt.
 	// The days asked for by the enkeep_rerun tool (State.RerunQueue) run the same way.
-	if c.DailyInFlight() || !c.St.TryLock() {
-		return
-	}
 	if c.DailyInFlight() {
-		c.St.Unlock()
 		return
 	}
-	days := c.RerunPlan()
-	forced := slices.Clone(c.St.S.ForceReruns)
-	c.St.Unlock()
-	today := now.Format("2006-01-02")
-	for i, day := range days {
-		if day >= today {
-			days = days[:i]
-			break
+	if !pressureBlocked {
+		for _, day := range gaps.waiting {
+			if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+				continue
+			}
+			a.startPass(withBackgroundCuration(ctx), "daily", day)
+			return
 		}
 	}
-	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
-	for _, day := range forced {
-		if pressureBlocked || day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
-			continue
-		}
-		a.startPass(ctx, "daily", day)
+	rerun, days, locked := a.rerunTickDays(today)
+	if !locked || c.DailyInFlight() {
 		return
 	}
-	for _, day := range days {
-		if pressureBlocked || a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
-			continue
-		}
-		if a.pressureHeld(tickCtx, day, nowFn()) {
+	// Days queued with force (enkeep_rerun force) precede RerunPlan in the shared candidate list.
+	for _, day := range rerun {
+		if pressureBlocked || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
 			continue
 		}
 		a.startPass(ctx, "daily", day)
@@ -2408,7 +2451,8 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	yesterday := nowFn().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
 	forced := a.forcedDailyReruns()[period]
 	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn().In(loc)), period) || slices.Contains(a.owedDays(), period)
-	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished)
+	scheduledCatchup := isBackgroundCuration(ctx)
+	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished || scheduledCatchup)
 	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && !scheduledDaily
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)
@@ -2481,7 +2525,8 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 			_, err = a.c.RunWeekly(runCtx, period, false)
 		}
 		rawErr := err
-		checkpointPending := kind == "daily" && a.hasPendingDailyCheckpoint(period)
+		checkpointPending := (kind == "daily" && a.hasPendingDailyCheckpoint(period)) ||
+			(kind == "weekly" && a.hasPendingWeeklyCheckpoint(period))
 		finishNow := nowFn().In(loc)
 		a.finishRun(func() {
 			a.lastErr = ""
@@ -2513,7 +2558,11 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				log.Printf("enkeep-memory %s %s: waits for the hub's hold: %v", kind, period, err)
 				err = nil
 			}
-			if kind == "daily" {
+			if kind == "daily" || kind == "weekly" {
+				backoffKey := period
+				if kind == "weekly" {
+					backoffKey = triedKey(kind, period)
+				}
 				interrupted := errors.Is(rawErr, context.Canceled) ||
 					errors.Is(rawErr, curate.ErrBackgroundPaused) ||
 					errors.Is(rawErr, model.ErrPaused) ||
@@ -2525,19 +2574,19 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				case interrupted:
 					// Interruption, pause, model unavailability and host pressure
 					// keep their existing retry handling and never add a failure.
-				case rawErr != nil && (scheduledDaily || checkpointPending):
-					attempts, wait, nextTry := a.recordDailyFailureLocked(period, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
+				case rawErr != nil && ((kind == "daily" && (scheduledDaily || checkpointPending)) || kind == "weekly"):
+					attempts, wait, nextTry := a.recordDailyFailureLocked(backoffKey, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
 					a.lastErr = fmt.Sprintf("%s %s：%v（第 %d 次失败，%s 后重试）", kind, period, err, attempts, wait)
 					log.Printf("enkeep-memory %s %s: %v (backoff %s, failure #%d, next try %s)", kind, period, err, wait, attempts, nextTry.In(loc).Format("15:04:05"))
 					return
 				case rawErr == nil && checkpointPending:
 					// A graceful stop (for example the Stage 6 yield) left work
 					// pending. Wait the first tier without counting a failure.
-					nextTry := a.holdDailyBackoffLocked(period, finishNow)
+					nextTry := a.holdDailyBackoffLocked(backoffKey, finishNow)
 					log.Printf("enkeep-memory %s %s: checkpoint unfinished after a clean stop; retry at %s without increasing failures",
 						kind, period, nextTry.In(loc).Format("15:04:05"))
 				case rawErr == nil:
-					a.clearDailyBackoffLocked(period)
+					a.clearDailyBackoffLocked(backoffKey)
 				}
 			}
 			if err != nil {
@@ -3078,6 +3127,105 @@ func (a *app) rulebookService() *rulebook.Service {
 // invalidateRulebookCache clears the in-memory rulebook read cache immediately (empty slug clears all rulebooks).
 // Managed rulebook entries participate in the memory-source dedup/standing projection, so every successful
 // rulebook write or hub-ledger change also drops the memory-source projections and notifies the hub.
+func (a *app) hubSpaceDomainsSnapshot() map[string]string {
+	if a == nil {
+		return nil
+	}
+	a.spaceDomainsMu.RLock()
+	defer a.spaceDomainsMu.RUnlock()
+	if len(a.hubSpaceDomains) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(a.hubSpaceDomains))
+	for k, v := range a.hubSpaceDomains {
+		out[k] = v
+	}
+	return out
+}
+
+func (a *app) hubSpaceDomainsFingerprint() string {
+	if a == nil {
+		return ""
+	}
+	a.spaceDomainsMu.RLock()
+	fp := a.spaceDomainsFP
+	a.spaceDomainsMu.RUnlock()
+	return fp
+}
+
+// observeHubSpaceDomain records a Hub-resolved (space, domain) pair observed on
+// a live memory RPC and immediately invalidates local projection/recall caches
+// when the space's domain changes so the update takes effect on the current turn.
+func (a *app) observeHubSpaceDomain(space, domain string, allowGeneral bool) bool {
+	if a == nil {
+		return false
+	}
+	sp := strings.ToLower(strings.TrimSpace(space))
+	if sp == "" {
+		return false
+	}
+	dom := memsrc.NormalizeHubSpaceDomain(domain)
+	if sp == memsrc.WireDomainHealth {
+		dom = memsrc.WireDomainHealth
+	}
+	if dom == "" || (dom == memsrc.WireDomainGeneral && !allowGeneral) {
+		return false
+	}
+	a.spaceDomainsMu.Lock()
+	if a.hubSpaceDomains[sp] == dom {
+		a.spaceDomainsMu.Unlock()
+		return false
+	}
+	if a.hubSpaceDomains == nil {
+		a.hubSpaceDomains = make(map[string]string, 4)
+	}
+	a.hubSpaceDomains[sp] = dom
+	a.spaceDomainsFP = memsrc.SpaceDomainsFingerprint(a.hubSpaceDomains)
+	a.spaceDomainsMu.Unlock()
+	a.invalidateMemoryCaches("space_domain")
+	a.scheduleRecallIndexBuild()
+	return true
+}
+
+// mergeHubSpaceDomains merges Hub-resolved space domains from assistant.conversations
+// or assistant.session_places refreshes and invalidates local caches on any change.
+func (a *app) mergeHubSpaceDomains(domains map[string]string) bool {
+	if a == nil || len(domains) == 0 {
+		return false
+	}
+	changed := false
+	a.spaceDomainsMu.Lock()
+	for rawSpace, rawDom := range domains {
+		sp := strings.ToLower(strings.TrimSpace(rawSpace))
+		if sp == "" {
+			continue
+		}
+		dom := memsrc.NormalizeHubSpaceDomain(rawDom)
+		if sp == memsrc.WireDomainHealth {
+			dom = memsrc.WireDomainHealth
+		}
+		if dom == "" {
+			continue
+		}
+		if a.hubSpaceDomains == nil {
+			a.hubSpaceDomains = make(map[string]string, len(domains))
+		}
+		if a.hubSpaceDomains[sp] != dom {
+			a.hubSpaceDomains[sp] = dom
+			changed = true
+		}
+	}
+	if changed {
+		a.spaceDomainsFP = memsrc.SpaceDomainsFingerprint(a.hubSpaceDomains)
+	}
+	a.spaceDomainsMu.Unlock()
+	if changed {
+		a.invalidateMemoryCaches("space_domain")
+		a.scheduleRecallIndexBuild()
+	}
+	return changed
+}
+
 func (a *app) invalidateRulebookCache(slug string) {
 	a.rbMu.Lock()
 	svc := a.rb
@@ -4050,6 +4198,18 @@ func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, 
 			if live := a.c.St.S.Entries[id]; live != nil && live.LedgerRef != ref {
 				live = a.c.St.MutateEntry(id)
 				live.LedgerRef = ref
+				changed = true
+			}
+		}
+		for id, sug := range res.Suggestions {
+			live := a.c.St.S.Entries[id]
+			if live == nil {
+				continue
+			}
+			if old := live.MapSuggestion; old == nil || *old != sug {
+				live = a.c.St.MutateEntry(id)
+				cp := sug
+				live.MapSuggestion = &cp
 				changed = true
 			}
 		}

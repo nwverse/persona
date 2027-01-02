@@ -3,8 +3,43 @@ import PersonaWire
 import PersonaExtensionWire
 import SwiftUI
 
+/// Observe route changes here so a late hello or Manager roster can start the read without
+/// reloading the conversation feed or tying the request to the tray's open/closed state.
+private struct ConversationTaskLoader: View {
+    let scope: TasksStore.ConversationScope
+
+    private nonisolated struct Request: Hashable, Sendable {
+        var scope: TasksStore.ConversationScope
+        var manager: String?
+        var core: Bool
+        var refresh: Int
+    }
+
+    var body: some View {
+        if let client = AppModel.shared.api(scope.group) {
+            let manager = scope.manager ?? client.shownManager ?? client.taskRouteDefaultManager
+            let api = client.manager(manager)
+            if api.supportsConversationTasks || api.helloTaskRouteFeatures.todoRelatedConversation {
+                let request = Request(scope: scope, manager: manager, core: api.supportsConversationTasks,
+                                      refresh: TodoStore.shared.conversationRefresh)
+                Color.clear.tabActiveTask(id: request) {
+                    await TasksStore.shared.refreshConversationTasks(scope, api: api)
+                }
+            }
+        }
+    }
+}
+
 /// The bar and the tray open over it.
 struct AssistantActionBar: View {
+    static var usesConversationTasks: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
     var conversation: String
     /// The conversation's own session: its cards (Persona asking, an approval) wait in Needs You.
     var key: SessionKey? = nil
@@ -77,7 +112,7 @@ struct AssistantActionBar: View {
         let pipelineItems = pipeline.items
         let pipelineActiveCount = pipeline.activeCount
         let pipelineNeedsCount = pipeline.needsCount
-        let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation, shown: shown).map(\.id) : []
+        let dockIDs = dock != nil ? QuestionDock.mergedIDs(own: dockOwn, taskCards: content.taskDockCards) : []
         let hasOpenTray = open != nil || (pipelineOpen && !pipelineItems.isEmpty) || (wrapUpOpen && inMain)
         let showsSummary = Self.showsSummaryChips(composerTyping: composerTyping, hasOpenTray: hasOpenTray)
         let entries = showsSummary ? content.entries(open: open, reading: layout.reading) : []
@@ -260,6 +295,11 @@ struct AssistantActionBar: View {
         } message: { _ in
             Text("Questions, decisions, and approvals still need individual attention.")
         }
+        .background {
+            if Self.usesConversationTasks {
+                ConversationTaskLoader(scope: .init(group: barScope.group, conversation: conversation, manager: shown?.manager))
+            }
+        }
         .tabActiveTask(id: barScope) {
             // In front again (the tab, the app), or another scope: what turned with the clock meanwhile is worked out now,
             // not a minute on. Restarted for each scope, so it ticks only the bar shown.
@@ -324,6 +364,14 @@ struct AssistantActionBar: View {
         } else {
             interactions = model.aggregatePendingInteractions
         }
+        var interactionSessions: [SessionKey: Session] = [:]
+        if !interactions.isEmpty {
+            for ix in interactions where interactionSessions[ix.sessionKey] == nil {
+                if let session = model.session(ix.sessionKey) {
+                    interactionSessions[ix.sessionKey] = session
+                }
+            }
+        }
         let plans: [String: TaskPlan] = shown.map { s in store.plans.filter { s.owns($0.value.manager) } } ?? store.plans
         let going: [DockAgent] = shown.map { s in model.goingAgents.filter { $0.key.group != group || s.owns($0.manager) } } ?? model.goingAgents
         let feed = store.feed(conversation)
@@ -353,10 +401,14 @@ struct AssistantActionBar: View {
         let pipelineDeferred = rolesEnabled
             ? Set(todos.values.filter { $0.rolePipeline != nil }.filter { store.decisionHidden($0) }.map(\.id))
             : Set<String>()
-        let hasWrapUp = isMain && model.api != nil ? HandoffWrapUp.hasItems(InboxStore.shared.scopedItems, sessionID: conversation) : false
+        let hasWrapUp = isMain && model.api != nil ? HandoffWrapUp.hasItems(InboxStore.shared.scopedHandedOff, sessionID: conversation) : false
+        let scope = TasksStore.ConversationScope(group: group, conversation: conversation, manager: shown?.manager)
         return ActionBarInputs(
-            conversation: conversation, main: main, group: group, isMain: isMain, todos: todos,
-            sessions: sessions, interactions: interactions, plans: plans, feed: feed, now: now,
+            conversation: conversation, main: main, group: group, isMain: isMain,
+            finishedScope: usesConversationTasks ? .conversation : .recent,
+            membership: store.membership(for: scope), todos: todos,
+            sessions: sessions, interactions: interactions, interactionSessions: interactionSessions,
+            plans: plans, feed: feed, now: now,
             restored: TodoRestores.load(), going: going, views: views,
             superseded: shown == nil ? store.supersededFailedStarts(now: now) : nil,
             waitingMessages: waiting, hiddenDecisions: hiddenDecisions,
@@ -375,15 +427,45 @@ struct AssistantActionBar: View {
             interactions: inputs.interactions, plans: inputs.plans, feed: inputs.feed, now: inputs.now, restored: inputs.restored,
             going: inputs.going, views: inputs.views, superseded: inputs.superseded,
             messageWaits: { inputs.waitingMessages.contains($0.id) }, decisionHidden: { inputs.hiddenDecisions.contains($0.id) },
-            directUserOnly: inputs.isMain, shown: inputs.shown)
+            directUserOnly: inputs.isMain, shown: inputs.shown, finishedScope: inputs.finishedScope,
+            membership: inputs.membership)
         var content = ActionTrayContent(entries, asks: inputs.asks)
         content.groupNeedsYou(inputs.groupsNeedsYou, conversation: inputs.conversation, origin: { inputs.todos[$0]?.origin },
                               title: { inputs.titles[$0] })
         content.summary = inputs.summary
         content.foldRunning { inputs.todos[$0]?.partOf }
         content.pipeline = pipelineSnapshot(inputs, todos: todos)
+        content.taskDockCards = taskDockCards(inputs, todos: todos)
         content.hasWrapUp = inputs.hasWrapUp
         return content
+    }
+
+    /// Precomputes task-sourced pager cards off the main actor so `AssistantActionBar.body` and `QuestionDock.body`
+    /// never scan `TodoStore` or duplicate card resolution on `@MainActor`.
+    private nonisolated static func taskDockCards(_ inputs: ActionBarInputs, todos: [TodoItem]) -> [DockCard] {
+        guard !inputs.interactions.isEmpty else { return [] }
+        var pendingByKey: [SessionKey: [Interaction]] = [:]
+        for ix in inputs.interactions where ix.answerableHere && ix.group == inputs.group {
+            pendingByKey[ix.sessionKey, default: []].append(ix)
+        }
+        guard !pendingByKey.isEmpty else { return [] }
+        var cardsByID: [String: DockCard] = [:]
+        var items: [QuestionDockLogic.Item] = []
+        for todo in todos where !todo.activeAgents.isEmpty && AssistantEntries.belongsToConversation(todo, conversation: inputs.conversation, everyTodo: false) {
+            for agent in todo.activeAgents {
+                let key = SessionKey(group: inputs.group, machineID: agent.machineID, sessionID: agent.sessionID)
+                guard let candidates = pendingByKey[key] else { continue }
+                for ix in candidates where cardsByID[ix.id] == nil {
+                    let session = inputs.interactionSessions[ix.sessionKey]
+                        ?? inputs.sessions[todo.id]?.first { $0.key == ix.sessionKey }
+                    cardsByID[ix.id] = DockCard.resolve(interaction: ix, session: session, from: todo.title, task: true)
+                    items.append(.init(id: ix.id, createdAt: ix.createdAt))
+                }
+            }
+        }
+        guard !items.isEmpty else { return [] }
+        let order = QuestionDockLogic.order(own: [], tasks: items)
+        return order.compactMap { cardsByID[$0] }
     }
 
     /// Precomputes role-pipeline dock items, counts, linger candidates, and stage snapshots off the main actor.
@@ -547,6 +629,7 @@ struct AssistantActionBar: View {
         case .needsYou: .dot(StatusPalette.needsYou.dot)
         case .running: .working
         case .verify: .dot(Theme.caution)
+        case .canWait: .clock
         case .finished: .dot(Theme.positive)
         case .summary: .dot(Theme.Hue.purple)
         }

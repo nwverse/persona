@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 // Changing a file's or folder's permissions (#5831): read, write and run for the owner, the group and everyone else, as

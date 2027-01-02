@@ -18,15 +18,18 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot/snapshottest"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -40,19 +43,19 @@ import (
 type replyLedger struct {
 	*memStore
 	mu   sync.Mutex
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 }
 
-func (l *replyLedger) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+func (l *replyLedger) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range l.rows {
 		if r.Connector == connector && !r.At.Before(since) && r.At.Before(until) {
 			out = append(out, r)
 		}
 	}
-	slices.SortStableFunc(out, func(a, b db.SentAsUser) int { return a.At.Compare(b.At) })
+	slices.SortStableFunc(out, func(a, b connectorwire.SentAsUser) int { return a.At.Compare(b.At) })
 	return out, nil
 }
 
@@ -154,7 +157,7 @@ func (st *durableDeletionCountingStore) PutConversationDeletion(ctx context.Cont
 	st.dmu.Lock()
 	defer st.dmu.Unlock()
 	rows := st.ledgerLocked(ctx)
-	rows[runtimeListID(machine, session)] = row
+	rows[archiveread.RuntimeListID(machine, session)] = row
 	return st.memStore.PutSetting(ctx, deletedConversationsKey, rows)
 }
 
@@ -171,7 +174,7 @@ func (st *durableDeletionCountingStore) ConversationDeletion(ctx context.Context
 	}
 	st.dmu.Lock()
 	defer st.dmu.Unlock()
-	raw, ok := st.ledgerLocked(ctx)[runtimeListID(machine, session)]
+	raw, ok := st.ledgerLocked(ctx)[archiveread.RuntimeListID(machine, session)]
 	return raw, ok, nil
 }
 
@@ -595,7 +598,7 @@ func askConversations(t *testing.T, s *Service, method, params string, out any) 
 func convCode(err error) string { return codeOf(err) }
 
 // conversationSwitchTestSettle waits until no sweep goroutine is advancing a conversation, so a test can change
-// logicalSwitchPrepareLimit without racing one.
+// logicalhistory.SwitchPrepareLimit without racing one.
 func conversationSwitchTestSettle(t *testing.T, s *Service) {
 	t.Helper()
 	waitFor(t, "segment sweeps to finish", func() bool {
@@ -679,7 +682,7 @@ func (m *memConvSwitchTerminalStore) rejectedNotices(conversation string) []stri
 	return out
 }
 
-func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context, machine, session, segID, engine, _ string, _ []string) error {
+func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context, machine, session, segID, engine, launcher, _ string, _ []string) error {
 	m.memLogicalStore.mu.Lock()
 	defer m.memLogicalStore.mu.Unlock()
 	if m.convs[[2]string{machine, session}] != nil {
@@ -688,7 +691,7 @@ func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context,
 	m.convs[[2]string{machine, session}] = &db.LogicalConversation{
 		MachineID: machine, SessionID: session, Epoch: 1,
 		Segments: []logwire.Segment{
-			reloadSegment(segID, 1, session, engine, "sub", "active"),
+			reloadSegment(segID, 1, session, engine, launcher, "active"),
 		},
 	}
 	return nil
@@ -982,7 +985,7 @@ func newConversationSwitchTestRigWithHub(t *testing.T, wrapHub func(Hub) Hub) *c
 		if p["launcher"] == "sub" || p["launcher"] == "claude" {
 			engine = "claude"
 		}
-		return segmentTarget{Registered: true, Engine: engine, SupervisionPolicy: true, Prepare: true}, nil
+		return devicewire.SegmentTarget{Registered: true, Engine: engine, SupervisionPolicy: true, Prepare: true}, nil
 	})
 	f.answerNode("assistant.segment.prepare", func(_ string, raw json.RawMessage) (any, error) {
 		var p map[string]any
@@ -1129,7 +1132,7 @@ func conversationSwitchTestDrive(t *testing.T, s *Service, id string, outcomes m
 		}
 	}()
 	waitFor(t, "conversation batch "+id+" to reach "+fmt.Sprint(outcomes), func() bool {
-		s.logicalSweep(context.Background())
+		s.logicalHistory().LogicalSweep(context.Background())
 		report = conversationSwitchTestStatus(t, s, id)
 		for conversation, want := range outcomes {
 			if conversationSwitchTestItemFor(t, report, conversation).Outcome != want {
@@ -1152,7 +1155,7 @@ func conversationSwitchTestPreparations(r *conversationSwitchTestRig) []map[stri
 
 func conversationSwitchTestPreparationFor(t *testing.T, r *conversationSwitchTestRig, item conversationSwitchTestItem) map[string]any {
 	t.Helper()
-	operation := logicalNodeOperation(&db.LogicalConversation{MachineID: item.Machine, SessionID: item.ConversationID}, item.OperationID)
+	operation := logicalhistory.LogicalNodeOperation(&db.LogicalConversation{MachineID: item.Machine, SessionID: item.ConversationID}, item.OperationID)
 	var found []map[string]any
 	for _, p := range conversationSwitchTestPreparations(r) {
 		if p["operation_id"] == operation {

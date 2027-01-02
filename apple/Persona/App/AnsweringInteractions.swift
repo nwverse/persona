@@ -16,6 +16,7 @@ nonisolated struct AnsweringInteractions {
     private struct Flight {
         var occurrence: String?
         var endedByHub = false
+        var told: (card: Interaction, live: Bool)?
     }
 
     private var inFlight: [String: Flight] = [:]
@@ -31,6 +32,15 @@ nonisolated struct AnsweringInteractions {
         flight.endedByHub = true
         inFlight[uid] = flight
     }
+
+    /// The hub said the card again, live or in a list, while it is off the screen for its answer. A list may be the older.
+    mutating func hear(_ ix: Interaction, live: Bool) {
+        guard let flight = inFlight[ix.uid], sameAnswerOccurrence(flight.occurrence, ix.createdAtWire), live || flight.told?.live != true else { return }
+        inFlight[ix.uid]?.told = (ix, live)
+    }
+
+    /// The card as the hub last said it meanwhile.
+    func told(_ uid: String) -> Interaction? { inFlight[uid]?.told?.card }
 
     /// This card's answer is on its way.
     func contains(_ uid: String) -> Bool { inFlight[uid] != nil }

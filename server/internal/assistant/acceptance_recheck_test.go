@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,8 +37,8 @@ func TestUserCheckRequiresCurrentDeliveryProof(t *testing.T) {
 			}
 			if change == "missing proof unmerged" || change == "legacy policy unmerged" {
 				setDeliveryGate(t, s, deliveryGateMerged)
-				if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
-					review := ownerDeliveryReview(v)
+				if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool {
+					review := todobook.OwnerDeliveryReview(v)
 					if change == "missing proof unmerged" {
 						review.VerifiedDelivery = nil
 					} else {
@@ -53,7 +54,7 @@ func TestUserCheckRequiresCurrentDeliveryProof(t *testing.T) {
 			}
 			rejectChangedPass(t, s, todo.ID)
 			cur := todoNow(s, todo.ID)
-			if cur.DoneAt != nil || pendingDeliveryRecheck(cur.Supervision) == nil {
+			if cur.DoneAt != nil || todobook.PendingDeliveryRecheck(cur.Supervision) == nil {
 				t.Fatal("stale Pass did not queue a recheck")
 			}
 			if (change == "floor" || change == "reopened") && forge.calls != 0 {
@@ -92,13 +93,13 @@ func TestChangedDeliveryCannotClosesWithoutPass(t *testing.T) {
 	store := repositorystore.New(todoTestDB(t))
 	s, _, todo := changedDeliveryFixture(t, store, store)
 	rejectChangedPass(t, s, todo.ID)
-	if pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) == nil {
+	if todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) == nil {
 		t.Fatal("expected a pending delivery recheck")
 	}
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": "accepted", "outcome": "cannot", "reason": "No access", "user_check": false})
 	closed := todoNow(s, todo.ID)
 	review := triageLatestReview(closed.Supervision)
-	if closed.DoneAt == nil || review == nil || !review.Cannot || review.UserCheck || review.VerifiedDelivery != nil || pendingDeliveryRecheck(closed.Supervision) != nil {
+	if closed.DoneAt == nil || review == nil || !review.Cannot || review.UserCheck || review.VerifiedDelivery != nil || todobook.PendingDeliveryRecheck(closed.Supervision) != nil {
 		t.Fatalf("cannot left a pending review or claimed delivery: %+v", review)
 	}
 	if _, ready, err := s.prerequisiteSatisfied(t.Context(), closed, true, true); err != nil || ready {
@@ -116,7 +117,7 @@ func TestChangedDeliveryPassRequestsAssignedSupervisorOnce(t *testing.T) {
 			f.known["lead"] = true
 			f.mu.Unlock()
 			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, proto.Session{SessionID: "lead", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = target; return true }); err != nil {
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = target; return true }); err != nil {
 				t.Fatal(err)
 			}
 			asked := askOf(s, todo.ID).AskedAt.Format(timeKeyLayout)
@@ -157,7 +158,7 @@ func TestChangedDeliveryPassRequestsAssignedSupervisorOnce(t *testing.T) {
 type recheckRow struct {
 	ID          string `json:"id"`
 	Supervision struct {
-		Status  *acceptanceRecheckStatus `json:"acceptance_recheck"`
+		Status  *todobook.AcceptanceRecheckStatus `json:"acceptance_recheck"`
 		Reviews []struct {
 			Verdict        string          `json:"verdict"`
 			DeliveryReview json.RawMessage `json:"delivery_recheck"`
@@ -238,7 +239,7 @@ func TestChangedDeliveryRequiresFreshReviewAndOwnerPass(t *testing.T) {
 
 // changedDeliveryFixture uses the same persistent store for repository metadata and the review ledger: a task whose
 // delivery was accepted with the owner's check asked, then changed.
-func changedDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store) (*Service, *fakeHub, Todo) {
+func changedDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, hub, todo := ownerDeliveryFixture(t, st, store, &fakeForge{merged: true})
 	if err := changeDelivery(t.Context(), store, todo.ID, changedDeliveryPR2); err != nil {
@@ -247,7 +248,7 @@ func changedDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store
 	return s, hub, todo
 }
 
-func ownerDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store, forge *fakeForge) (*Service, *fakeHub, Todo) {
+func ownerDeliveryFixture(t *testing.T, st Store, store *repositorystore.Store, forge *fakeForge) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	ctx := t.Context()
 	s, f, todo, _, _ := conclusionServiceOn(t, st, false)
@@ -305,7 +306,7 @@ func TestChangedDeliveryRetryAndRestartDoNotDuplicate(t *testing.T) {
 	s, f, todo := changedDeliveryFixture(t, store, store)
 	putSupervisionMode(t, s, "off")
 	rejectChangedPass(t, s, todo.ID)
-	p := pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision)
+	p := todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision)
 	if p == nil || p.QueuedAt != nil {
 		t.Fatal("refused queue must retain an unsent wait")
 	}
@@ -314,7 +315,7 @@ func TestChangedDeliveryRetryAndRestartDoNotDuplicate(t *testing.T) {
 	if err := next.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if pendingDeliveryRecheck(todoNow(next, todo.ID).Supervision) == nil {
+	if todobook.PendingDeliveryRecheck(todoNow(next, todo.ID).Supervision) == nil {
 		t.Fatal("restart lost waiting record")
 	}
 	putSupervisionMode(t, next, "all")
@@ -323,8 +324,8 @@ func TestChangedDeliveryRetryAndRestartDoNotDuplicate(t *testing.T) {
 	count := func(f *fakeHub) int { return recheckRequests(f, "conv1", todo.ID) }
 	waitFor(t, "restarted review request", func() bool { return count(nf) == 1 })
 	// Simulate a crash after the durable send but before its ledger receipt was stored.
-	_, _, err := next.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		r := ownerDeliveryReview(v)
+	_, _, err := next.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+		r := todobook.OwnerDeliveryReview(v)
 		copy := *r.DeliveryRecheck
 		copy.QueuedAt = nil
 		r.DeliveryRecheck = &copy
@@ -343,7 +344,7 @@ func TestChangedDeliveryRetryAndRestartDoNotDuplicate(t *testing.T) {
 	if count(f)+count(nf)+count(lf) != 1 {
 		t.Fatal("same delivery was sent twice after restart")
 	}
-	if pendingDeliveryRecheck(todoNow(last, todo.ID).Supervision).QueuedAt == nil {
+	if todobook.PendingDeliveryRecheck(todoNow(last, todo.ID).Supervision).QueuedAt == nil {
 		t.Fatal("retry did not recover durable queue receipt")
 	}
 }
@@ -366,13 +367,13 @@ func TestChangedDeliveryReviewCommitRejectsConcurrentChange(t *testing.T) {
 	race := &recheckRaceStore{Store: store}
 	s, _, todo := changedDeliveryFixture(t, overrideRepos(store, race), store)
 	rejectChangedPass(t, s, todo.ID)
-	key := pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision).Key
+	key := todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision).Key
 	race.armed.Store(true)
 	_, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "delivery_review_key": key, "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	if err == nil {
 		t.Fatal("concurrent delivery change cleared review wait")
 	}
-	p := pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision)
+	p := todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision)
 	if p == nil || p.Key == key || todoNow(s, todo.ID).DoneAt != nil {
 		t.Fatal("latest delivery must retain a new wait and owner Pass")
 	}
@@ -398,19 +399,19 @@ func TestChangedDeliveryRequestWriteFailureRemainsRetryable(t *testing.T) {
 	if rec.Code != 503 || !strings.Contains(rec.Body.String(), "todo_accept_store_unavailable") {
 		t.Fatalf("lost request must be retryable: %d %s", rec.Code, rec.Body.String())
 	}
-	if todoNow(s, todo.ID).DoneAt != nil || pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) != nil {
+	if todoNow(s, todo.ID).DoneAt != nil || todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) != nil {
 		t.Fatal("failed save must not pretend a request was recorded")
 	}
 	fault.fail.Store(false)
 	rejectChangedPass(t, s, todo.ID)
-	if pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) == nil {
+	if todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision) == nil {
 		t.Fatal("retry did not persist recheck")
 	}
 }
 
 func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
-	missingProof := func(review *TaskReview) { review.VerifiedDelivery = nil }
-	preSnapshot := func(review *TaskReview) {
+	missingProof := func(review *todobook.TaskReview) { review.VerifiedDelivery = nil }
+	preSnapshot := func(review *todobook.TaskReview) {
 		proof := review.VerifiedDelivery
 		proof.DeliverySnapshot, proof.DeliveryPRs, proof.DeliveryIssues = false, nil, nil
 	}
@@ -418,13 +419,13 @@ func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 		name                           string
 		merged                         bool
 		forgeErr                       error
-		mutateProof                    func(*TaskReview)
+		mutateProof                    func(*todobook.TaskReview)
 		wantCode                       int
 		wantRecheck, wantNoForge, live bool
 	}{
 		{name: "legacy missing proof with merged PR", merged: true, mutateProof: missingProof, wantCode: http.StatusOK},
 		{name: "inherited live with commitless hub", live: true, merged: true, mutateProof: missingProof, wantCode: http.StatusOK},
-		{name: "missing gate and snapshot", merged: true, wantCode: http.StatusOK, mutateProof: func(review *TaskReview) {
+		{name: "missing gate and snapshot", merged: true, wantCode: http.StatusOK, mutateProof: func(review *todobook.TaskReview) {
 			preSnapshot(review)
 			review.VerifiedDelivery.Gate = ""
 		}},
@@ -442,8 +443,8 @@ func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 				setDeliveryGate(t, s, deliveryGateLive)
 				s.deploy.hubBuild = func(context.Context) (string, string, error) { return "dev", "", nil }
 			}
-			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				tc.mutateProof(ownerDeliveryReview(v))
+			if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
+				tc.mutateProof(todobook.OwnerDeliveryReview(v))
 				return true
 			}); err != nil {
 				t.Fatal(err)
@@ -465,8 +466,8 @@ func TestOwnerPassAllowsLegacyMissingProofWhenDeliveryQualifies(t *testing.T) {
 			if tc.forgeErr == errGitHubUnconfigured && (!strings.Contains(rec.Body.String(), "delivery_gate") || !askOf(s, todo.ID).AcceptedAt.IsZero()) {
 				t.Fatalf("missing recovery guidance or consumed Pass: %s", rec.Body.String())
 			}
-			if (pendingDeliveryRecheck(cur.Supervision) != nil) != tc.wantRecheck {
-				t.Fatalf("recheck=%v, want %v", pendingDeliveryRecheck(cur.Supervision) != nil, tc.wantRecheck)
+			if (todobook.PendingDeliveryRecheck(cur.Supervision) != nil) != tc.wantRecheck {
+				t.Fatalf("recheck=%v, want %v", todobook.PendingDeliveryRecheck(cur.Supervision) != nil, tc.wantRecheck)
 			}
 			if tc.wantNoForge && forge.calls != 0 {
 				t.Fatalf("expected zero forge calls, got %d", forge.calls)
@@ -482,7 +483,7 @@ func TestOwnerPassIgnoresMetadataOnlyRepoRevisionBump(t *testing.T) {
 			store := repositorystore.New(todoTestDB(t))
 			s, _, todo := ownerDeliveryFixture(t, store, store, &fakeForge{merged: true})
 
-			beforeRev := *ownerDeliveryReview(todoNow(s, todo.ID).Supervision).VerifiedDelivery.RepoRevision
+			beforeRev := *todobook.OwnerDeliveryReview(todoNow(s, todo.ID).Supervision).VerifiedDelivery.RepoRevision
 			switch tc {
 			case "pr title refresh":
 				if err := store.SetTodoPRLinkTitle(ctx, todo.ID, changedDeliveryPR, "Polled PR Title"); err != nil {
@@ -497,7 +498,7 @@ func TestOwnerPassIgnoresMetadataOnlyRepoRevisionBump(t *testing.T) {
 					t.Fatal(err)
 				}
 				rejectChangedPass(t, s, todo.ID)
-				key := pendingDeliveryRecheck(todoNow(s, todo.ID).Supervision).Key
+				key := todobook.PendingDeliveryRecheck(todoNow(s, todo.ID).Supervision).Key
 				if err := store.SetTodoPRLinkTitle(ctx, todo.ID, changedDeliveryPR, "Polled During Recheck"); err != nil {
 					t.Fatal(err)
 				}
@@ -519,8 +520,8 @@ func TestOwnerPassIgnoresMetadataOnlyRepoRevisionBump(t *testing.T) {
 				t.Fatalf("metadata-only bump blocked Pass: %d %s", rec.Code, rec.Body.String())
 			}
 			cur := todoNow(s, todo.ID)
-			if cur.DoneAt == nil || pendingDeliveryRecheck(cur.Supervision) != nil {
-				t.Fatalf("metadata-only bump did not close cleanly: done=%v recheck=%v", cur.DoneAt != nil, pendingDeliveryRecheck(cur.Supervision))
+			if cur.DoneAt == nil || todobook.PendingDeliveryRecheck(cur.Supervision) != nil {
+				t.Fatalf("metadata-only bump did not close cleanly: done=%v recheck=%v", cur.DoneAt != nil, todobook.PendingDeliveryRecheck(cur.Supervision))
 			}
 		})
 	}
@@ -538,9 +539,9 @@ func TestOwnerPassRejectsSubstantiveDeliveryChanges(t *testing.T) {
 			}
 			s.setTaskStage(ctx, todo.ID, "deploy", changedDeliveryPR)
 			if tc == "pr head sha changed" {
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].PRStatus = &stages.TodoPRStatus{URL: changedDeliveryPR, State: "merged", HeadOID: "1111111111111111111111111111111111111111"}
-				s.todos.mu.Unlock()
+				bookEditFull(s, todo.ID, func(t *todobook.Todo) {
+					t.PRStatus = &stages.TodoPRStatus{URL: changedDeliveryPR, State: "merged", HeadOID: "1111111111111111111111111111111111111111"}
+				})
 			}
 			waitsForReview(t, s, f, todo.ID, "Ready for owner verification")
 			f.judge = `{"changed":"Updated","link":"","how":"Inspect"}`
@@ -552,9 +553,9 @@ func TestOwnerPassRejectsSubstantiveDeliveryChanges(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "pr head sha changed":
-				s.todos.mu.Lock()
-				s.todos.todos[todo.ID].PRStatus = &stages.TodoPRStatus{URL: changedDeliveryPR, State: "merged", HeadOID: "2222222222222222222222222222222222222222"}
-				s.todos.mu.Unlock()
+				bookEditFull(s, todo.ID, func(t *todobook.Todo) {
+					t.PRStatus = &stages.TodoPRStatus{URL: changedDeliveryPR, State: "merged", HeadOID: "2222222222222222222222222222222222222222"}
+				})
 			case "new delivery issue":
 				if _, _, err := store.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{{URL: "https://github.com/example/app/issues/99", Role: repository.LinkRoleDelivery}}, "explicit"); err != nil {
 					t.Fatal(err)
@@ -563,7 +564,7 @@ func TestOwnerPassRejectsSubstantiveDeliveryChanges(t *testing.T) {
 
 			rejectChangedPass(t, s, todo.ID)
 			cur := todoNow(s, todo.ID)
-			if cur.DoneAt != nil || pendingDeliveryRecheck(cur.Supervision) == nil {
+			if cur.DoneAt != nil || todobook.PendingDeliveryRecheck(cur.Supervision) == nil {
 				t.Fatalf("substantive change (%s) was not blocked with recheck", tc)
 			}
 		})

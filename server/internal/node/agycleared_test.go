@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -258,8 +259,9 @@ func TestAgyClearedSurvivesRestartingAndPartialRefreshThenEvictsOnShellQuit(t *t
 	}
 
 	// While session.clear is restarting the pane, an empty host snapshot must NOT evict the cleared conversation.
-	if !n.switches().begin(agyTestRow, proto.Session{SessionID: agyTestRow, Agent: agyAgent, PaneID: agyTestPane}) {
-		t.Fatal("switches().begin failed")
+	release, ok := n.switching().Occupy(agyTestRow, proto.Session{SessionID: agyTestRow, Agent: agyAgent, PaneID: agyTestPane})
+	if !ok {
+		t.Fatal("the row could not be occupied")
 	}
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	listSessions(t, n)
@@ -267,7 +269,7 @@ func TestAgyClearedSurvivesRestartingAndPartialRefreshThenEvictsOnShellQuit(t *t
 	if !stillCleared {
 		t.Fatal("empty snapshot during restarting session.clear prematurely evicted the cleared conversation")
 	}
-	n.switches().end(agyTestRow)
+	release()
 
 	// Once the user quits agy back to a bare shell (not restarting, herdr answered with no agy row),
 	// the cleared conversation is evicted so a manual `agy --conversation <old>` in the same pane works again.
@@ -474,7 +476,7 @@ func TestAgyClearedRound2EdgeCases(t *testing.T) {
 // A clear that comes as a look at the pane is settled ends the conversation with the alias of its row: requests that name
 // the row do not reach the conversation left behind once the row is gone.
 func TestAgyClearEndsTheAliasOfALookUnderWay(t *testing.T) {
-	n := &Node{state: newState()}
+	n := &Node{state: newRecords()}
 	a := host.Agent{Agent: agyAgent, PaneID: agyTestPane, AgentSession: &host.AgentSession{Source: "herdr:antigravity_cli", Agent: agyAgent, Kind: "id", Value: agyTestID}}
 	seedLiveAgent(n, agyTestRow, a)
 	seedHostAnswer(n, host.Herdr, 1, []host.Agent{a}, nil)
@@ -485,19 +487,19 @@ func TestAgyClearEndsTheAliasOfALookUnderWay(t *testing.T) {
 	}
 	n.mu.Lock() // as restartClearedSession has it
 	done := crossing(func() { deps.Settle(agyTestRow, agyTestPane, look, panes.NewAgyBinding(agyTestID, true, look.Pair())) })
-	n.panes.ClearAgyPane(n.paneGrants(), agyTestPane, agyTestRow, agyTestID)
+	n.panes.ClearAgyPane(readonlyreport.NewPaneGrants(&n.reportGrants), agyTestPane, agyTestRow, agyTestID)
 	delete(n.agyShown, agyTestRow)
 	n.mu.Unlock()
 	<-done
 	deleteLiveAgent(n, agyTestRow)
-	if to := n.resolveSessionAlias("session.items", agyTestRow); to != agyTestRow || n.panes.View().AgyBound(agyTestPane) != (panes.AgyBinding{}) {
+	if to := n.ResolveSessionAlias("session.items", agyTestRow); to != agyTestRow || n.panes.View().AgyBound(agyTestPane) != (panes.AgyBinding{}) {
 		t.Fatalf("the cleared row reaches %s, bound to %q", to, n.panes.View().AgyBound(agyTestPane).Conversation())
 	}
 }
 
 // What a stop goes by is who runs where as it looks, not as its helpers were put together.
 func TestAgyCompanionStopLooksAtThePanesNow(t *testing.T) {
-	n := &Node{state: newState()}
+	n := &Node{state: newRecords()}
 	deps := n.agyCompanionStopDeps()
 	seedLiveAgent(n, agyTestRow, host.Agent{Agent: agyAgent, PaneID: agyTestPane})
 	seedAgyReport(n, agyTestPane, panes.NewAgyReport(agyTestID, "", "", time.Now()))

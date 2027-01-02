@@ -14,15 +14,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-type parkWatch = db.ParkWatchCondition
-type parkWatchObservation = db.ParkWatchObservation
 
 var errInvalidWatchResult = parkwatch.ErrInvalidResult
 var errWatchUnavailable = parkwatch.ErrUnavailable
@@ -38,14 +38,14 @@ type parkWatchStore interface {
 }
 
 // readParkWatch validates a new admission before approval or parking.
-func readParkWatch(w *parkWatch) error { return routinecheck.ValidateWatch(w) }
+func readParkWatch(w *todobook.ParkWatch) error { return routinecheck.ValidateWatch(w) }
 
 // parkWatchAsk is who asks to watch a command and why: the task it would park, the conversation or Agent that asked
 // (Machine, Session; never its own reviewer), and what the watch waits for. Agent: an ordinary Agent reported the wait
 // (report_to_supervisor); its task's supervisor reviews the command. Otherwise a supervising conversation parked the
 // task (task_review) and the internal reviewer above it reviews the command.
 type parkWatchAsk struct {
-	Todo                 Todo
+	Todo                 todobook.Todo
 	Machine, Session     string
 	Agent                bool
 	Target, Wake, Reason string
@@ -62,7 +62,7 @@ const parkWatchAutoApproveKey = settings.ParkWatchAutoApproveKey
 
 // parkWatchAllowedBySetting applies the independent opt-in switch to both low and high risk, never to forbidden or an
 // unknown risk. Callers reclassify immediately before this so a revoked operator allowlist cannot survive a restart.
-func (s *Service) parkWatchAllowedBySetting(ctx context.Context, w *parkWatch) bool {
+func (s *Service) parkWatchAllowedBySetting(ctx context.Context, w *todobook.ParkWatch) bool {
 	if w == nil || w.Risk != "low" && w.Risk != "high" {
 		return false
 	}
@@ -71,7 +71,7 @@ func (s *Service) parkWatchAllowedBySetting(ctx context.Context, w *parkWatch) b
 
 // approveParkWatch applies the current watch policy. If approval is needed, it either signals an opted-in recheck
 // or routes an approval card through the review flow in park_watch_route.go.
-func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *parkWatch) error {
+func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *todobook.ParkWatch) error {
 	if w == nil {
 		return errors.New("evidence.watch is required")
 	}
@@ -120,7 +120,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 	s.questions.mu.Lock()
 	pending, own := "", false
 	for id, q := range s.questions.m {
-		if !q.later || q.ix.ToolName != "park_watch" || !time.Now().Before(q.ix.ExpiresAt) {
+		if !q.later || !toolcaps.ForQuestion(q.ix.ToolName).Park() || !time.Now().Before(q.ix.ExpiresAt) {
 			continue
 		}
 		var other parkWatchPermission
@@ -170,7 +170,7 @@ func (s *Service) approveParkWatch(ctx context.Context, ask parkWatchAsk, w *par
 }
 
 // runParkWatchCheck executes once through the same capability and node path as polling. It never runs on the hub.
-func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.RoutineCheckResult, error) {
+func (s *Service) runParkWatchCheck(ctx context.Context, w *todobook.ParkWatch) (proto.RoutineCheckResult, error) {
 	if s.devs != nil {
 		if err := routinecheck.RequireWatchCapabilities(w, s.logicalHistory().PhysicalDevices()); err != nil {
 			return proto.RoutineCheckResult{}, err
@@ -181,13 +181,13 @@ func (s *Service) runParkWatchCheck(ctx context.Context, w *parkWatch) (proto.Ro
 }
 
 // preflightParkWatch validates an available execution result before parking. Polling handles temporary failures.
-func (s *Service) preflightParkWatch(ctx context.Context, w *parkWatch) error {
+func (s *Service) preflightParkWatch(ctx context.Context, w *todobook.ParkWatch) error {
 	result, err := s.runParkWatchCheck(ctx, w)
 	return routinecheck.PreflightWatch(*w, result, err)
 }
 
 // approveParkWatchOrRecheck turns a validated watch into a timed external wait only when a new approval is needed.
-func (s *Service) approveParkWatchOrRecheck(ctx context.Context, ask parkWatchAsk, p *Parked, source *string, target, until string) error {
+func (s *Service) approveParkWatchOrRecheck(ctx context.Context, ask parkWatchAsk, p *todobook.Parked, source *string, target, until string) error {
 	e := p.Evidence
 	if e == nil || e.Watch == nil {
 		if source != nil {
@@ -209,13 +209,13 @@ func (s *Service) approveParkWatchOrRecheck(ctx context.Context, ask parkWatchAs
 	case strings.TrimSpace(until) == "" || !p.Until.After(time.Now()):
 		return errors.New("a scheduled recheck requires an explicit future until")
 	}
-	e.Kind, e.URL, e.Watch, e.WatchFallback = parkExternalEvent, url, nil, assistantwire.WatchFallbackApprovalRequired
+	e.Kind, e.URL, e.Watch, e.WatchFallback = todobook.ParkExternalEvent, url, nil, assistantwire.WatchFallbackApprovalRequired
 	return nil
 }
 
 // authorizeParkWatchExecution re-evaluates live watch execution policy (low risk, opt-in setting,
 // exact grant, or live read-only autonomous gate check) without writing duplicate audit entries.
-func (s *Service) authorizeParkWatchExecution(ctx context.Context, st parkWatchStore, t Todo, p *TaskReview, w *parkWatch) (bool, string, error) {
+func (s *Service) authorizeParkWatchExecution(ctx context.Context, st parkWatchStore, t todobook.Todo, p *todobook.TaskReview, w *todobook.ParkWatch) (bool, string, error) {
 	settingAllowed := w.Risk != "low" && s.parkWatchAllowedBySetting(ctx, w)
 	allowed, reason, err := autonomy.AuthorizeParkWatchExecution(ctx, w.Risk, w.Machine, w.Command, settingAllowed, st.ParkWatchApproved, func() (autonomy.TrustDecision, bool) {
 		waitM, waitS, recordedBy := "", "", ""
@@ -229,7 +229,7 @@ func (s *Service) authorizeParkWatchExecution(ctx context.Context, st parkWatchS
 			fallback := ""
 			for _, a := range t.Agents {
 				if a.SessionID == session && a.MachineID != "" {
-					if a.active() {
+					if a.Active() {
 						return a.MachineID
 					}
 					if fallback == "" {
@@ -256,9 +256,12 @@ func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	tasks := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && t.Supervision.parking() != nil })
+	var tasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		tasks = s.book().ParkedTasks(ctx)
+	}
 	for _, t := range tasks {
-		p := t.Supervision.parking()
+		p := t.Supervision.Parking()
 		if p.WatchStopped || p.Evidence == nil || p.Evidence.Kind != "watch" || p.Evidence.Watch == nil {
 			continue
 		}
@@ -283,8 +286,8 @@ func (s *Service) sweepParkWatches(ctx context.Context, now time.Time) bool {
 }
 
 func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.ParkWatchRow, now time.Time) {
-	t, ok := s.todoNow(row.TodoID)
-	p := t.Supervision.parking()
+	t, ok := s.book().Now(row.TodoID)
+	p := t.Supervision.Parking()
 	if !ok || t.DoneAt != nil || p == nil || p.WatchStopped || !routinecheck.SameWatchRound(p.At, row.ParkAt) || !now.Before(p.Until) {
 		row.Stopped = true
 		_, _ = st.FinishParkWatch(ctx, row)
@@ -335,25 +338,13 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		row.WakeKey = decision.WakeKey()
 	}
 	if decision.FailedWait() {
-		s.todos.writing.Lock()
-		_, _, publishErr := s.updateSupervision(ctx, row.TodoID, func(v *Supervision) bool {
-			p := v.parking()
-			current, exists := s.todoNow(row.TodoID)
-			if !exists || current.DoneAt != nil || p == nil || p.WatchStopped || !routinecheck.SameWatchRound(p.At, row.ParkAt) {
-				return false
-			}
-			p.WatchObservation = &next
-			p.WatchStopped = true
-			p.ParkEndedAt = now.UTC()
-			p.AgentWait.Outcome = agentWaitOutcomeFailed
-			p.AgentWait.Failure = next.FailureMessage()
-			return true
-		})
-		s.todos.writing.Unlock()
+		out, publishErr := s.book().RecordWatch(ctx, todobook.NewWatchRecordInput(todobook.WithWatchRecordInputRow(row), todobook.WithWatchRecordInputObservation(next), todobook.WithWatchRecordInputFailedWait(true)), now, s.supervisionDB(), s.todoDB() != nil)
 		if publishErr != nil {
 			s.logf("task %s: publish failed AgentWait watch outcome; durable watch remains retryable: %v", row.TodoID, publishErr)
 			return
 		}
+		s.ledgerCommitEffects(ctx, row.TodoID, out)
+		s.notifyLedgerProgress(out.Progress())
 	}
 	changed, err := st.FinishParkWatch(ctx, row)
 	if err != nil || !changed {
@@ -363,44 +354,31 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 		s.startAgentWaitSweep(ctx, time.Now())
 		return
 	}
-	s.todos.writing.Lock()
-	_, _, publishErr := s.updateSupervision(ctx, row.TodoID, func(v *Supervision) bool {
-		p := v.parking()
-		current, exists := s.todoNow(row.TodoID)
-		if !exists || current.DoneAt != nil || p == nil || p.WatchStopped || !routinecheck.SameWatchRound(p.At, row.ParkAt) {
-			return false
-		}
-		p.WatchObservation = &next
-		return true
-	})
-	s.todos.writing.Unlock()
+	out, publishErr := s.book().RecordWatch(ctx, todobook.NewWatchRecordInput(todobook.WithWatchRecordInputRow(row), todobook.WithWatchRecordInputObservation(next)), now, s.supervisionDB(), s.todoDB() != nil)
 	if publishErr != nil {
 		s.logf("task %s: publish watch observation: %v", row.TodoID, publishErr)
+	} else {
+		s.ledgerCommitEffects(ctx, row.TodoID, out)
+		s.notifyLedgerProgress(out.Progress())
 	}
 	if row.WakeKey != "" {
 		s.wakeParkWatch(ctx, row, next)
 	}
 }
 
-func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o parkWatchObservation) {
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	v, changed, err := s.updateSupervision(ctx, row.TodoID, func(v *Supervision) bool {
-		p := v.parking()
-		current, exists := s.todoNow(row.TodoID)
-		if !exists || current.DoneAt != nil || p == nil || p.WatchStopped || !routinecheck.SameWatchRound(p.At, row.ParkAt) {
-			return false
-		}
-		p.WatchObservation = &o
-		v.State = reviewPending
-		return true
-	})
+func (s *Service) wakeParkWatch(ctx context.Context, row db.ParkWatchRow, o todobook.ParkWatchObservation) {
+	result, changed, err := s.book().WakeWatch(ctx, row, o, time.Now().UTC(), s.supervisionDB(), s.todoDB() != nil)
 	if err != nil {
 		s.logf("task %s: watch wake: %v", row.TodoID, err)
 	}
+	if err == nil {
+		s.ledgerCommitEffects(ctx, row.TodoID, result)
+		s.notifyLedgerProgress(result.Progress())
+	}
 	if changed {
+		v := result.Ledger()
 		s.logf("task %s: watch requested review park=%s hit=%t failures=%d terminal=%t", row.TodoID, row.ParkAt.Format(time.RFC3339Nano), o.Hit, o.Failures, o.FailureTerminal)
-		signal := superviseSignal{Todo: row.TodoID, Kind: sigReview, Key: reviewKey(&v), ParkWake: true}
+		signal := supervisequeue.Signal{Todo: row.TodoID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true}
 		signal.Detail = routinecheck.FailureAlertDetail(o, 3, 600)
 		s.signal(signal)
 	}
@@ -418,12 +396,12 @@ func (s *Service) startParkWatchSweep(ctx context.Context, now time.Time) {
 
 type agentParkWatchRequest = assistantwire.AgentWatchRequest
 
-func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
-	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerDecisionHeld(t.Supervision.state(t)) {
+func (s *Service) parkAgentWatch(ctx context.Context, t todobook.Todo, machine, session string, input agentParkWatchRequest, reason string, now time.Time) (string, error) {
+	if t.DoneAt != nil || t.Supervision == nil || taskapp.OwnerDecisionHeld(t.Supervision.StateOf(t)) {
 		return "", errors.New("watch requires your open supervised task without a pending owner decision or owner verification")
 	}
-	evidence := &ParkEvidence{Kind: "watch", Target: input.Target, Wake: input.Wake, NextActor: nextActorExternal, Watch: &input.Condition}
-	p, err := readPark(reason, input.Until, parkExternalEvent, evidence, now)
+	evidence := &todobook.ParkEvidence{Kind: "watch", Target: input.Target, Wake: input.Wake, NextActor: todobook.NextActorExternal, Watch: &input.Condition}
+	p, err := readPark(reason, input.Until, todobook.ParkExternalEvent, evidence, now)
 	if err != nil {
 		return "", err
 	}
@@ -431,31 +409,17 @@ func (s *Service) parkAgentWatch(ctx context.Context, t Todo, machine, session s
 	if err := s.approveParkWatch(ctx, ask, p.Evidence.Watch); err != nil {
 		return "", err
 	}
-	var admissionErr error
-	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(current Todo) bool {
-		bound, ok := s.taskOf(ctx, machine, session)
-		return ok && bound.ID == current.ID && current.DoneAt == nil && !taskapp.OwnerDecisionHeld(current.Supervision.state(current))
-	}, func(v *Supervision) bool {
-		var reading *parkWaitReading
-		reading, admissionErr = v.nextParkReading(p, nil)
-		if admissionErr != nil {
-			return false
-		}
-		p.Count, p.waitReading = reading.Count, reading
-		p.Evidence.RecordedBy = "agent:" + session
-		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewParked, Reason: p.Reason, Until: p.Until, WaitingOn: parkExternalEvent, Evidence: p.Evidence, Parks: reading.Count, WaitReading: reading})
-		v.State = reviewParked
-		return true
-	})
-	if err != nil {
-		return "", err
-	}
+	out, changed, admissionErr := s.book().ParkAgentWatch(ctx, t.ID, machine, session, p, s.settings(ctx).WatchStall, now, s.supervisionDB(), s.todoDB() != nil)
 	if admissionErr != nil {
 		return "", admissionErr
 	}
 	if !changed {
 		return "", errors.New("task changed or consecutive parking limit reached")
 	}
+	s.ledgerCommitEffects(ctx, t.ID, out)
+	s.notifyLedgerProgress(out.Progress())
+	parked := out.LedgerPtr().Parking() // the answer carries the count this park came to
+	p.Count, p.WaitReading = parked.Parks, parked.WaitReading
 	return parkedAnswerForPolicy(t.ID, p, s.location(ctx), false), nil
 }
 
@@ -470,7 +434,7 @@ const (
 // reviewer's allow of a read-only query. The reviewer is never the requester: the route refuses that answer
 // (answerParkWatchCard, routedTo), and the binding says so too.
 func (s *Service) recordParkWatchPermission(ctx context.Context, ix proto.Interaction, r proto.Resolution) error {
-	if ix.ToolName != "park_watch" || ix.Kind != proto.IxPermission {
+	if !toolcaps.ForQuestion(ix.ToolName).Park() || ix.Kind != proto.IxPermission {
 		return nil
 	}
 	var input parkWatchPermission

@@ -102,7 +102,7 @@ func (f *kbInboxFixture) line(at time.Time, sender, text string) assistantwire.K
 func kbReceived(at time.Time, sender string, texts ...string) record.InboxChainEntry {
 	e := record.InboxChainEntry{Kind: record.ChainReceived, At: at, Sender: sender, Count: len(texts)}
 	for _, x := range texts {
-		e.Messages = append(e.Messages, InboxChainMessage{Sender: sender, Text: x})
+		e.Messages = append(e.Messages, assistantwire.InboxChainMessage{Sender: sender, Text: x})
 	}
 	return e
 }
@@ -154,7 +154,7 @@ func TestKBChatInboxJoin(t *testing.T) {
 	if got, want := kbInboxIDs(list), []string{open.ID, older.ID, survivor.ID, filed.ID}; !slices.Equal(got, want) {
 		t.Fatalf("listed %v, want %v", got, want)
 	}
-	if x := list[0]; x.Tier != record.TierAction || x.Status != StatusAction || x.Summary != "Asks for a review" || !x.DoneAt.IsZero() || !x.UpdatedAt.Equal(at) {
+	if x := list[0]; x.Tier != record.TierAction || x.Status != record.StatusAction || x.Summary != "Asks for a review" || !x.DoneAt.IsZero() || !x.UpdatedAt.Equal(at) {
 		t.Fatalf("the open item: %+v", x)
 	}
 	if x := list[3]; x.Tier != TierNoise || x.DoneAt.IsZero() || !x.DoneAt.Equal(done) || x.Status != "" {
@@ -290,7 +290,7 @@ func TestKBChatInboxMessageRows(t *testing.T) {
 	cut.Chain = []record.InboxChainEntry{kbReceived(t1.Add(25*time.Minute), "Cara", clip(long, 40))}
 	own := t1.Add(30 * time.Minute)
 	timed := kbConnectorItem("larkx:c1:3", "larkx", "c1", t1)
-	timed.Chain = []record.InboxChainEntry{{Kind: record.ChainReceived, At: own.Add(time.Hour), Messages: []InboxChainMessage{
+	timed.Chain = []record.InboxChainEntry{{Kind: record.ChainReceived, At: own.Add(time.Hour), Messages: []assistantwire.InboxChainMessage{
 		{Sender: "Dan", Text: "At its own time", At: &own}, {Sender: "Dan", Text: "Never archived"}}}}
 	f.add(it, cut, timed)
 

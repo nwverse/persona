@@ -5,6 +5,7 @@ package node
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,7 +23,7 @@ func TestAgyDesktopMCPReconcileAndInvariants(t *testing.T) {
 
 	home := t.TempDir()
 	dir := filepath.Join(home, ".persona")
-	bin := filepath.Join(dir, "bin", execName(nodeproto.ProgramPersonaNode))
+	bin := filepath.Join(dir, "bin", doctor.ExecName(nodeproto.ProgramPersonaNode))
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -31,6 +32,7 @@ func TestAgyDesktopMCPReconcileAndInvariants(t *testing.T) {
 	}
 
 	n := &Node{home: home, dir: dir, bin: bin}
+
 	cfgPath := n.agyDesktopMCPConfigFile()
 
 	// 1. Desktop absent -> ensureAgyDesktopMCP does nothing and creates no config file.
@@ -178,7 +180,7 @@ func TestAgyDesktopMCPMalformedSymlinkAndCustomDir(t *testing.T) {
 
 	home := t.TempDir()
 	customDir := filepath.Join(home, ".persona-alt")
-	bin := filepath.Join(customDir, "bin", execName(nodeproto.ProgramPersonaNode))
+	bin := filepath.Join(customDir, "bin", doctor.ExecName(nodeproto.ProgramPersonaNode))
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}

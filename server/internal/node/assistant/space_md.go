@@ -14,19 +14,28 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 )
 
+// SpaceMDCodec translates SPACE.md reads and edits without pulling the spacedoc adapter into this library package.
+type SpaceMDCodec struct {
+	read        func(content string) (digest, state string)
+	humanEdit   func(old, content string) (next, refused string)
+	stateUpdate func(old, state string) (next, refused string)
+}
+
+// NewSpaceMDCodec constructs a SpaceMDCodec from pure read/edit functions.
+func NewSpaceMDCodec(
+	read func(content string) (digest, state string),
+	humanEdit func(old, content string) (next, refused string),
+	stateUpdate func(old, state string) (next, refused string),
+) SpaceMDCodec {
+	return SpaceMDCodec{read: read, humanEdit: humanEdit, stateUpdate: stateUpdate}
+}
+
 // A track's SPACE.md, read and written for the manager (#13472, nodeproto.TrackSpaceMD, docs/assistant/health.md
 // "Tracks and kinds"): the whole file the user edits in the apps, refused when it changes a block Persona manages or
 // its markers (byte for byte) or when the file changed since it was read; and the state block alone, which the track's
 // conversations replace (space_state_update), leaving every other byte as it was. Every write first keeps the file it
 // replaces in .space/history/, the latest SpaceHistoryKeep of them. The file is read without following a link and
 // written atomically.
-
-// SpaceMDCodec translates SPACE.md content, digests and managed-block edits for SpaceMDCall.
-type SpaceMDCodec interface {
-	Read(content string) (digest, state string)
-	ApplyHumanEdit(old, content string) (next, refused string)
-	ApplyStateUpdate(old, state string) (next, refused string)
-}
 
 // SpaceHistoryKeep is how many earlier SPACE.md files .space/history/ keeps.
 const SpaceHistoryKeep = 20
@@ -37,12 +46,20 @@ var spaceMDMu sync.Mutex
 // errSpaceMDTooLarge: the SPACE.md is over SpaceMDLimit; it is edited on the computer, not here.
 var errSpaceMDTooLarge = errors.New("SPACE.md is larger than 64 KB")
 
-// SpaceMDCall does c in track directory dir using codec for document parsing/edits and now for backup timestamps
-// (defaulting to time.Now when nil).
-func SpaceMDCall(dir string, c assistantwire.SpaceMDCall, codec SpaceMDCodec, now func() time.Time) (assistantwire.SpaceMD, error) {
-	if codec == nil {
-		return assistantwire.SpaceMD{}, errors.New("assistant.space_md: missing codec")
+// SpaceMDRPC validates the request directory, resolves it with resolveDir, and runs SpaceMDCall.
+func SpaceMDRPC(c assistantwire.SpaceMDCall, resolveDir func(string) (string, error), codec SpaceMDCodec) (assistantwire.SpaceMD, error) {
+	if c.Dir == "" || strings.Contains(c.Dir, "..") {
+		return assistantwire.SpaceMD{}, errors.New("bad assistant.space_md params")
 	}
+	dir, err := resolveDir(c.Dir)
+	if err != nil {
+		return assistantwire.SpaceMD{}, err
+	}
+	return SpaceMDCall(dir, c, codec, nil)
+}
+
+// SpaceMDCall does c in track directory dir using codec and now for backup timestamps (defaulting to time.Now when nil).
+func SpaceMDCall(dir string, c assistantwire.SpaceMDCall, codec SpaceMDCodec, now func() time.Time) (assistantwire.SpaceMD, error) {
 	if err := CheckSpaceDir(dir, c.Slug); err != nil {
 		return assistantwire.SpaceMD{}, err
 	}
@@ -66,7 +83,7 @@ func SpaceMDCall(dir string, c assistantwire.SpaceMDCall, codec SpaceMDCodec, no
 	case err != nil:
 		return assistantwire.SpaceMD{}, err
 	}
-	cur := spaceMDOf(codec, old)
+	cur := spaceMDOf(old, codec)
 	refused := func(why string) (assistantwire.SpaceMD, error) {
 		cur.Refused = why
 		return cur, nil
@@ -79,9 +96,9 @@ func SpaceMDCall(dir string, c assistantwire.SpaceMDCall, codec SpaceMDCodec, no
 		if c.BaseDigest != cur.Digest {
 			return refused(assistantwire.SpaceMDStale)
 		}
-		next, why = codec.ApplyHumanEdit(old, c.Content)
+		next, why = codec.humanEdit(old, c.Content)
 	case assistantwire.SpaceMDPutState:
-		next, why = codec.ApplyStateUpdate(old, c.State)
+		next, why = codec.stateUpdate(old, c.State)
 	default:
 		return assistantwire.SpaceMD{}, fmt.Errorf("assistant.space_md: unknown op %q", c.Op)
 	}
@@ -97,7 +114,7 @@ func SpaceMDCall(dir string, c assistantwire.SpaceMDCall, codec SpaceMDCodec, no
 	if err := writeFileAtomic(path, []byte(next)); err != nil {
 		return assistantwire.SpaceMD{}, err
 	}
-	return spaceMDOf(codec, next), nil
+	return spaceMDOf(next, codec), nil
 }
 
 // readSpaceMDWhole reads a track's SPACE.md whole, as ReadSpaceMD does (a plain file, never through a link), or
@@ -122,8 +139,8 @@ func readSpaceMDWhole(path string) (string, error) {
 }
 
 // spaceMDOf is content as the manager is answered it.
-func spaceMDOf(codec SpaceMDCodec, content string) assistantwire.SpaceMD {
-	digest, state := codec.Read(content)
+func spaceMDOf(content string, codec SpaceMDCodec) assistantwire.SpaceMD {
+	digest, state := codec.read(content)
 	return assistantwire.SpaceMD{Content: content, Digest: digest, State: state}
 }
 

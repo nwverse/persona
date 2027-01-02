@@ -286,8 +286,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
 	var answerImgs botcard.AnswerImageResolver
 	if !read {
-		allowLocal := r.Ext["chat"] == "" && r.Ext["thread"] == "" && r.TargetKind != targetAgent
-		answerImgs = s.answerImageResolver(r.MachineID, allowLocal)
+		answerImgs = s.answerImageResolver(r)
 	}
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
@@ -370,6 +369,12 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 		f.finishReactions(ctx, r, final, end, waiting)
 		return nil
+	}
+	// A wake without an open message id has exactly one send. Refer to the request on that card.
+	if question := r.Ext[readWakeQuoteKey]; question != "" && len(cards) != 0 {
+		cards = cards[:1]
+		cards[0].card.Note(botcard.EscapeMarkdown(question))
+		cards[0].fallback = question + "\n\n" + cards[0].fallback
 	}
 	to := runTo(r.Ext)
 	if strictTopic {
@@ -499,8 +504,9 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 		delivery.AllRefused = delivery.AllRefused && s.h.AnswerDefinitelyRejected(err)
 		if err != nil {
-			if i == 0 && s.h.Unreachable(err) {
-				return err // nothing went out: the whole answer is tried again later
+			if (i == 0 && s.h.Unreachable(err)) || (read && isReplyBudgetUnavailable(err)) {
+				missing = nil
+				return err // nothing went out (or /read budget unavailable): retry later under the same keys
 			}
 			s.logf("bots: answer: %v", err)
 			missing = append(missing, i+1)
@@ -565,7 +571,7 @@ func (f feishuSink) finishReactions(ctx context.Context, r *channel.Run, final b
 		return
 	}
 	for _, m := range append(r.Folded, channel.Folded{ReplyTo: r.ReplyTo, Ext: r.Ext}) {
-		if m.ReplyTo == "" {
+		if m.ReplyTo == "" || assistantwire.FeishuMentionWakeSynthetic(m.ReplyTo) {
 			continue
 		}
 		if rx := m.Ext["reaction"]; rx != "" {

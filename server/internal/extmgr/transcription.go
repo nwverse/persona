@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/nodeslots"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -136,7 +136,7 @@ func transcriptionInstallOf(r extension.Record) string {
 	case extension.SourceBuiltin, extension.SourceHubJSON:
 		return r.Source + ":" + r.ID
 	}
-	return r.Source + ":" + r.StorageKey() + "@" + strconv.FormatInt(extensionIdentityTimestamp(r.InstalledAt), 10)
+	return r.Source + ":" + r.StorageKey() + "@" + strconv.FormatInt(nodeslots.Stamp(r.InstalledAt), 10)
 }
 
 // transcriptionRef is the extension and contribution ref names: "" the built-in voice extension's (its
@@ -195,13 +195,4 @@ func (h *Manager) beginTranscriber(ctx context.Context, ref string) (hp *hubExte
 		return nil, "", nil, fmt.Errorf("transcription %s/%s: %w", hp.id, cid, ErrNoTranscriber)
 	}
 	return hp, cid, end, nil
-}
-
-// transcriptionPath says whether rest, a path on an extension's own HTTP side (the part after
-// /api/v1/extensions/<id>), is under /transcription/: the manager's only, never the apps' forward. rest is the
-// decoded path, so an escaped spelling (%74ranscription, %2F) is caught too, and dot segments and doubled slashes
-// are cleaned first; the case is ignored, for a program whose router ignores it.
-func transcriptionPath(rest string) bool {
-	first, _, _ := strings.Cut(strings.TrimPrefix(path.Clean("/"+rest), "/"), "/")
-	return strings.EqualFold(first, transcriptionPoint)
 }

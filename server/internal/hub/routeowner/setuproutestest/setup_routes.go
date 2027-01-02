@@ -85,7 +85,7 @@ func CheckRoutes(t *testing.T, fixture Fixture) {
 	full := fixture.FullOne
 	presetBody := `{"preset":"daily"}`
 	const conditionalPath = "/api/v1/assistant/onboard-presets/conditional-apply"
-	const conditionalBody = `{"changes":[{"key":"assistant.readonly_mode","before":{"kind":"unset"},"after":{"kind":"text","text":"prompt"}}]}`
+	const conditionalBody = `{"changes":[{"key":"assistant.task_workspace_preference","before":{"kind":"text","text":"prefer-existing"},"after":{"kind":"text","text":"prefer-new"}}]}`
 	prefBody := `{"preferences":[{"key":"device.theme","policy":"follow-account","account_value":"dark","device_value":"light","default_value":"system"}]}`
 	startBody := `{"device_id":"device-full-one","receipt_id":"start-one"}`
 	completeBody := `{"device_id":"device-full-one","receipt_id":"complete-computer","step_id":"computer"}`
@@ -178,8 +178,8 @@ func CheckRoutes(t *testing.T, fixture Fixture) {
 		if undo.status != http.StatusOK || store.Puts() != before+2 {
 			t.Fatalf("conditional undo = %d %s; writes = %d", undo.status, undo.body, store.Puts()-before)
 		}
-		if _, err := store.Setting(t.Context(), settings.ProfileKey, &profile); err != nil || profile["readonly_mode"] != nil {
-			t.Fatalf("conditional undo left readonly_mode = %s; error = %v", profile["readonly_mode"], err)
+		if _, err := store.Setting(t.Context(), settings.ProfileKey, &profile); err != nil || string(profile["task_workspace_preference"]) != `"prefer-existing"` {
+			t.Fatalf("conditional undo left task_workspace_preference = %s; error = %v", profile["task_workspace_preference"], err)
 		}
 		stale := call(http.MethodPost, conditionalPath, full, string(reply.Undo))
 		var conflict struct {

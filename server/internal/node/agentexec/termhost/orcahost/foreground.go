@@ -51,7 +51,7 @@ func (h *Host) PaneForeground(ctx context.Context, pane host.PaneRef) ([]string,
 		return nil, err
 	}
 	if !supported {
-		procs, err := h.local.Processes(ProcessesMaxAge)
+		procs, err := h.probes.Processes(ProcessesMaxAge)
 		if err != nil {
 			return nil, fmt.Errorf("orca: cannot tell what runs in %s: %w", pane.ID, err)
 		}
@@ -68,7 +68,7 @@ func (h *Host) PaneForeground(ctx context.Context, pane host.PaneRef) ([]string,
 	case p.HasChildren():
 		return nil, fmt.Errorf("%w in %s: something other than the shell is in front", errOrcaCannotTell, pane.ID)
 	}
-	shell := h.local.ShellName(p.ShellPID())
+	shell := h.probes.ShellName(p.ShellPID())
 	if shell == "" {
 		return nil, fmt.Errorf("%w in %s: the shell in front has no name", errOrcaCannotTell, pane.ID)
 	}

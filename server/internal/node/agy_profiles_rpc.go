@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -117,7 +118,7 @@ func (n *Node) agyProfilesView() (assistantwire.AgyProfiles, error) {
 	mode := readAgyPoolMode(n.home)
 	out := assistantwire.AgyProfiles{PoolMode: mode}
 	seen := map[string]string{}
-	dataDir, _ := n.agyDataRootForEnv(nil)
+	dataDir, _ := modelpool.AgyDataRootForEnv(nil, n.home, n.agyDataRoot())
 	identity, signedIn, isolation := agy.DefaultSignIn(filepath.Join(dataDir, agyProfileToken), nil, agyRuntimeGOOS, agy.KeychainStampFn)
 	out.Profiles = append(out.Profiles, assistantwire.AgyProfileView{
 		Launcher: "agy", Enabled: proto.BoolTrue, SignedIn: signedIn, PoolMode: mode, IsolationMode: isolation,

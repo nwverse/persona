@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,7 +30,7 @@ func runtimeListNode(tb testing.TB, rows int) *Node {
 		list[i] = proto.Session{SessionID: listID(i), Agent: "pi", Status: proto.StatusIdle, Title: fmt.Sprintf("task %d", i),
 			Cwd: fmt.Sprintf("/work/p%d", i%5), UpdatedAt: listT0.Add(time.Duration(i%7) * time.Minute), Rev: int64(1000 + i)}
 	}
-	n.runtimes.setSessions(h, list)
+	n.runtimes.SetSessions(h, list)
 	return n
 }
 
@@ -71,12 +72,12 @@ func BenchmarkSessionList(b *testing.B) {
 	}{{"runtime/50", 50, runtimeListNode}, {"runtime/300", 300, runtimeListNode}, {"transcripts/80", 80, transcriptListNode}} {
 		b.Run(c.name, func(b *testing.B) {
 			n := c.node(b, c.rows)
-			if got := len(n.sessionList(context.Background(), false)); got != c.rows {
+			if got := len(n.listing().List(context.Background(), false)); got != c.rows {
 				b.Fatalf("listed %d sessions, want %d", got, c.rows)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				n.sessionList(context.Background(), false)
+				n.listing().List(context.Background(), false)
 			}
 		})
 	}
@@ -88,7 +89,7 @@ func BenchmarkSessionList(b *testing.B) {
 func TestSessionListAllocatesOneList(t *testing.T) {
 	const rows = 300
 	n := runtimeListNode(t, rows)
-	per := bytesPerRun(20, func() { n.sessionList(context.Background(), false) })
+	per := bytesPerRun(20, func() { n.listing().List(context.Background(), false) })
 	if most := 1.125 * rows * float64(unsafe.Sizeof(proto.Session{})); per > most {
 		t.Errorf("a list of %d rows allocates %.0f bytes, want at most %.0f", rows, per, most)
 	}
@@ -101,7 +102,7 @@ func TestSessionListAllocatesOneList(t *testing.T) {
 func keepFixture(t *testing.T, scoped bool) *Node {
 	t.Helper()
 	n, h := listNode(t)
-	n.cdirs.blocked = []string{"/work/blocked"}
+	testSetBlocked(n, []string{"/work/blocked"})
 	if scoped {
 		n.sessionScope = &nodeSessionScope{dir: "/work", claude: filepath.Join(n.home, ".claude"), codex: filepath.Join(n.home, ".codex")}
 	}
@@ -109,7 +110,7 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 	for i := 3; i >= 1; i-- { // live panes with no transcript yet: tied at zero
 		seedLiveAgent(n, listID(i), host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo", PaneID: fmt.Sprintf("p%d", i)})
 	}
-	n.runtimes.setSessions(h, []proto.Session{
+	n.runtimes.SetSessions(h, []proto.Session{
 		{SessionID: listID(10), Agent: "pi", Status: proto.StatusIdle, Title: "tied a", Cwd: "/work/app", UpdatedAt: at(5), Rev: 10},
 		{SessionID: listID(11), Agent: "pi", Status: proto.StatusWorking, Title: "tied b", Cwd: "/work/app", UpdatedAt: at(5), Rev: 11},
 		{SessionID: listID(12), Agent: "pi", Status: proto.StatusIdle, Title: "blocked", Cwd: "/work/blocked/x", UpdatedAt: at(9)},
@@ -124,8 +125,8 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 		{SessionID: listID(18), Agent: "pi", Status: proto.StatusIdle, Title: "never used", Cwd: "/work/app"},
 		{SessionID: listID(19), Agent: "pi", Status: proto.StatusOffline, Title: "listed twice, offline here", Cwd: "/work/app", UpdatedAt: at(4)},
 	})
-	other := n.runtimes.add(nil) // the one running 19 answers for it
-	n.runtimes.setSessions(other, []proto.Session{
+	other := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{}) // the one running 19 answers for it
+	n.runtimes.SetSessions(other, []proto.Session{
 		{SessionID: listID(19), Agent: "pi", Status: proto.StatusWorking, Title: "listed twice, running here", Cwd: "/work/app", UpdatedAt: at(6)},
 	})
 	n.processes.Register(listID(20), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(listID(20)), Cwd: "/work/blocked/assistant", LastActive: at(8)}))
@@ -142,7 +143,7 @@ func TestSessionListKeepPassGolden(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
 		n := keepFixture(t, scoped)
 		fmt.Fprintf(&got, "scoped=%v\n", scoped)
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			b, err := json.Marshal(s)
 			if err != nil {
 				t.Fatal(err)

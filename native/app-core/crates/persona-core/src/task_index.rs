@@ -78,27 +78,7 @@ fn launched_id(text: &str) -> Option<&str> {
 }
 
 fn started_at(item: &Item) -> Option<String> {
-    let value = item.ts.as_deref()?;
-    let (local, offset) = if value.ends_with('Z') {
-        (value.to_owned(), 0_i128)
-    } else if value.len() >= 25 && matches!(value.as_bytes().get(value.len() - 6), Some(b'+' | b'-')) {
-        let split = value.len() - 6;
-        let suffix = &value[split..];
-        let sign = if suffix.as_bytes().first() == Some(&b'+') {
-            1_i128
-        } else {
-            -1_i128
-        };
-        let hour = suffix.get(1..3)?.parse::<i128>().ok()?;
-        let minute = suffix.get(4..6)?.parse::<i128>().ok()?;
-        if suffix.as_bytes().get(3) != Some(&b':') || hour >= 24 || minute >= 60 {
-            return None;
-        }
-        (format!("{}Z", &value[..split]), sign * (hour * 3_600 + minute * 60))
-    } else {
-        return None;
-    };
-    let nanos = utc_timestamp(&local)? - offset * 1_000_000_000;
+    let nanos = utc_timestamp(item.ts.as_deref()?)?;
     // The lines fixture uses ISO8601DateFormatter without fractional seconds, unlike turn timestamps.
     timestamp_text(nanos.div_euclid(1_000_000_000) * 1_000_000_000)
 }
@@ -221,8 +201,17 @@ mod tests {
             ("2026-01-01T08:01:00+08:00", "2026-01-01T00:01:00Z"),
             ("2026-01-01T00:01:00.500Z", "2026-01-01T00:01:00Z"),
             ("2025-12-31T19:01:00-05:00", "2026-01-01T00:01:00Z"),
+            ("1970-01-01T07:59:59.999999999+08:00", "1969-12-31T23:59:59Z"),
         ] {
             assert_eq!(started_at(&item(input)).as_deref(), Some(expected));
+        }
+        for omitted in [
+            "2026-01-01T00:00:00++1:00",
+            "2026-01-01T00:00:00-00:-1",
+            "0000-01-01T00:00:00+00:01",
+            "9999-12-31T23:59:59-00:01",
+        ] {
+            assert_eq!(started_at(&item(omitted)), None, "{omitted}");
         }
     }
 

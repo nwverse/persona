@@ -9,7 +9,8 @@ import (
 func (n *Node) fileEditor() *filelocal.Editor {
 	n.machineEditorOnce.Do(func() {
 		if n.machineEditor == nil {
-			n.machineEditor = filelocal.NewEditor(filesHost{n: n}, filesHost{n: n})
+			host := n.filesHost()
+			n.machineEditor = filelocal.NewEditor(host, host)
 		}
 	})
 	return n.machineEditor
@@ -18,6 +19,10 @@ func (n *Node) fileEditor() *filelocal.Editor {
 // initFileEngines runs while the Node is built, so concurrent requests only
 // read the owner fields.
 func (n *Node) initFileEngines() {
+	if n.uploads == nil {
+		n.uploads = filelocal.NewUploads(uploadFS{})
+	}
 	editor := n.fileEditor()
-	n.machineMaker = filelocal.NewMaker(filesHost{n: n}, filesHost{n: n}, editor)
+	host := n.filesHost()
+	n.machineMaker = filelocal.NewMaker(host, host, editor)
 }

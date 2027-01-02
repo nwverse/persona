@@ -79,6 +79,12 @@ func newManaged(t *testing.T, contributes string) *managed {
 
 func startManaged(t *testing.T, store *db.DB) *managed {
 	t.Helper()
+	return startManagedWith(t, store, nil, extmgr.FeishuBotSettings{})
+}
+
+// startManagedWith also takes a changed configuration and the bot's saved settings.
+func startManagedWith(t *testing.T, store extmgr.Store, change func(*extmgr.Config), bot extmgr.FeishuBotSettings) *managed {
+	t.Helper()
 	ctx := t.Context()
 	// The program is this test binary, outside its package.
 	if err := store.PutSetting(ctx, "extension_sandbox", json.RawMessage(`{"seeded":true,"on":{"example":false}}`)); err != nil {
@@ -89,9 +95,16 @@ func startManaged(t *testing.T, store *db.DB) *managed {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	config := &extmgr.Config{Listen: ":18660", Token: "synthetic", PublicURL: "http://hub.example:18660"}
+	if change != nil {
+		change(config)
+		if err := store.PutSetting(ctx, "bots.feishu", bot); err != nil {
+			t.Fatal(err)
+		}
+	}
 	m := &managed{t: t, dir: dir}
 	m.manager = extmgr.New(extmgr.Options{Dir: filepath.Join(dir, "home"), Store: store, Lang: func() i18n.Lang { return i18n.En },
-		Config: &extmgr.Config{Listen: ":18660", Token: "synthetic", PublicURL: "http://hub.example:18660"},
+		Config: config,
 		Logf: func(format string, args ...any) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -109,8 +122,8 @@ func startManaged(t *testing.T, store *db.DB) *managed {
 	return m
 }
 
-// install installs id from a directory; parts are its manifest's permissions and contributions.
-func (m *managed) install(id, parts string) {
+// install installs a directory and reports whether it reconnected retained test data.
+func (m *managed) install(id, parts string) bool {
 	m.t.Helper()
 	pkg := filepath.Join(m.dir, "pkg-"+id)
 	for name, body := range packageFiles(m.t, id, "1.0.0", parts) {
@@ -123,7 +136,22 @@ func (m *managed) install(id, parts string) {
 		}
 	}
 	preview := m.do("POST", "/api/v1/extensions/-/preview", map[string]any{"source": "dir:" + pkg}, http.StatusOK)
-	m.do("POST", "/api/v1/extensions/-/install", map[string]any{"preview_id": preview["preview_id"], "permissions_digest": preview["permissions_digest"]}, http.StatusOK)
+	body := map[string]any{"permissions_digest": preview["permissions_digest"]}
+	key := preview["preview_id"].(string)
+	offer, reconnect := preview["reconnect"].(map[string]any)
+	if reconnect {
+		// Reinstalling after keep_data must explicitly reconnect the test's note.
+		items, _ := offer["items"].([]any)
+		if len(items) != 1 {
+			m.t.Fatalf("expected one retained record space, got %d", len(items))
+		}
+		item := items[0].(map[string]any)
+		body["storage_confirmation"] = map[string]any{"preview_id": key, "choices": map[string]any{key: item["request_id"]}}
+	} else {
+		body["preview_id"] = key
+	}
+	m.do("POST", "/api/v1/extensions/-/install", body, http.StatusOK)
+	return reconnect
 }
 
 // packageFiles is a package whose program is this test binary.

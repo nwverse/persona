@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -19,7 +20,7 @@ import (
 // Claude transcripts and unhooked live panes, while still discovering BypassAvailable on live Claude panes.
 func TestSessionListScansLiveClaudesOnceAcrossOfflineAndLiveRows(t *testing.T) {
 	n := transcriptListNode(t, 20)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 	liveBypassID := listID(101)
 	livePlainID := listID(102)
@@ -41,7 +42,7 @@ func TestSessionListScansLiveClaudesOnceAcrossOfflineAndLiveRows(t *testing.T) {
 	t.Cleanup(func() { processArgv = oldArgv })
 
 	before := n.liveClaudeScans.Load()
-	rows := n.sessionList(context.Background(), false)
+	rows := n.listing().List(context.Background(), false)
 	scans := n.liveClaudeScans.Load() - before
 	if scans != 1 {
 		t.Fatalf("liveClaudes scanned %d times in one sessionList pass, want 1", scans)
@@ -69,7 +70,7 @@ func TestSessionListScansLiveClaudesOnceAcrossOfflineAndLiveRows(t *testing.T) {
 
 func TestDecorateOfflineRowDoesNotScanLiveClaudes(t *testing.T) {
 	n, _ := listNode(t)
-	n.hooks = newHookTurns()
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 	before := n.liveClaudeScans.Load()
 	row := proto.Session{SessionID: listID(200), Agent: "claude", Status: proto.StatusOffline}
@@ -91,20 +92,27 @@ func TestListStartedBoundsListPushWait(t *testing.T) {
 	listPushWait = 40 * time.Millisecond
 	t.Cleanup(func() { listPushWait = oldWait })
 
-	// Simulate an in-flight slow sessionList build in listPush.
-	n.listPush.mu.Lock()
-	n.listPush.building = true
-	n.listPush.mu.Unlock()
+	// Start a real in-flight build so listStarted must wait at most listPushWait and queue a coalesced follow-up.
+	startedBuild := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	n.listPush.Run(func(bool) {
+		select {
+		case <-startedBuild:
+		default:
+			close(startedBuild)
+		}
+		<-releaseBuild
+	}, false)
+	<-startedBuild
 	t.Cleanup(func() {
-		n.listPush.mu.Lock()
-		n.listPush.building = false
-		n.listPush.again = false
-		n.listPush.next = nil
-		n.listPush.mu.Unlock()
+		_ = c1.Close()
+		_ = c2.Close()
+		close(releaseBuild)
+		n.listPush.Drain()
 	})
 
 	start := time.Now()
-	started, err := n.listStartedAtGen(h, h.currentProfileGen(), proto.Session{
+	started, err := n.listStartedAtGen(h, h.CurrentProfileGen(), proto.Session{
 		SessionID: agyAgent + "-" + listID(300),
 		Agent:     agyAgent,
 		Status:    proto.StatusIdle,
@@ -120,9 +128,7 @@ func TestListStartedBoundsListPushWait(t *testing.T) {
 	if elapsed > 500*time.Millisecond {
 		t.Fatalf("listStarted blocked for %v with listPushWait=%v", elapsed, listPushWait)
 	}
-	n.listPush.mu.Lock()
-	again := n.listPush.again
-	n.listPush.mu.Unlock()
+	again := n.listPush.Again()
 	if !again {
 		t.Errorf("listStarted did not queue a coalesced follow-up list push")
 	}

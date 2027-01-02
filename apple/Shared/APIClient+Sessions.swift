@@ -275,6 +275,7 @@ nonisolated extension APIClient {
         }
         let parts = ref.split(separator: "/", maxSplits: 2).map(String.init)
         guard parts.count == 3 else { throw APIError(status: 0, message: "bad image ref") }
+        try refuseShut("GET", "/api/v1/sessions/\(parts[0])/\(parts[1])/items")
         let previewPx = Self.clampedImagePreview(preview)
         let queryVersion = (previewPx != nil && version?.isEmpty == false) ? version : nil
         if transport != nil || config.isDemo {
@@ -322,6 +323,7 @@ nonisolated extension APIClient {
             let segment = HubPath.segment(id)
             return try await get(sp(k) + "/items/\(segment)/full", extraHeaders: itemHeaders)
         }
+        try refuseShut("GET", sp(k) + "/items")
         var req = URLRequest(url: itemURL(machine: k.machineID, session: k.sessionID, item: id, "full"), timeoutInterval: 60)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
@@ -346,7 +348,7 @@ nonisolated extension APIClient {
         if base.hasSuffix("/") { base.removeLast() }
         comps.percentEncodedPath = base + "/api/v1/sessions/\(machine)/\(session)/items/\(id)/\(what)"
         if !queryItems.isEmpty { comps.queryItems = queryItems }
-        return HubTransport.resolve(comps.url!, hub: config.url)
+        return config.routed(comps.url!)
     }
 
     struct NewerResponse: Decodable, Sendable {

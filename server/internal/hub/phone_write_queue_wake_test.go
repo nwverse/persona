@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -97,13 +98,13 @@ func phoneWakeTestHub(t *testing.T, configured bool) (*Hub, *fleetPushSink, *pho
 	store := &phoneWakeAdmissionStore{Store: newMeshStore()}
 	h.store = store
 	sink := &fleetPushSink{}
-	h.push.relay = &http.Client{Transport: sink}
+	setRelay(h, sink)
 	if configured {
 		key, err := ecdh.P256().GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.push.register(Device{DeviceID: "phone", Name: "phone", Kind: "iphone", APNSToken: "phone-device",
+		if err := register(h.push, push.Device{DeviceID: "phone", Name: "phone", Kind: "iphone", APNSToken: "phone-device",
 			Topic: "app.example", PushKey: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()),
 			RelayURL: "https://relay.example", RelayGrant: "grant-phone"}); err != nil {
 			t.Fatal(err)

@@ -71,12 +71,16 @@ func TestDispatchBackgroundLostAcknowledgement(t *testing.T) {
 	}
 	exec(`UPDATE supervised_jobs SET observed_state='completed' WHERE id='job'`)
 	must(CompleteBackground(ctx, database, "job"))
-	_, st, err := newBackground(database, "")
+	bgDB, ok := asBackgroundDB(database)
+	if !ok {
+		t.Fatal("database did not adapt to backgroundDB")
+	}
+	_, st, err := newBackground(bgDB, "")
 	must(err)
 	// Commit the receiver's write and drop its acknowledgement. The producer
 	// must retain the pending row across a new instance of the assembly.
 	n, err := st.DeliverPending(ctx, pg.WakeSinkFunc(func(ctx context.Context, w dw.Wake) error {
-		must(receive(database, st)(ctx, w))
+		must(receive(bgDB, st)(ctx, w))
 		return errors.New("lost acknowledgement")
 	}), 1)
 	must(err)
@@ -85,7 +89,7 @@ func TestDispatchBackgroundLostAcknowledgement(t *testing.T) {
 	if n != 0 || pending != 1 || !hit() {
 		t.Fatal(n, pending)
 	}
-	r, err := st.FindLatestByCondition(ctx, dw.KindBackground, "job")
+	r, err := st.FindLatestByCondition(ctx, string(dw.KindBackground), "job")
 	must(err)
 	var proof string
 	before, found, err := database.SettingWithRevision(ctx, inboxKey(r.Key), &proof)

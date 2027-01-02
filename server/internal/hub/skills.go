@@ -50,7 +50,7 @@ func (h *Hub) skillsDeps() httpauth.SkillsDeps {
 			return h.owner(w, r, h.byRequest)
 		},
 		AssistantMachine: func(id string) (httpauth.SkillsMachine, bool) {
-			m := h.localMachine(h.assistantProfileOf(id).MachineID)
+			m := h.reg().MachineByID(h.assistantProfileOf(id).MachineID)
 			if m == nil {
 				return httpauth.SkillsMachine{}, false
 			}

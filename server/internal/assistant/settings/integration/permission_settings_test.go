@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -132,7 +134,12 @@ func TestDefaultPermissionSettingsScopeAndReload(t *testing.T) {
 		}
 	}
 	for _, mode := range proto.PermissionModes {
-		w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant?manager=assistant", "", "full", `{"default_permission_mode":"`+mode+`"}`)
+		body := `{"default_permission_mode":"` + mode + `"}`
+		if mode == proto.ModeBypass {
+			// A new full-access default needs the owner's explicit confirmation on the legacy single-write path.
+			body = `{"default_permission_mode":"` + mode + `","confirm_autonomous":true}`
+		}
+		w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant?manager=assistant", "", "full", body)
 		if w.Code != 200 || view.Permissions.DefaultMode() != mode || view.Main != before.Main || view.Launcher != before.Launcher || !reflect.DeepEqual(view.Former, before.Former) {
 			t.Fatalf("save %s: %d %+v", mode, w.Code, view)
 		}
@@ -151,6 +158,179 @@ func TestDefaultPermissionSettingsScopeAndReload(t *testing.T) {
 	if w.Code != 200 || view.Permissions.DefaultMode() != "default" {
 		t.Fatalf("explicit default: %d %+v", w.Code, view)
 	}
+}
+
+// A legacy client writing only default_permission_mode=bypassPermissions must confirm a NEW escalation when no tier
+// is stored and orchestration is not autonomous. Reads, same-value re-saves, downgrades and ordinary modes stay open,
+// and a confirmed mode-only write never derives tier/policy/watch fields.
+func TestNoTierFullAccessModeConfirmationHTTP(t *testing.T) {
+	codeOf := func(w *httptest.ResponseRecorder) string {
+		t.Helper()
+		var body struct {
+			Code string `json:"code"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode error body: %s", w.Body.String())
+		}
+		return body.Code
+	}
+	for _, method := range []string{http.MethodPut, http.MethodPatch} {
+		t.Run(method+"/fresh", func(t *testing.T) {
+			st := &platformtest.MemStore{}
+			before := assistant.Settings{Main: "existing-main", Launcher: "claude"}
+			if err := st.PutSetting(t.Context(), "assistant", before); err != nil {
+				t.Fatal(err)
+			}
+			f := newPermissionSettingsHub()
+			s := newPermissionManager(t, f, st, "assistant")
+
+			// Unconfirmed new full access is refused with the existing confirmation code, atomically with every other
+			// field in the same request.
+			body := `{"default_permission_mode":"bypassPermissions","notes":"must not persist"}`
+			puts := st.Puts()
+			w, _ := permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full", body)
+			if w.Code != http.StatusBadRequest || codeOf(w) != permissions.CodeFullAccessConfirmRequired {
+				t.Fatalf("unconfirmed escalation: %d %s", w.Code, w.Body.String())
+			}
+			if got := storedPermissionSettings(t, st); !reflect.DeepEqual(got, before) || st.Puts() != puts || f.sends.Load() != 0 {
+				t.Fatalf("refusal wrote state: %+v puts=%d->%d", got, puts, st.Puts())
+			}
+			// An explicit false confirmation is no confirmation.
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"bypassPermissions","confirm_autonomous":false}`)
+			if w.Code != http.StatusBadRequest || codeOf(w) != permissions.CodeFullAccessConfirmRequired {
+				t.Fatalf("false confirmation: %d %s", w.Code, w.Body.String())
+			}
+
+			// A confirmed write persists only the mode: no tier, policy, reversible switch or watch derivation.
+			w, view := permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"bypassPermissions","confirm_autonomous":true}`)
+			if w.Code != http.StatusOK || view.Permissions.DefaultMode() != proto.ModeBypass {
+				t.Fatalf("confirmed escalation: %d %s", w.Code, w.Body.String())
+			}
+			saved := storedPermissionSettings(t, st)
+			if saved.Permissions.SavedTier() != "" || saved.Permissions.SavedPolicy() != "" ||
+				saved.ParkWatchAutoApprove != nil || saved.Permissions.SavedReversible() != nil ||
+				saved.Main != before.Main || saved.Launcher != before.Launcher {
+				t.Fatalf("confirmed mode-only write derived fields: %+v watch=%v", saved.Permissions, saved.ParkWatchAutoApprove)
+			}
+
+			// Re-saving the same stored value needs no new confirmation.
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"bypassPermissions"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("same-value re-save: %d %s", w.Code, w.Body.String())
+			}
+
+			// Downgrades and ordinary modes are immediate; escalating again is a new write that needs confirmation.
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"default"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("downgrade: %d %s", w.Code, w.Body.String())
+			}
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"bypassPermissions"}`)
+			if w.Code != http.StatusBadRequest || codeOf(w) != permissions.CodeFullAccessConfirmRequired {
+				t.Fatalf("re-escalation: %d %s", w.Code, w.Body.String())
+			}
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"bypassPermissions","confirm_autonomous":true}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("confirmed re-escalation: %d %s", w.Code, w.Body.String())
+			}
+
+			// Reload keeps the mode; the stored profile still has no explicit tier (GET projects the effective one).
+			reloaded := newPermissionManager(t, f, st, "assistant")
+			w, view = permissionSettingsRequest(t, reloaded, http.MethodGet, "/api/v1/assistant", "assistant", "full", "")
+			if w.Code != http.StatusOK || view.Permissions.DefaultMode() != proto.ModeBypass {
+				t.Fatalf("reload: %d %+v", w.Code, view.Permissions)
+			}
+			if stored := storedPermissionSettings(t, st); stored.Permissions.SavedTier() != "" ||
+				stored.Permissions.SavedPolicy() != "" || stored.ParkWatchAutoApprove != nil {
+				t.Fatalf("reload stored tier/derived fields: %+v watch=%v", stored.Permissions, stored.ParkWatchAutoApprove)
+			}
+		})
+	}
+
+	t.Run("legacy bypass archive is read and re-saved unchanged", func(t *testing.T) {
+		for _, method := range []string{http.MethodPut, http.MethodPatch} {
+			st := &platformtest.MemStore{}
+			legacy := assistant.Settings{Permissions: savedtest.Mode(permissions.Settings{}, proto.ModeBypass)}
+			if err := st.PutSetting(t.Context(), settings.ProfileKey, legacy); err != nil {
+				t.Fatal(err)
+			}
+			s := newPermissionManager(t, newPermissionSettingsHub(), st, "assistant")
+			w, view := permissionSettingsRequest(t, s, http.MethodGet, "/api/v1/assistant", "assistant", "full", "")
+			if w.Code != http.StatusOK || view.Permissions.DefaultMode() != proto.ModeBypass {
+				t.Fatalf("legacy read: %d %+v", w.Code, view.Permissions)
+			}
+			if stored := storedPermissionSettings(t, st); stored.Permissions.SavedTier() != "" {
+				t.Fatalf("legacy archive was migrated on read: %+v", stored.Permissions)
+			}
+			// Same-value re-save without confirmation is the preserved old-client behavior.
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"bypassPermissions"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s same-value legacy re-save: %d %s", method, w.Code, w.Body.String())
+			}
+			saved := storedPermissionSettings(t, st)
+			if saved.Permissions.SavedTier() != "" || saved.Permissions.SavedPolicy() != "" ||
+				saved.ParkWatchAutoApprove != nil {
+				t.Fatalf("legacy archive was reconciled: %+v watch=%v", saved.Permissions, saved.ParkWatchAutoApprove)
+			}
+			// A downgrade is allowed too.
+			w, _ = permissionSettingsRequest(t, s, method, "/api/v1/assistant", "assistant", "full",
+				`{"default_permission_mode":"default"}`)
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s legacy downgrade: %d %s", method, w.Code, w.Body.String())
+			}
+		}
+	})
+
+	t.Run("legacy autonomous policy already resolves full access", func(t *testing.T) {
+		st := &platformtest.MemStore{}
+		legacy := assistant.Settings{Permissions: savedtest.Autonomous(permissions.Settings{})}
+		if err := st.PutSetting(t.Context(), settings.ProfileKey, legacy); err != nil {
+			t.Fatal(err)
+		}
+		s := newPermissionManager(t, newPermissionSettingsHub(), st, "assistant")
+		w, _ := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", "assistant", "full",
+			`{"default_permission_mode":"bypassPermissions"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("autonomous legacy mode write: %d %s", w.Code, w.Body.String())
+		}
+		saved := storedPermissionSettings(t, st)
+		if saved.Permissions.SavedTier() != "" || saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+			saved.ParkWatchAutoApprove != nil {
+			t.Fatalf("autonomous write derived tier/watch: %+v watch=%v", saved.Permissions, saved.ParkWatchAutoApprove)
+		}
+	})
+
+	t.Run("explicit tier still requires confirmation for legacy mode escalation", func(t *testing.T) {
+		st := &platformtest.MemStore{}
+		s := newPermissionManager(t, newPermissionSettingsHub(), st, "assistant")
+		w, _ := permissionSettingsRequest(t, s, http.MethodPut, "/api/v1/assistant", "assistant", "full",
+			`{"permission_tier":"acceptEdits"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("set tier: %d %s", w.Code, w.Body.String())
+		}
+		w, _ = permissionSettingsRequest(t, s, http.MethodPatch, "/api/v1/assistant", "assistant", "full",
+			`{"default_permission_mode":"bypassPermissions"}`)
+		if w.Code != http.StatusBadRequest || codeOf(w) != permissions.CodeFullAccessConfirmRequired {
+			t.Fatalf("tiered legacy escalation: %d %s", w.Code, w.Body.String())
+		}
+		w, _ = permissionSettingsRequest(t, s, http.MethodPatch, "/api/v1/assistant", "assistant", "full",
+			`{"default_permission_mode":"bypassPermissions","confirm_autonomous":true}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("confirmed tiered escalation: %d %s", w.Code, w.Body.String())
+		}
+		saved := storedPermissionSettings(t, st)
+		if saved.Permissions.SavedTier() != proto.ModeBypass ||
+			saved.Permissions.SavedPolicy() != permissions.OrchestrationAutonomous ||
+			saved.ParkWatchAutoApprove == nil || !*saved.ParkWatchAutoApprove {
+			t.Fatalf("tiered escalation did not derive full-access effects: %+v watch=%v", saved.Permissions, saved.ParkWatchAutoApprove)
+		}
+	})
 }
 
 // A member sent twice counts as encoding/json reads it: each one in turn, whatever its case, a null as not sent.
@@ -193,7 +373,11 @@ func TestDefaultPermissionManagersKeepIndependentStores(t *testing.T) {
 			st := stores[i]
 			s := newPermissionManager(t, f, st, id)
 			if pass == 0 {
-				w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", id, "full", `{"default_permission_mode":"`+modes[i]+`"}`)
+				body := `{"default_permission_mode":"` + modes[i] + `"}`
+				if modes[i] == proto.ModeBypass {
+					body = `{"default_permission_mode":"` + modes[i] + `","confirm_autonomous":true}`
+				}
+				w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", id, "full", body)
 				if w.Code != 200 {
 					t.Fatalf("save %s: %d %s", id, w.Code, w.Body)
 				}
@@ -206,108 +390,46 @@ func TestDefaultPermissionManagersKeepIndependentStores(t *testing.T) {
 	}
 }
 
-func TestReadonlyModeSettingsHTTP(t *testing.T) {
+func TestReadonlyModeRetiredBackwardCompat(t *testing.T) {
 	st := &platformtest.MemStore{}
 	f := newPermissionSettingsHub()
-	s := newPermissionManager(t, f, st, "assistant")
-	w, view := permissionSettingsRequest(t, s, "GET", "/api/v1/assistant", "assistant", "full", "")
-	if w.Code != http.StatusOK || view.ReadonlyMode != "sandbox" {
-		t.Fatalf("default: %d %+v", w.Code, view)
-	}
-	before := storedPermissionSettings(t, st)
-	for _, bad := range []string{`""`, `null`, `true`, `17`, `{}`, `"unknown"`, `"PROMPT"`} {
-		w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full",
-			`{"readonly_mode":`+bad+`,"notes":"must not be saved"}`)
-		if got := storedPermissionSettings(t, st); w.Code != http.StatusBadRequest || !reflect.DeepEqual(got, before) {
-			t.Fatalf("invalid %s: %d %+v", bad, w.Code, got)
-		}
-	}
-	for _, tc := range []struct {
-		path, target, role string
-		status             int
-	}{
-		{"/api/v1/assistant", "", "full", http.StatusBadRequest},
-		{"/api/v1/assistant", "m-other", "full", http.StatusForbidden},
-		{"/api/v1/assistant?manager=m-other", "assistant", "full", http.StatusBadRequest},
-		{"/api/v1/assistant", "assistant", "answer", http.StatusForbidden},
-		{"/api/v1/assistant", "assistant", "extension", http.StatusForbidden},
-	} {
-		w, _ := permissionSettingsRequest(t, s, "PUT", tc.path, tc.target, tc.role, `{"readonly_mode":"prompt"}`)
-		if got := storedPermissionSettings(t, st); w.Code != tc.status || !reflect.DeepEqual(got, before) {
-			t.Fatalf("scope %+v: %d %+v", tc, w.Code, got)
-		}
-	}
-	for _, mode := range []string{"prompt", "sandbox"} {
-		w, view := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full",
-			`{"readonly_mode":"`+mode+`"}`)
-		if w.Code != http.StatusOK || view.ReadonlyMode != mode {
-			t.Fatalf("save %s: %d %+v", mode, w.Code, view)
-		}
-		s = newPermissionManager(t, f, st, "assistant")
-		if got := readReadonlyMode(t, s, "assistant"); got != mode {
-			t.Fatalf("reload = %q, want %q", got, mode)
-		}
-	}
-	if err := st.PutSetting(t.Context(), "assistant", assistant.Settings{Permissions: savedtest.With(permissions.Settings{}, "readonly_mode", "unknown")}); err != nil {
+	// Historical stored profile containing readonly_mode must load cleanly without failing startup or reads.
+	if err := st.PutSetting(t.Context(), "assistant", map[string]any{
+		"machine_id": "server", "launcher": "claude", "readonly_mode": "sandbox", "notes": "legacy",
+	}); err != nil {
 		t.Fatal(err)
 	}
-	s = newPermissionManager(t, f, st, "assistant")
-	if got := readReadonlyMode(t, s, "assistant"); got != "sandbox" {
-		t.Fatalf("unknown saved mode did not fail safe: %q", got)
+	s := newPermissionManager(t, f, st, "assistant")
+	w, view := permissionSettingsRequest(t, s, "GET", "/api/v1/assistant", "assistant", "full", "")
+	if w.Code != http.StatusOK || view.ReadonlyMode != "" {
+		t.Fatalf("GET must omit retired readonly_mode: %d %+v", w.Code, view)
+	}
+	// Older client PUT carrying readonly_mode alongside another field must succeed and ignore readonly_mode.
+	for _, legacy := range []string{`"sandbox"`, `"prompt"`, `"unknown"`, `null`} {
+		w, _ = permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", "assistant", "full",
+			`{"readonly_mode":`+legacy+`,"notes":"saved-ok"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("PUT with legacy readonly_mode=%s failed: %d %s", legacy, w.Code, w.Body.String())
+		}
+	}
+	// persona_settings no longer exposes assistant.readonly_mode as a managed setting.
+	if r := callSettingsTool(t.Context(), s, "c1", map[string]any{"action": "list", "query": "assistant.readonly_mode"}); r.IsError || strings.Contains(toolText(r), "assistant.readonly_mode") {
+		t.Fatalf("list must not expose retired assistant.readonly_mode: %+v", r)
+	}
+	if r := callSettingsTool(t.Context(), s, "c1", map[string]any{
+		"action": "batch",
+		"changes": []map[string]any{
+			{"action": "set", "key": "assistant.readonly_mode", "value": "prompt"},
+		},
+	}); !r.IsError {
+		t.Fatalf("retired assistant.readonly_mode must be rejected as unmanaged in batch: %+v", r)
 	}
 }
 
-func TestReadonlyModeToolConfirmation(t *testing.T) {
-	yes, no := true, false
-	for _, tc := range []struct {
-		name   string
-		answer proto.Resolution
-		want   string
-	}{
-		{"allow", proto.Resolution{Allow: &yes}, permissions.ReadonlyPrompt},
-		{"deny", proto.Resolution{Allow: &no}, permissions.ReadonlySandbox},
-		{"assistant cannot approve", proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}, permissions.ReadonlySandbox},
-		{"dismiss", proto.Resolution{Dismiss: true}, permissions.ReadonlySandbox},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, st, f := t.Context(), &platformtest.MemStore{}, newPermissionSettingsHub()
-			s := newPermissionManager(t, f, st, "assistant")
-			tool := func(args string) proto.ToolResult { return callSettingsTool(ctx, s, "c1", json.RawMessage(args)) }
-			for _, action := range []string{`{"action":"list","query":"assistant.readonly_mode"}`, `{"action":"get","key":"assistant.readonly_mode"}`} {
-				if r := tool(action); r.IsError || !strings.Contains(r.Content[0].Text, permissions.ReadonlySandbox) {
-					t.Fatalf("%s: %+v", action, r)
-				}
-			}
-			for _, value := range []string{`null`, `""`, `true`, `"bad"`} {
-				if r := tool(`{"action":"set","key":"assistant.readonly_mode","value":` + value + `}`); !r.IsError || len(f.cards) != 0 {
-					t.Fatalf("invalid value %s: %+v", value, r)
-				}
-			}
-			done := make(chan proto.ToolResult, 1)
-			go func() { done <- tool(`{"action":"set","key":"assistant.readonly_mode","value":"prompt"}`) }()
-			card := awaitBatchCard(t, f.batchTestHub)
-			if readReadonlyMode(t, s, "assistant") != permissions.ReadonlySandbox || !strings.Contains(card.Summary, permissions.ReadonlyPrompt) ||
-				!strings.Contains(card.Summary, permissions.ReadonlySandbox) || card.ToolName != "persona_settings" {
-				t.Fatalf("changed before approval, or missing warning: %+v", card)
-			}
-			raw, _ := json.Marshal(tc.answer)
-			if _, err := s.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case r := <-done:
-				if r.IsError {
-					t.Fatalf("set: %+v", r)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("settings tool did not return")
-			}
-			if r := tool(`{"action":"get","key":"assistant.readonly_mode"}`); r.IsError || r.Content[0].Text != tc.want {
-				t.Fatalf("confirmed setting = %+v, want %q", r, tc.want)
-			}
-		})
-	}
-}
+// Relaxing the read-only ceiling is owner-only: autonomous/outside turns and mixed batches keep the card; an
+// assistant allow never applies, and the owner's yes/no applies or declines the whole batch.
+
+// Restart keeps the class in the persisted interaction; the owner applies it, an assistant answer never does.
 
 // startsHub starts every conversation it is asked to and keeps what it was asked.
 type startsHub struct {
@@ -340,7 +462,11 @@ func TestDefaultPermissionSavedForBothLaunchers(t *testing.T) {
 				if err := st.PutSetting(t.Context(), "assistant", assistant.Settings{Launcher: launcher, Main: "existing-main", MachineID: "server"}); err != nil {
 					t.Fatal(err)
 				}
-				if w, _ := permissionSettingsRequest(t, open(), "PUT", "/api/v1/assistant", "assistant", "full", `{"default_permission_mode":"`+mode+`"}`); w.Code != http.StatusOK {
+				body := `{"default_permission_mode":"` + mode + `"}`
+				if mode == proto.ModeBypass {
+					body = `{"default_permission_mode":"` + mode + `","confirm_autonomous":true}`
+				}
+				if w, _ := permissionSettingsRequest(t, open(), "PUT", "/api/v1/assistant", "assistant", "full", body); w.Code != http.StatusOK {
 					t.Fatalf("save: %d %s", w.Code, w.Body)
 				}
 				s := open()
@@ -360,27 +486,142 @@ func TestDefaultPermissionSavedForBothLaunchers(t *testing.T) {
 	}
 }
 
-func TestReadonlyModeManagersKeepIndependentSettings(t *testing.T) {
-	f := newPermissionSettingsHub()
-	stores := []*platformtest.MemStore{{}, {}}
-	ids := []string{"assistant", "m-example"}
-	for pass := 0; pass < 2; pass++ {
-		for i, id := range ids {
-			store := stores[i]
-			s := newPermissionManager(t, f, store, id)
-			if pass == 0 && i == 0 {
-				w, _ := permissionSettingsRequest(t, s, "PUT", "/api/v1/assistant", id, "full", `{"readonly_mode":"prompt"}`)
-				if w.Code != http.StatusOK {
-					t.Fatalf("save: %d %s", w.Code, w.Body)
-				}
+// Read-only tasks keep protection at launch and on resume; the card relaxes only future policy, not an existing ceiling.
+func TestReadonlyTaskLaunchAndResumeNoHardEnforcement(t *testing.T) {
+	for _, launcher := range []string{"claude", "codex"} {
+		t.Run(launcher, func(t *testing.T) {
+			ctx := t.Context()
+			st := &standingHoldMemStore{fleetTestStore: newFleetTestStore()}
+			if err := st.PutSetting(ctx, settings.ProfileKey, map[string]any{
+				"main": "main-1", "machine_id": "server", "readonly_mode": "sandbox",
+			}); err != nil {
+				t.Fatal(err)
 			}
-			want := "sandbox"
-			if i == 0 {
-				want = "prompt"
+			seedGuidedOwner(t, st, "main-1")
+			hub := newGuidedPgHub()
+			var startMu sync.Mutex
+			var starts []map[string]any
+			hub.onSessionStart = func(machine string, raw json.RawMessage) (json.RawMessage, error, bool) {
+				var p map[string]any
+				_ = json.Unmarshal(raw, &p)
+				startMu.Lock()
+				starts = append(starts, p)
+				startMu.Unlock()
+				hub.mu.Lock()
+				hub.sessions[machine] = []proto.Session{{
+					SessionID: "agent-1", MachineID: machine, Cwd: "/code/app", Launcher: launcher,
+					Status:       proto.StatusOffline,
+					Capabilities: &proto.SessionCapabilities{Send: false, StopCause: proto.StopUnknown},
+				}}
+				hub.mu.Unlock()
+				return json.RawMessage(`{"session":{"session_id":"agent-1","machine_id":"box","status":"working"}}`), nil, true
 			}
-			if got := readReadonlyMode(t, s, id); got != want {
-				t.Fatalf("pass %d manager %s: %q, want %q", pass, id, got, want)
+			startCount := func() int { startMu.Lock(); defer startMu.Unlock(); return len(starts) }
+			svc := newStandingHoldMemService(t, st, &standingHoldBroadcastHub{guidedPgHub: hub})
+			if _, text := callTaskPlan(t, svc, "main-1", map[string]any{
+				"title": "RO", "prompt": "read only", "machine": "box", "cwd": "/code/app",
+				"launcher": launcher, "readonly": true, "goal": "learn", "done_when": []string{"x"},
+			}); strings.Contains(text, "needs the owner") || strings.Contains(text, "error") {
+				t.Fatalf("task plan did not start: %s", text)
 			}
-		}
+			if !pollGuidedUntil(5*time.Second, func() bool { return startCount() == 1 }) {
+				t.Fatal("task did not start")
+			}
+			startMu.Lock()
+			first := starts[0]
+			startMu.Unlock()
+			if flag, sent := first["enforce_readonly"]; sent {
+				t.Fatalf("enforce_readonly=%v must not be sent", flag)
+			}
+			wantMode := map[string]string{"claude": proto.ModeBypass, "codex": "default"}[launcher]
+			if got := first["permission_mode"]; got != wantMode {
+				t.Fatalf("launch permission_mode=%v, want %s", got, wantMode)
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"machine": "box", "session_id": "agent-1", "text": "continue",
+				"resume": true, "resume_why": "keep the task context",
+			})
+			if res := svc.Tool(ctx, assistant.ToolCall{Name: "agent_send", MachineID: "server", SessionID: "main-1", Arguments: raw}); res.IsError {
+				t.Fatalf("resume: %s", toolText(res))
+			}
+			if !pollGuidedUntil(5*time.Second, func() bool { return startCount() == 2 }) {
+				t.Fatal("resume did not start")
+			}
+			startMu.Lock()
+			second := starts[1]
+			startMu.Unlock()
+			if second["resume_session_id"] != "agent-1" {
+				t.Fatalf("resume params=%v", second)
+			}
+			if _, sent := second["enforce_readonly"]; sent {
+				t.Fatalf("resume must not send enforce_readonly: %v", second)
+			}
+		})
+	}
+}
+
+// A confirmed no-tier full-access default is persisted and inherited by a task planned after the manager reloads;
+// the task planner reads the same default permission mode as a new session (#permission-default-mode-confirm).
+func TestReloadedNoTierFullAccessDefaultInheritedByTaskPlan(t *testing.T) {
+	ctx := t.Context()
+	st := &standingHoldMemStore{fleetTestStore: newFleetTestStore()}
+	if err := st.PutSetting(ctx, settings.ProfileKey, assistant.Settings{
+		Main: "main-1", MachineID: "server",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	seedGuidedOwner(t, st, "main-1")
+
+	hub := newGuidedPgHub()
+	var startMu sync.Mutex
+	var starts []map[string]any
+	hub.onSessionStart = func(machine string, raw json.RawMessage) (json.RawMessage, error, bool) {
+		var params map[string]any
+		_ = json.Unmarshal(raw, &params)
+		startMu.Lock()
+		starts = append(starts, params)
+		startMu.Unlock()
+		hub.mu.Lock()
+		hub.sessions[machine] = []proto.Session{{
+			SessionID: "agent-1", MachineID: machine, Cwd: "/code/app", Launcher: "claude",
+			Status: proto.StatusOffline, Capabilities: &proto.SessionCapabilities{Send: false, StopCause: proto.StopUnknown},
+		}}
+		hub.mu.Unlock()
+		return json.RawMessage(`{"session":{"session_id":"agent-1","machine_id":"box","status":"working"}}`), nil, true
+	}
+	svc := newStandingHoldMemService(t, st, &standingHoldBroadcastHub{guidedPgHub: hub})
+
+	// The confirmed legacy single-write persists only the mode.
+	w, _ := permissionSettingsRequest(t, svc, http.MethodPut, "/api/v1/assistant", "assistant", "full",
+		`{"default_permission_mode":"bypassPermissions","confirm_autonomous":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("confirmed default mode write: %d %s", w.Code, w.Body.String())
+	}
+	svc.Close()
+
+	// Reload: a fresh manager reads the persisted mode and a planned worker task inherits it.
+	reloaded := newStandingHoldMemService(t, st, &standingHoldBroadcastHub{guidedPgHub: hub})
+	t.Cleanup(reloaded.Close)
+	if _, text := callTaskPlan(t, reloaded, "main-1", map[string]any{
+		"title": "Run unit tests", "prompt": "run go test", "machine": "box", "cwd": "/code/app",
+		"launcher": "claude", "goal": "Verify the change", "done_when": []string{"tests pass"},
+	}); strings.Contains(text, "needs the owner") || strings.Contains(text, "error") {
+		t.Fatalf("task plan did not start: %s", text)
+	}
+	if !pollGuidedUntil(5*time.Second, func() bool {
+		startMu.Lock()
+		defer startMu.Unlock()
+		return len(starts) == 1
+	}) {
+		startMu.Lock()
+		got := starts
+		startMu.Unlock()
+		t.Fatalf("timed out waiting for task start: %+v", got)
+	}
+	startMu.Lock()
+	mode, _ := starts[0]["permission_mode"].(string)
+	startMu.Unlock()
+	if mode != proto.ModeBypass {
+		t.Fatalf("planned task permission_mode = %q, want %q", mode, proto.ModeBypass)
 	}
 }

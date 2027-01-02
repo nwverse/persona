@@ -1,5 +1,73 @@
 # HarmonyOS client lessons
 
+## Equal JSON objects need not produce equal video bytes (#53314)
+
+Start writes `display` in a different position on the two hosts. Compare every byte, including the
+length and type, and keep advancing frames off the replay queue. For tiers, a single missing point
+axis triggers different sizing rules. For archived sessions, reuse the identity decision only: a list
+row is not an unlisted history grant, a list failure is not an `/info` miss, and `/items` retry policy
+has no original lookup target. Return the current row and never widen a lookup from a replay.
+
+## Check what the replay can actually decide (#53184)
+
+`triage` relates to-dos, not session switches or Inbox counts. Keep plan IDs out of the open-replacement join,
+and check the exact key order: `word#42` and combining marks can produce different keys. `background_fold` answers
+for one raw round, never a server range. Keep owner and live checks outside the cache and count the current
+placeholders. For `card_actions`, a local refusal and a persisted blocked round can look alike. Only the latter
+has the delivery fact; keep the chosen words and all device and direction checks local.
+
+## An equal projection can still belong to a different view (#53045)
+
+A graph layout contains endpoint pairs, not the edge labels or actions on this render. Validate all seven
+fields against the cold result, rebuild maps in reading order and take edge objects from the current view.
+For an export, keep the sheet header and require an exact round trip through both separator conventions.
+For older-hub due groups, key by the caller's next local midnight, not a fixed day length. A validated
+`null` wait means stop, while a missing result still needs the local reader.
+
+## A retained counts view is not a decoded view (#52981)
+
+The shared reducer keeps the original JSON. The local parser validates row details, wraps unknown held reasons
+and omits fields it cannot display. Check the byte limit before cache lookup and admit only an exact match for
+the decoded object. For badges, an absent manager or metric invalidates the scoped sum, even if other managers
+have values. Never substitute a partial total or use an epoch and revision alone as the cache key.
+
+## A text prefix is not a text file (#52927)
+
+The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it
+examined, never the remaining bytes. Copy just that prefix from the supplied view before task transfer;
+a subarray still shares the caller's buffer. Test a changed suffix after an identical cached prefix.
+
+## Pass the original instant and both calendar days (#52883)
+
+At 44,500 ms the client rounds to 45 seconds before selecting the form. The native reader still selects
+`just_now`. Never round the request to force agreement. Key by both exact instants and both host-resolved
+days, and admit only a response that matches the complete local form, including the year flag.
+
+## A file icon cannot choose a preview (#52757)
+
+The shared `sheet` kind includes both CSV and spreadsheets. MIME can even select a notebook for a CSV name.
+Check the entire kind/color pair against the local preview choice before reuse. Key the slot by name, MIME
+and text flag even though only the name goes to the worker. Leave text, binary and edit permissions local.
+
+## Check the cold fold before reusing native line counts (#52366)
+
+For two changed lines separated by an unchanged line, the local edit estimate can count three replacements
+while the shared diff counts two. Validate the entire result against the first synchronous read before
+admitting a fold to the cache. On a repeat read, check both the returned file records and whether the old
+aggregation actually ran. Use `work_fold` for the raw reader and `fold` for inspection steps.
+
+## Reuse a permutation, not the rows (#52150)
+
+Two searches in different accounts can have the same timestamp sequence. A cached order must index the current
+matches, never retain the previous account's row objects. Test a cache hit with a new owner, equal millisecond
+times, different row identities and the same relative order. Prove the fallback sorter did not run on that hit.
+
+## Check which badge projection answered (#51905)
+
+A correct badge count can hide a rejected Needs You snapshot: the AgentView fallback may return the same number.
+Replay the registered hook with mixed RFC 3339 offsets from session and card fields, compare the complete ordered
+rows, and assert that the fallback was not called. The hub's `time.RFC3339Nano` writer preserves numeric offsets.
+
 ## Check every Live View publisher
 
 The quick command preview and recording updates can publish independently of the session list. Check the saved
@@ -50,6 +118,11 @@ A native TLS fixture that rotates its final certificate needs a fresh fixture be
 rotate a paired Hub's certificate. SDK test HAPs stop the normal Ability; reopen the application before taking UI
 evidence. With several emulators running, use the device inventory and observed dimensions rather than assuming an
 emulator table's serial column still names the device expected by the test.
+
+New product strings belong in a dedicated `element/<feature>.json` catalog in all four locales, not in the
+shared `element/string.json`: the Wave 117 node test freezes that file against the merge base and fails any
+edit, including legitimate copy changes. Dynamic `tr(key)` keys are fine when the literal key ships in the catalog;
+a code-to-key mapper in a zero-import TypeScript module keeps the mapping unit-testable without the ArkUI runtime.
 
 Use an owned application directory for local Codex/Agent validation. Removing its node-session-directory override
 can cause the node to scan normal personal Agent histories. Keep the override through service rebuilds and restarts.
@@ -125,6 +198,12 @@ on paged items. If an earlier-page read first sees the change, discard the old s
 replacement's latest page. Fold ranges have no history field, so keep the request's owner through delivery.
 Exercise both orders in which the page and the replacement WebSocket batch can arrive.
 
+## Replace the retry owner when a network path changes (#51872)
+
+A path change invalidates the pending dial's epoch. Drop its retry lease as well. Seed a new driver with the current
+path, including offline startup, and replace an unowned retry if recovery and a socket failure cross. A live route
+with writes can defer replacement; a dead one still needs a retry. Test both orders with a retained voice socket.
+
 ## Size socket limits per stream, not per read
 
 The Hub's session list on `/api/v1/ws` grows with the fleet and can pass 1 MiB in one event; a client-wide 1 MiB
@@ -158,6 +237,13 @@ exits at launch. The Agents list's quick filters list only states that have sess
 changes the set while the chosen filter keeps its key at a new position. Give the button a key made of its segments
 (a one-element `ForEach` keyed by the joined filter keys) so a different set builds a new button. Fixed segment lists
 need nothing. Reproduce it by launching with a filter selected while another state's count changes, not only by tapping.
+
+## An intact cache file may already be obsolete (#51976)
+
+The launch file coalesces writes for up to a minute. A committed held receipt or a roster deletion can be newer
+even within the same second. A valid checksum and timestamp prove neither ownership nor freshness. Check the
+current scoped row before accepting a file, and capture the pairing epoch before dispatching an asynchronous
+transcript packer: checking only at completion can admit an old page into a newly paired hub.
 
 ## Bound every value the relational store must read back
 

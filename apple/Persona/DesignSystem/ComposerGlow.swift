@@ -22,10 +22,10 @@ nonisolated enum ComposerGlowPrefs {
 
 extension View {
     /// The composer's glow while a reply is generating, in the composer's shape.
-    func composerGlow(_ isActive: Bool) -> some View {
+    func composerGlow(_ isActive: Bool, cornerRadius: CGFloat = Theme.Shell.composerRadius) -> some View {
         #if os(iOS) && canImport(MarqueeGlow)
         marqueeGlow(isActive: isActive, colors: MarqueeGlowColors(Theme.Shell.composerGlow),
-                    lineWidth: Theme.Size.rule, cornerRadius: Theme.Shell.composerRadius)
+                    lineWidth: Theme.Size.rule, cornerRadius: cornerRadius)
         #else
         self
         #endif

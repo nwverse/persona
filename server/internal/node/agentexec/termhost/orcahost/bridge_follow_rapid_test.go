@@ -258,7 +258,8 @@ func TestRapidAnOpenChatShowsWhatWasWritten(t *testing.T) {
 		m.j.Short(rapid.IntRange(1, 40).Draw(t, "rows a page"))
 		c.fake.SetJournal(chat, m.j)
 		starts := func() { // a node with a bridge that knows nothing yet
-			m.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, &watchLocal{}, c.Logf)
+			w := &watchLocal{}
+			m.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, testBridgeDeps(w, w), c.Logf)
 			m.b.peer, m.b.orcaOf, m.b.now = rpc.New("o", m.node), map[string]string{openedID: chat}, func() time.Time { return m.now }
 			m.r = journalReads{ctx: c.Context(), b: m.b, chat: chat}
 			for _, a := range m.apps {

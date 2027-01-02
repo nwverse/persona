@@ -221,6 +221,23 @@ func relayTestHubVia(t *testing.T, serve http.Handler, via func(hubURL string) s
 	return h, x, srv
 }
 
+// invokeRealManager connects a real extmgr.Manager as the hub's assistant bus peer for an end-to-end invoke test.
+// start builds the manager against the bus URL/token and returns its request handler; the owner token comes back for
+// the HTTP calls.
+func invokeRealManager(t *testing.T, h *Hub, srv *httptest.Server, id string,
+	start func(busURL, token string) func(context.Context, string, json.RawMessage) (any, error)) string {
+	t.Helper()
+	if h.bus.idents == nil {
+		h.bus.idents = &memIdents{}
+	}
+	token := busToken(t, h, id, id)
+	peer := dialRawBusWith(t, srv, token, start(srv.URL, token))
+	if err := peer.call("manager.hello", map[string]string{"id": id}, nil); err != nil {
+		t.Fatal(err)
+	}
+	return h.cfg.Token
+}
+
 // relayDevice makes a device token of kind ("phone": full, "watch": answer-only) with by's credential.
 func relayDevice(t *testing.T, srv *httptest.Server, by, name, kind string) (id, token string) {
 	t.Helper()
@@ -728,7 +745,7 @@ func TestRelayedCallRevokedBeforeTracked(t *testing.T) {
 		r := httptest.NewRequest("GET", "/api/v1/extensions/x/ws", nil)
 		return r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{ID: id, Role: roleFull}))
 	}
-	h.revoked("dev_gone")
+	h.devtok.devices.RevokeCredential("dev_gone", h.revocationDeps())
 	r, done := h.trackRelayed(as("dev_gone"))
 	if r.Context().Err() == nil {
 		t.Fatal("a revoked device's call goes on")

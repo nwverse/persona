@@ -12,6 +12,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/nwverse/persona/server/internal/osproc"
+
 	"github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -48,12 +50,12 @@ func runningCodexDesktopCLI(home string) string {
 	if handler == "" {
 		return ""
 	}
-	for _, p := range ScanCodexProcesses() {
-		if !p.desktop || p.endpoint != "" || (p.home != "" && !codexQueueDefaultHome(p.home, user)) {
+	for _, p := range scanProcesses() {
+		if !p.Desktop || p.Endpoint != "" || (p.Home != "" && !codexQueueDefaultHome(p.Home, user)) {
 			continue
 		}
-		if exe, err := ProcessExecPath(p.pid); err == nil {
-			if cli := BundledCLI(handler, uint32(p.pid), exe); cli != "" {
+		if exe, err := osproc.ProcessExecPath(p.PID); err == nil {
+			if cli := BundledCLI(handler, uint32(p.PID), exe); cli != "" {
 				return cli
 			}
 		}

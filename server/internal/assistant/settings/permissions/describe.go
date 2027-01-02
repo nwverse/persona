@@ -24,16 +24,6 @@ func init() {
 		Scope: assistantwire.SettingScopeAccount, Exposure: assistantwire.SettingExposureAdvanced,
 		Risk: assistantwire.SettingRiskHigh, Default: "choice:default",
 	}})
-	describe.Setting("title_readonly_mode", modapi.Setting{Key: "assistant.readonly_mode", Meta: &modapi.SettingMeta{
-		Title: "Read-only task protection",
-		About: "sandbox (the default) keeps current runtime protection: Codex uses a read-only sandbox, while Claude uses " +
-			"bypassPermissions and a first-message read-only instruction. prompt keeps the instruction without forcing plan " +
-			"mode or a read-only sandbox; normal launcher permissions still apply. Instructions are not a security boundary. " +
-			"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
-		Value: "sandbox or prompt",
-		Scope: assistantwire.SettingScopeAccount, Exposure: assistantwire.SettingExposureAdvanced,
-		Risk: assistantwire.SettingRiskHigh, Default: "choice:sandbox",
-	}})
 	describe.Setting("title_orchestration_policy", modapi.Setting{Key: OrchestrationPolicyKey, Meta: &modapi.SettingMeta{
 		Title: "Task orchestration policy",
 		About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +
@@ -41,11 +31,10 @@ func init() {
 			"and anti-runaway guardrails while replacing tactical workflow scripts with concise principles, softening non-safety " +
 			"ceremony refusals into advisories, and surfacing unstarted backlog after task closeout; the owner can enable it " +
 			"via a persona_settings confirmation card (single or batch) or in App/Web Settings, and it can never be enabled " +
-			"cardlessly or self-escalated automatically. Switching back to guided takes effect anytime. autonomous also keeps " +
-			"assistant.prompt_runtime_slim, assistant.prompt_context_dedup (both on by default when unset) and " +
-			"assistant.prompt_worker_slim (off by default when unset) on whatever they store, without rewriting them; under " +
-			"guided each applies its default when unset or its stored value when set. autonomous also gives the main " +
-			"conversation the direct prompt unless assistant.prompt_direct is stored false. The retired balanced tier " +
+			"cardlessly or self-escalated automatically. Switching back to guided takes effect anytime. Prompt and context " +
+			"switches (assistant.prompt_direct, assistant.prompt_runtime_slim, assistant.prompt_context_dedup, " +
+			"assistant.prompt_worker_slim) are independent of the orchestration tier and keep their own defaults and stored " +
+			"values. The retired balanced tier " +
 			"model_led is accepted on write and saved as guided",
 		Value: "guided or autonomous (enabling autonomous always requires an explicit owner confirmation card, never cardless)",
 		Scope: assistantwire.SettingScopeAccount, Exposure: assistantwire.SettingExposureAdvanced,

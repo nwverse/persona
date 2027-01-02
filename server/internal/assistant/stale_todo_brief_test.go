@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -26,7 +28,7 @@ func TestBriefStaleTodoUsesConfiguredThresholdAndSwitch(t *testing.T) {
 		v.StaleTodoOwnerAfterMinutes = &[]int{10080}[0]
 	})
 	at := now.Add(-25 * time.Hour)
-	installStaleTestTodo(e.s, Todo{ID: "todo_brief_configured", Title: "Configured", CreatedAt: at, UpdatedAt: at})
+	installStaleTestTodo(e.s, todobook.Todo{ID: "todo_brief_configured", Title: "Configured", CreatedAt: at, UpdatedAt: at})
 
 	dirs, _ := e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
 	if len(dirs) != 1 || len(dirs[0].Waits) != 1 || dirs[0].Waits[0].TodoID != "todo_brief_configured" {
@@ -47,9 +49,9 @@ func TestBriefDirectionsListsOnlyLongStaleUnplannedTodos(t *testing.T) {
 	e := newTodoEventEnv(t, nil)
 	setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
 
-	put := func(id, title string, age time.Duration, mutate func(*Todo)) {
+	put := func(id, title string, age time.Duration, mutate func(*todobook.Todo)) {
 		at := now.Add(-age)
-		task := Todo{ID: id, Title: title, CreatedAt: at, UpdatedAt: at}
+		task := todobook.Todo{ID: id, Title: title, CreatedAt: at, UpdatedAt: at}
 		if mutate != nil {
 			mutate(&task)
 		}
@@ -57,17 +59,17 @@ func TestBriefDirectionsListsOnlyLongStaleUnplannedTodos(t *testing.T) {
 	}
 	put("todo_brief_24h", "One day old", 25*time.Hour, nil)
 	put("todo_brief_72h", "Three days old", 73*time.Hour, nil)
-	put("todo_brief_agent", "Old but assigned", 96*time.Hour, func(v *Todo) {
-		v.Agents = []TodoAgent{{LinkedAt: now.Add(-96 * time.Hour)}}
+	put("todo_brief_agent", "Old but assigned", 96*time.Hour, func(v *todobook.Todo) {
+		v.Agents = []todobook.TodoAgent{{LinkedAt: now.Add(-96 * time.Hour)}}
 	})
-	put("todo_brief_needs_user", "Old but waiting for owner", 96*time.Hour, func(v *Todo) {
-		v.Supervision = &Supervision{State: reviewNeedsUser, UpdatedAt: now.Add(-time.Hour),
-			Reviews: []TaskReview{{At: now.Add(-time.Hour), Verdict: reviewNeedsUser}}}
+	put("todo_brief_needs_user", "Old but waiting for owner", 96*time.Hour, func(v *todobook.Todo) {
+		v.Supervision = &todobook.Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now.Add(-time.Hour),
+			Reviews: []todobook.TaskReview{{At: now.Add(-time.Hour), Verdict: todobook.ReviewNeedsUser}}}
 	})
-	put("todo_brief_remind", "Old but reminded", 96*time.Hour, func(v *Todo) {
+	put("todo_brief_remind", "Old but reminded", 96*time.Hour, func(v *todobook.Todo) {
 		v.RemindAt = briefStaleTimePtr(now.Add(24 * time.Hour))
 	})
-	put("todo_brief_waiting", "Old but structured wait", 96*time.Hour, func(v *Todo) {
+	put("todo_brief_waiting", "Old but structured wait", 96*time.Hour, func(v *todobook.Todo) {
 		v.WaitingKind = db.WaitingKindExternal
 	})
 
@@ -79,7 +81,7 @@ func TestBriefDirectionsListsOnlyLongStaleUnplannedTodos(t *testing.T) {
 	if d.Open != 0 || d.Undispatched != 0 {
 		t.Fatalf("originless stale rows changed task counts: %+v", d)
 	}
-	if len(d.Waits) != 1 || d.Waits[0].TodoID != "todo_brief_72h" || d.Waits[0].Kind != sigStaleTodo {
+	if len(d.Waits) != 1 || d.Waits[0].TodoID != "todo_brief_72h" || d.Waits[0].Kind != supervisequeue.SigStaleTodo {
 		t.Fatalf("stale waits = %+v; want only the 72h+ unplanned item", d.Waits)
 	}
 	if d.Waits[0].Line == "" || d.Waits[0].Link == "" {

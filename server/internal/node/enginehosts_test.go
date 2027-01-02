@@ -15,9 +15,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +40,7 @@ func writePID(t *testing.T, home string, pid int, id string) {
 	}
 }
 
-// engineHostsFor registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
+// engineDrivers.hosts registers the set's terminal hosts in canonical order; Paseo and the empty set register none.
 // Optional engines-extra hosts (Tern, Rex) are registered only when the module is built in and enabled.
 func TestEngineHostsForSets(t *testing.T) {
 	_, hasExtra := engineport.Get(moduleswitch.Set{})
@@ -63,7 +68,7 @@ func TestEngineHostsForSets(t *testing.T) {
 			t.Fatal(err)
 		}
 		var kinds []string
-		for _, h := range engineHostsFor(ch, nil) {
+		for _, h := range engineDrivers.hosts(ch, nil) {
 			kinds = append(kinds, h.Kind())
 		}
 		if !slices.Equal(kinds, c.kinds) {
@@ -74,10 +79,10 @@ func TestEngineHostsForSets(t *testing.T) {
 
 func TestEngineDriverFactoryIsolation(t *testing.T) {
 	drivers := engineRegistry{
-		"left":    {newHost: func(engineLog) host.Host { return newSetHost("left") }},
-		"absent":  {newHost: func(engineLog) host.Host { return nil }},
+		"left":    {newHost: func(func(string, ...any)) host.Host { return newSetHost("left") }},
+		"absent":  {newHost: func(func(string, ...any)) host.Host { return nil }},
 		"runtime": {},
-		"right":   {newHost: func(engineLog) host.Host { return newSetHost("right") }},
+		"right":   {newHost: func(func(string, ...any)) host.Host { return newSetHost("right") }},
 	}
 	choice := proto.EngineChoice{Hosts: []string{"right", "runtime", "absent", "left"}, Default: "left"}
 	results := make(chan []host.Host, 2)
@@ -99,14 +104,14 @@ func TestEngineDriverFactoryIsolation(t *testing.T) {
 // TestMain points nowhere, and look for no other herdr sessions of the account, whatever shell ran the tests.
 func TestDefaultHostsReachNoServerOfTheUsers(t *testing.T) {
 	seen := 0
-	for _, h := range engineHosts(proto.EngineHerdrBoth, nil) {
+	for _, h := range engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdrBoth), nil) {
 		switch h := h.(type) {
 		case *herdrHost:
 			seen++
 			if h.Client().Socket != noHerdrSocket || h.Client().Session != "" || h.NamedSessions() != nil {
 				t.Errorf("herdr host: socket %q, session %q, named sessions %v", h.Client().Socket, h.Client().Session, h.NamedSessions() != nil)
 			}
-		case *herdrCoreHost:
+		case *termherdr.CoreHost:
 			seen++
 			// On Windows herdr-core is a named pipe: HC_SOCKET counts only as one (socket_windows.go).
 			if runtime.GOOS != "windows" && h.Socket() != noHerdrCoreSocket {
@@ -155,25 +160,25 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 	n, _ := testNode(t)
 	n.hosts = host.NewRegistry()
 	t.Cleanup(n.engLists.Wait)
-	registry := newRuntimeRegistry()
+	registry := newRuntimeDir()
 	n.runtimes = registry
-	registry.setHostOff(n.engineHostOff)
-	connect := func(id string) *runtimeConn {
-		hello := runtimeHello{Runtime: id, Launcher: "shared"}
+	registry.SetHostOff(n.engineHostOff)
+	connect := func(id string) *runtimeowner.Conn {
+		hello := runtimewire.Hello{Runtime: id, Launcher: "shared"}
 		hello.Caps.Start = true
-		conn := registry.add(nil)
-		if _, err := registry.hello(conn, hello, nil, nil); err != nil {
+		conn := registry.Add(nil)
+		if _, err := registry.Hello(conn, hello, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		return conn
 	}
 	first, second := connect(proto.EnginePaseo), connect("other")
 	const id = "paseo-legacy"
-	registry.setSessions(first, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
-	registry.watch(first, id, 17, "", t.Context())
+	registry.SetSessions(first, []proto.Session{{SessionID: id, Status: proto.StatusWorking}})
+	registry.Book().Watch(first.Serial(), id, 17, "", t.Context())
 	for _, step := range []struct {
 		request string
-		owner   *runtimeConn
+		owner   *runtimeowner.Conn
 	}{
 		{`{"engine":"paseo"}`, first},
 		{`{"hosts":[],"engine":"herdr"}`, second},
@@ -182,11 +187,11 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 		if _, err := n.handle(t.Context(), "engine.use", json.RawMessage(step.request)); err != nil {
 			t.Fatal(err)
 		}
-		if offers := registry.launchers(); len(offers) != 1 || offers[0].Source != step.owner.id() || registry.launcherRuntime("shared") != step.owner {
+		if offers := registry.Launchers(); len(offers) != 1 || offers[0].Source != step.owner.ID() || registry.LauncherRuntime("shared") != step.owner {
 			t.Fatalf("%s: launcher listing and dispatch disagree", step.request)
 		}
-		rows := registry.appendSessions(nil)
-		if len(rows) != 1 || rows[0].SessionID != id || registry.ownerOf(id) != first || !registry.watchedOn(first, id) || registry.lastPushed(id) != 17 {
+		rows := registry.AppendSessions(nil)
+		if len(rows) != 1 || rows[0].SessionID != id || registry.OwnerOf(id) != first || !registry.Book().On(first.Serial(), id) || registry.Book().Cursor(id) != 17 {
 			t.Fatalf("%s: lost the running session or watch cursor: %+v", step.request, rows)
 		}
 	}
@@ -230,14 +235,14 @@ func TestEmptySetStartsNothing(t *testing.T) {
 	if code, _ := refusalOf(t, err); code != engineMissing || !strings.Contains(err.Error(), "这台电脑没启用终端引擎") {
 		t.Errorf("hostCap = %v", err)
 	}
-	_, err = n.startAsync("", t.TempDir(), "", "hi", "", "", "", "")
+	_, err = n.startAsyncIn("", "", t.TempDir(), "", "hi", "", "", "", "", modelswitch.Execution{}, nil, nil)
 	if code, _ := refusalOf(t, err); code != engineMissing {
 		t.Errorf("startAsync = %v", err)
 	}
 	if n.hostEnabled(proto.EngineHerdr) {
 		t.Error("herdr enabled in the empty set")
 	}
-	if _, err := n.startHerdrServer(context.Background()); err == nil {
+	if _, err := n.Server.StartServer(context.Background(), n.hosts, n.hostEnabled(proto.EngineHerdr)); err == nil {
 		t.Error("herdr started on a machine that does not enable it")
 	}
 }
@@ -252,10 +257,10 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != herdrPane {
 		t.Errorf("owner %q, want the herdr pane", a.PaneID)
 	}
-	if got := n.alsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
+	if got := n.owners.AlsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
 		t.Errorf("also open in %v", got)
 	}
-	if got := n.alsoOpenIn(sidOnly); got != nil {
+	if got := n.owners.AlsoOpenIn(sidOnly); got != nil {
 		t.Errorf("a session in one host is flagged: %v", got)
 	}
 	s := proto.Session{SessionID: sidShared}
@@ -273,7 +278,7 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != orcaPane {
 		t.Errorf("default orca: owner %q", a.PaneID)
 	}
-	if got := n.alsoOpenIn(sidShared); !slices.Equal(got, []string{host.Herdr}) {
+	if got := n.owners.AlsoOpenIn(sidShared); !slices.Equal(got, []string{host.Herdr}) {
 		t.Errorf("also open in %v", got)
 	}
 }
@@ -281,9 +286,9 @@ func TestOwnerIsTheDefaultHostAtLast(t *testing.T) {
 // Rule 2 beats rule 3: the pane whose SessionStart hook named the session last owns it.
 func TestOwnerIsTheLastSessionStart(t *testing.T) {
 	n, _, _, _ := setNode(t)
-	n.noteSessionStart(herdrPane, sidShared)
+	n.NoteSessionStart(herdrPane, sidShared)
 	time.Sleep(2 * time.Millisecond)
-	n.noteSessionStart(orcaPane, sidShared) // resumed in Orca after herdr
+	n.NoteSessionStart(orcaPane, sidShared) // resumed in Orca after herdr
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +296,7 @@ func TestOwnerIsTheLastSessionStart(t *testing.T) {
 		t.Errorf("owner %q, want the pane that started it last", a.PaneID)
 	}
 	// A SessionStart that named another session (the pane moved on) does not count.
-	n.noteSessionStart(orcaPane, sidOnly)
+	n.NoteSessionStart(orcaPane, sidOnly)
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +308,7 @@ func TestOwnerIsTheLastSessionStart(t *testing.T) {
 // Rule 1 beats both: the pane whose own claude process runs the session.
 func TestOwnerIsThePaneWhoseProcessRunsIt(t *testing.T) {
 	n, _, oh, home := setNode(t)
-	n.noteSessionStart(herdrPane, sidShared) // the hook and the default both say herdr
+	n.NoteSessionStart(herdrPane, sidShared) // the hook and the default both say herdr
 	oh.pids[orcaPane] = 5151
 	writePID(t, home, 5151, sidShared)
 	if err := n.refreshHosts(context.Background()); err != nil {
@@ -320,11 +325,11 @@ func TestSendGoesToTheOwnerOnly(t *testing.T) {
 	if err := n.refreshHosts(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	pane, err := n.paneFor(context.Background(), sidShared)
+	pane, err := n.terminalRoutes().PaneFor(context.Background(), sidShared)
 	if err != nil || pane != herdrPane {
 		t.Fatalf("paneFor = %q, %v", pane, err)
 	}
-	if err := n.sendText(context.Background(), pane, "hello"); err != nil {
+	if err := n.paneIO().SendText(context.Background(), pane, "hello"); err != nil {
 		t.Fatal(err)
 	}
 	if got := hh.sentText(); !slices.Equal(got, []string{herdrPane + ": hello"}) {
@@ -428,7 +433,7 @@ func TestAContestedSessionsOwnerDoesNotDependOnWhichHostRefreshed(t *testing.T) 
 		if a, _ := n.agent(sidShared); a.PaneID != herdrPane {
 			t.Errorf("after %s: owner %q, want herdr's pane", c.name, a.PaneID)
 		}
-		if got := n.alsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
+		if got := n.owners.AlsoOpenIn(sidShared); !slices.Equal(got, []string{host.Orca}) {
 			t.Errorf("after %s: also open in %v", c.name, got)
 		}
 	}
@@ -475,7 +480,7 @@ func TestNoConflictWithinOneHostOrWithOffline(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != "w1:p2" {
 		t.Errorf("same host: owner %q", a.PaneID)
 	}
-	if got := n.alsoOpenIn(sidShared); got != nil {
+	if got := n.owners.AlsoOpenIn(sidShared); got != nil {
 		t.Errorf("flagged %v", got)
 	}
 }
@@ -493,7 +498,7 @@ func TestOneHostDownLeavesTheOther(t *testing.T) {
 	if a, _ := n.agent(sidShared); a.PaneID != orcaPane {
 		t.Errorf("the shared session: owner %q, want orca (herdr gave nothing yet)", a.PaneID)
 	}
-	if err := n.sendText(context.Background(), "orca:t2:l1", "still here"); err != nil || len(oh.sentText()) != 1 {
+	if err := n.paneIO().SendText(context.Background(), "orca:t2:l1", "still here"); err != nil || len(oh.sentText()) != 1 {
 		t.Errorf("send to orca: %v %v", err, oh.sentText())
 	}
 	// herdr not running is an answer: nothing there, orca untouched.
@@ -516,7 +521,7 @@ func TestOneHostDownLeavesTheOther(t *testing.T) {
 // Pane-less operations follow the default host.
 func TestDefaultHostDecides(t *testing.T) {
 	n, hh, _, _ := setNode(t)
-	if h, _ := n.hostOfKind(""); h != hh {
+	if h, _ := n.browser().HostOfKind("", n.defaultKind); h != hh {
 		t.Errorf("hostOfKind default = %v", h)
 	}
 	if n.defaultEngineName() != "herdr" {

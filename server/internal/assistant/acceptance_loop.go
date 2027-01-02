@@ -78,7 +78,7 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return reconcile.Snapshot{}, err
 	}
-	t, ok := s.todoNow(row.ID)
+	t, ok := s.book().Now(row.ID)
 	if !ok {
 		return reconcile.Snapshot{}, db.ErrTodoNotFound
 	}
@@ -96,14 +96,9 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	out.WhyOwner = ask.WhyOwner
 	out.PendingAccept = ok && ask.AcceptedAt.IsZero()
 	out.OutsidePending = ok && ask.OutsideID != "" && ask.AcceptedAt.IsZero() && ask.WithdrawnAt.IsZero()
-	s.todos.mu.RLock()
-	for id := range s.todos.childrenByTodo[row.ID] {
-		if child := s.todos.todos[id]; child != nil && child.DoneAt == nil {
-			out.OpenChildren = true
-			break
-		}
+	if s.book().HasOpenChild(row.ID) {
+		out.OpenChildren = true
 	}
-	s.todos.mu.RUnlock()
 	statuses := slices.Clone(t.OtherPRs)
 	if t.PRStatus != nil {
 		statuses = append(statuses, *t.PRStatus)
@@ -114,7 +109,7 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	for _, ref := range append(slices.Clone(t.PRs), t.PRURL) {
 		fact := reconcile.PRFact{URL: ref}
 		if cached, found := s.blockerReconcile.prs.lookup(normalizeTodoBlockerPRRef(ref), time.Now()); found {
-			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State), cached.merged(), cached.CheckedAt
+			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State()), cached.IsMerged(), cached.CheckedAt()
 		}
 		out.PR = append(out.PR, fact)
 	}
@@ -142,7 +137,7 @@ func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string,
 
 // retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended, offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
 func (s *Service) retryAcceptance(now time.Time) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
+	s.tasks.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
 		due := s.accept.CardsDue(ctx)
 		if len(due) == 0 {
 			return // nothing waits: the bot's status is not even asked for
@@ -183,7 +178,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			turn.End()
 			if done != nil {
 				if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
-					s.tasks.turns.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
+					s.tasks.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
 				}
 			}
 		}
@@ -191,7 +186,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 }
 
 func (s *Service) remindAcceptance(now time.Time) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
+	s.tasks.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
 		loc := s.location(ctx)
 		local := now.In(loc)
 		hh, mm := s.briefingClock(ctx)
@@ -235,7 +230,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			done := s.accept.ReminderPosted(ctx, id, &cp, mid, now)
 			if done != nil {
 				if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
-					s.tasks.turns.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
+					s.tasks.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
 				}
 			}
 		}
@@ -272,7 +267,7 @@ func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([
 	total := 0
 	for _, id := range list {
 		a := waiting[id]
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		if f := s.acceptSweepHook; f != nil {
 			f(id)
 		}

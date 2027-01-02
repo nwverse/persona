@@ -1,10 +1,12 @@
 package models
 
 import (
+	"context"
 	"net"
 	"net/url"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,8 +27,102 @@ type deliveredBase struct {
 	// URL replaces the stored Base URL and any ANTHROPIC_BASE_URL the provider's env sets, when Override.
 	URL      string
 	Override bool
+	// RelayViaHub: this remote computer reaches the provider through its node's local loopback proxy over
+	// streams.Mux to the manager, which resolves the authoritative hub-side upstream Base URL.
+	RelayViaHub bool
 	// Loopback is the loopback address that is all the provider has for this (remote) computer: it is not given it.
 	Loopback string
+}
+
+// hubRelay returns l's normalized hub relay mode: "" when off, "all", or "selected".
+func (l StoredLauncher) hubRelay() proto.HubRelayMode {
+	switch l.HubRelay {
+	case proto.HubRelayAll, proto.HubRelaySelected:
+		return l.HubRelay
+	default:
+		return ""
+	}
+}
+
+// supportsHubRelay reports whether provider l is on a managed delivery path that implements hub relay
+// (launchers and direct Messages API providers, matching NodeLaunchersFor and ResolveModelRelayTarget;
+// excludes Local launchers, Fallback composites, and direct non-Messages API providers such as chat/responses).
+func supportsHubRelay(l StoredLauncher) bool {
+	if l.Local || l.Kind == proto.KindFallback {
+		return false
+	}
+	if l.Kind == "api" && !MessagesAPI(l.API) {
+		return false
+	}
+	return true
+}
+
+// hubRelayEnabledFor reports whether provider l is configured to relay requests for machine through the hub.
+func (c *Component) hubRelayEnabledFor(l StoredLauncher, machine string) bool {
+	if !supportsHubRelay(l) {
+		return false
+	}
+	switch l.HubRelay {
+	case proto.HubRelayAll:
+		return true
+	case proto.HubRelaySelected:
+		return c.inScopeList(l.HubRelayMachines, machine)
+	default:
+		return false
+	}
+}
+
+// modelRelayNodeAnnounced reports whether machine's connected node announced nodeproto.ModelRelay.
+// Offline or unknown nodes return false (fail-closed: never send a relayed loopback provider to an unverified node).
+func (c *Component) modelRelayNodeAnnounced(machine string) bool {
+	nodes, ok := c.host.PhysicalDeviceLayer().(interface {
+		NodeAnnounced(id, capability string) bool
+	})
+	return ok && nodes.NodeAnnounced(machine, nodeproto.ModelRelay)
+}
+
+// runtimeBaseEnvName returns the single gateway Base URL environment variable read by provider l's runtime,
+// matching server/internal/node/machineops/launchers/managed.go ManagedEnv.
+func runtimeBaseEnvName(l StoredLauncher) string {
+	switch l.AgentType() {
+	case "codex":
+		return "OPENAI_BASE_URL"
+	case "agy":
+		return "GOOGLE_GEMINI_BASE_URL"
+	default:
+		return "ANTHROPIC_BASE_URL"
+	}
+}
+
+// HubUpstreamBaseURL returns the authoritative Base URL the manager itself dials when relaying provider l for a remote
+// computer: the hub's own MachineBaseURLs entry if present, otherwise provider l's effective Base URL honoring the last
+// assignment of l's own runtime env variable (including non-loopback overrides, with blank restoring the stored/channel
+// Base URL for channel aliases).
+func (c *Component) HubUpstreamBaseURL(ctx context.Context, l StoredLauncher) string {
+	if len(l.MachineBaseURLs) != 0 {
+		if hub := c.hubMachine(ctx); hub != "" {
+			for m, base := range l.MachineBaseURLs {
+				if base != "" && (m == hub || c.samePhysicalMachine(m, hub)) {
+					return launchBase(l, base)
+				}
+			}
+		}
+	}
+	stored := l.LaunchBaseURL()
+	if l.EnvSealed != "" {
+		if env, err := c.OpenKey(l.EnvSealed); err == nil {
+			if base, ok := EnvValue(env, runtimeBaseEnvName(l)); ok {
+				base = strings.TrimSpace(base)
+				if base != "" {
+					return launchBase(l, base)
+				}
+				if l.ChannelAlias == "" {
+					return ""
+				}
+			}
+		}
+	}
+	return stored
 }
 
 // loopbackBase: base is an http(s) address whose host is this computer's own (localhost, 127.0.0.0/8, ::1).
@@ -72,6 +168,17 @@ func launchBase(l StoredLauncher, base string) string {
 	return m.LaunchBaseURL()
 }
 
+// Environment overrides are applied last on the node. Channel aliases share these
+// variables even when each runtime reads a different one.
+var channelBaseEnv = []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"}
+
+func baseEnvNames(channel string) []string {
+	if channel == "" {
+		return channelBaseEnv[:1] // Standalone launchers tier only ANTHROPIC_BASE_URL.
+	}
+	return channelBaseEnv
+}
+
 // deliveredBaseFor is the Base URL machine gets for provider l (the rules above). The device layer is asked only when
 // the provider has something to tier (a remote address, or a loopback one): any other provider goes as stored.
 func (c *Component) deliveredBaseFor(l StoredLauncher, machine string) deliveredBase {
@@ -79,35 +186,105 @@ func (c *Component) deliveredBaseFor(l StoredLauncher, machine string) delivered
 		return deliveredBase{}
 	}
 	for m, base := range l.MachineBaseURLs {
-		if base != "" && (m == machine || c.host.SameMachine(m, machine)) {
+		if base != "" && (m == machine || c.samePhysicalMachine(m, machine)) {
 			return deliveredBase{URL: launchBase(l, base), Override: true}
 		}
 	}
+	remote := c.machineRemote(machine)
+	if remote && c.hubRelayEnabledFor(l, machine) && c.modelRelayNodeAnnounced(machine) {
+		return deliveredBase{RelayViaHub: true}
+	}
 	if l.RemoteBaseURL != "" {
-		if !c.machineRemote(machine) {
+		if !remote {
 			return deliveredBase{}
 		}
 		return deliveredBase{URL: launchBase(l, l.RemoteBaseURL), Override: true}
 	}
 	stored := l.LaunchBaseURL()
-	env, fromEnv := "", false
+	effective := stored
 	if l.EnvSealed != "" {
-		if opened, err := c.OpenKey(l.EnvSealed); err == nil {
-			env, fromEnv = EnvValue(opened, "ANTHROPIC_BASE_URL")
+		if env, err := c.OpenKey(l.EnvSealed); err == nil {
+			for _, name := range baseEnvNames(l.ChannelAlias) {
+				base, ok := EnvValue(env, name)
+				if !ok {
+					continue
+				}
+				if l.ChannelAlias != "" && strings.TrimSpace(base) == "" {
+					// A blank final assignment clears an earlier custom override and restores the stored/generated
+					// channel address, matching the node's last-assignment-wins environment merge. Other runtimes
+					// share this environment, so their gateway variables can still require a remote fallback.
+					if strings.TrimSpace(stored) != "" {
+						effective = stored
+					}
+					continue
+				}
+				if l.ChannelAlias == "" || loopbackBase(base) {
+					effective = base
+					break
+				}
+			}
 		}
 	}
-	effective := stored
-	if fromEnv {
-		effective = env
-	}
-	if !loopbackBase(effective) || !c.machineRemote(machine) {
+	if !loopbackBase(effective) || !remote {
 		return deliveredBase{}
 	}
-	if fromEnv && stored != "" && !loopbackBase(stored) {
+	if stored != "" && !loopbackBase(stored) {
 		// The env's loopback address is the hub's way to the gateway; the stored one is everyone else's.
 		return deliveredBase{URL: stored, Override: true}
 	}
 	return deliveredBase{Loopback: effective}
+}
+
+// hubMachine identifies the local sender even if the assistant runs on another computer.
+func (c *Component) hubMachine(ctx context.Context) string {
+	devs := c.host.DeviceLayer()
+	hub := c.host.Settings(ctx).machineID
+	var legacy string
+	for _, d := range c.host.DeviceList(ctx) {
+		if d.Kind == "local" {
+			return d.ID
+		}
+		if devs != nil {
+			if info, ok := devs.Summary(d.ID); ok {
+				if info.HubOwn || info.Kind == "local" {
+					return d.ID
+				}
+				if d.Kind == "" {
+					d.Kind = info.Kind
+				}
+			}
+		}
+		// Older inventories omit the kind. Only then use the configured ID as a fallback.
+		if d.Kind == "" && hub != "" && (d.ID == hub || c.samePhysicalMachine(d.ID, hub)) {
+			legacy = d.ID
+		}
+	}
+	return legacy
+}
+
+// directBase chooses the gateway for a stored API call or probe. Only an explicit
+// via sends credentials to a node. HTTP clients never apply the CLI environment.
+// Direct model.http calls via a remote node do not pass through the node's local
+// model-relay loopback proxy, so hub_relay is disabled for direct via_machine checks:
+// a loopback hub URL without a reachable remote/machine override still fails closed
+// with err_scope_loopback instead of asking the remote node to dial its own loopback.
+func (c *Component) directBase(ctx context.Context, l StoredLauncher, via string) (string, error) {
+	l.EnvSealed = ""
+	machine := strings.TrimSpace(via)
+	if machine != "" {
+		l.HubRelay, l.HubRelayMachines = "", nil
+		if reason := c.ScopeReason(l, machine); reason != "" {
+			return "", c.scopeRefusal(ctx, c.host.Lang(ctx), reason, l, machine)
+		}
+	} else if len(l.MachineBaseURLs) != 0 {
+		machine = c.hubMachine(ctx)
+	}
+	if machine != "" {
+		if d := c.deliveredBaseFor(l, machine); d.Override {
+			return d.URL, nil
+		}
+	}
+	return l.LaunchBaseURL(), nil
 }
 
 // withEnvValue is env (one NAME=value a line) with every line that sets name setting value instead.
@@ -123,11 +300,20 @@ func withEnvValue(env, name, value string) string {
 
 // apply puts machine's Base URL (d) into m, the provider as that computer gets it.
 func (d deliveredBase) apply(m *proto.ManagedLauncher) {
+	if d.RelayViaHub {
+		m.RelayViaHub = true
+		// The manager dials the upstream with the hub's own Proxy/NoProxy; clear them on the relayed copy so the
+		// remote node never applies hub-side proxy settings to its local 127.0.0.1 loopback relay proxy.
+		m.Proxy, m.NoProxy = "", ""
+		return
+	}
 	if !d.Override {
 		return
 	}
 	m.BaseURL = d.URL
 	if m.Env != "" {
-		m.Env = withEnvValue(m.Env, "ANTHROPIC_BASE_URL", d.URL)
+		for _, name := range baseEnvNames(m.Channel) {
+			m.Env = withEnvValue(m.Env, name, d.URL)
+		}
 	}
 }

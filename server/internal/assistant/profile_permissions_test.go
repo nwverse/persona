@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -185,7 +186,7 @@ func TestDefaultPermissionLogicalUsesExecutionMachine(t *testing.T) {
 	if err := d.AdoptConversation(ctx, "server", "side-chat", "one", "claude", "h1"); err != nil {
 		t.Fatal(err)
 	}
-	request, _ := json.Marshal(logicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "other", Launcher: "shared"})
+	request, _ := json.Marshal(convswitch.LogicalSwitchRequest{OperationID: "operation", ExpectedEpoch: 1, MachineID: "other", Launcher: "shared"})
 	if err := d.BeginConversationSwitch(ctx, "server", "side-chat", db.ConversationSwitch{OperationID: "operation", ExpectedEpoch: 1, SourceSegment: "one", Request: request}); err != nil {
 		t.Fatal(err)
 	}

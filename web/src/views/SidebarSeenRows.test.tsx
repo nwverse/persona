@@ -82,6 +82,7 @@ const filterChip = (labelPrefix: string) =>
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
@@ -89,6 +90,7 @@ beforeEach(() => {
   resetAgentListFilters();
   seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true });
   FakeSocket.all = [];
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   vi.stubGlobal("WebSocket", FakeSocket);
   navigate("/", true);
   host = document.createElement("div");
@@ -105,6 +107,7 @@ afterEach(() => {
   resetManagerChoice();
   resetAgentListFilters();
   localStorage.clear();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 

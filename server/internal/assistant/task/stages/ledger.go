@@ -10,11 +10,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -39,12 +39,52 @@ type Host interface {
 // the to-do; mu guards the map alone and is taken inside it. A caller that also holds the to-do writer locks takes
 // them first.
 type Book struct {
-	host         Host
-	loading      records.InventoryLoad
-	stageWriting sync.Mutex
-	mu           sync.Mutex
-	stages       map[string]TodoStage
-	loaded       bool
+	host             Host
+	loading          records.InventoryLoad
+	stageWriting     sync.Mutex
+	mu               sync.Mutex
+	stages           map[string]TodoStage
+	slimCloseoutSkip map[[2]string]struct{}
+	loaded           bool
+}
+
+const slimCloseoutSkipMost = 512
+
+// NoteSlimCloseoutSkip marks an in-flight slim supervised start (machine, session)
+// whose SessionStart hook may arrive before the session is linked to its to-do.
+func (b *Book) NoteSlimCloseoutSkip(machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.slimCloseoutSkip == nil || len(b.slimCloseoutSkip) >= slimCloseoutSkipMost {
+		b.slimCloseoutSkip = map[[2]string]struct{}{}
+	}
+	b.slimCloseoutSkip[[2]string{machine, session}] = struct{}{}
+}
+
+// ClearSlimCloseoutSkip removes an in-flight slim closeout skip marker once the
+// start finishes or fails.
+func (b *Book) ClearSlimCloseoutSkip(machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.slimCloseoutSkip, [2]string{machine, session})
+}
+
+// HasSlimCloseoutSkip reports whether (machine, session) has an active in-flight
+// slim closeout skip marker.
+func (b *Book) HasSlimCloseoutSkip(machine, session string) bool {
+	if machine == "" || session == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.slimCloseoutSkip[[2]string{machine, session}]
+	return ok
 }
 
 // New is the book over host's store, read on first use.
@@ -84,7 +124,7 @@ func (b *Book) All(ctx context.Context) map[string]TodoStage {
 	}
 	all := make(map[string]TodoStage, len(b.stages))
 	for id, st := range b.stages {
-		all[id] = st.clone()
+		all[id] = st.Clone()
 	}
 	return all
 }
@@ -96,7 +136,7 @@ func (b *Book) Of(ctx context.Context, id string) (st TodoStage, read bool) {
 	if !b.loadLocked(ctx) {
 		return TodoStage{}, false
 	}
-	return b.stages[id].clone(), true
+	return b.stages[id].Clone(), true
 }
 
 // CreationRun is the attempt that sent task id's creation ID to its node; read is false while it cannot be told.
@@ -119,10 +159,10 @@ func (b *Book) Follows(id, url string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st := b.stages[id]
-	return st.PR == url || slices.Contains(st.PRs, url)
+	return taskapp.PRAmong(append([]string{st.PR}, st.PRs...), url) != ""
 }
 
-// Return puts the stages of to-dos back that left the memory with SweepSection.Forget, as publish puts the to-dos
+// Return puts the stages of to-dos back that left the memory with HistoryRetire.Forget, as publish puts the to-dos
 // back. It never waits: false, with nothing changed, while the book is busy or publish declines.
 func (b *Book) Return(stages map[string]TodoStage, publish func() bool) bool {
 	if !b.mu.TryLock() {
@@ -138,17 +178,38 @@ func (b *Book) Return(stages map[string]TodoStage, publish func() bool) bool {
 	return true
 }
 
-// SweepSection is the book's state lock as the to-do history's sweep holds it for one batch, last of its locks.
-type SweepSection struct{ b *Book }
+// HistoryRetire is one sweep batch's stage section. RetireCurrent acquires the state lock non-blockingly; Forget
+// deletes only the bound batch's stages while the section is held, and Unlock releases the lock.
+type HistoryRetire struct {
+	b    *Book
+	ids  []string
+	held bool
+}
 
-// SweepSection returns the section a sweep passes in its lock list.
-func (b *Book) SweepSection() SweepSection { return SweepSection{b} }
+// RetireCurrent tries the state lock for one to-do history sweep batch and binds the batch ids.
+func (b *Book) RetireCurrent(ids []string) (*HistoryRetire, bool) {
+	if !b.mu.TryLock() {
+		return nil, false
+	}
+	return &HistoryRetire{b: b, ids: ids, held: true}, true
+}
 
-// TryLock takes the state lock unless another holds it.
-func (s SweepSection) TryLock() bool { return s.b.mu.TryLock() }
+// Forget drops the bound batch's stages from memory alone, inside the section: their rows stay. It takes no lock.
+func (r *HistoryRetire) Forget() {
+	if r == nil || !r.held {
+		// The sweep window only calls this after RetireCurrent acquired the section.
+		panic("stages.HistoryRetire.Forget called without the sweep lock")
+	}
+	for _, id := range r.ids {
+		delete(r.b.stages, id)
+	}
+}
 
-// Unlock ends the section.
-func (s SweepSection) Unlock() { s.b.mu.Unlock() }
-
-// Forget drops task id's stage from memory alone, inside the section: its row stays.
-func (s SweepSection) Forget(id string) { delete(s.b.stages, id) }
+// Unlock releases the state lock.
+func (r *HistoryRetire) Unlock() {
+	if r == nil || !r.held {
+		return
+	}
+	r.held = false
+	r.b.mu.Unlock()
+}

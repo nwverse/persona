@@ -24,7 +24,7 @@ func (w *codexWire) editPair(t *testing.T, call CodexQueueCallFunc, keep ...int)
 
 func (w *codexWire) refreshPair(t *testing.T, call CodexQueueCallFunc) {
 	t.Helper()
-	if _, _, _, err := w.recovery.snapshot(t.Context(), call, "thread"); err != nil {
+	if _, _, _, _, err := w.recovery.snapshot(t.Context(), call, "thread"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -344,5 +344,35 @@ func TestCodexMoveConsumedDuringCleanup(t *testing.T) {
 		if len(w.entries) != 0 || len(w.recovery.moves) != 0 {
 			t.Fatalf("%s: left=%v", stage, w.entries)
 		}
+	}
+}
+
+func TestCodexQueueMoveAppendFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"rejected", &nodekit.CodexError{Message: "denied"}, 0},
+		{"timeout", context.DeadlineExceeded, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := pairWire()
+			adds := 0
+			call := func(ctx context.Context, method string, p json.RawMessage, out any) error {
+				if method == "thread/queue/add" {
+					adds++
+					return tc.err
+				}
+				return w.call(ctx, method, p, out)
+			}
+			if err := w.editPair(t, call, 1, 0); refusalCode(err) != "queue_edit_in_doubt" {
+				t.Fatalf("reorder error = %v", err)
+			}
+			w.refreshPair(t, call)
+			if adds != 1 || len(w.recovery.moves) != tc.want || !slices.Equal(wireTags(w.entries), []string{"a", "b"}) {
+				t.Fatalf("adds=%d moves=%d want=%d queue=%v", adds, len(w.recovery.moves), tc.want, wireTags(w.entries))
+			}
+		})
 	}
 }

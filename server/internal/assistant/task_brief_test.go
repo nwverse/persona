@@ -10,10 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,35 +23,12 @@ import (
 // a negative override is still invalid. Refusals name what is missing and plan nothing.
 func TestTaskPlanRequiresABrief(t *testing.T) {
 	s, _, _ := briefService(t, "please fix the login crash")
-	for _, c := range []struct {
-		name string
-		over map[string]any
-		want []string
-	}{
-		{"writable, nothing", map[string]any{"readonly": false, "done_when": nil, "expect_minutes": nil}, []string{"a writable task needs", "done_when"}},
-		{"writable, blank criteria", map[string]any{"readonly": false, "done_when": []string{" ", ""}}, []string{"done_when"}},
-		{"negative time", map[string]any{"expect_minutes": -1}, []string{"expect_minutes"}},
-		{"read-only, no goal", map[string]any{"goal": nil, "done_when": nil}, []string{"a read-only task needs", "goal"}},
-		{"continues without why", map[string]any{"continues": "todo_x"}, []string{"continues_why"}},
-	} {
-		got, isErr := tool(t, s, "task_plan", briefTask(c.over))
-		if !isErr {
-			t.Fatalf("%s: accepted: %s", c.name, got)
-		}
-		for _, w := range c.want {
-			if !strings.Contains(got, w) {
-				t.Errorf("%s: the refusal does not say %q: %s", c.name, w, got)
-			}
-		}
+	// Invalid numeric input remains a hard validation error.
+	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"title": "negative time only", "readonly": false, "expect_minutes": -1})); !isErr ||
+		!strings.Contains(got, "expect_minutes") {
+		t.Fatalf("negative time must be refused: isErr=%v %s", isErr, got)
 	}
-	got, _ := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "expect_minutes": -1}))
-	if strings.Contains(got, "done_when (") {
-		t.Fatal("a refusal for an invalid time must not ask for criteria that were given")
-	}
-	if n := todoCount(s); n != 0 {
-		t.Fatalf("%d to-dos were made by refused plans", n)
-	}
-	// A read-only task needs no criteria; a writable one with criteria is planned with an automatic estimate (its card waits).
+	// A read-only plan with a goal and a time is planned and starts first in the turn.
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"done_when": nil})); isErr {
 		t.Fatalf("read-only with a goal and a time: %s", got)
 	}
@@ -58,13 +36,36 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 	if !ok {
 		t.Fatal("the read-only plan made no to-do")
 	}
-	// Both plans answer the same request, so the second one says why it is separate work (#18725). The read-only
-	// Wait for the first Agent to link before planning the separate writable task.
 	waitFor(t, "the read-only look's Agent", func() bool { look, _ := todoByTitle(s, "fix the login crash"); return len(look.Agents) == 1 })
-	const reason = "the read-only look stays apart from the fix"
+	// A writable follow-up may be planned beside the read-only look; the read-only approval gate runs at Start.
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "goal": nil,
-		"distinct_from": []briefs.TaskDistinctFrom{{TodoID: first.ID, Reason: reason}}})); isErr {
-		t.Fatalf("writable with criteria and a time: %s", got)
+		"distinct_from": []briefs.TaskDistinctFrom{{TodoID: first.ID, Reason: "the read-only look stays apart from the fix"}}})); isErr {
+		t.Fatalf("writable follow-up plan refused: %s", got)
+	}
+
+	// Missing description fields are advisory and never refuse planning. The done_when hint is only for writable
+	// tasks: a read-only task's acceptance is enforced by its read-only gate, not by the owner-facing hint.
+	for _, c := range []struct {
+		name         string
+		title        string
+		over         map[string]any
+		wantDoneWhen bool
+	}{
+		{"writable, nothing", "missing criteria one", map[string]any{"readonly": false, "cwd": "/code/missing-one", "done_when": nil, "expect_minutes": nil}, true},
+		{"writable, blank criteria", "missing criteria two", map[string]any{"readonly": false, "cwd": "/code/missing-two", "done_when": []string{" ", ""}}, true},
+		{"read-only, no goal", "missing goal one", map[string]any{"cwd": "/code/missing-three", "goal": nil, "done_when": nil}, false},
+	} {
+		over := map[string]any{"title": c.title}
+		for k, v := range c.over {
+			over[k] = v
+		}
+		got, isErr := tool(t, s, "task_plan", briefTask(over))
+		if isErr {
+			t.Fatalf("%s: refused: %s", c.name, got)
+		}
+		if strings.Contains(got, "without done_when criteria") != c.wantDoneWhen {
+			t.Errorf("%s: done_when advisory present=%v, want %v: %s", c.name, !c.wantDoneWhen, c.wantDoneWhen, got)
+		}
 	}
 }
 
@@ -132,7 +133,7 @@ func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 		setTodosV2Enabled(t, s, on)
 		raw, err := s.todoView(ctx, todo.ID)
 		mustDo(t, err)
-		var got Todo
+		var got todobook.Todo
 		if err := json.Unmarshal(raw, &got); err != nil || got.Brief == nil {
 			t.Fatalf("todos_v2=%t brief: %s (%v)", on, raw, err)
 		}
@@ -218,8 +219,8 @@ func TestTaskBriefContractToolValidationAndAdoption(t *testing.T) {
 	}
 }
 
-func TestScopeContractKeepsOwnerApproval(t *testing.T) {
-	s, f, asked := briefService(t, "Prepare a draft PR. Do not merge it.")
+func TestScopeContractChangeAppliesWithoutKeywordApproval(t *testing.T) {
+	s, _, asked := briefService(t, "Prepare a draft PR. Do not merge it.")
 	setDeliveryGate(t, s, deliveryGateOff)
 	if got, failed := tool(t, s, "task_plan", briefTask(map[string]any{
 		"work_mode": "coordinate", "completion_mode": "draft",
@@ -229,27 +230,20 @@ func TestScopeContractKeepsOwnerApproval(t *testing.T) {
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	before, _ := s.tbriefs.OfTodo(s, todo.ID)
 	args := map[string]any{
 		"todo_id": todo.ID, "change": "Require landed delivery", "why": "The review is complete",
 		"work_mode": "execute", "completion_mode": "landed", "expect_minutes": 40,
 	}
-	if _, err := runJSON(t, s, "conv1", "task_scope", args); err == nil || !strings.Contains(err.Error(), "only the owner may allow (merge") {
-		t.Fatalf("scope change ignored the owner's restriction: %v", err)
-	}
-	if got, _ := s.tbriefs.OfTodo(s, todo.ID); len(got.Log) != len(before.Log) || got.CompletionModeNow != before.CompletionModeNow {
-		t.Fatalf("refused scope change was applied: %+v", got)
-	}
-	f.setItems(proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText, Text: "Yes, merge the PR now."})
-	if got, failed := tool(t, s, "task_scope", args); failed {
-		t.Fatal(got)
+	// The wording gate is gone: the contract change applies on the supervisor's own authority; the actual
+	// merge/land action still runs through its own delivery and owner confirmations.
+	if got, err := runJSON(t, s, "conv1", "task_scope", args); err != nil {
+		t.Fatalf("scope change refused: %s (%v)", got, err)
 	}
 	after, _ := s.tbriefs.OfTodo(s, todo.ID)
-	event := after.Log[len(after.Log)-1]
-	if event.Approval == nil || event.Approval.MessageID != "m2" || event.Kind != briefs.EventScope ||
-		after.WorkModeNow != assistantwire.WorkModeExecute || after.CompletionModeNow != assistantwire.CompletionModeLanded {
-		t.Fatalf("approved scope change was not recorded: %+v", after)
+	if after.WorkModeNow != assistantwire.WorkModeExecute || after.CompletionModeNow != assistantwire.CompletionModeLanded {
+		t.Fatalf("scope change was not applied: %+v", after)
 	}
+	_ = asked
 }
 
 // The plan card carries the brief before anything starts: the owner's words as the hub read them, the criteria and the
@@ -283,53 +277,6 @@ func TestPlanCardCarriesTheBrief(t *testing.T) {
 }
 
 // A rejected takeover scope aborts the adoption: the new card cannot keep the unapproved criterion or a linked Agent.
-func TestRiskyTakeOverScopeAbortsAdoption(t *testing.T) {
-	s, f, asked := briefService(t, "please fix the login crash before Friday")
-	closed := time.Now().UTC()
-	putTodo(s, Todo{ID: "todo_previous", Title: "fix the login crash", Origin: "conv1", DoneAt: &closed,
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"a test covers landscape"}, ExpectMinutes: 30},
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "agent-old-1"}}})
-	first := todoNow(s, "todo_previous")
-	_, err := s.ensureTaskBrief(context.Background(), first)
-	mustDo(t, err)
-	f.setSessions("box", proto.Session{SessionID: "agent-old-1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
-		Title: "fix the login crash", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()})
-	f.setItems(
-		proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
-		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})},
-	)
-	res, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{
-		"machine": "box", "session_id": "agent-old-1",
-		"done_when": []string{"PR merged to main", "send the release note to the customers"}, "expect_minutes": 5,
-	})
-	if err == nil || !strings.Contains(err.Error(), "only the owner may allow") {
-		t.Fatalf("risky takeover was not refused: %s (%v)", res, err)
-	}
-	if got := todoCount(s); got != 2 {
-		t.Fatalf("todos = %d, want the closed original and aborted card", got)
-	}
-	for _, todo := range s.todosOf(context.Background(), "*") {
-		if todo.ID == first.ID {
-			continue
-		}
-		if len(todo.Agents) != 0 {
-			t.Fatalf("aborted takeover linked an Agent: %+v", todo.Agents)
-		}
-		if todo.Supervision != nil && strings.Contains(strings.Join(todo.Supervision.DoneWhen, "\n"), "deployed to production") {
-			t.Fatalf("aborted takeover kept the unapproved scope: %+v", todo.Supervision)
-		}
-		if todo.DoneAt == nil {
-			t.Fatalf("aborted takeover left an open card: %+v", todo)
-		}
-		if _, linked := s.tbriefs.OfTodo(s, todo.ID); linked {
-			t.Fatalf("aborted takeover stayed on the previous task's brief: %+v", todo)
-		}
-	}
-	if lineage := s.taskLineage(first.ID); len(lineage) != 1 || lineage[0].SupersededBy != "" {
-		t.Fatalf("aborted takeover rewrote the previous task's lineage: %+v", lineage)
-	}
-}
 
 // A task taken over twice still has the owner's original message and date, its criteria, and one lineage; each
 // take-over's prompt is its own, and the review is against the original criteria.
@@ -347,8 +294,8 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	// Later turns of the conversation are the supervisor's own: the take-overs follow a supervision message.
 	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
 		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})})
-	takeOver := func(title, prompt, from, why string) Todo {
+			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: supervisequeue.SigOrphaned}}})})
+	takeOver := func(title, prompt, from, why string) todobook.Todo {
 		t.Helper()
 		before := len(todoNow(s, first.ID).Agents)
 		got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"title": title, "prompt": prompt, "continues": from, "continues_why": why,
@@ -356,16 +303,16 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 		if isErr {
 			t.Fatal(got)
 		}
-		var todo Todo
+		var todo todobook.Todo
 		waitFor(t, "the take-over "+title+": "+got, func() bool {
-			todo, ok = s.todoNow(first.ID)
+			todo, ok = s.book().Now(first.ID)
 			return ok && len(todo.Agents) == before+1
 		})
 		return todo
 	}
 	second := takeOver("take over login", "you are taking over a session that stopped: carry on from its branch", first.ID, "its computer went offline")
 	third := takeOver("retry login fix", "second hand-over: the branch is pushed, finish the test", second.ID, "the model service kept failing")
-	for _, todo := range []Todo{second, third} {
+	for _, todo := range []todobook.Todo{second, third} {
 		if todo.ID != first.ID || todoCount(s) != 1 {
 			t.Fatalf("take-over split the original task: %+v", todo)
 		}
@@ -387,8 +334,8 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	raw, err := s.todoView(context.Background(), third.ID)
 	mustDo(t, err)
 	var view struct {
-		Brief   *briefs.TaskBrief `json:"brief"`
-		Lineage []LineageStep     `json:"lineage"`
+		Brief   *briefs.TaskBrief      `json:"brief"`
+		Lineage []todobook.LineageStep `json:"lineage"`
 	}
 	if err := json.Unmarshal(raw, &view); err != nil || view.Brief == nil || view.Brief.Request.Text != brief.Request.Text {
 		t.Fatalf("view = %s (%v)", raw, err)
@@ -481,7 +428,7 @@ func TestBriefOfAssistantInitiatedWork(t *testing.T) {
 	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "what is on my calendar today?"},
 		proto.Item{ID: "a1", Seq: 2, TS: asked.Add(time.Minute), Role: "assistant", Kind: proto.KindText, Text: "Two meetings."},
 		proto.Item{ID: "m2", Seq: 3, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "deploy", Kind: sigReview}}})})
+			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: "todo_1", Title: "deploy", Kind: supervisequeue.SigReview}}})})
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"started_why": "the deploy task left its issue open"})); isErr {
 		t.Fatal(got)
 	}
@@ -546,7 +493,7 @@ func TestTaskScopeIsLogged(t *testing.T) {
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
 	supervision := proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}}})}
+		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}}})}
 	f.setItems(supervision)
 
 	if got, isErr := tool(t, s, "task_scope", map[string]any{"todo_id": todo.ID, "change": "", "why": "x"}); !isErr {
@@ -573,23 +520,16 @@ func TestTaskScopeIsLogged(t *testing.T) {
 	if got, isErr := tool(t, s, "task_scope", deploy); isErr || !strings.Contains(got, "Logged") {
 		t.Fatalf("a deploy added by the supervisor was refused: %s", got)
 	}
-	// Speaking for the owner to other people: only the owner's, refused after a supervision message.
+	// Wording no longer gates scope changes: the outward step is logged, and the actual send still needs its own
+	// action authorization when the Agent performs it.
 	risky := map[string]any{"todo_id": todo.ID, "change": "also send the release note to the customers", "why": "it is ready",
 		"done_when": []string{"PR merged to main", "deployed to production and checked", "send the release note to the customers"}}
-	if got, isErr := tool(t, s, "task_scope", risky); !isErr || !strings.Contains(got, "only the owner may allow") || !strings.Contains(got, "ask_user") {
-		t.Fatalf("a risky change after a supervision message: %s", got)
-	}
-	if b, _ := s.tbriefs.OfTodo(s, todo.ID); len(b.Log) != 3 || len(b.Criteria) != 2 {
-		t.Fatalf("the refused change was applied: %+v", b)
-	}
-	// The owner says yes: the turn their message starts may add the step, and the message stays on the entry.
-	f.setItems(supervision, proto.Item{ID: "m3", Seq: 3, TS: asked.Add(2 * time.Hour), Role: "user", Kind: proto.KindText, Text: "yes, send the release note to the customers too"})
-	if got, isErr := tool(t, s, "task_scope", risky); isErr {
-		t.Fatalf("the approved change: %s", got)
+	if got, isErr := tool(t, s, "task_scope", risky); isErr || !strings.Contains(got, "Logged") {
+		t.Fatalf("wording-only scope gate should be gone: %s", got)
 	}
 	b, _ = s.tbriefs.OfTodo(s, todo.ID)
-	if e := b.Log[len(b.Log)-1]; e.Approval == nil || e.Approval.Text != "yes, send the release note to the customers too" || e.Approval.MessageID != "m3" {
-		t.Fatalf("approval = %+v", e)
+	if len(b.Log) != 4 || len(b.Criteria) != 3 {
+		t.Fatalf("the applied change was not logged: %+v", b)
 	}
 	// Another conversation is not its supervisor.
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "change": "x", "why": "y"})
@@ -626,17 +566,14 @@ func TestAgentSuperviseRescopesThroughTheLog(t *testing.T) {
 	if !ok || b.Reconstructed || b.Request == nil || b.Request.Text != "keep an eye on the weekly report agent" || len(b.DoneWhen) != 1 || len(b.Log) != 0 {
 		t.Fatalf("brief = %+v, %v", b, ok)
 	}
-	// A turn the owner did not start: a risky criterion is refused, a plain one is logged.
+	// Wording no longer blocks adoption scope changes: the full criterion list is logged and applied.
 	f.setItems(proto.Item{ID: "m2", Role: "user", Kind: proto.KindText, TS: time.Now(),
-		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}}})})
-	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "send the table to the whole team")); !isErr || !strings.Contains(got, "only the owner may allow") {
-		t.Fatalf("agent_supervise with a risky criterion: %s", got)
-	}
-	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "last week's column is there")); isErr {
-		t.Fatalf("agent_supervise: %s", got)
+		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}}})})
+	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "send the table to the whole team")); isErr {
+		t.Fatalf("agent_supervise wording gate should be gone: %s", got)
 	}
 	b, _ = s.tbriefs.OfTodo(s, todo.ID)
-	if len(b.Log) != 1 || strings.Join(b.Log[0].Added, "|") != "last week's column is there" || len(b.DoneWhen) != 1 || len(b.Criteria) != 2 {
+	if len(b.Log) != 1 || strings.Join(b.Log[0].Added, "|") != "send the table to the whole team" || len(b.DoneWhen) != 1 || len(b.Criteria) != 2 {
 		t.Fatalf("agent_supervise did not go through the log: %+v", b)
 	}
 	if v := onlyTodo(s).Supervision; len(v.DoneWhen) != 2 {
@@ -657,10 +594,10 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 	if want := b.ClockAt.Add(24 * time.Hour); !b.DueAt.Equal(want) { // 30 min × 3 is under a day
 		t.Fatalf("due %s, want %s", b.DueAt, want)
 	}
-	pending := func() (superviseSignal, bool) {
+	pending := func() (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		g, ok := s.supervise.pending[todo.ID+"|"+sigOverdue]
+		g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOverdue]
 		return g, ok
 	}
 	ctx := context.Background()
@@ -675,7 +612,7 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 		t.Fatalf("signal = %+v, %v", g, ok)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
-	if !ok || e.Kind != sigOverdue || e.Asked != "please fix the login crash before Friday" || e.AskedAt != "2026-11-03" {
+	if !ok || e.Kind != supervisequeue.SigOverdue || e.Asked != "please fix the login crash before Friday" || e.AskedAt != "2026-11-03" {
 		t.Fatalf("entry = %+v, %v", e, ok)
 	}
 	if text := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{e}, Overdue: true}); !strings.Contains(text, "signal=overdue") ||
@@ -751,9 +688,9 @@ func TestGoldenTaskDoneAgainstTheBrief(t *testing.T) {
 // criteria, and an overdue task with what to do about it.
 func TestGoldenSuperviseBrief(t *testing.T) {
 	golden(t, "supervise.brief", prompts.RenderSupervise(prompts.Supervise{Overdue: true, Entries: []prompts.SuperviseEntry{
-		{ID: "todo_1", Title: "接手登录修复", Kind: sigOverdue, Minutes: 1500, DoneWhen: []string{"PR 合并到 main"},
+		{ID: "todo_1", Title: "接手登录修复", Kind: supervisequeue.SigOverdue, Minutes: 1500, DoneWhen: []string{"PR 合并到 main"},
 			Asked: "登录页横屏会崩，周五前修好", AskedAt: "2026-11-03", Dropped: []string{"横屏有测试覆盖"}},
-		{ID: "todo_2", Title: "清理旧日志", Kind: sigReview, DoneWhen: []string{"旧日志已删除"}, Started: briefs.ByAssistant, StartedWhy: "部署任务留下的尾巴"},
+		{ID: "todo_2", Title: "清理旧日志", Kind: supervisequeue.SigReview, DoneWhen: []string{"旧日志已删除"}, Started: briefs.ByAssistant, StartedWhy: "部署任务留下的尾巴"},
 	}}))
 }
 
@@ -857,40 +794,7 @@ func TestContinuationSurvivesEstimateUpdate(t *testing.T) {
 	if failed || !strings.Contains(got, "scope_revision: "+rev.Format(time.RFC3339Nano)) {
 		t.Fatalf("todo_get: %s", got)
 	}
-	if _, err = s.applyScope(t.Context(), todo, scopeChange{By: "conv1", Change: "Send the release note to the customers", DoneWhen: []string{"Send the release note to the customers"}, Expect: 42}); err == nil {
-		t.Fatal("adding an owner-only criterion needs owner approval")
-	}
-}
-
-// Decision rights: merging and deploying work the owner ordered is the
-// supervisor's, so a scope may add it without asking, unless the owner's words on record hold it off. Speaking for the
-// owner to others is theirs, unless their words on record already say it. A lead hands an owner's step to the main
-// conversation; only the main conversation asks the owner.
-func TestScopeRiskFollowsDecisionRights(t *testing.T) {
-	for _, c := range []struct {
-		text, known string
-		want        string
-	}{
-		{"deploy it to production", "", ""},
-		{"merge the PR and release it", "fix the crash", ""},
-		{"send the release note to the customers", "", "send"},
-		{"send the release note to the customers", "the owner: send the release note to the customers when it ships", ""},
-		{"merge the PR", "do not merge; stop at a PR", "merge"},
-		{"delete the old exports", "", "delete"},
-	} {
-		if got := strings.Join(scopeRisk(c.text, c.known), ","); got != c.want {
-			t.Errorf("scopeRisk(%q, %q) = %q, want %q", c.text, c.known, got, c.want)
-		}
-	}
-	s, _ := newQuietService(t)
-	setSettings(t, s, func(v *Settings) { v.Main, v.Leaders = "conv1", []string{"lead1"} })
-	ctx := context.Background()
-	if got := s.ownerStepRoute(ctx, "conv1"); !strings.Contains(got, "ask_user") {
-		t.Errorf("the main conversation's route: %s", got)
-	}
-	if got := s.ownerStepRoute(ctx, "lead1"); !strings.Contains(got, "main conversation") || strings.Contains(got, "ask_user") {
-		t.Errorf("a lead's route: %s", got)
-	}
+	// Wording no longer blocks a scope edit; the estimate revision checks above still hold.
 }
 
 // An estimate change is logged as an estimate, which authorizes nothing new, and still reaches the owner in the next
@@ -988,24 +892,5 @@ func TestReceiptListsTheBriefsCriteria(t *testing.T) {
 		if raw, _ := json.Marshal(s.conclusionCard(ctx, todoNow(s, todo.ID), decide)); strings.Contains(string(raw), "PR 合并到 master") {
 			t.Errorf("a decision's card lists the result:\n%s", raw)
 		}
-	}
-}
-
-// The card's one line for a shortfall: only criteria not met, the first three and how many more; nothing when all
-// were met or only some were not checked (#10380).
-func TestNotMetLine(t *testing.T) {
-	r := &briefs.BriefResult{Criteria: []briefs.BriefCriterion{{Criterion: "PR merged", State: "met"},
-		{Criterion: "a test covers it", State: "not_met"}, {Criterion: "changelog", State: "unchecked"}}}
-	if got, want := briefs.NotMetLine(i18n.En, r), "**Not met**: a test covers it"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	for _, c := range []string{"b", "c", "d", "e"} {
-		r.Criteria = append(r.Criteria, briefs.BriefCriterion{Criterion: c, State: "not_met"})
-	}
-	if got, want := briefs.NotMetLine(i18n.En, r), "**Not met**: a test covers it; b; c and 2 more"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
-	}
-	if briefs.NotMetLine(i18n.En, nil) != "" || briefs.NotMetLine(i18n.En, &briefs.BriefResult{Criteria: []briefs.BriefCriterion{{Criterion: "x", State: "unchecked"}}}) != "" {
-		t.Fatal("a line with nothing missed")
 	}
 }

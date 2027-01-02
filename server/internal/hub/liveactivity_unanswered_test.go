@@ -3,8 +3,10 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 var (
@@ -185,10 +188,10 @@ func TestLiveActivityWithoutPushRouteDoesNotSpendCooldown(t *testing.T) {
 		store := &countingFleetStartStore{fleetStartStore: newFleetStartStore()}
 		h, sink, stop := localFleetLoopWith(t, func(h *Hub) { h.store = store })
 		defer stop()
-		phone, _ := h.push.device("phone")
+		phone, _ := h.push.DeviceByID("phone")
 		unreachable := phone
 		unreachable.RelayGrant = ""
-		if err := h.push.register(unreachable); err != nil {
+		if err := register(h.push, unreachable); err != nil {
 			t.Fatal(err)
 		}
 		h.live.update("phone", func(v *db.LiveActivity) { v.PushToken = "" })
@@ -198,7 +201,7 @@ func TestLiveActivityWithoutPushRouteDoesNotSpendCooldown(t *testing.T) {
 			t.Errorf("phone without a push route made %d claims, want 0", got)
 		}
 
-		if err := h.push.register(phone); err != nil {
+		if err := register(h.push, phone); err != nil {
 			t.Fatal(err)
 		}
 		reportLive(t, h, fleetAsking, FleetStats{})
@@ -362,23 +365,25 @@ func TestFleetUnansweredStartHoldsTheNext(t *testing.T) {
 // next start waits for the phone or fleetMaxAge. Refused by APNs or the relay (any status but 200, 410 included): there
 // is no card to hold for, so the next round starts again once the rolling cooldown is over, as before #7641.
 func TestFleetStartOutcomeDecidesTheHold(t *testing.T) {
+	const retries = 5 * time.Second // the waits before a start's second and third try
 	for _, tc := range []struct {
 		name     string
 		status   int
 		body     string
 		err      error
 		wantHold time.Duration
+		tries    int
 	}{
-		{"accepted", http.StatusOK, `{"ok":true}`, nil, fleetMaxAge},
-		{"no answer", 0, "", errors.New("connection reset after the request was written"), fleetMaxAge},
-		{"relay refused", http.StatusUnprocessableEntity, `{"error":"apns 400","reason":"BadDeviceToken"}`, nil, fleetRefresh},
-		{"APNs unavailable", http.StatusBadGateway, `{"error":"apns 503","reason":"ServiceUnavailable"}`, nil, fleetRefresh},
-		{"relay rejects the payload", http.StatusBadRequest, `{"error":"bad aps key"}`, nil, fleetRefresh},
-		{"token gone", http.StatusGone, `{"reason":"ExpiredToken"}`, nil, fleetRefresh},
+		{"accepted", http.StatusOK, `{"ok":true}`, nil, fleetMaxAge, 1},
+		{"no answer", 0, "", errors.New("connection reset after the request was written"), fleetMaxAge, 3},
+		{"relay refused", http.StatusUnprocessableEntity, `{"error":"apns 400","reason":"BadDeviceToken"}`, nil, fleetRefresh, 1},
+		{"APNs unavailable", http.StatusBadGateway, `{"error":"apns 503","reason":"ServiceUnavailable"}`, nil, fleetRefresh, 3},
+		{"relay rejects the payload", http.StatusBadRequest, `{"error":"bad aps key"}`, nil, fleetRefresh, 1},
+		{"token gone", http.StatusGone, `{"reason":"ExpiredToken"}`, nil, fleetRefresh, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				h, sink, stop := localFleetLoopWith(t, func(h *Hub) { h.push.retryWaits = nil })
+				h, sink, stop := localFleetLoopWith(t, nil)
 				defer stop()
 				store := h.store.(*fleetStartStore)
 				sink.mu.Lock()
@@ -391,9 +396,9 @@ func TestFleetStartOutcomeDecidesTheHold(t *testing.T) {
 				sink.mu.Unlock()
 				h.live.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken = "", "" })
 				reportLive(t, h, fleetWorking, FleetStats{})
-				elapse(fleetCoalesce)
-				if got := fleetStarts(sink); got != 1 {
-					t.Fatalf("starts: %d, want 1", got)
+				elapse(fleetCoalesce + retries)
+				if got := fleetStarts(sink); got != tc.tries {
+					t.Fatalf("starts: %d, want one tried %d times", got, tc.tries)
 				}
 				store.mu.Lock()
 				hold := store.due["phone"].Sub(store.claimed["phone"])
@@ -403,8 +408,8 @@ func TestFleetStartOutcomeDecidesTheHold(t *testing.T) {
 				}
 				// The round is the same past the cooldown: one start per round either way.
 				elapse(fleetRefresh + time.Minute)
-				if got := fleetStarts(sink); got != 1 {
-					t.Fatalf("same round past the cooldown: %d starts, want 1", got)
+				if got := fleetStarts(sink); got != tc.tries {
+					t.Fatalf("same round past the cooldown: %d starts, want still the one tried %d times", got, tc.tries)
 				}
 				// The agent ends; a request arrives: the next round, 10 minutes after the start's cooldown ran out.
 				if tc.status == http.StatusGone { // the phone hands the hub its new push-to-start token
@@ -413,10 +418,10 @@ func TestFleetStartOutcomeDecidesTheHold(t *testing.T) {
 				reportLive(t, h, FleetState{}, FleetStats{})
 				elapse(fleetEndAfter + 30*time.Second)
 				reportLive(t, h, fleetAsking, FleetStats{})
-				elapse(fleetCoalesce)
-				want := 1
+				elapse(fleetCoalesce + retries)
+				want := tc.tries
 				if tc.wantHold == fleetRefresh {
-					want = 2
+					want += tc.tries
 				}
 				if got := fleetStarts(sink); got != want {
 					t.Fatalf("next round: %d starts, want %d", got, want)
@@ -433,7 +438,7 @@ func TestFleetStartOutcomeDecidesTheHold(t *testing.T) {
 func TestFleetLateRefusalLeavesTheNextStartHeld(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const slow = 30 * time.Minute // how long start A's answer takes: past the phone's answer and start B
-		h, sink, stop := localFleetLoopWith(t, func(h *Hub) { h.push.retryWaits = nil })
+		h, sink, stop := localFleetLoopWith(t, nil)
 		defer stop()
 		store := h.store.(*fleetStartStore)
 		var starts atomic.Int32 // the phone's: the tablet's activity ends and starts with the rounds too
@@ -521,27 +526,6 @@ func TestFleetLateRefusalLeavesTheNextStartHeld(t *testing.T) {
 	})
 }
 
-// sendFailure tells a start that never reached APNs (never sent, or refused with a status) from one nobody answered.
-func TestSendFailureOutcome(t *testing.T) {
-	refused := &relayRefusal{status: http.StatusUnprocessableEntity, msg: "apns 400", reason: "BadDeviceToken"}
-	for _, tc := range []struct {
-		name string
-		err  error
-		want pushResult
-	}{
-		{"registration changed", errRegistrationChanged, pushRefused},
-		{"request not made", fmt.Errorf("%w: %v", errNotSent, errors.New("bad URL")), pushRefused},
-		{"relay status", refused, pushRefused},
-		{"relay status after retries", fmt.Errorf("%w (%d tries)", refused, 3), pushRefused},
-		{"grant renewal failed", fmt.Errorf("%w; renewing the grant: %v", &relayRefusal{status: http.StatusUnauthorized}, errors.New("register: 500")), pushRefused},
-		{"no answer", fmt.Errorf("%w (%d tries)", errors.New("i/o timeout"), 3), pushUnknown},
-	} {
-		if got := sendFailure(tc.err); got != tc.want {
-			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 // startHold is how long after the device's last claimed start the store lets the next one be claimed.
 func startHold(store *fleetStartStore, device string) time.Duration {
 	store.mu.Lock()
@@ -574,12 +558,17 @@ func TestRegisterPhoneLiftsTheHoldOfItsDevice(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h, sink, stop := localFleetLoopWith(t, func(h *Hub) {
-					h.push.mu.Lock()
-					defer h.push.mu.Unlock()
 					for id, credential := range tc.registered {
-						d := h.push.devices[id]
+						d, _ := h.push.DeviceByID(id)
 						d.CredentialID, d.Credential = credential, credential
-						h.push.devices[id] = d
+						key, err := ecdh.P256().GenerateKey(rand.Reader) // its own, or two devices of one credential are one app
+						if err != nil {
+							t.Fatal(err)
+						}
+						d.PushKey = base64.StdEncoding.EncodeToString(key.PublicKey().Bytes())
+						if err := register(h.push, d); err != nil {
+							t.Fatal(err)
+						}
 					}
 				})
 				defer stop()
@@ -623,17 +612,12 @@ func TestRegisterPhoneLiftsTheHoldOfItsDevice(t *testing.T) {
 // of the hold held for the 8 hours whatever the other one lifted.
 func TestFleetHoldLiftedOnTheOtherSlot(t *testing.T) {
 	// slots are hub a and, over a's store, hub b; neither has an update token for the phone.
-	slots := func(t *testing.T, prepareB func(h *Hub)) (a, b *Hub, sinkA, sinkB *fleetPushSink, store *fleetStartStore) {
+	slots := func(t *testing.T, wiringB ...func(*push.Config)) (a, b *Hub, sinkA, sinkB *fleetPushSink, store *fleetStartStore) {
 		t.Helper()
 		a, sinkA, stopA := localFleetLoop(t)
 		t.Cleanup(stopA)
 		store = a.store.(*fleetStartStore)
-		b, sinkB, stopB := localFleetLoopWith(t, func(h *Hub) {
-			h.store = store
-			if prepareB != nil {
-				prepareB(h)
-			}
-		})
+		b, sinkB, stopB := localFleetLoopWith(t, func(h *Hub) { h.store = store }, wiringB...)
 		t.Cleanup(stopB)
 		for _, h := range []*Hub{a, b} {
 			h.live.update("phone", func(v *db.LiveActivity) { v.ActivityID, v.PushToken = "", "" })
@@ -651,7 +635,7 @@ func TestFleetHoldLiftedOnTheOtherSlot(t *testing.T) {
 
 	t.Run("the phone's app connects there", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			a, b, sinkA, sinkB, store := slots(t, nil)
+			a, b, sinkA, sinkB, store := slots(t)
 			// A's start goes unanswered; past the cooldown its next round asks the store and is told of the hold.
 			reportLive(t, a, fleetWorking, FleetStats{})
 			elapse(fleetCoalesce)
@@ -684,7 +668,7 @@ func TestFleetHoldLiftedOnTheOtherSlot(t *testing.T) {
 	t.Run("its start is refused there", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			const slow = 20 * time.Minute // how long the answer to B's start takes: past A's round and the cooldown
-			a, b, sinkA, sinkB, store := slots(t, func(h *Hub) { h.push.retryWaits = nil })
+			a, b, sinkA, sinkB, store := slots(t)
 			sinkB.mu.Lock()
 			sinkB.answer = func(call fleetPushCall) (int, string, error) {
 				if call.event != "start" || call.device != "phone" {

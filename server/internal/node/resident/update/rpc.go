@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -17,7 +18,6 @@ import (
 type Host interface {
 	MachineUID() string
 	VerifySwitchIdle(ctx context.Context) bool
-	TriggerBundleUpdate(ctx context.Context, params json.RawMessage) (proto.NodeUpdateTriggerBundleResult, error)
 	AnnouncesHotUpdate() bool
 	RecordCommit(id, target string) error
 	Confirmable(version string) error
@@ -30,43 +30,76 @@ type GraceSetter interface {
 }
 
 // Service owns the node.update.* command flow for one connection generation.
-// The manager is the process-long updater shared by every connection; the
-// admission is this connection's own.
+// The manager is the process-long updater shared by every connection, nil on a
+// stdio node; the admission is this connection's own. The nil Service is a node
+// built without one: it takes no update, so it
+// has no grace to set and nothing holds its work back.
 type Service struct {
-	updater   *nodeupdate.Manager
+	manager   *nodeupdate.Manager
+	bundle    nodeupdate.AppBundle
 	admission Admission
 	host      Host
 	grace     GraceSetter
 	logf      func(string, ...any)
 }
 
-// NewService binds the connection-scoped host and logger. The update manager
-// is injected through SetUpdater when the resident factory builds it (or stays
-// nil for a stdio node).
-func NewService(host Host, logf func(string, ...any)) Service {
-	return Service{host: host, logf: logf}
+// NewService binds the connection-scoped host and logger to the update manager
+// and the bundle the node's program runs from.
+func NewService(host Host, manager *nodeupdate.Manager, bundle nodeupdate.AppBundle, logf func(string, ...any)) *Service {
+	return &Service{host: host, manager: manager, bundle: bundle, logf: logf}
 }
 
-// SetUpdater injects the process-long update manager after construction.
-func (s *Service) SetUpdater(updater *nodeupdate.Manager) { s.updater = updater }
-
 // SetGraceSetter binds the resident reload's grace control.
-func (s *Service) SetGraceSetter(grace GraceSetter) { s.grace = grace }
+func (s *Service) SetGraceSetter(grace GraceSetter) {
+	if s != nil {
+		s.grace = grace
+	}
+}
+
+// Capability says whether the node takes a node update, and why not.
+func (s *Service) Capability() (bool, string) {
+	if s == nil {
+		return (*nodeupdate.Manager)(nil).Capability()
+	}
+	return s.manager.Capability()
+}
+
+// ManagedBy is what updates the node instead, "" when nothing does.
+func (s *Service) ManagedBy() proto.UpdateManagedBy {
+	if s == nil {
+		return ""
+	}
+	return s.bundle.ManagedBy()
+}
+
+// LineWritten is the peer's callback that starts an accepted update once its
+// reply has been written; nil on a node without an update manager.
+func (s *Service) LineWritten() func([]byte) {
+	if s == nil || s.manager == nil {
+		return nil
+	}
+	return doctor.UpdateResponseWritten(s.manager.ResponseWritten)
+}
 
 // Enter admits a non-read-only RPC against the upgrade seal. The caller runs
 // it before the method span and releases it when the call returns.
-func (s *Service) Enter() (func(), error) { return s.admission.Enter() }
+func (s *Service) Enter() (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	return s.admission.Enter()
+}
 
 // Handle answers one node.update.* method in the original order: idle proof,
 // bundle trigger, then capability-gated update transactions.
 func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	if method == nodeproto.MethodUpdateCheckIdle {
+	if s != nil && method == nodeproto.MethodUpdateCheckIdle {
 		return s.admission.Check(ctx, raw, s.host.MachineUID(), s.host.VerifySwitchIdle)
 	}
-	if method == nodeproto.MethodUpdateTriggerBundle {
-		return s.host.TriggerBundleUpdate(ctx, raw)
+	if s != nil && method == nodeproto.MethodUpdateTriggerBundle {
+		return s.bundle.Trigger(ctx, raw)
 	}
-	if ok, reason := s.updater.Capability(); !ok {
+	if ok, reason := s.Capability(); !ok {
 		return nil, fmt.Errorf("node update unavailable: %s", reason)
 	}
 	switch method {
@@ -75,7 +108,13 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.updater.Begin(p)
+		return s.manager.Begin(p)
+	case "node.update.pull":
+		var p proto.NodeUpdatePullParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return s.manager.Pull(ctx, p)
 	case "node.update.chunk":
 		// Bound the base64 payload before decoding an untrusted allocation.
 		if len(raw) > 2*nodeupdate.MaxChunk+1024 {
@@ -85,7 +124,7 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.updater.Chunk(p)
+		return s.manager.Chunk(p)
 	case "node.update.commit":
 		var p proto.NodeUpdateCommitParams
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -98,9 +137,9 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		// busy conversations or refuses with node_update_busy. The runner inventory transaction still binds the update
 		// to its conversations for node.update.confirm accounting (runnerHandoverConfirmable).
 		hot := s.host.AnnouncesHotUpdate()
-		result, err := s.updater.Commit(ctx, p.ID, nil)
+		result, err := s.manager.Commit(ctx, p.ID, nil)
 		if err == nil && hot {
-			if err := s.host.RecordCommit(p.ID, s.updater.PendingTarget(p.ID)); err != nil {
+			if err := s.host.RecordCommit(p.ID, s.manager.PendingTarget(p.ID)); err != nil {
 				s.logf("node update: runner inventory for %s: %v", p.ID, err)
 			}
 		}
@@ -113,7 +152,7 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return map[string]bool{"ok": true}, s.updater.Abort(p.ID)
+		return map[string]bool{"ok": true}, s.manager.Abort(p.ID)
 	case "node.update.confirm":
 		var p proto.NodeUpdateConfirmParams
 		if err := json.Unmarshal(raw, &p); err != nil {
@@ -123,7 +162,7 @@ func (s *Service) Handle(ctx context.Context, method string, raw json.RawMessage
 		if err := s.host.Confirmable(p.Version); err != nil {
 			return nil, err
 		}
-		if err := s.updater.Confirm(p.Version); err != nil {
+		if err := s.manager.Confirm(p.Version); err != nil {
 			return nil, err
 		}
 		s.host.Confirmed(p.Version)

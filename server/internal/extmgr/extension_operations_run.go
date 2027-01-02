@@ -144,11 +144,18 @@ func (h *Manager) launch(ctx context.Context, job previewJob, from *extOp, async
 		}
 		if from != nil {
 			op.consented, op.consentedBundle = from.consented, maps.Clone(from.consentedBundle)
+			op.consentedSettings = from.consentedSettings
 		}
 	})
 	do := func() (*extension.Preview, error) {
 		defer cancel(nil)
 		pv, err := job.run(extension.WithProgress(ctx, h.progress(op)))
+		if err == nil && from != nil && pv.NeedsStorageChoice() {
+			for _, member := range append([]*extension.Preview{pv}, pv.Bundle...) {
+				h.extensions.reg.Discard(member.ID)
+			}
+			err = extension.ErrStorageChoiceRequired
+		}
 		if err != nil {
 			if !async && asked.Err() != nil && errors.Is(err, context.Canceled) && !errors.Is(context.Cause(ctx), extension.ErrUserCanceled) {
 				// The app stopped waiting (a phone's request timed out on a slow download, #3692): its package

@@ -9,6 +9,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -32,26 +35,24 @@ func TestOSC7501GatesClaudeDialogPolling(t *testing.T) {
 		}
 	}
 	row := func() proto.Session {
-		return byID(n.sessionList(t.Context(), false))[sidA]
+		return byID(n.listing().List(t.Context(), false))[sidA]
 	}
 	waitRead := func() {
 		t.Helper()
 		eventually(t, "dialog read finished", func() bool {
-			n.dialogs.mu.Lock()
-			defer n.dialogs.mu.Unlock()
-			p := n.dialogs.m[pane]
-			return p != nil && !p.reading
+
+			p := n.listPolicy.Dialog(pane)
+			return p != nil && !n.listPolicy.Reading(p)
 		})
 	}
 	age := func(d time.Duration) {
 		t.Helper()
-		n.dialogs.mu.Lock()
-		defer n.dialogs.mu.Unlock()
-		p := n.dialogs.m[pane]
-		if p == nil || p.reading {
+
+		p := n.listPolicy.Dialog(pane)
+		if p == nil || n.listPolicy.Reading(p) {
 			t.Fatalf("no resting probe to age: %+v", p)
 		}
-		p.at = time.Now().Add(-d)
+		n.listPolicy.Reschedule(p, time.Now().Add(-d))
 	}
 
 	setStatus("working", "")
@@ -92,7 +93,7 @@ func TestOSC7501GatesClaudeDialogPolling(t *testing.T) {
 	if s := row(); s.AttentionReason != "" {
 		t.Fatalf("old question leaked into resting row: %+v", s)
 	}
-	age(oscRestingDialogEvery)
+	age(sessionlist.OSCRestingDialogEvery)
 	row()
 	waitRead()
 	if s := row(); s.Status != proto.StatusBlocked || s.AttentionReason != notice {
@@ -136,16 +137,15 @@ func TestOSC7501DiscardsReadFromPreviousBlock(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("blocked report did not start a read")
 	}
-	n.dialogs.mu.Lock()
-	p := n.dialogs.m[pane]
-	n.dialogs.mu.Unlock()
+
+	p := n.listPolicy.Dialog(pane)
+
 	a.OSC7501 = &dialogwire.OSC7501Status{State: dialogwire.OSC7501Idle, Authoritative: true}
 	n.claudeDialogOn(sidA, a, true)
 	unblock()
 	eventually(t, "previous read finished", func() bool {
-		n.dialogs.mu.Lock()
-		defer n.dialogs.mu.Unlock()
-		return !p.reading
+
+		return !n.listPolicy.Reading(p)
 	})
 	if head := n.claudeDialogOn(sidA, a, true); head != "" {
 		t.Fatalf("old block supplied a dialog after idle: %q", head)
@@ -166,7 +166,7 @@ func TestADialogOnARestingClaudeNeedsYou(t *testing.T) {
 	n.hosts = herdrHosts(f.serve(t))
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusDone}})
 	row := func() proto.Session {
-		for _, s := range n.sessionList(context.Background(), false) {
+		for _, s := range n.listing().List(context.Background(), false) {
 			if s.SessionID == id {
 				return s
 			}
@@ -196,11 +196,10 @@ func TestADialogOnARestingClaudeNeedsYou(t *testing.T) {
 	}
 
 	// A working Claude's screen is not read for a dialog; neither is one Persona drives itself (a picker it opened).
-	n.forgetDialog("w1:p1")
+	n.ForgetDialog("w1:p1")
 	looked := func() bool {
-		n.dialogs.mu.Lock()
-		defer n.dialogs.mu.Unlock()
-		_, ok := n.dialogs.m["w1:p1"]
+
+		ok := n.listPolicy.Dialog("w1:p1") != nil
 		return ok
 	}
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusWorking})
@@ -208,7 +207,7 @@ func TestADialogOnARestingClaudeNeedsYou(t *testing.T) {
 		t.Fatal("read a working agent's screen for a dialog")
 	}
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusDone})
-	n.driving = map[string]bool{id: true}
+	n.settings.BeginDrive(id)
 	if s := row(); looked() || s.Status == proto.StatusBlocked {
 		t.Fatalf("read a driven agent's screen for a dialog: %s", s.Status)
 	}
@@ -223,18 +222,18 @@ func TestALostFirstMessageIsListedWithItsDialog(t *testing.T) {
 	t.Cleanup(func() { paneDialogEvery = old })
 	const id = "0d000000-0000-4000-8000-000000003082"
 	const dialog = "We're changing auto mode to no longer charge for classifier requests in Claude Code."
-	for _, why := range []string{lostDialog, lostDraft, lostNoBox, lostTimeout} {
+	for _, why := range []string{termflow.LostDialog, lostDraft, lostNoBox, termflow.LostTimeout} {
 		f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.309-auto-mode-notice-120.txt"),
 			screenFixture(t, "claude-2.1.312-empty-162.txt")}}
 		n, _ := testNode(t)
 		n.hosts = herdrHosts(f.serve(t))
 		seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", PaneID: "w1:p1", Cwd: "/work/repo", AgentStatus: proto.StatusIdle}})
-		n.lostFirst.set(id, why, time.Now())
+		n.lostFirst.Set(id, why, time.Now())
 		waitReason := func(want string) {
 			t.Helper()
 			var s proto.Session
 			for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-				for _, r := range n.sessionList(context.Background(), false) {
+				for _, r := range n.listing().List(context.Background(), false) {
 					if r.SessionID == id {
 						s = r
 					}
@@ -265,19 +264,19 @@ func TestDismissNoticeClosesOnlyNotices(t *testing.T) {
 
 	f := &fakePane{screens: []string{notice, empty}}
 	n := &Node{hosts: herdrHosts(f.serve(t))}
-	code, data := refusalOf(t, n.checkPaneFor(ctx, "w1:p1", "claude", sendOpts{}))
+	code, data := refusalOf(t, n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), inputwire.SendOptions{}))
 	if code != "dialog_open" || data["notice"] != true || data["delivered"] != "none" ||
 		data["dialog"] != "We're changing auto mode to no longer charge for classifier requests in Claude Code." || len(f.keys) != 0 {
 		t.Fatalf("without dismiss_notice: %s %v keys %v", code, data, f.keys)
 	}
 	// A dialog an allow left on the terminal: the screen may still show the notice it replaced.
-	n.allowed.m = map[string]*allowWatch{sidA: {pane: "w1:p1", head: "Dangerous rm operation"}}
-	opts := sendOpts{DismissNotice: true, lockedSession: sidA}
-	if code, _ := refusalOf(t, n.checkPaneFor(ctx, "w1:p1", "claude", opts)); code != "dialog_open" || len(f.keys) != 0 {
+	n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), "Dangerous rm operation", false)
+	opts := inputwire.SendOptions{DismissNotice: true, LockedSession: sidA}
+	if code, _ := refusalOf(t, n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), opts)); code != "dialog_open" || len(f.keys) != 0 {
 		t.Fatalf("with another dialog known to wait: %s keys %v", code, f.keys)
 	}
-	n.allowed.m[sidA].head = screen.DialogHead(notice) // the notice itself is what it left
-	if err := n.checkPaneFor(ctx, "w1:p1", "claude", opts); err != nil {
+	n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), screen.DialogHead(notice), false) // the notice itself is what it left
+	if err := n.terminalInput().Check(ctx, "w1:p1", n.cli("claude"), opts); err != nil {
 		t.Fatalf("with dismiss_notice: %v", err)
 	}
 	if len(f.keys) != 1 || len(f.keys[0]) != 1 || f.keys[0][0] != "enter" {
@@ -287,7 +286,7 @@ func TestDismissNoticeClosesOnlyNotices(t *testing.T) {
 	for _, name := range []string{"claude-2.1.312-trust-162.ansi", "claude-2.1.312-model-picker-162.ansi", "claude-2.1.316-danger-rm-120.txt"} {
 		g := &fakePane{screens: []string{screenFixture(t, name), empty}}
 		m := &Node{hosts: herdrHosts(g.serve(t))}
-		code, data := refusalOf(t, m.checkPaneFor(ctx, "w1:p1", "claude", sendOpts{DismissNotice: true}))
+		code, data := refusalOf(t, m.terminalInput().Check(ctx, "w1:p1", m.cli("claude"), inputwire.SendOptions{DismissNotice: true}))
 		if code != "dialog_open" || data["notice"] != false || data["dialog"] == nil || len(g.keys) != 0 {
 			t.Fatalf("%s: %s %v keys %v", name, code, data, g.keys)
 		}
@@ -303,11 +302,11 @@ func TestDismissNoticeClosesNoticeAboveAStatusRow(t *testing.T) {
 	notice := screenFixture(t, "claude-2.1.358-upgrade-notice-status-120.txt")
 	f := &fakePane{screens: []string{notice, screenFixture(t, "claude-2.1.312-empty-162.ansi")}}
 	n := &Node{hosts: herdrHosts(f.serve(t))}
-	code, data := refusalOf(t, n.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{}))
+	code, data := refusalOf(t, n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), inputwire.SendOptions{}))
 	if code != "dialog_open" || data["notice"] != true || len(f.keys) != 0 {
 		t.Fatalf("without dismiss_notice: %s %v keys %v", code, data, f.keys)
 	}
-	if err := n.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{DismissNotice: true}); err != nil {
+	if err := n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), inputwire.SendOptions{DismissNotice: true}); err != nil {
 		t.Fatalf("with dismiss_notice: %v", err)
 	}
 	if len(f.keys) != 1 || len(f.keys[0]) != 1 || f.keys[0][0] != "enter" {
@@ -323,7 +322,7 @@ func TestDismissNoticePressesEnterOnce(t *testing.T) {
 	t.Cleanup(func() { noticeSettle = old })
 	f := &fakePane{screens: []string{screenFixture(t, "claude-2.1.309-auto-mode-notice-120.txt")}} // stays on screen
 	n := &Node{hosts: herdrHosts(f.serve(t))}
-	code, data := refusalOf(t, n.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{DismissNotice: true}))
+	code, data := refusalOf(t, n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), inputwire.SendOptions{DismissNotice: true}))
 	if code != "dialog_open" || data["notice"] != true {
 		t.Fatalf("%s %v", code, data)
 	}
@@ -343,7 +342,7 @@ func TestDismissNoticeUnderANumberedAnswer(t *testing.T) {
 		"⏺ I'll do three things:\n  1. Fix the race in the watcher\n  2. Add a regression test\n  3. Push the branch", 1)
 	f := &fakePane{screens: []string{notice, screenFixture(t, "claude-2.1.312-empty-162.ansi")}}
 	n := &Node{hosts: herdrHosts(f.serve(t))}
-	if err := n.checkPaneFor(context.Background(), "w1:p1", "claude", sendOpts{DismissNotice: true}); err != nil {
+	if err := n.terminalInput().Check(context.Background(), "w1:p1", n.cli("claude"), inputwire.SendOptions{DismissNotice: true}); err != nil {
 		t.Fatalf("the notice under a numbered answer was not closed: %v", err)
 	}
 	if len(f.keys) != 1 || len(f.keys[0]) != 1 || f.keys[0][0] != "enter" {

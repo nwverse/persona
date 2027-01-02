@@ -209,6 +209,7 @@ type fakeHerdrServer struct {
 	screen        string
 	started       bool
 	closed        bool
+	fresh         bool // a tab was made and nothing typed into it yet: its shell is in front
 	typedCommands []string
 	resumeArgv    []string
 	resumeDone    chan struct{}
@@ -325,18 +326,20 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 				}
 			}
 		case "workspace.create":
+			s.fresh = true
 			result = map[string]any{
 				"workspace": map[string]any{"workspace_id": "w1", "label": "Plan"},
 				"tab":       map[string]any{"tab_id": "w1:t1"},
 				"root_pane": map[string]any{"pane_id": "w1:p1"},
 			}
 		case "tab.create":
+			s.fresh = true
 			result = map[string]any{
 				"tab":  map[string]any{"tab_id": "w1:t1"},
 				"pane": map[string]any{"pane_id": "w1:p1"},
 			}
 		case "pane.process_info":
-			if s.started && !s.closed {
+			if s.started && !s.closed && !s.fresh {
 				kind := s.agentType
 				if kind == "" {
 					kind = "claude"
@@ -354,6 +357,7 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 				s.onPrompt(text)
 			}
 		case "pane.send_input":
+			s.fresh = false
 			text, _ := req.Params["text"].(string)
 			cmd := readStartScriptCommand(text)
 			s.typedCommands = append(s.typedCommands, cmd)
@@ -377,7 +381,10 @@ func (s *fakeHerdrServer) serveConn(c net.Conn) {
 				}
 			}
 		case "pane.read":
-			if s.started && !s.closed {
+			if s.fresh || !s.started && !s.closed {
+				// After any error here a start types into the tab at once, instead of watching its shell come to rest.
+				failCode, failMsg = "pane_unreadable", "the pane cannot be read"
+			} else if s.started && !s.closed {
 				text := s.screen
 				if text == "" {
 					text = readyClaudeScreen
@@ -1044,8 +1051,9 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 			PreToolUse []struct {
 				Matcher string `json:"matcher"`
 				Hooks   []struct {
-					Command   string `json:"command"`
-					OnFailure string `json:"onFailure"`
+					Command   string   `json:"command"`
+					Args      []string `json:"args"`
+					OnFailure string   `json:"onFailure"`
 				} `json:"hooks"`
 			} `json:"PreToolUse"`
 		} `json:"hooks"`
@@ -1053,7 +1061,7 @@ func TestReadonlyClaudeStartAvoidsPlanModeAndBlocksEnterPlanMode(t *testing.T) {
 	if err := json.Unmarshal(roHooksBytes, &roHooks); err != nil || len(roHooks.Hooks.PreToolUse) != 1 ||
 		roHooks.Hooks.PreToolUse[0].Matcher != "*" || len(roHooks.Hooks.PreToolUse[0].Hooks) != 1 ||
 		roHooks.Hooks.PreToolUse[0].Hooks[0].OnFailure != "block" ||
-		!strings.Contains(roHooks.Hooks.PreToolUse[0].Hooks[0].Command, nodeclient.DispatchReadonlyFlag) {
+		!slices.Contains(roHooks.Hooks.PreToolUse[0].Hooks[0].Args, nodeclient.DispatchReadonlyFlag) {
 		t.Fatalf("readonly plugin hooks.json invalid: %s (%v)", roHooksBytes, err)
 	}
 

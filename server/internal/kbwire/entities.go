@@ -133,6 +133,7 @@ type Update struct {
 	RemovePeople   []string `json:"remove_people,omitempty"`
 	RemoveChats    []string `json:"remove_chats,omitempty"`
 	RemoveAliases  []string `json:"remove_aliases,omitempty"`
+	RemoveDirs     []string `json:"remove_dirs,omitempty"` // projects: entries of dirs, however written
 	RemoveProjects []string `json:"remove_projects,omitempty"`
 	Name           string   `json:"name,omitempty"`
 	Kind           string   `json:"project_kind,omitempty"` // projects: short | long
@@ -241,7 +242,7 @@ type Entry struct {
 	Tags                []string          `json:"tags,omitempty"`
 	Updated             time.Time         `json:"updated"`
 	Seen                time.Time         `json:"seen,omitzero"` // first discovery of the stored item
-	BodyState           string            `json:"body_state,omitempty"`
+	BodyState           BodyState         `json:"body_state,omitempty"`
 	BodyBytes           int               `json:"body_bytes,omitempty"`
 	BodyFetchedAt       time.Time         `json:"body_fetched_at,omitzero"`
 	BodySourceUpdatedAt time.Time         `json:"body_source_updated_at,omitzero"`

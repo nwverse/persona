@@ -216,15 +216,11 @@ func (a *Admin) HandleReload(w http.ResponseWriter, r *http.Request) {
 		writeErrCode(w, http.StatusForbidden, "forbidden", errors.New("reload needs the master token over loopback"))
 		return
 	}
-	if a.d.Reload == nil {
-		writeErr(w, http.StatusInternalServerError, errors.New("reload unavailable"))
-		return
-	}
-	if err := a.d.Reload(); err != nil {
+	if err := a.Reload(); err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "access": a.scopeNow().Access})
+	writeJSON(w, map[string]any{"ok": true, "access": a.Scope().Access})
 }
 
 // HandlePassword is POST /api/v1/admin/password.

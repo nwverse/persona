@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -44,7 +45,7 @@ func (svc *service) render(ctx context.Context, req *ext.UIRequest) (*wire.View,
 		return svc.unavailableView(lang, true), nil
 	}
 	if route.Area == healthapi.AreaHome {
-		return svc.homeView(ctx, lang), nil
+		return svc.homeView(ctx, req), nil
 	}
 	feature, ok := svc.registry.Feature(route.Area)
 	if !ok || feature.Page == nil {
@@ -54,19 +55,24 @@ func (svc *service) render(ctx context.Context, req *ext.UIRequest) (*wire.View,
 	if err != nil {
 		return nil, err
 	}
-	return prepareAreaView(view, lang, route.Area, req.State)
+	return prepareAreaView(view, route.Area, req)
 }
 
 // prepareAreaView is the single render/open outlet. Check nil before reading
 // Title, then apply the default title and all state/cache invariants together.
-func prepareAreaView(view *wire.View, lang string, area healthapi.AreaID, state string) (*wire.View, error) {
+func prepareAreaView(view *wire.View, area healthapi.AreaID, req *ext.UIRequest) (*wire.View, error) {
 	if view == nil {
 		return nil, errors.New("health: feature returned a nil view")
 	}
 	if view.Title == "" {
-		view.Title = text(lang, presentation(area).titleKey)
+		view.Title = text(req.Locale, presentation(area).titleKey)
 	}
-	return finalizeView(view, state)
+	view, err := finalizeView(view, req.State)
+	if err != nil {
+		return nil, err
+	}
+	addWorkspaceButton(view, req)
+	return view, nil
 }
 
 func (svc *service) action(ctx context.Context, req *ext.UIRequest) (*wire.ActionResult, error) {
@@ -80,13 +86,16 @@ func (svc *service) action(ctx context.Context, req *ext.UIRequest) (*wire.Actio
 		return &wire.ActionResult{View: view}, nil
 	}
 	if req.Action == "home" {
-		return &wire.ActionResult{View: svc.homeView(ctx, lang)}, nil
+		return &wire.ActionResult{View: svc.homeView(ctx, req)}, nil
+	}
+	if req.Action == workspaceAction {
+		return openWorkspace(req), nil
 	}
 	if area, ok := openAction(req.Action); ok {
 		feature, registered := svc.registry.Feature(area)
 		if !registered || feature.Page == nil {
 			return &wire.ActionResult{
-				View:  svc.homeView(ctx, lang),
+				View:  svc.homeView(ctx, req),
 				Toast: text(lang, "toast.unavailable"),
 			}, nil
 		}
@@ -97,7 +106,7 @@ func (svc *service) action(ctx context.Context, req *ext.UIRequest) (*wire.Actio
 		if err != nil {
 			return nil, err
 		}
-		view, err = prepareAreaView(view, lang, area, target.State)
+		view, err = prepareAreaView(view, area, &target)
 		if err != nil {
 			return nil, err
 		}
@@ -109,16 +118,19 @@ func (svc *service) action(ctx context.Context, req *ext.UIRequest) (*wire.Actio
 		return &wire.ActionResult{View: svc.unavailableView(lang, true)}, nil
 	}
 	if route.Area == healthapi.AreaHome {
+		if req.Action == saveConversationPreferences {
+			return svc.saveConversationPreferences(ctx, req)
+		}
 		if req.Action == "back" {
-			return &wire.ActionResult{View: svc.homeView(ctx, lang)}, nil
+			return &wire.ActionResult{View: svc.homeView(ctx, req)}, nil
 		}
 		return &wire.ActionResult{
-			View:  svc.homeView(ctx, lang),
+			View:  svc.homeView(ctx, req),
 			Toast: text(lang, "toast.unknown_action"),
 		}, nil
 	}
 	if req.Action == "back" && areaAtRoot(route, req.State) {
-		return &wire.ActionResult{View: svc.homeView(ctx, lang)}, nil
+		return &wire.ActionResult{View: svc.homeView(ctx, req)}, nil
 	}
 	feature, ok := svc.registry.Feature(route.Area)
 	if !ok || feature.Page == nil {
@@ -130,7 +142,8 @@ func (svc *service) action(ctx context.Context, req *ext.UIRequest) (*wire.Actio
 	writeAction := false
 	if writer, ok := feature.Page.(healthapi.WritePage); ok {
 		if capability, write := writer.WriteCapability(req.Action); write {
-			writeAction = true
+			// Devices invalidates at its commit points, including for manual retries.
+			writeAction = route.Area != healthapi.AreaDevices
 			if !svc.allows(capability) {
 				return nil, &ext.Error{
 					Code:    wire.ErrorCodePermissionDenied,
@@ -160,6 +173,7 @@ func (svc *service) action(ctx context.Context, req *ext.UIRequest) (*wire.Actio
 		if err != nil {
 			return nil, err
 		}
+		addWorkspaceButton(result.View, req)
 	}
 	if result.Push != nil && len(result.Push.State) > healthapi.MaxStateBytes {
 		return nil, healthapi.ErrInvalidState
@@ -202,10 +216,27 @@ func openAction(action string) (healthapi.AreaID, bool) {
 	return area, area.Known()
 }
 
-func (svc *service) homeView(ctx context.Context, lang string) *wire.View {
-	now := svc.clock.Now()
-	rows := make([]wire.Component, 0, len(healthapi.Areas()))
-	for _, area := range healthapi.Areas() {
+func (svc *service) homeView(ctx context.Context, req *ext.UIRequest) *wire.View {
+	lang := req.Locale
+	statusReq := healthapi.StatusRequest{Locale: lang, Now: svc.clock.Now(), Location: svc.currentLocation(), Access: svc.accessHandle()}
+	areas := healthapi.Areas()
+	features := make(map[healthapi.AreaID]healthapi.Feature, len(areas))
+	probes := make(map[healthapi.AreaID]<-chan homeStatusResult)
+	probeCtx, cancel := context.WithTimeout(ctx, homeDeviceBudget)
+	defer cancel()
+	for _, area := range areas {
+		if feature, ok := svc.registry.Feature(area); ok {
+			features[area] = feature
+			if usesPhone(area) && feature.Status != nil {
+				reply := make(chan homeStatusResult, 1)
+				probes[area] = reply
+				go sendHomeStatus(probeCtx, feature.Status, statusReq, reply)
+			}
+		}
+	}
+	settings, showSettings := svc.conversationPreferencesSection(probeCtx, lang)
+	rows := make([]wire.Component, 0, len(areas))
+	for _, area := range areas {
 		look := presentation(area)
 		row := wire.Component{
 			Type:      "row",
@@ -215,15 +246,21 @@ func (svc *service) homeView(ctx context.Context, lang string) *wire.View {
 			Icon:      look.icon,
 			IconColor: look.color,
 		}
-		feature, registered := svc.registry.Feature(area)
+		feature, registered := features[area]
 		switch {
 		case !registered:
 			row.Value = text(lang, "status.not_connected")
 		case feature.Status == nil:
 			row.Value = text(lang, "status.unavailable")
 		default:
-			status, err := feature.Status.HealthStatus(ctx, healthapi.StatusRequest{Locale: lang, Now: now, Location: svc.currentLocation(), Access: svc.accessHandle()})
+			status, err := homeAreaStatus(ctx, probeCtx, probes[area], feature.Status, statusReq)
 			switch {
+			case usesPhone(area) && errors.Is(err, context.DeadlineExceeded):
+				row.Value = text(lang, "area.devices.slow")
+				row.Subtitle = text(lang, "area.devices.slow_detail")
+				if area == healthapi.AreaActivity {
+					row.Subtitle = text(lang, "area.activity.slow_detail")
+				}
 			case err != nil:
 				row.Value = text(lang, "status.unavailable")
 			default:
@@ -232,7 +269,7 @@ func (svc *service) homeView(ctx context.Context, lang string) *wire.View {
 				}
 				if status.Value != "" {
 					row.Value = status.Value
-				} else if !status.Ready {
+				} else if !status.Ready && (!usesPhone(area) || status.Detail == "") {
 					row.Value = text(lang, "status.unavailable")
 				}
 			}
@@ -246,7 +283,7 @@ func (svc *service) homeView(ctx context.Context, lang string) *wire.View {
 		}
 		rows = append(rows, row)
 	}
-	return &wire.View{
+	view := &wire.View{
 		Title:   text(lang, "home.title"),
 		State:   "",
 		NoCache: true,
@@ -264,6 +301,48 @@ func (svc *service) homeView(ctx context.Context, lang string) *wire.View {
 			},
 		},
 	}
+	if showSettings {
+		view.Sections = append(view.Sections, settings)
+	}
+	addWorkspaceButton(view, req)
+	return view
+}
+
+const homeDeviceBudget = 2 * time.Second
+
+type homeStatusResult struct {
+	status healthapi.Status
+	err    error
+}
+
+func usesPhone(area healthapi.AreaID) bool {
+	return area == healthapi.AreaActivity || area == healthapi.AreaDevices
+}
+
+func homeAreaStatus(ctx, probeCtx context.Context, reply <-chan homeStatusResult, provider healthapi.StatusProvider, req healthapi.StatusRequest) (healthapi.Status, error) {
+	if reply == nil {
+		return provider.HealthStatus(ctx, req)
+	}
+	// Prefer an already-completed check if a local area took longer than the
+	// shared phone deadline.
+	select {
+	case result := <-reply:
+		return result.status, result.err
+	default:
+	}
+	select {
+	case result := <-reply:
+		return result.status, result.err
+	case <-probeCtx.Done():
+		return healthapi.Status{}, probeCtx.Err()
+	}
+}
+
+func sendHomeStatus(ctx context.Context, provider healthapi.StatusProvider, req healthapi.StatusRequest, reply chan<- homeStatusResult) {
+	// A relay can still be cancelling its call after the deadline. The
+	// buffered reply lets cleanup finish independently of the page.
+	status, err := provider.HealthStatus(ctx, req)
+	reply <- homeStatusResult{status: status, err: err}
 }
 
 func (svc *service) unavailableView(lang string, invalidState bool) *wire.View {

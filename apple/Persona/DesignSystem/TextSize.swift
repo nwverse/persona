@@ -132,6 +132,25 @@ extension View {
             .contentShape(.rect)
             .padding(edges, -Theme.Space.l)
     }
+
+    /// Compact visual slot (`Theme.MessageActionIcon.slotWidth` × `slotHeight`, scaling with Dynamic Type and never below
+    /// the token) padded vertically to the full `Theme.MessageActionIcon.tapTarget` (44 pt) touch height biased downward
+    /// so inline message shortcuts stay tightly grouped without stealing long-presses from the last line of message text
+    /// above (#24011, #53284). Pair with `messageActionButtonLayoutCompensation()` on the enclosing `Button`.
+    func messageActionButtonLabel() -> some View {
+        scaledFrame(width: Theme.MessageActionIcon.slotWidth, height: Theme.MessageActionIcon.slotHeight)
+            .frame(minWidth: Theme.MessageActionIcon.slotWidth, minHeight: Theme.MessageActionIcon.slotHeight)
+            .padding(.top, Theme.MessageActionIcon.hitTopOutset)
+            .padding(.bottom, Theme.MessageActionIcon.hitBottomOutset)
+            .contentShape(.rect)
+    }
+
+    /// Restores the compact row height of a `Button` whose label uses `messageActionButtonLabel()` without shrinking
+    /// the button's 44 pt vertical hit area.
+    func messageActionButtonLayoutCompensation() -> some View {
+        padding(.top, -Theme.MessageActionIcon.hitTopOutset)
+            .padding(.bottom, -Theme.MessageActionIcon.hitBottomOutset)
+    }
 }
 
 extension View {

@@ -67,7 +67,7 @@ func checkNextHandoff(t *testing.T, r *conversationSwitchTestRig) {
 			t.Fatal(err)
 		}
 		waitFor(t, "message on the target", func() bool {
-			r.s.logicalSweep(ctx)
+			r.s.logicalHistory().LogicalSweep(ctx)
 			return len(to("prepared-chat-1")) == i+1
 		})
 		sent := to("prepared-chat-1")[i]

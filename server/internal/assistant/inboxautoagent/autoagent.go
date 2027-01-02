@@ -31,6 +31,15 @@ const (
 		"- NEVER delete user data.\n" +
 		"- Summarize your findings, local outputs, and recommended reply clearly when done so the owner can review and decide.\n" +
 		guardrailEnd
+
+	// guardrailDerivedMinRunes keeps a tiny ordinary goal from matching a prefix of the guardrail body.
+	guardrailDerivedMinRunes = 12
+)
+
+var (
+	guardrailBodyCompact   = compactGuardrailText(strings.TrimSpace(strings.TrimPrefix(strings.TrimSuffix(guardrailBody, guardrailEnd), guardrailStart)))
+	guardrailBlockCompact  = compactGuardrailText(guardrailBody)
+	guardrailMarkerCompact = compactGuardrailText(strings.Trim(guardrailStart, "[]"))
 )
 
 // EffectiveDelay returns the configured wait window as a Duration, preferring AutoStartDelaySeconds when set
@@ -125,6 +134,28 @@ func StripPromptGuardrail(prompt string) string {
 		return strings.TrimSpace(after)
 	}
 	return prompt
+}
+
+// GuardrailDerived reports whether a task title or goal came from the auto-start guardrail wrapper instead of the
+// task instruction: an exact prefix of the fixed guardrail block or its body (what title cleaning produces from a
+// wrapped prompt), or the guardrail marker itself. It matches only this fixed block, never general English wording.
+func GuardrailDerived(text string) bool {
+	got := compactGuardrailText(text)
+	if utf8.RuneCountInString(got) < guardrailDerivedMinRunes {
+		return false
+	}
+	if strings.HasPrefix(guardrailBodyCompact, got) || strings.HasPrefix(guardrailBlockCompact, got) ||
+		strings.HasPrefix(got, guardrailBodyCompact) || strings.HasPrefix(got, guardrailBlockCompact) {
+		return true
+	}
+	return strings.Contains(got, "guardrail") &&
+		(strings.HasPrefix(guardrailMarkerCompact, got) || strings.HasPrefix(guardrailMarkerCompact+" "+guardrailBodyCompact, got))
+}
+
+func compactGuardrailText(s string) string {
+	s = strings.ToLower(strings.Join(strings.Fields(s), " "))
+	s = strings.TrimLeft(s, "-*+• ")
+	return strings.TrimRight(s, ".…")
 }
 
 // MatchesStoppedAgent reports whether a stopped Agent session corresponds to a tracked auto-started Agent.

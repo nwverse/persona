@@ -233,6 +233,7 @@ extension ChatsView {
 
     /// Something opened from here (a new chat, a debug page): it replaces the detail column, or pushes onto the list.
     func openFromList(_ value: some Hashable) {
+        if let key = value as? SessionKey { model.askedFor(key) }
         if rootsMode, let unified {
             // The page's root (#8359): replaced, not pushed. A space at the root is under index -1 (`openSpace`).
             spaceAt = (value as? SpaceRoute).map { [-1: $0.id] } ?? [:]

@@ -17,28 +17,33 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// TestCursorProbeWireConnectsNodeInboxPolicy verifies that cursor_probe_wire.go wires the
-// read-only path and command probes to the node inbox policy without importing node in cursor.
+// TestCursorProbeWireConnectsNodeInboxPolicy verifies that the bridge host supplies the node inbox read-only
+// path and command policy without making cursor import node.
 func TestCursorProbeWireConnectsNodeInboxPolicy(t *testing.T) {
 	home := t.TempDir()
 	workDir := filepath.Join(home, "repo")
 	if err := os.MkdirAll(filepath.Join(workDir, "pkg"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if !cursor.PathAllowedProbe(home, filepath.Join(workDir, "pkg", "main.go"), workDir, false) {
-		t.Fatal("PathAllowedProbe rejected normal workspace path")
+	policy := cursorInboxPolicy{}
+	if !policy.PathAllowed(home, filepath.Join(workDir, "pkg", "main.go"), workDir, false) {
+		t.Fatal("PathAllowed rejected normal workspace path")
 	}
-	if !cursor.LocalBashProbe(home, "git status --short", workDir, workDir) {
-		t.Fatal("LocalBashProbe rejected read-only git status")
+	if !policy.LocalBashAllowed(home, "git status --short", workDir, workDir) {
+		t.Fatal("LocalBashAllowed rejected read-only git status")
 	}
-	if cursor.LocalBashProbe(home, "rm -rf pkg", workDir, workDir) {
-		t.Fatal("LocalBashProbe allowed mutating bash command")
+	if policy.LocalBashAllowed(home, "rm -rf pkg", workDir, workDir) {
+		t.Fatal("LocalBashAllowed allowed mutating bash command")
 	}
-	if !cursor.LocalCommandProbe(home, "pwd", nil, workDir, false) {
-		t.Fatal("LocalCommandProbe rejected read-only pwd")
+	if !policy.LocalCommandAllowed(home, "pwd", nil, workDir, false) {
+		t.Fatal("LocalCommandAllowed rejected read-only pwd")
 	}
-	if cursor.LocalCommandProbe(home, "rm", []string{"-rf", "pkg"}, workDir, false) {
-		t.Fatal("LocalCommandProbe allowed mutating rm")
+	if policy.LocalCommandAllowed(home, "rm", []string{"-rf", "pkg"}, workDir, false) {
+		t.Fatal("LocalCommandAllowed allowed mutating rm")
+	}
+	n := &Node{home: home}
+	if p := n.cursorBridgeBindings().ReadonlyPolicy(); p == nil {
+		t.Fatal("cursor bridge bindings do not expose the explicit readonly policy")
 	}
 }
 
@@ -48,25 +53,28 @@ func TestCursorProbeWireConnectsNodeInboxPolicy(t *testing.T) {
 // agentexec/cursor/cursoracp_permissions_test.go.
 func TestCursorDefaultPermissionModeConfigurePreservesClaudeDirs(t *testing.T) {
 	n, _ := testNode(t)
-	n.cdirs = newClaudeDirs()
-	n.setKnownClaudeDirsWithExplicit([]string{"/keep/me"}, nil)
+	keep := filepath.Join(t.TempDir(), "keep")
+	if err := os.MkdirAll(keep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testSetKnown(n, []string{keep}, nil)
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_default_permission_mode": proto.ModeBypass}); err != nil {
 		t.Fatalf("node.configure: %v", err)
 	}
-	n.cdirs.mu.Lock()
-	gotKnown := slices.Clone(n.cdirs.known)
-	n.cdirs.mu.Unlock()
-	if !slices.Equal(gotKnown, []string{"/keep/me"}) {
-		t.Fatalf("knownClaudeDirs wiped on partial node.configure: got %v, want [/keep/me]", gotKnown)
+
+	gotKnown := n.claudeDirsOwner().ConfigDirs()
+
+	if !slices.Contains(gotKnown, keep) {
+		t.Fatalf("knownClaudeDirs wiped on partial node.configure: got %v, want %q", gotKnown, keep)
 	}
-	if got := n.cursorDefaultPermissionMode(); got != proto.ModeBypass {
-		t.Fatalf("cursorDefaultPermissionMode = %q, want %q", got, proto.ModeBypass)
+	if got := n.cursorStarts.DefaultMode(); got != proto.ModeBypass {
+		t.Fatalf("default mode = %q, want %q", got, proto.ModeBypass)
 	}
 	if _, err := nodeCall(t, n, "node.configure", map[string]any{"cursor_default_permission_mode": "acceptEdits"}); err != nil {
 		t.Fatalf("node.configure acceptEdits: %v", err)
 	}
-	if got := n.cursorDefaultPermissionMode(); got != "acceptEdits" {
-		t.Fatalf("cursorDefaultPermissionMode after update = %q, want acceptEdits", got)
+	if got := n.cursorStarts.DefaultMode(); got != "acceptEdits" {
+		t.Fatalf("default mode after update = %q, want acceptEdits", got)
 	}
 }
 

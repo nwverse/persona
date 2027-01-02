@@ -75,6 +75,12 @@ func TestOfflineProjectClassifiers(t *testing.T) {
 	if !sessionexec.HealthSpaceProject(healthBase) || !sessionexec.HealthSpaceProject("-home-u--persona-health-m-abc-sub") || sessionexec.HealthSpaceProject("-work-repo") {
 		t.Fatal("HealthSpaceProject classification mismatch")
 	}
+	if sessionexec.OfflineAssistantSpace(home, asstBase) {
+		t.Fatal("ordinary assistant project must not classify as assistant space")
+	}
+	if !sessionexec.OfflineAssistantSpace(home, healthBase) || !sessionexec.OfflineAssistantSpace(home, "-home-u--persona-health-m-abc") {
+		t.Fatal("health assistant project must classify as assistant space")
+	}
 	if !sessionexec.IsMeetingRoomProject("-home-u--persona-guest-meeting-11111111-2222-3333-4444-555555555555") {
 		t.Fatal("meeting room project must match")
 	}

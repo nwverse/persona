@@ -1,8 +1,9 @@
+import { lazy } from "../LazyPart";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
-import { lazy, Suspense, useId, useMemo } from "react";
+import { Suspense, useId, useMemo } from "react";
 import { replaceContextBlocks } from "../../lib/compatibility";
 import { injectedOf } from "../../lib/injected";
-import { inboxForwardFallback, RELAY_BODY, sourceLabel } from "../../lib/message-source";
+import { displaySourceTitle, inboxForwardFallback, RELAY_BODY, sourceLabel, specificSourceTitle } from "../../lib/message-source";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { parseUserText } from "../../lib/turns";
 import type { UserMessage } from "../../lib/turns";
@@ -31,6 +32,8 @@ import { LazyFileCards } from "./LazyFileCards";
 import { Thumb } from "./Steps";
 import { ContextGroup } from "./ContextGroup";
 import { hasSystemEventSummary } from "./system-event-summary";
+import { parseAutomatedNotice, type ParsedAutomatedNotice } from "./automated-notice";
+import AutomatedNoticeCard, { localizeAutomatedSourceTitle, summarizeAutomatedNotice } from "./AutomatedNoticeCard";
 
 /** Only the verified relay control envelope is omitted; selected/knowledge contexts remain inspectable. */
 export function isRelayContext(context: { kind: string; title?: string; text: string }): boolean {
@@ -101,10 +104,13 @@ function compactSourceSummary(
   label: string,
   supervisionPrompt: SupervisionPrompt | undefined,
   rawSupervision: string,
+  automatedNotice: ParsedAutomatedNotice | null,
 ): string {
   const kind = msg.source?.kind;
   let summary = "";
-  if (kind === "supervision") {
+  if (automatedNotice) {
+    summary = summarizeAutomatedNotice(automatedNotice);
+  } else if (kind === "supervision") {
     const task = supervisionPrompt?.tasks[0];
     if (supervisionPrompt && supervisionPrompt.count > 1) summary = t("chat-supervision.activity_tasks", { count: supervisionPrompt.count });
     else if (task) summary = task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title }) : t("chat-supervision.activity_task", { title: task.title, signal: supervisionTriggerLabel(task) });
@@ -134,6 +140,28 @@ function supervisionWords(text: string): string {
   return [title, body].filter(Boolean).join("\n\n");
 }
 
+const SUPERVISION_BOILERPLATE = /^（?这是 Persona 的督办消息/u; // i18n-ignore: wire supervision boilerplate
+
+function supervisionSourceFallbackTitle(msg: UserMessage, input: string): string | undefined {
+  for (const candidate of [msg.injected?.title, displaySourceTitle(msg.source)]) {
+    const specific = specificSourceTitle(candidate);
+    if (specific) return compactOneLine(specific);
+  }
+  const { body } = supervisionFallbackText(input);
+  for (const rawLine of body.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || SUPERVISION_BOILERPLATE.test(trimmed)) continue;
+    const cleaned = compactOneLine(trimmed);
+    if (!cleaned || !specificSourceTitle(cleaned)) continue;
+    return cleaned.length > 96 ? `${cleaned.slice(0, 95).trimEnd()}…` : cleaned;
+  }
+  if (msg.injected?.state !== "supervise") {
+    const line = specificSourceTitle(msg.injected?.line);
+    if (line) return compactOneLine(line);
+  }
+  return undefined;
+}
+
 function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { activity: NonNullable<SourceProps["roleActivity"]> }) {
   const { scope, manager } = useChatContext();
   const detail = useId();
@@ -144,11 +172,12 @@ function SupervisionRoleActivity({ msg, mid, sid, activity }: SourceProps & { ac
   const rpgIcons = useRpgRoleIcons();
   const builtInName = t("chat-messages.source_supervision");
   const role = useCollaborationRole(true, { handle: "supervise", builtInName, engine: activity.launcher }, manager);
+  const fallbackTitle = useMemo(() => (!prompt || (!task && prompt.count <= 1) ? supervisionSourceFallbackTitle(msg, input) : undefined), [prompt, task, msg, input]);
   // A stored digest may list only its first tasks: the title counts them all.
   const title = prompt && prompt.count > 1 ? t("chat-supervision.activity_tasks", { count: prompt.count })
     : task ? (task.signal === "review" ? t("chat-supervision.activity_review", { title: task.title })
       : t("chat-supervision.activity_task", { title: task.title, signal: supervisionTriggerLabel(task) }))
-    : t("chat-supervision.activity_title");
+    : fallbackTitle || t("chat-supervision.activity_title");
   const conversation = msg.source?.conversation_id;
   const contexts = msg.contexts.filter((context) => context.kind !== "message-source" && !isRelayContext(context));
   const ids = sourceItemIds(msg);
@@ -203,18 +232,27 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   // A folded scheduled prompt stays hidden in its trace. Promoted sources and Background Activity drawer disclose their original on request.
   const prompt = msg.promptHidden && !promoted && !reveal ? undefined : (coalescedPrompt || msg.injected?.detail);
   const text = collapsed ? "" : compactAutomated && extEvent ? (msg.injected?.detail || msg.injected?.line || "") : coalescedPrompt || parsed?.text || (prompt || (msg.injected?.line ?? msg.text));
+  const rawNoticeText = compactAutomated && extEvent ? "" : (coalescedPrompt || parsed?.text || prompt || msg.text);
   const hasSummary = !promoted && hasSystemEventSummary(text);
+  const automatedNotice = useMemo(
+    () => (!hasSummary && !extEvent ? parseAutomatedNotice(rawNoticeText) : null),
+    [hasSummary, extEvent, rawNoticeText],
+  );
+  const hasAutomatedNotice = Boolean(automatedNotice);
   // folded, the words are clamped to three whole lines (line-clamp counts them across the Markdown's paragraphs; a
   // height cut halved one, #23466); past them (measured, or by their length before a layout) the shared fold's "Show
   // full text" goes under them and the last line fades (DESIGN_SYSTEM 3.10.1). Both classes already ship (first screen).
-  const clamp = useClamped<HTMLDivElement>(open || hasSummary, "y", text);
-  const long = !hasSummary && (clamp.cut || text.length > 180 || text.split("\n").length > 3);
+  const clamp = useClamped<HTMLDivElement>(open || hasSummary || hasAutomatedNotice, "y", text);
+  const long = !hasSummary && (hasAutomatedNotice || clamp.cut || text.length > 180 || text.split("\n").length > 3);
   useReveal(scope, ids, () => {
     if (open) return;
     setOpen(true);
     return () => setOpen(false);
   });
-  const label = sourceLabel(promoted && !source.title && msg.injected?.title ? { ...source, title: msg.injected.title } : source);
+  const localizedSource = source.kind === "notice" && source.title
+    ? { ...source, title: localizeAutomatedSourceTitle(source.title) }
+    : source;
+  const label = sourceLabel(promoted && !localizedSource.title && msg.injected?.title ? { ...localizedSource, title: msg.injected.title } : localizedSource);
   const role = source.kind === "supervision";
   const rpgIcons = useRpgRoleIcons();
   const fallback = promoted && source.kind === "notice" && inboxForwardFallback(msg.text);
@@ -222,8 +260,8 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
   const rawSupervision = compactAutomated && role ? (msg.injected?.detail || msg.rawInput?.find((item) => item.kind === "text")?.text || msg.text) : "";
   const supervisionPrompt = useMemo(() => (compactAutomated && role ? readSupervisionPrompt(rawSupervision) : undefined), [compactAutomated, role, rawSupervision]);
   const compactSummary = useMemo(
-    () => (compactAutomated ? compactSourceSummary(msg, header, label, supervisionPrompt, rawSupervision) : ""),
-    [compactAutomated, msg, header, label, supervisionPrompt, rawSupervision],
+    () => (compactAutomated ? compactSourceSummary(msg, header, label, supervisionPrompt, rawSupervision, automatedNotice) : ""),
+    [compactAutomated, msg, header, label, supervisionPrompt, rawSupervision, automatedNotice],
   );
   const headerClass = cx("chat-source-label", role && "text-accent-ink", promoted && "min-w-0", compactSummary && "shrink-0 max-w-[45%]");
   const contexts = (parsed?.contexts ?? msg.contexts).filter((context) => context.kind !== "message-source" && !isRelayContext(context));
@@ -266,22 +304,24 @@ function RelayedSourceMessage({ msg, mid, sid }: SourceProps) {
         </div>
       ) : sourceHeader}
       {collapsed && <div id={detail} hidden />}
-      {!collapsed && <div id={promoted ? detail : undefined} ref={clamp.ref} className={cx("chat-source-body", !open && !hasSummary && "line-clamp-3", !open && !hasSummary && clamp.cut && FADE)} data-source-folded={long && !open || undefined}>
+      {!collapsed && <div id={promoted ? detail : undefined} ref={clamp.ref} className={cx("chat-source-body", !open && !hasSummary && !hasAutomatedNotice && "line-clamp-3", !open && !hasSummary && !hasAutomatedNotice && clamp.cut && FADE)} data-source-folded={long && !open || undefined}>
         {compactAutomated && role ? (
           <Suspense fallback={null}>
             {supervisionPrompt || msg.rawInput?.length ? (
               <SupervisionInput embedded items={msg.rawInput ?? []} mid={mid} sid={sid}
                 prompt={msg.rawInput?.some((item) => item.full_size) ? undefined : supervisionPrompt} />
             ) : (
-              <MarkdownOnDemand text={keepLineBreaks(supervisionWords(rawSupervision || msg.injected?.line || ""))} mid={mid} small />
+              <MarkdownOnDemand text={keepLineBreaks(supervisionWords(rawSupervision || msg.injected?.line || ""))} mid={mid} sid={sid} small />
             )}
           </Suspense>
         ) : hasSummary ? (
           <Suspense fallback={<div className="h-16" aria-hidden="true" />}>
             <SystemEventSummaryText text={text} mid={mid} />
           </Suspense>
+        ) : automatedNotice ? (
+          <AutomatedNoticeCard text={rawNoticeText} notice={automatedNotice} compact={!open && !promoted} mid={mid} sid={sid} />
         ) : (
-          <MarkdownOnDemand text={keepLineBreaks(text)} mid={mid} small />
+          <MarkdownOnDemand text={keepLineBreaks(text)} mid={mid} sid={sid} small />
         )}
       </div>}
       {!promoted && toggle}

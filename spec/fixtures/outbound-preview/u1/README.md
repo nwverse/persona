@@ -173,10 +173,11 @@ most one decision.
 
 ## Known differences
 
-Each `known_differences` entry marks today's baseline drift for one client (`server`, `web`, `apple`,
-`android` or `harmony`). The corpus carries 44 marks across 20 of the 32 scenarios (server 15, apple
-10, android 10, harmony 7, web 2); later U1 PRs burn these marks down to zero as the unified server
-preview and client adoption land:
+Each `known_differences` entry marks baseline drift for one client (`server`, `web`, `apple`,
+`android` or `harmony`). The corpus carries `0 marks across 32 scenarios`: all 9 baseline marks
+(server 2, apple 2, harmony 5) were burned down to zero as Wave U1 landed the unified server
+preview and client adoption (#51203/#51299 Harmony, #51204 MCP, #51753 Feishu, #52129 Apple,
+#52151 Server contract). The field remains in the schema so any future mark must still carry:
 
 - `decision`: the defect-class decision id (`U1-V2-*`, `U1-V3-*`, `U1-V5-*`).
 - `why`: one sentence naming the production behavior that drifts.
@@ -185,7 +186,7 @@ preview and client adoption land:
   `expected` and every replacement must differ from the expected value; the validator rejects a
   vacuous mark.
 
-All 32 scenarios have verified `source` `path:line` references (103 scenario references and 65
+All 32 scenarios have verified `source` `path:line` references (103 scenario references and 0
 known-difference references); the validator rejects any reference to a missing file or an out-of-range line.
 
 ## Verification

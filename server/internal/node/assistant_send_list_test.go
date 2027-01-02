@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -22,7 +23,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 	fakeClaudeHome(t, testkit.BusyClaude("2.1.200"))
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,22 +35,20 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 		return nowOf(p).ClaudeVersion != ""
 	})
 	building := func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return n.listPush.building
+		return n.listPush.Building()
 	}
 	waitWithin(t, time.Minute, "the first send's list", func() bool { return !building() })
 
-	offlineCache.Lock() // no list can be built until it is let go
+	sessionlist.CachedScan().Lock() // no list can be built until it is let go
 	held := true
 	defer func() {
 		if held {
-			offlineCache.Unlock()
+			sessionlist.CachedScan().Unlock()
 		}
 	}()
 	done := make(chan error, 1)
 	go func() {
-		_, err := n.assistantSend(context.Background(), id, "", "claude", "second", nil, "", "")
+		_, err := n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "second"})
 		done <- err
 	}()
 	select {
@@ -58,7 +57,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		offlineCache.Unlock()
+		sessionlist.CachedScan().Unlock()
 		held = false
 		t.Fatal("the send waited for the session list")
 	}
@@ -67,7 +66,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 		t.Fatal("the send asked for no list: its row would not show it working until the next poll")
 	}
 
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Unlock()
 	held = false
 	waitWithin(t, time.Minute, "the list asked for by the send to be built and pushed", func() bool { return !building() })
 }
@@ -76,21 +75,17 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 func TestNotifySessionsSoonFoldsAsks(t *testing.T) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	offlineCache.Lock()
+	sessionlist.CachedScan().Lock()
 	for range 20 {
 		n.notifySessionsSoon()
 	}
-	n.listPush.mu.Lock()
-	building, again := n.listPush.building, n.listPush.again
-	n.listPush.mu.Unlock()
-	offlineCache.Unlock()
+	building, again := n.listPush.Building(), n.listPush.Again()
+	sessionlist.CachedScan().Unlock()
 	if !building || !again {
 		t.Fatalf("20 asks during a build: building %v, another after it %v; want one build running and one more after it", building, again)
 	}
 	waitFor(t, "the builds to end", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return !n.listPush.building
+		return !n.listPush.Building()
 	})
 }
 
@@ -102,7 +97,7 @@ func TestAssistantSendWithAOnceIDGoesOnce(t *testing.T) {
 	fakeClaudeHomeBash(t, testkit.LifecycleClaude("2.1.200"))
 	n := codexTestNode(t)
 	hub := withFakeHub(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,13 +128,13 @@ func TestAssistantSendWithAOnceIDGoesOnce(t *testing.T) {
 	if got := strings.Count(interjectLog(t), "relayed once"); got != 1 {
 		t.Fatalf("a message sent three times under one id was written %d times, want once", got)
 	}
-	if n.echoes.known(id) {
+	if n.echoes.Known(id) {
 		t.Fatal("a once_id was recorded to tie a line to: the relayed line would read as the owner's")
 	}
 	joined := "\n" + `{"session_id":"` + id + `","once_id":"relay-1","process":"P","turn":1,"joined":true}`
 	joined += strings.ReplaceAll(joined, "relay-1", "relay-2") // the relays, each once
 	cliWait(t, "the relays' reports", func() bool { return turns() == opened+joined })
-	p, _ := n.assistantQueueProc(id) // its result, as its stdout would say it, ends the turn
+	p := n.localSessionProc(id) // its result, as its stdout would say it, ends the turn
 	n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success","result":"done"}`+"\n"))
 	cliWait(t, "its end", func() bool {
 		return turns() == opened+joined+"\n"+`{"session_id":"`+id+`","process":"P","turn":1,"ended":true}`
@@ -152,23 +147,19 @@ func TestAssistantSendAnswersAfterItsList(t *testing.T) {
 	fakeClaudeHome(t, testkit.BusyClaude("2.1.200"))
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { n.stopAssistant(id) })
 	pushed := func() int {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return n.listPush.pushed
+		return n.listPush.Pushed()
 	}
 	waitWithin(t, time.Minute, "the first send's list", func() bool {
-		n.listPush.mu.Lock()
-		defer n.listPush.mu.Unlock()
-		return !n.listPush.building
+		return !n.listPush.Building()
 	})
 	before := pushed()
-	if _, err := n.assistantSend(context.Background(), id, "", "claude", "second", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "claude", text: "second"}); err != nil {
 		t.Fatal(err)
 	}
 	if pushed() == before {

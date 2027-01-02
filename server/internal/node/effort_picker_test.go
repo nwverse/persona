@@ -16,19 +16,8 @@ func effortSlider330(footer string) string {
 		"\n\n" + footer + "\n"
 }
 
-// fastEffortPicker shortens the picker's settle for a test.
-func fastEffortPicker(t *testing.T) {
-	t.Helper()
-	settle, poll := effortPickerSettle, effortPickerPoll
-	effortPickerSettle, effortPickerPoll = 100*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() {
-		effortPickerSettle, effortPickerPoll = settle, poll
-	})
-}
-
 func effortPickerSession(t *testing.T, grace time.Duration) testkit.EffortPicker {
 	t.Helper()
-	fastEffortPicker(t)
 	n, hc := hcSession(t)
 	n.claudeTiming.StaleSettle, n.claudeTiming.StalePoll = time.Second, 20*time.Millisecond
 	if grace != 0 {
@@ -61,7 +50,7 @@ func effortPickerSession(t *testing.T, grace time.Duration) testkit.EffortPicker
 
 func TestEffortPickerShown(t *testing.T) {
 	testkit.CheckEffortPickerShown(t, effortSlider330, func(text string) bool {
-		return modelpool.EffortPickerShown(screen.Plain(text))
+		return screen.EffortPickerShown(screen.Plain(text))
 	})
 }
 

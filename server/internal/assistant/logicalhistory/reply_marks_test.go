@@ -26,41 +26,29 @@ func (h *toldHub) Tell(_ string, params any) error {
 	return nil
 }
 
-// markWritePort keeps what the manager itself heard.
-type markWritePort struct {
-	WritePort
+// markServices keeps what the manager itself heard.
+type markServices struct {
+	DeviceServices
+	HistoryFeedServices
 	heard []string
 }
 
-func (*markWritePort) HistorySignal(string, string, json.RawMessage) {}
+func (*markServices) DeviceLayer() ports.Devices { return nil }
 
-func (*markWritePort) PhysicalSameMachine(a, b string) bool { return a == b }
+func (*markServices) HistorySignal(string, string, json.RawMessage) {}
 
-func (w *markWritePort) NodeEvent(_, _ string, raw json.RawMessage) bool {
+func (*markServices) PhysicalSameMachine(a, b string) bool { return a == b }
+
+func (w *markServices) NodeEvent(_, _ string, raw json.RawMessage) bool {
 	w.heard = append(w.heard, string(raw))
 	return true
-}
-
-type markHost struct {
-	fakeHost
-	hub        *toldHub
-	conv       *db.LogicalConversation
-	supervises bool
-}
-
-func (h markHost) Hub() ports.Hub { return h.hub }
-
-func (h markHost) Supervises(context.Context, string) bool { return h.supervises }
-
-func (h markHost) LogicalConversation(context.Context, ports.LogicalConversationStore, string, string) (*db.LogicalConversation, error) {
-	return h.conv, nil
 }
 
 type markLab struct {
 	*testing.T
 	c        *Component
 	hub      *toldHub
-	w        *markWritePort
+	w        *markServices
 	folds    bool
 	detaches bool
 	next     int
@@ -69,14 +57,18 @@ type markLab struct {
 func newMarkLab(t *testing.T, supervises bool) *markLab {
 	conv := &db.LogicalConversation{MachineID: "server", SessionID: "main", History: "logical:h1",
 		Segments: []logwire.Segment{{ID: "seg-1", Ordinal: 1, MachineID: "server", SessionID: "live", SourceHistory: "h-live", Offset: 100, State: "active"}}}
-	lab := &markLab{T: t, hub: &toldHub{}, w: &markWritePort{}, folds: true}
+	lab := &markLab{T: t, hub: &toldHub{}, w: &markServices{}, folds: true}
 	base := platformtest.NewBase(t)
 	base.SetStore(struct {
 		*platformtest.MemStore
 		ports.LogicalConversationStore
-	}{base.MemStore(), nil})
-	lab.c = New(markHost{fakeHost{base}, lab.hub, conv, supervises}, lab.w, WithReplyMarks(
-		func(context.Context) bool { return lab.folds }, func(context.Context) bool { return lab.detaches }))
+	}{base.MemStore(), inputStore{conv: conv}})
+	lab.c = New(fakeHost{base},
+		WithDeviceServices(lab.w), WithHistoryFeedServices(lab.w),
+		WithCollaborators(nil, func() ports.Hub { return lab.hub }),
+		WithConversationRoles(nil, func(context.Context, string) bool { return supervises }),
+		WithReplyMarks(
+			func(context.Context) bool { return lab.folds }, func(context.Context) bool { return lab.detaches }))
 	return lab
 }
 

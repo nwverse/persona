@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"time"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 func questionOwnerSource(ix proto.Interaction) string {
@@ -22,7 +24,7 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return questionOwnerSource(ix) == ""
 	}
 	if src == cardExtensionApproval {
@@ -51,7 +53,7 @@ func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() || src == cardConfirmOutbound || src == cardExtensionApproval {
 		return true
 	}
 	if src == cardDeviceControl {
@@ -87,22 +89,15 @@ type turnInput struct {
 func (s *Service) permissionTurnInput(ctx context.Context, ix proto.Interaction) turnInput {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	// Always read live turn items from the runtime: an active first turn (for example an Antigravity session whose
 	items, read := s.lastTurnItems(withLiveHistoryRead(ctx), s.canonical(ix.MachineID), ix.SessionID)
 	if !read || len(items) == 0 {
 		return turnInput{err: errors.New("unattended permission turn unavailable")}
 	}
 	owner, background, err := cardpolicy.ScanPermissionTurnItems(items)
-	if err != nil {
-		return turnInput{err: err}
+	if err == nil && !owner && !background {
+		err = errors.New("unattended permission has no current input")
 	}
-	if owner {
-		return turnInput{owner: true}
-	}
-	if !background {
-		return turnInput{err: errors.New("unattended permission has no current input")}
-	}
-	return turnInput{}
+	return turnInput{owner: owner, err: err}
 }
 
 // ownerStartedSupervisorPermission: a supervising conversation (main, background supervisor, leader) asks for a tool
@@ -283,8 +278,8 @@ func (s *Service) reconcileStaleBackgroundRungs(ctx context.Context, cfg Setting
 	for _, id := range s.background.OutgrownIDs() {
 		add(id)
 	}
-	// The outgrown retirement reservation (relayBook.replacing[id] > 0) is concrete evidence too.
-	for _, id := range s.relays.replacingRefs().Keys() {
+	// The outgrown retirement reservation is concrete evidence too.
+	for _, id := range s.relays.RetiringKeys() {
 		add(id)
 	}
 	for old := range stale {

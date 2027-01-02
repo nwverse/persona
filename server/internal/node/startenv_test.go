@@ -58,7 +58,7 @@ func wantStartEnv(t *testing.T, what, dir string, env map[string]any) {
 
 // The shell a start's new tab runs is told before it reads its startup files that it is an Agent's (PERSONA_AGENT,
 // #10111) and that oh-my-zsh's and oh-my-bash's update question and powerlevel10k's wizard are off (#10365):
-// tab.create into a workspace and workspace.create for a directory with none both carry startShellEnv
+// tab.create into a workspace and workspace.create for a directory with none both carry startShellEnvFor("")
 // (host.EnvLauncher).
 func TestStartTabCarriesStartupEnv(t *testing.T) {
 	useSignedInClaudeProbe(t)
@@ -95,7 +95,7 @@ func TestUserShellTabHasNoStartupEnv(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t3"}, "root_pane": map[string]any{"pane_id": "w1:p3"}})
@@ -180,7 +180,7 @@ func TestHerdrCoreUserTerminalHasNoStartupEnv(t *testing.T) {
 	proj := mkdir(t, filepath.Join(home, "proj"))
 	hc.doc = appDoc(proj)
 	hc.setTerminals(hcTerminal("t1", "", "", 50, "zsh", proj, "S1", "T1", "proj / 1"))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := request(t, n, "panes.new", map[string]any{"workspace_id": "S1"}); err != nil {
@@ -250,7 +250,7 @@ func TestAgentCommandUnsetsStartupEnv(t *testing.T) {
 		fakeProgram(t, filepath.Join(path, "claude"), `env >"$HOME/claude-env"`)
 		line := n.agentCommand("claude", shellQuote, bin) + `; printf '%s' "${DISABLE_AUTO_UPDATE-unset}" >"$HOME/after"`
 		c := exec.Command(bin, "-c", line)
-		c.Env = append([]string{"HOME=" + home, "PATH=" + path + ":/usr/bin:/bin"}, startShellEnv...)
+		c.Env = append([]string{"HOME=" + home, "PATH=" + path + ":/usr/bin:/bin"}, startShellEnvFor("")...)
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v: %s", shell, err, out)
 		}

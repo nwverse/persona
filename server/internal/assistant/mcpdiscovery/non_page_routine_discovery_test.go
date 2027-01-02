@@ -20,7 +20,7 @@ func TestDiscoverAllowsNonPageRoutineAttestationAndFailsClosedOnAmbiguousStart(t
 		h := newFakeHost([]string{"c1"}, []assistantwire.ToolVisibilityDecision{open}, tools)
 		ctx := sessionauth.WithPageRoutineAttestation(t.Context(), true, "rt_non_page")
 
-		out := New(h).Discover(ctx, "node-a", "sess-fresh-routine", true, false, "")
+		out := newTestComponent(h).Discover(ctx, "node-a", "sess-fresh-routine", true, false, "")
 		if out["error"] != nil {
 			t.Fatalf("unexpected discovery error for non-page routine: %+v", out)
 		}
@@ -35,7 +35,7 @@ func TestDiscoverAllowsNonPageRoutineAttestationAndFailsClosedOnAmbiguousStart(t
 		h.toolsErr = sessionauth.PageRoutineUnavailable("ambiguous_start", errors.New("page routine startup identity is unavailable"))
 		ctx := sessionauth.WithPageRoutineAttestation(t.Context(), true, "rt_page_or_unknown")
 
-		out := New(h).Discover(ctx, "node-a", "sess-ambiguous", true, false, "")
+		out := newTestComponent(h).Discover(ctx, "node-a", "sess-ambiguous", true, false, "")
 		same(t, "answer", out, map[string]any{"error": "page routine startup identity is unavailable"})
 	})
 }

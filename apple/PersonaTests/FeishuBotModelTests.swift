@@ -151,6 +151,111 @@ import Testing
         #expect(whole?["only_conclusions"] == nil && whole?["board"] == false)
     }
 
+    /// The status of a hub that also has `/read` group reading (#11803, #12632).
+    private static func readGroupStatus(readGroup: Bool, onlyConclusions: Bool = false) -> String {
+        newestStatus(onlyConclusions: onlyConclusions)
+            .replacingOccurrences(of: "\"only_conclusions\":\(onlyConclusions)}", with: "\"only_conclusions\":\(onlyConclusions),\"read_group\":\(readGroup)}")
+    }
+
+    /// The `/read` switch defaults off before load, reads what the hub has (true or false), and round-trips through JSON.
+    @Test func readGroupReadsWhatTheHubHasAndRoundTrips() async throws {
+        let initial = model(FakeHub())
+        #expect(!initial.hubKnowsReadGroup && !initial.features.readGroup)
+
+        for on in [true, false] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/bots/feishu", json: Self.readGroupStatus(readGroup: on))
+            let m = model(hub)
+            await m.load()
+            #expect(m.hubKnowsReadGroup)
+            #expect(m.features.readGroup == on)
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(m.features)) as? [String: Bool]
+            #expect(encoded?["read_group"] == on)
+        }
+    }
+
+    /// A hub that omits `read_group` (both an older whole-object hub and a newer merging hub from before #11803) hides
+    /// the switch, defaults it to off, and never sends `read_group` back.
+    @Test func aHubWithoutReadGroupHidesItAndSendsNothingOfIt() async throws {
+        for payload in [Self.status, Self.newestStatus(onlyConclusions: false)] {
+            let hub = FakeHub()
+            hub.on("GET", "/api/v1/bots/feishu", json: payload)
+            var bodies: [[String: Any]] = []
+            hub.on("PUT", "/api/v1/bots/feishu") { req in
+                bodies.append(try JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any] ?? [:])
+                return Data(payload.utf8)
+            }
+            let m = model(hub)
+            await m.load()
+            #expect(!m.hubKnowsReadGroup && !m.features.readGroup)
+            await m.set(\.pushes, true)
+            let sent = try #require(bodies.last?["features"] as? [String: Bool])
+            #expect(sent["pushes"] == true && sent["read_group"] == nil)
+            let whole = try JSONSerialization.jsonObject(with: JSONEncoder().encode(m.features)) as? [String: Bool]
+            #expect(whole?["read_group"] == nil)
+        }
+    }
+
+    /// Turning `/read` on or off sends only `features.read_group`, adopts the hub's authoritative response (including
+    /// another switch changed elsewhere), and leaves other single-switch edits free of `read_group`.
+    @Test func readGroupGoesAloneAndAdoptsTheHubsAnswer() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/bots/feishu", json: Self.readGroupStatus(readGroup: false))
+        var bodies: [[String: Any]] = []
+        var hubReadGroup = false
+        var hubBoard = false
+        var hubPushes = false
+        hub.on("PUT", "/api/v1/bots/feishu") { req in
+            let body = try JSONSerialization.jsonObject(with: req.body ?? Data()) as? [String: Any] ?? [:]
+            bodies.append(body)
+            let sent = body["features"] as? [String: Bool] ?? [:]
+            hubReadGroup = sent["read_group"] ?? hubReadGroup
+            hubBoard = sent["board"] ?? hubBoard
+            hubPushes = sent["pushes"] ?? hubPushes
+            let reply = Self.readGroupStatus(readGroup: hubReadGroup)
+                .replacingOccurrences(of: "\"board\":false", with: "\"board\":\(hubBoard)")
+                .replacingOccurrences(of: "\"pushes\":false", with: "\"pushes\":\(hubPushes)")
+            return Data(reply.utf8)
+        }
+        let m = model(hub)
+        await m.load()
+        await m.set(\.readGroup, true)
+        #expect(bodies.count == 1 && bodies[0].count == 1)
+        #expect(bodies[0]["features"] as? [String: Bool] == ["read_group": true])
+        #expect(m.hubKnowsReadGroup && m.features.readGroup && m.error == nil)
+        #expect(m.status?.owner?.name == "我" && m.status?.appID == "cli_a")
+
+        hubBoard = true // turned on from another client after this page loaded
+        await m.set(\.pushes, true)
+        #expect(bodies.last?["features"] as? [String: Bool] == ["pushes": true])
+        #expect(m.features.pushes && m.features.board && m.features.readGroup)
+
+        await m.set(\.readGroup, false)
+        #expect(bodies.last?["features"] as? [String: Bool] == ["read_group": false])
+        #expect(!m.features.readGroup && m.features.board && m.error == nil)
+    }
+
+    /// A failed `/read` save keeps the previous switch value, pairing/owner state, and draft credentials while showing
+    /// the hub's error.
+    @Test func aFailedReadGroupSaveKeepsStateCredentialsAndPairing() async throws {
+        let hub = FakeHub()
+        let payload = Self.readGroupStatus(readGroup: false)
+            .replacingOccurrences(of: "\"owner\":", with: "\"pairing\":{\"code\":\"482913\",\"expires_at\":9999999999},\"owner\":")
+        hub.on("GET", "/api/v1/bots/feishu", json: payload)
+        hub.on("PUT", "/api/v1/bots/feishu") { _ in throw APIError(status: 500, message: "hub unavailable") }
+        let m = model(hub)
+        await m.load()
+        m.appID = "cli_b"
+        m.appSecret = "sec"
+        m.domain = "lark"
+        await m.set(\.readGroup, true)
+        #expect(m.hubKnowsReadGroup && !m.features.readGroup)
+        #expect(!m.saving && m.error?.contains("hub unavailable") == true)
+        #expect(m.appID == "cli_b" && m.appSecret == "sec" && m.domain == "lark")
+        #expect(m.status?.owner?.name == "我" && m.status?.owner?.pairedAt == 1)
+        #expect(m.status?.pairing?.code == "482913" && m.status?.pairing?.expiresAt == 9999999999)
+    }
+
     /// A hub with the board but not the nudge setting: the board switch shows, the picker does not.
     @Test func aHubWithTheBoardButNotTheNudgeShowsOnlyTheBoard() async throws {
         let hub = FakeHub()

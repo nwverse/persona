@@ -609,15 +609,6 @@ data class TodoDecisionOption(
     @SerialName("grants_execute") val grantsExecute: Boolean? = null,
     @SerialName("execution_permission") val executionPermission: TodoExecutionPermission? = null,
     /**
-     * Investigation finding IDs this option drops only on an explicit owner press.
-     */
-    @SerialName("drops_findings") val dropsFindings: List<String>? = null,
-    /**
-     * Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
-     * rendering.
-     */
-    @SerialName("finding_drop_notice") val findingDropNotice: String? = null,
-    /**
      * The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
      * deployment proof for the delivery gate.
      */
@@ -1001,13 +992,22 @@ data class TodoWriteDelta(
 )
 
 /**
+ * A recorded owner decision identifier. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TodoDecisionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
  * The owner's explicit, round-bound confirmation that an external deployment target the hub cannot inspect is live.
  * Written only from an owner card answer.
  */
 @Serializable
 data class TodoOwnerAttestation(
-    @SerialName("decision_id") val decisionId: String? = null,
-    @SerialName("ask_id") val askId: String = "",
+    @SerialName("decision_id") val decisionId: TodoDecisionID? = null,
+    @SerialName("ask_id") val askId: TodoAskID = TodoAskID(""),
     @SerialName("option_label") val optionLabel: String = "",
     @SerialName("why_owner") val whyOwner: String? = null,
     @SerialName("completion_mode") val completionMode: String = "",

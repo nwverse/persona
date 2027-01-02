@@ -32,19 +32,19 @@ func TestInboxGroupModelReopensDoneDMAtOrAboveCountCap(t *testing.T) {
 			doneAt := done.UpdatedAt
 			done.DoneAt, done.Count, done.Read = &doneAt, tc.count, true
 
-			seen := map[string]groupEvent{}
-			for _, event := range h.Service.groupEvents("lark", "chat:F1", "", nil) {
+			seen := map[string]source.GroupEvent{}
+			for _, event := range h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil) {
 				seen[event.ID] = event
 			}
 			if _, ok := seen[done.ID]; !ok {
 				t.Fatalf("done direct-chat candidate %s is missing: %+v", done.ID, seen)
 			}
-			var answer groupAnswer
+			var answer source.GroupAnswer
 			if err := json.Unmarshal([]byte(`{"assign":[{"message":"m1060","event":"lark:F1:900"},{"message":"m1061","event":"lark:F1:900"}],
 				"events":[{"event":"lark:F1:900","title":"Release follow-up","summary":"New timing details","tier":"action","reason":"Needs a reply"}]}`), &answer); err != nil {
 				t.Fatal(err)
 			}
-			plan, err := checkGroupAnswer(answer, g.batch.Group.New, seen)
+			plan, err := source.CheckGroupAnswer(answer, g.batch.Group.New, seen)
 			if err != nil {
 				t.Fatalf("model answer rejected: %v", err)
 			}
@@ -60,7 +60,7 @@ func TestInboxGroupModelReopensDoneDMAtOrAboveCountCap(t *testing.T) {
 				t.Fatalf("reopened event %+v", done)
 			}
 			kinds := chainKinds(done)
-			if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
+			if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != record.ChainReopened {
 				t.Fatalf("chain %v", kinds)
 			}
 			if len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
@@ -81,7 +81,7 @@ func TestInboxGroupDMFallbackNewReopensDoneAtCountCap(t *testing.T) {
 	done.Summary, done.Reason, done.TriagedBy = "Original summary", "Original reason", "model"
 	title := done.Title
 
-	candidates := groupCandidateIDs(h.Service.groupEvents("lark", "chat:F1", "", nil))
+	candidates := groupCandidateIDs(h.Service.inbox.sources.GroupEventViews("lark", "chat:F1", "", nil))
 	if !slices.Contains(candidates, done.ID) {
 		t.Fatalf("done direct-chat candidate %s is missing: %v", done.ID, candidates)
 	}
@@ -100,7 +100,7 @@ func TestInboxGroupDMFallbackNewReopensDoneAtCountCap(t *testing.T) {
 		t.Fatalf("reopened event %+v", done)
 	}
 	kinds := chainKinds(done)
-	if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
+	if len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != record.ChainReopened {
 		t.Fatalf("chain %v", kinds)
 	}
 	if open.Count != 1 || open.Last != "1051" || len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
@@ -147,7 +147,7 @@ func TestInboxGroupDMFallbackReopensDoneAtAndAboveCountCap(t *testing.T) {
 			if open.Count != 1 || open.Last != "1051" || len(h.Service.inbox.look().Items()) != 2 || h.Service.inbox.look().Items()["lark:F1:1060"] != nil {
 				t.Fatalf("fallback touched another event: open = %+v, items = %v", open, h.Service.inbox.look().Items())
 			}
-			if kinds := chainKinds(done); len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != ChainReopened {
+			if kinds := chainKinds(done); len(kinds) < 2 || kinds[0] != record.ChainReceived || kinds[1] != record.ChainReopened {
 				t.Fatalf("done event chain = %v", kinds)
 			}
 		})

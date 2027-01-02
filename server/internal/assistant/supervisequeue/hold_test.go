@@ -385,7 +385,15 @@ type refusedAttemptBook struct {
 	writes  int
 }
 
-func (b *refusedAttemptBook) Register(_ context.Context, change func(map[string]bool) bool) error {
+func (b *refusedAttemptBook) Begin(_ context.Context, a LeaderAttempt) error {
+	return b.write(func(next map[string]bool) bool { maps.Copy(next, a); return true })
+}
+
+func (b *refusedAttemptBook) Retire(_ context.Context, a LeaderAttempt) error {
+	return b.write(func(next map[string]bool) bool { return a.Leave(next, false, "") })
+}
+
+func (b *refusedAttemptBook) write(change func(map[string]bool) bool) error {
 	next := maps.Clone(b.entries)
 	if change(next) {
 		b.writes++
@@ -397,8 +405,8 @@ func (b *refusedAttemptBook) Register(_ context.Context, change func(map[string]
 	return nil
 }
 
-func (b *refusedAttemptBook) Settle(ctx context.Context, change func(map[string]bool) bool) {
-	_ = b.Register(ctx, change)
+func (b *refusedAttemptBook) Settle(_ context.Context, a LeaderAttempt, doubted bool, members string) {
+	_ = b.write(func(next map[string]bool) bool { return a.Leave(next, doubted, members) })
 }
 
 func TestStopLeaderRefusalIdentity(t *testing.T) {

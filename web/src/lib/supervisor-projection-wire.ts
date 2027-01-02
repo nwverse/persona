@@ -57,6 +57,11 @@ export interface SupervisorProjectionCounts {
   stuck: number;
   review: number;
   user_check?: number;
+  /**
+   * Open owner decisions listed under Can wait (deferred for the briefing), not counted in needs_you (U8
+   * listed-not-counted). Absent from an older hub and when zero.
+   */
+  can_wait?: number;
   waiting?: number;
   planned: number;
 }
@@ -88,8 +93,10 @@ export interface SupervisorProjectionProgress {
 }
 
 /**
- * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress; opaque identity and
- * aggregate state remain. Missing array means no space supervisor projection on older hubs.
+ * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress. Opaque identity and
+ * aggregate state remain. Running retains the legacy working signal, including background waits. Optional executing
+ * reports active work. Clients fall back to running when executing is absent. Missing array means no space supervisor
+ * projection on older hubs.
  */
 export interface SpaceSupervisorProjection {
   id: SupervisorProjectionID;
@@ -99,6 +106,7 @@ export interface SpaceSupervisorProjection {
   private?: boolean;
   counts: SupervisorProjectionCounts;
   running: boolean;
+  executing?: boolean;
   tasks: SupervisorProjectionTask[];
   progress?: SupervisorProjectionProgress;
 }

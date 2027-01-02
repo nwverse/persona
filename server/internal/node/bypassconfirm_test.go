@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,8 +73,8 @@ func TestBypassStartAcceptsTheConfirmationAndSendsTheFirstMessage(t *testing.T) 
 				sendKeys("w1:p2", "down", "enter"), // "Yes, I accept"
 				prompt,
 			})
-			if p, ok := n.lostFirst.get(id); ok {
-				t.Errorf("first message marked lost: %s", p.why)
+			if p, ok := n.lostFirst.Get(id); ok {
+				t.Errorf("first message marked lost: %s", p.Reason())
 			}
 		})
 	}
@@ -142,7 +143,7 @@ func TestFirstMessageHeldByADialogGoesInOnceItIsAnswered(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := startedID(f)
-	if p, ok := n.lostFirst.get(id); !ok || p.why != lostDialogHeld {
+	if p, ok := n.lostFirst.Get(id); !ok || p.Reason() != termflow.LostDialogHeld {
 		t.Fatalf("lost mark %+v %v", p, ok)
 	}
 	heldPolls(t, f, 5) // the dialog stays a while: nothing pressed, nothing typed
@@ -158,8 +159,8 @@ func TestFirstMessageHeldByADialogGoesInOnceItIsAnswered(t *testing.T) {
 	assertTrace(t, f.trace("pane.send_keys", "agent.prompt"), []string{
 		call("agent.prompt", map[string]any{"target": "w1:p2", "text": "fix the build"}),
 	})
-	if p, ok := n.lostFirst.get(id); ok {
-		t.Errorf("still marked lost: %s", p.why)
+	if p, ok := n.lostFirst.Get(id); ok {
+		t.Errorf("still marked lost: %s", p.Reason())
 	}
 }
 
@@ -261,7 +262,7 @@ func TestHeldFirstMessageGoesInWithoutColoredReads(t *testing.T) {
 
 	show("blocked", "claude-2.1.312-trust-162.txt")
 	blocked := &host.Agent{Agent: "claude", AgentStatus: proto.StatusBlocked}
-	if err := n.firstPrompt(t.Context(), "herdr-core:t1", sidA, "fix the build", blocked, ""); err != nil {
+	if err := n.opening().Send(t.Context(), "herdr-core:t1", sidA, "fix the build", blocked, ""); err != nil {
 		t.Fatal(err)
 	}
 	polls("terminal.get")
@@ -270,7 +271,7 @@ func TestHeldFirstMessageGoesInWithoutColoredReads(t *testing.T) {
 	if got := hc.trace("terminal.send", "terminal.keys"); len(got) != 0 {
 		t.Fatalf("typed or pressed over the dialog or the draft: %v", got)
 	}
-	if l := byID(listSessions(t, n))[sidA]; l.Status != proto.StatusBlocked || l.AttentionReason != lostDialogHeld {
+	if l := byID(listSessions(t, n))[sidA]; l.Status != proto.StatusBlocked || l.AttentionReason != termflow.LostDialogHeld {
 		t.Fatalf("held session listed as %s: %s", l.Status, l.AttentionReason)
 	}
 
@@ -279,8 +280,8 @@ func TestHeldFirstMessageGoesInWithoutColoredReads(t *testing.T) {
 	assertTrace(t, hc.trace("terminal.send", "terminal.keys"), []string{
 		call("terminal.send", map[string]any{"terminal": "t1", "text": "fix the build"}),
 	})
-	if p, ok := n.lostFirst.get(sidA); ok {
-		t.Errorf("still marked lost: %s", p.why)
+	if p, ok := n.lostFirst.Get(sidA); ok {
+		t.Errorf("still marked lost: %s", p.Reason())
 	}
 	if l := byID(listSessions(t, n))[sidA]; l.Status == proto.StatusBlocked {
 		t.Errorf("still listed as blocked: %s", l.AttentionReason)

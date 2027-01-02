@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,6 +19,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
@@ -37,6 +41,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -47,11 +52,13 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"github.com/nwverse/persona/server/internal/workspaceboard"
+	"github.com/nwverse/persona/server/internal/workspaceboard/boardstore"
 )
 
 const (
@@ -157,13 +164,13 @@ func admissionMarkWorking(s *Service, machine string, sessionIDs ...string) {
 	for _, id := range sessionIDs {
 		rows = append(rows, proto.Session{SessionID: id, Status: proto.StatusWorking, State: proto.StateWorking})
 	}
-	s.fleetKeepPrevious(machine, rows)
+	keepRows(s, machine, rows)
 }
 
 // admissionDirTask builds one open, supervised task of direction with a linked agent.
-func admissionDirTask(id, direction, machine, session string, extra func(*Todo)) *Todo {
-	t := &Todo{ID: id, Supervision: &Supervision{Supervisor: direction},
-		Agents: []TodoAgent{{MachineID: machine, SessionID: session}}}
+func admissionDirTask(id, direction, machine, session string, extra func(*todobook.Todo)) *todobook.Todo {
+	t := &todobook.Todo{ID: id, Supervision: &todobook.Supervision{Supervisor: direction},
+		Agents: []todobook.TodoAgent{{MachineID: machine, SessionID: session}}}
 	if extra != nil {
 		extra(t)
 	}
@@ -205,7 +212,7 @@ func admissionFleet(s *Service, machine string, rows ...fleetRow) {
 		}
 		list = append(list, proto.Session{SessionID: r.id, Status: status, Launcher: r.launcher})
 	}
-	s.fleetKeepPrevious(machine, list)
+	keepRows(s, machine, list)
 }
 
 // runningTask puts an open task of direction with one linked agent into the todo book.
@@ -214,9 +221,7 @@ func runningTask(t *testing.T, s *Service, id, direction, machine, session strin
 	if err := s.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[id] = admissionDirTask(id, direction, machine, session, nil)
-	s.todos.mu.Unlock()
+	putTodoAt(s, id, *(admissionDirTask(id, direction, machine, session, nil)))
 }
 
 // fullPoolQueued queues a task of launcher "work" behind a one-slot group held by a task on the idle computer.
@@ -342,8 +347,8 @@ func (e *askTodoEnv) expire() (proto.Interaction, string) {
 }
 
 // askTodos are the to-dos that came from a question.
-func (e *askTodoEnv) askTodos() []Todo {
-	var out []Todo
+func (e *askTodoEnv) askTodos() []todobook.Todo {
+	var out []todobook.Todo
 	for _, t := range e.list() {
 		if isAskTodo(t.ID) {
 			out = append(out, t)
@@ -352,7 +357,7 @@ func (e *askTodoEnv) askTodos() []Todo {
 	return out
 }
 
-func (e *askTodoEnv) onlyAskTodo() Todo {
+func (e *askTodoEnv) onlyAskTodo() todobook.Todo {
 	e.t.Helper()
 	list := e.askTodos()
 	if len(list) != 1 {
@@ -387,14 +392,14 @@ func agentChoiceMessage(t *testing.T, s *Service, r SessionRef, text string) {
 	}
 }
 
-func dispatchSupervisionNow(t *testing.T, s *Service, signals ...superviseSignal) {
+func dispatchSupervisionNow(t *testing.T, s *Service, signals ...supervisequeue.Signal) {
 	t.Helper()
 	// pendingDecisionReply keeps automatic delivery asleep; this explicit dispatch uses an expired gather window.
 	s.superviseTimes.gather = time.Millisecond
 	b := &s.supervise
-	pending := make(map[string]superviseSignal, len(signals))
+	pending := make(map[string]supervisequeue.Signal, len(signals))
 	for _, signal := range signals {
-		pending[signal.id()] = superviseSignal{Todo: signal.Todo, Kind: signal.Kind, Key: signal.Key,
+		pending[signal.ID()] = supervisequeue.Signal{Todo: signal.Todo, Kind: signal.Kind, Key: signal.Key,
 			At: time.Now().Add(-time.Minute), Machine: signal.Machine, Session: signal.Session, Detail: signal.Detail}
 	}
 	b.dedupMu.Lock()
@@ -422,7 +427,7 @@ func dispatchSupervisionNow(t *testing.T, s *Service, signals ...superviseSignal
 	s.sendDigest(context.Background())
 }
 
-func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
+func pendingDecisionReply(t *testing.T, s *Service, todo todobook.Todo) supervisequeue.Signal {
 	t.Helper()
 	a := askOf(s, todo.ID)
 	if a == nil {
@@ -439,12 +444,12 @@ func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
 		b.timer = nil
 	}
 	b.timerAt = time.Time{}
-	b.pending = map[string]superviseSignal{}
+	b.pending = map[string]supervisequeue.Signal{}
 	b.mu.Unlock()
 	b.dedupMu.Unlock()
 	s.UserSpoke(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID})
 	waitFor(t, "pending decision reply", func() bool {
-		return strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), sigDecisionReply)
+		return strings.Contains(strings.Join(pendingKinds(s, todo.ID), ","), supervisequeue.SigDecisionReply)
 	})
 	s.supervise.mu.Lock()
 	if s.supervise.timer != nil {
@@ -452,9 +457,9 @@ func pendingDecisionReply(t *testing.T, s *Service, todo Todo) superviseSignal {
 		s.supervise.timer = nil
 	}
 	s.supervise.timerAt = time.Time{}
-	g := s.supervise.pending[todo.ID+"|"+sigDecisionReply]
+	g := s.supervise.pending[todo.ID+"|"+supervisequeue.SigDecisionReply]
 	s.supervise.mu.Unlock()
-	if g.Kind != sigDecisionReply {
+	if g.Kind != supervisequeue.SigDecisionReply {
 		t.Fatalf("pending signal = %+v", g)
 	}
 	return g
@@ -464,7 +469,7 @@ func setSupervisorWorking(f *fakeHub) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 }
 
-func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, Todo) {
+func decisionAgentReplyService(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
@@ -633,7 +638,7 @@ func putNotes(t *testing.T, s *Service, id, body string, readonly bool) *httptes
 	return rec
 }
 
-func mustTodo(t *testing.T, s *Service, title string) Todo {
+func mustTodo(t *testing.T, s *Service, title string) todobook.Todo {
 	t.Helper()
 	td, ok := todoByTitle(s, title)
 	if !ok {
@@ -713,24 +718,19 @@ func treeEnv(t *testing.T) *todoEventEnv {
 }
 
 // task is a new to-do changed by fn.
-func (e *todoEventEnv) task(title string, fn func(*Todo)) string {
+func (e *todoEventEnv) task(title string, fn func(*todobook.Todo)) string {
 	e.t.Helper()
 	id := e.create(title).ID
-	e.s.todos.mu.Lock()
 	if fn != nil {
-		todo := e.s.todos.todos[id]
-		e.s.todos.indexTodoLocked(todo, false)
-		fn(todo)
-		e.s.todos.indexTodoLocked(todo, true)
+		bookEditFull(e.s, id, fn)
 	}
-	e.s.todos.mu.Unlock()
 	return id
 }
 
-func supervisedBy(sup string) func(*Todo) {
-	return func(t *Todo) {
+func supervisedBy(sup string) func(*todobook.Todo) {
+	return func(t *todobook.Todo) {
 		t.DirectionID = sup
-		t.Supervision = &Supervision{Supervisor: sup}
+		t.Supervision = &todobook.Supervision{Supervisor: sup}
 	}
 }
 
@@ -763,12 +763,10 @@ func (e *todoEventEnv) directionsEvents() int {
 func (e *todoEventEnv) askTask(title string) string {
 	e.t.Helper()
 	id := e.task(title, nil)
-	e.s.todos.mu.Lock()
-	t := e.s.todos.todos[id]
-	delete(e.s.todos.todos, id)
+	t := todoRowsForTest(e.s)[id]
+	bookDeleteRow(e.s, id)
 	t.ID = askTodoPrefix + "q1"
-	e.s.todos.todos[t.ID] = t
-	e.s.todos.mu.Unlock()
+	putTodoAt(e.s, t.ID, *(t))
 	return t.ID
 }
 
@@ -1115,24 +1113,13 @@ func withDelayedWaitCAS(st Store) Store { return &delayedWaitTestStore{Store: st
 // copyReceiptFixtureTasks mirrors the task/link snapshot that PostgreSQL reloads. planMemStore has no to-do tables;
 // the new manager's receipt and turn-ledger memory deliberately stays separate.
 func copyReceiptFixtureTasks(first, second *Service) {
-	first.todos.mu.RLock()
-	defer first.todos.mu.RUnlock()
-	second.todos.mu.Lock()
-	defer second.todos.mu.Unlock()
-	second.todos.todos = map[string]*Todo{}
-	for id, todo := range first.todos.todos {
+	rows := map[string]*todobook.Todo{}
+	for id, todo := range todoRowsForTest(first) {
 		copy := copyTodoLocked(todo)
-		second.todos.todos[id] = &copy
+		rows[id] = &copy
 	}
-	second.todos.activeBySession = map[[2]string]string{}
-	for ref, id := range first.todos.activeBySession {
-		second.todos.activeBySession[ref] = id
-	}
-	second.todos.spacesByKey = map[string]string{}
-	for ref, id := range first.todos.spacesByKey {
-		second.todos.spacesByKey[ref] = id
-	}
-	second.todos.loaded = true
+	active := todoActiveForTest(first)
+	restoreTodoInventoryForTest(second, rows, active, todoSpacesForTest(rows))
 }
 
 type storedPlacementEntry struct {
@@ -1490,7 +1477,7 @@ func sendsToConversation(f *fakeHub, sessionID string) []string {
 	return out
 }
 
-func createRequestAndPiece(t *testing.T, s *Service, origin, title, notes, partOf string, after []string) Todo {
+func createRequestAndPiece(t *testing.T, s *Service, origin, title, notes, partOf string, after []string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	var plan db.TodoEdit
@@ -1502,7 +1489,7 @@ func createRequestAndPiece(t *testing.T, s *Service, origin, title, notes, partO
 		plan.After = &a
 	}
 	var (
-		todo Todo
+		todo todobook.Todo
 		err  error
 	)
 	if origin != "" {
@@ -1713,20 +1700,17 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore, omit ...string
 
 	base := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
 	at := func(i int) time.Time { return base.Add(time.Duration(i) * time.Minute) }
-	s.todos.mu.Lock()
-	s.todos.todos = make(map[string]*Todo, batchPlansTotal)
-	s.todos.activeBySession, s.todos.spacesByKey = map[[2]string]string{}, map[string]string{}
-	s.todos.loaded = true
+	rows := make(map[string]*todobook.Todo, batchPlansTotal)
 	for i := range batchPlansPieces {
 		rootID := fmt.Sprintf("todo_root%06d", i)
 		pieceID := fmt.Sprintf("todo_piece%06d", i)
 		planID := fmt.Sprintf("plan_gate%06d", i)
 		created := at(i)
-		s.todos.todos[rootID] = &Todo{ID: rootID, Title: "Request root " + rootID, Origin: "conv1",
-			CreatedAt: created, UpdatedAt: created, Spaces: []TodoSpace{}, RequireAcceptedAfter: true}
+		rows[rootID] = &todobook.Todo{ID: rootID, Title: "Request root " + rootID, Origin: "conv1",
+			CreatedAt: created, UpdatedAt: created, Spaces: []todobook.TodoSpace{}, RequireAcceptedAfter: true}
 		pieceCreated := at(batchPlansPieces + i)
-		s.todos.todos[pieceID] = &Todo{ID: pieceID, Title: "Gated piece " + pieceID, Origin: "conv1",
-			CreatedAt: pieceCreated, UpdatedAt: pieceCreated, Spaces: []TodoSpace{}, PartOf: rootID, PlanID: planID}
+		rows[pieceID] = &todobook.Todo{ID: pieceID, Title: "Gated piece " + pieceID, Origin: "conv1",
+			CreatedAt: pieceCreated, UpdatedAt: pieceCreated, Spaces: []todobook.TodoSpace{}, PartOf: rootID, PlanID: planID}
 		task := PlanTask{TodoID: pieceID, RequestGate: rootID, OwnerStarted: true}
 		if len(omit) == 0 || omit[0] != planID {
 			mustSaveTestPlan(tb, s, &TaskPlan{ID: planID, Conversation: "conv1", State: planStarted,
@@ -1736,22 +1720,23 @@ func batchPlansService(tb testing.TB, st *countingBatchPlanStore, omit ...string
 	for j := range batchPlansPlain {
 		id := fmt.Sprintf("todo_plain%06d", j)
 		created := at(2*batchPlansPieces + j)
-		todo := &Todo{ID: id, Title: "Plain row " + id, Origin: "conv1",
-			CreatedAt: created, UpdatedAt: created, Spaces: []TodoSpace{}}
+		todo := &todobook.Todo{ID: id, Title: "Plain row " + id, Origin: "conv1",
+			CreatedAt: created, UpdatedAt: created, Spaces: []todobook.TodoSpace{}}
 		if j < batchPlansClosed {
 			done := created.Add(30 * time.Minute)
 			todo.DoneAt, todo.DoneBy, todo.UpdatedAt = &done, db.DoneByReview, done
 		}
-		s.todos.todos[id] = todo
+		rows[id] = todo
 	}
 	// One open decision ask: a needs_user review on an open row, asked and not answered.
 	askTodoID := fmt.Sprintf("todo_plain%06d", batchPlansPlain-1)
 	askAt := at(2*batchPlansPieces + batchPlansPlain).Add(time.Minute)
-	s.todos.todos[askTodoID].Supervision = &Supervision{State: reviewNeedsUser, UpdatedAt: askAt}
-	s.todos.mu.Unlock()
+	rows[askTodoID].Supervision = &todobook.Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: askAt}
+	replaceTodoRowsForTest(s, rows)
 	acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{askTodoID: {
 		Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: askAt, Reason: "Choose the rollout order", Recommend: "Use the first option",
 	}})
+	s.directionTreeStop() // the board reads nothing of its own while a test counts reads
 	return s
 }
 
@@ -1807,7 +1792,7 @@ func todoHandoffHTTPReq(t *testing.T, s *Service, method, path, body, role strin
 	return w
 }
 
-func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, Todo, briefs.TaskBrief) {
+func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPerm string, srcSess proto.Session) (*threadEnv, todobook.Todo, briefs.TaskBrief) {
 	t.Helper()
 	e := newThreadEnv(t, store)
 	ctx := context.Background()
@@ -1819,7 +1804,6 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	}
 	e.f.ownModels = true
 	e.f.mu.Unlock()
-
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	mustDo(t, err)
 	brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{
@@ -1845,7 +1829,6 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 		srcSess.UpdatedAt = time.Now().UTC()
 	}
 	e.sessions("box", srcSess)
-
 	e.f.mu.Lock()
 	e.f.nodes = map[string]nodeAnswer{
 		DeviceSessionItems: func(_ string, _ json.RawMessage) (any, error) {
@@ -1882,12 +1865,10 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 type failingHandoffStore struct {
 	Store
 	todoStore
-	mu                 sync.Mutex
-	rows               map[string]db.TodoContextHandoffRow
-	byOp               map[string]string
-	failUpdateDelivery error
-	failLinkAgent      error
-	linkAttempts       int
+	mu sync.Mutex
+	*platformtest.Handoffs
+	failLinkAgent error
+	linkAttempts  int
 }
 
 func newFailingHandoffStore(base Store, failUpdateDelivery, failLinkAgent error) *failingHandoffStore {
@@ -1895,91 +1876,9 @@ func newFailingHandoffStore(base Store, failUpdateDelivery, failLinkAgent error)
 		base = &memStore{}
 	}
 	return &failingHandoffStore{
-		Store: base, rows: map[string]db.TodoContextHandoffRow{}, byOp: map[string]string{}, failUpdateDelivery: failUpdateDelivery,
+		Store: base, Handoffs: platformtest.NewHandoffs(handoffDeliveryAccepted, failUpdateDelivery),
 		failLinkAgent: failLinkAgent,
 	}
-}
-
-func (f *failingHandoffStore) CreateTodoContextHandoff(_ context.Context, r db.TodoContextHandoffRow) (*db.TodoContextHandoffRow, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	opKey := r.TodoID + "|" + r.OperationID
-	if id, exists := f.byOp[opKey]; exists {
-		cp := f.rows[id]
-		return &cp, false, nil
-	}
-	f.rows[r.ID] = r
-	f.byOp[opKey] = r.ID
-	cp := r
-	return &cp, true, nil
-}
-
-func (f *failingHandoffStore) UpdateTodoContextHandoffDelivery(_ context.Context, id, targetMachine, targetSession, targetAgent, deliveryStatus, deliveryError string, at time.Time) (*db.TodoContextHandoffRow, error) {
-	if f.failUpdateDelivery != nil {
-		return nil, f.failUpdateDelivery
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	r, ok := f.rows[id]
-	if !ok {
-		return nil, errors.New("not found")
-	}
-	if targetMachine != "" {
-		r.TargetMachine = targetMachine
-	}
-	if targetSession != "" {
-		r.TargetSession = targetSession
-	}
-	if targetAgent != "" {
-		r.TargetAgent = targetAgent
-	}
-	r.DeliveryStatus = deliveryStatus
-	r.DeliveryError = deliveryError
-	r.UpdatedAt = at
-	if deliveryStatus == handoffDeliveryAccepted && r.DeliveredAt == nil {
-		r.DeliveredAt = &at
-	}
-	f.rows[id] = r
-	cp := r
-	return &cp, nil
-}
-
-func (f *failingHandoffStore) GetTodoContextHandoff(_ context.Context, id string) (*db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r, ok := f.rows[id]; ok {
-		cp := r
-		return &cp, nil
-	}
-	return nil, nil
-}
-
-func (f *failingHandoffStore) GetTodoContextHandoffByOperation(_ context.Context, todoID, operationID string) (*db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if id, ok := f.byOp[todoID+"|"+operationID]; ok {
-		cp := f.rows[id]
-		return &cp, nil
-	}
-	return nil, nil
-}
-
-func (f *failingHandoffStore) ListTodoContextHandoffs(_ context.Context, todoID string) ([]db.TodoContextHandoffRow, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []db.TodoContextHandoffRow
-	for _, r := range f.rows {
-		if r.TodoID == todoID {
-			out = append(out, r)
-		}
-	}
-	slices.SortFunc(out, func(a, b db.TodoContextHandoffRow) int {
-		if byTime := b.CreatedAt.Compare(a.CreatedAt); byTime != 0 {
-			return byTime
-		}
-		return strings.Compare(b.ID, a.ID)
-	})
-	return out, nil
 }
 
 func (f *failingHandoffStore) ListTodoDecisions(_ context.Context, _ string, _ bool) ([]db.TodoDecisionRow, error) {
@@ -1997,7 +1896,7 @@ func (f *failingHandoffStore) LinkTodoAgentWithSource(_ context.Context, _, _, _
 	return nil, nil
 }
 
-func setAllBatchSessions(f *fakeHub, todos []Todo, activeSession, status, text string) {
+func setAllBatchSessions(f *fakeHub, todos []todobook.Todo, activeSession, status, text string) {
 	sessions := make([]proto.Session, 0, len(todos))
 	for _, td := range todos {
 		if len(td.Agents) == 0 {
@@ -2019,16 +1918,16 @@ func setAllBatchSessions(f *fakeHub, todos []Todo, activeSession, status, text s
 	f.setSessions("box", sessions...)
 }
 
-func raiseDecision(t *testing.T, s *Service, f *fakeHub, todo Todo, allTodos []Todo, decision map[string]any) {
+func raiseDecision(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, allTodos []todobook.Todo, decision map[string]any) {
 	t.Helper()
 	ctx := context.Background()
 	sid := todo.Agents[0].SessionID
 	f.judge = `{"verdict":"done","reason":"Ready for a decision."}`
 	setAllBatchSessions(f, allTodos, sid, proto.StatusWorking, "")
-	s.taskWorking(ctx, "box", sid, startRow{})
+	s.taskWorking(ctx, "box", sid, turns.StartRow{})
 	setAllBatchSessions(f, allTodos, sid, proto.StatusDone, "Ready for a decision.")
 	s.taskTurnEnded(ctx, "box", sid)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if _, err := reviewErr(s, todo.ID, decision); err != nil {
 		t.Fatalf("reviewErr(%s): %v", todo.ID, err)
 	}
@@ -2090,6 +1989,14 @@ func (f *todoEventHub) TodoEvent(event string, params any) error {
 	return nil
 }
 
+func (f *todoEventHub) takeSent() []recordedKBEvent {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.sent
+	f.sent = nil
+	return out
+}
+
 type todoEventEnv struct {
 	*todoEnv
 	hub   *todoEventHub
@@ -2108,7 +2015,7 @@ func newTodoEventEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv
 	s := New(opts)
 	clock := newFakeClock()
 	clock.install(s)
-	s.tevents.after = clock.After
+	// The fake clock is installed on tposts, whose timer seam backs the event outbox Host.
 	// Install before settings publish: a wall-clock callback left from setup can otherwise
 	// re-arm the direction tree in the middle of a fake-clock scheduling assertion.
 	directionsOn(s, time.Now, directiontest.After(clock.After))
@@ -2117,30 +2024,21 @@ func newTodoEventEnv(t *testing.T, st Store, modulesOff ...string) *todoEventEnv
 	return &todoEventEnv{todoEnv: &todoEnv{t: t, s: s, f: f.Hub.(*fakeHub)}, hub: f, clock: clock}
 }
 
-// told waits for the queue to reach the hub and returns what it has been told since the last call.
+// told drains the outbox worker and returns what the hub has taken since the last call.
 func (e *todoEventEnv) told() []recordedKBEvent {
 	e.t.Helper()
-	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from todo_events_test.go (#22546)
-		q := &e.s.tevents
-		q.qmu.Lock()
-		idle := !q.running && len(q.pending) == 0
-		q.qmu.Unlock()
-		if idle {
-			e.hub.mu.Lock()
-			defer e.hub.mu.Unlock()
-			out := e.hub.sent
-			e.hub.sent = nil
-			return out
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := e.s.tevents.Drain(ctx); err != nil {
+		e.t.Fatal(err)
 	}
-	e.t.Fatal("the todo events did not settle")
-	return nil
+	return e.hub.takeSent()
 }
 
 // settle lets the second after a change pass and returns what the extensions were told by it.
 func (e *todoEventEnv) settle() []recordedKBEvent {
 	e.t.Helper()
-	e.clock.advance(todoChangedSettle)
+	e.clock.advance(todoevents.ChangedSettle)
 	return e.told()
 }
 
@@ -2192,14 +2090,14 @@ func externalRunBody(source string, id assistantwire.TodoExternalRunID, status a
 
 const handoffCheck = "Verify the release candidate"
 
-func handoffTestTodos(t *testing.T, store Store) (*Service, *fakeHub, Todo, Todo, Todo) {
+func handoffTestTodos(t *testing.T, store Store) (*Service, *fakeHub, todobook.Todo, todobook.Todo, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, store)
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)
 	ctx := context.Background()
 	var runs []proto.Session
-	add := func(title, sid string) Todo {
+	add := func(title, sid string) todobook.Todo {
 		task, err := s.createTodo(ctx, title, "", "conv1", "")
 		if err != nil {
 			t.Fatal(err)
@@ -2325,17 +2223,17 @@ func decodeTodoWithImages(t *testing.T, raw []byte) todoWithImages {
 
 const importPath = "/api/v1/todos/import/reminders"
 
-func importBatch(t *testing.T, e *todoEnv, body string) ImportResult {
+func importBatch(t *testing.T, e *todoEnv, body string) modapi.ReminderImportResult {
 	t.Helper()
-	var res ImportResult
+	var res modapi.ReminderImportResult
 	if err := json.Unmarshal(e.must("POST", importPath, body).Body.Bytes(), &res); err != nil {
 		t.Fatal(err)
 	}
 	return res
 }
 
-func todoTitled(e *todoEnv, title string) *Todo {
-	for _, t := range e.s.todosOf(e.t.Context(), "") {
+func todoTitled(e *todoEnv, title string) *todobook.Todo {
+	for _, t := range e.s.book().ConversationHistory(e.t.Context(), "") {
 		if t.Title == title {
 			return e.get(t.ID)
 		}
@@ -2344,7 +2242,7 @@ func todoTitled(e *todoEnv, title string) *Todo {
 }
 
 // linkRoleTask is a supervised, merge-criterion task on a real Postgres store with the merged delivery gate.
-func linkRoleTask(t *testing.T) (*Service, Todo, *fakeForge) {
+func linkRoleTask(t *testing.T) (*Service, todobook.Todo, *fakeForge) {
 	t.Helper()
 	st := repositorystore.New(todoTestDB(t))
 	s, _, todo := newSupervisedServiceOn(t, st)
@@ -2384,12 +2282,12 @@ func setTestTodoLinkRole(t *testing.T, s *Service, todoID, u, role string) {
 
 // outcomeEnv is an assistant with a knowledge base whose weather App project keeps its code in box:/code/weather, and a
 // task (a todo from conversation conv1) whose agent box/s1 worked there and said reply last.
-func outcomeEnv(t *testing.T, st Store, reply string) (*Service, *fakeHub, Todo) {
+func outcomeEnv(t *testing.T, st Store, reply string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return outcomeEnvWithLog(t, st, reply, testLogf(t))
 }
 
-func outcomeEnvWithLog(t *testing.T, st Store, reply string, logf func(string, ...any)) (*Service, *fakeHub, Todo) {
+func outcomeEnvWithLog(t *testing.T, st Store, reply string, logf func(string, ...any)) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.setSessions("box", proto.Session{SessionID: "s1", Title: "修登录", Cwd: "/code/weather/ios"})
@@ -2454,11 +2352,11 @@ func dbTodoDoneEdit(done bool) db.TodoEdit {
 	return db.TodoEdit{Done: &done}
 }
 
-func pendingParentCloseout(s *Service, parentID string) (superviseSignal, bool) {
+func pendingParentCloseout(s *Service, parentID string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: parentID, Kind: sigParentCloseout}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: parentID, Kind: supervisequeue.SigParentCloseout}).ID()]
 	return g, ok
 }
 
@@ -2506,7 +2404,7 @@ func todoDoneEdit(done bool) db.TodoEdit {
 
 const artifactPR = "https://github.com/example/project/pull/7"
 
-func artifactTask(t *testing.T, s *Service, f *fakeHub) Todo {
+func artifactTask(t *testing.T, s *Service, f *fakeHub) todobook.Todo {
 	t.Helper()
 	todo := agentTask(t, s, f)
 	a := todo.Agents[0]
@@ -2514,7 +2412,7 @@ func artifactTask(t *testing.T, s *Service, f *fakeHub) Todo {
 	return todo
 }
 
-func artifactTurnAt(todo Todo) time.Time {
+func artifactTurnAt(todo todobook.Todo) time.Time {
 	at := todo.Agents[0].LinkedAt
 	for _, agent := range todo.Agents {
 		if agent.LinkedAt.After(at) {
@@ -2524,13 +2422,13 @@ func artifactTurnAt(todo Todo) time.Time {
 	return at.Add(time.Second)
 }
 
-func artifactReportProof(f *fakeHub, todo Todo, text string, urls ...string) proto.Item {
+func artifactReportProof(f *fakeHub, todo todobook.Todo, text string, urls ...string) proto.Item {
 	reply := proto.Item{Role: "assistant", Kind: proto.KindText, Text: text, TS: artifactTurnAt(todo)}
 	f.setItems(append(artifactCreationItems(todo, urls...), reply)...)
 	return reply
 }
 
-func artifactCreationItems(todo Todo, urls ...string) []proto.Item {
+func artifactCreationItems(todo todobook.Todo, urls ...string) []proto.Item {
 	items := []proto.Item{}
 	at := artifactTurnAt(todo).Add(-time.Second)
 	for i, url := range urls {
@@ -2542,7 +2440,7 @@ func artifactCreationItems(todo Todo, urls ...string) []proto.Item {
 	return items
 }
 
-func artifactWork(todo Todo) db.SessionWork {
+func artifactWork(todo todobook.Todo) db.SessionWork {
 	a := todo.Agents[0]
 	return db.SessionWork{MachineID: a.MachineID, SessionID: a.SessionID, TurnAt: artifactTurnAt(todo),
 		Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, By: "rule",
@@ -2644,12 +2542,12 @@ func (e *todoEnv) tool(name string, args map[string]any) (string, error) {
 }
 
 // todoByID is the todo as the apps read it now.
-func (e *todoEnv) todo(id string) (Todo, bool) {
+func (e *todoEnv) todo(id string) (todobook.Todo, bool) {
 	e.t.Helper()
 	if row := e.get(id); row != nil {
 		return *row, true
 	}
-	return Todo{}, false
+	return todobook.Todo{}, false
 }
 
 func topologyPostgres(t *testing.T) (*todoEnv, *repositorystore.Store) {
@@ -2704,32 +2602,29 @@ func manyTodosOn(n int, o Options) *Service {
 	o.Logf = func(string, ...any) {}
 	s := New(o)
 	base := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
-	b := &s.todos
-	b.mu.Lock()
-	b.todos = make(map[string]*Todo, n)
-	b.activeBySession, b.spacesByKey = map[[2]string]string{}, map[string]string{}
-	b.loaded = true
+	rows := make(map[string]*todobook.Todo, n)
 	for i := range n {
 		id := fmt.Sprintf("todo_bench%06d", i)
 		at := base.Add(time.Duration(i) * time.Minute)
 		done := at.Add(40 * time.Minute)
-		b.todos[id] = &Todo{ID: id, Title: fmt.Sprintf("fix the login crash %d", i), Notes: "the login page crashes in landscape",
+		rows[id] = &todobook.Todo{ID: id, Title: fmt.Sprintf("fix the login crash %d", i), Notes: "the login page crashes in landscape",
 			CreatedAt: at, UpdatedAt: done, DoneAt: &done, Origin: "conv1", DoneBy: "review", DoneReason: "merged and covered by a UI test",
-			Spaces: []TodoSpace{}, Stage: "merge", PRURL: fmt.Sprintf("https://github.com/o/r/pull/%d", i), StageKind: "code",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: fmt.Sprintf("s%06d", i), LinkedAt: at, Title: "fix the login crash",
+			Spaces: []todobook.TodoSpace{}, Stage: "merge", PRURL: fmt.Sprintf("https://github.com/o/r/pull/%d", i), StageKind: "code",
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: fmt.Sprintf("s%06d", i), LinkedAt: at, Title: "fix the login crash",
 				Cwd: "/code/app", Agent: "claude", Source: "plan"}},
-			Check: &TodoCheck{Verdict: "done", Reason: "PR merged, test added", At: done, WorkSince: at},
-			Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"PR merged to main", "a test covers landscape"},
-				ExpectMinutes: 30, State: reviewAccepted, UpdatedAt: done, Reviews: []TaskReview{{At: done, Verdict: reviewAccepted,
-					Note: "merged and covered by a UI test", Checks: []ReviewCheck{{Criterion: "PR merged to main", Met: true,
+			Check: &todobook.TodoCheck{Verdict: "done", Reason: "PR merged, test added", At: done, WorkSince: at},
+			Supervision: &todobook.Supervision{Supervisor: "conv1", DoneWhen: []string{"PR merged to main", "a test covers landscape"},
+				ExpectMinutes: 30, State: todobook.ReviewAccepted, UpdatedAt: done, Reviews: []todobook.TaskReview{{At: done, Verdict: todobook.ReviewAccepted,
+					Note: "merged and covered by a UI test", Checks: []todobook.ReviewCheck{{Criterion: "PR merged to main", Met: true,
 						Evidence: "merged at 3f2c1ab"}, {Criterion: "a test covers landscape", Met: true, Evidence: "LoginLandscapeUITests"}}}}}}
 	}
-	b.mu.Unlock()
+	replaceTodoRowsForTest(s, rows)
+	replaceActiveForTest(s, map[[2]string]string{})
 	briefstest.SeedMany(&s.tbriefs, s, n, base)
 	return s
 }
 
-func mustCreateTodo(t testing.TB, ctx context.Context, s *Service, title, notes string) Todo {
+func mustCreateTodo(t testing.TB, ctx context.Context, s *Service, title, notes string) todobook.Todo {
 	t.Helper()
 	todo, err := s.createTodo(ctx, title, notes, "conv1", "")
 	if err != nil {
@@ -2845,30 +2740,30 @@ func (e *todoEnv) must(method, path, body string) *httptest.ResponseRecorder {
 func (e *todoEnv) linkUnlisted(id, mid, sid string, startError ...string) {
 	e.t.Helper()
 	ctx := context.Background()
-	if err := e.s.writeTodoAgentLink(ctx, id, mid, sid, "", "", "", strings.Join(startError, ""), "manual", "", false); err != nil {
+	if err := e.s.writeTodoAgentMembership(ctx, id, mid, sid, "", "", "", strings.Join(startError, ""), "manual", "", todoAgentLinkMode{}); err != nil {
 		e.t.Fatalf("link %s/%s to %s: %v", mid, sid, id, err)
 	}
 	e.s.superviseLinkedTodo(ctx, id)
 }
 
 // create makes a todo by hand.
-func (e *todoEnv) create(title string) Todo {
+func (e *todoEnv) create(title string) todobook.Todo {
 	e.t.Helper()
-	var res struct{ Todo Todo }
+	var res struct{ Todo todobook.Todo }
 	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"`+title+`"}`).Body.Bytes(), &res)
 	return res.Todo
 }
 
 // list is GET /api/v1/todos.
-func (e *todoEnv) list() []Todo {
+func (e *todoEnv) list() []todobook.Todo {
 	e.t.Helper()
-	var res struct{ Todos []Todo }
+	var res struct{ Todos []todobook.Todo }
 	_ = json.Unmarshal(e.must("GET", "/api/v1/todos", "").Body.Bytes(), &res)
 	return res.Todos
 }
 
 // get is todo id as the apps get it (nil when it is not listed).
-func (e *todoEnv) get(id string) *Todo {
+func (e *todoEnv) get(id string) *todobook.Todo {
 	for _, t := range e.list() {
 		if t.ID == id {
 			return &t
@@ -2900,18 +2795,23 @@ func (e *todoEnv) todoOf(machine, sid string) string {
 	return ""
 }
 
-// reload reads the todos from the store again (a restart).
+// reload reads the todos from the store again (a restart). With a durable store the book is rebuilt cold and the
+// inventory is read back. A memory-only service keeps its rows in the book itself, so rebuilding would discard them;
+// as on the old in-place reload, the loaded book is reused and the load is idempotent.
 func reloadTodos(t *testing.T, s *Service) {
 	t.Helper()
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	if s.todoDB() != nil {
+		if _, ok := tokenSyncWaiters.Load(s); ok {
+			tokenSendDone(t, s, "book reload")
+		}
+		resetColdBookForTest(s)
+	}
 	if err := s.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func agentOf(t Todo, sid string) *TodoAgent {
+func agentOf(t todobook.Todo, sid string) *todobook.TodoAgent {
 	for i := range t.Agents {
 		if t.Agents[i].SessionID == sid {
 			return &t.Agents[i]
@@ -3135,7 +3035,7 @@ func (m *memBlockerStore) IncrementTodoBlockerAttempts(_ context.Context, id str
 	return &cp, nil
 }
 
-func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) Todo {
+func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	task, err := s.createTodo(ctx, title, "Track merge train PR status.", "conv1", "")
@@ -3147,7 +3047,7 @@ func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) Todo {
 	return todoNow(s, task.ID)
 }
 
-func observeMergeTrainPR(t *testing.T, s *Service, task Todo, status stages.TodoPRStatus) {
+func observeMergeTrainPR(t *testing.T, s *Service, task todobook.Todo, status stages.TodoPRStatus) {
 	t.Helper()
 	status.URL = cmp.Or(status.URL, task.PRURL)
 	if status.CheckedAt.IsZero() {
@@ -3163,11 +3063,9 @@ func intPtr(v int) *int { return &v }
 func waitForTodoRelayDrain(t testing.TB, s *Service) {
 	t.Helper()
 	waitFor(t, "in-flight to-do relay", func() bool {
-		r := &s.relays
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		for to := range r.sending.All() {
-			if q := r.st.Queue[to]; len(q) > 0 && q[0].TodoDeliveryID != "" {
+		v, _ := s.relays.ReadSignals(context.Background())
+		for to, q := range v.Queues {
+			if v.Sending(to) && len(q) > 0 && q[0].TodoDeliveryID != "" {
 				return false
 			}
 		}
@@ -3466,7 +3364,7 @@ func (s *memoryBoardStore) SaveWorkspaceBoard(_ context.Context, expected int64,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state.Revision != expected {
-		return workspaceboard.State{}, db.ErrWorkspaceBoardConflict
+		return workspaceboard.State{}, boardstore.ErrWorkspaceBoardConflict
 	}
 	next.Revision = expected + 1
 	s.state = next
@@ -3476,14 +3374,13 @@ func (s *memoryBoardStore) SaveWorkspaceBoard(_ context.Context, expected int64,
 func (s *memoryBoardStore) ListWorkspaceSnapshots(context.Context) ([]db.WorkspaceSnapshotRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := []db.WorkspaceSnapshotRow{}
+	out := make([]db.WorkspaceSnapshotRow, 0, len(s.snapshots))
 	for _, v := range s.snapshots {
 		v.Data = append([]byte(nil), v.Data...)
 		out = append(out, v)
 	}
 	return out, nil
 }
-
 func (s *memoryBoardStore) SaveWorkspaceSnapshot(_ context.Context, mid string, data json.RawMessage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -3720,11 +3617,9 @@ func custodyWorld(t *testing.T) *Service {
 	s.recordSubagentLink("box", "helper", "box", "by-research", proto.SubagentOriginSpawned)
 	s.recordSubagentLink("box", "by-lead", "server", "lead", proto.SubagentOriginA2A)
 	s.recordSubagentLink("box", "by-loner", "server", "loner", proto.SubagentOriginDispatch)
-	s.todos.mu.Lock()
-	s.todos.todos["todo_w"] = &Todo{ID: "todo_w", Title: "Draft the itinerary", Origin: "writing",
-		Supervision: &Supervision{Supervisor: "writing"}}
-	s.todos.activeBySession[[2]string{"box", "by-writing"}] = "todo_w"
-	s.todos.mu.Unlock()
+	putTodoAt(s, "todo_w", todobook.Todo{ID: "todo_w", Title: "Draft the itinerary", Origin: "writing",
+		Supervision: &todobook.Supervision{Supervisor: "writing"}})
+	bookSetActiveKeyForTest(s, [2]string{"box", "by-writing"}, "todo_w")
 	return s
 }
 

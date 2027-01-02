@@ -239,8 +239,7 @@ func (r *Runner) failed(err error) {
 func (r *Runner) Attach(c *noderunner.Client, meta runnerproto.Metadata, base uint64) {
 	r.client, r.meta = c, meta
 	// A companion can be adopted before its first output (base zero).
-	hold := false
-	_ = c.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &hold})
+	_ = c.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: runnerproto.ReplayHoldRelease})
 	r.streams = sessionexec.NewRunnerStreams(base)
 	if r.lane != nil {
 		r.streams.BindCursor(r.lane)
@@ -341,6 +340,16 @@ func (r *Runner) readEnded(c *noderunner.Client) {
 // cursor the next process re-dials with, and false when there is nothing to hand over: the CLI already ended, or the
 // control connection is gone. The process ends right after (a hot update's exec); nothing of this runner is used again.
 func (r *Runner) HandOff(within time.Duration) (uint64, bool) {
+	return r.handOff(within, true)
+}
+
+// HandOffLive is HandOff for local slot recovery, which accepts only a live child: a runner whose child exits
+// meanwhile retires instead of holding its journal for a replay.
+func (r *Runner) HandOffLive(within time.Duration) (uint64, bool) {
+	return r.handOff(within, false)
+}
+
+func (r *Runner) handOff(within time.Duration, holdAfterExit bool) (uint64, bool) {
 	if r.client == nil || r.ChildFinished() {
 		return 0, false
 	}
@@ -353,8 +362,7 @@ func (r *Runner) HandOff(within time.Duration) (uint64, bool) {
 		return 0, false
 	}
 	deadline := time.Now().Add(within)
-	hold := true
-	_ = r.client.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: &hold})
+	_ = r.client.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat, HoldReplay: runnerproto.ReplayHoldOf(holdAfterExit)})
 	_ = r.client.Close()
 	timer := time.NewTimer(within)
 	select {

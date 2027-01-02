@@ -1,12 +1,14 @@
+import PersonaWire
 import UserNotifications
 
 /// How a notification shows while Persona is in front (#18008). One about the chat on screen, or about a quiet task's
-/// agent (#1731, the main conversation's to tell), shows nothing. One about another chat is a light banner inside the
-/// app (`Toast.foreground`) and stays in Notification Center, without the system's banner or sound, so a background
-/// task does not chime over the conversation the user is in. An urgent one (time-sensitive: the hub keeps that level
-/// for an approval an agent is blocked on, server/internal/hub/push_interruption.go) and one that names no chat (a
-/// reminder, an extension's, a pairing receipt, a call) the system shows as before. Pushes while Persona is in the
-/// background never come here: the system shows them as the hub sent them.
+/// agent (#1731, the main conversation's to tell) or a blocked bot's chat (#50237), shows nothing. One about another
+/// chat is a light banner inside the app (`Toast.foreground`) and stays in Notification Center, without the system's
+/// banner or sound, so a background task does not chime over the conversation the user is in. An urgent one
+/// (time-sensitive: the hub keeps that level for an approval an agent is blocked on,
+/// server/internal/hub/push_interruption.go) and one that names no chat (a reminder, an extension's, a pairing receipt,
+/// a call) the system shows as before. Pushes while Persona is in the background never come here: the system shows them
+/// as the hub sent them.
 nonisolated enum ForegroundPresentation: Equatable, Sendable {
     case hidden
     case system

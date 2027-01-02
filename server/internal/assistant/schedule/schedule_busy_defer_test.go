@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,6 +36,7 @@ type busyCallRecord struct {
 type busyScheduleHost struct {
 	refused atomic.Bool
 	Host
+	testPorts
 	t      *testing.T
 	base   *platformtest.FakeBase
 	models *models.Component
@@ -87,7 +89,8 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h))
+	c.lastTurnFn = h.LastTurnItems
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
 	c.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
@@ -138,8 +141,57 @@ func (h *busyScheduleHost) PublishSessions(string)                       {}
 func (h *busyScheduleHost) NoteReportTurn(string)                        {}
 func (h *busyScheduleHost) NoteAsked(string)                             {}
 func (h *busyScheduleHost) ClearConversationOriginDevice(string)         {}
-func (h *busyScheduleHost) RunWaits(_ context.Context, _, _ string, due bool) bool {
-	return due && h.refused.Load()
+func (h *busyScheduleHost) RefusalStops(_ context.Context, _, _ string) bool {
+	return h.refused.Load()
+}
+func (h *busyScheduleHost) DirectionClearInProgress(_ context.Context, _, _ string) bool {
+	return false
+}
+
+// Defaults for the ports the scheduler asks during a due run; the busy tests exercise dispatch and waiting.
+func (h *busyScheduleHost) ReadinessAssess(_ context.Context, _ bool, _ time.Duration) readiness.Readiness {
+	return readiness.Readiness{Mode: readiness.ReadinessFull}
+}
+func (h *busyScheduleHost) RoutinesWaiting(_ context.Context, _ bool) bool { return false }
+func (h *busyScheduleHost) MainConversationID(context.Context) string      { return "" }
+func (h *busyScheduleHost) SpaceRedacts(context.Context, string) bool      { return false }
+func (h *busyScheduleHost) AppendFeedNotice(context.Context, string, string) error {
+	return nil
+}
+func (h *busyScheduleHost) EnsureScheduledTodos(context.Context) error { return nil }
+func (h *busyScheduleHost) ScheduledTodo(string) (ScheduledTodo, bool) {
+	return nil, false
+}
+func (h *busyScheduleHost) CanSuperviseScheduledTodo(context.Context, string, string, string) bool {
+	return false
+}
+func (h *busyScheduleHost) ScheduledTodoAgent(string) (string, string) { return "", "" }
+func (h *busyScheduleHost) SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string) {
+}
+func (h *busyScheduleHost) BackfillScheduledReview(context.Context, string, time.Time, string, string) error {
+	return nil
+}
+func (h *busyScheduleHost) RaiseScheduledDecision(context.Context, string, json.RawMessage) error {
+	return nil
+}
+func (h *busyScheduleHost) SavedPermissionPolicy(context.Context) string { return "" }
+func (h *busyScheduleHost) ResolveScheduledTodoSupervisor(context.Context, string) string {
+	return ""
+}
+func (h *busyScheduleHost) TaskOrigins(context.Context) (map[string]TaskOrigin, bool) {
+	return map[string]TaskOrigin{}, true
+}
+func (h *busyScheduleHost) ScheduledAskAfterOverride() time.Duration { return 0 }
+func (h *busyScheduleHost) DispatchOverlapTodo(error) (string, bool) { return "", false }
+func (h *busyScheduleHost) MachineFallbackConfig(context.Context) ([]string, time.Duration) {
+	return nil, 0
+}
+func (h *busyScheduleHost) MachinePhysicallyOffline(context.Context, string) bool { return false }
+func (h *busyScheduleHost) MachinePhysicallyOnline(context.Context, string) bool  { return false }
+func (h *busyScheduleHost) MachineOfflineSince(string) (time.Time, bool)          { return time.Time{}, false }
+func (h *busyScheduleHost) IsDirectionLeader(context.Context, string) bool        { return false }
+func (h *busyScheduleHost) UnassignedDirectionTodos(context.Context, string) string {
+	return ""
 }
 func (h *busyScheduleHost) DirectionTaskPrompt(context.Context, Task, time.Time, time.Time, *time.Location, bool, bool) string {
 	return "scheduled test prompt"
@@ -515,7 +567,7 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
 		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
-		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine, fakeWaits{}.wired())
+		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }
 		if !c2.RestoreDelayedWaits(t.Context()) {
@@ -598,6 +650,56 @@ func TestOneOffSourceFollowupRuntimeRefusalWaitsForIdleEdge(t *testing.T) {
 	}
 	if runs := busyTaskRuns(c, task.ID); len(runs) != 1 || runs[0].Status != RunOK || runs[0].SessionID != task.SessionID {
 		t.Fatalf("expected one successful run in the source conversation, got %+v", runs)
+	}
+}
+
+// A run that was refused because a Stop left the target's own queue at rest waits until that queue moves. The idle row
+// alone would have it sent, and refused, with every list.
+func TestBusyDeferredRetryWaitsForAStoppedQueue(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	task := Task{
+		ID: "fu-stopped-queue", Title: "Stopped queue", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
+		At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant",
+	}
+	sendNow := true
+	idle := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle}
+	stopped := idle
+	stopped.Queued, stopped.Capabilities = []string{"older"}, &proto.SessionCapabilities{QueueSendNow: &sendNow}
+	c, h, b := newBusyScheduleHarness(t, task.ID, stopped)
+	c.busyRetryDelay = func(int) time.Duration { return 10 * time.Minute }
+	c.sched.Tasks = []Task{task}
+	var attempts atomic.Int32
+	h.sendFn = func(busyCallRecord) error {
+		if attempts.Add(1) == 1 {
+			return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "stopped", Data: json.RawMessage(`{"delivered":"none","reason":"turn"}`)}
+		}
+		return nil
+	}
+	c.RunDue(t.Context(), now)
+	key := [2]string{task.MachineID, task.SessionID}
+	waitForBusyCondition(t, 5*time.Second, "the refused run to wait", func() bool {
+		c.busyMu.Lock()
+		defer c.busyMu.Unlock()
+		return len(c.busyWaiters[key]) == 1
+	})
+	for range 5 {
+		c.SessionsUpdated("mac", []proto.Session{stopped})
+	}
+	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+	if got := h.sendCount(); got != 1 {
+		t.Fatalf("sent %d times while the queue was stopped, want 1", got)
+	}
+
+	// The owner sends the next message: the queue goes on, and then nothing waits.
+	working := idle
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	for _, row := range []proto.Session{working, idle} {
+		b.SetSessions("mac", row)
+		c.SessionsUpdated("mac", []proto.Session{row})
+	}
+	waitForBusyCondition(t, 5*time.Second, "the run once the queue is through", func() bool { return len(busyTaskRuns(c, task.ID)) > 0 })
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || len(runs) != 1 || runs[0].Status != RunOK {
+		t.Fatalf("sent %d times, runs %+v", h.sendCount(), runs)
 	}
 }
 
@@ -871,7 +973,7 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 
 	// skipOwnSessionBusy returns the zero Session like the original inline branch did (the destination is carried
 	// by the recorded Run, not the return value); the ErrTaskBusy error is the skip signal.
-	_, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false)
+	_, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false, false)
 	if err == nil {
 		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
 	}
@@ -918,7 +1020,7 @@ func TestRecurringOwnSessionStillSkipsOnOwnRun(t *testing.T) {
 	h.pushRunArgs = nil
 	h.mu.Unlock()
 	run2 := ScheduleRun{ID: "run-own-2", Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK, Manual: true}
-	if _, err := c.skipOwnSessionBusy(t.Context(), task, run2, assistantwire.Device{ID: "mac", Name: "mac"}, true); err == nil {
+	if _, err := c.skipOwnSessionBusy(t.Context(), task, run2, assistantwire.Device{ID: "mac", Name: "mac"}, true, false); err == nil {
 		t.Fatal("manual own-session busy must still return the busy skip")
 	}
 	if h.pushCount() != 0 {
@@ -939,7 +1041,7 @@ func TestSkipOwnSessionBusyThreadsAssignedRunID(t *testing.T) {
 	c.sched.Tasks = []Task{task}
 
 	run := ScheduleRun{Kind: task.Kind(), RefID: task.ID, Title: task.Label(), At: time.Now(), Status: RunOK} // no ID, as runTaskOnce builds it
-	if _, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false); err == nil {
+	if _, err := c.skipOwnSessionBusy(t.Context(), task, run, assistantwire.Device{ID: "mac", Name: "mac"}, false, false); err == nil {
 		t.Fatal("skipOwnSessionBusy must return ErrTaskBusy")
 	}
 	var recordedID string

@@ -42,7 +42,7 @@ const (
 func ValidReportSubmitRequest(r Request) bool {
 	return r.Kind == ReportSubmit && r.Name == "report_to_supervisor" &&
 		!r.Assistant && !r.Guest && r.ToolSet == "" && r.MCPScope == "" &&
-		r.A2AToken == "" && r.ReadonlyReportToken == "" && r.SessionID == ""
+		r.A2AToken == "" && r.AgentBrowserToken == "" && r.ReadonlyReportToken == "" && r.SessionID == ""
 }
 
 // ReadonlyToolAllowed reports whether a Windows read-only Codex sandbox socket
@@ -220,7 +220,7 @@ func DurableReportCall(ctx context.Context, req any, send Dialer) ([]byte, error
 	}
 	var r Request
 	if json.Unmarshal(raw, &r) != nil || r.Name != "report_to_supervisor" || r.Assistant || r.Guest ||
-		r.ReadonlyReportToken != "" || r.A2AToken != "" || (r.MCPScope != "" && r.MCPScope != MCPScopeAgyAgent) || r.ToolSet != "" || (r.Pane == "" && r.CodexThreadID == "") {
+		r.ReadonlyReportToken != "" || r.A2AToken != "" || r.AgentBrowserToken != "" || (r.MCPScope != "" && r.MCPScope != MCPScopeAgyAgent) || r.ToolSet != "" || (r.Pane == "" && r.CodexThreadID == "") {
 		return send(ctx, req)
 	}
 	var args map[string]json.RawMessage
@@ -282,7 +282,7 @@ func DeliverBoundReport(ctx context.Context, r Request, send Dialer) proto.ToolR
 	// the worker report contract.
 	if r.Kind == BoundReport {
 		if err := preflightWorkerReportArgs(r.Args); err != nil {
-			return proto.TextResult("report_to_supervisor was not queued or sent: "+err.Error(), true)
+			return invalidReportResult(err)
 		}
 	}
 	path, err := storeReport(r)

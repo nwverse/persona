@@ -20,12 +20,27 @@ type Source struct {
 	writes, moves uint64
 	store         SourceStore
 	scoped        bool
+	list          string
 	now           func() time.Time
 	local         func() Version
 }
 
 func NewSource(store SourceStore, scoped bool, now func() time.Time, local func() Version) Source {
 	return Source{store: store, scoped: scoped, now: now, local: local}
+}
+
+// WithList binds the telemetry list name (telemetry.ListTodos, ListTasks, ListBoard, ...)
+// used for cache lookup and lock-wait spans on this source.
+func (s Source) WithList(list string) Source {
+	s.list = list
+	return s
+}
+
+func (s Source) listName(ctx context.Context) string {
+	if s.list != "" {
+		return s.list
+	}
+	return telemetry.ListFromContext(ctx, telemetry.ListTodos)
 }
 
 // WithTaskChanges separates reads across a write or pending run change, even
@@ -48,7 +63,7 @@ func (s Source) ValidatorSnapshot(ctx context.Context) (key, storeVer string, ok
 			return "", "", false, err
 		}
 	}
-	return v.validatorKey(s.moves), v.store, true, nil
+	return v.validatorKey(), v.store, true, nil
 }
 
 func (s Source) version(ctx context.Context) (Version, error) {
@@ -153,13 +168,44 @@ func (s Source) current(ctx context.Context, cached *validity) string {
 	return LookupHit
 }
 
+func (s Source) currentWithVersion(ctx context.Context, cached *validity, current Version) string {
+	var cachedVersion Version
+	if cached != nil {
+		cachedVersion = cached.version
+	}
+	latest := s.local()
+	if reason := CheapVersionReason(cached != nil, cachedVersion, latest); reason != "" {
+		return reason
+	}
+	if !cached.inputs.CurrentAt(s.now()) {
+		return LookupDeadline
+	}
+	if reason := cached.inputs.InvalidReason(ctx); reason != "" {
+		return reason
+	}
+	latest = s.local()
+	if reason := CurrentLookupReason(false, cached.version, current, latest, ctx.Err() == nil,
+		cached.inputs.CurrentAt(s.now())); reason != "" {
+		return reason
+	}
+	return LookupHit
+}
+
 // Serve captures a complete page before applying the caller's conditional headers. In a traced request the lookup
 // (the cache, or the wait for another request's build of the same list: single flight) and the build are spans
 // (telemetry.ListLookup, telemetry.ListPhase; #38442).
 func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag bool, stats *CacheStats, logf func(string, ...any),
 	begin func(context.Context) (*Reply, func(*Reply)), build func(http.ResponseWriter, context.Context)) {
+	s.ServeWithPeek(w, r, role, tag, stats, logf, nil, begin, build)
+}
+
+// ServeWithPeek is Serve with a shared read-only peek callback that validates and replays warm cached replies
+// concurrently without serializing behind an exclusive single-flight slot.
+func (s Source) ServeWithPeek(w http.ResponseWriter, r *http.Request, role string, tag bool, stats *CacheStats, logf func(string, ...any),
+	peek func() *Reply, begin func(context.Context) (*Reply, func(*Reply)), build func(http.ResponseWriter, context.Context)) {
+	list := s.listName(r.Context())
 	ctx := withRunDeadline(r.Context(), s.scoped || role == "extension")
-	build = tracedBuild(build)
+	build = tracedBuild(list, build)
 	if skip := CacheSkipReason(role, s.scoped, s.store != nil); skip != "" {
 		build(w, ctx)
 		if line := stats.RecordSkip(time.Now(), skip); line != "" {
@@ -168,8 +214,20 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 		return
 	}
 	ctx = s.withSharedWork(ctx)
-	looked := telemetry.ListLookup(ctx, telemetry.ListTodos)
-	cached, finish := begin(ctx)
+	lookupCtx, looked := telemetry.ListLookupCtx(ctx, list)
+	if peek != nil {
+		if cached := peek(); cached != nil && s.current(lookupCtx, &cached.validity) == LookupHit {
+			if response := cached.replay(r); response != nil {
+				looked(telemetry.LookupHit)
+				if line := stats.Record(time.Now(), LookupHit, StoreReused); line != "" {
+					logf("%s", line)
+				}
+				WriteResponse(w, r, response.header, response.status, response.body)
+				return
+			}
+		}
+	}
+	cached, finish := begin(lookupCtx)
 	if finish == nil {
 		looked(telemetry.LookupCancelled)
 		return
@@ -192,7 +250,7 @@ func (s Source) Serve(w http.ResponseWriter, r *http.Request, role string, tag b
 	if cached != nil {
 		guard = &cached.validity
 	}
-	lookupReason = s.current(ctx, guard)
+	lookupReason = s.current(lookupCtx, guard)
 	if lookupReason == LookupHit {
 		if response = cached.replay(r); response != nil {
 			looked(telemetry.LookupHit)
@@ -245,7 +303,7 @@ type Projection[T any] struct {
 	flights    InFlight[pageReadKey, T]
 	slots      *semaphore.Weighted
 	cursorOnce sync.Once
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	kept       []keptList[T] // the one read last is at the end
 	cursors    *cursorSnapshotStore[T]
 }
@@ -271,46 +329,99 @@ func (cache *Projection[T]) Read(ctx context.Context, s Source, query string, bu
 // ReadMatching is Read with an optional predicate that a cached entry must satisfy to be reused
 // (for example, requiring prebuilt waiting cards only when the caller asked for them).
 // Identical keys coalesce via singleflight while distinct keys build concurrently up to pageSlots.
+func (cache *Projection[T]) lookupKept(lookupCtx context.Context, listName, query string, lang i18n.Lang, traceLock bool) (keptList[T], bool, bool) {
+	if traceLock {
+		endLock := telemetry.ListLock(lookupCtx, listName, "projection_cache")
+		cache.mu.RLock()
+		endLock()
+	} else {
+		cache.mu.RLock()
+	}
+	for i := len(cache.kept) - 1; i >= 0; i-- {
+		k := cache.kept[i]
+		if k.query == query && k.language == lang {
+			isMRU := i == len(cache.kept)-1
+			cache.mu.RUnlock()
+			return k, true, isMRU
+		}
+	}
+	cache.mu.RUnlock()
+	return keptList[T]{}, false, false
+}
+
+func (cache *Projection[T]) touchMRU(query string, lang i18n.Lang, inputs *Inputs) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	for i := len(cache.kept) - 1; i >= 0; i-- {
+		k := cache.kept[i]
+		if k.query == query && k.language == lang && k.guard.inputs == inputs {
+			if i != len(cache.kept)-1 {
+				copy(cache.kept[i:], cache.kept[i+1:])
+				cache.kept[len(cache.kept)-1] = k
+			}
+			return
+		}
+	}
+}
+
+func (cache *Projection[T]) tryWarmHit(lookupCtx context.Context, s Source, query string, lang i18n.Lang, version Version, match func(T) bool) (T, bool, *Inputs) {
+	list, ok, isMRU := cache.lookupKept(lookupCtx, s.listName(lookupCtx), query, lang, true)
+	if !ok {
+		var zero T
+		return zero, false, nil
+	}
+	if (match == nil || match(list.value)) && s.currentWithVersion(lookupCtx, &list.guard, version) == LookupHit {
+		if !isMRU {
+			cache.touchMRU(query, lang, list.guard.inputs)
+		}
+		return list.value, true, nil
+	}
+	var zero T
+	return zero, false, list.guard.inputs
+}
+
 func (cache *Projection[T]) ReadMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error)) (T, error) {
-	return cache.readPage(ctx, s, query, match, func(ctx context.Context) (T, error) {
-		return cache.readMatching(ctx, s, query, match, build, 1)
+	return cache.readPage(ctx, s, query, match, func(ctx, lookupCtx context.Context, onBuild func(), lockTraced bool, missed *Inputs) (T, error) {
+		return cache.readMatching(ctx, lookupCtx, onBuild, lockTraced, missed, s, query, match, build, 1)
 	})
 }
 
-func (cache *Projection[T]) readMatching(ctx context.Context, s Source, query string, match func(T) bool, build func(context.Context) (T, error), weight int64) (T, error) {
+func (cache *Projection[T]) readMatching(ctx, lookupCtx context.Context, onBuild func(), lockTraced bool, missed *Inputs, s Source, query string, match func(T) bool, build func(context.Context) (T, error), weight int64) (T, error) {
 	if s.scoped || s.store == nil {
+		if onBuild != nil {
+			onBuild()
+		}
 		return build(ctx)
 	}
-	ctx = s.withSharedWork(ctx)
+	listName := s.listName(ctx)
+	if ctx.Value(sharedWorkKey{}) == nil {
+		ctx = s.withSharedWork(ctx)
+	}
 	lang := i18n.From(ctx)
 	same := func(k keptList[T]) bool { return k.query == query && k.language == lang }
-	// Remove the entry before running its checks: a guard belongs to a
-	// single reader. No cache lock spans callbacks or database work.
-	now := s.local()
-	cache.mu.Lock()
-	cache.kept = slices.DeleteFunc(cache.kept, func(k keptList[T]) bool { return CheapVersionReason(true, k.guard.version, now) != "" })
-	i := slices.IndexFunc(cache.kept, same)
-	var list keptList[T]
-	if i >= 0 {
-		list = cache.kept[i]
-		cache.kept = slices.Delete(cache.kept, i, i+1)
+	// Validate without popping the entry so concurrent warm readers never observe a transient miss
+	// and fan out redundant rebuilds. Inputs are immutable once published.
+	if list, ok, isMRU := cache.lookupKept(lookupCtx, listName, query, lang, !lockTraced); ok && list.guard.inputs != missed &&
+		(match == nil || match(list.value)) && s.current(lookupCtx, &list.guard) == LookupHit {
+		if !isMRU {
+			cache.touchMRU(query, lang, list.guard.inputs)
+		}
+		return list.value, nil
 	}
-	cache.mu.Unlock()
 	keep := func(k keptList[T]) {
 		cache.mu.Lock()
 		defer cache.mu.Unlock()
-		// Do not displace another flight's result if it finished first.
-		if slices.ContainsFunc(cache.kept, same) {
-			return
+		now := s.local()
+		cache.kept = slices.DeleteFunc(cache.kept, func(existing keptList[T]) bool {
+			return CheapVersionReason(true, existing.guard.version, now) != ""
+		})
+		if i := slices.IndexFunc(cache.kept, same); i >= 0 {
+			cache.kept = slices.Delete(cache.kept, i, i+1)
 		}
 		if len(cache.kept) == keptLists {
 			cache.kept = slices.Delete(cache.kept, 0, 1)
 		}
 		cache.kept = append(cache.kept, k)
-	}
-	if i >= 0 && (match == nil || match(list.value)) && s.current(ctx, &list.guard) == LookupHit {
-		keep(list)
-		return list.value, nil
 	}
 	cache.mu.Lock()
 	if cache.slots == nil {
@@ -318,11 +429,17 @@ func (cache *Projection[T]) readMatching(ctx context.Context, s Source, query st
 	}
 	slots := cache.slots
 	cache.mu.Unlock()
+	endSlot := telemetry.ListLock(lookupCtx, listName, "projection_slot")
 	if err := slots.Acquire(ctx, weight); err != nil {
+		endSlot()
 		var zero T
 		return zero, err
 	}
+	endSlot()
 	defer slots.Release(weight)
+	if onBuild != nil {
+		onBuild()
+	}
 	version, err := s.version(ctx)
 	if err != nil {
 		return build(ctx)
@@ -378,13 +495,14 @@ func (cache *Projection[T]) ReadOrCursor(
 	build func(context.Context) (T, error),
 ) (T, string, func(T) string, error) {
 	if pinned, ok := cache.ReadCursor(ctx, s, token, query, match); ok {
+		telemetry.ListLookup(ctx, s.listName(ctx))(telemetry.LookupHit)
 		return pinned, token, nil, nil
 	}
 	if !s.scoped {
 		ctx = WithRunDeadline(ctx)
 	}
-	read := func(ctx context.Context) (T, error) {
-		return cache.readMatching(ctx, s, query, match, func(ctx context.Context) (T, error) {
+	read := func(ctx, lookupCtx context.Context, onBuild func(), lockTraced bool, missed *Inputs) (T, error) {
+		return cache.readMatching(ctx, lookupCtx, onBuild, lockTraced, missed, s, query, match, func(ctx context.Context) (T, error) {
 			value, err := build(ctx)
 			if err == nil && size(value) > CursorSnapshotMaxBytes {
 				RejectInput(ctx)
@@ -403,26 +521,78 @@ func (cache *Projection[T]) ReadOrCursor(
 // Share only overlapping reads of the same committed and local revisions. Even a
 // snapshot too large to keep can serve concurrent filters. A more demanding
 // reader (e.g. a search of archived notes) still checks the result before use.
-func (cache *Projection[T]) readPage(ctx context.Context, s Source, query string, match func(T) bool, read func(context.Context) (T, error)) (T, error) {
+func (cache *Projection[T]) readPage(ctx context.Context, s Source, query string, match func(T) bool, read func(ctx, lookupCtx context.Context, onBuild func(), lockTraced bool, missed *Inputs) (T, error)) (T, error) {
+	listName := s.listName(ctx)
+	if !s.scoped && s.store != nil {
+		ctx = s.withSharedWork(ctx)
+	}
+	lookupCtx, looked := telemetry.ListLookupCtx(ctx, listName)
+	traced := lookupCtx != ctx
+	var onBuild func()
+	if traced {
+		ctx = telemetry.WithList(ctx, listName)
+		onBuild = func() { looked(telemetry.LookupBuilt) }
+	}
+	finish := func(err error) {
+		if !traced {
+			return
+		}
+		if err != nil && ctx.Err() != nil {
+			looked(telemetry.LookupCancelled)
+			return
+		}
+		looked(telemetry.LookupHit)
+	}
 	if s.scoped || s.store == nil {
-		return read(ctx)
+		val, err := read(ctx, lookupCtx, onBuild, false, nil)
+		finish(err)
+		return val, err
 	}
-	version, err := s.version(ctx)
+	version, err := s.version(lookupCtx)
 	if err != nil {
-		return read(ctx)
+		val, err := read(ctx, lookupCtx, onBuild, false, nil)
+		finish(err)
+		return val, err
 	}
-	key := pageReadKey{query, i18n.From(ctx), version, s.writes, s.moves}
-	value, shared, err := cache.flights.Do(ctx, key, read)
+	lang := i18n.From(ctx)
+	val, hit, missed := cache.tryWarmHit(lookupCtx, s, query, lang, version, match)
+	if hit {
+		finish(nil)
+		return val, nil
+	}
+	key := pageReadKey{query, lang, version, s.writes, s.moves}
+	value, shared, err := cache.flights.Do(ctx, key, func(flightCtx context.Context) (T, error) {
+		return read(flightCtx, lookupCtx, onBuild, true, missed)
+	})
 	if shared && err == nil && match != nil && !match(value) {
-		return read(ctx)
+		value, err = read(ctx, lookupCtx, onBuild, true, missed)
+		finish(err)
+		return value, err
 	}
+	finish(err)
 	return value, err
 }
 
+// RunPhase executes fn inside telemetry.ListPhase(ctx, list, phase) with an unspecified row count.
+func RunPhase[T any](ctx context.Context, list, phase string, fn func(context.Context) T) T {
+	pctx, end := telemetry.ListPhase(ctx, list, phase)
+	v := fn(pctx)
+	end(-1)
+	return v
+}
+
+// RunPhaseRows executes fn inside telemetry.ListPhase(ctx, list, phase) and records len(rows).
+func RunPhaseRows[T any](ctx context.Context, list, phase string, fn func(context.Context) ([]T, error)) ([]T, error) {
+	pctx, end := telemetry.ListPhase(ctx, list, phase)
+	rows, err := fn(pctx)
+	end(len(rows))
+	return rows, err
+}
+
 // tracedBuild is build as the list's build span (telemetry.ListPhase): the phases it reads its rows in go under it.
-func tracedBuild(build func(http.ResponseWriter, context.Context)) func(http.ResponseWriter, context.Context) {
+func tracedBuild(list string, build func(http.ResponseWriter, context.Context)) func(http.ResponseWriter, context.Context) {
 	return func(w http.ResponseWriter, ctx context.Context) {
-		ctx, built := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseBuild)
+		ctx, built := telemetry.ListPhase(ctx, list, telemetry.PhaseBuild)
 		build(w, ctx)
 		built(-1)
 	}

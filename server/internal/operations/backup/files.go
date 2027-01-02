@@ -8,8 +8,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -29,8 +31,44 @@ var optionalRuntimeDirectories = []string{"extensions", "skills", "hub.machines_
 // meeting.log there is content, not a runtime artifact.
 var userContentDirectories = map[string]bool{"extensions": true, "skills": true}
 
+// hubKeyAbsent reports whether home has no hub secret.key. That is normal for a
+// hub that never sealed anything, but not beside a key file of a rotation: the
+// hub then had a key, and the one that is missing was lost or moved.
+func hubKeyAbsent(home string) (bool, error) {
+	key := filepath.Join(home, managerconf.SecretKey)
+	if _, err := os.Lstat(key); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	beside, err := filepath.Glob(secretkey.NextGlob(key))
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(secretkey.PrevPath(key)); err == nil {
+		beside = append(beside, secretkey.PrevPath(key))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if len(beside) > 0 {
+		return false, fmt.Errorf("the hub's secret.key is missing from %s, but %s beside it is left from a key it had. "+
+			"Put the hub's secret.key back and retry; if that file is known not to be needed, move it out of the directory first", home, filepath.Base(beside[0]))
+	}
+	return true, nil
+}
+
+// missingHubKeyError refuses a backup whose hub database needs a key it lacks.
+func missingHubKeyError(places []string) error {
+	hint := ""
+	if slices.Contains(places, db.HubSharedManagerSecrets) {
+		hint = ". Tables the built-in manager no longer uses can be removed with personad assistant drop-shared-tables"
+	}
+	return fmt.Errorf("there is no hub secret.key, but the hub database holds secrets sealed with it (%s), which nothing could open after a restore; "+
+		"put the hub's original secret.key back in the runtime directory and create the backup again%s", strings.Join(places, ", "), hint)
+}
+
 // collectPayload copies the runtime files and the knowledge base into staging.
-// notes are warnings for the operator (a knowledge base that is not there).
+// notes are for the operator (a knowledge base or hub key that is not there).
 func collectPayload(home, staging string, manifest *Manifest) (notes []string, err error) {
 	home, err = filepath.Abs(home)
 	if err != nil {
@@ -57,7 +95,12 @@ func collectPayload(home, staging string, manifest *Manifest) (notes []string, e
 	if err := copyRequired(filepath.Join(home, "hub.json"), filepath.Join(staging, "runtime", "hub.json")); err != nil {
 		return nil, err
 	}
-	if err := copyRequired(filepath.Join(home, "secret.key"), filepath.Join(staging, "runtime", "secret.key")); err != nil {
+	if manifest.HubKeyAbsent, err = hubKeyAbsent(home); err != nil {
+		return nil, err
+	}
+	if manifest.HubKeyAbsent {
+		notes = append(notes, "note: this install has no hub secret.key, and nothing in the hub database needs one; the bundle records that")
+	} else if err := copyRequired(filepath.Join(home, "secret.key"), filepath.Join(staging, "runtime", "secret.key")); err != nil {
 		return nil, err
 	}
 	for _, name := range optionalRootFiles {
@@ -128,15 +171,17 @@ func collectPayload(home, staging string, manifest *Manifest) (notes []string, e
 			return nil, err
 		}
 	}
-	hubKey, err := secretkey.ReadKey(filepath.Join(home, "secret.key"))
-	if err != nil {
-		return nil, fmt.Errorf("read the hub encryption key: %w", err)
+	if !manifest.HubKeyAbsent {
+		hubKey, err := secretkey.ReadKey(filepath.Join(home, "secret.key"))
+		if err != nil {
+			return nil, fmt.Errorf("read the hub encryption key: %w", err)
+		}
+		manifest.HubKeyFingerprint = secretkey.Fingerprint(hubKey)
 	}
 	managerKey, err := secretkey.ReadKey(managerSecretFile(home))
 	if err != nil {
 		return nil, fmt.Errorf("read the built-in manager encryption key: %w", err)
 	}
-	manifest.HubKeyFingerprint = secretkey.Fingerprint(hubKey)
 	manifest.ManagerKeyFingerprint = secretkey.Fingerprint(managerKey)
 	if manifest.Manager.SealingKey != "" && manifest.Manager.SealingKey != manifest.ManagerKeyFingerprint {
 		return nil, errors.New("the built-in manager database names a different secret.key than the one on disk, usually because its key rotation is unfinished (a secret.key.next-* file is pending). " +
@@ -404,6 +449,9 @@ type restoreItem struct {
 	source  string
 	target  string
 	runtime bool
+	// absent: the manifest records that the install had none, so the target is
+	// moved to the previous files with nothing in its place.
+	absent bool
 }
 
 type restoreRecord struct {
@@ -423,8 +471,8 @@ type fileTransaction struct {
 
 // applyFiles installs what the bundle has, each copy staged beside its target
 // before the target is renamed aside; what the bundle has no copy of stays as it
-// is. The replaced files remain in mode-0700 transaction directories after
-// success.
+// is, except a hub key it records as absent (see restoreItems). The replaced
+// files remain in mode-0700 transaction directories after success.
 func applyFiles(ctx context.Context, home, staging string, manifest *Manifest, allowExternal bool, id string) (previous, previousExternal string, rollback func() error, returnErr error) {
 	home, err := filepath.Abs(home)
 	if err != nil {
@@ -467,13 +515,19 @@ func applyFiles(ctx context.Context, home, staging string, manifest *Manifest, a
 // leftInPlaceNotes names what the manifest records as absent or empty (no
 // knowledge base, a runtime directory that held no files) while this install
 // has it. Restore does not reproduce that absence: it leaves the install's copy
-// where it is, untouched, and says so. Call it before the files change.
+// where it is, untouched, and says so. A hub key recorded as absent is the
+// exception: it is moved away, which is said too. Call it before the files change.
 func leftInPlaceNotes(home, staging string, manifest *Manifest, allowExternal bool) ([]string, error) {
 	home, err := filepath.Abs(home)
 	if err != nil {
 		return nil, err
 	}
 	var notes []string
+	for _, name := range hubKeyFiles {
+		if _, err := os.Lstat(filepath.Join(home, name)); err == nil && manifest.recordsNone(name) {
+			notes = append(notes, fmt.Sprintf("note: the bundle records that its hub had no secret.key; this install's %s was moved to the previous files, as it belongs to the previous hub database", name))
+		}
+	}
 	for _, name := range manifest.RuntimeDirectories {
 		staged := filepath.Join(staging, "runtime", filepath.FromSlash(name))
 		if _, err := os.Lstat(staged); err == nil && !emptyDirectory(staged) {
@@ -537,10 +591,24 @@ func knowledgeBaseTarget(home string, manifest *Manifest, allowExternal bool) (s
 	return kbTarget, nil
 }
 
+// hubKeyFiles are the hub's key and the older keys kept beside it. A pending
+// key (secret.key.next-*) is not among them: restore never moves one.
+var hubKeyFiles = []string{managerconf.SecretKey, secretkey.PrevPath(managerconf.SecretKey)}
+
+// recordsNone reports whether the manifest says that the install had no such
+// root file, rather than only lacking it.
+func (m *Manifest) recordsNone(name string) bool {
+	return m.HubKeyAbsent && slices.Contains(hubKeyFiles, name)
+}
+
+// restoreItems are the files and directories restore replaces. A hub key the
+// manifest records as absent is one too: unlike a file the bundle merely lacks,
+// it is known not to have been there, and this install's belongs to the hub
+// database that is moved aside.
 func restoreItems(home, staging string, manifest *Manifest, allowExternal bool) ([]restoreItem, error) {
 	var items []restoreItem
 	for _, name := range []string{"hub.json", "secret.key"} {
-		items = append(items, restoreItem{source: filepath.Join(staging, "runtime", name), target: filepath.Join(home, name), runtime: true})
+		items = append(items, restoreItem{source: filepath.Join(staging, "runtime", name), target: filepath.Join(home, name), runtime: true, absent: manifest.recordsNone(name)})
 	}
 	for _, name := range optionalRootFiles {
 		// A Docker install's database password stays: the role's password is
@@ -553,7 +621,7 @@ func restoreItems(home, staging string, manifest *Manifest, allowExternal bool) 
 				continue
 			}
 		}
-		items = append(items, restoreItem{source: filepath.Join(staging, "runtime", filepath.FromSlash(name)), target: filepath.Join(home, filepath.FromSlash(name)), runtime: true})
+		items = append(items, restoreItem{source: filepath.Join(staging, "runtime", filepath.FromSlash(name)), target: filepath.Join(home, filepath.FromSlash(name)), runtime: true, absent: manifest.recordsNone(name)})
 	}
 	// A pending rotation key (secret.key.next-<fingerprint>) may be the only copy
 	// of a key: one the install has is never moved, and the bundle's is installed
@@ -597,8 +665,12 @@ func restoreItems(home, staging string, manifest *Manifest, allowExternal bool) 
 func (t *fileTransaction) apply(item restoreItem) error {
 	// What the bundle has no copy of is not the bundle's to replace: it stays
 	// in the live install, untouched (never moved aside with nothing in its
-	// place).
-	if _, err := os.Lstat(item.source); errors.Is(err, os.ErrNotExist) {
+	// place), unless the manifest records that there was none.
+	present := item.source
+	if item.absent {
+		present = item.target
+	}
+	if _, err := os.Lstat(present); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
@@ -609,9 +681,11 @@ func (t *fileTransaction) apply(item restoreItem) error {
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err
 	}
-	record.temporary = filepath.Join(parent, fmt.Sprintf(".%s.persona-new-%s-%d", filepath.Base(item.target), t.id, len(t.records)))
-	if err := copyRecursive(item.source, record.temporary); err != nil {
-		return err
+	if !item.absent {
+		record.temporary = filepath.Join(parent, fmt.Sprintf(".%s.persona-new-%s-%d", filepath.Base(item.target), t.id, len(t.records)))
+		if err := copyRecursive(item.source, record.temporary); err != nil {
+			return err
+		}
 	}
 	backupRoot := t.backupRoot
 	if !item.runtime {
@@ -634,6 +708,9 @@ func (t *fileTransaction) apply(item restoreItem) error {
 		record.previousMoved = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if item.absent {
+		return secretkey.SyncDir(parent)
 	}
 	if err := renameFile(record.temporary, item.target); err != nil {
 		return fmt.Errorf("install staged %s: %w", filepath.Base(item.target), err)

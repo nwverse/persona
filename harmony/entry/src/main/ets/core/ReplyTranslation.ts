@@ -7,6 +7,8 @@
  * Zero ArkUI dependencies so Node host tests can import directly.
  */
 
+import { projectedReplyOffer } from './ReplyLanguageProjection.ts';
+
 export type ReplyTranslationMode = 'bilingual' | 'translation';
 export type ReplyTranslationPhase = 'idle' | 'starting' | 'streaming' | 'done' | 'failed' | 'stopped';
 
@@ -134,7 +136,11 @@ export function translationLanguageFamily(code: string | undefined | null): stri
  * Whether a finished reply gets an inline footer Translate button (#21763 / #21695).
  * Hides the inline button when `family(textLang) === family(targetLang)`; keeps it when `textLang` is empty/unknown.
  */
-export function offersReplyTranslation(textLang: string | undefined | null, targetLang: string): boolean {
+export function offersReplyTranslation(textLang: string | undefined | null, targetLang: string, text?: string): boolean {
+  return projectedReplyOffer(textLang, targetLang, text, translationLanguageFamily, localReplyOffer);
+}
+
+function localReplyOffer(textLang: string | undefined | null, targetLang: string): boolean {
   if (!textLang || typeof textLang !== 'string' || !textLang.trim()) return true;
   const sourceFamily = translationLanguageFamily(textLang);
   const targetFamily = translationLanguageFamily(targetLang);

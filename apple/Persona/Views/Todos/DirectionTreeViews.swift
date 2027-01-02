@@ -60,6 +60,9 @@ enum DirectionTreeRegularPresentation {
         } else if counts.stuck > 0 {
             parts.append(String(localized: "sidebar.taskTree.stuck", defaultValue: "\(counts.stuck) stuck"))
         }
+        if let deferred = counts.deferredLabel {
+            parts.append(deferred)
+        }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
@@ -73,6 +76,7 @@ enum DirectionTreeRegularPresentation {
             total.review += d.counts.review
             total.userCheck += d.counts.userCheck
             total.planned += d.counts.planned
+            total.canWait += d.counts.canWait
         }
         return countsSummary(total)
     }
@@ -81,6 +85,19 @@ enum DirectionTreeRegularPresentation {
 nonisolated extension DirectionTree.Counts {
     /// "N need you" (`DirectionCountsText`, the sidebar's lead rows' words); nil while nothing waits on you.
     var label: String? { DirectionCountsText.label(needsYou: needsYou) }
+
+    /// "N deferred" for briefing-held decisions (U8 listed-not-counted); nil when none. Never part of `label`.
+    var deferredLabel: String? {
+        guard canWait > 0 else { return nil }
+        return String(localized: "sidebar.taskTree.deferred", defaultValue: "\(canWait) deferred")
+    }
+
+    /// "N need you" and the low-emphasis deferred count together for the ordinary sidebar fallback; nil while
+    /// neither. Deferred never folds into `needsYou` or `label`.
+    var labelWithDeferred: String? {
+        let words = [label, deferredLabel].compactMap { $0 }
+        return words.isEmpty ? nil : words.joined(separator: String(localized: ", [List Separator]"))
+    }
 }
 
 /// What a direction has going in a To-dos or Agents section header, as its sidebar row shows it (#6626): the working

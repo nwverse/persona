@@ -24,16 +24,16 @@ func TestIngestItemsUpdatesChangedEventMetadata(t *testing.T) {
 		EndAt: at.Add(30 * time.Minute), Where: "Work", URL: "https://calendar.example/e1",
 		TaggedAt: tagged,
 	}
-	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{base}); err != nil || res != (ingestItemsResult{Written: 1}) {
+	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{base}); err != nil || !sameItemWriteAck(res, ingestItemsResult{Written: 1}) {
 		t.Fatalf("first ingest = %+v, %v; want {Written:1}", res, err)
 	}
-	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{base}); err != nil || res != (ingestItemsResult{Skipped: 1}) {
+	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{base}); err != nil || !sameItemWriteAck(res, ingestItemsResult{Skipped: 1}) {
 		t.Fatalf("unchanged re-ingest = %+v, %v; want {Skipped:1}", res, err)
 	}
 
 	extended := base
 	extended.EndAt = at.Add(90 * time.Minute)
-	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{extended}); err != nil || res != (ingestItemsResult{Updated: 1}) {
+	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{extended}); err != nil || !sameItemWriteAck(res, ingestItemsResult{Updated: 1}) {
 		t.Fatalf("extended end_at ingest = %+v, %v; want {Updated:1}", res, err)
 	}
 	stored, ok := store.Item(KindEvent, "e1")
@@ -43,7 +43,7 @@ func TestIngestItemsUpdatesChangedEventMetadata(t *testing.T) {
 
 	linked := extended
 	linked.URL = "https://calendar.example/e1?moved"
-	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{linked}); err != nil || res != (ingestItemsResult{Updated: 1}) {
+	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{linked}); err != nil || !sameItemWriteAck(res, ingestItemsResult{Updated: 1}) {
 		t.Fatalf("changed url ingest = %+v, %v; want {Updated:1}", res, err)
 	}
 	stored, ok = store.Item(KindEvent, "e1")
@@ -53,14 +53,14 @@ func TestIngestItemsUpdatesChangedEventMetadata(t *testing.T) {
 
 	moved := linked
 	moved.Where = "Team"
-	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{moved}); err != nil || res != (ingestItemsResult{Updated: 1}) {
+	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{moved}); err != nil || !sameItemWriteAck(res, ingestItemsResult{Updated: 1}) {
 		t.Fatalf("changed where ingest = %+v, %v; want {Updated:1}", res, err)
 	}
 	stored, ok = store.Item(KindEvent, "e1")
 	if !ok || stored.Where != moved.Where || !stored.TaggedAt.IsZero() {
 		t.Fatalf("changed where event = %+v, ok=%v; want where %q and cleared TaggedAt", stored, ok, moved.Where)
 	}
-	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{moved}); err != nil || res != (ingestItemsResult{Skipped: 1}) {
+	if res, err := eng.IngestItems(ctx, "larkx", []kbwire.Item{moved}); err != nil || !sameItemWriteAck(res, ingestItemsResult{Skipped: 1}) {
 		t.Fatalf("unchanged final re-ingest = %+v, %v; want {Skipped:1}", res, err)
 	}
 }

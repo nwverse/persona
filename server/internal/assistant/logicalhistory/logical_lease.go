@@ -46,10 +46,10 @@ type HeldLease struct {
 }
 
 func (c *Component) leaseHolder() string {
-	if c.w.Epoch() == "" {
+	if c.devices.Epoch() == "" {
 		return "manager"
 	}
-	return "manager:" + c.w.Epoch()
+	return "manager:" + c.devices.Epoch()
 }
 
 // AcquireLogicalLease takes an execution lease at epoch and starts its heartbeat. The returned conversation is the

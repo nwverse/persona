@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,7 +34,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 		// Claude Code's metadata, rewritten in place while it is idle: no time of its own
 		title = `{"type":"ai-title","aiTitle":"fix the bug","sessionId":"x"}`
 	)
-	n := &Node{paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	now := time.Now()
 	for i, tc := range []struct {
 		name   string
@@ -69,7 +70,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 			if err := os.Chtimes(p, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
 				t.Fatal(err)
 			}
-			n.paths[id] = p
+			n.localTranscripts.Paths().SetNow(id, p)
 		}
 		a := host.Agent{Agent: tc.agent, AgentStatus: tc.status, RawTitle: tc.title}
 		if got := n.liveStatusIn(id, a, now, nil); got != tc.want {
@@ -86,7 +87,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 	if err := os.Chtimes(p, now.Add(-time.Second), now.Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = p
+	n.localTranscripts.Paths().SetNow(id, p)
 	if got := n.liveStatusIn(id, host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "✳ fix"}, now, nil); got != proto.StatusDone {
 		t.Errorf("an open turn whose metadata alone was just rewritten: %s, want done", got)
 	}
@@ -96,7 +97,7 @@ func TestClaudeStatusOverTheHost(t *testing.T) {
 // node), not only the list.
 func TestAgentCarriesClaudeStatus(t *testing.T) {
 	id := "00000099-0000-4000-8000-000000000000"
-	n := &Node{paths: map[string]string{}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{},
+	n := &Node{
 		panes: panes.SeededForTest(nil, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusDone, RawTitle: "◓ fix"}}, nil)}
 	if a, ok := n.agent(id); !ok || a.AgentStatus != proto.StatusWorking {
 		t.Fatalf("agent: %+v %v, want working", a, ok)
@@ -147,19 +148,21 @@ func TestIdleCompactionIsNoTurn(t *testing.T) {
 		if err := os.Chtimes(p, now, now); err != nil { // the metadata, rewritten just now
 			t.Fatal(err)
 		}
-		return &Node{paths: map[string]string{id: p}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}, id
+		n := &Node{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		return n, id
 	}
 	n, id := write(lines)
-	st, err := os.Stat(n.paths[id])
+	st, err := os.Stat(n.localTranscripts.Paths().Path(id))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.meta(n.paths[id], st)
-	if m.claudeTurn || !m.turnClosed {
-		t.Fatalf("turn open %v, closed %v: the compaction, the /copy and the away summary start no turn", m.claudeTurn, m.turnClosed)
+	m := n.metadata().Read(n.localTranscripts.Paths().Path(id), st)
+	if m.Tail().ClaudeTurn || !m.Tail().TurnClosed {
+		t.Fatalf("turn open %v, closed %v: the compaction, the /copy and the away summary start no turn", m.Tail().ClaudeTurn, m.Tail().TurnClosed)
 	}
-	if want := now.Add(-3 * time.Hour); !m.lastPromptAt.Equal(want) {
-		t.Fatalf("last prompt %v, want the user's %v, not the compaction", m.lastPromptAt, want)
+	if want := now.Add(-3 * time.Hour); !m.Tail().LastPromptAt.Equal(want) {
+		t.Fatalf("last prompt %v, want the user's %v, not the compaction", m.Tail().LastPromptAt, want)
 	}
 	for _, host := range []string{proto.StatusIdle, proto.StatusDone} {
 		if got := n.liveStatusIn(id, host2(host), now, nil); got != host {
@@ -170,8 +173,8 @@ func TestIdleCompactionIsNoTurn(t *testing.T) {
 	// A real long prompt is still a turn that starts (the shortcut stays for what it is for).
 	long := `{"type":"user","uuid":"u9","message":{"role":"user","content":"` + strings.Repeat("Please also check the example. ", 400) + `"},"timestamp":"` + at(time.Second) + `"}`
 	n, id = write(append(lines[:5:5], long))
-	st, _ = os.Stat(n.paths[id])
-	if m := n.meta(n.paths[id], st); !m.claudeTurn {
+	st, _ = os.Stat(n.localTranscripts.Paths().Path(id))
+	if m := n.metadata().Read(n.localTranscripts.Paths().Path(id), st); !m.Tail().ClaudeTurn {
 		t.Fatal("a long prompt starts a turn")
 	}
 	if got := n.liveStatusIn(id, host2(proto.StatusIdle), now, nil); got != proto.StatusWorking {
@@ -208,25 +211,26 @@ func TestPeerMessageStartsATurn(t *testing.T) {
 		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		n := &Node{paths: map[string]string{id: p}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+		n := &Node{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 		st, err := os.Stat(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m := n.meta(p, st); !m.claudeTurn || m.turnClosed {
-			t.Fatalf("%s: turn open %v, closed %v", name, m.claudeTurn, m.turnClosed)
+		if m := n.metadata().Read(p, st); !m.Tail().ClaudeTurn || m.Tail().TurnClosed {
+			t.Fatalf("%s: turn open %v, closed %v", name, m.Tail().ClaudeTurn, m.Tail().TurnClosed)
 		}
 		if got := n.liveStatusIn(id, host2(proto.StatusIdle), now, nil); got != proto.StatusWorking {
 			t.Fatalf("%s: a peer's message just came, host idle: %s, want working", name, got)
 		}
 		// A session Persona started runs its hooks: they saw the last turn's Stop an hour ago and no prompt since (the
 		// peer's message fires none), and the transcript's open turn written after it says working.
-		n.hooks = newHookTurns()
-		n.hooks.Prompt(id, now.Add(-time.Hour))
-		n.hooks.Stop(id, now.Add(-time.Hour+time.Second))
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
+		n.flow.Turns().Prompt(id, now.Add(-time.Hour))
+		n.flow.Turns().Stop(id, now.Add(-time.Hour+time.Second))
 		if got := n.liveStatusIn(id, host2(proto.StatusIdle), now, nil); got != proto.StatusWorking {
 			t.Fatalf("%s, with hooks: %s, want working", name, got)
 		}
-		n.hooks = nil
+		n.flow = hooks.State{}
 	}
 }

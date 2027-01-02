@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,7 +40,7 @@ func (s *Service) waitOwnedQuestionReady(ctx context.Context, ix proto.Interacti
 			close(ready)
 		}
 		if approval {
-			return resolveFlow.Await(resolvePortFor(s), ctx, card, true)
+			return (approvaldurable.ResolveFlow{}).Await(resolvePortFor(s), ctx, card, true)
 		}
 		return s.await(ctx, card)
 	}

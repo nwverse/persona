@@ -13,6 +13,7 @@ require (
 	github.com/dop251/goja v0.0.0-20261218234239-9cb56fad7b37
 	github.com/emersion/go-imap/v2 v2.0.0-beta.8
 	github.com/go-webauthn/webauthn v0.18.2
+	github.com/godbus/dbus/v5 v5.2.2
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.5
 	github.com/klauspost/compress v1.20.2
@@ -22,17 +23,9 @@ require (
 	github.com/lnquy/cron v1.1.1
 	github.com/mdp/qrterminal/v3 v3.2.1
 	github.com/nwaples/rardecode/v2 v2.4.6
+	github.com/nwverse/persona-extensions/extensions/imessage v0.0.0
 	github.com/nwverse/persona/sdk/go v0.0.0
-	github.com/nwverse/persona/server/extensions/briefing v0.0.0
-	github.com/nwverse/persona/server/extensions/engines-extra v0.0.0
-	github.com/nwverse/persona/server/extensions/github v0.0.0
-	github.com/nwverse/persona/server/extensions/imessage v0.0.0
-	github.com/nwverse/persona/server/extensions/knowledge-history v0.0.0
 	github.com/nwverse/persona/server/extensions/lark v0.0.0
-	github.com/nwverse/persona/server/extensions/mail v0.0.0
-	github.com/nwverse/persona/server/extensions/outbound-style v0.0.0
-	github.com/nwverse/persona/server/extensions/proposal-brief v0.0.0
-	github.com/nwverse/persona/server/extensions/recording v0.0.0
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/rtp v1.10.6
@@ -125,7 +118,6 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/go-webauthn/x v0.3.1 // indirect
 	github.com/go4org/hashtriemap v0.0.0-20260824042624-45fcf11fca0e // indirect
-	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/btree v1.1.3 // indirect
@@ -217,24 +209,8 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 )
 
+replace github.com/nwverse/persona-extensions/extensions/imessage => ../extensions/imessage
+
 replace github.com/nwverse/persona/sdk/go => ../sdk/go
 
-replace github.com/nwverse/persona/server/extensions/briefing => ./extensions/briefing
-
-replace github.com/nwverse/persona/server/extensions/engines-extra => ./extensions/engines-extra
-
-replace github.com/nwverse/persona/server/extensions/github => ./extensions/github
-
-replace github.com/nwverse/persona/server/extensions/imessage => ./extensions/imessage
-
-replace github.com/nwverse/persona/server/extensions/knowledge-history => ./extensions/knowledge-history
-
 replace github.com/nwverse/persona/server/extensions/lark => ./extensions/lark
-
-replace github.com/nwverse/persona/server/extensions/mail => ./extensions/mail
-
-replace github.com/nwverse/persona/server/extensions/outbound-style => ./extensions/outbound-style
-
-replace github.com/nwverse/persona/server/extensions/proposal-brief => ./extensions/proposal-brief
-
-replace github.com/nwverse/persona/server/extensions/recording => ./extensions/recording

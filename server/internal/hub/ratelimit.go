@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
@@ -41,7 +42,7 @@ func authSourceKey(r *http.Request) string {
 			if comma := strings.LastIndexByte(last, ','); comma >= 0 {
 				last = last[comma+1:]
 			}
-			if client := forwardedIP(last); client.IsValid() {
+			if client := httpauth.ForwardedIP(last); client.IsValid() {
 				return peer + "|" + authAddressKey(client)
 			}
 		}
@@ -61,7 +62,7 @@ func authAddressKey(ip netip.Addr) string {
 
 // A higher, per-peer budget also covers proxies that fail to append the real XFF address.
 func authProxyPeerKey(r *http.Request) string {
-	if ip := remoteIP(r); ip.IsLoopback() && hasForwardingHeaders(r) {
+	if ip := remoteIP(r); ip.IsLoopback() && httpauth.HasForwardingHeaders(r) {
 		return ip.String()
 	}
 	return ""
@@ -251,17 +252,17 @@ func (h *Hub) securityError(w http.ResponseWriter, r *http.Request, status int, 
 		h.logf("auth source=%s path=%s status=%d code=%s failures=%d suppressed=%d", maskedSource(r), httpauth.SecurityLogPath(r.URL.Path), status, code, failures, suppressed)
 	}
 	message := map[string]string{
-		"tls_required":            "TLS is required for public requests",
-		codePrivateNetworkOnly:    "this hub answers only its private network: connect through your organization's network or VPN",
-		"master_token_local_only": "the master token is restricted to local networks",
-		"rate_limited":            "too many authentication failures",
-		bus.CodeTokenRevoked:      "this token was revoked or replaced",
-		codeClockSkew:             "the manager's clock is more than a minute off the hub's: set its clock right",
-		codeProofReplayed:         "this request was sent before",
-		codeProofBusy:             "too many requests from this manager's extensions just now",
-		codeManagerOffline:        "the manager is not connected to the hub right now: try again shortly",
-		codeAuthorizeUnsure:       "a manager did not answer whose this token is: try again shortly",
-		codeTokenStoreUnavailable: "the hub could not check this token just now: try again shortly",
+		"tls_required":               "TLS is required for public requests",
+		codePrivateNetworkOnly:       "this hub answers only its private network: connect through your organization's network or VPN",
+		"master_token_local_only":    "the master token is restricted to local networks",
+		"rate_limited":               "too many authentication failures",
+		bus.CodeTokenRevoked:         "this token was revoked or replaced",
+		extwire.CodeClockSkew:        "the manager's clock is more than a minute off the hub's: set its clock right",
+		extwire.CodeProofReplayed:    "this request was sent before",
+		extwire.CodeProofBusy:        "too many requests from this manager's extensions just now",
+		extwire.CodeManagerOffline:   "the manager is not connected to the hub right now: try again shortly",
+		httpauth.CodeAuthorizeUnsure: "a manager did not answer whose this token is: try again shortly",
+		codeTokenStoreUnavailable:    "the hub could not check this token just now: try again shortly",
 	}[code]
 	message = cmp.Or(message, "invalid token")
 	writeErrCode(w, status, code, errors.New(message))
@@ -270,4 +271,31 @@ func (h *Hub) securityError(w http.ResponseWriter, r *http.Request, status int, 
 func retryAfter(w http.ResponseWriter, retry time.Duration) {
 	seconds := max(1, int((retry+time.Second-1)/time.Second))
 	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+}
+
+func (h *Hub) publicAdminLimits() SecurityConfig {
+	v := httpauth.PublicLimits(h.httpSecurity())
+	return SecurityConfig{
+		TrustedCIDRs:          v.TrustedCIDRs,
+		AllowPublicPlaintext:  v.AllowPublicPlaintext,
+		PlaintextLoopbackOnly: v.PlaintextLoopbackOnly,
+		PrivateNetworkOnly:    v.PrivateNetworkOnly,
+		AuthFailures:          v.AuthFailures,
+		AuthWindowSeconds:     v.AuthWindowSeconds,
+		AuthBlockSeconds:      v.AuthBlockSeconds,
+		AuthMaxSources:        v.AuthMaxSources,
+	}
+}
+
+func (h *Hub) httpSecurity() httpauth.SecurityView {
+	return httpauth.SecurityView{
+		TrustedCIDRs:          h.cfg.Security.TrustedCIDRs,
+		AllowPublicPlaintext:  h.cfg.Security.AllowPublicPlaintext,
+		PlaintextLoopbackOnly: h.cfg.Security.PlaintextLoopbackOnly,
+		PrivateNetworkOnly:    h.cfg.Security.PrivateNetworkOnly,
+		AuthFailures:          h.cfg.Security.AuthFailures,
+		AuthWindowSeconds:     h.cfg.Security.AuthWindowSeconds,
+		AuthBlockSeconds:      h.cfg.Security.AuthBlockSeconds,
+		AuthMaxSources:        h.cfg.Security.AuthMaxSources,
+	}
 }

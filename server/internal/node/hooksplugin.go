@@ -6,9 +6,8 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -45,49 +44,30 @@ func (n *Node) liveRepliesPlugin(hooks string) string {
 	if hooks == "" {
 		return ""
 	}
-	return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.live.off.Load(), false, os.Stat)
+	return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.liveBook.Off(), false, os.Stat)
 }
 
 // setLiveReplies is node.configure claude_live_replies. The Claude sessions Persona started in herdr get their resume
 // command again with the live replies plugin added or dropped, so a restore follows the setting as a start does.
 func (n *Node) setLiveReplies(on bool) {
-	if n.live.off.Swap(!on) == !on {
+	if n.liveBook.SetOff(!on) == !on {
 		return
 	}
-	if n.hosts == nil {
+	h, ok := n.classicHerdr()
+	if !ok {
 		return
 	}
-	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
-	if !ok || h.Client() == nil {
+	changed := n.launches.Redisplay(func(hooks string, skip bool) string {
+		return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.liveBook.Off(), skip, os.Stat)
+	})
+	if len(changed) == 0 {
 		return
 	}
-	type todo struct {
-		pane string
-		spec claudeLaunch
-	}
-	var work []todo
-	n.mu.Lock()
-	for pane, spec := range n.launches {
-		if spec.Agent != "" && spec.Agent != "claude" {
-			continue
+	n.resumeWait.Go(func() {
+		for pane, spec := range changed {
+			n.reportResume(context.Background(), h, pane, spec)
 		}
-		if d := secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, spec.Hooks, n.live.off.Load(), spec.SkipLiveReplies, os.Stat); d != spec.Display {
-			spec.Display = d
-			n.launches[pane] = spec
-			work = append(work, todo{pane, spec})
-		}
-	}
-	n.mu.Unlock()
-	if len(work) == 0 {
-		return
-	}
-	n.resumeWait.Add(1)
-	go func() {
-		defer n.resumeWait.Done()
-		for _, w := range work {
-			n.reportResume(context.Background(), h, w.pane, w.spec)
-		}
-	}()
+	})
 }
 
 // setAgyLiveReplies is node.configure live_replies' Antigravity entry (Settings › Live replies, #26900). Antigravity
@@ -95,7 +75,7 @@ func (n *Node) setLiveReplies(on bool) {
 // activity its rows show (applyAgyActivity). One already running is not restarted. A real flip pokes every session-list
 // watcher so existing terminal rows show or clear that activity at once instead of waiting for another step to land.
 func (n *Node) setAgyLiveReplies(on bool) {
-	if n.live.agyOff.Swap(!on) == !on {
+	if n.liveBook.SetAgyOff(!on) == !on {
 		return
 	}
 	for _, sig := range n.signalSnapshot() {
@@ -110,34 +90,13 @@ func (n *Node) setAgyLiveReplies(on bool) {
 // plain or managed Claude in a plugin worktree excludes external instruction files. External launchers keep their own
 // --settings. Without a hooks plugin, merge the hooks file with the launcher's settings as needed.
 func (n *Node) claudeStartSettings(ctx context.Context, launcher, kind, cwd string, configDir ...string) (settings, hooks string) {
-	ours := filepath.Join(n.dir, kind+"-settings.json")
 	plugin := n.hooksPlugin(kind)
-	worktreeCwd := ""
-	if kind == "claude" {
-		worktreeCwd = claude.PluginWorktreeStartCwd(cwd, n.pluginWorktreesDir())
-	}
 	if _, err := os.Stat(filepath.Join(plugin, "hooks", "hooks.json")); err != nil || !n.claudeLoadsPlugins(ctx) {
-		return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, worktreeCwd, configDir...), ""
+		plugin = ""
+	} else if !n.claudeNativeHookArgs(ctx) {
+		plugin = n.shellHooksPlugin(kind)
 	}
-	if !n.claudeNativeHookArgs(ctx) {
-		if plugin = n.shellHooksPlugin(kind); plugin == "" {
-			return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, worktreeCwd, configDir...), ""
-		}
-	}
-	if m, ok := n.managedLauncher(launcher); ok && !m.Local {
-		if path, err := n.mergeManagedStartSettings(launcher, m, "", worktreeCwd, configDir...); err != nil {
-			n.logf("launcher %s: its gateway not written for the start: %v", launcher, err)
-		} else {
-			settings = path
-		}
-	} else if worktreeCwd != "" && (launcher == "" || launcher == "claude") {
-		if path, err := n.plainPluginWorktreeSettings("", worktreeCwd); err != nil {
-			n.logf("Claude plugin worktree settings not written: %v", err)
-		} else {
-			settings = path
-		}
-	}
-	return settings, plugin
+	return n.launcherConfig(ctx).StartSettings(ctx, launcher, kind, cwd, plugin, configDir...)
 }
 
 func (n *Node) shellHooksPlugin(kind string) string {
@@ -158,6 +117,6 @@ func (n *Node) claudeReadonlyStartSettings(settings string) (string, error) {
 	cmd := secgate.HookCmd(n.bin, n.dir, "hook "+nodeclient.DispatchReadonlyFlag, shellQuote, rootAssign)
 	entry := secgate.ReadonlyPreToolEntryFor(runtime.GOOS, false, n.bin, n.dir, cmd, nodeclient.HomeFlag, nodeclient.DispatchReadonlyFlag)
 	return secgate.WriteReadonlySettings(settings, entry, os.ReadFile, func(b []byte) (string, error) {
-		return writeModelSettings(n.dir, "readonly", b)
+		return launchers.WriteModelSettings(n.dir, "readonly", b)
 	})
 }

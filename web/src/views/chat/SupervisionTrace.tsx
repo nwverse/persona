@@ -1,4 +1,5 @@
-import { lazy, Suspense, type ComponentType } from "react";
+import { lazy } from "../LazyPart";
+import { Suspense, type ComponentType } from "react";
 import { isApprovalResult } from "../../lib/injected";
 import type { ChatLine, UserMessage } from "../../lib/turns";
 import type { LineProps } from "./Lines";
@@ -20,7 +21,8 @@ export default function SupervisionTrace({ line, renderLine: Line, ...props }: L
         <Line key={child.id} {...props} line={child} trace renderTraceInput={renderTraceInput}
           dockTurnClock={("live" in child && child.live && props.dockTurnClock) || undefined}
           liveLabel={("live" in child && child.live && props.liveLabel) || undefined}
-          streaming={child === line.lines.at(-1) || (child.kind === "segment" && child.live) ? props.streaming : undefined} />
+          streaming={child === line.lines.at(-1) || (child.kind === "segment" && child.live) ? props.streaming : undefined}
+          streamingItemId={child === line.lines.at(-1) || (child.kind === "segment" && child.live) ? props.streamingItemId : undefined} />
       ))}
     </div>
   );

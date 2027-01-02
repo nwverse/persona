@@ -2,12 +2,12 @@ package node
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,7 +17,7 @@ import (
 func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, error) {
 	if proto.IsExternalLauncher(launcher) {
 		if n.external != nil {
-			if target, ok := n.external.lookup(launcher); ok && target.Engine == "claude-code" {
+			if target, ok := n.external.Lookup(launcher); ok && target.Engine == "claude-code" {
 				return "claude", nil
 			}
 		}
@@ -34,27 +34,15 @@ func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, err
 	if n.assistantRuntime(launcher) != nil {
 		return assistantOnRuntime, nil
 	}
-	if l, managed := n.managedLauncher(launcher); managed {
+	if l, managed := n.managed.Launcher(launcher); managed {
 		return l.AgentType(), nil
 	}
 	// A known Codex launcher keeps its protocol even when the shell probe fails.
 	if _, ok := n.codexArgv(launcher); ok {
 		return "codex", nil
 	}
-	d, err := n.launcherProbeCached(ctx, launcher)
-	if err != nil { // the caller's or the probe's: one that ran out of time sent nothing, a coded, retryable refusal
-		return "", nodekit.PreparationFailed(fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", launcher, err))
-	}
-	if d.Error != "" {
-		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %s", launcher, d.Error)
-	}
-	switch d.Agent {
-	case "claude":
-		return "claude", nil
-	case "codex", traexAgent:
-		return d.Agent, nil
-	}
-	return "", fmt.Errorf("启动器 %s 跑的是 %s，Persona 助手只能用启动 Claude Code、Codex、TRAE CLI 或能当助手的 runtime 的启动器（比如 DSH 插件的）：在 设置 › 助手 换一个", launcher, d.Agent)
+	d, err := n.launcherConfig().ProbeCached(ctx, launcher, n.keptProbe)
+	return nodeassistant.ProbedAgent(launcher, d, err)
 }
 
 // assistantResumeLauncher is what an existing conversation id resumes on when launcher was asked for. A conversation keeps the
@@ -64,7 +52,7 @@ func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, err
 // A launcher of another kind gives way to the conversation's own launcher, or the plain agent when that one is of
 // another kind too (it was overwritten by such a failed start); "" for a runtime's conversation is its own (launcherOr).
 // switched reports the change; a conversation of unknown kind (no transcript yet) takes launcher as asked.
-func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string, st sessionState) (own string, switched bool, err error) {
+func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string, st record.View) (own string, switched bool, err error) {
 	if id == "" || launcher == "" {
 		return launcher, false, nil
 	}
@@ -72,7 +60,7 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 		return launcher, false, nil // explicit adapter picks must be refused, not silently replaced
 	}
 	if n.runtimeAssistant(id) {
-		if n.isCursorACPSession(id) || st.Launcher == cursorAgent {
+		if n.isCursorACPSession(id) || st.Launcher() == cursorAgent {
 			if !n.cursorAssistantLauncher(launcher) {
 				return "", true, nil
 			}
@@ -83,27 +71,7 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 		}
 		return launcher, false, nil
 	}
-	kind := n.conversationAgent(id)
-	if kind == "" {
-		return launcher, false, nil
-	}
-	askedKind, err := n.assistantAgent(ctx, launcher)
-	if err != nil {
-		return "", false, err
-	}
-	if askedKind == kind {
-		return launcher, false, nil
-	}
-	if st.Launcher != "" {
-		storedKind, err := n.assistantAgent(ctx, st.Launcher)
-		if err != nil {
-			return "", false, err
-		}
-		if storedKind == kind {
-			return st.Launcher, true, nil
-		}
-	}
-	return kind, true, nil
+	return nodeassistant.ResumeLauncher(ctx, n.conversationAgent(id), launcher, st.Launcher(), n.assistantAgent)
 }
 
 // conversationAgent preserves the engine that owns a conversation across a cold resume.
@@ -115,26 +83,26 @@ func (n *Node) conversationAgent(id string) string {
 	if n.isCursorACPSession(id) {
 		return cursorAgent
 	}
-	path := n.transcriptPath(id)
+	path := n.TranscriptPath(id)
 	rollout := strings.HasPrefix(filepath.Base(path), "rollout-")
-	if path != "" && (pathWithin(path, n.traexHome()) ||
-		rollout && strings.HasPrefix(strings.ToLower(readCodexOriginIn(path, nil).originator), "traex")) {
+	if path != "" && (codexdesktop.PathWithin(path, n.traexHome()) ||
+		rollout && strings.HasPrefix(strings.ToLower(readCodexOriginIn(path, nil).Originator()), "traex")) {
 		return traexAgent
 	}
 	if n.state != nil {
-		st, _ := n.state.get(id)
-		if st.Launcher == traexAgent {
+		st, _ := n.state.Get(id)
+		if st.Launcher() == traexAgent {
 			return traexAgent
 		}
-		if path == "" && st.Launcher != "" {
-			if kind := n.launcherKind(context.Background(), st.Launcher); kind == "codex" || kind == traexAgent {
+		if path == "" && st.Launcher() != "" {
+			if kind := n.launcherKind(context.Background(), st.Launcher()); kind == "codex" || kind == traexAgent {
 				return kind
 			}
 		}
 	}
 	switch {
 	case path == "":
-		if _, known := n.codexSource(id); known || strings.HasPrefix(id, "c0de-") {
+		if _, known := n.codexPool.Source(id); known || strings.HasPrefix(id, "c0de-") {
 			return "codex"
 		}
 		return ""

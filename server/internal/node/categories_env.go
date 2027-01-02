@@ -32,11 +32,8 @@ func (n *Node) setSessionCategories(id string, cats *[]string, unknown bool) {
 		st.Value, st.Known = categoriesValue(*cats)
 	}
 	n.mu.Lock()
-	if n.assistantState.assistantCategories == nil {
-		n.assistantState.assistantCategories = map[string]agentexec.CategoriesState{}
-	}
-	n.assistantState.assistantCategories[id] = st
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	n.processes.SetSessionCategories(id, st)
 }
 
 // failClosedUnattestedSessionCategories marks conversation id's categories as unknown (PERSONA_CATEGORIES unset)
@@ -46,24 +43,19 @@ func (n *Node) failClosedUnattestedSessionCategories(id string) {
 		return
 	}
 	n.mu.Lock()
-	if n.assistantState.assistantCategories == nil {
-		n.assistantState.assistantCategories = map[string]agentexec.CategoriesState{}
-	}
-	if _, ok := n.assistantState.assistantCategories[id]; !ok {
-		n.assistantState.assistantCategories[id] = agentexec.CategoriesState{}
-	}
-	n.mu.Unlock()
+	defer n.mu.Unlock()
+	n.processes.FailClosedSessionCategories(id)
 }
 
 func (n *Node) processCategoriesLocked(cwd, session string) agentexec.CategoriesState {
-	key := assistantPrepareDir(cwd)
+
 	if session != "" {
-		if st, ok := n.assistantState.assistantCategories[session]; ok {
+		if st, ok := n.processes.SessionCategories(session); ok {
 			return st
 		}
 	}
-	prep := n.assistantPrepared[key]
-	return agentexec.CategoriesState{Value: prep.categories, Known: prep.categoriesKnown}
+	return n.preparations.Categories(cwd)
+
 }
 
 func (n *Node) processCategories(cwd, session string) (string, bool) {
@@ -83,7 +75,7 @@ func categoriesStricter(have, want agentexec.CategoriesState) bool {
 }
 
 // noteLiveCategories: the SessionStart hook of the process that owns file made its Bash commands read them from it.
-func noteLiveCategories(file string) {
+func (*Node) Categories(file string) {
 	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
 		if file != "" && p.StartedWith().CategoriesFile == file {
 			p.ReadsCategoriesLive()
@@ -109,13 +101,6 @@ func (n *Node) categoriesStale(p *nodeassistant.Process, cwd string) bool {
 	want := n.processCategoriesLocked(cmp.Or(cwd, p.StartedWith().Cwd), p.ID())
 	n.mu.Unlock()
 	return categoriesStricter(p.CurrentCategories(), want)
-}
-
-func (n *Node) categoriesStaleSpareLocked(p *nodeassistant.Process) bool {
-	if p == nil || p.StartedWith().Guest {
-		return false
-	}
-	return p.CurrentCategories() != n.processCategoriesLocked(p.StartedWith().Cwd, "")
 }
 
 func (n *Node) categoriesChangeWord(p *nodeassistant.Process, cwd string) string {

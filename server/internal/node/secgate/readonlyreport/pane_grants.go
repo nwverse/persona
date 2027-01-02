@@ -2,6 +2,7 @@ package readonlyreport
 
 import (
 	"sync/atomic"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -73,13 +74,16 @@ func (s Sweeping) Presence(now panes.View) Presence {
 		WithCodexSessions(s.resolved)
 }
 
-func (g paneGrants) Bind(token, pane, session string, waiting bool) bool {
-	return g.holder.Make().Bind(token, pane, session, waiting)
+func (g paneGrants) Bind(token, pane, session string, waiting bool, grace time.Duration) bool {
+	return g.holder.Make().bind(token, pane, session, waiting, grace)
 }
+
 func (g paneGrants) RebindPane(pane, from, to string) {
 	g.holder.Make().RebindPane(pane, from, to, g.life)
 }
-func (g paneGrants) RevokePane(pane string)   { g.holder.Make().RevokePane(pane, g.life) }
+
+func (g paneGrants) RevokePane(pane string) { g.holder.Make().RevokePane(pane, g.life) }
+
 func (g sweepingGrants) Sweep(now panes.View) { g.holder.Get().Prune(g.by.Presence(now), g.life) }
 func (g paneGrants) Save()                    { g.holder.Get().Save() }
 
@@ -100,9 +104,15 @@ func NewPaneCheck(r *Registry, token, kind string, s Sweeping) *PaneCheck {
 func (c *PaneCheck) Judge(now panes.View) {
 	c.view, c.status, c.refusal = c.registry.Access(c.token, c.sweeping.Presence(now), c.kind)
 }
+
 func (c *PaneCheck) Save() { c.registry.Save() }
 
 // Answer is what the check came to, as Access has it.
 func (c *PaneCheck) Answer() (view GrantView, status, refusal string) {
 	return c.view, c.status, c.refusal
+}
+
+// RevokeSession drops the session's reporting grants on a confirmed terminal release.
+func (h *Holder) RevokeSession(id string) {
+	h.Make().RevokeSession(id)
 }

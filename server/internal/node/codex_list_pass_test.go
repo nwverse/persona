@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,7 +37,7 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	if err := os.Symlink(home, alias); err != nil {
 		t.Fatal(err)
 	}
-	n.configureCodex(proto.CodexConfig{Homes: []string{alias}})
+	n.codexPool.Configure(proto.CodexConfig{Homes: []string{alias}})
 
 	const (
 		cli      = "0c000000-0000-4000-8000-000000000001"
@@ -61,14 +63,13 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	write(dayDir, program, `"originator":"codex_exec","source":"exec"`, "/work/eval")
 	write(dayDir, held, cliMeta, "/work/held")
 	write(archived, archive, cliMeta, "/work/old")
-	heldID := n.registerCodex(home, held, "") // its public id: the raw one only where home is the legacy home
-	n.codices.mu.Lock()
-	n.codices.liveRollouts = map[string]string{heldID: codexHolderCLI}
-	n.codices.mu.Unlock()
+	heldID := n.codexPool.Register(home, held, "") // its public id: the raw one only where home is the legacy home
 
-	want := n.codexSessionsIn(map[string]bool{}, nil)
+	fixtureHolder(n, heldID, codexHolderCLI)
+
+	want := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, nil)
 	pass := newListRound()
-	got := n.codexSessionsIn(map[string]bool{}, pass)
+	got := (codexCLI{plainCLI{n}}).CodexSessionsIn(map[string]bool{}, pass)
 	gotJSON, _ := json.Marshal(got)
 	wantJSON, _ := json.Marshal(want)
 	if string(gotJSON) != string(wantJSON) {
@@ -84,18 +85,18 @@ func TestCodexListPassMatchesPerThreadLookups(t *testing.T) {
 	if listed[archive] || listed[program] {
 		t.Fatalf("listed %v: an archived rollout and a program's run stay hidden", listed)
 	}
-	if rolloutPath(home, archive) == "" {
+	if codexhistory.RolloutPath(home, archive) == "" {
 		t.Fatal("the archived rollout must stay readable by id")
 	}
 	// Six rollouts in two directories: codexPathArchived compares directory identity via os.SameFile on
 	// pass.stat (zero EvalSymlinks on day or archived directories), codexSharedRemoteIn resolves the home once
 	// via pass.real, and nothing else is stat'ed (no App-history transcript for a chat whose rollout is its
 	// transcript, #5970). The App's paginated threads are looked up once for the home, not once a row.
-	if len(pass.fs.real) != 1 || len(pass.fs.stats) != 8 {
-		t.Fatalf("the pass resolved %d paths and stat'ed %d paths, want 1 (the home) and 8 (6 rollouts + 2 dirs)", len(pass.fs.real), len(pass.fs.stats))
+	if len(pass.fs.RealPaths()) != 1 || len(pass.fs.Stats()) != 8 {
+		t.Fatalf("the pass resolved %d paths and stat'ed %d paths, want 1 (the home) and 8 (6 rollouts + 2 dirs)", len(pass.fs.RealPaths()), len(pass.fs.Stats()))
 	}
-	if _, ok := pass.fs.real[canonicalCodexHome(home, n.home)]; !ok {
-		t.Fatalf("expected pass.real to contain only the canonical Codex home, got %v", pass.fs.real)
+	if _, ok := pass.fs.RealPaths()[canonicalCodexHome(home, n.home)]; !ok {
+		t.Fatalf("expected pass.real to contain only the canonical Codex home, got %v", pass.fs.RealPaths())
 	}
 	if len(pass.rollouts.paginated) != 1 {
 		t.Fatalf("the pass looked up paginated threads for %d homes, want 1", len(pass.rollouts.paginated))

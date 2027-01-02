@@ -4,11 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentbrowser "github.com/nwverse/persona/server/internal/assistant/autonomy/agentbrowser"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -95,11 +101,11 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 			Sessions []proto.Session `json:"sessions"`
 		}
 		if json.Unmarshal(params, &p) == nil {
-			s.setSessions(machine, p.Sessions)
+			s.setSessionsFromNode(machine, p.Sessions, logicalhistory.FullProjection())
 		}
 		return false // the hub gets the list as the apps do (fleet.sessions)
 	case nodeproto.EventSessionTurn: // which message a turn runs: its third-party mark is that turn's (autonomy/taint)
-		s.autonomyEngine().NoteNodeTurnJSON(s.canonical(machine), params)
+		s.autonomyEngine().NoteNodeTurnJSON(s.canonical(machine), params, s.healthTell())
 		return false
 	case "sessions.revs":
 		s.syncPlanInteractions(machine)
@@ -128,15 +134,12 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 				// A report-only hook (node/globalhooks.go) is not Persona's hooks running in the session: it asks for
 				// no card, so it must not hold the screen's back (hasHooks). Its Stop still counts for stopDuplicate.
 				if p["report_only"] != true {
-					s.fleet.mu.Lock()
-					if s.fleet.hooked == nil {
-						s.fleet.hooked = map[[2]string]bool{}
-					}
-					s.fleet.hooked[[2]string{machine, sid}] = true
-					s.fleet.mu.Unlock()
+					s.fleet.list.NoteHook(machine, sid)
 				}
-				s.resetIdleObservation(machine, sid)
-				s.noteStop(machine, sid, p)
+				s.idleArchives().ResetObservation(machine, sid)
+				event, _ := p["event"].(string)
+				stopSig, _ := p["stop_sig"].(string)
+				s.fleet.done.NoteHook(machine, sid, event, stopSig)
 				s.meetingHooks().Prompt(machine, sid, p) // the user's own prompt to an Agent ends its meeting turn (meeting_turns.go)
 			}
 		}
@@ -155,12 +158,12 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 		s.progressMade(machine, sid, now)
 		return
 	}
-	detail, ctx := agentdelivery.CompactDeliveryFailureDetail(ev.Error), context.Background()
+	detail, ctx := agentdelivery.CompactDeliveryFailureDetail(string(ev.Error)), context.Background()
 	matched := false
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
-		cur, exists := s.todoNow(origin.ID)
-		p := cur.Supervision.parking()
+		cur, exists := s.book().Now(origin.ID)
+		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
 			matched = matched || changed
@@ -171,7 +174,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 		s.tasks.compactFailures.Remember(machine, sid, msgID, detail)
 	}
 	if t, ok := s.taskOf(ctx, machine, sid); ok && t.DoneAt == nil && t.Supervision != nil {
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Machine: machine, Session: sid,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Handoff: true, Machine: machine, Session: sid,
 			Key: agentdelivery.CompactDeliveryFailureKey(msgID, sid), Detail: detail, At: now})
 	}
 }
@@ -243,7 +246,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		}
 		// Once the hook has released its turn, transport cancellation and terminal dismissal cannot take the decision
 		// away from the owner.
-		resolveFlow.End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
+		(approvaldurable.ResolveFlow{}).End(resolvePortFor(s), live, cardbook.NewEnding(status, "", preparedText).UnlessKept().By(by))
 		return
 	case cardbook.NodeEndCard:
 		if p.CreatedAt.IsZero() {
@@ -254,7 +257,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		if err := s.recordEndOccurrenceStrict(ix, status, resolution); err != nil {
 			s.logf("record node interaction occurrence outcome: %v", err)
 		}
-		s.finishPending(live)
+		s.FinishPending(live)
 		return
 	}
 
@@ -262,14 +265,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 	// unjournaled cards; no occurrence read or delayed ID-only write is needed.
 	if p.CreatedAt.IsZero() {
 		readCtx, cancel := context.WithTimeout(runCtx, historyTimeout)
-		_, protected, err := s.approvals.Find(journalPort(s), readCtx, func(a approvaldurable.JournalEntry) bool {
-			// Legacy commands lack both occurrence fields and may lack a kind.
-			legacyCommand := a.CreatedAt.IsZero() && (a.Kind == "" || a.Kind == proto.IxPermission)
-			if a.ID != p.ID || a.Finalized || (a.Fingerprint == "" && !legacyCommand) {
-				return false
-			}
-			return a.Status == "applying" || a.Result != "" || !a.WaitingUntil.IsZero()
-		})
+		protected, err := s.approvals.ProtectsLegacyEnd(readCtx, s, p.ID)
 		cancel()
 		if err == nil && !protected {
 			s.recordEnd(p.ID, status, resolution)
@@ -298,7 +294,7 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 			return
 		}
 		if rec != nil && rec.Status == "pending" {
-			released, err := s.detachedNodeEndAfterRelease(ctx, rec.Interaction)
+			released, err := s.approvals.ReleasedEnd(ctx, s, rec.Interaction)
 			if err != nil {
 				// The terminal event is one-shot. Recheck this exact stored
 				// occurrence after the journal recovers, including legacy events.
@@ -322,10 +318,21 @@ func (s *Service) endNodeInteraction(p nodeInteractionEnd, status, preparedText 
 		s.FinishInteraction(p.ID)
 	}
 }
+func (s *Service) agentBrowserNodeRequest(ctx context.Context, machine string, raw json.RawMessage) (any, bool, error) {
+	canon := s.canonical(machine)
+	res := agentbrowser.Handle(ctx, canon, raw, agentbrowser.NewHost(
+		func(ctx context.Context) agentbrowser.Policy { return s.settings(ctx).Permissions.CurrentPolicy() },
+		s.autonomousCaller, s.guestOf, s.nodeSession,
+		func() (agentbrowser.Bridge, bool) { b, ok := s.ext.(agentbrowser.Bridge); return b, ok },
+	))
+	return res, true, nil
+}
 
 // NodeRequest answers a node's requests that are the manager's (devices.Options.Answer); no tombstone check of their ids.
 func (s *Service) nodeRequest(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
+	case agentbrowser.NodeMethod:
+		return s.agentBrowserNodeRequest(ctx, machine, params)
 	case assistantwire.NodeVisitorBind:
 		out, err := larkxComponent(s).BindVisitor(ctx, machine, params)
 		return out, true, err
@@ -358,7 +365,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		t, ok := s.book().ActiveTodo([2]string{machine, q.SessionID.String()})
 		waiting, _ := s.sessionGoalWait(t, s.canonical(machine), q.SessionID.String())
 		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
@@ -458,7 +465,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			return nil, true, err
 		}
 		p.Interaction.MachineID = machine
-		s.resetIdleObservation(machine, p.Interaction.SessionID)
+		s.idleArchives().ResetObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum
@@ -500,7 +507,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case nodeproto.DeliveryConfirmed:
 		return s.fleet.batchDelivery.Confirmed(machine, params), true, nil
-	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/gateproxy.go)
+	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/larkgate/gate_proxy.go)
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
 		}
@@ -581,6 +588,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)
 		compact := p.WithSOTASurface && effectiveAssistant && !guest && !side && s.sotaToolSurfaceOn(ctx)
+		var workerTask todobook.Todo
+		if !effectiveAssistant && !guest && session != "" {
+			if task, ok := s.taskOf(ctx, s.canonical(machine), session); ok {
+				workerTask, folding = task, folding || (task.Supervision != nil && task.Supervision.Supervisor != "")
+			}
+		}
 		var scene toolfold.Scene
 		if compact || folding && full {
 			scene = s.toolFoldingScene(listCtx, machine, listed, effectiveAssistant, guest, tools)
@@ -590,18 +603,16 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		} else if compact && scene == toolfold.SceneMain {
 			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
 		} else if full {
-			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
+			// Legacy path defers only an assistant non-guest; with tool_folding on (or supervised task workers) toolfold decides per Scene.
 			deferring := effectiveAssistant && !guest
 			if folding {
-				marked, folded := s.withToolFolding(listCtx, listed, scene, tools, deferring)
+				marked, folded := s.withToolFolding(listCtx, machine, listed, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
 					out["folding"] = true
 					if !effectiveAssistant && !guest && session != "" {
-						mid := s.canonical(machine)
-						task, _ := s.taskOf(ctx, mid, session)
-						if policy := s.todoPolicy(ctx, task); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
-							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
+						if policy := s.todoPolicy(ctx, workerTask); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
+							out["read_hints"] = readAccess(s).Hints(ctx, s.canonical(machine), session, tools, visibility)
 						}
 					}
 				}
@@ -616,7 +627,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := json.Unmarshal(params, &q); err != nil {
 			return nil, true, err
 		}
-		out, err := s.pullInTurn(ctx, machine, q)
+		out, err := s.a2aHop.PullInTurn(ctx, machine, q)
 		return out, true, err
 	case assistantwire.NodeToolErrorRecall:
 		var q assistantwire.ToolErrorRecallQuery
@@ -659,7 +670,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			main := s.isMainOn(ctx, machine, p.SessionID())
 			if !p.VerifiedLaneCaller(main) || p.Origin() == conversationhistory.OriginAside ||
 				main && !s.assistantCaller(ctx, machine, p.SessionID()) ||
-				!main && (!s.laneAgent(ctx, machine, p.SessionID()) || !s.a2aToolAllowed(ctx, s.a2aConfig(ctx), a2aRef{s.canonical(machine), p.SessionID()})) {
+				!main && (!s.laneAgent(ctx, machine, p.SessionID()) || !s.a2aHop.A2AToolAllowed(ctx, s.a2aHop.A2AConfig(ctx), a2ahop.Ref{s.canonical(machine), p.SessionID()})) {
 				return proto.TextResult("lane tool requires a verified caller with the matching role", true), true, nil
 			}
 			ctx = context.WithValue(ctx, verifiedLaneCallerKey{}, p.SessionID())
@@ -714,7 +725,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return larkxComponent(s).Dispatch(ctx, key, p.SessionID(), p.Name(), p.Args(), p.Origin(),
 					func(ctx context.Context, session, name string, args json.RawMessage, origin string) proto.ToolResult {
 						res := s.mcpCallWithOrigin(ctx, machine, session, name, args, true, origin)
-						return s.a2aAttachInTurn(ctx, session, res, machine)
+						return s.a2aHop.A2AAttachInTurn(ctx, session, res, machine)
 					})
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
@@ -739,7 +750,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), p.Assistant(), p.Origin())
 			if p.Assistant() {
-				res = s.a2aAttachInTurn(ctx, session, res, machine)
+				res = s.a2aHop.A2AAttachInTurn(ctx, session, res, machine)
 			}
 			return res
 		})
@@ -813,15 +824,11 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 	case assistantwire.EventClients:
 		var c assistantwire.Clients
 		if json.Unmarshal(params, &c) == nil {
-			s.fleet.mu.Lock()
-			before := s.fleet.clients.Viewing
-			wasOnline := s.fleet.clients.AppOnline
-			s.fleet.clients = c
-			s.fleet.mu.Unlock()
+			before, wasOnline := s.fleet.list.ObserveClients(c)
 			for _, ref := range c.Viewing {
 				s.cancelSessionRetirement(ref.MachineID, ref.SessionID)
 				if !slices.Contains(before, ref) {
-					s.recordSessionOpened(ctx, ref.MachineID, ref.SessionID)
+					s.fleet.list.Opened(ctx, activityHost{s}, ref.MachineID, ref.SessionID, time.Now().UTC())
 				}
 			}
 			if c.AppOnline && !wasOnline {
@@ -868,7 +875,7 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {
-			if m, ok := s.fleetMachine(string(p.MachineID)); ok {
+			if m, ok := s.fleetMachineByID(string(p.MachineID), false); ok {
 				s.markSeen(ctx, m.ID, string(p.SessionID), p.ObservedAtTime())
 			}
 		}

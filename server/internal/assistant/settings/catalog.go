@@ -26,6 +26,7 @@ const (
 	ToolSurfaceKey             = "assistant.sota_tool_surface"
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
 	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
+	AgentMemoryCrossProjectKey = "assistant.agent_memory_cross_project"
 	AgentMemorySearchKey       = "assistant.agent_memory_search"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
@@ -129,6 +130,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		AgentNotesDispatchKey:             LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
 		AgentNotesDispatchBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
+		AgentMemoryCrossProjectKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemoryCrossProjectKey}, i18n.En),
 		AgentMemorySearchKey:              LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemorySearchKey}, i18n.En),
 		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
 		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
@@ -159,12 +161,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		OutboundUserConfirmKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_user_confirm"),
-			About: "on (the default): under autonomous orchestration, every message sent as the owner (via gated commands or " +
-				"message_send) waits for the owner's card. off: a gated command that is exactly one send or reply whose whole " +
-				"text the card could show, or a message_send resolving to a unique enabled personal (user) sender, goes through " +
-				"the same autonomous checks and leaves the same audit and sent-as-user entries. Scripts, several calls in one " +
-				"command, text past the preview limit, mentions of everyone, bot_invite, ambiguous senders, comments, mail, " +
-				"reactions, privacy-reviewed sends, and every other outward write keep their card (and every message asks while " +
+			About: "on (the default): under autonomous orchestration, every message or outward extension write sent as the owner " +
+				"(via gated commands, message_send, or human_external extension mcp_tools writes) waits for the owner's card. " +
+				"off: a gated command that is exactly one send or reply whose whole text the card could show, a message_send " +
+				"resolving to a unique enabled personal (user) sender, or a human_external extension write with a complete " +
+				"non-truncated preview goes through the same autonomous checks and leaves the same redacted audit and " +
+				"sent-as-user entries. Scripts, several calls in one command, text past the preview limit, mentions of " +
+				"everyone, bot_invite, ambiguous senders, comments, mail, reactions, privacy-reviewed sends, credential/lock " +
+				"writes, and every other outward write keep their card (and every send asks while " +
 				"assistant.approval_inline_preview is off). Only the owner can change this key: even in autonomous mode " +
 				"persona_settings asks for the owner's card",
 			Value: "true or false (default true)",
@@ -244,6 +248,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Tool and skill usage",
 			About: "the main chat's last seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
+		},
+		"assistant.review_slot_gate": {
+			Title: "Independent task reviews",
+			About: "Keep reviewers on the original task. Shadow warns about missing parents. Enforce blocks those requests. Off keeps existing behavior.",
+			Value: `"off" (default), "shadow", "enforce" or {"mode":"shadow","directions":{"<direction>":"enforce"}}`,
 		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
@@ -571,6 +580,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 				"Applies to reviews from now on",
 			Value: "true or false (default false)",
 		},
+		InboxReconcileOverrideKey: {
+			Title: "Let the assistant close Inbox items with a pending suggestion or response review",
+			About: "Off by default. When on, the owner's assistant can close an item that still holds a pending suggestion awaiting confirmation or an owner response awaiting review. Closing discards the pending suggestion and response (and clears scheduled follow-up checks) without sending anything; evidence of resolution is optional. Undo reopens the item only. Every setting change requires owner confirmation.",
+			Value: "true or false (default false)",
+		},
 		"inbox.todo_forward.enabled": {
 			Title: "Auto-forward PR/Issue Inbox events to the bound to-do's Agent",
 			About: "off (the default): Inbox ingestion performs zero automatic forwards to task Agents. on: incoming Inbox items " +
@@ -732,6 +746,13 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "which launcher (model) new Persona conversations start with by default",
 			Value: "a launcher name from this setting's get",
 		},
+		MachineIDKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_machine_id"),
+			About: "which computer new Persona conversations and defaults inheriting the assistant placement run on by default; " +
+				"changing it moves future conversations immediately while existing conversations (including the main conversation) " +
+				"keep running where they are. Every change requires owner confirmation",
+			Value: "a registered computer ID from this setting's get",
+		},
 		"model_profiles.bindings": {
 			Title: "Model profile purpose and launcher bindings",
 			About: "one model profile's purpose bindings and managed-launcher model fields; set atomically patches the named profile at the revision read for its approval card, without applying current settings or changing tiers",
@@ -828,11 +849,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		"assistant.memory_applicability": {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_applicability"),
 			About: "off (the default): memory-extension entries are assembled exactly as before, even when they carry the optional " +
-				"where/who/when blocks, and no delivery journal is written. On: an entry with a block is checked against the current " +
+				"where/who/when blocks. On: an entry with a block is checked against the current " +
 				"system/space/project/task line, the main/leader/worker/background role and its start/end dates or closed to-do event; " +
 				"a proven mismatch is left out while unknown facts fail open. The existing sensitivity, owner-personal, scene, budget " +
-				"and per-turn deduplication rules are unchanged. The same switch records the extension-local entry ids actually " +
-				"delivered, the conversation, role, space/project, scene and time for 30 days; entry text is never recorded and the " +
+				"and per-turn deduplication rules are unchanged. Delivery journaling is independent of this switch: the manager records " +
+				"the extension-local entry ids actually delivered, the rendered byte total for each row, the conversation, role, " +
+				"space/project, scene and time for 30 days; entry text is never recorded and the " +
 				"memory lines shown to the assistant never print ids. An authorized memory extension can query its own ids and date " +
 				"range through assistant.memory_deliveries.list. Applies from the next message; off is the one-step rollback.",
 			Value: "true or false (default false)",
@@ -931,6 +953,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 const (
 	directionPromptSettingPrefix           = "direction."
 	directionPromptSettingSuffix           = ".prompt"
+	directionProjectSettingSuffix          = ".project"
 	directionAutoReviewPolicySettingSuffix = ".auto_review_policy"
 )
 
@@ -945,6 +968,21 @@ func DirectionPromptID(key string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionPromptSettingSuffix)
+	return id, id != ""
+}
+
+// DirectionProjectKey names a direction's knowledge-base project binding proposal (#32649). The value itself lives in
+// assistant.conversation_projects; the key only carries the approval card and the location check.
+func DirectionProjectKey(id string) string {
+	return directionPromptSettingPrefix + id + directionProjectSettingSuffix
+}
+
+// DirectionProjectID recognizes the keys owned by direction project proposals.
+func DirectionProjectID(key string) (string, bool) {
+	if !strings.HasPrefix(key, directionPromptSettingPrefix) || !strings.HasSuffix(key, directionProjectSettingSuffix) {
+		return "", false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(key, directionPromptSettingPrefix), directionProjectSettingSuffix)
 	return id, id != ""
 }
 
@@ -978,6 +1016,7 @@ var CardTitleKeys = map[string]string{
 	"web.fonts.mono":                                "title_web_mono",
 	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
 	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
+	AgentMemoryCrossProjectKey:                      "title_agent_memory_cross_project",
 	AgentMemorySearchKey:                            "title_agent_memory_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
@@ -994,6 +1033,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",
+	MachineIDKey:                                    "title_machine_id",
 	LaunchersHiddenKey:                              "title_launcher",
 	"assistant.recording_days":                      "title_recording_days",
 	"assistant.recording_audio_days":                "title_recording_audio_days",
@@ -1026,6 +1066,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.inbox_signals":                       "title_inbox_signals",
 	"assistant.auto_supervision_messages":           "title_auto_supervision_messages",
 	"assistant.auto_supervision_mode":               "title_auto_supervision_mode",
+	InboxReconcileOverrideKey:                       "title_inbox_reconcile_override",
 	"inbox.todo_forward.enabled":                    "title_inbox_todo_forward",
 	"tasks.require_owner_acceptance":                "title_require_owner_acceptance",
 	"inbox.triage_cooldown_minutes":                 "title_inbox_triage_cooldown_minutes",
@@ -1090,7 +1131,7 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 		entry.About = i18n.T(lang, prefix+"about_agent_notes_dispatch_bytes")
 		entry.Value = i18n.T(lang, prefix+"value_agent_notes_dispatch_bytes")
 		return entry
-	case AgentMemorySearchKey:
+	case AgentMemorySearchKey, AgentMemoryCrossProjectKey:
 		suffix := strings.TrimPrefix(entry.Key, "assistant.")
 		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
 		entry.About = i18n.T(lang, prefix+"about_"+suffix)

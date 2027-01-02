@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,7 +63,7 @@ func TestAgentStartStopsWhenSupervisionCannotBeStored(t *testing.T) {
 	if len(f.starts) != 0 {
 		t.Fatalf("session.start ran without a supervision ledger: %+v", f.starts)
 	}
-	todos := s.todosOf(context.Background(), "*")
+	todos := s.book().ConversationHistory(context.Background(), "*")
 	if len(todos) != 1 || todos[0].DoneAt == nil || todos[0].Supervision != nil || len(todos[0].Agents) != 0 {
 		t.Fatalf("failed preparation left an unsupervised task: %+v", todos)
 	}
@@ -72,7 +74,7 @@ func TestDirectionTodoStopsWhenSupervisionCannotBeStored(t *testing.T) {
 	if _, err := s.createDirectionTodo(context.Background(), "conv1", "direction piece", "", db.TodoEdit{}); err == nil {
 		t.Fatal("createDirectionTodo succeeded without its supervision ledger")
 	}
-	if got := s.todosOf(context.Background(), "*"); len(got) != 0 {
+	if got := s.book().ConversationHistory(context.Background(), "*"); len(got) != 0 {
 		t.Fatalf("failed supervision left a direction card behind: %+v", got)
 	}
 }
@@ -94,7 +96,7 @@ func TestTaskPlanSupervisionFailureSurvivesCallerCancellation(t *testing.T) {
 	if len(f.starts) != 0 {
 		t.Fatalf("session.start ran after caller cancellation and a supervision failure: %+v", f.starts)
 	}
-	todos := s.todosOf(context.Background(), "*")
+	todos := s.book().ConversationHistory(context.Background(), "*")
 	if len(todos) != 1 || todos[0].DoneAt == nil || !strings.Contains(todos[0].StartError, "injected supervision write failure") ||
 		len(todos[0].Agents) != 0 {
 		t.Fatalf("caller cancellation lost the failed prepared card: %+v", todos)
@@ -126,7 +128,7 @@ func TestQuietTaskTellsTheMainConversation(t *testing.T) {
 	if !strings.Contains(feedKinds(s, "conv1"), "receipt") {
 		t.Error("no receipt")
 	}
-	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != reviewPending {
+	if now := todoNow(s, todo.ID); now.DoneAt != nil || now.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("todo = %+v, %+v", now, now.Supervision)
 	}
 	time.Sleep(3 * quietNoticeDelay)
@@ -188,19 +190,19 @@ func TestQuietNoticeWaitsForTheTurn(t *testing.T) {
 	f.setSessions("server", busy)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "第一次做完", 0)
-	waitFor(t, "the notice to queue", func() bool { return s.queuedFor("conv1") == 1 })
+	waitFor(t, "the notice to queue", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "第二次做完", 0)
 	waitFor(t, "the next message, due, to take the queued one's place", func() bool {
-		return slices.ContainsFunc(queuedRelays(s, "conv1"), func(m relayMsg) bool { return strings.Contains(m.Text, "第二次做完") })
+		return slices.ContainsFunc(queuedRelays(s, "conv1"), func(m relay.Message) bool { return strings.Contains(m.Text, "第二次做完") })
 	}) // the checks below, one queued and nothing sent, are taken at the replacement
-	if n := s.queuedFor("conv1"); n != 1 {
+	if n := s.relays.QueueCount("conv1"); n != 1 {
 		t.Fatalf("%d queued", n)
 	}
-	if waiting, ok := s.relayWaitingFor("conv1"); !ok || !waiting {
+	if waiting, ok := s.relays.WaitingFor("conv1"); !ok || !waiting {
 		t.Fatalf("relayWaitingFor = (%v, %v), want (true, true)", waiting, ok)
 	}
-	if q, ok := s.queuedRelays(); !ok || len(q["conv1"]) != 0 {
+	if q, ok := s.relays.WaitingSenders(context.Background()); !ok || len(q["conv1"]) != 0 {
 		t.Fatalf("supervision message leaked into queuedRelays: ok=%v shown=%q", ok, q["conv1"])
 	}
 	if len(f.notices()) != 0 {
@@ -326,12 +328,12 @@ func TestGoldenTaskNotice(t *testing.T) {
 		n         quietNotice
 		retryWith string
 	}{
-		{"done", quietNotice{todo: Todo{Title: "修登录崩溃"}, machine: "box", state: "done", text: "修好了，PR：https://github.com/o/r/pull/1"}, ""},
-		{"needs", quietNotice{todo: Todo{Title: "修登录崩溃"}, machine: "box", state: "needs", ask: "- 用哪个分支？（选项：main / dev）"}, ""},
-		{"interrupted_after_needs", quietNotice{todo: Todo{Title: "整理材料"}, state: "interrupted", earlier: []string{"等过用户"}, text: "API Error: 529 overloaded"}, ""},
-		{"failed", quietNotice{todo: Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 现在离线"}, ""},
+		{"done", quietNotice{todo: todobook.Todo{Title: "修登录崩溃"}, machine: "box", state: "done", text: "修好了，PR：https://github.com/o/r/pull/1"}, ""},
+		{"needs", quietNotice{todo: todobook.Todo{Title: "修登录崩溃"}, machine: "box", state: "needs", ask: "- 用哪个分支？（选项：main / dev）"}, ""},
+		{"interrupted_after_needs", quietNotice{todo: todobook.Todo{Title: "整理材料"}, state: "interrupted", earlier: []string{"等过用户"}, text: "API Error: 529 overloaded"}, ""},
+		{"failed", quietNotice{todo: todobook.Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 现在离线"}, ""},
 		// its launcher could not start there (#10365): the card's other launcher is named
-		{"failed_retry_with", quietNotice{todo: Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 上新开的终端运行不了「work」"}, "claude"},
+		{"failed_retry_with", quietNotice{todo: todobook.Todo{Title: "整理材料"}, machine: "box", state: "failed", text: "box 上新开的终端运行不了「work」"}, "claude"},
 	} {
 		golden(t, "task_notice."+c.name, renderNotice(&c.n, false, c.retryWith))
 	}
@@ -411,8 +413,8 @@ func TestStartWithReportTasks(t *testing.T) {
 }
 
 func TestGoldenTaskNoticeReporting(t *testing.T) {
-	golden(t, "task_notice.reporting_done", renderNotice(&quietNotice{todo: Todo{Title: "提 MR"}, machine: "box", state: "done", text: "MR：https://example.com/mr/7"}, true, ""))
-	golden(t, "task_notice.reporting_needs", renderNotice(&quietNotice{todo: Todo{Title: "提 MR"}, machine: "box", state: "needs", ask: "- 合到哪个分支？"}, true, ""))
+	golden(t, "task_notice.reporting_done", renderNotice(&quietNotice{todo: todobook.Todo{Title: "提 MR"}, machine: "box", state: "done", text: "MR：https://example.com/mr/7"}, true, ""))
+	golden(t, "task_notice.reporting_needs", renderNotice(&quietNotice{todo: todobook.Todo{Title: "提 MR"}, machine: "box", state: "needs", ask: "- 合到哪个分支？"}, true, ""))
 }
 
 // A needs notice already queued behind its conversation's turn is dropped when the user deals with the card
@@ -448,7 +450,7 @@ func TestQuietNeedsNoticeDroppedWhenAnswered(t *testing.T) {
 			agentTurn(s, f, proto.StatusBlocked, "", 1)
 			s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
 			if tc.queued {
-				waitFor(t, "the notice to queue", func() bool { return s.queuedFor("lark1") == 1 })
+				waitFor(t, "the notice to queue", func() bool { return s.relays.QueueCount("lark1") == 1 })
 			}
 			pending, status := 0, proto.StatusWorking
 			if tc.stillWaits {
@@ -464,7 +466,7 @@ func TestQuietNeedsNoticeDroppedWhenAnswered(t *testing.T) {
 					t.Fatal("the waiting notice stayed in its delay window after the answer")
 				}
 			}
-			if q := s.queuedFor("lark1"); q != tc.wantSent {
+			if q := s.relays.QueueCount("lark1"); q != tc.wantSent {
 				t.Fatalf("%d queued, want %d", q, tc.wantSent)
 			}
 			idleLark := busy1
@@ -510,9 +512,9 @@ func TestQueuedNeedsNoticeRecheckedAtDrain(t *testing.T) {
 			}
 			agentTurn(s, f, proto.StatusBlocked, "", 1)
 			s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
-			waitFor(t, "the notice to queue", func() bool { return s.queuedFor("lark1") == 1 })
+			waitFor(t, "the notice to queue", func() bool { return s.relays.QueueCount("lark1") == 1 })
 			s.InteractionResolved(ctx, InteractionResolved{Interaction: ix, Resolution: resolution, Status: "resolved"})
-			if q := s.queuedFor("lark1"); q != 1 {
+			if q := s.relays.QueueCount("lark1"); q != 1 {
 				t.Fatalf("a still-blocked node was read as answered: %d queued", q)
 			}
 			idleLark := busy1
@@ -524,7 +526,7 @@ func TestQueuedNeedsNoticeRecheckedAtDrain(t *testing.T) {
 				f.mu.Unlock()
 				s.drainRelays("server", []proto.Session{idleLark})
 				time.Sleep(50 * time.Millisecond) // longer than the bounded retries, far below their cap
-				if q, sent := s.queuedFor("lark1"), f.sentTo("lark1"); q != 1 || sent != 0 {
+				if q, sent := s.relays.QueueCount("lark1"), f.sentTo("lark1"); q != 1 || sent != 0 {
 					t.Fatalf("an unreachable node was read as answered: %d queued, %d sent", q, sent)
 				}
 				f.mu.Lock()
@@ -541,7 +543,7 @@ func TestQueuedNeedsNoticeRecheckedAtDrain(t *testing.T) {
 				agentTurn(s, f, proto.StatusWorking, "", 0) // the node caught up with the answer
 				s.drainRelays("server", []proto.Session{idleLark})
 			}
-			waitFor(t, "the stale notice to leave the queue", func() bool { return s.queuedFor("lark1") == 0 })
+			waitFor(t, "the stale notice to leave the queue", func() bool { return s.relays.QueueCount("lark1") == 0 })
 			time.Sleep(2 * quietNoticeDelay)
 			if got := f.sentTo("lark1"); got != 0 {
 				t.Fatalf("%d stale notice(s) sent", got)
@@ -568,25 +570,24 @@ func TestQueuedDoneNoticeSurvivesAnsweredCard(t *testing.T) {
 		Questions: []proto.Question{{Question: "用哪个分支？"}}}
 	agentTurn(s, f, proto.StatusBlocked, "", 1)
 	s.InteractionRaised(ctx, InteractionRaised{Interaction: ix})
-	waitFor(t, "the needs notice to queue", func() bool { return s.queuedFor("lark1") == 1 })
+	waitFor(t, "the needs notice to queue", func() bool { return s.relays.QueueCount("lark1") == 1 })
 	agentTurn(s, f, proto.StatusDone, "做完了", 0)
 	waitFor(t, "the done notice to take its place", func() bool {
-		s.relays.mu.Lock()
-		defer s.relays.mu.Unlock()
-		q := s.relays.st.Queue["lark1"]
+		rs := relayNow(t, s)
+		q := rs.Queue["lark1"]
 		return len(q) == 1 && q[0].State == "done"
 	})
 	s.InteractionResolved(ctx, InteractionResolved{Interaction: ix,
 		Resolution: proto.Resolution{Answers: map[string]string{"用哪个分支？": "main"}}, Status: "resolved"})
-	if q := s.queuedFor("lark1"); q != 1 {
+	if q := s.relays.QueueCount("lark1"); q != 1 {
 		t.Fatalf("the done notice was dropped as a stale question: %d queued", q)
 	}
 	idleLark := busy1
 	idleLark.Status = proto.StatusIdle
 	f.setSessions("server", idle1, idleLark)
 	s.drainRelays("server", []proto.Session{idleLark})
-	waitFor(t, "the done notice to go out", func() bool { return f.sentTo("lark1") == 1 && s.queuedFor("lark1") == 0 })
-	if q := s.queuedFor("lark1"); q != 0 {
+	waitFor(t, "the done notice to go out", func() bool { return f.sentTo("lark1") == 1 && s.relays.QueueCount("lark1") == 0 })
+	if q := s.relays.QueueCount("lark1"); q != 0 {
 		t.Fatalf("%d notice(s) still queued", q)
 	}
 }
@@ -597,7 +598,7 @@ func TestQueuedDoneNoticeSurvivesAnsweredCard(t *testing.T) {
 func TestTaskNeedsRecheckReachability(t *testing.T) {
 	ctx := context.Background()
 	// Not registered with the service, so no background loop asks box.
-	waitingTodo := Todo{ID: "needs", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+	waitingTodo := todobook.Todo{ID: "needs", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}}
 
 	t.Run("unreachable is unknown, retried and bounded", func(t *testing.T) {
 		s, f := newQuietService(t)
@@ -642,7 +643,7 @@ func TestTaskNeedsRecheckReachability(t *testing.T) {
 		f.setSessions("box",
 			proto.Session{SessionID: "s1", MachineID: "box"},
 			proto.Session{SessionID: "s2", MachineID: "box"})
-		todo := Todo{ID: "two-agents", Agents: []TodoAgent{
+		todo := todobook.Todo{ID: "two-agents", Agents: []todobook.TodoAgent{
 			{MachineID: "box", SessionID: "s1"}, {MachineID: "box", SessionID: "s2"}}}
 		before := f.sessionsListCalls("box")
 		agents, reached := s.taskAgentsReached(ctx, todo)
@@ -736,11 +737,11 @@ func TestReportingConversationTaskReviewStaysWithMain(t *testing.T) {
 // dropped: it goes out once the queue reads again.
 func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	st := &memStore{}
-	st.FailKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, f := newQuietServiceOn(t, st)
 	busy := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 	f.setSessions("server", busy)
-	todo := Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
+	todo := todobook.Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
 	b := &s.quiet
 	b.mu.Lock()
 	b.pending = map[string]*quietNotice{todo.ID: {todo: todo, machine: "box", state: "done", text: "修好了"}}
@@ -757,8 +758,8 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 		t.Fatalf("sent into a busy conversation: %q", n)
 	}
 
-	st.FailKey(relayKey, nil)
-	waitFor(t, "the notice queued once the queue reads", func() bool { return s.queuedFor("conv1") == 1 })
+	st.FailKey(relayStateKey, nil)
+	waitFor(t, "the notice queued once the queue reads", func() bool { return s.relays.QueueCount("conv1") == 1 })
 	idle := busy
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
@@ -772,8 +773,8 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	b.mu.Lock()
 	left := b.pending[todo.ID]
 	b.mu.Unlock()
-	if left != nil || s.queuedFor("conv1") != 0 {
-		t.Fatalf("after it went out: pending %+v, %d queued", left, s.queuedFor("conv1"))
+	if left != nil || s.relays.QueueCount("conv1") != 0 {
+		t.Fatalf("after it went out: pending %+v, %d queued", left, s.relays.QueueCount("conv1"))
 	}
 }
 
@@ -781,16 +782,16 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 // says the earlier state.
 func TestQuietNoticeUnqueuedFoldsIntoANewerOne(t *testing.T) {
 	st := &memStore{}
-	st.FailKey(relayKey, errors.New("database hiccup"))
+	st.FailKey(relayStateKey, errors.New("database hiccup"))
 	s, _ := newQuietServiceOn(t, st)
-	todo := Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
+	todo := todobook.Todo{ID: "t1", Title: "甲", Origin: "conv1", Quiet: true}
 	newer := &quietNotice{todo: todo, state: "done"}
 	b := &s.quiet
 	b.mu.Lock()
 	b.pending = map[string]*quietNotice{todo.ID: newer}
 	b.mu.Unlock()
 	lost := &quietNotice{todo: todo, state: "needs", ask: "用哪个分支？"}
-	if s.queueNotice(todo.ID, lost, "conv1", relayMsg{From: todo.ID, Tool: noticeTool}) {
+	if s.queueNotice(todo.ID, lost, "conv1", relay.Message{From: todo.ID, Tool: relay.NoticeTool}) {
 		t.Fatal("queued with the relay queue unreadable")
 	}
 	b.mu.Lock()

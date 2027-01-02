@@ -10,6 +10,9 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -36,6 +39,33 @@ type preparedApprovalStore interface {
 	ClaimPreparedApprovalExecution(ctx context.Context, interactionID string, createdAt, now time.Time) (claimed bool, state string, err error)
 	FinishPreparedApproval(ctx context.Context, interactionID string, createdAt time.Time, state string) error
 	ScanPreparedApprovalsByState(ctx context.Context, state string, visit func(interactionID string, createdAt, expiresAt time.Time, envelope []byte) error) error
+}
+
+var (
+	_ preparedApprovalStore               = (*approvalstore.Store)(nil)
+	_ preparedApprovalLifecycleStore      = (*approvalstore.Store)(nil)
+	_ preparedApprovalCheckedReserveStore = (*approvalstore.Store)(nil)
+)
+
+func (c *Component) preparedStore() (preparedApprovalStore, bool) {
+	if c == nil || c.host == nil {
+		return nil, false
+	}
+	return approvalstore.Resolve[preparedApprovalStore](c.host.Store())
+}
+
+func (c *Component) lifecycleStore() (preparedApprovalLifecycleStore, bool) {
+	if c == nil || c.host == nil {
+		return nil, false
+	}
+	return approvalstore.Resolve[preparedApprovalLifecycleStore](c.host.Store())
+}
+
+func (c *Component) checkedReserveStore() (preparedApprovalCheckedReserveStore, bool) {
+	if c == nil || c.host == nil {
+		return nil, false
+	}
+	return approvalstore.Resolve[preparedApprovalCheckedReserveStore](c.host.Store())
 }
 
 // interactionRecords is the store's interaction history (the root's interactionRecorder, fleet_delegate.go): a card's
@@ -73,16 +103,16 @@ func (c *Component) ensurePreparedExecutorsLocked() {
 		b.entries = map[string]preparedExecutorEntry{}
 	}
 	b.entries[approvalops.FamilyAssistantSetting] = preparedExecutorEntry{execute: c.executeDurableAssistantSetting}
-	b.entries[approvalops.FamilyExternalSources] = preparedExecutorEntry{execute: c.host.ExecuteExternalSources}
-	b.entries[approvalops.FamilyRepositoryAdd] = preparedExecutorEntry{execute: c.host.ExecuteRepositoryAdd}
-	b.entries[approvalops.FamilyMessageSend] = preparedExecutorEntry{
-		execute: c.host.ExecuteMessageSend,
-		discard: c.host.DiscardMessageSend,
+	if c.sourcesOf != nil {
+		b.entries[approvalops.FamilyExternalSources] = preparedExecutorEntry{
+			execute: c.executeExternalSources,
+		}
 	}
-	if c.host.HubKeepsSettings() {
-		b.entries[approvalops.FamilyHubSetting] = preparedExecutorEntry{
-			execute: c.executeDurableHubSetting,
-			discard: c.discardDurableHubSetting,
+	b.entries[approvalops.FamilyRepositoryAdd] = preparedExecutorEntry{execute: c.executeRepositoryAdd}
+	if c.messagesOf != nil {
+		b.entries[approvalops.FamilyMessageSend] = preparedExecutorEntry{
+			execute: c.executeMessageSend,
+			discard: c.discardMessageSend,
 		}
 	}
 }
@@ -112,6 +142,15 @@ func (c *Component) SetExtensions(e any) {
 }
 
 func (c *Component) preparedExecutorFor(family string) (preparedExecutorEntry, bool) {
+	if family == approvalops.FamilyHubSetting {
+		if c.hubBridge() == nil {
+			return preparedExecutorEntry{}, false
+		}
+		return preparedExecutorEntry{
+			execute: c.executeDurableHubSetting,
+			discard: c.discardDurableHubSetting,
+		}, true
+	}
 	b := &c.preparedExec
 	b.mu.RLock()
 	initialized := b.initialized
@@ -158,15 +197,15 @@ func sameTimestampMicro(a, b time.Time) bool {
 func TerminalState(status string) string {
 	switch status {
 	case "resolved":
-		return db.PreparedApprovalCompleted
+		return approvalstore.PreparedApprovalCompleted
 	case "denied":
-		return db.PreparedApprovalDenied
+		return approvalstore.PreparedApprovalDenied
 	case "expired":
-		return db.PreparedApprovalExpired
+		return approvalstore.PreparedApprovalExpired
 	case "failed":
-		return db.PreparedApprovalFailed
+		return approvalstore.PreparedApprovalFailed
 	default:
-		return db.PreparedApprovalCancelled
+		return approvalstore.PreparedApprovalCancelled
 	}
 }
 
@@ -180,7 +219,7 @@ func (c *Component) Persist(ctx context.Context, ix proto.Interaction, op approv
 // SaveExpiry moves the stored row of card ix's durable descriptor d to deadline, and returns the
 // descriptor with that deadline for the card to keep. It returns nil and no error when there is no store to keep it.
 func (c *Component) SaveExpiry(ctx context.Context, ix proto.Interaction, d approvalops.Durable, deadline time.Time) (*approvalops.Durable, error) {
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return nil, nil
 	}
@@ -189,7 +228,7 @@ func (c *Component) SaveExpiry(ctx context.Context, ix proto.Interaction, d appr
 	if err != nil {
 		return nil, err
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	if err := st.UpdatePreparedApprovalExpiry(writeCtx, ix.ID, ix.CreatedAt, deadline, envelope); err != nil {
 		return nil, err
@@ -206,11 +245,11 @@ func (c *Component) Claim(ctx context.Context, ix proto.Interaction, d *approval
 	if d == nil {
 		return nil
 	}
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return nil
 	}
-	claimCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	claimCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	claimed, state, err := st.ClaimPreparedApprovalExecution(claimCtx, ix.ID, ix.CreatedAt, time.Now().UTC())
 	if err != nil {
@@ -219,26 +258,26 @@ func (c *Component) Claim(ctx context.Context, ix proto.Interaction, d *approval
 	if claimed {
 		return nil
 	}
-	if state == db.PreparedApprovalWithdrawn {
+	if state == approvalstore.PreparedApprovalWithdrawn {
 		return fmt.Errorf("%w: %w", ErrWithdrawn, approvalops.ErrNotApplied)
 	}
-	if state == db.PreparedApprovalExecuting || state == db.PreparedApprovalFailed || state == db.PreparedApprovalUncertain {
+	if state == approvalstore.PreparedApprovalExecuting || state == approvalstore.PreparedApprovalFailed || state == approvalstore.PreparedApprovalUncertain {
 		return fmt.Errorf("%w: durable approval state is %s", ErrExecutionUncertain, state)
 	}
 	return fmt.Errorf("%w: durable approval is no longer claimable (%s)", approvalops.ErrNotApplied, cmp.Or(state, "missing"))
 }
 
-// Finish ends card ix's durable row in state (a db.PreparedApproval* state); a failed write is only logged.
+// Finish ends card ix's durable row in state (an approvalstore.PreparedApproval* state); a failed write is only logged.
 func (c *Component) Finish(ctx context.Context, ix proto.Interaction, d *approvalops.Durable, state string) {
 	c.ClearCardNotice(ix.ID, ix.CreatedAt)
 	if d == nil {
 		return
 	}
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return
 	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.historyTimeout())
 	defer cancel()
 	if err := st.FinishPreparedApproval(writeCtx, ix.ID, ix.CreatedAt, state); err != nil {
 		c.host.Logf("finish prepared approval %s (%s): %v", ix.ID, state, err)
@@ -258,14 +297,14 @@ func readPreparedApprovalWithClock(ctx context.Context, st preparedApprovalStore
 // its deadline passed, cancelled otherwise.
 func (c *Component) FinishExpired(ctx context.Context, ix proto.Interaction) {
 	c.ClearCardNotice(ix.ID, ix.CreatedAt)
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	state, createdAt, expiresAt, dbNow, envelope, found, err := readPreparedApprovalWithClock(readCtx, st, ix.ID)
 	cancel()
-	if err != nil || !found || state != db.PreparedApprovalPending {
+	if err != nil || !found || state != approvalstore.PreparedApprovalPending {
 		return
 	}
 	var d approvalops.Durable
@@ -280,11 +319,11 @@ func (c *Component) FinishExpired(ctx context.Context, ix proto.Interaction) {
 	if !dbNow.IsZero() {
 		refNow = dbNow
 	}
-	targetState := db.PreparedApprovalCancelled
+	targetState := approvalstore.PreparedApprovalCancelled
 	if !expiresAt.After(refNow) {
-		targetState = db.PreparedApprovalExpired
+		targetState = approvalstore.PreparedApprovalExpired
 	}
-	writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	_ = st.FinishPreparedApproval(writeCtx, ix.ID, createdAt, targetState)
 	cancel()
 }
@@ -294,15 +333,15 @@ func (c *Component) FinishExpired(ctx context.Context, ix proto.Interaction) {
 // (marked 'failed' with uncertain-outcome notice); orphaned composing rows are
 // cancelled and their placeholder journal entries aborted.
 func (c *Component) ReconcileInterrupted(ctx context.Context) {
-	c.ReconcileInterruptedWithAbort(ctx, nil)
+	c.reconcileInterruptedWithAbort(ctx, nil)
 }
 
-// ReconcileInterruptedWithAbort is ReconcileInterrupted with the root's locked
+// reconcileInterruptedWithAbort is ReconcileInterrupted with the root's locked
 // journal abort hook so orphaned 'composing' entries are removed cleanly under
 // the root's journal mutex without a self-relay notice.
-func (c *Component) ReconcileInterruptedWithAbort(ctx context.Context, abortJournal func(context.Context, proto.Interaction)) {
+func (c *Component) reconcileInterruptedWithAbort(ctx context.Context, abortJournal func(context.Context, proto.Interaction)) {
 	c.ReconcileInterruptedSends(ctx)
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return
 	}
@@ -317,8 +356,8 @@ func (c *Component) reconcileExecutingRows(ctx context.Context, st preparedAppro
 		envelope  []byte
 	}
 	var rows []interruptedRow
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
-	err := st.ScanPreparedApprovalsByState(readCtx, db.PreparedApprovalExecuting, func(id string, createdAt, _ time.Time, envelope []byte) error {
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
+	err := st.ScanPreparedApprovalsByState(readCtx, approvalstore.PreparedApprovalExecuting, func(id string, createdAt, _ time.Time, envelope []byte) error {
 		rows = append(rows, interruptedRow{id: id, createdAt: createdAt, envelope: append([]byte(nil), envelope...)})
 		return nil
 	})
@@ -332,15 +371,15 @@ func (c *Component) reconcileExecutingRows(ctx context.Context, st preparedAppro
 		hasDurable := json.Unmarshal(row.envelope, &d) == nil
 
 		// Never touch an execution actively owned by this live manager process.
-		liveCreatedAt, live := c.host.LivePreparedCreatedAt(row.id)
+		liveCreatedAt, live := c.livePreparedCreatedAt(row.id)
 		ownedByLive := live &&
 			(sameTimestampMicro(liveCreatedAt, row.createdAt) || (hasDurable && liveCreatedAt.Equal(d.CreatedAt())))
 		if ownedByLive {
 			continue
 		}
 
-		writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
-		finErr := st.FinishPreparedApproval(writeCtx, row.id, row.createdAt, db.PreparedApprovalFailed)
+		writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
+		finErr := st.FinishPreparedApproval(writeCtx, row.id, row.createdAt, approvalstore.PreparedApprovalFailed)
 		cancel()
 		if finErr != nil {
 			c.host.Logf("mark interrupted prepared approval %s failed: %v", row.id, finErr)
@@ -363,7 +402,7 @@ func (c *Component) reconcileExecutingRows(ctx context.Context, st preparedAppro
 			}
 		}
 		if recStore, ok := c.host.Store().(interactionRecords); ok {
-			rcCtx, rcCancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+			rcCtx, rcCancel := context.WithTimeout(ctx, c.historyTimeout())
 			rec, rcErr := recStore.InteractionRecord(rcCtx, row.id)
 			rcCancel()
 			if rcErr == nil && rec != nil && sameTimestampMicro(rec.Interaction.CreatedAt, row.createdAt) {
@@ -371,10 +410,10 @@ func (c *Component) reconcileExecutingRows(ctx context.Context, st preparedAppro
 			}
 		}
 		r := proto.Resolution{Dismiss: true, Reason: "assistant_restarted"}
-		histErr := c.host.RecordEndBy(ix, "failed", db.EndedByCleared, &r)
-		c.host.TellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
+		histErr := c.host.RecordEndOccurrenceStrictBy(ix, "failed", db.EndedByCleared, &r)
+		c.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 		if ix.MachineID != "" && ix.SessionID != "" {
-			c.host.FinishJournal(ctx, ix, "failed", journalUncertainApplyText, histErr == nil)
+			c.finishJournal(ctx, ix, "failed", journalUncertainApplyText, histErr == nil)
 		}
 	}
 }
@@ -383,21 +422,21 @@ func (c *Component) reconcileExecutingRows(ctx context.Context, st preparedAppro
 // after a restart: the live manager owns it (owns), or its prepared_approvals row and its interaction both still wait,
 // unexpired, for an answer that a known executor can carry out.
 func (c *Component) RetainWaiting(ctx context.Context, id string, createdAt time.Time, owns func() bool) (bool, error) {
-	return c.RetainWaitingWithAbort(ctx, JournalEntry{ID: id, CreatedAt: createdAt}, owns, nil)
+	return c.retainWaitingWithAbort(ctx, JournalEntry{ID: id, CreatedAt: createdAt}, owns, nil)
 }
 
-// RetainWaitingWithAbort is RetainWaiting with the root's locked journal abort hook so an
+// retainWaitingWithAbort is RetainWaiting with the root's locked journal abort hook so an
 // unfinished journal entry whose durable row already transitioned to 'withdrawn' before a crash
 // is cleanly aborted instead of being terminalized as a generic restart cancellation.
-func (c *Component) RetainWaitingWithAbort(ctx context.Context, entry JournalEntry, owns func() bool, abortJournal func(context.Context, proto.Interaction)) (bool, error) {
+func (c *Component) retainWaitingWithAbort(ctx context.Context, entry JournalEntry, owns func() bool, abortJournal func(context.Context, proto.Interaction)) (bool, error) {
 	if owns() {
 		return true, nil
 	}
-	st, ok := c.host.Store().(preparedApprovalStore)
+	st, ok := c.preparedStore()
 	if !ok {
 		return false, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	defer cancel()
 	state, storedAt, expiresAt, dbNow, envelope, found, err := readPreparedApprovalWithClock(readCtx, st, entry.ID)
 	if err != nil {
@@ -408,7 +447,7 @@ func (c *Component) RetainWaitingWithAbort(ctx context.Context, entry JournalEnt
 	}
 	var d approvalops.Durable
 	hasDurable := len(envelope) > 0 && json.Unmarshal(envelope, &d) == nil && d.Family() != ""
-	if state == db.PreparedApprovalWithdrawn {
+	if state == approvalstore.PreparedApprovalWithdrawn {
 		matches := entry.CreatedAt.IsZero() || sameTimestampMicro(storedAt, entry.CreatedAt) || (hasDurable && d.CreatedAt().Equal(entry.CreatedAt))
 		if matches {
 			var rec *db.InteractionRecord
@@ -451,7 +490,7 @@ func (c *Component) RetainWaitingWithAbort(ctx context.Context, entry JournalEnt
 		}
 		return false, nil
 	}
-	if state == db.PreparedApprovalUncertain {
+	if state == approvalstore.PreparedApprovalUncertain {
 		matches := entry.CreatedAt.IsZero() || sameTimestampMicro(storedAt, entry.CreatedAt) || (hasDurable && d.CreatedAt().Equal(entry.CreatedAt))
 		if matches {
 			var rec *db.InteractionRecord
@@ -483,19 +522,19 @@ func (c *Component) RetainWaitingWithAbort(ctx context.Context, entry JournalEnt
 			}
 			c.ClearCardNotice(ix.ID, ix.CreatedAt)
 			res := proto.Resolution{Dismiss: true, Reason: "assistant_restarted"}
-			histErr := c.host.RecordEnd(ix, "failed", &res)
-			c.host.TellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
+			histErr := c.strictRecordEnd(ix, "failed", &res)
+			c.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 			journalIx := ix
 			if !entry.CreatedAt.IsZero() {
 				journalIx.CreatedAt = entry.CreatedAt
 			}
 			if journalIx.MachineID != "" && journalIx.SessionID != "" {
-				c.host.FinishJournal(ctx, journalIx, "failed", journalUncertainApplyText, histErr == nil)
+				c.finishJournal(ctx, journalIx, "failed", journalUncertainApplyText, histErr == nil)
 			}
 		}
 		return false, nil
 	}
-	if state != db.PreparedApprovalPending || !hasDurable {
+	if state != approvalstore.PreparedApprovalPending || !hasDurable {
 		return false, nil
 	}
 	recorder, ok := c.host.Store().(interactionRecords)
@@ -550,14 +589,14 @@ func (snap RestoreSnapshot) HasJournal() bool { return snap.hasJournal }
 // ReadForRestore reads the prepared_approvals row of card ix, which a restart is about to restore, from store; a card
 // that is no durable prepared approval has none.
 func (c *Component) ReadForRestore(ctx context.Context, store platform.Store, ix proto.Interaction) (RestoreSnapshot, error) {
-	if ix.Detachable || ix.Kind != proto.IxPermission || !ix.Resumable || c.host.RestoresItself(ix) {
+	if ix.Detachable || ix.Kind != proto.IxPermission || !ix.Resumable || OwnerCard(ix) || ownercard.IsProposal(ix) {
 		return RestoreSnapshot{}, nil
 	}
-	st, ok := store.(preparedApprovalStore)
+	st, ok := approvalstore.Resolve[preparedApprovalStore](store)
 	if !ok {
 		return RestoreSnapshot{}, nil
 	}
-	readCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	readCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 	state, createdAt, expiresAt, dbNow, envelope, found, err := readPreparedApprovalWithClock(readCtx, st, ix.ID)
 	cancel()
 	if err != nil {
@@ -576,8 +615,14 @@ func (c *Component) ReadForRestore(ctx context.Context, store platform.Store, ix
 	if err := json.Unmarshal(envelope, &snap.durable); err == nil {
 		snap.validDurable = true
 	}
-	jCtx, jCancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
-	hasJournal, jErr := c.host.HasApprovalJournal(jCtx, ix)
+	jCtx, jCancel := context.WithTimeout(ctx, c.historyTimeout())
+	steps, journalPort := c.journal()
+	if steps == nil {
+		jCancel()
+		return RestoreSnapshot{}, journalUnavailable
+	}
+	_, hasJournal, jErr := steps.Record(c.host, jCtx, ix)
+	_ = journalPort
 	jCancel()
 	if jErr != nil {
 		return RestoreSnapshot{}, jErr
@@ -601,24 +646,24 @@ func (c *Component) RestoreLocked(stored proto.Interaction, snap RestoreSnapshot
 	if !snap.validDurable && !sameTimestampMicro(snap.createdAt, stored.CreatedAt) {
 		return true, time.Time{}, ""
 	}
-	if snap.state != db.PreparedApprovalPending {
+	if snap.state != approvalstore.PreparedApprovalPending {
 		// Interrupted 'executing' or already-terminal row: never restore as pending.
 		return false, time.Time{}, snap.state
 	}
 	now := time.Now()
 	if !snap.validDurable || !sameDurableOccurrence(snap.durable, stored) {
-		return false, time.Time{}, db.PreparedApprovalCancelled
+		return false, time.Time{}, approvalstore.PreparedApprovalCancelled
 	}
 	execEntry, hasExec := c.preparedExecutorFor(snap.durable.Family())
 	if !hasExec {
-		return false, time.Time{}, db.PreparedApprovalCancelled
+		return false, time.Time{}, approvalstore.PreparedApprovalCancelled
 	}
 	refNow := now
 	if !snap.dbNow.IsZero() {
 		refNow = snap.dbNow
 	}
 	if !snap.expiresAt.After(refNow) || !stored.ExpiresAt.After(now) {
-		return false, time.Time{}, db.PreparedApprovalExpired
+		return false, time.Time{}, approvalstore.PreparedApprovalExpired
 	}
 
 	effectiveDeadline := stored.ExpiresAt.UTC()
@@ -644,7 +689,7 @@ func (c *Component) RestoreLocked(stored proto.Interaction, snap RestoreSnapshot
 	// If the manager restarted during the initial 75s wait (before detach wrote a
 	// journal entry), promote to the remaining 24h window from original creation
 	// so the card still lasts 24h total without resetting after subsequent restarts.
-	if waitingWindow := c.host.ApprovalWaitingWindow(); !snap.hasJournal && waitingWindow > 0 && !stored.CreatedAt.IsZero() {
+	if waitingWindow := c.approvalWaitingWindow(); !snap.hasJournal && waitingWindow > 0 && !stored.CreatedAt.IsZero() {
 		target := stored.CreatedAt.Add(waitingWindow).UTC()
 		if target.After(effectiveDeadline) && target.After(now) {
 			effectiveDeadline = target
@@ -673,8 +718,8 @@ func (c *Component) RestoreLocked(stored proto.Interaction, snap RestoreSnapshot
 
 // FinalizeUnrestored reconciles a durable card that could not be restored
 // (expired while down, unsupported version, or already terminal in prepared_approvals).
-func (c *Component) FinalizeUnrestored(ctx context.Context, ix proto.Interaction, snap RestoreSnapshot, state string) {
-	_ = c.FinalizeUnrestoredWithAbort(ctx, ix, snap, state, nil)
+func (c *Component) FinalizeUnrestored(ctx context.Context, ix proto.Interaction, snap RestoreSnapshot, state string) error {
+	return c.finalizeUnrestoredWithAbort(ctx, ix, snap, state, c.abortJournal)
 }
 
 // FinalizeUnrestoredWithAbort is FinalizeUnrestored with the root's locked journal abort hook
@@ -682,18 +727,18 @@ func (c *Component) FinalizeUnrestored(ctx context.Context, ix proto.Interaction
 // cleanly rather than replaced with generic restart-cancellation text. A transient interaction
 // write failure on a withdrawn row leaves the journal intact and returns an error so startup
 // recovery retries the occurrence.
-func (c *Component) FinalizeUnrestoredWithAbort(ctx context.Context, ix proto.Interaction, snap RestoreSnapshot, state string, abortJournal func(context.Context, proto.Interaction)) error {
-	if state == db.PreparedApprovalExecuting {
+func (c *Component) finalizeUnrestoredWithAbort(ctx context.Context, ix proto.Interaction, snap RestoreSnapshot, state string, abortJournal func(context.Context, proto.Interaction)) error {
+	if state == approvalstore.PreparedApprovalExecuting {
 		c.ClearCardNotice(ix.ID, ix.CreatedAt)
-		c.ReconcileInterruptedWithAbort(ctx, abortJournal)
+		c.reconcileInterruptedWithAbort(ctx, abortJournal)
 		return nil
 	}
-	if st, ok := c.host.Store().(preparedApprovalStore); ok && snap.state == db.PreparedApprovalPending {
-		writeCtx, cancel := context.WithTimeout(ctx, c.host.HistoryTimeout())
+	if st, ok := c.preparedStore(); ok && snap.state == approvalstore.PreparedApprovalPending {
+		writeCtx, cancel := context.WithTimeout(ctx, c.historyTimeout())
 		_ = st.FinishPreparedApproval(writeCtx, ix.ID, snap.createdAt, state)
 		cancel()
 	}
-	if state == db.PreparedApprovalWithdrawn {
+	if state == approvalstore.PreparedApprovalWithdrawn {
 		var journalIx *proto.Interaction
 		if snap.hasJournal {
 			j := ix
@@ -707,31 +752,31 @@ func (c *Component) FinalizeUnrestoredWithAbort(ctx context.Context, ix proto.In
 	res := proto.Resolution{Dismiss: true, Reason: "assistant_restarted"}
 	notice := prompts.ApprovalRestartCancelledText
 	switch state {
-	case db.PreparedApprovalExpired:
+	case approvalstore.PreparedApprovalExpired:
 		historyStatus = "expired"
 		journalStatus = "expired"
 		res = proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}
 		notice = "The approval window ended before the owner answered; nothing was executed."
-	case db.PreparedApprovalFailed, db.PreparedApprovalUncertain:
+	case approvalstore.PreparedApprovalFailed, approvalstore.PreparedApprovalUncertain:
 		historyStatus = "failed"
 		journalStatus = "failed"
 		notice = journalUncertainApplyText
-	case db.PreparedApprovalCompleted:
+	case approvalstore.PreparedApprovalCompleted:
 		historyStatus = "resolved"
 		journalStatus = "resolved"
 		allow := true
 		res = proto.Resolution{Allow: &allow}
-	case db.PreparedApprovalDenied:
+	case approvalstore.PreparedApprovalDenied:
 		historyStatus = "resolved"
 		journalStatus = "denied"
 		allow := false
 		res = proto.Resolution{Allow: &allow}
 	}
-	histErr := c.host.RecordEnd(ix, historyStatus, &res)
-	c.host.TellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
+	histErr := c.strictRecordEnd(ix, historyStatus, &res)
+	c.tellResolved(assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(ix.ID), CreatedAt: ix.CreatedAt})
 	if snap.hasJournal && ix.MachineID != "" && ix.SessionID != "" &&
-		(state == db.PreparedApprovalExpired || state == db.PreparedApprovalCancelled || state == db.PreparedApprovalFailed || state == db.PreparedApprovalUncertain) {
-		c.host.FinishJournal(ctx, ix, journalStatus, notice, histErr == nil)
+		(state == approvalstore.PreparedApprovalExpired || state == approvalstore.PreparedApprovalCancelled || state == approvalstore.PreparedApprovalFailed || state == approvalstore.PreparedApprovalUncertain) {
+		c.finishJournal(ctx, ix, journalStatus, notice, histErr == nil)
 	}
 	return nil
 }
@@ -815,7 +860,46 @@ func (c *Component) executeDurableAssistantSetting(ctx context.Context, d approv
 		}
 		return settings.ApplyBatch(ctx, req, l, c.host.BatchSettingsHooks(call), nil, meta.Proposal, meta.ExpectedDigest)
 	}
-	return c.host.ApplyOwnSetting(ctx, call, a.Action, a.Key, a.Value, meta.Lang, meta.Proposal, meta.ExpectedDigest)
+	proposal, digest, apply, err := c.host.PrepareOwnSetting(ctx, call, a.Action, a.Key, a.Value, meta.Lang)
+	if err != nil {
+		return "", err
+	}
+	if a.Action == "" || apply == nil || proposal != meta.Proposal || digest != meta.ExpectedDigest {
+		return "", approvalops.ErrStale
+	}
+	return apply(ctx)
+}
+
+// finishJournal records a terminal journal state through the wired journal steps.
+func (c *Component) finishJournal(ctx context.Context, ix proto.Interaction, status, text string, finalized bool) {
+	steps, jp := c.journal()
+	if steps == nil {
+		return
+	}
+	steps.Finished(jp, ctx, ix, status, text, finalized)
+}
+
+// strictRecordEnd writes the strict history end, deriving the actor when the
+// caller did not name one.
+func (c *Component) strictRecordEnd(ix proto.Interaction, status string, r *proto.Resolution) error {
+	by := cardanswer.EndedBy(status, r)
+	return c.host.RecordEndOccurrenceStrictBy(ix, status, by, r)
+}
+
+// executeRepositoryAdd persists the repository binding through the root save
+// capability and encodes its view.
+func (c *Component) executeRepositoryAdd(ctx context.Context, d approvalops.Durable, r proto.Resolution) (string, error) {
+	if !r.UserAllowed() || (d.Private() && r.Remembered) {
+		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
+	}
+	text, duplicate, err := c.host.SaveBinding(ctx, d.Meta())
+	if err != nil {
+		return "", err
+	}
+	if duplicate {
+		return "", approvalops.ErrStale
+	}
+	return text, nil
 }
 
 // BuildHubSetting is the durable descriptor of a persona_settings card for a setting the hub keeps; nil when it
@@ -836,9 +920,15 @@ func (c *Component) executeDurableHubSetting(ctx context.Context, d approvalops.
 	if !r.UserAllowed() || (d.Private() && r.Remembered) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approvalops.ErrNotApplied)
 	}
-	return c.host.ApplyHubSetting(ctx, d.InteractionID(), r)
+	bridge := c.hubBridge()
+	if bridge == nil {
+		return "", fmt.Errorf("%w: hub prepared approval bridge is unavailable", approvalops.ErrNotApplied)
+	}
+	return bridge.ApplyHubSetting(ctx, d.InteractionID(), r)
 }
 
 func (c *Component) discardDurableHubSetting(ctx context.Context, d approvalops.Durable, status string) {
-	c.host.DiscardHubSetting(ctx, d.InteractionID(), status)
+	if bridge := c.hubBridge(); bridge != nil {
+		bridge.DiscardHubSetting(ctx, d.InteractionID(), status)
+	}
 }

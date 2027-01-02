@@ -22,18 +22,6 @@ func MergeProviderReads(reads []extmgr.MemorySourceRead) memoryapp.Merged {
 	return memoryapp.MergeSources(sources)
 }
 
-// FailedSourceReads counts provider contributions that failed in one merged read; logs keep only this count, never
-// contribution names or error text tied to a source.
-func FailedSourceReads(reads []extmgr.MemorySourceRead) int {
-	failed := 0
-	for _, r := range reads {
-		if r.Err != nil {
-			failed++
-		}
-	}
-	return failed
-}
-
 // SceneQueryAllowed screens outbound queries before either scene or unified recall.
 func SceneQueryAllowed(query, space string) bool {
 	return !strings.HasPrefix(space, "guest-") && (query == "" || memoryQueryAllowed(query))
@@ -113,7 +101,7 @@ func ReadTrustedEntries(ctx context.Context, provider any, scene memoryapp.Scene
 // ReadTrustedIndex loads a pre-indexed (source, entryID) to-do index for
 // direct recall validity verification without cross-source deduplication. When
 // provider is scene-configured, it builds the index from live MemorySceneReads;
-// otherwise it delegates to loadBatch for O(1) warm-cache reuse.
+// otherwise it delegates to loadBatch for a direct read.
 func ReadTrustedIndex(ctx context.Context, provider any, scene memoryapp.Scene, loadBatch func(context.Context) (*memoryapp.RecallTodoIndex, bool)) (*memoryapp.RecallTodoIndex, bool) {
 	if ctx == nil || ctx.Err() != nil || provider == nil {
 		return nil, false
@@ -190,16 +178,24 @@ func readSceneTrustedSources(ctx context.Context, provider any, scene memoryapp.
 // Automatic reads require complete results. Only a screened personal main turn may include owner-only entries.
 // timeoutScope attributes a caller budget to its independent timeout backoff; empty leaves the read exempt.
 func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool, timeoutScope extwire.MemoryTimeoutScope) (memoryapp.Merged, bool) {
+	reads := primaryFactReads(ctx, reader, p, includeAssistantOnly, timeoutScope, "")
+	return mergePrimaryRecall(ctx, reads, true)
+}
+
+func primaryFactReads(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool, timeoutScope extwire.MemoryTimeoutScope, fallback string) []extmgr.MemorySourceRead {
 	p.Query = memoryapp.TurnEntityQuery(p.Query)
 	if ctx.Err() != nil || !memoryQueryAllowed(p.Query) {
-		return memoryapp.Merged{}, false
+		return nil
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
 	bounds.TimeoutScope = timeoutScope
+	if p.AllSharedProjects {
+		bounds.WorkerFallbackProject, bounds.EngineTimeout = fallback, memoryapp.SharedSearchTimeout
+	}
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, includeAssistantOnly)
 	classifyPrimaryReads(ctx, reads)
-	return mergePrimaryRecall(ctx, reads, true)
+	return reads
 }
 
 // classifyPrimaryReads records the dominant provider-read reason for the
@@ -246,7 +242,10 @@ func mergePrimaryRecall(ctx context.Context, reads []extmgr.MemorySourceRead, st
 	}
 	sources := make([]memoryapp.SourceRead, 0, len(reads))
 	for _, r := range reads {
-		if strict && (r.Err != nil || !r.SceneMatched || len(r.Drops) > 0 || len(r.Pages) == 0 || slices.ContainsFunc(r.Pages, func(page wire.MemoryEntriesResult) bool { return !page.Tagged })) {
+		if r.Err != nil || !r.SceneMatched || len(r.Drops) != 0 || len(r.Pages) == 0 || r.Pages[len(r.Pages)-1].HasMore {
+			return memoryapp.Merged{}, false
+		}
+		if strict && slices.ContainsFunc(r.Pages, func(page wire.MemoryEntriesResult) bool { return !page.Tagged }) {
 			return memoryapp.Merged{}, false
 		}
 		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))

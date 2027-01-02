@@ -94,7 +94,7 @@ func matchesRun(items []proto.Item, r ScheduleRun, key string) bool {
 }
 
 func (c *Component) runSucceeded(ctx context.Context, run ScheduleRun, s proto.Session, key string) ([]proto.Item, bool) {
-	items, ok := c.host.LastTurnItems(ctx, run.MachineID, run.SessionID)
+	items, ok := c.lastTurnItems(ctx, run.MachineID, run.SessionID)
 	reject := func(reason string) ([]proto.Item, bool) {
 		c.host.Logf("scheduled run confirmation rejected run_id=%s session_id=%s reason=%s", run.ID, run.SessionID, reason)
 		return nil, false
@@ -144,7 +144,7 @@ func (c *Component) runSucceeded(ctx context.Context, run ScheduleRun, s proto.S
 }
 
 func (c *Component) markRunWorking(ctx context.Context, run ScheduleRun, key string) bool {
-	items, read := c.host.LastTurnItems(ctx, run.MachineID, run.SessionID)
+	items, read := c.lastTurnItems(ctx, run.MachineID, run.SessionID)
 	if !read || !matchesRun(items, run, key) {
 		return false
 	}
@@ -196,6 +196,21 @@ func closedRun(s proto.Session, items []proto.Item) bool {
 }
 
 func runClosureFailure(s proto.Session, items []proto.Item) string {
+	if reason := runWorkFailure(s, items); reason != "" {
+		return reason
+	}
+	if key, _ := transcript.LastTurnEndForSession(s, items); key == "" {
+		if !schedulewatch.RunPromptAnswered(items, 0, TurnDurationKind) {
+			return "unfinished_turn"
+		}
+		return "missing_turn_end"
+	}
+	return ""
+}
+
+// The live session and transcript veto a stop, unfinished work or another
+// wait even when an independent execution record supplies the turn end.
+func runWorkFailure(s proto.Session, items []proto.Item) string {
 	switch {
 	case s.Status == proto.StatusOffline:
 		return "offline"
@@ -215,12 +230,6 @@ func runClosureFailure(s proto.Session, items []proto.Item) string {
 		if it.Kind == proto.KindNotice && it.Text == transcript.InterruptedNotice {
 			return "interrupted"
 		}
-	}
-	if key, _ := transcript.LastTurnEndForSession(s, items); key == "" {
-		if !schedulewatch.RunPromptAnswered(items, 0, TurnDurationKind) {
-			return "unfinished_turn"
-		}
-		return "missing_turn_end"
 	}
 	return ""
 }
@@ -305,10 +314,10 @@ func (c *Component) ReconcileRun(ctx context.Context, machine, sid string) {
 	var id string
 	defer func() { c.reconcileReceiptHistory(ctx, candidates, id, false) }()
 	s, ok := c.ownSession(ctx, machine, sid)
-	if !ok {
-		return
+	if !ok || c.transientRetryPending(ctx, machine, sid, s) {
+		return // the hub is about to go on with the turn that failed: its error is no run's outcome yet
 	}
-	items, read := c.host.LastTurnItems(ctx, machine, sid)
+	items, read := c.lastTurnItems(ctx, machine, sid)
 	if !read || !closedRun(s, items) {
 		return
 	}

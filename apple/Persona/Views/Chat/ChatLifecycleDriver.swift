@@ -120,6 +120,11 @@ extension ChatView {
             }
         }
         #endif
+        .background {
+            if style == .dev, host == nil, !backgroundActivity {
+                BotChatWatcher(key: key, opened: opened, ui: botUI, open: openBotChat)
+            }
+        }
         #if os(iOS)
         .task(id: "\(key.path)|\(session != nil)") { takeAgentMenuDestination() }
         #endif
@@ -133,14 +138,16 @@ extension ChatView {
         }
         .task(id: FeedScope(key: key, manager: feedManager)) {
             guard style == .assistant else { return }
-            TasksStore.shared.load(key.sessionID, api: model.api(key.group)?.manager(feedManager))
+            // The iPhone action bar reads just this conversation once its Manager advertises support.
+            TasksStore.shared.load(key.sessionID, refreshTodos: !AssistantActionBar.usesConversationTasks,
+                                   api: model.api(key.group)?.manager(feedManager))
             if key == model.assistantMain { TasksStore.shared.loadToday(key.sessionID) }
             #if DEBUG
             // `-showTaskDetail <todo id>` / `-showTaskBoard YES`: a task's detail or the board, for screenshots.
             if let id = UserDefaults.standard.string(forKey: "showTaskDetail") {
                 // On the Sidebar layout's path (#13156) after the launch's first assistant switch, which empties that path.
                 if taskDetailByValue { try? await Task.sleep(for: .seconds(2)) }
-                TasksStore.shared.detailTask = id
+                TaskNavigationRouter.shared.openTaskDetailDirectly(id)
             }
             if UserDefaults.standard.bool(forKey: "showTaskBoard") { TasksStore.shared.showBoard = true }
             #endif
@@ -174,7 +181,7 @@ extension ChatView {
             }
         }
         // A different chat shown in place: its own cards decide whether another conversation needs you (#4348).
-        .onChange(of: key) { _, _ in
+        .onChange(of: key) { _, newKey in
             offeredNext = nil
             dock = QuestionDockState()
             scratch.scrollGesture.reset()
@@ -184,7 +191,11 @@ extension ChatView {
             editBranches.resetForSessionSwitch()
             #if os(iOS)
             menu.clearCopyToast()
-            floatingChrome.resetForConversationSwitch()
+            let presence = CompactFloatingDraftPresence.read(for: newKey, in: model)
+            floatingChrome.resetForConversationSwitch(
+                hasDraft: presence.hasDraft,
+                hasAttachments: presence.hasAttachments
+            )
             #endif
         }
         // Leaving the conversation (another agent shown in place, the page gone, or hidden in the shell: `onTabVisibility`)
@@ -220,6 +231,7 @@ extension ChatView {
         guard replySpeechContext != nil, style == .assistant, !backgroundActivity, key == model.assistantMain else { return nil }
         return link != nil || viewingImages != nil || file != nil || openedKnowledge != nil
             || hubSheet != nil || previewing || planOpen || showAssistantModel || readinessRoute != nil || showTodoDetail
+            || personCard.activePerson != nil || personCard.openedConversation != nil
     }
     #endif
 
@@ -418,6 +430,21 @@ extension ChatView {
         guard !Task.isCancelled else { return }
         scratch.finishPrewarm(pass, in: chat)
         askAhead(items, scope: scope)
+        warmFormulas(items, scope: scope)
+    }
+
+    /// Has the formulas of messages just read in drawn before their rows are scrolled to: a row that comes up without them
+    /// is laid out again when they arrive, in the middle of the scroll (#53195). After the first screen's own, as `askAhead`.
+    func warmFormulas(_ items: [Item], scope: String) {
+        Task { [scratch, key] in
+            let formulas = await Task.detached(priority: .utility) {
+                RowMemo.formulas(items, scope: scope, limit: MarkdownRenderer.mostAhead)
+            }.value
+            guard !formulas.isEmpty else { return }
+            try? await Task.sleep(for: .seconds(1))
+            guard scratch.presentationActive, RowMemo.scope(key) == scope else { return }
+            await MarkdownRenderer.shared.warm(formulas, points: RenderedText.points)
+        }
     }
 
     /// Asks about the files of messages just read in, before their rows are drawn: a row drawn with the answer never changes
@@ -456,6 +483,8 @@ extension ChatView {
         var openFile: (String) -> Void = { _ in }
         /// A path linked in a message (`PathLinkURL`), at its line.
         var openFileAt: (String, Int?) -> Void = { _, _ in }
+        /// An inline person pill tapped in a message (`PersonPillURL`), by its resolve query.
+        var openPerson: (String) -> Void = { _ in }
         var openLink: (URL) -> Void = { _ in }
         var openPort: (PortLink) -> Void = { _ in }
         var viewImages: (ImageViewing) -> Void = { _ in }
@@ -518,6 +547,14 @@ extension ChatView {
             return .handled
         }
         #endif
+        if let query = PersonPillURL.parse(url) { // inline person pill: open profile card (#51808)
+            self?.handlers.openPerson(query)
+            return .handled
+        }
+        if let explicit = PersonRefs.parsePersonaPersonHref(url.absoluteString) {
+            self?.handlers.openPerson(explicit.query)
+            return .handled
+        }
         if let ref = PathLinkURL.parse(url) { // a path in a message: the file viewer, at its line
             self?.handlers.openFileAt(ref.path, ref.line)
             return .handled
@@ -904,13 +941,31 @@ extension ChatView {
         }
     }
 
+    /// Another chat of the bot's, shown in place: the page keeps its way back, and what was typed stays with the chat it
+    /// was typed in. One no list has yet (just started, or closed) is read by itself.
+    func openBotChat(_ next: SessionKey) {
+        // The page of a closed chat stands over the Home Chat's and only has to go; any other host has its own way there.
+        if let host { return host.openInAgents(next) }
+        // A closed chat is a side session of the Home Chat (#50238): shown over it, as from anywhere else.
+        if let parent = model.sideParent(of: next) {
+            switchTo(parent)
+            #if os(iOS)
+            model.chatSwitched[opened] = parent == opened ? nil : parent // said also when the page was on it already
+            #endif
+            sideUI.shown = next
+            return
+        }
+        switchTo(next)
+        if model.latest(next) == nil { Task { await model.refreshSessionDetail(next) } }
+    }
+
     var preferHerdrTabName: Bool {
         guard style == .dev else { return false }
         return session.map { model.prefersHerdrTabName(for: $0) } ?? model.prefersHerdrTabName(for: key.group)
     }
 
     var title: String {
-        if backgroundActivity { return String(localized: "Background activity") }
+        if backgroundActivity && !readOnlyTranscript { return String(localized: "Background activity") }
         if style == .dev, let t = host?.title, !t.isEmpty { return t }
         if style == .dev, let s = session, let tab = s.displayTabName(preferTab: preferHerdrTabName) { return tab }
         let t = session?.title ?? ""
@@ -1093,11 +1148,13 @@ final class ChatScratch {
         let itemsRevision: Int
         let frozenCut: Int?
 
-        init(_ store: ChatStore, frozenCut: Int?) {
+        init(_ store: ChatStore, frozenCut: Int?, usesPublishedBlocks: Bool = true) {
             session = store.key
             revision = frozenCut == nil ? store.version : store.prefixRevision
-            // Appending after a frozen cut leaves the frozen prefix reusable; live mode tracks `itemsRevision`.
-            itemsRevision = frozenCut == nil ? store.itemsRevision : 0
+            // Published-blocks mode renders `store.blocks` and waits for `store.version` to advance after
+            // `scheduleRebuild()` finishes, avoiding a premature cache miss against stale blocks on `items.didSet`.
+            // Non-published-blocks paths (branch history / unfrozen rebuilds) keep tracking `itemsRevision`.
+            itemsRevision = (frozenCut == nil && !usesPublishedBlocks) ? store.itemsRevision : 0
             self.frozenCut = frozenCut
         }
     }
@@ -1216,6 +1273,20 @@ final class ChatScratch {
         var timelinePolicyFingerprint: String = ""
         var timelineEntriesVersion: Int = 0
         var feedTimelineEntriesVersion: Int = 0
+        /// `ChatStore.backgroundCallsRevision` of a frozen chat, whose transcript's revision does not move with it.
+        var backgroundCallsRevision: Int = 0
+
+        /// Whether lines projected for this key are the ones for `now` too: the same key, or one that differs only in that
+        /// the feed was settled and is not any more. Settling lets a card show whose message is not in the chat, and it
+        /// stays once shown (`U7.LiveTimeline.settledFallbackIDs`). Every message that arrives unsettles the feed until its
+        /// rows are built: the chat was projected with its old rows for that, and again with the new ones (#53195).
+        func stands(for now: LinesKey) -> Bool {
+            if self == now { return true }
+            guard feedSettled, !now.feedSettled else { return false }
+            var settled = now
+            settled.feedSettled = true
+            return self == settled
+        }
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.
@@ -1328,11 +1399,47 @@ final class ChatScratch {
     /// Last time the user scrolled or touched the header: the chrome folds itself after a few idle seconds.
     var lastActivity = Date.now
     var linesKey: LinesKey?
-    var lines: [ChatLine] = []
+    /// Other lines are not the ones from before a hold, whatever their key comes back to.
+    var lines: [ChatLine] = [] { didSet { keyBeforeHold = nil } }
+    /// The freeze (`ChatView.Frozen`) whose drawn lines were looked at already (`ChatView.holdDrawnLines`).
+    var heldFor: ChatView.Frozen?
+    /// The key `lines` had before the chat was frozen with them on screen, and the frozen chat's key they have since.
+    private var keyBeforeHold: (drawn: LinesKey, held: LinesKey)?
+
+    /// The chat froze with `lines` up to date: they are the frozen chat's lines too, under its key `held`.
+    func holdDrawnLines(under held: LinesKey) {
+        guard let drawn = linesKey else { return }
+        keyBeforeHold = (drawn, held)
+        linesKey = held
+    }
+
+    /// The chat is not frozen, its lines' key now `key`: when that is what it was before the hold, and the lines were not
+    /// projected again during it, they are up to date as they are.
+    func releaseDrawnLines(_ key: LinesKey) {
+        heldFor = nil
+        guard let kept = keyBeforeHold else { return }
+        keyBeforeHold = nil
+        if linesKey == kept.held, kept.drawn.stands(for: key) { linesKey = kept.drawn }
+    }
+
+    /// This page has projected its lines once: only its first projection may build just the newest blocks.
+    var projectedOnce = false
+    /// While `lines` holds only the newest blocks (`ChatTailFirst`): their key is not kept, so the next pass builds all.
+    var tailWindow: ChatTailFirst.Window?
+    /// The list on screen was built from only the newest blocks; the rest is due (`ChatView.hydrateTail`).
+    var showsTail = false
     #if DEBUG
     var linesCacheHits = 0
     var linesCacheMisses = 0
     @MainActor static var debugLinesCacheObserver: ((SessionKey, Bool, Int) -> Void)?
+    /// The lines on screen were kept for a chat that froze (`holdDrawnLines`).
+    @MainActor static var debugLinesHeldObserver: ((SessionKey) -> Void)?
+    /// The lines of each projection.
+    @MainActor static var debugLinesObserver: ((SessionKey, [ChatLine]) -> Void)?
+    /// The key the lines had and the one they are projected for now.
+    @MainActor static var debugMissObserver: ((SessionKey, LinesKey?, LinesKey) -> Void)?
+    /// Hands over the page's `handleScrollPhaseChange`, so a test can scroll it as a finger does.
+    @MainActor static var debugScrollHandler: ((SessionKey, @escaping (ScrollPhase, ScrollPhase) -> Void) -> Void)?
     #endif
     /// Card reply adjacency and jump targets computed once per `lines` rebuild (`CardReplyPlacement`, #24998).
     var cardReplyPlaces: [String: CardReplyPlace] = [:]

@@ -12,10 +12,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func acceptanceGapTask(t *testing.T, reply string) (*Service, *fakeHub, Todo) {
+func acceptanceGapTask(t *testing.T, reply string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := guardedReviewTask(t, reply)
 	// The inventory preview and transcript are independent fake inputs. The guard
@@ -31,23 +32,23 @@ func gapReport(field, value string) string {
 func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
-		checks      []ReviewCheck
+		checks      []todobook.ReviewCheck
 		wantRefuse  bool
 	}{
-		{"unmet check", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}, true},
+		{"unmet check", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}, true},
 		{"report Missing refuses all-met", gapReport("Missing", "Production validation"), metChecks(), true},
 		{"report Waiting refuses all-met", gapReport("Waiting", "Platform approval for the launch gate"), metChecks(), true},
-		{"report legacy missing refuses all-met", gapReport("还缺", "Production validation"), metChecks(), true},                                                             // i18n-ignore: legacy field label
-		{"pending Chinese verification advisory on met", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}, false}, // i18n-ignore: agent evidence
-		{"missing Chinese screenshots advisory on met", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "仍缺截图"}}, false}, // i18n-ignore: agent evidence
-		{"explicit evidence wording advisory on met", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "Production verification is still missing"}}, false},
+		{"report legacy missing refuses all-met", gapReport("还缺", "Production validation"), metChecks(), true},                                                                      // i18n-ignore: legacy field label
+		{"pending Chinese verification advisory on met", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}, false}, // i18n-ignore: agent evidence
+		{"missing Chinese screenshots advisory on met", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "仍缺截图"}}, false}, // i18n-ignore: agent evidence
+		{"explicit evidence wording advisory on met", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "Production verification is still missing"}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, tc.reply)
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 			before := len(todoNow(s, todo.ID).Supervision.Reviews)
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-				"verdict": reviewAccepted, "note": "All work is finished", "checks": tc.checks,
+				"verdict": todobook.ReviewAccepted, "note": "All work is finished", "checks": tc.checks,
 			}))
 			current := todoNow(s, todo.ID)
 			if tc.wantRefuse {
@@ -71,8 +72,8 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, "The analysis is ready.")
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 			checks := metChecks()
-			checks[0] = ReviewCheck{Criterion: "Production validation", Met: false, Evidence: "Not run"}
-			fields := map[string]any{"verdict": reviewAccepted, "checks": checks, "note": "The report is complete"}
+			checks[0] = todobook.ReviewCheck{Criterion: "Production validation", Met: false, Evidence: "Not run"}
+			fields := map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks, "note": "The report is complete"}
 			switch disposition {
 			case "linked follow-up", "invalid follow-up", "unrelated scope":
 				parent := todo.ID
@@ -114,9 +115,9 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 				title, notes := "Follow up the remaining check", ""
 				switch scenario {
 				case "long evidence by criterion":
-					checks[0] = ReviewCheck{Criterion: criterion, Met: true, Evidence: longEvidence}
+					checks[0] = todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: longEvidence}
 				case "unmet by criterion":
-					checks[0] = ReviewCheck{Criterion: criterion, Met: false, Evidence: "Not run"}
+					checks[0] = todobook.ReviewCheck{Criterion: criterion, Met: false, Evidence: "Not run"}
 				case "closeout by title":
 					reply = gapReport("Missing", "Production sign-off and validation")
 					title, scope = "Production sign-off and validation", "Track production sign-off and validation separately"
@@ -129,11 +130,11 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
 				next := createRequestAndPiece(t, s, "conv1", title, notes, todo.ID, nil)
 				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-					"verdict": reviewAccepted, "checks": checks, "note": "Remaining work transferred to the linked follow-up.",
+					"verdict": todobook.ReviewAccepted, "checks": checks, "note": "Remaining work transferred to the linked follow-up.",
 					"deferred_scope": scope, "follow_up_todo_id": next.ID,
 				}))
 				failSupervisionIf(t, err != nil, "explicit criterion/follow-up disposition refused: %v", err)
-				if cur := todoNow(s, todo.ID); cur.DoneAt == nil || cur.Supervision.State != reviewAccepted {
+				if cur := todoNow(s, todo.ID); cur.DoneAt == nil || cur.Supervision.State != todobook.ReviewAccepted {
 					t.Fatalf("valid disposition did not accept: %+v", cur.Supervision)
 				}
 			})
@@ -164,7 +165,7 @@ func TestAcceptanceGapsDeferredScopeAliasRejectsWrongHandoff(t *testing.T) {
 				}
 				before := len(todoNow(s, todo.ID).Supervision.Reviews)
 				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-					"verdict": reviewAccepted, "checks": checks, "note": "Transferred elsewhere.",
+					"verdict": todobook.ReviewAccepted, "checks": checks, "note": "Transferred elsewhere.",
 					"deferred_scope": scope, "follow_up_todo_id": next.ID,
 				}))
 				if err == nil || todoNow(s, todo.ID).DoneAt != nil || len(todoNow(s, todo.ID).Supervision.Reviews) != before {
@@ -189,7 +190,7 @@ func TestAcceptanceGapsCriterionAliasDoesNotCoverAnotherCheck(t *testing.T) {
 			next := createRequestAndPiece(t, s, "conv1", otherCriterion, "", todo.ID, nil)
 			before := len(todoNow(s, todo.ID).Supervision.Reviews)
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-				"verdict": reviewAccepted, "checks": checks, "note": "Transferred elsewhere.",
+				"verdict": todobook.ReviewAccepted, "checks": checks, "note": "Transferred elsewhere.",
 				"deferred_scope": otherCriterion, "follow_up_todo_id": next.ID,
 			}))
 			if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") || todoNow(s, todo.ID).DoneAt != nil {
@@ -223,7 +224,7 @@ func TestAcceptanceGapsReadFullClippedReport(t *testing.T) {
 		return proto.Item{ID: itemID, Role: "assistant", Kind: proto.KindText, Text: full}, nil
 	})
 	_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-		"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
+		"verdict": todobook.ReviewAccepted, "note": "Verified result", "checks": metChecks(),
 	}))
 	failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") || !strings.Contains(err.Error(), gap), "raw closeout Missing line past preview did not refuse: %v", err)
 	if cur := todoNow(s, todo.ID); cur.DoneAt != nil {
@@ -250,7 +251,7 @@ func TestAcceptanceGapsIgnoreTurnsFromOtherRequests(t *testing.T) {
 				proto.Item{Role: "assistant", Kind: proto.KindText, Text: gapReport("Missing", gap), TS: time.Now()},
 			)
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-				"verdict": reviewAccepted, "note": "Verified result", "checks": metChecks(),
+				"verdict": todobook.ReviewAccepted, "note": "Verified result", "checks": metChecks(),
 			}))
 			current := todoNow(s, todo.ID)
 			refuse := tc.name == "this task request"
@@ -280,7 +281,7 @@ func TestAcceptanceGapsARKGenericPendingAndJoins(t *testing.T) {
 			checks := metChecks()
 			checks[0].Evidence = tc.evidence
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-				"verdict": reviewAccepted, "note": "All work is finished", "checks": checks,
+				"verdict": todobook.ReviewAccepted, "note": "All work is finished", "checks": checks,
 			}))
 			current := todoNow(s, todo.ID)
 			if err != nil || current.DoneAt == nil {
@@ -309,7 +310,7 @@ func TestAcceptanceGapsARKNegationClauseAndCopulaLessCompletion(t *testing.T) {
 			checks := metChecks()
 			checks[0].Evidence = tc.evidence
 			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-				"verdict": reviewAccepted, "note": "All work is finished", "checks": checks,
+				"verdict": todobook.ReviewAccepted, "note": "All work is finished", "checks": checks,
 			}))
 			current := todoNow(s, todo.ID)
 			failSupervisionIf(t, err != nil, "all-met acceptance refused: %v", err)
@@ -324,7 +325,7 @@ func TestAcceptanceGapsWaitingLineDispositions(t *testing.T) {
 		t.Run(disposition, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, gapReport("Waiting", waiting))
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
-			fields := map[string]any{"verdict": reviewAccepted, "checks": metChecks(), "note": "The report is complete"}
+			fields := map[string]any{"verdict": todobook.ReviewAccepted, "checks": metChecks(), "note": "The report is complete"}
 			if disposition == "linked follow-up" {
 				next := createRequestAndPiece(t, s, "conv1", waiting, "", todo.ID, nil)
 				fields["deferred_scope"], fields["follow_up_todo_id"] = waiting, next.ID
@@ -348,7 +349,7 @@ func TestAcceptanceGapsOnlyCurrentReport(t *testing.T) {
 	} {
 		t.Run(reply, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, reply)
-			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()}))
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "checks": metChecks()}))
 			failSupervisionIf(t, err != nil, "historical or settled report blocked: %v", err)
 		})
 	}
@@ -362,7 +363,7 @@ func TestAcceptanceGapsPreserveUnmetCheckAudit(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
 				checks := metChecks()
 				checks[0].Met, checks[0].Evidence = false, "Not run"
-				fields := map[string]any{"verdict": reviewAccepted, "checks": checks, "note": "No follow-up: " + checks[0].Criterion + ". The experiment was retired."}
+				fields := map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks, "note": "No follow-up: " + checks[0].Criterion + ". The experiment was retired."}
 				if disposition == "linked follow-up" {
 					next := createRequestAndPiece(t, s, "conv1", "Finish the remaining criterion", "", todo.ID, nil)
 					fields["deferred_scope"], fields["follow_up_todo_id"] = checks[0].Criterion, next.ID
@@ -380,9 +381,9 @@ func TestAcceptanceGapsPreserveUnmetCheckAudit(t *testing.T) {
 func TestAcceptanceGapsAllowOwnerDecision(t *testing.T) {
 	s, _, todo := acceptanceGapTask(t, gapReport("Missing", "Production validation"))
 	fields := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
-		"verdict": reviewNeedsUser, "why_owner": "only_owner_knows",
+		"verdict": todobook.ReviewNeedsUser, "why_owner": "only_owner_knows",
 		"reason": "Should production validation continue?", "recommend": "Retire the experiment",
-		"options": []DecisionOption{
+		"options": []todobook.DecisionOption{
 			{Label: "Retire the experiment", LeadsTo: "Record that production validation will not be pursued"},
 			{Label: "Continue validation", LeadsTo: "Keep the task open for validation"},
 		},
@@ -391,7 +392,7 @@ func TestAcceptanceGapsAllowOwnerDecision(t *testing.T) {
 	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields)); err != nil {
 		t.Fatal(err)
 	}
-	if current := todoNow(s, todo.ID); current.DoneAt != nil || current.Supervision.State != reviewNeedsUser {
+	if current := todoNow(s, todo.ID); current.DoneAt != nil || current.Supervision.State != todobook.ReviewNeedsUser {
 		t.Fatalf("decision lost: %+v", current.Supervision)
 	}
 }
@@ -399,7 +400,7 @@ func TestAcceptanceGapsAllowOwnerDecision(t *testing.T) {
 func TestAcceptanceGapsLatestAnswerSupersedesPreview(t *testing.T) {
 	s, f, todo := acceptanceGapTask(t, gapReport("Missing", "Production validation"))
 	f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: gapReport("Verified", "Production validation passed"), TS: time.Now()})
-	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()})); err != nil {
+	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "checks": metChecks()})); err != nil {
 		t.Fatalf("stale preview overrode current report: %v", err)
 	}
 }
@@ -410,7 +411,7 @@ func TestAcceptanceGapsCompletionWordingIsNotGap(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
 			checks := metChecks()
 			checks[0].Evidence = evidence
-			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks})); err != nil {
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks})); err != nil {
 				t.Fatal(err)
 			}
 			failSupervisionIf(t, todoNow(s, todo.ID).DoneAt == nil, "completed work was not accepted")
@@ -430,7 +431,7 @@ func TestAcceptanceGapsPendingStatesRejectMetCheck(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", policy) })
 				checks := metChecks()
 				checks[0].Evidence = evidence
-				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": "All work is finished"}))
+				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks, "note": "All work is finished"}))
 				failSupervisionIf(t, err != nil, "all-met acceptance should not be hard-refused on evidence wording %q: %v", evidence, err)
 				cur := todoNow(s, todo.ID)
 				failSupervisionIf(t, cur.DoneAt == nil, "all-met acceptance did not close task")
@@ -449,13 +450,13 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 			before := len(todoNow(s, todo.ID).Supervision.Reviews)
 			for _, ending := range []string{"", ".", ".   ", ";   ", "; Reason:   "} {
 				note := "No follow-up: " + checks[0].Criterion + ending
-				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": note}))
+				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks, "note": note}))
 				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "reason-free decline accepted: %q: %v", note, err)
 				cur := todoNow(s, todo.ID)
 				failSupervisionIf(t, cur.DoneAt != nil || len(cur.Supervision.Reviews) != before, "refused decline changed the task or audit")
 			}
 			note := "No follow-up: " + checks[0].Criterion + ". Reason: The experiment was retired."
-			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": note})); err != nil {
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks, "note": note})); err != nil {
 				t.Fatal(err)
 			}
 			saved := triageLatestReview(todoNow(s, todo.ID).Supervision)
@@ -464,7 +465,7 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 	}
 }
 
-func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string, lastText string) (*Service, *fakeHub, Todo) {
+func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string, lastText string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, nil)
 	f.judge = `{"verdict":"done","reason":"done"}`
@@ -487,7 +488,7 @@ func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string,
 	todo := onlyTodo(s)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, lastText, 0)
-	waitFor(t, "pending review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "pending review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	return s, f, todoNow(s, todo.ID)
 }
 
@@ -495,18 +496,15 @@ func TestAcceptLeavesBriefScopeToSupervisor(t *testing.T) {
 	const brief = "Scope:\n1. Ship the webhook fix\n2. Review alarm rules"
 	const criterion = "Webhook fix shipped"
 	s, _, todo := multiScopeReviewTask(t, "Webhook fix", brief, []string{criterion}, "Webhook fix shipped")
-	worker := todo.Agents[0]
-	_, reportErr := s.recordInvestigationFindings(t.Context(), todo, SessionRef{MachineID: worker.MachineID, SessionID: worker.SessionID}, []investigationFinding{}, time.Now())
-	requireSupervisionOK(t, reportErr)
 	raw := reviewRaw(t, todo.ID, map[string]any{
-		"verdict": reviewAccepted,
+		"verdict": todobook.ReviewAccepted,
 		"note":    "The webhook fix shipped. Alarm rules were left untouched.",
-		"checks":  []ReviewCheck{{Criterion: criterion, Met: true, Evidence: "Verified the webhook"}},
+		"checks":  []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: "Verified the webhook"}},
 	})
 	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", raw); err != nil {
 		t.Fatalf("review with explicit criteria refused based on scope prose: %v", err)
 	}
-	if cur := todoNow(s, todo.ID); cur.DoneAt == nil || cur.Supervision.State != reviewAccepted {
+	if cur := todoNow(s, todo.ID); cur.DoneAt == nil || cur.Supervision.State != todobook.ReviewAccepted {
 		t.Fatalf("acceptance did not close the task: %+v", cur.Supervision)
 	}
 }
@@ -539,7 +537,7 @@ func TestGoalAcceptanceMatrix(t *testing.T) {
 					checks := metChecks()
 					checks[0].Evidence = tc.text
 					_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
-						"verdict": reviewAccepted, "note": "Verified result", "checks": checks,
+						"verdict": todobook.ReviewAccepted, "note": "Verified result", "checks": checks,
 					}))
 					current := todoNow(s, todo.ID)
 					if err != nil {

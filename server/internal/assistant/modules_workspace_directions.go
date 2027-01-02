@@ -2,13 +2,25 @@ package assistant
 
 import (
 	"context"
-	"slices"
+	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// workspaceDirectionNotes builds the workspace projection's notes revision.
+// A nil revision time must leave NotesAt nil; a non-nil time always projects
+// the revision (including the zero time).
+func workspaceDirectionNotes(notes string, at *time.Time) modapi.WorkspaceDirectionNotes {
+	out := modapi.WorkspaceDirectionNotes{Notes: notes}
+	if at != nil {
+		out.NotesAt = &modapi.WorkspaceNotesRevision{Time: *at}
+	}
+	return out
+}
 
 func (p workspaceConfigPort) Directions(ctx context.Context) ([]modapi.WorkspaceDirection, error) {
 	list, err := p.s.directionList(ctx)
@@ -27,11 +39,8 @@ func (p workspaceConfigPort) Direction(ctx context.Context, id modapi.WorkspaceD
 	if err != nil {
 		return modapi.WorkspaceDirection{}, err
 	}
-	i := slices.IndexFunc(list, func(view leaderView) bool { return view.ID == string(id) })
-	if i < 0 {
-		return modapi.WorkspaceDirection{}, directionowner.ErrNoDirection
-	}
-	return workspaceDirection(list[i]), nil
+	view, err := supervisionstore.FindDirection(ctx, p.s.supervisors(ctx), list, func(v leaderView) string { return v.ID }, string(id), directionowner.ErrNoDirection)
+	return workspaceDirection(view), err
 }
 
 func (p workspaceConfigPort) CreateDirection(ctx context.Context, in modapi.WorkspaceDirectionCreate) (modapi.WorkspaceDirection, error) {
@@ -45,8 +54,7 @@ func (p workspaceConfigPort) CreateDirection(ctx context.Context, in modapi.Work
 }
 
 func (p workspaceConfigPort) RenameDirection(ctx context.Context, id modapi.WorkspaceDirectionID, name string) (string, error) {
-	err := p.s.setDirectionName(ctx, string(id), name, directionowner.ByUser)
-	return directionowner.CleanName(name), err
+	return directionowner.CleanName(name), p.s.setDirectionName(ctx, string(id), name, directionowner.ByUser)
 }
 
 func (p workspaceConfigPort) EditDirectionNotes(ctx context.Context, id modapi.WorkspaceDirectionID, edit modapi.WorkspaceDirectionNotes) (modapi.WorkspaceDirectionNotes, error) {
@@ -55,7 +63,7 @@ func (p workspaceConfigPort) EditDirectionNotes(ctx context.Context, id modapi.W
 		from.At = &edit.NotesAt.Time
 	}
 	notes, at, err := p.s.setDirectionNotes(ctx, string(id), edit.Notes, from)
-	return schedule.WorkspaceDirectionNotes(notes, at), err
+	return workspaceDirectionNotes(notes, at), err
 }
 
 func (p workspaceConfigPort) EndDirection(ctx context.Context, id modapi.WorkspaceDirectionID) (bool, error) {
@@ -67,13 +75,13 @@ func (p workspaceConfigPort) EndDirection(ctx context.Context, id modapi.Workspa
 
 func workspaceDirection(view leaderView) modapi.WorkspaceDirection {
 	out := modapi.WorkspaceDirection{
-		WorkspaceDirectionNotes: schedule.WorkspaceDirectionNotes(view.Notes, view.NotesAt),
+		WorkspaceDirectionNotes: workspaceDirectionNotes(view.Notes, view.NotesAt),
 		ID:                      modapi.WorkspaceDirectionID(view.ID), Name: view.Name, Title: view.Title, Project: view.Project, TenureID: modapi.WorkspaceTenureID(view.tenureID),
 		At: view.At, External: view.External, MachineID: wireids.MachineID(view.MachineID),
-		SessionID: modapi.WorkspaceSessionID(view.SessionID),
+		SessionID: modapi.WorkspaceSessionID(view.SessionID), EndedAt: convpins.DerefTime(view.EndedAt),
 	}
-	if view.EndedAt != nil {
-		out.EndedAt = *view.EndedAt
+	if !view.External {
+		out.Lead = wireids.ConversationID(view.ID)
 	}
 	return out
 }

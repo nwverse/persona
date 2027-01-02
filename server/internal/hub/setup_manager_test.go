@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -80,7 +81,7 @@ func TestSetupChildModeWithoutServices(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.pingDB = func(context.Context, string) error {
-				cfg, _ := readHubJSON(e.root)
+				cfg, _ := httpauth.ReadHubJSON(e.root)
 				raw, _ := cfg.Get("token")
 				_ = json.Unmarshal(raw, &token)
 				return nil
@@ -120,7 +121,7 @@ func TestSetupNoSystemdStaysChild(t *testing.T) {
 	}
 	e.o.noService = true
 	e.pingDB = func(context.Context, string) error {
-		cfg, _ := readHubJSON(e.root)
+		cfg, _ := httpauth.ReadHubJSON(e.root)
 		raw, _ := cfg.Get("token")
 		_ = json.Unmarshal(raw, &token)
 		return nil

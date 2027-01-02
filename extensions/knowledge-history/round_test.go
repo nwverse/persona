@@ -44,6 +44,9 @@ func TestRoundProtocol(t *testing.T) {
 	if op := post(probe, 200); op.Op != "done" {
 		t.Fatal(op)
 	}
+	if op := post(strings.Replace(probe, `"probe"`, `"probe_rest_limit"`, 1), 200); op.Op != "done" || op.Args != nil {
+		t.Fatal("capability probe must disclose no source state", op)
+	}
 	for _, bad := range []string{probe + probe, strings.Replace(probe, "round", "Round", 1), strings.Replace(probe, `"v"`, `"v":2,"v"`, 1), strings.Replace(probe, "seq", "body", 1), `{"v":2,"round":"r","seq":1.1}`, `{"v":2,"round":"r","kind":"probe","result":1}`} {
 		post(bad, 400)
 	}

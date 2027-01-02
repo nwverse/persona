@@ -18,8 +18,6 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/nwverse/persona/sdk/go/ext"
-	standardMessages "github.com/nwverse/persona/server/extensions/imessage"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector/conformance/githubtest"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -238,10 +236,6 @@ func TestMain(m *testing.M) {
 		serveMCPToolsExtensionForTest()
 		return
 	}
-	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessage" {
-		ext.Main(standardMessages.ManagerProgram())
-		return
-	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessageai" { // imessage_provider_ai_test.go: records connector calls while held
 		serveIMessageAIPluginForTest()
 		return
@@ -253,6 +247,8 @@ func TestMain(m *testing.M) {
 	// that stops it a few times waited that long each time. No test here is about the grace (the host's own tests
 	// are, with a grace of their own), so it is short.
 	host.StopGrace = 100 * time.Millisecond
+	// Shorten HTTP-only first /health delay (1 s in production) as in hub tests; also bounds install dial retries.
+	host.HealthFirst = 50 * time.Millisecond
 	// The Lark user sync's tests here run the module's real sync against a fake open platform; its request rates
 	// (about one a second for searches) only made them wait. The rates have tests of their own in the module
 	// (internal/modules/lark/larksync, unthrottledEnv), which these tests cannot import.

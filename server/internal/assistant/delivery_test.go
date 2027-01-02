@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -42,8 +43,8 @@ func TestAutoFinishHoldsUndeliveredWork(t *testing.T) {
 	s, f := newTaskService(t)
 	deliveryOn(t, s)
 	now := time.Now()
-	putTodo(s, Todo{ID: "todo_d", Title: "修登录", Origin: "conv1", CreatedAt: now.Add(-time.Hour),
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s9", LinkedAt: now.Add(-time.Minute)}}})
+	putTodo(s, todobook.Todo{ID: "todo_d", Title: "修登录", Origin: "conv1", CreatedAt: now.Add(-time.Hour),
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s9", LinkedAt: now.Add(-time.Minute)}}})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s9", Status: proto.StatusDone})
 	artifactReportProof(f, todoNow(s, "todo_d"), "修好了，https://github.com/o/r/pull/7\n交付：停在 PR；卡点：等用户批准合并；谁来解：用户", "https://github.com/o/r/pull/7")
 	f.judge = `{"verdict":"done","reason":"开了 PR","delivery":"pr","gate":"等用户批准合并","unblock":"user"}`
@@ -76,8 +77,8 @@ func TestAutoFinishHoldsUndeliveredWork(t *testing.T) {
 	}
 
 	s2, f2 := newTaskService(t)
-	putTodo(s2, Todo{ID: "todo_o", Title: "修", Origin: "conv1", CreatedAt: now.Add(-time.Hour),
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
+	putTodo(s2, todobook.Todo{ID: "todo_o", Title: "修", Origin: "conv1", CreatedAt: now.Add(-time.Hour),
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s9"}}})
 	f2.setSessions("box", proto.Session{MachineID: "box", SessionID: "s9", Status: proto.StatusDone})
 	f2.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "PR https://github.com/o/r/pull/7 已合并"})
 	f2.judge = `{"verdict":"done","reason":"已合并"}`
@@ -130,7 +131,7 @@ func TestSupervisedUndeliveredTellsWhereItIsHeld(t *testing.T) {
 		t.Fatalf("message:\n%s", n)
 	}
 	now := todoNow(s, todo.ID)
-	if now.DoneAt != nil || now.Supervision.State == reviewPending || !now.Delivery.Held() {
+	if now.DoneAt != nil || now.Supervision.State == todobook.ReviewPending || !now.Delivery.Held() {
 		t.Fatalf("todo: %+v %+v", now.Supervision, now.Delivery)
 	}
 }
@@ -197,7 +198,7 @@ func TestDeliveryReplyDoesNotAdvanceExplicitCompletionMode(t *testing.T) {
 	const pr = "https://github.com/example/app/pull/12"
 	s.setTaskStage(ctx, task.ID, "review", pr)
 	before := todoNow(s, task.ID)
-	if before.hasTaskRuntime() || before.Stage != "review" {
+	if before.HasTaskRuntime() || before.Stage != "review" {
 		t.Fatalf("expected a task with a PR and no runtime report: phase=%q stage=%q", before.Phase, before.Stage)
 	}
 	s.advanceTaskReply(ctx, before, "box", "s1", "Deployed and verified.")

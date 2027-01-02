@@ -42,7 +42,7 @@ func TestPersonaDeletedTransport(t *testing.T) {
 			t.Fatalf("unchanged tombstone rebroadcast: %s", raw)
 		}
 	}
-	if strings.Contains(ids(h.shown(n.m.cfg.ID, n.m.keptSessions())), id) {
+	if strings.Contains(ids(h.deletions().Shown(n.m.cfg.ID, n.m.keptSessions())), id) {
 		t.Fatal("deleted conversation listed")
 	}
 	mux := http.NewServeMux()

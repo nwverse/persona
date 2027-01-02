@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -298,29 +299,30 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 	// closedTodo also has a persisted active blocker row, but is done and must be excluded.
 	mustAddTodoBlocker(t, ctx, s, closedTodo.ID, todoBlockerKindPRMerged, prURL, "")
 	doneNow := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[closedTodo.ID].DoneAt = &doneNow
+	bookEditFull(s, closedTodo.ID, func(t *todobook.Todo) { t.DoneAt = &doneNow })
 	// todo3 and todo4 are parked via Supervision on the same PR so projection.SharedBlockers emits it too.
 	parkedAt := doneNow.Add(-time.Hour)
 	until := doneNow.Add(4 * time.Hour)
 	for _, id := range []string{todo3.ID, todo4.ID} {
-		s.todos.todos[id].Supervision = &Supervision{
-			State:     reviewParked,
-			UpdatedAt: parkedAt,
-			Reviews: []TaskReview{{
-				At:        parkedAt,
-				Verdict:   reviewParked,
-				Reason:    "waiting on shared PR",
-				Until:     until,
-				WaitingOn: parkExternalEvent,
-				Evidence: &ParkEvidence{
-					Kind: parkExternalEvent,
-					URL:  prURLVariant,
-				},
-			}},
-		}
+		bookEditFull(s, id, func(t *todobook.Todo) {
+			t.Supervision = &todobook.Supervision{
+				State:     todobook.ReviewParked,
+				UpdatedAt: parkedAt,
+				Reviews: []todobook.TaskReview{{
+					At:        parkedAt,
+					Verdict:   todobook.ReviewParked,
+					Reason:    "waiting on shared PR",
+					Until:     until,
+					WaitingOn: todobook.ParkExternalEvent,
+					Evidence: &todobook.ParkEvidence{
+						Kind: todobook.ParkExternalEvent,
+						URL:  prURLVariant,
+					},
+				}},
+			}
+		})
+
 	}
-	s.todos.mu.Unlock()
 
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil)
@@ -417,15 +419,15 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[dependent.ID].After = []string{dep.ID}
-	s.todos.todos[parked.ID].Supervision = &Supervision{State: reviewParked, Reviews: []TaskReview{{
-		At: now, Verdict: reviewParked, WaitingOn: parkExternalEvent,
-		Evidence: &ParkEvidence{Kind: parkExternalEvent, Target: dep.ID},
-		Reason:   "Waiting for " + dep.ID,
-		Until:    now.Add(time.Hour),
-	}}}
-	s.todos.mu.Unlock()
+	bookEditFull(s, dependent.ID, func(t *todobook.Todo) { t.After = []string{dep.ID} })
+	bookEditFull(s, parked.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{
+			At: now, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkExternalEvent,
+			Evidence: &todobook.ParkEvidence{Kind: todobook.ParkExternalEvent, Target: dep.ID},
+			Reason:   "Waiting for " + dep.ID,
+			Until:    now.Add(time.Hour),
+		}}}
+	})
 
 	listPath := "/api/v1/todos?closed_limit=1"
 	detailPath := "/api/v1/todos/" + dependent.ID
@@ -496,17 +498,14 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 	e.must(http.MethodPatch, "/api/v1/todos/"+dep.ID, `{"title":"`+renamed+`"}`)
 	check(renamed, "open")
 
-	s.todos.mu.Lock()
-	s.todos.todos[dep.ID].DoneAt = &now
-	s.todos.mu.Unlock()
+	bookEditFull(s, dep.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 	check(renamed, "done")
-	s.todos.mu.Lock()
-	s.todos.todos[dep.ID].CancelledAt = &now
-	s.todos.mu.Unlock()
+	bookEditFull(s, dep.ID, func(t *todobook.Todo) { t.CancelledAt = &now })
 	check(renamed, "cancelled")
-	s.todos.mu.Lock()
-	s.todos.todos[dep.ID].DoneAt, s.todos.todos[dep.ID].CancelledAt = nil, nil
-	s.todos.mu.Unlock()
+	bookEditFull(s, dep.ID, func(t *todobook.Todo) {
+		t.DoneAt = nil
+		t.CancelledAt = nil
+	})
 }
 
 func TestTodosV2CanonicalTodoDoneEdgeProjectsIntoAfter(t *testing.T) {

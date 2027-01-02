@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -448,7 +449,7 @@ func TestPhoneWriteQueueRequiresRegisteredProvider(t *testing.T) {
 	}
 	h.setPhoneTools(db.PhoneToolRegistration{DeviceID: "calendar-phone", CredentialID: "calendar-credential", Tools: []proto.Tool{{Name: "phone_calendar_create_event"}}})
 	waitHelloWrites(t, h)
-	h.revoked("calendar-credential")
+	h.devtok.devices.RevokeCredential("calendar-credential", h.revocationDeps())
 	result = h.callPhone(context.Background(), "phone_calendar_create_event", args)
 	if !result.IsError || !strings.Contains(textOf(result), "registered provider") {
 		t.Fatalf("revoked provider write = %+v", result)

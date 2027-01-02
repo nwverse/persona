@@ -136,7 +136,7 @@ func TestVisualizationHTMLConfiguredCodexHomeAndPublicID(t *testing.T) {
 		vizAgentLine(t, "a2", nodeVizMarker(`{"path":`+strQuote(otherSess)+`}`)),
 		vizAgentLine(t, "a3", nodeVizMarker(`{"path":`+strQuote(defaultHomeFile)+`}`)),
 	)
-	pubID := n.registerCodex(customHome, vizThread, "")
+	pubID := n.codexPool.Register(customHome, vizThread, "")
 	if pubID == vizThread {
 		t.Fatalf("expected synthetic public id for custom CODEX_HOME, got raw %q", pubID)
 	}
@@ -155,14 +155,14 @@ func TestVisualizationHTMLConfiguredCodexHomeAndPublicID(t *testing.T) {
 		t.Fatal("fragment from default CODEX_HOME must be rejected for custom CODEX_HOME session")
 	}
 
-	// Under a nodeSessionScope, codexSource.home must never escape sessionScope.codex.
+	// Under a nodeSessionScope, codexdaemon.Source.home must never escape sessionScope.codex.
 	scoped := remoteTestNode(t)
 	scopedCodex := filepath.Join(t.TempDir(), "scoped-codex")
 	if err := os.MkdirAll(filepath.Join(scopedCodex, "visualizations"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	scoped.sessionScope = &nodeSessionScope{codex: scopedCodex}
-	scopedPub := scoped.registerCodex(customHome, vizThread, "")
+	scopedPub := scoped.codexPool.Register(customHome, vizThread, "")
 	if _, err := scoped.visualizationHTML(t.Context(), scopedPub, "a1#0"); err == nil {
 		t.Fatal("sessionScope must not resolve visualization home outside sessionScope.codex")
 	}

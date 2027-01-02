@@ -6,8 +6,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 const (
@@ -60,7 +61,7 @@ func TestAssistantResumeLauncherKeepsTheConversationsAgent(t *testing.T) {
 		{"no launcher asked: its own as before", testThread, "", claudeKindLauncher, "", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, switched, err := n.assistantResumeLauncher(context.Background(), c.id, c.asked, sessionState{Launcher: c.own})
+			got, switched, err := n.assistantResumeLauncher(context.Background(), c.id, c.asked, recordtest.View(t, c.id, recordtest.Row{Launcher: c.own}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -68,75 +69,5 @@ func TestAssistantResumeLauncherKeepsTheConversationsAgent(t *testing.T) {
 				t.Fatalf("assistantResumeLauncher = %q, %v; want %q, %v", got, switched, c.want, c.switched)
 			}
 		})
-	}
-}
-
-// Sent with a Codex launcher, a Claude conversation is resumed by Claude Code (`--resume <id>`) without the model
-// picked for the other launcher, instead of a Codex thread/resume of an id Codex never had.
-func TestAssistantSendResumesAClaudeConversationOnClaude(t *testing.T) {
-	argv := filepath.Join(t.TempDir(), "argv")
-	fakeClaudeHome(t, "printf '%s\\n' \"$@\" > "+argv+"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
-	n := kindTestNode(t)
-	withFakeHub(t, n)
-	n.state.put(claudeConversation, sessionState{Launcher: "claude", Cwd: t.TempDir()})
-	id, err := n.assistantSend(context.Background(), claudeConversation, "", codexKindLauncher, "hello", nil, "", "",
-		modelExecution{Model: "gpt-model", Fingerprint: "codex-binding"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.stopAssistant(id)
-	raw, err := os.ReadFile(argv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	args := string(raw)
-	if !strings.Contains(args, "--resume\n"+claudeConversation+"\n") {
-		t.Fatalf("not resumed by claude: %q", args)
-	}
-	if strings.Contains(args, "gpt-model") {
-		t.Fatalf("started with the other launcher's model: %q", args)
-	}
-	if st, _ := n.state.get(claudeConversation); st.Launcher != "claude" {
-		t.Fatalf("its launcher is now %q", st.Launcher)
-	}
-}
-
-// Launcher-kind normalization changes execution, not the message's audience: a public mention keeps its snapshot
-// suppression when a Claude transcript is asked to resume through Codex (#11130).
-func TestAssistantPublicSendSurvivesLauncherKindNormalization(t *testing.T) {
-	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
-	n := kindTestNode(t)
-	fh := withFakeHub(t, n)
-	calls := 0
-	fh.mu.Lock()
-	fh.onContext = func(context.Context) { calls++ }
-	fh.mu.Unlock()
-	n.state.put(claudeConversation, sessionState{Launcher: "claude", Cwd: t.TempDir()})
-	id, err := n.assistantSend(context.Background(), claudeConversation, "", codexKindLauncher, "public mention", nil, "", "", modelExecution{Public: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.stopAssistant(id)
-	fh.mu.Lock()
-	defer fh.mu.Unlock()
-	if calls != 0 {
-		t.Fatalf("launcher-kind normalization requested %d owner snapshots for a public turn", calls)
-	}
-}
-
-// Sent with a Claude launcher, a Codex thread never goes to claude (it answered "No conversation found" and the
-// message was lost every time).
-func TestAssistantSendNeverResumesACodexThreadOnClaude(t *testing.T) {
-	ran := filepath.Join(t.TempDir(), "ran")
-	fakeClaudeHome(t, "touch "+ran+"\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
-	n := kindTestNode(t)
-	withFakeHub(t, n)
-	n.state.put(testThread, sessionState{Launcher: "claude", Cwd: t.TempDir()})
-	// There is no codex on this PATH: the start fails, but as Codex's.
-	if id, err := n.assistantSend(context.Background(), testThread, "", "claude", "hello", nil, "", ""); err == nil {
-		n.stopAssistant(id)
-	}
-	if _, err := os.Stat(ran); err == nil {
-		t.Fatal("a Codex thread was resumed by claude")
 	}
 }

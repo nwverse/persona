@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 func TestUserLocationUsesManagerProfile(t *testing.T) {
@@ -76,9 +78,8 @@ func TestUserLocationFollowsDefaultManager(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.push.userLoc = h.userLocation
-	h.push.now = func() time.Time { return time.Date(2026, 1, 10, 13, 30, 0, 0, time.UTC) }
-	prefs := NotifyPrefs{Quiet: QuietHours{Enabled: true, Start: "22:00", End: "07:00"}}
+	setPushClock(h, func() time.Time { return time.Date(2026, 1, 10, 13, 30, 0, 0, time.UTC) })
+	prefs := push.NotifyPrefs{Quiet: push.QuietHours{Enabled: true, Start: "22:00", End: "07:00"}}
 	for _, tc := range []struct {
 		id, zone string
 		quiet    bool
@@ -87,10 +88,10 @@ func TestUserLocationFollowsDefaultManager(t *testing.T) {
 		{other, "Asia/Tokyo", true},
 		{assistantwire.AssistantID, "Europe/Paris", false},
 	} {
-		requireNoError(t, store.PutSetting(ctx, managerDefaultKey, tc.id))
+		requireNoError(t, store.PutSetting(ctx, federation.ManagerDefaultKey, tc.id))
 		h.ownersChanged()
 		waitUntil(t, "the zone of "+tc.id, func() bool { return h.userLocation().String() == tc.zone })
-		if got := h.push.inQuiet(prefs); got != tc.quiet {
+		if got := h.push.InQuiet(prefs); got != tc.quiet {
 			t.Errorf("default %s: quiet = %t, want %t", tc.id, got, tc.quiet)
 		}
 	}
@@ -101,7 +102,7 @@ func TestUserLocationDoesNotWaitForTheDatabase(t *testing.T) {
 	h, store := newProfileTestHub(t, "m-0a0b0c")
 	_, err := (assistantLink{h}).snapshotFrom(t.Context(), "m-0a0b0c", assistantwire.Snapshot{Epoch: "e", Seq: 1, Profile: &assistantwire.Profile{Timezone: "Asia/Tokyo"}})
 	requireNoError(t, err)
-	requireNoError(t, store.PutSetting(t.Context(), managerDefaultKey, "m-0a0b0c"))
+	requireNoError(t, store.PutSetting(t.Context(), federation.ManagerDefaultKey, "m-0a0b0c"))
 	store.settings.mu.Lock() // no setting is read while it is held
 	defer store.settings.mu.Unlock()
 	for i, want := range []string{time.Local.String(), "Asia/Tokyo", "Asia/Tokyo"} { // never read, just read, hanging again

@@ -48,17 +48,14 @@ func (d *deltaFakeDevices) SessionDeltaSince(string, uint64) (devices.SessionDel
 	return d.delta, d.found
 }
 
-type nodeDeltaWritePort struct {
-	sessionsWakeWritePort
+type nodeDeltaServices struct {
+	sessionsWakeServices
 	fromNodeCalls int
 	fullCalls     int
 }
 
-func (w *nodeDeltaWritePort) PhysicalAliases(m string) []string { return []string{m} }
-func (w *nodeDeltaWritePort) SetSessions(string, []proto.Session) {
-	w.fullCalls++
-}
-func (w *nodeDeltaWritePort) SetSessionsFromNode(_ string, _ []proto.Session, p Projection) {
+func (w *nodeDeltaServices) PhysicalAliases(m string) []string { return []string{m} }
+func (w *nodeDeltaServices) SetSessionsFromNode(_ string, _ []proto.Session, p Projection) {
 	if p.full {
 		w.fullCalls++
 		return
@@ -75,9 +72,9 @@ func TestLogicalDevicesSessionDeltaSince(t *testing.T) {
 			*platformtest.MemStore
 			ports.LogicalConversationStore
 		}{base.MemStore(), st})
-		wp := &nodeDeltaWritePort{}
+		wp := &nodeDeltaServices{}
 		wp.devs = devs
-		c := New(fakeHost{base}, wp)
+		c := New(fakeHost{base}, WithDeviceServices(wp), WithHistoryFeedServices(wp))
 		return NewLogicalDevices(devs, c)
 	}
 
@@ -170,9 +167,9 @@ func TestNodeEventSessionsChangedRoutesToSetSessionsFromNode(t *testing.T) {
 				"other":  {{MachineID: "other", SessionID: "cross", Assistant: true, Status: proto.StatusIdle}},
 			},
 		}
-		wp := &nodeDeltaWritePort{}
+		wp := &nodeDeltaServices{}
 		wp.devs = devs
-		c := New(fakeHost{base}, wp)
+		c := New(fakeHost{base}, WithDeviceServices(wp), WithHistoryFeedServices(wp))
 		c.NodeEvent("server", "sessions.changed", json.RawMessage(`{}`))
 		c.WaitSessionLists()
 		return wp.fromNodeCalls, wp.fullCalls

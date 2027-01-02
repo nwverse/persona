@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -14,12 +15,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
+	"github.com/nwverse/persona/server/internal/assistant/kbsent"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension/hostpressure"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -260,7 +266,6 @@ func (c *Component) kbOpen(ctx context.Context, set assistantwire.KBSettings) (*
 	}
 	k.open.Unlock()
 	c.TakeWaiting(e)
-	c.host.AttendResume(e) // the meetings attended before it opened (a restart) go on from their live logs (meeting_feed.go)
 	return e, nil
 }
 
@@ -271,8 +276,8 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		if err != nil {
 			return nil, err
 		}
-		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs), LexiconDir: c.kb.dir, AliasExpand: set.AliasExpand,
-			Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.host.TopicsNow}
+		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.recordingTextDaysNow, AudioDaysFunc: c.recordingAudioDaysNow, MinutesDaysFunc: c.minutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs), LexiconDir: c.kb.dir, AliasExpand: set.AliasExpand,
+			Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.topicsOn}
 		e.ArchiveFence = c.archiveFence()
 		k.cur.Store(&Opened{eng: e, set: set})
 		return e, nil
@@ -311,19 +316,19 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 	// The models are counted per lane run (kb_lanes.go: kbCounted, through the run's context).
 	// Retries: the steps' backoffs carry over to the engine after this one (the hub's settings changed; #4247).
 	e := &kb.Engine{Store: k.store, Retries: &k.retries, Model: kbCounted("kb", c.kbModel("kb")), ModelFor: func(id string) kb.Model { return kbCounted(id, c.kbModel(id)) },
-		Owner: c.host.Owner(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.host.RecordingTextDaysNow, AudioDaysFunc: c.host.RecordingAudioDaysNow, MinutesDaysFunc: c.host.MinutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
-		Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.host.TopicsNow, AliasExpand: set.AliasExpand, LexiconDir: c.kb.dir,
+		Owner: c.ownerName(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, IndexContext: c.kbIndexEntityContext, Unindex: c.kbUnindex, RecordingDaysFunc: c.recordingTextDaysNow, AudioDaysFunc: c.recordingAudioDaysNow, MinutesDaysFunc: c.minutesDaysNow, TranscriptionReady: c.transcriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
+		Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.topicsOn, AliasExpand: set.AliasExpand, LexiconDir: c.kb.dir,
 		ProjectsExistingOnly: func() bool { return set.ProjectsExistingOnly },
 		Pacing:               c.kbPacingNow, // how often the steps may rewrite (kb_pacing.go)
 		// All-day recordings: the recap time from the evening routine's; their names and the day's
-		// push are the recording module's (recordingHook below).
-		DayRecapClock: c.host.EveningClock,
+		// push are the recording module's (hookRecording below).
+		DayRecapClock: c.eveningClock,
 		// A recording that says no language has its minutes, summary and recap in the owner's.
-		OwnerLanguage: c.host.OwnerLanguage}
+		OwnerLanguage: c.ownerLanguage}
 	// The recording module's: the minutes' push, the live log's and meeting.json's changes, the day recordings' names
 	// and the day's push (none without it).
 	e.SetBackgroundWait(func(ctx context.Context) error { return c.waitForKBBackground(ctx, e) })
-	c.host.RecordingHook(e)
+	c.hookRecording(e)
 	// The Lark user sync's messages the Lark gateway already archived are received but not written again
 	// (kb/align_gateway.go); every other source's pass through untouched.
 	e.Align = kb.NewGatewayAligner(e.Store)
@@ -352,8 +357,8 @@ func (c *Component) Close() {
 // it as the module's stop hook (module.go); outside this package only tests call it, a test hook as Request is
 // (kb_bus.go).
 func (c *Component) End() {
+	c.archiveControl.stop()
 	c.kb.chatCompression.stop()
-	c.host.RecordingWait(5 * time.Second) // the recording module's sockets, runs and answers first (they write into it)
 	k := &c.kb
 	k.open.Lock()
 	defer k.open.Unlock()
@@ -396,11 +401,15 @@ func kbError(err error) error {
 
 // kbIndexEntity mirrors an entity into the index table, when the store has one.
 func (c *Component) kbIndexEntity(kind, id, name string, t kb.Tagging, one string, updated time.Time) {
+	c.kbIndexEntityContext(context.Background(), kind, id, name, t, one, updated)
+}
+
+func (c *Component) kbIndexEntityContext(ctx context.Context, kind, id, name string, t kb.Tagging, one string, updated time.Time) {
 	idx, ok := c.host.Store().(kbIndex)
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := idx.PutKBEntity(ctx, kind, id, name, t.Importance, t.Relevance, t.Tags, one, updated); err != nil {
 		c.host.Logf("kb index: %v", err)
@@ -424,7 +433,11 @@ func (c *Component) kbUnindex(kind string, ids []string) {
 // settings cannot be read: then the archive is not moved (into the machine's zone, and back a round later) and nothing
 // is written.
 func (c *Component) kbZone(ctx context.Context) (*time.Location, bool) {
-	return c.host.SavedZone(ctx)
+	v, ok := c.host.SavedProfile(ctx)
+	if !ok {
+		return nil, false
+	}
+	return v.zone, true
 }
 
 // kbRezone keeps the archive in the user's time zone (kb/zone.go): the days and times written in another (the hub's
@@ -507,7 +520,83 @@ func (c *Component) kbKick() {
 }
 
 // Connected: the assistant is connected to the hub now (true for a hub that cannot tell, the unit tests' fake).
-func (c *Component) Connected() bool { return c.host.Connected() }
+func (c *Component) Connected() bool {
+	if c.connectedFn == nil {
+		return true
+	}
+	return c.connectedFn()
+}
+
+func (c *Component) handleFallback(pattern string, fn http.HandlerFunc) {
+	if c.handleFallbackFn != nil {
+		c.handleFallbackFn(pattern, fn)
+	}
+}
+
+func (c *Component) eventPublisher() EventPublisher {
+	if c.eventPublisherFn == nil {
+		return nil
+	}
+	return c.eventPublisherFn()
+}
+
+func (c *Component) runtime() *meetingbook.RecordingRuntime {
+	if c.recordingRuntime == nil {
+		return nil
+	}
+	return c.recordingRuntime()
+}
+
+func (c *Component) recordingModuleOn() bool { return c.runtime().ModuleOn() }
+
+func (c *Component) recordingOn() bool { return c.runtime().Enabled() }
+
+func (c *Component) sweepMeetingRooms(ctx context.Context, e *kb.Engine) {
+	c.runtime().SweepRooms(ctx, e)
+}
+
+func (c *Component) hookRecording(e *kb.Engine) {
+	if r := c.runtime(); r.ModuleOn() && e != nil {
+		// Candidate mode owns minutes, titles, recaps and meeting events in its own process. The provider still keeps
+		// Core summary/audio capabilities and gives KB a non-nil module-present state for retention semantics.
+		e.HookRecording(func(recordingwire.Core, recordingwire.WritersInCore, recordingwire.OtherDayRecaps) recordingwire.Hooks {
+			return recordingwire.Hooks{Provider: meetingbook.NewCandidateEnhancement(e, r)}
+		})
+	}
+}
+
+func (c *Component) daySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
+	if c.daySentHook != nil {
+		return c.daySentHook(ctx, e, p)
+	}
+	return kbsent.Day(ctx, c.host.Store(), feedwindow.DayStart, e, p)
+}
+
+func (c *Component) ownerName(ctx context.Context) string {
+	if o := strings.TrimSpace(c.host.Hello(ctx).Owner); o != "" {
+		return o
+	}
+	// i18n-ignore: canonical fallback owner label matching assistant Service.owner
+	return "用户"
+}
+
+func (c *Component) ownerLanguage() i18n.Lang {
+	if c.ownerLangHook != nil {
+		return c.ownerLangHook()
+	}
+	return c.host.Lang(c.host.RunCtx())
+}
+
+func (c *Component) topicsOn() bool {
+	if c.topicsOnHook != nil {
+		return c.topicsOnHook()
+	}
+	return true
+}
+
+func (c *Component) recordingTextDaysNow() int  { return c.host.RecordingRetention().textDays }
+func (c *Component) recordingAudioDaysNow() int { return c.host.RecordingRetention().audioDays }
+func (c *Component) minutesDaysNow() int        { return c.host.RecordingRetention().minutesDays }
 
 // loop archives, compresses and keeps up the knowledge base, every two minutes (five seconds after a kick, which
 // also has the connector that changed read then), from when the assistant first connected until ctx ends. Each round
@@ -520,8 +609,7 @@ func (c *Component) loop(ctx context.Context) {
 	}
 	// The foreground the process's host pressure sampler grades while the loop runs (extension/hostpressure).
 	defer hostpressure.ProvideForeground(c.hostPressureForeground)()
-	ctx = ai.Background(ctx)   // its model calls give their turn back when queued under a connection's cap (ai/limit.go)
-	go c.host.FinalPasses(ctx) // hub transcription's final passes (meeting_transcribe_final.go)
+	ctx = ai.Background(ctx) // its model calls give their turn back when queued under a connection's cap (ai/limit.go)
 	var r Rounds
 	lanes := c.LaneSet(&r)
 	var debounce <-chan time.Time // a kick's round, kbDebounce after it
@@ -558,6 +646,8 @@ func (c *Component) loop(ctx context.Context) {
 		case <-soon:
 		case l := <-lanes.done:
 			lanes.ended(l) // a lane that became due while it ran starts now
+		case <-c.archiveControl.resume:
+			lanes.resumeArchive()
 		case <-c.kb.wake:
 			lanes.tick()
 		case <-t.C:
@@ -622,7 +712,7 @@ func (c *Component) kbPrepare(ctx context.Context, e *kb.Engine) bool {
 		c.host.Logf("kb: the user's time zone could not be read: archiving waits for the next round")
 		return false
 	}
-	e.SetOwner(c.host.Owner(ctx)) // the lanes read it while they run
+	e.SetOwner(c.ownerName(ctx)) // the lanes read it while they run
 	return true
 }
 
@@ -633,15 +723,10 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	if c.kb.passed {
 		return
 	}
-	session, ok := c.beginHeavyDisk(ctx, e, kbHeavyStartup, false) // the passes stay due while a host tool holds the disk
-	if !ok {
-		return
-	}
-	defer session.End()
 	// Compression maintenance (RetagMail, ClearStaleCompressBackoff) belongs to the selected writer in the
 	// chat-compression lane; only archive-wide maintenance runs here.
 	for step := c.kb.startupStep; step < 7; step++ {
-		if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
+		if c.archiveControl.paused() || ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
 			return
 		}
 		// Each pass may list or rewrite the whole archive. Do not start the next one while a search is active, a
@@ -649,49 +734,10 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 		if e.SearchActive() || c.kbPolicy(e).yieldIndex {
 			return
 		}
-		c.kb.startupStep = step + 1
-		switch step {
-		case 0:
-			// Projects from before keywords existed get them at their next rewrite: the active ones are rewritten now (a
-			// few a run), so their Moments (company feed) posts can be found. Once: a marker in the data directory says it
-			// ran, and later starts mark nothing (kb/moments_link.go).
-			if n := e.SeedKeywords(60 * 24 * time.Hour); n > 0 {
-				c.host.Logf("kb: %d project(s) to be rewritten for their keywords", n)
-			}
-		case 1:
-			if n := e.IgnoreNoiseProjects(); n > 0 {
-				c.host.Logf("kb: %d project(s) from notifications marked ignored", n)
-			}
-		case 2:
-			if n := e.PruneProjectAliases(); n > 0 {
-				c.host.Logf("kb: took %d alias(es) off projects: other projects' names, too generic, or past the bound", n)
-			}
-		case 3:
-			if changed, err := e.WriteIndex(); err != nil {
-				c.host.Logf("kb: refresh INDEX.md: %v", err)
-			} else if changed {
-				c.host.Logf("kb: refreshed INDEX.md")
-			}
-		case 4:
-			if orphans := e.Store.OrphanChatDirs(); len(orphans) > 0 {
-				c.host.Logf("kb: found %d orphan chat dir(s) without meta.json", len(orphans))
-			}
-		case 5:
-			if n := e.DedupeLarkSyncChats(); n > 0 {
-				c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
-			}
-		case 6:
-			if rep, err := e.ReconcileLegacyItemMetadata(ctx); err != nil {
-				if ctx.Err() != nil {
-					c.kb.startupStep = step
-					return
-				}
-				c.host.Logf("kb: legacy item metadata reconciliation: %v", err)
-			} else if rep.Writes > 0 {
-				c.host.Logf("kb: reconciled legacy item metadata on %d item(s) (complete body %d, authored %d)",
-					rep.Writes, rep.BodyStatesSet, rep.AuthoredAdded)
-			}
+		if !c.kbStartupPass(ctx, e, step) {
+			return
 		}
+		c.kb.startupStep = step + 1
 	}
 	c.kb.passed = true
 }
@@ -711,36 +757,40 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	}
 	var availableItems []string
 	s.guarded(ctx, func() { availableItems = s.Connectors(ctx, e) })
-	if !runMaintenance {
+	if !runMaintenance || s.archiveControl.paused() {
 		s.guarded(ctx, func() {
-			s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
-			s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
+			s.sweepMeetingRooms(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
 		})
 		s.guarded(ctx, func() { s.PostsUpkeep(e, false) })
 		return
 	}
 	// The chat compression and project scan steps moved to the dedicated chat-compression lane (kb_lanes.go), where
-	// they share the disk lock and track pressure deferrals separately.
+	// disk scans acquire short claims and track pressure deferrals separately.
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
 	// sweeps and the summaries are the module's and do nothing without it.
 	s.guarded(ctx, func() {
-		s.heavyDiskStep(ctx, e, kbHeavyRecPrune, true, func(context.Context) {
+		s.admittedDiskStep(ctx, e, kbHeavyRecPrune, true, func() {
 			if n := e.PruneRecordings(time.Now()); n > 0 {
 				s.host.Logf("kb: pruned %d recording(s)", n)
 			}
 		})
-		s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
-		s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
-		e.RecordingProvider().SummarizeRecordings(ctx, 3)
+		s.sweepMeetingRooms(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
+		if !s.archiveControl.paused() {
+			e.RecordingProvider().SummarizeRecordings(ctx, 3)
+		}
 	})
-	s.guarded(ctx, func() { s.collectDueItems(ctx, e, r, availableItems) })
+	if !s.archiveControl.paused() {
+		s.guarded(ctx, func() { s.collectDueItems(ctx, e, r, availableItems) })
+	}
 	// The owner's Lark minutes and document titles, through lark-cli (kb.lark_minutes, off by default).
-	s.guarded(ctx, func() { s.LarkMinutes(ctx, e, r) })
-	daily := time.Since(r.prune) >= 24*time.Hour
+	if !s.archiveControl.paused() {
+		s.guarded(ctx, func() { s.LarkMinutes(ctx, e, r) })
+	}
+	daily := !s.archiveControl.paused() && time.Since(r.prune) >= 24*time.Hour
 	if daily { // a day's prune deferred for the heavy-disk lock or pressure stays due, the posts' daily upkeep with it
-		daily = s.heavyDiskStep(ctx, e, kbHeavyPrune, true, func(context.Context) {
+		daily = s.admittedDiskStep(ctx, e, kbHeavyPrune, true, func() {
 			r.prune = time.Now()
 			s.guarded(ctx, func() {
 				if n := e.Prune(time.Now()); n > 0 {
@@ -748,6 +798,10 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 				}
 			})
 		})
+	}
+	if daily && s.archiveControl.paused() {
+		daily = false
+		r.prune = time.Time{} // retry the daily pair after an interrupted prune
 	}
 	s.guarded(ctx, func() { s.PostsUpkeep(e, daily) })
 }
@@ -798,6 +852,8 @@ func (c *Component) ExtraDirs(ctx context.Context) []string {
 // nothing live every project it was merged into along the way is busy, so none is finished on a guess. While the to-dos
 // can't be read every project counts as busy.
 func (c *Component) ProjectBusy(ctx context.Context, e *kb.Engine) func(slug string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	filed, err := c.host.OpenTodoProjects(ctx)
 	if err != nil {
 		return func(string) bool { return true }
@@ -832,4 +888,19 @@ func (c *Component) Current() *kb.Engine {
 		return o.eng
 	}
 	return nil
+}
+
+// DecodeKnowledgeSummary decodes raw bytes of a KB summary file through the active storage BlobCodec
+// when one is configured, opening the knowledge base on demand if it is not open yet.
+func (c *Component) DecodeKnowledgeSummary(ctx context.Context, path string, raw []byte) ([]byte, error) {
+	eng := c.Current()
+	if eng == nil {
+		if opened, err := c.Get(ctx); err == nil {
+			eng = opened
+		}
+	}
+	if eng != nil && eng.Store != nil {
+		return eng.Store.OpenFileIfSealed(path, raw)
+	}
+	return raw, nil
 }

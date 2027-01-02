@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,10 +20,10 @@ func lapMovedOwners() *ownersStore {
 	return &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"lap":"m-0a0a0a"}`)}}
 }
 
-func keptEntries(t *testing.T, st Store) reportedMachines {
+func keptEntries(t *testing.T, st Store) registry.ReportedMachines {
 	t.Helper()
-	var r reportedMachines
-	if _, err := st.Setting(context.Background(), machineEntriesKey, &r); err != nil {
+	var r registry.ReportedMachines
+	if _, err := st.Setting(context.Background(), registry.MachineEntriesKey, &r); err != nil {
 		t.Fatal(err)
 	}
 	return r
@@ -111,12 +112,12 @@ func TestTheHubKeepsWhatEachManagerReported(t *testing.T) {
 	// m-0a0a0a goes away (lap seen until then); the hub stops without handing over (a crash). Meanwhile a manager
 	// left the roster and a machine left hub.json: the next hub reads neither.
 	gone := time.Now().UTC().Add(-time.Second)
-	h.devicesGone("m-0a0a0a", h.deviceGeneration("m-0a0a0a"))
+	h.reg().DevicesGone("m-0a0a0a", h.reg().DeviceGeneration("m-0a0a0a"), h)
 	waitFor(t, "the first hub's writes done", func() bool { return entriesSettled(h) })
 	r = keptEntries(t, st)
-	r["x-left"] = map[string]reportedEntry{"box": {Cfg: json.RawMessage(`{"id":"box"}`)}}
-	r[devicesOwner]["ghost"] = reportedEntry{Cfg: json.RawMessage(`{"id":"ghost"}`)}
-	_ = st.PutSetting(ctx, machineEntriesKey, r)
+	r["x-left"] = map[string]registry.ReportedEntry{"box": {Cfg: json.RawMessage(`{"id":"box"}`)}}
+	r[devicesOwner]["ghost"] = registry.ReportedEntry{Cfg: json.RawMessage(`{"id":"ghost"}`)}
+	_ = st.PutSetting(ctx, registry.MachineEntriesKey, r)
 	next := newHub()
 	next.startDevices(ctx)
 	for id, want := range map[string]struct {
@@ -127,7 +128,7 @@ func TestTheHubKeepsWhatEachManagerReported(t *testing.T) {
 		"lap": {"lap-host", "m-0a0a0a", func(at time.Time) bool { return !at.Before(gone) }},
 		"old": {"old-host", devicesOwner, func(at time.Time) bool { return at.Equal(seenOld) }},
 	} {
-		m := next.machineByID(id)
+		m := next.reg().MachineByID(id)
 		if m == nil {
 			t.Fatalf("%s not shown", id)
 		}
@@ -135,22 +136,22 @@ func TestTheHubKeepsWhatEachManagerReported(t *testing.T) {
 			t.Fatalf("%s after the restart: online %v host %q seen %v owner %s", id, s.Online, s.Hostname, s.LastSeen, m.ownerOrCarrier())
 		}
 	}
-	next.devices.mu.Lock()
-	_, left := next.devices.reported["x-left"]
-	_, ghost := next.devices.reported[devicesOwner]["ghost"]
-	next.devices.mu.Unlock()
+
+	_, left := next.reg().ReportedSnapshot()["x-left"]
+	_, ghost := next.reg().ReportedSnapshot()[devicesOwner]["ghost"]
+
 	if left || ghost {
 		t.Fatal("read with a manager the roster does not have, or a machine hub.json does not have")
 	}
 
 	// old moves to m-0b0b0b, which has not reported it; m-0a0a0a is removed (lap back to the carrier); box is removed.
-	if _, err := next.moveMachine(ctx, "old", "m-0b0b0b"); err != nil {
+	if _, err := next.reg().MoveMachine(ctx, "old", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
-	next.releaseMachines(ctx, "m-0a0a0a")
+	next.reg().ReleaseMachines(ctx, "m-0a0a0a")
 	next.forgetManagerState("m-0a0a0a")
 	next.applyDeviceStatesFrom("m-0a0a0a", other) // a report it sent before it was hung up
-	next.removeMachineLive("box")
+	next.reg().RemoveMachineLive("box")
 	waitFor(t, "the entries handed over and dropped", func() bool {
 		if !entriesSettled(next) {
 			return false
@@ -166,12 +167,7 @@ func TestTheHubKeepsWhatEachManagerReported(t *testing.T) {
 
 // entriesSettled: no write of what the managers reported is due or under way.
 func entriesSettled(h *Hub) bool {
-	d := &h.devices
-	d.reportedSave.Lock()
-	defer d.reportedSave.Unlock()
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return !d.reportedDue
+	return h.reg().MachineEntriesSettled()
 }
 
 // entriesFailStore fails the first reads of what the managers reported.
@@ -183,7 +179,7 @@ type entriesFailStore struct {
 }
 
 func (s *entriesFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == machineEntriesKey {
+	if key == registry.MachineEntriesKey {
 		s.mu.Lock()
 		s.reads++
 		fail := s.fails > 0
@@ -209,11 +205,11 @@ func (s *entriesFailStore) readCount() int {
 func TestMachineEntriesReadLateKeepTheOthers(t *testing.T) {
 	ctx := context.Background()
 	st := &entriesFailStore{meshStore: newMeshStore(), fails: 2}
-	before := reportedMachines{
+	before := registry.ReportedMachines{
 		"m-0b0b0b":   {"far": {Cfg: json.RawMessage(`{"id":"far"}`), Info: proto.NodeInfo{Hostname: "far-host"}}},
 		devicesOwner: {"box": {Cfg: json.RawMessage(`{"id":"box"}`), Info: proto.NodeInfo{Hostname: "old-host"}}},
 	}
-	_ = st.meshStore.PutSetting(ctx, machineEntriesKey, before)
+	_ = st.meshStore.PutSetting(ctx, registry.MachineEntriesKey, before)
 	h := newTestHub(t)
 	h.store = st
 	h.bus.idents = &ownersStore{kept: map[string]json.RawMessage{"managers.machines": json.RawMessage(`{"far":"m-0b0b0b"}`)}}
@@ -229,10 +225,10 @@ func TestMachineEntriesReadLateKeepTheOthers(t *testing.T) {
 		t.Fatalf("written over without reading: %+v", r)
 	}
 	// box moves to m-0b0b0b, which has not reported since: its far stays when the setting is read late.
-	if _, err := h.moveMachine(ctx, "box", "m-0b0b0b"); err != nil {
+	if _, err := h.reg().MoveMachine(ctx, "box", "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
-	h.saveMachineEntries(ctx)
+	h.reg().SaveMachineEntries(ctx)
 	r := keptEntries(t, st.meshStore)
 	if r["m-0b0b0b"]["far"].Info.Hostname != "far-host" || r["m-0b0b0b"]["box"].Info.Hostname != "new-host" {
 		t.Fatalf("after the late read: %+v", r)
@@ -247,25 +243,25 @@ func TestWarmStartEndsForEveryManager(t *testing.T) {
 	h.store = st
 	h.bus.idents = lapMovedOwners()
 	h.cfg.Machines = []MachineConfig{{ID: "box", Name: "Box", Kind: "ssh"}, {ID: "lap", Name: "Lap", Kind: "ssh"}}
-	_ = st.PutSetting(ctx, devicesWarmKey, map[string]any{"saved_at": time.Now(), "machines": map[string]any{
+	_ = st.PutSetting(ctx, registry.DevicesWarmKey, map[string]any{"saved_at": time.Now(), "machines": map[string]any{
 		"box": map[string]any{"info": proto.NodeInfo{Hostname: "box"}, "sessions": []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}}},
 		"lap": map[string]any{"info": proto.NodeInfo{Hostname: "lap"}, "sessions": []proto.Session{{SessionID: "s2", Status: proto.StatusIdle}}},
 	}})
 	h.startDevices(ctx)
-	lap := h.machineByID("lap")
+	lap := h.reg().MachineByID("lap")
 	if !lap.snapshot().Online || lap.ownerOrCarrier() != "m-0a0a0a" {
 		t.Fatalf("lap before the managers: %+v", lap.snapshot())
 	}
 	h.applyDeviceStatesFrom(devicesOwner, devicewire.States{Machines: []devicewire.State{{
 		Machine: proto.Machine{ID: "box", Name: "Box", Kind: "ssh", Online: true}, Connected: true, ConnectedAt: time.Now()}}})
-	h.devicesWarmEnded()
+	h.reg().DevicesWarmEnded()
 	if lap.snapshot().Online {
 		t.Fatal("m-0a0a0a's machine still shown as before the restart")
 	}
 	if ss := lap.sessionList(); len(ss) != 1 || ss[0].Status != proto.StatusUnknown {
 		t.Fatalf("its sessions: %+v", ss)
 	}
-	if !h.machineByID("box").snapshot().Online {
+	if !h.reg().MachineByID("box").snapshot().Online {
 		t.Fatal("the carrier's machine went offline with it")
 	}
 }
@@ -293,7 +289,7 @@ func TestRecordReachIsTheOwnersReport(t *testing.T) {
 		t.Fatalf("the record: %+v", got)
 	}
 	// m-0a0a0a goes away: the hub cannot reach lap through it now.
-	h.devicesGone("m-0a0a0a", h.deviceGeneration("m-0a0a0a"))
+	h.reg().DevicesGone("m-0a0a0a", h.reg().DeviceGeneration("m-0a0a0a"), h)
 	got = map[string]federation.RecMachine{}
 	for _, r := range h.recordEntries() {
 		got[r.ID] = r

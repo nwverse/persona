@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection/needsyoutest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -163,13 +164,9 @@ func (w *u8World) build() {
 		default:
 			taskID := w.buildTask(req, id)
 			if parentTask != "" && id == "r2" {
-				w.e.s.todos.mu.Lock()
-				if td := w.e.s.todos.todos[taskID]; td != nil {
-					w.e.s.todos.indexTodoLocked(td, false)
-					td.PartOf = parentTask
-					w.e.s.todos.indexTodoLocked(td, true)
+				if _, ok := w.e.s.book().Resident(taskID); ok {
+					bookEditRow(w.e.s, taskID, func(td *todobook.Todo) { td.PartOf = parentTask })
 				}
-				w.e.s.todos.mu.Unlock()
 			}
 		}
 	}
@@ -181,10 +178,10 @@ func (w *u8World) build() {
 func (w *u8World) buildPipeline(id string, req *needsyoutest.Request) {
 	sup, dir := u8OwnerSupervisor(req.Owner)
 	title := "Pipeline " + id
-	taskID := w.e.task(title, func(td *Todo) {
+	taskID := w.e.task(title, func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = w.recent, w.recent
 		td.DirectionID = dir
-		td.Supervision = &Supervision{Supervisor: sup, UpdatedAt: w.recent}
+		td.Supervision = &todobook.Supervision{Supervisor: sup, UpdatedAt: w.recent}
 	})
 	w.tasks[id] = taskID
 	// Persist the role_pipeline document the manager's store holds, so both the to-do list and the direction
@@ -203,10 +200,10 @@ func (w *u8World) buildTask(req *needsyoutest.Request, id string) string {
 		title = "Release the candidate"
 	}
 	sid := "s-" + id
-	taskID := w.e.task(title, func(td *Todo) {
+	taskID := w.e.task(title, func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = w.recent, w.recent
 		td.DirectionID = dir
-		td.Supervision = &Supervision{Supervisor: sup, UpdatedAt: w.recent}
+		td.Supervision = &todobook.Supervision{Supervisor: sup, UpdatedAt: w.recent}
 		switch {
 		case req.QuietTask:
 			td.Quiet = true
@@ -218,7 +215,7 @@ func (w *u8World) buildTask(req *needsyoutest.Request, id string) string {
 				td.DoneAt = &w.recent
 			}
 		case "supervised_interruption_handoff_suppressed":
-			td.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: w.recent}}
+			td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: w.recent}}
 		case "unsupervised_failed_start_counted":
 			if id == "r1" {
 				td.Supervision = nil
@@ -234,28 +231,28 @@ func (w *u8World) buildTask(req *needsyoutest.Request, id string) string {
 				td.DoneAt = &w.recent
 			}
 		case "archived_suppressed_not_listed":
-			td.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: w.recent}}
+			td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: w.recent}}
 		case "bot_home_listed_and_counted":
-			td.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: w.recent}}
+			td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: w.recent}}
 		}
 		switch req.Phase {
 		case "parked":
-			td.Supervision = &Supervision{
-				Supervisor: sup, State: reviewParked, UpdatedAt: w.recent,
-				Parked:  &Parked{Reason: "Waiting on upstream", Until: w.now.Add(2 * time.Hour), WaitingOn: parkExternalEvent},
-				Reviews: []TaskReview{{At: w.recent, Verdict: reviewParked, Reason: "Waiting on upstream"}},
+			td.Supervision = &todobook.Supervision{
+				Supervisor: sup, State: todobook.ReviewParked, UpdatedAt: w.recent,
+				Parked:  &todobook.Parked{Reason: "Waiting on upstream", Until: w.now.Add(2 * time.Hour), WaitingOn: todobook.ParkExternalEvent},
+				Reviews: []todobook.TaskReview{{At: w.recent, Verdict: todobook.ReviewParked, Reason: "Waiting on upstream"}},
 			}
 		case "dismissed", "deferred":
-			td.Supervision = &Supervision{
-				Supervisor: sup, State: reviewNeedsUser, UpdatedAt: w.recent,
-				Reviews: []TaskReview{{At: w.recent, Verdict: reviewNeedsUser, Reason: "Pick one"}},
+			td.Supervision = &todobook.Supervision{
+				Supervisor: sup, State: todobook.ReviewNeedsUser, UpdatedAt: w.recent,
+				Reviews: []todobook.TaskReview{{At: w.recent, Verdict: todobook.ReviewNeedsUser, Reason: "Pick one"}},
 			}
 		case "active", "can_wait":
 			// A supervisor-raised decision: the conclusion ask is open while the review waits for the owner.
 			if req.Phase == "can_wait" || w.c.SeedsAskOnActive(id) {
-				td.Supervision = &Supervision{
-					Supervisor: sup, State: reviewNeedsUser, UpdatedAt: w.recent,
-					Reviews: []TaskReview{{At: w.recent, Verdict: reviewNeedsUser, Reason: "Pick one"}},
+				td.Supervision = &todobook.Supervision{
+					Supervisor: sup, State: todobook.ReviewNeedsUser, UpdatedAt: w.recent,
+					Reviews: []todobook.TaskReview{{At: w.recent, Verdict: todobook.ReviewNeedsUser, Reason: "Pick one"}},
 				}
 			}
 		}
@@ -314,11 +311,11 @@ func u8AddTask(t *testing.T, e *todoEventEnv, spec needsyoutest.TaskSpec, now, r
 	t.Helper()
 	title := cmp.Or(spec.Title, "Task "+spec.ID)
 	sup, dir := u8OwnerSupervisor(spec.Owner)
-	td := &Todo{ID: spec.ID, Title: title, CreatedAt: recent, UpdatedAt: recent, DirectionID: dir, PartOf: spec.PartOf}
-	td.Supervision = &Supervision{Supervisor: sup, UpdatedAt: recent}
+	td := &todobook.Todo{ID: spec.ID, Title: title, CreatedAt: recent, UpdatedAt: recent, DirectionID: dir, PartOf: spec.PartOf}
+	td.Supervision = &todobook.Supervision{Supervisor: sup, UpdatedAt: recent}
 	needsUser := func() {
-		td.Supervision = &Supervision{Supervisor: sup, State: reviewNeedsUser, UpdatedAt: recent,
-			Reviews: []TaskReview{{At: recent, Verdict: reviewNeedsUser, Reason: "Pick"}}}
+		td.Supervision = &todobook.Supervision{Supervisor: sup, State: todobook.ReviewNeedsUser, UpdatedAt: recent,
+			Reviews: []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewNeedsUser, Reason: "Pick"}}}
 	}
 	switch spec.Kind {
 	case needsyoutest.TaskActive:
@@ -338,7 +335,7 @@ func u8AddTask(t *testing.T, e *todoEventEnv, spec needsyoutest.TaskSpec, now, r
 		td.DoneAt = &recent
 	case needsyoutest.TaskSupervisedInterrupted:
 		sid := "s-" + spec.ID
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: recent}}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: sid, Title: title, LinkedAt: recent}}
 	case needsyoutest.TaskDismissed:
 		needsUser()
 	case needsyoutest.TaskDeferred:
@@ -351,17 +348,14 @@ func u8AddTask(t *testing.T, e *todoEventEnv, spec needsyoutest.TaskSpec, now, r
 	case needsyoutest.TaskResolved:
 		// no ask
 	case needsyoutest.TaskParked:
-		td.Supervision = &Supervision{Supervisor: sup, State: reviewParked, UpdatedAt: recent,
-			Parked:  &Parked{Reason: "Waiting", Until: now.Add(2 * time.Hour), WaitingOn: parkExternalEvent},
-			Reviews: []TaskReview{{At: recent, Verdict: reviewParked, Reason: "Waiting"}}}
+		td.Supervision = &todobook.Supervision{Supervisor: sup, State: todobook.ReviewParked, UpdatedAt: recent,
+			Parked:  &todobook.Parked{Reason: "Waiting", Until: now.Add(2 * time.Hour), WaitingOn: todobook.ParkExternalEvent},
+			Reviews: []todobook.TaskReview{{At: recent, Verdict: todobook.ReviewParked, Reason: "Waiting"}}}
 	case needsyoutest.TaskHeldCard:
-		td.Supervision = &Supervision{Supervisor: sup, UpdatedAt: recent}
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-" + spec.ID, Title: title, LinkedAt: recent}}
+		td.Supervision = &todobook.Supervision{Supervisor: sup, UpdatedAt: recent}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-" + spec.ID, Title: title, LinkedAt: recent}}
 	}
-	e.s.todos.mu.Lock()
-	e.s.todos.todos[spec.ID] = td
-	e.s.todos.indexTodoLocked(td, true)
-	e.s.todos.mu.Unlock()
+	putTodo(e.s, *td)
 
 	// Ask book entries for open owner decisions.
 	seedAsk := func(forBriefing bool) {
@@ -396,10 +390,9 @@ func u8Read(e *todoEventEnv, now time.Time) (needsyoutest.Reading, error) {
 	r := needsyoutest.Reading{Now: now, Facts: p.facts, Views: p.views, Waits: p.waits, Counts: p.counts()}
 	r.Pipelines = needsyoutest.Pipelines(p.facts, func(i int) *assistantwire.RolePipelineSummary { return p.tasks[i].summary.RolePipeline })
 	for _, d := range e.s.directionTree(ctx, now).Directions {
-		g := needsyoutest.TreeGroup{ID: d.ID, NeedsYou: d.Counts.NeedsYou}
-		for _, tk := range d.Tasks {
-			g.Tasks = append(g.Tasks, needsyoutest.TreeTask{ID: tk.ID, State: tk.State})
-		}
+		g := needsyoutest.TreeGroup{ID: d.ID, NeedsYou: d.Counts.NeedsYou, CanWait: d.Counts.CanWait}
+		g.Tasks = needsyoutest.TreeTasks(d.Tasks, func(tk treeTask) string { return tk.ID }, func(tk treeTask) string { return tk.State })
+		g.Deferred = needsyoutest.DeferredTasks(d.Deferred, func(tk treeDeferredTask) string { return tk.ID })
 		r.Tree = append(r.Tree, g)
 	}
 	return r, nil
@@ -459,10 +452,10 @@ func TestU8DirectionTreeGenerationFencing(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	recent := now.Add(-5 * time.Minute)
-	first := e.task("First request", func(td *Todo) {
+	first := e.task("First request", func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = recent, recent
 		td.DirectionID = "conv_lead_a"
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
 	})
 	acceptancetest.Put(e.s.accept, first, acceptance.Ask{Outcome: acceptance.OutcomeDecide, Reason: "Choose one", AskedAt: recent})
 	res := e.s.directionTreeRead(ctx)
@@ -475,10 +468,10 @@ func TestU8DirectionTreeGenerationFencing(t *testing.T) {
 	oldGen := res.gen
 	oldDigest := res.digest
 	// A second active request invalidates the tree generation.
-	second := e.task("Second request", func(td *Todo) {
+	second := e.task("Second request", func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = recent, recent
 		td.DirectionID = "conv_lead_a"
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
 	})
 	acceptancetest.Put(e.s.accept, second, acceptance.Ask{Outcome: acceptance.OutcomeDecide, Reason: "Choose one", AskedAt: recent})
 	e.s.directionTreeSoon()
@@ -515,7 +508,7 @@ func TestU8ServiceCountsWriteFence(t *testing.T) {
 	gen := s.viewBook.Gen()
 	writes := s.revision.Writes()
 	s.todosCountedWith(gen, writes, assistantwire.TodoCounts{NeedsYou: 2}, todoProjection{}, nil, now)
-	kept, ok := u8Kept(s.fleet.live.counts.todos.kept())
+	kept, ok := u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 2 {
 		t.Fatalf("kept after first count = %+v (%v), want NeedsYou=2", kept, ok)
 	}
@@ -524,19 +517,19 @@ func TestU8ServiceCountsWriteFence(t *testing.T) {
 	s.revision.Changed()
 	newerWrites := s.revision.Writes()
 	s.todosCountedWith(gen+1, writes, assistantwire.TodoCounts{NeedsYou: 9}, todoProjection{}, nil, now)
-	kept, ok = u8Kept(s.fleet.live.counts.todos.kept())
+	kept, ok = u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 2 {
 		t.Fatalf("stale write revision overwrote newer counts: kept=%+v (%v), want NeedsYou=2", kept, ok)
 	}
 	// The current revision and a newer generation is accepted.
 	s.todosCountedWith(gen+1, newerWrites, assistantwire.TodoCounts{NeedsYou: 3}, todoProjection{}, nil, now)
-	kept, ok = u8Kept(s.fleet.live.counts.todos.kept())
+	kept, ok = u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 3 {
 		t.Fatalf("fresh write revision was rejected: kept=%+v (%v), want NeedsYou=3", kept, ok)
 	}
 	// The same fence refuses a stale generation even at the current revision.
 	s.todosCountedWith(gen, newerWrites, assistantwire.TodoCounts{NeedsYou: 8}, todoProjection{}, nil, now)
-	kept, ok = u8Kept(s.fleet.live.counts.todos.kept())
+	kept, ok = u8Kept(s.fleet.live.counts.todos.tracker.Kept())
 	if !ok || kept.NeedsYou != 3 {
 		t.Fatalf("stale generation overwrote newer counts: kept=%+v (%v), want NeedsYou=3", kept, ok)
 	}
@@ -557,11 +550,11 @@ func TestU8HeldOnlySessionProjectsAsWorking(t *testing.T) {
 		ID: "ix-held-only", MachineID: "mac", SessionID: "s-held-only", Kind: proto.IxPermission, ToolName: "Bash",
 		Delegating: true, CreatedAt: recent, ExpiresAt: now.Add(time.Hour),
 	}})
-	id := e.task("Supervisor-held work", func(td *Todo) {
+	id := e.task("Supervisor-held work", func(td *todobook.Todo) {
 		td.CreatedAt, td.UpdatedAt = recent, recent
 		td.DirectionID = "conv_lead_a"
-		td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
-		td.Agents = []TodoAgent{{MachineID: "mac", SessionID: "s-held-only", Title: "Held worker", LinkedAt: recent}}
+		td.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+		td.Agents = []todobook.TodoAgent{{MachineID: "mac", SessionID: "s-held-only", Title: "Held worker", LinkedAt: recent}}
 	})
 	held := e.s.heldOnlySessions()
 	if !held[[2]string{"mac", "s-held-only"}] {

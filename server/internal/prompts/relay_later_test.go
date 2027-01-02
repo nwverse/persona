@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Kept messages that go in with the next delivery (assistant relay_later.go): a block marked as not the owner's
+// Kept messages that go in with the next delivery (assistant/conversation/relay/quiet_store.go): a block marked as not the owner's
 // words, in each language, whose items cannot close it early.
 func TestRelayLaterPromptExternalTrilingualAndEscaping(t *testing.T) {
 	items := []RelayLaterItem{

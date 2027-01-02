@@ -46,10 +46,13 @@ export interface EndpointHealthRecord {
   protocol: string;
   runtime?: string;
   launcher?: string;
+  channel?: string;
+  agent?: string;
   state: string;
   kind?: string;
   error?: string;
   model?: string;
+  limit_models?: string[];
   millis?: number;
   checked_at?: string;
 }
@@ -81,11 +84,62 @@ const LAUNCHER_HEALTH_LIMIT_MAX_MS = 8 * 24 * 60 * 60 * 1000;
 
 type HealthExpiryFields = Pick<
   LauncherHealthRecord,
-  "state" | "kind" | "agent" | "launcher" | "checked_at" | "resets_at" | "limit_resets"
+  "state" | "kind" | "agent" | "launcher" | "channel" | "checked_at" | "resets_at" | "limit_models" | "limit_resets"
 >;
 
-const isAgyQuotaRecord = (r: Partial<HealthExpiryFields>): boolean =>
-  r.kind === "usage_limit" && (r.agent === "agy" || r.launcher === "agy");
+type ModelQuotaFields = Partial<HealthExpiryFields> & { runtime?: string };
+
+const isAgyName = (value?: string): boolean => {
+  const name = (value ?? "").replace(/^(?:native|shell):/, "");
+  return name === "agy" || name.startsWith("agy@");
+};
+
+/** Antigravity usage limits naming at least one concrete model are model-scoped evidence, not a whole-channel
+ *  outage. A missing/empty limit_models is account-wide or unattributed and stays a whole-channel failure. The
+ *  raw record and its resets remain available either way for model admission and recovery. */
+const isAgyQuotaRecord = (r: ModelQuotaFields): boolean =>
+  r.kind === "usage_limit" &&
+  (r.agent === "agy" || isAgyName(r.launcher) || isAgyName(r.channel) || isAgyName(r.runtime));
+
+const hasConcreteAgyModelID = (models?: string[]): boolean =>
+  (models ?? []).some((raw) => {
+    const value = raw.trim();
+    const prefix = "model:";
+    return value.startsWith(prefix) && value.slice(prefix.length).trim().length > 0;
+  });
+
+const endpointIsFailing = (ep: EndpointHealthRecord): boolean => {
+  if (ep.state !== "failing" && ep.state !== "blocked" && ep.state !== "repairing") return false;
+  if (ep.kind === "usage_limit") return true;
+  if (!ep.checked_at) return true;
+  const checkedMs = Date.parse(ep.checked_at);
+  return Number.isFinite(checkedMs) && Date.now() - checkedMs < LAUNCHER_HEALTH_STALE_MS;
+};
+
+export const launcherModelLimited = (r: ModelQuotaFields): boolean => {
+  if (!isAgyQuotaRecord(r)) return false;
+  const endpoints = (r as LauncherHealthRecord).endpoints;
+  if (!endpoints?.length) return hasConcreteAgyModelID(r.limit_models);
+  const failing = endpoints.filter(endpointIsFailing);
+  return failing.length > 0 && failing.every((ep) => hasConcreteAgyModelID(ep.limit_models));
+};
+
+/** Endpoint pills lack the parent channel's agent/channel identity; borrow only that scope. The endpoint's own
+ *  limit_models remain the evidence for this protocol. */
+const scopedEndpoint = (parent: LauncherHealthRecord, ep: EndpointHealthRecord): LauncherHealthRecord => ({
+  ...ep,
+  machine: parent.machine,
+  agent: ep.agent ?? parent.agent,
+  launcher: ep.launcher || parent.launcher,
+  channel: ep.channel || parent.channel,
+  endpoints: undefined,
+});
+
+export const launcherEndpointModelLimited = (parent: LauncherHealthRecord, ep: EndpointHealthRecord): boolean =>
+  launcherModelLimited(scopedEndpoint(parent, ep));
+
+export const launcherEndpointFailing = (parent: LauncherHealthRecord, ep: EndpointHealthRecord): boolean =>
+  launcherFailing(scopedEndpoint(parent, ep));
 
 /** True when a failing/repairing/blocked record has passed its validity window (6h HealthStale, or its usage-limit reset).
  *  Always false for ok, not_logged_in, active AGY quota limits, future usage-limit resets, or records without checked_at. */
@@ -114,7 +168,7 @@ export function launcherHealthStale(r: Partial<HealthExpiryFields>, now = Date.n
 /** A record that says the launcher/channel has an active fault on its computer now (strictly excludes not_logged_in and expired faults past HealthStale). */
 export const launcherFailing = (
   r: Pick<LauncherHealthRecord, "state"> & Partial<Omit<HealthExpiryFields, "state">>,
-): boolean => (r.state === "failing" || r.state === "blocked") && !launcherHealthStale(r);
+): boolean => (r.state === "failing" || r.state === "blocked") && !launcherModelLimited(r) && !launcherHealthStale(r);
 
 /** A record for a native sign-in channel that is simply not signed in on this computer (neutral state, never an alert). */
 export const launcherNotLoggedIn = (r: Pick<LauncherHealthRecord, "state">): boolean => r.state === "not_logged_in";

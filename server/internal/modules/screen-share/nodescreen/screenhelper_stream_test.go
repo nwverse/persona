@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,6 +176,13 @@ func TestStreamScreenVideoReportIsCachedAndNilWithoutAHelper(t *testing.T) {
 }
 
 func TestServiceWiresTheStreamHelperWhereItIsSupported(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		// macOS wires the Persona Screen helper through startScreen, not the stream helper.
+		if s := New(nil); s.screenStart == nil {
+			t.Fatal("macOS: the screen helper starter is wired")
+		}
+		return
+	}
 	swap(t, &streamHelperSupported, func() bool { return false })
 	if s := New(nil); s.screenStart != nil {
 		t.Fatal("not supported: no video helper starter")

@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -85,7 +85,7 @@ func TestTaskStageKindKeepsReadonly(t *testing.T) {
 	if brief, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || brief.WorkModeNow != assistantwire.WorkModeResearch {
 		t.Fatalf("read-only brief = %+v, want research", brief)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.DoneWhen = []string{"Fix the crash and open a PR"}
 		return true
 	}); err != nil {
@@ -105,40 +105,6 @@ func TestTaskStageKindKeepsReadonly(t *testing.T) {
 	s.restage(ctx, todo.ID, stages.Mark{})
 	if got := s.taskStage(ctx, todo.ID); got.Kind != "code" || !got.Change {
 		t.Fatalf("after restage = %+v", got)
-	}
-}
-
-// Closed with nothing left to deploy, the strip ends with Done; deployed, held, cancelled, failed or general work does not.
-func TestTaskStageDone(t *testing.T) {
-	done := time.Now()
-	pr := "https://github.com/o/r/pull/7"
-	for _, tc := range []struct {
-		name string
-		todo Todo
-		want bool
-	}{
-		{"accepted at develop", Todo{DoneAt: &done, DoneBy: "review", Stage: "develop", StageKind: "code"}, true},
-		{"closed by the judge at develop", Todo{DoneAt: &done, DoneBy: "auto", Stage: "develop", StageKind: "code"}, true},
-		{"kind from an older hub", Todo{DoneAt: &done, Stage: "develop"}, true},
-		{"nothing to ship after a merge", Todo{DoneAt: &done, Stage: "merge", StageKind: "code", PRURL: pr,
-			Delivery: &stages.TodoDelivery{State: stages.DeliveryNone}}, true},
-		{"still open", Todo{Stage: "develop", StageKind: "code"}, false},
-		{"general", Todo{DoneAt: &done, Stage: "develop", StageKind: "general"}, false},
-		{"no stage", Todo{DoneAt: &done, StageKind: "code"}, false},
-		{"cancelled", Todo{DoneAt: &done, DoneBy: "cancelled", Stage: "develop", StageKind: "code"}, false},
-		{"cancelled, with its time", Todo{DoneAt: &done, CancelledAt: &done, Stage: "develop", StageKind: "code"}, false},
-		{"failed start", Todo{DoneAt: &done, StartError: "offline", Stage: "develop", StageKind: "code"}, false},
-		{"deployed", Todo{DoneAt: &done, Stage: "deploy", StageKind: "code", PRURL: pr}, false},
-		{"verified", Todo{DoneAt: &done, Stage: "verify", StageKind: "code", PRURL: pr}, false},
-		{"held at merge", Todo{DoneAt: &done, Stage: "merge", StageKind: "code", PRURL: pr,
-			Delivery: &stages.TodoDelivery{State: stages.DeliveryMerged}}, false},
-		{"merged, delivery not said", Todo{DoneAt: &done, Stage: "merge", StageKind: "code", PRURL: pr}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := stageDone(tc.todo); got != tc.want {
-				t.Fatalf("stageDone = %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 

@@ -107,9 +107,12 @@ public struct AppleShellPlacements: Equatable, Sendable {
     public func pinnedAgentHeaderAction(
         canFiles: Bool,
         canRename: Bool,
-        canTerminal: Bool
+        canTerminal: Bool,
+        canBotChats: Bool = false
     ) -> ConversationHeaderPlacement? {
         guard let header else { return nil }
+        // The one pin a bot's chat has room for is its chats' where the user pinned them; the others are in ⋯ as well.
+        if canBotChats, header.visibility(of: ConversationHeaderPlacement.botChats.id) == .pinned { return .botChats }
         return header.entries.lazy.filter { $0.visibility == .pinned }
             .compactMap { ConversationHeaderPlacement(rawValue: $0.id.rawValue) }
             .first { action in
@@ -117,7 +120,7 @@ public struct AppleShellPlacements: Equatable, Sendable {
                 case .files: canFiles
                 case .rename: canRename
                 case .terminal: canTerminal
-                case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
+                case .botChats, .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
                 }
             }
     }

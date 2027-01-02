@@ -442,7 +442,7 @@ func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
 	if naming.Load() != 1 {
 		t.Fatalf("%d naming calls, want 1", naming.Load())
 	}
-	if tabNames.Load() != 0 { // the app has no tab to name (agentTabNameStart)
+	if tabNames.Load() != 0 { // the app has no tab to name (agentnaming.TabNameStart)
 		t.Fatalf("the desktop start asked for a tab name: %d calls", tabNames.Load())
 	}
 	first, _ := json.Marshal(desktopFirst)

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -21,7 +23,7 @@ func TestTaskDoneSourceSurvivesTranscriptParsing(t *testing.T) {
 			todo := startedTask(t, s, f)
 			ctx := context.Background()
 			s.superviseTodo(ctx, todo.ID, "conv1", []string{"Login test passes"}, 0)
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			text := prompts.RenderSideConversation("Did you handle a separate parser problem?")
 			if !wrapped {
 				text = "<persona-context>Source: another conversation.</persona-context>\n<persona-side-conversation />\nDid you handle a separate parser problem?"
@@ -36,7 +38,7 @@ func TestTaskDoneSourceSurvivesTranscriptParsing(t *testing.T) {
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone})
 			f.judge = `{"verdict":"done","reason":"The last reply answered the question"}`
 			s.taskTurnEnded(ctx, "box", "s1")
-			if todoNow(s, todo.ID).Supervision.State == reviewPending {
+			if todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending {
 				t.Fatal("parsed side conversation incorrectly entered pending review")
 			}
 		})
@@ -74,7 +76,7 @@ func TestTaskDoneSourceAllowsBackgroundWorkButKeepsQueuedPeer(t *testing.T) {
 		{items: []proto.Item{{Kind: proto.KindText, Role: "user", Text: "Continue the login fix"}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Unrelated question", Queued: true}}, wantBlocked: true},
 		{items: []proto.Item{{Kind: proto.KindNotice, Role: "system", Task: &proto.TaskNote{}}, {Kind: proto.KindText, Role: "user", From: "peer-agent", Text: "Unrelated question", Queued: true}}, wantBlocked: true},
 	} {
-		_, source := taskTurnSource(Todo{}, tc.items)
+		_, source := taskTurnSource(todobook.Todo{}, tc.items)
 		if got := source != ""; got != tc.wantBlocked {
 			t.Fatalf("blocked=%v, want %v: %+v", got, tc.wantBlocked, tc.items)
 		}
@@ -95,17 +97,17 @@ func TestAutoDoneSkip(t *testing.T) {
 	now := time.Now()
 	reopened := now.Add(-time.Minute)
 	for _, tc := range []struct {
-		t      Todo
+		t      todobook.Todo
 		work   time.Time
 		worked bool
 		want   string
 	}{
-		{Todo{}, now, true, "not_a_task"},
-		{Todo{Origin: "c", DoneAt: &now}, now, true, "done"},
-		{Todo{Origin: "c", ReopenedAt: &reopened}, now.Add(-2 * time.Minute), true, "reopened"},
-		{Todo{Origin: "c", ReopenedAt: &reopened}, time.Time{}, false, "reopened"},
-		{Todo{Origin: "c", ReopenedAt: &reopened}, now, true, ""},
-		{Todo{Origin: "c"}, time.Time{}, false, ""},
+		{todobook.Todo{}, now, true, "not_a_task"},
+		{todobook.Todo{Origin: "c", DoneAt: &now}, now, true, "done"},
+		{todobook.Todo{Origin: "c", ReopenedAt: &reopened}, now.Add(-2 * time.Minute), true, "reopened"},
+		{todobook.Todo{Origin: "c", ReopenedAt: &reopened}, time.Time{}, false, "reopened"},
+		{todobook.Todo{Origin: "c", ReopenedAt: &reopened}, now, true, ""},
+		{todobook.Todo{Origin: "c"}, time.Time{}, false, ""},
 	} {
 		if got := autoDoneSkip(tc.t, tc.work, tc.worked); got != tc.want {
 			t.Errorf("autoDoneSkip(%+v, worked %v) = %q, want %q", tc.t, tc.worked, got, tc.want)
@@ -164,14 +166,13 @@ func TestLegacyDoneRetriesUntilMainSupervisionTakesIt(t *testing.T) {
 				t.Fatal(err)
 			}
 			work := time.Now().UTC()
-			if _, again := s.takeTurn(ctx, todo, turnRow(proto.StatusDone, 1, "delivered"), nil,
-				turnClose{Key: "legacy-turn"}, true, work, turnDone); again {
+			if _, again := s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, turnRow(proto.StatusDone, 1, "delivered"), nil, turns.TurnClose{Key: "legacy-turn"}, true, work, turns.Done, "", "", nil); again {
 				t.Fatal("the terminated test turn was already taken")
 			}
 			block()
-			check := taskDoneCheck{Verdict: verdictDone, Reason: "delivered"}
+			check := turns.TaskDoneCheck{Verdict: verdictDone, Reason: "delivered"}
 			s.applyTaskDone(ctx, todo, work, true, check, nil)
-			if e, ok := s.turnOf(ctx, todo.ID); !ok || e.Judged != nil {
+			if e, ok, _ := s.tasks.turns.Lookup(ctx, todo.ID); !ok || e.Judged != nil {
 				t.Fatalf("the turn was marked judged without main supervision: %+v, %v", e, ok)
 			}
 			if cur := todoNow(s, todo.ID); cur.DoneAt != nil || cur.Supervision != nil {
@@ -181,10 +182,10 @@ func TestLegacyDoneRetriesUntilMainSupervisionTakesIt(t *testing.T) {
 			unblock()
 			s.applyTaskDone(ctx, todo, work, true, check, nil)
 			cur := todoNow(s, todo.ID)
-			if cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != reviewPending {
+			if cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != todobook.ReviewPending {
 				t.Fatalf("the retry did not reach main review: %+v", cur)
 			}
-			if e, ok := s.turnOf(ctx, todo.ID); !ok || e.Judged == nil {
+			if e, ok, _ := s.tasks.turns.Lookup(ctx, todo.ID); !ok || e.Judged == nil {
 				t.Fatalf("the successful retry did not record its judgment: %+v, %v", e, ok)
 			}
 		})
@@ -220,7 +221,7 @@ func TestTaskDoneOwnStartPromptIsNotASideTurn(t *testing.T) {
 }
 
 func TestTaskTurnSourceKeepsTheTaskOwnRoute(t *testing.T) {
-	todo := Todo{Origin: "conv1", Notes: "Fix the login crash in landscape and add a test.", Supervision: &Supervision{Supervisor: "conv-lead"}}
+	todo := todobook.Todo{Origin: "conv1", Notes: "Fix the login crash in landscape and add a test.", Supervision: &todobook.Supervision{Supervisor: "conv-lead"}}
 	own := func(id string) *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: id}
 	}
@@ -252,7 +253,7 @@ func TestTaskDoneSideTurnSaysWhy(t *testing.T) {
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "user", Text: "Did you handle a separate parser problem?", Source: &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conv2"}, TS: time.Now()},
 		proto.Item{Kind: proto.KindText, Role: "assistant", Text: "No, this session did not touch the parser."})
 	c, err := s.judgeTaskDone(ctx, todoNow(s, todo.ID))
-	if err != nil || c.Verdict != verdictNotDone || c.reasonKey != checkReasonSideTurn || c.Reason == verdictWords[verdictNotDone] || c.Reason == "" {
+	if err != nil || c.Verdict != verdictNotDone || c.ReasonKey != checkReasonSideTurn || c.Reason == verdictWords[verdictNotDone] || c.Reason == "" {
 		t.Fatalf("side turn judged %+v, %v", c, err)
 	}
 }

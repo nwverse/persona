@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -129,12 +130,12 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	}
 
 	// The doctor takes them for current, and finds the program they run.
-	for _, c := range checkGenerated(DoctorOptions{Dir: dir, Bin: bin}) {
+	for _, c := range checkGeneratedTest(doctor.Options{Dir: dir, Bin: bin}) {
 		if c.State != "current" {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}
 	}
-	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != doctor.DoctorOK {
 		t.Errorf("doctor: command paths %s: %s %v", c.Status, c.Detail, c.Items)
 	}
 }
@@ -247,9 +248,9 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 			n.dir = dir
 			for _, l := range launchers {
 				for _, resume := range []bool{false, true} {
-					spec := claudeLaunch{Launcher: l}
-					line := n.agentCommand(withHerdrAgent(typedHerdrAgent(&herdrHost{}, "claude", bin),
-						termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
+					spec := termherdr.Launch{Launcher: l}
+					line := n.agentCommand(classic.WithHerdrAgent(classic.TypedHerdrAgent(&herdrHost{}, "claude", bin),
+						n.claudeCommandLine(spec, "--session-id "+startID, shellQuote)), shellQuote, bin)
 					if resume {
 						argv, ok := n.claudeResumeArgv(spec, startID)
 						if !ok {
@@ -300,4 +301,18 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fakeClaudeManagedSettings(t *testing.T) (file, dir string) {
+	t.Helper()
+	mac, macDirs, linux, linuxDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs, secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs
+	t.Cleanup(func() {
+		secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs, secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = mac, macDirs, linux, linuxDirs
+	})
+	root := t.TempDir()
+	file, dir = filepath.Join(root, "managed-settings.json"), filepath.Join(root, "managed-settings.d")
+	secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = []string{file}, []string{dir}
+	secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = nil, nil
+	t.Setenv("ProgramFiles", "")
+	return file, dir
 }

@@ -14,8 +14,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -80,15 +86,9 @@ func TestRuntimeNewSessionPushedAfterHubReconnect(t *testing.T) {
 
 // While a new connection's listing gate remains closed (sessionListingPending=true), pushes are
 // suppressed, leave a rate-limited log entry that escalates to WARNING once the gate stays
-// closed past sessionGateWarnAt, and sessions.exists fails closed (unavailable). Once the gate
+// closed past the warning threshold, and sessions.exists fails closed (unavailable). Once the gate
 // opens via sessions.list, the row is visible, gate-open is logged, and sessions.exists answers true.
 func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
-	oldEvery, oldWarn := sessionGateLogEvery, sessionGateWarnAt
-	sessionGateLogEvery, sessionGateWarnAt = 120*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() {
-		sessionGateLogEvery, sessionGateWarnAt = oldEvery, oldWarn
-	})
-
 	rh := sharedHost(t)
 	a, _ := runtimeNodeOn(t, rh)
 	listed(t, a)
@@ -98,9 +98,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 	logs := &lockedLogBuffer{}
 	b.logger = log.New(logs, "", 0)
 	b.sessionListingPending.Store(true) // as Serve leaves it until the manager configures or lists
-	b.mu.Lock()
-	b.gateClosedSince = time.Now()
-	b.mu.Unlock()
+	b.listingDrops.Begin(time.Now())
 
 	fresh := "agy-33333333-3333-4333-8333-333333333333"
 	pushFresh := func(title string) {
@@ -112,7 +110,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 		pushFresh("burst-" + strings.Repeat("x", i+1))
 	}
 	waitFor(t, "the registry has the fresh row", func() bool {
-		return slices.ContainsFunc(rh.reg.appendSessions(nil), func(s proto.Session) bool { return s.SessionID == fresh })
+		return slices.ContainsFunc(rh.reg.AppendSessions(nil), func(s proto.Session) bool { return s.SessionID == fresh })
 	})
 	waitFor(t, "closed session listing gate logged", func() bool {
 		return strings.Contains(logs.String(), "sessionListingPending")
@@ -123,16 +121,13 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 	}
 
 	// While the gate is closed, sessions.exists has no fresh published inventory and fails closed.
-	if _, err := b.sessionsExists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)}); err == nil {
+	if _, err := b.publisher().Exists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)}); err == nil {
 		t.Fatal("expected sessions.exists error while listing gate has never opened")
 	}
 
-	// Advance past sessionGateWarnAt and sessionGateLogEvery without sleeping, then trigger
+	// Advance past the warning threshold and the log window without sleeping, then trigger
 	// another suppressed push and verify it escalates to WARNING.
-	b.mu.Lock()
-	b.gateClosedSince = time.Now().Add(-2 * time.Minute)
-	b.gateDropLogAt = time.Now().Add(-2 * time.Minute)
-	b.mu.Unlock()
+	b.listingDrops.Begin(time.Now().Add(-2 * time.Minute))
 	pushFresh("after-warn")
 	waitFor(t, "escalated WARNING logged when gate stayed closed", func() bool {
 		return strings.Contains(logs.String(), "WARNING: session list publish blocked")
@@ -148,7 +143,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 		t.Fatalf("expected gate-opened log after sessions.list, got:\n%s", logs.String())
 	}
 	// Once sessions.list populated the fresh probe inventory, sessions.exists confirms presence.
-	reply, err := b.sessionsExists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)})
+	reply, err := b.publisher().Exists(context.Background(), devicewire.SessionsExistsParams{SessionID: wireids.SessionID(fresh)})
 	if err != nil || !reply.Exists {
 		t.Fatalf("sessions.exists after gate opened = (%+v, %v), want exists=true", reply, err)
 	}
@@ -158,47 +153,41 @@ func TestSessionsListMarksIncompleteWhileReadyRuntimeHasNotListed(t *testing.T) 
 	n, _, _ := herdrNode(t)
 	var logs bytes.Buffer
 	n.logger = log.New(&logs, "", 0)
-	n.runtimes = newRuntimeRegistry()
-	addRuntime := func(h runtimeHello) *runtimeConn {
+	n.runtimes = newRuntimeDir()
+	addRuntime := func(h runtimewire.Hello) *runtimeowner.Conn {
 		c1, c2 := net.Pipe()
 		t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
-		rc := n.runtimes.add(rpc.New("node", c2))
-		rc.ready, rc.hello = true, h
-		return rc
+		return linkRuntime(t, n.runtimes, rpc.New("node", c2), 0, h)
 	}
-	conn := addRuntime(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
+	conn := addRuntime(runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 
 	// Non-publishing sessionList must not toggle the transition log state.
-	_ = n.sessionList(context.Background(), false)
-	if logs.Len() != 0 || n.listIncomplete.Load() {
-		t.Fatalf("non-publishing sessionList toggled log state: incomplete=%v logs=%q", n.listIncomplete.Load(), logs.String())
+	_ = n.listing().List(context.Background(), false)
+	if logs.Len() != 0 || n.inventory.Incomplete() {
+		t.Fatalf("non-publishing sessionList toggled log state: incomplete=%v logs=%q", n.inventory.Incomplete(), logs.String())
 	}
-	n.mu.Lock()
-	n.lastList = "stale-complete-key"
-	n.mu.Unlock()
+	n.inventory.SetKey("stale-complete-key")
 	if out, err := request(t, n, "sessions.list", map[string]any{}); err != nil || out["incomplete"] != true {
 		t.Fatalf("sessions.list with unlisted runtime = (%+v, %v), want incomplete=true", out, err)
 	}
-	n.mu.Lock()
-	cleared := n.lastList == ""
-	n.mu.Unlock()
+	cleared := n.inventory.Key() == ""
 	if !cleared {
 		t.Fatal("incomplete sessions.list reply did not clear n.lastList")
 	}
 
 	// Runtime unlisted during appendSessions that finishes before the post-build check.
 	midPass := newListRound()
-	_ = n.sessionListIn(context.Background(), false, midPass)
-	n.runtimes.setSessions(conn, nil)
-	if !n.sessionListIncomplete(midPass, false) {
+	_ = n.BuildRows(context.Background(), false, midPass)
+	n.runtimes.SetSessions(conn, nil)
+	if !n.listing().Incomplete(midPass, false) {
 		t.Fatal("snapshot copied while runtime was unlisted must stay incomplete after it lists")
 	}
 	// Runtime that connects and delivers its first list after appendSessions but before post-build check.
 	latePass := newListRound()
-	_ = n.sessionListIn(context.Background(), false, latePass)
-	lateConn := addRuntime(runtimeHello{Runtime: "paseo", Name: "Paseo"})
-	n.runtimes.setSessions(lateConn, []proto.Session{{SessionID: "paseo-1"}})
-	if name, inc := n.runtimes.incompleteSince(latePass.runtimeSnap); !inc || name != "Paseo" || !n.sessionListIncomplete(latePass, false) {
+	_ = n.BuildRows(context.Background(), false, latePass)
+	lateConn := addRuntime(runtimewire.Hello{Runtime: "paseo", Name: "Paseo"})
+	n.runtimes.SetSessions(lateConn, []proto.Session{{SessionID: "paseo-1"}})
+	if name, inc := n.runtimes.IncompleteSince(latePass.round().Snapshot()); !inc || name != "Paseo" || !n.listing().Incomplete(latePass, false) {
 		t.Fatalf("post-copy first-list runtime = (%q, %v), want (Paseo, true)", name, inc)
 	}
 	if out, err := request(t, n, "sessions.list", map[string]any{}); err != nil || out["incomplete"] != nil {
@@ -215,9 +204,9 @@ func TestSessionsListMarksIncompleteWhenCodexHomeUnavailable(t *testing.T) {
 		slowRoot := t.TempDir()
 		slowHome := canonicalCodexHome(filepath.Join(slowRoot, ".codex"), n.home)
 		writeThread(t, slowRoot, "aaaa0000-0000-4000-8000-000000000001", n.home, "first")
-		n.configureCodex(proto.CodexConfig{Homes: []string{slowHome}})
+		n.codexPool.Configure(proto.CodexConfig{Homes: []string{slowHome}})
 		entered, unblock := blockCodexGlobsFor(t, n, slowHome, &codexAppDBGlob)
-		n.indexCodexHome(slowHome, time.Time{})
+		n.IndexCodexHome(slowHome, time.Time{})
 		<-entered
 
 		call := func() map[string]any {
@@ -241,14 +230,13 @@ func TestSessionsListMarksIncompleteWhenCodexHomeUnavailable(t *testing.T) {
 func TestSessionsListEmptyCompletenessTracksSources(t *testing.T) {
 	for _, unread := range []bool{false, true} {
 		n, _, _ := herdrNode(t)
-		n.runtimes = newRuntimeRegistry()
+		n.runtimes = newRuntimeDir()
 		if unread { // a ready runtime that has not listed
 			c1, c2 := net.Pipe()
 			t.Cleanup(func() { _ = c1.Close(); _ = c2.Close() })
-			rc := n.runtimes.add(rpc.New("node", c2))
-			rc.ready, rc.hello = true, runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"}
+			linkRuntime(t, n.runtimes, rpc.New("node", c2), 0, runtimewire.Hello{Runtime: agyRuntimeID, Agent: agyAgent, Name: "Antigravity"})
 		}
-		if list, incomplete := n.sessionListWithCompleteness(context.Background(), false); len(list) != 0 || incomplete != unread {
+		if list, incomplete := n.listing().Snapshot(context.Background(), false); len(list) != 0 || incomplete != unread {
 			t.Errorf("a source unread %t: incomplete %t, list %+v", unread, incomplete, list)
 		}
 	}
@@ -260,36 +248,70 @@ func TestWriterSnapshotListFences(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		n.stateReady = make(chan struct{})
 		close(n.stateReady)
-		n.runtimes = newRuntimeRegistry()
-		n.eng.botmuxSaid.Store(true)
+		n.runtimes = newRuntimeDir()
+		n.eng.botmux.Choose(false, false)
 		n.resetSignals()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
-		r := n.codices
-		r.writerScan, r.writers = advance(0)
-		// Row decoration probes locks after the list has copied the writer maps.
-		n.takeovers.lockHeld = func(codexSource) bool {
-			r.mu.Lock()
-			r.writerScan, r.writers = advance(r.listSeq)
-			r.mu.Unlock()
+		r := n.codexPool
+		var passes uint64
+		var previous codexhome.WriterSnapshot
+		var active bool
+		var release chan struct{}
+		var done chan struct{}
+		advanceWriter := func(at uint64) {
+			_, snapshot := advance(at)
+			if active && snapshot == previous {
+				return
+			}
+			active, previous = true, snapshot
+			if release != nil {
+				close(release)
+				<-done
+				release = nil
+				return
+			}
+			if snapshot == (codexhome.WriterSnapshot{}) {
+				entered := make(chan struct{})
+				release, done = make(chan struct{}), make(chan struct{})
+				setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { close(entered); <-release; return nil, true })
+				go func() { defer close(done); r.Discover() }()
+				<-entered
+				return
+			}
+			setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, snapshot.Observed() })
+			r.Discover()
+		}
+		defer func() {
+			if release != nil {
+				close(release)
+				<-done
+			}
+		}()
+		advanceWriter(0)
+		writeFile(t, filepath.Join(n.codexHome(), "thread-writer-locks", startThread+".lock"), "")
+		observeLocks(t, n, func(codexdaemon.Source) bool {
+			passes++
+			advanceWriter(passes)
 			if path == "poll" {
 				cancel()
 			}
 			return false
-		}
+		})
 		switch path {
 		case "switch":
-			return !n.verifySwitchIdle(ctx), r.listSeq
+			return !n.verifySwitchIdle(ctx), passes
 		case "pull":
-			_, incomplete := n.sessionListWithCompleteness(ctx, false)
-			return incomplete, r.listSeq
+			_, incomplete := n.listing().Snapshot(ctx, false)
+			return incomplete, passes
 		default:
 			n.events.Poke(true)
 			n.pollAgents(ctx)
-			if n.lastList == "" || n.listIncomplete.Load() != n.sessionProbeAt.IsZero() {
+			_, probeAt := n.inventory.Probe()
+			if n.inventory.Key() == "" || n.inventory.Incomplete() != probeAt.IsZero() {
 				t.Fatal("poll did not publish expected completeness")
 			}
-			return n.listIncomplete.Load(), r.listSeq
+			return n.inventory.Incomplete(), passes
 		}
 	})
 }

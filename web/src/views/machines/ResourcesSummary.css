@@ -95,7 +95,7 @@
 
 /* the page's sections under the cards */
 .rs-section { display: flex; align-items: center; gap: 10px; margin: 28px 2px 10px; scroll-margin-top: 12px; }
-.rs-section > h2 { font-size: var(--text-card-title); font-weight: 650; color: var(--ink); }
+.rs-section > h2 { font-size: var(--text-body); font-weight: 650; color: var(--ink); }
 .rs-section > .rs-meta { margin-left: 0; }
 .rs-section > .rs-end { margin-left: auto; }
 

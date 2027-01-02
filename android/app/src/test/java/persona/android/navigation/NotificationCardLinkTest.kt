@@ -1,5 +1,6 @@
 package persona.android.navigation
 
+import android.app.Application
 import android.net.Uri
 import androidx.navigation3.runtime.NavKey
 import org.junit.Assert.assertEquals
@@ -12,7 +13,7 @@ import persona.core.navigation.*
 
 /** A card outside any session (`personad ask` in a plain terminal): its notification opens Agents at that card (#4808). */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class NotificationCardLinkTest {
     private fun stacks() = mapOf<AppTab, MutableList<NavKey>>(
         AppTab.Persona to mutableListOf(AssistantRoute), AppTab.Agents to mutableListOf(AgentsRoute),

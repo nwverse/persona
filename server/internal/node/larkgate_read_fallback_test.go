@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -57,11 +58,11 @@ func TestLarkReadFallbackDefaultMode(t *testing.T) {
 		n.processes.Register(testThread, "", p)
 		n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 		n.editPolicy(func(c *proto.AssistantLark) { c.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"} })
-		n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
+		knowsRisks(t, n, map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"})
 		n.noteModes(testThread, "default", "")
 		fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 		raw, _ := json.Marshal(map[string]string{"command": command})
-		out, err := preToolOutput(n.larkGate(context.Background(), hookInput{SessionID: testThread, Cwd: cwd, ToolInput: raw}, command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
+		out, err := preToolOutput(n.commandGate().Review(context.Background(), hookwire.Input{SessionID: testThread, Cwd: cwd, ToolInput: raw}, command, proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)}))
 		if err != nil {
 			t.Fatal(err)
 		}

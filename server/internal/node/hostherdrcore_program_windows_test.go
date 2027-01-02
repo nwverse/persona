@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	winio "github.com/tailscale/go-winio"
 )
 
@@ -58,19 +60,19 @@ func TestHerdrCoreNativeProgramTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := h.CreateSpaceEnv(ctx, dir, "test", startShellEnv)
+	c, err := h.CreateSpaceEnv(ctx, dir, "test", startShellEnvFor(""))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := n.settleShell(ctx, c.Pane.String()); err != nil {
 		t.Fatal(err)
 	}
-	typed, err := n.typeStart(ctx, h, c, "", sidA, "this must never reach a shell", windowsPowerShellPane)
+	typed, err := n.starter(ctx, h).Type(ctx, c, "", sidA, "this must never reach a shell", true, windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}
-	typed.done()
-	if err := typed.again(ctx); err == nil {
+	typed.Done()
+	if err := typed.Again(ctx); err == nil {
 		t.Fatal("replayed native start")
 	}
 	if calls := hc.trace("terminal.send", "terminal.read", "terminal.keys"); len(calls) != 0 {
@@ -117,13 +119,13 @@ func TestHerdrCoreNativeManagedAndCodexHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := herdrCoreProgramIn(ctx).Argv(); len(got) != 5 || got[3] != "-File" {
+		if got := termherdr.CoreProgramFromContext(ctx).Argv(); len(got) != 5 || got[3] != "-File" {
 			t.Fatal(got)
 		}
 	}
 
 	ctx, err := n.prepareHerdrCoreProgram(context.Background(), &herdrHost{}, "arbitrary shell syntax; untouched", "")
-	if err != nil || herdrCoreProgramIn(ctx) != nil {
+	if err != nil || termherdr.CoreProgramFromContext(ctx) != nil {
 		t.Fatalf("other host changed: %v", err)
 	}
 }
@@ -137,7 +139,7 @@ func TestHerdrCoreNativePowerShellFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	argv := herdrCoreProgramIn(ctx).Argv()
+	argv := termherdr.CoreProgramFromContext(ctx).Argv()
 	if argv[0] != ps || len(argv) != 5 || argv[3] != "-File" {
 		t.Fatal(argv)
 	}
@@ -153,20 +155,15 @@ func TestHerdrCoreNativePowerShellFallback(t *testing.T) {
 
 func TestHerdrCoreNativeColdCodexDiscovery(t *testing.T) {
 	n := &Node{dir: t.TempDir(), home: t.TempDir()}
-	ctx := withStartHost(context.Background(), host.HerdrCore)
+	ctx := startflow.WithHost(context.Background(), host.HerdrCore)
 
-	launcherCache.Lock()
-	at := launcherCache.at
-	launcherCache.at = time.Time{}
-	launcherCache.Unlock()
-	t.Cleanup(func() { launcherCache.Lock(); launcherCache.at = at; launcherCache.Unlock() })
-	argv, ok := n.codexLauncher(ctx, "codex")
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(false)
+	argv, ok := n.codexCommands().Launcher(ctx, "codex")
 	if !ok || len(argv) == 0 {
 		t.Fatalf("native Codex not found: %v", argv)
 	}
-	launcherCache.Lock()
-	loaded := !launcherCache.at.IsZero()
-	launcherCache.Unlock()
+	loaded := mprobe.DefaultDiscovery.Loaded()
 	if loaded {
 		t.Fatal("native start loaded the shell launcher catalog")
 	}

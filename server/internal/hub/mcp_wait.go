@@ -14,11 +14,11 @@ import (
 // No state is kept after the call.
 func (h *Hub) mcpWaitReporter(from, machine, callID string) func(proto.MCPWaitKind) {
 	if from == "" || machine == "" || !proto.ValidMCPWaitCallID(callID) || !h.managerCan(from, assistantwire.CapabilityMCPWait) ||
-		h.machineOwner(machine) != from {
+		h.reg().MachineOwner(machine) != from {
 		return nil
 	}
 	return func(kind proto.MCPWaitKind) {
-		if !h.managerCan(from, assistantwire.CapabilityMCPWait) || h.machineOwner(machine) != from {
+		if !h.managerCan(from, assistantwire.CapabilityMCPWait) || h.reg().MachineOwner(machine) != from {
 			return
 		}
 		params, err := json.Marshal(proto.MCPWaitEvent{CallID: callID, Kind: proto.NormalizeMCPWaitKind(kind)})

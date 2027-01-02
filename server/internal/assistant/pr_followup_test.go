@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -63,12 +65,9 @@ func bindDeliveryPR(t *testing.T, st *repositorystore.Store, id, pr string) {
 }
 
 func keptFollowupNotices(s *Service) []string {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	var tools []string
-	for _, msg := range b.st.Later[fupSup] {
-		if msg.Tool == prFollowupTool {
+	for _, msg := range laterFor(s, fupSup) {
+		if msg.Tool == relay.PrFollowupTool {
 			tools = append(tools, msg.Text)
 		}
 	}
@@ -122,7 +121,7 @@ func TestPRFollowupTerminalNoticeRequiresPostClosureTransition(t *testing.T) {
 			if rows := followupRows(t, s); len(rows) != 0 {
 				t.Fatalf("terminal PR left %d follow-up subscriptions", len(rows))
 			}
-			if sent := f.sentTexts(fupSup); len(sent) != 0 || s.queuedFor(fupSup) != 0 {
+			if sent := f.sentTexts(fupSup); len(sent) != 0 || s.relays.QueueCount(fupSup) != 0 {
 				t.Fatalf("post-closure observation scheduled a wake: %v", sent)
 			}
 			got := keptFollowupNotices(s)
@@ -153,7 +152,7 @@ func TestPRFollowupConflictStaysQuietAndIsRecordedOncePerHead(t *testing.T) {
 	if got := keptFollowupNotices(s); len(got) != 1 || !strings.Contains(got[0], "冲突") {
 		t.Fatalf("expected one conflict notice, got %v", got)
 	}
-	if s.queuedFor(fupSup) != 0 {
+	if s.relays.QueueCount(fupSup) != 0 {
 		t.Fatal("closed-task conflict queued a supervisor wake")
 	}
 	// The same conflicting head is kept once.
@@ -221,10 +220,10 @@ func TestCreatePRFollowupsOnAcceptedTodo(t *testing.T) {
 		t.Fatal(err)
 	}
 	const mergedPR = "https://github.com/o/r/pull/76"
-	todo := Todo{
+	todo := todobook.Todo{
 		ID: fupTodo, Title: "closed work", Origin: "conv_origin", DoneAt: &doneAt,
 		PRURL: fupPR, PRs: []string{fupPR, mergedPR}, OtherPRs: []stages.TodoPRStatus{{URL: mergedPR, State: "merged"}},
-		Supervision: &Supervision{Supervisor: fupSup},
+		Supervision: &todobook.Supervision{Supervisor: fupSup},
 	}
 	s.createPRFollowups(context.Background(), todo)
 	rows := followupRows(t, s)
@@ -258,9 +257,7 @@ func TestAcceptedTodoCreatesFollowupThroughReviewPath(t *testing.T) {
 		t.Fatal("the to-do did not close")
 	}
 	rows, err := st.ListPRFollowups(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if len(rows) != 1 || rows[0].PRURL != fupPR {
 		t.Fatalf("accepted to-do created %+v, want one follow-up for %s", rows, fupPR)
 	}
@@ -359,10 +356,10 @@ func TestPRFollowupHostNotConnectedOnCreation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		s.createPRFollowups(context.Background(), Todo{
+		s.createPRFollowups(context.Background(), todobook.Todo{
 			ID: fupTodo, Title: "closed work", Origin: "conv_origin", DoneAt: &doneAt,
 			PRURL: fupPR, PRs: []string{fupPR, acmeMR},
-			Supervision: &Supervision{Supervisor: fupSup},
+			Supervision: &todobook.Supervision{Supervisor: fupSup},
 		})
 		rows := followupRows(t, s)
 		if len(rows) != 2 {
@@ -443,9 +440,7 @@ func TestPRFollowupHostNotConnectedSurvivesRestartAndRecovers(t *testing.T) {
 
 	// Simulate manager restart with a fresh Postgres pool and a brand-new Service instance.
 	db2, err := db.Open(ctx, os.Getenv("PERSONA_TEST_DATABASE_URL"), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	t.Cleanup(db2.Close)
 	s2, _ := newQuietServiceOn(t, repositorystore.New(db2))
 
@@ -476,7 +471,7 @@ func TestPRFollowupHostNotConnectedSurvivesRestartAndRecovers(t *testing.T) {
 	if got := keptFollowupNotices(s2); len(got) != 1 || !strings.Contains(got[0], "冲突") {
 		t.Fatalf("recovery conflict notice = %v", got)
 	}
-	if td, ok := s2.todoNow(fupTodo); !ok || td.DoneAt == nil {
+	if td, ok := s2.book().Now(fupTodo); !ok || td.DoneAt == nil {
 		t.Fatalf("to-do reopened after recovery: ok=%v todo=%+v", ok, td)
 	}
 
@@ -528,9 +523,7 @@ func TestPRFollowupBriefingSurfacesUnwatchedHonestly(t *testing.T) {
 	}
 	seedTodo("todo_gh_unwatched", "GitHub disconnected task", prGHUnwatched, now.Add(-10*time.Minute))
 	seedTodo("todo_unsupported", "Unsupported host task", prUnsupported, now.Add(-5*time.Minute))
-	if err := st.PutSetting(ctx, stages.Key, map[string]stages.TodoStage{"todo_unsupported": {Stage: "review", PR: prUnsupported}}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.PutSetting(ctx, stages.Key, map[string]stages.TodoStage{"todo_unsupported": {Stage: "review", PR: prUnsupported}}))
 	seedTodo("todo_disconnected_later", "Disconnected after poll", prDisconn, now.Add(-2*time.Hour))
 	seedTodo("todo_active_fresh", "Active recent task", prFresh, now.Add(-30*time.Minute))
 	seedTodo("todo_active_stale", "Active silent task", prStale, now.Add(-30*time.Hour))
@@ -693,12 +686,8 @@ func TestPRFollowupProviderHostUnsupportedAndRecovery(t *testing.T) {
 	}
 	// The MR is the to-do's delivery PR, as acceptance requires of a follow-up: its URL parses as no repository link,
 	// so the stage ledger's PR carries it.
-	if err := st.PutSetting(ctx, stages.Key, map[string]stages.TodoStage{fupTodo: {Stage: "review", PR: acmeMR}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpsertPRFollowups(ctx, fupTodo, fupSup, "conv_origin", []string{acmeMR}, t0); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.PutSetting(ctx, stages.Key, map[string]stages.TodoStage{fupTodo: {Stage: "review", PR: acmeMR}}))
+	mustDo(t, st.UpsertPRFollowups(ctx, fupTodo, fupSup, "conv_origin", []string{acmeMR}, t0))
 
 	// Provider cannot read review state (errReviewUnsupported) => persisted as host_not_connected / unsupported_host.
 	s.sweepPRFollowups(ctx, t0.Add(time.Minute))
@@ -809,9 +798,7 @@ func TestPRFollowupGitLabAuthErrorRecordsHostNotConnectedAndRecovers(t *testing.
 		t.Fatal(err)
 	}
 	bindDeliveryPR(t, st, fupTodo, glMR)
-	if err := st.UpsertPRFollowups(ctx, fupTodo, fupSup, "conv_origin", []string{glMR}, t0); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.UpsertPRFollowups(ctx, fupTodo, fupSup, "conv_origin", []string{glMR}, t0))
 
 	s.sweepPRFollowups(ctx, t0.Add(time.Minute))
 	rows := followupRows(t, s)

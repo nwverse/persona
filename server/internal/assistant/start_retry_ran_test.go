@@ -49,8 +49,8 @@ func TestRetryOnAnotherLauncherOfATaskWhoseLauncherWasChosenForIt(t *testing.T) 
 			task := map[string]any{"title": "Fix the build", "prompt": "Fix the build", "machine": "box", "cwd": "/code/app",
 				"permission": "bypassPermissions", "why": "the code is on box"}
 			if c.policy {
-				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-					return StartDefaults{Presets: []PresetChoice{{Name: "fast"}}, By: "Example"}, true
+				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+					return models.StartDefaults{Presets: []models.PresetChoice{{Name: "fast"}}, By: "Example"}, true
 				})
 			} else {
 				task["tier"] = "fast"

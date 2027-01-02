@@ -115,7 +115,8 @@ export class ChatDraftStore {
     draft.text = Wire.text(data, 'text'); draft.context = Wire.text(data, 'context'); draft.revision = Wire.text(data, 'revision'); return draft;
   }
   async readSessionSnapshot(scope: string): Promise<string> {
-    const key = 'snapshot:' + scope; return this.transaction(key, (): Promise<string> => this.local.get(key));
+    const key = 'snapshot:' + scope;
+    return this.transaction(key, (): Promise<string> => this.local.readCached?.(key) ?? this.local.get(key));
   }
   async saveSessionSnapshot(scope: string, sessions: ResourceRow[], conversations: ResourceRow[], heldActions: Record<string, Object>[], current: () => boolean, sidebarConfig?: string): Promise<void> {
     const key = 'snapshot:' + scope, rows = sessions.map(plainRow), chats = conversations.map(plainRow);

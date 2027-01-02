@@ -38,8 +38,14 @@ async function open(width, theme, textSize, mode = 'available') {
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   await context.request.post(base + '/__fixture', { data: { mode } });
   await page.goto(base + '/settings?tab=hub');
-  await page.getByRole('combobox', { name: 'Update source', exact: true }).waitFor();
+  await page.locator('[data-settings-row="hub-version"]').waitFor();
   if (mode === 'available') await page.getByRole('combobox', { name: 'Update version', exact: true }).waitFor();
+  async function openUpdateSettings() {
+    const toggle = page.locator('[data-settings-group="hub-update-settings"] button[aria-expanded]').first();
+    await toggle.waitFor();
+    if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+    await page.getByRole('combobox', { name: 'Update source', exact: true }).waitFor();
+  }
   async function shot(name) {
     await page.evaluate(() => document.fonts.ready);
     assert.deepEqual(errors, [], 'Uncaught browser errors');
@@ -51,20 +57,21 @@ async function open(width, theme, textSize, mode = 'available') {
     evidence.screenshots.push({ file: name + '.png', width, theme, textSize, mode, timezone: 'America/Los_Angeles',
       scale: await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--text-scale').trim()) });
   }
-  return { context, page, shot };
+  return { context, page, shot, openUpdateSettings };
 }
 try {
   // Actual supported Web maximum is Large (14/13), not an iOS Dynamic Type category.
   for (const width of [1440, 390]) for (const theme of ['light', 'dark']) for (const size of ['standard', 'large']) {
-    const { context, page, shot } = await open(width, theme, size, 'multi-assistant');
+    const { context, page, shot, openUpdateSettings } = await open(width, theme, size, 'multi-assistant');
     const tag = `${width}-${theme}-${size}`;
-    assert.match(await page.locator('[data-settings-group="hub-version"]').innerText(), /2026-11-12 12:25:31 · a{12}/);
-    assert.match(await page.locator('[data-settings-group="hub-version"]').innerText(), /2026-11-13 18:23:45 · b{12}/);
-    assert.equal(await page.getByRole('switch', { name: 'Update Persona server automatically', exact: true }).getAttribute('aria-checked'), 'false');
-    const versionLabel = page.locator('[data-settings-group="hub-version"] .truncate').filter({ hasText: /^Version$/ }).first();
+    assert.match(await page.locator('[data-settings-group="hub-update"]').innerText(), /2026-11-12 12:25:31 · a{12}/);
+    assert.match(await page.locator('[data-settings-group="hub-update"]').innerText(), /2026-11-13 18:23:45 · b{12}/);
+    const versionLabel = page.locator('[data-settings-row="hub-version"] [data-row-label]').first();
     assert.equal(await versionLabel.evaluate(el => el.scrollWidth > el.clientWidth), false, 'Version label is readable at the selected text size');
     await shot(tag + '-source');
-    await page.locator('[data-settings-group="hub-auto-update"]').evaluate(el => {
+    await openUpdateSettings();
+    assert.equal(await page.getByRole('switch', { name: 'Update Persona server automatically', exact: true }).getAttribute('aria-checked'), 'false');
+    await page.locator('[data-settings-group="hub-update-settings"]').evaluate(el => {
       el.scrollIntoView({ block: 'start' });
       for (let p = el.parentElement; p; p = p.parentElement) if (p.scrollHeight > p.clientHeight && /auto|scroll/.test(getComputedStyle(p).overflowY)) { p.scrollTop -= 80; break; }
     });
@@ -74,14 +81,14 @@ try {
     const lab = computers.getByRole('button', { name: /Lab computer/ });
     const travel = computers.getByRole('button', { name: /Travel computer/ });
     await computers.getByText('Managed by Studio · Built locally by the assistant', { exact: true }).waitFor();
-    assert.match(await desk.innerText(), /Managed by Example assistant · Package from hub/);
+    assert.match(await desk.innerText(), /Managed by Example assistant · Package from the Persona server/);
     assert.match(await desk.innerText(), /Transferring/);
     assert.match(await lab.innerText(), /Waiting for idle/);
     const installed = lab.getByText('web-dev-cccccccccccc-202611120001', { exact: true });
     assert.equal(await installed.evaluate(el => el.scrollWidth > el.clientWidth), false, 'The installed build fits at this text size');
     assert.match(await travel.innerText(), /Last deploy failed: Go is unavailable/);
     assert.match(await travel.innerText(), /Install Go on the computer running Studio/);
-    assert.doesNotMatch(await travel.innerText(), /Package from hub|Built locally by the assistant/);
+    assert.doesNotMatch(await travel.innerText(), /Package from the Persona server|Built locally by the assistant/);
     await computers.evaluate(el => el.scrollIntoView({ block: 'center' }));
     await shot(tag + '-computers');
     await context.close();
@@ -98,12 +105,9 @@ try {
     assert.match(await pipeline.innerText(), /personad \(linux-amd64\) · Items 3\/4/);
     assert.equal(await pipeline.evaluate(el => el.scrollWidth > el.clientWidth), false, 'Pipeline horizontal overflow');
     if (width === 390) {
-      const picker = page.getByRole('combobox', { name: 'Update version' });
-      assert.equal(await picker.evaluate(el => getComputedStyle(el).opacity), '0', 'Disabled native text stays hidden under the wrapping label');
-      const selectedVersion = picker.locator('..').locator(':scope > [aria-hidden="true"]');
-      assert.equal(await selectedVersion.isVisible(), true);
-      assert.match(await selectedVersion.innerText(), /2026-11-13 18:23:45 ·\s+b{12}/);
-      assert.equal(await selectedVersion.evaluate(el => el.scrollWidth > el.clientWidth), false, 'Selected version horizontal overflow');
+      const updateCard = page.locator('[data-settings-group="hub-update"]');
+      assert.match(await updateCard.innerText(), /2026-11-13 18:23:45 ·\s+b{12}/);
+      assert.equal(await updateCard.evaluate(el => el.scrollWidth > el.clientWidth), false, 'Update card horizontal overflow');
     }
     await pipeline.evaluate(el => el.scrollIntoView({ block: 'center' }));
     await shot(`${width}-${theme}-${size}-pipeline`);
@@ -111,12 +115,12 @@ try {
   }
   {
     const { context, page, shot } = await open(1440, 'light', 'standard');
+    await page.getByRole('textbox', { name: 'Search settings' }).fill('Channel');
+    await page.getByRole('button', { name: /(?:(?:This hub|Persona server)\s*›\s*Channel|Channel\s+Persona server)/ }).click();
+    await page.waitForFunction(() => document.querySelector('[data-settings-row="hub-channel"]')?.style.boxShadow.includes('inset'));
     const source = page.getByRole('combobox', { name: 'Update source', exact: true });
     const channelAnchor = page.locator('[data-settings-row="hub-channel"]');
     assert.equal(await channelAnchor.getByRole('combobox', { name: 'Update source' }).count(), 1);
-    await page.getByRole('textbox', { name: 'Search settings' }).fill('Channel');
-    await page.getByRole('button', { name: /This hub\s*›\s*Channel/ }).click();
-    await page.waitForFunction(() => document.querySelector('[data-settings-row="hub-channel"]')?.style.boxShadow.includes('inset'));
     const automatic = page.getByRole('switch', { name: 'Update Persona server automatically', exact: true });
     await automatic.click(); await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Update Persona server automatically"]').getAttribute('aria-checked') === 'true');
     await page.getByRole('switch', { name: 'Update computers automatically', exact: true }).click();
@@ -124,7 +128,7 @@ try {
     await shot('automatic-enabled');
     await source.selectOption('release');
     await page.waitForFunction(() => !document.querySelector('select[aria-label="Update version"]'));
-    assert.match(await channelAnchor.innerText(), /Channel\s+Web development/);
+    assert.match(await page.locator('[data-settings-row="hub-version"]').innerText(), /Web development/);
     assert.equal(await automatic.getAttribute('aria-checked'), 'false');
     await shot('release-source');
     await source.selectOption('web-dev');
@@ -165,19 +169,24 @@ try {
   for (const [mode, theme, width] of [['setup','light',1440], ['backing_up','light',390], ['external-quiesce','dark',390],
     ['applying_backup','dark',1440], ['downloading','light',1440], ['confirming','dark',390],
     ['failed','dark',390], ['rolled_back','light',390], ['backup-error','dark',1440]]) {
-    const { context, page, shot } = await open(width, theme, 'large', mode);
+    const { context, page, shot, openUpdateSettings } = await open(width, theme, 'large', mode);
     if (['backing_up','external-quiesce','applying_backup'].includes(mode)) {
+      await openUpdateSettings();
       assert.equal(await page.getByRole('combobox', { name: 'Update source', exact: true }).isDisabled(), true);
       const steps = page.getByRole('list', { name: 'Phase steps', exact: true });
       assert.equal(await steps.getByRole('listitem').count(), mode === 'backing_up' ? 5 : mode === 'external-quiesce' ? 6 : 2);
     }
     if (mode === 'external-quiesce') assert.match(await page.getByRole('region', { name: 'Update pipeline' }).innerText(), /Resume writers/);
     if (mode === 'downloading') assert.match(await page.getByRole('region', { name: 'Update pipeline' }).innerText(), /hub 75%/);
-    if (mode === 'setup') assert.equal(await page.locator('option[value="web-dev"]').isDisabled(), true);
+    if (mode === 'setup') {
+      await openUpdateSettings();
+      assert.equal(await page.locator('option[value="web-dev"]').isDisabled(), true);
+    }
     if (mode === 'backup-error') await page.getByRole('alert').waitFor();
     await page.locator('[data-settings-group="hub-update"]').scrollIntoViewIfNeeded();
     await shot(mode + '-large');
     if (mode === 'rolled_back') {
+      await openUpdateSettings();
       await page.getByRole('switch', { name: 'Update Persona server automatically', exact: true }).scrollIntoViewIfNeeded();
       await shot('rollback-history-large');
     }
@@ -187,6 +196,11 @@ try {
     const { context, page, shot } = await open(390, 'dark', 'large');
     const version = page.getByRole('combobox', { name: 'Update version', exact: true });
     await version.locator('option[value^="snapshot-"]').waitFor({ state: 'attached' });
+    assert.equal(await version.evaluate(el => getComputedStyle(el).opacity), '0', 'Native select text stays hidden under the wrapping label on narrow screens');
+    const selectedVersion = version.locator('..').locator(':scope > [aria-hidden="true"]');
+    assert.equal(await selectedVersion.isVisible(), true);
+    assert.match(await selectedVersion.innerText(), /2026-11-13 18:23:45 ·\s+b{12}/);
+    assert.equal(await selectedVersion.evaluate(el => el.scrollWidth > el.clientWidth), false, 'Selected version horizontal overflow');
     await version.focus();
     await version.press('ArrowDown');
     assert.equal(await version.inputValue(), 'snapshot-20261112000100000000-cccccccccccc');

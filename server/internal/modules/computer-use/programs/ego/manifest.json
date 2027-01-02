@@ -28,7 +28,8 @@
           "format": "machine",
           "x-os": [
             "darwin",
-            "linux"
+            "linux",
+            "windows"
           ]
         },
         "uniqueItems": true

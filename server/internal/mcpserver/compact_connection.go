@@ -39,7 +39,7 @@ func (s *sotaConnection) initializeBudget(name string, budget int) {
 		client = assistantwire.CapabilityBudgetAntigravity
 	case "claude-code":
 		client = assistantwire.CapabilityBudgetClaudeCode
-	case "codex":
+	case "codex", "codex-mcp-client":
 		client = assistantwire.CapabilityBudgetCodex
 	}
 	s.declared.Store(int64(budget))
@@ -61,14 +61,18 @@ func (s *sotaConnection) setBudgets(budgets *assistantwire.SOTAToolBudgets) {
 
 func (s *sotaConnection) publishBudget(client assistantwire.CapabilityBudgetClient) {
 	budget := int(s.declared.Load())
-	discovery := 0
-	if b := s.budgets.Load(); b != nil {
-		discovery = b.DiscoveryBytes
-	}
-	if budget == 0 && client == assistantwire.CapabilityBudgetClaudeCode {
-		budget = 40_000
-		if discovery > 0 {
+	startup, discovery := s.limits()
+	if budget == 0 {
+		switch {
+		case discovery > 0:
 			budget = discovery
+		case client == assistantwire.CapabilityBudgetClaudeCode:
+			budget = 40_000
+		default:
+			budget = toolfold.MainSOTABudget
+		}
+		if discovery == 0 && startup > budget {
+			budget = startup
 		}
 	}
 	budget = max(0, min(budget, 128_000))

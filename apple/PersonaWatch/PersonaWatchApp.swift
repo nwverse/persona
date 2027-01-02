@@ -612,7 +612,7 @@ struct WatchRootView: View {
                                             .font(.footnote.weight(.semibold))
                                             .foregroundStyle(Theme.needsYou)
                                         Text(ix.watchSummary).font(.headline).lineLimit(3)
-                                        Text(ix.taskTitle.map { String(localized: "Task · \($0)") } ?? ix.sessionTitle ?? "")
+                                        Text(ix.watchPlace(model.sessions.first { $0.key == ix.sessionKey }))
                                             .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                                     }
                                 }
@@ -850,7 +850,8 @@ extension InteractionKind {
 
 extension Interaction {
     var watchSummary: String {
-        switch kind {
+        if isWithheld { return BotBlocked.words } // a blocked bot's (#50237)
+        return switch kind {
         case .question: questions?.first?.question ?? ""
         case .plan: (plan ?? "").split(separator: "\n").first.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "# ")) } ?? String(localized: "Plan [Interaction Text 2619dd]")
         case .permission:
@@ -870,8 +871,11 @@ struct WatchInteractionView: View {
     var interaction: Interaction
     @State private var picks: [String: Set<String>] = [:]
 
+    /// Once seen as a blocked bot's (#50237) it stays quiet here when it goes: `interaction` is from before.
+    @State private var wentQuiet = false
+
     private var currentInteraction: Interaction {
-        model.interactions.first { $0.uid == interaction.uid } ?? interaction
+        model.interactions.first { $0.uid == interaction.uid } ?? (wentQuiet ? interaction.withheld() : interaction)
     }
 
     private var requiresQuestionReviewOnPhone: Bool {
@@ -932,12 +936,14 @@ struct WatchInteractionView: View {
         .buttonStyle(.bordered)
         .tint(Theme.primaryText)
         .navigationTitle(interaction.kind.watchTitle)
+        .onChange(of: currentInteraction.isWithheld, initial: true) { _, quiet in wentQuiet = quiet }
     }
 
     /// Read-only content for a card only another app or the computer takes the answer to (`terminal_only`, #41220):
     /// full readable text, all questions and choices, and zero answer buttons.
     @ViewBuilder private var readOnlyBody: some View {
         switch currentInteraction.kind {
+        case _ where currentInteraction.isWithheld: EmptyView() // `blockedReason` says where to handle it
         case .question:
             if let fallback = currentInteraction.contextView?.fallback {
                 Text(verbatim: fallback).font(Theme.Font.secondary)
@@ -1384,7 +1390,7 @@ struct WatchInboxItemView: View {
     var item: InboxItem
     @State private var draft: String?
     @State private var drafting = false
-    @State private var sending = false
+    @State private var sendPhase: WatchReplySendPhase = .review
 
     var body: some View {
         ScrollView {
@@ -1401,28 +1407,63 @@ struct WatchInboxItemView: View {
                         Text("Suggested by \(publisher)")
                             .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(draft)
-                        .font(.footnote)
-                        .padding(Theme.Watch.bubblePadding)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Theme.accent.opacity(0.25), in: .rect(cornerRadius: Theme.Radius.control))
+                    if sendPhase == .confirming || sendPhase == .sending {
+                        Text("Review the full reply before sending")
+                            .font(.footnote.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(draft)
+                            .font(.footnote)
+                            .padding(Theme.Watch.bubblePadding)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accent.opacity(0.25), in: .rect(cornerRadius: Theme.Radius.control))
+                            .accessibilityIdentifier("watch.inbox.draft.fullText")
+                    } else {
+                        Text(draft)
+                            .font(.footnote)
+                            .padding(Theme.Watch.bubblePadding)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Theme.accent.opacity(0.25), in: .rect(cornerRadius: Theme.Radius.control))
+                            .accessibilityIdentifier("watch.inbox.draft.preview")
+                    }
                     Button {
-                        sending = true
-                        Task {
-                            if await model.reply(item, draft) { dismiss() }
-                            sending = false
+                        guard WatchInboxText.canSend(draft, phase: sendPhase) else { return }
+                        if sendPhase == .confirming {
+                            sendPhase = WatchInboxText.sendTapped(from: sendPhase)
+                            guard sendPhase == .sending else { return }
+                            Task {
+                                if await model.reply(item, draft) { dismiss() }
+                                sendPhase = .review
+                            }
+                        } else if sendPhase == .review {
+                            sendPhase = WatchInboxText.sendTapped(from: sendPhase)
                         }
                     } label: {
-                        if sending { ProgressView() } else { Text("Send").lineLimit(1) }
+                        if sendPhase == .sending {
+                            ProgressView()
+                        } else {
+                            Text(sendPhase == .confirming ? "Send Reply" : "Send").lineLimit(1)
+                        }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(sending)
+                    .disabled(!draftCanSend)
+                    .accessibilityIdentifier(sendPhase == .confirming || sendPhase == .sending
+                        ? "watch.inbox.draft.confirmSend" : "watch.inbox.draft.send")
+                    if sendPhase == .confirming || sendPhase == .sending {
+                        Button {
+                            close()
+                        } label: {
+                            Text("Cancel").lineLimit(1)
+                        }
+                        .disabled(sendPhase == .sending)
+                        .accessibilityIdentifier("watch.inbox.draft.cancel")
+                    }
                 } else {
                     Button {
                         drafting = true
                         Task {
                             draft = try? await model.api?.inboxDraft(item.id)
                             drafting = false
+                            sendPhase = .review
                             if draft == nil { WKInterfaceDevice.current().play(.failure) }
                         }
                     } label: {
@@ -1440,7 +1481,24 @@ struct WatchInboxItemView: View {
             }
         }
         .navigationTitle(item.title)
-        .onAppear { if draft == nil { draft = item.agentDraft } } // the AI twin's, ready to send
+        .onAppear {
+            if draft == nil { draft = item.agentDraft } // the AI twin's, ready for review and confirmation
+            sendPhase = .review
+        }
+        .onChange(of: item.key) { _, _ in sendPhase = .review }
+        .onChange(of: draft) { _, _ in sendPhase = .review }
+    }
+
+    private var draftCanSend: Bool {
+        guard let draft else { return false }
+        return sendPhase != .sending
+            && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && WatchInboxText.canSend(draft, phase: sendPhase)
+    }
+
+    private func close() {
+        guard sendPhase == .confirming else { return }
+        sendPhase = .review
     }
 }
 

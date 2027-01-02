@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -23,12 +22,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -117,7 +119,8 @@ func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv), off ..
 	})
 	f.answerApp(AppFeishu, FeishuUpdateCard, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	e.s = withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: off}))
-	e.s.todos.loaded, e.s.todos.todos, e.s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
+	replaceTodoRowsForTest(e.s, map[string]*todobook.Todo{})
+	replaceActiveForTest(e.s, map[[2]string]string{})
 	setTasks(e.s, schedule.Task{ID: "morning", Title: "早报", Prompt: "给我今天的早报", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true, Facts: facts})
 
 	e.waiting("ix_old", "旧的问题", 90*time.Minute)
@@ -138,14 +141,12 @@ func briefRunEnvWith(t *testing.T, facts bool, more func(e *briefRunEnv), off ..
 }
 
 func (e *briefRunEnv) waiting(id, question string, age time.Duration) {
-	e.s.fleet.mu.Lock()
-	defer e.s.fleet.mu.Unlock()
 	pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: id, MachineID: "server", SessionID: "ag_" + id, Kind: proto.IxQuestion,
 		Questions: []proto.Question{{Question: question}}, CreatedAt: time.Now().Add(-age)}})
 }
 
 func (e *briefRunEnv) verify(id, title, changed string, age time.Duration) {
-	e.s.todos.todos[id] = &Todo{ID: id, Title: title, Origin: "conv1"}
+	putTodoAt(e.s, id, todobook.Todo{ID: id, Title: title, Origin: "conv1"})
 	acceptancetest.Put(e.s.accept, id, acceptance.Ask{MessageID: "om_" + id, Messages: []string{"om_" + id}, AskedAt: time.Now().Add(-age), MachineID: "server",
 		SessionID: "ag_" + id, Changed: changed})
 }
@@ -199,11 +200,8 @@ func (s *Service) briefCard(f *briefFacts, label, answer string) (*botcard.Card,
 }
 
 func initBriefFallbackState(s *Service) {
-	s.fleet.mu.Lock()
-	s.fleet.mu.Unlock()
-	s.todos.mu.Lock()
-	s.todos.loaded, s.todos.todos, s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
-	s.todos.mu.Unlock()
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{})
+	replaceActiveForTest(s, map[[2]string]string{})
 	s.fleetUp.Store(true)
 }
 
@@ -264,8 +262,8 @@ func briefFollowingTestCopy(items []record.InboxItem) []record.InboxItem {
 // later is a question of an Agent (session ag_<id>) on to-do todo, asked age ago, put into the queue.
 func (e *briefRunEnv) later(id, todo, text string, age time.Duration) {
 	e.t.Helper()
-	if _, ok := e.s.todos.todos[todo]; !ok {
-		e.s.todos.todos[todo] = &Todo{ID: todo, Title: todo, Origin: "conv1"}
+	if _, ok := todoRowsForTest(e.s)[todo]; !ok {
+		putTodoAt(e.s, todo, todobook.Todo{ID: todo, Title: todo, Origin: "conv1"})
 	}
 	if _, ok, _ := e.s.laterQueue(context.Background(), todo, "server", "ag_"+id, text, time.Now().Add(-age)); !ok {
 		e.t.Fatalf("question %s was not queued", id)
@@ -274,7 +272,7 @@ func (e *briefRunEnv) later(id, todo, text string, age time.Duration) {
 
 // later is the same for the facts-only tests.
 func (e *briefEnv) later(todo, text string, age time.Duration) laterAsk {
-	e.s.todos.todos[todo] = &Todo{ID: todo, Title: todo, Origin: "conv1"}
+	putTodoAt(e.s, todo, todobook.Todo{ID: todo, Title: todo, Origin: "conv1"})
 	a, ok, _ := e.s.laterQueue(context.Background(), todo, "box", "ag1", text, e.clk.Now().Add(-age))
 	if !ok {
 		panic("not queued")
@@ -285,8 +283,8 @@ func (e *briefEnv) later(todo, text string, age time.Duration) laterAsk {
 // working is an open task with an Agent that is working on it.
 func (e *briefRunEnv) working(id, title, stage string, age time.Duration, sessions *[]proto.Session) {
 	session := "ag_" + id
-	e.s.todos.todos[id] = &Todo{ID: id, Title: title, Origin: "conv1", Stage: stage, CreatedAt: time.Now().Add(-age),
-		Agents: []TodoAgent{{MachineID: "server", SessionID: session}}}
+	putTodoAt(e.s, id, todobook.Todo{ID: id, Title: title, Origin: "conv1", Stage: stage, CreatedAt: time.Now().Add(-age),
+		Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: session}}})
 	*sessions = append(*sessions, proto.Session{SessionID: session, State: proto.StateWorking, Status: proto.StatusWorking})
 }
 
@@ -376,7 +374,7 @@ func newBriefEnv(t *testing.T) *briefEnv {
 
 // verify is a task waiting for the owner to verify it, asked age ago.
 func (e *briefEnv) verify(id, title string, age time.Duration) {
-	e.s.todos.todos[id] = &Todo{ID: id, Title: title, Origin: "conv1"}
+	putTodoAt(e.s, id, todobook.Todo{ID: id, Title: title, Origin: "conv1"})
 	acceptancetest.Put(e.s.accept, id, acceptance.Ask{MessageID: "om_" + id, Messages: []string{"om_" + id}, AskedAt: e.clk.Now().Add(-age),
 		MachineID: "box", SessionID: "ag1", Changed: title + " changed", Link: testWeb + "/todos?id=" + id})
 }
@@ -384,7 +382,7 @@ func (e *briefEnv) verify(id, title string, age time.Duration) {
 // closed is a task closed age ago (startError: it never started).
 func (e *briefEnv) closed(id, title string, age time.Duration, startError string) {
 	at := e.clk.Now().Add(-age)
-	e.s.todos.todos[id] = &Todo{ID: id, Title: title, Origin: "conv1", DoneAt: &at, StartError: startError}
+	putTodoAt(e.s, id, todobook.Todo{ID: id, Title: title, Origin: "conv1", DoneAt: &at, StartError: startError})
 }
 
 // nudge marks the bot as having nudged under the card of ix.
@@ -393,7 +391,7 @@ func (e *briefEnv) nudge(ix proto.Interaction) {
 }
 
 func newClaimedHealthExt(s *Service) *platformtest.ClaimedHealthCompatExt {
-	ext := platformtest.NewClaimedHealthCompatExt()
+	ext := platformtest.NewClaimedHealthCompatExt(s.workouts().EnsureClaimedTask)
 	s.SetExtensions(ext)
 	return ext
 }
@@ -408,7 +406,7 @@ func intakeHTTP(s *Service, method, path, body, role string) *httptest.ResponseR
 
 type healthTellMemStore struct {
 	memStore
-	platformtest.HealthTellReceipts
+	platformtest.SendReceipts
 }
 
 func healthTellService(t *testing.T) (*Service, *fakeHub, *healthTellMemStore) {
@@ -422,25 +420,22 @@ func healthTellService(t *testing.T) (*Service, *fakeHub, *healthTellMemStore) {
 	})
 	st := &healthTellMemStore{}
 	s := newServiceOn(t, f, st)
-	ext := newClaimedHealthExt(s)
-	ext.TellMux = http.NewServeMux()
-	s.healthTell().RoutesOn(platformtest.RoutesMux(ext.TellMux))
+	newClaimedHealthExt(s)
 	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 	return s, f, st
 }
 
-func tellHealth(t *testing.T, s *Service, id, text string) assistantwire.HealthTellReceipt {
+// tellHealth delivers one sentence received at at, as the claimed extension asks for it.
+func tellHealth(t *testing.T, s *Service, id, text string, at time.Time) assistantwire.HealthTellDeliverResult {
 	t.Helper()
-	b, _ := json.Marshal(assistantwire.HealthTell{ClientID: id, Text: text})
-	w := intakeHTTP(s, "POST", "/api/v1/assistant/health/tell", string(b), "answer")
-	if w.Code != 202 && w.Code != 200 {
-		t.Fatalf("receipt: %d %s", w.Code, w.Body)
+	b, _ := json.Marshal(assistantwire.HealthTellDeliverParams{TellID: assistantwire.HealthTellID(id), Text: text,
+		IdempotencyKey: "health-tell:" + id, ReceivedAt: at})
+	out, _, err := s.healthBridge().Request(assistantwire.WithExtensionCaller(t.Context(), healthhost.ProviderID),
+		assistantwire.HealthTellDeliverMethod, b)
+	if err != nil {
+		t.Fatalf("deliver %s: %v", id, err)
 	}
-	var r assistantwire.HealthTellReceipt
-	if err := json.Unmarshal(w.Body.Bytes(), &r); err != nil {
-		t.Fatal(err)
-	}
-	return r
+	return out.(assistantwire.HealthTellDeliverResult)
 }
 
 // healthHub is a fake hub with one machine: the main conversation and another of the assistant's own, and two of the
@@ -661,8 +656,8 @@ func (g *grantFixture) setItems(items []proto.Item) {
 }
 
 func depsTask() schedule.Task {
-	return schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the app's dependencies and open a PR", Repeat: schedule.RepeatDaily,
-		Time: "09:00", Enabled: true, CreatedBy: "assistant"}
+	return withOwnerTrust(schedule.Task{ID: "deps", Title: "Dependency update", Prompt: "Update the app's dependencies and open a PR", Repeat: schedule.RepeatDaily,
+		Time: "09:00", Enabled: true, CreatedBy: "assistant"})
 }
 
 // round runs task id the way the scheduler does and gives its conversation the turn that round started: what came before
@@ -680,7 +675,7 @@ func (g *grantFixture) roundAs(id string, retried bool, earlier []proto.Item, ex
 		g.t.Fatalf("no task %s", id)
 	}
 	now := time.Now()
-	sess, err := g.s.schedule().RunTask(task, now, now, true, retried) // Run now: a round the hub starts too
+	sess, err := g.s.schedule().RunTask(task, now, now, false, retried) // a scheduled round the hub starts
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -887,10 +882,10 @@ func waitRuns(t *testing.T, s *Service, n int) []schedule.ScheduleRun {
 	}
 }
 
-func pendingFor(s *Service, todo string) []superviseSignal {
+func pendingFor(s *Service, todo string) []supervisequeue.Signal {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	var out []superviseSignal
+	var out []supervisequeue.Signal
 	for _, g := range s.supervise.pending {
 		if g.Todo == todo {
 			out = append(out, g)
@@ -900,7 +895,7 @@ func pendingFor(s *Service, todo string) []superviseSignal {
 }
 
 // agentAtWork lists todo's Agent as working, as the incident's was: an answer relayed to it would be delivered.
-func agentAtWork(f *fakeHub, todo Todo) {
+func agentAtWork(f *fakeHub, todo todobook.Todo) {
 	c := idleAgent(time.Now())
 	c.MachineID, c.SessionID = todo.Agents[0].MachineID, todo.Agents[0].SessionID
 	c.Status, c.State = proto.StatusWorking, proto.StateWorking
@@ -915,8 +910,6 @@ func todoProgressTask(todoID string) schedule.Task {
 func assessTodoRun(t *testing.T, s *Service, id string, change func()) (schedule.ScheduleRun, schedule.ScheduleTodoAssessment) {
 	t.Helper()
 	task, _ := taskByID(s, id)
-	before, _ := s.scheduledTodoSnapshot(t.Context(), task, schedule.ScheduleRun{})
-	task.TodoBefore = &before
 	run := schedule.ScheduleRun{RefID: task.ID, At: time.Now().UTC(), Status: schedule.RunOK, MachineID: "server", SessionID: "check",
 		TodoProgress: &schedule.ScheduleTodoAssessment{TodoID: task.TodoID, State: "pending"}}
 	run.ID = s.schedule().RecordRun(run)

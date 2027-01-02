@@ -81,10 +81,12 @@ struct ChatsView: View {
     @State var personalEntry = PersonalAgentEntryModel()
     var showsPersonalEntry: Bool { personalEntry.isAvailable(for: model.api) }
     var personalCount: Int? { personalEntry.count(for: model.api) }
+    var personalWaiting: Int { personalEntry.waiting(for: model.api) }
     var listedBotChats: Set<SessionKey> { personalEntry.botChats(for: model.api) }
     #else
     var showsPersonalEntry: Bool { true }
     var personalCount: Int? { nil }
+    var personalWaiting: Int { 0 }
     var listedBotChats: Set<SessionKey> { [] }
     #endif
     /// The ⋯ menu's actions, kept current by the list (not observed: see `AgentsListMenu`).
@@ -363,7 +365,19 @@ struct ChatsView: View {
         ToolbarItem(placement: .topBarLeading) { AgentsListMenu(actions: menuActions) }
         if showsPersonalEntry {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { openFromList(PersonalAgentsRoute()) } label: { Label("Bots", systemImage: Theme.Icon.personalAgents) }
+                Button { openFromList(PersonalAgentsRoute()) } label: {
+                    // As it was while no bot waits; else the count beside it, since a bar clips what hangs over its button.
+                    if personalWaiting > 0 {
+                        HStack(spacing: Theme.Space.xs) {
+                            ThemedIcon(Theme.Icon.personalAgents)
+                            BotsWaitingCount(count: personalWaiting)
+                        }
+                    } else {
+                        Label("Bots", systemImage: Theme.Icon.personalAgents)
+                    }
+                }
+                    .accessibilityLabel("Bots")
+                    .accessibilityValue(personalWaiting > 0 ? StateName.count(.needsYou, personalWaiting) : "")
                     .accessibilityIdentifier("agents.personal")
             }
         }
@@ -410,7 +424,7 @@ struct ChatsView: View {
         #endif
         return AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
                           searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
-                          showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, listedBotChats: listedBotChats,
+                          showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, personalWaiting: personalWaiting, listedBotChats: listedBotChats,
                           refreshPersonalEntry: refreshPersonal, beginSearch: beginSearch, sidebarRows: rows)
     }
 }
@@ -440,6 +454,20 @@ private struct AgentsDestinations: ViewModifier {
             style: .splitDetail,
             includesAgentsCatalog: true
         ))
+    }
+}
+
+/// How many bots wait for the user, beside the Bots entry's icon: in the page's bar (ChatsView) and over the
+/// sidebar's list (AgentsList).
+struct BotsWaitingCount: View {
+    let count: Int
+
+    var body: some View {
+        Text("\(count)")
+            .font(Theme.Font.labelHeavy.monospacedDigit())
+            .foregroundStyle(StatusPalette.needsYou.text)
+            .lineLimit(1)
+            .fixedSize()
     }
 }
 
@@ -530,9 +558,16 @@ extension AgentsList {
 
     @ViewBuilder func agentsUnifiedPersonalTrigger<Label: View>(@ViewBuilder label: () -> Label) -> some View {
         if showsPersonalEntry {
-            Button { openFromList(PersonalAgentsRoute()) } label: { label() }
+            Button { openFromList(PersonalAgentsRoute()) } label: {
+                HStack(spacing: Theme.Space.flush) {
+                    label()
+                    if personalWaiting > 0 { BotsWaitingCount(count: personalWaiting) }
+                }
+                .contentShape(.rect)
+            }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Bots")
+                .accessibilityValue(personalWaiting > 0 ? StateName.count(.needsYou, personalWaiting) : "")
                 .accessibilityIdentifier("agents.personal")
         }
     }
@@ -858,12 +893,16 @@ extension RenameSessionAlert {
 
 /// Agents' Needs your input: every card but the assistant's, on the machine and hub picked. A card on no session (`personad
 /// ask` outside herdr) or on one not listed yet is here too, as the tab's badge counts it (#4059).
-enum AgentsNeedsYou {
+nonisolated enum AgentsNeedsYou {
     static func cards(_ all: [Interaction], session: (SessionKey) -> Session?, machine: String = "", hub: String? = nil,
                       excluding: Set<SessionKey> = []) -> [Interaction] {
         let matched = all.filter { ix in
             session(ix.sessionKey)?.assistant != true && session(ix.sessionKey)?.hiddenByDirectory != true && (machine.isEmpty || ix.machineRef.path == machine)
                 && (hub.map { HubFilter.matches($0, ix.group) } ?? true)
+        }
+        // U8-LISTED-NOT-COUNTED: an archived session or archived card home has no Needs You row.
+        .filter { ix in
+            session(ix.sessionKey)?.archived != true && session(ix.requestHomeKey)?.archived != true
         }
         return BotHomeChats.visibleCards(matched, excluding: excluding)
     }

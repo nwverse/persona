@@ -1,7 +1,7 @@
 <persona-context kind="context" title="接续对话" url="">
-这是同一个对话的新运行会话。以下内容只作背景，请按本次消息继续处理。对缺少依据的等用户事项，先用 todo_list 和 agents_list 核实再判断是否受阻。
-部分历史暂不可用。
-历史会话（从新到旧）。缺少细节时，可直接查阅列出的记录文件，或用 conversation_read 读取历史。
+这是同一个对话的新运行会话。以下内容只作背景，请按本次消息继续处理。对缺少依据的等用户事项，先用 task_list 和 agents_list 核实再判断是否受阻。
+这里仅内联了最近几轮的紧凑摘录；完整历史仍可通过 conversation_read 和下列记录文件获取。
+历史会话（从新到旧）。缺少细节时，优先用 conversation_read 的 query、segment 或 include_segments 定向检索完整历史；仅在需要原始工具调用或推理轨迹时，再按需查阅下列记录文件的相关部分，避免整文件倾倒。
 - agy · 11111111-2222-3333-4444-555555555555 · /example/session.jsonl
 - codex · earlier-thread
 Earlier work

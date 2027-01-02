@@ -469,13 +469,20 @@ func timelineRoutedFacts(it assistantwire.FeedItem, plans map[string]*timelinePl
 		facts.OwnerContent = true
 	}
 	if timelineIsInboxForward(body.ForwardStatus, body.InboxItem, body.Text) {
-		cards := byTodo[it.Ref]
-		if it.Ref == "" || len(cards) == 0 {
+		// Inbox auto-forward audit receipts are evaluated by their own delivery status and body safety facts
+		// rather than inheriting the linked task/plan's audience or owner-requested locks (#53150); task and
+		// plan cards retain their own protection rules.
+		if body.From != "" && body.From != "assistant" {
 			facts.Unknown = true
 		}
-		for _, c := range cards {
-			timelineTaskCardBlocked(c, facts)
-			timelineCardPlanBlocked(c, plans, facts)
+		if body.Relay == "answer" {
+			facts.OwnerContent = true
+		}
+		if body.Interrupted {
+			facts.FailureOrAlert = true
+		}
+		if body.StillRunning {
+			facts.Pending = true
 		}
 		return timelineForwardFacts(body.ForwardStatus, body.Text, facts)
 	}
@@ -484,13 +491,13 @@ func timelineRoutedFacts(it assistantwire.FeedItem, plans map[string]*timelinePl
 		return timelinewire.TimelineEntryClassUnknown, *facts
 	}
 	// Words without from=assistant are the owner's own or a relayed owner answer. A new_agent body is the hub's
-	// dispatch to a run it just started, and is the one assistant-written routed shape that omits from.
-	personaWrote := body.From == "assistant" || body.From == "" && (body.NewAgent != "" || body.NewAgentMachine != "")
+	// dispatch to a successor run it just started, and is the one assistant-written routed shape that omits from.
+	successorDispatch := body.NewAgent != "" || body.NewAgentMachine != ""
+	personaWrote := body.From == "assistant" || body.From == "" && successorDispatch
 	if !personaWrote || body.Relay == "answer" {
 		facts.OwnerContent = true
 		return timelinewire.TimelineEntryClassProtected, *facts
 	}
-	class := timelinewire.TimelineEntryClassSettledDispatch
 	if strings.TrimSpace(body.Text) == "" && body.NewAgent == "" {
 		facts.Incomplete = true
 	}
@@ -500,6 +507,15 @@ func timelineRoutedFacts(it assistantwire.FeedItem, plans map[string]*timelinePl
 	if body.StillRunning {
 		facts.Pending = true
 	}
+	// Routine assistant-authored routed receipts (supervision rework notes, PR event notifications, automated
+	// follow-ups/resumes) belong to supervision rather than settled task/plan dispatch cards: their own body facts
+	// determine safety, so they can coalesce into the supervision background group even while the linked task is still
+	// active or owner-requested. Successor dispatches (new_agent) still carry a handoff card and keep settled_dispatch
+	// lifecycle checks.
+	if body.From == "assistant" && !successorDispatch {
+		return timelinewire.TimelineEntryClassSupervision, *facts
+	}
+	class := timelinewire.TimelineEntryClassSettledDispatch
 	cards := byTodo[it.Ref]
 	if it.Ref == "" || len(cards) == 0 {
 		facts.Unknown = true

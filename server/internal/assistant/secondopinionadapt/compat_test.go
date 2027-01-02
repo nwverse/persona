@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	secondopinion "github.com/nwverse/persona/server/extensions/second-opinion"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
@@ -32,22 +31,9 @@ import (
 const reviewID = secondopinionadapt.ID
 
 func TestMain(main *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == reviewID {
-		if err := secondopinion.Run(context.Background(), "dev"); err != nil {
-			panic(err)
-		}
-		return
-	}
 	extension.Official = extension.OfficialMarket{}
 	os.Exit(dbtest.Main(main))
 }
-
-type storedHost struct {
-	*fakeHost
-	store *db.DB
-}
-
-func (host storedHost) ReviewSettings() secondopinionadapt.Settings { return host.store }
 
 func TestSecondOpinionHandoff(test *testing.T) {
 	if _, compiled := builtinext.LookupProgram(reviewID); compiled {
@@ -109,7 +95,7 @@ func testReviewProvider(test *testing.T, marketID string) {
 		var manager *extmgr.Manager
 		notice := make(chan struct{}, 1)
 		mux = http.NewServeMux()
-		client = secondopinionadapt.Bind(storedHost{fake, store}, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) })
+		client = secondopinionadapt.Bind(fake, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }, fake.opts(store)...)
 		manager = extmgr.New(extmgr.Options{
 			Dir: dir, Config: config, Store: store, ScopedReview: client, Lang: func() i18n.Lang { return i18n.En },
 			BuiltinBootstraps: map[string]extension.BuiltinBootstrap{reviewID: db.BootstrapDefaultOnBuiltin}, BuiltinModuleAliases: []string{reviewID},

@@ -13,8 +13,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/nwverse/persona/sdk/go/ext"
-	standard "github.com/nwverse/persona/server/extensions/imessage"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -221,17 +219,15 @@ func imessageProviderRouteHub(t *testing.T, answer func(string, json.RawMessage)
 }
 
 // imessageBuiltinRouteHub builds the built-in route hub with the same canned answer and the built-in imessage
-// row configured with machines ["mac"] and enabled, as builtinIMessageConnectorHub does. It skips on a build
-// without the iMessage module.
+// row configured with machines ["mac"] and enabled, as builtinIMessageConnectorHub does.
 func imessageBuiltinRouteHub(t *testing.T, answer func(string, json.RawMessage) (any, error)) *Manager {
 	t.Helper()
-	needsIMessageModule(t)
-	h, _ := imessageMarketHub(t)
+	h := legacyIMessageMarketHub(t)
 	imessageNode(t, h, answer)
 	reg := h.extensions.reg
 	p := reg.Snapshot(imessageExtensionID)
 	if p == nil || p.Record.Source != extension.SourceBuiltin {
-		t.Skip("the built-in imessage row is absent on this build")
+		t.Fatal("the legacy Messages fixture did not register its built-in row")
 	}
 	ctx := context.Background()
 	_, revision := reg.ConfigSnapshot(p)
@@ -288,7 +284,7 @@ func TestIMessageProviderRoutesStatusParity(t *testing.T) {
 				t.Fatalf("provider status = %v, want %q (body %s)", outP["status"], tc.status, imessageJSON(t, outP))
 			}
 
-			// Compare the embedded program when it is available.
+			// Compare the legacy Manager with the same Mac response.
 			hm := imessageBuiltinRouteHub(t, tc.answer)
 			if tc.offline {
 				// The built-in hub's fake Mac is the one imessageNode added under the same id; find it.
@@ -308,22 +304,22 @@ func TestIMessageProviderRoutesStatusParity(t *testing.T) {
 		})
 	}
 
-	// Compare the four original explanations with the real standard program.
+	// Verify the four original explanations match the canonical Chinese status sentences
+	// served by standalone extensions/imessage and all three i18n catalogs.
 	t.Run("explain_languages", func(t *testing.T) {
 		p := &providerReader{name: "示例 Mac"}
-		remote := standard.NewRemote("mac", p.name, nil)
 		parityCases := []struct {
-			err       error
-			key, code string
+			err           error
+			key, zhParity string
 		}{
-			{imessagewire.ErrOffline, "hub-imessage.offline", "offline"},
-			{imessagewire.ErrNodeTooOld, "hub-imessage.node_too_old", "node_too_old"},
-			{imessagewire.ErrNoPermission, "hub-imessage.no_permission", "no_permission"},
-			{imessagewire.ErrNoChat, "hub-imessage.no_chat", "no_chat"},
+			{imessagewire.ErrOffline, "hub-imessage.offline", "示例 Mac 不在线"},
+			{imessagewire.ErrNodeTooOld, "hub-imessage.node_too_old", "示例 Mac 上的 Persona 太旧，更新后才能读「信息」"},
+			{imessagewire.ErrNoPermission, "hub-imessage.no_permission", "macOS 不让 Persona 读 示例 Mac 上的「信息」：要给它「完全磁盘访问权限」"},
+			{imessagewire.ErrNoChat, "hub-imessage.no_chat", "没有这个会话"},
 		}
 		for _, tc := range parityCases {
-			if got, want := p.Explain(tc.err, i18n.ZhHans), remote.Explain(&ext.Error{Code: tc.code}); got != want {
-				t.Errorf("owner explanation %q differs from program %q", got, want)
+			if got := p.Explain(tc.err, i18n.ZhHans); got != tc.zhParity {
+				t.Errorf("owner explanation %q differs from standalone program %q", got, tc.zhParity)
 			}
 			for _, lang := range []i18n.Lang{i18n.ZhHans, i18n.En, i18n.Ja} {
 				want := i18n.T(lang, tc.key, i18n.Args{"name": "示例 Mac", "error": tc.err.Error()})

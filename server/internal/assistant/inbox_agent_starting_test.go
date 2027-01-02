@@ -139,7 +139,7 @@ func TestInboxNoteToldWhileDeliveringFullPendingIsKept(t *testing.T) {
 		h.Service.inbox.Release()
 	}
 	h.f.mu.Unlock()
-	h.Service.deliverNotes(context.Background(), it)
+	h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 	h.f.mu.Lock()
 	h.f.onSend = nil
 	h.f.mu.Unlock()
@@ -160,7 +160,7 @@ func TestInboxClosedNoteWhileDeliveringIsKept(t *testing.T) {
 	h := agentHub(t)
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 	it := actionItem("x", time.Now())
-	it.Handling = &InboxHandling{State: record.HandlingAgent}
+	it.Handling = &assistantwire.InboxHandling{State: record.HandlingAgent}
 	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "s1", Task: "查 1013 是否合入"}
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.inbox.Hold()
@@ -178,7 +178,7 @@ func TestInboxClosedNoteWhileDeliveringIsKept(t *testing.T) {
 		h.Service.inbox.Release()
 	}
 	h.f.mu.Unlock()
-	h.Service.deliverNotes(context.Background(), it)
+	h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 	h.f.mu.Lock()
 	h.f.onSend = nil
 	h.f.mu.Unlock()

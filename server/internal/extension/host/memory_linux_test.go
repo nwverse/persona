@@ -36,6 +36,7 @@ func TestSandboxMemoryEnvironment(t *testing.T) {
 			base := []string{"HOME=/tmp", "PRIVATE=hidden", container + "=5", quota + "=6"}
 			wrap := []string{"PROXY=ok", quota + "=7"}
 			want := append([]string{"HOME=/tmp", "CUSTOM=ok", "PROXY=ok"}, tc.want...)
+			want = append(want, pythonNoBytecodeEnv+"=1")
 			check := func() {
 				t.Helper()
 				got := s.launchEnv(base, wrap, func() int64 { return tc.limit })
@@ -60,7 +61,7 @@ func TestUnwrappedMemoryEnvironment(t *testing.T) {
 		t.Fatal("unexpected cgroup read")
 		return 0
 	})
-	if !slices.Equal(got, []string{"CUSTOM=ok"}) {
+	if !slices.Equal(got, []string{"CUSTOM=ok", pythonNoBytecodeEnv + "=1"}) {
 		t.Fatalf("unexpected inherited limits in %q", got)
 	}
 }

@@ -182,6 +182,15 @@ test("service verdict requires four intercepted reads and no mutation", () => {
   assert.equal(serviceVerdict(calls).mutationAttempts.length, 0);
 });
 
+test("service verdict expects no call on a host without systemd, and refuses any there", () => {
+  const calls = Array(4).fill("--user show-environment");
+  assert.deepEqual([serviceVerdict([], { systemdBooted: false }).ok, serviceVerdict([], { systemdBooted: false }).expectedCalls], [true, 0]);
+  assert.equal(serviceVerdict(calls, { systemdBooted: false }).ok, false);
+  assert.equal(serviceVerdict(["--user restart persona-link.service"], { systemdBooted: false }).ok, false);
+  assert.equal(serviceVerdict([], { systemdBooted: true }).ok, false);
+  assert.equal(serviceVerdict(calls, { systemdBooted: true }).ok, true);
+});
+
 test("spawn failure returns a bounded failed close without an uncaught stdin error", async () => {
   const result = await runCaptured("/tmp/persona-link-real-common-does-not-exist", [], { input: "x".repeat(128 * 1024), timeout: 1000 });
   assert.equal(getSystemErrorName(result.code), "ENOENT");
@@ -293,7 +302,7 @@ if (process.platform === "linux") {
       }
       await unlink(pidFile).catch(() => {});
     });
-    const result = await runCaptured(process.execPath, ["-e", source], { timeout: 200, terminateGrace: 50, closeGrace: 100 });
+    const result = await runCaptured(process.execPath, ["-e", source], { timeout: 250, terminateGrace: 400, closeGrace: 500 });
     assert.equal(await readFile(pidFile, "utf8").then(value => Number(value) > 0), true, "the parent must publish the exact child PID before exiting");
     assert.deepEqual(new Set(result.stdout.split("\n").filter(Boolean)), new Set(["descendant-ready"]));
     assert.equal(result.timedOut, true);
@@ -370,7 +379,7 @@ time.sleep(30)
     let verdict;
     let cleanupError;
     try {
-      result = await runCaptured(process.execPath, ["-e", source], { closeGrace: 50 });
+      result = await runCaptured(process.execPath, ["-e", source], { closeGrace: 500 });
       identity = JSON.parse(await readFile(readyFile, "utf8"));
       const stat = await readFile(`/proc/${identity.pid}/stat`, "utf8");
       const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);

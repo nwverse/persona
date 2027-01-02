@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -35,16 +35,16 @@ func newPerManagerHub(t *testing.T, warm bool) *Hub {
 	busToken(t, h, perManagerOther, perManagerOther)
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Name: "Ma", Kind: "ssh"}, {ID: "mb", Name: "Mb", Kind: "ssh"}}
 	if warm {
-		saved := devicesWarm{SavedAt: time.Now(), Machines: map[string]devicesWarmMachine{}}
+		saved := registry.WarmState{SavedAt: time.Now(), Machines: map[string]registry.WarmMachine{}}
 		for _, id := range []string{"ma", "mb"} {
-			saved.Machines[id] = devicesWarmMachine{Info: proto.NodeInfo{Hostname: id}}
+			saved.Machines[id] = registry.WarmMachine{Info: proto.NodeInfo{Hostname: id}}
 		}
-		if err := st.PutSetting(ctx, devicesWarmKey, saved); err != nil {
+		if err := st.PutSetting(ctx, registry.DevicesWarmKey, saved); err != nil {
 			t.Fatal(err)
 		}
 	}
 	h.startDevices(ctx)
-	if got := h.machineOwner("mb"); got != perManagerOther {
+	if got := h.reg().MachineOwner("mb"); got != perManagerOther {
 		t.Fatalf("mb's owner = %q, want %q", got, perManagerOther)
 	}
 	return h
@@ -101,13 +101,13 @@ func TestCarrierDisconnectDoesNotDropOtherManagerDevices(t *testing.T) {
 	a.report(t, "ma")
 	b.report(t, "mb")
 	eventually(t, 5*time.Second, "both managers' machines reachable", func() bool {
-		ma, mb := h.machineByID("ma"), h.machineByID("mb")
+		ma, mb := h.reg().MachineByID("ma"), h.reg().MachineByID("mb")
 		return ma != nil && mb != nil && ma.snapshot().Online && mb.snapshot().Online && ma.reachable() && mb.reachable()
 	})
 
 	_ = a.bus.ws.Close(websocket.StatusNormalClosure, "test")
 	eventually(t, 5*time.Second, "the carrier's machine offline", func() bool {
-		ma := h.machineByID("ma")
+		ma := h.reg().MachineByID("ma")
 		return h.busConnOf(assistantwire.AssistantID) == nil && ma != nil && !ma.snapshot().Online
 	})
 	if got := perManagerDevicesListFrom(t, h, assistantwire.AssistantID); len(got.Devices) != 1 ||
@@ -122,7 +122,7 @@ func TestCarrierDisconnectDoesNotDropOtherManagerDevices(t *testing.T) {
 
 func TestWarmCallWaitsForNonCarrierManager(t *testing.T) {
 	h, srv := newPerManagerBusHub(t, true)
-	mb := h.machineByID("mb")
+	mb := h.reg().MachineByID("mb")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var got struct {
@@ -161,7 +161,7 @@ func TestWarmCallDeadlineIsPerManager(t *testing.T) {
 			res := make(chan error, 1)
 			calls = append(calls, pendingCall{id: id, res: res})
 			go func() {
-				res <- h.machineByID(id).call(context.Background(), "test.ping", map[string]any{}, nil)
+				res <- h.reg().MachineByID(id).call(context.Background(), "test.ping", map[string]any{}, nil)
 			}()
 		}
 		synctest.Wait()
@@ -173,7 +173,7 @@ func TestWarmCallDeadlineIsPerManager(t *testing.T) {
 			}
 		}
 
-		synctest.Sleep(devicesWarmGrace)
+		synctest.Sleep(registry.DevicesWarmGrace)
 		synctest.Wait()
 		for i := range calls {
 			if calls[i].early != nil {
@@ -233,10 +233,7 @@ func TestReportBookkeepingIsAtomicWithManagerUp(t *testing.T) {
 		close(done)
 	}()
 	for {
-		d := &h.devices
-		d.mu.Lock()
-		up, reported := d.upOpen[devicesOwner], d.reportedSince[devicesOwner]
-		d.mu.Unlock()
+		up, reported := h.reg().ManagerReportState(devicesOwner)
 		if up {
 			if !reported {
 				t.Error("the manager is up before its report bookkeeping is visible")
@@ -245,9 +242,8 @@ func TestReportBookkeepingIsAtomicWithManagerUp(t *testing.T) {
 		}
 		select {
 		case <-done:
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			if !d.upOpen[devicesOwner] || !d.reportedSince[devicesOwner] {
+			up, reported := h.reg().ManagerReportState(devicesOwner)
+			if !up || !reported {
 				t.Fatal("the report did not complete its up and bookkeeping state")
 			}
 			return
@@ -265,7 +261,7 @@ func TestDeviceCallInteractionsListStaysOnHub(t *testing.T) {
 	a.report(t, "ma")
 	b.report(t, "mb")
 	eventually(t, 5*time.Second, "both managers' machines online", func() bool {
-		ma, mb := h.machineByID("ma"), h.machineByID("mb")
+		ma, mb := h.reg().MachineByID("ma"), h.reg().MachineByID("mb")
 		return ma != nil && mb != nil && ma.snapshot().Online && mb.snapshot().Online
 	})
 

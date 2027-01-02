@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -43,8 +45,8 @@ func TestPromptFallbackRefusesAShellInFront(t *testing.T) {
 			f.reply("agent.prompt", herdrFail{Code: "agent_not_found", Message: "agent exited"})
 			f.reply("pane.process_info", tc.info)
 			const pane, text = "w1:p1", "touch /tmp/ran-in-shell\nsecond line"
-			err := n.prompt(context.Background(), pane, text)
-			if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, errShellOnly) != tc.shell {
+			err := n.terminalInput().Prompt(context.Background(), pane, text)
+			if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, termflow.ErrShellOnly) != tc.shell {
 				t.Fatalf("prompt = %v, want not delivered (shell only: %v)", err, tc.shell)
 			}
 			assertTrace(t, f.trace(), []string{
@@ -63,7 +65,7 @@ func TestSendToAnExitedAgentIsRefused(t *testing.T) {
 	f.reply("pane.process_info", foreground([2]string{"zsh", "-zsh"}))
 	_, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "rm -rf build"})
 	code, data := refusalOf(t, err)
-	if code != notRunning || data["delivered"] != deliveredNone || !strings.Contains(err.Error(), "已经退出") {
+	if code != termflow.NotRunning || data["delivered"] != sessionexec.DeliveredNone || !strings.Contains(err.Error(), "已经退出") {
 		t.Fatalf("refusal %q %v: %v", code, data, err)
 	}
 	if _, live := n.agent(sidA); len(f.trace("pane.send_text")) > 0 || live {
@@ -72,7 +74,7 @@ func TestSendToAnExitedAgentIsRefused(t *testing.T) {
 	m, _ := newExitNode(t, []string{"zsh"}, nil)
 	seedLiveAgents(m, map[string]host.Agent{sidA: {PaneID: "orca:t1:l1"}})
 	m.panes.AcceptLayout(m.panes.View().Epoch(), host.Orca, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "orca:t1:l1"}}, map[string]int{"orca:t1:l1": 0}, time.Time{}))
-	m.reconcilePromptFailure("orca:t1:l1", m.typeable(context.Background(), "orca:t1:l1"))
+	m.terminalInput().ReconcilePromptFailure("orca:t1:l1", m.terminalInput().Typeable(context.Background(), "orca:t1:l1"))
 	l, _ := m.panes.View().LayoutOf(host.Orca)
 	pi, indexOK := l.PaneIndex("orca:t1:l1")
 	if _, live := m.agent(sidA); live || l.PaneCount() != 1 || !indexOK || pi != 0 {
@@ -88,7 +90,7 @@ func TestPromptFallbackPastesSafelyBeforeEnter(t *testing.T) {
 	f.reply("pane.process_info", foreground([2]string{"zsh", "-zsh"}, [2]string{"node", "traex"}))
 	const pane = "w1:p1"
 	const text = "line one\n\x1b[201~echo unsafe\n\x1b[200~line two\x7f"
-	if err := n.prompt(context.Background(), pane, text); err != nil {
+	if err := n.terminalInput().Prompt(context.Background(), pane, text); err != nil {
 		t.Fatal(err)
 	}
 	assertTrace(t, f.trace(), []string{

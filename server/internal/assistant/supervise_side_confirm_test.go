@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,10 +20,10 @@ func TestDirectSupervisionSideTranscriptConfirmsWithPushesReleased(t *testing.T)
 	_, g := directSupervisionTask(t, s, f, "conv2", "Side review ready")
 	setSettings(t, s, func(v *Settings) { v.Leaders = nil }) // an ordinary side conversation, not a direction lead
 	tries := relayTries(f, "conv2")
-	if !s.deliverDigest(t.Context(), s.settings(t.Context()), "conv2", []superviseSignal{g}, "", time.Now(), time.Time{}) {
+	if !s.deliverDigest(t.Context(), s.settings(t.Context()), "conv2", []supervisequeue.Signal{g}, "", time.Now(), time.Time{}) {
 		t.Fatal("side supervision was not delivered")
 	}
-	if s.queuedFor("conv2") != 0 || !s.supervising("conv2") {
+	if s.relays.QueueCount("conv2") != 0 || !s.supervising("conv2") {
 		t.Fatal("confirmed side supervision stayed queued or failed to hold pushes")
 	}
 	f.mu.Lock()

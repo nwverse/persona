@@ -11,6 +11,20 @@ nonisolated struct ServerConfig: Codable, Hashable, Sendable {
     var spkiPin: HubTLSPin?
     var spkiPinNext: HubTLSPin?
 
+    // Derived from the pairing at runtime. Keep the credential format unchanged.
+    private(set) var routeID: String?
+    private enum CodingKeys: String, CodingKey { case url, token, access, spkiPin, spkiPinNext }
+
+    func scoped(to pairing: String?) -> Self {
+        var result = self
+        result.routeID = pairing
+        return result
+    }
+
+    func routed(_ requestURL: URL) -> URL {
+        HubTransport.resolve(requestURL, hub: url, pairing: routeID)
+    }
+
     var spkiPinSet: SPKIPinSet? {
         spkiPin.map { SPKIPinSet(primary: $0.spki, next: spkiPinNext?.spki) }
     }
@@ -189,6 +203,7 @@ nonisolated struct APIError: LocalizedError, Sendable {
                 ? String(localized: "This computer is offline: Persona Link isn't running, or the computer is asleep.")
                 : String(localized: "The connection to this computer dropped. Reconnect it and check whether your last action went through before retrying.")
         case "timeout": String(localized: "The request timed out. Try again later.")
+        case BotBlocked.code: BotBlocked.words
         default: OutboundSenderError.localizedMessage(status: status, code: code, message: message)
         }
     }
@@ -290,7 +305,13 @@ nonisolated struct APIClient: Sendable {
     var extensionsAPI = false
     /// Task and module route features the hub's authenticated hello aggregates (its default target before a manager
     /// roster is read, or an older hub's only answer).
-    var helloTaskRouteFeatures = TaskRouteFeatures()
+    /// Until this connection supplies a hello, even the default target is unknown (#50401).
+    /// Assigning a real hello, including an empty feature set, replaces this initial state.
+    var helloTaskRouteFeatures: TaskRouteFeatures = {
+        var pending = TaskRouteFeatures()
+        pending.targetUnknown = true
+        return pending
+    }()
     /// Each Manager's own route features from `GET /api/v1/managers`, by Manager id. A request targeting a Manager is
     /// gated by that Manager's entry rather than the hub-wide hello aggregate (#34278).
     var managerTaskRouteFeatures: [String: TaskRouteFeatures] = [:]
@@ -397,6 +418,11 @@ nonisolated struct APIClient: Sendable {
     nonisolated(unsafe) static var onPushRegistrationRequired: (@Sendable (_ group: String) async -> Bool)?
     /// This client's own answer in place of `onPushRegistrationRequired`: a test's.
     var registerPush: (@Sendable (_ group: String) async -> Bool)?
+    /// What the app knows of blocked bots (`BotGate`): asked before each request, told of a refusal. Set once at launch; nil
+    /// in the extensions and the watch.
+    nonisolated(unsafe) static var bots: (any BotGate)?
+    /// This client's own in place of it: another model's than the app's.
+    var bots: (any BotGate)?
     /// A write for this device (`/api/v1/devices/{id}/…`: notification settings, Live Activity tokens) whose push
     /// registration the hub retired (docs/protocol/protocol.md devices).
     static let pushRegistrationRequired = "push_registration_required"
@@ -440,7 +466,7 @@ nonisolated struct APIClient: Sendable {
         if let encodedQuery = comps.percentEncodedQuery, encodedQuery.contains("+") {
             comps.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
         }
-        return direct ? comps.url! : HubTransport.resolve(comps.url!, hub: config.url)
+        return direct ? comps.url! : config.routed(comps.url!)
     }
 
     /// A path for the request line. Callers escape ids themselves (`kbDetail`: a slug with Chinese in it, an id with
@@ -674,6 +700,7 @@ nonisolated struct APIClient: Sendable {
                              maxResponseBytes: Int?) async throws -> Data {
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
+        try refuseShut(method, path)
         let encodedBody = try body.map { try JSON.encoder.encode(AnyEncodable($0)) }
         if let answer = transport ?? (config.isDemo ? Self.local : nil) {
             let headers = mergedLocalHeaders(path, query: query, opID: opID, extraHeaders: extraHeaders)
@@ -739,7 +766,17 @@ nonisolated struct APIClient: Sendable {
         }
     }
 
-    private func notifyIfIncompatible(_ error: APIError) {
+    /// A request about a bot this device knows to be blocked is not sent. Its caller gets the hub's refusal.
+    func refuseShut(_ method: String, _ path: String) throws {
+        guard let bots = bots ?? Self.bots, let subject = BotSubject(refusing: method, path, group: group), bots.shuts(subject) else { return }
+        throw BotBlocked.refusal(path)
+    }
+
+    /// Tells the app what an error of the hub's says beyond the request it answers: a build too old, a bot blocked.
+    func notifyIfIncompatible(_ error: APIError) {
+        if BotBlocked.refused(error), let path = error.requestPath, let subject = BotSubject(path, group: group) {
+            (bots ?? Self.bots)?.refused(subject)
+        }
         guard let compat = error.hubCompat else { return }
         let trimmed = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
         onIncompatibility?(compat, trimmed.isEmpty ? nil : trimmed)
@@ -772,6 +809,7 @@ nonisolated struct APIClient: Sendable {
                                    extraHeaders: [String: String]) async throws -> (status: Int, data: Data) {
         let query = larkScoped(path, [:])
         try Self.refuseReplayed(path, query)
+        try refuseShut("POST", path)
         if let answer = transport ?? (config.isDemo ? Self.local : nil) {
             let headers = mergedLocalHeaders(path, query: query, opID: opID, extraHeaders: extraHeaders)
             do {
@@ -782,7 +820,8 @@ nonisolated struct APIClient: Sendable {
                 let fields = try? JSON.decoder.decode(AgentSwitchReplyFields.self, from: data)
                 let inferredStatus = fields?.delivered == .later ? 202 : 200
                 return (inferredStatus, data)
-            } catch let error as APIError {
+            } catch var error as APIError {
+                error.requestPath = path
                 notifyIfIncompatible(error)
                 if error.status == 202, error.code == OpReceipt.pendingCode || error.code == OpReceipt.unknownCode {
                     throw error
@@ -798,7 +837,7 @@ nonisolated struct APIClient: Sendable {
         let (data, resp) = try await config.session(for: req, otherwise: session).data(for: req, delegate: redirects)
         try CloudflareAccessError.check(resp, body: data, access: config.access)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 409 {
+        if status == 409 || status == 403 {
             let error = APIError(status: status, message: APIError.message(in: data) ?? "", fields: APIError.fields(in: data), rawBody: data, requestPath: path)
             notifyIfIncompatible(error)
         }
@@ -880,6 +919,7 @@ nonisolated struct APIClient: Sendable {
         }
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
+        try refuseShut("GET", path)
         if transport != nil || config.isDemo {
             var q = query
             if let etag { q["If-None-Match"] = etag }
@@ -912,6 +952,7 @@ nonisolated struct APIClient: Sendable {
         }
         let query = larkScoped(path, [:])
         try Self.refuseReplayed(path, query)
+        try refuseShut(method, path)
         if transport != nil || config.isDemo { throw APIError(status: 501, message: "Streaming isn't available here") }
         let encodedBody = try body.map { try JSON.encoder.encode(AnyEncodable($0)) }
         let (req, requestID) = prepareURLRequest(
@@ -947,6 +988,7 @@ nonisolated struct APIClient: Sendable {
         }
         let query = larkScoped(path, query)
         try Self.refuseReplayed(path, query)
+        try refuseShut("GET", path)
         if transport != nil || config.isDemo {
             let extra = transportResponseHeaders?(path, query) ?? [:]
             let data = try await request("GET", path, query: query, timeout: timeout)
@@ -1088,6 +1130,7 @@ nonisolated struct APIClient: Sendable {
                               progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
         let scoped = larkScoped(path, query)
         try Self.refuseReplayed(path, scoped)
+        try refuseShut("GET", path)
         if transport != nil || config.isDemo {
             let data = try await request("GET", path, query: scoped)
             try Task.checkCancellation()

@@ -354,6 +354,9 @@ nonisolated struct SessionListChanges: Equatable, Sendable {
         self.init(since: since, changed: pairs)
     }
 
+    /// The sessions named, as `group`'s.
+    func keys(group: String) -> [SessionKey] { ids.map { SessionKey(group: group, machineID: $0[0], sessionID: $0[1]) } }
+
     /// Whether the change may concern this session's row.
     func names(_ key: SessionKey) -> Bool { ids.contains([key.machineID, key.sessionID]) }
 }

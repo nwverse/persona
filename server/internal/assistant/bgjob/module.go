@@ -11,9 +11,11 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/model/modeladapt"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	w "github.com/nwverse/persona/server/internal/bgjobwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const (
@@ -29,6 +31,23 @@ type Store interface {
 	SupervisorJobs(context.Context, w.SupervisorID) ([]w.Job, error)
 	SupervisedJob(context.Context, w.JobID) (w.Job, error)
 	SaveSupervisedJob(context.Context, w.Job) error
+}
+
+type rawJobStore struct {
+	*db.DB
+	*jobstore.Store
+}
+
+// StoreOf narrows a manager store to bgjob.Store, adapting a raw *db.DB via
+// jobstore.New so callers without a repositorystore wrapper still work.
+func StoreOf(raw any) Store {
+	if st, ok := raw.(Store); ok {
+		return st
+	}
+	if database, ok := raw.(*db.DB); ok && database != nil {
+		return rawJobStore{DB: database, Store: jobstore.New(database)}
+	}
+	return nil
 }
 
 type Host interface {
@@ -201,11 +220,11 @@ func (m *Module) round(ctx context.Context, scope *wakeScope, now time.Time, gra
 			}
 			continue
 		}
-		src := m.sourceFor(j.ProbeKind, j.ProbeTarget)
+		src := m.sourceFor(string(j.ProbeKind), j.ProbeTarget)
 		if src == nil {
 			continue
 		}
-		identity := probeID{kind: j.ProbeKind, target: j.ProbeTarget}
+		identity := probeID{kind: string(j.ProbeKind), target: j.ProbeTarget}
 		if j.ObservedState != w.StateCompleted {
 			if _, ok := samples[identity]; !ok {
 				samples[identity] = m.readSnapshots(ctx, src)
@@ -279,7 +298,7 @@ func (m *Module) poll(ctx context.Context, st Store, j w.Job, src Source, sample
 				j.ConsecutiveProbeErr++
 			}
 			if j.ConsecutiveProbeErr < 3 {
-				j.LastPolledAt = &now
+				j.LastPolledAt = w.TimeAt(now)
 				j.NextPollAt = now.Add(time.Duration(j.PollIntervalSec) * time.Second)
 				return st.SaveSupervisedJob(ctx, j)
 			}
@@ -338,13 +357,13 @@ func (m *Module) poll(ctx context.Context, st Store, j w.Job, src Source, sample
 	}
 	admitted := false
 	if j.ObservedState == w.StateCompleted {
-		if j.CompletedNotifiedAt == nil && send(Completed, string(j.SupervisorID)) {
-			j.CompletedNotifiedAt = &now
+		if !j.CompletedNotifiedAt.IsSet() && send(Completed, string(j.SupervisorID)) {
+			j.CompletedNotifiedAt = w.TimeAt(now)
 			admitted = true
 		}
 	} else {
 		if plan.Notify && send(Alert, string(j.SupervisorID)) {
-			j.LastNotifiedAt = &now
+			j.LastNotifiedAt = w.TimeAt(now)
 			j.NotifyCount++
 			admitted = true
 		}
@@ -353,7 +372,7 @@ func (m *Module) poll(ctx context.Context, st Store, j w.Job, src Source, sample
 				wake.ReasonCode = ""
 			}
 			if send(Escalated, plan.Target) {
-				j.EscalatedAt = &now
+				j.EscalatedAt = w.TimeAt(now)
 				admitted = true
 			}
 		}

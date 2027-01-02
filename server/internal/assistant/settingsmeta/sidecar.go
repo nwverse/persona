@@ -91,7 +91,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(experimental, medium, on, "task_lessons")
 	assistant(advanced, high, off, "agent_communication", "agent_cards_to_owner", "inbox_signals")
 	add(account, advanced, high, off,
-		settings.AgentNotesDispatchKey, settings.AgentMemorySearchKey, settings.CrossSpaceBorrowKey,
+		settings.AgentNotesDispatchKey, settings.AgentMemorySearchKey, settings.AgentMemoryCrossProjectKey, settings.CrossSpaceBorrowKey,
 		settings.ParkWatchAutoApproveKey,
 	)
 	add(account, advanced, medium, assistantwire.SettingDefaultID("int:"+strconv.Itoa(settings.AgentNotesDispatchBudget(nil))),
@@ -101,6 +101,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 		"space_local_review_enabled", "approval_plain_explain", "autopull_idle_directions", "autopull_replenish_idle_directions", "memory_dreaming_leaders", "chat_reply_relay", "memory_entity_non_main", "memory_applicability", "memory_handoff_standing",
 	)
 	assistant(experimental, high, on, "memory_dreaming")
+	add(account, advanced, high, off, settings.InboxReconcileOverrideKey)
 	add(account, experimental, high, off, "inbox.todo_forward.enabled")
 	add(account, advanced, medium, off, "tasks.require_owner_acceptance")
 	add(account, advanced, medium, "int:10", "inbox.triage_cooldown_minutes")
@@ -158,6 +159,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:10080", "stale_todo_owner_after_minutes")
 	assistant(advanced, high, "int:0", "question_timeout_minutes")
 	assistant(basic, medium, "policy:main_chat_launcher_fallback", "launcher")
+	add(account, advanced, high, "policy:manager_default_computer", settings.MachineIDKey)
 	add(account, advanced, high, "policy:profile_binding_inheritance", "model_profiles.bindings")
 	add(account, advanced, high, "policy:live_role_defaults", "model_profiles.tiers")
 	add(device, advanced, high, off, settings.DiscoveredOptInKey)

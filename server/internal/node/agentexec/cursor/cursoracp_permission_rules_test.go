@@ -120,23 +120,7 @@ func TestCursorACPCLIConfigAndPermissionModeRules(t *testing.T) {
 }
 
 func TestCursorACPAutoApproveReadOnlyAndCLIConfigRules(t *testing.T) {
-	// Serial (mutates package-level read-only probe callbacks restored on cleanup).
-	origPath, origBash, origCmd := PathAllowedProbe, LocalBashProbe, LocalCommandProbe
-	t.Cleanup(func() {
-		PathAllowedProbe, LocalBashProbe, LocalCommandProbe = origPath, origBash, origCmd
-	})
-	PathAllowedProbe = func(_, _, _ string, _ bool) bool { return true }
-	LocalBashProbe = func(_, _, _, _ string) bool { return false }
-	LocalCommandProbe = func(_ string, name string, args []string, _ string, _ bool) bool {
-		switch name {
-		case "pwd", "ls", "cat":
-			return true
-		case "git":
-			return len(args) > 0 && (args[0] == "status" || args[0] == "log" || args[0] == "branch")
-		default:
-			return false
-		}
-	}
+	policy := &cursorTestReadonlyPolicy{allowAllPaths: true, commands: "readonly-rules"}
 
 	home := t.TempDir()
 	workDir := filepath.Join(home, "repo")
@@ -230,7 +214,7 @@ func TestCursorACPAutoApproveReadOnlyAndCLIConfigRules(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := cursorACPAutoApprove(tc.mode, tc.toolName, tc.toolInput, workDir, home)
+			got := cursorACPAutoApprove(tc.mode, tc.toolName, tc.toolInput, workDir, home, policy)
 			if got != tc.want {
 				t.Fatalf("cursorACPAutoApprove(%q, %q, %s) = %v, want %v", tc.mode, tc.toolName, string(tc.toolInput), got, tc.want)
 			}

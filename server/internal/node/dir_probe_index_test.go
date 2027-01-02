@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,14 +55,12 @@ func TestClaudeDirWalksSkipBlockedConfigDirAndKeepHealthy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), cdirs: newClaudeDirs()}
-	n.cdirs.scan = func() map[int]procEnv { time.Sleep(localpath.ListWait); return nil } // sleep-ok: a process scan longer than the probe budget must not hide healthy directories
-	n.cdirs.scanChecked = func() (map[int]procEnv, bool) { return nil, true }
-	n.cdirs.mu.Lock()
-	n.cdirs.known = []string{blockedClaude}
-	n.cdirs.explicit = []string{blockedClaude}
-	n.cdirs.explicitKnown = true
-	n.cdirs.mu.Unlock()
+	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
+
+	testSetScan(n, func() map[int]claude.ProcEnv { time.Sleep(localpath.ListWait); return nil }) // sleep-ok: a process scan longer than the probe budget must not hide healthy directories
+	testSetScanChecked(n, func() (map[int]claude.ProcEnv, bool) { return nil, true })
+	explicit := []string{blockedClaude}
+	testSetKnown(n, []string{blockedClaude}, &explicit)
 
 	_ = blockDirProbeFor(t, n, blockedClaude)
 
@@ -69,11 +69,11 @@ func TestClaudeDirWalksSkipBlockedConfigDirAndKeepHealthy(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		dirs := n.existingClaudeDirs()
+		dirs := n.claudeDirsOwner().ExistingDirs()
 		if !slices.Contains(dirs, healthyClaude) || slices.Contains(dirs, blockedClaude) {
 			t.Errorf("existingClaudeDirs = %v, want healthy only", dirs)
 		}
-		listed := n.listClaudeDirs()
+		listed := n.claudeDirsOwner().ListDirs()
 		if !slices.ContainsFunc(listed, func(d proto.ClaudeDir) bool { return d.Path == healthyClaude }) {
 			t.Errorf("listClaudeDirs missed healthy dir: %+v", listed)
 		}
@@ -84,12 +84,9 @@ func TestClaudeDirWalksSkipBlockedConfigDirAndKeepHealthy(t *testing.T) {
 		if !slices.Contains(transcripts, healthyTranscript) {
 			t.Errorf("projectTranscripts missed healthy transcript: %v", transcripts)
 		}
-		usageDirs := n.usageWindowClaudeDirs()
+		usageDirs := n.usageClaudeDirs()
 		if !slices.Contains(usageDirs, healthyClaude) || slices.Contains(usageDirs, blockedClaude) {
 			t.Errorf("usageWindowClaudeDirs = %v, want healthy only", usageDirs)
-		}
-		if n.claudeDirActiveSince(blockedClaude, blockedClaude, time.Now().Add(-time.Hour)) {
-			t.Errorf("claudeDirActiveSince returned true for blocked dir")
 		}
 	}()
 	select {
@@ -100,7 +97,7 @@ func TestClaudeDirWalksSkipBlockedConfigDirAndKeepHealthy(t *testing.T) {
 
 	// Subsequent calls skip the already-stalled dir in 0ms.
 	start := time.Now()
-	_ = n.usageWindowClaudeDirs()
+	_ = n.usageClaudeDirs()
 	if took := time.Since(start); took > 100*time.Millisecond {
 		t.Fatalf("second usageWindowClaudeDirs waited %v on already-stalled dir", took)
 	}

@@ -25,10 +25,10 @@ func TestLivePanes(t *testing.T) {
 		t.Skip("PERSONA_LIVE_PANES=1 opens and closes one tab in herdr")
 	}
 	client := herdr.New()
-	n := &Node{hosts: herdrHosts(client), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newState()}
+	n := &Node{hosts: herdrHosts(client), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords()}
 	ctx := context.Background()
 
-	list, err := n.listPanes(ctx)
+	list, err := n.browser().ListPanes(ctx, n.defaultKind)
 	if err != nil || len(list.Hosts) != 1 {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
@@ -86,7 +86,7 @@ func TestLivePanes(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	n.terminalUnwatch(res.Terminal)
+	n.terms.Unwatch(res.Terminal)
 	mu.Lock()
 	defer mu.Unlock()
 	if frames == 0 {

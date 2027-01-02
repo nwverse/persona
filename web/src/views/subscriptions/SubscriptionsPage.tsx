@@ -40,7 +40,7 @@ export function SubscriptionsPage({ onToggleSidebar }: { onToggleSidebar: () => 
         <span className="flex size-7 shrink-0 items-center justify-center rounded-[8px] bg-field text-ink-2">
           <Icon name="inbox" size={14} />
         </span>
-        <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{title}</h1>
+        <h1 className="min-w-0 truncate text-card-title font-semibold text-ink">{title}</h1>
         <span className="flex-1" />
         {refreshVis === "pinned" && (
           <span data-ui-placement={SCHEDULES_REFRESH_SUBSCRIPTIONS} className="inline-flex">

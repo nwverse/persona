@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -19,8 +20,49 @@ type todoRecoveryStore interface {
 }
 
 func (c *Component) todoRecoveryStore() todoRecoveryStore {
+	if c == nil || c.host == nil {
+		return nil
+	}
 	st, _ := c.host.Store().(todoRecoveryStore)
 	return st
+}
+
+func (c *Component) bootEpochNow() (string, bool) {
+	if c == nil || c.bootEpoch == nil {
+		return "", false
+	}
+	boot := c.bootEpoch()
+	return boot, boot != ""
+}
+
+func (c *Component) liveSendTimeout() time.Duration {
+	if c != nil && c.liveSendWait != nil {
+		if wait := c.liveSendWait(); wait > 0 {
+			return wait
+		}
+	}
+	return defaultLiveSendWait
+}
+
+func (c *Component) taskStartOnWay(id string) bool {
+	if c == nil || c.startClaims == nil {
+		return true // fail closed when start claims collaborator is absent
+	}
+	return c.startClaims.TaskStartOnWay(id)
+}
+
+func (c *Component) readOpenAsks(ctx context.Context) (map[string]bool, bool) {
+	if c == nil || c.openAsks == nil {
+		return nil, false
+	}
+	return c.openAsks(ctx), true
+}
+
+func (c *Component) appendFeed(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
+	if c == nil || c.appendFeedOnce == nil {
+		return false, nil
+	}
+	return c.appendFeedOnce(ctx, id, conversation, kind, ref, body)
 }
 
 // RecordSupervisedTaskActive checkpoints a linked, supervised Agent that is observed working.
@@ -52,7 +94,15 @@ func (c *Component) ResetSupervisedTaskRecovery(ctx context.Context, todoID stri
 func (c *Component) Sweep(ctx context.Context, autoResume bool, now time.Time, sessions func(context.Context, string) ([]proto.Session, error)) error {
 	ctx = db.Background(ctx) // the manager's own work: the background pool (#18578)
 	st := c.todoRecoveryStore()
-	if st == nil {
+	if st == nil || sessions == nil {
+		return nil
+	}
+	boot, ok := c.bootEpochNow()
+	if !ok {
+		return nil
+	}
+	asked, asksOK := c.readOpenAsks(ctx)
+	if !asksOK {
 		return nil
 	}
 	policy := todoruntime.ReportToSupervisor()
@@ -60,8 +110,8 @@ func (c *Component) Sweep(ctx context.Context, autoResume bool, now time.Time, s
 		policy = todoruntime.AutoResume()
 	}
 	return todoruntime.SweepRecovery(ctx, st, recoveryDelivery{
-		s: c, sessions: sessions, devices: c.host.DeviceList(ctx), asked: c.host.OpenAsks(ctx),
-	}, policy, c.host.BootEpoch(), now)
+		s: c, sessions: sessions, devices: c.host.DeviceList(ctx), asked: asked, asksOK: true,
+	}, policy, boot, now)
 }
 
 type recoveryDelivery struct {
@@ -69,9 +119,13 @@ type recoveryDelivery struct {
 	sessions func(context.Context, string) ([]proto.Session, error)
 	devices  []assistantwire.Device
 	asked    map[string]bool
+	asksOK   bool
 }
 
 func (d recoveryDelivery) RecoveryTarget(ctx context.Context, rec db.TodoRecoveryState) (proto.Session, bool, error) {
+	if d.s == nil || d.s.host == nil || d.sessions == nil {
+		return proto.Session{}, false, nil
+	}
 	_, ready, err := d.s.host.Task(ctx, rec)
 	if err != nil || !d.taskReady(rec, ready) {
 		return proto.Session{}, false, err
@@ -97,21 +151,30 @@ func (d recoveryDelivery) RecoveryTarget(ctx context.Context, rec db.TodoRecover
 // taskReady: ready is the to-do book's answer for rec (its Agent is still the task's active supervised Agent, and its
 // supervision waits on nothing); no start of the task's agent may be on its way, and no ask of the owner open.
 func (d recoveryDelivery) taskReady(rec db.TodoRecoveryState, ready bool) bool {
-	if !ready || d.s.host.TaskStartOnWay(rec.TodoID) {
+	if !ready || d.s == nil || d.s.host == nil || !d.asksOK || d.s.taskStartOnWay(rec.TodoID) {
 		return false
 	}
 	return !d.asked[rec.TodoID]
 }
 
 func (d recoveryDelivery) sessionReady(c proto.Session) bool {
+	if d.s == nil || d.s.host == nil {
+		return false
+	}
 	return c.State != proto.StateNeedsYou && !d.s.host.SessionUnresolvedApproval(c)
 }
 
 func (d recoveryDelivery) RecoveryReceipt(ctx context.Context, rec db.TodoRecoveryState) (bool, error) {
+	if d.s == nil || d.s.host == nil {
+		return false, nil
+	}
 	return d.s.host.SessionReceipt(ctx, todoruntime.NewTransport(todoruntime.Worker(), rec.OperationID, rec.MachineID, rec.SessionID))
 }
 
 func (d recoveryDelivery) ReportRecovery(ctx context.Context, rec db.TodoRecoveryState) error {
+	if d.s == nil || d.s.host == nil {
+		return nil
+	}
 	if err := d.s.host.ReportToSupervisor(ctx, rec); err != nil {
 		return err
 	}
@@ -121,8 +184,11 @@ func (d recoveryDelivery) ReportRecovery(ctx context.Context, rec db.TodoRecover
 }
 
 func (d recoveryDelivery) ResumeRecovery(ctx context.Context, rec db.TodoRecoveryState, session proto.Session, attempt, limit int) (bool, error) {
+	if d.s == nil || d.s.host == nil {
+		return false, nil
+	}
 	origin, ready := d.s.host.TaskNow(rec)
-	d.asked = d.s.host.OpenAsks(ctx)
+	d.asked, d.asksOK = d.s.readOpenAsks(ctx)
 	if !d.taskReady(rec, ready) || !d.sessionReady(session) {
 		return false, nil
 	}
@@ -132,7 +198,7 @@ func (d recoveryDelivery) ResumeRecovery(ctx context.Context, rec db.TodoRecover
 		d.s.host.Logf("restart recovery: todo=%s machine=%s session=%s action=resumed attempt=%d",
 			rec.TodoID, rec.MachineID, rec.SessionID, attempt)
 	}
-	return err == nil || d.s.host.SendUnknown(err), err
+	return err == nil || callerror.SendUnknown(err), err
 }
 
 // send delivers prompt to rec's session for the task in conversation origin: a stopped Agent is resumed with it
@@ -143,12 +209,12 @@ func (d recoveryDelivery) send(ctx context.Context, origin string, rec db.TodoRe
 	if stopped, err := d.s.host.ResumeStopped(ctx, origin, rec.MachineID, session, params, prompt); stopped {
 		return err
 	}
-	send, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.s.host.LiveSendWait())
+	send, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.s.liveSendTimeout())
 	defer cancel()
 	if err := d.s.host.Call(send, rec.MachineID, assistantwire.DeviceSessionSend, params, nil); err != nil {
 		return err
 	}
-	if _, err := d.s.host.AppendFeedOnce(send, rec.OperationID, origin, feedRouted, rec.TodoID, map[string]string{
+	if _, err := d.s.appendFeed(send, rec.OperationID, origin, feedRouted, rec.TodoID, map[string]string{
 		"text": prompt, "from": routedFromAssistant, "machine_id": rec.MachineID, "session_id": rec.SessionID,
 	}); err != nil {
 		d.s.host.Logf("task %s: restart recovery feed: %v", rec.TodoID, err)

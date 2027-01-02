@@ -14,9 +14,9 @@ import type { InboxStoredSources } from "./inbox-sources-wire";
 import { itemHeaders, sameManager, stampedHeaders } from "./manager-choice";
 import type { OutboxImage } from "./outbox";
 import {
-  beginList, droppedChanges, endList, historyNext, inboxLookupKey, isDone, itemKey, keepSameItems, keepStamp, listed,
-  patchItem, patchItems, pendingDone, pendingHandoffs, putMark, readCredentialOwner, reloadInbox, replyHintsAfterRead,
-  routesAsked, sameItem, set, settleMark, STALE_ACTION_DAYS, state, storedItem, uncertainReplyKey, undoMarks,
+  beginList, droppedChanges, endList, historyNext, inboxLookupKey, isDone, itemKey, keepSameItems,
+  pendingDone, pendingHandoffs, putMark, readCredentialOwner, reloadInbox, replyHintsAfterRead,
+  routesAsked, sameItem, set, settleMark, STALE_ACTION_DAYS, state, uncertainReplyKey,
   unsentReplies, withPending, type DocRow, type DocStatus, type DoneCursor, type DoneMark, type DraftAgentOptions,
   type InboxHandoff, type InboxItem, type InboxMuteOption, type InboxState, type InboxTriage,
 } from "./inbox";
@@ -150,6 +150,43 @@ export function keepDropped(key: string, dropped: readonly string[]) {
 }
 
 const NONE: readonly string[] = [];
+
+const reviewedStaleTargets = new Map<string, string>();
+const reviewedStaleWatchers = new Set<() => void>();
+
+function notifyReviewedStale() {
+  for (const fn of reviewedStaleWatchers) fn();
+}
+
+/** Records that the owner opened the latest messages for a stale reply suggestion's exact target token. */
+export function markStaleTargetReviewed(item: Pick<InboxItem, "id" | "manager">, token: string) {
+  if (!token) return;
+  const key = itemKey(item);
+  if (reviewedStaleTargets.get(key) === token) return;
+  reviewedStaleTargets.set(key, token);
+  notifyReviewedStale();
+}
+
+/** Clears reviewed stale-target state for one item (or all items when omitted). */
+export function clearStaleTargetReviewed(item?: Pick<InboxItem, "id" | "manager">) {
+  if (!item) {
+    if (!reviewedStaleTargets.size) return;
+    reviewedStaleTargets.clear();
+    notifyReviewedStale();
+    return;
+  }
+  if (reviewedStaleTargets.delete(itemKey(item))) notifyReviewedStale();
+}
+
+/** Reports whether the owner already reviewed the exact current stale target token of `item`. */
+export function useStaleTargetReviewed(item: Pick<InboxItem, "id" | "manager"> | undefined, token?: string): boolean {
+  const key = item ? itemKey(item) : "";
+  const read = () => Boolean(key && token && reviewedStaleTargets.get(key) === token);
+  return useSyncExternalStore((cb) => {
+    reviewedStaleWatchers.add(cb);
+    return () => { reviewedStaleWatchers.delete(cb); };
+  }, read, read);
+}
 
 /** The item's kept reply edit (undefined: none, the AI twin's draft stands); redraws when it changes. */
 export function useUnsentReply(key: string): string | undefined {
@@ -353,6 +390,47 @@ export function loadRoutedItem(id: string, manager: string | undefined): Promise
   return read;
 }
 
+function patchItems(fn: (it: InboxItem) => InboxItem) {
+  set({ items: state.items.map(fn), history: state.history.map(fn) });
+}
+
+function patchItem(ref: { id: string; manager?: string }, fn: (it: InboxItem) => InboxItem) {
+  patchItems((it) => sameItem(it, ref) ? fn(it) : it);
+}
+
+/** The list's copy of an item (by id and manager), if it has it. */
+function listed(ref: { id: string; manager?: string }): InboxItem | undefined {
+  return state.items.find((x) => sameItem(x, ref));
+}
+
+function storedItem(ref: { id: string; manager?: string }): InboxItem | undefined {
+  return listed(ref) ?? state.history.find((x) => sameItem(x, ref));
+}
+
+/** The hub's copy of an item in place of the one shown. An answer about one item comes from its manager alone, which
+ *  doesn't stamp it (the merged list does): it keeps the stamp it had, so its group and its next requests stay its own. */
+function keepStamp(fresh: InboxItem, before: InboxItem): InboxItem {
+  return fresh.manager || !before.manager ? fresh : { ...fresh, manager: before.manager };
+}
+
+/** Whether an item has a mark whose request is still out. */
+function markOut(id: string): boolean {
+  const e = pendingDone.get(id);
+  return !!e && e.tookAt === undefined;
+}
+
+/** Marks that did not go through: the current copies (maybe fresher than when they were marked) take
+ * back the done state they had (and the reason, for a mark that set one), except those with a newer mark still out. */
+function undoMarks(was: Map<string, DoneMark>, withReason = false) {
+  patchItems((it) => {
+    const k = inboxLookupKey(it);
+    const w = was.get(k);
+    if (!w || markOut(k)) return it;
+    const back = { ...it, done_at: w.done_at, done_by: w.done_by };
+    return withReason ? { ...back, reason: w.reason } : back;
+  });
+}
+
 /** Internal bridge for lazy Inbox-page writes in lib/inbox-writes.ts. */
 export const inboxWriteBridge = {
   set,
@@ -392,7 +470,7 @@ function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = st
   const kept = before && (before !== ref || latest(before) > Math.max(latest(fresh), ref.suggestion?.version ?? 0)) ? before : fresh;
   // A target conflict can arrive after a newer copy of the same draft. Keep that copy and apply the Hub's send block.
   const suggestion = fresh.suggestion?.target_stale && kept.suggestion?.version === fresh.suggestion.version
-    ? { ...kept.suggestion, target_stale: true }
+    ? { ...kept.suggestion, target_stale: true, ...(fresh.suggestion.target_token ? { target_token: fresh.suggestion.target_token } : {}) }
     : kept.suggestion;
   // Match the server's existing bounded handling-chain history; missing older receipts stay unknown to the UI.
   const receipts = [...attempts.values()].sort((a, b) => a.version - b.version).slice(-50);
@@ -415,7 +493,7 @@ async function readSuggestionItem(item: InboxItem): Promise<void> {
 }
 
 /** Run only the displayed suggestion version; reconcile its outcome with updates received while it was in flight. */
-export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void, agentOptions?: AgentConfirmOptions): Promise<boolean> {
+export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void, agentOptions?: AgentConfirmOptions, acknowledgeTarget?: string): Promise<boolean> {
   const owner = readCredentialOwner();
   const current = suggestionSnapshot(item);
   const s = current.suggestion;
@@ -424,25 +502,45 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
   const attempt = current.suggestion_attempts?.find((a) => a.version === s.version);
   const confirmation = action === "confirm" && s.kind === "reply" && !s.handback;
   const uncertainKey = uncertainReplyKey(current, s.version);
-  if (confirmation && (s.target_stale || state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
-  // A stale editor must not silently confirm different words from the frozen attempt.
-  if (confirmation && attempt && text !== undefined && text !== attempt.text) return false;
-  const sentText = attempt?.text ?? text ?? s.text;
+  const staleAck = Boolean(confirmation && s.target_stale && acknowledgeTarget && acknowledgeTarget === s.target_token);
+  const retryableStaleAttempt = Boolean(staleAck && attempt && attempt.status === "failed" && attempt.code === "reply_target_changed");
+  if (confirmation && (
+    (s.target_stale && !staleAck) ||
+    state.uncertainReplies[uncertainKey] ||
+    (attempt && !retryableStaleAttempt && (attempt.status !== "failed" || !attempt.retryable))
+  )) return false;
+  // A stale editor must not silently confirm different words from a frozen non-target-conflict attempt.
+  if (confirmation && attempt && !retryableStaleAttempt && text !== undefined && text !== attempt.text) return false;
+  const sentText = (retryableStaleAttempt ? text : undefined) ?? attempt?.text ?? text ?? s.text;
   set({ sending: [...state.sending, key] });
   try {
     // A Retry confirms the frozen server payload; it never submits the current editor's draft as a new send.
-    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due, confirmation ? selectedSender : undefined, action === "confirm" && s.kind === "agent" && !s.handback ? agentOptions : undefined);
+    const r = await actOnSuggestion(
+      itemPath(current.id),
+      s.version,
+      action,
+      confirmation && attempt && !retryableStaleAttempt ? undefined : text,
+      undefined,
+      current.manager,
+      due,
+      confirmation ? selectedSender : undefined,
+      action === "confirm" && s.kind === "agent" && !s.handback ? agentOptions : undefined,
+      staleAck ? acknowledgeTarget : undefined,
+    );
     if (owner !== readCredentialOwner()) return false;
     if (r.ok) {
+      clearStaleTargetReviewed(current);
       if (r.item?.id === current.id) reconcileSuggestionItem(current, r.item);
       toast(actedText(s, action, agentOptions), "ok");
       return true;
     }
     if (r.stale) {
+      clearStaleTargetReviewed(current);
       if (r.item) reconcileSuggestionItem(current, r.item);
       else void reloadInbox();
       toast(r.error, "info");
     } else if (confirmation && r.code === "reply_target_changed") {
+      clearStaleTargetReviewed(current);
       if (r.item) reconcileSuggestionItem(current, r.item);
       else await readSuggestionItem(current);
     } else if (s.kind === "handoff" && r.code === "handoff_target_unavailable") {

@@ -184,13 +184,8 @@ func PruneClaudeContextOverflowFile(path string) (pruned bool, hasCleanTurns boo
 		return false, true, err
 	}
 	if firstOverflow > 0 || turns[firstOverflow].afterBarrier {
-		if err := f.Truncate(turns[firstOverflow].startOffset); err != nil {
-			return false, true, err
-		}
-		if err := f.Sync(); err != nil {
-			return false, true, err
-		}
-		return true, true, nil
+		err = replaceTranscriptPrefix(f, turns[firstOverflow].startOffset)
+		return err == nil, true, err
 	}
 	// The very first prompt turn overflowed: no clean turn remains to compact or resume. The backup is the
 	// session's only copy of the file; remove the poisoned transcript as the refusal prune does.

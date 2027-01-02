@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -23,7 +24,7 @@ type guestBook struct {
 }
 
 func larkxComponent(s *Service) *larkxdm.Service {
-	s.guests.dm.Bind(larkxDMHost{s: s}, larkxdm.WithWorkspaceHost(larkxDMHost{s: s}), larkxdm.WithThreadBinder(larkxDMHost{s: s}))
+	s.guests.dm.Bind(larkxDMHost{s: s}, larkxdm.WithWorkspaceHost(larkxDMHost{s: s}), larkxdm.WithThreadBinder(larkxDMHost{s: s}), larkxdm.WithSummaryDecoder(s.knowledge))
 	s.guests.dm.SetUnrestrictedPolicy(larkxdm.SettingsPolicy(s.savedSettings, func(v Settings) *bool { return v.LarkxGuestFullSessionUnrestricted }))
 	return &s.guests.dm
 }
@@ -60,7 +61,7 @@ func (h larkxDMHost) AppCall(ctx context.Context, app, method string, p, out any
 
 func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session string) bool {
 	s, eff := h.s, h.s.guestEffectiveSession(ctx, machine, session)
-	arch, ok, _ := s.archivedRow(ctx, machine, eff)
+	arch, ok, _ := s.archives().Lookup(ctx, machine, eff)
 	_, deleted, _ := s.deletedConversation(ctx, machine, eff)
 	sess, p, err := s.sessionState(ctx, machine, eff)
 	return larkxdm.SessionReusableCheck(s.archive().Has(session) || eff != session && s.archive().Has(eff), ok && arch.Archived, deleted, err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())
@@ -131,7 +132,17 @@ func (h larkxDMHost) WithdrawDecision(ctx context.Context, id string) error {
 }
 func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer string) (string, string, error) {
 	return larkxdm.RunReviewModel(question, answer, func(u string, out any) error {
-		return h.s.models().PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, u, 300, out)
+		m := h.s.models()
+		guest, err := m.ResolveModel(ctx, models.PurposeLarkxGuest)
+		if err != nil {
+			return err
+		}
+		// Use a separate tool-free model.run for Codex guests. The inbox
+		// binding may be unconfigured and is shared with unrelated tasks.
+		if guest.Provider == "launcher.codex" {
+			return m.PurposeModelFor(models.PurposeLarkxGuest, "larkx_guest_review").JSONMaxNoThinking(ctx, system, u, 300, out)
+		}
+		return m.PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, u, 300, out)
 	})
 }
 

@@ -17,7 +17,7 @@ import (
 
 func TestInboxDoneChainBy(t *testing.T) {
 	at := time.Date(2026, 11, 13, 10, 0, 0, 0, time.UTC)
-	for _, by := range []string{"user", "dismissed", "read", doneByManager} {
+	for _, by := range []string{"user", "dismissed", "read", record.DoneByManager} {
 		t.Run(by, func(t *testing.T) {
 			b := newInbox()
 			it := &record.InboxItem{ID: "item"}
@@ -37,19 +37,12 @@ func TestInboxMutedDoneChainBy(t *testing.T) {
 	b := newInbox()
 	it := &record.InboxItem{ID: "item"}
 	b.FileMutedLocked(it, time.Now().UTC(), "Repository")
-	if it.DoneBy != "read" || len(it.Chain) != 1 || it.Chain[0].Kind != record.ChainDone || it.Chain[0].By != DoneByMuted {
-		t.Fatalf("done_by=%q chain=%+v, want read and by %q", it.DoneBy, it.Chain, DoneByMuted)
+	if it.DoneBy != "read" || len(it.Chain) != 1 || it.Chain[0].Kind != record.ChainDone || it.Chain[0].By != record.DoneByMuted {
+		t.Fatalf("done_by=%q chain=%+v, want read and by %q", it.DoneBy, it.Chain, record.DoneByMuted)
 	}
 	raw, err := json.Marshal(it.Chain[0])
 	if err != nil || !bytes.Contains(raw, []byte(`"by":"muted"`)) {
 		t.Fatalf("muted done entry JSON=%s, err=%v", raw, err)
-	}
-}
-
-func TestInboxOldDoneChainOmitsBy(t *testing.T) {
-	raw, err := json.Marshal(record.InboxChainEntry{Kind: record.ChainDone})
-	if err != nil || bytes.Contains(raw, []byte(`"by"`)) {
-		t.Fatalf("old done entry JSON=%s, err=%v", raw, err)
 	}
 }
 
@@ -111,9 +104,12 @@ func TestInboxMutedThenFiledAgainByTheUser(t *testing.T) {
 	it := &record.InboxItem{ID: "example:1", Source: mute.Source, Last: "1", Title: "Example", Tier: record.TierAction, UpdatedAt: now,
 		Connector: &InboxConnector{Tags: []connector.Tag{{Key: mute.Tag, Value: mute.Value, Name: mute.Name}}}}
 	h.Service.inbox.look().Items()[it.ID] = it
-	writes := h.Service.inbox.ApplyMutesLocked(now, nil)
+	batch := h.Service.inbox.BeginRound(false)
+	batch.Stage(it, "")
+	kept, _ := h.Service.inbox.bare().LetIn(nil, now)
+	h.Service.inbox.EndRound()
 	h.Service.inbox.Release()
-	if len(writes) != 1 || it.DoneBy != "read" || newestDoneEntry(t, it).By != DoneByMuted {
+	if len(kept) != 1 || it.DoneBy != "read" || newestDoneEntry(t, it).By != record.DoneByMuted {
 		t.Fatalf("muted filing: done_by=%q chain=%+v", it.DoneBy, it.Chain)
 	}
 	// Move back and file by hand: done_by user, and the newest done entry says user, not muted.
@@ -208,7 +204,7 @@ func TestInboxDoneChainBySurvivesStorage(t *testing.T) {
 				t.Fatalf("an old done entry grew a by: %s / %s", raw, listed)
 			}
 		case "new":
-			if newestDoneEntry(t, back).By != DoneByMuted || !bytes.Contains(listed, []byte(`"by":"muted"`)) {
+			if newestDoneEntry(t, back).By != record.DoneByMuted || !bytes.Contains(listed, []byte(`"by":"muted"`)) {
 				t.Fatalf("stored chain lost by: %s / %s", raw, listed)
 			}
 		}

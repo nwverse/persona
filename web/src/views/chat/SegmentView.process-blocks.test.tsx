@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, useSyncExternalStore } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import {
   uIPlacementID,
@@ -145,6 +145,11 @@ const fullTurnItems: Item[] = [
   },
   { id: "7#0", seq: 7, role: "assistant", kind: "text", text: "Updated config.ts successfully.", ts: "2026-12-12T00:00:06Z" },
 ];
+
+// The blocks whose order is checked are chunks of their own.
+beforeAll(() => Promise.all([
+  import("../../ui/Markdown"), import("../shell/chat/ReplyBar"), import("./TurnChanges"), import("./TurnSources"), import("./TurnStatusCapsuleBody"),
+]), 60_000);
 
 describe("core/message.process-blocks placements (#28869 Phase 8-2)", () => {
   let host: HTMLDivElement;
@@ -398,6 +403,12 @@ describe("core/message.process-blocks placements (#28869 Phase 8-2)", () => {
     expect(projectMessageDisplayMode({ assistantInfo: { ...info, main_background_folded: false } as never, sid: "main", isMain: true }, false, undefined)).toEqual({ foldBackground: false });
     expect(projectMessageDisplayMode({ assistantInfo: null, sid: "main", isMain: true }, false, false)).toEqual({ foldBackground: false });
     expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "main", isMain: true }, true, true)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "side-okr", isMain: false, assistant: true }, false, undefined)).toEqual({ foldBackground: true });
+    expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "side-okr", isMain: false, assistant: true }, false, false)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: null, sid: "side-okr", isMain: false, assistant: true }, false, undefined)).toEqual({ foldBackground: true });
+    expect(projectMessageDisplayMode({ assistantInfo: null, sid: "side-okr", isMain: false, assistant: true }, false, false)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "agent-1", isMain: false, assistant: false }, false, true)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: null, sid: "agent-1", isMain: false, assistant: false }, false, undefined)).toEqual({ foldBackground: false });
   });
 
   it("coordinates assistant.memory_turn_display with core/message.turn-memory placement without bypassing explicit layout hide or duplicating the capsule", async () => {

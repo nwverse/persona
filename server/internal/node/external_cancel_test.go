@@ -14,6 +14,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,7 +50,7 @@ func TestExternalCancelInterruptsInventoryAndInitializeBeforeInput(t *testing.T)
 			f, launcher, execution, _ := externalAssistantFixture(t)
 			id := execution.External.SessionID
 			cwd := t.TempDir()
-			f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, IsMain: true})
+			recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, IsMain: true})
 			writeFile(t, filepath.Join(f.dir, "example-native"), externalCancelNative)
 			hold, marker := "init-hold", "initializing"
 			if phase == "inventory" {
@@ -102,7 +109,7 @@ func TestExternalCancelInterruptsInventoryAndInitializeBeforeInput(t *testing.T)
 					return os.IsNotExist(err)
 				})
 			}
-			if f.n.externalStarts.has(id) {
+			if f.n.processes.ExternalStartPending(id) {
 				t.Fatal("an ended send retained its startup cancellation token")
 			}
 
@@ -134,7 +141,7 @@ func TestExternalCancelInterruptsInventoryAndInitializeBeforeInput(t *testing.T)
 func TestExternalCancelColdCompactionInitialization(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id := execution.External.SessionID
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: t.TempDir(), IsMain: true, ConfigDir: t.TempDir()})
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: t.TempDir(), IsMain: true, ConfigDir: t.TempDir()})
 	controlTranscript(t, f, id)
 	externalMergeModelReply(f, launcher, execution)
 	writeFile(t, filepath.Join(f.dir, "example-native"), externalCancelNative)
@@ -163,7 +170,7 @@ func TestExternalCancelColdCompactionInitialization(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the canceled cold compaction remained pending")
 	}
-	if strings.Contains(f.file("external-stdin"), "/compact") || f.n.externalStarts.has(id) {
+	if strings.Contains(f.file("external-stdin"), "/compact") || f.n.processes.ExternalStartPending(id) {
 		t.Fatal("the canceled cold compaction delivered input or retained its startup token")
 	}
 	if err := os.Remove(filepath.Join(f.dir, "init-hold")); err != nil {
@@ -185,9 +192,9 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 	id := execution.External.SessionID
 	cwd := t.TempDir()
 	started := time.Now().Add(-time.Hour).UTC()
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, IsMain: true, StartedAt: started})
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, IsMain: true, StartedAt: started})
 	path := writeTranscript(t, f.n.home, cwd, id, started, refusalTurnLines("one")...)
-	f.n.setPath(id, path)
+	f.n.localTranscripts.Paths().SetNow(id, path)
 	externalMergeModelReply(f, launcher, execution)
 
 	// initialize is acknowledged only after the native process closed its stdin, so spawn returns to a deterministic
@@ -201,7 +208,7 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 	if err := f.n.assistantCompact(t.Context(), id, false); err == nil {
 		t.Fatal("compaction accepted a process that exited before /compact")
 	}
-	if got := f.n.transcriptPath(id); got != "" {
+	if got := f.n.TranscriptPath(id); got != "" {
 		t.Fatalf("the refused only transcript was not pruned: %q", got)
 	}
 	if input := f.file("external-stdin"); !strings.Contains(input, `"subtype":"initialize"`) || strings.Contains(input, "/compact") {
@@ -215,39 +222,12 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 		}
 	}
 	cliWait(t, "the failed process to be forgotten", func() bool { return f.proc(id) == nil })
-	if f.n.startsBegun.within(id, f.n.startWait()) {
+	if f.n.sessionLaunch.Recent().Within(id, time.Now(), f.n.startWait(), 0) {
 		t.Error("the failed compaction left a startsBegun note")
 	}
 	res, err := f.n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 		t.Errorf("after the failed compaction: want not_found no_transcript, got %v %v", res, err)
-	}
-}
-
-func TestExternalCancelPendingGenerationsAreIndependent(t *testing.T) {
-	n := &Node{}
-	const id = "11111111-2222-4333-8444-555555555555"
-	first, finishFirst := n.beginExternalStartup(t.Context(), id)
-	defer finishFirst()
-	queued, finishQueued := n.beginExternalStartup(t.Context(), id)
-	defer finishQueued()
-	n.cancelExternalStartups(id)
-	if first.Err() == nil || queued.Err() == nil {
-		t.Fatal("Stop did not cancel every already-pending send for the session")
-	}
-	later, finishLater := n.beginExternalStartup(t.Context(), id)
-	defer finishLater()
-	finishFirst()
-	finishQueued()
-	if later.Err() != nil || !n.externalStarts.has(id) {
-		t.Fatal("an old cancellation or deferred cleanup canceled/deleted the new operation")
-	}
-	if err := finishExternalStartup(later); err != nil {
-		t.Fatal(err)
-	}
-	finishLater()
-	if n.externalStarts.has(id) {
-		t.Fatal("completed startup tokens were not released")
 	}
 }
 
@@ -300,16 +280,17 @@ func TestExternalCancelLeaderExitSweepsGroupBeforeSettingsCleanup(t *testing.T) 
 
 func TestExternalCancelCompletedStartupDoesNotOwnProcessLifetime(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
-	ctx, finish := f.n.beginExternalStartup(t.Context(), execution.External.SessionID)
+	ctx, finish := f.n.processes.BeginExternalStart(t.Context(), execution.External.SessionID)
 	defer finish()
-	// The shared startup lifecycle (launch under the startup lock, kill until detached) is what the hosted
+	// The shared startup lifecycle (kill until detached) is what the hosted
 	// external path uses too; drive it with a real short-lived command here instead of the removed direct wrapper.
-	startup := externalStartupOf(ctx)
+	startup := startflow.ExternalStartupOf(ctx)
 	cmd := exec.Command("/bin/sh", "-c", "/bin/sleep 0.1")
 	kill := func() { _ = osproc.StopGroup(cmd.Process.Pid, true) }
-	if err := startup.launch(cmd.Start, kill); err != nil {
+	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	startup.Launched(kill)
 	if err := finishExternalStartup(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -326,12 +307,12 @@ func TestExternalCancelCompletedStartupDoesNotOwnProcessLifetime(t *testing.T) {
 }
 
 // If an external launcher send's context cancels while joining mode sync (controlErr == nil, ctx.Err() != nil),
-// assistantSend must return before setting p.busy = true so an idle conversation is not stranded as working.
+// admitAssistant must return before setting p.busy = true so an idle conversation is not stranded as working.
 func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id := execution.External.SessionID
 	cwd := t.TempDir()
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, IsMain: true})
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, IsMain: true})
 	writeFile(t, filepath.Join(f.dir, "example-native"), externalCancelNative)
 
 	firstParams, _ := json.Marshal(externalMergeParams(launcher, execution, "warm existing process"))
@@ -346,7 +327,7 @@ func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 		return !p.Turning()
 	})
 
-	// Hold settingsMu so syncAssistantModes blocks without touching ctx, allowing assistantSend to pass its pre-join
+	// Hold settingsMu so SyncSettings blocks without touching ctx, allowing admitAssistant to pass its pre-join
 	// ctx.Err() check and block on <-modec before ctx is canceled.
 	release := p.HoldSettings()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -357,7 +338,7 @@ func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 		_, err := f.n.handle(ctx, "assistant.send", secondParams)
 		done <- err
 	}()
-	// Wait until assistantSend has entered the send critical section and reached <-modec.
+	// Wait until admitAssistant has entered the send critical section and reached <-modec.
 	time.Sleep(100 * time.Millisecond) // sleep-ok: let the goroutine block on modec before the test cancels it
 	cancel()
 	release()
@@ -374,4 +355,52 @@ func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 	if busy {
 		t.Fatal("canceled external send leaked p.busy = true on an idle process")
 	}
+}
+
+// cancelledAsItRan has the startup cancelled between the program's start and the node hearing of it.
+type cancelledAsItRan struct {
+	assistantClaudeStart
+	cancel func()
+}
+
+func (s cancelledAsItRan) Launched(id string, r *nodeassistant.Runner) {
+	s.cancel()
+	s.assistantClaudeStart.Launched(id, r)
+}
+
+// An adapter that prints at once and is cancelled as it starts is read to its end: its runner lets go of the
+// conversation's launch slot, and the conversation can be started again.
+func TestExternalCancelAsTheAdapterStartsFreesItsSlot(t *testing.T) {
+	f, launcher, execution, _ := externalAssistantFixture(t)
+	id, printed := execution.External.SessionID, filepath.Join(f.dir, "printed")
+	ctx, finish := f.n.processes.BeginExternalStart(t.Context(), id)
+	defer finish()
+	runner, err := f.n.prepareRunnerProcess(ctx, id, id, runnerproto.Resources{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosting, err := startflow.HostExternal(ctx, f.n.external, runner, id, launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", `echo '{"type":"system","subtype":"init"}'; echo 1 > "$0"; exec cat`, printed)
+	cmd.SysProcAttr = osproc.GroupAttr()
+	effects := cancelledAsItRan{assistantClaudeStart{n: f.n, external: hosting}, func() {
+		cliWait(t, "the adapter's first line", func() bool { return f.file("printed") != "" })
+		f.n.processes.CancelExternalStarts(id)
+	}}
+	p, err := f.n.seat().StartPrepared(ctx, id, f.dir, launcher, false, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: "claude", Cmd: cmd}, execution.Execution, nil, runner, effects))
+	if err == nil || p == nil {
+		t.Fatalf("a start cancelled once its program ran: process %v, %v", p, err)
+	}
+	select {
+	case <-runner.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("nobody read the cancelled adapter: its runner never ended")
+	}
+	again, err := f.n.prepareRunnerProcess(t.Context(), id, id, runnerproto.Resources{}, false)
+	if err != nil {
+		t.Fatal("the conversation cannot be started again: ", err)
+	}
+	again.Abort()
 }

@@ -43,6 +43,7 @@ type State struct {
 	gaps        [][2]int64
 	confirmedTo int64
 	final       bool
+	audioUntil  time.Time
 }
 
 // Spans returns the held sample ranges as a union.
@@ -57,20 +58,34 @@ func (s State) ConfirmedTo() int64 { return s.confirmedTo }
 // Final reports whether the recording is locked against new writes.
 func (s State) Final() bool { return s.final }
 
+// AudioUntil returns the authoritative day-audio staging deadline. It is zero
+// for meetings, older hosts and responses without an active day window.
+func (s State) AudioUntil() time.Time { return s.audioUntil }
+
 type stateWire struct {
-	Spans       [][2]int64 `json:"spans"`
-	Gaps        [][2]int64 `json:"gaps"`
-	ConfirmedTo int64      `json:"confirmed_to"`
-	Final       bool       `json:"final"`
+	Spans       [][2]int64      `json:"spans"`
+	Gaps        [][2]int64      `json:"gaps"`
+	ConfirmedTo int64           `json:"confirmed_to"`
+	Final       bool            `json:"final"`
+	AudioUntil  json.RawMessage `json:"audio_until"`
 }
 
-// UnmarshalJSON decodes the host's snake_case state document.
+// UnmarshalJSON decodes the host's snake_case state document. The deadline is
+// optional and deliberately tolerant: a missing or differently shaped value
+// must not discard the coverage used to reconcile uploaded chunks.
 func (s *State) UnmarshalJSON(data []byte) error {
 	var w stateWire
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
 	}
 	s.spans, s.gaps, s.confirmedTo, s.final = w.Spans, w.Gaps, w.ConfirmedTo, w.Final
+	s.audioUntil = time.Time{}
+	var text string
+	if len(w.AudioUntil) > 0 && json.Unmarshal(w.AudioUntil, &text) == nil {
+		if until, err := time.Parse(time.RFC3339Nano, text); err == nil {
+			s.audioUntil = until
+		}
+	}
 	return nil
 }
 

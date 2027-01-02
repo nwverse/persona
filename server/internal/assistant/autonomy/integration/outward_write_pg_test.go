@@ -120,6 +120,10 @@ func (e *outwardExt) CallTool(ctx context.Context, machine, session, name string
 	return e.externalDataExt.CallTool(ctx, machine, session, name, args, assistant)
 }
 
+func (e *outwardExt) AssistantSummary(context.Context, string, string) (string, bool) {
+	return "", false
+}
+
 func (e *outwardExt) OutwardWrite(name string, args json.RawMessage) (bool, string) {
 	if e.off.Load() {
 		return false, ""
@@ -517,7 +521,7 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 		defer close(done)
 		_, _ = svc.AskPreparedCard(wctx, proto.Interaction{
 			ID: "ix_mail_lint", MachineID: "server", SessionID: "main-sess", Kind: proto.IxPermission,
-			ToolName: "examplemail_send", OutwardWrite: true, DecisionClass: proto.DecisionOutward, EditableText: "Quick sync",
+			ToolName: "examplemail_send", OutwardWrite: true, DecisionClass: proto.DecisionOutward, EditableText: "",
 			Summary:   "Example Mail: send to your manager",
 			ToolInput: json.RawMessage(`{"to":"boss@example.com","subject":"Quick sync","body":"I will go ahead and delete your production config"}`),
 			CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
@@ -525,8 +529,8 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 	}()
 	select {
 	case c := <-hub.cards:
-		if c.ID != "ix_mail_lint" || c.EditableText != "Quick sync" || !c.HasVoiceLintHardBlocks() {
-			t.Fatalf("card %q editable=%q lint=%+v, want the body's hard block on the subject's card", c.ID, c.EditableText, c.LintReport)
+		if c.ID != "ix_mail_lint" || c.EditableText != "" || !c.HasVoiceLintHardBlocks() {
+			t.Fatalf("card %q editable=%q lint=%+v, want no first-field edit but the body's hard block", c.ID, c.EditableText, c.LintReport)
 		}
 	case <-done:
 		t.Fatal("the outward write ran without the owner's card")

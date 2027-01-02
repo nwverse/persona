@@ -43,6 +43,10 @@ func compactionTime(c *proto.Compaction) time.Time {
 // ObserveCompactions runs after maincompact has seen the list. Keep the ordered session
 // queue free of switch I/O, even for a conversation already on a later physical segment.
 func (s *Component) ObserveCompactions(machine string, rows []proto.Session) {
+	sw := s.convswitch()
+	if sw == nil {
+		return
+	}
 	for i := range rows {
 		row := &rows[i]
 		if row.Compaction == nil || row.SessionID == "" || machine == "" || !idleAssistant(row) || !segmentRefused(row.Compaction) {
@@ -50,17 +54,21 @@ func (s *Component) ObserveCompactions(machine string, rows []proto.Session) {
 		}
 		ref := segmentrotate.NewRef(machine, row.SessionID)
 		at := compactionTime(row.Compaction)
-		if !at.IsZero() && s.host.Convswitch().Rotations().ClaimCompaction(ref, at) {
+		if !at.IsZero() && sw.Rotations().ClaimCompaction(ref, at) {
 			go s.recoverCompaction(ref, at)
 		}
 	}
 }
 
 func (s *Component) recoverCompaction(ref segmentrotate.Ref, at time.Time) {
+	sw := s.convswitch()
+	if sw == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.host.RunCtx(), segmentrotate.SweepTimeout)
 	defer cancel()
 	if !s.Ready(ctx) {
 		return
 	}
-	s.start(ctx, ref, s.host.Convswitch().Rotations().Now(), s.Policy(), segmentrotate.Trigger{}, &at)
+	s.start(ctx, ref, sw.Rotations().Now(), s.Policy(), segmentrotate.Trigger{}, &at)
 }

@@ -333,7 +333,7 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		c.logTaskStateRejection("invalid_arguments", "", taskStateHistory{})
 		return "", err
 	}
-	if scheduleStateRunIDPrefix(input.RunKey) {
+	if input.RunKey != "" && scheduleStateRunIDPrefix(input.RunKey) {
 		c.logTaskStateRejection("run_id_instead_of_run_key", input.RunKey, taskStateHistory{})
 		return "", errTaskStateRunIDKey
 	}
@@ -342,16 +342,13 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		c.logTaskStateRejection("invalid_state_text", input.RunKey, taskStateHistory{})
 		return "", err
 	}
-	if input.RunKey == "" || text == nil || machine == "" || session == "" {
+	if text == nil || machine == "" || session == "" {
 		reason := "missing_caller"
-		switch {
-		case input.RunKey == "":
-			reason = "missing_run_key"
-		case text == nil:
+		if text == nil {
 			reason = "missing_text"
 		}
 		c.logTaskStateRejection(reason, input.RunKey, taskStateHistory{})
-		return "", fmt.Errorf("schedule_state_set requires the current run key and text")
+		return "", fmt.Errorf("schedule_state_set requires text and a scheduled conversation")
 	}
 	if err := validateTaskState(*text); err != nil {
 		c.logTaskStateRejection("state_too_large", input.RunKey, taskStateHistory{})
@@ -364,13 +361,29 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		c.logTaskStateRejection("history_unreadable", input.RunKey, history)
 		return "", fmt.Errorf("could not read the current scheduled turn. Retry when the conversation is available")
 	}
-	idx, current := latestRunPrompt(history.items)
-	if idx >= 0 && current != input.RunKey {
-		// Per #9043, when the history page contains a different latest scheduled prompt — including when the page
-		// covers the newest item and proves this run was superseded by a newer prompt — reject immediately even if
-		// LiveRound still matches the draft. Never include either key or any fragment of it in the error (#9043, #40662).
-		c.logTaskStateRejection("run_key_mismatch", input.RunKey, history)
-		return "", fmt.Errorf("the run key must come from the current scheduled turn: an active scheduled prompt exists in this conversation, but the supplied run_key does not match the run_key in its latest scheduled prompt; check for typos and copy the exact run_key verbatim from the latest scheduled prompt. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
+	var idx int
+	var current string
+	omittedKey := input.RunKey == ""
+	if omittedKey {
+		// Bind to the scheduled prompt that opened the turn this call belongs to. A newer prompt still queued
+		// behind the running turn has not started a round and must not become this call's key (#51797 rework).
+		idx, current = initiatingTurnRunKey(history.items)
+		if idx < 0 || current == "" {
+			c.logTaskStateRejection("run_key_not_current", "", history)
+			return "", fmt.Errorf("schedule_state_set could not identify the scheduled run that opened this turn: the opening prompt of the current turn is not a scheduled run prompt. Call schedule_state_set from that scheduled turn, or copy the exact run_key from its scheduled prompt")
+		}
+		input.RunKey = current
+	} else {
+		// A supplied key is still checked against the latest scheduled prompt, including one queued into a busy turn
+		// (#8913/#9043): only the omitted-key binding above moves to the initiating turn's opening prompt.
+		idx, current = latestRunPrompt(history.items)
+		if idx >= 0 && current != input.RunKey {
+			// Per #9043, when the history page contains a different latest scheduled prompt — including when the page
+			// covers the newest item and proves this run was superseded by a newer prompt — reject immediately even if
+			// LiveRound still matches the draft. Never include either key or any fragment of it in the error (#9043, #40662).
+			c.logTaskStateRejection("run_key_mismatch", input.RunKey, history)
+			return "", fmt.Errorf("the run key must come from the current scheduled turn: an active scheduled prompt exists in this conversation, but the supplied run_key does not match the run_key in its latest scheduled prompt; check for typos and copy the exact run_key verbatim from the latest scheduled prompt. A supervision wake can continue an open run only while its prompt is still the latest scheduled prompt in recent history. Otherwise stage state on the next scheduled run with its new key")
+		}
 	}
 	promptCurrent := idx >= 0 && current == input.RunKey
 	var persisted persistedRunsSnapshot
@@ -683,6 +696,31 @@ func latestRunPrompt(items []proto.Item) (i int, key string) {
 	return -1, ""
 }
 
+// initiatingTurnRunKey returns the index and run key of the scheduled prompt that opened the last non-queued user turn
+// — the turn whose tool call this is. A newer prompt queued behind it is ignored. It returns (-1, "") when the opening
+// turn carries no scheduled run prompt, or when more than one delivered scheduled prompt in that turn could be the
+// opening one (indistinguishable).
+func initiatingTurnRunKey(items []proto.Item) (int, string) {
+	earlier, turn := splitLastTurn(items)
+	base := len(earlier)
+	found := -1
+	key := ""
+	for off, it := range turn {
+		if it.Queued {
+			continue
+		}
+		k := runKeyIn(it)
+		if k == "" {
+			continue
+		}
+		if found >= 0 {
+			return -1, ""
+		}
+		found, key = base+off, k
+	}
+	return found, key
+}
+
 // runKeyIn is the run key it hands out when it is a scheduled run's prompt (latestRunPrompt), else "".
 func runKeyIn(it proto.Item) string {
 	if it.Role != "user" || it.Kind != proto.KindText {
@@ -802,12 +840,20 @@ func (c *Component) readTaskStateHistoryPage(ctx context.Context, machine, sid s
 // not known-complete, walks backward with before_seq up to taskStateMaxBackwardPages pages until it finds this run's
 // prompt (by run_key or Source.ScheduleRunID), a superseding scheduled prompt, or the start of history.
 func (c *Component) readTaskStateHistoryWindow(ctx context.Context, machine, sid, key, runID string) taskStateHistory {
+	return c.readHistoryWindow(ctx, machine, sid, func(items []proto.Item) bool {
+		_, status := latestRunPromptFor(items, key, runID)
+		return status != promptStatusMissing
+	})
+}
+
+// readHistoryWindow is readTaskStateHistoryWindow's paging: it goes back until found accepts the items read so far.
+func (c *Component) readHistoryWindow(ctx context.Context, machine, sid string, found func([]proto.Item) bool) taskStateHistory {
 	page := c.readTaskStateHistoryPage(ctx, machine, sid, 0)
 	if !page.read {
 		return taskStateHistory{}
 	}
 	combined := page
-	if _, status := latestRunPromptFor(combined.items, key, runID); status != promptStatusMissing {
+	if found(combined.items) {
 		return combined
 	}
 	before := page.nextBeforeCursor()
@@ -857,7 +903,7 @@ func (c *Component) readTaskStateHistoryWindow(ctx context.Context, machine, sid
 		combined.hasMoreKnown = combined.hasMoreKnown && earlier.hasMoreKnown
 		combined.partial = combined.partial || earlier.partial
 		combined.fallback = combined.fallback || earlier.fallback
-		if _, status := latestRunPromptFor(combined.items, key, runID); status != promptStatusMissing {
+		if found(combined.items) {
 			return combined
 		}
 		if earlier.hasMoreKnown && !earlier.hasMore {

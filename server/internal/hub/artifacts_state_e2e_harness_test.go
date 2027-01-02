@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 type statusCaptureWriter struct {
@@ -45,9 +47,9 @@ func TestPageStorageE2EHarness(t *testing.T) {
 	appOrigin := fmt.Sprintf("http://localhost:%d", port)
 	pagesOrigin := fmt.Sprintf("http://pages.localhost:%d", port)
 	h.cfg.PublicURL = appOrigin
-	h.cfg.Artifacts = &ArtifactsConfig{PublicOrigin: pagesOrigin}
+	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: pagesOrigin}
 	h.public.mu.Lock()
-	h.public.id = randomToken()
+	h.public.id = httpauth.RandomToken()
 	h.public.mu.Unlock()
 
 	// Serve the built web app when provided so the real /artifacts/sign-in route runs in Chromium.
@@ -95,7 +97,7 @@ if (location.pathname === "/artifacts/sign-in") {
 	})
 
 	// Create a live interactive owner web device token.
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	ownerCredID := "dev_e2e_" + randomHex(6)
 	if err := store.CreateDeviceToken(t.Context(), db.DeviceToken{
 		ID:   ownerCredID,

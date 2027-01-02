@@ -13,10 +13,6 @@ import (
 const todoEdges = `WITH RECURSIVE links(a,b) AS (
  SELECT id, unnest(after_ids || ARRAY[part_of,covered_by]) FROM ` + todosTable + `
  UNION ALL SELECT todo_id, 'brief:' || brief_id FROM task_brief_todos
- UNION ALL SELECT todo_id, jsonb_array_elements_text(jsonb_path_query_array(investigation_findings,
- '$.items[*].disposition.follow_up_todo_ids[*]')) FROM todo_supervision WHERE investigation_findings IS NOT NULL
- UNION ALL SELECT todo_id, jsonb_array_elements_text(jsonb_path_query_array(investigation_findings,
- '$.items[*].disposition.follow_up_todo_id')) FROM todo_supervision WHERE investigation_findings IS NOT NULL
 ), edges(a,b) AS MATERIALIZED (
  SELECT a,b FROM links WHERE b <> '' UNION ALL SELECT b,a FROM links WHERE b <> ''
 ), reachable(id) AS (`
@@ -111,6 +107,41 @@ func (d *DB) ColdTodoCount(ctx context.Context, resident []string) (int, error) 
 		return tx.QueryRow(ctx, `SELECT count(*) FROM `+todosTable+` WHERE done_at IS NOT NULL AND id NOT IN (SELECT unnest($1::text[]))`, resident).Scan(&n)
 	})
 	return n, err
+}
+
+// ColdHeaderVersion returns a compact MVCC fingerprint of the cold closed-todo header projection
+// (rows excluded from resident) across todos, supervision, briefs, agents, spaces, images, stages,
+// and criterion observations. A write to an open/resident todo leaves this fingerprint unchanged so
+// callers can reuse cached cold headers, while any cross-connection write to a cold-header input
+// (including tables/settings outside todo_list_seq triggers) changes the fingerprint immediately.
+func (d *DB) ColdHeaderVersion(ctx context.Context, resident []string) (string, error) {
+	var ver string
+	err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `WITH cold AS MATERIALIZED (
+	SELECT id, xmin::text AS x FROM `+todosTable+`
+	WHERE done_at IS NOT NULL AND id NOT IN (SELECT unnest($1::text[]))
+)
+SELECT concat_ws('|',
+	(SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(id || ':' || x, 0)), 0)::text FROM cold),
+	(SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(s.todo_id || ':' || s.xmin::text, 0)), 0)::text
+	 FROM todo_supervision s JOIN cold c ON c.id = s.todo_id),
+	(SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(l.todo_id || ':' || l.brief_id || ':' || l.xmin::text || ':' || COALESCE(b.xmin::text, ''), 0)), 0)::text
+	 FROM task_brief_todos l JOIN cold c ON c.id = l.todo_id LEFT JOIN task_briefs b ON b.id = l.brief_id),
+	(SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(a.todo_id || ':' || a.machine_id || ':' || a.session_id || ':' || a.xmin::text, 0)), 0)::text
+	 FROM todo_agents a JOIN cold c ON c.id = a.todo_id),
+	(SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(sp.todo_id || ':' || sp.machine_id || ':' || sp.space || ':' || sp.xmin::text, 0)), 0)::text
+	 FROM todo_spaces sp JOIN cold c ON c.id = sp.todo_id),
+	(SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(im.todo_id || ':' || im.id || ':' || im.xmin::text, 0)), 0)::text
+	 FROM todo_images im JOIN cold c ON c.id = im.todo_id),
+	COALESCE((SELECT CASE WHEN st.value = '"setting_map_entries"'::jsonb THEN
+		'split:' || (SELECT count(*)::text || ':' || COALESCE(bit_xor(hashtextextended(e.member || ':' || e.xmin::text, 0)), 0)::text
+		             FROM setting_map_entries e JOIN cold c ON c.id = e.member WHERE e.setting_key = $2)
+	 ELSE 'inline:' || st.revision::text || ':' || st.xmin::text END
+	 FROM settings st WHERE st.key = $2), 'none'),
+	COALESCE((SELECT st.revision::text || ':' || st.xmin::text FROM settings st WHERE st.key = 'assistant.criterion_observations'), 'none')
+)`, resident, TodoStagesKey).Scan(&ver)
+	})
+	return ver, err
 }
 
 // LatestClosedTodo keeps released session provenance available without

@@ -58,7 +58,6 @@ import { CriterionLine } from "../assistant/CriterionLine";
 import { acceptanceRecheckText } from "../assistant/acceptance-recheck";
 import { TaskGlanceCard } from "../assistant/TaskGlance";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
-import { FindingDropScope } from "../assistant/FindingDropScope";
 import { PlanStepRows } from "../assistant/PlanStepRows";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
 import { TaskStoryDiagramScene, TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
@@ -76,7 +75,6 @@ import type { MenuItem } from "../../ui/menu-model";
 import { RepositoryMark } from "../../ui/RepositoryMark";
 import { TodoStageBar } from "../TodoStageBar";
 import "./task-detail.css";
-import { cancelFollowUp } from "../../lib/owner-cancel";
 import { AgentCommunicationScopes } from "../settings/AgentCommunicationScopes";
 import {
   acceptTask,
@@ -1098,14 +1096,6 @@ export function TaskDetailView({
     if (!task || !canWrite) return;
     const nextDone = !isTerminalTaskPhase(task.phase);
     void runAction("done", async () => {
-      if (nextDone && task.close_guard?.code === "investigation_handoff_open") {
-        if (await cancelFollowUp(task, "POST", targetManager)) {
-          toast(t("task-story.event_cancelled"), "ok");
-          onMutated?.();
-          reload();
-        }
-        return;
-      }
       const reply = await editTask(task.id, { done: nextDone }, targetManager);
       applyTaskWrittenToCache(reply.task);
       // closed while its Agent still runs something (#25811): say what, with View and Undo
@@ -1147,9 +1137,7 @@ export function TaskDetailView({
   const confirmDelete = () => {
     if (!task || !canWrite) return;
     void runAction("delete", async () => {
-      if (task.close_guard?.code === "investigation_handoff_open") {
-        if (!await cancelFollowUp(task, "DELETE", targetManager)) return;
-      } else await deleteTask(task.id, targetManager);
+      await deleteTask(task.id, targetManager);
       removeTaskFromCache(targetManager, task.id);
       setDeleteDialogOpen(false);
       toast(t("tasks-core.deleted"), "ok");
@@ -1858,7 +1846,7 @@ export function TaskDetailView({
 
   const fallbackHeaderBar = (onBack || showRailToggle || showMobileSidebarToggle) && (
     <header
-      className={cx("tasks-core-detail-bar", !onBack && !showRailToggle && "lg:hidden")}
+      className={cx("tasks-core-detail-bar flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line px-3 sm:px-4", !onBack && !showRailToggle && "lg:hidden")}
       data-testid="task-detail-fallback-bar"
     >
       <div className="flex min-w-0 items-center gap-2">
@@ -2131,7 +2119,7 @@ export function TaskDetailView({
               onClick={toggleDone}
               className="whitespace-nowrap"
             >
-              {t(task.close_guard?.code === "investigation_handoff_open" ? "tasks-core.cancel_follow_up" : "tasks-core.action_complete")}
+              {t("tasks-core.action_complete")}
             </Button>
           )}
         </>
@@ -2163,7 +2151,7 @@ export function TaskDetailView({
             onClick={toggleDone}
             className="whitespace-nowrap"
           >
-            {t(task.close_guard?.code === "investigation_handoff_open" ? "tasks-core.cancel_follow_up" : "tasks-core.action_complete")}
+            {t("tasks-core.action_complete")}
           </Button>
         </>
       ) : canWrite ? (
@@ -2286,7 +2274,7 @@ export function TaskDetailView({
         data-rail-collapsed={showRailToggle ? (railCollapsed ? "true" : "false") : undefined}
       >
         {/* Sticky v2-aligned top action bar: rail toggle + clean breadcrumb on left, primary CTA + ⋯ menu on right */}
-        <header className={cx("tasks-core-detail-bar", tabbed && "task-tabbed-bar")} data-testid="task-detail-sticky-bar">
+        <header className={cx("tasks-core-detail-bar flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line px-3 sm:px-4", tabbed && "task-tabbed-bar")} data-testid="task-detail-sticky-bar">
           <div className="flex min-w-0 flex-1 items-center gap-x-2 overflow-hidden text-label text-ink-2">
             {showRailToggle && onToggleRail && (
               <TasksRailToggle
@@ -2442,18 +2430,19 @@ export function TaskDetailView({
                     />
                   ) : canWrite ? (
                     // inline title click-to-edit control in task detail body
-                    <button
-                      type="button"
-                      data-testid="task-title-display"
-                      aria-label={`${t("tasks-core.title_label")}: ${task.title}`}
-                      title={t("tasks-core.click_to_edit_title")}
-                      onClick={startEditTitle}
-                      className="tasks-core-title-display min-w-0 flex-1"
-                    >
-                      <h1 className="m-0 text-inherit font-inherit leading-inherit [overflow-wrap:anywhere]">
+                    // The heading holds the button (a button may hold no heading), so the title stays the page's h1.
+                    <h1 className="m-0 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        data-testid="task-title-display"
+                        aria-label={`${t("tasks-core.title_label")}: ${task.title}`}
+                        title={t("tasks-core.click_to_edit_title")}
+                        onClick={startEditTitle}
+                        className="tasks-core-title-display [overflow-wrap:anywhere]"
+                      >
                         {task.title}
-                      </h1>
-                    </button>
+                      </button>
+                    </h1>
                   ) : (
                     <h1
                       data-testid="task-title-display"
@@ -2665,20 +2654,11 @@ export function TaskDetailView({
                               {isRec ? ` · ${t("tasks-core.ask_recommended")}` : ""}
                             </Button>
                           );
-                          const option = opt.drops_findings?.length ? (
-                            <div key={opt.label} className="flex min-w-0 basis-full flex-col gap-2">
-                              <div className="min-w-0 [overflow-wrap:anywhere]">
-                                <strong>{opt.label}</strong>
-                                <FindingDropScope ids={opt.drops_findings} />
-                              </div>
-                              {action}
-                            </div>
-                          ) : action;
-                          if (!permission) return option;
+                          if (!permission) return action;
                           return (
                             <div key={permission.key} className="flex min-w-0 basis-full flex-col gap-2">
                               <ExecutionPermission choice={permission} disabled={!canWrite || Boolean(busyAction)} />
-                              {option}
+                              {action}
                             </div>
                           );
                         })}
@@ -2738,33 +2718,35 @@ export function TaskDetailView({
                         </div>
 
                         {(!expiredQuestions || expiredQuestions.length <= 1) && (
-                          <div className="flex items-center gap-2">
-                            <input
-                              type="text"
-                              value={askReplyText}
-                              placeholder={t("tasks-core.ask_reply_placeholder")}
-                              onChange={(e) => setAskReplyText(e.target.value)}
-                              {...askIme.handlers}
-                              onFocus={askIme.reset} // the last question's field may have gone mid-word
-                              onBlur={askIme.onBlur}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
-                                  e.preventDefault();
-                                  answerAskText();
-                                }
-                              }}
-                              className="tasks-core-input flex-1"
-                            />
-                            {/* sends a custom text reply to the active ask card */}
-                            <Button
-                              tone="secondary"
-                              size="sm"
-                              disabled={!askReplyText.trim()}
-                              busy={busyAction === "ask-text"}
-                              onClick={answerAskText}
-                            >
-                              {t("tasks-core.ask_send")}
-                            </Button>
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={askReplyText}
+                                placeholder={t("tasks-core.ask_reply_placeholder")}
+                                onChange={(e) => setAskReplyText(e.target.value)}
+                                {...askIme.handlers}
+                                onFocus={askIme.reset} // the last question's field may have gone mid-word
+                                onBlur={askIme.onBlur}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !askIme.busy(e.nativeEvent) && askReplyText.trim()) {
+                                    e.preventDefault();
+                                    answerAskText();
+                                  }
+                                }}
+                                className="tasks-core-input flex-1"
+                              />
+                              {/* sends a custom text reply to the active ask card */}
+                              <Button
+                                tone="secondary"
+                                size="sm"
+                                disabled={!askReplyText.trim()}
+                                busy={busyAction === "ask-text"}
+                                onClick={answerAskText}
+                              >
+                                {t("tasks-core.ask_send")}
+                              </Button>
+                            </div>
                           </div>
                         )}
                       </>

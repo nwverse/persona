@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 // The new-conversation page's call (docs/assistant/voice.md 6.14, #31254): the phone icon where there is no conversation

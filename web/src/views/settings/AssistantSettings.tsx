@@ -19,7 +19,7 @@ import { MANAGER_HEADER, sameManager, shownManager, useKnownDefault } from "../.
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { WORKSPACE_NAMING_VERSION } from "../../lib/workspace-naming";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
-import { permissionModes } from "../../lib/session-actions";
+import { BYPASS_MODE, permissionModes } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
@@ -51,7 +51,8 @@ import { TaskAttentionSettingsCard } from "./TaskAttentionSettingsCard";
 import { DirectionNotes, directionNotesDeps } from "./DirectionNotes";
 import { PageBoundary } from "../PageBoundary";
 import { AutonomousConfirmDialog, OrchestrationPolicyRow, type OrchestrationPolicy } from "./OrchestrationPolicyControl";
-import { hasPromptSlim, PromptSlimRows, promptSlimOf, type PromptSlimField, type PromptSlimInfo } from "./PromptSlimSwitches";
+import { DefaultPermissionConfirmDialog } from "./DefaultPermissionConfirmDialog";
+import { hasPromptSlim, isPromptSlimLocked, PromptSlimRows, promptSlimOf, type PromptSlimField, type PromptSlimInfo } from "./PromptSlimSwitches";
 import { resolveWorkspaceCleanupRetention, WorkspaceCleanupRetentionRow, type WorkspaceCleanupPolicyPatch } from "./WorkspaceCleanupRetention";
 import { ParkWatchAutoApprove } from "./ParkWatchAutoApprove";
 import { WatchStallSettings } from "./WatchStallSettings";
@@ -69,7 +70,6 @@ interface AssistantState extends AgentAutoNamingState, AutoCompactProfile, Todos
   dictation_transcription_ready?: boolean;
   manager?: string;
   default_permission_mode?: string;
-  readonly_mode?: "sandbox" | "prompt";
   machine_id?: string;
   /** The main chat and the node it is routed through (not where it runs: `MainExecution`'s location). */
   main?: string;
@@ -402,7 +402,8 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   }, [revealAnchor, info, manager]);
   const [startBusy, setStartBusy] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
-  const [readonlyBusy, setReadonlyBusy] = useState(false);
+  const [permissionConfirmOpen, setPermissionConfirmOpen] = useState(false);
+  const pendingPermissionMode = useRef<string>(BYPASS_MODE);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [replyWakeBusy, setReplyWakeBusy] = useState(false);
   const setReplyWakeDefault = async (value: "immediate" | "deferred" | "none") => {
@@ -471,26 +472,30 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       if (mountedRef.current) setWorkspaceRetentionBusy(false);
     }
   };
-  const setPermission = async (mode: string) => {
+  const savePermissionMode = async (mode: string, confirmFullAccess: boolean) => {
     setPermissionBusy(true);
     try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { default_permission_mode: mode } });
+      const payload = confirmFullAccess
+        ? { default_permission_mode: mode, confirm_autonomous: true }
+        : { default_permission_mode: mode };
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: payload });
       if (r.manager !== manager || r.default_permission_mode !== mode) throw new Error(t("settings-assistantsettings.default_permissions_unconfirmed"));
       setInfo((i) => i ? { ...i, default_permission_mode: r.default_permission_mode } : i);
+      setPermissionConfirmOpen(false);
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setPermissionBusy(false); }
   };
-  const setReadonlyMode = async (mode: "sandbox" | "prompt") => {
-    setReadonlyBusy(true);
-    try {
-      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { readonly_mode: mode } });
-      if (r.manager !== manager || r.readonly_mode !== mode) throw new Error(t("settings-assistantsettings.readonly_mode_unconfirmed"));
-      setInfo((i) => i ? { ...i, readonly_mode: r.readonly_mode } : i);
-    } catch (e) {
-      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
-    } finally { setReadonlyBusy(false); }
+  const setPermission = (mode: string) => {
+    if (permissionBusy || info?.manager !== manager) return;
+    if (mode === BYPASS_MODE) {
+      pendingPermissionMode.current = mode;
+      setPermissionConfirmOpen(true);
+      return;
+    }
+    void savePermissionMode(mode, false);
   };
+  const confirmPermission = () => void savePermissionMode(pendingPermissionMode.current, true);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
   const setDeliveryGate = async (gate: string) => {
     setDeliveryBusy(true);
@@ -548,9 +553,9 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       }
     }
   };
-  // A prompt-slimming switch saves only its own field; a row Autonomous turned on is read-only and never calls this.
+  // Each switch saves only its own field; schedule switches locked under Autonomous are read-only and never call this.
   const setPromptSlim = async (field: PromptSlimField, on: boolean) => {
-    if (promptSlimBusy || info?.manager !== manager || (info.orchestration_policy === "autonomous" && info[field] === true)) return;
+    if (promptSlimBusy || info?.manager !== manager || isPromptSlimLocked(info, field)) return;
     setPromptSlimBusy(field);
     try {
       const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: { [field]: on } });
@@ -1669,15 +1674,6 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             {permissionModes().map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
           </select>
         </Row>
-        <Row label={t("settings-assistantsettings.readonly_mode")} hint={t("settings-assistantsettings.readonly_mode_hint")} wrapHint stackOnNarrow anchor="readonly-mode">
-          <select aria-label={t("settings-assistantsettings.readonly_mode")} value={info?.readonly_mode ?? "sandbox"}
-            disabled={!info || info.manager !== manager || readonlyBusy}
-            className={settingsFieldClass}
-            onChange={(e) => void setReadonlyMode(e.target.value as "sandbox" | "prompt")}>
-            <option value="sandbox">{t("settings-assistantsettings.readonly_mode_sandbox")}</option>
-            <option value="prompt">{t("settings-assistantsettings.readonly_mode_prompt")}</option>
-          </select>
-        </Row>
       </Group>
 
       {typeof info?.approval_mirror_main === "boolean" && (
@@ -1986,6 +1982,12 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         busy={orchestrationBusy}
         onCancel={() => setAutonomousConfirmOpen(false)}
         onConfirm={() => void confirmAutonomousPolicy()}
+      />
+      <DefaultPermissionConfirmDialog
+        open={permissionConfirmOpen}
+        busy={permissionBusy}
+        onCancel={() => setPermissionConfirmOpen(false)}
+        onConfirm={confirmPermission}
       />
     </>
   );

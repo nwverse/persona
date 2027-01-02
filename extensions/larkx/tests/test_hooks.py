@@ -460,6 +460,9 @@ class PluginHookSettingsTest(unittest.TestCase):
             def start(self):
                 pass
 
+            def set_outbound_contributions(self, contributions):
+                pass
+
         real = main.Connector
         main.Connector = Recorder
         self.addCleanup(setattr, main, "Connector", real)
@@ -755,6 +758,29 @@ class Answerer(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
+        if mode == "error_json":
+            body = json.dumps({"code": "extension_not_called"}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if mode == "error_slow":
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for _ in range(20):
+                    chunk = b"x" * 100
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                    time.sleep(0.1)
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         body = "晴".encode("utf-8")
         self.send_response(302 if mode == "redirect" else 200)
         if mode == "redirect":
@@ -819,6 +845,21 @@ class FetchAnswerTest(unittest.TestCase):
 
     def test_a_slow_answer_runs_out_of_time(self):
         Answerer.mode = "slow"
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            hooks.fetch_answer(self.url, b"{}", {}, 0.5)
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_an_error_status_body_is_returned_and_still_an_error_for_command_hooks(self):
+        Answerer.mode = "error_json"
+        status, ctype, data = hooks.fetch_answer(self.url, b"{}", {}, 5)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(data)["code"], "extension_not_called")
+        # Command-hook parsing ignores a non-2xx body exactly as it did with an empty error body.
+        self.assertEqual(hooks.parse_answer(status, ctype, data), ("error", ""))
+
+    def test_a_slow_error_body_runs_out_of_time_too(self):
+        Answerer.mode = "error_slow"
         started = time.monotonic()
         with self.assertRaises(TimeoutError):
             hooks.fetch_answer(self.url, b"{}", {}, 0.5)

@@ -17,7 +17,7 @@ import (
 // The route handlers read Full and BodyError from the same Kernel, so the component asks its Host for nothing the
 // kernel offers.
 //
-// What does not come through the kernel yet, and why: the internal path-only fallbacks (Host.HandleFallback), since
+// What does not come through the kernel yet, and why: the internal path-only fallbacks (Options.HandleFallback), since
 // seam.NewRoute takes only a pattern the hub relays. The root still builds the component (its newKnowledge) and its
 // features call it directly, as the port it is (Get, Dir, Writable, AgentTurn for a turn the manager saw end, Wake).
 //
@@ -46,6 +46,10 @@ func (m Module) Register(k seam.Kernel) {
 	}
 	m.c.kernel = &k
 	m.c.routes()
+	// Control traffic does not read the archive. Keep it out of the
+	// foreground counters that protect interactive reads and searches.
+	k.Route(seam.NewRoute(assistantwire.RouteKBArchiveMaintenance, m.c.archiveMaintenanceRoute))
+	k.Route(seam.NewRoute(assistantwire.RouteKBArchiveMaintenanceChange, m.c.archiveMaintenanceRoute))
 	m.c.bus(k)
 	k.Loop(seam.NewLoopName("knowledge-archive"), m.c.loop)        // archiving, compressing and keeping it up (kb.go)
 	k.Loop(seam.NewLoopName("knowledge-history"), m.c.historyLoop) // importing chats' older history, off by default

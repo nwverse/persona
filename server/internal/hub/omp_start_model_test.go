@@ -13,7 +13,7 @@ import (
 // would make the node refuse otherwise valid native omp starts.
 func TestOmpNewAgentModelFromSessionsHTTP(t *testing.T) {
 	h := newTestHub(t)
-	if !h.loadMachineTrust(t.Context()) {
+	if !h.machineTrust().Load(t.Context()) {
 		t.Fatal("could not initialize model-start machine trust")
 	}
 	const bound = "provider/settings-model"

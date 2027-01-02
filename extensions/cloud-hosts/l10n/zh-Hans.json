@@ -1,0 +1,217 @@
+{
+  "name": "云服务器（Cloud Hosts）",
+  "description": "把你租的服务器放进电脑页：看它们是否在运行，开机、关机、重启、重新读取地址、做快照、打开服务商控制台。支持 AWS、谷歌云、甲骨文云、Fly.io、Render、Lightning AI、LiveTerminal、常见 VPS 面板（Pterodactyl / Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner、DigitalOcean、Vultr），以及没有接口的服务器。只用填你在用的那一家。密钥加密保存，不会离开这个扩展。",
+  "configuration": {
+    "aws_regions": {
+      "title": "AWS 区域（EC2）",
+      "description": "在哪些区域查找 EC2 服务器，例如 us-east-1。"
+    },
+    "aws_lightsail_regions": {
+      "title": "AWS 区域（Lightsail）",
+      "description": "在哪些区域查找 Lightsail 服务器。不用就留空。"
+    },
+    "aws_apprunner_regions": {
+      "title": "AWS 区域（App Runner）",
+      "description": "在哪些区域查找 App Runner 服务。不用就留空。"
+    },
+    "gcp_projects": {
+      "title": "谷歌云项目",
+      "description": "还要用第一个服务账号密钥读取哪些项目。留空就只读密钥自己的项目。"
+    },
+    "gcp_cloud_run_regions": {
+      "title": "谷歌云 Cloud Run 区域",
+      "description": "在哪些区域查找 Cloud Run 服务和任务，例如 us-central1；填 - 表示全部区域。不用就留空。"
+    },
+    "oci_compartments": {
+      "title": "甲骨文云区间",
+      "description": "要列出哪些区间里的服务器，填区间的 OCID。留空就列出根区间。"
+    },
+    "pterodactyl_url": {
+      "title": "Pterodactyl / Pelican 面板地址",
+      "description": "例如 https://panel.example.com。"
+    },
+    "solusvm_url": {
+      "title": "SolusVM 面板地址",
+      "description": "SolusVM 1 面板的地址，例如 https://vps.example.com:5656。"
+    },
+    "solusvm_tls_fingerprint": {
+      "title": "SolusVM 证书指纹",
+      "description": "只有面板用自签名证书时才填：证书的 SHA-256 指纹。"
+    },
+    "solusvm2_url": {
+      "title": "SolusVM 2 面板地址",
+      "description": "例如 https://vps.example.com。"
+    },
+    "virtualizor_url": {
+      "title": "Virtualizor 面板地址",
+      "description": "用户面板的地址，要带端口，例如 https://vps.example.com:4083。"
+    },
+    "virtualizor_tls_fingerprint": {
+      "title": "Virtualizor 证书指纹",
+      "description": "只有面板用自签名证书时才填：证书的 SHA-256 指纹。"
+    },
+    "proxmox_url": {
+      "title": "Proxmox VE 地址",
+      "description": "节点或集群的地址，要带端口，例如 https://pve.example.com:8006。"
+    },
+    "proxmox_tls_fingerprint": {
+      "title": "Proxmox VE 证书指纹",
+      "description": "只有节点用自签名证书时才填：证书的 SHA-256 指纹（pvenode cert info 会显示）。"
+    },
+    "fly_apps": {
+      "title": "Fly.io 应用",
+      "description": "只列出这些应用的机器。留空就从你的组织里自动查找。"
+    },
+    "fly_orgs": {
+      "title": "Fly.io 组织",
+      "description": "没填应用时，从哪些组织里查找。默认是 personal。"
+    },
+    "custom_webhook_url": {
+      "title": "自定义主机：Webhook 地址",
+      "description": "你自己的 Webhook 所在地址，例如 https://hooks.example.com。自定义主机的开机、关机、续期路径会接在它后面。"
+    },
+    "custom_hosts": {
+      "title": "自定义主机",
+      "description": "没有接口的服务器，每行一台，用分号隔开：name=my-vps; address=203.0.113.10; probe=tcp:22; console=https://panel.example.com/。只填探测时只能看能否连上，不能开关机。填了 probe，还要在这个扩展的“网络与隔离”里允许这个地址。"
+    }
+  },
+  "secrets": {
+    "aws_credentials": {
+      "title": "AWS 凭据",
+      "description": "AWS credentials 文件的全文：含 aws_access_key_id 和 aws_secret_access_key 的 [default] 配置。建议用权限受限的 IAM 用户。"
+    },
+    "gcp_service_account": {
+      "title": "谷歌云服务账号密钥",
+      "description": "服务账号的 JSON 密钥文件全文。只想查看，给 Compute Viewer 角色就够；要开关机和做快照，再给 Compute Instance Admin。用 Cloud Run 时另加 Cloud Run 的角色。多个项目就把多个密钥依次粘贴。"
+    },
+    "oci_config": {
+      "title": "甲骨文云 API 配置",
+      "description": "在甲骨文控制台添加 API 密钥后显示的“配置文件预览”全文，含 user、fingerprint、tenancy 和 region。"
+    },
+    "oci_private_key": {
+      "title": "甲骨文云 API 私钥",
+      "description": "添加 API 密钥时下载的私钥文件全文（PEM，未加密）。"
+    },
+    "pterodactyl_api_key": {
+      "title": "Pterodactyl / Pelican API 密钥",
+      "description": "面板 Account > API Credentials 里的客户端密钥。多个账号每行一个 name=key。"
+    },
+    "solusvm_credentials": {
+      "title": "SolusVM API 密钥和哈希",
+      "description": "面板 API 页里的内容，写成 key:hash。多台服务器每行一个 label=key:hash。"
+    },
+    "solusvm2_api_token": {
+      "title": "SolusVM 2 API 令牌",
+      "description": "SolusVM 2 用户中心里的 API 令牌。多个账号每行一个 name=token。"
+    },
+    "virtualizor_credentials": {
+      "title": "Virtualizor API 密钥和密码",
+      "description": "用户面板 API Credentials 里的内容，写成 key:password。多个账号每行一个 name=key:password。"
+    },
+    "proxmox_api_token": {
+      "title": "Proxmox VE API 令牌",
+      "description": "Proxmox 只显示一次的令牌：user@realm!tokenid=secret。只给 VM.Audit、VM.PowerMgmt、VM.Snapshot 权限；想读虚拟机地址，再给 VM.GuestAgent.Audit。"
+    },
+    "hetzner_api_token": {
+      "title": "Hetzner Cloud API 令牌",
+      "description": "Hetzner Cloud 项目的读写令牌。多个项目每行一个 name=token。"
+    },
+    "digitalocean_api_token": {
+      "title": "DigitalOcean API 令牌",
+      "description": "带 droplet 和 snapshot 权限的个人访问令牌。多个账号每行一个 name=token。"
+    },
+    "vultr_api_key": {
+      "title": "Vultr API 密钥",
+      "description": "Vultr 账户设置里的 API 密钥。多个账号每行一个 name=key。"
+    },
+    "fly_api_token": {
+      "title": "Fly.io API 令牌",
+      "description": "Fly.io 的个人、组织或部署令牌。多个账号每行一个 name=token。"
+    },
+    "render_api_key": {
+      "title": "Render API 密钥",
+      "description": "Account Settings > API Keys 里的密钥。多个账号每行一个 name=key。"
+    },
+    "lightning_api_key": {
+      "title": "Lightning AI 服务账号密钥",
+      "description": "组织管理员在 Service accounts 里创建的密钥（lit_sa_…），给要管理的 teamspace 里的 Member 角色。免费版很可能不能用。密钥 30 天到 1 年后过期。"
+    },
+    "liveterminal_api_token": {
+      "title": "LiveTerminal API 令牌",
+      "description": "LiveTerminal 控制台 API tokens 里新建的令牌。read 令牌只能查看机器和快照；write 令牌还能开机和关机。多个账号每行一个 name=token。"
+    },
+    "custom_webhook_token": {
+      "title": "自定义主机：Webhook 令牌",
+      "description": "选填，至少 8 个字符。每次调用自定义主机的 Webhook 时作为 Bearer 令牌发送。"
+    }
+  },
+  "cloud_hosts": {
+    "gcp": {
+      "name": "谷歌云 Compute Engine"
+    },
+    "gcp-cloud-run": {
+      "name": "谷歌云 Cloud Run",
+      "custom_actions": {
+        "scale_zero": {
+          "title": "空闲时缩到零",
+          "confirm": "把这个 Cloud Run 服务的最少实例数设为 0，让它空闲时缩到零？"
+        },
+        "scale_warm": {
+          "title": "保留 1 个预热实例",
+          "confirm": "把这个 Cloud Run 服务的最少实例数设为 1，始终保留一个预热实例？"
+        },
+        "run_job": {
+          "title": "运行任务",
+          "confirm": "启动这个 Cloud Run 任务的一次新执行？"
+        }
+      }
+    },
+    "aws-app-runner": {
+      "custom_actions": {
+        "redeploy": {
+          "title": "重新部署",
+          "confirm": "为这个 AWS App Runner 服务启动一次新部署？"
+        }
+      }
+    },
+    "oci": {
+      "name": "甲骨文云",
+      "custom_actions": {
+        "keepalive": {
+          "title": "检查会不会被回收"
+        }
+      }
+    },
+    "fly-machines": {
+      "custom_actions": {
+        "suspend": {
+          "title": "挂起",
+          "confirm": "挂起这台 Fly.io 机器？它的内存会保存下来，下次启动从原处继续。"
+        }
+      }
+    },
+    "render": {
+      "custom_actions": {
+        "trigger_deploy": {
+          "title": "重新部署",
+          "confirm": "为这个 Render 服务启动一次新部署？"
+        }
+      }
+    },
+    "pterodactyl": {
+      "name": "Pterodactyl / Pelican 面板"
+    },
+    "custom": {
+      "name": "自定义主机",
+      "custom_actions": {
+        "renew": {
+          "title": "标记已续期",
+          "confirm": "把这台服务器标记为已续期一个周期？如果你为它设置了续期 Webhook，也会调用它。"
+        },
+        "probe": {
+          "title": "检查能否连上"
+        }
+      }
+    }
+  }
+}

@@ -5,13 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
-	"github.com/nwverse/persona/server/internal/identity"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/identity"
 
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/githubdiag"
@@ -135,7 +137,7 @@ func (s *Service) checkDeployed(ctx context.Context, pr string) deployResult {
 
 // Closeouts also check upstream merge status when a running-build receipt already proves deployment.
 func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge bool) deployResult {
-	m := ciPRURL.FindStringSubmatch(pr)
+	m := todobook.CiPRURL.FindStringSubmatch(pr)
 	if m == nil {
 		return deployResult{State: stages.DeployUnverified}
 	}
@@ -323,8 +325,8 @@ func (r deployResult) mergeKnown(previouslyMerged bool) bool {
 	return r.Merge != "" || r.State == stages.DeployOut || previouslyMerged && r.State != stages.DeployUnmerged && !r.NotMerged
 }
 
-func (s *Service) knownDeployMerge(ctx context.Context, t Todo, pr string) bool {
-	if facts := prFacts(t, pr); facts != nil && facts.State == "merged" {
+func (s *Service) knownDeployMerge(ctx context.Context, t todobook.Todo, pr string) bool {
+	if facts := todobook.PrFacts(t, pr); facts != nil && facts.State == "merged" {
 		return true
 	}
 	st, _ := s.stages().Of(ctx, t.ID)
@@ -335,7 +337,7 @@ func (s *Service) knownDeployMerge(ctx context.Context, t Todo, pr string) bool 
 // gateDeployStage is a task turn's stage once checked: a stage at deploy or past it, for a task whose PR (pr, else
 // the one it had) the check holds, comes back to merge (or review: not merged) with the delivery that says so, and a
 // watch that moves it on once the deploy lands. live: the stage stands (checked, or nothing to check it against).
-func (s *Service) gateDeployStage(ctx context.Context, t Todo, stage, pr, machine, session, reply string) (string, bool) {
+func (s *Service) gateDeployStage(ctx context.Context, t todobook.Todo, stage, pr, machine, session, reply string) (string, bool) {
 	if taskview.StageIndex(stage) < taskview.StageIndex("deploy") {
 		return stage, false
 	}
@@ -368,7 +370,7 @@ func (s *Service) gateDeployStage(ctx context.Context, t Todo, stage, pr, machin
 
 // gateDelivery checks a judged delivery against the running hub using an owned or saved PR.
 // A reply naming another PR needs independent confirmation before it can count as merged or deployed.
-func (s *Service) gateDelivery(ctx context.Context, t Todo, d stages.TodoDelivery, pr string, otherPR bool) stages.TodoDelivery {
+func (s *Service) gateDelivery(ctx context.Context, t todobook.Todo, d stages.TodoDelivery, pr string, otherPR bool) stages.TodoDelivery {
 	if pr == "" {
 		pr = t.PRURL
 	}
@@ -398,7 +400,7 @@ var prStatusPassMost = time.Minute
 
 // sweepPRStatusesBounded is sweepPRStatuses, then sweepParkIssues, with its own deadline (prStatusPassMost).
 func (s *Service) sweepPRStatusesBounded(now time.Time) {
-	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), prStatusPassMost) // ended by the stop (stopTasks)
+	ctx, cancel := s.tasks.judging.Detach(context.Background(), prStatusPassMost) // ended by the stop (stopTasks)
 	defer cancel()
 	s.refreshServingCriterionBuilds(ctx)
 	s.sweepPRStatuses(ctx, now)
@@ -410,7 +412,7 @@ func (s *Service) sweepPRStatusesBounded(now time.Time) {
 func (s *Service) sweepDeploys(now time.Time) {
 	defer s.sweepTopicFollowupsBounded(now)
 	defer s.sweepParkRepliesBounded(now)
-	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 2*time.Minute) // ended by the stop (stopTasks)
+	ctx, cancel := s.tasks.judging.Detach(context.Background(), 2*time.Minute) // ended by the stop (stopTasks)
 	defer cancel()
 	watches := s.stages().All(ctx)
 	// The PR facts come after the deploy checks, with a time of their own: slow or hanging forge reads for many PRs
@@ -432,8 +434,8 @@ func (s *Service) sweepDeploys(now time.Time) {
 			continue
 		}
 		w := *stage.Deploy
-		t, ok := s.todoNow(id)
-		if ok && t.DoneAt == nil && t.hasTaskRuntime() {
+		t, ok := s.book().Now(id)
+		if ok && t.DoneAt == nil && t.HasTaskRuntime() {
 			continue // sweepPRs records observations for structured tasks
 		}
 		if !ok || now.Sub(w.Since) > deployWatchMost {
@@ -458,7 +460,7 @@ func (s *Service) sweepDeploys(now time.Time) {
 		case r.State == stages.DeployUnverified:
 			s.stages().Unwatch(ctx, id, w.Since) // nothing to check it against any more: left as it is
 		default:
-			facts := prFacts(t, w.PR)
+			facts := todobook.PrFacts(t, w.PR)
 			w.Merged = r.mergeKnown(w.Merged || w.State == stages.DeployOut || facts != nil && facts.State == "merged")
 			w.Hub, w.State, w.CheckedAt = cmp.Or(r.Hub, hub), r.State, now
 			s.stages().RenewWatch(ctx, id, w)
@@ -480,8 +482,12 @@ func (s *Service) sweepPRs(ctx context.Context, now time.Time, hub string, watch
 	if hub == "" {
 		return
 	}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && !t.Cancelled() }) {
-		structured := t.hasTaskRuntime()
+	var activeTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		activeTasks = s.book().ActiveTracked(ctx, "")
+	}
+	for _, t := range activeTasks {
+		structured := t.HasTaskRuntime()
 		urls := []string{t.PRURL}
 		if structured {
 			if t.PRURL == "" && len(t.PRs) == 0 && t.Delivery == nil {
@@ -507,7 +513,7 @@ func (s *Service) sweepPRs(ctx context.Context, now time.Time, hub string, watch
 	}
 }
 
-func (s *Service) sweepDeliveryPR(ctx context.Context, t Todo, pr, hub string, now time.Time) {
+func (s *Service) sweepDeliveryPR(ctx context.Context, t todobook.Todo, pr, hub string, now time.Time) {
 	key := t.ID
 	if pr != t.PRURL {
 		key += "|" + pr
@@ -520,7 +526,7 @@ func (s *Service) sweepDeliveryPR(ctx context.Context, t Todo, pr, hub string, n
 		return
 	}
 	r := s.checkDeployed(ctx, pr)
-	if t.hasTaskRuntime() {
+	if t.HasTaskRuntime() {
 		if err := s.applyRuntimeDeploy(ctx, t, pr, r, now); err != nil {
 			s.logf("task %s: keep deployment observation: %v", t.ID, err)
 			return
@@ -534,7 +540,7 @@ func (s *Service) sweepDeliveryPR(ctx context.Context, t Todo, pr, hub string, n
 	seen.hub, seen.state, seen.at, seen.deployPR = hub, r.State, now, pr
 	probe.seen[key] = seen
 	probe.mu.Unlock()
-	if t.hasTaskRuntime() {
+	if t.HasTaskRuntime() {
 		return
 	}
 	switch r.State {
@@ -554,7 +560,7 @@ func (s *Service) sweepDeliveryPR(ctx context.Context, t Todo, pr, hub string, n
 
 // applyRuntimeDeploy keeps a checked build and its projected task state in one
 // write. A result for a replaced reference or from an older pass cannot win.
-func (s *Service) applyRuntimeDeploy(ctx context.Context, t Todo, pr string, r deployResult, at time.Time) error {
+func (s *Service) applyRuntimeDeploy(ctx context.Context, t todobook.Todo, pr string, r deployResult, at time.Time) error {
 	switch r.State {
 	case stages.DeployIn, stages.DeployOut, stages.DeployNotIn, stages.DeployUnmerged:
 	default:
@@ -568,7 +574,7 @@ func (s *Service) applyRuntimeDeploy(ctx context.Context, t Todo, pr string, r d
 	if err != nil || in.Excludes(pr) {
 		return err
 	}
-	_, err = s.changeTaskRuntime(ctx, t.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+	_, err = s.changeTaskRuntime(ctx, t.ID, func(_ *todobook.Todo, f stages.Follower) (bool, error) {
 		return s.stages().DeployChecked(ctx, t.ID, stages.NewDeployment(pr, r.State, r.Hub, reason, r.mergeKnown, at), in, f)
 	})
 	return err

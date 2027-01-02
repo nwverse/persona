@@ -37,6 +37,8 @@ const (
 	compatWorkoutIDPath = compatWorkoutsPath + "/{id}"
 	compatMediaPath     = compatPrefix + "/extensions/-health-intake/-/image/{token}"
 
+	compatConversationPreferencesPath = compatPrefix + "/preferences/conversation"
+
 	compatToolsIntakePath   = compatPrefix + "/tools/intake"
 	compatToolsStrengthPath = compatPrefix + "/tools/strength"
 	compatCardsActionPath   = compatPrefix + "/cards/action"
@@ -50,9 +52,9 @@ var (
 	compatAllAccess       = healthapi.AccessFunc(func(healthapi.Capability) bool { return true })
 )
 
-// compatHTTP is the Manager-only compatibility surface. It is intentionally a
-// closed set of exact routes: there is no path/method proxy and no identity or
-// role header here. The Manager authenticates the caller and sets the marker.
+// compatHTTP is the Manager-only compatibility surface with an exact route
+// table. The Manager authenticates the caller and sets the marker before
+// forwarding any route-specific verified device headers.
 func (svc *service) compatHTTP() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+compatItemsPath, svc.compatGetItems)
@@ -61,10 +63,11 @@ func (svc *service) compatHTTP() http.Handler {
 	mux.HandleFunc("POST "+compatIntakePath, svc.compatPostIntake)
 	mux.HandleFunc("DELETE "+compatIntakePath+"/{id}", svc.compatDeleteIntake)
 	mux.HandleFunc("GET "+compatChangesPath, svc.compatIntakeChanges)
-	mux.HandleFunc("POST "+compatUIPath, svc.compatIntakeUI)
+	mux.HandleFunc("POST "+compatUIPath, svc.compatWhenOn("ui", homeUI, svc.compatIntakeUI))
 	mux.HandleFunc("POST "+compatImportPath, svc.compatImportWater)
 	mux.HandleFunc("POST "+compatReminderPath, svc.compatWaterReminder)
-	mux.HandleFunc("POST "+compatTellPath, svc.compatTell)
+	mux.HandleFunc("POST "+compatTellPath, svc.compatWhenOn("shortcuts", quickTell, svc.compatTell))
+	mux.HandleFunc("GET "+compatConversationPreferencesPath, svc.compatGetConversationPreferences)
 	mux.HandleFunc("POST "+compatWorkoutsPath, svc.compatWorkout)
 	mux.HandleFunc("GET "+compatWorkoutIDPath, svc.compatWorkoutReceipt)
 	mux.HandleFunc("GET "+compatMediaPath, svc.compatMedia)
@@ -74,15 +77,28 @@ func (svc *service) compatHTTP() http.Handler {
 	mux.HandleFunc("POST "+compatTellExecutedPath, svc.compatTellExecuted)
 	mux.HandleFunc("POST "+compatWorkoutReportPath, svc.compatWorkoutReport)
 	svc.registerCompatArchiveRoutes(mux)
+	svc.registerCompatOfflineCacheRoutes(mux)
 
 	admitted := svc.admitHTTP(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(compatMarker) != compatMarkerValue {
+		marker := r.Header.Values(compatMarker)
+		if len(marker) != 1 || marker[0] != compatMarkerValue {
 			http.NotFound(w, r)
 			return
 		}
 		admitted.ServeHTTP(w, r)
 	})
+}
+
+// compatWhenOn serves an older entry only while the contribution that does the same is on.
+func (svc *service) compatWhenOn(point, id string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !svc.offers(point, id) {
+			compatWriteError(w, http.StatusServiceUnavailable, "unavailable", compatMessage(svc.compatLanguage(r), "compat.error.unavailable"))
+			return
+		}
+		next(w, r)
+	}
 }
 
 func compatWriteJSON(w http.ResponseWriter, status int, value any) {
@@ -110,6 +126,23 @@ func (svc *service) compatLanguage(r *http.Request) string {
 }
 
 func compatMessage(lang, key string) string { return text(lang, key) }
+
+func (svc *service) compatGetConversationPreferences(w http.ResponseWriter, r *http.Request) {
+	// The standard GET mux pattern also matches HEAD.
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if store := svc.currentConversationPreferences(); store != nil {
+		prefs, _, err := store.load(r.Context())
+		if err == nil {
+			compatWriteJSON(w, http.StatusOK, prefs)
+			return
+		}
+	}
+	compatWriteError(w, http.StatusServiceUnavailable, "unavailable", compatMessage(svc.compatLanguage(r), "compat.error.unavailable"))
+}
 
 func compatDecodeJSON(r *http.Request, w http.ResponseWriter, limit int64, dst any, disallowUnknown, requireEOF bool) error {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
@@ -518,6 +551,10 @@ func (svc *service) compatWaterReminder(w http.ResponseWriter, r *http.Request) 
 		strings.ContainsAny(req.Reminder, "\x00\r\n") ||
 		req.Action != string(intake.ReminderDrink) && req.Action != string(intake.ReminderLog) && req.Action != string(intake.ReminderSnooze) {
 		compatWriteError(w, http.StatusBadRequest, "invalid_reminder", compatMessage(lang, "compat.error.reminder"))
+		return
+	}
+	if !svc.offers("shortcuts", "reminder_"+req.Action) {
+		compatWriteError(w, http.StatusServiceUnavailable, "unavailable", compatMessage(lang, "compat.error.unavailable"))
 		return
 	}
 	amount := req.Amount

@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -131,6 +132,9 @@ func (h *Manager) contributionRoutes(api *http.ServeMux) {
 		}
 		if point == "text_lookup" {
 			h.textLookupChanged()
+		}
+		if point == peoplelookup.PointName {
+			h.peopleLookupChanged()
 		}
 		if point == codeIntelPoint {
 			h.codeIntelChanged()

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -174,14 +175,14 @@ func TestChannelSendSplitsAndKnowsCannotSend(t *testing.T) {
 	for len([]rune(long)) < 500 {
 		long += "会议安排在上午十点。"
 	}
-	if err := s.channelSend(ctx, "examplechat", "ref", long, channel.OutAnswer, "m1"); err != nil {
+	if err := (channelPorts{s}).Send(ctx, "examplechat", "ref", long, channel.OutAnswer, "m1"); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) < 3 || sent[0]["ref"] != "ref#0" || sent[0]["reply_to"] != "m1" || len([]rune(sent[0]["text"].(string))) > 200 {
 		t.Fatalf("sent %v", sent)
 	}
 	refused = true
-	if err := s.channelSend(ctx, "examplechat", "ref2", "短", channel.OutAsk, ""); !errors.Is(err, pushrefuse.ErrCannotSend) {
+	if err := (channelPorts{s}).Send(ctx, "examplechat", "ref2", "短", channel.OutAsk, ""); !errors.Is(err, pushrefuse.ErrCannotSend) {
 		t.Fatalf("cannot_send: %v", err)
 	}
 }
@@ -806,13 +807,21 @@ func TestFeishuMessagesGoInInTheOrderTheyCame(t *testing.T) {
 	})
 	f.answerApp(AppFeishu, FeishuUnreact, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	st := &memStore{}
-	// Putting the "OnIt" reaction on om_1 takes a while (Feishu slow to answer, as it is now and then).
+	// Putting the "OnIt" reaction on om_1 blocks until om_2 and om_3 have arrived (Feishu slow to answer).
+	react1Started := make(chan struct{}, 1)
+	releaseReact1 := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseReact1) })
+	defer unblock()
 	hub := &hubOver{Hub: f, appCall: func(ctx context.Context, p AppCall) (json.RawMessage, error) {
 		if p.AppID == AppFeishu && p.Method == FeishuReact {
 			var m map[string]any
 			_ = json.Unmarshal(p.Params, &m)
 			if m["message_id"] == "om_1" && m["emoji"] == "OnIt" {
-				time.Sleep(300 * time.Millisecond)
+				select {
+				case react1Started <- struct{}{}:
+				default:
+				}
+				<-releaseReact1
 			}
 		}
 		return f.AppCall(ctx, p)
@@ -825,6 +834,16 @@ func TestFeishuMessagesGoInInTheOrderTheyCame(t *testing.T) {
 		if err := s.FeishuMessage(ctx, FeishuMessage{Event: raw}); err != nil {
 			t.Fatal(err)
 		}
+		if m.id == "om_1" {
+			recvWithin(t, react1Started, 5*time.Second, "om_1 OnIt reaction to begin")
+		}
+	}
+	unblock()
+	// The fake records a send before its turn finishes folding the previous run.
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := s.larkModule().Wait(wait); err != nil {
+		t.Fatalf("waiting for all three messages to finish: %v", err)
 	}
 	sent := func() []string {
 		f.mu.Lock()

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexcache"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -23,11 +25,13 @@ type CodexConn struct {
 	nextID                               int64
 	writeMessage                         func([]byte) error
 	ended                                <-chan struct{}
-	onMessage                            func(agentexec.CodexMessage)
+	onMessage                            func(agentexec.CodexMessage) // nil for a process of the node's: its Connection hears
 	// nameGates tells the gate proxy the thread's id once there is one: the process's addresses were opened before it
 	// (assistantLarkEnvNamed). nil when the id was known at the start.
 	nameGates     func(id string)
 	queueRecovery QueueRecovery
+	ledger        codexLedger
+	queueCache    codexcache.WireCache[*CodexConn]
 
 	mu                  sync.Mutex
 	policy              nodekit.CodexPolicy
@@ -62,7 +66,7 @@ type codexReply struct {
 }
 
 // NewCodexConn is p's connection to its app-server. nameGates is nil when p's id was known at the start.
-func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string), writeFrame func(frame []byte) error, onMessage func(*CodexConn, agentexec.CodexMessage)) *CodexConn {
+func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string)) *CodexConn {
 	c := &CodexConn{p: p, key: l.Key, visitorID: string(l.VisitorID), memDir: l.MemDir, pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: ownFiles(l.Files), resumeHome: l.ResumeHome, resumeThread: l.ResumeThread, resumePath: l.ResumePath, nameGates: nameGates,
 		nextID: l.NextID, threadID: l.Thread, turnID: l.Turn, endedTurnID: l.EndedTurn,
@@ -73,11 +77,15 @@ func NewCodexConn(p *Process, l agentexec.CodexLink, nameGates func(id string), 
 	if l.SendNowSubmission != "" {
 		c.sendNowDoubt = &codexSendNowDoubt{steerUnknown: l.SendNowUnknown, submissionID: l.SendNowSubmission, clientMsgID: l.SendNowMessage}
 	}
-	if writeFrame != nil {
-		c.writeMessage = writeFrame
-	}
-	if onMessage != nil {
-		c.onMessage = func(m agentexec.CodexMessage) { onMessage(c, m) }
+	c.writeMessage = func(b []byte) error {
+		if c.ledger.Stale(b) {
+			return nil
+		}
+		if err := p.Write(b); err != nil {
+			return err
+		}
+		c.ledger.Wrote(b)
+		return nil
 	}
 	p.connect(c)
 	return c
@@ -183,6 +191,7 @@ func (c *CodexConn) Lost() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
+	c.queueCache.Retire()
 }
 
 // Exited is lost for a process of the node's: nobody waits for an answer of the phone's any more either.
@@ -193,6 +202,7 @@ func (c *CodexConn) Exited() {
 	for _, cancel := range c.asks {
 		cancel()
 	}
+	c.HandedOver()
 }
 
 // Usable is the thread and turn c is on; open: the app-server runs and is not being let go.

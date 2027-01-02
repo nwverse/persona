@@ -13,11 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,7 +39,7 @@ func orDash(s string) string {
 // and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
 // as a literal too.
 func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithCallerAuthority(kbToolsHost{s}), kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store())).Tool(ctx, name, args)
+	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithCallerAuthority(kbToolsHost{s}), kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store())).Tool(ctx, name, args)
 }
 
 // kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
@@ -356,7 +356,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 // that is the user's alone (userApproval) is refused for ask_escalate.
 func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.Interaction, allow *bool, reason string) (string, error) {
 	todo, routed := s.fleet.cards.AnswersFrom(ix.ID, self, s.isMain(ctx, self))
-	if routed && s.agentCardsToOwner(ctx) {
+	if routed && effectiveCardsToOwner(ctx, s) {
 		if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != ix.SessionID {
 			routed = false
 		}
@@ -456,14 +456,6 @@ var (
 
 // ---- inbox_draft (prompts/mcp/inbox) ----
 
-// placeholderRE: a blank a draft leaves for the user to fill in — text in full-width lenticular brackets, {{…}}.
-var placeholderRE = lazyre.New(`【[^】\n]*】|\{\{[^}\n]*\}\}`)
-
-// draftPlaceholder is the first blank in a draft left to fill in; empty when it has none.
-func draftPlaceholder(text string) string {
-	return placeholderRE.FindString(text)
-}
-
 // toolInboxDraft gives the inbox the draft of the AI twin working in conversation self (docs/assistant/inbox.md, inboxDraft):
 // it waits on the item for the user to send.
 func (s *Service) toolInboxDraft(ctx context.Context, self string, args json.RawMessage) (string, error) {
@@ -476,7 +468,7 @@ func (s *Service) toolInboxDraft(ctx context.Context, self string, args json.Raw
 		return "", errors.New("text is required")
 	}
 	// The user sends it with one tap: a blank left to fill in (a bracketed "by what time") would go out as it is.
-	if p := draftPlaceholder(a.Text); p != "" {
+	if p := outboundtext.DraftPlaceholder(a.Text); p != "" {
 		return "", fmt.Errorf("the draft leaves %s to fill in, and it goes out as it is: leave out what you could not find (say so in note) and submit again", p)
 	}
 	itemID, refused, err := s.inboxDraft(ctx, self, strings.TrimSpace(a.Text), clip(strings.TrimSpace(a.Note), 600), a.Changes, a.ProcessingTurn)

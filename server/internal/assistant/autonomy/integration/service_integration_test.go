@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -44,6 +45,7 @@ type autonomyTestHub struct {
 	inboxPrepare   func(assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error)
 	inboxSend      func(assistantwire.InboxOutboundSendParams) (assistantwire.InboxOutboundSendResult, error)
 	inboxChatTitle func(assistantwire.InboxChatTitleParams) (assistantwire.InboxChatTitleResult, error)
+	sessionItems   func(device, session string) (proto.TurnOriginPage, error)
 	sentOutbounds  []assistantwire.InboxOutboundSendParams
 	sentCh         chan assistantwire.InboxOutboundSendParams
 
@@ -52,6 +54,34 @@ type autonomyTestHub struct {
 	revProbe       chan string
 	revProbePrefix string
 	revProbeSeq    atomic.Int64
+
+	startSession bool
+	wholeTurn    []proto.Item     // when set, every conversation's whole transcript
+	sent         []map[string]any // what assistant.send delivered, in order
+	nodeMu       sync.Mutex
+	nodeCalls    []autonomyNodeCall
+}
+
+type autonomyNodeCall struct {
+	Device string
+	Method string
+	Params json.RawMessage
+}
+
+func (h *autonomyTestHub) nodeCallsList() []autonomyNodeCall {
+	h.nodeMu.Lock()
+	defer h.nodeMu.Unlock()
+	return slices.Clone(h.nodeCalls)
+}
+
+func (h *autonomyTestHub) sessionStartCount() int {
+	n := 0
+	for _, call := range h.nodeCallsList() {
+		if call.Method == "session.start" {
+			n++
+		}
+	}
+	return n
 }
 
 func newAutonomyTestHub(devices ...assistant.Device) *autonomyTestHub {
@@ -95,6 +125,39 @@ func (h *autonomyTestHub) DeviceCall(_ context.Context, call assistant.DeviceCal
 			}
 		}
 		return json.RawMessage(`{"ok":false}`), nil
+	case assistant.DeviceSessionItems:
+		var args struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(call.Params, &args)
+		if h.wholeTurn != nil {
+			return json.Marshal(map[string]any{"items": h.wholeTurn, "has_more": false})
+		}
+		if h.sessionItems != nil {
+			page, err := h.sessionItems(call.Device, args.SessionID)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(page)
+		}
+		return json.RawMessage(`{"items":[]}`), nil
+	case assistant.DeviceAssistantSend:
+		var args map[string]any
+		_ = json.Unmarshal(call.Params, &args)
+		h.sent = append(h.sent, args)
+		return json.Marshal(map[string]any{"session_id": args["session_id"]})
+	case "session.start":
+		h.nodeMu.Lock()
+		h.nodeCalls = append(h.nodeCalls, autonomyNodeCall{Device: call.Device, Method: call.Method, Params: slices.Clone(call.Params)})
+		h.nodeMu.Unlock()
+		if !h.startSession {
+			return json.RawMessage(`{}`), nil
+		}
+		var args struct {
+			Cwd string `json:"cwd"`
+		}
+		_ = json.Unmarshal(call.Params, &args)
+		return json.Marshal(map[string]any{"session": proto.Session{SessionID: "spawned-agent-1", Cwd: args.Cwd, Agent: "claude"}})
 	default:
 		return json.RawMessage(`{}`), nil
 	}
@@ -258,7 +321,7 @@ type autonomyMemStore struct {
 	plans       map[string]db.TaskPlanRow
 	feed        []db.FeedRow
 	claims      map[string]string
-	sentAudit   []db.SentAsUser
+	sentAudit   []connectorwire.SentAsUser
 	failSetting atomic.Bool
 	hookMu      sync.Mutex
 	onSetting   func(key string) error
@@ -291,7 +354,7 @@ func (st *autonomyMemStore) SettleSend(_ context.Context, id, state string) erro
 	return nil
 }
 
-func (st *autonomyMemStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (st *autonomyMemStore) RecordSentAsUser(_ context.Context, row connectorwire.SentAsUser) (int64, error) {
 	st.casMu.Lock()
 	defer st.casMu.Unlock()
 	row.ID = int64(len(st.sentAudit) + 1)
@@ -333,17 +396,17 @@ func (st *autonomyMemStore) SetSentAsUserSettlement(_ context.Context, id int64,
 				st.sentAudit[i].Action = action
 			}
 			if len(targetMerge) > 0 {
-				st.sentAudit[i].Target = db.MergeSentAsUserTargetAddOnly(st.sentAudit[i].Target, targetMerge)
+				st.sentAudit[i].Target = sentstore.MergeSentAsUserTargetAddOnly(st.sentAudit[i].Target, targetMerge)
 			}
 		}
 	}
 	return nil
 }
 
-func (st *autonomyMemStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *autonomyMemStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.casMu.Lock()
 	defer st.casMu.Unlock()
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range st.sentAudit {
 		if connector != "" && row.Connector != connector {
 			continue
@@ -1372,10 +1435,8 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 			t.Fatalf("expected 3 redacted audit entries, got %+v err=%v", list, err)
 		}
 
-		// 3b. Incomplete, truncated or everyone-mentioning previews and full-review cards fail the
-		// autonomous revalidation: the fake executor refuses before counting a send, and the call errors
-		// instead of executing. These attempts record failed audit entries, so they run after the exact
-		// three-success audit assertion above.
+		// 3b. An outward card the write would refuse an autonomous Allow for goes to the owner, from the
+		// prepared-card path and from the hub's own ask, and sends nothing by itself.
 		autonomousYes := true
 		autonomousResolution := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous", Allow: &autonomousYes}
 		for _, tc := range []struct {
@@ -1403,19 +1464,44 @@ func TestAutonomousPR3OutboundExtensionDeviceAndSecurityIsolation(t *testing.T) 
 					t.Fatalf("%s must fail autonomous revalidation", tc.name)
 				}
 				sends := 0
-				outcome, err := svc.AskPreparedCard(ctx, badIx, approval.Operation{Apply: func(_ context.Context, r proto.Resolution) (string, error) {
-					if !proto.AutonomousAllowed(badIx, r, time.Now()) {
-						return "", errors.New("outward write failed autonomous revalidation")
+				for _, path := range []struct {
+					name string
+					ask  func(context.Context, proto.Interaction) error
+				}{
+					{"prepared", func(ctx context.Context, ix proto.Interaction) error {
+						ix.EnforceMessagePreviewReviewFloor() // as the prepared writes mark their own cards
+						_, err := svc.AskPreparedCard(ctx, ix, approval.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+							sends++
+							return "sent", nil
+						}})
+						return err
+					}},
+					{"hub", func(ctx context.Context, ix proto.Interaction) error {
+						_, err := svc.AskCard(ctx, ix)
+						return err
+					}},
+				} {
+					ix := badIx
+					ix.ID += "_" + path.name
+					callCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					done := make(chan error, 1)
+					go func() { done <- path.ask(callCtx, ix) }()
+					select {
+					case c := <-hub.cards:
+						if c.ID != ix.ID {
+							t.Fatalf("%s: card %q, want %q", path.name, c.ID, ix.ID)
+						}
+					case err := <-done:
+						t.Fatalf("%s: settled without the owner's card: %v", path.name, err)
+					case <-time.After(3 * time.Second):
+						t.Fatalf("%s: no owner card", path.name)
 					}
-					sends++
-					return "sent", nil
-				}})
-				if err == nil || sends != 0 || outcome.Text == "sent" {
-					t.Fatalf("%s: err=%v sends=%d outcome=%+v, want revalidation failure with zero sends", tc.name, err, sends, outcome)
+					cancel()
+					<-done
 				}
-				// A failed autonomous attempt must not have reached the owner queue either.
-				if hub.cardCount() != 0 {
-					t.Fatalf("%s: unexpected owner card after rejected autonomous attempt", tc.name)
+				if sends != 0 {
+					t.Fatalf("sent %d times without the owner's answer", sends)
 				}
 			})
 		}

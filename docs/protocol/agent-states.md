@@ -17,6 +17,13 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, no explicit clean stop cause (`task_completed`, `exit`, `idle`, `user`, `timeout`), the session predates the actual machine boot or terminal-host restart boundary (rather than a `personad`-only hot restart, #40735), its last running sighting (when present) falls inside the restart window, and there's no live agent now. "No live agent" needs evidence (#25955): the pane's host has answered this node since it started (a host that fails or times out has not; until then the row stays `offline` and no stop cause is recorded), and no claude process has the session open | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
 
+After an Antigravity turn ends, a known future timer or cron wake from `schedule` can also give the session
+`background_waiting`. Every remaining non-daemon task must be a confirmed scheduled wait. An active command,
+other Monitor, subagent, workflow, or foreground turn takes precedence. Direction tree rows carry the same optional
+`background_waiting` flag for their Agents and filed sessions. A waiting Agent stays listed under its open task.
+Direction `running` keeps counting working rows, including waits, for older clients. The optional `executing` signal
+reports active work and can be explicitly false. Clients that use it fall back to `running` when it is absent.
+
 A session or summary row may also carry `unseen_result: true` while a card is pending.
 The manager sets it when this session's host finished a reply the owner has not opened,
 using the same two-second allowance as Unread. A running or blocked turn never sets it.
@@ -281,7 +288,7 @@ Decisions (when herdr says `done` / `idle` / `unknown`; `blocked` and `working` 
   in a herdr, Tern, Rex or Orca pane, node reads its screen in the background every 5 seconds (the list doesn't wait for the read). If the bottom is a dialog (`screen.Choosing`) it's recorded as `blocked`, `attention_reason` is the dialog's first line, and the "last said" in the App list and the assistant's `agents_list` shows that line.
   Why: Claude Code 2.1.309's auto mode billing notice blocked 3 Agents for several minutes; herdr reported done and Persona showed Unread.
   Orca reports permission dialogs and the ones it recognizes (`blocked`, "dialog open") itself; any other dialog it calls the turn being over, so its panes are read too, the plain text being enough (#17042).
-- **An allow Claude did not take** (#3752, `node/allowwatch.go`): whatever herdr says, `working` included. Once node hands a PermissionRequest
+- **An allow Claude did not take** (#3752, `node/hooks/allowwatch.go`): whatever herdr says, `working` included. Once node hands a PermissionRequest
   hook an allow (a terminal Agent's, not the assistant's), it reads the pane 1.5 s later; a dialog still at the bottom (`screen.DialogHead`) lists
   the session as `blocked` with the dialog's first line as `attention_reason`, so the manager makes its screen card. The pane is read again every
   3 s while the dialog stays, until it is gone (or after 3 minutes); keys pressed into the pane drop what was read at once.

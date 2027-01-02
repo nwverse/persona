@@ -105,6 +105,14 @@ func (c *distillFileCache[T]) forgetLocked(key distillSourceKey) {
 // read holds mu from the path stat through any refill, so a lookup and a write-through cannot race to publish an
 // entry. The decoder receives the read error so callers can preserve their existing treatment of partial reads.
 func (c *distillFileCache[T]) read(key distillSourceKey, path string, decode func([]byte, error) T) T {
+	return c.readCacheable(key, path, func(raw []byte, err error) (T, bool) {
+		return decode(raw, err), true
+	})
+}
+
+// readCacheable is read with an explicit cacheability decision from decode. Returning cacheable=false prevents
+// transient decode failures (such as a BlobCodec open error) from pinning a bad fallback value in the cache.
+func (c *distillFileCache[T]) readCacheable(key distillSourceKey, path string, decode func([]byte, error) (T, bool)) T {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	info, err := os.Stat(path)
@@ -118,7 +126,7 @@ func (c *distillFileCache[T]) read(key distillSourceKey, path string, decode fun
 			return value
 		}
 	}
-	return c.fill(key, path, decode)
+	return c.fillCacheable(key, path, decode)
 }
 
 // match returns the saved value if the path still names the version read. The caller holds mu.
@@ -130,6 +138,12 @@ func (c *distillFileCache[T]) match(key distillSourceKey, info os.FileInfo) (T, 
 // fill reads through one handle so a replacement between the path stat and open cannot pair a value with the
 // wrong stamp. The caller holds mu.
 func (c *distillFileCache[T]) fill(key distillSourceKey, path string, decode func([]byte, error) T) T {
+	return c.fillCacheable(key, path, func(raw []byte, err error) (T, bool) {
+		return decode(raw, err), true
+	})
+}
+
+func (c *distillFileCache[T]) fillCacheable(key distillSourceKey, path string, decode func([]byte, error) (T, bool)) T {
 	c.forgetLocked(key)
 	c.reads++
 	if c.beforeOpen != nil {
@@ -137,13 +151,14 @@ func (c *distillFileCache[T]) fill(key distillSourceKey, path string, decode fun
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return decode(nil, err)
+		value, _ := decode(nil, err)
+		return value
 	}
 	defer f.Close()
 	before, statErr := f.Stat()
 	raw, err := io.ReadAll(f)
-	value := decode(raw, err)
-	if err == nil && statErr == nil && int64(len(raw)) == before.Size() {
+	value, cacheable := decode(raw, err)
+	if cacheable && err == nil && statErr == nil && int64(len(raw)) == before.Size() {
 		c.remember(key, f, before, value)
 	}
 	return value
@@ -232,7 +247,21 @@ func decodeTopicMark(raw []byte, err error) topicMark {
 
 // distillSummaryHash reads a chat summary's digest without keeping its text in the cache.
 func (s *Store) distillSummaryHash(id string) string {
-	return s.distillHashes.read(distillSourceKey{KindChat, id}, s.path(KindChat, id, "summary.md"), hashDistillSummary)
+	path := s.path(KindChat, id, "summary.md")
+	return s.distillHashes.readCacheable(distillSourceKey{KindChat, id}, path, func(raw []byte, err error) (string, bool) {
+		if err != nil {
+			if codec, _ := s.blobCodecConfig(); codec != nil {
+				// Partial reads of a sealed blob cannot be authenticated; do not hash or cache raw bytes.
+				return "", false
+			}
+			return hashDistillSummary(raw, err), false
+		}
+		decoded, openErr := s.openFileIfSealed(path, raw)
+		if openErr != nil {
+			return "", false
+		}
+		return hashDistillSummary(decoded, nil), true
+	})
 }
 
 // hashDistillSummary uses any bytes returned with a read error, as Store.Summary does. An empty summary has no digest.
@@ -359,6 +388,8 @@ func (c distillLogCount) matchesMeta(savedStamp distillFileStamp, meta projectDi
 func (s *Store) distillLogLines(slug string, meta projectDistillMeta) int {
 	key := distillSourceKey{KindProject, slug}
 	c := &s.distillLogCounts
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings/mainbackground"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue/integration"
@@ -22,7 +25,7 @@ import (
 
 // autoRetryTask plans one supervised task whose start fails with startErr until fail starts have been tried, and
 // waits for its start to settle: linked to an Agent, or failed for good.
-func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail int) Todo {
+func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail int) todobook.Todo {
 	t.Helper()
 	s.startAutoRetry = []time.Duration{time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond}
 	s.taskRetry = time.Millisecond
@@ -40,18 +43,18 @@ func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail in
 		f.mu.Unlock()
 	})
 	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
+	for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 		known[todo.ID] = true
 	}
 	raw, err := json.Marshal(briefTask(map[string]any{"title": "build the sample report"}))
 	requireSupervisionOK(t, err)
 	requireSupervisionOK(t, supervisionEditError(s.toolTaskPlan(context.Background(), "conv1", raw)))
-	var found Todo
+	var found todobook.Todo
 	waitFor(t, "the task's start to settle", func() bool {
 		if s.taskStarting.Load() != 0 {
 			return false
 		}
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
+		for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 			if known[todo.ID] {
 				continue
 			}
@@ -71,8 +74,8 @@ func autoRetryTask(t *testing.T, s *Service, f *fakeHub, startErr error, fail in
 	return found
 }
 
-func stuckSignals(list []superviseSignal, kind string) []superviseSignal {
-	var out []superviseSignal
+func stuckSignals(list []supervisequeue.Signal, kind string) []supervisequeue.Signal {
+	var out []supervisequeue.Signal
 	for _, g := range list {
 		if g.Kind == kind {
 			out = append(out, g)
@@ -186,7 +189,7 @@ func TestDefiniteStartFailureWakesTheSupervisorThenEscalatesToMain(t *testing.T)
 		t.Fatalf("escalated before the supervisor's time: %+v", got)
 	}
 	up := s.stuckWatch(ctx, now.Add(stuckEscalateAfter+time.Minute), nil)
-	failSupervisionIf(t, len(up) != 1 || up[0].Kind != sigStuckEscalated || up[0].To != "conv1" || up[0].Recipient != "conv_lead", "escalation = %+v", up)
+	failSupervisionIf(t, len(up) != 1 || up[0].Kind != supervisequeue.SigStuckEscalated || up[0].To != "conv1" || up[0].Recipient != "conv_lead", "escalation = %+v", up)
 	requireSupervisionEqual(t, s.digestTo(ctx, s.settings(ctx), up[0]), "conv1", "the escalation goes to %q, want the main conversation")
 	if got := s.stuckWatch(ctx, now.Add(stuckEscalateAfter+10*time.Minute), nil); len(got) != 0 {
 		t.Fatalf("escalated twice: %+v", got)
@@ -235,27 +238,27 @@ func TestStuckEscalationUsesOriginalWakeReceipt(t *testing.T) {
 			assignSupervisor(t, s, todo.ID, lead.SessionID)
 			wakeAt := time.Now().Add(-time.Minute)
 			setTodoDue(t, s, todo.ID, wakeAt.Add(-time.Minute))
-			if woke := s.stuckWatch(ctx, wakeAt, nil); len(woke) != 1 || woke[0].Kind != sigStuck {
+			if woke := s.stuckWatch(ctx, wakeAt, nil); len(woke) != 1 || woke[0].Kind != supervisequeue.SigStuck {
 				t.Fatalf("initial wake = %+v", woke)
 			}
 			s.sendDigest(ctx)
 			at := wakeAt.Add(stuckEscalateAfter + time.Minute)
 			up := s.stuckWatch(ctx, at, nil)
-			failSupervisionIf(t, len(up) != 1 || up[0].Kind != sigStuckEscalated || up[0].To != main.SessionID, "escalation = %+v", up)
+			failSupervisionIf(t, len(up) != 1 || up[0].Kind != supervisequeue.SigStuckEscalated || up[0].To != main.SessionID, "escalation = %+v", up)
 			wake := up[0].WakeDelivery
 			failSupervisionIf(t, wake == nil || wake.Phase != tc.phase || wake.QueueAgeSeconds <= 0 || !strings.Contains(wake.Blocker, tc.blocker), "wake delivery = %+v", wake)
 			entry, ok := s.digestEntry(ctx, up[0], "")
 			failSupervisionIf(t, !ok || !strings.Contains(s.renderQueuedDigest(ctx, main.SessionID, []prompts.SuperviseEntry{entry}), tc.wording), "main conversation escalation = %+v", entry)
 			if tc.name == "hub queue" {
-				g, _ := pendingSuperviseSignal(s, todo.ID, sigStuck)
+				g, _ := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigStuck)
 				lead.Status = proto.StatusIdle
 				integration.CheckDeadlineRelay(t, func() time.Time {
-					pending, ok := pendingSuperviseSignal(s, todo.ID, sigStuck)
-					stored := storedSupervisePending(t, s)[g.id()]
+					pending, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigStuck)
+					stored := storedSupervisePending(t, s)[g.ID()]
 					failSupervisionIf(t, !ok || !stored.NotBefore.Equal(pending.NotBefore), "pending deadline mismatch")
 					return pending.NotBefore
 				}, func() { s.releaseHolds([]proto.Session{lead}) }, func() {
-					s.restoreDeferred([]superviseSignal{g}, time.Now(), time.Time{}, lead.SessionID)
+					s.restoreDeferred([]supervisequeue.Signal{g}, time.Now(), time.Time{}, lead.SessionID)
 				}, func() {
 					simulateSupervisionRestart(t, s)
 					s.restoreSupervisePending(ctx)
@@ -273,7 +276,7 @@ func TestStuckEscalationUsesOriginalWakeReceipt(t *testing.T) {
 				f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: texts[0], TS: time.Now()})
 				advanceRelayLook(t, s, lead.SessionID, 0)
 				drainRelayTest(t, s, lead)
-				failSupervisionIf(t, s.queuedFor(lead.SessionID) != 0 || f.sentTo(lead.SessionID) != 1, "recovery did not confirm the original wake without resending")
+				failSupervisionIf(t, s.relays.QueueCount(lead.SessionID) != 0 || f.sentTo(lead.SessionID) != 1, "recovery did not confirm the original wake without resending")
 			}
 			s.stuck.mu.Lock()
 			s.stuck.loaded = false // read the incident from storage on the next pass
@@ -298,24 +301,24 @@ func TestStuckWakeHandledInTimeIsNotEscalated(t *testing.T) {
 		t.Fatalf("duplicate first pass = %+v", got)
 	}
 	acted := now.Add(10 * time.Minute)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.FollowedUpAt = &acted; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.FollowedUpAt = &acted; return true })))
 	if got := s.stuckWatch(ctx, now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 0 {
 		t.Fatalf("a handled wake was escalated or repeated: %+v", got)
 	}
 	// Handling the failed attempt retires it even if no replacement has started yet.
-	again := stuckSignals(s.stuckWatch(ctx, acted.Add(stuckAfter+time.Minute), nil), sigStuck)
+	again := stuckSignals(s.stuckWatch(ctx, acted.Add(stuckAfter+time.Minute), nil), supervisequeue.SigStuck)
 	failSupervisionIf(t, len(again) != 0, "handled failure woke again: %+v", again)
 }
 
 func TestStuckOfOpenTasks(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	worker := TodoAgent{MachineID: "box", SessionID: "s1", LinkedAt: now.Add(-3 * time.Hour)}
+	worker := todobook.TodoAgent{MachineID: "box", SessionID: "s1", LinkedAt: now.Add(-3 * time.Hour)}
 	session := func(state string, moved time.Duration) proto.Session {
 		return proto.Session{MachineID: "box", SessionID: "s1", State: state, UpdatedAt: now.Add(-moved)}
 	}
 	for _, tc := range []struct {
 		name     string
-		edit     func(*Todo)
+		edit     func(*todobook.Todo)
 		agents   []proto.Session
 		starting bool
 		progress time.Time
@@ -323,44 +326,44 @@ func TestStuckOfOpenTasks(t *testing.T) {
 	}{
 		{name: "never started for over an hour", want: stuckNotStarted},
 		{name: "a start still queued or on its way", starting: true},
-		{name: "handed out under an hour ago", edit: func(t *Todo) { t.CreatedAt = now.Add(-50 * time.Minute) }},
-		{name: "its agent stopped long ago", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
+		{name: "handed out under an hour ago", edit: func(t *todobook.Todo) { t.CreatedAt = now.Add(-50 * time.Minute) }},
+		{name: "its agent stopped long ago", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateIdle, 70*time.Minute)}, want: stuckStopped},
-		{name: "its agent waits for a usage limit reset", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} }, agents: []proto.Session{limitTurn("s1", now.Add(time.Hour), false)}},
-		{name: "its agent was closed", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} }, want: stuckStopped},
-		{name: "working with no progress for over an hour", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
+		{name: "its agent waits for a usage limit reset", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} }, agents: []proto.Session{limitTurn("s1", now.Add(time.Hour), false)}},
+		{name: "its agent was closed", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} }, want: stuckStopped},
+		{name: "working with no progress for over an hour", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateWorking, 65*time.Minute)}, want: stuckNoProgress},
-		{name: "working and moved recently", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
+		{name: "working and moved recently", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateWorking, 5*time.Minute)}},
-		{name: "real progress seen recently", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
+		{name: "real progress seen recently", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateWorking, 65*time.Minute)}, progress: now.Add(-10 * time.Minute)},
-		{name: "a report recently", edit: func(t *Todo) {
-			t.Agents = []TodoAgent{worker}
-			t.Supervision.Progress = &TaskProgress{Kind: "progress", At: now.Add(-5 * time.Minute)}
+		{name: "a report recently", edit: func(t *todobook.Todo) {
+			t.Agents = []todobook.TodoAgent{worker}
+			t.Supervision.Progress = &todobook.TaskProgress{Kind: "progress", At: now.Add(-5 * time.Minute)}
 		}, agents: []proto.Session{session(proto.StateWorking, 65*time.Minute)}},
-		{name: "waiting for an answer", edit: func(t *Todo) { t.Agents = []TodoAgent{worker} },
+		{name: "waiting for an answer", edit: func(t *todobook.Todo) { t.Agents = []todobook.TodoAgent{worker} },
 			agents: []proto.Session{session(proto.StateNeedsYou, 3*time.Hour)}},
-		{name: "parked until a time still to come", edit: func(t *Todo) {
-			t.Supervision.State = reviewParked
-			t.Supervision.Reviews = []TaskReview{{At: now.Add(-3 * time.Hour), Verdict: reviewParked, Until: now.Add(2 * time.Hour)}}
+		{name: "parked until a time still to come", edit: func(t *todobook.Todo) {
+			t.Supervision.State = todobook.ReviewParked
+			t.Supervision.Reviews = []todobook.TaskReview{{At: now.Add(-3 * time.Hour), Verdict: todobook.ReviewParked, Until: now.Add(2 * time.Hour)}}
 		}},
-		{name: "parked and its time long gone", edit: func(t *Todo) {
-			t.Supervision.State = reviewParked
-			t.Supervision.Reviews = []TaskReview{{At: now.Add(-3 * time.Hour), Verdict: reviewParked, Until: now.Add(-2 * time.Hour)}}
+		{name: "parked and its time long gone", edit: func(t *todobook.Todo) {
+			t.Supervision.State = todobook.ReviewParked
+			t.Supervision.Reviews = []todobook.TaskReview{{At: now.Add(-3 * time.Hour), Verdict: todobook.ReviewParked, Until: now.Add(-2 * time.Hour)}}
 		}, want: stuckNotStarted},
-		{name: "parked, its time came only minutes ago", edit: func(t *Todo) {
-			t.Supervision.State = reviewParked
-			t.Supervision.Reviews = []TaskReview{{At: now.Add(-3 * time.Hour), Verdict: reviewParked, Until: now.Add(-5 * time.Minute)}}
+		{name: "parked, its time came only minutes ago", edit: func(t *todobook.Todo) {
+			t.Supervision.State = todobook.ReviewParked
+			t.Supervision.Reviews = []todobook.TaskReview{{At: now.Add(-3 * time.Hour), Verdict: todobook.ReviewParked, Until: now.Add(-5 * time.Minute)}}
 		}},
-		{name: "a decision with the owner", edit: func(t *Todo) { t.Supervision.State = reviewNeedsUser }},
-		{name: "the owner's check", edit: func(t *Todo) { t.Supervision.State = reviewUserCheck }},
-		{name: "waiting for review", edit: func(t *Todo) { t.Supervision.State = reviewPending }},
-		{name: "its supervisor acted recently", edit: func(t *Todo) {
+		{name: "a decision with the owner", edit: func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewNeedsUser }},
+		{name: "the owner's check", edit: func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewUserCheck }},
+		{name: "waiting for review", edit: func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewPending }},
+		{name: "its supervisor acted recently", edit: func(t *todobook.Todo) {
 			at := now.Add(-20 * time.Minute)
 			t.Supervision.FollowedUpAt = &at
 		}},
-		{name: "not supervised", edit: func(t *Todo) { t.Supervision = nil }},
-		{name: "cancelled", edit: func(t *Todo) {
+		{name: "not supervised", edit: func(t *todobook.Todo) { t.Supervision = nil }},
+		{name: "cancelled", edit: func(t *todobook.Todo) {
 			at := now.Add(-2 * time.Hour)
 			t.CancelledAt = &at
 		}},
@@ -393,18 +396,18 @@ func TestStuckWatchWakesForASilentOpenTaskThenEscalates(t *testing.T) {
 		t.Fatalf("woke before an hour without progress: %+v", got)
 	}
 	woke := s.stuckWatch(ctx, start.Add(stuckAfter+time.Minute), nil)
-	failSupervisionIf(t, len(woke) != 1 || woke[0].Kind != sigStuck || !strings.Contains(woke[0].Detail, "no Agent has started"), "wake = %+v", woke)
+	failSupervisionIf(t, len(woke) != 1 || woke[0].Kind != supervisequeue.SigStuck || !strings.Contains(woke[0].Detail, "no Agent has started"), "wake = %+v", woke)
 	requireSupervisionEqual(t, s.digestTo(ctx, s.settings(ctx), woke[0]), "conv_lead", "the wake goes to %q, want its supervisor")
 	up := s.stuckWatch(ctx, start.Add(stuckAfter+stuckEscalateAfter+2*time.Minute), nil)
-	failSupervisionIf(t, len(up) != 1 || up[0].Kind != sigStuckEscalated || up[0].To != "conv1", "escalation = %+v", up)
+	failSupervisionIf(t, len(up) != 1 || up[0].Kind != supervisequeue.SigStuckEscalated || up[0].To != "conv1", "escalation = %+v", up)
 
 	parked, err := s.createTodo(ctx, "sample parked task", "wait for the sample event", "conv1", "")
 	requireSupervisionOK(t, err)
 	requireSupervisionOK(t, s.superviseTodo(ctx, parked.ID, "conv1", []string{"the event came"}, 0))
 	late := start.Add(3 * time.Hour)
-	if _, _, err := s.updateSupervision(ctx, parked.ID, func(v *Supervision) bool {
-		v.State = reviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: start, Verdict: reviewParked, Until: late.Add(time.Hour), WaitingOn: parkSomeoneElse, Parks: 1})
+	if _, _, err := s.updateSupervision(ctx, parked.ID, func(v *todobook.Supervision) bool {
+		v.State = todobook.ReviewParked
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: start, Verdict: todobook.ReviewParked, Until: late.Add(time.Hour), WaitingOn: todobook.ParkSomeoneElse, Parks: 1})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -424,7 +427,7 @@ func TestFailedStartSharesOneInitialWakeWithWatch(t *testing.T) {
 	var incident *stuckIncident
 	s.readStuckLedger(t.Context(), func(doc *stuckLedger) { incident = doc.Incidents[todo.ID] })
 	failSupervisionIf(t, incident == nil || incident.Cause != stuckFailed, "missing escalation backstop: %+v", incident)
-	if got := s.stuckWatch(t.Context(), now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 1 || got[0].Kind != sigStuckEscalated {
+	if got := s.stuckWatch(t.Context(), now.Add(stuckEscalateAfter+time.Minute), nil); len(got) != 1 || got[0].Kind != supervisequeue.SigStuckEscalated {
 		t.Fatalf("unhandled failure lost escalation: %+v", got)
 	}
 }
@@ -442,27 +445,33 @@ func TestQueuedStuckRechecksHandlingAndRestartBeforeWatch(t *testing.T) {
 				doc.Incidents = map[string]*stuckIncident{todo.ID: {Key: "old", Cause: stuckFailed, WokeAt: old}}
 				return true
 			})
-			s.todos.mu.Lock()
-			task := s.todos.todos[todo.ID]
-			task.DoneAt, task.StartError = &old, "launch failed"
-			switch action {
-			case "followup":
-				task.Supervision.FollowedUpAt = &now
-			case "retry":
-				task.DoneAt, task.StartError, task.ReopenedAt = nil, "", &now
-			case "continues":
-				task.DoneAt, task.StartError = nil, ""
-				task.Agents = []TodoAgent{{MachineID: "box", SessionID: "replacement", LinkedAt: now}}
-			case "new failure":
-				task.DoneAt = &now
+			bookEditRow(s, todo.ID, func(task *todobook.Todo) {
+				task.DoneAt, task.StartError = &old, "launch failed"
+				switch action {
+				case "followup":
+					task.DoneAt, task.StartError = &old, "launch failed"
+				case "retry":
+					task.DoneAt, task.StartError, task.ReopenedAt = nil, "", &now
+				case "continues":
+					task.DoneAt, task.StartError = nil, ""
+					task.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "replacement", LinkedAt: now}}
+				case "new failure":
+					task.DoneAt = &now
+				}
+			})
+			if action == "followup" {
+				ledger := seedSupervisionCopy(t, s, todo.ID)
+				ledger.FollowedUpAt = &now
+				if _, _, seedErr := seedSupervisionValue(t.Context(), s, todo.ID, ledger); seedErr != nil {
+					t.Fatal(seedErr)
+				}
 			}
-			s.todos.mu.Unlock()
-			for _, kind := range []string{sigStuck, sigStuckEscalated} {
+			for _, kind := range []string{supervisequeue.SigStuck, supervisequeue.SigStuckEscalated} {
 				key := "old"
-				if kind == sigStuckEscalated {
+				if kind == supervisequeue.SigStuckEscalated {
 					key = "escalated@old"
 				}
-				failSupervisionIf(t, s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: kind, Key: key}), "%s survived %s before watch reconciliation", kind, action)
+				failSupervisionIf(t, s.stuckSignalHolds(t.Context(), supervisequeue.Signal{Todo: todo.ID, Kind: kind, Key: key}), "%s survived %s before watch reconciliation", kind, action)
 			}
 		})
 	}
@@ -480,20 +489,20 @@ func TestUserCheckSuppressesQueuedAndFreshStuck(t *testing.T) {
 			})
 			setState := func(state string) {
 				t.Helper()
-				if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool {
 					v.State = state
 					return true
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			signals := []superviseSignal{
-				{Todo: todo.ID, Kind: sigStuck, Key: cause},
-				{Todo: todo.ID, Kind: sigStuckEscalated, Key: "escalated@" + cause},
+			signals := []supervisequeue.Signal{
+				{Todo: todo.ID, Kind: supervisequeue.SigStuck, Key: cause},
+				{Todo: todo.ID, Kind: supervisequeue.SigStuckEscalated, Key: "escalated@" + cause},
 			}
-			setState(reviewRework)
+			setState(todobook.ReviewRework)
 			failSupervisionIf(t, !s.stuckSignalHolds(t.Context(), signals[0]), "fixture must have a live stuck incident")
-			setState(reviewUserCheck)
+			setState(todobook.ReviewUserCheck)
 			for _, g := range signals {
 				if _, ok, _ := s.digestEntryRecheck(t.Context(), g, "", true); ok {
 					t.Fatalf("%s survived user verification", g.Kind)
@@ -512,7 +521,7 @@ func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
 	var key string
 	s.readStuckLedger(t.Context(), func(doc *stuckLedger) { key = doc.Incidents[todo.ID].Key })
 	failedAt := time.Now()
-	failure := superviseSignal{Todo: todo.ID, Kind: sigFailed, At: failedAt, Generation: failedAt}
+	failure := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigFailed, At: failedAt, Generation: failedAt}
 	if _, ok := s.digestEntry(t.Context(), failure, ""); !ok {
 		t.Fatal("current failure was hidden")
 	}
@@ -525,10 +534,10 @@ func TestFailedStartRetryDiscardsQueuedFailureAndStuck(t *testing.T) {
 	if _, ok := s.digestEntry(t.Context(), failure, ""); ok {
 		t.Fatal("old failure survived retry")
 	}
-	failSupervisionIf(t, s.stuckSignalHolds(t.Context(), superviseSignal{Todo: todo.ID, Kind: sigStuck, Key: key}), "old stuck survived retry")
+	failSupervisionIf(t, s.stuckSignalHolds(t.Context(), supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStuck, Key: key}), "old stuck survived retry")
 }
 
-func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
+func r3Deadline(t *testing.T, mode string) (*Service, todobook.Todo, time.Time) {
 	s, f, todo := plannedTask(t, nil)
 	t0 := time.Now().UTC()
 	at, old := t0.Add(70*time.Minute), t0.Add(-time.Hour).Truncate(time.Minute)
@@ -545,19 +554,19 @@ func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 		mustDo(t, err)
 		fresh := roundAgentOn(t, s, todo.ID, longAgent)
 		f.setSessions("box", proto.Session{SessionID: fresh, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: t0})
-		s.taskWorking(t.Context(), "box", fresh, startRow{})
+		s.taskWorking(t.Context(), "box", fresh, turns.StartRow{})
 		waitFor(t, "replacement start to settle", func() bool { return !s.tasks.starts.TaskStartOnWay(todo.ID) })
 	} else {
-		s.todos.mu.Lock()
-		for k := range s.todos.todos[todo.ID].Agents {
-			s.todos.todos[todo.ID].Agents[k].LinkedAt = t0.Add(-8 * time.Hour)
-		}
-		s.todos.mu.Unlock()
+		bookEditRow(s, todo.ID, func(task *todobook.Todo) {
+			for k := range task.Agents {
+				task.Agents[k].LinkedAt = t0.Add(-8 * time.Hour)
+			}
+		})
 		if mode == "resume" {
-			_, _, _ = s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.ResumedAt = &t0; return true })
+			_, _, _ = s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool { v.ResumedAt = &t0; return true })
 		}
 	}
-	_, _, err = s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
+	_, _, err = s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool {
 		until := at.Add(30 * time.Minute)
 		v.QuietSince, v.QuietUntil = &t0, &until
 		return true
@@ -568,7 +577,7 @@ func r3Deadline(t *testing.T, mode string) (*Service, Todo, time.Time) {
 func r3Check(t *testing.T, mode string) {
 	s, todo, at := r3Deadline(t, mode)
 	if mode == "resume" {
-		g := superviseSignal{Todo: todo.ID, Kind: sigStuck, Key: "overdue@previous"}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStuck, Key: "overdue@previous"}
 		s.updateStuckLedger(t.Context(), func(doc *stuckLedger) bool {
 			doc.Incidents = supervisequeue.Incidents{todo.ID: {Key: g.Key, Cause: stuckOverdue, WokeAt: time.Now().Add(-time.Minute)}}
 			return true
@@ -598,10 +607,10 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	failSupervisionIf(t, q.Supervision.QuietUntil == nil || q.Supervision.QuietSince == nil, "M5")
 	c.UpdatedAt = now.Add(-3 * time.Hour)
 	for _, g := range watchSignals(q, []proto.Session{c}, now) {
-		failSupervisionIf(t, g.Kind == sigStalled, "M3 %+v", g)
+		failSupervisionIf(t, g.Kind == supervisequeue.SigStalled, "M3 %+v", g)
 	}
 	u, si := now.Add(90*time.Minute), now.Add(-30*time.Minute)
-	qt := Todo{ID: "tq", Supervision: &Supervision{ExpectMinutes: 30, QuietUntil: &u, QuietSince: &si}}
+	qt := todobook.Todo{ID: "tq", Supervision: &todobook.Supervision{ExpectMinutes: 30, QuietUntil: &u, QuietSince: &si}}
 	for _, off := range []int{-60, -12, -9, -6, -3, 0} {
 		at := now.Add(time.Duration(off) * time.Minute)
 		if _, told := s.noProgressSignal(qt, spinning(at, 0), at); told {
@@ -612,9 +621,9 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	if z := todoNow(s, id).Supervision; z.QuietUntil != nil || z.QuietSince != nil {
 		t.Fatal("M6")
 	}
-	_, _, err = s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
+	_, _, err = s.updateSupervision(t.Context(), id, func(v *todobook.Supervision) bool {
 		su, uu := now.Add(-10*time.Minute), now.Add(time.Hour)
-		v.State, v.Round, v.QuietSince, v.QuietUntil = reviewPending, 1, &su, &uu
+		v.State, v.Round, v.QuietSince, v.QuietUntil = todobook.ReviewPending, 1, &su, &uu
 		return true
 	})
 	mustDo(t, err)
@@ -622,4 +631,9 @@ func TestQuietWindowWiringChain(t *testing.T) {
 	if z := todoNow(s, id).Supervision; z.QuietUntil != nil || z.QuietSince != nil {
 		t.Fatal("M7")
 	}
+}
+
+func stuckLedgerTask(now time.Time) todobook.Todo {
+	return todobook.Todo{ID: "todo_sample", Title: "sample", CreatedAt: now.Add(-3 * time.Hour),
+		Supervision: &todobook.Supervision{Supervisor: "conv1", UpdatedAt: now.Add(-3 * time.Hour)}}
 }

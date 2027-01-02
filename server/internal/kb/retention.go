@@ -289,6 +289,8 @@ func (s *Store) PruneSelected(now time.Time, sel *Selection, ret Retention) (rem
 			s.syncIndexIfExists()
 		}
 	}()
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.chatMu.Lock()
 	defer s.chatMu.Unlock()
 	s.lockArchive()
@@ -304,7 +306,10 @@ func (s *Store) PruneSelected(now time.Time, sel *Selection, ret Retention) (rem
 	for _, id := range chatIDs {
 		n, rp, incomplete := s.pruneChatLocked(id, sel, ret, cut, livePool)
 		removed += n
-		refsPruned = refsPruned || rp
+		if rp {
+			refsPruned = true
+			s.notifyContextPut(KindChat, id, nil, "", false)
+		}
 		poolIncomplete = poolIncomplete || incomplete
 	}
 	if poolIncomplete {

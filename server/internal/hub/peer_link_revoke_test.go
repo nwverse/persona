@@ -18,10 +18,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -230,7 +231,7 @@ func runPeerLinkHelloScenario(t *testing.T, dialerID, tokenID string, onHello fu
 
 func TestRunPeerLinkRejectsRevokedUnpairedAndStoppingDuringHello(t *testing.T) {
 	const remote, credential = "hub-remote", "tok-peer-1"
-	revoke := func(h *Hub) { h.revoked(credential) }
+	revoke := func(h *Hub) { h.devtok.devices.RevokeCredential(credential, h.revocationDeps()) }
 	for _, tc := range []struct {
 		name, dialer, token string
 		change              func(*Hub)
@@ -307,7 +308,7 @@ func TestRunPeerLinkRejectsRevokedUnpairedAndStoppingDuringHello(t *testing.T) {
 
 			// Race revocation and shutdown concurrently against in-flight runPeerLink registration.
 			var stopWG sync.WaitGroup
-			stopWG.Go(func() { h.revoked(credID) })
+			stopWG.Go(func() { h.devtok.devices.RevokeCredential(credID, h.revocationDeps()) })
 			stopWG.Go(h.peerComponent().StopPeerLinks)
 			stopWG.Wait()
 			wg.Wait()
@@ -367,7 +368,7 @@ func TestRegisterLinkLookupTokenMeshPersistNoDeadlock(t *testing.T) {
 		})
 		wg.Go(func() {
 			for range iters {
-				_, ok, err := h.lookupToken(ctx, tok)
+				_, ok, err := h.devtok.devices.Resolve[principal](ctx, tok, h.credentialLookupDeps())
 				if err != nil || !ok {
 					t.Errorf("lookupToken failed: ok=%v err=%v", ok, err)
 					return

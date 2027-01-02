@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -23,7 +25,7 @@ func (c *Component) recordPlacementHit(ctx context.Context, machine, key string,
 	if ctx.Value(suppressPlacementHitKey{}) == true {
 		return
 	}
-	c.host.PlacementHit(ctx, machine, key, args)
+	c.placementHit(ctx, machine, key, args)
 }
 
 type pipelineStageTarget struct {
@@ -32,6 +34,7 @@ type pipelineStageTarget struct {
 	role       assistantwire.CollaborationRoleSlug
 	launcher   string
 	readonly   bool
+	review     bool
 	parallel   bool
 }
 
@@ -48,6 +51,7 @@ func pipelineStageTargets(stages []assistantwire.RolePipelineStage) []pipelineSt
 					stageID:    string(st.ID),
 					role:       role,
 					readonly:   true,
+					review:     true,
 					parallel:   true,
 				})
 			}
@@ -59,6 +63,7 @@ func pipelineStageTargets(stages []assistantwire.RolePipelineStage) []pipelineSt
 			role:       st.Role,
 			launcher:   strings.TrimSpace(st.Launcher),
 			readonly:   st.ReadOnly,
+			review:     st.Reviews(),
 		})
 	}
 	return out
@@ -117,6 +122,57 @@ func (c *Component) PipelineStageCompatibility(
 	return nil
 }
 
+// ReadersTakePlan reports whether every read-only start of a task uses an Agent that can be started in plan: the task's
+// own Agent, when own says it is one of them, and the reading stages of its pipeline. They start on the task's computer; with anywhere, the hub may also place
+// it on any computer it reaches, and each that can run it counts. A start that does not resolve yet on the task's own
+// computer answers for itself, but a task without one needs a computer that can tell.
+func (c *Component) ReadersTakePlan(ctx context.Context, req LaunchResolveReq, p *assistantwire.RolePipeline, own, anywhere bool) bool {
+	named := strings.TrimSpace(req.Draft.Machine)
+	var reads []func(machine string) LaunchResolveReq
+	if own {
+		reads = append(reads, func(string) LaunchResolveReq { return req })
+	}
+	if p != nil {
+		for _, target := range pipelineStageTargets(p.Stages) {
+			if target.readonly {
+				reads = append(reads, func(machine string) LaunchResolveReq { return stageCompatibilityReq(req, target, machine, req.Lang) })
+			}
+		}
+	}
+	if len(reads) == 0 {
+		return true
+	}
+	var machines []string
+	if named != "" {
+		machines = append(machines, named)
+	}
+	if anywhere {
+		for _, d := range c.host.DeviceList(devicelist.WithCachedDevices(ctx)) {
+			if d.Reachable && d.ID != named {
+				machines = append(machines, d.ID)
+			}
+		}
+	}
+	known := false
+	for _, machine := range machines {
+		runs, takesPlan := true, true
+		for _, read := range reads {
+			launcher, _, err := c.TaskStartCompatibilityModel(withSuppressedPlacementHits(ctx), read(machine), machine)
+			fit := StartAgent{Agent: launcher} // as a start takes one its computer does not list (StartAgentForResolved)
+			if l, ok := c.TargetMachineLauncher(ctx, machine, launcher); ok {
+				fit = LauncherStartAgent(l)
+			}
+			runs = runs && err == nil
+			takesPlan = takesPlan && fit.StartMode(proto.ModePlan) != ""
+		}
+		if runs && !takesPlan {
+			return false
+		}
+		known = known || runs || machine == named
+	}
+	return known
+}
+
 func stageCompatibilityReq(base LaunchResolveReq, target pipelineStageTarget, machine string, lang i18n.Lang) LaunchResolveReq {
 	req := base
 	req.Lang = lang
@@ -151,7 +207,8 @@ func stageCompatibilityReq(base LaunchResolveReq, target pipelineStageTarget, ma
 	if target.readonly {
 		d.Capability = "readonly"
 		d.LegacyPermissionMode = "plan"
-		d.ReadonlyElsewhere = !target.parallel
+		d.PipelineReview = target.review && base.Draft.PipelineReview
+		d.ReadonlyElsewhere = !target.review
 	}
 	req.Draft = d
 	return req

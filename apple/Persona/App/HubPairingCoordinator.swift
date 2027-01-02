@@ -41,14 +41,26 @@ final class HubPairingCoordinator {
     /// functions (HubLinks.swift), which save it (`saveRegistry`).
     var registry: HubRegistry
     /// The group hub-level pages show (`selectHub`); the first group when it is not one of them.
-    var hubGroup: String
+    var hubGroup: String {
+        didSet { hubGroupNow = hubGroup }
+    }
+    /// Unobserved mirror of `hubGroup` for `AppModel.protectedSessionKeys()` (P5).
+    @ObservationIgnored private(set) var hubGroupNow: String
     /// What a Settings disconnect is signing this device out of (HubSignOut.swift); nil when none runs.
     var hubSignOut: HubSignOutScope?
     /// One per group, in the registry's order; the demo's alone in Demo Mode.
     var links: [HubLink] = [] {
         didSet {
+            linksNow = links
             onLinksDidChange?(oldValue, links)
         }
+    }
+    /// Unobserved mirror of `links` for `AppModel.protectedSessionKeys()` (P5).
+    @ObservationIgnored private(set) var linksNow: [HubLink] = []
+
+    /// Active hub group resolved without `@Observable` tracking (`hub?.group ?? ""`).
+    var hubGroupForActiveLinkNow: String {
+        linksNow.first(where: { $0.group == hubGroupNow })?.group ?? linksNow.first?.group ?? ""
     }
     /// The machine whose engine the pairing asks for (a newly paired group's hub machine).
     var pairingEngineMachine: MachineRef?
@@ -72,6 +84,14 @@ final class HubPairingCoordinator {
     /// Active background wake leases (silent push, HealthKit workout wake); suspending links while
     /// another lease is held would cut short an in-flight background tool call.
     @ObservationIgnored var backgroundWakeLeases: Set<UUID> = []
+    /// Active in-flight `phone_*` tool calls that hold a UIKit background task assertion so the background grace
+    /// window does not disconnect their live socket before `tool_result` flushes.
+    @ObservationIgnored var inFlightPhoneTools: [UUID: UIBackgroundTaskIdentifier] = [:]
+    /// Tracks a phone-tool assertion whose expiration handler fired synchronously inside `beginBackgroundTask`.
+    @ObservationIgnored var phoneToolExpiredDuringBegin: UUID?
+    /// True once the background grace window has ended (whether it suspended links or deferred to active background
+    /// work); cleared on foreground return or when a new background grace window starts.
+    @ObservationIgnored var backgroundGraceExpired = false
 
     /// Wired by `AppModel` to react to link list mutations (question read pairings & herdr tab-name groups).
     @ObservationIgnored var onLinksDidChange: ((_ oldValue: [HubLink], _ newValue: [HubLink]) -> Void)?
@@ -99,6 +119,7 @@ final class HubPairingCoordinator {
     ) {
         self.registry = registry
         self.hubGroup = hubGroup
+        self.hubGroupNow = hubGroup
         self.registryUnreadable = registryUnreadable
         self.readHubRegistry = readHubRegistry
         self.hubSelectionDefaults = hubSelectionDefaults
@@ -137,6 +158,9 @@ final class HubPairingCoordinator {
         model.restoreSaved()
         start(in: model)
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
     }
 
     /// What `StreamingText` asks for, prepared off the main thread as events arrive.
@@ -406,7 +430,10 @@ final class HubPairingCoordinator {
         }
         if let ssh, ssh.isUsable {
             let direct = ssh.always ? false : await HubRoute.healthProbe(.init(config: new))
-            if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url) }
+            if !direct {
+                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url)
+                new = new.scoped(to: SSHTunnels.pairingID)
+            }
         }
         let client = pairingClient(for: new)
         let pairedMachines: [Machine]
@@ -483,6 +510,9 @@ final class HubPairingCoordinator {
         link.live.connect(registry.primary(group)?.config ?? new)
         model.pushWatchConfigs()
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
         #if DEBUG
         if saveRegistryForTests != nil { return }
         #endif
@@ -539,7 +569,8 @@ final class HubPairingCoordinator {
         var tried: [HubRoute.Tried] = []
         if let ssh, ssh.isUsable, ssh.always {
             try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-            let first = candidates[0]
+            var first = candidates[0]
+            first.config = first.config.scoped(to: SSHTunnels.pairingID)
             let res = await inspectTunneled(first)
             tried = [.init(candidate: first, outcome: res.outcome, at: Date())]
             if res.outcome == .answers {
@@ -553,7 +584,8 @@ final class HubPairingCoordinator {
             tried = probe.tried
             if winner == nil, let ssh, ssh.isUsable {
                 try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-                let first = candidates[0]
+                var first = candidates[0]
+                first.config = first.config.scoped(to: SSHTunnels.pairingID)
                 let res = await inspectTunneled(first)
                 tried.append(.init(candidate: first, outcome: res.outcome, at: Date()))
                 if res.outcome == .answers {
@@ -742,6 +774,9 @@ final class HubPairingCoordinator {
         hubLink.live.connect(registry.primary(group)?.config ?? savedConfig)
         model.pushWatchConfigs()
         PushRegistrar.shared.registerIfPossible()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
         let recordedDeviceID = didTradeToken ? resolvedDeviceID : nil
         if !isolatedKeychain {
             Task {
@@ -895,6 +930,9 @@ final class HubPairingCoordinator {
         PortForwarder.shared.closeAll() // no hub left for a forwarded port to reach
         LoopbackCertificateTrustStore.shared.reset()
         LiveActivityController.shared.endAll() // its buttons would talk to a hub we no longer know
+        #if os(iOS)
+        LiveActivityController.shared.forgetHubReports()
+        #endif
         // No key may open a push any more: the notification extension tries every key left (PushCrypto.allKeys).
         for g in Set(registry.groups).union(PushCrypto.allKeys().map(\.group)) { PushCrypto.removeKey(group: g) }
         links = []
@@ -991,8 +1029,9 @@ final class HubPairingCoordinator {
             + "不要再安排下一次唤醒，回复一句「循环已停止」即可。") // i18n-ignore
     }
 
-    /// Everything again from every group's hub (pull to refresh, coming back to the app).
-    func refresh(in model: AppModel) async {
+    /// Reconciles non-pushed settings and metadata across hubs when a quick foreground return keeps every socket
+    /// alive and skips the full snapshot/fleet refresh (`readSnapshot` / `loadFleets`).
+    func refreshForegroundSettings(in model: AppModel) {
         guard let api = model.api else { return }
         Task { await model.loadPins() }
         Task { await model.loadAgentsDisplay() }
@@ -1000,7 +1039,11 @@ final class HubPairingCoordinator {
         // shows here when the user comes back.
         if model.assistantConfig != nil { Task { await model.refreshAssistant() } }
         for link in links { model.scheduleManagerRosterRefresh(link.group) }
-        for link in links { if let api = model.api(link.group) { Task { await TranslationSwitch.shared.read(api) } } }
+        for link in links {
+            if let groupAPI = model.api(link.group) {
+                Task { await TranslationSwitch.shared.read(groupAPI) }
+            }
+        }
         Task {
             let writes = model.muteWrites, saves = model.notifyPrefsWrites
             if let p = try? await api.notifyPrefs(device: PushRegistrar.deviceID) {
@@ -1012,6 +1055,12 @@ final class HubPairingCoordinator {
                 if saves == model.notifyPrefsWrites { LiveActivityController.shared.settings(p) }
             }
         }
+    }
+
+    /// Everything again from every group's hub (pull to refresh, coming back to the app).
+    func refresh(in model: AppModel) async {
+        guard model.api != nil else { return }
+        refreshForegroundSettings(in: model)
         // Not after the prefs above: a hub-level hub out of reach held every group's fleet back by its timeout (#4705).
         Task { await loadFleets(in: model) }
         await withTaskGroup(of: Void.self) { tasks in
@@ -1067,6 +1116,7 @@ final class HubPairingCoordinator {
             if removalRevision == model.machineRemovalRevision[group] { replaceMachines(group, machines, in: model) }
             // refresh() already reconciles the loaded paging window and its counts.
             model.replaceInteractions(group, ixs, askedAt: asked)
+            model.summariesChanged() // the watch and the widgets keep no title a card no longer has
             link.live.ensureConnected()
         } catch {
             // The title says Waiting for Network / Connecting…; with several groups one unreachable is not an error to show.

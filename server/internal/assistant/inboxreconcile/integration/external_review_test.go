@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	record0 "github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,7 +31,7 @@ func externalReviewItem() record.InboxItem {
 	return record.InboxItem{
 		ID: "request", Source: "push", Kind: assistant.KindDM, Last: "one", UpdatedAt: now, StartedAt: now,
 		Tier: record.TierFYI, TriagedAt: "one", ExternalRouteOf: "one", ExternalAsked: "event", ExternalReviewGen: 7,
-		Handling: &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now},
+		Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &now},
 		ExternalReview: &w.InboxExternalReview{SessionRef: w.SessionRef{SessionID: "work", MachineID: "server"},
 			SourceCursor: "one", EventKey: "event", Generation: 7, DeadlineAt: now.Add(time.Minute)},
 	}
@@ -133,7 +134,7 @@ func TestExternalSupervisorRejectsWithoutMutation(t *testing.T) {
 				it.ExternalReview.MachineID = "elsewhere"
 			case "session":
 				session = "other"
-				it.Handoffs = []assistant.InboxHandoff{{SessionID: session, MachineID: "server"}}
+				it.Handoffs = []assistantwire.InboxHandoff{{SessionID: session, MachineID: "server"}}
 			case "unassigned":
 				it.ExternalReview.SessionID = ""
 			case "cursor":
@@ -276,7 +277,7 @@ func TestExternalHandoffCannotConcludeProtectedReviewAfterTimeout(t *testing.T) 
 		if !urgent {
 			it.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReaction, Reaction: "OK", Position: "ack"}
 		}
-		it.Handoffs = []assistant.InboxHandoff{{SessionID: "work", MachineID: "server"}}
+		it.Handoffs = []assistantwire.InboxHandoff{{SessionID: "work", MachineID: "server"}}
 		s, st := reviewService(t, it)
 		args := map[string]any{"item": it.ID, "kind": "conclusion", "outcome": "done", "text": "Resolved", "summary": "Already read"}
 		if err := submitReview(t, s, "work", args); err == nil || readStoredInboxItem(t, st, it.ID).DoneAt != nil {
@@ -290,7 +291,7 @@ func TestExternalReviewRejectsHistoricalHandoff(t *testing.T) {
 		for _, outcome := range []string{"done", "fyi"} {
 			t.Run(end+"-"+outcome, func(t *testing.T) {
 				it := externalReviewItem()
-				it.Handoffs = []assistant.InboxHandoff{{SessionID: "work", MachineID: "server"}}
+				it.Handoffs = []assistantwire.InboxHandoff{{SessionID: "work", MachineID: "server"}}
 				if end == "timeout" {
 					it.ExternalReview, it.Handling, it.Tier = nil, nil, record.TierAction
 					it.ExternalReviewGen++
@@ -402,7 +403,7 @@ func TestExternalReviewNewHandoffAfterScreening(t *testing.T) {
 	for _, event := range []string{"handback", "timeout", "offer", "urgent", "acknowledged", "later review"} {
 		t.Run(event, func(t *testing.T) {
 			it := externalReviewItem()
-			it.Handoffs = []assistant.InboxHandoff{{MachineID: "server", SessionID: "work", Op: oldOp, At: it.StartedAt.Add(-time.Minute)}}
+			it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "work", Op: oldOp, At: it.StartedAt.Add(-time.Minute)}}
 			if event != "handback" {
 				it.ExternalReview, it.Handling, it.Tier = nil, nil, record0.TierAction
 				it.ExternalReviewGen++
@@ -602,9 +603,9 @@ func TestExternalReviewLegacyQueuedHandoffFailsClosed(t *testing.T) {
 
 func TestExternalReviewSuggestHandoffConfirmationAllowsWriteBack(t *testing.T) {
 	it := externalReviewItem()
-	it.ExternalReview, it.Handling = nil, &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
+	it.ExternalReview, it.Handling = nil, &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
 	it.ExternalReviewGen = 7
-	it.Handoffs = []assistant.InboxHandoff{{MachineID: "server", SessionID: "work", At: time.Now().Add(-time.Minute), ReviewGeneration: 6}}
+	it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "work", At: time.Now().Add(-time.Minute), ReviewGeneration: 6}}
 	it.Agent = &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "processing", ProcessingTurn: "turn"}
 	raw, err := json.Marshal(it)
 	if err != nil {
@@ -812,7 +813,7 @@ func TestExternalReviewPreReviewHandoffStaysBlockedAfterClassify(t *testing.T) {
 			now := time.Now().UTC().Add(-2 * time.Minute)
 			it := externalReviewItem()
 			it.ExternalPath = []w.ExternalRef{ref}
-			it.Handoffs = []assistant.InboxHandoff{{MachineID: "server", SessionID: "prior", Op: oldOp, At: now.Add(-time.Minute)}}
+			it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "prior", Op: oldOp, At: now.Add(-time.Minute)}}
 			if tc.endReview == "timeout" {
 				it.ExternalReview, it.Handling, it.Tier = nil, nil, record.TierAction
 				it.ExternalReviewGen++
@@ -865,7 +866,7 @@ func TestExternalReviewPreReviewHandoffStaysBlockedAfterClassify(t *testing.T) {
 			nextItem.Tier = record.TierFYI
 			nextItem.TriagedAt = "two"
 			nextItem.TriageRev = 0
-			nextItem.Handling = &assistant.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &later}
+			nextItem.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, Since: &later}
 			nextItem.ExternalReview = &w.InboxExternalReview{
 				EventKey:     "event-2",
 				SourceCursor: "two",
@@ -953,7 +954,7 @@ func TestExternalReviewPreReviewHandoffStaysBlockedAfterClassify(t *testing.T) {
 			Title: "Track task", Preview: "Track this", Tier: record.TierAction,
 			ExternalRouteOf: "one", ExternalAsked: "offer-event", ExternalReviewGen: 0,
 			UpdatedAt: now, StartedAt: now,
-			Handoffs: []assistant.InboxHandoff{{MachineID: "server", SessionID: "work", Op: oldOp, At: now.Add(-time.Minute)}},
+			Handoffs: []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "work", Op: oldOp, At: now.Add(-time.Minute)}},
 		}
 		s, st := reviewService(t, it)
 		slotRequest(t, s, it.ID+"/done", `{"done":true}`)

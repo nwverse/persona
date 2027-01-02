@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 // eventLog notes what happened in what order.
@@ -108,7 +108,7 @@ func (e *recallEnv) send(age time.Duration) int64 {
 }
 
 // put writes a row of its own, as if the gate had.
-func (e *recallEnv) put(row db.SentAsUser) int64 {
+func (e *recallEnv) put(row connectorwire.SentAsUser) int64 {
 	e.t.Helper()
 	row.At = time.Now()
 	id, err := e.st.RecordSentAsUser(context.Background(), row)
@@ -119,12 +119,12 @@ func (e *recallEnv) put(row db.SentAsUser) int64 {
 	return id
 }
 
-func (e *recallEnv) confirm(_ context.Context, _ db.SentAsUser) error {
+func (e *recallEnv) confirm(_ context.Context, _ connectorwire.SentAsUser) error {
 	e.events.add("confirm")
 	return nil
 }
 
-func (e *recallEnv) recall(id int64) (db.SentAsUser, error) {
+func (e *recallEnv) recall(id int64) (connectorwire.SentAsUser, error) {
 	return e.h.RecallSent(context.Background(), id, e.confirm)
 }
 
@@ -203,10 +203,10 @@ func TestRecallSentRefuses(t *testing.T) {
 		{"a connector that is gone", func(e *recallEnv) int64 { id := e.send(0); e.h.connectors.Remove("example"); return id }, RecallNotRecallable},
 		{"a write that gave no ref", func(e *recallEnv) int64 { e.c.ref = ""; return e.send(0) }, RecallNotRecallable},
 		{"a kind of message it cannot take back", func(e *recallEnv) int64 {
-			return e.put(db.SentAsUser{Connector: "example", Action: "example_note", MessageRef: "5"})
+			return e.put(connectorwire.SentAsUser{Connector: "example", Action: "example_note", MessageRef: "5"})
 		}, RecallNotRecallable},
 		{"a send an extension recorded", func(e *recallEnv) int64 {
-			return e.put(db.SentAsUser{Connector: "example", Action: sentRecordAction, MessageRef: "5"})
+			return e.put(connectorwire.SentAsUser{Connector: "example", Action: sentRecordAction, MessageRef: "5"})
 		}, RecallNotRecallable},
 		{"a message older than the window", func(e *recallEnv) int64 { return e.send(24*time.Hour + time.Second) }, RecallTooOld},
 		{"a message older than the connector allows", func(e *recallEnv) int64 { e.c.limit = 2 * time.Hour; return e.send(3 * time.Hour) }, RecallTooOld},
@@ -303,15 +303,15 @@ func TestRecallSentNeedsTheUsersWord(t *testing.T) {
 	}
 
 	declined := errors.New("the user said no")
-	var saw db.SentAsUser
-	row, err := e.h.RecallSent(context.Background(), id, func(_ context.Context, r db.SentAsUser) error { saw = r; return declined })
+	var saw connectorwire.SentAsUser
+	row, err := e.h.RecallSent(context.Background(), id, func(_ context.Context, r connectorwire.SentAsUser) error { saw = r; return declined })
 	if !errors.Is(err, declined) || codeOf(err) != "" || saw.ID != id || e.c.askedCount() != 0 || e.recalledAt(id) != nil || row.RecalledAt != nil {
 		t.Fatalf("declined: %v, saw %+v, asked %d, marked %v", err, saw, e.c.askedCount(), e.recalledAt(id))
 	}
 
 	// A request that went away while the user was asked has not tried anything.
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err = e.h.RecallSent(ctx, id, func(context.Context, db.SentAsUser) error { cancel(); return nil })
+	_, err = e.h.RecallSent(ctx, id, func(context.Context, connectorwire.SentAsUser) error { cancel(); return nil })
 	if !errors.Is(err, context.Canceled) || e.c.askedCount() != 0 || e.recalledAt(id) != nil {
 		t.Fatalf("gone while asking: %v, asked %d", err, e.c.askedCount())
 	}

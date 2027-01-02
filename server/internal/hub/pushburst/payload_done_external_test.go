@@ -22,3 +22,35 @@ func TestDonePushOfATableOrFoldedAnswer(t *testing.T) {
 		}
 	}
 }
+
+func TestWithKindDisambiguatesSessionDonePayloads(t *testing.T) {
+	base := func(l i18n.Lang) map[string]any {
+		return pushburst.DonePayloadIn(l, "m1", "box", "s1", "Title", "Body")
+	}
+	for _, kind := range []string{"done", "assistant", "reply"} {
+		p := pushburst.WithKind(kind, base)(i18n.En)
+		if got := p["kind"]; got != kind {
+			t.Fatalf("kind = %v, want %q", got, kind)
+		}
+		if cat := p["aps"].(map[string]any)["category"]; cat != "SESSION_DONE" {
+			t.Fatalf("category = %v, want SESSION_DONE", cat)
+		}
+	}
+	// Existing kind is never overwritten.
+	preset := pushburst.WithKind("assistant", func(i18n.Lang) map[string]any {
+		return map[string]any{"kind": "reply"}
+	})(i18n.En)
+	if preset["kind"] != "reply" {
+		t.Fatalf("existing kind overwritten: %v", preset["kind"])
+	}
+	// To-do decision payloads are never stamped with kind="assistant" so per-todo tags do not collapse per session.
+	for _, sample := range []map[string]any{
+		{"todo_id": "todo_1", "machine_id": "m1", "session_id": "s1"},
+		{"todo": map[string]any{"id": "todo_2"}, "machine_id": "m1", "session_id": "s1"},
+	} {
+		got := pushburst.WithKind("assistant", func(i18n.Lang) map[string]any { return sample })(i18n.En)
+		if _, stamped := got["kind"]; stamped {
+			t.Fatalf("decision payload unexpectedly stamped with kind: %v", got)
+		}
+	}
+}

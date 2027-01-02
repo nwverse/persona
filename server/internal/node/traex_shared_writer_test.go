@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -150,7 +152,7 @@ func TestTraexSharedAppServerTwoConversationsInOneProject(t *testing.T) {
 		if sC.PaneID != "" || sC.Status != proto.StatusOffline {
 			t.Fatalf("external shared-server thread became a live session or bound to a terminal: %+v", sC)
 		}
-		if fileExists(n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadC})) {
+		if fileExists(n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadC, ""))) {
 			t.Fatal("cold offline shared-server thread C was eagerly projected")
 		}
 		// Native herdr-core status required no screen reads.
@@ -426,10 +428,10 @@ func TestTraexSharedAppServerNeverAssignsUnrelatedConversationToTerminal(t *test
 // Native Herdr lifecycle reports (Working/Done/Blocked/Idle) agree with the displayed conversation and are
 // not clobbered by title/screen scraping, while synthetic custom:persona idle fallback retains screen detection.
 func TestTraexPreservesNativeHerdrLifecycle(t *testing.T) {
-	if got := fromHerdrAgent("", herdr.Agent{Agent: "traecli", PaneID: "w1:p1"}).Agent; got != traexAgent {
+	if got := classic.FromHerdrAgent("", herdr.Agent{Agent: "traecli", PaneID: "w1:p1"}).Agent; got != traexAgent {
 		t.Fatalf("fromHerdrAgent(traecli) = %q, want %q", got, traexAgent)
 	}
-	if got := fromHerdrAgent("", herdr.Agent{Agent: "trae", PaneID: "w1:p1"}).Agent; got != "trae" {
+	if got := classic.FromHerdrAgent("", herdr.Agent{Agent: "trae", PaneID: "w1:p1"}).Agent; got != "trae" {
 		t.Fatalf("fromHerdrAgent(trae) = %q, want trae (IDE must stay distinct)", got)
 	}
 
@@ -569,7 +571,7 @@ func TestTraexCompletionMetadataAndStoppedThreadHistoryRefresh(t *testing.T) {
 		m[threadB].LastText != "Completed check B." || m[threadB].UpdatedAt.IsZero() {
 		t.Fatalf("phase 1 B: %+v", m[threadB])
 	}
-	coldProjected := n.codexAppHistoryFile(codexSource{home: n.traexHome(), thread: threadCold})
+	coldProjected := n.codexAppHistoryFile(codexdaemon.NewSource(n.traexHome(), threadCold, ""))
 	if fileExists(coldProjected) {
 		t.Fatal("phase 1 eagerly projected cold offline history")
 	}

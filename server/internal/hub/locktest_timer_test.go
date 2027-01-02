@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push/lockteststore"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -16,7 +16,7 @@ import (
 type lockTestCountingStore struct {
 	sharedStore
 	mu        sync.Mutex
-	tests     []db.LockTest
+	tests     []lockteststore.LockTest
 	due, next int
 	attempted map[string]time.Time
 }
@@ -37,11 +37,11 @@ func (s *lockTestCountingStore) NextLockTestDue(context.Context) (*time.Time, er
 	return next, nil
 }
 
-func (s *lockTestCountingStore) DueLockTests(_ context.Context, at time.Time) ([]db.LockTest, error) {
+func (s *lockTestCountingStore) DueLockTests(_ context.Context, at time.Time) ([]lockteststore.LockTest, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.due++
-	var out []db.LockTest
+	var out []lockteststore.LockTest
 	for _, t := range s.tests {
 		if t.Status == "scheduled" && !t.DueAt.After(at) {
 			out = append(out, t)
@@ -88,7 +88,7 @@ func TestLockTestDispatcherSleepsWhenIdleAndWakesOnSchedule(t *testing.T) {
 	// Scheduling a test (as serveLockTest does) re-arms the timer for its due time.
 	dueAt := time.Now().Add(time.Second)
 	store.mu.Lock()
-	store.tests = append(store.tests, db.LockTest{TestID: "lt_timer", DeviceID: "d", DueAt: dueAt, Status: "scheduled"})
+	store.tests = append(store.tests, lockteststore.LockTest{TestID: "lt_timer", DeviceID: "d", DueAt: dueAt, Status: "scheduled"})
 	store.mu.Unlock()
 	h.lockTests.wake()
 	deadline := time.Now().Add(5 * time.Second)
@@ -129,12 +129,12 @@ func TestLockTestWait(t *testing.T) {
 		return func(d time.Duration) bool { return d == want }
 	}
 	check("nothing scheduled", false, is(lockTestRecheck), false)
-	store.tests = []db.LockTest{{TestID: "far", DueAt: time.Now().Add(time.Hour), Status: "scheduled"}}
+	store.tests = []lockteststore.LockTest{{TestID: "far", DueAt: time.Now().Add(time.Hour), Status: "scheduled"}}
 	check("far test is clamped to the recheck", false, is(lockTestRecheck), false)
-	store.tests = append(store.tests, db.LockTest{TestID: "soon", DueAt: time.Now().Add(10 * time.Second), Status: "scheduled"})
+	store.tests = append(store.tests, lockteststore.LockTest{TestID: "soon", DueAt: time.Now().Add(10 * time.Second), Status: "scheduled"})
 	check("soon test", false, func(d time.Duration) bool { return d > 9*time.Second && d <= 10*time.Second }, true)
 	// An overdue test left after a dispatch (lost claim, batch limit) is retried like the old ticker, not in a busy loop.
-	store.tests = append(store.tests, db.LockTest{TestID: "overdue", DueAt: time.Now().Add(-time.Second), Status: "scheduled"})
+	store.tests = append(store.tests, lockteststore.LockTest{TestID: "overdue", DueAt: time.Now().Add(-time.Second), Status: "scheduled"})
 	check("overdue test before a dispatch", false, is(0), true)
 	check("overdue test after a dispatch", true, is(lockTestRetry), true)
 }

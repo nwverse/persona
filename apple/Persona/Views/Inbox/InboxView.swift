@@ -1174,7 +1174,7 @@ struct InboxPage: View {
 
     private func agentRow(_ ix: Interaction) -> some View {
         Button { open(ix) } label: {
-            InboxAgentRow(interaction: ix, machine: model.machine(ix.machineRef), machineName: model.machine(ix.machineRef)?.title ?? ix.machineID)
+            InboxAgentRow(interaction: ix, session: ix.bot == nil ? nil : model.session(ix.sessionKey), machine: model.machine(ix.machineRef), machineName: model.machine(ix.machineRef)?.title ?? ix.machineID)
         }
         .buttonStyle(.plain)
         .disabled(picked != nil)
@@ -1184,8 +1184,10 @@ struct InboxPage: View {
     }
 
     @ViewBuilder private func row(_ it: InboxItem) -> some View {
+        // The row card folds the AI twin's draft to four lines and carries no sender picker: Send opens
+        // `InboxDraftSheet` for the full text and an explicit sender choice instead of sending from the list (U1 A2).
         let content = InboxRow(item: it, showAccount: accounts.count > 1, activeFolder: foldersShown ? activeFolder : nil, sending: store.sending.contains(it.key),
-                               send: { text in Task { await store.send(it, text: text, changes: it.agent?.changes ?? []) } }, edit: { editingDraft = it })
+                               send: { _ in editingDraft = it }, edit: { editingDraft = it })
         if let picked {
             let on = picked.contains(it.key)
             HStack(alignment: .top, spacing: Theme.Space.m) {

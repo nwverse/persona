@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -18,7 +19,7 @@ import (
 func (n *Service) RepositorySourceAllowed(identity repository.Identity, cloneURL string) bool {
 	return managedworkspace.SourceAllowed(identity, cloneURL, func(path string) bool {
 		path = n.resolveHomeAlias(path)
-		return n.host.OffLimits(path) == nil && managedworkspace.NoLinks(path) == nil
+		return n.paths.OffLimits(path) == nil && managedworkspace.NoLinks(path) == nil
 	})
 }
 
@@ -30,8 +31,8 @@ func (n *Service) WorkspaceLocalSource(ctx context.Context, raw json.RawMessage)
 	fail := func(code repository.LocalSourceError) (any, error) {
 		return taskworkspace.LocalSource{Error: code}, nil
 	}
-	cwd, err := n.host.RealPath(filepath.Clean(in.Cwd))
-	if err != nil || n.host.OffLimitsResolved(cwd) != nil {
+	cwd, err := n.paths.RealPath(filepath.Clean(in.Cwd))
+	if err != nil || n.paths.OffLimitsResolved(cwd) != nil {
 		return fail(repository.LocalSourceInvalidPath)
 	}
 	info, err := os.Stat(cwd)
@@ -56,7 +57,7 @@ func (n *Service) WorkspaceLocalSource(ctx context.Context, raw json.RawMessage)
 	if !filepath.IsAbs(common) {
 		common = filepath.Join(cwd, common)
 	}
-	common, err = n.host.RealPath(filepath.Clean(common))
+	common, err = n.paths.RealPath(filepath.Clean(common))
 	if err != nil || !n.workspaceLocalCommonAllowed(common) {
 		return fail(repository.LocalSourceInvalid)
 	}
@@ -77,7 +78,7 @@ func (n *Service) WorkspaceLocalSource(ctx context.Context, raw json.RawMessage)
 				return fail(repository.LocalSourceUnavailable)
 			}
 			if at != "" {
-				return taskworkspace.LocalSource{ExistingPath: n.host.VisiblePath(at)}, nil
+				return taskworkspace.LocalSource{ExistingPath: localpath.VisiblePath(at, n.home)}, nil
 			}
 			branch, local.ExistingBranch = ref, true
 		}
@@ -125,11 +126,16 @@ func (n *Service) workspaceLocalCommonAllowed(common string) bool {
 	if state == "" {
 		state = filepath.Join(n.home, ".persona")
 	}
-	state, err := n.host.RealPath(state)
+	state, err := n.paths.RealPath(state)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
-	if n.host.OffLimitsResolved(common) != nil || workspacenaming.InPrivateState(common, state) || managedworkspace.NoLinks(common) != nil {
+	if n.paths.OffLimitsResolved(common) != nil || workspacenaming.InPrivateState(common, state) || managedworkspace.NoLinks(common) != nil {
+		return false
+	}
+	if workRoot, _, separate, err := n.resolveWorkRoot(); err != nil {
+		return false
+	} else if separate && workspacenaming.InPrivateState(common, workRoot) {
 		return false
 	}
 	for _, part := range []string{"config", "objects", "refs", "worktrees"} {

@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -43,7 +46,7 @@ func TestCompletedTodoStopsLaterTriage(t *testing.T) {
 				s, f := workService(t)
 				f.triage = tc.reply
 				done := time.Now().Add(-time.Minute)
-				todo := Todo{ID: "todo_done", Title: "Run tests", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+				todo := todobook.Todo{ID: "todo_done", Title: "Run tests", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}}
 				if completion == "mid-turn" {
 					putTodo(s, todo)
 					working := tc.session
@@ -94,8 +97,8 @@ func TestCompletedTodoStopsPendingWake(t *testing.T) {
 				t.Fatalf("open session did not schedule a wake: %+v", before)
 			}
 			done := time.Now()
-			putTodo(s, Todo{ID: "todo_done", Title: "Run tests", DoneAt: &done,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_done", Title: "Run tests", DoneAt: &done,
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 			if _, why := s.workGuard(s.newWorkView(ctx), before, false); why != "task done" {
 				t.Fatalf("guard reason = %q, want task done", why)
 			}
@@ -110,25 +113,25 @@ func TestCompletedTodoStopsPendingWake(t *testing.T) {
 func TestCompletedTodoOnlyStopsStillLinkedAgents(t *testing.T) {
 	ctx := context.Background()
 	done := time.Now().Add(-time.Minute)
-	link := TodoAgent{MachineID: "box", SessionID: "s1"}
-	closed := Todo{ID: "todo_done", Title: "Finished work", DoneAt: &done, Agents: []TodoAgent{link}}
-	open := Todo{ID: "todo_open", Title: "Current work", Agents: []TodoAgent{link}}
+	link := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
+	closed := todobook.Todo{ID: "todo_done", Title: "Finished work", DoneAt: &done, Agents: []todobook.TodoAgent{link}}
+	open := todobook.Todo{ID: "todo_open", Title: "Current work", Agents: []todobook.TodoAgent{link}}
 	released, dismissed, otherMachine, otherSession := closed, closed, closed, closed
-	released.Agents = []TodoAgent{{MachineID: "box", SessionID: "s1", ReleasedAt: &done}}
-	dismissed.Agents = []TodoAgent{{MachineID: "box", SessionID: "s1", DismissedAt: &done}}
-	otherMachine.Agents = []TodoAgent{{MachineID: "other", SessionID: "s1"}}
-	otherSession.Agents = []TodoAgent{{MachineID: "box", SessionID: "s2"}}
+	released.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", ReleasedAt: &done}}
+	dismissed.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", DismissedAt: &done}}
+	otherMachine.Agents = []todobook.TodoAgent{{MachineID: "other", SessionID: "s1"}}
+	otherSession.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "s2"}}
 	for _, tc := range []struct {
 		name  string
-		todos []Todo
+		todos []todobook.Todo
 	}{
 		{"no todo", nil},
-		{"open todo", []Todo{open}},
-		{"open todo wins", []Todo{closed, open}},
-		{"released", []Todo{released}},
-		{"dismissed", []Todo{dismissed}},
-		{"other machine", []Todo{otherMachine}},
-		{"other session", []Todo{otherSession}},
+		{"open todo", []todobook.Todo{open}},
+		{"open todo wins", []todobook.Todo{closed, open}},
+		{"released", []todobook.Todo{released}},
+		{"dismissed", []todobook.Todo{dismissed}},
+		{"other machine", []todobook.Todo{otherMachine}},
+		{"other session", []todobook.Todo{otherSession}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := workService(t)
@@ -163,13 +166,13 @@ func TestCompletedTodoManualTurnPreservesReopeningRules(t *testing.T) {
 			s, f := workService(t)
 			done := time.Now().Add(-time.Minute)
 			// Its plan started the agent: that no longer reopens an accepted one on a turn nobody sent for it (#7539).
-			putTodo(s, Todo{ID: "todo_done", Title: "Run tests", Origin: "conversation", PlanID: "plan_1", DoneAt: &done, DoneBy: doneBy,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_done", Title: "Run tests", Origin: "conversation", PlanID: "plan_1", DoneAt: &done, DoneBy: doneBy,
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 			f.setSessions("box", stopped("s1", "Finished."))
 			if err := s.sendToSession(ctx, "box", "s1", "Check one more case."); err != nil {
 				t.Fatal(err)
 			}
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 			s.workStarted(ctx, "box", "s1", time.Now())
 			wantReopen := doneBy == db.DoneByAuto
 			if reopened := todoNow(s, "todo_done").DoneAt == nil; reopened != wantReopen {
@@ -213,8 +216,8 @@ func TestCompletedTodoDropsLiveAndRestoredCards(t *testing.T) {
 				s.work.mu.Unlock()
 			}
 			done := time.Now()
-			putTodo(s, Todo{ID: "todo_done", Title: "Run tests", DoneAt: &done,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_done", Title: "Run tests", DoneAt: &done,
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 			s.cardTick(ctx, s.newWorkView(ctx), [2]string{"box", "s1"}, time.Now())
 			assertRetired(t, s, cardID)
 			if got := f.sentToAgents(); len(got) != 0 {
@@ -235,7 +238,7 @@ func TestCompletedTodoReadFailureRetriesTriageAndWake(t *testing.T) {
 			f, st := newFakeHub(), &restoredTodoCIStore{}
 			st.failTodo.Store(true)
 			s := newServiceOn(t, f, st)
-			s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true}
+			s.work.switches = &TriageSwitches{Enabled: true, AutoContinue: true, Wake: true, Decide: true, TransientRetry: new(true)}
 			c := apiErrorTurn("ci", "API Error: 529 overloaded")
 			f.setSessions("box", c)
 			now := time.Now()

@@ -193,6 +193,25 @@ class AgentsListInfoTest {
         assertTrue(agentNeedsYouRows(cards, sessions, all.copy(quick = AgentQuickFilter.Working)) { false }.isEmpty())
     }
 
+    @Test fun supervisorHeldCardsAreInNoRowAndDelegatingQuestionsStayListed() {
+        val heldOnly = Session("machine", "t", state = "needs_you")
+        val mixed = Session("machine", "p", state = "needs_you")
+        val delegating = Session("machine", "d", state = "needs_you")
+        val sessions = listOf(heldOnly, mixed, delegating)
+        val cards = listOf(
+            Interaction("ix-terminal", "machine", "t", kind = "screen", delegating = true, createdAt = "2026-11-10T08:00:00Z"),
+            Interaction("ix-held-permission", "machine", "p", kind = "permission", delegating = true, createdAt = "2026-11-10T08:00:00Z"),
+            Interaction("ix-asked", "machine", "p", kind = "question", createdAt = "2026-11-10T08:01:00Z"),
+            Interaction("ix-delegating", "machine", "d", kind = "question", delegating = true, createdAt = "2026-11-10T08:02:00Z"),
+        )
+        val rows = agentNeedsYouRows(cards, sessions, AgentListSettings()) { false }.associateBy { it.key.path }
+        // The session with only a held screen card is no row; the mixed one keeps its open question; a delegating
+        // question stays listed.
+        assertEquals(setOf("machine/p", "machine/d"), rows.keys)
+        assertEquals(listOf("ix-asked"), rows.getValue("machine/p").cards.map(Interaction::id))
+        assertEquals(listOf("ix-delegating"), rows.getValue("machine/d").cards.map(Interaction::id))
+    }
+
     @Test fun byToDoIsOfferedOnlyWhileTheHubHasToDos() {
         assertEquals(
             listOf(AgentGrouping.Repo, AgentGrouping.MachineSpace, AgentGrouping.State, AgentGrouping.Todo,

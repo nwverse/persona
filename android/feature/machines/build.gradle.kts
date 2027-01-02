@@ -12,6 +12,8 @@ dependencies {
     implementation(project(":core:contracts"))
     implementation(project(":core:designsystem"))
     implementation(project(":core:domain"))
+    debugImplementation(project(":core:data"))
+    releaseCompileOnly(project(":core:data"))
     implementation(project(":core:navigation"))
     implementation(libs.androidx.lifecycle.compose)
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:${libs.versions.lifecycle.get()}")

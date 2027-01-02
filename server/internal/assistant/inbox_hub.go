@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist/senders"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -109,10 +110,7 @@ func (s *Service) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	if cached && (ctx.Err() != nil || time.Since(at) < inboxConfigFor) {
 		return last, nil
 	}
-	cfg, err := s.fetchInboxConfig(ctx, assistantwire.InboxConfigParams{Cached: cached})
-	if err != nil && (!cached || !errors.Is(ctx.Err(), context.Canceled)) {
-		s.logf("inbox: configuration read failed (fresh=%t): %v", !cached, err)
-	}
+	cfg, err := b.cfgRead.Do(ctx, cached, epoch, s.fetchInboxConfig, s.logf)
 	b.cfgMu.Lock()
 	defer b.cfgMu.Unlock()
 	if err == nil && b.cfgEpoch == epoch && (!cached || b.cfgAt == at) {
@@ -156,8 +154,6 @@ func (s *Service) storedMailTranslation(ctx context.Context, ref assistantwire.I
 	return s.inbox.sources.Translation(ref, target, fingerprint)
 }
 
-type inboxExpectedSenderKey struct{}
-
 var (
 	errInboxSenderChanged       = i18n.Err("assistant-outbound.scope_changed")
 	errOutboundUpgradeTransport = errors.New("message not sent: upgrade the extension manager before using outward-message settings")
@@ -176,7 +172,7 @@ func (s *Service) ConnectorReply(ctx context.Context, source string, r connector
 		}
 		params["sender_identity"] = identity
 	}
-	if expected, _ := ctx.Value(inboxExpectedSenderKey{}).(string); expected != "" && params["sender_identity"] != expected {
+	if expected := senders.Expected(ctx); expected != "" && params["sender_identity"] != expected {
 		return false, errInboxSenderChanged
 	}
 	approval, automatic := ctx.Value(approvaldurable.OutboundApprovalKey{}).(approvaldurable.OutboundApproval)

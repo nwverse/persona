@@ -251,12 +251,14 @@ struct UnifiedSidebarColumn<Agents: View>: View {
     @Environment(\.splitShowList) private var showList
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
     @Environment(\.duoTrailingActionRailShown) private var duoTrailingActionRailShown
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
     private var inDrawer: Bool { split?.drawer == true }
+    private var isFoldedCodexDrawer: Bool { inDrawer && duoFoldedCodexEdge != nil }
     private var isRegularColumn: Bool { duoRegularWindow && !inDrawer }
     private var pinsSideTop: Bool { isRegularColumn && split?.sideBars == true }
     private var usesDuoExpandedBottom: Bool { isRegularColumn && duoExpandedSafeBottom != nil }
     private var hidesFooterForTrailingRail: Bool {
-        DuoTrailingActionRailLayout.hidesSidebarFooter(
+        isFoldedCodexDrawer || DuoTrailingActionRailLayout.hidesSidebarFooter(
             isRegularColumn: isRegularColumn,
             trailingActionRailShown: duoTrailingActionRailShown
         )
@@ -285,7 +287,13 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                 // fog is the Agents list's own, under the notice it floats there.
                 list(persona(.rows))
                     .frame(minHeight: .zero, maxHeight: .infinity)
-                    .overlay(alignment: .top) { ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor) }
+                    .contentMargins(.bottom, isFoldedCodexDrawer ? Theme.Shell.codexDrawerBottomFade + Theme.Space.l : Theme.Space.flush, for: .scrollContent)
+                    .overlay(alignment: .top) {
+                        if !isFoldedCodexDrawer {
+                            ListEdgeFog(edge: .top, color: UnifiedSidebar.columnColor)
+                        }
+                    }
+                    .modifier(DuoFoldedCodexListMask(edge: isFoldedCodexDrawer ? duoFoldedCodexEdge : nil))
                 SidebarNeedsJump(state: state)
             case .persona:
                 if !isRegularColumn {
@@ -305,6 +313,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
                     .layoutPriority(1)
             }
         }
+        .padding(duoFoldedCodexEdge == .leading ? .leading : .trailing, isFoldedCodexDrawer ? Theme.Space.s : Theme.Space.flush)
         .padding(.bottom, hidesFooterForTrailingRail
             ? DuoExpandedBottomLayout.sidebarBottomPaddingWithoutFooter(
                 duoLandscapeSafeBottom: usesDuoExpandedBottom ? duoExpandedSafeBottom : nil
@@ -320,7 +329,7 @@ struct UnifiedSidebarColumn<Agents: View>: View {
         // column passes 0 or full bottom safe area.
         .ignoresSafeArea(usesDuoExpandedBottom ? [.container, .keyboard] : .keyboard, edges: .bottom)
         .modifier(AssistantSidebarPresenters(ui: state.ui, open: open))
-        .background { UnifiedSidebar.columnColor.ignoresSafeArea() }
+        .background { (isFoldedCodexDrawer ? Color.clear : UnifiedSidebar.columnColor).ignoresSafeArea() }
         // A container: on its own the identifier went onto every element in it, the rows' own lost.
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("unified-sidebar")
