@@ -2,9 +2,9 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-tags-darwin|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
+usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-vet-4|build-vet-5|build-vet-6|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-windows-vet-4|build-windows-vet-5|build-windows-vet-6|build-tags|build-deploy|build-deploy-linux|build-deploy-darwin|build-deploy-windows|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-modules-test-1|build-modules-test-2|build-modules-test-3|build-modules-test-4|build-modules-test-5|build-modules-test-6|build-modules-test-7|build-modules-test-8|build-modules-test-9|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
 [ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
-case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-tags-darwin|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
+case "$lane" in all|compile|build|build-compile|build-vet-[1-6]|build-windows|build-windows-vet-[1-6]|build-tags|build-deploy|build-deploy-linux|build-deploy-darwin|build-deploy-windows|build-modules-[1-9]|build-modules-10|build-modules-test-[1-9]|build-modules-test-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -64,15 +64,24 @@ build_tags_host_steps() {
   ci_run 'Tunnel tests with build-tags.txt' 300 bash -c 'cd server && go test -ldflags=-w -tags "$(cat build-tags.txt)" -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...'
 }
 
-build_tags_darwin_step() {
-  # Throwaway darwin/arm64 cross-compile of release-tagged programs; runs in its own hosted lane (`build-tags-darwin`)
-  # with a dedicated Go build cache so host and darwin/arm64 builds never contend inside one pod (#52195).
-  ci_run 'Server programs with build-tags.txt (darwin/arm64)' 600 bash -ec 'cd server; t="$(cat build-tags.txt)"; p=(); [ -n "${CI_BUILD_TAGS_PROCS:-}" ] && p=(-p "$CI_BUILD_TAGS_PROCS"); exec env GOOS=darwin GOARCH=arm64 go build ${p[@]+"${p[@]}"} -ldflags=-w -tags "$t" ./cmd/...'
-}
-
-build_tags_steps() {
-  build_tags_host_steps
-  build_tags_darwin_step
+build_deploy_steps() {
+  # Throwaway cross-builds of the programs scripts/deploy/deploy.sh ships, for every target it builds: Linux, macOS and
+  # Windows on amd64 and arm64, with server/build-tags.txt and CGO_ENABLED=0 (#18593). `build-deploy` runs all six, and
+  # so do `build`, `all` and a PR's affected.sh; hosted CI runs one lane per OS, each with its own Go build cache since
+  # targets share no compiled package. Two 600 s steps keep each hosted lane within 20 minutes.
+  # ./cmd/... skips a program whose files a build constraint leaves out of a target, so deploy.sh's programs are named
+  # too: go build fails on those. scripts/ci/test_server_deploy_builds.py compares the targets and programs with deploy.sh.
+  local os arch
+  local programs=()
+  for os in "$@"; do
+    programs=(./cmd/personad ./cmd/persona-node)
+    [ "$os" = windows ] || programs+=(./cmd/persona-manager ./cmd/persona-link ./cmd/persona-hub)
+    [ "$os" != linux ] || programs+=(./cmd/persona-sandbox-init)
+    for arch in amd64 arm64; do
+      # shellcheck disable=SC2016  # expanded by the inner bash
+      ci_run "Deploy programs ($os/$arch)" 600 bash -ec 'cd server; export GOOS="$1" GOARCH="$2" CGO_ENABLED=0; shift 2; t="$(cat build-tags.txt)"; p=(); [ -n "${CI_BUILD_TAGS_PROCS:-}" ] && p=(-p "$CI_BUILD_TAGS_PROCS"); exec go build ${p[@]+"${p[@]}"} -ldflags=-w -tags "$t" ./cmd/... "$@"' _ "$os" "$arch" "${programs[@]}"
+    done
+  done
 }
 
 build_smoke_steps() {
@@ -168,10 +177,10 @@ if [ "$lane" = build-tags ]; then
   build_tags_host_steps
   exit 0
 fi
-if [ "$lane" = build-tags-darwin ]; then
-  build_tags_darwin_step
-  exit 0
-fi
+case "$lane" in
+  build-deploy) build_deploy_steps linux darwin windows; exit 0 ;;
+  build-deploy-*) build_deploy_steps "${lane#build-deploy-}"; exit 0 ;;
+esac
 case "$lane" in
   build-modules-[1-9]|build-modules-10)
     shard_idx="${lane#build-modules-}"
@@ -206,7 +215,8 @@ if [ "$lane" = build-n1 ]; then
 fi
 
 if [ "$lane" = all ] || [ "$lane" = build ]; then
-  build_tags_steps
+  build_tags_host_steps
+  build_deploy_steps linux darwin windows
   build_smoke_steps
   build_modules_steps
   build_core_sample_steps

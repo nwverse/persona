@@ -549,7 +549,9 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             non_module_sub_lanes = (
                 "build-compile",
                 "build-tags",
-                "build-tags-darwin",
+                "build-deploy-linux",
+                "build-deploy-darwin",
+                "build-deploy-windows",
                 "build-smoke",
                 "build-core-sample",
                 "build-schedule-sample",
@@ -593,7 +595,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(len(arch_rows), 1)
             self.assertIn("--archguard-only", arch_rows[0][2])
 
-    def test_build_tags_splits_host_and_darwin_builds_inside_server_dir(self):
+    def test_build_tags_builds_and_tests_the_host_target_inside_server_dir(self):
         with tempfile.TemporaryDirectory(prefix="persona-build-tags-") as tmp_str:
             root = Path(tmp_str)
             for rel in ("scripts/ci/server.sh", "scripts/ci/common.sh", "scripts/ci/run.py", "scripts/test/go_trimpath.sh"):
@@ -643,26 +645,6 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(
                 host_calls[1][3],
                 "test -ldflags=-w -tags ts_omit_aws,ts_omit_kube -count=1 -timeout=4m ./internal/buildtags/... ./internal/tunnel/...",
-            )
-
-            log.write_text("", encoding="utf-8")
-            proc_darwin = subprocess.run(
-                [host_bash.bash(), str(root / "scripts/ci/server.sh"), "build-tags-darwin"],
-                cwd=root,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            self.assertEqual(proc_darwin.returncode, 0, proc_darwin.stdout + proc_darwin.stderr)
-            darwin_calls = [
-                line.split("|", 3)
-                for line in log.read_text(encoding="utf-8").splitlines()
-                if not line.endswith("|env GOFLAGS")
-            ]
-            self.assertEqual(
-                darwin_calls,
-                [[server_dir, "darwin", "arm64", "build -p 12 -ldflags=-w -tags ts_omit_aws,ts_omit_kube ./cmd/..."]],
             )
 
     def test_core_install_uses_parallel_full_build_and_gzip(self):

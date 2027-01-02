@@ -179,6 +179,27 @@ class GoPackageTests(unittest.TestCase):
         self.assertEqual(groups[:4], ["server-build", "server-managers", "server-managers-large", "server-other"])
         self.assertIn("scripts", groups)  # the privacy scan is a check-fast check beyond the server's Go ones
 
+    def test_go_source_builds_the_deploy_programs_and_tests_alone_do_not(self):
+        for path, expected in (("server/internal/assistant/a.go", True),
+                               ("server/internal/lone/loader_windows.go", True),  # not in the host's package files
+                               ("sdk/go/ext/a.go", True),
+                               ("server/internal/lone/a_test.go", False),
+                               ("server/internal/lone/testdata/a.json", False),
+                               ("scripts/gen/tool.go", False),
+                               ("web/src/lib/api.ts", False)):
+            with self.subTest(path=path):
+                plan = affected.make_plan([path], graph=GRAPH, fast=fast())
+                self.assertEqual(plan["deploy_build"], expected and not plan["full"])
+                if expected:
+                    self.assertFalse(plan["full"], plan["reason"])
+                    # A gate that takes whole lanes gets the same builds from server-build.
+                    self.assertIn("server-build", affected.gate_groups(plan))
+
+    def test_deploy_sh_alone_selects_the_suite_that_compares_it_with_the_lane(self):
+        plan = affected.make_plan(["scripts/deploy/deploy.sh"], graph=GRAPH)
+        self.assertFalse(plan["full"], plan["reason"])
+        self.assertIn("queued: scripts/ci/test_server_deploy_builds.py", plan["check_fast"])
+
     def test_a_change_outside_go_runs_only_check_fast(self):
         plan = affected.make_plan(["web/src/lib/api.ts"], graph=GRAPH,
                                   fast=fast(lines=("queued: web vitest related", "queued: privacy scan")))
@@ -332,14 +353,16 @@ if mode == "invalid-json":
     print("{not json")
 elif mode == "full":
     print(json.dumps({"full": True, "changed": ["new-area/tool.go"], "go_packages": [],
-                      "go_guards": False, "budgets": {}}))
+                      "go_guards": False, "deploy_build": False, "budgets": {}}))
 elif mode == "go":
     print(json.dumps({"full": False, "changed": ["server/internal/wire/a.go"],
                       "go_packages": ["example.com/server/internal/wire"], "go_guards": False,
+                      "deploy_build": os.environ.get("DEPLOY_BUILD") == "1",
                       "budgets": {"test_seconds": 900, "vet_seconds": 300, "vet_workers": 0}}))
 else:
     print(json.dumps({"full": False, "changed": ["server/internal/wire/a.go"], "go_packages": [],
-                      "go_guards": False, "budgets": {"test_seconds": 900, "vet_seconds": 300,
+                      "go_guards": False, "deploy_build": os.environ.get("DEPLOY_BUILD") == "1",
+                      "budgets": {"test_seconds": 900, "vet_seconds": 300,
                                                       "vet_workers": 0}}))
 """)
         (self.root / "scripts/ci/full.sh").write_text('#!/bin/bash\necho ran > "$FULL_RAN"\n')
@@ -415,6 +438,19 @@ else:
         self.assertEqual(shard[0][0], "affected")
         self.assertIn("--vetted", shard[0])
         self.assertEqual(Path(shard[0][shard[0].index("--packages-file") + 1]).name, "packages.txt")
+
+    def test_changed_go_source_ends_with_the_hosted_deploy_lanes(self):
+        (self.root / "scripts/ci/server.sh").write_text(
+            '#!/bin/bash\nprintf "server.sh %s\\n" "$*" >> "$CALLS"\nexit "${DEPLOY_RC:-0}"\n')
+        for env, code, ran in (({}, 0, False), ({"DEPLOY_BUILD": "1"}, 0, True),
+                               ({"DEPLOY_BUILD": "1", "DEPLOY_RC": "7"}, 7, True),
+                               ({"DEPLOY_BUILD": "1", "FAST_RC": "1"}, 1, False)):
+            with self.subTest(env=env):
+                self.calls.unlink(missing_ok=True)
+                result = self.run_affected(**env)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertEqual("server.sh build-deploy" in self.calls.read_text().splitlines(), ran)
+                self.assertFalse(self.full_ran.exists())
 
     def test_a_small_plan_without_go_packages_runs_only_check_fast(self):
         result = self.run_affected(PLAN_MODE="small", FAST_RC="0")

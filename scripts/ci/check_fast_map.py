@@ -280,6 +280,8 @@ TABLE = (
          ("scripts/test/test_privacy_check.py", "scripts/test/test_check_deno_adapter_sh.py",
           "scripts/test/test_check_antigravity_build_sh.py")),
         (("scripts/gen/deno_adapter.sh",), ("scripts/test/test_check_deno_adapter_sh.py",)),
+        # CI's deploy builds against deploy.sh's targets and programs (#18593).
+        (("scripts/deploy/deploy.sh", "scripts/ci/server.sh"), ("scripts/ci/test_server_deploy_builds.py",)),
         (("integrations/antigravity/scripts/build.mjs",), ("scripts/test/test_check_antigravity_build_sh.py",)),
         (("scripts/privacy_check.py",),
          ("scripts/release/test_check_bundle_privacy.py", "scripts/test/test_merge_pr_sh.py")),
