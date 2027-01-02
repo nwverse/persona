@@ -882,8 +882,8 @@ func TestRulebookGracefulDegradationWaitingHubAndNoScope(t *testing.T) {
 		t.Fatalf("expected read-only fallback rulebooks list: %s", fbList)
 	}
 	_, fbDetail := renderStrict(t, aFallback, page{Tab: tabStart, Open: "rb:ops-policy"}, "en")
-	if !strings.Contains(fbDetail, "Waiting for the assistant service") {
-		t.Fatalf("expected read-only fallback detail with the new write label: %s", fbDetail)
+	if !strings.Contains(fbDetail, "release.review") || !strings.Contains(fbDetail, "Waiting for the assistant service") {
+		t.Fatalf("expected the rule key and plain read-only fallback label: %s", fbDetail)
 	}
 	renderStrict(t, aFallback, page{Tab: tabStart, Open: "rb:ops-policy:preview"}, "en")
 	renderStrict(t, aFallback, page{Tab: tabStart, Open: "rb:ops-policy:history"}, "en")

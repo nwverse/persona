@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -12,8 +11,6 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -235,7 +232,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		defer done()
 		head := wire.Section{}
 		if cfg := c.Config(); cfg.Shadow(st.Installed, time.Now()) {
-			head.Items = append(head.Items, secondary(fmt.Sprintf("影子期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
+			head.Items = append(head.Items, secondary(fmt.Sprintf("试运行期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
 		}
 		a.mu.Lock()
 		if a.running != "" && !strings.HasPrefix(a.running, "daily") && !strings.HasPrefix(a.running, "weekly") {
@@ -315,7 +312,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		case "reports":
 			for i := len(st.Runs) - 1; i >= 0 && len(rows) < 30; i-- {
 				r := st.Runs[i]
-				rows = append(rows, wire.Component{Type: wire.ComponentRow, Title: map[string]string{"daily": "日级", "weekly": "周级"}[r.Kind] + " " + r.Period,
+				rows = append(rows, wire.Component{Type: wire.ComponentRow, Title: map[string]string{"daily": "每日", "weekly": "每周"}[r.Kind] + " " + r.Period,
 					Subtitle: fmt.Sprintf("约 %d token", r.Tokens), Action: ext.Open("open:"+r.ID, "", page{Tab: s.Tab, Open: r.ID}, r.Period)})
 			}
 		}
@@ -412,7 +409,7 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 	case p.Shadow && curate.ProposalKinds[p.Kind].KB:
 		acts = append(acts, button("对", "right", ""), button("不对", "wrong", ""))
 	case p.Kind == "not_a_person":
-		acts = append(acts, button(t.s("移出焦点名单", "Exclude from Focus Roster"), "accept", t.s(
+		acts = append(acts, button(t.s("移出焦点名单", "Remove from key people"), "accept", t.s(
 			"停止为这个联系人计分并移出焦点名单？可以撤销。",
 			"Exclude this contact from scoring and the Focus Roster? You can undo this.",
 		)), button("不改", "reject", ""), button("稍后", "later", ""))
@@ -891,8 +888,8 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 			open("open:deleted", t.s("已删除的记忆", "Deleted memories"), page{Tab: tabFacets, Show: "deleted"})),
 	}})
 	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{
-		button(t.s("现在跑一次日级（昨天）", "Run yesterday's daily pass now"), "run-daily", ""),
-		button(t.s("现在跑一次周级（上周）", "Run last week's weekly pass now"), "run-weekly", ""),
+		button(t.s("现在整理昨天", "Organize yesterday now"), "run-daily", ""),
+		button(t.s("现在整理上周", "Organize last week"), "run-weekly", ""),
 	}})
 	a.mu.Lock()
 	trial, failed := a.lastTrial, a.lastErr
@@ -913,12 +910,12 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
 	}
 	if ls := a.ledgerSnapshot(); ls != nil && ls.MappedRefused > 0 {
-		sub := t.f("最近一次总账映射有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "%d ledger-mapping batches were refused and will be retried in the next weekly run.", ls.MappedRefused)
+		sub := t.f("最近一次规则归类有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "%d ledger-mapping batches were refused and will be retried in the next weekly run.", ls.MappedRefused)
 		if ls.MappedAt != "" {
-			sub = t.f("最近一次总账映射（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "The latest ledger mapping (%s) had %d refused batches; they will be retried in the next weekly run.", ls.MappedAt, ls.MappedRefused)
+			sub = t.f("最近一次规则归类（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "The latest rule classification (%s) had %d refused batches; they will be retried in the next weekly run.", ls.MappedAt, ls.MappedRefused)
 		}
 		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{{
-			Type: wire.ComponentRow, Title: t.s("总账映射拒答", "Ledger mapping refused"), Subtitle: sub,
+			Type: wire.ComponentRow, Title: t.s("规则归类拒答", "Ledger mapping refused"), Subtitle: sub,
 			Badge: &wire.Badge{Text: t.f("拒答 %d 批", "%d batches refused", ls.MappedRefused), Tone: wire.ToneCaution},
 		}}})
 	}
@@ -960,60 +957,8 @@ func (a *app) healthAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 	return &wire.ActionResult{Toast: "开始了，跑完会在「enkeep 记忆」里看到"}, nil
 }
 
-// runtimeHealthSection renders process memory guardrails, hot/cold storage sizes, and health alerts.
-// Keeps each StatGrid to at most 6 stats to satisfy wire.CheckView.
-func runtimeHealthSection(rh memguard.RuntimeHealth) wire.Section {
-	fmtProcMiB := func(b int64) string {
-		if b <= 0 {
-			return "N/A"
-		}
-		return fmt.Sprintf("%d MiB", b/memguard.MiB)
-	}
-	fmtMiB := func(b int64) string {
-		return fmt.Sprintf("%.1f MiB", float64(b)/float64(memguard.MiB))
-	}
-	limitVal := fmt.Sprintf("auto / %d", rh.Sample.GOGC)
-	if rh.Sample.LimitBytes > 0 {
-		limitVal = fmt.Sprintf("%d MiB / %d", rh.Sample.LimitBytes/memguard.MiB, rh.Sample.GOGC)
-	}
-	memStats := []wire.Stat{
-		{Label: "VmRSS", Value: fmtProcMiB(rh.Sample.VmRSSBytes)},
-		{Label: "VmHWM", Value: fmtProcMiB(rh.Sample.VmHWMBytes)},
-		{Label: "VmSwap", Value: fmtProcMiB(rh.Sample.VmSwapBytes)},
-		{Label: "HeapAlloc", Value: fmtMiB(int64(rh.Sample.HeapAllocBytes))},
-		{Label: "HeapInuse", Value: fmtMiB(int64(rh.Sample.HeapInuseBytes))},
-		{Label: "GOMEMLIMIT / GOGC", Value: limitVal},
-	}
-	storeStats := []wire.Stat{
-		{Label: "热态 state.json", Value: fmtMiB(rh.StateBytes)},
-		{Label: "活跃 events.jsonl", Value: fmtMiB(rh.EventsActiveBytes)},
-		{Label: "归档事件段", Value: fmt.Sprintf("%d 段 / %s", rh.EventsArchiveCount, fmtMiB(rh.EventsArchiveBytes))},
-	}
-	items := []wire.Component{
-		{Type: wire.ComponentStatGrid, Stats: memStats},
-		{Type: wire.ComponentStatGrid, Stats: storeStats},
-	}
-	for _, al := range rh.Alerts {
-		tone := wire.ToneCaution
-		if al.Level == "ALERT" {
-			tone = wire.ToneDanger
-		}
-		items = append(items, wire.Component{
-			Type: wire.ComponentText,
-			Text: fmt.Sprintf("[%s] %s", al.Level, al.Message),
-			Tone: tone,
-		})
-	}
-	return wire.Section{
-		Title:  "运行内存与存储健康",
-		Footer: "告警阈值：events.jsonl > 32/64 MiB、state.json > 110/150 MiB、VmRSS > 85% GOMEMLIMIT。",
-		Items:  items,
-	}
-}
-
-// progressText is a run in progress in one line: what, which stage, how far, for how long.
 func progressText(p curate.Progress, now time.Time) string {
-	kind := map[string]string{"daily": "日级", "weekly": "周级"}[p.Kind]
+	kind := map[string]string{"daily": "每日", "weekly": "每周"}[p.Kind]
 	t := "正在整理：" + kind + " " + p.Period
 	if p.Stage != "" {
 		t += " · " + p.Stage
@@ -1123,32 +1068,6 @@ var cleanLabels = map[string]string{
 	"others":    "别人说的、没点名你",
 }
 
-// sourceCleanSection shows what the one-off clean of the old state did: before and after, what went by category.
-func sourceCleanSection(sc *store.SourceClean) wire.Section {
-	var rows [][]string
-	for _, k := range sortedKeys(sc.Removed) {
-		layer, cat, _ := strings.Cut(k, ":")
-		name := map[string]string{"memory": "记忆", "item": "条目"}[layer]
-		label := cleanLabels[cat]
-		if label == "" {
-			label = cat
-		}
-		rows = append(rows, []string{name, label, fmt.Sprint(sc.Removed[k])})
-	}
-	items := []wire.Component{
-		text(fmt.Sprintf("记忆 %d → %d 条，条目 %d → %d 条；%d 条改为待确认，%d 个提议撤回。", sc.MemoryBefore, sc.MemoryAfter,
-			sc.ItemsBefore, sc.ItemsAfter, sc.Candidates, sc.ProposalsExpired)),
-	}
-	if len(rows) > 0 {
-		items = append(items, wire.Component{Type: wire.ComponentTable,
-			Columns: []wire.TableColumn{{Title: "层"}, {Title: "来源其实是"}, {Title: "删掉"}}, Rows: rows})
-	}
-	return wire.Section{Title: "旧数据清理 " + sc.At[:10], Footer: "只依据你本人说的话；删之前备份在扩展的数据目录（" + filepath.Base(sc.Backup) + "）。",
-		Items: items}
-}
-
-// judgementRows lists how the owner works: traits first, then patterns by how often they occur. What the assistant
-// may be shown (curate.Brief) comes first, as text.
 func (a *app) judgementRows(st *store.State, v *wire.View) []wire.Component {
 	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary("旧的思路层已迁移成条目，见「六个方面」页；这里只读旧数据。")}})
 	var rows []wire.Component
@@ -1314,103 +1233,4 @@ func (a *app) rulePage(s page) *wire.View {
 	}
 	acts := append([]wire.Component{{Type: wire.ComponentButton, Title: "按上面改过的保存", Action: &wire.Action{ID: "own:edit", Submit: true}}}, ownButtons(r.Pinned)...)
 	return &wire.View{Title: "规矩", Sections: []wire.Section{{Items: info}, {Title: "出处（他本人的话）", Items: evidenceItems(r.Evidence)}, {Items: acts}}}
-}
-
-// healthV05Section surfaces v0.5 S3 read issues, dirty recordings queue, and Top-20 ExitTrace summary on the health page.
-func (a *app) healthV05Section(st *store.State) (wire.Section, bool) {
-	if st == nil {
-		return wire.Section{}, false
-	}
-	var items []wire.Component
-	if len(st.DirtyRecordings) > 0 {
-		items = append(items, toned(fmt.Sprintf("待重读的更新录音：%d 条（将在下次日级整理中自动重读并替换旧结论）", len(st.DirtyRecordings)), wire.ToneCaution))
-	}
-	// Show standing_auto_promote state and the rules shadow mode holds back.
-	if ls := a.ledgerSnapshot(); ls != nil {
-		items = append(items, a.shadowStatusRow(tr{}, ls))
-		if ls.MappedRefused > 0 {
-			sub := fmt.Sprintf("最近一次总账映射有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", ls.MappedRefused)
-			if ls.MappedAt != "" {
-				sub = fmt.Sprintf("最近一次总账映射（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", ls.MappedAt, ls.MappedRefused)
-			}
-			items = append(items, wire.Component{
-				Type:     wire.ComponentRow,
-				Title:    "总账映射拒答",
-				Subtitle: sub,
-				Badge:    &wire.Badge{Text: fmt.Sprintf("拒答 %d 批", ls.MappedRefused), Tone: wire.ToneCaution},
-			})
-		}
-	}
-	// Shared lineage tombstone & collateral hit observability on the health page.
-	tsHealth := a.tombstoneHealthSummary()
-	if tsHealth.TombstoneCount > 0 || tsHealth.CollateralCount > 0 || a.ledgerHolder() != nil || a.portraitLoadedSnapshot() != nil {
-		badge := &wire.Badge{Text: "正常 (连坐 0)", Tone: wire.TonePositive}
-		if tsHealth.CollateralCount > 0 {
-			badge = &wire.Badge{Text: fmt.Sprintf("告警 · 连坐 %d", tsHealth.CollateralCount), Tone: wire.ToneDanger}
-		}
-		items = append(items, wire.Component{
-			Type:     wire.ComponentRow,
-			Title:    "共享血缘墓碑状态",
-			Subtitle: fmt.Sprintf("已生效墓碑 %d 条 · 非原条目连坐命中 %d 条", tsHealth.TombstoneCount, tsHealth.CollateralCount),
-			Badge:    badge,
-		})
-		if tsHealth.CollateralCount > 0 {
-			var ids []string
-			ids = append(ids, tsHealth.CollateralRuleIDs...)
-			ids = append(ids, tsHealth.CollateralClaimIDs...)
-			if len(ids) > 8 {
-				ids = append(ids[:8], fmt.Sprintf("…共 %d 条", tsHealth.CollateralCount))
-			}
-			items = append(items, wire.Component{
-				Type: wire.ComponentText,
-				Text: fmt.Sprintf("[ALERT] 共享血缘墓碑连坐告警：命中 %d 条非原条目（%s），请核查共享证据的规则或画像是否被宽匹配误伤。",
-					tsHealth.CollateralCount, strings.Join(ids, "、")),
-				Tone: wire.ToneDanger,
-			})
-		}
-	}
-	var s3Issues [][]string
-	rawS3Issues := st.S3ReadIssues()
-	for _, iss := range rawS3Issues[:min(len(rawS3Issues), 15)] {
-		why := iss.ReadErr
-		if why == "" && iss.Truncated {
-			why = "truncated"
-		}
-		if why == "" {
-			why = iss.EmptyReason
-		}
-		s3Issues = append(s3Issues, []string{short(iss.ID, 24), short(iss.Title, 24), short(why, 48)})
-	}
-	if len(s3Issues) > 0 {
-		items = append(items, secondary(fmt.Sprintf("S3 会话读取异常或空读：%d 条", len(rawS3Issues))),
-			wire.Component{Type: wire.ComponentTable,
-				Columns: []wire.TableColumn{{Title: "会话"}, {Title: "标题"}, {Title: "原因"}},
-				Rows:    s3Issues})
-	}
-	_, traces := a.exitTraces(st)
-	topExcl := memsrc.TopExcludedTraces(traces, 20)
-	if a.standingProfile() == memsrc.StandingProfileNucleus4K {
-		if s, ok := a.nucleus4KStandingSummary(); ok {
-			items = append(items, secondary(fmt.Sprintf(
-				"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）",
-				s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
-				s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)))
-		} else {
-			items = append(items, secondary("Nucleus 常驻：读取失败，暂时无法统计。"))
-		}
-	}
-	if len(topExcl) > 0 {
-		var rows [][]string
-		for _, ti := range topExcl {
-			rows = append(rows, []string{short(ti.ID, 24), ti.Disposition, ti.ExcludeReason, short(ti.Text, 36)})
-		}
-		items = append(items, secondary(fmt.Sprintf("ExitTrace Top-%d 未进常驻重要条目（详见主页「规则与边界账本」）：", len(topExcl))),
-			wire.Component{Type: wire.ComponentTable,
-				Columns: []wire.TableColumn{{Title: "ID"}, {Title: "去向"}, {Title: "原因"}, {Title: "摘要"}},
-				Rows:    rows})
-	}
-	if len(items) == 0 {
-		return wire.Section{}, false
-	}
-	return wire.Section{Title: "v0.5 诊断与常驻审计（ExitTrace）", Items: items}, true
 }

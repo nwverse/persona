@@ -242,7 +242,7 @@ func proposalDirection(t tr, p *store.Proposal) string {
 	case "project_pause":
 		return t.s("暂停项目", "Pause project")
 	case "not_a_person":
-		return t.s("移出焦点名单", "Exclude from Focus Roster")
+		return t.s("移出焦点名单", "Remove from key people")
 	case "owner_as_person":
 		return t.s("标记为本人", "Mark as owner")
 	case "mail_downgrade":
@@ -695,7 +695,7 @@ func (a *app) reviewStatusHead(t tr, st *store.State) wire.Section {
 	head := wire.Section{}
 	c := a.c
 	if cfg := c.Config(); cfg.Shadow(st.Installed, time.Now()) {
-		head.Items = append(head.Items, secondary(fmt.Sprintf("影子期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
+		head.Items = append(head.Items, secondary(fmt.Sprintf("试运行期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
 	}
 	a.mu.Lock()
 	if a.running != "" && !strings.HasPrefix(a.running, "daily") && !strings.HasPrefix(a.running, "weekly") {
@@ -1017,7 +1017,7 @@ func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Sectio
 		if reason := batchExcludedReason(p); reason != "" {
 			switch {
 			case reason == "shadow":
-				rows = append(rows, confirmRow{p: p, state: "shadow", reason: t.s("影子期请单独判断对错", "Review shadow proposals individually")})
+				rows = append(rows, confirmRow{p: p, state: "shadow", reason: t.s("试运行期请单独判断对错", "Review shadow proposals individually")})
 			case p.Needs != "":
 				rows = append(rows, confirmRow{p: p, state: "blocked", reason: p.Needs})
 			default:
@@ -1080,7 +1080,7 @@ func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Sectio
 		case "blocked":
 			badge.Text = t.s("需逐条/受阻", "One by one/blocked")
 		case "shadow":
-			badge.Text = t.s("影子期", "Shadow")
+			badge.Text = t.s("试运行期", "Shadow")
 		case "gone":
 			badge.Text = t.s("已失效", "Stale")
 		}
@@ -1108,7 +1108,7 @@ func (a *app) batchConfirmSections(t tr, st *store.State, s page) ([]wire.Sectio
 	}
 	secs := []wire.Section{
 		{Title: t.s("再次核对", "Review again"),
-			Footer: t.f("共选 %d 条，其中 %d 条可以%s；失效、变化、影子期或需逐条处理的不会执行。",
+			Footer: t.f("共选 %d 条，其中 %d 条可以%s；失效、变化、试运行期或需逐条处理的不会执行。",
 				"%d selected, %d can be %s; stale, changed, shadow or one-by-one items are not executed.", len(rows), ready, verb),
 			Items: append(headItems, lines...)},
 	}

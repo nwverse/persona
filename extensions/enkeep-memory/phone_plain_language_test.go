@@ -52,6 +52,9 @@ func TestPhonePagesUsePlainLanguage(t *testing.T) {
 		"heapalloc", "heapinuse", "gomemlimit", "gogc", "state.json", "events.jsonl",
 		"conversation_deleted", "bad_request", "digest_only", "no_items", "s3",
 		"①", "②", "③", "④", "⑤", "⑥",
+		"稳定", "正在攒", "休眠", "废弃", "防误读边界", "硬红线", "通用召回", "自动写回",
+		"飞书 agent", "推断的侧写", "折叠摘要", "总账映射", "日跑", "周跑", "live delta",
+		"focus roster", "k16", "v4 之前", "u7", "u8", "f1",
 	}
 	for _, p := range pages {
 		for _, locale := range []string{"zh-Hans", "en"} {

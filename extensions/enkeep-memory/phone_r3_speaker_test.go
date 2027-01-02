@@ -112,7 +112,7 @@ func TestR3PendingSourceAndExitLabelsFromClick(t *testing.T) {
 		text := it.Title + it.Subtitle + it.Text
 		if strings.Contains(text, "合成待确认原话") {
 			foundPending = true
-			if !strings.Contains(text, "Persona 助手对话") || strings.Contains(text, "（S1）") {
+			if !strings.Contains(text, "助手对话") || strings.Contains(text, "（S1）") {
 				t.Fatalf("pending quote source was not localized: %q", text)
 			}
 		}

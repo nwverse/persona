@@ -104,15 +104,15 @@ func (t tr) fieldLabel(s string) string {
 func (t tr) statusLabel(s entry.Status) string {
 	switch s {
 	case entry.Candidate:
-		return t.s("正在攒", "collecting")
+		return t.s("观察中", "learning")
 	case entry.Stable:
-		return t.s("稳定", "stable")
+		return ""
 	case entry.Shifting:
-		return t.s("在变", "shifting")
+		return t.s("有变化", "changing")
 	case entry.Dormant:
-		return t.s("休眠", "dormant")
+		return t.s("很久没出现", "not seen for a while")
 	case entry.Retired:
-		return t.s("废弃", "retired")
+		return t.s("已停用", "retired")
 	}
 	return t.s("其他状态", "Other status")
 }
@@ -135,11 +135,11 @@ func (t tr) markLabel(m string) string {
 func (t tr) sourceLabel(code, name string) string {
 	switch code {
 	case entry.SrcAssistant:
-		return t.s("Persona 助手对话", "Persona assistant chats")
+		return t.s("助手对话", "Assistant chats")
 	case entry.SrcAsk:
 		return t.s("请示卡片的问答", "Questions the AI asked you (cards)")
 	case entry.SrcAgent:
-		return t.s("Agent 会话", "Agent sessions")
+		return t.s("编程与任务会话", "Coding and task sessions")
 	case entry.SrcTools:
 		return t.s("工具调用片段（按不顺信号挖）", "Tool-call segments (dug on friction signals)")
 	case entry.SrcTodo:
@@ -160,7 +160,7 @@ func (t tr) sourceLabel(code, name string) string {
 	case entry.SrcRecording:
 		return t.s("录音和纪要", "Recordings and minutes")
 	case entry.SrcLedger:
-		return t.s("助手台账", "Assistant ledger")
+		return t.s("助手规则记录", "Assistant rule history")
 	case entry.SrcSent:
 		return t.s("已发消息溯源", "Sent messages provenance")
 	}
@@ -224,7 +224,7 @@ func (t tr) partLabel(p string) string {
 	case entry.PartUserEval:
 		return t.s("你说过的评价（原话）", "What you said about them (your words)")
 	case entry.PartInferred:
-		return t.s("推断的侧写", "Inferred profile")
+		return t.s("整理出的印象", "Inferred profile")
 	case entry.PartCommitment:
 		return t.s("承诺", "Commitments")
 	}
@@ -409,7 +409,7 @@ func (t tr) exitReasonLabel(r string) string {
 	case entry.ExitReasonPendingUserConfirm:
 		return t.s("待你确认", "pending user confirmation")
 	case entry.ExitReasonUntrustedAgentOnly:
-		return t.s("仅来自未授信 Agent 会话", "untrusted agent session only")
+		return t.s("仅来自未授信 编程与任务会话", "untrusted agent session only")
 	case entry.ExitReasonEphemeralExpired:
 		return t.s("短期动态已过期", "ephemeral expired")
 	case entry.ExitReasonApplicabilityNoSend:

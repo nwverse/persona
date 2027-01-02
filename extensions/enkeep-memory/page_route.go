@@ -135,7 +135,7 @@ func (a *app) v4List(ctx context.Context, t tr, state *page, uiVersion int) *wir
 			rows = append(rows, row(t.s(n[0], n[1]), "", nil, ext.Open("open:"+tab, "", page{Tab: tab}, t.s(n[0], n[1]))))
 		}
 		v.Sections = append(v.Sections, wire.Section{Title: t.s("旧版页面", "Older pages"),
-			Footer: t.s("v4 之前的整理结果，只在这里看；助手读的是上面各个出口里的内容。", "What the curator kept before v4, for looking only; the assistant reads what is in the exits."), Items: rows})
+			Footer: t.s("旧版本的整理结果，只在这里看；助手读的是上面各个出口里的内容。", "What the curator kept older pages, for looking only; the assistant reads what is in the exits."), Items: rows})
 	}
 	return v
 }

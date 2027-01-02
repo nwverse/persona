@@ -699,7 +699,7 @@ func TestPR1LegacyHealthRoundTrip(t *testing.T) {
 		c := pr1Home(t, a, version)
 		c.tap(t, "管理记忆", nil)
 		c.tap(t, "记忆体检", nil)
-		for _, title := range []string{"现在跑一次日级（昨天）", "现在跑一次周级（上周）"} {
+		for _, title := range []string{"现在整理昨天", "现在整理上周"} {
 			if toast := c.tap(t, title, nil); !strings.Contains(toast, "自动整理现在暂停着") {
 				t.Fatalf("v%d missing health action response for %s: %q", version, title, toast)
 			}

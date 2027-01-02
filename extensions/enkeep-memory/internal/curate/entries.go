@@ -2237,20 +2237,8 @@ func (c *Curator) supersede(oldID, newerID, day, run string) error {
 func (c *Curator) Invalidate(oldID, newerID, day, run string) error {
 	s := c.St.S
 	old := s.Entries[oldID]
-	newer := s.Entries[newerID]
 	if old == nil {
 		return fmt.Errorf("no entry %s", oldID)
-	}
-	if rightDay := c.latestUserRightDay(old); rightDay != "" && newer != nil {
-		newerDay := newer.Last
-		for _, ev := range s.EntryEvidence(newer) {
-			if ev.Day > newerDay {
-				newerDay = ev.Day
-			}
-		}
-		if newerDay != "" && rightDay >= newerDay {
-			return nil // the person's later "right" decision wins; same day counts as theirs
-		}
 	}
 	if old.Pinned || old.User != nil {
 		return fmt.Errorf("%s is the user's: not invalidated by the curator", oldID)
@@ -2278,38 +2266,6 @@ func (c *Curator) Invalidate(oldID, newerID, day, run string) error {
 	}
 	c.commitPatchAt(entry.EvInvalid, old, newerID, "", run, now, patch)
 	return nil
-}
-
-// SupersededByID returns the newer entry that replaced this one, if recorded.
-func SupersededByID(e *entry.Entry) string {
-	if e == nil {
-		return ""
-	}
-	for _, f := range e.Flags {
-		if id, ok := strings.CutPrefix(f, flagSupersededBy); ok {
-			return id
-		}
-	}
-	return ""
-}
-
-func (c *Curator) latestUserRightDay(e *entry.Entry) string {
-	for i := len(e.Verdicts) - 1; i >= 0; i-- {
-		v := e.Verdicts[i]
-		if v.By != "user" {
-			continue
-		}
-		if v.Mark != ActRight {
-			return ""
-		}
-		if at, err := time.Parse(time.RFC3339, v.At); err == nil {
-			return at.In(c.loc()).Format(time.DateOnly)
-		}
-		if len(v.At) >= len(time.DateOnly) {
-			return v.At[:len(time.DateOnly)]
-		}
-	}
-	return ""
 }
 
 // create adds a class or abstract entry made by consolidation.
@@ -2411,15 +2367,6 @@ func (c *Curator) UserAct(id, act, value string) error {
 		}
 	}
 	e := c.mutateEntry(id)
-	restoredSuperseded := act == ActRestore && (e.ValidTo != "" || SupersededByID(e) != "")
-	if restoredSuperseded {
-		e.ValidTo = ""
-		if e.Status == entry.Retired {
-			e.Status = entry.Stable // the person just confirmed it; Pinned stays untouched
-		}
-		e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, flagSupersededBy) })
-		e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: ActRight, At: now, By: "user"})
-	}
 	switch act {
 	case ActEdit:
 		e.User = &entry.UserEdit{Text: value, At: now}
@@ -2451,7 +2398,7 @@ func (c *Curator) UserAct(id, act, value string) error {
 	}
 	e.Updated = now
 	c.commitFullAt(entry.EvUser, e, "", act, "", now)
-	if (act == ActRight || restoredSuperseded) && e.Facet == entry.Tools {
+	if act == ActRight && e.Facet == entry.Tools {
 		c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
 	}
 	return nil

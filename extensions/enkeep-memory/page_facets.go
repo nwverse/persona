@@ -21,15 +21,6 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-func exitLabels(t tr, xs []string) []string {
-	out := make([]string, 0, len(xs))
-	for _, x := range xs {
-		out = append(out, t.exitLabel(x))
-	}
-	return out
-}
-
-// entrySub is an entry's one-line facts in a list.
 func entrySub(t tr, e *entry.Entry, exits []string) string {
 	parts := []string{}
 	if selfReported(e) {
@@ -40,10 +31,6 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 	}
 	if e.ValidTo != "" {
 		parts = append(parts, t.s("已失效", "no longer valid"))
-	}
-	parts = append(parts, t.grainLabel(e.Grain))
-	if typ := t.fieldLabel(e.Type); typ != "" {
-		parts = append(parts, typ)
 	}
 	parts = append(parts, t.f("%d 次", "%d×", e.Count))
 	if len(e.Counters) > 0 {
@@ -62,7 +49,7 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 		parts = append(parts, t.s("分类：", "categories: ")+t.categoryLabels(cs))
 	}
 	if len(exits) > 0 {
-		parts = append(parts, t.s("在出口 ", "in exit ")+strings.Join(exitLabels(t, exits), "、"))
+		parts = append(parts, t.s("助手会用", "used by the assistant"))
 	}
 	if e.User != nil {
 		parts = append(parts, t.s("你改过", "edited by you"))
@@ -83,11 +70,11 @@ func entryBadge(t tr, e *entry.Entry) *wire.Badge {
 	if e.Pinned {
 		return &wire.Badge{Text: t.s("钉住", "pinned"), Tone: wire.TonePositive}
 	}
+	if e.Status == entry.Stable {
+		return nil // “稳定” is the ordinary state and needs no badge.
+	}
 	tone := wire.ToneNeutral
-	switch e.Status {
-	case entry.Stable:
-		tone = wire.TonePositive
-	case entry.Shifting:
+	if e.Status == entry.Shifting {
 		tone = wire.ToneCaution
 	}
 	return &wire.Badge{Text: t.statusLabel(e.Status), Tone: tone}
@@ -386,8 +373,8 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	}
 	exits := exitIndex(a.exitsDir())[e.ID]
 	ev := entryEvidence(st, e)
-	superseded := curate.SupersededByID(e)
-	invalid := e.ValidTo != "" || superseded != ""
+	superseded := supersededByID(e)
+	invalid := e.ValidTo != "" || superseded != "" || e.Status == entry.Retired
 	info := []wire.Component{}
 	for _, part := range chunks(e.Shown(), 1900) {
 		info = append(info, text(part))
@@ -420,6 +407,8 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		why := t.s("这条已失效", "This entry is invalid")
 		if e.ValidTo != "" {
 			why = t.f("这条已失效，从 %s 起不再有效", "Invalid from %s", e.ValidTo)
+		} else if superseded == "" {
+			why = t.s("这条已停用，没有记录失效日期。", "This entry is retired; no invalidation date was recorded.")
 		}
 		if superseded != "" {
 			why += t.s("，已被另一条替代。", "; a newer entry replaced it.")
@@ -430,7 +419,7 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 			open.Open = "e:" + superseded
 			b := button(t.s("看看替代它的那条", "See the replacement"), "", "")
 			b.Action = ext.Open("open:"+superseded, "", open, t.s("替代条目", "Replacement"))
-			info = append(info, b, secondary(t.s("恢复后，替代它的那条仍在用；若它不对，打开它标「不对」。", "After restoring, the replacement stays in use; if it is wrong, open it and mark it wrong.")))
+			info = append(info, b)
 		}
 	}
 	usage := t.s("只在这里能看到", "Only visible on this page")
@@ -494,12 +483,8 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	} else {
 		acts = append(acts, button(t.s("钉住", "Pin"), "act:pin:"+e.ID, ""))
 	}
-	if e.Deleted || invalid {
-		title := t.s("恢复", "Restore")
-		if invalid && !e.Deleted {
-			title = t.s("重新使用", "Use again")
-		}
-		acts = append(acts, button(title, "act:restore:"+e.ID, ""))
+	if e.Deleted {
+		acts = append(acts, button(t.s("恢复", "Restore"), "act:restore:"+e.ID, ""))
 	} else {
 		acts = append(acts, button(t.s("删掉", "Delete"), "act:delete:"+e.ID, t.s("删掉后同样的内容不再生成；可以恢复。确定？", "Deleted, the same content is not made again; it can be restored. Sure?")))
 	}
@@ -537,6 +522,15 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		v.Sections = append(v.Sections, pagedEntrySections(t, related, state, back, nil, title, group.scope, 40)...)
 	}
 	return v
+}
+
+func supersededByID(e *entry.Entry) string {
+	for _, f := range e.Flags {
+		if id, ok := strings.CutPrefix(f, "superseded_by:"); ok {
+			return id
+		}
+	}
+	return ""
 }
 
 func entryOwnerSummary(t tr, st *store.State, e *entry.Entry, ev []entry.Evidence) string {
@@ -684,7 +678,7 @@ func deletionConfirmedReadErr(readErr string) bool {
 	if strings.Contains(e, "conversation_deleted") {
 		return true
 	}
-	for _, marker := range []string{"http 410", "status 410", "code 410", " 410 "} {
+	for _, marker := range []string{"http 410", "status 410", "code 410", "hub 410"} {
 		if strings.Contains(e, marker) {
 			return true
 		}
@@ -967,13 +961,13 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 
 	// Top honest status bar & quick actions.
 	autoState := onOff(t, map[bool]string{true: "on", false: "off"}[autoEnabled && !tripped])
-	statusLine := t.f("重点画像 %d 人 · 已写入知识库人物页 %d 人 · 待确认 %d 人 · 自动写回：%s",
-		"%d focus · %d written to KB person pages · %d pending · auto-writeback: %s",
+	statusLine := t.f("重点画像 %d 人 · 已写入知识库人物页 %d 人 · 待确认 %d 人 · 自动同步：%s",
+		"%d focus · %d written to KB person pages · %d pending · auto-sync: %s",
 		len(focusItems), writtenCount, pendingCount, autoState)
 	head := []wire.Component{
 		text(statusLine),
 		secondary(t.s(
-			"客观事实与承诺供通用召回；人物综合画像与原话评价只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏。",
+			"客观事实与承诺供通用查找；人物综合画像与原话评价只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏。",
 			"Objective facts and commitments serve general recall; comprehensive portraits and your words use the relationships scene-gated channel and never leak into outbound drafts, dispatch, or lockscreen.")),
 		button(t.s("立即同步人物页", "Sync person pages now"), "people:sync", ""),
 		{Type: wire.ComponentButton, Title: t.s("添加人物 / 绑定别名", "Add person / bind alias"),
@@ -1546,18 +1540,18 @@ func (a *app) profileNotice(t tr, st *store.State) []wire.Component {
 		}
 	}
 	// Two things gate what reaches people pages: the hub taking profiles at all (probed), and the hub's privacy filter
-	// that gives the inbox and the Lark agent only facts and commitments (curate.ProfileViewsWritten). Without the
+	// that gives the inbox and the Lark assistant only facts and commitments (curate.ProfileViewsWritten). Without the
 	// filter only facts and commitments are written; evaluations and inferences stay here, never in the pinned facts.
-	held := toned(t.s("你的评价和推断的侧写目前只在插件页能看：助手服务还没有让收件箱和飞书 agent 只读到事实和承诺的隐私过滤，在那之前不写进人物页，助手查人物页时也拿不到。",
-		"Your evaluations and the inferred profile are on the plugin page only: until the assistant service has the privacy filter that gives the inbox and the Lark agent only facts and commitments, they are not written to people pages, and the assistant does not get them when it looks a person up."), wire.ToneCaution)
+	held := toned(t.s("你的评价和整理出的印象目前只在插件页能看：助手服务还没有让收件箱和飞书助手 只读到事实和承诺的隐私过滤，在那之前不写进人物页，助手查人物页时也拿不到。",
+		"Your evaluations and the organized impressions are on the plugin page only: until the assistant service has the privacy filter that gives the inbox and the Lark assistant only facts and commitments, they are not written to people pages, and the assistant does not get them when it looks a person up."), wire.ToneCaution)
 	views := curate.ProfileViewsWritten()
 	switch {
 	case !released:
-		return []wire.Component{toned(t.s("目前写进知识库人物页的只有卡上的事实（等助手服务支持分区块的人物画像）；你的评价和推断的侧写只在插件页能看，助手查人物页时还拿不到。",
-			"For now only a card's facts are written to the knowledge base's people pages (waiting for the assistant service to take sectioned people profiles); your evaluations and the inferred profile can be seen only on the plugin page, and the assistant does not get them when it looks a person up."), wire.ToneCaution)}
+		return []wire.Component{toned(t.s("目前写进知识库人物页的只有卡上的事实（等助手服务支持分区块的人物画像）；你的评价和整理出的印象只在插件页能看，助手查人物页时还拿不到。",
+			"For now only a card's facts are written to the knowledge base's people pages (waiting for the assistant service to take sectioned people profiles); your evaluations and the organized impressions can be seen only on the plugin page, and the assistant does not get them when it looks a person up."), wire.ToneCaution)}
 	case failed > 0:
 		return []wire.Component{toned(t.f("助手服务收了 %d 份人物画像却回读不到，当作还不支持，第二天再试；评价和侧写仍只在插件页能看。",
-			"The assistant service took %d people profiles and does not show them when read back, so it is taken as not supporting them; tried again the next day. Evaluations and the inferred profile stay on the plugin page.", failed), wire.ToneCaution)}
+			"The assistant service took %d people profiles and does not show them when read back, so it is taken as not supporting them; tried again the next day. Evaluations and the organized impressions stay on the plugin page.", failed), wire.ToneCaution)}
 	case !views:
 		return []wire.Component{secondary(t.s("助手服务已支持人物画像：卡上的事实和承诺按提议流程写进人物页，每条带出处。",
 			"The assistant service takes people profiles: a card's facts and commitments are written to people pages through the proposals, each with where it comes from.")), held}
@@ -1579,11 +1573,11 @@ func profileDeliveryLine(t tr, st *store.State, person string, named bool) wire.
 	case "written":
 		text, tone = t.f("已写进人物页并回读确认（%s，%s）", "Written to the person page and read back (%s, %s)", d.Day, d.Applied), ""
 	case "blocked":
-		text = t.s("还没写进人物页：等助手服务支持人物画像，评价和侧写目前只在插件页能看", "Not on the person page yet: waiting for the assistant service to take people profiles; evaluations and the inferred profile are on the plugin page only")
+		text = t.s("还没写进人物页：等助手服务支持人物画像，评价和侧写目前只在插件页能看", "Not on the person page yet: waiting for the assistant service to take people profiles; evaluations and the organized impressions are on the plugin page only")
 	case "readback_failed":
 		text = t.s("写过但 助手服务回读不到，当作还不支持，等助手服务升级再试", "Written, but the assistant service does not show it when read back: taken as not supported, tried again after an assistant service upgrade")
 	case "shadow":
-		text = t.s("影子期：只提议，不写进人物页", "Shadow period: proposed only, not written")
+		text = t.s("试运行期：只提议，不写进人物页", "Trial period: proposed only, not written")
 	case "pending":
 		text = t.s("等你在提议里确认后写进人物页", "Waiting for you to accept the proposal")
 	case "undone":

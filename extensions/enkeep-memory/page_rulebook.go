@@ -1011,7 +1011,7 @@ func rbEntryBadge(t tr, e rulebook.EntryView, now time.Time) *wire.Badge {
 		return &wire.Badge{Text: t.f("%d天后到期", "Due in %dd", days), Tone: wire.ToneCaution}
 	}
 	if e.Priority >= rulebook.HardPriorityThreshold {
-		return &wire.Badge{Text: t.s("硬红线", "Hard"), Tone: wire.TonePositive}
+		return &wire.Badge{Text: t.s("必须遵守", "Hard"), Tone: wire.TonePositive}
 	}
 	return &wire.Badge{Text: t.s("生效", "Active"), Tone: wire.TonePositive}
 }
@@ -2068,7 +2068,7 @@ func rbFeedbackFromErr(slug, entryID string, err error, draft map[string]string)
 		fb.Tone = wire.ToneCaution
 		fb.TitleZH = "等待助手服务升级：写接口尚未就绪"
 		fb.TitleEN = "Waiting for the assistant service upgrade: write RPC unavailable"
-		fb.DetailZH = "当前助手服务尚未提供 the rulebook write interface 接口；读态视图仍可正常浏览，待助手服务升级后即可直接写入。"
+		fb.DetailZH = "当前助手服务尚未提供 规矩集写入接口；读态视图仍可正常浏览，待助手服务升级后即可直接写入。"
 		fb.DetailEN = "This assistant service does not expose the rulebook write interface yet; read views remain available until the assistant service is upgraded."
 	case errors.Is(err, hubapi.ErrNoScope):
 		fb.Kind = "no_scope"

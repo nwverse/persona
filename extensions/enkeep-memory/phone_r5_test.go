@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -76,9 +75,14 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 	}
 	s, v = r3Push(t, a, v, "open:e-invalid-r5")
 	raw := r5JSON(t, v)
-	for _, want := range []string{"已失效", "看看替代它的那条", "重新使用", "恢复后，替代它的那条仍在用"} {
+	for _, want := range []string{"已失效", "看看替代它的那条"} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("invalid detail misses %q", want)
+		}
+	}
+	for _, gone := range []string{"重新使用", "恢复后", "可以恢复"} {
+		if strings.Contains(raw, gone) {
+			t.Errorf("view-only invalid detail still offers recovery %q", gone)
 		}
 	}
 	if hasNamedField(v, "text") {
@@ -93,15 +97,15 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 		t.Fatalf("edited user wording was not saved: %+v", e.User)
 	}
 
-	s = page{Tab: tabFacets, Facet: string(entry.World), Show: "invalid", Open: "e:e-invalid-r5"}
-	v, _ = render(t, a, s, "zh-Hans")
-	_, _ = r3Do(t, a, s, v, "act:restore:e-invalid-r5", nil)
+	a.c.St.Lock()
 	e := a.c.St.S.Entries["e-invalid-r5"]
-	if e.ValidTo != "" || e.Pinned || curate.SupersededByID(e) != "" {
-		t.Fatalf("restore did not clear invalidation without pinning: %+v", e)
-	}
-	if n := len(e.Verdicts); n == 0 || e.Verdicts[n-1].Mark != "right" || e.Verdicts[n-1].By != "user" {
-		t.Fatalf("restore verdict = %+v", e.Verdicts)
+	e.ValidTo = ""
+	e.Flags = nil
+	a.c.Publish()
+	a.c.St.Unlock()
+	v, _ = render(t, a, page{Tab: tabFacets, Facet: string(entry.World), Open: "e:e-invalid-r5"}, "zh-Hans")
+	if raw := r5JSON(t, v); !strings.Contains(raw, "没有记录失效日期") || strings.Contains(raw, "重新使用") {
+		t.Fatalf("retired entry without a date lacks the plain invalid explanation: %s", raw)
 	}
 }
 

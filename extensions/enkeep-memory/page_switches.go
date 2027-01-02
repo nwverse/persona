@@ -209,7 +209,7 @@ func (a *app) switchesPage(t tr, st *store.State) []wire.Section {
 	if len(k16) == 0 {
 		k16 = append(k16, secondary(t.s("还没有消息来源", "No message source yet")))
 	}
-	out = append(out, wire.Section{Title: "K16 " + t.s("从闲聊里学人物和关系（按来源）", "Learning people and relations from chit-chat (by source)"),
+	out = append(out, wire.Section{Title: t.s("按来源学人物和关系", "Learning people and relations by source"),
 		Footer: t.s("该来源说话人归属准确率 <95%，或有 1 句别人的话被算成你说的，自动关；下一轮抽检达标自动开。你设过的以你为准。", "Off by itself when a source's attribution is under 95% or one line of someone else's was put on you; back on when a later check passes. Your own setting wins."),
 		Items:  k16})
 	return out

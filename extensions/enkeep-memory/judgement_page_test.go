@@ -53,7 +53,7 @@ func TestJudgementTab(t *testing.T) {
 		return within(t, "the judgement tab", func() (any, error) { return a.home(ctx, uiReq(p, "")) })
 	}
 	list := home(page{Tab: "memory"})
-	for _, want := range []string{"整片果园减产时先按地块分开看", "3 次", "稳定"} {
+	for _, want := range []string{"整片果园减产时先按地块分开看", "3 次"} {
 		if !strings.Contains(list, want) {
 			t.Errorf("the tab does not show %q: %s", want, list)
 		}
