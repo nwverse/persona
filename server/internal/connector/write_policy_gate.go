@@ -4,12 +4,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Write policies at the gate (docs/extensions/connectors.md "Write policies"). A connector may declare, per exact
@@ -27,12 +30,15 @@ import (
 //     the window asks again. A batch is not opened when the outbound privacy review asks (its content may leave
 //     the hub); the ledger's content does not, so that review is not asked for it.
 //
-// Every write let through is told to the sent ledger with how (ThroughLedger, ThroughBatch), as any other.
+// Internal previews run with read-only callbacks before considering write grants.
+// A denied ledger writer never gets a card. Other reversible internal changes
+// use a fresh supervisor decision and cannot consume a standing batch grant.
 
 // How a write policy let a write through (LetThrough.Kind).
 const (
 	// ThroughLedger: the hub's ledger guard authorized it (a managed rulebook's writers), no card.
 	ThroughLedger = "ledger"
+	ThroughDryRun = "dry_run"
 	// ThroughBatch: a card the user allowed earlier in the conversation covers it (the same action and resource).
 	ThroughBatch = "batch"
 )
@@ -55,10 +61,9 @@ type BatchGrantStore interface {
 	Save(ctx context.Context, grants []PersistedBatchGrant) error
 }
 
-// LedgerGuard says whether the hub itself authorizes action to go through as through (a ThroughLedger let-through
-// naming the ledger, resource, conversation and extension; nil: no ledger is guarded, every ledger policy asks as
-// before). It must fail closed: any doubt is false.
-type LedgerGuard func(ctx context.Context, action string, through LetThrough) bool
+type LedgerDecision = connectorwire.LedgerDecision
+
+type LedgerGuard func(context.Context, string, LetThrough) LedgerDecision
 
 // SetLedgerGuard sets the hub's ledger guard.
 func (r *Registry) SetLedgerGuard(g LedgerGuard) {
@@ -243,7 +248,7 @@ func policyFor(ctx context.Context, d string, rule *Rule, m Manifest, name strin
 		return policyWrite{}, false
 	}
 	p, ok := m.WritePolicyFor(name)
-	if !ok || connectorwire.KeptVerb(name) || connectorwire.SensitiveWriteName(name) {
+	if !ok || p.EffectiveInternalOnly() || connectorwire.KeptVerb(name) || connectorwire.SensitiveWriteName(name) {
 		return policyWrite{}, false
 	}
 	cc, _ := CallContextOf(ctx)
@@ -265,26 +270,52 @@ func policyFor(ctx context.Context, d string, rule *Rule, m Manifest, name strin
 	return w, true
 }
 
-// ledgerThrough lets w through without a card when the hub's guard authorizes it, for an installed extension's
-// connector only (never a remote socket's).
-func ledgerThrough(ctx context.Context, guard LedgerGuard, c Connector, name string, w policyWrite) (LetThrough, bool) {
-	if guard == nil || w.policy.Ledger == "" || w.resource == "" || !w.policy.Reversible {
-		return LetThrough{}, false
-	}
+func installedIdentity(c Connector) (ExtensionIdentity, bool) {
 	ic, ok := c.(IdentifiedConnector)
 	if !ok {
-		return LetThrough{}, false
+		return ExtensionIdentity{}, false
 	}
-	ident, ok := ic.ExtensionIdentity()
-	if !ok || ident.Extension == "" || ident.Remote {
-		return LetThrough{}, false
+	id, ok := ic.ExtensionIdentity()
+	return id, ok && id.Extension != "" && !id.Remote
+}
+
+func previewRequested(p WritePolicy, args json.RawMessage) bool {
+	var fields map[string]any
+	return p.ValidPreview() && json.Unmarshal(args, &fields) == nil && fields[p.DryRunArg] == true
+}
+
+// An owner approval cannot confer a writer role. Check the same grant even for
+// explicit confirmation rules, before opening or consuming any batch.
+func ledgerDecision(ctx context.Context, guard LedgerGuard, c Connector, name string, p WritePolicy, args json.RawMessage) (LetThrough, *proto.ToolResult) {
+	cc, _ := CallContextOf(ctx)
+	id, installed := installedIdentity(c)
+	t := LetThrough{Kind: ThroughLedger, Ledger: p.Ledger, Conversation: cc.ConversationID, Extension: id.Extension}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(args, &fields) == nil {
+		_ = json.Unmarshal(fields[p.ResourceArg], &t.Resource)
 	}
-	through := LetThrough{Kind: ThroughLedger, Ledger: w.policy.Ledger, Resource: w.resource, Conversation: w.conversation,
-		Extension: ident.Extension}
-	if !guard(ctx, name, through) {
-		return LetThrough{}, false
+	var decision LedgerDecision
+	if installed && guard != nil && p.Reversible && t.Resource != "" && len(t.Resource) <= 200 && t.Conversation != "" {
+		decision = guard(ctx, name, t)
+		if decision.Allowed && OwnerCallerOf(ctx) {
+			return t, nil
+		}
 	}
-	return through, true
+	roles := strings.Join(decision.AllowedRoles, ", ")
+	if roles == "" {
+		roles = "check the ledger's configured writer roles"
+	}
+	msg := fmt.Sprintf("Permission refused for managed ledger %q. Ask an authorized writer to apply the change (allowed writer roles: %s).", t.Ledger+"/"+t.Resource, roles)
+	if p.ValidPreview() && c.Manifest().InternalAction(name) {
+		msg += " For validation only, retry with " + p.DryRunArg + "=true."
+	}
+	decision.Allowed, decision.Ledger, decision.Resource = false, t.Ledger, t.Resource
+	body, _ := json.Marshal(struct {
+		LedgerDecision
+		Message string `json:"message"`
+	}{decision, msg})
+	res := proto.ErrorResult(proto.ToolErrorDeclined, string(body), 0)
+	return LetThrough{}, &res
 }
 
 // batchable says whether w may share a card: reversible, with a resource.

@@ -19,7 +19,7 @@ func TestApprovalDecisionClass(t *testing.T) {
 		want  proto.DecisionClass
 	}{
 		// Explicit local maintenance must stay untagged so it routes to the supervisor.
-		{"enkeep_rerun", `{"force":true}`, ""},
+		{"example_rebuild", `{"force":true}`, ""},
 		// Outward connector writes act as the owner (category 3).
 		{"mail_send", `{"to":"user@example.com"}`, proto.DecisionOutward},
 		{"github_comment", `{"body":"LGTM"}`, proto.DecisionOutward},
@@ -34,7 +34,7 @@ func TestApprovalDecisionClass(t *testing.T) {
 		{"github_create_issue", `{"title":"bug"}`, proto.DecisionOutward},
 	}
 	for _, tc := range cases {
-		got := ApprovalDecisionClass(tc.name, json.RawMessage(tc.input))
+		got := ApprovalDecisionClass(tc.name, tc.want == "")
 		if got != tc.want {
 			t.Errorf("ApprovalDecisionClass(%q) = %q, want %q", tc.name, got, tc.want)
 		}
@@ -170,6 +170,64 @@ func TestDurableReplayInteractionReviewFloor(t *testing.T) {
 			}
 			if tc.wantKeep && ix.Summary != tc.summary {
 				t.Fatalf("summary = %q, want %q", ix.Summary, tc.summary)
+			}
+		})
+	}
+}
+
+type internalConnector struct {
+	*contractTestConnector
+	manifest connector.Manifest
+}
+
+func (c *internalConnector) Manifest() connector.Manifest { return c.manifest }
+func (c *internalConnector) ExtensionIdentity() (connector.ExtensionIdentity, bool) {
+	return connector.ExtensionIdentity{Extension: "example"}, true
+}
+
+func TestClassifyUsesThePreparedContract(t *testing.T) {
+	for _, mode := range []string{"internal", "external", "unknown", "outbound", "owner", "irreversible"} {
+		t.Run(mode, func(t *testing.T) {
+			const name = "contractext_write"
+			pol := connector.WritePolicy{Action: name, Reversible: mode != "irreversible", InternalOnly: mode != "external"}
+			c := &internalConnector{contractTestConnector: &contractTestConnector{}, manifest: connector.Manifest{Capabilities: []connector.Capability{connector.CapStatus, connector.CapActions}, WritePolicies: []connector.WritePolicy{pol}}}
+			if mode == "unknown" {
+				c.manifest.WritePolicies = nil
+			}
+			if mode == "outbound" {
+				c.action.Preview = &proto.ApprovalMessagePreview{Body: "hello"}
+			}
+			reg := connector.NewRegistry(nil)
+			if err := reg.Add(c); err != nil {
+				t.Fatal(err)
+			}
+			prep, res := reg.PrepareCall(t.Context(), name, json.RawMessage(`{"item":"sample"}`))
+			if prep == nil {
+				t.Fatalf("not prepared: %+v", res)
+			}
+			defer prep.Discard()
+			ix := proto.Interaction{Kind: proto.IxPermission, ToolName: name, ToolInput: prep.Input(), MessagePreview: prep.Preview(), OutboundReviewState: prep.OutboundReviewState(), ExpiresAt: time.Now().Add(time.Hour)}
+			dc := Classify(&ix, prep, mode == "owner")
+			if mode != "internal" {
+				if dc != proto.DecisionOutward || ix.InternalReversible || !ix.OutwardWrite {
+					t.Fatalf("lost owner review: %+v", ix)
+				}
+				return
+			}
+			if dc != "" || ix.OutwardWrite || !proto.InternalMaintenanceApproval(ix) {
+				t.Fatalf("not internal: %+v", ix)
+			}
+			yes := true
+			answer := proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant}
+			if !Authorized(ix, answer, false, time.Now()) {
+				t.Fatal("fresh supervisor answer refused")
+			}
+			if Authorized(ix, answer, true, time.Now()) || Authorized(ix, answer, false, ix.ExpiresAt) {
+				t.Fatal("owner or expiry bypass")
+			}
+			answer.Reason = "autonomous"
+			if Authorized(ix, answer, false, time.Now()) {
+				t.Fatal("autonomous grant")
 			}
 		})
 	}

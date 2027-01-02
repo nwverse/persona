@@ -262,7 +262,7 @@ func TestReleaseExhaustedRejectsClimbedTransferredReplacedAndExpiredCards(t *tes
 	notInternal := func(proto.Interaction) bool { return false }
 	list := &sessionList{state: map[string]string{}}
 	fp := func(ix proto.Interaction) string { return "fp_" + ix.ID }
-	esc := NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", "")
+	esc := NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", "priority")
 
 	exhaust := func(t *testing.T, id string) (*Book, OwnerCheck, time.Time) {
 		t.Helper()
@@ -366,4 +366,34 @@ func TestReleaseExhaustedRejectsClimbedTransferredReplacedAndExpiredCards(t *tes
 			t.Fatalf("ReleaseToUser after ReleaseExhausted = %+v, want 0", out3.Cards)
 		}
 	})
+}
+
+func TestReversibleReviewClimbsToMainAndStops(t *testing.T) {
+	var b Book
+	ix := permission("ix_review")
+	ix.InternalReversible = true
+	put(&b, ix)
+	_, route := b.RouteReview(ix, NewReview("task", "box", "lead").WithMain("main", "box"), start)
+	if route != RouteAttached {
+		t.Fatal("not routed")
+	}
+	if _, ok := b.Woken(NewWake(ix.ID, "lead", ix.CreatedAt, start, true), start); !ok {
+		t.Fatal("reviewer could not receive the initial wake")
+	}
+	tick := func(step int) Overdue {
+		return b.AdvanceOverdue(start.Add(time.Duration(step)*2*time.Minute), NewHolds(time.Minute, time.Hour, 2), &sessionList{}, func(string) bool { return false }, "", func(proto.Interaction) bool { return true })
+	}
+	if due := tick(1); len(due.Up) != 1 || due.Up[0].To != "main" || len(due.ToUser) != 0 {
+		t.Fatalf("expected main: %+v", due)
+	}
+	if due := tick(2); len(due.Refused) != 1 || len(due.ToUser) != 0 || len(due.Shown) != 0 {
+		t.Fatalf("expected refusal: %+v", due)
+	}
+	out := b.ReleaseToUser([]string{ix.ID}, &proto.Delegate{}, NewEscalation("task", true, false, "", "", "priority"), func(proto.Interaction) string { return "" }, start)
+	if len(out.Cards) != 0 || len(out.Blocked) != 1 {
+		t.Fatalf("unexpected release %+v", out)
+	}
+	if v, ok := b.View(ix.ID); !ok || v.Told() {
+		t.Fatal("blocked escalation marked told")
+	}
 }

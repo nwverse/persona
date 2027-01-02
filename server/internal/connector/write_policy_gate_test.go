@@ -120,19 +120,19 @@ type guardAsk struct {
 func guardFor(conversation string, books ...string) (LedgerGuard, *[]guardAsk) {
 	var mu sync.Mutex
 	asked := &[]guardAsk{}
-	return func(_ context.Context, action string, c LetThrough) bool {
+	return func(_ context.Context, action string, c LetThrough) LedgerDecision {
 		mu.Lock()
 		*asked = append(*asked, guardAsk{action, c})
 		mu.Unlock()
 		if c.Conversation != conversation || c.Ledger != connectorwire.LedgerRulebook {
-			return false
+			return LedgerDecision{AllowedRoles: []string{"main"}}
 		}
 		for _, b := range books {
 			if b == c.Resource {
-				return true
+				return LedgerDecision{Allowed: true}
 			}
 		}
-		return false
+		return LedgerDecision{AllowedRoles: []string{"main"}}
 	}, asked
 }
 
@@ -167,7 +167,7 @@ func TestAnAuthorizedRulebookWriterWritesWithoutACard(t *testing.T) {
 	}
 }
 
-func TestARulebookWriteOutsideTheWriterRolesStillAsks(t *testing.T) {
+func TestARulebookWriteOutsideTheWriterRolesCannotBeApproved(t *testing.T) {
 	cases := map[string]struct {
 		ctx  context.Context
 		args string
@@ -197,8 +197,12 @@ func TestARulebookWriteOutsideTheWriterRolesStillAsks(t *testing.T) {
 			r.SetLedgerGuard(guard)
 			a := &countingAsk{allow: false}
 			res := r.Call(tc.ctx, exUpsert, json.RawMessage(tc.args), a.ask)
-			if !res.IsError || a.n.Load() != 1 || c.runs() != 0 || len(*sent) != 0 {
-				t.Fatalf("res = %+v, cards = %d, runs = %d: a write outside the writers must be asked and, declined, not run", res, a.n.Load(), c.runs())
+			wantCards := int32(0)
+			if name == "no write policy" || name == "confirm_always" || name == "a conversation that confirms each write" {
+				wantCards = 1
+			}
+			if !res.IsError || a.n.Load() != wantCards || c.runs() != 0 || len(*sent) != 0 {
+				t.Fatalf("res = %+v, cards = %d, runs = %d: a refused write must never run", res, a.n.Load(), c.runs())
 			}
 		})
 	}
@@ -213,7 +217,7 @@ func TestAnExplicitRuleWinsOverAWritePolicy(t *testing.T) {
 			r.SetLedgerGuard(guard)
 			a := &countingAsk{allow: false}
 			res := r.Call(ownerIn("main-1"), exUpsert, json.RawMessage(`{"book":"shared"}`), a.ask)
-			if !res.IsError || c.runs() != 0 || len(*asked) != 0 {
+			if !res.IsError || c.runs() != 0 || d == Deny && len(*asked) != 0 || d == Confirm && len(*asked) != 1 {
 				t.Fatalf("an explicit %s rule must decide alone: res=%+v runs=%d guard asked=%d", d, res, c.runs(), len(*asked))
 			}
 			if d == Confirm && a.n.Load() != 1 || d == Deny && a.n.Load() != 0 {
@@ -227,14 +231,10 @@ func TestTheLedgerGuardFailsClosedWithoutOne(t *testing.T) {
 	c := newPolicyFake()
 	r, _ := registryWith(t, c, nil)
 	a := &countingAsk{allow: true}
-	// No ledger guard: the rulebook write falls back to a batch card, as any reversible write.
 	for range 3 {
-		if res := r.Call(ownerIn("main-1"), exUpsert, json.RawMessage(`{"book":"shared"}`), a.ask); res.IsError {
+		if res := r.Call(ownerIn("main-1"), exUpsert, json.RawMessage(`{"book":"shared"}`), a.ask); !res.IsError || a.n.Load() != 0 || c.runs() != 0 {
 			t.Fatal(res)
 		}
-	}
-	if a.n.Load() != 1 {
-		t.Fatalf("cards = %d, want one batch card", a.n.Load())
 	}
 }
 
@@ -306,6 +306,7 @@ func TestABatchNeverCrossesItsResourceActionOrConversation(t *testing.T) {
 	call(ownerIn("main-1"), exNote, `{"list":"a"}`) // covered
 	call(ownerIn("main-1"), exNote, `{"list":"b"}`) // another resource
 	call(ownerIn("side-2"), exNote, `{"list":"a"}`) // another conversation
+	c.policies[0].Ledger = ""                       // second batchable action on the same resource
 	call(ownerIn("main-1"), exUpsert, `{"book":"a"}`)
 	if got := a.n.Load(); got != 4 {
 		t.Fatalf("cards = %d, want 4 (one per resource, conversation and action)", got)
@@ -450,7 +451,7 @@ func TestKeptAndSensitiveActionsNeverShareOrSkipACard(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			c := newPolicyFake()
 			r, _ := registryWith(t, c, nil)
-			r.SetLedgerGuard(func(context.Context, string, LetThrough) bool { return true })
+			r.SetLedgerGuard(func(context.Context, string, LetThrough) LedgerDecision { return LedgerDecision{Allowed: true} })
 			a := &countingAsk{allow: true}
 			for range 3 {
 				if res := r.Call(ownerIn("main-1"), action, json.RawMessage(`{"chat":"a","slot":"a"}`), a.ask); res.IsError {
@@ -806,22 +807,16 @@ func TestBatchGrantPersistenceConcurrentRace(t *testing.T) {
 	}
 }
 
-func TestPrepareCallMarksLedgerFallbackCardOwnerOnly(t *testing.T) {
+func TestPrepareCallRefusesNonWriterWithoutACard(t *testing.T) {
 	c := newPolicyFake()
 	r, _ := registryWith(t, c, nil)
 	guard, _ := guardFor("main-1", "shared")
 	r.SetLedgerGuard(guard)
 
-	// Outside writer roles: ledger write policy falls back to a card and marks OwnerOnly.
 	prep, imm := r.PrepareCall(ownerIn("priv-1"), exUpsert, json.RawMessage(`{"book":"shared","key":"k1"}`))
-	if imm != nil || prep == nil {
-		t.Fatalf("PrepareCall(priv-1, ledger) = (%v, %+v), want prepared card", prep, imm)
+	if imm == nil || prep != nil || !imm.IsError || !strings.Contains(imm.Content[0].Text, "main") {
+		t.Fatalf("expected writer guidance without a card, got %v, %+v", prep, imm)
 	}
-	if !prep.OwnerOnly() {
-		t.Fatal("ledger fallback card must set PreparedAction.OwnerOnly() = true")
-	}
-	prep.Release()
-
 	// Non-ledger batchable write policy stays OwnerOnly = false.
 	notePrep, noteImm := r.PrepareCall(ownerIn("priv-1"), exNote, json.RawMessage(`{"list":"inbox","text":"a"}`))
 	if noteImm != nil || notePrep == nil {
@@ -840,6 +835,8 @@ func TestPrepareCallMarksLedgerCallerRoleAuditFallbackOwnerOnly(t *testing.T) {
 	c := newPolicyFake()
 	rules := []Rule{{Connector: "example", Action: exUpsert, Decision: Allow, CallerRoles: []string{"lead"}}}
 	r, _ := registryWith(t, c, rules)
+	guard, _ := guardFor("priv-1", "shared")
+	r.SetLedgerGuard(guard)
 	r.SetSent(nil, func(context.Context, CallerRoleAudit) bool { return false })
 
 	ctx := WithCallContext(WithOwnerCaller(context.Background()), CallContext{ConversationID: "priv-1", CallerRoles: []string{"lead"}})
@@ -858,6 +855,7 @@ func TestPreparedActionReleaseWakesBatchWaitersWithoutFalseDecline(t *testing.T)
 	r, _ := registryWith(t, c, nil)
 	guard, _ := guardFor("main-1", "shared")
 	r.SetLedgerGuard(guard)
+	c.policies[0].Ledger = "" // ordinary batchable write
 
 	waiting := make(chan struct{}, 1)
 	oldWaiting := batchWaiting
@@ -910,6 +908,7 @@ func TestBatchWaiterCancelBeforeFirstCardDoesNotReportUnansweredOrReleaseBatch(t
 	r, _ := registryWith(t, c, nil)
 	guard, _ := guardFor("main-1", "shared")
 	r.SetLedgerGuard(guard)
+	c.policies[0].Ledger = "" // ordinary batchable write
 
 	waiting := make(chan struct{}, 2)
 	oldWaiting := batchWaiting

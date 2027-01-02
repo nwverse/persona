@@ -8,6 +8,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// LedgerDecision is the writer service result for one exact resource.
+type LedgerDecision struct {
+	Allowed      bool     `json:"allowed"`
+	AllowedRoles []string `json:"allowed_roles,omitempty"`
+	Ledger       string   `json:"ledger"`
+	Resource     string   `json:"resource"`
+}
+
 // WritePolicy is what a connector declares about one of its write actions (Manifest.WritePolicies,
 // docs/extensions/connectors.md "Write policies"). It is a promise the owner sees at install, and the hub holds the
 // connector to the parts it can check; it never lets a write through on its own.
@@ -25,6 +33,32 @@ type WritePolicy struct {
 	// assistant.entries.withdraw, which the hub authorizes itself (the rulebook's writers). Requires Reversible and
 	// ResourceArg.
 	Ledger string `json:"ledger,omitempty"`
+	// InternalOnly limits effects to hub-owned state. A managed ledger implies this restriction.
+	InternalOnly bool `json:"internal_only,omitempty"`
+	// DryRunArg names a boolean preview switch. Only literal true requests an isolated invocation.
+	DryRunArg string `json:"dry_run_arg,omitempty"`
+}
+
+func (p WritePolicy) EffectiveInternalOnly() bool {
+	return p.InternalOnly || p.Ledger != ""
+}
+
+// InternalAction is shared by manifest admission, the gate and approval routing.
+func (m Manifest) InternalAction(name string) bool {
+	p, ok := m.WritePolicyFor(name)
+	if !ok || !p.EffectiveInternalOnly() || m.AlwaysConfirms(name) || KeptVerb(name) || SensitiveWriteName(name) || proto.OutwardMessageChannel(name) {
+		return false
+	}
+	for _, v := range m.VisibleWrites {
+		if v.Action == name && (!ValidVisibleWriteAudience(v.Audience) || v.Audience == VisibleWriteAudienceHumanExternal) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p WritePolicy) ValidPreview() bool {
+	return writePolicyArg(p.DryRunArg) && p.DryRunArg != p.ResourceArg && p.EffectiveInternalOnly() && !KeptVerb(p.Action) && !SensitiveWriteName(p.Action)
 }
 
 // LedgerRulebook is WritePolicy.Ledger for the managed rulebooks (docs/assistant/rulebooks.md).
@@ -144,8 +178,8 @@ func actionWords(name string, splitAfterDigit bool) []string {
 // (proto.ConnectorVerbDecisionClass: sending as them, money, irreversible changes such as delete). Such an action
 // never shares a card nor skips one.
 func KeptVerb(name string) bool {
-	for _, w := range nameWords(name) {
-		if proto.ConnectorVerbDecisionClass(w).Valid() {
+	for _, w := range ActionWords(name) {
+		if w == "post" || w == "merge" || proto.ConnectorVerbDecisionClass(w).Valid() {
 			return true
 		}
 	}
@@ -205,6 +239,9 @@ func CheckWritePolicies(id string, policies []WritePolicy, outwardVerb func(acti
 		seen[p.Action] = true
 		if p.ResourceArg != "" && !writePolicyArg(p.ResourceArg) {
 			return fmt.Errorf("%s: resource_arg %q must be a top-level field name (lowercase letters, digits, _)", where, p.ResourceArg)
+		}
+		if p.DryRunArg != "" && !p.ValidPreview() {
+			return fmt.Errorf("%s: dry_run_arg requires a distinct top-level argument and an internal action", where)
 		}
 		switch p.Ledger {
 		case "":

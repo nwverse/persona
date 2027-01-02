@@ -776,7 +776,7 @@ func TestResolutionFixtureSourceEvidence(t *testing.T) {
 	root := answerFixtureRoot(t)
 	evidence := map[string][]string{
 		"apple/Persona/Views/Interactions/InteractionViews.swift": {
-			".disabled(cardLocked ? lockedLast : (!canAdvance || isSending))", ".disabled(isSending)", "if interaction.offersAlways {",
+			".disabled(cardLocked ? lockedLast : (!canAdvance || ctx.isSending))", ".disabled(isSending)", "if interaction.offersAlways {",
 			"if rejecting {", "rejecting = false", ".disabled(text.isEmpty)",
 			"if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {",
 			"let t = text.trimmingCharacters(in: .whitespacesAndNewlines)",
@@ -827,11 +827,20 @@ func TestResolutionFixtureSourceEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	question := swiftBlock(t, string(views), "struct QuestionForm:")
+	if !strings.Contains(swiftBlock(t, string(views), "struct QuestionForm:"), "plainLayout") {
+		t.Fatal("QuestionForm no longer uses the reviewed layout")
+	}
+	layout, err := os.ReadFile(filepath.Join(root, "apple/Persona/Views/Interactions/QuestionFormViews.swift"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := swiftBlock(t, string(layout), "extension QuestionForm {")
 	for _, snippet := range []string{
-		"private var showsFooter: Bool { (needsFooter || (canSkip && !skipInHeader)) && !(stepped && reviewing) }",
-		"private var showsReviewFooter: Bool { stepped && reviewing }",
-		"if stepped, reviewing {", "ScreenReviewFooter(rows: QuestionSteps.rows(questions, answers: shownAnswers), sending: isSending ? \"submit\" : nil,",
+		"func showsFooter(for ctx: InteractionAnswerState.Context) -> Bool {",
+		"(needsFooter || (ctx.canSkip && !skipInHeader)) && !(stepped && reviewing)",
+		"if showsReviewFooter {", "else if showsFooter(for: ctx) {",
+		"var showsReviewFooter: Bool { stepped && reviewing }",
+		"if stepped, reviewing {", "ScreenReviewFooter(rows: QuestionSteps.rows(questions, answers: shownAnswers), sending: ctx.isSending ? \"submit\" : nil,",
 	} {
 		if !strings.Contains(question, snippet) {
 			t.Errorf("source evidence changed in QuestionForm: %s", snippet)

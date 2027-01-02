@@ -419,7 +419,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		}
 	}
 	// The owner started the supervising turn: its approval is theirs at once in-app without a push (#18719, #20947).
-	if s.supervisorConversation(ctx, ix.SessionID) && s.ownerStartedSupervisorPermission(ctx, ix) {
+	if !ix.InternalReversible && s.supervisorConversation(ctx, ix.SessionID) && s.ownerStartedSupervisorPermission(ctx, ix) {
 		s.showInteractiveOwnerPermission(ix)
 		return true
 	}
@@ -445,7 +445,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 			todo = openReviewID(route.todo, route.found)
 		}
 		now = time.Now()
-		review := cardbook.NewReview(todo, resolvedHome, resolvedTo).ResolvedAt(gen)
+		review := cardbook.NewReview(todo, resolvedHome, resolvedTo).ResolvedAt(gen).WithMain(cfg.Main, s.canonical(cfg.mainRouteMachine()))
 		// A question takes the hold too: a review that ends with the card is never let go before it.
 		ownPermission := s.supervisorConversation(ctx, ix.SessionID) && src == cardAgentPermission && ix.Kind == proto.IxPermission
 		if bounded = ownPermission || ix.Kind == proto.IxQuestion || src == cardConfirmOutbound || route.standalone && src == cardAgentPermission && !s.supervisorConversation(ctx, ix.SessionID) && !unattended; bounded {
@@ -481,6 +481,8 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		data.Target = s.outboundCardTarget(ctx, ix, cfg.Main)
 	}
 	msg := routedCardRelay(ix, src, now, data)
+	// Keep the direct answer instructions, but bind this wake to its ladder rung.
+	msg.CardRouted = ix.InternalReversible
 	if goneAnnounceAfterRoute != nil {
 		goneAnnounceAfterRoute()
 	}
@@ -547,6 +549,9 @@ func (s *Service) unroutedInternalAgentCard(ix proto.Interaction) bool {
 
 // showInteractiveOwnerPermission shows an owner-present interactive Assistant permission with Allow/Deny immediately
 func (s *Service) showInteractiveOwnerPermission(ix proto.Interaction) {
+	if ix.InternalReversible || cardpolicy.ProtectedInternalCardSource(s.inputCardSource(ix, false)) {
+		return
+	}
 	shown, ok := s.fleet.cards.Unroute(ix)
 	if !ok {
 		return
@@ -559,7 +564,7 @@ func (s *Service) showInteractiveOwnerPermission(ix proto.Interaction) {
 		go s.InteractionRaised(context.Background(), InteractionRaised{Interaction: shown})
 		return
 	}
-	s.tellUser(shown, false)
+	s.ringOwnerCard(shown, false)
 }
 
 // outboundCardTarget reads the bound address and open to-do metadata for an internal review.

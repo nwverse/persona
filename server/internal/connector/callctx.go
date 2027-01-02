@@ -93,6 +93,17 @@ func SanitizeOriginDeviceID(raw string) string {
 	return s
 }
 
+type dryRunKey struct{}
+
+// WithDryRunOnly restricts hub callbacks. No field of the tool input grants or removes this restriction.
+func WithDryRunOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dryRunKey{}, true)
+}
+
+func DryRunOnly(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(dryRunKey{}) == true
+}
+
 type callContextKey struct{}
 
 // WithCallContext is ctx for a call from c.

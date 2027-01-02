@@ -37,6 +37,9 @@ func (l Link) call(ctx context.Context, method string, params, out any) error {
 	if err != nil {
 		return err
 	}
+	if connector.DryRunOnly(ctx) {
+		return l.preview(ctx, serve.InPlugin(method), p, out)
+	}
 	err = l.Proc.Call(ctx, serve.InPlugin(method), p, out)
 	if errors.Is(err, host.ErrNotRunning) {
 		return fmt.Errorf("%w", errNotRunning)

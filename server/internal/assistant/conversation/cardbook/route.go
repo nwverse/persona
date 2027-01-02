@@ -100,6 +100,7 @@ func (b *Book) RouteChain(ix proto.Interaction, l Ladder, tasks []string, work s
 // Review is the one internal reviewer a card is handed to.
 type Review struct {
 	todo, home, reviewer string
+	main, mainHome       string
 	hold, least          time.Duration
 	bounded, unattended  bool
 	ownership            uint64
@@ -110,6 +111,9 @@ type Review struct {
 func NewReview(todo, home, reviewer string) Review {
 	return Review{todo: todo, home: home, reviewer: reviewer}
 }
+
+// WithMain adds the last independent reviewer for an internal connector write.
+func (r Review) WithMain(main, home string) Review { r.main, r.mainHome = main, home; return r }
 
 // For bounds the review to hold, or half the card's time when that is less; a card with no more than least left is
 // shown to the user instead.
@@ -139,6 +143,13 @@ func (b *Book) RouteReview(ix proto.Interaction, r Review, now time.Time) (proto
 		return proto.Interaction{}, RouteAlready
 	case r.checked && b.ownership != r.ownership:
 		return proto.Interaction{}, RouteMoved
+	}
+	if ix.InternalReversible {
+		machines, reviewers := []string{r.home}, []string{r.reviewer}
+		if r.main != "" && r.main != r.reviewer && r.main != ix.SessionID && r.mainHome != "" {
+			machines, reviewers = append(machines, r.mainHome), append(reviewers, r.main)
+		}
+		return c.holdLocked(cardroute.Ask(r.todo, r.home, machines, reviewers, now)), RouteAttached
 	}
 	until := ix.ExpiresAt
 	if r.bounded {
@@ -238,6 +249,7 @@ type overdue struct {
 	Up, Remind, Chain   []RouteMove
 	Check, Exhausted    []OwnerCheck
 	ToUser, Unreachable map[string][]string // by task, the cards no conversation can take
+	Refused             []proto.Interaction
 	Rehand, Shown       []proto.Interaction // to find another reviewer for; back in the app without a push
 }
 
@@ -340,6 +352,8 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2
 	case !r.Parked() && r.Step()+1 < r.Len():
 		to := r.Advance(now)
 		out.Up = append(out.Up, RouteMove{Ix: c.ix, Todo: r.Todo(), From: at, To: to, Step: r.Step(), NeedsUser: early})
+	case c.ix.InternalReversible:
+		out.Refused = append(out.Refused, c.ix)
 	case !c.ix.Private && cardpolicy.MayBeHardOwnerOnly(c.ix):
 		r.ResetRungClock(now)
 		out.Check = append(out.Check, OwnerCheck{Ix: c.ix, Todo: r.Todo(), parked: r.Parked()})

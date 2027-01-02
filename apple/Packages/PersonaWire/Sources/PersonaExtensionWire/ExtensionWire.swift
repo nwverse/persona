@@ -2593,14 +2593,20 @@ public struct ExtensionConnectorWritePolicy: Codable, Hashable, Sendable {
     @DefaultEmpty public var action: String
     /// What it does can be undone afterwards.
     @LossyOptional public var reversible: Bool?
+    /// All effects stay inside the hub. A managed ledger implies this restriction.
+    @LossyOptional public var internalOnly: Bool?
+    /// Only boolean true requests an isolated read-only preview. Owner-only and external actions are ineligible.
+    @LossyOptional public var dryRunArg: String?
     /// The top-level string argument naming the resource it writes to.
     @LossyOptional public var resourceArg: String?
     /// Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
     @LossyOptional public var ledger: String?
 
-    public init(action: String = "", reversible: Bool? = nil, resourceArg: String? = nil, ledger: String? = nil) {
+    public init(action: String = "", reversible: Bool? = nil, internalOnly: Bool? = nil, dryRunArg: String? = nil, resourceArg: String? = nil, ledger: String? = nil) {
         self._action = DefaultEmpty(wrappedValue: action)
         self._reversible = LossyOptional(wrappedValue: reversible)
+        self._internalOnly = LossyOptional(wrappedValue: internalOnly)
+        self._dryRunArg = LossyOptional(wrappedValue: dryRunArg)
         self._resourceArg = LossyOptional(wrappedValue: resourceArg)
         self._ledger = LossyOptional(wrappedValue: ledger)
     }
@@ -2608,6 +2614,8 @@ public struct ExtensionConnectorWritePolicy: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case action
         case reversible
+        case internalOnly = "internal_only"
+        case dryRunArg = "dry_run_arg"
         case resourceArg = "resource_arg"
         case ledger
     }

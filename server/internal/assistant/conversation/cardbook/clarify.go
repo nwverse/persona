@@ -342,7 +342,13 @@ func (w Withdrawal) Durable() bool                  { return w.durable }
 func (w Withdrawal) Wait() <-chan struct{}          { return w.wait }
 
 // HoldToWithdraw keeps everyone else off approval id while its record is withdrawn.
-func (b *Book) HoldToWithdraw(id string) Withdrawal {
+func (b *Book) HoldToWithdraw(id string) Withdrawal { return b.holdToWithdraw(id, false) }
+
+// HoldOwnApproval also admits questions still being clarified. An active
+// delivery or an answer claim must finish before withdrawal can win.
+func (b *Book) HoldOwnApproval(id string) Withdrawal { return b.holdToWithdraw(id, true) }
+
+func (b *Book) holdToWithdraw(id string, allowClarifying bool) Withdrawal {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c := b.cards[id]
@@ -354,9 +360,9 @@ func (b *Book) HoldToWithdraw(id string) Withdrawal {
 	switch {
 	case a.terminal || c.claimed:
 		out.found, out.wait = WithdrawSettled, c.resolved
-	case a.attempt != nil && a.attempt.ClientMsgID == "" && a.attempt.Text == "":
+	case a.attempt != nil && (allowClarifying || a.attempt.ClientMsgID == "" && a.attempt.Text == ""):
 		out.found, out.wait = WithdrawWait, a.attempt.Done
-	case a.attempt != nil || a.paused || a.turnActive || a.questionSeq > a.answeredSeq || a.acceptedSeq > a.answeredSeq || len(a.channelRuns) > 0:
+	case !allowClarifying && (a.attempt != nil || a.paused || a.turnActive || a.questionSeq > a.answeredSeq || a.acceptedSeq > a.answeredSeq || len(a.channelRuns) > 0):
 		out.found = WithdrawEngaged
 	default:
 		out.fence = &ClarifyAttempt{Done: make(chan struct{})}

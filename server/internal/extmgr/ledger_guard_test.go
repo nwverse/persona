@@ -33,7 +33,7 @@ func TestLedgerGuardAsksTheAssistantOnlyForAGrantedExtension(t *testing.T) {
 	ctx := context.Background()
 
 	h.opts.Logf = t.Logf
-	if !h.ledgerGuard(ctx, action, check) {
+	if !h.ledgerGuard(ctx, action, check).Allowed {
 		t.Fatal("a granted extension writing for a writer conversation was refused")
 	}
 	got := asked()
@@ -46,11 +46,11 @@ func TestLedgerGuardAsksTheAssistantOnlyForAGrantedExtension(t *testing.T) {
 	}
 
 	answer = false
-	if h.ledgerGuard(ctx, action, check) {
+	if h.ledgerGuard(ctx, action, check).Allowed {
 		t.Fatal("the assistant said no")
 	}
 	answer, fail = true, true
-	if h.ledgerGuard(ctx, action, check) {
+	if h.ledgerGuard(ctx, action, check).Allowed {
 		t.Fatal("no answer must be no")
 	}
 	fail = false
@@ -64,7 +64,7 @@ func TestLedgerGuardAsksTheAssistantOnlyForAGrantedExtension(t *testing.T) {
 		"no conversation":    func() connector.LetThrough { c := check; c.Conversation = ""; return c }(),
 		"no extension named": func() connector.LetThrough { c := check; c.Extension = ""; return c }(),
 	} {
-		if h.ledgerGuard(ctx, action, c) {
+		if h.ledgerGuard(ctx, action, c).Allowed {
 			t.Errorf("%s: allowed", name)
 		}
 	}

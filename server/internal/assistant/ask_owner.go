@@ -100,7 +100,7 @@ func (s *Service) ownerKeepsAgentCard(ctx context.Context, ix proto.Interaction)
 	defer cancel()
 	cfg := s.settings(ctx)
 	scope := effectiveCardSupervisionScope(s, cfg)
-	if scope == agentCardSupervisionAll || ix.SessionID == "" || toolcaps.ForQuestion(ix.ToolName).Ask() {
+	if ix.InternalReversible || scope == agentCardSupervisionAll || ix.SessionID == "" || toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return false
 	}
 	switch ix.Kind {

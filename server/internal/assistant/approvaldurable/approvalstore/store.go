@@ -496,6 +496,14 @@ func (s *Store) PromotePreparedApprovalFromComposing(ctx context.Context, intera
 	return promoted, state, nil
 }
 
+type withdrawalOccurrenceKey struct{}
+
+// WithWithdrawalOccurrence binds a CAS to the row that passed authorization.
+// A recycled interaction ID must not let a late withdrawal take a new card.
+func WithWithdrawalOccurrence(ctx context.Context, row PreparedApprovalLifecycle) context.Context {
+	return context.WithValue(ctx, withdrawalOccurrenceKey{}, row)
+}
+
 // WithdrawPreparedApproval atomically transitions a 'composing' or unexpired 'pending' row to
 // terminal 'withdrawn' state. On CAS miss it falls back to reading the current lifecycle row so
 // callers can distinguish idempotent withdrawal, already_sent, execution_in_progress, and expiry.
@@ -506,6 +514,7 @@ func (s *Store) WithdrawPreparedApproval(ctx context.Context, interactionID, rea
 		return false, PreparedApprovalLifecycle{}, false, err
 	}
 	err = db.FencedWriteTx(ctx, exec, "prepared_approvals", func(ctx context.Context, tx pgx.Tx) error {
+		expected, bound := ctx.Value(withdrawalOccurrenceKey{}).(PreparedApprovalLifecycle)
 		rec, qErr := scanPreparedApprovalLifecycle(tx.QueryRow(ctx, `
 		UPDATE prepared_approvals
 		SET state = 'withdrawn',
@@ -513,8 +522,9 @@ func (s *Store) WithdrawPreparedApproval(ctx context.Context, interactionID, rea
 		    updated_at = clock_timestamp()
 		WHERE interaction_id = $1
 		  AND (state = 'composing' OR (state = 'pending' AND expires_at > clock_timestamp()))
+		  AND (NOT $3 OR (created_at = $4 AND machine_id = $5 AND session_id = $6 AND family = $7 AND tool_name = $8))
 		RETURNING `+preparedApprovalLifecycleColumns,
-			interactionID, reason,
+			interactionID, reason, bound, expected.CreatedAt, expected.MachineID, expected.SessionID, expected.Family, expected.ToolName,
 		))
 		if qErr == nil {
 			withdrawn, row, found = true, rec, true
@@ -688,6 +698,27 @@ func (s *Store) ListActiveMessageSendApprovalsForOrigin(
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (PreparedApprovalLifecycle, error) {
 		return scanPreparedApprovalLifecycle(r)
 	})
+}
+
+// PendingConnectorIDs projects only opaque IDs, never arguments or private summaries.
+func (s *Store) PendingConnectorIDs(ctx context.Context, machines, sessions []string, limit int) ([]string, error) {
+	exec, err := s.executor()
+	if err != nil {
+		return nil, err
+	}
+	if len(machines) == 0 || len(machines) != len(sessions) || limit <= 0 {
+		return nil, nil
+	}
+	// Pair each alias with its own segment, never the cross product.
+	rows, err := exec.Query(ctx, `SELECT interaction_id FROM prepared_approvals
+		WHERE family='extmgr.connector' AND (machine_id, session_id) IN
+		  (SELECT * FROM unnest($1::text[], $2::text[]))
+		  AND state='pending' AND expires_at > clock_timestamp()
+		ORDER BY created_at DESC, interaction_id DESC LIMIT $3`, machines, sessions, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // UpdatePreparedApprovalExpiry extends or updates a pending prepared approval's expiry

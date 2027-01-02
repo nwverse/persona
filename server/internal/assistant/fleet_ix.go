@@ -137,10 +137,29 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 	return true
 }
 
+func (s *Service) refusePhoneDelivery(ix proto.Interaction) {
+	s.logf("phone_gate_blocked reason=not_owner_decision tool=%q kind=%q count=%d", ix.ToolName, ix.Kind, cardpolicy.BlockedPhoneDeliveries())
+	_ = s.resolveRememberedOccurrence(ix, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"})
+}
+
+func (s *Service) ownerDelivery(ix proto.Interaction, why string) (proto.Interaction, bool) {
+	card, ok := cardpolicy.DeliveryForSource(ix, s.ownerCardScreenReason(context.Background(), ix), why, s.inputCardSource(ix, false))
+	if !ok {
+		s.refusePhoneDelivery(ix)
+	} else if card.DecisionClass != ix.DecisionClass {
+		s.fleet.cards.NoteDecision(ix, card.DecisionClass)
+	}
+	return card, ok
+}
+
 // tell is announce once nothing is in the way: the card on the apps, the push, the channels, or the main conversation
 // for a quiet task.
 func (s *Service) tell(ix proto.Interaction) {
 	if v, ok := s.fleet.cards.View(ix.ID); ok && (v.Claimed() || v.Told() || !v.Ix().CreatedAt.Equal(ix.CreatedAt)) {
+		return
+	}
+	ix, ok := s.ownerDelivery(ix, "")
+	if !ok {
 		return
 	}
 	ix = s.tellApps(ix)
@@ -193,6 +212,12 @@ func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 // tellUser rings card ix, already on the apps: the push (push false: one of several going out as one push, ask_route.go)
 // and the topic of the agent's todo unless the agent is muted, and the Feishu bot and the channels.
 func (s *Service) tellUser(ix proto.Interaction, push bool) {
+	if card, ok := s.ownerDelivery(ix, ""); ok {
+		s.ringOwnerCard(card, push)
+	}
+}
+
+func (s *Service) ringOwnerCard(ix proto.Interaction, push bool) {
 	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) || fleetinventory.InOrcaOnly(s.outgoing(ix)) {
 		return
 	}
@@ -295,6 +320,9 @@ func (s *Service) ShowCard(ix proto.Interaction) {
 // ending the id would take it off the hub. cardTell keeps a newer card's tell from coming between the check and the
 // end told here; it is not the cards' lock, since a tell is a write on the hub's connection.
 func (s *Service) tellCard(ix proto.Interaction) {
+	if ix.InternalReversible {
+		return
+	}
 	s.fleet.told.Card(toldHost{s}, ix.MachineID, fleetinventory.CardTodos([]proto.Interaction{ix}, s.sessionRuns))
 	s.fleet.cardTell.Lock()
 	defer s.fleet.cardTell.Unlock()
@@ -1397,6 +1425,9 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	// A group turn always needs its own device answer. Do not consume
 	// remembered grants or run the manager's autonomous policy for it.
 	if ix.ToolName == "collab_send" && ix.Private && ix.DecisionClass == proto.DecisionInPerson && ix.SessionID == "" && ix.MachineID == "" {
+		return s.waitInteraction(ctx, s.OwnCard(ctx, ix))
+	}
+	if ix.InternalReversible {
 		return s.waitInteraction(ctx, s.OwnCard(ctx, ix))
 	}
 	if ix.Kind == proto.IxPermission && !ix.OwnerProposal && len(ix.ToolInput) > 0 {

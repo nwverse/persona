@@ -1358,6 +1358,10 @@ type ConnectorWritePolicy struct {
 	Action string `json:"action"`
 	// What it does can be undone afterwards.
 	Reversible bool `json:"reversible,omitempty"`
+	// All effects stay inside the hub. A managed ledger implies this restriction.
+	InternalOnly bool `json:"internal_only,omitempty"`
+	// Only boolean true requests an isolated read-only preview. Owner-only and external actions are ineligible.
+	DryRunArg string `json:"dry_run_arg,omitempty"`
 	// The top-level string argument naming the resource it writes to.
 	ResourceArg string `json:"resource_arg,omitempty"`
 	// Its only effect is this hub-guarded ledger (needs reversible and resource_arg).
@@ -7252,6 +7256,8 @@ type ConnectorCallParams struct {
 	Categories []string `json:"categories,omitempty"`
 	// The calling assistant conversation's canonical logical id; absent when not known or not an assistant conversation.
 	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
+	// The hub isolated this preview and denies all mutating callbacks. The program must perform validation only.
+	DryRunEnforced bool `json:"dry_run_enforced,omitempty"`
 	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
 	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
 	// exclusively by the hub from verified credentials.
@@ -7427,6 +7433,8 @@ type ConnectorDoParams struct {
 	Categories []string `json:"categories,omitempty"`
 	// The calling assistant conversation's canonical logical id; absent when not known or not an assistant conversation.
 	ConversationID ConnectorConversationID `json:"conversation_id,omitempty"`
+	// The hub isolated this preview and denies all mutating callbacks. The program must perform validation only.
+	DryRunEnforced bool `json:"dry_run_enforced,omitempty"`
 	// The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
 	// the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
 	// exclusively by the hub from verified credentials.

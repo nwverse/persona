@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"reflect"
@@ -14,6 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// ErrPreviewSandboxUnavailable prevents a read-only grant when the host
+// cannot isolate execution. A normal approval still requires write authority.
+var ErrPreviewSandboxUnavailable = errors.New("isolated preview sandbox unavailable")
 
 // Decisions of the write gate.
 const (
@@ -542,9 +547,10 @@ type gatePlan struct {
 	outboundReviewState proto.OutboundReviewState
 	cardTruncated       bool
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
-	format    string
-	batch     *batchOwner
-	ownerOnly bool
+	format             string
+	batch              *batchOwner
+	ownerOnly          bool
+	internalReversible bool
 }
 
 // prepareGate evaluates the write gate up to (but not including) displaying the phone approval card.
@@ -576,6 +582,57 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		text, truncated := card(summary)
 		desc = describedAction{ok: true, act: act, summary: text, summaryTruncated: truncated}
 		return desc, nil
+	}
+	m := c.Manifest()
+	if wp, ok := m.WritePolicyFor(name); d != Deny && ok {
+		_, installed := installedIdentity(c)
+		if installed && m.InternalAction(name) && WorkspaceOperation(name) == "" && previewRequested(wp, args) {
+			// No allow can mask a preview restriction, including when a
+			// denied caller would otherwise fall back to ordinary execution.
+			requireCard := each
+			for i := range rules {
+				if rules[i].Decision == Allow {
+					continue
+				}
+				decision, matched, _ := decide(rules[i:i+1], m, c.ID(), name, args, false, call)
+				if decision == Deny {
+					res := proto.ErrorResult(proto.ToolErrorDeclined, "Preview denied by connector_gate.", 0)
+					return gatePlan{result: &res}
+				}
+				requireCard = requireCard || matched != nil
+			}
+			if !requireCard {
+				act, _, err := a.Describe(WithDryRunOnly(ctx), name, args)
+				switch {
+				case errors.Is(err, ErrPreviewSandboxUnavailable):
+					// Only a fully reviewed ordinary write can run without isolation.
+				case err != nil || act.Preview != nil || act.OutboundReviewState != "":
+					message := "Preview refused: action requires outbound review."
+					if err != nil {
+						message = err.Error()
+					}
+					res := proto.TextResult(message, true)
+					return gatePlan{result: &res}
+				default:
+					return gatePlan{through: LetThrough{Kind: ThroughDryRun}}
+				}
+			}
+			if wp.Ledger != "" {
+				if _, refused := ledgerDecision(ctx, pol.ledger, c, name, wp, args); refused != nil {
+					return gatePlan{result: refused}
+				}
+			}
+			return prepareCardFor(ctx, rule, nil, c, a, name, args, privacy, previewCheck, "", true, desc)
+		}
+		if wp.Ledger != "" {
+			t, refused := ledgerDecision(ctx, pol.ledger, c, name, wp, args)
+			if refused != nil {
+				return gatePlan{result: refused}
+			}
+			if rule == nil && !each && m.InternalAction(name) {
+				return gatePlan{through: t}
+			}
+		}
 	}
 	if d == Allow && hasPrecheck {
 		needsOwner := privacy != nil && privacy(ctx)
@@ -639,11 +696,6 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		w, hasPolicy := policyWrite{}, false
 		if _, declared := c.Manifest().WritePolicyFor(name); declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
 			w, hasPolicy = policyFor(ctx, d, rule, c.Manifest(), name, args)
-		}
-		if hasPolicy {
-			if t, ok := ledgerThrough(ctx, pol.ledger, c, name, w); ok {
-				return gatePlan{through: t}
-			}
 		}
 		notice := ""
 		if hasPolicy && w.batchable() && pol.batches != nil {
@@ -807,7 +859,8 @@ confirmCard:
 		outboundReviewState: resolveActionOutboundReviewState(name, act, summary, summaryTruncated),
 		cardTruncated:       summaryTruncated,
 		format:              cardFormat(act.Format),
-		ownerOnly:           declared && wp.Ledger != "",
+		internalReversible:  act.Preview == nil && act.OutboundReviewState == "" && internalReversible(c, name),
+		ownerOnly:           declared && wp.Ledger != "" || rule != nil || clamped || confirmsEach(ctx) || c.Manifest().AlwaysConfirms(name),
 	}
 }
 

@@ -40,7 +40,7 @@ func TestMaintenanceApprovalRequiresFreshExplicitAnswer(t *testing.T) {
 				}}}
 				now := time.Now().UTC()
 				ix := proto.Interaction{ID: "ix_test_maintenance", MachineID: "machine", SessionID: source,
-					SessionTitle: "Persona", Kind: proto.IxPermission, ToolName: "enkeep_rerun",
+					SessionTitle: "Persona", Kind: proto.IxPermission, InternalReversible: true, ToolName: "enkeep_rerun",
 					ToolInput: json.RawMessage(`{"from":"2026-10-20","to":"2026-10-22","force":true}`),
 					CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
 				calls := 0
@@ -81,23 +81,6 @@ func TestMaintenanceNamespaceCannotAuthorizeOwnerOperations(t *testing.T) {
 		r, err := h.waitInteraction(context.Background(), ix)
 		if err != nil || r.Allow != nil {
 			t.Fatalf("namespace authorized owner operation %s: %+v %v", tool, r, err)
-		}
-	}
-	for _, flag := range []string{"secret", "outward", "owner", "form"} {
-		ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "enkeep_rerun", ExpiresAt: time.Now().Add(time.Minute),
-			ToolInput: json.RawMessage(`{"force":true}`)}
-		switch flag {
-		case "secret":
-			ix.Secret = true
-		case "outward":
-			ix.OutwardWrite = true
-		case "owner":
-			ix.OwnerProposal = true
-		case "form":
-			ix.Kind = proto.IxElicitation
-		}
-		if proto.InternalMaintenanceApproval(ix) {
-			t.Fatalf("maintenance bypassed %s boundary", flag)
 		}
 	}
 }

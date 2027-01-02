@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,9 +20,9 @@ func NewEscalation(todo string, explicit, inApp bool, level, key, whyOwner strin
 func (e Escalation) stamped(now time.Time) Escalation { e.at = now; return e }
 
 type released struct {
-	Cards     []proto.Interaction
-	MaybeTold map[string]bool // questions that may have rung before a restart
-	Save      cardburst.EscalatedSnapshot
+	Cards, Blocked []proto.Interaction
+	MaybeTold      map[string]bool // questions that may have rung before a restart
+	Save           cardburst.EscalatedSnapshot
 }
 
 // Released are the cards ReleaseToUser took off their way, and the escalations to save when there are any.
@@ -30,6 +31,12 @@ type Released = released
 // ReleaseToUser takes the cards ids off their way for the user, those still open and not told, and notes how they
 // reached them. fingerprint names a card's dialog; it must not call Book.
 func (b *Book) ReleaseToUser(ids []string, d *proto.Delegate, esc Escalation, fingerprint func(proto.Interaction) string, now time.Time) Released {
+	return b.ReleaseForSource(ids, d, esc, fingerprint, now, func(proto.Interaction) string { return "" })
+}
+
+// ReleaseForSource checks the hub route on the current occurrence before
+// removing its reviewer. Source and fingerprint must not call Book.
+func (b *Book) ReleaseForSource(ids []string, d *proto.Delegate, esc Escalation, fingerprint func(proto.Interaction) string, now time.Time, source func(proto.Interaction) string) Released {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := Released{MaybeTold: map[string]bool{}}
@@ -41,6 +48,12 @@ func (b *Book) ReleaseToUser(ids []string, d *proto.Delegate, esc Escalation, fi
 		if c.route != nil && c.route.MaybeTold() {
 			out.MaybeTold[id] = true
 		}
+		stamped, ok := cardpolicy.DeliveryForSource(c.ix, "", esc.whyOwner, source(c.ix))
+		if !ok {
+			out.Blocked = append(out.Blocked, c.ix)
+			continue
+		}
+		c.ix = stamped
 		c.unrouteLocked()
 		c.told = true
 		if esc.level != "" {
@@ -81,6 +94,12 @@ func (b *Book) ReleaseExhausted(checks []OwnerCheck, esc Escalation, fingerprint
 		if r.MaybeTold() {
 			out.MaybeTold[c.ix.ID] = true
 		}
+		stamped, ok := cardpolicy.OwnerDelivery(c.ix, "", esc.whyOwner)
+		if !ok {
+			out.Blocked = append(out.Blocked, c.ix)
+			continue
+		}
+		c.ix = stamped
 		c.unrouteLocked()
 		c.told = true
 		if esc.level != "" {
@@ -146,7 +165,7 @@ func (b *Book) HandToOwner(self, id string, d proto.Delegate, esc Escalation, re
 		}
 	}
 	if err := check(c.ix); err != nil {
-		return Handoff{}, err
+		return Handoff{Ix: c.ix}, err
 	}
 	ix := c.ix
 	ix.Delegating, ix.Delegate, ix.PushLevel = false, &d, esc.level

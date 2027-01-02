@@ -6,12 +6,15 @@
 package nodecallback
 
 import (
+	"context"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	contract "github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const (
@@ -171,6 +174,24 @@ func buildMethodCatalog() map[string]MethodPolicy {
 		out[entry.method] = entry
 	}
 	return out
+}
+
+// CheckPreview is a restriction, never a grant. The regular callback handlers
+// still enforce installation revision, scopes and source visibility on reads.
+// Unknown methods (including nested dispatch and transactions) fail closed.
+func CheckPreview(ctx context.Context, method string) error {
+	if !connector.DryRunOnly(ctx) {
+		return nil
+	}
+	switch method {
+	case assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBDay,
+		assistantwire.MethodKBSearch, assistantwire.MethodKBRecent, assistantwire.MethodKBOwner,
+		assistantwire.MethodAssistantEntriesList, assistantwire.MethodAssistantRulebooksList,
+		assistantwire.MethodAssistantMemoryDeliveriesList, assistantwire.MethodAssistantSessionPlaces,
+		"assistant.conversations", "assistant.messages", "assistant.memory", "storage.get", "storage.list":
+		return nil
+	}
+	return &rpc.Error{Code: extension.CodePermissionDenied, Message: "dry-run call cannot mutate hub state"}
 }
 
 // Lookup returns the shared hub/node policy entry for method when known.

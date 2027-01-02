@@ -672,6 +672,8 @@ type Interaction struct {
 	// the owner (node/larkgate.go). Runtimes cannot declare it (node/runtimes_events.go clears it), and the
 	// manager honors it only on permission cards.
 	OutwardWrite bool `json:"outward_write,omitempty"`
+	// InternalReversible is stamped by the manager on a validated connector approval.
+	InternalReversible bool `json:"internal_reversible,omitempty"`
 	// OutboundReviewState is the server-authenticated outward review state classification: message,
 	// external_operation_complete, external_operation_incomplete, opaque_agent_proxy or unknown. Untrusted
 	// runtimes, nodes and extensions cannot set it directly; only the trusted hub card builders resolve it.

@@ -124,14 +124,38 @@ func TestConnectorVerbDecisionClass(t *testing.T) {
 func TestInternalMaintenanceApprovalRejectsDecisionClass(t *testing.T) {
 	ix := Interaction{
 		Kind:      IxPermission,
-		ToolName:  "enkeep_rerun",
+		ToolName:  "example_rebuild",
 		ToolInput: json.RawMessage(`{"force":true}`),
 	}
+	if InternalMaintenanceApproval(ix) {
+		t.Fatal("missing internal contract")
+	}
+	ix.InternalReversible = true
 	if !InternalMaintenanceApproval(ix) {
-		t.Fatal("untagged enkeep_rerun should be recognized as internal maintenance")
+		t.Fatal("validated internal contract was ignored")
 	}
 	ix.DecisionClass = DecisionIrreversible
 	if InternalMaintenanceApproval(ix) {
 		t.Fatal("DecisionClass-stamped interaction must not be treated as internal maintenance")
+	}
+}
+
+func TestInternalApprovalRejectsOwnerBoundaries(t *testing.T) {
+	for _, flag := range []string{"secret", "outward", "owner", "form"} {
+		ix := Interaction{Kind: IxPermission, InternalReversible: true, ToolName: "sample_rebuild",
+			ToolInput: json.RawMessage(`{"force":true}`)}
+		switch flag {
+		case "secret":
+			ix.Secret = true
+		case "outward":
+			ix.OutwardWrite = true
+		case "owner":
+			ix.OwnerProposal = true
+		case "form":
+			ix.Kind = IxElicitation
+		}
+		if InternalMaintenanceApproval(ix) {
+			t.Fatalf("maintenance bypassed %s boundary", flag)
+		}
 	}
 }

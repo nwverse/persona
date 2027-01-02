@@ -1,4 +1,4 @@
-Withdraw this chat's pending `ask_user`, watch, or `message_send` card (`reason` required for `message_send`). Own chat only; ended cards idempotent.{{template "shared/mcp_language" .}}
+Withdraw this chat's pending question, watch or approval by ID, including connector and settings cards. `message_send` requires a reason.{{template "shared/mcp_language" .}}
 
 ```json
 {

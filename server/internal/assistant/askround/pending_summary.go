@@ -118,3 +118,23 @@ func sanitizePendingAskText(s string) string {
 	}, s)
 	return oneLine(cleaned)
 }
+
+// FormatOwnPendingConnectors renders the origin-filtered IDs from the durable store.
+func FormatOwnPendingConnectors(ids []string) string {
+	var b strings.Builder
+	shown := 0
+	for _, id := range ids {
+		if shown >= ownPendingAskUserMaxItems {
+			break
+		}
+		if id == "" || len(id) > 120 || sanitizePendingAskText(id) != id {
+			continue
+		}
+		if shown == 0 {
+			b.WriteString("Pending connector approvals from this conversation (withdraw obsolete cards with ask_user_withdraw):")
+		}
+		b.WriteString("\n- " + id)
+		shown++
+	}
+	return b.String()
+}

@@ -218,6 +218,12 @@ func (s *Service) nativeCodexRoute(ctx context.Context, ix proto.Interaction) (s
 
 // routeCard announces a card after checking fixed routes and standing authorizations.
 func (s *Service) routeCard(ix proto.Interaction) {
+	if ix.InternalReversible {
+		if !proto.InternalMaintenanceApproval(ix) || !s.handNonOwnerCard(ix) {
+			s.refusePhoneDelivery(ix)
+		}
+		return
+	}
 	// The owner answers this themselves. Do not delegate it, route it to a supervisor, or fold a quiet task's
 	// copy into the main conversation: an answer from there would reach the bot as the owner's own words.
 	if orcaOwnerItemCard(ix) {
@@ -499,7 +505,10 @@ func (s *Service) stampHardOwnerClass(ctx context.Context, ix proto.Interaction)
 }
 
 func (s *Service) tellDirectOwner(ctx context.Context, ix proto.Interaction) {
-	ix = s.stampHardOwnerClass(ctx, ix)
+	ix, ok := s.ownerDelivery(ix, "")
+	if !ok {
+		return
+	}
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_direct_owner", map[string]any{"id": ix.ID, "kind": ix.Kind, "tool": ix.ToolName})
 	s.tell(ix)
 }

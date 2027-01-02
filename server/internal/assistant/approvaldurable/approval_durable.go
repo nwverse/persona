@@ -131,6 +131,11 @@ func (c *Component) SetExtensions(e any) {
 	}
 	if exec, ok := e.(extDurableExecutor); ok {
 		entry := preparedExecutorEntry{execute: exec.ExecuteDurableApproval}
+		if cleaner, ok := e.(interface {
+			DiscardDurableApproval(context.Context, approvalops.Durable, string)
+		}); ok {
+			entry.discard = cleaner.DiscardDurableApproval
+		}
 		for _, family := range extFamilies {
 			b.entries[family] = entry
 		}

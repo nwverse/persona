@@ -159,25 +159,19 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		moveCall = newMailMoveCall()
 		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
-	class := outwardwrite.ApprovalDecisionClass(name, args)
-	privacyReview, privacyChecked, screenedText, argsText := false, false, "", ""
-	screenPrivacy := func(ctx context.Context, text string) bool {
-		if text == "" || h.opts.Assistant == nil || (privacyChecked && text == screenedText) {
-			return text != "" && privacyReview
-		}
-		privacyChecked, screenedText = true, text
+	class := outwardwrite.ApprovalDecisionClass(name, false)
+	privacyReview, argsText := false, ""
+	screenPrivacy := outwardwrite.PrivacyCheck(&privacyReview, h.opts.Assistant != nil, func(ctx context.Context, text string) bool {
 		check, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		res, err := buswire.Call(check, assistantCaller(h.callAssistant), assistantwire.OutboundPrivacyMethod,
 			assistantwire.OutboundPrivacyParams{Text: text})
 		if err != nil {
 			h.logf("outbound privacy check unavailable for %s: %v", name, err)
-			privacyReview = false
 			return false
 		}
-		privacyReview = !res.Clear
-		return privacyReview
-	}
+		return !res.Clear
+	})
 	if class == proto.DecisionOutward {
 		argsText = outwardwrite.ArgsPrivacyText(args)
 		ctx = connector.WithOutboundPreviewCheck(ctx, func(ctx context.Context, preview *proto.ApprovalMessagePreview) bool {
@@ -207,7 +201,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		}
 		summary = string(change.ObjectRef) + " · " + string(change.ApprovalSummary) + "\n\n" + summary
 	}
-	if class == proto.DecisionOutward && !privacyReview && !confirmEach && !files && !workspace {
+	if !prep.InternalReversible() && class == proto.DecisionOutward && !privacyReview && !confirmEach && !files && !workspace {
 		screenPrivacy(ctx, outwardwrite.ConnectorPrivacyText(argsText, preview))
 	}
 	if privacyReview {
@@ -219,19 +213,19 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		ID: "ix_" + randomHex(6), MachineID: by.machine, SessionID: by.session,
 		Kind: proto.IxPermission, ToolName: name, Summary: summary, Format: prep.Format(), ToolInput: prep.Input(),
 		SessionTitle: "Persona", Cwd: cwd,
-		DecisionClass: class, OutwardWrite: class == proto.DecisionOutward, Private: privacyReview || files,
+		Private:             privacyReview || files,
 		OutboundReviewState: prep.OutboundReviewState(), MessagePreview: preview, CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
 	}
-	ix.EnforceMessagePreviewReviewFloor()
+	class = outwardwrite.Classify(&ix, prep, ownerOnly)
 	var followRule connector.UserRule
 	var canFollow bool
-	if !privacyReview {
+	if !privacyReview && !ix.InternalReversible {
 		followRule, canFollow = h.clubFollowCardRule(ctx, by, name, prep.Input())
 	}
 	if canFollow {
 		yes := true
 		ix.AlwaysLabel, ix.AlwaysHonored = clubFollowAlwaysLabel, &yes
-	} else if !workspace && !files {
+	} else if !workspace && !files && !ix.InternalReversible {
 		ix.AutoAllowOptions = h.autoAllowOptions(ctx, by, name, prep.Input(), privacyReview, ix)
 	}
 	moveSummary := ""
@@ -256,7 +250,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 			}
 			// Re-check owner confirmation and staged host copies before the write; a failed or unknown
 			// send keeps the relay copy for idempotent retry and lets the TTL/startup sweep reclaim it.
-			if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!ownerOnly && proto.AutonomousAllowed(ix, r, time.Now())) {
+			if !outwardwrite.Authorized(ix, r, ownerOnly, time.Now()) {
 				return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 			}
 			if (privacyReview || files) && r.Remembered {
@@ -338,25 +332,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	applyMu.Lock()
 	res := applyResult
 	applyMu.Unlock()
-	notApplied := errors.Is(err, approval.ErrNotApplied) || errors.Is(err, approval.ErrStale)
-	if res != nil && (err == nil || notApplied) {
-		return *res
-	}
-	if err != nil {
-		h.logf("connector %s %s: %v", name, outwardwrite.WaitErrorVerb(notApplied, errors.Is(err, errAssistantOffline)), err)
-	}
-	waitRes, release := outwardwrite.ConnectorWaitResult(
-		name, outcome.Text, op.Denied, op.Unanswered,
-		err, ctx.Err(),
-		outcome.RefusedWithoutCard, outcome.NotApplied, outcome.CardRegistered, outcome.CardRegistrationUnknown,
-		errors.Is(err, errAssistantOffline), notApplied, res,
-	)
-	if release {
-		prep.Release()
-	} else {
-		prep.Discard()
-	}
-	return waitRes
+	return outwardwrite.SettleWait(ctx, prep, op, outcome, res, err, errors.Is(err, errAssistantOffline), h.logf)
 }
 
 func (h *Manager) connectorRoutes(api *http.ServeMux) {

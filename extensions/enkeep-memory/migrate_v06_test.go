@@ -484,14 +484,15 @@ func TestStandingAutoPromoteSwitch(t *testing.T) {
 	}
 }
 
-// #20694: write_policies in persona-extension.json equal the connector initialize manifest, name only rulebook
-// write actions the connector serves with a top-level string `rulebook` argument, and pass the hub's name checks.
+// The packaged policies must match initialization and the arguments of the served tools.
 func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 	type policy struct {
-		Action      string `json:"action"`
-		Reversible  bool   `json:"reversible"`
-		ResourceArg string `json:"resource_arg"`
-		Ledger      string `json:"ledger"`
+		Action       string `json:"action"`
+		Reversible   bool   `json:"reversible"`
+		ResourceArg  string `json:"resource_arg"`
+		Ledger       string `json:"ledger"`
+		InternalOnly bool   `json:"internal_only"`
+		DryRunArg    string `json:"dry_run_arg"`
 	}
 	type connector struct {
 		ID            string   `json:"id"`
@@ -534,16 +535,19 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 	var actions []string
 	for _, p := range c.WritePolicies {
 		actions = append(actions, p.Action)
-		if p.Action == "enkeep_correction_decide" {
-			if !p.Reversible || p.ResourceArg != "" || p.Ledger != "" {
-				t.Errorf("correction policy %+v must be reversible without a managed rulebook ledger", p)
-			}
-		} else if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
-			t.Errorf("policy %+v is not {reversible, rulebook, rulebook}", p)
+		want := policy{Action: p.Action, Reversible: true}
+		switch p.Action {
+		case "enkeep_rerun", "enkeep_correction_decide":
+			// A reversible action without a preview or a managed ledger.
+		default:
+			want.ResourceArg, want.Ledger, want.DryRunArg = "rulebook", "rulebook", "dry_run"
+		}
+		if p != want {
+			t.Errorf("policy %+v, want %+v", p, want)
 		}
 	}
 	sort.Strings(actions)
-	if want := []string{"enkeep_correction_decide", "enkeep_rule_import", "enkeep_rule_retire", "enkeep_rule_upsert"}; !reflect.DeepEqual(actions, want) {
+	if want := []string{"enkeep_correction_decide", "enkeep_rerun", "enkeep_rule_import", "enkeep_rule_retire", "enkeep_rule_upsert"}; !reflect.DeepEqual(actions, want) {
 		t.Fatalf("write_policies actions = %v, want %v", actions, want)
 	}
 
@@ -580,7 +584,10 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 		if err := json.Unmarshal(raw, &sch); err != nil {
 			t.Fatal(err)
 		}
-		if act != "enkeep_correction_decide" {
+		if strings.HasPrefix(act, "enkeep_rule_") {
+			if sch.Properties["dry_run"]["type"] != "boolean" {
+				t.Errorf("%s has no top-level boolean dry_run argument", act)
+			}
 			if sch.Properties["rulebook"]["type"] != "string" {
 				t.Errorf("%s has no top-level string rulebook argument", act)
 			}

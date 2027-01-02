@@ -341,6 +341,10 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 	if p.Manifest.Runtime.IsDeno() {
 		return ps.confineSource(ctx, p, hp, s)
 	}
+	if p.Manifest.Runtime != nil && p.Manifest.HasConnectorPreview() {
+		limits := p.Manifest.Runtime.Resources.Limits()
+		s.PreviewWrap = sandbox.PreviewWrapper(sandboxProbe(), sandbox.Plan{ID: p.Record.ID, Pkg: p.Dir, Self: selfExecutable(), MemoryMB: limits.MemoryMB, CPUPercent: limits.CPUPercent, OOMScoreAdj: s.OOMScoreAdj})
+	}
 	st := ps.sandboxOf(ctx, p)
 	if !st.applies || !st.Enabled {
 		return sandbox.CheckUnwrapped(p.Record.ID, p.Record.Source == extension.SourceInstalled)

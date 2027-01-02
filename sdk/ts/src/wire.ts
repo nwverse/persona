@@ -1426,6 +1426,10 @@ export interface ConnectorWritePolicy {
   action: string;
   /** What it does can be undone afterwards. */
   reversible?: boolean;
+  /** All effects stay inside the hub. A managed ledger implies this restriction. */
+  internal_only?: boolean;
+  /** Only boolean true requests an isolated read-only preview. Owner-only and external actions are ineligible. */
+  dry_run_arg?: string;
   /** The top-level string argument naming the resource it writes to. */
   resource_arg?: string;
   /** Its only effect is this hub-guarded ledger (needs reversible and resource_arg). */
@@ -7268,6 +7272,8 @@ export interface ConnectorCallParams {
    * conversation.
    */
   conversation_id?: ConnectorConversationID;
+  /** The hub isolated this preview and denies all mutating callbacks. The program must perform validation only. */
+  dry_run_enforced?: boolean;
   /**
    * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
    * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set
@@ -7481,6 +7487,8 @@ export interface ConnectorDoParams {
    * conversation.
    */
   conversation_id?: ConnectorConversationID;
+  /** The hub isolated this preview and denies all mutating callbacks. The program must perform validation only. */
+  dry_run_enforced?: boolean;
   /**
    * The hub-authenticated paired device ID (for example dev_...) that originated the current user turn; absent when
    * the turn did not come from a paired user device (scheduled task, channel, extension, or older hub). Set

@@ -309,3 +309,16 @@ func TestWiredCollaboratorsAndSingleSettingsRead(t *testing.T) {
 		t.Fatalf("MainSection Settings() calls = %d, want 1", got)
 	}
 }
+
+func TestWriterDecisionReportsTheSameGrantItChecks(t *testing.T) {
+	book := exampleRulebook()
+	book.Writers.Roles = []string{"main", "leader"}
+	h := fakeHost{FakeBase: platformtest.NewBase(t), main: "home", rulebooks: []assistantwire.RulebookConfig{book}}
+	c := New(h, withTestInstalled(func() bool { return true }))
+	for _, caller := range []string{"home", "worker"} {
+		d := c.WriterDecision(t.Context(), book.Slug, caller)
+		if d.Allowed != (caller == "home") || !slices.Equal(d.AllowedRoles, book.Writers.Roles) {
+			t.Errorf("writer %s: %+v", caller, d)
+		}
+	}
+}

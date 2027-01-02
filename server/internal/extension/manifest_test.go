@@ -104,6 +104,32 @@ func TestConnectorWritePolicies(t *testing.T) {
 	}
 }
 
+func TestInternalActionsRequireLocalPermissions(t *testing.T) {
+	raw := with(t, func(m map[string]any) {
+		c := m["contributes"].(map[string]any)["connectors"].([]any)[0].(map[string]any)
+		c["write_policies"] = []any{map[string]any{"action": "examplenotes_sync", "reversible": true, "internal_only": true, "dry_run_arg": "preview"}}
+	})
+	if _, err := Parse(raw); err == nil || !strings.Contains(err.Error(), "internal_only") {
+		t.Fatalf("network declaration admitted: %v", err)
+	}
+	var m Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	local := Permissions{Hub: []string{ScopeKBRead, ScopeKBWrite}}
+	if err := CheckInternalActions(m.Connectors(), local); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{ScopeMachinesExec, ScopeBrowserRun, "channel.send", "device.relay:phone", "secrets.read", "unknown"} {
+		if err := CheckInternalActions(m.Connectors(), local, Permissions{Hub: []string{scope}}); err == nil {
+			t.Errorf("retained scope %q admitted", scope)
+		}
+	}
+	if err := CheckInternalActions(m.Connectors(), local, Permissions{HubAPI: true}); err == nil {
+		t.Fatal("unrestricted hub token admitted")
+	}
+}
+
 func TestConnectorVisibleWriteMetadata(t *testing.T) {
 	m, err := Parse(with(t, func(m map[string]any) {
 		c := m["contributes"].(map[string]any)["connectors"].([]any)[0].(map[string]any)

@@ -629,6 +629,53 @@ var (
 	reservedCommands = []string{"personad", compat.DaemonBinary, "lark-cli", "sh", "bash", "git", "gh", "curl", "python3", "node", "claude", "codex"}
 )
 
+func (m *Manifest) HasConnectorPreview() bool {
+	for _, item := range m.Connectors() {
+		for _, policy := range item.WritePolicies {
+			if policy.DryRunArg != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CheckInternalActions is used at admission and again when binding the
+// installed program. A grant retained from a previous version also counts.
+func CheckInternalActions(items []ConnectorItem, permissions ...Permissions) error {
+	for _, item := range items {
+		for _, policy := range item.WritePolicies {
+			if !policy.InternalOnly || policy.Ledger == connectorwire.LedgerRulebook && policy.Reversible && policy.ResourceArg != "" {
+				continue
+			}
+			for _, p := range permissions {
+				if !p.internalActionsOnly() {
+					return fmt.Errorf("connector %s: internal_only conflicts with external permissions for %s", item.ID, policy.Action)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Unknown scopes require owner review until their effects have been classified.
+func (p Permissions) internalActionsOnly() bool {
+	if len(p.Network) != 0 || p.FullHub() || p.Browser != nil || p.Secrets != nil || p.GhLogin ||
+		p.LauncherKeys || p.AgentRuntimes || p.AuthRelay || p.MeetingAudio {
+		return false
+	}
+	for _, scope := range p.Hub {
+		switch scope {
+		case ScopeKBRead, ScopeKBWrite, ScopeKBImportStatus, ScopeInboxRead, ScopeInboxWrite,
+			ScopeAssistantRead, ScopeAssistantMemoryRead, ScopeAssistantEntriesRead, ScopeAssistantEntriesWrite,
+			ScopeSentRead, ScopeAgentsRead, ScopeMachinesRead, ScopeTodosRead, ScopeLeadersRead, ScopeStyleRead:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // Points are the extension points this hub has, by name.
 var Points = map[string]Point{
 	"connectors": {Name: "connectors", Namespace: "connector", Version: 2, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
@@ -663,6 +710,12 @@ var Points = map[string]Point{
 		}
 		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
 			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
+		m := connectorwire.Manifest{WritePolicies: c.WritePolicies, ConfirmAlways: c.ConfirmAlways, VisibleWrites: c.VisibleWrites}
+		for _, policy := range c.WritePolicies {
+			if policy.DryRunArg != "" && !m.InternalAction(policy.Action) {
+				return c.ID, fmt.Errorf("connector %s: dry_run_arg conflicts with owner review for %s", c.ID, policy.Action)
+			}
 		}
 		if err := connectorwire.CheckVisibleWritePolicies(c.ID, c.VisibleWrites); err != nil {
 			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)

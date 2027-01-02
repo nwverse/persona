@@ -251,7 +251,9 @@ func (f ResolveFlow) Publish(p ResolvePort, card *cardbook.Card, status string) 
 	}
 	bg, ix, r := context.Background(), pub.Ix, pub.Result
 	withdrawn := status == "cancelled" && r.Dismiss && r.Reason == proto.DismissedWithdrawn
-	if pub.Op.Discard != nil {
+	if withdrawn && pub.Op.Discard != nil {
+		pub.Op.Discard(bg, WithdrawStatusWithdrawn)
+	} else if pub.Op.Discard != nil {
 		go pub.Op.Discard(bg, pub.Report)
 	}
 	p.Durable().ClearCardNotice(ix.ID, ix.CreatedAt)
