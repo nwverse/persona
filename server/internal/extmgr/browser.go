@@ -1,9 +1,7 @@
 package extmgr
 
-// The assistant driving a browser on the user's Macs through ego lite: the built-in plugin ego, off until the user
-// turns it on, then Mac by Mac (docs/plans/plan-ego-browser.md). While it is off no node is asked about ego, the assistant
-// has no browser_* tools and the machines carry no Browser. Like the plugin cua (computer.go), whose settings, switch
-// and tool results it shares.
+// The assistant driving a browser on the user's computers through ego lite: the built-in plugin ego, off until the
+// user turns it on (docs/plans/plan-ego-browser.md). While off no node is asked about ego, browser_* tools and Browser stay absent.
 
 import (
 	"context"
@@ -30,21 +28,25 @@ func jsonString(value string) string {
 	return string(raw)
 }
 
-// browserSupported reports whether the built-in browser plugin may probe m: on macOS (ego lite) and Linux (explicit
-// loopback Chromium CDP), while the extension and computer-use module are on and the node advertises ego.
+// browserSupported reports whether the built-in ego plugin may probe m: macOS, Linux, or capable Windows while extension and module are on.
 func (h *Manager) browserSupported(m *Machine) bool {
 	s := h.machineExtension(egoExtensionID)
-	m.mu.Lock()
-	goos := m.info.OS
-	m.mu.Unlock()
-	return s.On && (goos == "darwin" || goos == "linux") &&
+	return s.On && devicecontrol.SupportsOS(m.browserOS(), m.hasCapability) &&
 		h.programModuleOn(egoExtensionID) && h.nodeAdvertisesBuiltin(m, egoExtensionID)
 }
 
-// browserOf is m's proto.Machine.Browser:
-//   - nil unless the plugin is on and m is a Mac or an explicitly configured Linux CDP computer;
-//   - on Linux, unconfigured nodes stay hidden (returning nil) so no client ever shows a macOS "Install ego lite" prompt;
-//   - on Linux with desktop VNC up, ScreenPath points to the hub's existing "/screen/<mid>" takeover route.
+// browserOS returns m's node-reported OS under m.mu; a nil machine or unreported info returns "".
+func (m *Machine) browserOS() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info.OS
+}
+
+// browserOf is m's proto.Machine.Browser: nil unless plugin is on and m is a Mac, Linux CDP computer, or capable
+// Windows node; on Linux unconfigured nodes stay hidden and desktop VNC points ScreenPath at /screen/<mid>.
 func (h *Manager) browserOf(m *Machine) *proto.Browser {
 	if !h.browserSupported(m) {
 		return nil
@@ -83,15 +85,13 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 			b.ScreenPath = "/screen/" + url.PathEscape(m.cfg.ID)
 		}
 	} else {
-		// Clamp macOS node status so a node cannot spoof Backend or ScreenPath.
-		b.Backend = ""
+		b = devicecontrol.ClampStatus(goos, b)
 	}
 	return &b
 }
 
 // refreshBrowser asks m's node what it has of the browser now, while supported and m is online; the machine list goes
-// out again when that changed. On an unconfigured Linux node, browser.status returns zero immediately and browserOf
-// stays nil.
+// out again when it changed (an unconfigured Linux node returns zero and stays nil).
 func (h *Manager) refreshBrowser(ctx context.Context, m *Machine) *proto.Browser {
 	if !h.browserSupported(m) || !m.isOnline() {
 		return h.browserOf(m)
@@ -289,8 +289,8 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 		}
 		in["script"], in["screenshot"], in["timeout_ms"] = a.Script, true, a.TimeoutMS
 		if refs := h.scriptSecretRefs(a.Script); len(refs) > 0 { // browser_secrets.go
-			if b := h.browserOf(m); b != nil && b.Backend == CDPBrowserBackend {
-				return proto.TextResult("browser_run: op:// secret fill is only supported on macOS ego lite; on Linux complete sign-in via the machine's VNC screen or synced browser cookies", true)
+			if refusal := devicecontrol.SecretFillRefusal(m.browserOS(), h.browserOf(m)); refusal != "" {
+				return proto.TextResult(refusal, true)
 			}
 			return h.callBrowserWithSecrets(ctx, callerMachine, m, sessionID, a.Script, in, refs)
 		}
@@ -316,7 +316,7 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 	return browserResult(&res)
 }
 
-// browserDesktopRefusal refuses macOS ego calls before launching ego when no user is logged in to the Mac's desktop.
+// browserDesktopRefusal refuses ego calls before launching ego when the computer's desktop is unavailable.
 func (h *Manager) browserDesktopRefusal(ctx context.Context, m *Machine) string {
 	m.mu.Lock()
 	goos := m.info.OS

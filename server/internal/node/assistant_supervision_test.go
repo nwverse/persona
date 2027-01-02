@@ -631,9 +631,9 @@ func TestFakeSupervisionCodexServer(t *testing.T) {
 			result = map[string]any{"thread": map[string]any{
 				"id": thread, "status": map[string]any{"type": "idle"}, "turns": []any{},
 			}}
-		case "thread/backgroundTerminals/list":
+		case "thread/queue/list", "thread/backgroundTerminals/list":
 			data := []any{}
-			if tasksFile != "" {
+			if tasksFile != "" && m.Method != "thread/queue/list" {
 				if rawTasks, err := os.ReadFile(tasksFile); err == nil {
 					var parsed []any
 					if json.Unmarshal(rawTasks, &parsed) == nil {

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1165,14 +1166,26 @@ func (s *inboxPickErrStore) Setting(ctx context.Context, key string, out any) (b
 	return s.MemStore.Setting(ctx, key, out)
 }
 
+type inboxLogicalErrStore struct {
+	platform.Store
+	logicalErr error
+}
+
+func (s inboxLogicalErrStore) LogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if s.logicalErr != nil {
+		return nil, s.logicalErr
+	}
+	if r, ok := s.Store.(logicalConversationReader); ok {
+		return r.LogicalConversation(ctx, machine, sid)
+	}
+	return nil, nil
+}
+
 type inboxPickErrHost struct {
 	Host
 	logicalErr error
 }
 
-func (h *inboxPickErrHost) LogicalPickConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	if h.logicalErr != nil {
-		return nil, h.logicalErr
-	}
-	return h.Host.LogicalPickConversation(ctx, machine, sid)
+func (h *inboxPickErrHost) Store() platform.Store {
+	return inboxLogicalErrStore{Store: h.Host.Store(), logicalErr: h.logicalErr}
 }

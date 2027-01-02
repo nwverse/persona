@@ -2,6 +2,7 @@ package convswitch
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -212,6 +214,19 @@ func PlanLeadPin(machine, execMachine string, row proto.Session, known bool, pin
 		return models.ModelPick{}, false
 	}
 	return models.ModelPick{MachineID: machine, Launcher: pinLauncher, Model: pinModel, Effort: pinEffort}, true
+}
+
+// LogicalLeadPin is the direction pin that a message of lead sid which names no launcher or model runs on, when active
+// segment a can go on with it (PlanLogicalLeadPin). A direct send and the switch queue both ask it. segmentEngine says which
+// engine a launcher runs on a computer.
+func LogicalLeadPin(ctx context.Context, m *models.Component, machine, sid string, a logwire.Segment, segmentEngine func(ctx context.Context, machine string) func(launcher string) (string, error)) (models.ModelPick, bool) {
+	l, model, effort, ok := m.DirectionPinLauncher(ctx, sid)
+	if !ok {
+		return models.ModelPick{}, false
+	}
+	return PlanLogicalLeadPin(machine, a.MachineID, a.Launcher, a.Engine, a.Model, l, model, effort,
+		func(on, name string) string { return m.AskedLauncherAgent(models.WithUnhidden(ctx, name), on, name) },
+		func(on, name string) (string, error) { return segmentEngine(ctx, on)(name) }, m.LauncherLeavesProfile(ctx))
 }
 
 // PlanLogicalLeadPin resolves a direction lead's pin on a multi-stage active segment (Ordinal > 1) when the segment

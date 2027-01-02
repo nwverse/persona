@@ -27,12 +27,13 @@ type Quiet struct {
 // manager.updated when the switch changes). The manager never reads the hub's settings itself (db/settings.go: each
 // side has its own), and an older hub that does not send it is off.
 func (c *Component) QuietModeOn(ctx context.Context) bool {
-	b := c.quiet
-	b.mu.Lock()
-	force := b.force
-	b.mu.Unlock()
-	if force != nil {
-		return *force
+	if b := c.quiet; b != nil {
+		b.mu.Lock()
+		force := b.force
+		b.mu.Unlock()
+		if force != nil {
+			return *force
+		}
 	}
 	// An attention mode other than normal counts as the switch on, whatever the switch says (attentionmode).
 	return c.host.Hello(ctx).QuietPush || c.host.AttentionNow(ctx).Active()

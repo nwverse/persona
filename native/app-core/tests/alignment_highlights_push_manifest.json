@@ -1,0 +1,43 @@
+{
+  "speakers_align": [
+    "number_first_speech_order",
+    "pair_overlap_preserves_names_and_allocates_new",
+    "pair_one_to_one_largest_overlap_first",
+    "pair_half_threshold_either_side_qualifies",
+    "trim_cuts_turns_past_length",
+    "align_overlap_70_percent_boundary",
+    "align_merged_sum_flips_winner_and_certainty",
+    "align_short_overlap_under_one_second_is_unsure",
+    "align_minor_speaker_always_unsure",
+    "align_low_quality_makes_every_line_unsure",
+    "align_eligibility_spread_device_hole_echo_no_overlap",
+    "stats_original_merged_and_minor",
+    "quality_ok_baseline",
+    "quality_low_unlabelled_over_fifth",
+    "quality_ok_unlabelled_holes_and_short_english_excluded",
+    "quality_low_dominant_speaker_with_three_attendees",
+    "quality_ok_dominant_95_percent_exact",
+    "quality_ok_dominant_skipped_with_two_attendees",
+    "quality_low_too_little_speech",
+    "quality_low_under_half_covered",
+    "quality_ok_exact_60s_and_half_covered",
+    "quality_low_over_seven_attendees",
+    "quality_ok_exactly_seven_attendees"
+  ],
+  "agent_highlights": [
+    "empty_and_excluded_pool",
+    "three_tiers_full_mix",
+    "cold_start_unfolds_recent_quiet",
+    "restart_stops_and_own_work_first"
+  ],
+  "todo_push": [
+    "older_manager_unchanged",
+    "safe_decision_offers_its_options",
+    "open_decision_opens_only",
+    "unknown_rule_opens_only",
+    "options_recommended_first_at_most_four",
+    "safe_decision_without_options",
+    "safe_decision_with_link",
+    "unsafe_link_omitted"
+  ]
+}

@@ -149,6 +149,13 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 	proposal := f.createProposal(t, "todo_compat_race")
 	var recordCalls, closeCalls atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	confirm := ConfirmHandler(f.first, fullTestCredentials, func(ctx context.Context, decision db.TodoDecisionRow) error {
 		recordCalls.Add(1)
 		stored, err := f.first.TodoReconcileProposalByID(ctx, "todo_compat_race", string(proposal.ID))
@@ -171,9 +178,31 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 		_, err := f.first.EditTodo(ctx, id, db.TodoEdit{Done: &done, DoneReason: &reason}, f.now.Add(time.Minute))
 		return err
 	})
-	dismissStore := &lockSignalStore{DB: f.two, attempting: make(chan struct{})}
+	dismissStore := &blockingProposalReadStore{
+		DB:          f.two,
+		read:        make(chan struct{}),
+		proceed:     make(chan struct{}),
+		lockAttempt: make(chan struct{}),
+	}
+	defer func() {
+		select {
+		case <-dismissStore.proceed:
+		default:
+			close(dismissStore.proceed)
+		}
+	}()
 	dismiss := DismissHandler(dismissStore, fullTestCredentials)
 	confirmResult, dismissResult := make(chan *httptest.ResponseRecorder, 1), make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w, req := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
+		dismiss.ServeHTTP(w, req)
+		dismissResult <- w
+	}()
+	select {
+	case <-dismissStore.read: // dismiss observed proposed before confirm committed, paused before locking
+	case <-time.After(10 * time.Second):
+		t.Fatal("dismiss did not complete its pre-lock read")
+	}
 	go func() {
 		w, req := proposalRequestForTest("todo_compat_race", "confirm", proposal.ID, "full")
 		confirm.ServeHTTP(w, req)
@@ -184,12 +213,26 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("confirm did not reach its legacy close")
 	}
-	go func() {
-		w, req := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
-		dismiss.ServeHTTP(w, req)
-		dismissResult <- w
-	}()
-	<-dismissStore.attempting // the dismiss worker is now blocked on the lock held through the legacy close
+	// Once confirm has CAS-committed proposed->confirmed (while still holding the lock inside closeOwner),
+	// a fresh dismiss fast-fails lock-free with 409 Conflict without calling LockTodoReconcileDecision.
+	fastDismissStore := &lockSignalStore{DB: f.two, attempting: make(chan struct{})}
+	fastW, fastReq := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
+	DismissHandler(fastDismissStore, fullTestCredentials).ServeHTTP(fastW, fastReq)
+	if fastW.Code != http.StatusConflict {
+		t.Fatalf("post-CAS lock-free dismiss status=%d body=%s", fastW.Code, fastW.Body.String())
+	}
+	select {
+	case <-fastDismissStore.attempting:
+		t.Fatal("post-CAS dismiss unexpectedly dialed the reconcile decision lock")
+	default:
+	}
+	// Release the pre-CAS dismiss so it enters LockTodoReconcileDecision and blocks on confirm's held lock.
+	close(dismissStore.proceed)
+	select {
+	case <-dismissStore.lockAttempt: // the dismiss worker is now blocked on the lock held through closeOwner
+	case <-time.After(10 * time.Second):
+		t.Fatal("pre-CAS dismiss did not attempt the reconcile decision lock")
+	}
 	select {
 	case w := <-dismissResult:
 		t.Fatalf("dismiss crossed confirm: status=%d body=%s", w.Code, w.Body.String())
@@ -214,6 +257,21 @@ func TestPostgresCompatibilityConfirmDismissSerializeLegacyOrder(t *testing.T) {
 	}
 	if got := f.lockBackendCount(t); got != 0 {
 		t.Fatalf("definitive terminal replay opened a backend: %d", got)
+	}
+	// Post-settlement dismiss also fast-fails lock-free with 409 Conflict without opening a lock backend.
+	settledDismissStore := &lockSignalStore{DB: f.two, attempting: make(chan struct{})}
+	settledW, settledReq := proposalRequestForTest("todo_compat_race", "dismiss", proposal.ID, "full")
+	DismissHandler(settledDismissStore, fullTestCredentials).ServeHTTP(settledW, settledReq)
+	if settledW.Code != http.StatusConflict {
+		t.Fatalf("post-settlement dismiss status=%d body=%s", settledW.Code, settledW.Body.String())
+	}
+	select {
+	case <-settledDismissStore.attempting:
+		t.Fatal("post-settlement dismiss unexpectedly dialed the reconcile decision lock")
+	default:
+	}
+	if got := f.lockBackendCount(t); got != 0 {
+		t.Fatalf("post-settlement dismiss opened a backend: %d", got)
 	}
 }
 

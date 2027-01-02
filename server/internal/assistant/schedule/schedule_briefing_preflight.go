@@ -118,7 +118,7 @@ func (c *Component) recordQuietBriefingSkip(ctx context.Context, run ScheduleRun
 	if err != nil {
 		return false
 	}
-	c.host.SnapshotOld()
+	c.snapshotOld()
 	c.BroadcastSchedule()
 	return true
 }

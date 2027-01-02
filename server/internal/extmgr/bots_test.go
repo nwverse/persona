@@ -623,7 +623,7 @@ func TestBotCardPressGoesToTheAssistantWithTheOwnersAction(t *testing.T) {
 	}
 }
 
-func TestBotFindingDropProofRequiresVerifiedOwnerPress(t *testing.T) {
+func TestBotOwnerButtonProofRequiresVerifiedOwnerPress(t *testing.T) {
 	w := newBotWorld(t)
 	w.pair(t)
 	w.a.on(assistantwire.MethodFeishuAction, func(json.RawMessage) (any, error) { return nil, nil })

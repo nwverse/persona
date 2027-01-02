@@ -35,7 +35,6 @@ func outsideDirectionEnv(t *testing.T, st *memStore) *todoEventEnv {
 	s := New(opts)
 	clock := newFakeClock()
 	clock.install(s)
-	s.tevents.after = clock.After
 	directionsOn(s, time.Now, directiontest.After(clock.After))
 	s.dtree.after = clock.After
 	s = withSettings(t, f.Hub.(*fakeHub), s)

@@ -19,38 +19,11 @@ import (
 // and capacity, moved from the root package for #7891). Names that another move may add too carry the suffix T5.
 
 // setDevsT5 is the root's s.devs = d: the device layer the host answers from now on (nil: none, as the root's tests'
-// Service has). The first one also gives the nil Host the root's nodeSessionsWhere (deviceSessionsHostT5), which
-// serviceHost.NodeSessionsWhere asks once there is a device layer.
+// Service has).
 func (h *serviceHost) setDevsT5(d DeviceLayer) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.devs = d
-	if h.serviceHostStub.Host == nil {
-		h.serviceHostStub.Host = deviceSessionsHostT5{h: h}
-	}
-}
-
-// deviceSessionsHostT5 is the nil Host with the root's nodeSessionsWhere (fleet_machines.go): the sessions of machine
-// keep accepts, read from a device layer that keeps the machines' session lists, and how many its node listed.
-type deviceSessionsHostT5 struct {
-	Host
-	h *serviceHost
-}
-
-// PhysicalDeviceLayer is absent from this lightweight test host.
-func (deviceSessionsHostT5) PhysicalDeviceLayer() DeviceLayer { return nil }
-
-func (s deviceSessionsHostT5) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
-	d, ok := s.h.DeviceLayer().(sessionListsT5)
-	if !ok {
-		return s.Host.NodeSessionsWhere(machine, keep)
-	}
-	listed := 0
-	kept, _ := d.SessionsWhere(machine, func(sess *proto.Session) bool {
-		listed++
-		return keep(sess)
-	})
-	return kept, listed
 }
 
 // NodeSession is the root's nodeSession (fleet_machines.go): the device layer's session row when the layer keeps the

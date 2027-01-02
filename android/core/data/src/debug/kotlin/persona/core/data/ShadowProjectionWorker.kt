@@ -21,6 +21,9 @@ internal enum class ProjectionKind {
     EditEligibility, BranchView, ForwardWrite, ForwardRead, ChatTime, AgentTime,
     GraphLayout, SessionDetail, SessionError, InboxSources,
     BotLine, BotOrder, PassedUpCards, DueBoard, DuePersonal, DueWait,
+    ApprovalPolicy, TodoOutcome, TodoSettlement, TokenCount,
+    SidebarChats, ChatSearch, FilesIcon, AttachmentIcon,
+    Answer, BackgroundFold, Sort,
 }
 internal enum class ProjectionRule {
     Match, Unsupported, Rejected, Failure, Rows, BadgeRows, Badge, SearchMembership, SearchOrder, Groups, Counts, Bar,
@@ -37,6 +40,9 @@ internal enum class ProjectionRule {
     GraphPoints, GraphSize, GraphEdges, GraphOrder, GraphDepth, GraphFolds, GraphFrames,
     DetailOutcome, DetailRow, DetailRights, ErrorClassification, SourceVisibility,
     BotWords, BotRank, BotWaiting, CardOwnership, DueSections, DueDelay,
+    ApprovalActions, TodoState, TokenLabel,
+    SidebarMain, SidebarSections, SidebarOthers, ChatFields, FileIcon,
+    AnswerGate, AnswerPage, AnswerPicks, AnswerOther, AnswerResolution, RoundFold, SortGroups, SortRows, SortVisible,
 }
 
 internal const val MAX_PROJECTION_RECORDS = 4096

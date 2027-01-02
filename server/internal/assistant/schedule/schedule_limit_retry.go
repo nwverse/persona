@@ -163,7 +163,7 @@ func (s *Component) scheduledLimitRetryDue(ctx context.Context, w DelayedWait) (
 		}
 	}
 	// An overdue wait can be restored before the first work tick has loaded the conversation's pending wake.
-	if !s.host.LoadWork(rctx) {
+	if !s.loadWork(rctx) {
 		return Task{}, false, errors.New("session work unavailable")
 	}
 	if s.hasPendingTransientWake(failed.MachineID, failed.SessionID) {
@@ -317,8 +317,8 @@ func (s *Component) recoverScheduledLimitRetry(ctx context.Context, w DelayedWai
 	}
 	if !streak {
 		// the lock screen does not name a task whose name says something sensitive (sceneuse, scene 4)
-		if s.host.ExitRedact(ctx, text, run.SessionID, space) {
-			name, _ = s.host.RedactedNotice(ctx, s.host.Lang(ctx), space)
+		if s.exitRedact(ctx, text, run.SessionID, space) {
+			name, _ = s.redactedNotice(ctx, s.host.Lang(ctx), space)
 		}
 		retryTitle := i18n.T(s.host.Lang(ctx), "assistant-schedule.run_unconfirmed", i18n.Args{"name": name})
 		notifID := "ntf_" + randomHex(8)

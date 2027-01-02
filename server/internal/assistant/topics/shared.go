@@ -1,6 +1,7 @@
 package topics
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -8,14 +9,21 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var errLogicalHistoryUnavailable = errors.New("topics: logical history unavailable")
+var (
+	errLogicalHistoryUnavailable = errors.New("topics: logical history unavailable")
+	errTodoJourneyUnavailable    = errors.New("topics: linked to-do journey unavailable")
+)
 
 // What the topics used of the root package's small helpers, here so they do not reach back for them. Each is a copy
 // of the root's (named after it), which keeps its own.
@@ -144,4 +152,81 @@ func (c *Component) isGuest(ctx context.Context, machine, session string) bool {
 		c.host.Logf("assistant: %v", err)
 	}
 	return guest
+}
+
+// sourceExecutionIdentity identifies a session's original engine and observed launcher for logical adoption, falling
+// back to the configured default launcher (with an empty observed launcher) when the listed session has no usable
+// identity. When modelsOf or defaultLauncher is unwired, it fails safely to the default Claude Code identity.
+func (c *Component) sourceExecutionIdentity(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
+	if agent := proto.SessionEngineAgent(row); listed && models.AssistantKind(agent) != "" {
+		if id := proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher); id != "" {
+			return id, row.Launcher
+		}
+	}
+	launcher := ""
+	if c.defaultLauncher != nil {
+		launcher = c.defaultLauncher(ctx)
+	}
+	agent := ""
+	if c.modelsOf != nil {
+		if m := c.modelsOf(); m != nil {
+			agent = m.LauncherAgent(ctx, machine, launcher)
+		}
+	}
+	return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher), ""
+}
+
+func (c *Component) isBackgroundSession(ctx context.Context, id string) bool {
+	if c.backgroundFn == nil {
+		return false
+	}
+	return c.backgroundFn(ctx, id)
+}
+
+func (c *Component) requestMachine(ctx context.Context, id string) string {
+	if c.requestMachFn == nil {
+		return ""
+	}
+	return c.requestMachFn(ctx, id)
+}
+
+func (c *Component) boardPersistent(ctx context.Context, machine, id string) bool {
+	if c.persistentFn == nil {
+		return false
+	}
+	return c.persistentFn(ctx, machine, id)
+}
+
+func (c *Component) recoverySpace(ctx context.Context, p assistantwire.ContextParams) (string, bool) {
+	if c.recoverySpaceFn == nil {
+		return "", false
+	}
+	return c.recoverySpaceFn(ctx, p)
+}
+
+func (c *Component) todoOpen(ctx context.Context, todoID string) bool {
+	if c.todoOpenFn == nil {
+		return false
+	}
+	return c.todoOpenFn(ctx, todoID)
+}
+
+func (c *Component) todoJourney(ctx context.Context, todoID string) (topicprogress.JourneyInput, error) {
+	if c.todoJourneyFn == nil {
+		return topicprogress.JourneyInput{}, errTodoJourneyUnavailable
+	}
+	return c.todoJourneyFn(ctx, todoID)
+}
+
+func (c *Component) todoViews(ctx context.Context, rows []db.AssistantConversationTopicRow) map[string]assistantwire.ConversationTopicTodoProjection {
+	if c.todoViewsFn != nil {
+		return c.todoViewsFn(ctx, rows)
+	}
+	out := map[string]assistantwire.ConversationTopicTodoProjection{}
+	for _, topic := range rows {
+		if topic.DeletedAt == nil && topic.TodoID != "" {
+			out[topic.TodoID] = assistantwire.ConversationTopicTodoProjection{State: "unavailable"}
+		}
+	}
+	return out
 }

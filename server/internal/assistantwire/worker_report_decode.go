@@ -21,8 +21,6 @@ const workerReportArtifactExample = `[{"kind":"pr","url":"https://github.com/<ow
 
 const workerReportFileArtifactExample = `[{"kind":"file","path":"/absolute/path/to/file"}]`
 
-const workerReportFindingsExample = `[{"id":"f1","summary":"...","next":"...","source":"..."}]`
-
 const workerReportHandoffExample = `{"todo_id":"...","id":"...","check":"..."}`
 
 // workerReportTime accepts an empty string for a timestamp the client filled as a placeholder.
@@ -203,11 +201,6 @@ func FormatWorkerReportArgsError(err error) error {
 			return fmt.Errorf(`arguments: field %q expects the 40-character hex commit SHA string (got %s); example: %s`, field, got, workerReportArtifactExample)
 		case "criteria.artifacts.machine_id", "criteria.artifacts.label", "criteria.artifacts.build":
 			return fmt.Errorf(`arguments: field %q expects a string (got %s); example: %s`, field, got, workerReportArtifactExample)
-		case "findings":
-			if element {
-				return fmt.Errorf(`arguments: field %q must be an object {"id":"...","summary":"...","next":"...","source":"..."} (got %s); example: %s`, field, got, workerReportFindingsExample)
-			}
-			return fmt.Errorf(`arguments: field "findings" expects a JSON array of objects [{"id":"...","summary":"...","next":"...","source":"..."}] (got %s); example: %s`, got, workerReportFindingsExample)
 		case "handoff_receipt":
 			return fmt.Errorf(`arguments: field "handoff_receipt" expects a JSON object {"todo_id":"...","id":"...","check":"..."} (got %s); example: %s`, got, workerReportHandoffExample)
 		case "handoff_receipt.todo_id", "handoff_receipt.id", "handoff_receipt.check", "handoff_receipt.head", "handoff_receipt.artifact_ref":

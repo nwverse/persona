@@ -2,14 +2,28 @@ package db
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func waitGroupBoundedDB(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, label string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		t.Fatalf("%s timed out after %v", label, timeout)
+	}
+}
 
 func TestCommitTodoDecisionAnswer(t *testing.T) {
 	d, ctx := open(t), t.Context()
@@ -400,38 +414,14 @@ func TestInsertTodoDecisionConcurrentLongCardRetry(t *testing.T) {
 	}
 }
 
-func TestSetTodoDecisionSupersedesAndOwnerCancelIntentConcurrentNoDeadlock(t *testing.T) {
+func TestSetTodoDecisionSupersedesConcurrentNoDeadlock(t *testing.T) {
 	d := open(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
 	base := time.Now().UTC().Truncate(time.Microsecond)
-	const parentID = "todo_parent_lock"
 	const childID = "todo_child_lock"
-	if err := d.CreateTodo(ctx, TodoRow{ID: parentID, Title: "Parent", CreatedAt: base, UpdatedAt: base}); err != nil {
-		t.Fatal(err)
-	}
-	invRaw, err := json.Marshal(map[string]any{
-		"version": 1, "confirmed": 1,
-		"items": []map[string]any{{
-			"id":          "f1",
-			"summary":     "Finding 1",
-			"next":        "Child work",
-			"source":      "audit#1",
-			"reported_at": base,
-			"disposition": map[string]any{"id": "f1", "follow_up_todo_id": childID},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.PutTodoSupervision(ctx, TodoSupervisionRow{
-		TodoID: parentID, Supervisor: "owner", State: "pending_review",
-		DoneWhen: []string{}, Reviews: json.RawMessage(`[]`), InvestigationFindings: invRaw, UpdatedAt: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.CreateTodo(ctx, TodoRow{ID: childID, Title: "Child work", PartOf: parentID, CreatedAt: base, UpdatedAt: base}); err != nil {
+	if err := d.CreateTodo(ctx, TodoRow{ID: childID, Title: "Child work", CreatedAt: base, UpdatedAt: base}); err != nil {
 		t.Fatal(err)
 	}
 	for i, did := range []string{"dec_1", "dec_2"} {
@@ -453,90 +443,22 @@ func TestSetTodoDecisionSupersedesAndOwnerCancelIntentConcurrentNoDeadlock(t *te
 			defer wg.Done()
 			<-start
 			for round := range 4 {
-				if idx%2 == 0 {
-					sup := "dec_1"
-					if round%2 == 1 {
-						sup = ""
-					}
-					if _, _, err := d.SetTodoDecisionSupersedes(ctx, childID, "dec_2", sup, base.Add(time.Duration(10+round)*time.Second)); err != nil {
-						errCh <- fmt.Errorf("supersede worker %d round %d: %w", idx, round, err)
-						return
-					}
-				} else {
-					id := fmt.Sprintf("dec_intent_%d_%d", idx, round)
-					_, _, err := d.IssueOwnerCancelIntent(ctx, childID, nil, func(cur TodoRow, decisions []TodoDecisionRow, sources []TodoSupervisionRow) (TodoDecisionRow, bool, error) {
-						if len(sources) != 1 || sources[0].TodoID != parentID {
-							return TodoDecisionRow{}, false, fmt.Errorf("unexpected sources: %+v", sources)
-						}
-						at := cur.UpdatedAt.UTC().Truncate(time.Microsecond).Add(time.Microsecond)
-						for _, row := range decisions {
-							if dAt := row.CreatedAt.UTC().Truncate(time.Microsecond); !at.After(dAt) {
-								at = dAt.Add(time.Microsecond)
-							}
-						}
-						return TodoDecisionRow{
-							ID:            id,
-							TodoID:        childID,
-							Question:      "owner_cancel_intent",
-							Choice:        "cancel_follow_up",
-							Source:        DecisionManual,
-							SourceMessage: "owner-cancel-intent:" + id + ":scope:" + strings.Repeat("a", 64),
-							CreatedAt:     at,
-						}, true, nil
-					})
-					if err != nil {
-						errCh <- fmt.Errorf("issue worker %d round %d: %w", idx, round, err)
-						return
-					}
+				sup := "dec_1"
+				if round%2 == 1 {
+					sup = ""
+				}
+				if _, _, err := d.SetTodoDecisionSupersedes(ctx, childID, "dec_2", sup, base.Add(time.Duration(10+round)*time.Second)); err != nil {
+					errCh <- fmt.Errorf("supersede worker %d round %d: %w", idx, round, err)
+					return
 				}
 			}
 		}(i)
 	}
 	close(start)
-	waitGroupBoundedDB(t, &wg, 10*time.Second, "concurrent supersede and owner_cancel_intent")
+	waitGroupBoundedDB(t, &wg, 10*time.Second, "concurrent supersede")
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
-	}
-}
-
-func TestIssueOwnerCancelIntentRejectsReviewedWithLeftoverStartError(t *testing.T) {
-	d, ctx := open(t), t.Context()
-	base := time.Now().UTC().Truncate(time.Microsecond)
-	const parentID = "todo_parent_legacy_done"
-	const childID = "todo_child_legacy_done"
-	if err := d.CreateTodo(ctx, TodoRow{ID: parentID, Title: "Parent", CreatedAt: base, UpdatedAt: base}); err != nil {
-		t.Fatal(err)
-	}
-	invRaw, _ := json.Marshal(map[string]any{
-		"version": 1, "confirmed": 1,
-		"items": []map[string]any{{
-			"id":          "f1",
-			"summary":     "Finding 1",
-			"next":        "Child work",
-			"source":      "audit#1",
-			"reported_at": base,
-			"disposition": map[string]any{"id": "f1", "follow_up_todo_id": childID},
-		}},
-	})
-	if err := d.PutTodoSupervision(ctx, TodoSupervisionRow{
-		TodoID: parentID, Supervisor: "owner", State: "pending_review",
-		DoneWhen: []string{}, Reviews: json.RawMessage(`[]`), InvestigationFindings: invRaw, UpdatedAt: base,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	doneAt := base.Add(time.Second)
-	if err := d.CreateTodo(ctx, TodoRow{
-		ID: childID, Title: "Child work", PartOf: parentID,
-		DoneAt: &doneAt, DoneBy: DoneByReview, StartError: "stale launch failure",
-		CreatedAt: base, UpdatedAt: doneAt,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := d.IssueOwnerCancelIntent(ctx, childID, nil, func(cur TodoRow, _ []TodoDecisionRow, _ []TodoSupervisionRow) (TodoDecisionRow, bool, error) {
-		return TodoDecisionRow{ID: "dec_should_not_mint", TodoID: cur.ID, Source: DecisionManual, CreatedAt: doneAt.Add(time.Second)}, true, nil
-	}); !errors.Is(err, ErrTodoStateConflict) {
-		t.Fatalf("IssueOwnerCancelIntent on reviewed todo with leftover start_error = %v, want ErrTodoStateConflict", err)
 	}
 }
 

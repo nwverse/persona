@@ -282,7 +282,7 @@ const seedKeywordsFile = ".keywords-seeded"
 // model gives no keywords was marked and rewritten again after every restart).
 // A read-only store marks nothing and writes no marker; a project that could not be marked leaves the marker unwritten,
 // so the next start tries again (a project marked already is skipped then: it is dirty).
-func (e *Engine) SeedKeywords(recent time.Duration) int {
+func (e *Engine) SeedKeywords(recent time.Duration, callCtx ...context.Context) int {
 	if e.Store.ReadOnly() {
 		return 0
 	}
@@ -296,7 +296,7 @@ func (e *Engine) SeedKeywords(recent time.Duration) int {
 			continue
 		}
 		p.markDirty()
-		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil { // not PutProject: Updated stays
+		if err := e.Store.putEntityContext(callbackOrigin(callCtx), KindProject, p.Slug, p, &p.Tagging, false); err != nil { // not PutProject: Updated stays
 			failed++
 			e.logf("keywords: project %s: %v (the one-time backfill runs again at the next start)", p.Slug, err)
 			continue

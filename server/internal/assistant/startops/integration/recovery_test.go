@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -106,12 +107,12 @@ func TestMainStartSelectionPostgres(t *testing.T) {
 			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"session_id":"started"`) {
 				t.Fatalf("receipt = %d %s", w.Code, w.Body)
 			}
-			row, err := d.AssistantStartOp(ctx, op)
+			row, err := startopstore.NewFromDB(d).AssistantStartOp(ctx, op)
 			var wantProbes int32
 			if tc.late {
 				wantProbes = 1
 			}
-			if err != nil || row == nil || row.State != db.AssistantStartOpDone || sends.Load() != 1 || probes.Load() != wantProbes {
+			if err != nil || row == nil || row.State != startopstore.AssistantStartOpDone || sends.Load() != 1 || probes.Load() != wantProbes {
 				t.Fatalf("row=%+v err=%v sends=%d probes=%d", row, err, sends.Load(), probes.Load())
 			}
 			var route struct {
@@ -237,7 +238,7 @@ func TestDeferredStartRecoveryPostgres(t *testing.T) {
 		t.Fatalf("sends=%d probes=%d", sends.Load(), probes.Load())
 	}
 	for _, id := range []proto.StartOpID{op, dropped, legacy} {
-		if receipt, err := d.AssistantStartOp(ctx, id); err != nil || receipt != nil {
+		if receipt, err := startopstore.NewFromDB(d).AssistantStartOp(ctx, id); err != nil || receipt != nil {
 			t.Fatalf("unexpected start receipt: %+v %v", receipt, err)
 		}
 	}

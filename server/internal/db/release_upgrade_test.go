@@ -434,7 +434,7 @@ func releaseManagerData(t *testing.T, manager *DB) {
 		}
 	}
 
-	accounts, err := manager.MailAccounts(ctx)
+	accounts, err := testMailAccounts(ctx, manager)
 	if err != nil || len(accounts) != 1 || accounts[0].ID != "mail-1" || accounts[0].Email != "me@example.com" || accounts[0].OAuthEnc != "" {
 		t.Fatalf("mail accounts %+v: %v", accounts, err)
 	}

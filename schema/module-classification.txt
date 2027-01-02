@@ -204,7 +204,6 @@ go server/internal/chatsearch core
 go server/internal/chatsearch/searchtext core
 go server/internal/assistant/checkpointfork core
 go server/internal/assistant/coalesce core
-go server/internal/assistant/closeoutgate core
 go server/internal/assistant/codereview core
 go server/internal/assistant/codexgoal core
 go server/internal/assistant/codexgoal/codexgoaltest core
@@ -415,18 +414,21 @@ go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
 go server/internal/assistant/memorycontrols/provenance core
+go server/internal/assistant/memorycontrols/provenance/provenancestore core
 go server/internal/assistant/memorycontrols/purge core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorylab core
 go server/internal/assistant/memorymerge core
 go server/internal/assistant/memoryquality core
 go server/internal/assistant/memoryread core
+go server/internal/assistant/memoryread/integration core
 go server/internal/assistant/memrecall core
 go server/internal/assistant/memrecall/integration core
 go server/internal/assistant/missingreply core
 go server/internal/assistant/models core
 go server/internal/assistant/models/fallback core
 go server/internal/assistant/models/headroom core
+go server/internal/assistant/models/integration core
 go server/internal/assistant/models/modeleval core
 go server/internal/assistant/models/pace core
 go server/internal/assistant/models/probeutil core
@@ -452,6 +454,7 @@ go server/internal/assistant/outboundreceipt core
 go server/internal/assistant/overviewdigest core
 go server/internal/assistant/overviewdigest/integration core
 go server/internal/assistant/overviewoutline core
+go server/internal/assistant/overviewoutline/outlinestore core
 go server/internal/assistant/ownconfig core
 go server/internal/assistant/owndb core
 go server/internal/assistant/ownercard core
@@ -493,6 +496,7 @@ go server/internal/assistant/matter/contract core
 go server/internal/assistant/matter/gate core
 go server/internal/assistant/matter/truth core
 go server/internal/assistant/projectreview core
+go server/internal/assistant/projectreview/projectreviewstore core
 go server/internal/assistant/promisecheck core
 go server/internal/assistant/promisecheck/promisecheckadapt core
 go server/internal/assistant/prwait core
@@ -500,6 +504,7 @@ go server/internal/assistant/pushgrade core
 go server/internal/assistant/questionreads core
 go server/internal/assistant/quotaroute core
 go server/internal/assistant/readiness core
+go server/internal/assistant/readiness/integration core
 go server/internal/assistant/reconcile core
 go server/internal/assistant/reconcile/integration core
 go server/internal/assistant/reconcile/relayrows core
@@ -597,6 +602,7 @@ go server/internal/assistant/spaceprofile core
 go server/internal/assistant/spaceprofile/spaceprofileadapt core
 go server/internal/assistant/spaceprofileadapt/spacetest core
 go server/internal/assistant/spacestore core
+go server/internal/assistant/spacestore/spacedocstore core
 go server/internal/assistant/spacework core
 go server/internal/assistant/spacework/spaceretain core
 go server/internal/assistant/stallpolicy core
@@ -604,6 +610,7 @@ go server/internal/assistant/startdefaults core
 go server/internal/assistant/startfailure core
 go server/internal/assistant/startops core
 go server/internal/assistant/startops/integration core
+go server/internal/assistant/startops/startopstore core
 go server/internal/assistant/suggestnext core
 go server/internal/assistant/supervisepure core
 go server/internal/assistant/supervisequeue core
@@ -674,6 +681,8 @@ go server/internal/assistant/todo/closeguard core
 go server/internal/assistant/todo/closeguard/closeguardadapt core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
+go server/internal/assistant/todo/events core
+go server/internal/assistant/todo/events/integration core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/journey/integration core
@@ -699,6 +708,7 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/todolist/integration core
 go server/internal/assistant/tonecard core
 go server/internal/assistant/tonecard/tonecardadapt core
 go server/internal/assistant/tonecardstore core
@@ -750,6 +760,7 @@ go server/internal/botcard core
 go server/internal/botcard/diagramimage core
 go server/internal/botcard/overviewcard core
 go server/internal/botport core
+go server/internal/botport/syncstore core
 go server/internal/breakerreg core
 go server/internal/browsercookies core
 go server/internal/browsercookieswire core
@@ -789,6 +800,7 @@ go server/internal/compatprobe core
 go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
+go server/internal/connector/accountstore core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core
@@ -812,6 +824,7 @@ go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
+go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core
@@ -953,11 +966,13 @@ go server/internal/hub/machinecards/trust core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core
+go server/internal/hub/phonewrite/phonewritestore core
 go server/internal/hub/previeworigin core
 go server/internal/hub/publicshare core
 go server/internal/hub/push core
 go server/internal/hub/push/app core
 go server/internal/hub/push/headsetalert core
+go server/internal/hub/push/lockteststore core
 go server/internal/hub/push/rules core
 go server/internal/hub/pushburst core
 go server/internal/hub/reviewshares core
@@ -1352,6 +1367,7 @@ go server/internal/sqlitecli core
 go server/internal/startdir core
 go server/internal/startdir/settle core
 go server/internal/stoploss core
+go server/internal/stoploss/stoplossstore core
 go server/internal/streams core
 go server/internal/subscriptions core
 go server/internal/subscriptions/shaping core

@@ -3,17 +3,13 @@ package assistant
 import (
 	"context"
 	"errors"
-	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -93,18 +89,8 @@ func (s *Service) memoryDreams() *memorydream.Component {
 			return s.memoryDreamConversationAvailable(ctx, machine, id)
 		},
 		HistorySession: s.memoryDreamHistorySession,
-		InboxConfig: func(ctx context.Context, cache bool) (assistantwire.InboxConfig, error) {
-			if cache {
-				return s.inboxConfigFresh(ctx)
-			}
-			return s.queryInboxConfig(ctx)
-		},
-		KBWriteFacts:     s.memoryDreamKBWriteFacts,
-		OriginMachineRow: s.memoryDreamOriginMachineRow,
-		OriginRecord:     s.memoryDreamOriginRecord,
-		OriginSpace:      s.memoryDreamOriginSpace,
-		OriginPolicy:     s.memoryDreamOriginPolicy,
-		ReadNotedSpaces:  s.readNotedSpaces,
+		KBWriteFacts:   s.memoryDreamKBWriteFacts,
+		OriginSpace:    s.memoryDreamOriginSpace,
 	}, memorydream.WithCollaborators(
 		func() *knowledge.Component { return s.knowledge },
 		s.models,
@@ -113,6 +99,20 @@ func (s *Service) memoryDreams() *memorydream.Component {
 		s.inboxAccess,
 		s.meetingHooks,
 		s.conversationGuard.HoldRead,
+	), memorydream.WithOriginCollaborators(
+		s.origins,
+		s.meetingSession,
+		&s.infoTagWaiting,
+		&s.convSpaces.known,
+		&s.convSpaces.mu,
+		func(ctx context.Context, machine, session string) (string, bool, error) {
+			del, found, err := s.deletedConversation(ctx, machine, session)
+			return del.Space, found, err
+		},
+		s.ensureTodosLoaded,
+		s.book,
+		s.inboxConfigFresh,
+		s.queryInboxConfig,
 	))
 	if s.backgroundComponents.memoryDream.CompareAndSwap(nil, c) {
 		return c
@@ -151,95 +151,12 @@ func (s *Service) memoryDreamHistorySession(ctx context.Context, machine, sid st
 	return row, s.isAssistantRow(row), true
 }
 
-// memoryDreamOriginMachineRow is one machine step of the origin gate. A row in a space ends the check before the
-// deletion record is read, as it did when the gate lived in the root.
-func (s *Service) memoryDreamOriginMachineRow(ctx context.Context, machine, session string) (proto.Session, bool, bool, string, bool, error) {
-	row, ok := s.session(ctx, machine, session)
-	if ok && (spaceOf(row) != "" || runSpace(row) != "") {
-		return row, true, false, "", false, nil
-	}
-	offline := ok && s.logicalHistory().IsLogicalOfflineRow(row)
-	del, found, err := s.deletedConversation(ctx, machine, session)
-	return row, ok, offline, del.Space, found, err
-}
-
-func (s *Service) memoryDreamOriginRecord(ctx context.Context, session string, vis *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
-	if session == "" {
-		return true, "", "", true, true, false
-	}
-	isGuest, err := s.meetingSession().GuestExists(ctx, session)
-	if err != nil || isGuest {
-		return true, "", "", true, true, false
-	}
-	o, known := s.origins().Of(ctx, session)
-	if !known {
-		return false, "", "", true, false, false
-	}
-	kind := o.Kind()
-	ref := strings.TrimSpace(o.Ref())
-	if o.Is(conversationhistory.OriginLarkAgent) || o.Is(conversationhistory.OriginExtension) || o.Extension() != "" {
-		return false, kind, ref, true, false, false
-	}
-	inboxExcluded := false
-	if kind == conversationhistory.OriginInbox && ref != "" {
-		inboxExcluded = s.inboxAccess().ItemIDExcluded(ctx, ref, vis)
-	}
-	if inboxExcluded {
-		return false, kind, ref, false, false, true
-	}
-	return false, kind, ref, false, s.infoTagWaiting.Has(session), false
-}
-
 func (s *Service) memoryDreamOriginSpace(ctx context.Context, session string, direction func(string) string) (string, string, string) {
 	if sp, _ := s.selfSpace(ctx, session); sp != "" {
 		return sp, "", ""
 	}
 	dirMach := direction(session)
 	return "", s.callerCwd(ctx, dirMach, session), dirMach
-}
-
-// memoryDreamOriginPolicy reads the other owners' visibility facts for the origin gate. The category store is
-// read first; then the related to-dos are copied under the book's read lock and judged in their old order: a
-// non-empty space named on the to-do, then the shared owner-style session/agent policy. An unreadable category or
-// to-do state is returned as err and fails the origin closed.
-func (s *Service) memoryDreamOriginPolicy(ctx context.Context, session string) (bool, string, bool, error) {
-	if st, durable := s.store().(infotag.CategoryStore); durable {
-		rctx, cancel := context.WithTimeout(ctx, infotag.StoreTimeout)
-		rows, catErr := st.InfoCategories(rctx, db.InfoCategoryConversation, []string{session})
-		cancel()
-		if catErr != nil {
-			return false, "", false, catErr
-		}
-		var cats []string
-		for _, r := range rows[session] {
-			if !r.RemovedByUser {
-				cats = append(cats, r.Category)
-			}
-		}
-		if len(cats) > 0 {
-			norm, _ := normalCategories(cats)
-			if pol := usageTables.PolicyOf(infoUse{Categories: norm, Known: true}); pol.DeniesKBWrite() || pol.Redacts() || pol.ConfirmsOutbound() {
-				return true, "", false, nil
-			}
-		}
-	}
-
-	// Check every Todo (open or completed) tied to this session so a completed health/isolated
-	// task cannot bypass isolation during the daily dream pass.
-	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return false, "", false, err
-	}
-	for _, t := range s.book().RelatedToSession(session) {
-		for _, sp := range t.Spaces {
-			if strings.TrimSpace(sp.Space) != "" {
-				return false, sp.Space, false, nil
-			}
-		}
-		if s.inboxAccess().TodoBlocked(ctx, t) {
-			return false, "", true, nil
-		}
-	}
-	return false, "", false, nil
 }
 
 // memoryDreamKBWriteFacts reads the information policy for the style gate. A pending tag or a non-empty session

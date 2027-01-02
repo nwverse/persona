@@ -14,7 +14,7 @@ import (
 func TestSubagentWatchClonesParamsPayload(t *testing.T) {
 	c, _, w, conv := subagentFixture(t)
 	raw := json.RawMessage(`{"session_id":"first@new","since_seq":7}`)
-	if _, _, err := c.SubagentCall(t.Context(), nil, "m", "session.watch", "first@new", raw); err != nil {
+	if _, _, err := c.SubagentCall(t.Context(), subagentStore{c: conv}, "m", "session.watch", "first@new", raw); err != nil {
 		t.Fatal(err)
 	}
 	// Caller mutates the input buffer after SubagentCall returns.
@@ -54,7 +54,7 @@ func TestRebindSubagentsReleasesWatchOnConcurrentUnwatch(t *testing.T) {
 	c.devices, c.historyFeed = hw, hw
 	ctx := t.Context()
 
-	if _, _, err := c.SubagentCall(ctx, nil, "m", "session.watch", "first@new", json.RawMessage(`{"session_id":"first@new"}`)); err != nil {
+	if _, _, err := c.SubagentCall(ctx, subagentStore{c: conv}, "m", "session.watch", "first@new", json.RawMessage(`{"session_id":"first@new"}`)); err != nil {
 		t.Fatal(err)
 	}
 	conv.Segments[2].State = "retired"

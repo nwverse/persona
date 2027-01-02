@@ -90,7 +90,7 @@ func (svc *Owner) ArchiveAndClose(ctx context.Context, mid, sid string) (CloseRe
 			svc.RetryNativeArchiveClosed(ctx, row)
 		}
 		if !row.Assistant && row.Cwd != "" {
-			svc.host.Reclaim(ctx, row.MachineID, res.session, row.Cwd)
+			svc.reclaimOnArchiveAsync(ctx, row.MachineID, res.session, row.Cwd)
 		}
 	}
 	return res, nil
@@ -295,7 +295,7 @@ func (s *Owner) PersistRetired(ctx context.Context, machineID string, c proto.Se
 	pm, cerr := s.CompleteClose(ctx, c, time.Now().UTC(), false)
 	if cerr != nil {
 		s.host.Logf("%s %s/%s: archive close reason: %v", label, machineID, textfmt.Short(c.SessionID), cerr)
-		s.host.PublishList(machineID)
+		s.host.PublishListAtArchiveMark(machineID)
 		return changedAt, cerr
 	}
 	if pm != 0 {

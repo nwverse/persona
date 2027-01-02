@@ -93,8 +93,6 @@ runtime budget enforcing every notification.
                  +-- needs_user -> owner decision on a card
                  +-- parked ----> external condition / person / date
                  +-- cancelled -> end task without claiming success
-                 +-- findings --> review investigation findings;
-                 |                not task acceptance
 ```
 
 | Stage | Source |
@@ -105,15 +103,12 @@ runtime budget enforcing every notification.
 | Supervision / review | [`assistant/supervise.go`](../../server/internal/assistant/supervise.go), [`assistant/supervise_accept_guard.go`](../../server/internal/assistant/supervise_accept_guard.go) |
 | Personal acceptance / closeout | [`assistant/acceptance_supervisor.go`](../../server/internal/assistant/acceptance_supervisor.go), [`assistant/task_result_reporting.go`](../../server/internal/assistant/task_result_reporting.go) |
 
-The six labels are accepted `task_review` verdicts. `findings` records/reviews
-investigation findings and does not itself accept or close the task. `accepted`
-still requires current evidence, delivery/decision checks and any personal
+The labels above are accepted `task_review` verdicts. `accepted` still requires current evidence, delivery/decision checks and any personal
 `user_check`; that check is not limited to visual work. Only the authorized
 supervisor may review. Rework, external waits and cancellation have their own
 policy rather than counting as completed work.
 
-Additional sources: [`supervise_review.go`](../../server/internal/assistant/supervise_review.go),
-[`investigation_findings.go`](../../server/internal/assistant/investigation_findings.go)
+Additional sources: [`supervise_review.go`](../../server/internal/assistant/supervise_review.go)
 and [task workflow](../assistant/unified-entry.md).
 
 ## 3. Authority: owner policy, scoped supervision, execution

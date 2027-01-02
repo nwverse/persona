@@ -42,7 +42,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -604,6 +603,7 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
 	params, mem := memoryapp.PrepareQueuedDispatch(ctx, params, forReceipt)
 	queued := logicalInput{Method: method, Params: params, Memory: mem, Transport: logicalhistory.InputTransport(ctx, forReceipt)}
+	queued.Relayed = !forReceipt && models.RelayedSend(ctx) // no part of the identity: a retry may find it queued without
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
@@ -637,6 +637,7 @@ type logicalInput struct {
 	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
 	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
 	Wake      *routedWake               `json:"card_wake,omitempty"`
+	Relayed   bool                      `json:"relayed,omitempty"`
 }
 
 // Called only after the node/hub authenticated the actual physical caller.
@@ -678,19 +679,21 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if !ok || c.Deleted {
 		return true, logicalRefusal(ctx, "unavailable")
 	}
-	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
-		return false, nil
-	}
-	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
 	inherited, _ := p[larkAgentInheritedModelKey].(bool)
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
 	askedModel = strings.TrimSpace(askedModel)
-	if askedLauncher == "" && askedModel == "" && !inherited {
+	named := askedLauncher != "" || askedModel != "" || inherited
+	p[models.NamedModelParam] = named // the switch queue can't tell it from what is resolved below
+	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
+		return false, nil
+	}
+	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
+	if !named {
 		hasLeadPin := false
 		if supervisor {
 			if _, hasLeadPin = s.models().DirectionModelPin(ctx, session); hasLeadPin {
-				if pin, ok := s.logicalLeadPinPick(ctx, machine, session, a.MachineID, a.Launcher, a.Engine, a.Model); ok {
+				if pin, ok := convswitch.LogicalLeadPin(ctx, s.models(), machine, session, a, s.segmentEngine); ok {
 					return true, s.sendOnLogicalPin(ctx, machine, session, p, a, pin, lang)
 				}
 			}
@@ -1078,58 +1081,16 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 
 type historyWire struct{ *Service }
 
-func (w historyWire) CachedFeed(conversation string, ids []proto.FeedID) []assistantwire.FeedItem {
-
-	return w.tasks.memory.History(conversation, ids)
-
-}
-
-func (w historyWire) Canonical(machine string) string { return w.canonical(machine) }
-
 func (w historyWire) ConversationAvailable(ctx context.Context, machine string, id string) error {
 	return w.conversationAvailable(ctx, machine, id)
-}
-
-func (w historyWire) Handoff(summary string, recent []prompts.HandoffTurn, partial bool) (json.RawMessage, error) {
-	return logicalhistory.MarshalBoundedHandoff(summary, recent, partial)
-}
-
-func (w historyWire) HiddenFromExtension(ctx context.Context, id string) bool {
-	return w.feedHiddenFromExtension(ctx, id)
 }
 
 func (w historyWire) HistoryAnswer(ctx context.Context, machine string, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	return w.historyCall(ctx, machine, method, raw)
 }
 
-func (w historyWire) HistoryRewound(machine, sid string) {
-
-	w.historyChanged(machine, sid)
-	w.historyWake()
-
-}
-
-func (w historyWire) Hub() ports.Hub {
-	return w.hub
-}
-
-func (w historyWire) IsMain(ctx context.Context, machine string, sid string) bool {
-
-	cfg := w.settings(ctx)
-	return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
-
-}
-
 func (w historyWire) ListedSession(ctx context.Context, machine string, sid string) (proto.Session, bool) {
 	return w.historySession(ctx, machine, sid)
-}
-
-func (w historyWire) LogicalChanged() {
-	w.logicalHistory().LogicalChanged()
-}
-
-func (w historyWire) LogicalConversation(ctx context.Context, st ports.LogicalConversationStore, machine string, session string) (*db.LogicalConversation, error) {
-	return w.physicalLogicalConversation(ctx, st, machine, session)
 }
 
 func (w historyWire) LogicalRewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, bool, error) {
@@ -1138,41 +1099,9 @@ func (w historyWire) LogicalRewind(ctx context.Context, machine string, call dev
 
 }
 
-func (w historyWire) PhysicalDevices() ports.Devices {
-
-	return w.logicalHistory().PhysicalDevices()
-
-}
-
-func (w historyWire) PresentFeed(ctx context.Context, items []assistantwire.FeedItem) {
-
-	for i, item := range items {
-		items[i] = w.presentFeedItem(ctx, item, nil)
-	}
-	w.settleCards(ctx, items)
-	w.fileCards(ctx, items)
-
-}
-
-func (w historyWire) RawFeed(ctx context.Context, conversation string, since time.Time) ([]assistantwire.FeedItem, error) {
-	return w.rawFeedAll(ctx, conversation, since)
-}
-
 func (w historyWire) ReadPhysical(ctx context.Context, machine string, method string, params any) (json.RawMessage, error) {
 
 	return w.logicalPhysical(readOnlyPhysical(ctx), machine, method, params)
-
-}
-
-func (w historyWire) SupersedeQuotes(ctx context.Context, conversation string, truncatedIDs []string) {
-	w.supersedeQuotes(ctx, conversation, truncatedIDs)
-}
-
-func (w historyWire) Supervises(ctx context.Context, id string) bool { return w.supervises(ctx, id) }
-
-func (w historyWire) UnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
-
-	return w.logicalHistory().IsUnwrittenSegmentReadable(ctx, c, seg)
 
 }
 
@@ -1374,10 +1303,6 @@ var (
 	_ logicalhistory.ScheduleServices       = historyWire{}
 	_ logicalhistory.SwitchPlatformServices = historyWire{}
 )
-
-func (w historyWire) MissingTranscript(err error) bool {
-	return logicalhistory.IsMissingTranscriptErr(err)
-}
 
 func (w historyWire) AppendFeedOnce(ctx context.Context, id, conversation, kind, ref string, body any) (bool, error) {
 	return w.appendFeedOnce(ctx, id, conversation, kind, ref, body)

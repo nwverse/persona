@@ -2,8 +2,9 @@
 
 use std::f64::consts::PI;
 
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use serde_json::value::RawValue;
+use serde::{Deserialize, Serialize};
+
+use crate::projection_input::finite_number;
 
 // West, south, east, north. Every edge is inclusive, with exclusions taking priority.
 const INCLUDE: [[f64; 4]; 7] = [
@@ -25,22 +26,12 @@ const EXCLUDE: [[f64; 4]; 5] = [
 const A: f64 = 6_378_245.0;
 const EE: f64 = 0.006_693_421_622_965_943;
 
-// Parse the original decimal once. A one-ULP shift at a box edge changes the branch.
-fn degrees<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    <&RawValue>::deserialize(d)?
-        .get()
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| D::Error::custom("expected finite degrees"))
-}
-
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Point {
-    #[serde(deserialize_with = "degrees")]
+    #[serde(deserialize_with = "finite_number")]
     lat: f64,
-    #[serde(deserialize_with = "degrees")]
+    #[serde(deserialize_with = "finite_number")]
     lon: f64,
 }
 
@@ -54,6 +45,10 @@ impl Point {
         if !self.is_shifted() {
             return self;
         }
+        self.shift_inside()
+    }
+
+    fn shift_inside(self) -> Self {
         let (x, y) = (self.lon - 105.0, self.lat - 35.0);
         let common = (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * 2.0 / 3.0;
         let mut lat = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * x.abs().sqrt();
@@ -79,8 +74,9 @@ impl Point {
             return self;
         }
         let mut point = self;
-        for _ in 0..10 {
-            let shifted = point.shift();
+        // Only the initial point has already passed the inclusion test. A correction can cross an edge.
+        for i in 0..10 {
+            let shifted = if i == 0 { point.shift_inside() } else { point.shift() };
             let (lat, lon) = (self.lat - shifted.lat, self.lon - shifted.lon);
             point.lat += lat;
             point.lon += lon;

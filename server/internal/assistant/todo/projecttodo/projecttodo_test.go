@@ -225,7 +225,7 @@ func (e ptEnv) publishBookRow(t *testing.T, row db.TodoRow) {
 // models the in-memory loss a restart or a commit_unknown leaves behind.
 func (e ptEnv) forgetBookRow(t *testing.T, id string) {
 	t.Helper()
-	if _, _, err := e.book.Remove(context.Background(), todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestCurrent(func(string) (todobook.Todo, bool) { return todobook.Todo{}, false }))); err != nil {
+	if _, err := e.book.Remove(context.Background(), todobook.NewRemoveRequest(todobook.WithRemoveRequestID(id), todobook.WithRemoveRequestCurrent(func(string) (todobook.Todo, bool) { return todobook.Todo{}, false }))); err != nil {
 		t.Fatal(err)
 	}
 }

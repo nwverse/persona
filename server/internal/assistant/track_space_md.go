@@ -52,7 +52,7 @@ type documentFleet struct{ s *Service }
 func (s *Service) spaceDocs() *spacestore.Store { return s.initSpaceDocs(s.runCtx()) }
 
 func (s *Service) initSpaceDocs(ctx context.Context) *spacestore.Store {
-	d, ok := s.store().(spacestore.Repository)
+	d, ok := spacestore.ResolveRepository(s.store())
 	if !ok {
 		return nil
 	}

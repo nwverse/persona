@@ -46,7 +46,7 @@ func (c *Component) candidateHealth(ctx context.Context, machine, launcher, scop
 		bad = false
 	}
 	now := time.Now()
-	rawLimited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
+	rawLimited := c.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		if sess.Archived || sess.IsDeleted() || sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher) ||
 			sess.TurnErrorKind != proto.TurnErrorUsageLimit || sess.TurnError == "" ||
 			sess.TurnErrorResetsAt == nil || !sess.TurnErrorResetsAt.After(now) || sess.TurnErrorResetsAt.Sub(now) > HealthLimitMax {

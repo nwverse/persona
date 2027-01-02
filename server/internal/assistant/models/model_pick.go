@@ -113,7 +113,7 @@ func (s *Component) ModelPicksSet() (map[string]ModelPick, bool) {
 	out := maps.Clone(b.m)
 	b.mu.Unlock()
 	if s.storeInstalled() {
-		rows, _, err := s.host.LogicalIndex()
+		rows, _, err := s.host.LogicalIndex(true)
 		if err != nil {
 			return out, false
 		}
@@ -145,7 +145,7 @@ func (c *Component) ModelPickOf(ctx context.Context, machine, sid string) (Model
 // assistant-model_pick.err_unreadable error rather than a raw database error.
 // A pick kept under another id of the conversation's computer is returned as machine's.
 func (s *Component) ReadModelPick(ctx context.Context, machine, sid string) (ModelPick, bool, error) {
-	if c, err := s.host.LogicalPickConversation(ctx, machine, sid); err != nil {
+	if c, err := s.logicalPickConversation(ctx, machine, sid); err != nil {
 		s.host.Logf("load conversation model pick (%s/%s): %v", machine, textfmt.Short(sid), err)
 		return ModelPick{}, false, i18n.Err("assistant-model_pick.err_unreadable")
 	} else if c != nil {
@@ -171,7 +171,7 @@ func (s *Component) ReadModelPick(ctx context.Context, machine, sid string) (Mod
 // sameMachine says whether a and b name conversation sid's computer. A pick, pin or mark keeps the id it was made with,
 // and the next caller may use another id of that computer.
 func (c *Component) sameMachine(sid, a, b string) bool {
-	return a == b || c.host.SameConversationMachine(sid, a, b)
+	return a == b || c.sameConversationMachine(sid, a, b)
 }
 
 type ChatSendModel func(context.Context, string, string, map[string]any, i18n.Lang) error
@@ -233,7 +233,7 @@ type pickVersionStore interface {
 
 func (c *Component) PickVersion(ctx context.Context, machine, sid string) (db.PickVersion, error) {
 	if st, ok := c.host.Store().(pickVersionStore); ok {
-		return st.ConversationPickVersion(ctx, c.host.RootMachine(sid, machine), sid)
+		return st.ConversationPickVersion(ctx, c.rootMachine(sid, machine), sid)
 	}
 	return db.PickVersion{}, nil
 }
@@ -271,7 +271,7 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 		if err != nil {
 			return err
 		}
-		return writer.PutOriginalConversationPick(ctx, c.host.RootMachine(sid, machine), sid, book, SwitchPick(ctx))
+		return writer.PutOriginalConversationPick(ctx, c.rootMachine(sid, machine), sid, book, SwitchPick(ctx))
 	}
 	return st.PutSetting(ctx, ModelPicksKey, next)
 }
@@ -689,7 +689,7 @@ func (c *Component) PlanModelPick(ctx context.Context, sid, machine string, in p
 			return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-conversation_segments.visitor_switch_unsupported"))
 		}
 	}
-	launcherMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
+	launcherMachine := c.logicalExecutionMachine(ctx, machine, sid)
 	external := proto.IsExternalLauncher(in.Launcher)
 	if external {
 		pick, err := c.ResolveExternalPick(ctx, sid, ModelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model})
@@ -1851,7 +1851,7 @@ func (c *Component) pruneConversationPick(ctx context.Context, sid, machine stri
 		}
 		execMachine := cur.MachineID
 		if hasLogical {
-			execMachine = cmp.Or(c.host.LogicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
+			execMachine = cmp.Or(c.logicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
 		}
 		if !match(execMachine, cur.Launcher) {
 			return nil, false
@@ -1888,7 +1888,7 @@ func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(ma
 		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	})
 	if hasLogical && c.storeInstalled() {
-		if rows, _, err := c.host.LogicalIndex(); err == nil {
+		if rows, _, err := c.host.LogicalIndex(true); err == nil {
 			for _, lc := range rows {
 				if lc.Deleted {
 					continue

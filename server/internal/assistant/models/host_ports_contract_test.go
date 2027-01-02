@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -296,5 +300,130 @@ func TestExplicitWorkflowBudgetPortWiresControllerAndResumeCallback(t *testing.T
 	}
 	if !seen["todo:wf-a"] || !seen["todo:wf-b"] {
 		t.Fatalf("OnWorkflowBudgetResumed saw %v, want todo:wf-a and todo:wf-b", got)
+	}
+}
+
+type narrowContractStore struct {
+	platform.Store
+	byKey map[[2]string]*db.LogicalConversation
+}
+
+func (s narrowContractStore) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	return s.byKey[[2]string{machine, sid}], nil
+}
+
+type narrowContractDevs struct {
+	DeviceLayer
+	canonical map[string]string
+	aliases   map[string][]string
+	summaries map[string]devices.Summary
+	sessions  map[string][]proto.Session
+}
+
+func (d narrowContractDevs) Canonical(id string) string {
+	if c, ok := d.canonical[id]; ok {
+		return c
+	}
+	return id
+}
+
+func (d narrowContractDevs) PhysicalAliases(id string) []string {
+	if a, ok := d.aliases[id]; ok {
+		return a
+	}
+	return []string{id}
+}
+
+func (d narrowContractDevs) Summary(id string) (devices.Summary, bool) {
+	s, ok := d.summaries[id]
+	return s, ok
+}
+
+func (d narrowContractDevs) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
+	var out []proto.Session
+	for i := range d.sessions[id] {
+		s := d.sessions[id][i]
+		if keep(&s) {
+			out = append(out, s)
+		}
+	}
+	return out, true
+}
+
+type narrowContractHost struct {
+	*serviceHost
+	st   platform.Store
+	phys DeviceLayer
+	rows []db.LogicalConversation
+	idx  map[[2]string]*db.LogicalConversation
+}
+
+func (h *narrowContractHost) Store() platform.Store            { return h.st }
+func (h *narrowContractHost) PhysicalDeviceLayer() DeviceLayer { return h.phys }
+func (h *narrowContractHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.rows, h.idx, nil
+}
+
+func TestNarrowedHostHelpers(t *testing.T) {
+	ctx := t.Context()
+	c, f, st := modelService(t)
+
+	conv := db.LogicalConversation{
+		MachineID: "mac-root",
+		SessionID: "chat-1",
+		Epoch:     2,
+		Segments: []logwire.Segment{
+			{ID: "seg-1", Ordinal: 1, MachineID: "mac-root", SessionID: "chat-1", State: "retired"},
+			{ID: "seg-2", Ordinal: 2, MachineID: "worker-2", SessionID: "phys-2", Launcher: "gw", State: "active"},
+		},
+	}
+	idx := map[[2]string]*db.LogicalConversation{{"mac-root", "chat-1"}: &conv}
+	phys := narrowContractDevs{
+		canonical: map[string]string{"mac-old": "mac-root", "worker-2": "worker-2-canon"},
+		aliases:   map[string][]string{"mac-old": {"mac-old", "mac-root"}, "mac-root": {"mac-old", "mac-root"}},
+		summaries: map[string]devices.Summary{
+			"mac-root": {ID: "mac-root", Online: false},
+			"worker-2": {ID: "worker-2", Online: true},
+		},
+		sessions: map[string][]proto.Session{
+			"mac-root": {{SessionID: "s1", Launcher: "claude"}, {SessionID: "s2", Launcher: "codex"}},
+		},
+	}
+	f.devs = phys
+	h := &narrowContractHost{
+		serviceHost: f,
+		st:          narrowContractStore{Store: st, byKey: idx},
+		phys:        phys,
+		rows:        []db.LogicalConversation{conv},
+		idx:         idx,
+	}
+	c.host = h
+
+	if got := c.rootMachine("chat-1", "mac-old"); got != "mac-root" {
+		t.Fatalf("rootMachine(mac-old) = %q, want mac-root", got)
+	}
+	if !c.sameConversationMachine("chat-1", "mac-old", "mac-root") {
+		t.Fatal("sameConversationMachine(mac-old, mac-root) = false, want true")
+	}
+	if c.sameConversationMachine("chat-1", "mac-old", "other") {
+		t.Fatal("sameConversationMachine(mac-old, other) = true, want false")
+	}
+	if got := c.logicalExecutionMachine(ctx, "mac-old", "chat-1"); got != "worker-2" {
+		t.Fatalf("logicalExecutionMachine(mac-old) = %q, want worker-2", got)
+	}
+	if got, err := c.logicalPickConversation(ctx, "mac-old", "chat-1"); err != nil || got == nil || got.SessionID != "chat-1" {
+		t.Fatalf("logicalPickConversation(mac-old) = (%+v, %v), want chat-1", got, err)
+	}
+	if target, canon, ok := c.logicalLiveTarget("mac-root"); !ok || target != "worker-2" || canon != "worker-2-canon" {
+		t.Fatalf("logicalLiveTarget(mac-root) = (%q, %q, %v), want (worker-2, worker-2-canon, true)", target, canon, ok)
+	}
+	if kept := c.nodeSessionsWhere("mac-root", func(s *proto.Session) bool { return s.Launcher == "claude" }); len(kept) != 1 || kept[0].SessionID != "s1" {
+		t.Fatalf("nodeSessionsWhere = %+v, want [s1]", kept)
+	}
+	if !c.StartEnded(ctx, assistantwire.StartEnded{MachineID: "server", Launcher: "claude", OK: true}) {
+		t.Fatal("StartEnded(OK) = false, want true")
+	}
+	if c.StartEnded(ctx, assistantwire.StartEnded{MachineID: "server", Launcher: "claude", OK: false, Error: "boom"}) {
+		t.Fatal("StartEnded(fail) = true, want false")
 	}
 }

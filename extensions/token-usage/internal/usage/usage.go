@@ -5,6 +5,8 @@ package usage
 
 import (
 	"cmp"
+	"errors"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -93,12 +95,68 @@ type Range struct {
 	Models              []Share    // largest first
 	Machines, Launchers []Share
 	beforeStart         time.Time // first date of the preceding span, as a UTC calendar label
+
+	// Hours is non-nil only for an explicit single-day hourly breakdown.
+	Hours []HourTotal `json:"-"`
 }
 
 // The page uses empty strings for all names. Assistant filters can also
 // select a terminal session explicitly. Both run before any aggregation.
 type bucketFilter interface {
 	keeps(machine string, b store.Bucket) bool
+}
+
+// HourTotal labels each recorded interval by its local start and UTC offset.
+type HourTotal struct {
+	Start     string `json:"start"`
+	Compacted bool   `json:"compacted,omitempty"`
+	Counts
+}
+
+// SummarizeHours uses the ordinary daily summary and its exact snapshot.
+// Check neighboring dates too. A change between UTC-12 and UTC+14 can
+// move a saved observation by up to two calendar dates in either direction.
+func SummarizeHours(st *store.State, day time.Time, loc *time.Location, f bucketFilter) (Range, error) {
+	r := Summarize(st, day, 1, loc, f)
+	date := dateOf(day, loc)
+	first, last := date.AddDate(0, 0, -2).Format(time.DateOnly), date.AddDate(0, 0, 2).Format(time.DateOnly)
+	hours := make(map[time.Time]*HourTotal)
+	for _, d := range st.Days {
+		if d.Date < first || d.Date > last {
+			continue
+		}
+		for _, b := range d.Buckets {
+			if !f.keeps(d.Machine, b) {
+				continue
+			}
+			at := time.Unix(b.Minute, 0)
+			if d.Date != r.Trend[0].Date {
+				// A saved hour starting on a different date might overlap this one.
+				if dateOf(at, loc) == date || (d.Hourly && dateOf(at.Add(time.Hour-time.Second), loc) == date) {
+					return Range{}, errors.New("records from another saved date overlap the requested date")
+				}
+				continue
+			}
+			start := b.HourStart(loc)
+			if dateOf(start, loc) != date || (d.Hourly && start.Unix() != b.Minute) {
+				return Range{}, errors.New("saved records do not align with the requested date and time zone")
+			}
+			row := hours[start]
+			if row == nil {
+				row = &HourTotal{Start: start.Format(time.RFC3339)}
+				hours[start] = row
+			}
+			row.Compacted = row.Compacted || d.Hourly
+			row.Tokens.add(b)
+		}
+	}
+	r.Hours = make([]HourTotal, 0, len(hours))
+	for _, start := range slices.SortedFunc(maps.Keys(hours), time.Time.Compare) {
+		row := hours[start]
+		row.TokenCount = row.Total()
+		r.Hours = append(r.Hours, *row)
+	}
+	return r, nil
 }
 
 // Summarize counts usage for the span ending today and the equally long span before it.

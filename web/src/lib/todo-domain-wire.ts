@@ -27,6 +27,8 @@ export const TASK_WORKSPACE_MODULE_FEATURE = "module.task-workspace";
  * the server's `assistantwire.TaskIncludeOwnerRows`; a cursor minted with it only replays with the same value.
  */
 export const TASK_INCLUDE_OWNER_ROWS = "owner_rows";
+/** Closed value of the `include` query parameter that adds planning fields (notes, after, agents, prerequisite_blockers). */
+export const TASK_INCLUDE_PLANNING = "planning";
 /**
  * Response header the server sets to `1` when a `/tasks` answer honored `include=owner_rows`. The hub's merged read
  * sets it only while every aggregated manager honored it; an N-1 peer answers without it and the backbone falls back
@@ -180,9 +182,19 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
   const origin = summary.origin?.trim() || direction;
   const supervisor = summary.supervisor?.trim();
   const reviewing = summary.phase === "working" && summary.working?.reason === "reviewing";
+  const planning = summary.planning;
   return {
     ...coreRow(summary),
     core_summary: true,
+    ...(planning ? {
+      notes: planning.notes,
+      after: planning.after,
+      prerequisite_blockers: planning.prerequisite_blockers,
+      require_accepted_after: planning.require_accepted_after,
+      ...(planning.start_error ? { start_error: planning.start_error } : {}),
+      ...(planning.due_date !== undefined ? { due_date: planning.due_date } : {}),
+      ...(planning.agents.length > 0 ? { agents: planning.agents } : {}),
+    } : {}),
     ...(origin ? { origin } : {}),
     ...(reviewing ? { supervision: { supervisor: supervisor || direction, state: "pending_review" as const } } : {}),
     ...(summary.phase === "pending_review" ? narrowWaitingFallback(summary) : {}),

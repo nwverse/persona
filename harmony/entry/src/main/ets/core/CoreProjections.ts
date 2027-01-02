@@ -14,7 +14,7 @@ export interface CoreProjectionHooks {
   coreProjectNeedsYou?: (input: string) => string;
   /** Optional snapshot replay only. The manager's conversation tray remains authoritative. */
   coreProjectEntries?: (input: string) => string;
-  /** Optional replay only. Never overrides the manager's To-do list or counts. */
+  /** Reuse verified related keys only. Never overrides the manager's To-do list or counts. */
   coreProjectTriage?: (input: string) => string;
   /** Background ordering of scoped Recent candidates. Never a synchronous replacement for sidebar state. */
   coreProjectSidebarChats?: (input: string) => string;
@@ -22,7 +22,7 @@ export interface CoreProjectionHooks {
   coreProjectFoldChanges?: (input: string) => string;
   /** Optional replay only. An empty string is failure, never a summary with no matches. */
   coreProjectFoldSources?: (input: string) => string;
-  /** Replay only. An absent hook or an empty string leaves the pure-TS fold reader in control. */
+  /** Fold eligibility for a settled raw round only, never range planning or server tallies. */
   coreProjectBackgroundFold?: (input: string) => string;
   /** Optional local ranking. Empty string is failure, not a successful search with no hits. */
   coreProjectSessionSearch?: (input: string) => string;
@@ -30,17 +30,17 @@ export interface CoreProjectionHooks {
   coreProjectChatSearch?: (input: string) => string;
   /** The section bar can consume this projection after client-specific filtering. */
   coreProjectInbox?: (input: string) => string;
-  /** Replay only. An empty string signals unavailability, never a rejected URL. */
+  /** Verified extension page targets only. An empty string is not a rejected URL. */
   coreProjectDeepLinks?: (input: string) => string;
   /** Optional background reuse of validated side placements, paged states and card destinations. */
   coreProjectSideFold?: (input: string) => string;
-  /** Optional replay only. An absent card is {}, not the empty-string failure sentinel. */
+  /** Validated secondary actions only; native never selects an answer or grants permission. */
   coreProjectCardActions?: (input: string) => string;
   /** Replay only. Failure is '', distinct from JSON "invalid". */
   coreProjectLinkRouting?: (input: string) => string;
   /** Background reuse of an equivalent local title spec, never a replacement for a hub summary. */
   coreProjectPermissionTitle?: (input: string) => string;
-  /** Replay only. JSON null is ordinary text, not a missing or failed hook. */
+  /** Unmarked legacy text only. JSON null is ordinary text, not a missing or failed hook. */
   coreProjectInjected?: (input: string) => string;
   /** One caller-timed prompt event, without updating the device. */
   coreProjectStarPrompt?: (input: string) => string;
@@ -86,10 +86,29 @@ export interface CoreProjectionHooks {
   coreProjectApprovalPolicy?: (input: string) => string;
   coreProjectScreenLink?: (input: string) => string;
   coreProjectScreenVideo?: (input: string) => string;
+  coreProjectScreenTierLadder?: (input: string) => string;
+  coreProjectScreenTierSignals?: (input: string) => string;
+  coreProjectScreenTierPolicy?: (input: string) => string;
   /** Offline replay only. JSON null is a value, not an unavailable projection. */
   coreProjectTodoWrites?: (input: string) => string;
   coreProjectComments?: (input: string) => string;
   coreProjectMapTiles?: (input: string) => string;
+  /** Optional offline replays only. The live transcript and readiness state remain authoritative. */
+  coreProjectMeetingEcho?: (input: string) => string;
+  coreProjectMeetingTranscriptionProblems?: (input: string) => string;
+  coreProjectCapabilityMatrix?: (input: string) => string;
+  /** Optional snapshot checks only. Never deliver or authorize from a replay. */
+  coreProjectSpeakersAlign?: (input: string) => string;
+  coreProjectAgentHighlights?: (input: string) => string;
+  coreProjectTodoPush?: (input: string) => string;
+  coreProjectPeopleLookupBounds?: (input: string) => string;
+  /** Verified opening evidence, not permission to detach an entire transcript. */
+  coreProjectMainChatBackground?: (input: string) => string;
+  coreProjectOnboardPresets?: (input: string) => string;
+  /** Optional off-thread checks only. Never open a link or replace a live count from a replay. */
+  coreProjectPreviewHandoff?: ReplayHook;
+  coreProjectPlanContinuation?: ReplayHook;
+  coreProjectPersonaCards?: ReplayHook;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -168,9 +187,26 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectApprovalPolicy) next.coreProjectApprovalPolicy = source.coreProjectApprovalPolicy;
   if (source.coreProjectScreenLink) next.coreProjectScreenLink = source.coreProjectScreenLink;
   if (source.coreProjectScreenVideo) next.coreProjectScreenVideo = source.coreProjectScreenVideo;
+  if (source.coreProjectScreenTierLadder) next.coreProjectScreenTierLadder = source.coreProjectScreenTierLadder;
+  if (source.coreProjectScreenTierSignals) next.coreProjectScreenTierSignals = source.coreProjectScreenTierSignals;
+  if (source.coreProjectScreenTierPolicy) next.coreProjectScreenTierPolicy = source.coreProjectScreenTierPolicy;
   if (source.coreProjectTodoWrites) next.coreProjectTodoWrites = source.coreProjectTodoWrites;
   if (source.coreProjectComments) next.coreProjectComments = source.coreProjectComments;
   if (source.coreProjectMapTiles) next.coreProjectMapTiles = source.coreProjectMapTiles;
+  if (source.coreProjectMeetingEcho) next.coreProjectMeetingEcho = source.coreProjectMeetingEcho;
+  if (source.coreProjectMeetingTranscriptionProblems) {
+    next.coreProjectMeetingTranscriptionProblems = source.coreProjectMeetingTranscriptionProblems;
+  }
+  if (source.coreProjectCapabilityMatrix) next.coreProjectCapabilityMatrix = source.coreProjectCapabilityMatrix;
+  if (source.coreProjectSpeakersAlign) next.coreProjectSpeakersAlign = source.coreProjectSpeakersAlign;
+  if (source.coreProjectAgentHighlights) next.coreProjectAgentHighlights = source.coreProjectAgentHighlights;
+  if (source.coreProjectTodoPush) next.coreProjectTodoPush = source.coreProjectTodoPush;
+  if (source.coreProjectPeopleLookupBounds) next.coreProjectPeopleLookupBounds = source.coreProjectPeopleLookupBounds;
+  if (source.coreProjectMainChatBackground) next.coreProjectMainChatBackground = source.coreProjectMainChatBackground;
+  if (source.coreProjectOnboardPresets) next.coreProjectOnboardPresets = source.coreProjectOnboardPresets;
+  if (source.coreProjectPreviewHandoff) next.coreProjectPreviewHandoff = source.coreProjectPreviewHandoff;
+  if (source.coreProjectPlanContinuation) next.coreProjectPlanContinuation = source.coreProjectPlanContinuation;
+  if (source.coreProjectPersonaCards) next.coreProjectPersonaCards = source.coreProjectPersonaCards;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -205,6 +241,16 @@ function notifyConsumers(): void {
   consumers.forEach((consumer: CoreProjectionConsumer): void => notifyConsumer(consumer, snapshot));
 }
 
+// An optional native property can throw on lookup in an older library. Probe it once, separately from siblings.
+type ReplayHook = (input: string) => string;
+function optionalReplay(read: () => ReplayHook | undefined): ReplayHook | undefined {
+  try {
+    return read();
+  } catch (_) {
+    return undefined;
+  }
+}
+
 /**
  * Registers native projection hooks into the central bridge and propagates them
  * to all attached module consumers.
@@ -223,12 +269,14 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
   if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
-  if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
+  const pages = optionalReplay(() => hooks.coreProjectDeepLinks);
+  if (pages) merged.coreProjectDeepLinks = pages;
   if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
   if (hooks.coreProjectLinkRouting) merged.coreProjectLinkRouting = hooks.coreProjectLinkRouting;
   if (hooks.coreProjectPermissionTitle) merged.coreProjectPermissionTitle = hooks.coreProjectPermissionTitle;
-  if (hooks.coreProjectInjected) merged.coreProjectInjected = hooks.coreProjectInjected;
+  const injected = optionalReplay(() => hooks.coreProjectInjected);
+  if (injected) merged.coreProjectInjected = injected;
   if (hooks.coreProjectStarPrompt) merged.coreProjectStarPrompt = hooks.coreProjectStarPrompt;
   if (hooks.coreProjectModelNames) merged.coreProjectModelNames = hooks.coreProjectModelNames;
   if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
@@ -259,9 +307,36 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectApprovalPolicy) merged.coreProjectApprovalPolicy = hooks.coreProjectApprovalPolicy;
   if (hooks.coreProjectScreenLink) merged.coreProjectScreenLink = hooks.coreProjectScreenLink;
   if (hooks.coreProjectScreenVideo) merged.coreProjectScreenVideo = hooks.coreProjectScreenVideo;
+  if (hooks.coreProjectScreenTierLadder) merged.coreProjectScreenTierLadder = hooks.coreProjectScreenTierLadder;
+  if (hooks.coreProjectScreenTierSignals) merged.coreProjectScreenTierSignals = hooks.coreProjectScreenTierSignals;
+  if (hooks.coreProjectScreenTierPolicy) merged.coreProjectScreenTierPolicy = hooks.coreProjectScreenTierPolicy;
   if (hooks.coreProjectTodoWrites) merged.coreProjectTodoWrites = hooks.coreProjectTodoWrites;
   if (hooks.coreProjectComments) merged.coreProjectComments = hooks.coreProjectComments;
   if (hooks.coreProjectMapTiles) merged.coreProjectMapTiles = hooks.coreProjectMapTiles;
+  const echo = optionalReplay(() => hooks.coreProjectMeetingEcho);
+  const problems = optionalReplay(() => hooks.coreProjectMeetingTranscriptionProblems);
+  const capabilities = optionalReplay(() => hooks.coreProjectCapabilityMatrix);
+  if (echo) merged.coreProjectMeetingEcho = echo;
+  if (problems) merged.coreProjectMeetingTranscriptionProblems = problems;
+  if (capabilities) merged.coreProjectCapabilityMatrix = capabilities;
+  const speakers = optionalReplay(() => hooks.coreProjectSpeakersAlign);
+  const highlights = optionalReplay(() => hooks.coreProjectAgentHighlights);
+  const todoPush = optionalReplay(() => hooks.coreProjectTodoPush);
+  if (speakers) merged.coreProjectSpeakersAlign = speakers;
+  if (highlights) merged.coreProjectAgentHighlights = highlights;
+  if (todoPush) merged.coreProjectTodoPush = todoPush;
+  const people = optionalReplay(() => hooks.coreProjectPeopleLookupBounds);
+  const background = optionalReplay(() => hooks.coreProjectMainChatBackground);
+  const presets = optionalReplay(() => hooks.coreProjectOnboardPresets);
+  if (people) merged.coreProjectPeopleLookupBounds = people;
+  if (background) merged.coreProjectMainChatBackground = background;
+  if (presets) merged.coreProjectOnboardPresets = presets;
+  const handoff = optionalReplay(() => hooks.coreProjectPreviewHandoff);
+  const continuation = optionalReplay(() => hooks.coreProjectPlanContinuation);
+  const cards = optionalReplay(() => hooks.coreProjectPersonaCards);
+  if (handoff) merged.coreProjectPreviewHandoff = handoff;
+  if (continuation) merged.coreProjectPlanContinuation = continuation;
+  if (cards) merged.coreProjectPersonaCards = cards;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -382,8 +457,9 @@ export function projectPromptCacheOrFallback<T>(input: string, decode: (json: st
   return replayOrFallback(activeHooks.coreProjectPromptCache, input, decode, pureTS);
 }
 
-export function projectSessionInfoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectSessionInfo, input, decode, pureTS);
+export function projectSessionInfoOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectSessionInfo), input, decode, pureTS);
 }
 
 export function projectProviderImportLinkOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -429,8 +505,22 @@ export function projectScreenLinkOrFallback<T>(input: string, decode: (json: str
   return replayOrFallback(activeHooks.coreProjectScreenLink, input, decode, pureTS);
 }
 
-export function projectScreenVideoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectScreenVideo, input, decode, pureTS);
+export function projectScreenVideoOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectScreenVideo), input, decode, pureTS);
+}
+
+export function projectScreenTierLadderOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectScreenTierLadder), input, decode, pureTS);
+}
+
+export function projectScreenTierSignalsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenTierSignals, input, decode, pureTS);
+}
+
+export function projectScreenTierPolicyOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenTierPolicy, input, decode, pureTS);
 }
 
 export function projectTodoWritesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -443,6 +533,59 @@ export function projectCommentsOrFallback<T>(input: string, decode: (json: strin
 
 export function projectMapTilesOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectMapTiles, input, decode, pureTS);
+}
+
+export function projectMeetingEchoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMeetingEcho, input, decode, pureTS);
+}
+
+export function projectMeetingTranscriptionProblemsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectMeetingTranscriptionProblems, input, decode, pureTS);
+}
+
+export function projectCapabilityMatrixOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectCapabilityMatrix, input, decode, pureTS);
+}
+
+export function projectSpeakersAlignOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSpeakersAlign, input, decode, pureTS);
+}
+
+export function projectAgentHighlightsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentHighlights, input, decode, pureTS);
+}
+
+export function projectTodoPushOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoPush, input, decode, pureTS);
+}
+
+export function projectPeopleLookupBoundsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPeopleLookupBounds, input, decode, pureTS);
+}
+
+export function projectMainChatBackgroundOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectMainChatBackground), input, decode, pureTS);
+}
+
+export function projectOnboardPresetsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectOnboardPresets, input, decode, pureTS);
+}
+
+export function projectPreviewHandoffOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPreviewHandoff, input, decode, pureTS);
+}
+
+export function projectPlanContinuationOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPlanContinuation, input, decode, pureTS);
+}
+
+export function projectPersonaCardsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectPersonaCards, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

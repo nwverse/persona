@@ -62,6 +62,7 @@ import persona.core.domain.answer.*
 import persona.core.domain.plainMarkdown
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.domain.views.AssistantFences
+import persona.feature.chat.policy.ApprovalPolicy
 import java.time.Duration
 import java.time.Instant
 import kotlinx.coroutines.delay
@@ -379,6 +380,9 @@ internal fun InteractionForm(
         }
         if (stoppedWork && !interaction.stoppedWorkAnswerAllowed(action, value)) return
         val result = AnswerBuilder.build(interaction, action, value, context)
+        if (persona.core.data.ProjectionAdapters.enabled && interaction.kind == "question") {
+            persona.core.data.ProjectionAdapters.answerStep(interaction, action, value, context, result)
+        }
         if (!result.allowed || (stoppedWork && !interaction.stoppedWorkResultAllowed(result))) return
         if (result.resolution == null) update(result.draft)
         else { password = ""; fieldValues = emptyMap(); onAnswer(action, result.draft, planRead) }

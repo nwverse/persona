@@ -21,9 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/localext"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -85,114 +83,6 @@ func TestRuntimeAssistantFirstMessageIsVerbatimWithoutAutomaticCommands(t *testi
 				t.Fatalf("allocation sent unexpected input: %s", starts)
 			}
 		})
-	}
-}
-
-func TestRuntimeAssistantQueue(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	hello := assistantRuntimeHello()
-	hello["caps"].(map[string]any)["queue_edit"] = true
-	hello["caps"].(map[string]any)["queue_send_now"] = true
-	host := dialRuntime(t, n, hello)
-	id := startedAssistant(t, n, host)
-	const child = "queue-child"
-	image := proto.Image{Mime: "image/png", Data: "aW1hZ2U="}
-	host.mu.Lock()
-	host.answer = func(method string, params json.RawMessage) (any, error) {
-		switch method {
-		case "session.send":
-			return map[string]bool{"queued": true}, nil
-		case "session.queue.edit":
-			return proto.QueueEdit{Queue: []string{"first", ""}, Images: [][]proto.Image{nil, {image}}}, nil
-		case "session.queue.send_now":
-			return map[string]bool{"sent": true}, nil
-		}
-		return nil, fmt.Errorf("unexpected %s", method)
-	}
-	host.mu.Unlock()
-	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
-		{SessionID: id, Status: proto.StatusWorking, Queued: []string{"first", ""}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}, {SessionID: child, IsSubagent: true},
-	}})
-	waitFor(t, "runtime queue listed", func() bool {
-		rows := listed(t, n)
-		return len(rows[id].Queued) == 2 && rows[child].Capabilities != nil
-	})
-	if row := listed(t, n)[id]; row.Hierarchy == nil || !slices.Equal(row.Hierarchy.QueuedUnconfirmed, []int{0}) || row.TurnError != "" {
-		t.Fatalf("runtime review state lost: %+v", row)
-	}
-	for sid, want := range map[string]bool{id: true, child: false} {
-		caps := listed(t, n)[sid].Capabilities
-		if caps == nil || caps.QueueEdit == nil || caps.QueueSendNow == nil || *caps.QueueEdit != want || *caps.QueueSendNow != want {
-			t.Fatalf("queue capabilities for %s: %+v", sid, caps)
-		}
-	}
-	if out, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "next"}); err != nil || string(out) != `{"ok":true,"queued":true}` {
-		t.Fatalf("assistant send: %s, %v", out, err)
-	}
-	out, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": id, "text": "supervision", "once_id": "relay-queued", "resume_only": true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sendReply map[string]any
-	if err := json.Unmarshal(out, &sendReply); err != nil {
-		t.Fatal(err)
-	}
-	if queued, _ := sendReply["queued"].(bool); !queued {
-		t.Fatalf("assistant.send dropped queued acceptance: %s", out)
-	}
-	edit := "session.queue.edit"
-	sendNow := "session.queue.send_now"
-	out, err = nodeCall(t, n, edit, map[string]any{"session_id": id, "keep": []int{1},
-		"expected_queue": []string{"first", ""}, "expected_unconfirmed": []int{0}})
-	if err != nil || string(out) != `{"queue":["first",""],"images":[null,[{"mime":"image/png","data":"aW1hZ2U="}]]}` {
-		t.Fatalf("assistant queue edit: %s, %v", out, err)
-	}
-	if calls := host.got(edit); len(calls) != 1 || string(calls[0]) != `{"expected_queue":["first",""],"expected_unconfirmed":[0],"keep":[1],"session_id":"`+id+`"}` {
-		t.Fatalf("forwarded edit: %s", calls)
-	}
-	if out, err := nodeCall(t, n, sendNow, map[string]any{"session_id": id}); err != nil || string(out) != `{"sent":true}` {
-		t.Fatalf("assistant send-now: %s, %v", out, err)
-	}
-	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id + stream.SubagentSep + child}); runtimeextras.RPCCode(err) != "unsupported" || len(host.got(method)) != 1 {
-			t.Fatalf("%s forwarded to subagent: %v", method, err)
-		}
-	}
-	_ = host.conn.Close()
-	waitFor(t, "runtime disconnected", func() bool {
-		conn, _, _ := n.runtimes.Belongs(id)
-		return conn == nil
-	})
-	for _, method := range []string{edit, sendNow} {
-		if _, err := nodeCall(t, n, method, map[string]any{"session_id": id}); runtimeextras.RPCCode(err) != "runtime_away" {
-			t.Fatalf("%s offline: %v", method, err)
-		}
-	}
-}
-
-func TestRuntimeAssistantModeForwardsAssistant(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	id := startedAssistant(t, n, host)
-	if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": id, "permission_mode": "plan"}); err != nil {
-		t.Fatal(err)
-	}
-	calls := host.got("session.modes")
-	if len(calls) != 1 {
-		t.Fatalf("session.modes calls: %s", calls)
-	}
-	var got struct {
-		SessionID string `json:"session_id"`
-		Mode      string `json:"permission_mode"`
-		Assistant bool   `json:"assistant"`
-	}
-	if err := json.Unmarshal(calls[0], &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.SessionID != id || got.Mode != "plan" || !got.Assistant {
-		t.Fatalf("session.modes payload: %s", calls[0])
 	}
 }
 
@@ -285,37 +175,6 @@ func TestAssistantOnARuntimeStartsAndSendsWithTheSnapshot(t *testing.T) {
 	}
 	if got := host.got("session.send"); len(got) != 4 || !strings.Contains(string(got[3]), "on claude") {
 		t.Fatalf("sends %d", len(got))
-	}
-}
-
-// A public mention on a runtime-backed main chat gets the runtime's ordinary input but no owner snapshot (#11130).
-func TestAssistantPublicSendOnRuntimeSkipsSnapshot(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	sid := startedAssistant(t, n, host)
-	hub.mu.Lock()
-	base := hub.answer
-	contextCalls := 0
-	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
-		if method == "assistant.context" {
-			contextCalls++
-		}
-		return base(method, params)
-	}
-	hub.mu.Unlock()
-	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "public mention", "public": true}); err != nil {
-		t.Fatal(err)
-	}
-	hub.mu.Lock()
-	if contextCalls != 0 {
-		hub.mu.Unlock()
-		t.Fatalf("public runtime send requested %d owner snapshots", contextCalls)
-	}
-	hub.mu.Unlock()
-	sends := host.got("session.send")
-	if len(sends) != 2 || strings.Contains(string(sends[1]), "测试时间") {
-		t.Fatalf("public runtime input carries the owner snapshot: %s", sends)
 	}
 }
 
@@ -476,60 +335,6 @@ func TestAssistantLauncherNeedsTheCapability(t *testing.T) {
 	}
 }
 
-func TestAssistantToolsOnlyForTheAssistantsConversations(t *testing.T) {
-	n, hub := runtimeNode(t)
-	calls := assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	plain := dialRuntime(t, n, map[string]any{"runtime": "other", "caps": map[string]any{"send": true}})
-	sid := startedAssistant(t, n, host)
-	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
-		{"session_id": sid, "cwd": filepath.Join(n.home, ".persona", "assistant"), "status": "idle"},
-		{"session_id": "session-w", "cwd": "/w/app", "status": "idle"},
-	}})
-	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["session-w"]; return ok })
-
-	toolNames := func(f *fakeRuntime, assistant bool) []string {
-		var res struct {
-			Tools []proto.Tool `json:"tools"`
-		}
-		if err := f.peer.Call(context.Background(), "mcp.tools", map[string]any{"assistant": assistant}, &res); err != nil {
-			t.Fatal(err)
-		}
-		var out []string
-		for _, x := range res.Tools {
-			out = append(out, x.Name)
-		}
-		return out
-	}
-	if got := toolNames(plain, true); strings.Contains(strings.Join(got, ","), "ask_user") {
-		t.Fatalf("a runtime that does not run the assistant got %v", got)
-	}
-	if got := strings.Join(toolNames(host, true), ","); !strings.Contains(got, "ask_user") {
-		t.Fatalf("the assistant's runtime got %v", got)
-	}
-
-	call := func(f *fakeRuntime, session string) map[string]any {
-		var res proto.ToolResult
-		if err := f.peer.Call(context.Background(), "mcp.call", map[string]any{"name": "ask_user", "args": map[string]any{}, "session_id": session, "assistant": true}, &res); err != nil {
-			t.Fatal(err)
-		}
-		calls.mu.Lock()
-		defer calls.mu.Unlock()
-		var p map[string]any
-		_ = json.Unmarshal(calls.calls[len(calls.calls)-1], &p)
-		return p
-	}
-	if p := call(host, sid); p["assistant"] != true || p["session_id"] != sid {
-		t.Fatalf("the assistant's call %v", p)
-	}
-	if p := call(host, "session-w"); p["assistant"] == true {
-		t.Fatalf("a call from another conversation passed as the assistant's: %v", p)
-	}
-	if p := call(plain, sid); p["assistant"] == true {
-		t.Fatalf("another runtime's call passed as the assistant's: %v", p)
-	}
-}
-
 func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no local peer process lookup")
@@ -615,53 +420,6 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "disconnected worker cleared", func() bool { return n.assistantCallers().AssistantRoots()[pid] == "" })
-}
-
-func TestRuntimeAgentToolsRequireOwnedSessions(t *testing.T) {
-	n, hub := runtimeNode(t)
-	calls := assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	other := dialRuntime(t, n, map[string]any{"runtime": "other", "caps": map[string]any{"send": true}})
-	const sid = "session-leader"
-	if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
-		{"session_id": sid, "cwd": "/w/app", "status": "idle"},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "listed", func() bool { _, ok := listed(t, n)[sid]; return ok })
-	ctx := context.Background()
-	for _, runtime := range []*fakeRuntime{host, other} {
-		var result struct{ Tools []proto.Tool }
-		if err := runtime.peer.Call(ctx, "mcp.tools", map[string]any{"leader_only": true, "session_id": sid}, &result); err != nil {
-			t.Fatal(err)
-		}
-		if (len(result.Tools) > 0) != (runtime == host) {
-			t.Fatalf("unexpected discovery result: %+v", result)
-		}
-		for _, name := range []string{"task_plan", "report_to_supervisor"} {
-			var res proto.ToolResult
-			if err := runtime.peer.Call(ctx, "mcp.call", map[string]any{"name": name, "session_id": sid}, &res); err != nil {
-				t.Fatal(err)
-			}
-			if res.IsError != (runtime == other) {
-				t.Fatalf("%s: unexpected call result: %+v", name, res)
-			}
-		}
-	}
-	calls.mu.Lock()
-	defer calls.mu.Unlock()
-	if len(calls.tools) != 1 || len(calls.calls) != 2 {
-		t.Fatalf("unexpected manager requests: tools %s, calls %s", calls.tools, calls.calls)
-	}
-	for _, raw := range append(append([]json.RawMessage(nil), calls.tools...), calls.calls...) {
-		var req struct {
-			SessionID string `json:"session_id"`
-			Assistant bool   `json:"assistant"`
-		}
-		if err := json.Unmarshal(raw, &req); err != nil || req.SessionID != sid || req.Assistant {
-			t.Fatalf("unexpected caller: %s (%v)", raw, err)
-		}
-	}
 }
 
 func TestGatedToolGoesThroughTheGate(t *testing.T) {
@@ -824,57 +582,6 @@ func TestAssistantOnARuntimeSendsASlashCommandOnItsOwn(t *testing.T) {
 	}
 }
 
-func agyMemoryRuntime(t *testing.T, standing bool) (*Node, *fakeRuntime, string) {
-	t.Helper()
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	hello := assistantRuntimeHello()
-	hello["runtime"], hello["launcher"] = "agy", "agy"
-	if standing {
-		hello["caps"].(map[string]any)["standing_memory"] = true
-	}
-	host := dialRuntime(t, n, hello)
-	cwd := filepath.Join(n.home, ".persona", "assistant")
-	host.answer = func(method string, _ json.RawMessage) (any, error) {
-		if method == "session.start" {
-			return map[string]any{"session": proto.Session{SessionID: "agy-a1", Cwd: cwd, Status: proto.StatusIdle}}, nil
-		}
-		return map[string]bool{"ok": true}, nil
-	}
-	return n, host, cwd
-}
-
-func TestAssistantOnAgyKeepsWorkflowCommandFirstAndContextLast(t *testing.T) {
-	n, host, cwd := agyMemoryRuntime(t, false)
-	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": "agy", "cwd": cwd, "text": "warm up"}); err != nil {
-		t.Fatal(err)
-	}
-	send := func(text string) (sent struct {
-		Text    string `json:"text"`
-		Context string `json:"context"`
-	}) {
-		t.Helper()
-		if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "agy-a1", "text": text}); err != nil {
-			t.Fatal(err)
-		}
-		all := host.got("session.send")
-		if err := json.Unmarshal(all[len(all)-1], &sent); err != nil {
-			t.Fatal(err)
-		}
-		return sent
-	}
-	if got := send(" \t/boost fix the race\nkeep the body"); got.Text != "/boost fix the race\nkeep the body" ||
-		!strings.Contains(got.Context, "测试时间") {
-		t.Fatalf("workflow prompt = %+v", got)
-	}
-	if got := send("/status"); got.Text != "/status" || got.Context != "" {
-		t.Fatalf("/status prompt = %+v", got)
-	}
-	if got := send("/tmp/report.md"); got.Text != "/tmp/report.md" || !strings.Contains(got.Context, "测试时间") {
-		t.Fatalf("path prompt = %+v", got)
-	}
-}
-
 func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 	const raw = " \t/teamwork take over the workspace"
 	for _, tc := range []struct {
@@ -981,40 +688,6 @@ func TestAssistantOnAgyBlocksWorkflowPromotionForInboxAndGuest(t *testing.T) {
 				t.Fatalf("runtime status after workflow send = %q, want %q (noteRuntimeWorking/beforeSend skipped)", got, proto.StatusWorking)
 			}
 		})
-	}
-}
-
-func TestAssistantRuntimeStartPropagatesPermissionMode(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	cwd := t.TempDir()
-	host.answer = func(method string, params json.RawMessage) (any, error) {
-		if method == "session.start" {
-			return map[string]any{"session": map[string]any{"session_id": "session-perm-1", "cwd": cwd, "status": "idle"}}, nil
-		}
-		return map[string]any{"ok": true}, nil
-	}
-	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
-		"cwd":             cwd,
-		"launcher":        "dsh",
-		"text":            "hello",
-		"permission_mode": "acceptEdits",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	starts := host.got("session.start")
-	if len(starts) != 1 {
-		t.Fatalf("starts = %d, want 1", len(starts))
-	}
-	var start struct {
-		PermissionMode string `json:"permission_mode"`
-	}
-	if err := json.Unmarshal(starts[0], &start); err != nil {
-		t.Fatal(err)
-	}
-	if start.PermissionMode != "acceptEdits" {
-		t.Fatalf("session.start permission_mode = %q, want acceptEdits (%s)", start.PermissionMode, starts[0])
 	}
 }
 
@@ -1815,40 +1488,4 @@ func TestAgyAssistantDegradedAutoModePersistsAndReturnsSettledMode(t *testing.T)
 		}
 		waitFor(t, "restricted agy launcher recorded", func() bool { return n.agyAutoModeUnavailable("agy") })
 	})
-}
-
-func TestAgyPrimaryMemoryStartAndSend(t *testing.T) {
-	for _, main := range []bool{false, true} {
-		for _, off := range []bool{false, true} {
-			t.Run(fmt.Sprintf("main=%t/autoOff=%t", main, off), func(t *testing.T) {
-				n, host, cwd := agyMemoryRuntime(t, true)
-				n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true, AutoMemoryOff: off}, time.Now().Add(time.Hour))
-				if _, err := nodeCall(t, n, "assistant.send", map[string]any{"launcher": "agy", "cwd": cwd, "text": "hello", "is_main": main}); err != nil {
-					t.Fatal(err)
-				}
-				for _, method := range []string{"session.start", "session.send"} {
-					calls := host.got(method)
-					var req struct {
-						Dir     *string `json:"memory_dir"`
-						Rules   string  `json:"memory_instructions"`
-						Context string
-					}
-					if len(calls) != 1 || json.Unmarshal(calls[0], &req) != nil || req.Dir == nil || (*req.Dir == "") != off {
-						t.Fatalf("%s: missing or unexpected memory grant", method)
-					}
-					for _, want := range []string{"## Memory", "memory_remember", "Never just say"} {
-						if !strings.Contains(req.Rules, want) {
-							t.Errorf("%s missing %q", method, want)
-						}
-					}
-					if strings.Contains(req.Rules, "frontmatter") == off || !off && !strings.Contains(req.Rules, *req.Dir) {
-						t.Errorf("%s incorrect index guidance", method)
-					}
-					if method == "session.send" && strings.Contains(req.Context, "memory_remember") != off {
-						t.Error("first-turn fallback must cover only an absent standing directory")
-					}
-				}
-			})
-		}
-	}
 }

@@ -3311,3 +3311,21 @@ message by what it says and when, not by its place or number, and let one in dou
   missing, test the decision by itself as well.
 - An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
   knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.
+
+## A turn sent after Stop releases Codex's queue behind it (2027-01-02, codex-cli 0.180.0)
+
+A was queued, the turn was stopped, and the next message B ran first and A right after it. Persona gave B a turn with
+`turn/start`, as it does on any idle thread. Run against a local model stand-in, the app-server behaves like this:
+
+- `turn/interrupt` stops the queue. It stays stopped after `thread/queue/add`, a new app-server process and
+  `thread/resume`. An app-server killed in mid-turn does not stop it: the next process runs what waits on its own.
+- Any later turn that completes or fails releases the whole queue, whoever it was for. A compaction does too. So an idle
+  thread with a stopped queue has no harmless turn: check `thread/queue/list` before `turn/start`.
+- `thread/queue/start` with `queuedSubmissionId` runs that one, and the rest follow in order. Of several requests for the
+  same submission one is accepted. The others are refused and change nothing.
+- The queue runs on the thread's settings, not on those of the message. Send `thread/settings/update` first, or messages
+  from before the Stop run with the permissions from before it.
+- `thread/queue/add` takes the same `clientUserMessageId` twice. A caller that did not hear the answer must not add again.
+
+Test order with a fake whose queue stops and drains (`codexapptest.Thread`). One that only records `thread/queue/*` calls
+passes with the wrong order.

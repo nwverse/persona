@@ -8,11 +8,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push/lockteststore"
 )
 
-// LockTest is the persisted lock-test record and its wire shape; the JSON tags stay owned by internal/db.
-type LockTest = db.LockTest
+// LockTest is the persisted lock-test record and its wire shape; the JSON tags stay owned by hub/push/lockteststore.
+type LockTest = lockteststore.LockTest
 
 // LockTestPrincipal is the authenticated device identity the lock-test routes accept: only the matching device
 // credential, never a pairing hash or another device.
@@ -28,6 +28,34 @@ type LockTestStore interface {
 	LockTest(ctx context.Context, deviceID, testID string) (*LockTest, error)
 	ReceiveLockTest(ctx context.Context, deviceID, testID string, shown *bool, at time.Time) (*LockTest, error)
 	CreateLockTest(ctx context.Context, test LockTest) error
+}
+
+// LockTestDispatchStore is the lock-test persistence the dispatcher loop needs.
+type LockTestDispatchStore interface {
+	DueLockTests(ctx context.Context, at time.Time) ([]LockTest, error)
+	NextLockTestDue(ctx context.Context) (*time.Time, error)
+	AttemptLockTest(ctx context.Context, testID string, sessionID int64, at time.Time) (bool, error)
+	RecoverLockTests(ctx context.Context, at time.Time) error
+}
+
+// LockTestPruneStore is the lock-test persistence the retention pruner needs.
+type LockTestPruneStore interface {
+	PruneLockTests(ctx context.Context, before time.Time) error
+}
+
+var (
+	_ LockTestStore         = (*lockteststore.Store)(nil)
+	_ LockTestDispatchStore = (*lockteststore.Store)(nil)
+	_ LockTestPruneStore    = (*lockteststore.Store)(nil)
+)
+
+// PruneLockTests prunes expired lock tests when raw resolves to a lock-test store.
+func PruneLockTests(ctx context.Context, raw any, before time.Time) error {
+	s, ok := lockteststore.Resolve[LockTestPruneStore](raw)
+	if !ok || s == nil {
+		return nil
+	}
+	return s.PruneLockTests(ctx, before)
 }
 
 // LockTestDeps binds the lock-test HTTP API to the Hub root's store and dispatcher wake.

@@ -3,6 +3,8 @@
 // Intentionally avoids importing `.ets` (forbidden in pure `.ts` by ArkTS) and avoids redeclaring generated
 // wire schema types from `CardActionsWire.ets` (`PendingCard`, `PendingCardAction`, `PendingCardActionKey`, `PendingCardClass`).
 
+import { projectedDecisionActions, projectedReplyDraftActions } from './CardActionsProjection.ts';
+
 export type CardContractClass = 'answer' | 'approve' | 'confirm_send' | 'tell';
 export type CardContractActionKey =
   | 'later'
@@ -326,6 +328,10 @@ export function resolveDecisionCardActions(input: DecisionCardInput): DecisionCa
     input.blockerRecorded,
     input.blockerChoice
   );
+  return projectedDecisionActions(input, blockedInfo.blocked, () => decisionActionsTS(input, blockedInfo));
+}
+
+function decisionActionsTS(input: DecisionCardInput, blockedInfo: BlockedDecisionInfo): DecisionCardActions {
   if (input.isWithoutAsk) {
     return {
       later: undefined,
@@ -399,6 +405,10 @@ export function resolveDecisionCardActions(input: DecisionCardInput): DecisionCa
 
 /** Resolve Put It Aside actions for a `reply_draft` message card. */
 export function resolveReplyDraftCardActions(input: ReplyDraftCardInput): ReplyDraftCardActions {
+  return projectedReplyDraftActions(input.card, () => replyDraftActionsTS(input));
+}
+
+function replyDraftActionsTS(input: ReplyDraftCardInput): ReplyDraftCardActions {
   const declared = declaredCardActions(input.card);
   if (declared) {
     return {

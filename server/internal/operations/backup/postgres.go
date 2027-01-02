@@ -105,6 +105,11 @@ func (b *postgresBackend) Identity(ctx context.Context, target Target, part, dat
 	if len(identity.Schema) == 0 {
 		return DatabaseIdentity{}, fmt.Errorf("%s schema_migrations is empty; refusing an uninitialized database", part)
 	}
+	if part == "hub" {
+		if identity.HubSealed, err = db.BackupHubSealedPlaces(ctx, conn); err != nil {
+			return DatabaseIdentity{}, targetError(target, "look for secrets sealed with the hub's key", err)
+		}
+	}
 	if part == "manager" {
 		var hasTable bool
 		if err := conn.QueryRow(ctx, `SELECT to_regclass('public.sealing_key') IS NOT NULL`).Scan(&hasTable); err != nil {

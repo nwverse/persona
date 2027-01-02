@@ -1,0 +1,391 @@
+package nodecmd
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/streams"
+)
+
+func bindReloadModelRelayProxy(t *testing.T, proxy *netdiag.ModelRelayProxy, upstream *httptest.Server) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	n2mR, n2mW := io.Pipe()
+	m2nR, m2nW := io.Pipe()
+
+	nodePeer := rpc.New("node", n2mW)
+	nodeMux := streams.New(nodePeer.Notify)
+	mgrPeer := rpc.New("mgr", m2nW)
+	mgrMux := streams.New(mgrPeer.Notify)
+
+	mgrPeer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method != nodeproto.MethodModelRelayDial {
+			return nil, &rpc.Error{Code: "unknown", Message: method}
+		}
+		var req nodeproto.ModelRelayDial
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, &rpc.Error{Code: "bad_request", Message: err.Error()}
+		}
+		rawConn, err := net.DialTimeout("tcp", upstream.Listener.Addr().String(), 2*time.Second)
+		if err != nil {
+			return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+		}
+		tc := rawConn.(*net.TCPConn)
+		if err := mgrMux.Open(string(req.ID)); err != nil {
+			_ = tc.Close()
+			return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+		}
+		mgrMux.StartHalfClose(string(req.ID), tc, false)
+		return nodeproto.ModelRelayDialReply{StreamVersion: nodeproto.ModelStreamVersion}, nil
+	}
+	mgrPeer.OnEvent = func(ev string, p json.RawMessage) { mgrMux.Event(ev, p) }
+	nodePeer.OnEvent = func(ev string, p json.RawMessage) { nodeMux.Event(ev, p) }
+
+	go func() { _ = nodePeer.Serve(ctx, m2nR) }()
+	go func() { _ = mgrPeer.Serve(ctx, n2mR) }()
+
+	conn := netdiag.NewModelRelayConn(nodeMux, nodePeer, func() bool { return true })
+	proxy.Bind(conn)
+
+	t.Cleanup(func() {
+		proxy.Unbind(conn)
+		cancel()
+		nodeMux.CloseAll()
+		mgrMux.CloseAll()
+		_ = n2mW.Close()
+		_ = m2nW.Close()
+		_ = n2mR.Close()
+		_ = m2nR.Close()
+	})
+}
+
+func waitUntilReload(t *testing.T, label string, cond func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(3 * time.Second)
+	for !cond() {
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+}
+
+func TestResidentReloadPrepareWaitsForActiveModelRelayStreamAndFreezes(t *testing.T) {
+	firstChunk := make(chan struct{})
+	releaseStream := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: token-1\n\n")
+		flusher.Flush()
+		select {
+		case <-firstChunk:
+		default:
+			close(firstChunk)
+		}
+		select {
+		case <-releaseStream:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: token-2\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	defer proxy.Close()
+	bindReloadModelRelayProxy(t, proxy, upstream)
+	routeURL := proxy.RouteURL("claude_gw")
+	if routeURL == "" {
+		t.Fatal("RouteURL returned empty")
+	}
+
+	reload := &node.ResidentReload{}
+	reload.SetGrace(5 * time.Second)
+	reload.SetModelRelay(proxy)
+	reload.SetUpdateDraining("tx-model-relay-1", "v2.0.0")
+
+	streamErr := make(chan error, 1)
+	var streamBody string
+	go func() {
+		resp, err := http.Get(routeURL + "/v1/messages")
+		if err != nil {
+			streamErr <- err
+			return
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		streamBody = string(raw)
+		if err != nil {
+			streamErr <- err
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			streamErr <- fmt.Errorf("status = %d, want 200", resp.StatusCode)
+			return
+		}
+		streamErr <- nil
+	}()
+
+	select {
+	case <-firstChunk:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE stream start")
+	}
+
+	// Freeze(true) must refuse while an active ModelRelay request is running.
+	if reload.Freeze(true) {
+		t.Fatal("Freeze(true) succeeded while a ModelRelay stream was active")
+	}
+
+	prepared := make(chan error, 1)
+	go func() { prepared <- reload.Prepare(context.Background()) }()
+
+	waitUntilReload(t, "Prepare to enter preparing state", reload.Preparing)
+	if got := reload.UpdateDraining(); got == nil || string(got.ID) != "tx-model-relay-1" || got.Target != "v2.0.0" {
+		t.Fatalf("UpdateDraining while waiting on ModelRelay = %+v, want tx-model-relay-1/v2.0.0", got)
+	}
+	select {
+	case err := <-prepared:
+		t.Fatalf("Prepare returned while ModelRelay stream was still active: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Finish the stream; Prepare must wake up promptly and return nil.
+	releaseAt := time.Now()
+	close(releaseStream)
+
+	if err := <-streamErr; err != nil {
+		t.Fatalf("ModelRelay stream failed: %v", err)
+	}
+	if !strings.Contains(streamBody, "token-1") || !strings.Contains(streamBody, "token-2") {
+		t.Fatalf("streamBody = %q, want both token-1 and token-2", streamBody)
+	}
+
+	select {
+	case err := <-prepared:
+		if err != nil {
+			t.Fatalf("Prepare failed after stream ended: %v", err)
+		}
+		if elapsed := time.Since(releaseAt); elapsed > 2*time.Second {
+			t.Fatalf("Prepare took too long after stream ended: %s", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Prepare did not finish after ModelRelay stream drained")
+	}
+
+	// After Prepare freezes admission, new ModelRelay probes must be rejected with 503.
+	resp, err := http.Get(routeURL + "/v1/probe")
+	if err != nil {
+		t.Fatalf("post-Prepare probe request error: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("post-Prepare ModelRelay probe status = %d, want 503", resp.StatusCode)
+	}
+
+	// Resume restores ModelRelay admission (for rolled-back/canceled handovers).
+	reload.Resume()
+	resp, err = http.Get(routeURL + "/v1/probe")
+	if err != nil {
+		t.Fatalf("post-Resume probe request error: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("post-Resume ModelRelay probe status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestResidentReloadPrepareGraceTimeoutUnblocksWithActiveModelRelay(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "open\n")
+		flusher.Flush()
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	defer proxy.Close()
+	bindReloadModelRelayProxy(t, proxy, upstream)
+	routeURL := proxy.RouteURL("claude_slow")
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, routeURL+"/v1/messages", nil)
+		if err != nil {
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow stream")
+	}
+
+	reload := &node.ResidentReload{}
+	reload.SetGrace(120 * time.Millisecond)
+	reload.SetModelRelay(proxy)
+
+	begin := time.Now()
+	if err := reload.Prepare(context.Background()); err != nil {
+		t.Fatalf("Prepare with bounded grace failed: %v", err)
+	}
+	elapsed := time.Since(begin)
+	if elapsed < 100*time.Millisecond || elapsed > 2*time.Second {
+		t.Fatalf("Prepare elapsed = %s, want around 120ms grace", elapsed)
+	}
+
+	// Admission is paused after grace expiry so new probes cannot prolong handover.
+	resp, err := http.Get(routeURL + "/v1/probe")
+	if err != nil {
+		t.Fatalf("probe after grace expiry failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("probe status after grace expiry = %d, want 503", resp.StatusCode)
+	}
+
+	// Canceling the in-flight stream must still return ActiveRequests cleanly to 0.
+	reqCancel()
+	wg.Wait()
+	waitUntilReload(t, "ModelRelay active count to return to zero", func() bool {
+		return proxy.ActiveRequests() == 0
+	})
+}
+
+func TestResidentReloadPrepareZeroGraceAndContextCancelWithModelRelay(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "open\n")
+		flusher.Flush()
+		close(started)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	defer close(release)
+
+	proxy := netdiag.NewModelRelayProxy(nil)
+	defer proxy.Close()
+	bindReloadModelRelayProxy(t, proxy, upstream)
+	routeURL := proxy.RouteURL("claude_zero_grace")
+
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, routeURL+"/v1/messages", nil)
+		if err != nil {
+			return
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream start")
+	}
+
+	reload := &node.ResidentReload{}
+	reload.SetGrace(0)
+	reload.SetModelRelay(proxy)
+
+	prepCtx, prepCancel := context.WithCancel(context.Background())
+	prepared := make(chan error, 1)
+	go func() { prepared <- reload.Prepare(prepCtx) }()
+
+	waitUntilReload(t, "Prepare to wait under grace=0", reload.Preparing)
+	select {
+	case err := <-prepared:
+		t.Fatalf("Prepare returned under grace=0 while ModelRelay stream was active: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	prepCancel()
+	select {
+	case err := <-prepared:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Prepare err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prepare did not exit on context cancel")
+	}
+
+	// After cancellation, Resume must leave ModelRelay admission open.
+	if !reload.Freeze(false) {
+		t.Fatal("Freeze(false) unexpectedly failed")
+	}
+	reload.Resume()
+
+	reqCancel()
+	wg.Wait()
+	waitUntilReload(t, "ModelRelay active count to return to zero", func() bool {
+		return proxy.ActiveRequests() == 0
+	})
+}
+
+func TestResidentReloadPrepareWithoutModelRelayUnchanged(t *testing.T) {
+	reload := &node.ResidentReload{}
+	reload.SetGrace(time.Second)
+
+	if err := reload.Prepare(context.Background()); err != nil {
+		t.Fatalf("Prepare without ModelRelay failed: %v", err)
+	}
+	if reload.Freeze(true) {
+		reload.Resume()
+	} else {
+		reload.Resume()
+	}
+}

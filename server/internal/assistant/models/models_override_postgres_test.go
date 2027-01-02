@@ -37,17 +37,38 @@ type overrideTestHost struct {
 func (h *overrideTestHost) IsDirectionLead(_ context.Context, sid string) bool { return h.leads[sid] }
 func (h *overrideTestHost) FollowAcrossAgents(context.Context) bool            { return h.acrossAgents }
 
-// SameConversationMachine and RootMachine answer as the root does; without a formerID, for a
-// conversation with no logical record.
-func (h *overrideTestHost) SameConversationMachine(_, a, b string) bool {
-	return a == b || h.formerID != "" && (a == h.formerID && b == "server" || a == "server" && b == h.formerID)
+type formerAliasDevices struct {
+	DeviceLayer
+	formerID string
 }
-func (h *overrideTestHost) RootMachine(_, machine string) string { return machine }
 
-// LogicalExecutionMachine answers as the root does for a conversation with no logical record (the rig keeps none): the
-// machine it names. Switch all's follow plan asks it for every conversation pick (#30846).
-func (h *overrideTestHost) LogicalExecutionMachine(_ context.Context, machine, _ string) string {
-	return machine
+func (d formerAliasDevices) Canonical(id string) string {
+	if d.formerID != "" && id == d.formerID {
+		return "server"
+	}
+	return id
+}
+
+func (d formerAliasDevices) PhysicalAliases(id string) []string {
+	if d.formerID != "" && (id == "server" || id == d.formerID) {
+		return []string{"server", d.formerID}
+	}
+	return []string{id}
+}
+
+func (h *overrideTestHost) PhysicalDeviceLayer() DeviceLayer {
+	if h.formerID != "" {
+		return formerAliasDevices{formerID: h.formerID}
+	}
+	return h.inheritanceTestHost.PhysicalDeviceLayer()
+}
+
+func (h *overrideTestHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	if h.formerID == "" {
+		return nil, nil, nil
+	}
+	conv := db.LogicalConversation{MachineID: "server", SessionID: "session-pinned"}
+	return []db.LogicalConversation{conv}, map[[2]string]*db.LogicalConversation{{"server", "session-pinned"}: &conv}, nil
 }
 
 func (h *overrideTestHost) DirectionLeads(context.Context) []string {

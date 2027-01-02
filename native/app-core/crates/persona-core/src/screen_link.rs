@@ -52,11 +52,11 @@ struct AttachBody {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum LinkMessage {
+enum LinkMessage<'a> {
     Data {
         channel: u8,
         offset: u64,
-        bytes_hex: Octets,
+        bytes_hex: Octets<'a>,
     },
     Ack {
         channel: u8,
@@ -98,7 +98,7 @@ enum LinkMessage {
         // The fixture projection only exposes the code. Preserve the opaque
         // payload in memory and require it explicitly on standalone encoding.
         #[serde(skip_serializing)]
-        body_hex: Octets,
+        body_hex: Octets<'a>,
     },
 }
 
@@ -116,7 +116,7 @@ fn append_offset(out: &mut Vec<u8>, channel: u8, offset: u64) {
     out.extend(offset.to_be_bytes());
 }
 
-impl Wire for LinkMessage {
+impl<'a> Wire<'a> for LinkMessage<'a> {
     const MAX_FRAME: usize = 1 << 20;
 
     fn message(raw: &str) -> Option<Self> {
@@ -129,7 +129,7 @@ impl Wire for LinkMessage {
         valid.then_some(message)
     }
 
-    fn read(code: u8, body: &mut Reader<'_>) -> Option<Self> {
+    fn read(code: u8, body: &mut Reader<'a>) -> Option<Self> {
         Some(match code {
             1 => Self::Data {
                 channel: body.byte()?,
@@ -185,6 +185,15 @@ impl Wire for LinkMessage {
         })
     }
 
+    fn output_capacity(&self) -> usize {
+        match self {
+            Self::Data { bytes_hex, .. } => 80 + 2 * bytes_hex.0.len(),
+            Self::Use { entries } | Self::Resumed { entries } => 32 + 28 * entries.len(),
+            Self::Paths { .. } => 256,
+            _ => 96,
+        }
+    }
+
     fn write(&self, out: &mut Vec<u8>) -> Option<u8> {
         Some(match self {
             Self::Data {
@@ -227,6 +236,7 @@ impl Wire for LinkMessage {
                 if !valid_channels(entries) {
                     return None;
                 }
+                out.reserve(entries.len() * 9);
                 for &(channel, offset) in entries {
                     append_offset(out, channel, offset);
                 }
@@ -255,7 +265,9 @@ impl Wire for LinkMessage {
 
 /// `{frame_hex}` decodes one complete frame; `{encode: message}` builds one.
 pub fn project_json(json: &str) -> Result<String, &'static str> {
-    frame_replay::project::<LinkMessage>(json).ok_or("screen_link: invalid message")
+    frame_replay::Operation::parse(json, MAX_BYTES)
+        .and_then(|op| op.project::<LinkMessage>())
+        .ok_or("screen_link: invalid message")
 }
 
 #[cfg(test)]

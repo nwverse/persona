@@ -30,7 +30,7 @@ func (h *Manager) builtinAutoMarketUpgrade(rec extension.MarketRecord, entry *ex
 	return d.block == nil && len(d.services) == 0
 }
 
-func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *extension.MarketEntry, auto bool) bool {
+func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *extension.MarketEntry, auto bool, orphanConsent ...bool) bool {
 	if rec.ID == "" || !extension.IsOfficialMarket(rec.Spec) || !marketVerified(rec) || entry == nil || entry.Parsed == nil || entry.Replaces != "" {
 		return false
 	}
@@ -45,8 +45,8 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 	// Built-ins may carry the host's version. Only after the first handoff do
 	// both sides have a market data provider and comparable package versions.
 	if old.Record.Source == extension.SourceBuiltin {
-		if auto {
-			if !h.autoHandoffEligible(old) {
+		if auto { // orphanConsent=true is only for candidateIn's explicit consent admission; builtinAutoMarketUpgrade omits it
+			if !h.autoHandoffEligible(old) && !(len(orphanConsent) > 0 && orphanConsent[0] && h.builtinHandoffHold(old) == upgradeNeedsConsent) {
 				return false
 			}
 		} else if !h.extensions.reg.CanHandoffBuiltin(m.ID) {

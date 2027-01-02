@@ -1,5 +1,6 @@
 package persona.android.navigation
 
+import android.app.Application
 import android.net.Uri
 import androidx.navigation3.runtime.NavKey
 import org.junit.Assert.assertEquals
@@ -11,7 +12,7 @@ import persona.core.navigation.*
 
 /** A needs-you notification opens its conversation at the request it is about (#3983). */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class NotificationRequestLinkTest {
     private fun stacks() = mapOf<AppTab, MutableList<NavKey>>(
         AppTab.Persona to mutableListOf(AssistantRoute), AppTab.Agents to mutableListOf(AgentsRoute),

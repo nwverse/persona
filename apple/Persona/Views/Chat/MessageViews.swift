@@ -1153,9 +1153,13 @@ struct AssistantText: View, Equatable {
     var item: Item
     /// The words between an agent's steps (Liquid Glass's work timeline): smaller and gray, part of the process.
     var quiet = false
+    /// When set, hosts `ReplyUsageFooter` inline beside pinned message shortcuts inside `MessageActionBarHost` (#53284).
+    var footerItem: Item? = nil
     /// Like `UserBubble`: a hub push re-evaluating the page does not re-run every answer's body (Markdown is the
     /// heaviest row there is).
-    nonisolated static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.quiet == b.quiet }
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.item == b.item && a.quiet == b.quiet && a.footerItem == b.footerItem
+    }
     @Environment(\.openFile) private var openFile
     @Environment(\.rowMemoScope) private var memoScope
     /// The new conversation layout (#1666, `ChatLayout`): Persona's answer in its pale gray box.
@@ -1213,7 +1217,8 @@ struct AssistantText: View, Equatable {
         // A single line break is one, as in the terminal and Claude's web chat (#2088): not a space.
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet,
+                          footerItem: footerItem)
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
@@ -2387,6 +2392,17 @@ nonisolated enum RowMemo {
         }
         return Array(out.prefix(limit))
     }
+
+    /// The inline formulas of the finished replies in `items`, the newest reply's first, from what `prewarm` kept.
+    static func formulas(_ items: [Item], scope: String, limit: Int) -> [String] {
+        var seen: Set<String> = [], out: [String] = []
+        for it in items.reversed() where it.kind == .text && it.role == "assistant" && !it.isWithdrawn {
+            if Task.isCancelled || out.count >= limit { break }
+            guard let text = it.text, InlineFormula.mayBeIn(text) else { continue }
+            for tex in assistant(renderKey(scope, it), { _ in AssistantRowText(text) }).formulas where seen.insert(tex).inserted { out.append(tex) }
+        }
+        return Array(out.prefix(limit))
+    }
 }
 
 extension EnvironmentValues {
@@ -2408,6 +2424,8 @@ nonisolated struct AssistantRowText {
     let pressesLinks: Bool
     /// It has an inline formula: its blocks are drawn with formulas on the baseline (#36057, `formulaBaselines`).
     let drawsFormulas: Bool
+    /// Its inline formulas, to have their pictures ready before its row shows (`MarkdownRenderer.warm`).
+    let formulas: [String]
     /// Candidate person identifiers outside fenced/indented code blocks (`people_lookup`, #51808).
     let peopleCandidates: [String]
     init(_ text: String) {
@@ -2416,6 +2434,7 @@ nonisolated struct AssistantRowText {
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
         drawsFormulas = source.contains("](\(MathMarkdown.scheme):")
+        formulas = drawsFormulas ? InlineFormula.sources(in: source) : []
         markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths

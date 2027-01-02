@@ -4,48 +4,50 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// NotifyGatePorts are the conversation, origin, schedule and track questions the notification decision gate asks. The
-// exported alias names an unexported constructor record, keeping the composition API explicit without adding an
-// exported-field record to the domain ratchet.
+// NotifyGatePorts are the conversation, attention and track questions the notification decision gate asks beyond
+// platform.Base and its direct collaborators. The exported alias names an unexported constructor record, keeping the
+// composition API explicit without adding an exported-field record to the domain ratchet.
 type NotifyGatePorts = notifyGatePorts
 
 type notifyGatePorts struct {
 	AttentionNow                 func(ctx context.Context) assistantwire.Attention
 	ConversationSpace            func(ctx context.Context, id string) (space string, known bool)
-	InboxOrigin                  func(ctx context.Context, machine, id string) (inbox, known bool)
-	IsMain                       func(ctx context.Context, id string) bool
 	MainAndSupervisor            func(ctx context.Context) (main, supervisor string)
 	OwnerSubscribedExternalWatch func(ctx context.Context, machine, session string, now time.Time) bool
-	Quotes                       func() *notifygate.Quotes
+	Origins                      func() *origins.Book
+	Quotes                       *notifygate.Quotes
 	Schedule                     func() *schedule.Component
-	TaskOrigin                   func(machine, session string) string
 	Tracks                       func(ctx context.Context) []notifygate.Track
 }
 
-// NewNotifyGate constructs the decision-rights gate on the root's narrow ports. quiet is the Service's low-distraction
-// override, and the two card sources and run lead stay the root's existing push policy values.
+// NewNotifyGate constructs the decision-rights gate on the root's narrow ports and direct collaborators. quiet is the
+// Service's low-distraction override, and the two card sources and run lead stay the root's existing push policy
+// values.
 func NewNotifyGate(base platform.Base, p NotifyGatePorts, quiet *notifygate.Quiet, scheduledCard, ownerAskedCard string, runLead time.Duration) *notifygate.Component {
 	requirePorts("NewNotifyGate",
 		portCheck{"Base", base != nil},
 		portCheck{"Quiet", quiet != nil},
 		portCheck{"AttentionNow", p.AttentionNow != nil},
 		portCheck{"ConversationSpace", p.ConversationSpace != nil},
-		portCheck{"InboxOrigin", p.InboxOrigin != nil},
-		portCheck{"IsMain", p.IsMain != nil},
 		portCheck{"MainAndSupervisor", p.MainAndSupervisor != nil},
 		portCheck{"OwnerSubscribedExternalWatch", p.OwnerSubscribedExternalWatch != nil},
+		portCheck{"Origins", p.Origins != nil},
 		portCheck{"Quotes", p.Quotes != nil},
 		portCheck{"Schedule", p.Schedule != nil},
-		portCheck{"TaskOrigin", p.TaskOrigin != nil},
 		portCheck{"Tracks", p.Tracks != nil},
 	)
-	return notifygate.New(notifyGateHost{Base: base, notifyGatePorts: p}, quiet, scheduledCard, ownerAskedCard, runLead)
+	return notifygate.New(
+		notifyGateHost{Base: base, notifyGatePorts: p},
+		quiet, scheduledCard, ownerAskedCard, runLead,
+		notifygate.WithCollaborators(p.Quotes, p.Schedule, p.Origins),
+	)
 }
 
 type notifyGateHost struct {
@@ -63,28 +65,12 @@ func (h notifyGateHost) ConversationSpace(ctx context.Context, id string) (space
 	return h.notifyGatePorts.ConversationSpace(ctx, id)
 }
 
-func (h notifyGateHost) InboxOrigin(ctx context.Context, machine, id string) (inbox, known bool) {
-	return h.notifyGatePorts.InboxOrigin(ctx, machine, id)
-}
-
-func (h notifyGateHost) IsMain(ctx context.Context, id string) bool {
-	return h.notifyGatePorts.IsMain(ctx, id)
-}
-
 func (h notifyGateHost) MainAndSupervisor(ctx context.Context) (main, supervisor string) {
 	return h.notifyGatePorts.MainAndSupervisor(ctx)
 }
 
 func (h notifyGateHost) OwnerSubscribedExternalWatch(ctx context.Context, machine, session string, now time.Time) bool {
 	return h.notifyGatePorts.OwnerSubscribedExternalWatch(ctx, machine, session, now)
-}
-
-func (h notifyGateHost) Quotes() *notifygate.Quotes { return h.notifyGatePorts.Quotes() }
-
-func (h notifyGateHost) Schedule() *schedule.Component { return h.notifyGatePorts.Schedule() }
-
-func (h notifyGateHost) TaskOrigin(machine, session string) string {
-	return h.notifyGatePorts.TaskOrigin(machine, session)
 }
 
 func (h notifyGateHost) Tracks(ctx context.Context) []notifygate.Track {

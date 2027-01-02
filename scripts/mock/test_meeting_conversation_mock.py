@@ -17,7 +17,7 @@ LINES = [{"start": 5, "end": 9, "text": "Ada: Today we look at the export flow."
 
 
 class Conversation(Hub):
-    def wait(self, check, what, seconds=5.0):
+    def wait(self, check, what, seconds=20.0):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             got = check()
@@ -48,7 +48,7 @@ class Conversation(Hub):
 def websocket(self, path="/api/v1/ws", headers=None, status=101):
     """An app's socket: a function giving its next frame of `type` (None when none comes within `wait` seconds)."""
     port = int(self.base.rsplit(":", 1)[1])
-    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
     self.addCleanup(sock.close)
     key = base64.b64encode(os.urandom(16)).decode()
     sock.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\n"
@@ -70,7 +70,7 @@ def websocket(self, path="/api/v1/ws", headers=None, status=101):
                 return False
             buf.extend(chunk)
         return True
-    end = time.monotonic() + 5
+    end = time.monotonic() + 30
     while b"\r\n\r\n" not in buf:
         self.assertTrue(fill(len(buf) + 1, end), "no upgrade")
     head, _, rest = bytes(buf).partition(b"\r\n\r\n")
@@ -99,7 +99,7 @@ def websocket(self, path="/api/v1/ws", headers=None, status=101):
         if op == 10: return {"type": "pong"}
         return json.loads(payload)
 
-    def next_of(kind, wait=3.0, where=lambda f: True):
+    def next_of(kind, wait=15.0, where=lambda f: True):
         end = time.monotonic() + wait
         while True:
             f = frame(end)

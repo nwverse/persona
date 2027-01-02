@@ -33,13 +33,17 @@ class ScopedListPreferences(private val runtime: ConnectionRuntime) : DataStore<
     }
 }
 
-/** Unversioned stores cannot be attributed to a pairing and must never be imported. */
-internal fun clearLegacyData(app: Application) {
+/** Unversioned stores cannot be attributed to a pairing and must never be imported. [ensureActive]: see [persona.android.di.clearUnversionedPairingData]. */
+internal fun clearLegacyData(app: Application, ensureActive: () -> Unit) {
     val locations = listOf(
         File(app.noBackupFilesDir, "chat-data"), File(app.noBackupFilesDir, "inbox-replies"),
         File(app.noBackupFilesDir, "list-snapshots"), File(app.filesDir, "chat-images"),
         File(app.filesDir, "datastore/agents_list.preferences_pb"), File(app.cacheDir, "inbox-downloads"),
     )
-    locations.forEach { file -> check(!file.exists() || file.deleteRecursively()) { "Cannot remove legacy data" } }
+    locations.forEach { file ->
+        ensureActive()
+        check(!file.exists() || file.deleteRecursively()) { "Cannot remove legacy data" }
+    }
+    ensureActive()
     check(app.getSharedPreferences("chat-cache-scope", Application.MODE_PRIVATE).edit().clear().commit())
 }

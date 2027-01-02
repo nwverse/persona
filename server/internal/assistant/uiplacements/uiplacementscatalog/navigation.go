@@ -106,7 +106,7 @@ func navigationRegionDecls() []regionDecl {
 				webEntry("core/navigation.conversation-direction-details", pinned),
 				webEntry("core/navigation.conversation-row-todo-tag", pinned),
 				webEntry("core/navigation.conversation-row-machine", hidden),
-				webEntry("core/navigation.conversation-row-origin", pinned).webBoth(hidden),
+				hostedEntry("core/navigation.conversation-row-origin", pinned, "web", "android").webBoth(hidden).recAtBoth("android", hidden),
 				webEntry("core/navigation.conversation-row-timestamp", pinned),
 				webEntry("core/navigation.conversation-row-secondary-hints", pinned),
 				hostedEntry("core/navigation.conversation-row-direction-badge", hidden, "web", "android", "harmony", "ios", "macos"),
@@ -202,14 +202,17 @@ func navigationRegionDecls() []regionDecl {
 				"web:compact": {
 					"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
 					"core/usage.pinned-bar", "core/usage.reset-timeline", "core/usage.unconnected",
+					"core/usage.hide-accounts",
 				},
 				"web:regular": {
 					"core/usage.refresh", "core/usage.scale-toggle", "core/usage.view-toggle",
 					"core/usage.pinned-bar", "core/usage.reset-timeline", "core/usage.unconnected",
+					"core/usage.hide-accounts",
 				},
 			},
 			entries: []entryDecl{
 				webEntry("core/usage.refresh", pinned),
+				webEntry("core/usage.hide-accounts", hidden),
 				webEntry("core/usage.view-toggle", pinned),
 				webEntry("core/usage.scale-toggle", pinned),
 				webEntry("core/usage.pinned-bar", pinned),

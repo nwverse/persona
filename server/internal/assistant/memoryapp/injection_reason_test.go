@@ -20,7 +20,7 @@ func TestMainFactsWithInjectionsZeroReasonsDoNotLeakText(t *testing.T) {
 
 	var logs []string
 	note := func(reason string) { logs = append(logs, reason) }
-	_, sent, injected := MainFactsWithInjections([]Entry{e}, "en", memrecall.NewTurnDedup(), strings.ToLower, note)
+	_, sent, injected, _ := MainFactsWithInjections([]Entry{e}, "en", memrecall.NewTurnDedup(), strings.ToLower, note)
 	if len(sent) != 0 || len(injected) != 0 {
 		t.Fatalf("sent=%d injected=%d", len(sent), len(injected))
 	}
@@ -43,7 +43,7 @@ func TestMainFactsWithInjectionsDedupReason(t *testing.T) {
 	logs := []string{}
 	note := func(reason string) { logs = append(logs, reason) }
 	MainFactsWithInjections([]Entry{e}, "en", dedup, strings.ToLower)
-	_, _, injected := MainFactsWithInjections([]Entry{e}, "en", dedup, strings.ToLower, note)
+	_, _, injected, _ := MainFactsWithInjections([]Entry{e}, "en", dedup, strings.ToLower, note)
 	if len(injected) != 0 || len(logs) != 1 || !strings.Contains(logs[0], "already_injected") {
 		t.Fatalf("injected=%d logs=%v", len(injected), logs)
 	}

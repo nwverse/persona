@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/meetingcore"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
@@ -90,29 +91,6 @@ const (
 	// maxPasswordLen is the longest meeting password the hub takes.
 	maxPasswordLen = 64
 )
-
-// pickReasons is what each code of bots/join means at the owner's pick: no invite came first, so 121005 is a wrong or
-// expired number, never the invite race.
-var pickReasons = map[int]larkmeetingwire.LarkMeetingJoinReason{
-	121003:   larkmeetingwire.LarkMeetingJoinReasonNoPermission,
-	99991672: larkmeetingwire.LarkMeetingJoinReasonNoPermission,
-	99991676: larkmeetingwire.LarkMeetingJoinReasonNoPermission,
-	121004:   larkmeetingwire.LarkMeetingJoinReasonMeetingUnavailable,
-	121005:   larkmeetingwire.LarkMeetingJoinReasonMeetingNotFound,
-	121006:   larkmeetingwire.LarkMeetingJoinReasonMeetingFull,
-	121007:   larkmeetingwire.LarkMeetingJoinReasonBotBusy,
-	121008:   larkmeetingwire.LarkMeetingJoinReasonMeetingLocked,
-	121009:   larkmeetingwire.LarkMeetingJoinReasonPasswordRequired,
-	121010:   larkmeetingwire.LarkMeetingJoinReasonPasswordWrong,
-	121011:   larkmeetingwire.LarkMeetingJoinReasonPasswordAttempts,
-	121012:   larkmeetingwire.LarkMeetingJoinReasonRateLimited,
-	99991400: larkmeetingwire.LarkMeetingJoinReasonRateLimited,
-	121013:   larkmeetingwire.LarkMeetingJoinReasonNotAllowed,
-	121014:   larkmeetingwire.LarkMeetingJoinReasonNotStarted,
-	121015:   larkmeetingwire.LarkMeetingJoinReasonSecurityBlocked,
-	121016:   larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed,
-	121027:   larkmeetingwire.LarkMeetingJoinReasonAiSummaryOff,
-}
 
 // numberJoinClient is a meeting client that joins once by number with a password (feishubot BotJoinByNumber).
 type numberJoinClient interface {
@@ -570,29 +548,16 @@ func newJoinRecordingID() larkmeetingwire.LarkJoinRecordingID {
 	return larkmeetingwire.LarkJoinRecordingID(fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]))
 }
 
-// pickReason is why bots/join refused the owner's pick (pickReasons), join_failed for a code not listed there.
+// pickReason is why bots/join refused the owner's pick, join_failed for an unlisted code.
 func pickReason(err error) larkmeetingwire.LarkMeetingJoinReason {
-	if reason, ok := pickReasons[botcard.ErrorCode(err)]; ok {
-		return reason
-	}
-	return larkmeetingwire.LarkMeetingJoinReasonJoinFailed
+	return larkmeetingwire.LarkMeetingJoinReason(meetingcore.ClassifyJoinCode(botcard.ErrorCode(err)))
 }
 
 // joinAffordance is what a client offers beside a failed join's words, decided here so no client maps reasons itself:
 // whether sending it again as it is may work, and what else to offer (the password, the meeting permissions).
 func joinAffordance(reason larkmeetingwire.LarkMeetingJoinReason) (retryable bool, action larkmeetingwire.LarkMeetingJoinAction) {
-	switch reason {
-	case larkmeetingwire.LarkMeetingJoinReasonPasswordRequired, larkmeetingwire.LarkMeetingJoinReasonPasswordWrong:
-		return true, larkmeetingwire.LarkMeetingJoinActionPassword
-	case larkmeetingwire.LarkMeetingJoinReasonNoPermission:
-		return true, larkmeetingwire.LarkMeetingJoinActionEnablePermissions
-	case larkmeetingwire.LarkMeetingJoinReasonMeetingNotFound, larkmeetingwire.LarkMeetingJoinReasonMeetingUnavailable,
-		larkmeetingwire.LarkMeetingJoinReasonPasswordAttempts, larkmeetingwire.LarkMeetingJoinReasonSecurityBlocked,
-		larkmeetingwire.LarkMeetingJoinReasonNotAllowed, larkmeetingwire.LarkMeetingJoinReasonNotStartedTimeout,
-		larkmeetingwire.LarkMeetingJoinReasonNotStarted:
-		return false, larkmeetingwire.LarkMeetingJoinActionNone
-	}
-	return true, larkmeetingwire.LarkMeetingJoinActionNone
+	retryable, act := meetingcore.JoinAffordance(string(reason))
+	return retryable, larkmeetingwire.LarkMeetingJoinAction(act)
 }
 
 // errNoNumberJoin: the bot's client cannot join by number without an invite; a pick never falls back to the invite's
@@ -610,16 +575,7 @@ func keepsWaiting(err error) bool {
 	if errors.Is(err, errNoNumberJoin) {
 		return false
 	}
-	switch botcard.ErrorCode(err) {
-	case 121001, 121002:
-		return false
-	}
-	switch pickReason(err) {
-	case larkmeetingwire.LarkMeetingJoinReasonNotStarted, larkmeetingwire.LarkMeetingJoinReasonRateLimited,
-		larkmeetingwire.LarkMeetingJoinReasonJoinFailed:
-		return true
-	}
-	return false
+	return meetingcore.KeepsWaitingCode(botcard.ErrorCode(err))
 }
 
 // reasonMessage is reason in the owner's words in lang; organizer picks the words for the meeting's organizer where
@@ -1366,11 +1322,7 @@ func (s *Service) announce(ctx context.Context, client meetingClient, meetingID,
 
 // noticeRefused reports whether Feishu refused the in-meeting line for want of its permission.
 func noticeRefused(err error) bool {
-	switch botcard.ErrorCode(err) {
-	case 99991672, 99991676, 99991679, 121003:
-		return true
-	}
-	return false
+	return meetingcore.IsNoticeRefusedCode(botcard.ErrorCode(err))
 }
 
 // ---- the owner's calendar ----
@@ -1549,7 +1501,7 @@ func (a *ownerCalendarAccess) readAs(ctx context.Context, read func(token string
 				continue
 			}
 		}
-		if code == 99991679 || code == 99991672 || code == 191002 {
+		if meetingcore.IsCalendarScopeCode(code) {
 			return fmt.Errorf("%w: %w", errCalendarScope, err)
 		}
 		return err
