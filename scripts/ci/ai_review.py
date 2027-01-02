@@ -43,7 +43,8 @@ BOT_LOGINS = frozenset({"personaside-bot", "personaside-bot[bot]"})
 DEFAULT_SKIP_LABEL = "ma-skip"
 DEFAULT_ARK_BETA_HEADER = "agentic-2026-06-01"
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
-DEFAULT_POLL_TIMEOUT_SECONDS = 960.0
+DEFAULT_POLL_TIMEOUT_SECONDS = 1200.0
+RESOLVED_REPLY_MARKER = "<!-- personaside-bot:fixed -->"
 DEFAULT_MAX_ANNOTATIONS = 50
 DEFAULT_MAX_INLINE_COMMENTS = 40
 DEFAULT_MAX_NON_BLOCKING_PER_PR = 2
@@ -519,8 +520,19 @@ class GitHubAppClient:
             cursor = next_cursor
         raise ReviewError(f"PR #{pr_number} review threads exceed pagination limit ({max_pages * 100}); failing closed")
 
-    def resolve_review_thread(self, thread_id: str, *, reply_body: str | None = None) -> None:
-        if reply_body:
+    def resolve_review_thread(
+        self,
+        thread_id: str,
+        *,
+        reply_body: str | None = None,
+        already_replied: bool = False,
+    ) -> bool:
+        """Reply to a fixed review thread (best-effort) and resolve it if integration permissions allow.
+
+        Returns True when GraphQL `resolveReviewThread` succeeded, False when degraded due to
+        integration `FORBIDDEN` / permission refusal.
+        """
+        if reply_body and not already_replied:
             reply_mutation = """
             mutation($threadId: ID!, $body: String!) {
               addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
@@ -528,7 +540,13 @@ class GitHubAppClient:
               }
             }
             """
-            self.graphql(reply_mutation, {"threadId": thread_id, "body": reply_body})
+            try:
+                self.graphql(reply_mutation, {"threadId": thread_id, "body": reply_body})
+            except ReviewError as err:
+                if _is_integration_forbidden_error(err):
+                    log(f"Warning: addPullRequestReviewThreadReply forbidden for thread {thread_id}: {err}")
+                else:
+                    raise
         resolve_mutation = """
         mutation($threadId: ID!) {
           resolveReviewThread(input: {threadId: $threadId}) {
@@ -536,7 +554,27 @@ class GitHubAppClient:
           }
         }
         """
-        self.graphql(resolve_mutation, {"threadId": thread_id})
+        try:
+            self.graphql(resolve_mutation, {"threadId": thread_id})
+            return True
+        except ReviewError as err:
+            if _is_integration_forbidden_error(err):
+                log(
+                    f"Warning: resolveReviewThread forbidden for thread {thread_id}; "
+                    f"degrading gracefully (reply preserved): {err}"
+                )
+                return False
+            raise
+
+
+def _is_integration_forbidden_error(err: Exception) -> bool:
+    msg = str(err)
+    lower = msg.lower()
+    return (
+        "forbidden" in lower
+        or "resource not accessible by integration" in lower
+        or "http 403" in lower
+    )
 
 
 def encode_multipart_form_data(
@@ -752,21 +790,30 @@ class ArkClient:
         `requires_action`), or when `session.status` has settled to `idle` after observing the turn
         start and an `agent.message` is present.
         """
-        deadline = time.monotonic() + timeout_seconds
+        start_ts = time.monotonic()
+        deadline = start_ts + timeout_seconds
         seen_running = False
+        poll_count = 0
+        last_status = "unknown"
+        last_events: list[dict[str, Any]] = []
         while time.monotonic() < deadline:
+            poll_count += 1
             session = self.get_session(session_id)
             status = str(session.get("status") or "").lower()
+            last_status = status or "unknown"
             if status in TERMINAL_ERROR_STATUSES:
                 raise ReviewError(f"Ark session {session_id} ended with status={status}")
             if status in ACTIVE_SESSION_STATUSES:
                 seen_running = True
 
             events = self.list_events(session_id, order="desc", limit=20)
+            last_events = events
             turn_state = _infer_turn_completion_from_desc_events(events)
             if turn_state == "terminated":
                 raise ReviewError(f"Ark session {session_id} terminated before producing a review")
             if turn_state == "done":
+                elapsed = int(time.monotonic() - start_ts)
+                log(f"Ark session {session_id} completed in {elapsed}s after {poll_count} poll(s)")
                 return session
             if turn_state == "working":
                 seen_running = True
@@ -775,7 +822,14 @@ class ArkClient:
             if remaining <= 0:
                 break
             time.sleep(min(interval_seconds, remaining))
-        raise ReviewError(f"Ark session {session_id} timed out after {int(timeout_seconds)}s")
+        elapsed = int(time.monotonic() - start_ts)
+        recent_types = [str(ev.get("type") or "?") for ev in last_events[:8]]
+        events_summary = ", ".join(recent_types) if recent_types else "none"
+        raise ReviewError(
+            f"Ark session {session_id} timed out after {int(timeout_seconds)}s "
+            f"(elapsed={elapsed}s, polls={poll_count}, status={last_status}, "
+            f"seen_running={seen_running}, recent_events=[{events_summary}])"
+        )
 
     def list_events(self, session_id: str, *, order: str = "desc", limit: int = 50) -> list[dict[str, Any]]:
         query = urllib.parse.urlencode({"order": order, "limit": str(limit)})
@@ -791,14 +845,22 @@ class ArkClient:
 
     def archive_session(self, session_id: str) -> None:
         try:
-            session = self.get_session(session_id)
-            if str(session.get("status") or "").lower() in ACTIVE_SESSION_STATUSES:
+            needs_interrupt = True
+            try:
+                session = self.get_session(session_id)
+                needs_interrupt = str(session.get("status") or "").lower() in ACTIVE_SESSION_STATUSES
+            except Exception:  # noqa: BLE001 - still attempt interrupt+archive on status probe failure
+                needs_interrupt = True
+            if needs_interrupt:
                 self.interrupt_session(session_id)
                 deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
                     time.sleep(1.5)
-                    session = self.get_session(session_id)
-                    if str(session.get("status") or "").lower() not in ACTIVE_SESSION_STATUSES:
+                    try:
+                        session = self.get_session(session_id)
+                        if str(session.get("status") or "").lower() not in ACTIVE_SESSION_STATUSES:
+                            break
+                    except Exception:  # noqa: BLE001
                         break
             self._request(
                 "POST",
@@ -807,6 +869,7 @@ class ArkClient:
                 body={},
                 timeout=30.0,
                 retries=1,
+                allow_retry=True,
                 secrets_to_mask=self._secrets(),
             )
         except Exception as err:  # noqa: BLE001 - best-effort cleanup in finally
@@ -1473,6 +1536,27 @@ def plan_thread_reconciliation(
     return new_inline_comments, out_of_diff_findings, thread_ids_to_resolve, deduped_count
 
 
+def extract_threads_already_marked_fixed(threads: list[dict[str, Any]]) -> set[str]:
+    """Return GraphQL thread IDs that already contain a bot fixed/auto-resolved reply."""
+    replied: set[str] = set()
+    for thread in threads:
+        thread_id = thread.get("id")
+        if not isinstance(thread_id, str) or not thread_id:
+            continue
+        comments = ((thread.get("comments") or {}).get("nodes")) or []
+        for comment in comments[1:]:
+            if not isinstance(comment, dict):
+                continue
+            login = str(((comment.get("author") or {}).get("login")) or "").lower()
+            if login not in BOT_LOGINS:
+                continue
+            body = str(comment.get("body") or "")
+            if RESOLVED_REPLY_MARKER in body or body.startswith("Auto-resolved:"):
+                replied.add(thread_id)
+                break
+    return replied
+
+
 def render_summary_comment(
     review: NormalizedReview,
     *,
@@ -1480,6 +1564,7 @@ def render_summary_comment(
     conclusion: str,
     out_of_diff_findings: list[NormalizedFinding],
     resolved_count: int = 0,
+    resolve_degraded_count: int = 0,
     deduped_count: int = 0,
 ) -> str:
     counts = {sev: 0 for sev in ("P0", "P1", "P2", "P3")}
@@ -1504,12 +1589,14 @@ def render_summary_comment(
             f"(P0: {counts['P0']} · P1: {counts['P1']} · P2: {counts['P2']} · P3: {counts['P3']})"
         ),
     ]
-    if resolved_count or deduped_count:
+    if resolved_count or resolve_degraded_count or deduped_count:
         meta_parts: list[str] = []
         if deduped_count:
             meta_parts.append(f"{deduped_count} existing thread(s) still open")
         if resolved_count:
             meta_parts.append(f"{resolved_count} fixed thread(s) auto-resolved")
+        if resolve_degraded_count:
+            meta_parts.append(f"{resolve_degraded_count} fixed thread(s) noted (auto-resolve unavailable)")
         lines.append(f"**Thread sync:** {', '.join(meta_parts)}")
 
     lines.extend(["", "### Summary", "", review.summary])
@@ -2015,16 +2102,36 @@ def publish_review_outputs(
     summary_extra_notes = list(overflow_findings)
 
     resolved_count = 0
+    resolve_degraded_count = 0
+    already_marked_fixed = extract_threads_already_marked_fixed(threads)
     # Do not auto-resolve prior open threads when the review itself was inconclusive due to
     # unanchored blocking findings (fail closed).
     threads_to_resolve = [] if conclusion == "neutral" else thread_ids_to_resolve
     if not dry_run:
         for thread_id in threads_to_resolve:
-            gh.resolve_review_thread(
-                thread_id,
-                reply_body=f"Auto-resolved: this finding no longer reproduces on `{head_sha[:12]}`.",
+            reply_text = (
+                f"Auto-resolved: this finding no longer reproduces on `{head_sha[:12]}`.\n\n"
+                f"{RESOLVED_REPLY_MARKER}"
             )
-            resolved_count += 1
+            already_replied = thread_id in already_marked_fixed
+            try:
+                resolved = gh.resolve_review_thread(
+                    thread_id,
+                    reply_body=None if already_replied else reply_text,
+                )
+            except ReviewError as err:
+                if _is_integration_forbidden_error(err):
+                    log(
+                        f"Warning: resolve_review_thread forbidden for thread {thread_id}; "
+                        f"continuing without failing review: {err}"
+                    )
+                    resolved = False
+                else:
+                    raise
+            if resolved is False:
+                resolve_degraded_count += 1
+            else:
+                resolved_count += 1
     else:
         resolved_count = len(threads_to_resolve)
 
@@ -2034,6 +2141,7 @@ def publish_review_outputs(
         conclusion=conclusion,
         out_of_diff_findings=summary_extra_notes,
         resolved_count=resolved_count,
+        resolve_degraded_count=resolve_degraded_count,
         deduped_count=deduped_count,
     )
 
@@ -2106,6 +2214,7 @@ def publish_review_outputs(
         dismissed_reviews = len(active_bot_change_requests)
 
     return {
+        "head_sha": head_sha,
         "conclusion": conclusion,
         "findings_total": len(effective_review.findings),
         "discarded_unanchored": len(discarded_unanchored),
@@ -2113,6 +2222,7 @@ def publish_review_outputs(
         "out_of_diff": len(summary_extra_notes),
         "deduped": deduped_count,
         "resolved": resolved_count,
+        "resolve_degraded": resolve_degraded_count,
         "dismissed_reviews": dismissed_reviews,
         "review_event": review_event,
     }
@@ -2411,12 +2521,30 @@ def load_config_from_env(argv: list[str] | None = None) -> ReviewConfig | None:
     )
 
 
+def write_github_outputs(outcome: dict[str, Any], output_path: str | None = None) -> None:
+    """Append key review verdict fields to GITHUB_OUTPUT when running in GitHub Actions."""
+    target = output_path if output_path is not None else os.environ.get("GITHUB_OUTPUT", "")
+    if not target:
+        return
+    status = str(outcome.get("status") or "")
+    conclusion = str(outcome.get("conclusion") or "")
+    head_sha = str(outcome.get("head_sha") or "")
+    lines = [
+        f"status={status}",
+        f"conclusion={conclusion}",
+        f"head_sha={head_sha}",
+    ]
+    with open(target, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         config = load_config_from_env(argv)
         if config is None:
             return 0
-        run_review(config)
+        outcome = run_review(config)
+        write_github_outputs(outcome)
         return 0
     except ReviewError as err:
         print(f"[ai-review] ERROR: {err}", file=sys.stderr, flush=True)

@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/ci/ai_review_merge.py and scripts/ci/pr_maintenance.py (#53194)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import ai_review_merge  # noqa: E402
+import pr_maintenance  # noqa: E402
+
+BASE_SHA = "a" * 40
+HEAD_SHA = "b" * 40
+OTHER_SHA = "c" * 40
+
+
+def make_pr(
+    *,
+    number: int = 101,
+    state: str = "open",
+    draft: bool = False,
+    title: str = "fix(ci): handle edge case",
+    body: str = "Fixes #53194\n\nDetails.",
+    labels: list[str] | None = None,
+    head_sha: str = HEAD_SHA,
+    base_ref: str = "main",
+    default_branch: str = "main",
+    same_repo: bool = True,
+    maintainer_can_modify: bool = False,
+    mergeable: bool | None = True,
+    mergeable_state: str = "clean",
+    user_login: str = "contributor",
+    user_type: str = "User",
+    node_id: str = "PR_kwDO_fake_101",
+    auto_merge: dict | None = None,
+    updated_at: str = "2027-01-01T00:00:00Z",
+    merged: bool = False,
+) -> dict:
+    head_repo = "example/repo" if same_repo else "forker/repo"
+    return {
+        "number": number,
+        "node_id": node_id,
+        "state": state,
+        "draft": draft,
+        "merged": merged,
+        "title": title,
+        "body": body,
+        "labels": [{"name": lbl} for lbl in (labels or [])],
+        "user": {"login": user_login, "type": user_type},
+        "head": {"sha": head_sha, "repo": {"full_name": head_repo}},
+        "base": {
+            "ref": base_ref,
+            "sha": BASE_SHA,
+            "repo": {"full_name": "example/repo", "default_branch": default_branch},
+        },
+        "mergeable": mergeable,
+        "mergeable_state": mergeable_state,
+        "maintainer_can_modify": maintainer_can_modify,
+        "auto_merge": auto_merge,
+        "updated_at": updated_at,
+    }
+
+
+class FakeMergeGitHubClient:
+    """In-memory double for GitHubMergeClient."""
+
+    def __init__(
+        self,
+        *,
+        pr: dict,
+        latest_pr: dict | None = None,
+        check_runs: list[dict] | None = None,
+        commit_statuses: list[dict] | None = None,
+        reviews: list[dict] | None = None,
+        comments: list[dict] | None = None,
+        squash_merge_error: Exception | None = None,
+    ):
+        self.repo = "example/repo"
+        self._pr = pr
+        self._latest_pr = latest_pr
+        self._get_pr_calls = 0
+        self.check_runs = list(check_runs or [])
+        self.commit_statuses = list(commit_statuses or [])
+        self.reviews = list(reviews or [])
+        self.comments = list(comments or [])
+        self.squash_merge_error = squash_merge_error
+
+        self.updated_branches: list[tuple[int, str]] = []
+        self.created_comments: list[tuple[int, str]] = []
+        self.squash_merges: list[dict] = []
+        self.auto_merges: list[dict] = []
+        self.ensured_labels: list[str] = []
+        self.added_labels: list[tuple[int, list[str]]] = []
+
+    def get_pull_request(self, pr_number: int) -> dict:
+        self._get_pr_calls += 1
+        if self._get_pr_calls >= 2 and self._latest_pr is not None:
+            return self._latest_pr
+        return self._pr
+
+    def list_check_runs(self, head_sha: str) -> list[dict]:
+        return list(self.check_runs)
+
+    def list_commit_statuses(self, head_sha: str) -> list[dict]:
+        return list(self.commit_statuses)
+
+    def list_reviews(self, pr_number: int) -> list[dict]:
+        return list(self.reviews)
+
+    def list_issue_comments(self, pr_number: int) -> list[dict]:
+        return list(self.comments)
+
+    def create_issue_comment(self, pr_number: int, body: str) -> dict:
+        self.created_comments.append((pr_number, body))
+        self.comments.append({"id": 100 + len(self.created_comments), "body": body})
+        return {"id": 100 + len(self.created_comments), "body": body}
+
+    def update_branch(self, pr_number: int, expected_head_sha: str) -> dict:
+        self.updated_branches.append((pr_number, expected_head_sha))
+        return {"message": "Updating pull request branch."}
+
+    def squash_merge(self, pr_number: int, *, head_sha: str, commit_title: str, commit_message: str) -> dict:
+        self.squash_merges.append(
+            {
+                "pr_number": pr_number,
+                "head_sha": head_sha,
+                "commit_title": commit_title,
+                "commit_message": commit_message,
+            }
+        )
+        if self.squash_merge_error is not None:
+            raise self.squash_merge_error
+        return {"merged": True, "sha": "d" * 40}
+
+    def enable_pull_request_auto_merge(
+        self,
+        pull_request_node_id: str,
+        *,
+        expected_head_oid: str,
+        commit_headline: str,
+        commit_body: str,
+    ) -> dict:
+        self.auto_merges.append(
+            {
+                "node_id": pull_request_node_id,
+                "expected_head_oid": expected_head_oid,
+                "commit_headline": commit_headline,
+                "commit_body": commit_body,
+            }
+        )
+        return {"enablePullRequestAutoMerge": {"pullRequest": {"number": self._pr["number"]}}}
+
+    def ensure_label(self, name: str, *, color: str = "0e8a16", description: str = "") -> None:
+        self.ensured_labels.append(name)
+
+    def add_labels(self, pr_number: int, labels: list[str]) -> None:
+        self.added_labels.append((pr_number, list(labels)))
+
+
+class FakeMaintenanceGitHubClient:
+    """In-memory double for GitHubMaintenanceClient."""
+
+    def __init__(
+        self,
+        *,
+        open_prs: list[dict],
+        live_prs: dict[int, dict] | None = None,
+        check_runs_by_sha: dict[str, list[dict]] | None = None,
+        comments_by_pr: dict[int, list[dict]] | None = None,
+    ):
+        self.repo = "example/repo"
+        self.open_prs = list(open_prs)
+        self.live_prs = dict(live_prs or {})
+        self.check_runs_by_sha = dict(check_runs_by_sha or {})
+        self.comments_by_pr = dict(comments_by_pr or {})
+
+        self.ensured_labels: list[str] = []
+        self.added_labels: list[tuple[int, list[str]]] = []
+        self.created_comments: list[tuple[int, str]] = []
+        self.closed_prs: list[int] = []
+        self.dispatched: list[tuple[str, str, dict]] = []
+        self.get_pr_calls: list[int] = []
+
+    def list_open_pulls(self) -> list[dict]:
+        return list(self.open_prs)
+
+    def get_pull_request(self, pr_number: int) -> dict:
+        self.get_pr_calls.append(pr_number)
+        if pr_number in self.live_prs:
+            return self.live_prs[pr_number]
+        for pr in self.open_prs:
+            if pr.get("number") == pr_number:
+                return pr
+        raise AssertionError(f"unknown PR {pr_number}")
+
+    def list_check_runs(self, head_sha: str) -> list[dict]:
+        return list(self.check_runs_by_sha.get(head_sha, []))
+
+    def list_issue_comments(self, pr_number: int) -> list[dict]:
+        return list(self.comments_by_pr.get(pr_number, []))
+
+    def ensure_label(self, name: str, *, color: str = "cfd3d7", description: str = "") -> None:
+        self.ensured_labels.append(name)
+
+    def add_labels(self, pr_number: int, labels: list[str]) -> None:
+        self.added_labels.append((pr_number, list(labels)))
+
+    def create_issue_comment(self, pr_number: int, body: str) -> dict:
+        self.created_comments.append((pr_number, body))
+        self.comments_by_pr.setdefault(pr_number, []).append({"id": 1, "body": body})
+        return {"id": 1, "body": body}
+
+    def close_pull_request(self, pr_number: int) -> dict:
+        self.closed_prs.append(pr_number)
+        return {"number": pr_number, "state": "closed"}
+
+    def dispatch_workflow(self, workflow_file: str, *, ref: str, inputs: dict[str, str]) -> None:
+        self.dispatched.append((workflow_file, ref, dict(inputs)))
+
+
+def make_merge_config(**overrides) -> ai_review_merge.MergeConfig:
+    defaults = dict(
+        repo="example/repo",
+        pr_number=101,
+        expected_head_sha=HEAD_SHA,
+        token="ghs_fake_token_secret_123456",
+        root=ROOT,
+        enable_auto_merge=True,
+        dry_run=False,
+    )
+    defaults.update(overrides)
+    return ai_review_merge.MergeConfig(**defaults)
+
+
+class ExactHeadMergeGateTests(unittest.TestCase):
+    def test_linked_issue_ignores_code_blocks_and_comments(self):
+        body = (
+            "<!-- Fixes #111 -->\n"
+            "```markdown\nFixes #222\n```\n"
+            "Inline `Closes #333` does not count.\n"
+            "Refs example/repo#444 and https://github.com/example/repo/issues/555\n"
+        )
+        self.assertEqual(ai_review_merge.linked_issue_numbers(body, "example/repo"), [444, 555])
+        self.assertEqual(ai_review_merge.linked_issue_numbers("Fixes other/repo#99", "example/repo"), [])
+
+    def test_eligibility_rejects_head_mismatch_draft_skip_release_non_default_and_missing_issue(self):
+        # TOCTOU head mismatch
+        ok, reason = ai_review_merge.check_merge_eligibility(
+            make_pr(head_sha=OTHER_SHA), repo="example/repo", expected_head_sha=HEAD_SHA
+        )
+        self.assertFalse(ok)
+        self.assertIn("TOCTOU", reason)
+
+        # Draft PR
+        ok, _ = ai_review_merge.check_merge_eligibility(
+            make_pr(draft=True), repo="example/repo", expected_head_sha=HEAD_SHA
+        )
+        self.assertFalse(ok)
+
+        # ma-skip label
+        ok, _ = ai_review_merge.check_merge_eligibility(
+            make_pr(labels=["ma-skip"]), repo="example/repo", expected_head_sha=HEAD_SHA
+        )
+        self.assertFalse(ok)
+
+        # release: PR
+        ok, _ = ai_review_merge.check_merge_eligibility(
+            make_pr(title="release: v1.2.3"), repo="example/repo", expected_head_sha=HEAD_SHA
+        )
+        self.assertFalse(ok)
+
+        # non-default base branch
+        ok, _ = ai_review_merge.check_merge_eligibility(
+            make_pr(base_ref="dev", default_branch="main"), repo="example/repo", expected_head_sha=HEAD_SHA
+        )
+        self.assertFalse(ok)
+
+        # Missing linked issue for human PR -> blocked; bot PR -> exempt
+        ok, _ = ai_review_merge.check_merge_eligibility(
+            make_pr(body="No issue linked"), repo="example/repo", expected_head_sha=HEAD_SHA
+        )
+        self.assertFalse(ok)
+        ok, _ = ai_review_merge.check_merge_eligibility(
+            make_pr(body="Automated bump", user_login="dependabot[bot]", user_type="Bot"),
+            repo="example/repo",
+            expected_head_sha=HEAD_SHA,
+        )
+        self.assertTrue(ok)
+
+    def test_direct_squash_merge_when_required_checks_green_and_applies_ma_merged(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        result = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(result["action"], "merged")
+        self.assertEqual(len(gh.squash_merges), 1)
+        self.assertEqual(gh.squash_merges[0]["head_sha"], HEAD_SHA)
+        self.assertEqual(gh.squash_merges[0]["commit_title"], "fix(ci): handle edge case (#101)")
+        self.assertEqual(gh.added_labels, [(101, ["ma-merged"])])
+        self.assertEqual(gh.auto_merges, [])
+
+    def test_enables_native_auto_merge_when_ci_required_is_pending(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="blocked"),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
+            ],
+        )
+        result = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(result["action"], "auto_merge_enabled")
+        self.assertEqual(gh.squash_merges, [])
+        self.assertEqual(len(gh.auto_merges), 1)
+        self.assertEqual(gh.auto_merges[0]["expected_head_oid"], HEAD_SHA)
+        self.assertEqual(gh.auto_merges[0]["node_id"], "PR_kwDO_fake_101")
+
+    def test_blocks_when_changes_requested_or_public_gates_fail_or_ci_failed(self):
+        # 1) Unresolved CHANGES_REQUESTED
+        gh_cr = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+            reviews=[{"user": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "commit_id": HEAD_SHA}],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_cr,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertIn("CHANGES_REQUESTED", res["reason"])
+        self.assertEqual(gh_cr.squash_merges, [])
+
+        # 2) Public gate failure
+        gh_gate = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_gate,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (False, ["privacy_check failed (exit 1)"]),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertIn("privacy_check", res["reason"])
+        self.assertEqual(gh_gate.squash_merges, [])
+
+        # 3) CI required failed -> neither merge nor enable auto-merge
+        gh_fail = FakeMergeGitHubClient(
+            pr=make_pr(),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "failure"},
+            ],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh_fail,
+            object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+            gate_runner=lambda *a, **kw: (True, []),
+        )
+        self.assertEqual(res["action"], "blocked")
+        self.assertEqual(gh_fail.squash_merges, [])
+        self.assertEqual(gh_fail.auto_merges, [])
+
+    def test_behind_branch_calls_update_branch_with_expected_head_sha(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(mergeable_state="behind", same_repo=True),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        res = ai_review_merge.run_exact_head_merge(
+            make_merge_config(),
+            gh_factory=lambda *a, **kw: gh,
+            object_fetcher=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fetch when behind")),
+        )
+        self.assertEqual(res["action"], "updated_branch")
+        self.assertEqual(gh.updated_branches, [(101, HEAD_SHA)])
+
+    def test_fork_conflict_posts_idempotent_comment_once_per_head(self):
+        gh = FakeMergeGitHubClient(
+            pr=make_pr(mergeable=False, mergeable_state="dirty", same_repo=False),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        first = ai_review_merge.run_exact_head_merge(make_merge_config(), gh_factory=lambda *a, **kw: gh)
+        self.assertEqual(first["action"], "conflict_notified")
+        self.assertEqual(len(gh.created_comments), 1)
+        self.assertIn(ai_review_merge.conflict_marker(HEAD_SHA), gh.created_comments[0][1])
+
+        # Second invocation on the same head must be idempotent and post nothing.
+        second = ai_review_merge.run_exact_head_merge(make_merge_config(), gh_factory=lambda *a, **kw: gh)
+        self.assertEqual(second["action"], "conflict_already_notified")
+        self.assertEqual(len(gh.created_comments), 1)
+
+    def test_trusted_public_gates_adapt_when_optional_scripts_absent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            (repo_root / "scripts").mkdir(parents=True)
+            (repo_root / "scripts" / "privacy_check.py").write_text("# stub\n", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd, *args, **kwargs):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            ok, failures = ai_review_merge.run_trusted_public_gates(
+                repo_root,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                squash_message="feat: test (#1)\n\nFixes #2",
+                repo_kind="auto",
+                run_cmd=fake_run,
+                which_fn=lambda _: None,
+            )
+            self.assertTrue(ok, failures)
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertTrue(seen_cmds[0][3].endswith("scripts/privacy_check.py"))
+
+
+class PRMaintenanceTests(unittest.TestCase):
+    def test_stale_cleanup_double_reads_live_pr_respects_ma_skip_and_closes_drafts(self):
+        now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_ts = (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        open_prs = [
+            make_pr(number=10, draft=True, updated_at=old_ts),  # stale draft -> close
+            make_pr(number=11, labels=["ma-skip"], updated_at=old_ts),  # exempt via ma-skip
+            make_pr(number=12, updated_at=old_ts),  # revived during scan -> live re-read saves it
+            make_pr(number=13, updated_at=fresh_ts),  # fresh -> untouched
+        ]
+        live_prs = {
+            10: make_pr(number=10, draft=True, updated_at=old_ts),
+            12: make_pr(number=12, updated_at=fresh_ts),  # revived!
+        }
+        gh = FakeMaintenanceGitHubClient(open_prs=open_prs, live_prs=live_prs)
+        cfg = pr_maintenance.MaintenanceConfig(
+            repo="example/repo",
+            token="ghs_tok",
+            root=ROOT,
+            stale_days=14,
+            max_dispatches=0,
+            dry_run=False,
+        )
+        summary = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh)
+        self.assertEqual(summary["stale"]["candidates"], [10, 12])
+        self.assertEqual(summary["stale"]["closed"], [10])
+        self.assertEqual(summary["stale"]["rechecked_active"], [12])
+        self.assertEqual(gh.get_pr_calls, [10, 12])
+        self.assertEqual(gh.ensured_labels, ["stale"])
+        self.assertEqual(gh.added_labels, [(10, ["stale"])])
+        self.assertEqual(gh.closed_prs, [10])
+        self.assertEqual(len(gh.created_comments), 1)
+        self.assertIn(pr_maintenance.STALE_CLOSE_MARKER, gh.created_comments[0][1])
+
+    def test_stale_cleanup_dry_run_makes_zero_writes(self):
+        now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
+        old_ts = (now - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        gh = FakeMaintenanceGitHubClient(open_prs=[make_pr(number=20, updated_at=old_ts)])
+        cfg = pr_maintenance.MaintenanceConfig(
+            repo="example/repo",
+            token="ghs_tok",
+            root=ROOT,
+            stale_days=14,
+            max_dispatches=5,
+            dry_run=True,
+        )
+        summary = pr_maintenance.run_maintenance(cfg, now=now, gh_factory=lambda *a, **kw: gh)
+        self.assertEqual(summary["stale"]["closed"], [20])
+        self.assertEqual(gh.ensured_labels, [])
+        self.assertEqual(gh.added_labels, [])
+        self.assertEqual(gh.created_comments, [])
+        self.assertEqual(gh.closed_prs, [])
+        self.assertEqual(gh.dispatched, [])
+
+    def test_missed_review_sweep_respects_batch_cap_cooldown_and_auto_merge_backfill(self):
+        now = datetime(2027, 1, 20, 12, 0, 0, tzinfo=timezone.utc)
+        fresh_ts = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_fail_ts = (now - timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        recent_fail_ts = (now - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        sha_missing_1 = "1" * 40
+        sha_retry_ok = "2" * 40
+        sha_cooldown = "3" * 40
+        sha_over_cap = "4" * 40
+        sha_passed = "5" * 40
+
+        open_prs = [
+            make_pr(number=31, head_sha=sha_missing_1, updated_at=fresh_ts),
+            make_pr(number=32, head_sha=sha_retry_ok, updated_at=fresh_ts),
+            make_pr(number=33, head_sha=sha_cooldown, updated_at=fresh_ts),
+            make_pr(number=34, head_sha=sha_over_cap, updated_at=fresh_ts),
+            make_pr(number=35, head_sha=sha_passed, updated_at=fresh_ts, auto_merge=None),
+        ]
+        checks = {
+            sha_missing_1: [],
+            sha_retry_ok: [
+                {
+                    "id": 1,
+                    "name": "MA Review",
+                    "head_sha": sha_retry_ok,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "completed_at": old_fail_ts,
+                }
+            ],
+            sha_cooldown: [
+                {
+                    "id": 2,
+                    "name": "MA Review",
+                    "head_sha": sha_cooldown,
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "completed_at": recent_fail_ts,
+                }
+            ],
+            sha_over_cap: [],
+            sha_passed: [
+                {
+                    "id": 3,
+                    "name": "MA Review",
+                    "head_sha": sha_passed,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "completed_at": fresh_ts,
+                }
+            ],
+        }
+        gh = FakeMaintenanceGitHubClient(open_prs=open_prs, check_runs_by_sha=checks)
+        backfilled: list[int] = []
+
+        def fake_merge(merge_cfg):
+            backfilled.append(merge_cfg.pr_number)
+            return {"action": "auto_merge_enabled"}
+
+        cfg = pr_maintenance.MaintenanceConfig(
+            repo="example/repo",
+            token="ghs_tok",
+            root=ROOT,
+            max_dispatches=2,
+            retry_cooldown_minutes=60,
+            auto_merge_enabled=True,
+            dry_run=False,
+        )
+        summary = pr_maintenance.run_maintenance(
+            cfg,
+            now=now,
+            gh_factory=lambda *a, **kw: gh,
+            merge_runner=fake_merge,
+        )
+        self.assertEqual(summary["sweep"]["dispatched"], [31, 32])
+        self.assertEqual(summary["sweep"]["skipped_over_budget"], [34])
+        self.assertEqual(backfilled, [35])
+        self.assertEqual(
+            gh.dispatched,
+            [
+                ("ai-review.yml", "main", {"pr_number": "31"}),
+                ("ai-review.yml", "main", {"pr_number": "32"}),
+            ],
+        )
+
+    def test_pr_maintenance_workflow_enforces_security_boundaries(self):
+        wf_path = ROOT / ".github" / "workflows" / "pr-maintenance.yml"
+        wf = yaml.load(wf_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        triggers = wf["on"]
+        self.assertEqual(set(triggers), {"schedule", "workflow_dispatch"})
+        self.assertNotIn("pull_request_target", triggers)
+        self.assertIn("dry_run", triggers["workflow_dispatch"]["inputs"])
+        self.assertEqual(wf["permissions"], {})
+        job = wf["jobs"]["maintain"]
+        self.assertEqual(job["runs-on"], "persona-linux-fast")
+        self.assertIn("github.event.repository.default_branch", job["if"])
+        self.assertEqual(
+            job["permissions"],
+            {"actions": "write", "contents": "write", "pull-requests": "write", "issues": "write"},
+        )
+        checkouts = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        self.assertEqual(len(checkouts), 1)
+        self.assertEqual(checkouts[0]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertEqual(checkouts[0]["with"]["persist-credentials"], "false")
+
+
+if __name__ == "__main__":
+    unittest.main()
