@@ -1,5 +1,15 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A subagent receipt names other sessions too (#53621)
+
+Antigravity's `invoke_subagent` receipt is JSON whose `workspaceUris` lists directories of every session open on that
+`agy acp` process, Persona's per-session task rules with their UUIDs included. Taking every UUID in the text made
+unrelated sessions subagents, and matching them to session rows by UUID kept them running after `kill_all`. Read the
+field that names the child (`conversationId`), also when the receipt is cut short. Before a row's state counts for a
+subagent, check that the row names this parent. A child waiting for approval names it only in
+`asking_parent_session_id`: the node clears its `is_subagent`. Persona passes each session only its own directory, so the
+list cannot be made shorter from the companion.
+
 ## An event that comes once needs somewhere to wait (#52755)
 
 A node restart ends a turn with one list update, often while the node still loads its state or its runtime is not
