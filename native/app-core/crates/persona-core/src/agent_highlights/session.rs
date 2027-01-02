@@ -3,7 +3,7 @@
 
 use crate::agent_view_wire::AgentView;
 use crate::ids_wire::{MachineID, SessionID};
-use crate::projection_input::{Time, go_timestamp, nullable};
+use crate::projection_input::{Text, Time, go_timestamp, nullable};
 use crate::turns::timestamp_text;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -20,7 +20,7 @@ pub(super) struct Stamp(Time, String);
 
 impl<'de> Deserialize<'de> for Stamp {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(d)?;
+        let Text(raw) = Text::deserialize(d)?;
         let (at, text) = go_timestamp(&raw).ok_or_else(|| serde::de::Error::custom(INVALID))?;
         if at != ZERO && i64::try_from(at.0).is_err() {
             return Err(serde::de::Error::custom(INVALID));
@@ -65,7 +65,7 @@ impl TryFrom<Fields> for Attached {
         if let Some(raw) = view.get("reason") {
             fields["reason"] = super::summary::reason(raw.as_object().ok_or(INVALID)?)?;
         }
-        let parsed = serde_json::from_value(fields.clone()).map_err(|_| INVALID)?;
+        let parsed = AgentView::deserialize(&fields).map_err(|_| INVALID)?;
         Ok(Self { parsed, fields })
     }
 }
@@ -211,20 +211,25 @@ impl Row {
                 row[key] = true.into();
             }
         }
-        let last: String = self.last_text.chars().take(200).collect();
+        let end = self
+            .last_text
+            .char_indices()
+            .nth(200)
+            .map_or(self.last_text.len(), |(i, _)| i);
+        let last = &self.last_text[..end];
         let progress = if self.state == "working" {
-            current(&self.activity, &last)
+            current(&self.activity, last)
         } else {
             String::new()
         };
         for (key, value) in [
-            ("source_kind", &self.source_kind),
+            ("source_kind", self.source_kind.as_str()),
             ("host", &self.host),
             ("pane_id", &self.pane_id),
             ("agent", &self.agent),
             ("turn_error", &self.turn_error),
             ("activity", &self.activity),
-            ("last_text", &last),
+            ("last_text", last),
             ("current_summary", &progress),
         ] {
             if !value.is_empty() {

@@ -103,7 +103,9 @@ func TestTaskTagsRoutes(t *testing.T) {
 	c := newServiceOnL4(t, newFakeHubL4(), st)
 	base := c.host.(*hostL4).FakeBase
 	c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: base}})
-	c.host = &tagsTestHost{c.host.(*hostL4)}
+	th := &tagsTestHost{c.host.(*hostL4)}
+	c.host = th
+	WithSettingsQueries(th.SettingsMachineID, th.KnownMain, th.DefaultPermissionMode, nil, th.ScheduleFailureTarget)(c)
 	c.ScheduleRoutes()
 	for _, tc := range []struct {
 		query string
@@ -217,6 +219,8 @@ func TestRoutinePauseAndTagEditsCommitDirectly(t *testing.T) {
 			c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: c.host.(*hostL4).FakeBase}})
 			h := &tagsPauseHost{tagsTestHost: &tagsTestHost{c.host.(*hostL4)}}
 			c.host = h
+			WithSpacePrivacy(h.CrossSpaceDenied, h.SelfSpace, h.ExitRedact, nil, nil)(c)
+			WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, nil, h.ScheduleFailureTarget)(c)
 			out, err := c.ToolScheduleRoutine(t.Context(), "server", "chat", json.RawMessage(`{"id":"daily","enabled":false`+tc.extra+`}`))
 			if err != nil || !strings.Contains(out, "Saved daily") {
 				t.Fatalf("result=%q err=%v", out, err)
@@ -262,7 +266,9 @@ func TestTaskTagsMissingKeepsSelectedTaskEditsLocal(t *testing.T) {
 				mu.Unlock()
 				return f.call(ctx, device, method, params)
 			})
-			c.host = &tagsTestHost{c.host.(*hostL4)}
+			th := &tagsTestHost{c.host.(*hostL4)}
+			c.host = th
+			WithSettingsQueries(th.SettingsMachineID, th.KnownMain, th.DefaultPermissionMode, nil, th.ScheduleFailureTarget)(c)
 			c.ScheduleRoutes()
 			method, _, _ := strings.Cut(tc.route, " ")
 			req := httptest.NewRequest(method, tc.path, strings.NewReader(tc.body))

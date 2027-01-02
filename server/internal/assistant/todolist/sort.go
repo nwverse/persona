@@ -57,3 +57,13 @@ func SortByCreatedDesc[T any](list []T, key func(*T) (time.Time, string)) {
 		}
 	}
 }
+
+// Any is slices.ContainsFunc by pointer, for list rows too large to copy once per element.
+func Any[T any](list []T, match func(*T) bool) bool {
+	for i := range list {
+		if match(&list[i]) {
+			return true
+		}
+	}
+	return false
+}

@@ -15,9 +15,21 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+type logicalUnlockStore struct {
+	platformtest.MemStore
+	byKey *map[[2]string]*db.LogicalConversation
+}
+
+func (s *logicalUnlockStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	if s.byKey == nil {
+		return nil, nil
+	}
+	return (*s.byKey)[[2]string{machine, session}], nil
+}
+
 type logicalUnlockHost struct {
 	*launcherInventoryHost
-	store          platformtest.MemStore
+	store          logicalUnlockStore
 	logicalRows    []db.LogicalConversation
 	logicalByKey   map[[2]string]*db.LogicalConversation
 	sessions       map[[2]string]proto.Session
@@ -29,13 +41,15 @@ type logicalUnlockHost struct {
 func newLogicalUnlockHost() *logicalUnlockHost {
 	inv := newLauncherInventoryHost()
 	inv.device = assistantwire.Device{ID: "server", Name: "Server", Online: true, Reachable: true}
-	return &logicalUnlockHost{
+	h := &logicalUnlockHost{
 		launcherInventoryHost: inv,
 		logicalByKey:          map[[2]string]*db.LogicalConversation{},
 		sessions:              map[[2]string]proto.Session{},
 		launcherModels:        map[string]proto.LauncherModels{},
 		updatedPicks:          map[string]*ModelPick{},
 	}
+	h.store.byKey = &h.logicalByKey
+	return h
 }
 
 func (h *logicalUnlockHost) Store() platform.Store         { return &h.store }
@@ -50,22 +64,8 @@ func (h *logicalUnlockHost) ConversationMachine(_ context.Context, _, machine st
 	}
 	return "server"
 }
-func (h *logicalUnlockHost) LogicalExecutionMachine(_ context.Context, machine, _ string) string {
-	return machine
-}
-func (h *logicalUnlockHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *logicalUnlockHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return h.logicalRows, h.logicalByKey, nil
-}
-func (h *logicalUnlockHost) LogicalPickConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
-	c := h.logicalByKey[[2]string{machine, session}]
-	if c == nil || c.Deleted {
-		return nil, nil
-	}
-	a, ok := c.Active()
-	if !ok || a.Ordinal == 1 {
-		return nil, nil
-	}
-	return c, nil
 }
 func (h *logicalUnlockHost) LogicalUpdatePick(_ context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	for _, c := range h.logicalRows {

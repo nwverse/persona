@@ -85,33 +85,33 @@ func waitingSkipWebURL(webBase, link string) string {
 	return deeplink.Web(webBase, link)
 }
 
-func waitingSkipBody(ctx context.Context, host Host, l i18n.Lang, t Task, key, link string, redacted bool) string {
-	return waitingNoticeBody(ctx, host, l, t, key, link, redacted, "assistant-schedule.waiting_skipped_body")
+func (c *Component) waitingSkipBody(ctx context.Context, l i18n.Lang, t Task, key, link string, redacted bool) string {
+	return c.waitingNoticeBody(ctx, l, t, key, link, redacted, "assistant-schedule.waiting_skipped_body")
 }
 
-func waitingNoticeBody(ctx context.Context, host Host, l i18n.Lang, t Task, key, link string, redacted bool, baseKey string) string {
+func (c *Component) waitingNoticeBody(ctx context.Context, l i18n.Lang, t Task, key, link string, redacted bool, baseKey string) string {
 	base := i18n.T(l, baseKey)
 	if redacted {
 		return base
 	}
 	var lines []string
 	lines = append(lines, base)
-	if detail := waitingSkipBlockingLine(ctx, host, l, t, key); detail != "" {
+	if detail := c.waitingSkipBlockingLine(ctx, l, t, key); detail != "" {
 		lines = append(lines, detail)
 	}
-	if webURL := waitingSkipWebURL(host.WebBase(ctx), link); webURL != "" {
+	if webURL := waitingSkipWebURL(c.host.WebBase(ctx), link); webURL != "" {
 		lines = append(lines, i18n.T(l, "assistant-schedule.waiting_skipped_open_link", i18n.Args{"url": webURL}))
 	}
 	return strings.Join(lines, "\n")
 }
 
-func waitingSkipBlockingLine(ctx context.Context, host Host, l i18n.Lang, t Task, key string) string {
+func (c *Component) waitingSkipBlockingLine(ctx context.Context, l i18n.Lang, t Task, key string) string {
 	ids := blockingInteractionIDs(key, t.RunSessionID)
 	if len(ids) == 0 {
 		return ""
 	}
 	var got waitingSkipIxResp
-	if err := host.AppCall(ctx, assistantwire.AppInteractions, assistantwire.InteractionsGet,
+	if err := c.host.AppCall(ctx, assistantwire.AppInteractions, assistantwire.InteractionsGet,
 		waitingSkipIxReq{InteractionID: wireids.InteractionID(ids[0])}, &got); err != nil || !got.OK {
 		return ""
 	}
@@ -143,7 +143,7 @@ func waitingSkipBlockingLine(ctx context.Context, host Host, l i18n.Lang, t Task
 			}
 		}
 	}
-	if line == "" || host.ExitRedact(ctx, line, t.RunSessionID, t.Space) {
+	if line == "" || c.exitRedact(ctx, line, t.RunSessionID, t.Space) {
 		return ""
 	}
 	return line

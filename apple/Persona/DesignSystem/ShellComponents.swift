@@ -741,9 +741,19 @@ private struct ButtonSegmentAccess: ViewModifier {
 /// which is a menu (#24480). The caller gives it the menu's accessible name.
 struct ShellCircleLabel: View {
     var symbol: String
+    var phoneChats = false
 
     var body: some View {
-        ChromeCircleLabel(symbol: symbol, style: .glass, metrics: .shell)
+        if phoneChats {
+            ThemedIcon(symbol, fitted: true)
+                .foregroundStyle(Theme.primaryText)
+                .frame(width: Theme.Size.icon, height: Theme.Size.icon)
+                .frame(width: Theme.PhoneChats.doneHeight, height: Theme.PhoneChats.doneHeight)
+                .contentShape(.circle)
+                .chromeSurface(in: Circle())
+        } else {
+            ChromeCircleLabel(symbol: symbol, style: .glass, metrics: .shell)
+        }
     }
 }
 

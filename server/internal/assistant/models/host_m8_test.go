@@ -214,8 +214,6 @@ func withRootHostM8(f *serviceHost) {
 	defer f.mu.Unlock()
 	switch inner := f.serviceHostStub.Host.(type) {
 	case rootHostM8:
-	case nil:
-		f.serviceHostStub.Host = rootHostM8{Host: deviceSessionsHostT5{h: f}, h: f}
 	default:
 		f.serviceHostStub.Host = rootHostM8{Host: inner, h: f}
 	}
@@ -244,15 +242,6 @@ func (r rootHostM8) ConversationMachine(ctx context.Context, sid, machine string
 	return r.Host.ConversationMachine(ctx, sid, machine)
 }
 
-// LogicalExecutionMachine is the root's logicalExecutionMachine (logical_pick.go) on a store that keeps no logical
-// conversations: machine itself.
-func (r rootHostM8) LogicalExecutionMachine(ctx context.Context, machine, session string) string {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return machine
-	}
-	return r.Host.LogicalExecutionMachine(ctx, machine, session)
-}
-
 // LogicalUpdatePick is the root's logicalUpdatePick (logical_pick.go) on a store that keeps no logical conversations:
 // the pick is not a logical conversation's, so the component's own book takes it.
 func (r rootHostM8) LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
@@ -262,21 +251,12 @@ func (r rootHostM8) LogicalUpdatePick(ctx context.Context, session string, chang
 	return r.Host.LogicalUpdatePick(ctx, session, change)
 }
 
-// LogicalPickConversation is the root's logicalPickConversation (logical_pick.go) on a store that keeps no logical
-// conversations: the conversation is no logical one, so its pick is the component's own.
-func (r rootHostM8) LogicalPickConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if _, ok := r.h.Store().(logicalStoreM8); !ok {
-		return nil, nil
-	}
-	return r.Host.LogicalPickConversation(ctx, machine, session)
-}
-
 // LogicalIndex is the root's logicalIndex (logical_devices.go) on a store that keeps no logical conversations: none.
-func (r rootHostM8) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (r rootHostM8) LogicalIndex(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	if _, ok := r.h.Store().(logicalStoreM8); !ok {
 		return nil, nil, nil
 	}
-	return r.Host.LogicalIndex()
+	return r.Host.LogicalIndex(useLastGood)
 }
 
 // StoreInstalled is the root's storeInstalled (service.go) for a Service made by New, as every one here is: New

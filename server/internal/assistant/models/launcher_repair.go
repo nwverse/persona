@@ -206,18 +206,17 @@ func (c *Component) StartRepairAgent(ctx context.Context, broken assistantwire.D
 	if err != nil {
 		return err
 	}
-	started, err := c.host.StartResolvedFrom(sctx, resolved, params, "launcher_repair")
+	// A quiet todo with no conversation: the hub pushes nothing about its agent, and nothing tells a conversation.
+	title := fmt.Sprintf("修复 %s 上的启动器", broken.Name)
+	started, todoID, todoErr, err := c.host.StartResolvedFrom(ctx, sctx, resolved, params, "launcher_repair", title, prompt, am.ID, cwd)
 	if err != nil {
 		c.RecordStartFailure(ctx, am.ID, launcher, err)
 		return err
 	}
 	c.RecordStartSuccess(ctx, am.ID, launcher)
 	sid := started.SessionID
-	// A quiet todo with no conversation: the hub pushes nothing about its agent, and nothing tells a conversation.
-	title := fmt.Sprintf("修复 %s 上的启动器", broken.Name)
-	todoID, err := c.host.NewLinkedTodo(ctx, title, prompt, am.ID, sid, cwd, started.Agent)
-	if err != nil {
-		c.host.Logf("launcher health: %s: repair todo: %v", broken.ID, err)
+	if todoErr != nil {
+		c.host.Logf("launcher health: %s: repair todo: %v", broken.ID, todoErr)
 	}
 	fixed := launcherFixed{Action: "agent", At: time.Now().UTC(), Machine: am.ID, SessionID: sid, TodoID: todoID}
 	for _, name := range names {

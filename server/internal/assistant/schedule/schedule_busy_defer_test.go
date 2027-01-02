@@ -71,12 +71,11 @@ func (h *busyModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 func (h *busyModelsHost) Lang(context.Context) i18n.Lang {
 	return i18n.En
 }
-func (h *busyModelsHost) Settings(context.Context) models.SettingsView { return models.SettingsView{} }
+func (h *busyModelsHost) Settings(context.Context) models.SettingsView {
+	return models.NewSettingsView("mac", "", "mac", "claude", "", nil, false)
+}
 func (h *busyModelsHost) TaskViews(context.Context) []assistantwire.TaskView {
 	return []assistantwire.TaskView{{ID: h.taskID, Label: "Busy task", Repeat: "once", Enabled: true, MachineID: "mac"}}
-}
-func (h *busyModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return assistantwire.ModelBinding{Provider: "launcher.claude"}, nil
 }
 
 func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Session) (*Component, *busyScheduleHost, *platformtest.FakeBase) {
@@ -89,7 +88,15 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h))
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine,
+		fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h),
+		WithModels(h.Models),
+		WithTaskKnowledge(h.TaskKnowledge),
+		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun),
+		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, nil, h.ScheduleFailureTarget),
+	)
 	c.lastTurnFn = h.LastTurnItems
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
@@ -567,7 +574,15 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
 		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
-		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
+		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine,
+			fakeWaits{}.wired(), WithTestPorts(),
+			WithModels(h2.Models),
+			WithTaskKnowledge(h2.TaskKnowledge),
+			WithWorkoutCollaborators(nil, h2.PrepareWorkoutRun),
+			WithRuntimeCallbacks(h2.Muted, h2.PublishSessions, h2.SnapshotOld, h2.LoadWork, h2.WorkEntry, h2.TransientTriageOn, h2.RetargetFormerMainTask),
+			WithSpacePrivacy(nil, nil, h2.ExitRedact, nil, nil),
+			WithSettingsQueries(h2.SettingsMachineID, h2.KnownMain, h2.DefaultPermissionMode, nil, h2.ScheduleFailureTarget),
+		)
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }
 		if !c2.RestoreDelayedWaits(t.Context()) {

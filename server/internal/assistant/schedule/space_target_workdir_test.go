@@ -48,7 +48,10 @@ func TestCheckTaskExecutionSpaceLayers(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &spaceCwdCheckHost{denied: tc.denied, err: tc.checkErr}
-			c := &Component{host: h}
+			c := New(h,
+				WithSpacePrivacy(h.CrossSpaceDenied, nil, nil, nil, nil),
+				WithSpaceWorkspace(nil, nil, h.CheckSpaceTaskCwd),
+			)
 			err := c.checkTaskExecutionSpace(ctx, tc.task, "remote")
 			if tc.key != "" {
 				var msg *i18n.Message
