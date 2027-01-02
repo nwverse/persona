@@ -288,8 +288,17 @@ describe("Search as Code compilation, evaluation, and provider hook", () => {
       models: ["gpt-5.4"],
       searchAsCode: true,
     }, facets);
-    expect(plan.code).toContain("/c\\+\\+|team\\/web/i.test(s.project)");
+    expect(plan.code).toContain("/^(?:c\\+\\+|team\\/web)$/i.test(s.project)");
     expect(plan.code).toContain("/gpt-5\\.4/i.test(s.model)");
+
+    const inlinePlan = compileSearchAsCode("project:c++ project:team/web", {
+      ...DEFAULT_DIMENSION_FILTERS,
+      query: "project:c++ project:team/web",
+      searchAsCode: true,
+    }, facets);
+    expect(inlinePlan.code).toContain(
+      "(/c\\+\\+|team\\/web/i.test(s.project) || /c\\+\\+|team\\/web/i.test(s.cwd) || /c\\+\\+|team\\/web/i.test(s.repoRoot))",
+    );
 
     // !s.isPinned and !s.hasErrors must exclude pinned/error sessions rather than requiring them.
     const unpinnedClean = applyDimensionFilters(list, {
@@ -443,5 +452,114 @@ describe("⌘K's Filter writes the list's operators into the query (#6589)", () 
     expect(conditionValue("persona")).toBe(true);
     expect(conditionValue("My Project")).toBe(false);
     expect(conditionValue("")).toBe(false);
+  });
+});
+
+describe("project facet pill exact matching vs inline operators", () => {
+  const list = [
+    mkSession("app-main", { cwd: "/home/user/repos/app", repo_root: "/home/user/repos/app" }),
+    mkSession("app-wt", { cwd: "/home/user/workspace/task-wt-1", repo_root: "/home/user/repos/app" }),
+    mkSession("my-app", { cwd: "/home/user/repos/my-app", repo_root: "/home/user/repos/my-app" }),
+    mkSession("apps-other", { cwd: "/home/user/apps/other", repo_root: undefined }),
+    mkSession("docs", { cwd: "/home/user/repos/docs", repo_root: "/home/user/repos/docs" }),
+    mkSession("other-wt", { cwd: "/home/user/workspace/task-wt-1", repo_root: "/home/user/repos/other" }),
+  ];
+
+  const evalFilter = (patch: Partial<AgentDimensionFilters>) =>
+    applyDimensionFilters(list, { ...DEFAULT_DIMENSION_FILTERS, ...patch }, baseCtx);
+  const run = (patch: Partial<AgentDimensionFilters>) =>
+    evalFilter(patch).sessions.map((s) => s.session_id);
+
+  it("matches project facet pills by exact case-insensitive project name without substring false positives", () => {
+    expect(run({ projects: ["app"] })).toEqual(["app-main", "app-wt"]);
+    expect(run({ projects: ["APP"] })).toEqual(["app-main", "app-wt"]);
+    const multi = evalFilter({ projects: ["app", "docs"] });
+    expect(multi.sessions.map((s) => s.session_id)).toEqual(["app-main", "app-wt", "docs"]);
+    expect(multi.plan.code).toContain("/^(?:app|docs)$/i.test(s.project)");
+  });
+
+  it("preserves inline project/cwd/repo substring operators including repo_root on external worktrees", () => {
+    expect(run({ query: "cwd:task-wt-1" })).toEqual(["app-wt", "other-wt"]);
+    expect(run({ query: "project:my-" })).toEqual(["my-app"]);
+    expect(run({ query: "repo:/home/user/repos/app" })).toEqual(["app-main", "app-wt"]);
+  });
+
+  it("composes project facet pills and inline cwd/project operators with AND", () => {
+    const combined = evalFilter({ projects: ["app"], query: "cwd:task-wt-1" });
+    expect(combined.sessions.map((s) => s.session_id)).toEqual(["app-wt"]);
+    expect(combined.plan.code).toBe(
+      'session.where(s => s.project === "app" && (/task-wt-1/i.test(s.project) || /task-wt-1/i.test(s.cwd) || /task-wt-1/i.test(s.repoRoot)))',
+    );
+  });
+
+  it("preserves external worktree sessions matched via cwd and repo_root in edited customPlanCode", () => {
+    const withArchivedWt = [
+      ...list,
+      mkSession("app-wt-archived", {
+        cwd: "/home/user/workspace/task-wt-1",
+        repo_root: "/home/user/repos/app",
+        archived: true,
+      }),
+    ];
+    const evalWithArchived = (patch: Partial<AgentDimensionFilters>) =>
+      applyDimensionFilters(withArchivedWt, { ...DEFAULT_DIMENSION_FILTERS, ...patch }, baseCtx);
+    const appendNotArchived = (code: string) => code.replace(/\)$/, " && !s.archived)");
+
+    // 1. cwd:task-wt-1 edited with && !s.archived keeps active external worktrees matched via cwd
+    const cwdBase = evalWithArchived({ query: "cwd:task-wt-1", searchAsCode: true });
+    const cwdEdited = evalWithArchived({
+      query: "cwd:task-wt-1",
+      searchAsCode: true,
+      customPlanCode: appendNotArchived(cwdBase.plan.code),
+    });
+    expect(cwdEdited.sessions.map((s) => s.session_id)).toEqual(["app-wt", "other-wt"]);
+
+    // 2. repo:repos/app edited with && !s.archived keeps external worktree matched via repo_root and excludes /repos/my-app
+    const repoBase = evalWithArchived({ query: "repo:repos/app", searchAsCode: true });
+    const repoEdited = evalWithArchived({
+      query: "repo:repos/app",
+      searchAsCode: true,
+      customPlanCode: appendNotArchived(repoBase.plan.code),
+    });
+    expect(repoEdited.sessions.map((s) => s.session_id)).toEqual(["app-main", "app-wt"]);
+
+    // 3. Combined pill projects: ["app"] + query: "cwd:task-wt-1" edited with && !s.archived keeps app-wt
+    const combinedBase = evalWithArchived({ projects: ["app"], query: "cwd:task-wt-1", searchAsCode: true });
+    const combinedEdited = evalWithArchived({
+      projects: ["app"],
+      query: "cwd:task-wt-1",
+      searchAsCode: true,
+      customPlanCode: appendNotArchived(combinedBase.plan.code),
+    });
+    expect(combinedEdited.sessions.map((s) => s.session_id)).toEqual(["app-wt"]);
+
+    // 4. Negated OR-group excludes matching worktree sessions
+    const negatedOr = evalFilter({
+      searchAsCode: true,
+      customPlanCode:
+        "session.where(s => !( /task-wt-1/i.test(s.project) || /task-wt-1/i.test(s.cwd) || /task-wt-1/i.test(s.repoRoot) ))",
+    });
+    expect(negatedOr.sessions.map((s) => s.session_id)).toEqual(["app-main", "my-app", "apps-other", "docs"]);
+
+    // 5. Per-branch negation inside OR-group and standalone cwd/repoRoot clauses
+    const perBranchNeg = evalFilter({
+      searchAsCode: true,
+      customPlanCode:
+        "session.where(s => (!/repos\\/app$/i.test(s.repoRoot) || /task-wt-1/i.test(s.cwd)) && s.repoRoot !== \"repos/docs\")",
+    });
+    expect(perBranchNeg.sessions.map((s) => s.session_id)).toEqual(["app-wt", "my-app", "apps-other", "other-wt"]);
+
+    const standaloneFields = evalFilter({
+      searchAsCode: true,
+      customPlanCode: 'session.where(s => s.cwd === "task-wt-1" && /repos\\/app$/i.test(s.repoRoot))',
+    });
+    expect(standaloneFields.sessions.map((s) => s.session_id)).toEqual(["app-wt"]);
+
+    // 6. Invalid regex while typing inside an OR-group does not throw or falsely fail valid branches
+    const typingInvalid = evalFilter({
+      searchAsCode: true,
+      customPlanCode: "session.where(s => (/[unclosed/i.test(s.project) || /task-wt-1/i.test(s.cwd)))",
+    });
+    expect(typingInvalid.sessions.map((s) => s.session_id)).toEqual(["app-wt", "other-wt"]);
   });
 });

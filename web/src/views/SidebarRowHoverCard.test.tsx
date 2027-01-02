@@ -3,7 +3,7 @@ import { showFullSidebar } from "../test/placed-entries";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { t } from "../i18n";
+import { initI18n, t } from "../i18n";
 import { refreshAgentSessions, type AgentSession } from "../lib/agents";
 import { personalAgentDraftKey } from "../lib/agent-more";
 import { resetAgentsDisplay, seedAgentsDisplay } from "../lib/agents-display";
@@ -463,5 +463,63 @@ describe("sidebar row hover details", () => {
     }];
     const compactMain = render(<PersonaRow {...common} main={waitingBase} />);
     expect(compactMain.querySelector('[data-shape="wait"]')?.getAttribute("title")).toBe(`${stateName("bg_waiting")} · Wait for build sign-off · 等外部进展 · Release CI`);
+  });
+
+  it("shows localized main repository under workspace for linked worktrees and omits it for main checkouts and non-git rows", async () => {
+    const linkedWorktree: Session = {
+      ...session,
+      session_id: "wt-1",
+      title: "Implement billing webhook",
+      cwd: "/home/user/workspace/task-wt-1",
+      workspace_cwd: "/home/user/workspace/task-wt-1",
+      worktree: "/home/user/workspace/task-wt-1",
+      repo_root: "/home/user/repos/app",
+      branch: "feature/task-1",
+    };
+
+    try {
+      for (const [lang, expectedMainRepo] of [
+        ["en", "Main repository: app · ~/repos/app"],
+        ["zh-Hans", "主仓库：app · ~/repos/app"],
+        ["ja", "メインリポジトリ：app · ~/repos/app"],
+      ] as const) {
+        await initI18n(lang);
+        const row = render(<SessionRow {...common} s={linkedWorktree} k="s:studio/wt-1" to={{ name: "session", mid: "studio", sid: "wt-1" }} onMenu={() => {}} />);
+        enter(row);
+        await dwell();
+        const mainRepoEl = card()?.querySelector("[data-sidebar-hover-main-repo]");
+        expect(mainRepoEl?.textContent).toBe(expectedMainRepo);
+        expect(metadata()[t("sidebar-row-hover.workspace")]).toContain("/home/user/workspace/task-wt-1");
+        expect(metadata()[t("sidebar-row-hover.workspace")]).toContain(expectedMainRepo);
+        expect(metadata()[t("sidebar-row-hover.branch")]).toBe("feature/task-1");
+        act(() => row.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+      }
+
+      // Older node omits `worktree`, but external `cwd` outside `repo_root` still shows main repository.
+      await initI18n("en");
+      const legacyWt: Session = { ...linkedWorktree, session_id: "wt-legacy", worktree: undefined };
+      const legacyRow = render(<SessionRow {...common} s={legacyWt} k="s:studio/wt-legacy" to={{ name: "session", mid: "studio", sid: "wt-legacy" }} onMenu={() => {}} />);
+      enter(legacyRow);
+      await dwell();
+      expect(card()?.querySelector("[data-sidebar-hover-main-repo]")?.textContent).toBe("Main repository: app · ~/repos/app");
+      act(() => legacyRow.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+
+      // Main checkout, main-checkout subdirectory (with or without `worktree`), and non-git sessions omit main repo.
+      const omitCases: Session[] = [
+        { ...linkedWorktree, session_id: "main-co", cwd: "/home/user/repos/app", workspace_cwd: "/home/user/repos/app", worktree: "/home/user/repos/app" },
+        { ...linkedWorktree, session_id: "main-sub", cwd: "/home/user/repos/app/packages/ui", workspace_cwd: "/home/user/repos/app/packages/ui", worktree: "/home/user/repos/app" },
+        { ...linkedWorktree, session_id: "main-sub-legacy", cwd: "/home/user/repos/app/packages/ui", workspace_cwd: "/home/user/repos/app/packages/ui", worktree: undefined },
+        { ...linkedWorktree, session_id: "non-git", repo_root: undefined, worktree: undefined },
+      ];
+      for (const s of omitCases) {
+        const r = render(<SessionRow {...common} s={s} k={`s:studio/${s.session_id}`} to={{ name: "session", mid: "studio", sid: s.session_id }} onMenu={() => {}} />);
+        enter(r);
+        await dwell();
+        expect(card()?.querySelector("[data-sidebar-hover-main-repo]"), s.session_id).toBeNull();
+        act(() => r.dispatchEvent(new PointerEvent("pointerout", { pointerType: "mouse", bubbles: true, relatedTarget: document.body })));
+      }
+    } finally {
+      await initI18n("zh-Hans");
+    }
   });
 });

@@ -23,7 +23,12 @@ func NewFolderWorkspace(kind string, space host.Space) FolderWorkspace {
 
 // PlaceInFolders maps each folder-backed session in list into its matching
 // terminal host workspace (or normalized project space) using injected host
-// predicates so the node root stays free of pure placement logic.
+// predicates so the node root stays free of pure placement logic. When no
+// terminal host workspace owns a session's folder and the session belongs to a
+// linked git worktree whose absolute RepoRoot resolves to another directory, it
+// is placed into its main repository's space without polluting Codex App
+// project ownership; subdirectories of the main checkout and ancestor folders
+// containing RepoRoot stay in their own spaces.
 func PlaceInFolders(
 	list []proto.Session,
 	workspaces []FolderWorkspace,
@@ -55,12 +60,32 @@ func PlaceInFolders(
 		if folder == "" {
 			continue
 		}
-		dir := rowDir(s, folder)
-		if dir == "" {
-			continue
+		origDir := rowDir(s, folder)
+		dir := origDir
+		redirected := false
+		if origDir == "" {
+			if !filepath.IsAbs(s.RepoRoot) || filepath.Clean(s.RepoRoot) == filepath.Clean(folder) {
+				continue
+			}
+			repoDir := rowDir(s, s.RepoRoot)
+			if repoDir == "" || !isLinkedWorktree(s, folder, origDir, repoDir, rowDir, folderKey) {
+				continue
+			}
+			dir = repoDir
+			redirected = true
+		} else if _, hasWS := joined[folderKey(origDir)]; !hasWS && filepath.IsAbs(s.RepoRoot) &&
+			filepath.Clean(s.RepoRoot) != origDir {
+			if repoDir := rowDir(s, s.RepoRoot); repoDir != "" && folderKey(repoDir) != folderKey(origDir) &&
+				isLinkedWorktree(s, folder, origDir, repoDir, rowDir, folderKey) {
+				dir = repoDir
+				redirected = true
+			}
 		}
 		rows = append(rows, row{i, dir})
 		k := folderKey(dir)
+		if redirected {
+			continue
+		}
 		if _, ok := joined[k]; ok || s.SpaceKind != codexAppKind || !strings.HasPrefix(s.SpaceID, projectSpace) || s.SpaceName == "" {
 			continue
 		}
@@ -86,6 +111,68 @@ func PlaceInFolders(
 		}
 		s.SpaceID, s.SpaceName, s.SpaceIndex, s.ParentSpaceID = projectSpace+r.dir, o.name, o.index, ""
 	}
+}
+
+func isLinkedWorktree(
+	s *proto.Session,
+	folder, origDir, repoDir string,
+	rowDir func(*proto.Session, string) string,
+	folderKey func(string) string,
+) bool {
+	repoKey := folderKey(repoDir)
+	var origKey, folderNormKey, cleanRepoKey string
+	if origDir != "" {
+		origKey = folderKey(origDir)
+		if withinFolder(repoKey, origKey) {
+			return false
+		}
+	} else {
+		folderNormKey = folderKey(filepath.Clean(folder))
+		cleanRepoKey = folderKey(filepath.Clean(s.RepoRoot))
+		if withinFolder(cleanRepoKey, folderNormKey) || withinFolder(repoKey, folderNormKey) {
+			return false
+		}
+	}
+	if s.Worktree != "" {
+		if !filepath.IsAbs(s.Worktree) {
+			return false
+		}
+		if wtDir := rowDir(s, s.Worktree); wtDir != "" {
+			return folderKey(wtDir) != repoKey
+		}
+		if origDir == "" {
+			wtKey := folderKey(filepath.Clean(s.Worktree))
+			return wtKey != cleanRepoKey && wtKey != repoKey
+		}
+		return false
+	}
+	if origDir != "" {
+		return !withinFolder(origKey, repoKey)
+	}
+	return !withinFolder(folderNormKey, cleanRepoKey) && !withinFolder(folderNormKey, repoKey)
+}
+
+func withinFolder(pathKey, rootKey string) bool {
+	if pathKey == "" || rootKey == "" {
+		return false
+	}
+	p := normalizeFolderKey(pathKey)
+	r := normalizeFolderKey(rootKey)
+	return p == r ||
+		(r == "/" && strings.HasPrefix(p, "/")) ||
+		(strings.HasSuffix(r, "/") && strings.HasPrefix(p, r)) ||
+		strings.HasPrefix(p, r+"/")
+}
+
+func normalizeFolderKey(k string) string {
+	k = strings.ReplaceAll(k, `\`, "/")
+	for len(k) > 1 && strings.HasSuffix(k, "/") {
+		if len(k) == 3 && k[1] == ':' && ((k[0] >= 'a' && k[0] <= 'z') || (k[0] >= 'A' && k[0] <= 'Z')) {
+			break
+		}
+		k = k[:len(k)-1]
+	}
+	return k
 }
 
 func numberedBefore(ai int32, an string, bi int32, bn string) bool {

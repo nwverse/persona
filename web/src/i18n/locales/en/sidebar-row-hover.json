@@ -9,6 +9,7 @@
   "todo": "To-do",
   "tool": "Tool",
   "workspace": "Workspace",
+  "main_repo": "Main repository: {repo} · {path}",
   "background_work": "Background work",
   "task_count_one": "{count} task",
   "task_count_other": "{count} tasks"

@@ -9,6 +9,7 @@
   "todo": "待办",
   "tool": "工具",
   "workspace": "工作目录",
+  "main_repo": "主仓库：{repo} · {path}",
   "background_work": "后台进展",
   "task_count_one": "{count} 项任务",
   "task_count_other": "{count} 项任务"

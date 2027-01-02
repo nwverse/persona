@@ -512,21 +512,41 @@ export function compileSearchAsCode(
     });
   }
 
-  // 2. Detect projects from filter pills, operators, or natural language mentions
-  const projectTargets = new Set<string>([...filters.projects.map((p) => p.toLowerCase()), ...parsed.projects]);
+  // 2. Detect projects from filter pills (exact match) vs operators / natural language mentions (substring match)
+  const pillProjects = new Set<string>(filters.projects.map((p) => p.toLowerCase()));
+  const queryProjects = new Set<string>(parsed.projects);
   for (const p of nl ? facets.projects : []) {
     const pid = p.id.toLowerCase();
     if (pid.length >= 2 && parsed.terms.some((w) => w.toLowerCase() === pid)) {
-      projectTargets.add(pid);
+      queryProjects.add(pid);
     }
   }
-  if (projectTargets.size > 0) {
-    const list = [...projectTargets];
-    clauses.push(list.length === 1 ? `s.project === ${JSON.stringify(list[0])}` : `/${list.map(escapeRegexLiteral).join("|")}/i.test(s.project)`);
+  const projectTargets = new Set<string>([...pillProjects, ...queryProjects]);
+  if (pillProjects.size > 0) {
+    const pillList = [...pillProjects];
+    clauses.push(
+      pillList.length === 1
+        ? `s.project === ${JSON.stringify(pillList[0])}`
+        : `/^(?:${pillList.map(escapeRegexLiteral).join("|")})$/i.test(s.project)`,
+    );
+    predicates.push((s) => {
+      const proj = sessionProjectName(s).toLowerCase();
+      return pillList.some((target) => proj === target);
+    });
+  }
+  if (queryProjects.size > 0) {
+    const queryList = [...queryProjects];
+    if (queryList.length === 1 && parsed.projects.length === 0) {
+      clauses.push(`s.project === ${JSON.stringify(queryList[0])}`);
+    } else {
+      const pattern = `/${queryList.map(escapeRegexLiteral).join("|")}/i`;
+      clauses.push(`(${pattern}.test(s.project) || ${pattern}.test(s.cwd) || ${pattern}.test(s.repoRoot))`);
+    }
     predicates.push((s) => {
       const proj = sessionProjectName(s).toLowerCase();
       const cwd = (s.cwd || "").toLowerCase();
-      return list.some((target) => proj.includes(target) || cwd.includes(target));
+      const repoRoot = (s.repo_root || "").toLowerCase();
+      return queryList.some((target) => proj.includes(target) || cwd.includes(target) || repoRoot.includes(target));
     });
   }
 
@@ -658,10 +678,28 @@ export function compileSearchAsCode(
   };
 }
 
+const CUSTOM_TEST_FIELDS = "machine|project|cwd|repoRoot|harness|model|title";
+const CUSTOM_EQ_FIELDS = "machine|project|cwd|repoRoot|harness|model|state|title";
+const REGEX_LITERAL_BODY = "(?:\\\\.|[^\\\\/])+";
+const TEST_CLAUSE_SRC = `(?:(!)\\s*)?\\/(${REGEX_LITERAL_BODY})\\/[a-z]*\\.test\\(\\s*s\\.(${CUSTOM_TEST_FIELDS})\\s*\\)`;
+const TEST_CLAUSE_NONCAP_SRC = `(?:!\\s*)?\\/${REGEX_LITERAL_BODY}\\/[a-z]*\\.test\\(\\s*s\\.(?:${CUSTOM_TEST_FIELDS})\\s*\\)`;
+const CUSTOM_EQ_RE = new RegExp(`s\\.(${CUSTOM_EQ_FIELDS})\\s*([!=]==)\\s*["']([^"']+)["']`, "g");
+const CUSTOM_TEST_RE = new RegExp(TEST_CLAUSE_SRC, "g");
+const CUSTOM_OR_GROUP_RE = new RegExp(
+  `(?:(!)\\s*)?\\(\\s*(${TEST_CLAUSE_NONCAP_SRC}(?:\\s*\\|\\|\\s*${TEST_CLAUSE_NONCAP_SRC})*)\\s*\\)`,
+  "g",
+);
+const CUSTOM_FLAG_PATTERNS = (["isPinned", "hasErrors", "archived"] as const).map((flag) => ({
+  flag,
+  re: new RegExp(`(?:(!)\\s*)?\\bs\\.${flag}\\b`, "g"),
+}));
+
 function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boolean {
   const record: Record<string, string | boolean> = {
     machine: s.machine_id.toLowerCase(),
     project: sessionProjectName(s).toLowerCase(),
+    cwd: (s.cwd || "").toLowerCase(),
+    repoRoot: (s.repo_root || "").toLowerCase(),
     harness: sessionHarnessId(s).toLowerCase(),
     model: sessionModelId(s).toLowerCase(),
     state: activityOf(s),
@@ -670,7 +708,35 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
     hasErrors: sessionHasError(s, ctx.interactions),
     archived: Boolean(s.archived),
   };
-  for (const m of code.matchAll(/s\.(machine|project|harness|model|state|title)\s*([!=]==)\s*["']([^"']+)["']/g)) {
+
+  let orFailed = false;
+  const remaining = code.replace(CUSTOM_OR_GROUP_RE, (_full, outerBang: string | undefined, body: string) => {
+    if (orFailed) return " ";
+    const outerNegated = outerBang === "!";
+    let hasValidBranch = false;
+    let groupMatched = false;
+    for (const branch of body.matchAll(CUSTOM_TEST_RE)) {
+      try {
+        const branchNegated = branch[1] === "!";
+        const re = new RegExp(branch[2], "i");
+        hasValidBranch = true;
+        const matched = re.test(String(record[branch[3]] ?? ""));
+        if (branchNegated ? !matched : matched) {
+          groupMatched = true;
+          break;
+        }
+      } catch {
+        // ignore invalid user regex while typing
+      }
+    }
+    if (hasValidBranch && (outerNegated ? groupMatched : !groupMatched)) {
+      orFailed = true;
+    }
+    return " ";
+  });
+  if (orFailed) return false;
+
+  for (const m of remaining.matchAll(CUSTOM_EQ_RE)) {
     const field = m[1];
     const eq = m[2] === "===";
     const target = m[3].toLowerCase();
@@ -679,7 +745,7 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
       : String(record[field] ?? "").includes(target);
     if (eq ? !matched : matched) return false;
   }
-  for (const m of code.matchAll(/(!?)\s*\/((?:\\.|[^\\/])+)\/[a-z]*\.test\(s\.(machine|project|harness|model|title)\)/g)) {
+  for (const m of remaining.matchAll(CUSTOM_TEST_RE)) {
     try {
       const negated = m[1] === "!";
       const re = new RegExp(m[2], "i");
@@ -689,8 +755,8 @@ function evaluateCustomPlanCode(code: string, s: Session, ctx: EvalContext): boo
       // ignore invalid user regex while typing
     }
   }
-  for (const flag of ["isPinned", "hasErrors", "archived"] as const) {
-    for (const m of code.matchAll(new RegExp(`(!?)\\s*\\bs\\.${flag}\\b`, "g"))) {
+  for (const { flag, re } of CUSTOM_FLAG_PATTERNS) {
+    for (const m of remaining.matchAll(re)) {
       const negated = m[1] === "!";
       if (negated ? Boolean(record[flag]) : !record[flag]) return false;
     }

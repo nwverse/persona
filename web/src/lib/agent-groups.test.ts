@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { agentGrouping, type AgentMutes, awaitsReply, buildAgentGroups, hostsOf, isWaiting, isQuiet, justFinished, replyAsk, sessionHost, splitAgentSessions, todoSessionOrder } from "./agent-groups";
+import { agentGrouping, type AgentMutes, awaitsReply, buildAgentGroups, buildSpaces, hostsOf, isWaiting, isQuiet, justFinished, replyAsk, sessionHost, splitAgentSessions, todoSessionOrder } from "./agent-groups";
 import { byAttention } from "./format";
+import { spaceView } from "./space-page";
 import type { AgentState, Machine, Session } from "./types";
 
 const machines: Machine[] = [
@@ -161,5 +162,80 @@ describe("waiting in the background (#6045)", () => {
     const groups = buildAgentGroups(all, machines, "state", { spaces: [], sessions: [] });
     expect(groups.map((g) => [g.key, ids(g.sessions)])).toEqual([["state:working", ["busy", "sleeping"]], ["state:idle", ["woken"]]]);
 
+  });
+});
+
+describe("buildSpaces server-first placement", () => {
+  const hostMachines: Machine[] = [{ id: "m1", name: "Machine 1", online: true }];
+  const placed = (id: string, patch: Partial<Session>): Session =>
+    session(id, "working", { machine_id: "m1", ...patch });
+
+  it("groups node-placed main-checkout and linked-worktree sessions into one space consistent with spaceView while keeping distinct spaces separate", () => {
+    const sessions = [
+      placed("main", {
+        cwd: "/home/user/repos/app",
+        repo_root: "/home/user/repos/app",
+        space_id: "codex-project:/home/user/repos/app",
+        space_name: "app",
+        space_index: 0,
+        slot_index: 0,
+      }),
+      placed("wt-codex", {
+        cwd: "/home/user/workspace/task-wt-1",
+        repo_root: "/home/user/repos/app",
+        space_id: "codex-project:/home/user/repos/app",
+        space_name: "app",
+        space_index: 0,
+        slot_index: 1,
+      }),
+      placed("wt-runtime", {
+        cwd: "/home/user/workspace/task-wt-2",
+        repo_root: "/home/user/repos/app",
+        source_kind: "runtime",
+        source_instance_id: "antigravity",
+        space_id: "codex-project:/home/user/repos/app",
+        space_name: "app",
+        space_index: 0,
+        slot_index: 2,
+      }),
+      placed("wt-ws", {
+        cwd: "/home/user/workspace/task-wt-1",
+        repo_root: "/home/user/repos/app",
+        space_id: "w5",
+        space_name: "wt-ws",
+        space_index: 1,
+        slot_index: 0,
+      }),
+      placed("subpkg", {
+        cwd: "/home/user/repos/app/packages/ui",
+        repo_root: "/home/user/repos/app",
+        space_id: "codex-project:/home/user/repos/app/packages/ui",
+        space_name: "ui",
+        space_index: 2,
+        slot_index: 0,
+      }),
+      placed("notes", {
+        cwd: "/home/user/notes",
+        repo_root: undefined,
+        space_id: "codex-project:/home/user/notes",
+        space_name: "notes",
+        space_index: 3,
+        slot_index: 0,
+      }),
+    ];
+
+    const { spaces, loose } = buildSpaces(sessions, hostMachines);
+    expect(loose).toEqual([]);
+    expect(spaces.map((sp) => [sp.key, sp.name, ids(sp.sessions)])).toEqual([
+      ["m1/codex-project:/home/user/repos/app", "app", ["main", "wt-codex", "wt-runtime"]],
+      ["m1/w5", "wt-ws", ["wt-ws"]],
+      ["m1/codex-project:/home/user/repos/app/packages/ui", "ui", ["subpkg"]],
+      ["m1/codex-project:/home/user/notes", "notes", ["notes"]],
+    ]);
+    expect(ids(spaceView(sessions, "m1", "app").live)).toEqual(["main", "wt-codex", "wt-runtime"]);
+    for (const sp of spaces) {
+      expect("index" in sp).toBe(false);
+      expect(ids(spaceView(sessions, "m1", sp.name).live)).toEqual(ids(sp.sessions));
+    }
   });
 });
