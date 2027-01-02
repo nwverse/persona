@@ -73,7 +73,7 @@ func (s *Service) gateDigestBatchesForPolicy(ctx context.Context, order []string
 func (s *Service) markPressing(list []supervisequeue.Signal, next time.Time) {
 	loc := s.location(context.Background())
 	taskSupervisionOf(s).MarkPriority(digestNotices(list), func(id string) bool {
-		t, ok := s.todoNow(id)
+		t, ok := s.book().Now(id)
 		return ok && t.PressingBy(next, loc)
 	})
 }
