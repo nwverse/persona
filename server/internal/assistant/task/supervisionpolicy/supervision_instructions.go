@@ -5,8 +5,10 @@ import (
 	"fmt"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole/supervisionroleadapt"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -65,23 +67,37 @@ func (s *Component) Instructions(ctx context.Context, machine, id string) (strin
 // supervisionInstructionsWithRole is Instructions with the role the policy was written for, as the node's
 // supervision_role names it (SupervisionRoleNone with no policy). It reads one Settings snapshot.
 func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine, id string) (string, assistantwire.SupervisionRole, error) {
+	text, role, _, err := s.supervisionInstructionsWithSettings(ctx, machine, id)
+	return text, role, err
+}
+
+func (s *Component) supervisionInstructionsWithSettings(ctx context.Context, machine, id string) (string, assistantwire.SupervisionRole, Settings, error) {
 	cfg := s.host.Settings(ctx)
 	if id == "" {
-		return "", assistantwire.SupervisionRoleNone, nil
+		return "", assistantwire.SupervisionRoleNone, cfg, nil
 	}
 	main := id == cfg.SupMain()
 	if main {
 		if machine != cfg.SupMainMachine() {
-			return "", assistantwire.SupervisionRoleNone, nil
+			return "", assistantwire.SupervisionRoleNone, cfg, nil
 		}
-	} else if machine != cfg.SupMachine() && !(s.host.SupervisionRoleOf(ctx, id).IsLeader() && s.host.SameMachine(machine, s.host.DirectionMachine(ctx, cfg, id))) {
-		return "", assistantwire.SupervisionRoleNone, nil
+	} else if machine != cfg.SupMachine() {
+		if !s.host.SupervisionRoleOf(ctx, id).IsLeader() {
+			return "", assistantwire.SupervisionRoleNone, cfg, nil
+		}
+		dirMachine, _ := s.host.DirectionTarget(ctx, cfg, id)
+		if !s.host.SameMachine(machine, dirMachine) {
+			return "", assistantwire.SupervisionRoleNone, cfg, nil
+		}
 	}
 	c, known := s.host.Session(ctx, machine, id)
 	if known && RuntimeLacks(c) {
-		return "", assistantwire.SupervisionRoleNone, nil
+		return "", assistantwire.SupervisionRoleNone, cfg, nil
 	}
-	background := (id == cfg.SupBackground() && cfg.SupBackgroundMachine() == machine) || s.host.IsBackgroundCallerOn(ctx, machine, id)
+	background := id == cfg.SupBackground() && cfg.SupBackgroundMachine() == machine
+	if !background {
+		_, background = s.host.BackgroundRole(ctx, machine, id)
+	}
 	leader := s.host.SupervisionRoleOf(ctx, id).IsLeader()
 	side := !main && !background && !leader
 	if side {
@@ -91,26 +107,26 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 		// constant bytes and the role fingerprint stable, while each supervision call is rechecked by
 		// the server's live authorization (#41245).
 		if known && !c.Assistant {
-			return "", assistantwire.SupervisionRoleNone, nil
+			return "", assistantwire.SupervisionRoleNone, cfg, nil
 		}
 		openTask, activeNotes, err := s.host.SideFacts(ctx, machine, id)
 		if err != nil {
-			return "", assistantwire.SupervisionRoleNone, err
+			return "", assistantwire.SupervisionRoleNone, cfg, err
 		}
 		eligible := openTask || activeNotes
 		if !eligible {
 			// A role already recorded keeps the fixed safety instruction stable after the last task closes or moves.
 			if _, ok := s.host.WorkingSupervisionRole(ctx, machine, id); !ok {
-				return "", assistantwire.SupervisionRoleNone, nil
+				return "", assistantwire.SupervisionRoleNone, cfg, nil
 			}
 		}
 	}
 	// Only a candidate supervisor needs this fail-closed check. An unreadable guest
 	// registry must not stop ordinary chats that would receive no role policy anyway.
-	if guest, err := s.host.GuestOf(ctx, machine, id); err != nil {
-		return "", assistantwire.SupervisionRoleNone, err
-	} else if guest {
-		return "", assistantwire.SupervisionRoleNone, nil
+	if ident, err := s.host.ConversationIdentity(ctx, machine, id); err != nil {
+		return "", assistantwire.SupervisionRoleNone, cfg, err
+	} else if ident.guest {
+		return "", assistantwire.SupervisionRoleNone, cfg, nil
 	}
 	role := supervisionrole.RoleSide()
 	switch {
@@ -121,14 +137,14 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 	case leader:
 		role = supervisionrole.RoleLeader()
 	}
-	idle := s.host.LeadIdle(c, known)
+	idle := leadIdle(c, known)
 	if idle {
 		if err := s.host.RecordSupervisionRole(ctx, machine, id, role); err != nil {
 			// Role persistence must not add a new owner-send failure mode. Without a durable baseline, retain the legacy
 			// complete policy for this send and retry the compact selection on a later idle send.
 			policy := prompts.RenderSupervisionInstructions()
 			text, lerr := s.leaderPolicy(ctx, id, policy, false, role, cfg)
-			return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role), lerr
+			return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role), cfg, lerr
 		}
 	}
 	policyRole := role
@@ -140,7 +156,7 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 			// presenting a new fingerprint that the node must refuse as busy.
 			policy := prompts.RenderSupervisionInstructions()
 			text, lerr := s.leaderPolicy(ctx, id, policy, false, role, cfg)
-			return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role), lerr
+			return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(role).Role), cfg, lerr
 		}
 	}
 	// The role this send's fingerprint is written for: the held role while a process works, else the proposed role.
@@ -151,7 +167,7 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 	// both wait for an idle send and roll back together if that send is refused. Former leaders keep remaining tasks as
 	// side supervisors.
 	text, err := s.leaderPolicy(ctx, id, policy, idle, role, cfg)
-	return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(policyRole).Role), err
+	return text, assistantwire.SupervisionRole(supervisionroleadapt.Store(policyRole).Role), cfg, err
 }
 
 // PutInstructions writes into p, the params of a send, start or warm start to machine's conversation id, the policy it
@@ -161,7 +177,7 @@ func (s *Component) supervisionInstructionsWithRole(ctx context.Context, machine
 func (s *Component) PutInstructions(ctx context.Context, machine, id string, p map[string]any, codeMode *bool, codeModeLevel string) error {
 	// Always overwrite caller input, including empty roles, so demotion clears the node's
 	// process fingerprint instead of retaining an earlier conversation's policy.
-	text, wireRole, err := s.supervisionInstructionsWithRole(ctx, machine, id)
+	text, wireRole, cfg, err := s.supervisionInstructionsWithSettings(ctx, machine, id)
 	if err != nil {
 		return err
 	}
@@ -191,7 +207,11 @@ func (s *Component) PutInstructions(ctx context.Context, machine, id string, p m
 	} else {
 		delete(p, "supervision_role")
 	}
-	putDirectLeader(p, wireRole == assistantwire.SupervisionRoleLeader && s.host.LeaderDirectOn(ctx, id))
+	directLeader := false
+	if wireRole == assistantwire.SupervisionRoleLeader && id != "" {
+		_, directLeader = s.host.DirectionTarget(ctx, cfg, id)
+	}
+	putDirectLeader(p, directLeader)
 	// A tone card rides style_instructions (docs/assistant/tone-cards.md), never the caller's: left out (the node keeps what
 	// it has) on a node that cannot take it and wherever ToneSessionBlock cannot tell; "" clears one where none applies.
 	delete(p, "style_instructions")
@@ -213,6 +233,7 @@ func (s *Component) ToneSessionBlock(ctx context.Context, machine, id string, p 
 		return "", "", false, false
 	}
 	v := tonecards.NewSession(id).Public(p["public"] == true).Slot(placed && p != nil).Snapshot(placed && p == nil)
+	twin := false
 	if id == "" { // a start or a warm spare: what its params and the manager's start context say
 		startup, _ := ctx.Value(Startup{}).(supervisionrole.Role)
 		origin, _ := p["origin"].(string)
@@ -221,22 +242,33 @@ func (s *Component) ToneSessionBlock(ctx context.Context, machine, id string, p 
 	} else {
 		c, known := s.host.Session(ctx, machine, id)
 		cfg := s.host.Settings(ctx)
-		origin, ref, ext, found, oerr := s.host.ConversationOriginOf(ctx, machine, id)
-		if !found { // not noted: as the node lists it ("" never carries a card unless main or a direction)
+		ident, gerr := s.host.ConversationIdentity(ctx, machine, id)
+		origin, ref, ext := ident.origin, ident.ref, ident.ext
+		if !ident.originFound { // not noted: as the node lists it ("" never carries a card unless main or a direction)
 			origin, ref, ext = c.Origin, c.OriginRef, c.OpenedBy
 		}
-		guest, gerr := s.host.GuestOf(ctx, machine, id) // unreadable origins or guests: unknown, the node keeps its card
-		v = v.Known(known && c.Assistant && oerr == nil && gerr == nil).Origin(origin, ref, ext).Guest(guest).
-			Main(id == cfg.SupMain() && machine == cfg.SupMainMachine() || s.host.SupervisionRoleOf(ctx, id).IsLeader() && s.host.SameMachine(machine, s.host.DirectionMachine(ctx, cfg, id))).
-			Background(s.host.IsBackgroundSession(ctx, id) || s.host.IsBackgroundCallerOn(ctx, machine, id)).
-			Scheduled(origin == conversationhistory.OriginTask && s.host.RunsScheduledTask(ctx, id))
-		if place, first, known, busy := s.host.TwinPlace(id, origin == conversationhistory.OriginInbox); busy {
-			return "", "", false, false // the Inbox's book is held: leave the twin's card as it is
-		} else if known {
-			v = v.Item(place).First(first)
+		isMain := id == cfg.SupMain() && machine == cfg.SupMainMachine()
+		if !isMain && s.host.SupervisionRoleOf(ctx, id).IsLeader() {
+			dirMachine, _ := s.host.DirectionTarget(ctx, cfg, id)
+			isMain = s.host.SameMachine(machine, dirMachine)
 		}
+		bgSession, bgCaller := s.host.BackgroundRole(ctx, machine, id)
+		v = v.Known(known && c.Assistant && ident.originErr == nil && gerr == nil).Origin(origin, ref, ext).Guest(ident.guest).
+			Main(isMain).
+			Background(bgSession || bgCaller).
+			Scheduled(origin == conversationhistory.OriginTask && ident.scheduled)
+		twin = origin == conversationhistory.OriginInbox
 	}
-	return s.host.ToneBlock(ctx, v)
+	res, ok := s.host.ResolveTone(ctx, id, twin, v)
+	if !ok {
+		return "", "", false, false
+	}
+	return res.block, res.owner, res.carries, res.ownerCleared
+}
+
+// leadIdle reports whether conversation c is idle and safe for a supervision policy update.
+func leadIdle(c proto.Session, known bool) bool {
+	return convpins.LeadIdle(c, known, todoruntime.BackgroundRunning(c))
 }
 
 // sideStartupEligible reports whether a newly created conversation without an explicit startup role
