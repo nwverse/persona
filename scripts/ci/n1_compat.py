@@ -32,6 +32,14 @@ DOCKER = os.environ.get("DOCKER", "docker")
 PROBE = "server/internal/db/n1_compat_test.go"
 STABLE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 GO_TIMEOUT = 900
+POSTGRES_RUN_TIMEOUT = 180
+POSTGRES_READY_TIMEOUT = 90
+POSTGRES_PROBE_TIMEOUT = 20
+POSTGRES_CONNECT_TIMEOUT = 10
+POSTGRES_PORT_TIMEOUT = 60
+POSTGRES_LOGS_TIMEOUT = 10
+POSTGRES_REMOVE_TIMEOUT = 120
+POSTGRES_POLL_INTERVAL = 0.5
 
 
 class Failed(Exception):
@@ -57,28 +65,168 @@ def stable_tags_with_commits():
 
 
 def remove_container(name):
-    subprocess.run([DOCKER, "rm", "-f", name], capture_output=True, timeout=120)
-
-
-def start_postgres(name):
-    subprocess.run([DOCKER, "run", "--detach", "--name", name, "-e", "POSTGRES_USER=persona",
-                    "-e", "POSTGRES_PASSWORD=n1-only", "-e", "POSTGRES_DB=persona", "-p", "127.0.0.1::5432",
-                    "postgres:18-alpine", "-c", "fsync=off", "-c", "synchronous_commit=off",
-                    "-c", "full_page_writes=off"],
-                   check=True, capture_output=True, text=True, timeout=180)
+    """Best-effort forced removal of a disposable container; never masks caller errors."""
     try:
-        deadline = time.monotonic() + 90
-        while subprocess.run([DOCKER, "exec", name, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona",
-                              "-c", "select 1"], capture_output=True, timeout=30).returncode != 0:
-            if time.monotonic() > deadline:
-                raise Failed("Postgres readiness timed out")
-            time.sleep(0.5)
-        port = subprocess.run([DOCKER, "port", name, "5432/tcp"], capture_output=True, text=True,
-                              check=True, timeout=30).stdout.strip().splitlines()[0].rsplit(":", 1)[1]
+        result = subprocess.run(
+            [DOCKER, "rm", "-f", name],
+            capture_output=True, text=True, timeout=POSTGRES_REMOVE_TIMEOUT,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        sys.stderr.write("n1-compat: warning: failed to remove container {0}: {1}\n".format(name, error))
+        return
+    if result.returncode != 0:
+        detail = "\n".join(
+            part for part in ((result.stderr or "").strip(), (result.stdout or "").strip()) if part
+        )
+        if detail and "No such container" not in detail:
+            sys.stderr.write(
+                "n1-compat: warning: docker rm -f {0} exited {1}: {2}\n".format(name, result.returncode, detail[-400:])
+            )
+
+
+def _docker_logs_tail(name, tail=50, timeout=POSTGRES_LOGS_TIMEOUT):
+    """Best-effort tail of a container's logs for timeout diagnostics; never raises."""
+    try:
+        result = subprocess.run(
+            [DOCKER, "logs", "--tail", str(tail), name],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError) as error:
+        return "<docker logs unavailable: {0}>".format(error)
+    out = "\n".join(part for part in ((result.stdout or "").strip(), (result.stderr or "").strip()) if part)
+    if result.returncode != 0:
+        suffix = ": {0}".format(out[-1000:]) if out else ""
+        return "<docker logs exit {0}{1}>".format(result.returncode, suffix)
+    return out[-2000:] if out else "<empty>"
+
+
+def _postgres_timeout_message(name, stage, timeout_seconds, attempts, probe_timeouts, last_rc, last_output):
+    summary = (
+        "Postgres readiness timed out ({stage} after {timeout:.0f}s; "
+        "attempts={attempts}, probe_timeouts={probe_timeouts}"
+    ).format(
+        stage=stage,
+        timeout=timeout_seconds,
+        attempts=attempts,
+        probe_timeouts=probe_timeouts,
+    )
+    if last_rc is not None:
+        summary += ", last_exit={0}".format(last_rc)
+        if last_output:
+            summary += ", last_output={0!r}".format(last_output)
+    summary += ")"
+    logs = _docker_logs_tail(name)
+    return "{0}\ndocker logs --tail 50 {1}:\n{2}".format(summary, name, logs)
+
+
+def start_postgres(name, ready_timeout=POSTGRES_READY_TIMEOUT, probe_timeout=POSTGRES_PROBE_TIMEOUT):
+    started = False
+    ready = False
+    try:
+        try:
+            run_result = subprocess.run(
+                [DOCKER, "run", "--detach", "--name", name, "-e", "POSTGRES_USER=persona",
+                 "-e", "POSTGRES_PASSWORD=n1-only", "-e", "POSTGRES_DB=persona", "-p", "127.0.0.1::5432",
+                 "postgres:18-alpine", "-c", "fsync=off", "-c", "synchronous_commit=off",
+                 "-c", "full_page_writes=off"],
+                capture_output=True, text=True, timeout=POSTGRES_RUN_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            # Docker may have created or started the container before the CLI timed out.
+            started = True
+            raise
+        if run_result.returncode != 0:
+            detail = "\n".join(
+                part for part in ((run_result.stdout or "").strip(), (run_result.stderr or "").strip()) if part
+            )
+            raise Failed("docker run {0} failed (exit {1}): {2}".format(
+                name, run_result.returncode, detail[-400:] or "<no output>"
+            ))
+        started = True
+
+        now = time.monotonic()
+        deadline = now + ready_timeout
+        attempts = 0
+        probe_timeouts = 0
+        last_rc = None
+        last_output = ""
+        while True:
+            remaining = deadline - now
+            if attempts > 0 and remaining <= 0:
+                raise Failed(_postgres_timeout_message(
+                    name, "psql", ready_timeout, attempts, probe_timeouts, last_rc, last_output
+                ))
+            effective_timeout = min(probe_timeout, max(0.1, remaining))
+            connect_timeout = max(1, min(POSTGRES_CONNECT_TIMEOUT, int(effective_timeout)))
+            attempts += 1
+            try:
+                probe = subprocess.run(
+                    [DOCKER, "exec", "-e", "PGCONNECT_TIMEOUT={0}".format(connect_timeout), name,
+                     "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1"],
+                    capture_output=True, text=True, timeout=effective_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                probe_timeouts += 1
+            else:
+                if probe.returncode == 0:
+                    break
+                last_rc = probe.returncode
+                combined = "\n".join(
+                    part for part in ((probe.stdout or "").strip(), (probe.stderr or "").strip()) if part
+                )
+                if combined:
+                    last_output = combined[-400:]
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0:
+                raise Failed(_postgres_timeout_message(
+                    name, "psql", ready_timeout, attempts, probe_timeouts, last_rc, last_output
+                ))
+            time.sleep(min(POSTGRES_POLL_INTERVAL, remaining))
+            now = time.monotonic()
+
+        port_now = time.monotonic()
+        port_deadline = port_now + POSTGRES_PORT_TIMEOUT
+        port_attempts = 0
+        port_timeouts = 0
+        port = None
+        while port is None:
+            port_remaining = port_deadline - port_now
+            if port_attempts > 0 and port_remaining <= 0:
+                raise Failed(_postgres_timeout_message(
+                    name, "docker port", POSTGRES_PORT_TIMEOUT, port_attempts, port_timeouts, None, ""
+                ))
+            port_attempts += 1
+            try:
+                port_result = subprocess.run(
+                    [DOCKER, "port", name, "5432/tcp"],
+                    capture_output=True, text=True, check=True,
+                    timeout=min(probe_timeout, POSTGRES_PORT_TIMEOUT, max(0.1, port_remaining)),
+                )
+            except subprocess.TimeoutExpired:
+                port_timeouts += 1
+                port_now = time.monotonic()
+                port_remaining = port_deadline - port_now
+                if port_remaining <= 0:
+                    raise Failed(_postgres_timeout_message(
+                        name, "docker port", POSTGRES_PORT_TIMEOUT, port_attempts, port_timeouts, None, ""
+                    ))
+                time.sleep(min(POSTGRES_POLL_INTERVAL, port_remaining))
+                port_now = time.monotonic()
+                continue
+            port_lines = [line.strip() for line in (port_result.stdout or "").splitlines() if ":" in line]
+            if not port_lines:
+                detail = "\n".join(
+                    part for part in ((port_result.stdout or "").strip(), (port_result.stderr or "").strip()) if part
+                )
+                raise Failed("docker port returned no mapping for {0}: {1}".format(name, detail[-400:] or "<empty>"))
+            port = port_lines[0].rsplit(":", 1)[1]
+
+        ready = True
         return "postgres://persona:n1-only@127.0.0.1:{0}/persona?sslmode=disable".format(port)
-    except BaseException:
-        remove_container(name)
-        raise
+    finally:
+        if started and not ready:
+            remove_container(name)
 
 
 def go_test(server_dir, pattern, env, label, package="db"):
@@ -211,7 +359,10 @@ def main():
         print("n1-compat: OK ({0} opens and reads the database migrated by HEAD)".format(previous))
     finally:
         if worktree is not None:
-            git("worktree", "remove", "--force", str(worktree), check=False)
+            try:
+                git("worktree", "remove", "--force", str(worktree), check=False)
+            except (subprocess.SubprocessError, OSError) as error:
+                sys.stderr.write("n1-compat: warning: failed to remove worktree {0}: {1}\n".format(worktree, error))
         if temp is not None:
             shutil.rmtree(temp, ignore_errors=True)
         if container:

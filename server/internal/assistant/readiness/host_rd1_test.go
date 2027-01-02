@@ -533,7 +533,8 @@ func newServiceOnRD1(t testing.TB, f *hubRD1, st platform.Store) *Component {
 	}
 	f.SetStore(st)
 	h := &hostRD1{hubRD1: f, prefs: &settingsBookRD1{}, mux: http.NewServeMux()}
-	h.models = models.New(&modelsHostRD1{hostRD1: h})
+	mh := &modelsHostRD1{hostRD1: h}
+	h.models = models.New(mh, models.WithLogicalHistory(nil, mh.PhysicalDeviceLayer))
 	h.models.SetModelsSecret(secretkey.NewWithFallback(""))
 	c := New(h, WithCollaborators(
 		func() *models.Component { return h.models },

@@ -65,9 +65,17 @@ func (r ownerGrantRoutines) Grant(context.Context, string, string, string, strin
 }
 
 func (h ownerGrantHost) newComponent() *Component {
-	return New(h, WithPageRoutines(func() PageRoutines {
-		return ownerGrantRoutines{slotPageRoutines: slotPageRoutines{id: h.id}, page: h.page}
-	}))
+	return New(h,
+		WithPageRoutines(func() PageRoutines {
+			return ownerGrantRoutines{slotPageRoutines: slotPageRoutines{id: h.id}, page: h.page}
+		}),
+		WithViewSettings(func(ctx context.Context) SettingsView {
+			if h.pagesHost != nil {
+				return h.ViewSettings(ctx)
+			}
+			return SettingsView{}
+		}),
+	)
 }
 
 func TestDashboardOwnerRoutine(t *testing.T) {
@@ -137,7 +145,8 @@ func TestDashboardOwnerAlert(t *testing.T) {
 func TestDashboardOwnerTapRouting(t *testing.T) {
 	node := newNodeHubL5()
 	node.setSessions("server", proto.Session{SessionID: "conv-1", Assistant: true})
-	s := New(&pagesHostL5{pagesHost: &pagesHost{fakeHub: node.fakeHub}}, WithMainChat(func(context.Context) (string, string) { return "server", "main-1" }))
+	h := &pagesHostL5{pagesHost: &pagesHost{fakeHub: node.fakeHub}}
+	s := New(h, h.options()...)
 	for _, tc := range []struct {
 		name, kind, machine, ref, target string
 		redirect                         bool

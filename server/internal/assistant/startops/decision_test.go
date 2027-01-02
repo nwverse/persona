@@ -13,8 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -135,11 +135,11 @@ func TestStartReceiptAfterDispatch(t *testing.T) {
 					t.Fatal("each explicit retry should get one attempt")
 				}
 			case observe, query:
-				if row == nil || row.State != db.AssistantStartOpUnknown || sends.Load() != 1 || lookups.Load() != 1 {
+				if row == nil || row.State != startopstore.AssistantStartOpUnknown || sends.Load() != 1 || lookups.Load() != 1 {
 					t.Fatal("expected one dispatch and one receipt query")
 				}
 			default:
-				if row == nil || row.State != db.AssistantStartOpFailed || sends.Load() != 1 || lookups.Load() != 0 {
+				if row == nil || row.State != startopstore.AssistantStartOpFailed || sends.Load() != 1 || lookups.Load() != 0 {
 					t.Fatal("the original refusal should replay")
 				}
 			}

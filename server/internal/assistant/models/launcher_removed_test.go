@@ -266,7 +266,10 @@ func (tc afterRemoval) component(t *testing.T) *Component {
 		}
 	}
 	c := newServiceOn(t, f, st)
-	c.host = segmentHost{resetHost: resetHost{profileHost{f}}, task: tc.task}
+	sh := segmentHost{resetHost: resetHost{profileHost{f}}, task: tc.task}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	if tc.limited {
 		for i, reply := range []string{"reply-1", "reply-2"} { // one alone does not count
 			c.PurposeHealthState().RecordObservedFailure(PurposeHealthKey{Purpose: "assistant", Provider: "launcher." + tc.def, Model: tc.defModel},
@@ -419,7 +422,10 @@ func (tc afterRemoval) sideFixture(t *testing.T) *Component {
 	c := tc.component(t)
 	f := c.host.(segmentHost).serviceHost
 	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Agent: "claude", Launcher: "own", Model: "m-old", Effort: "max"})
-	c.host = sideHost{resetHost{profileHost{f}}, tc.task}
+	sh := sideHost{resetHost{profileHost{f}}, tc.task}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	return c
 }
 

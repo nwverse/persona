@@ -118,7 +118,7 @@ func (c *Component) startModelUsed(ctx context.Context, machine, launcher string
 		return
 	}
 	// Looking up the launcher's own list must not block session publication.
-	c.host.StartEventWrite(func() {
+	c.startEventWrite(func() {
 		c.ModelUsed(context.WithoutCancel(ctx), assistantwire.ModelUsed{MachineID: machine, Launcher: launcher, Model: model})
 	})
 }

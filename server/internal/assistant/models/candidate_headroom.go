@@ -174,10 +174,10 @@ func accountHeadroomFor(a proto.UsageAccount, model string, now time.Time, polic
 
 // UsageAccounts is the merged usage accounts; nil without a fleet.
 func (c *Component) UsageAccounts(ctx context.Context) []proto.UsageAccount {
-	if c.host.DeviceLayer() == nil {
+	if c.deviceLayer() == nil {
 		return nil
 	}
-	return c.host.DeviceLayer().UsageAccounts(ctx)
+	return c.deviceLayer().UsageAccounts(ctx)
 }
 
 // CandidateHeadroomAt is the headroom of launcher + model on machine, given the accounts read once for a dispatch. The
@@ -264,22 +264,22 @@ func (c *Component) candidateHeadroom(ctx context.Context, accounts []proto.Usag
 	}
 	accounts, provider, pool, pooled := sel.accounts, sel.provider, sel.pool, sel.pooled
 	h := headroomOfFor(accounts, provider, sel.model, now, policy)
-	if !h.exhaustedUntil.IsZero() && (!sel.attributed || pooled && c.host.DeviceLayer() != nil &&
-		(!poolWindowsCoverInventory(accounts, c.host.DeviceLayer().UsageGatewayAccounts(), pool) || c.poolAccountsAgedOut(pool, now))) {
+	if !h.exhaustedUntil.IsZero() && (!sel.attributed || pooled && c.deviceLayer() != nil &&
+		(!poolWindowsCoverInventory(accounts, c.deviceLayer().UsageGatewayAccounts(), pool) || c.poolAccountsAgedOut(pool, now))) {
 		h.exhaustedUntil = time.Time{}
 	}
-	if h.Known || h.Stale || c.host.DeviceLayer() == nil {
+	if h.Known || h.Stale || c.deviceLayer() == nil {
 		return h
 	}
 	if pooled {
-		return inventoryHeadroom(c.host.DeviceLayer().UsageGatewayAccounts(), pool, sel.requestedModel, now)
+		return inventoryHeadroom(c.deviceLayer().UsageGatewayAccounts(), pool, sel.requestedModel, now)
 	}
 	if !sel.customGateway {
 		return h
 	}
 	// Prefer gateway-only inventory for unmatched custom gateways, and never fall through to CapacitySnapshot when
 	// local-only subscription accounts for the same provider exist (buildCapacitySnapshot folds local accounts in).
-	if gw := c.host.DeviceLayer().UsageGatewayAccounts(); len(gw.Accounts) > 0 {
+	if gw := c.deviceLayer().UsageGatewayAccounts(); len(gw.Accounts) > 0 {
 		if gh := inventoryHeadroom(gw, GatewayQuotaPool{Provider: provider}, sel.requestedModel, now); gh.Known || gh.Stale {
 			return gh
 		}
@@ -366,17 +366,17 @@ func (c *Component) machineUsageMatchers(ctx context.Context, machine string) (i
 		}
 	}
 	addID(machine)
-	if c.host.DeviceLayer() != nil {
-		addID(c.host.DeviceLayer().Canonical(machine))
+	if c.deviceLayer() != nil {
+		addID(c.deviceLayer().Canonical(machine))
 		if target, canonical, redirected := c.logicalLiveTarget(machine); redirected {
 			addID(target)
 			addID(canonical)
 		}
-		if phys := c.host.PhysicalDeviceLayer(); phys != nil {
+		if phys := c.physicalDeviceLayer(); phys != nil {
 			addID(phys.Canonical(machine))
 		}
 		for _, id := range slices.Clone(ids) {
-			if sum, ok := c.host.DeviceLayer().Summary(id); ok {
+			if sum, ok := c.deviceLayer().Summary(id); ok {
 				addID(sum.ID)
 				addName(sum.Name)
 			}
@@ -502,7 +502,7 @@ func (s *Component) resolveGatewayPoolForBaseURL(ctx context.Context, view manag
 	if found {
 		return matched, true, false
 	}
-	if r, ok := s.host.PhysicalDeviceLayer().(gatewaySourcesForURLReader); ok {
+	if r, ok := s.physicalDeviceLayer().(gatewaySourcesForURLReader); ok {
 		srcs := r.UsageGatewaySourcesForURL(baseURL)
 		if len(srcs) > 1 {
 			return GatewayQuotaPool{}, false, true
@@ -515,8 +515,8 @@ func (s *Component) resolveGatewayPoolForBaseURL(ctx context.Context, view manag
 		}
 		return GatewayQuotaPool{}, false, false
 	}
-	if s.host.DeviceLayer() != nil {
-		if src, ok := s.host.DeviceLayer().UsageGatewaySourceForURL(baseURL); ok {
+	if s.deviceLayer() != nil {
+		if src, ok := s.deviceLayer().UsageGatewaySourceForURL(baseURL); ok {
 			pool := GatewayQuotaPool{Source: src, Provider: "auto"}
 			if pool.Valid() {
 				return pool, true, false
@@ -573,7 +573,7 @@ func poolWindowsCoverInventory(accounts []proto.UsageAccount, inventory proto.Ga
 // poolAccountsAgedOut reports whether an extension pool has an account whose reading is too old to be among the usage
 // accounts. The read is optional and asked of the physical devices, as quotaSnapshots' is.
 func (c *Component) poolAccountsAgedOut(pool GatewayQuotaPool, now time.Time) bool {
-	reader, ok := c.host.PhysicalDeviceLayer().(interface {
+	reader, ok := c.physicalDeviceLayer().(interface {
 		UsageAccountsAgedOut(source, provider string, now time.Time) bool
 	})
 	return ok && reader.UsageAccountsAgedOut(pool.Source, pool.Provider, now)
