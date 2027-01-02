@@ -71,9 +71,12 @@ fn permitted_query(query: &str) -> bool {
         && valid_escapes(query)
         && query.split('&').all(|pair| {
             let key = pair.split_once('=').map_or(pair, |(k, _)| k);
-            unescape(key, true, true).is_some_and(|key| {
+            // Escapes are already well-formed. A non-UTF-8 key cannot be
+            // one of the credential names: Go keeps its bytes and Web inserts
+            // a replacement character. Still inspect every subsequent key.
+            unescape(key, true, true).is_none_or(|key| {
                 !matches!(
-                    key.to_ascii_lowercase().as_str(),
+                    key.to_lowercase().as_str(),
                     "token"
                         | "access_token"
                         | "private_token"

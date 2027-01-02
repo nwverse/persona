@@ -239,20 +239,20 @@ impl Saved {
         if self.canonical_url.is_empty() {
             return Err(Mismatch);
         }
-        if self.canonical_url.len() > 2048 {
+        // NormalizeLink checks the effective title before URL ownership.
+        let title = if replacement.is_empty() {
+            self.title.trim()
+        } else {
+            replacement
+        };
+        if !title_ok(title) || self.canonical_url.len() > 2048 {
             return Err(Invalid);
         }
         let mut link = from_url(root, forge, &self.canonical_url)?;
         if link.kind != self.kind || link.number != self.number {
             return Err(Mismatch);
         }
-        if replacement.is_empty() {
-            let title = self.title.trim();
-            if !title_ok(title) {
-                return Err(Invalid);
-            }
-            link.title = title.to_owned();
-        }
+        link.title = title.to_owned();
         Ok(link)
     }
 }

@@ -293,6 +293,11 @@ fn saved_metadata_is_validated_on_use_and_cannot_become_a_write_field() {
         let result = repo("links", input.clone());
         if provider == "git" {
             assert_eq!(result["error"], "invalid");
+            let mut unrelated = input.clone();
+            unrelated["saved"][0]["canonical_url"] = json!("https://code.example.com/other/app/issues/7");
+            assert_eq!(repo("links", unrelated.clone())["error"], "invalid");
+            unrelated["links"][0]["title"] = json!("replacement");
+            assert_eq!(repo("links", unrelated)["error"], "link_repository_mismatch");
         } else {
             assert_eq!(result["valid"], true);
             assert!(result["links"][0].get("title").is_none());
@@ -320,6 +325,20 @@ fn saved_metadata_is_validated_on_use_and_cannot_become_a_write_field() {
 
 #[test]
 fn identity_parsers_preserve_distinct_host_contracts() {
+    for op in ["identity", "draft_identity"] {
+        for (query, valid) in [
+            ("%FF=1", true),
+            ("%FF=1&%74oken=x", false),
+            ("%ZZ=x", false),
+            ("to%E2%84%AAen=x", false),
+        ] {
+            let url = format!("https://github.com/example/web?{query}");
+            assert_eq!(
+                repo(op, json!({"provider":"github","repository_url":url})).is_object(),
+                valid
+            );
+        }
+    }
     for tail in ["%FF", "a\u{a0}b"] {
         let raw = format!("https://github.com/team/app/blob/main/{tail}");
         let input = json!({"provider":"github","repository_url":raw});

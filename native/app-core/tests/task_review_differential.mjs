@@ -43,6 +43,9 @@ function repositoryCases() {
   }
   const remotes = fixture('repository-remotes');
   for (const { provider, prefix = '', url } of [...remotes.valid, ...remotes.invalid]) add('identity', { provider, repository_url: prefix + url });
+  for (const query of ['%FF=1', 'q=%FF', '%FFtoken=x', '%ZZ=x', '%FF=1&%74oken=x', 'to%E2%84%AAen=x', 'signature=x']) {
+    add('identity', { provider: 'github', repository_url: `https://github.com/example/web?${query}` });
+  }
   for (const file of ['%FF', 'a%FFb', 'a\u00a0b', '%FE/../x', '%ED%AA%80', '%2E%2E', 'x%2F..', 'a%20b']) {
     add('identity', { provider: 'github', repository_url: `https://github.com/example/web/blob/main/${file}` });
   }
@@ -127,7 +130,10 @@ function repositoryCases() {
         for (const replacement of [undefined, '', '  ', ' new ', 'invalid\nline']) addEdit({ ...edit, title: replacement }, saved);
       }
     }
-    addEdit(key, [{ ...stored, canonical_url: canonical_url.replace(path, 'other/repo') }]);
+    const wrongSource = { ...stored, canonical_url: canonical_url.replace(path, 'other/repo') };
+    addEdit(key, [wrongSource]);
+    addEdit(key, [{ ...wrongSource, title: 'broken\ntitle' }]);
+    addEdit({ ...key, title: 'replacement' }, [{ ...wrongSource, title: 'broken\ntitle' }]);
     addEdit(key, [stored, { ...stored, canonical_url: '', title: 'wrong' }]);
   }
   const aliases = [...contract.aliases.valid, ...contract.aliases.invalid, 'x'.repeat(64), 'x'.repeat(65), 'a..b', 'AUX_1'];
