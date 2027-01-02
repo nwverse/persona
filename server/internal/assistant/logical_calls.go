@@ -603,6 +603,7 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
 	params, mem := memoryapp.PrepareQueuedDispatch(ctx, params, forReceipt)
 	queued := logicalInput{Method: method, Params: params, Memory: mem, Transport: logicalhistory.InputTransport(ctx, forReceipt)}
+	queued.Relayed = !forReceipt && models.RelayedSend(ctx) // no part of the identity: a retry may find it queued without
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
@@ -636,6 +637,7 @@ type logicalInput struct {
 	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
 	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
 	Wake      *routedWake               `json:"card_wake,omitempty"`
+	Relayed   bool                      `json:"relayed,omitempty"`
 }
 
 // Called only after the node/hub authenticated the actual physical caller.
@@ -677,19 +679,21 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 	if !ok || c.Deleted {
 		return true, logicalRefusal(ctx, "unavailable")
 	}
-	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
-		return false, nil
-	}
-	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
 	inherited, _ := p[larkAgentInheritedModelKey].(bool)
 	askedLauncher, _ := p["launcher"].(string)
 	askedModel, _ := p["model"].(string)
 	askedModel = strings.TrimSpace(askedModel)
-	if askedLauncher == "" && askedModel == "" && !inherited {
+	named := askedLauncher != "" || askedModel != "" || inherited
+	p[models.NamedModelParam] = named // the switch queue can't tell it from what is resolved below
+	if a.Ordinal == 1 && a.SessionID == c.SessionID && a.MachineID == c.MachineID {
+		return false, nil
+	}
+	follows := followsSetting && !s.schedule().KeepsFollowupModel(ctx, machine, session, p)
+	if !named {
 		hasLeadPin := false
 		if supervisor {
 			if _, hasLeadPin = s.models().DirectionModelPin(ctx, session); hasLeadPin {
-				if pin, ok := s.logicalLeadPinPick(ctx, machine, session, a.MachineID, a.Launcher, a.Engine, a.Model); ok {
+				if pin, ok := convswitch.LogicalLeadPin(ctx, s.models(), machine, session, a, s.segmentEngine); ok {
 					return true, s.sendOnLogicalPin(ctx, machine, session, p, a, pin, lang)
 				}
 			}
