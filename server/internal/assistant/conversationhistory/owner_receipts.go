@@ -230,14 +230,21 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 
 	var lc *db.LogicalConversation
 	if o.logical != nil {
-		if got, err := o.logical(machine, session); err == nil && got != nil {
-			lc = got
-		} else if got, err := o.resolveLogicalRoot(session); err == nil && got != nil {
-			lc = got
-		} else {
-			// Logical metadata is required to scope merged segments; a failed lookup means the receipt set is not
-			// known complete, so fallback claims must stay disabled.
+		got, err := o.logical(machine, session)
+		if err != nil {
+			// A lookup error means segment scope is not known complete; disable fallback claims. A (nil, nil)
+			// result is the ordinary non-logical session and stays complete.
 			loadComplete = false
+		} else if got != nil {
+			lc = got
+		}
+		if lc == nil {
+			got, err := o.resolveLogicalRoot(session)
+			if err != nil {
+				loadComplete = false
+			} else if got != nil {
+				lc = got
+			}
 		}
 	}
 	// scopeFor classifies a loaded (machine, session) pair: logical root receipts are unrestricted; ordinal>1

@@ -1036,3 +1036,34 @@ func TestReadMessagesSharedStemNotBoundByClaim(t *testing.T) {
 		t.Fatalf("shared stem persisted claims: %v", store.claims)
 	}
 }
+
+// TestReadMessagesOrdinarySessionNilLogicalMappingKeepsFallback ensures a configured logical lookup that returns
+// (nil, nil) for an ordinary session is not treated as a failed load: the digest/window fallback remains enabled.
+func TestReadMessagesOrdinarySessionNilLogicalMappingKeepsFallback(t *testing.T) {
+	created := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	rcpt := fallbackReceipt(t, "app-1", "Ordinary phrase.", created)
+	store := &claimReceiptStore{fakeOwnerReceiptStore: &fakeOwnerReceiptStore{rows: map[[2]string][]db.AssistantShareReceipt{
+		{"mac", "sess-1"}: {rcpt},
+	}}}
+	item := fallbackItem(1, created.Add(time.Minute), "Ordinary phrase.")
+	call := func(_ context.Context, _, _ string, _ any, out any) error {
+		res := out.(*struct {
+			Items     []proto.Item `json:"items"`
+			MoreAfter bool         `json:"more_after"`
+		})
+		res.Items = []proto.Item{item}
+		return nil
+	}
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now).
+		Logical(func(_, _ string) (*db.LogicalConversation, error) { return nil, nil }, nil)
+	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 20, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 1 || res.Messages[0].Origin != assistantwire.AssistantMessageOriginHumanDirect {
+		t.Fatalf("ordinary session fallback = %+v, want human_direct", res.Messages)
+	}
+	if len(store.claims) != 1 {
+		t.Fatalf("claims = %v, want one persisted claim", store.claims)
+	}
+}
