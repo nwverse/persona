@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+	"github.com/nwverse/persona/server/internal/node/computerport"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -220,6 +221,8 @@ func runNode(ctx context.Context, args []string, b Build) error {
 			// update watchdog, the herdr server, bridges) is this one's child now, and only this reaps it.
 			osproc.ReapInherited()
 			procs.AtStart()
+			// A resident node stops any managed browsers before it returns to exit.
+			defer computerport.ShutdownBrowser()
 			return runResident(ctx, b, supervised, macService)
 		case "tailcat":
 			return runNodeTailcat(ctx, args[1:])
@@ -267,6 +270,8 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	// Serving itself, it starts children: whatever a parent that exec'd into it left is reaped first, as the resident
 	// node does above. A relay starts none, so it skips the scan.
 	osproc.ReapInherited()
+	// A node process stops any managed browsers on every ordinary exit (stdio, resident stop, failure).
+	defer computerport.ShutdownBrowser()
 	// When the hub drops an SSH session, the stdio node's stderr pipe closes while shutdown is still stopping
 	// companion runners and cleanup hooks. Handling SIGPIPE via signal.Notify (not signal.Ignore) turns broken-pipe
 	// stderr writes into EPIPE instead of killing the process, while exec'd children keep the default SIGPIPE behavior.

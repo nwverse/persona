@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A task whose agent did not start because of its launcher on that computer (the terminal cannot run it, its key or
@@ -44,42 +43,6 @@ func (e retryRefused) Unwrap() error { return e.error }
 // retryWithMax bounds the launchers a failed task suggests.
 const retryWithMax = 3
 
-// launcherSpecificFailure: err is a failed start that another launcher on the same computer may not have: the
-// terminal could not run the launcher (launcher_missing), the computer does not have the one the plan named, its health
-// record kept it off a fixed computer, or its error reads as its key, its model route or its subscription's limit. A
-// computer that is offline or a link that dropped is not the launcher's, nor is Claude Code missing (every Claude Code
-// launcher needs it), nor the request's own refusal.
-func launcherSpecificFailure(err error) bool {
-	if err == nil || taskapp.TransientStartErr(err) || errors.Is(err, errMachineOffline) || models.StartRefused(err) || models.StartStalled(err) {
-		return false
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) && re.Code == proto.CodeLauncherMissing {
-		return true
-	}
-	var m *i18n.Message
-	if errors.As(err, &m) && (m.Key == "assistant-tasks.fixed_launcher_unhealthy" || m.Key == "assistant-tasks.launcher_not_on_machine") {
-		return true
-	}
-	kind := models.CodedLauncherErrorKind(err)
-	codedKind := kind != ""
-	if kind == "" {
-		kind = models.ClassifyLauncherError(err.Error())
-	}
-	switch kind {
-	case models.ErrKindAuth, models.ErrKindModelRoute, models.ErrKindUsageLimit:
-		return true
-	case models.ErrKindTimeout:
-		// A node-coded timeout for one launcher's registration (agy_start_timeout, #24107) means that launcher or
-		// its runtime failed on this computer and another launcher may work; the code names the class. A timeout
-		// guessed from generic wait words stays on the transient/unknown retry paths and does not suggest a switch.
-		if codedKind {
-			return true
-		}
-	}
-	return false
-}
-
 // personadMissing: t's start failed because the terminal could not run the file a Persona-managed launcher starts
 // through (personad itself: launcher_missing, where terminal, a path it could not run, node/shellmiss.go). Every
 // managed launcher starts through the same program, so none of them is a way out until that is fixed.
@@ -100,39 +63,13 @@ func (s *Service) ranLauncher(ctx context.Context, t PlanTask) string {
 	return cmp.Or(t.ErrorArgs["launcher"], s.models().StartLauncher(ctx, t.Launcher))
 }
 
-// retryLaunchers are the launchers task t, whose start on computer m just failed with err, may start again with
-// there (launcherAlternatives), suggested only for a failure of its launcher (launcherSpecificFailure); t carries the
-// failure's code and args.
+// retryLaunchers are the launchers task t, whose start on computer m just failed with err, may start again with there,
+// suggested only for a failure of its launcher (taskapp.LauncherSpecificFailure); t carries the failure's code and args.
 func (s *Service) retryLaunchers(ctx context.Context, m Device, t PlanTask, err error) []string {
-	if t.Readonly && t.ErrorCode == "readonly_unsupported" && t.ErrorArgs["launchers"] != "" {
-		// Only the node can inspect the permission flags on local shell launchers.
-		names := strings.Split(t.ErrorArgs["launchers"], ",")
-		return names[:min(len(names), retryWithMax)]
+	if named := taskapp.LaunchersNodeNamed(t.Readonly, t.ErrorCode, t.ErrorArgs["launchers"], retryWithMax); len(named) > 0 || errors.Is(err, errMachineOffline) || !taskapp.LauncherSpecificFailure(err) {
+		return named
 	}
-	if !launcherSpecificFailure(err) {
-		return nil
-	}
-	alts := s.launcherAlternatives(ctx, m, t)
-	if modelRouteFailure(err) {
-		// The launcher ran, its model did not ("Unknown model ID"): the same launcher with its own default model
-		// (a launcher-only task_retry, retryOn) is the first way out, whatever family it runs (agy included).
-		if failed := s.ranLauncher(ctx, t); failed != "" && !slices.Contains(alts, failed) {
-			alts = append([]string{failed}, alts...)
-			if len(alts) > retryWithMax {
-				alts = alts[:retryWithMax]
-			}
-		}
-	}
-	return alts
-}
-
-// modelRouteFailure: err is a start its launcher refused for the model it was given (errKindModelRoute).
-func modelRouteFailure(err error) bool {
-	kind := models.CodedLauncherErrorKind(err)
-	if kind == "" {
-		kind = models.ClassifyLauncherError(err.Error())
-	}
-	return kind == models.ErrKindModelRoute
+	return taskapp.LaunchersToTry(err, s.launcherAlternatives(ctx, m, t), func() string { return s.ranLauncher(ctx, t) }, retryWithMax)
 }
 
 // launcherAlternatives are the launchers other than t's (and except) that t may start with on m:

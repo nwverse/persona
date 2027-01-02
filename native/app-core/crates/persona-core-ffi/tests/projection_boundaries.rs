@@ -485,6 +485,39 @@ fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {
     }
 }
 
+#[cfg(all(feature = "screen-tiers", not(feature = "release-android")))]
+#[test]
+fn c_abi_tier_timelines_distinguish_no_measurements_from_an_invalid_request() {
+    use persona_core::{
+        persona_core_project_screen_tier_ladder as ladder, persona_core_project_screen_tier_policy as policy,
+        persona_core_project_screen_tier_signals as signals,
+    };
+    use serde_json::json;
+
+    let too_long = vec![b' '; persona_core_domain::REPLAY_LIMIT + 1];
+    for replay in [ladder, signals, policy] {
+        for bad in [too_long.as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"{}{}"] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    assert_eq!(project(signals, &json!({"steps":[]})), json!([]));
+    let empty = project(signals, &json!({"steps":[{"take":{"now":0}}]}));
+    assert_eq!(empty[0].get("queueP95Ms"), Some(&Value::Null));
+    let display = json!({"points":[1,1],"pixels":[1,1],"maxSize":0});
+    let mut input = json!({"bias":"auto","capKbps":200,"maxFps":1});
+    input
+        .as_object_mut()
+        .unwrap()
+        .extend(display.as_object().unwrap().clone());
+    let tiers = project(ladder, &input);
+    let request = json!({"init":{"display":display,"bias":"auto","capKbps":200,"maxFps":1,"link":null,"now":0},
+        "steps":[{"helper":{"kbps":0}},{"setBias":{"bias":"auto","now":1}}]});
+    let result = project(policy, &request);
+    assert_eq!(result["changes"], json!([null]));
+    assert_eq!(result["start"]["minKbps"], tiers[0]["minKbps"]);
+    assert_eq!(result["start"]["width"], 2);
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

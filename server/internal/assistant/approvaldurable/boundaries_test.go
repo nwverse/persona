@@ -12,6 +12,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/connector/sentstore"
@@ -492,7 +493,7 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 		writeBoom := errors.New("finish write failed")
 		st := &plainPreparedStore{
 			MemStore:  &platformtest.MemStore{},
-			state:     db.PreparedApprovalPending,
+			state:     approvalstore.PreparedApprovalPending,
 			createdAt: now,
 			expiresAt: now.Add(time.Hour),
 			finishErr: writeBoom,
@@ -510,7 +511,7 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 		h := newFakeHost(t)
 		st := &plainPreparedStore{
 			MemStore:  &platformtest.MemStore{},
-			state:     db.PreparedApprovalPending,
+			state:     approvalstore.PreparedApprovalPending,
 			createdAt: now.Add(-10 * time.Minute),
 			expiresAt: now.Add(time.Hour),
 		}

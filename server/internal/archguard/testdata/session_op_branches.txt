@@ -15,10 +15,10 @@ session.interrupt judges cursor 1
 session.send calls agentexec/claude 3
 session.send calls agentexec/cursor 1
 session.send judges agy 1
-session.send judges claude 17
-session.send judges codex 12
+session.send judges claude 14
+session.send judges codex 8
 session.send judges cursor 1
-session.send judges traex 2
+session.send judges traex 1
 session.start calls agentexec/claude 1
 session.start calls agentexec/cursor 1
 session.start judges agy 5

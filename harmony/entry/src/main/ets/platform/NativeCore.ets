@@ -50,6 +50,9 @@ import { bindAgentNamesCore, clearAgentNamesCore } from '../core/AgentNamesProje
 import { bindRewindEditCore, clearRewindEditCore } from '../core/RewindEditProjection';
 import { bindReplyLanguageCore, clearReplyLanguageCore } from '../core/ReplyLanguageProjection';
 import { bindFileTypesCore, clearFileTypesCore } from '../core/FileTypesProjection';
+import { bindChatExportCore, clearChatExportCore } from '../core/ChatExportProjection';
+import { bindDueGroupsCore, clearDueGroupsCore } from '../core/DueGroupsProjection';
+import { bindGraphLayoutCore, clearGraphLayoutCore } from '../core/GraphLayoutProjection';
 import { bindMinutesWaitCore, clearMinutesWaitCore } from '../core/MinutesWaitProjection';
 import { bindInboxSourcesCore, clearInboxSourcesCore } from '../core/InboxSourcesProjection';
 import { bindCountsViewsCore, clearCountsViewsCore } from '../core/CountsViewProjection';
@@ -210,6 +213,33 @@ function projectReplyLanguage(input: string): string {
 }
 
 @Concurrent
+function projectGraphLayout(input: string): string {
+  try {
+    return native.coreProjectGraphLayout(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectChatExport(input: string): string {
+  try {
+    return native.coreProjectChatExport(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectDueGroups(input: string): string {
+  try {
+    return native.coreProjectDueGroups(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
 function projectMinutesWait(input: string): string {
   try {
     return native.coreProjectMinutesWait(input);
@@ -326,6 +356,9 @@ function ensureProjectionTargetsAttached(): void {
     bindRewindEditCore(projectionWorker(hooks.coreProjectRewindEdit));
     bindReplyLanguageCore(projectionWorker(hooks.coreProjectReplyLanguage));
     bindFileTypesCore(projectionWorker(hooks.coreProjectFileTypesExt), byteWorker(hooks.coreProjectFileTypes));
+    bindChatExportCore(projectionWorker(hooks.coreProjectChatExport));
+    bindDueGroupsCore(projectionWorker(hooks.coreProjectDueGroups));
+    bindGraphLayoutCore(projectionWorker(hooks.coreProjectGraphLayout));
     bindMinutesWaitCore(projectionWorker(hooks.coreProjectMinutesWait));
     bindInboxSourcesCore(projectionWorker(hooks.coreProjectInboxSources));
     bindCountsViewsCore(projectionWorker(hooks.coreProjectCountsViews));
@@ -353,6 +386,9 @@ function ensureProjectionTargetsAttached(): void {
     clearRewindEditCore();
     clearReplyLanguageCore();
     clearFileTypesCore();
+    clearChatExportCore();
+    clearDueGroupsCore();
+    clearGraphLayoutCore();
     clearMinutesWaitCore();
     clearInboxSourcesCore();
     clearCountsViewsCore();
@@ -404,8 +440,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectInputClip = displayReplay(() => typeof native.coreProjectInputClip === 'function',
     (input: string): string => native.coreProjectInputClip(input));
   hooks.coreProjectRewindEdit = optionalWorker(() => typeof native.coreProjectRewindEdit === 'function', projectRewindEdit);
-  hooks.coreProjectGraphLayout = displayReplay(() => typeof native.coreProjectGraphLayout === 'function',
-    (input: string): string => native.coreProjectGraphLayout(input));
+  hooks.coreProjectGraphLayout = optionalWorker(() => typeof native.coreProjectGraphLayout === 'function', projectGraphLayout);
   hooks.coreProjectMinutesWait = optionalWorker(() => typeof native.coreProjectMinutesWait === 'function', projectMinutesWait);
   hooks.coreProjectPromptCache = displayReplay(() => typeof native.coreProjectPromptCache === 'function',
     (input: string): string => native.coreProjectPromptCache(input));
@@ -418,10 +453,8 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectBotSessions(input));
   hooks.coreProjectPassedUpCards = displayReplay(() => typeof native.coreProjectPassedUpCards === 'function',
     (input: string): string => native.coreProjectPassedUpCards(input));
-  hooks.coreProjectChatExport = displayReplay(() => typeof native.coreProjectChatExport === 'function',
-    (input: string): string => native.coreProjectChatExport(input));
-  hooks.coreProjectDueGroups = displayReplay(() => typeof native.coreProjectDueGroups === 'function',
-    (input: string): string => native.coreProjectDueGroups(input));
+  hooks.coreProjectChatExport = optionalWorker(() => typeof native.coreProjectChatExport === 'function', projectChatExport);
+  hooks.coreProjectDueGroups = optionalWorker(() => typeof native.coreProjectDueGroups === 'function', projectDueGroups);
   hooks.coreProjectAttentionDecay = displayReplay(() => typeof native.coreProjectAttentionDecay === 'function',
     (input: string): string => native.coreProjectAttentionDecay(input));
   hooks.coreProjectScreenInput = displayReplay(() => typeof native.coreProjectScreenInput === 'function',
@@ -432,6 +465,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectScreenLink(input));
   hooks.coreProjectScreenVideo = displayReplay(() => typeof native.coreProjectScreenVideo === 'function',
     (input: string): string => native.coreProjectScreenVideo(input));
+  hooks.coreProjectScreenTierLadder = displayReplay(() => typeof native.coreProjectScreenTierLadder === 'function',
+    (input: string): string => native.coreProjectScreenTierLadder(input));
+  hooks.coreProjectScreenTierSignals = displayReplay(() => typeof native.coreProjectScreenTierSignals === 'function',
+    (input: string): string => native.coreProjectScreenTierSignals(input));
+  hooks.coreProjectScreenTierPolicy = displayReplay(() => typeof native.coreProjectScreenTierPolicy === 'function',
+    (input: string): string => native.coreProjectScreenTierPolicy(input));
   hooks.coreProjectTodoWrites = displayReplay(() => typeof native.coreProjectTodoWrites === 'function',
     (input: string): string => native.coreProjectTodoWrites(input));
   hooks.coreProjectComments = displayReplay(() => typeof native.coreProjectComments === 'function',
@@ -663,6 +702,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectApprovalPolicy) names.push('coreProjectApprovalPolicy');
   if (hooks.coreProjectScreenLink) names.push('coreProjectScreenLink');
   if (hooks.coreProjectScreenVideo) names.push('coreProjectScreenVideo');
+  if (hooks.coreProjectScreenTierLadder) names.push('coreProjectScreenTierLadder');
+  if (hooks.coreProjectScreenTierSignals) names.push('coreProjectScreenTierSignals');
+  if (hooks.coreProjectScreenTierPolicy) names.push('coreProjectScreenTierPolicy');
   if (hooks.coreProjectTodoWrites) names.push('coreProjectTodoWrites');
   if (hooks.coreProjectComments) names.push('coreProjectComments');
   if (hooks.coreProjectMapTiles) names.push('coreProjectMapTiles');

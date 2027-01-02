@@ -7,6 +7,7 @@ import (
 	"runtime"
 
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/computerport"
 )
 
 // Keep the open file through drain, acknowledgement and exec. A deployment
@@ -80,6 +81,8 @@ func (e *residentExec) exec() error {
 			return err
 		}
 	}
+	// syscall.Exec replaces this image without running Go defers: stop managed browsers and listeners first.
+	computerport.ShutdownBrowser()
 	// A shebang interpreter opens the script after exec has closed
 	// CLOEXEC files. Native binaries never inherit the image file.
 	if e.image.script {

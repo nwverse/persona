@@ -6,6 +6,7 @@
 mod policy;
 
 use crate::projection_input::{Record, Time, word};
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -125,48 +126,69 @@ fn replay(input: &Recording) -> Result<Report, &'static str> {
         _ => return Err(INVALID),
     }
     let Time(now) = serde_json::from_str(input.now.get()).map_err(|_| INVALID)?;
-    let events: Vec<Record<Fact>> = serde_json::from_str(input.events.get()).map_err(|_| INVALID)?;
     let zero = crate::state::utc_timestamp("0001-01-01T00:00:00Z").ok_or(INVALID)?;
-    let mut report = Report {
-        reads: 1,
-        writes: events.len(),
-        ..Report::default()
-    };
-    let mut groups = BTreeMap::new();
-    for event in events {
-        let (source_key, kind) = (event.source_key, event.kind);
-        if source_key == Source::Unknown || kind == NoticeKind::Unknown || event.at.0 == zero {
-            return Err(INVALID);
-        }
-        if event.at.0 < now - RETENTION_NS {
-            report.pruned += 1;
-        } else if event.at.0 <= now {
-            let row = groups.entry((source_key, kind)).or_insert(Tally {
-                source_key,
-                kind,
-                presented: 0,
-                acted: 0,
-                dismissed: 0,
-                timeout: 0,
-                ignore_rate: None,
-            });
-            match event.outcome {
-                Outcome::Presented => row.presented += 1,
-                Outcome::Acted => row.acted += 1,
-                Outcome::Dismissed => row.dismissed += 1,
-                Outcome::Timeout => row.timeout += 1,
+    let mut de = serde_json::Deserializer::from_str(input.events.get());
+    let report = de.deserialize_seq(Window { now, zero }).map_err(|_| INVALID)?;
+    de.end().map_err(|_| INVALID)?;
+    Ok(report)
+}
+
+// Record every event, even one outside the window, without retaining the history.
+struct Window {
+    now: i128,
+    zero: i128,
+}
+
+impl<'de> Visitor<'de> for Window {
+    type Value = Report;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an array of notification outcomes")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut events: A) -> Result<Report, A::Error> {
+        let Self { now, zero } = self;
+        let mut report = Report {
+            reads: 1,
+            ..Report::default()
+        };
+        let mut groups = BTreeMap::new();
+        while let Some(event) = events.next_element::<Record<Fact>>()? {
+            let (source_key, kind) = (event.source_key, event.kind);
+            if source_key == Source::Unknown || kind == NoticeKind::Unknown || event.at.0 == zero {
+                return Err(serde::de::Error::custom(INVALID));
+            }
+            report.writes += 1;
+            if event.at.0 < now - RETENTION_NS {
+                report.pruned += 1;
+            } else if event.at.0 <= now {
+                let row = groups.entry((source_key, kind)).or_insert(Tally {
+                    source_key,
+                    kind,
+                    presented: 0,
+                    acted: 0,
+                    dismissed: 0,
+                    timeout: 0,
+                    ignore_rate: None,
+                });
+                match event.outcome {
+                    Outcome::Presented => row.presented += 1,
+                    Outcome::Acted => row.acted += 1,
+                    Outcome::Dismissed => row.dismissed += 1,
+                    Outcome::Timeout => row.timeout += 1,
+                }
             }
         }
-    }
-    for mut row in groups.into_values() {
-        let ignored = row.dismissed + row.timeout;
-        let resolved = row.acted + ignored;
-        if resolved > 0 {
-            row.ignore_rate = Some(ignored as f64 / resolved as f64);
+        for mut row in groups.into_values() {
+            let ignored = row.dismissed + row.timeout;
+            let resolved = row.acted + ignored;
+            if resolved > 0 {
+                row.ignore_rate = Some(ignored as f64 / resolved as f64);
+            }
+            report.stats.push(row);
         }
-        report.stats.push(row);
+        Ok(report)
     }
-    Ok(report)
 }
 
 // Keep the gated data as borrowed JSON until the switch and permanent exemptions have run.

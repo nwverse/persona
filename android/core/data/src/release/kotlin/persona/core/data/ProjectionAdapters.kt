@@ -15,6 +15,11 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.TasksApi
+import persona.core.domain.sort.AgentBotLine
+import persona.core.domain.tasks.PassedUpFrom
+import persona.core.domain.tasks.TrayNeedsYou
 import persona.core.contracts.api.ChatActions
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
@@ -37,6 +42,12 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun botLine(bot: AgentBot, local: AgentBotLine?) = Unit
+    fun botOrder(input: List<AgentBot>, rows: List<AgentBot>) = Unit
+    fun passedUpCards(main: String?, manager: String?, sessions: List<Session>, pending: List<Interaction>,
+        from: PassedUpFrom, local: TrayNeedsYou) = Unit
+    fun dueTasks(delegate: TasksApi): TasksApi = delegate
+    fun dueWait(boundary: String?, now: Instant) = Unit
     fun inboxSources(larkOffered: Boolean, mailOffered: Boolean, stored: InboxStoredSources?, lark: Boolean, mail: Boolean) = Unit
     fun sessionActions(delegate: ChatActions, connection: HubConnection): ChatActions = delegate
     fun editEligibility(session: Session, item: Item, readOnly: Boolean, sending: Boolean, queued: Boolean,
