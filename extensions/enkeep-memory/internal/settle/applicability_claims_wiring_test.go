@@ -1009,11 +1009,11 @@ func TestReadClaimsMembers_Ruling6ConditionsAndByteIdenticalFallback(t *testing.
 					entry.Evidence{Source: entry.SrcChat, Ref: "chats/synth-a5", Day: "2026-12-01", Who: entry.WhoSelf, Role: "user"}),
 			},
 			{
-				name: "seed_other",
+				name:   "seed_other",
 				member: ClaimsMember{ID: "m-sib", Claims: makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, B: entry.ClaimBornSeedOther}, 0)},
 			},
 			{
-				name: "seed_confirmed",
+				name:   "seed_confirmed",
 				member: ClaimsMember{ID: "m-sib", Claims: makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, B: entry.ClaimBornSeedConfirmed}, 0)},
 			},
 			{
