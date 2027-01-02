@@ -147,6 +147,9 @@ struct ChatLinesCacheTests {
         store.invalidateSettled()
         let frozenInvalidated = ChatScratch.Transcript(store, frozenCut: 2, usesPublishedBlocks: false)
         #expect(frozenInvalidated != frozenBefore)
+        // So does the next edit before anything is rebuilt: a frozen chat's lines are not taken for the ones after it.
+        store.invalidateSettled()
+        #expect(ChatScratch.Transcript(store, frozenCut: 2, usesPublishedBlocks: false) != frozenInvalidated)
 
         // Background fold state version bumps only on real transitions.
         store.setBackgroundFoldLoading("fold-1")

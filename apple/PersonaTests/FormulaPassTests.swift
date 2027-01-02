@@ -232,6 +232,26 @@ struct FormulaPassTests {
         }
     }
 
+    /// A picture is as wide as its formula and cuts nothing off: what KaTeX clips is left out of the measure (a root's line
+    /// and a brace are paths 400 em long), what it draws is not, and a clear column stays on the right.
+    @Test func aFormulasPictureHoldsAllOfItAndNoMore() async throws {
+        try await waitUntil("the test host has a window for WebKit") {
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.contains { !$0.windows.isEmpty }
+        }
+        let dir = FileManager.default.temporaryDirectory.appending(path: "formula-width-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let renderer = MarkdownRenderer(cacheDirectory: dir)
+        for tex in ["\\sqrt{x}", "\\sqrt[3]{x^2+y^2}", "\\overbrace{a+b}^{n}", "\\underbrace{a+b}_{n}", "\\widehat{abc}", "\\vec{v}", "\\overline{AB}",
+                    "\\xrightarrow{f}", "\\overrightarrow{AB}", "\\cancel{x}", "\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}", "\\left(\\frac{a}{b}\\right)"] {
+            let image = try await renderer.image(.inlineMath, tex, dark: false, points: 17)
+            let cg = try #require(image.cgImage), ink = try alpha(image)
+            func column(_ x: Int) -> Bool { (0..<cg.height).contains { ink[$0 * cg.width + x] > 0 } }
+            let last = try #require((0..<cg.width).last(where: column), "\(tex) is empty")
+            #expect(last < cg.width - 1, "\(tex) is cut on the right")
+            #expect(CGFloat(cg.width - 1 - last) / image.scale <= 6, "\(tex): \(image.size.width) pt wide, its ink ends at \(CGFloat(last) / image.scale)")
+        }
+    }
+
     /// How opaque each pixel is: all a template image shows.
     private func alpha(_ image: UIImage) throws -> [UInt8] {
         let cg = try #require(image.cgImage)

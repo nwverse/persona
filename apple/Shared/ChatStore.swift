@@ -1278,7 +1278,7 @@ final class ChatStore {
 
     func invalidateSettled() {
         settled = nil
-        prefixRevision = rebuildRevision + 1
+        prefixRevision &+= 1 // a count of its own: two edits with no rebuild between them are two revisions (#53195)
     }
 
     @ObservationIgnored var settled: SettledRows?
