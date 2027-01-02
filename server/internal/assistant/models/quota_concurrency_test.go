@@ -151,7 +151,6 @@ func TestQuotaConcurrencyOmitsConflictingGatewayBindings(t *testing.T) {
 	}
 }
 
-
 func TestQuotaConcurrencyProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		capVal := rapid.IntRange(1, 64).Draw(rt, "cap")

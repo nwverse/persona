@@ -945,7 +945,6 @@ func TestUnschedulableBucketOmitsRecoversAt(t *testing.T) {
 	}
 }
 
-
 func TestPoolMaxConcurrencyProperty(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		kind := rapid.IntRange(0, 3).Draw(rt, "kind") // 0=omitted, 1=valid, 2=non-positive, 3=above-cap
