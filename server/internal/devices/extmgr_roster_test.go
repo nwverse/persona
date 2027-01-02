@@ -3,6 +3,7 @@ package devices_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net"
 	"slices"
@@ -20,10 +21,16 @@ import (
 )
 
 // archiveNode is a computer with a bot, over a connection of its own: what it says of its bots and of whose chats sessions are, and what it
-// was asked.
+// was asked. With lives set its roster is the one that a computer makes: its bot is blocked when one of the rules that it was told blocks that
+// folder, and the folder is said while the bot's Home Chat is listed (open).
 type archiveNode struct {
 	mu      sync.Mutex
 	roster  proto.OrcaBotRoster
+	lives   string
+	open    bool
+	rules   []string
+	listed  []proto.Session
+	away    bool
 	refuses bool // it does not give its roster
 	rosters int
 	whose   proto.SessionsBots
@@ -31,7 +38,28 @@ type archiveNode struct {
 	peer    *rpc.Peer
 }
 
+// says is its roster. n.mu is held.
+func (n *archiveNode) says() proto.OrcaBotRoster {
+	if n.lives == "" {
+		return n.roster
+	}
+	bot := proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", Blocked: proto.DirPatternMatchedOn(n.lives, "/home/example", "", n.rules) != ""}
+	if n.open {
+		bot.Folder = n.lives
+	}
+	if bot.Blocked {
+		bot.HomeSessionID = proto.OrcaHomeWithheld
+	}
+	return proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{bot}}
+}
+
 func (n *archiveNode) dial(context.Context) (net.Conn, error) {
+	n.mu.Lock()
+	away := n.away
+	n.mu.Unlock()
+	if away {
+		return nil, errors.New("it is away")
+	}
 	ours, its := net.Pipe()
 	p := rpc.New("node", its)
 	p.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
@@ -41,13 +69,21 @@ func (n *archiveNode) dial(context.Context) (net.Conn, error) {
 		case "node.info":
 			return proto.NodeInfo{Hostname: "box", OS: "linux", Arch: "amd64", Home: "/home/example", Version: "test", Protocol: nodeproto.Version,
 				Capabilities: []string{nodeproto.Sessions, nodeproto.OrcaBots}}, nil
+		case "node.configure":
+			var told struct {
+				Rules *[]string `json:"agent_dirs_blocked"`
+			}
+			if json.Unmarshal(params, &told) == nil && told.Rules != nil {
+				n.rules = *told.Rules
+			}
+			return map[string]any{}, nil
 		case "sessions.list":
-			return map[string]any{"sessions": []proto.Session{}}, nil
+			return map[string]any{"sessions": append([]proto.Session{}, n.listed...)}, nil
 		case "agentbot.roster":
 			if n.rosters++; n.refuses {
 				return nil, &rpc.Error{Code: "unavailable", Message: "bots are unavailable"}
 			}
-			return n.roster, nil
+			return n.says(), nil
 		case proto.MethodSessionsBots:
 			var req proto.SessionsBotsRequest
 			if err := json.Unmarshal(params, &req); err != nil {
@@ -71,6 +107,14 @@ func (n *archiveNode) set(change func(n *archiveNode)) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	change(n)
+}
+
+// changes has the computer say that its bots changed.
+func (n *archiveNode) changes() {
+	n.mu.Lock()
+	peer := n.peer
+	n.mu.Unlock()
+	_ = peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
 }
 
 // questions are the sessions that the computer was asked about, in order, and how often its roster was read.
@@ -106,6 +150,13 @@ func (s *archiveSettings) PutSetting(_ context.Context, key string, v any) error
 	return err
 }
 
+// has: what is kept under key has words in it.
+func (s *archiveSettings) has(key, words string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Contains(string(s.kept[key]), words)
+}
+
 func (s *archiveSettings) TakeSetting(context.Context, string, any) (bool, error) { return false, nil }
 
 // until waits for ok, which is asked again and again.
@@ -120,6 +171,35 @@ func until(t *testing.T, what string, ok func() bool) {
 			t.Fatal("waited in vain: " + what)
 		}
 	}
+}
+
+// archiveManager is a manager with an archive, whose sessions worked in folders: real devices and the real extensions' manager, over nodes.
+func archiveManager(t *testing.T, store *archiveSettings, nodes map[string]*archiveNode, folders map[string]string) (d *devices.Devices, stop func()) {
+	t.Helper()
+	var h *extmgr.Manager
+	d = devices.New(devices.Options{Store: store, Hub: quietHub{},
+		DialNode:               func(machine string) func(context.Context) (net.Conn, error) { return nodes[machine].dial },
+		OnEvent:                func(machine, event string, params json.RawMessage) bool { return h.NodeEvent(machine, event, params) }, // as managerhost has it
+		HiddenAgentDirsChanged: func(machine string) { h.NodeEvent(machine, proto.EventOrcaBotsChanged, nil) },                          // and this
+		ArchivedRow: func(_, session string) (proto.Session, bool, bool) {
+			folder, ok := folders[session]
+			return proto.Session{SessionID: session, Cwd: folder}, ok, true
+		}})
+	h = extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{}, Devices: d})
+	var machines []json.RawMessage
+	for id := range nodes {
+		raw, _ := json.Marshal(devices.MachineConfig{ID: id, Name: id, Kind: "local"})
+		machines = append(machines, raw)
+	}
+	d.Configure(devicewire.Config{Machines: machines})
+	ctx, cancel := context.WithCancel(context.Background())
+	var running sync.WaitGroup
+	stop = func() { cancel(); running.Wait() }
+	t.Cleanup(stop)
+	running.Go(func() { _ = h.Run(ctx) })
+	<-h.Started()
+	running.Go(func() { _ = d.Run(ctx) })
+	return d, stop
 }
 
 // The roster that the extensions' manager reads by itself, every half minute and when a computer says that its bots changed, is what has a
@@ -137,28 +217,7 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 		{SessionID: "bots", Bot: proto.BotRef{ID: "bot-1", Name: "Helper"}, Folder: "/work/site", Home: "/home/example/.orca/bots/helper"}}}},
 		"machine-c": {roster: blocked}} // it has the bot too, and no word of these sessions
 	folders := map[string]string{"bots": "/work/site", "plain": "/work/site", "late": "/work/site"}
-	var h *extmgr.Manager
-	d := devices.New(devices.Options{Store: store, Hub: quietHub{},
-		DialNode:               func(machine string) func(context.Context) (net.Conn, error) { return nodes[machine].dial },
-		OnEvent:                func(machine, event string, params json.RawMessage) bool { return h.NodeEvent(machine, event, params) }, // as managerhost has it
-		HiddenAgentDirsChanged: func(machine string) { h.NodeEvent(machine, proto.EventOrcaBotsChanged, nil) },                          // and this
-		ArchivedRow: func(_, session string) (proto.Session, bool, bool) {
-			folder, ok := folders[session]
-			return proto.Session{SessionID: session, Cwd: folder}, ok, true
-		}})
-	h = extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{}, Devices: d})
-	var machines []json.RawMessage
-	for id := range nodes {
-		raw, _ := json.Marshal(devices.MachineConfig{ID: id, Name: id, Kind: "local"})
-		machines = append(machines, raw)
-	}
-	d.Configure(devicewire.Config{Machines: machines})
-	ctx, cancel := context.WithCancel(context.Background())
-	var running sync.WaitGroup
-	t.Cleanup(func() { cancel(); running.Wait() })
-	running.Go(func() { _ = h.Run(ctx) })
-	<-h.Started()
-	running.Go(func() { _ = d.Run(ctx) })
+	d, _ := archiveManager(t, store, nodes, folders)
 
 	changed := map[string]time.Time{"bots": time.Now().Add(-time.Hour), "plain": time.Now().Add(-time.Hour)}
 	learns := func() { // as every list that is told does (fleetinventory.ArchivedBots)
@@ -179,13 +238,7 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	}
 
 	b.set(func(n *archiveNode) { n.refuses = false })
-	event := func(n *archiveNode) {
-		n.mu.Lock()
-		peer := n.peer
-		n.mu.Unlock()
-		_ = peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
-	}
-	event(b)
+	b.changes()
 	until(t, "its computer says whose the chat is", func() bool { return !told("machine-b", "bots") })
 	if asked, _ := b.questions(); asked != "bots plain" || !told("machine-b", "plain") || !told("machine-c", "bots") || !told("machine-c", "plain") {
 		t.Errorf("asked about %q; told: the ordinary one %t, and on the other computer %t %t", asked, told("machine-b", "plain"), told("machine-c", "bots"), told("machine-c", "plain"))
@@ -195,7 +248,7 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	for i := range 4 {
 		b.set(func(n *archiveNode) { n.refuses = i%2 == 1 })
 		_, before := b.questions()
-		event(b)
+		b.changes()
 		until(t, "its roster is read again", func() bool { _, rosters := b.questions(); return rosters > before })
 	}
 	next := map[string]time.Time{"bots": changed["bots"], "plain": changed["plain"], "after": time.Now()}
@@ -214,7 +267,7 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 		b.set(func(n *archiveNode) {
 			n.refuses, n.roster = false, proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "bot-1", Name: "Helper", Agent: "claude", Folder: folder, Blocked: blocked}}}
 		})
-		event(b)
+		b.changes()
 	}
 	lives("/home/example/.orca/bots/elsewhere", false)
 	until(t, "the bot moved out of the blocked folder", func() bool { return told("machine-b", "bots") })
@@ -223,7 +276,7 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	b.set(func(n *archiveNode) { n.refuses = true })
 	for range 2 { // the second is read once the first refusal has been dealt with
 		_, before := b.questions()
-		event(b)
+		b.changes()
 		until(t, "its roster is refused", func() bool { _, rosters := b.questions(); return rosters > before })
 	}
 	if asked, _ := b.questions(); asked != "after bots plain" || told("machine-b", "bots") || !told("machine-b", "plain") || !told("machine-c", "bots") {
@@ -249,6 +302,94 @@ func TestTheRosterThatTheManagerReadsFindsABlockedBotsChat(t *testing.T) {
 	if _, rosters := b.questions(); rosters > 40 || !told("machine-b", "plain") {
 		t.Errorf("its roster was read %d times in all; the ordinary one is told: %t", rosters, told("machine-b", "plain"))
 	}
+}
+
+// A bot moves into a blocked folder while its Home Chat is not listed. Its computer says then that it is blocked, and not where it lives. The real
+// extensions' manager hears that by itself, and the bot's known chats are kept back, on that computer alone. They go by what the computer says,
+// and so by the rules that it was told: they are back when the rule on the bot is lifted, though another one stands, and when the bot moves out.
+// While the computer is away any rule of then may be the reason, for the next manager too, and a later one is not. Once it is here again it says.
+func TestAManagerHearsThatABotIsBlockedAndNotWhereItLives(t *testing.T) {
+	const old, private, elsewhere = "/home/example/.orca/bots/helper", "/home/example/private/*", "/srv/elsewhere"
+	both := func(patterns ...string) (rules []proto.HiddenAgentDir) {
+		for _, pattern := range patterns {
+			rules = append(rules, proto.HiddenAgentDir{Pattern: pattern, Enabled: true, Action: proto.AgentDirBlock})
+		}
+		return rules
+	}
+	raw, _ := json.Marshal(both(private, elsewhere))
+	store := &archiveSettings{kept: map[string]json.RawMessage{"agent_dirs_hidden/machine-b": raw, "agent_dirs_hidden/machine-c": raw}}
+	chat := func(session, folder string, home bool) proto.Session {
+		s := proto.Session{SessionID: session, Cwd: folder}
+		s.SetBot(&proto.BotRef{ID: "bot-1", Name: "Helper", Home: home})
+		return s
+	}
+	listed := []proto.Session{chat("home", old, true), chat("side", "/work/site", false), {SessionID: "plain", Cwd: "/work/site"}}
+	nodes := map[string]*archiveNode{"machine-b": {lives: old, open: true, listed: listed}, "machine-c": {lives: old, open: true, listed: listed}}
+	folders := map[string]string{"home": old, "side": "/work/site", "plain": "/work/site"}
+	d, stop := archiveManager(t, store, nodes, folders)
+	kept := func(d *devices.Devices, machine string) string { // those that nobody is given
+		withheld, ids := d.Withholds(machine), []string{}
+		for session, folder := range folders {
+			if withheld != nil && withheld(&proto.Session{SessionID: session, Cwd: folder}) {
+				ids = append(ids, session)
+			}
+		}
+		slices.Sort(ids)
+		return strings.Join(ids, " ")
+	}
+	const its = "home side"
+	rules := func(d *devices.Devices, patterns ...string) {
+		t.Helper()
+		if _, err := d.EditHiddenAgentDirs(t.Context(), "machine-b", func([]proto.HiddenAgentDir) ([]proto.HiddenAgentDir, error) { return both(patterns...), nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := nodes["machine-b"]
+	moves := func(to string) { b.set(func(n *archiveNode) { n.lives, n.open = to, false }); b.changes() }
+	until(t, "the chats are known, and where the bots live", func() bool {
+		return store.has("bot_chats/machine-b", old) && store.has("bot_chats/machine-c", old) && store.has("bot_chats/machine-b", "side")
+	})
+	until(t, "its roster is read", func() bool { _, rosters := b.questions(); return rosters > 0 })
+	if got := kept(d, "machine-b"); got != "" {
+		t.Errorf("before it moves %q are kept back", got)
+	}
+	moves("/home/example/private/helper")
+	until(t, "it moved into a blocked folder, and nobody says so", func() bool { return kept(d, "machine-b") == its })
+	if got := kept(d, "machine-c"); got != "" {
+		t.Errorf("%q are kept back on the other computer, where the same bot has not moved", got)
+	}
+	rules(d, elsewhere)
+	until(t, "the rule on it is lifted, and another stands", func() bool { return kept(d, "machine-b") == "" })
+	rules(d, private, elsewhere)
+	until(t, "the rule is back", func() bool { return kept(d, "machine-b") == its })
+	moves(old)
+	until(t, "it moved out", func() bool { return kept(d, "machine-b") == "" })
+	moves("/home/example/private/helper")
+	until(t, "it moved in again", func() bool { return kept(d, "machine-b") == its })
+	until(t, "that is written down", func() bool { return store.has("bot_chats/machine-b", `"blocked":{"bot-1"`) })
+	stop()
+
+	away := map[string]*archiveNode{"machine-b": {away: true}, "machine-c": {away: true}}
+	d, stop = archiveManager(t, store, away, folders)
+	want := func(what, chats string) {
+		t.Helper()
+		if got := kept(d, "machine-b"); got != chats {
+			t.Errorf("the computer is away, %s: %q are kept back, want %q", what, got, chats)
+		}
+	}
+	until(t, "the next manager has the computer, which is away, and keeps them back", func() bool { return kept(d, "machine-b") == its })
+	rules(d)
+	want("lifted", "")
+	rules(d, "/srv/later")
+	want("a later rule", "")
+	rules(d, private, elsewhere)
+	want("the same rules again", its)
+	rules(d, elsewhere)
+	want("one is lifted, and the other may be the reason", its)
+	stop()
+
+	d, _ = archiveManager(t, store, nodes, folders)
+	until(t, "the computer is here again, and says that the other is not the reason", func() bool { return kept(d, "machine-b") == "" })
 }
 
 // quietHub is a hub that has nothing to say.

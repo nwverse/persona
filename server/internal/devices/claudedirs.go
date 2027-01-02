@@ -164,8 +164,9 @@ func (m *Machine) usageWindowsDisabledProviders() []string {
 func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *devicewire.ConnectedReply, own bool) error {
 	bgCtx := db.Background(ctx)
 	dirs, configured := m.claudeDirsParams(bgCtx)
+	blocking := m.blockedAgentDirsParam(bgCtx)
 	params := map[string]any{"machine_id": m.cfg.ID, "manager_id": nil, "claude_dirs": dirs, "claude_config_dirs": configured,
-		"claude_dirs_blocked": m.blockedClaudeDirsParam(bgCtx), "agent_dirs_blocked": m.blockedAgentDirsParam(bgCtx),
+		"claude_dirs_blocked": m.blockedClaudeDirsParam(bgCtx), "agent_dirs_blocked": blocking,
 		"herdr_sessions_blocked": m.blockedHerdrSessionsParam(bgCtx), "codex_dirs_blocked": m.blockedCodexDirsParam(bgCtx),
 		"botmux": m.botmux(bgCtx), "claude_start_dir": m.cfg.ClaudeStartDir,
 		"herdr_autostart": m.herdrAutostart(bgCtx), "herdr_autoinstall": m.cfg.HerdrAutoinstall, "claude_global_hooks": m.cfg.ClaudeGlobalHooks,
@@ -198,7 +199,10 @@ func (m *Machine) configureNode(ctx context.Context, peer *rpc.Peer, hub *device
 	if _, ok := params["hub_features"]; !ok {
 		params["hub_features"] = []string{}
 	}
-	return m.configureWithPersonaSessionFilter(bgCtx, peer, params)
+	told := m.tellsRules(blocking)
+	err := m.configureWithPersonaSessionFilter(bgCtx, peer, params)
+	told(err)
+	return err
 }
 
 // callAfterNodeConfigure sends the hub's retained echoes and the owning manager's launchers after configuration.
@@ -365,10 +369,13 @@ func (m *Machine) reconfigureClaudeDirs(ctx context.Context) {
 	// botmux too: this can come between the connection and its own node.configure, and the session list that follows
 	// must not be the node's first word on it (an older hub's, node/hostbotmux_bridge.go useBotmux).
 	dirs, configured := m.claudeDirsParams(ctx)
-	if err := m.call(ctx, "node.configure", map[string]any{"claude_dirs": dirs, "claude_config_dirs": configured,
-		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": m.blockedAgentDirsParam(ctx),
+	blocking := m.blockedAgentDirsParam(ctx)
+	told := m.tellsRules(blocking)
+	err := m.call(ctx, "node.configure", map[string]any{"claude_dirs": dirs, "claude_config_dirs": configured,
+		"claude_dirs_blocked": m.blockedClaudeDirsParam(ctx), "agent_dirs_blocked": blocking,
 		"herdr_sessions_blocked": m.blockedHerdrSessionsParam(ctx),
-		"botmux":                 m.botmux(ctx)}, nil); err != nil {
+		"botmux":                 m.botmux(ctx)}, nil)
+	if told(err); err != nil {
 		m.d.logf("[%s] configure claude dirs: %v", m.cfg.ID, err)
 		return
 	}

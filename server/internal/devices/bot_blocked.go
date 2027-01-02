@@ -17,14 +17,19 @@ import (
 // blocksFolder: a rule of the computer's blocks folder, which is false while the rules cannot be read. With folder "" it says
 // whether one may block any, which is true then: what the computer itself said of a bot stands.
 func (m *Machine) blocksFolder(ctx context.Context, folder string) bool {
-	ctx, cancel := context.WithTimeout(ctx, blockedAgentDirsWait)
-	defer cancel()
-	rules, err := m.hiddenAgentDirs(ctx)
-	patterns := proto.BlockedAgentDirPatterns(rules)
+	patterns, err := m.blockingRules(ctx)
 	if folder == "" {
 		return err != nil || len(patterns) > 0
 	}
 	return m.folderMatches(folder, patterns)
+}
+
+// blockingRules are the patterns of the computer's rules that block.
+func (m *Machine) blockingRules(ctx context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, blockedAgentDirsWait)
+	defer cancel()
+	rules, err := m.hiddenAgentDirs(ctx)
+	return proto.BlockedAgentDirPatterns(rules), err
 }
 
 // folderMatches: one of patterns covers folder there. As long as the computer has not said where its home is, one that may cover it does:
@@ -45,12 +50,74 @@ func (d *Devices) BlocksAgentFolder(id, folder string) bool {
 	return m != nil && m.blocksFolder(context.Background(), folder)
 }
 
-// blockedBotChat: session is a chat of a bot in a blocked folder, as far as it is known here.
+// blockedBotChat: session is a chat of a bot in a blocked folder, as far as it is known here, or of one that its computer says is blocked.
 func (m *Machine) blockedBotChat(ctx context.Context, session string) bool {
 	if session == "" || !m.blocksFolder(ctx, "") {
 		return false
 	}
-	return slices.ContainsFunc(m.knownBotChats(ctx).folders(session), func(folder string) bool { return folder != "" && m.blocksFolder(ctx, folder) })
+	c := m.knownBotChats(ctx)
+	return slices.ContainsFunc(c.folders(session), func(folder string) bool { return folder != "" && m.blocksFolder(ctx, folder) }) || m.saidBlocked(ctx, c.bot(session).ID)
+}
+
+// The computer's word that a bot is blocked (proto.OrcaBot.Blocked) is about the whole bot, by its id, and never about one chat. It knows more
+// than can be seen here: where a bot lives while its Home Chat is not listed, as one without a message is not, which the roster does not say then,
+// and where a link leads. The word is kept with the rules that the computer went by, as each of them may be the reason. It holds while one of
+// those stands, for a computer that is away too. A rule that was not there then does not count, so a later one does not bring an old word back.
+// When it says that the bot is not blocked, the rules of then are none. Where the bot is known to live in a blocked folder no word is needed:
+// that goes by the rules of now alone.
+
+// tellsRules notes that the computer is about to be told rules, the patterns of the blocking ones, nil when they cannot be read: it keeps those
+// that it has then. The function answered takes how that went. Until then, and after a failure, nobody knows which ones it goes by.
+func (m *Machine) tellsRules(rules []string) (told func(err error)) {
+	c, telling := &m.botChats, &rules
+	c.mu.Lock()
+	c.rules, c.telling = nil, telling
+	c.mu.Unlock()
+	return func(err error) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err == nil && c.telling == telling {
+			c.rules = telling
+		}
+	}
+}
+
+// heardOf notes what the computer's roster says of whether bot is blocked, when it went by rules. seen: where it is known to live is blocked by
+// them. It reports whether that is new. c.mu is held.
+func (c *botChats) heardOf(bot proto.BotID, blocked, seen bool, rules []string) bool {
+	was := c.book.Blocked[bot]
+	var now []string
+	switch {
+	case blocked && !seen:
+		now = rules
+	case !blocked:
+		now = slices.DeleteFunc(slices.Clone(was), func(rule string) bool { return slices.Contains(rules, rule) })
+	}
+	if slices.Equal(was, now) {
+		return false
+	}
+	if c.changed = true; len(now) == 0 {
+		delete(c.book.Blocked, bot)
+		return true
+	}
+	if c.book.Blocked == nil {
+		c.book.Blocked = map[proto.BotID][]string{}
+	}
+	c.book.Blocked[bot] = now
+	return true
+}
+
+// saidBlocked: the computer said that bot is blocked, and one of the rules that may be the reason stands. Rules that cannot be read lift nothing.
+func (m *Machine) saidBlocked(ctx context.Context, bot proto.BotID) bool {
+	c := m.knownBotChats(ctx)
+	c.mu.Lock()
+	reasons := c.book.Blocked[bot] // replaced as a whole
+	c.mu.Unlock()
+	if len(reasons) == 0 {
+		return false
+	}
+	rules, err := m.blockingRules(ctx)
+	return err != nil || slices.ContainsFunc(reasons, func(rule string) bool { return slices.Contains(rules, rule) })
 }
 
 // BlockedBotChat is blockedBotChat for the computer id, and whose chat it is, the zero bot when that is not known; folder is where the
@@ -70,9 +137,12 @@ func (d *Devices) BlockedBotChats(id string) (sessions []string) {
 	if m == nil || !m.blocksFolder(ctx, "") {
 		return nil
 	}
-	blocks := map[string]bool{"": false} // a folder has many chats
-	m.knownBotChats(ctx).each(func(session string, folders ...string) {
-		if slices.ContainsFunc(folders, func(folder string) bool {
+	blocks, said := map[string]bool{"": false}, map[proto.BotID]bool{} // a folder and a bot have many chats
+	m.knownBotChats(ctx).each(func(session string, bot proto.BotID, folders ...string) {
+		if _, known := said[bot]; !known {
+			said[bot] = m.saidBlocked(ctx, bot)
+		}
+		if said[bot] || slices.ContainsFunc(folders, func(folder string) bool {
 			if _, known := blocks[folder]; !known {
 				blocks[folder] = m.blocksFolder(ctx, folder)
 			}

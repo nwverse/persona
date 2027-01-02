@@ -10,10 +10,23 @@ import (
 	"pgregory.net/rapid"
 )
 
+// writtenDown waits until what was learned of m's bots is in the store.
+func writtenDown(rt *rapid.T, m *Machine) {
+	c := &m.botChats
+	for busy, end := true, time.Now().Add(10*time.Second); busy; runtime.Gosched() {
+		if time.Now().After(end) {
+			rt.Fatalf("what was learned on %s is not written", m.cfg.ID)
+		}
+		c.mu.Lock()
+		busy = c.changed || c.writing
+		c.mu.Unlock()
+	}
+}
+
 // Invariant: a known chat of a bot's is kept back exactly while a rule of its computer's blocks the folder that it worked in, or the one that
 // the bot was last said to live in there. A list with its Home Chat says that, its roster, and the answer about a chat. What says nothing of it
 // changes nothing: a roster without the bot or its folder, one that cannot be read, an Orca that does not run, an answer without a home, and a
-// new manager. An ordinary session in the same folder is always told, and so is what only another computer, or another bot of the same name, is
+// new manager. (That its computer says that it is blocked is TestRapidWhatAComputerSaysOfABlockedBot's.) An ordinary session in the same folder is always told, and so is what only another computer, or another bot of the same name, is
 // the reason for.
 func TestRapidABotsKnownChatsGoByWhereItWasLastSaidToLive(t *testing.T) {
 	const site = "/work/site"
@@ -31,17 +44,9 @@ func TestRapidABotsKnownChatsGoByWhereItWasLastSaidToLive(t *testing.T) {
 				offlineMachine(d, id, id)
 			}
 		}
-		written := func() { // what was learned is in the store
+		written := func() {
 			for _, id := range computers {
-				c := &d.machineByID(id).botChats
-				for busy, end := true, time.Now().Add(10*time.Second); busy; runtime.Gosched() {
-					if time.Now().After(end) {
-						rt.Fatalf("what was learned on %s is not written", id)
-					}
-					c.mu.Lock()
-					busy = c.changed || c.writing
-					c.mu.Unlock()
-				}
+				writtenDown(rt, d.machineByID(id))
 			}
 		}
 		list := func(m *Machine, session string, bot proto.BotID, folder string, home bool) {
@@ -75,10 +80,10 @@ func TestRapidABotsKnownChatsGoByWhereItWasLastSaidToLive(t *testing.T) {
 					}
 				}
 				raw, _ := json.Marshal(roster)
-				m.noteRoster("agentbot.roster", raw)
+				m.asksRoster("agentbot.roster")(raw)
 			case "no roster":
 				raw, _ := json.Marshal(proto.OrcaBotRoster{Bots: []proto.OrcaBot{{BotID: proto.OrcaRef(bot), Folder: folder}}}) // its Orca does not run
-				m.noteRoster("agentbot.roster", rapid.SampledFrom([]json.RawMessage{raw, nil, json.RawMessage(`"busy"`)}).Draw(rt, "instead"))
+				m.asksRoster("agentbot.roster")(rapid.SampledFrom([]json.RawMessage{raw, nil, json.RawMessage(`"busy"`)}).Draw(rt, "instead"))
 			case "answer":
 				home := rapid.SampledFrom([]string{folder, ""}).Draw(rt, "home")
 				m.botChats.mu.Lock()

@@ -43,16 +43,18 @@ type botChat struct {
 }
 
 // botChatBook is what is kept: the chats by Persona session, where each bot's Home Chat works, the sessions that the computer has seen to be
-// no bot's, and those that it has listed from Orca without a word on whose they are, with when it said so.
+// no bot's, and those that it has listed from Orca without a word on whose they are, with when it said so. Blocked are the bots that the
+// computer said are blocked when where they are known to live does not tell why, each with the rules that may be the reason (heardOf).
 type botChatBook struct {
-	Chats   map[string]botChat     `json:"chats"`
-	Homes   map[proto.BotID]string `json:"homes,omitempty"`
-	Nobodys map[string]time.Time   `json:"nobodys,omitempty"`
-	Orcas   map[string]time.Time   `json:"orcas,omitempty"`
+	Chats   map[string]botChat       `json:"chats"`
+	Homes   map[proto.BotID]string   `json:"homes,omitempty"`
+	Nobodys map[string]time.Time     `json:"nobodys,omitempty"`
+	Orcas   map[string]time.Time     `json:"orcas,omitempty"`
+	Blocked map[proto.BotID][]string `json:"blocked,omitempty"`
 }
 
 func (b botChatBook) clone() botChatBook {
-	return botChatBook{maps.Clone(b.Chats), maps.Clone(b.Homes), maps.Clone(b.Nobodys), maps.Clone(b.Orcas)}
+	return botChatBook{maps.Clone(b.Chats), maps.Clone(b.Homes), maps.Clone(b.Nobodys), maps.Clone(b.Orcas), maps.Clone(b.Blocked)}
 }
 
 // botChats is a computer's book, as read and as its lists have changed it since.
@@ -76,6 +78,11 @@ type botChats struct {
 	peer          *rpc.Peer
 	answered      map[string]bool
 	asking, again bool
+	// rosters counts the bots' rosters that were asked for, and heard is the last of them that said something (asksRoster).
+	rosters, heard int
+	// rules are the patterns of the blocking rules that the computer goes by, as it has confirmed; nil while that is not known, as from the moment
+	// that it is told others, telling, until it has answered (tellsRules).
+	rules, telling *[]string
 }
 
 // put notes chat for session, and home as its bot's folder; one with neither anything new nor long unseen changes nothing. c.mu is held.
@@ -151,13 +158,13 @@ func (c *botChats) folders(session string) []string {
 	return []string{chat.Folder, c.book.Homes[chat.Bot.ID]}
 }
 
-// each tells f every chat with its folders.
-func (c *botChats) each(f func(session string, folders ...string)) {
+// each tells f every chat with its bot and its folders.
+func (c *botChats) each(f func(session string, bot proto.BotID, folders ...string)) {
 	c.mu.Lock()
 	chats, homes := maps.Clone(c.book.Chats), maps.Clone(c.book.Homes)
 	c.mu.Unlock()
 	for session, chat := range chats {
-		f(session, chat.Folder, homes[chat.Bot.ID])
+		f(session, chat.Bot.ID, chat.Folder, homes[chat.Bot.ID])
 	}
 }
 
@@ -219,6 +226,12 @@ func (m *Machine) knownBotChats(ctx context.Context) *botChats {
 	}
 	for session, at := range since.Orcas {
 		c.said(&c.book.Orcas, session, at)
+	}
+	for bot, rules := range since.Blocked {
+		if c.book.Blocked == nil {
+			c.book.Blocked = map[proto.BotID][]string{}
+		}
+		c.book.Blocked[bot] = rules
 	}
 	return c
 }

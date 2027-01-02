@@ -94,6 +94,18 @@ func (r *restNode) roster(blocked bool) {
 	}
 }
 
+// says has the bots, or that Orca does not run, read by one of rosterDoors.
+func (r *restNode) says(read func(r *restNode) error, running bool, bots ...proto.OrcaBot) {
+	r.t.Helper()
+	r.mu.Lock()
+	r.bots = proto.OrcaBotRoster{Running: running, Bots: bots}
+	r.mu.Unlock()
+	if err := read(r); err != nil {
+		r.t.Fatal(err)
+	}
+	later(time.Second)
+}
+
 // questions are what the computer was asked since the last call, a string for each.
 func (r *restNode) questions() string {
 	synctest.Wait()
@@ -354,7 +366,7 @@ func TestWhatOpensTheQuestionsAboutTheRest(t *testing.T) {
 	m := offlineMachine(d, "mac", "Studio Mac")
 	roster := func(running bool, bots ...proto.OrcaBot) {
 		raw, _ := json.Marshal(proto.OrcaBotRoster{Running: running, Bots: bots})
-		m.noteRoster("agentbot.roster", raw)
+		m.asksRoster("agentbot.roster")(raw)
 	}
 	want := func(what string, is bool) {
 		t.Helper()
@@ -376,9 +388,9 @@ func TestWhatOpensTheQuestionsAboutTheRest(t *testing.T) {
 	want("it has no bots any more", false)
 	m.takeRows(botNode().sessions())
 	want("its Home Chat was listed there once", true)
-	m.noteRoster("agentbot.roster", json.RawMessage(`"not a roster"`))
+	m.asksRoster("agentbot.roster")(json.RawMessage(`"not a roster"`))
 	want("an answer that cannot be read", true)
-	m.noteRoster("agentbot.describe", json.RawMessage(`{"running":true}`))
+	m.asksRoster("agentbot.describe")(json.RawMessage(`{"running":true}`))
 	want("another answer", true)
 	block(t, m, "")
 	want("lifted", false)
@@ -453,16 +465,7 @@ func TestABotThatMovesTakesItsKnownChatsAlong(t *testing.T) {
 			r.d.opts.HiddenAgentDirsChanged = func(string) { told.Add(1) }
 			close(up)
 			later(time.Second)
-			says := func(n *restNode, running bool, bots ...proto.OrcaBot) {
-				t.Helper()
-				n.mu.Lock()
-				n.bots = proto.OrcaBotRoster{Running: running, Bots: bots}
-				n.mu.Unlock()
-				if err := read(n); err != nil {
-					t.Fatal(door, err)
-				}
-				later(time.Second)
-			}
+			says := func(n *restNode, running bool, bots ...proto.OrcaBot) { t.Helper(); n.says(read, running, bots...) }
 			lives := func(folder string, blocked bool) []proto.OrcaBot {
 				return []proto.OrcaBot{{BotID: "b1", Name: "Helper", Folder: folder, Blocked: blocked}, {BotID: "b2", Name: "Helper", Folder: "/bots/second"}}
 			}
@@ -546,7 +549,7 @@ func TestTheFirstRosterCountsForWhatWasKnownBefore(t *testing.T) {
 	d.opts.Store = st
 	m := offlineMachine(d, "mac", "Studio Mac")
 	raw, _ := json.Marshal(proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Folder: "/bots/new"}}})
-	m.noteRoster("agentbot.roster", raw)
+	m.asksRoster("agentbot.roster")(raw)
 	block(t, m, "/bots/new")
 	if got := blockedNow(d, "mac"); got != "[bots]" {
 		t.Errorf("its bot moved: %s are blocked", got)

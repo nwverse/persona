@@ -554,10 +554,10 @@ func (s *unreadStore) Setting(ctx context.Context, key string, out any) (bool, e
 	return s.memStore.Setting(ctx, key, out)
 }
 
-// What cannot be read is not written over, and is read again later. What the lists say meanwhile holds, and is added to it.
+// What cannot be read is not written over, and is read again later. What the lists and the roster say meanwhile holds, and is added to it.
 func TestABookThatCannotBeRead(t *testing.T) {
 	st := &unreadStore{memStore: newMemStore()}
-	book, _ := json.Marshal(botChatBook{Chats: map[string]botChat{"old": {Bot: proto.BotRef{ID: "b1"}, Folder: "/bots/helper"}, "side": {Bot: proto.BotRef{ID: "b1"}, Folder: "/before"}}})
+	book, _ := json.Marshal(botChatBook{Chats: map[string]botChat{"old": {Bot: proto.BotRef{ID: "b1"}, Folder: "/bots/helper"}, "side": {Bot: proto.BotRef{ID: "b1"}, Folder: "/before"}, "ninth's": {Bot: proto.BotRef{ID: "b9"}, Folder: "/work/site"}}})
 	rules, _ := json.Marshal([]proto.HiddenAgentDir{{Pattern: "/bots/helper", Enabled: true, Action: proto.AgentDirBlock}})
 	st.kv = map[string]json.RawMessage{botChatsKey("mac"): book, hiddenAgentDirsKey("mac"): rules}
 	d := newTestDevices(t)
@@ -571,6 +571,8 @@ func TestABookThatCannotBeRead(t *testing.T) {
 	if got := blockedNow(d, "mac"); got != "[home side]" {
 		t.Errorf("by the lists alone: %s", got)
 	}
+	m.tellsRules([]string{"/bots/helper"})(nil)
+	m.asksRoster("agentbot.roster")(json.RawMessage(`{"running":true,"bots":[{"bot_id":"b9","name":"Ninth","blocked":true}]}`)) // a bot that only the book knows a chat of
 	eventually(t, 5*time.Second, "the write to end", func() bool { m.botChats.mu.Lock(); defer m.botChats.mu.Unlock(); return !m.botChats.writing })
 	st.unread.Store(false)
 	if st.has(botChatsKey("mac")) != string(book) {
@@ -583,9 +585,9 @@ func TestABookThatCannotBeRead(t *testing.T) {
 	eventually(t, 5*time.Second, "both kept", func() bool {
 		var now botChatBook
 		_, err := st.Setting(t.Context(), botChatsKey("mac"), &now)
-		return err == nil && len(now.Chats) == 4 && now.Chats["side"].Folder == "/work/site"
+		return err == nil && len(now.Chats) == 5 && now.Chats["side"].Folder == "/work/site" && len(now.Blocked) == 1
 	})
-	if got := blockedNow(d, "mac"); got != "[home old side]" {
+	if got := blockedNow(d, "mac"); got != "[home ninth's old side]" {
 		t.Errorf("with what was kept: %s", got)
 	}
 }

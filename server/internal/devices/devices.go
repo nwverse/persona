@@ -1019,6 +1019,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.list" {
 		snapshot = new(sessionSnapshot)
 	}
+	rosterAnswered := m.asksRoster(p.Method)
 	modeSID, modeFrom, modeTo, recordMode := m.modeSetFrom(p, params) // the record of mode changes (mode_changes.go)
 	var out json.RawMessage
 	var err error
@@ -1088,7 +1089,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.history" {
 		out = m.historyTold(out)
 	}
-	m.noteRoster(p.Method, out)
+	rosterAnswered(out)
 	if p.Method == "node.doctor" || p.Method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, p.Method, params, out)
 	}
@@ -1587,6 +1588,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	ctx, handedTP := propagateNodeTrace(ctx)
 	d.handedTrace(m.cfg.ID, handedTP)
+	rosterAnswered := m.asksRoster(method)
 	var out json.RawMessage
 	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
 		invoked = true
@@ -1606,7 +1608,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 		m.recordModeSet(actor, sid, from, to, out)
 	}
 	d.observeQuotaCheck(method, out)
-	m.noteRoster(method, out)
+	rosterAnswered(out)
 	if method == "node.doctor" || method == "node.doctor.fix" {
 		out = m.enrichDoctor(ctx, method, params, out)
 	}
