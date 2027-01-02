@@ -1,16 +1,19 @@
 """Scripted meeting PCM uplink, bilingual transcript, gap repair and final minutes; no upstream required."""
 import importlib.util
 import json
+import sys
 import threading
 import unittest
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from test_meeting_attendance_mock import start
-from test_meeting_conversation_mock import Conversation, websocket
-
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from test_meeting_attendance_mock import start  # noqa: E402
+from test_meeting_conversation_mock import Conversation, websocket  # noqa: E402
 # The mock's lines, as the scripted upstream says them (TRANSCRIPTION_SCRIPT): the first is Persona's answer below.
 CAP_LINE, PRICING_LINE = "我们先把 export cap 保持在 4 MB。", "Let's revisit pricing next week."  # i18n-ignore: synthetic speech
 

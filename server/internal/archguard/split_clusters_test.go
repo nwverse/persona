@@ -541,6 +541,13 @@ var movedClusters = []struct {
 		"MailClientSettingScoped", "PutMailClientSettingScoped",
 		"ForInstallation",
 	}},
+	// Lock-test persistence (#34788, #53265): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/push/lockteststore", []string{"lock_tests.go"}, []string{
+		"LockTest",
+		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
+		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
+	}},
 	// Held offline messages and new-Agent start queue persistence (#34788, #53291): extracted out of internal/db
 	// onto db.Executor / db.NewExecutor(d).
 	{"db", "devices/heldstore", []string{"held_operations"}, []string{

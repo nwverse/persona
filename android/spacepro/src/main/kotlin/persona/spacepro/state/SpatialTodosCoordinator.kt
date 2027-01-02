@@ -31,7 +31,6 @@ import persona.core.domain.tasks.BulkDuePresets
 import persona.core.domain.tasks.PendingDecisionItem
 import persona.core.domain.tasks.bulkDuePresets
 import persona.core.domain.tasks.dueForDay
-import persona.core.domain.tasks.hasFindingDrop
 import persona.core.domain.tasks.pendingDecisionItems
 import persona.core.hub.HubFailure
 import persona.core.hub.OkHttpHubConnection
@@ -152,14 +151,13 @@ object SpatialTodosModel {
 
     /**
      * Batch-answerable pending decisions strictly excluding blocked rounds, irreversible/visible-to-others
-     * confirmation asks, finding drops and execution-permission offers so high-impact decisions always stay individual.
+     * confirmation asks and execution-permission offers so high-impact decisions always stay individual.
      */
     fun batchableDecisions(todos: List<Todo>): List<PendingDecisionItem> =
         pendingDecisionItems(todos).filter { item ->
             !item.isBlocked &&
                 !item.requiresConfirmation &&
                 !item.ask.hasExecutionOffer &&
-                !item.ask.hasFindingDrop &&
                 item.options.isNotEmpty()
         }
 

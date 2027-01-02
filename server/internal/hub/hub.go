@@ -239,14 +239,6 @@ type Hub struct {
 
 // Store is the hub's persistence (internal/db on Postgres).
 type Store interface {
-	CreateLockTest(ctx context.Context, t db.LockTest) error
-	LockTest(ctx context.Context, deviceID, testID string) (*db.LockTest, error)
-	DueLockTests(ctx context.Context, at time.Time) ([]db.LockTest, error)
-	NextLockTestDue(ctx context.Context) (*time.Time, error)
-	AttemptLockTest(ctx context.Context, testID string, sessionID int64, at time.Time) (bool, error)
-	ReceiveLockTest(ctx context.Context, deviceID, testID string, shown *bool, at time.Time) (*db.LockTest, error)
-	RecoverLockTests(ctx context.Context, at time.Time) error
-	PruneLockTests(ctx context.Context, before time.Time) error
 	InsertDeviceSession(ctx context.Context, s db.DeviceSession) (int64, error)
 	UpdateDeviceSessionHeartbeat(ctx context.Context, id int64, interval int) error
 	FinishDeviceSession(ctx context.Context, id int64, at time.Time, reason string, interval int) error

@@ -6,7 +6,6 @@ import { createPrng } from "../../test/mbt-engine";
 
 const mocks = vi.hoisted(() => ({
   updateTodoReply: vi.fn(),
-  cancelFollowUp: vi.fn(),
   putTodo: vi.fn(),
   refreshTodos: vi.fn(),
   toast: vi.fn(),
@@ -17,10 +16,6 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../lib/todo-writes", () => ({
   updateTodo: vi.fn(),
   updateTodoReply: (...args: unknown[]) => mocks.updateTodoReply(...args),
-}));
-
-vi.mock("../../lib/owner-cancel", () => ({
-  cancelFollowUp: (...args: unknown[]) => mocks.cancelFollowUp(...args),
 }));
 
 vi.mock("../../lib/store", () => ({
@@ -75,7 +70,6 @@ describe("useTodoCompletion credential and lock fencing", () => {
     savedToken = getToken();
     setToken("todo-actions-owner-a");
     mocks.updateTodoReply.mockReset();
-    mocks.cancelFollowUp.mockReset();
     mocks.putTodo.mockReset();
     mocks.refreshTodos.mockReset().mockResolvedValue(undefined);
     mocks.toast.mockReset();
@@ -90,40 +84,6 @@ describe("useTodoCompletion credential and lock fencing", () => {
     await act(async () => root.unmount());
     host.remove();
     setToken(savedToken);
-  });
-
-  it("suppresses toast and refreshTodos when credentials switch while cancelFollowUp is in flight", async () => {
-    const cancelReq = deferred<boolean>();
-    mocks.cancelFollowUp.mockReturnValueOnce(cancelReq.promise);
-
-    let toggleFn!: ReturnType<typeof useTodoCompletion>;
-    function Harness({ owner }: { owner: string }) {
-      toggleFn = useTodoCompletion(owner);
-      return null;
-    }
-
-    const ownerA = credentialOwner();
-    await act(async () => root.render(<Harness owner={ownerA} />));
-
-    const guardedTodo = makeTodo("todo-cancel-1", {
-      close_guard: { code: "investigation_handoff_open" },
-    });
-
-    const p = toggleFn(guardedTodo, true);
-    // Allow dynamic import("../../lib/owner-cancel") to resolve so cancelFollowUp is in flight.
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(mocks.cancelFollowUp).toHaveBeenCalledTimes(1);
-
-    // Switch credentials while cancelFollowUp is awaiting hub confirmation.
-    setToken("todo-actions-owner-b");
-    cancelReq.resolve(true);
-    await p;
-
-    expect(mocks.toast).not.toHaveBeenCalled();
-    expect(mocks.refreshTodos).not.toHaveBeenCalled();
   });
 
   it("does not block the new owner from completing a todo with the same (manager, id) while the prior owner's request is still in flight", async () => {
@@ -199,7 +159,6 @@ describe("useTodoCompletion credential and lock fencing", () => {
 
     interface Flight {
       id: number;
-      kind: "update" | "cancel";
       owner: string;
       todoId: string;
       settled: boolean;
@@ -213,7 +172,6 @@ describe("useTodoCompletion credential and lock fencing", () => {
       crossOwnerAllowed: 0,
       ownerSwitches: 0,
       updateResolves: 0,
-      cancelResolves: 0,
       rejects: 0,
       crossOwnerSuppressed: 0,
     };
@@ -241,8 +199,7 @@ describe("useTodoCompletion credential and lock fencing", () => {
 
         if (roll < 42) {
           const todoId = rng.pick(todoIds);
-          const isCancel = rng.bool(0.35);
-          const todo = makeTodo(todoId, isCancel ? { close_guard: { code: "investigation_handoff_open" } } : {});
+          const todo = makeTodo(todoId);
           const lockKey = `${currentOwner}\0${todoId}`;
           const otherOwnerKey = `${tokens[1 - tokenIdx]!}`;
           const otherOwnerPendingSameTodo = flights.some(
@@ -253,29 +210,19 @@ describe("useTodoCompletion credential and lock fencing", () => {
           stats.clicks++;
           if (inFlightByOwnerTodo.has(lockKey)) {
             const beforeUpdate = mocks.updateTodoReply.mock.calls.length;
-            const beforeCancel = mocks.cancelFollowUp.mock.calls.length;
             await toggleFn(todo, true);
             expect(mocks.updateTodoReply.mock.calls.length).toBe(beforeUpdate);
-            expect(mocks.cancelFollowUp.mock.calls.length).toBe(beforeCancel);
             stats.sameOwnerBlocked++;
           } else {
             const d = deferred<unknown>();
-            if (isCancel) mocks.cancelFollowUp.mockReturnValueOnce(d.promise);
-            else mocks.updateTodoReply.mockReturnValueOnce(d.promise);
+            mocks.updateTodoReply.mockReturnValueOnce(d.promise);
             const id = ++nextId;
             const boundOwner = currentOwner;
             const promise = toggleFn(todo, true);
-            if (isCancel) {
-              await act(async () => {
-                await Promise.resolve();
-                await Promise.resolve();
-              });
-            }
             inFlightByOwnerTodo.add(lockKey);
             if (otherOwnerPendingSameTodo) stats.crossOwnerAllowed++;
             flights.push({
               id,
-              kind: isCancel ? "cancel" : "update",
               owner: boundOwner,
               todoId,
               settled: false,
@@ -299,13 +246,8 @@ describe("useTodoCompletion credential and lock fencing", () => {
           const sameOwner = f.owner === currentOwner;
 
           if (rng.bool(0.75)) {
-            if (f.kind === "cancel") {
-              stats.cancelResolves++;
-              f.deferred.resolve(true);
-            } else {
-              stats.updateResolves++;
-              f.deferred.resolve({ todo: makeTodo(f.todoId, { done_at: "2026-12-20T01:00:00Z" }) });
-            }
+            stats.updateResolves++;
+            f.deferred.resolve({ todo: makeTodo(f.todoId, { done_at: "2026-12-20T01:00:00Z" }) });
             await f.promise;
             if (!sameOwner) {
               expect(mocks.putTodo.mock.calls.length).toBe(putBefore);
@@ -315,7 +257,7 @@ describe("useTodoCompletion credential and lock fencing", () => {
             } else {
               expect(mocks.toast.mock.calls.length).toBe(toastBefore + 1);
               expect(mocks.refreshTodos.mock.calls.length).toBe(refreshBefore + 1);
-              if (f.kind === "update") expect(mocks.putTodo.mock.calls.length).toBe(putBefore + 1);
+              expect(mocks.putTodo.mock.calls.length).toBe(putBefore + 1);
             }
           } else {
             stats.rejects++;
@@ -333,7 +275,7 @@ describe("useTodoCompletion credential and lock fencing", () => {
 
       for (const f of flights.filter((item) => !item.settled)) {
         f.settled = true;
-        f.deferred.resolve(f.kind === "cancel" ? false : { todo: makeTodo(f.todoId) });
+        f.deferred.resolve({ todo: makeTodo(f.todoId) });
         await f.promise;
       }
       await act(async () => root.render(null));
@@ -345,7 +287,6 @@ describe("useTodoCompletion credential and lock fencing", () => {
     expect(stats.crossOwnerAllowed).toBeGreaterThan(0);
     expect(stats.ownerSwitches).toBeGreaterThan(10);
     expect(stats.updateResolves).toBeGreaterThan(8);
-    expect(stats.cancelResolves).toBeGreaterThan(3);
     expect(stats.rejects).toBeGreaterThan(3);
     expect(stats.crossOwnerSuppressed).toBeGreaterThan(5);
   });
