@@ -811,23 +811,23 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 		now = c.stamp()
 	}
 	verdict := entry.Verdict{Mark: ActRight, At: now, By: by, Note: ev.Reason}
-	if err := c.restoreWrongLineages(c.St.S.EventWrongLineages(ev), verdict); err != nil {
-		return err
+	for _, spec := range c.St.S.EventWrongLineages(ev) {
+		c.St.S.ClearWrongLineages(spec)
 	}
 	seenIDs := map[string]bool{}
-	restoreEntry := func(id string) {
-		id = stripLiveDeltaPrefix(id)
+	for _, rawID := range ev.TargetIDs {
+		id := stripLiveDeltaPrefix(rawID)
 		if id == "" || seenIDs[id] {
-			return
+			continue
 		}
 		seenIDs[id] = true
 		e := c.St.S.Entries[id]
 		if e == nil {
-			return
+			continue
 		}
+		e = c.mutateEntry(id)
 		changed := false
 		if e.Deleted {
-			e = c.mutateEntry(id)
 			e.Deleted = false
 			key := tombKey(e.Person, e.Text)
 			c.St.S.Tombstones = slices.DeleteFunc(c.St.S.Tombstones, func(t entry.Tombstone) bool {
@@ -835,26 +835,18 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 			})
 			changed = true
 		}
-		if markedWrong(e) && !c.wrongLineageBlocks(e, id, false) {
-			e = c.mutateEntry(id)
-			changed = e.RestoreWrong(verdict) || changed
+		replacement, restored := entry.RestoreInvalid(e, verdict)
+		wrongChanged := false
+		if !restored && markedWrong(e) {
+			wrongChanged = e.RestoreWrong(verdict)
 		}
+		changed = changed || wrongChanged || restored
 		if changed {
 			e.Updated = now
 			c.commitFullAt(entry.EvUser, e, "", ActRestore+" by "+by, "", now)
 		}
-	}
-	for _, rawID := range ev.TargetIDs {
-		restoreEntry(rawID)
-	}
-	for _, rawID := range ev.EvidenceIDs {
-		restoreEntry(rawID)
-	}
-	if ref := strings.TrimSpace(ev.LedgerRef); ref != "" {
-		for id, e := range c.St.S.Entries {
-			if e != nil && strings.TrimSpace(e.LedgerRef) == ref {
-				restoreEntry(id)
-			}
+		if restored && replacement != "" {
+			c.retireRestoreReplacement(replacement, id, now)
 		}
 	}
 	if fn := c.liveDeltaRestoreHook(); fn != nil {
