@@ -1,5 +1,7 @@
 import Foundation
+import SwiftUI
 import Testing
+import UIKit
 @testable import Persona
 
 /// What the labels under replies are written from: summed off the main actor, once for a transcript that has not changed,
@@ -117,6 +119,56 @@ struct ReplyUsageDigestTests {
         input.prices = KnownPrices(failed: ["claude-opus-5-5"])
         input.hide = nil
         #expect(Set(ReplyUsageText.render(input).views.keys) == ["2#0", "4#0"], "without a price the tokens show")
+    }
+
+    @MainActor @Observable private final class Turn {
+        var hide: String?
+        var items: [Item]
+        /// The replies Translate goes under, as the rows see them.
+        @ObservationIgnored var answers: Set<String> = []
+        init(hide: String?, items: [Item]) { self.hide = hide; self.items = items }
+    }
+
+    private struct Chat: View {
+        let turn: Turn
+        let store: ChatStore
+        var body: some View {
+            Reader(turn: turn).modifier(ReplyUsageLoader(store: store, items: turn.items, lines: [], persona: false, hideAnswerID: turn.hide,
+                                                         canAsk: true, group: "usage-tests", catalog: { _ in [:] }))
+        }
+        struct Reader: View {
+            let turn: Turn
+            @Environment(\.replyAnswers) private var answers
+            var body: some View {
+                let _ = turn.answers = answers
+                Text(verbatim: "\(answers.count)")
+            }
+        }
+    }
+
+    /// The transcript is summed while the chat goes on: a turn that ends or begins meanwhile decides which replies are
+    /// finished, not the state from before the sum.
+    @Test(arguments: [true, false])
+    func aTurnThatChangesDuringTheSumDecidesWhichRepliesAreFinished(ends: Bool) async throws {
+        let first = [text(1, "user", "One"), text(2, "assistant", "First")]
+        let all = first + [text(3, "user", "Two"), text(4, "assistant", "Second")]
+        let store = makeStore(all), turn = Turn(hide: ends ? "4#0" : nil, items: all)
+        var open = false
+        ReplyUsageDigests.shared.gateForTests = { while !open { try? await Task.sleep(for: .milliseconds(5)) } }
+        defer { ReplyUsageDigests.shared.gateForTests = nil }
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: Chat(turn: turn, store: store))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .milliseconds(200))
+        turn.hide = ends ? nil : "4#0"
+        try await Task.sleep(for: .milliseconds(100))
+        open = true
+        let expected: Set<String> = ends ? ["2#0", "4#0"] : ["2#0"]
+        for _ in 0..<100 where turn.answers != expected { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(turn.answers == expected)
     }
 
     @Test func aReplyWrittenAgainLosesItsLabelAtOnce() {

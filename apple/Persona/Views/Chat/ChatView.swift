@@ -783,7 +783,8 @@ struct ChatView: View {
                                        pendingInteractions: pendingInteractionStamps,
                                        timelinePolicyFingerprint: splitPolicy?.fingerprint ?? "",
                                        timelineEntriesVersion: store.timelineEntriesVersion,
-                                       feedTimelineEntriesVersion: style == .assistant ? TasksStore.shared.timelineEntriesVersion(for: u7Conversation) : 0)
+                                       feedTimelineEntriesVersion: style == .assistant ? TasksStore.shared.timelineEntriesVersion(for: u7Conversation) : 0,
+                                       backgroundCallsRevision: style == .dev && frozenCut != nil ? store.backgroundCallsRevision : 0)
         return LinesKeyContext(
             key: key,
             scope: readingScope,

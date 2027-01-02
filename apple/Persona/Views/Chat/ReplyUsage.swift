@@ -249,7 +249,7 @@ struct ReplyUsageLoader: ViewModifier {
                 guard !Task.isCancelled else { return }
                 box.kept = kept
                 // A chat shown a moment ago: its labels as they were, until they are written again below.
-                if map.isEmpty, let shown = kept.shown, shown.persona == persona, shown.hide == hideAnswerID {
+                if map.isEmpty, let shown = kept.shown, shown.persona == box.persona, shown.hide == box.hide {
                     map.publish(shown.views)
                     pending = shown.waiting
                 }
@@ -306,11 +306,12 @@ struct ReplyUsageLoader: ViewModifier {
         kept.shown = next
     }
 
-    /// The exchanges' last replies, but not the one still being written.
+    /// The exchanges' last replies, but not the one still being written: `box`'s, as this may run after a wait during which
+    /// the turn ended or the next began (`hideAnswerID` is the one from before it).
     private func publishAnswers() {
         guard let digest = box.kept?.digest else { return }
         var next = Set(digest.replies.compactMap(\.answerID))
-        if let hideAnswerID { next.remove(hideAnswerID) }
+        if let hidden = box.hide { next.remove(hidden) }
         if next != answers { answers = next }
     }
 }
@@ -372,6 +373,8 @@ nonisolated struct ReplyUsageDigest: Sendable {
     #if DEBUG
     /// How many transcripts were summed (tests).
     private(set) var sumsForTests = 0
+    /// Waited for before a new sum is handed over (tests).
+    var gateForTests: (@MainActor () async -> Void)?
     #endif
 
     func digest(of store: ChatStore) async -> Kept {
@@ -381,6 +384,9 @@ nonisolated struct ReplyUsageDigest: Sendable {
         sumsForTests += 1
         #endif
         let digest = await Task.detached(priority: .userInitiated) { ReplyUsageDigest(items) }.value
+        #if DEBUG
+        await gateForTests?()
+        #endif
         let next = Kept(revision: revision, digest: digest)
         // A page that asked later may have kept a newer one while this was summed.
         if (kept.object(forKey: store)?.revision ?? .min) < revision { kept.setObject(next, forKey: store) }

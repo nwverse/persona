@@ -1273,6 +1273,8 @@ final class ChatScratch {
         var timelinePolicyFingerprint: String = ""
         var timelineEntriesVersion: Int = 0
         var feedTimelineEntriesVersion: Int = 0
+        /// `ChatStore.backgroundCallsRevision` of a frozen Agent chat, whose transcript's revision does not move with it.
+        var backgroundCallsRevision: Int = 0
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.
@@ -1385,7 +1387,8 @@ final class ChatScratch {
     /// Last time the user scrolled or touched the header: the chrome folds itself after a few idle seconds.
     var lastActivity = Date.now
     var linesKey: LinesKey?
-    var lines: [ChatLine] = []
+    /// Other lines are not the ones from before a hold, whatever their key comes back to.
+    var lines: [ChatLine] = [] { didSet { keyBeforeHold = nil } }
     /// The freeze (`ChatView.Frozen`) whose drawn lines were looked at already (`ChatView.holdDrawnLines`).
     var heldFor: ChatView.Frozen?
     /// The key `lines` had before the chat was frozen with them on screen, and the frozen chat's key they have since.

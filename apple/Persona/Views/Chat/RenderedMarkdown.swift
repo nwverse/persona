@@ -294,7 +294,7 @@ final class MarkdownRenderer {
         let start = Date()
         let coldLoad = !loaded
         var ok = false
-        defer { noteSlow(.inlineMath, length: jobs.reduce(0) { $0 + $1.source.count }, start: start, coldLoad: coldLoad, ok: ok) }
+        defer { noteSlow(.inlineMath, length: jobs.map(\.source.count).max() ?? 0, start: start, coldLoad: coldLoad, ok: ok) }
         do {
             let page = try await loadedPage()
             guard let rows = page as? any MarkdownRenderRowsPage else { return nil }
@@ -428,8 +428,8 @@ final class MarkdownRenderer {
         return page
     }
 
-    /// Records a pass of the page that took a while (`render.markdown`): one drawing, or several formulas together, whose
-    /// `length` is all their sources'.
+    /// Records a pass of the page that took a while (`render.markdown`): one drawing, or several formulas together (`length`: the longest
+    /// source's), which takes about as long as one.
     private func noteSlow(_ kind: Kind, length: Int, start: Date, coldLoad: Bool, ok: Bool) {
         let end = Date()
         let durationMS = end.timeIntervalSince(start) * 1000

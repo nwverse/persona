@@ -435,6 +435,21 @@ struct ChatLinesCacheTests {
         #expect(page.lines > lines, "what arrived shows")
     }
 
+    /// A call found to run in the background has a row of its own, also once the chat is frozen: its lines are not keyed by
+    /// the transcript's version then.
+    @Test func aFrozenAgentChatTakesInWhatRunsInTheBackground() async throws {
+        let page = try await Page("background", style: .dev, items: conversation)
+        defer { page.close() }
+        try await page.finger(down: true)
+        let before = page.projections.count
+        page.store.tasks.asked.insert("call-1")
+        try await page.rest()
+        #expect(page.projections.count == before, "a call like any other changes no line")
+        page.store.tasks.started.insert("call-1")
+        try await page.rest()
+        #expect(page.projections.count == before + 1)
+    }
+
     /// `U7.LiveTimeline.project` moves the timeline's version on, which is part of the lines' key: read before the
     /// projection only, every change of an Assistant conversation was projected twice (#53195).
     @Test func anAssistantConversationProjectsEachChangeOnce() async throws {

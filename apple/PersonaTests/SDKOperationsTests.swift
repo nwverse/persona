@@ -82,7 +82,7 @@ struct SDKOperationsTests {
     #if os(iOS) && canImport(Sentry)
     /// Each display frame gives one interval to the switch and the scroll in progress, from the second frame on, and
     /// nothing once they have ended.
-    @Test func aFrameIsRecordedByEveryOperationInProgress() {
+    @MainActor @Test func aFrameIsRecordedByEveryOperationInProgress() {
         let live = SDKOperations.Live()
         defer { live.stop() }
         live.frame(at: 1) // no operation: nothing to record on
