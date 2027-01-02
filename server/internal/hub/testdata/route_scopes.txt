@@ -757,6 +757,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/screen
 -                    GET /api/v1/sessions/{mid}/{sid}/skills
 agents.read          GET /api/v1/sessions/{mid}/{sid}/swarm
 -                    GET /api/v1/settings/account-language
+-                    GET /api/v1/settings/agent-browser
 -                    GET /api/v1/settings/collab
 -                    GET /api/v1/settings/collab/lark
 -                    GET /api/v1/settings/device-prefs
@@ -1425,6 +1426,7 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/seen
 agents.control       POST /api/v1/sessions/{mid}/{sid}/unhide
 -                    POST /api/v1/sessions/{mid}/{sid}/unread-delivery
 agents.control       POST /api/v1/sessions/{mid}/{sid}/unread-promote
+-                    POST /api/v1/settings/agent-browser/kill-switch
 -                    POST /api/v1/settings/device-prefs
 -                    POST /api/v1/settings/spending-cap/reset
 -                    POST /api/v1/skills/import
@@ -1724,6 +1726,7 @@ push.grading         PUT /api/v1/push/grading/layer
 -                    PUT /api/v1/resources
 -                    PUT /api/v1/sessions/{mid}/{sid}/reactions
 -                    PUT /api/v1/settings/account-language
+-                    PUT /api/v1/settings/agent-browser
 -                    PUT /api/v1/settings/collab
 -                    PUT /api/v1/settings/collab/lark
 -                    PUT /api/v1/settings/fleet-autonomy
