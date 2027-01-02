@@ -1046,6 +1046,7 @@ func TestReadMessagesOrdinarySessionNilLogicalMappingKeepsFallback(t *testing.T)
 		{"mac", "sess-1"}: {rcpt},
 	}}}
 	item := fallbackItem(1, created.Add(time.Minute), "Ordinary phrase.")
+	item.ID = "line-ordinary#0"
 	call := func(_ context.Context, _, _ string, _ any, out any) error {
 		res := out.(*struct {
 			Items     []proto.Item `json:"items"`
