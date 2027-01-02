@@ -84,9 +84,11 @@ type Resident struct {
 // cross-exec hint file for Claude plugin permission CreatedAt values; pass ""
 // for an in-memory-only ledger (tests and standalone Nodes that do not exec).
 func New(permOccurrencesPath string) *Resident {
-	var managerEpochsPath string
+	var managerEpochsPath, modelRelayPath string
 	if permOccurrencesPath != "" {
-		managerEpochsPath = filepath.Join(filepath.Dir(permOccurrencesPath), "manager-epochs.json")
+		runDir := filepath.Dir(permOccurrencesPath)
+		managerEpochsPath = filepath.Join(runDir, "manager-epochs.json")
+		modelRelayPath = filepath.Join(runDir, netdiag.ModelRelayStateFile)
 	}
 	directory := sessionexec.NewDirectory()
 	return &Resident{
@@ -96,7 +98,7 @@ func New(permOccurrencesPath string) *Resident {
 		stateDirty:    NewStateDirty(),
 		managerEpochs: NewManagerEpochFence(managerEpochsPath),
 		handoverHold:  NewHandoverHold(),
-		modelRelay:    netdiag.NewModelRelayProxy(nil),
+		modelRelay:    netdiag.NewModelRelayProxyWithState(modelRelayPath, nil),
 	}
 }
 
