@@ -281,9 +281,7 @@ func (a *Admin) HandleMachineConnector(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Kept entries in KnownEntry carry a password-redacted proxy, so any explicit non-empty
-		// proxy (or clearing a previously set proxy) must persist in case credentials changed.
-		proxyChanged = proxyURL != mc.Proxy || (proxyURL != "" && strings.Contains(proxyURL, "@"))
+		proxyChanged = proxyURL != mc.Proxy
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()

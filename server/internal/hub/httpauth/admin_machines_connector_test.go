@@ -95,6 +95,31 @@ func TestHandleMachineConnectorProxyUpdate(t *testing.T) {
 		}
 	})
 
+	t.Run("echoing_redacted_proxy_with_at_does_not_overwrite_kept_credentials", func(t *testing.T) {
+		editKeptCalled := false
+		md := MachineDeps{
+			KnownEntry: func(id string) *MachineEntry {
+				return &MachineEntry{ID: id, Kind: KindService, Address: "192.0.2.30:18663", Proxy: "http://ops@192.0.2.225:3128"}
+			},
+			PairConnector: func(_ context.Context, _, _, addr, _ string) (string, string, error) {
+				return addr, "1.2.3", nil
+			},
+			EditKept: func(context.Context, string, map[string]any) (bool, error) {
+				editKeptCalled = true
+				return true, nil
+			},
+		}
+		a := &Admin{d: Deps{Dir: t.TempDir(), Machines: md}}
+
+		w := serveConnector(t, a, "vke-node", `{"pair_link":"`+pairLink+`","proxy":"http://ops@192.0.2.225:3128"}`)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body %s", w.Code, w.Body.String())
+		}
+		if editKeptCalled {
+			t.Fatal("EditKept must not be called when submitted proxy equals mc.Proxy")
+		}
+	})
+
 	t.Run("kept_sets_http_proxy_and_address_atomically_and_redacts_response", func(t *testing.T) {
 		var pairedAddr, pairedProxy string
 		var edited map[string]any

@@ -754,7 +754,7 @@ export function installMock(scenario: string) {
         if (link.includes("fail")) return fail(502, "pair_failed", "配对码不对、用过了或过期了：在那台电脑上重新生成");
         const address = body.address || machine.address || "";
         const redactedProxy = nextProxy ? nextProxy.replace(/^((?:http|socks5h?):\/\/[^:@\s]+):[^@\s]*@/i, "$1@") : "";
-        const moved = address !== machine.address || (hasProxy && (nextProxy !== (machine.proxy ?? "") || nextProxy.includes("@")));
+        const moved = address !== machine.address || (hasProxy && nextProxy !== (machine.proxy ?? ""));
         Object.assign(machine, {
           error: undefined,
           online: true,
