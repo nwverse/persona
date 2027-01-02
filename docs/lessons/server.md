@@ -21,6 +21,9 @@ A phase deadline must not discard all prefix progress and restart forever: retai
 completed candidates outside the claim. Finishing projects is a separate publication path and must reacquire disk
 admission too. Register mirrors as soon as a local side write succeeds, even if a later write can fail. New lock
 protocols need an executable state model with replayable seeds, host contention and cancellation interleavings.
+When publishing under the metadata mutex, do not call a timeline reader that reacquires that mutex to settle its
+zone. Settle under the existing metadata/day lock order and read the settled timeline directly. Bound completion
+tests and cover active, archived and rezoned recent activity so a deadlock repair cannot finish a busy project.
 
 ## Unknown manager capabilities are not disabled modules (#52862)
 

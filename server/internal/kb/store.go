@@ -1015,6 +1015,12 @@ func (s *Store) scanLog(slug string, f func(line []byte) bool) {
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
 	s.leaveContextDefer()
+	s.scanSettledLog(slug, f)
+}
+
+// scanSettledLog reads a timeline whose zone has already been settled. Callers
+// holding metaMu use it to avoid reacquiring the archive locks through scanLog.
+func (s *Store) scanSettledLog(slug string, f func(line []byte) bool) {
 	stopped := false
 	visit := func(line []byte) bool {
 		if !f(line) {

@@ -3,9 +3,9 @@ package kb
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/kb/heavydisk"
-	"time"
 )
 
 // A conversation's state at its source (#9427, docs/assistant/knowledge.md "Chat state and finished projects"): a
@@ -183,7 +183,13 @@ func (e *Engine) finishProject(ctx context.Context, slug string, now time.Time) 
 	if !ended {
 		return nil, nil
 	}
-	if at := e.lastLogAt(p.Slug); at.After(last) {
+	s.mu.Lock()
+	_, err = s.settleLogLocked(p.Slug)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if at := e.lastSettledLogAt(p.Slug); at.After(last) {
 		last = at
 	}
 	if err := phase.Err(); err != nil {
@@ -200,14 +206,15 @@ func (e *Engine) finishProject(ctx context.Context, slug string, now time.Time) 
 	return p, nil
 }
 
-// lastLogAt is when the newest line of slug's timeline was written (zero: none, or not readable).
-func (e *Engine) lastLogAt(slug string) time.Time {
-	lines := e.Store.Log(slug, 1)
-	if len(lines) == 0 {
-		return time.Time{}
-	}
+// lastSettledLogAt reads the newest timeline time with metaMu already held and
+// the timeline settled, including archived shards without taking metaMu again.
+func (e *Engine) lastSettledLogAt(slug string) time.Time {
+	var line string
+	e.Store.scanSettledLog(slug, func(raw []byte) bool {
+		line = string(raw)
+		return false
+	})
 	// "- 2006-01-02 15:04 · source · text" (Store.AppendLog)
-	line := lines[0]
 	if len(line) < len("- 2006-01-02 15:04") {
 		return time.Time{}
 	}
