@@ -35,16 +35,15 @@ struct MarkdownTextBlockTests {
         let decoded = try JSONDecoder().decode(MessageComment.self, from: encoded)
         #expect(decoded == anchored)
         #expect(decoded.anchor == anchor)
-        // Anchored inline quotes emit `> Quote 1` (while `MessageComments.split` parses both `Quote` and legacy `Comment`).
+        // Wire serialization keeps canonical `> Comment 1` for full cross-client web/Android/HarmonyOS interop.
         let serialized = MessageComments.message([anchored], text: "")
-        #expect(serialized == "> Quote 1\n> Selected text:\n> > direct\n> \n> Explain this")
+        #expect(serialized == "> Comment 1\n> Selected text:\n> > direct\n> \n> Explain this")
         let parsedBack = MessageComments.split(serialized)
         #expect(parsedBack?.comments.count == 1)
         #expect(parsedBack?.comments.first?.quoted == "direct")
         #expect(parsedBack?.comments.first?.note == "Explain this")
-        // Unanchored shared fixture comments keep `> Comment 1` for spec/fixtures/comments compatibility.
-        let unanchored = MessageComment(quoted: "direct", note: "Explain this")
-        #expect(MessageComments.message([unanchored], text: "") == "> Comment 1\n> Selected text:\n> > direct\n> \n> Explain this")
+        // Plain quote blocks beginning with `Quote <n>` remain plain quotes (never misparsed as comment blocks).
+        #expect(MessageComments.split("> Quote 5\n> more words") == nil)
     }
 
     @Test func textAnchorCaptureAndResolutionAcrossOffsetsAndBlocks() throws {
