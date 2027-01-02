@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 )
@@ -423,23 +423,45 @@ type kbIndexRuns struct {
 // whether it ran. A run cut short (the manager stops) keeps what it read. The log says counts and times, and an
 // error names at most a file of the index: never a file of the archive, never a word.
 func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRuns) bool {
-	since := time.Since(r.last)
-	if since < r.wait {
+	now := c.heavyDisk.clock()
+	since := now.Sub(r.last)
+	if !r.last.IsZero() && since < r.wait {
 		return false
 	}
 	wanted := e.Store.SearchIndexWanted()
-	if !wanted && since < kbIndexEvery {
+	if !wanted && !r.last.IsZero() && since < kbIndexEvery {
 		return false // before the least ordinary interval; no host sample needed on every kick
 	}
 	policy := c.kbPolicy(e)
-	// A search already in flight, recent foreground reads or current host pressure stop a run before it stats the
-	// archive. A first build/purge also waits for the stable-quiet window: it is the heaviest scan of all. The run
-	// stays due and no failure backoff is recorded for this deferral.
-	if policy.yieldIndex || wanted && policy.restricted {
+	// Foreground activity (active search, recent KB reads, or foreground DB pool saturation) always defers a run
+	// before it stats the archive. The run stays due and no failure backoff is recorded. Clear any stale ambient
+	// host-pressure streak when host pressure itself has subsided so a later transient spike cannot trigger an
+	// immediate override.
+	if e.SearchActive() || policy.interactive || policy.foregroundPressured {
+		if !policy.pressured {
+			c.heavyDisk.pressureDefers(kbHeavyIndex, false)
+		}
 		return false
 	}
-	if !wanted && since < policy.indexEvery {
+	if !wanted && !r.last.IsZero() && since < policy.indexEvery {
+		if !policy.pressured {
+			c.heavyDisk.pressureDefers(kbHeavyIndex, false)
+		}
 		return false
+	}
+	// Ambient host load / IO PSI defers up to kbHeavyDiskPressureMax in a row (consistent with heavy-disk
+	// maintenance steps in kb_heavy_disk.go), so a persistently busy host cannot starve the search index or keep
+	// searchDirectory unpublished indefinitely.
+	hostBlocked := policy.yieldIndex || wanted && policy.restricted
+	hostOverride := false
+	if hostBlocked {
+		if c.heavyDisk.pressureDefers(kbHeavyIndex, true) {
+			c.heavyDisk.yield(c.kbLogf(), kbHeavyIndex, "host_pressure")
+			return false
+		}
+		hostOverride = true
+	} else {
+		c.heavyDisk.pressureDefers(kbHeavyIndex, false)
 	}
 	// The run holds the heavy-disk lock (kb_heavy_disk.go): a host tool holding it defers the run, which stays due. The
 	// run gives the lock back while it waits out pressure; a host tool that took it meanwhile ends the run early, as
@@ -451,13 +473,14 @@ func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRun
 	defer session.End() // a panic in the update, recovered by RunLane, must not leak this process's share
 	// A stopped manager still goes through the update, which returns at its first check without touching the disk:
 	// the run is neither done nor failed, as before the lock.
-	stats, err := e.UpdateSearchIndex(heavydisk.WithSession(ctx, session))
+	runCtx := withKBIndexHostPressureState(heavydisk.WithSession(ctx, session), hostOverride)
+	stats, err := e.UpdateSearchIndex(runCtx)
 	session.End()
 	if errors.Is(err, heavydisk.ErrBusy) {
 		c.heavyDisk.yield(c.kbLogf(), kbHeavyIndex, "lock_held")
 		return true
 	}
-	r.last = time.Now()
+	r.last = c.heavyDisk.clock()
 	switch {
 	case err != nil && (ctx.Err() != nil || errors.Is(err, memorypurge.ErrRevoked)): // shutdown or a purge stopped the run
 	case err != nil:

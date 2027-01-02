@@ -18,6 +18,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Android allocates a conversation before draining its outbox. Allocation must not
@@ -104,8 +105,19 @@ func TestAssistantImageOnlyStartStillSends(t *testing.T) {
 	}
 	f.idle(t, id)
 	inputs := emptyStartUserInputs(t, f.file("stdin.jsonl"))
-	if len(inputs) != 1 || len(inputs[0].Message.Content) != 2 || inputs[0].Message.Content[1].Type != "image" {
+	if len(inputs) != 1 {
 		t.Fatalf("image-only input was dropped or duplicated: %+v", inputs)
+	}
+	content := inputs[0].Message.Content
+	if len(content) != 3 || !strings.Contains(content[0].Text, "<persona-context>") || content[1].Type != "image" || content[2].Type != "text" {
+		t.Fatalf("image-only input lost its context, image or saved-path note: %+v", inputs)
+	}
+	originals := transcript.ParseAttachedImageOriginals(content[2].Text)
+	if len(originals) != 1 || originals[0] == "" {
+		t.Fatalf("image-only input has no single original path: %+v", inputs)
+	}
+	if _, err := os.Stat(originals[0]); err != nil {
+		t.Fatalf("image-only original path is unreadable: %v", err)
 	}
 }
 
@@ -142,7 +154,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	if err := json.Unmarshal(wire, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if left := stopAndWait([]*nodeassistant.Process{f.n.takeAssistant(id)}); left != 0 {
+	if left := nodeassistant.StopAndWait([]*nodeassistant.Process{f.n.seat().Take(id)}, keeperStopGrace, keeperKillWait); left != 0 {
 		t.Fatal("the first node's empty process did not stop")
 	}
 	next := codexTestNode(t)
@@ -151,8 +163,8 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	withFakeHub(t, next)
 	recordtest.Load(next.state, map[string]recordtest.Row{id: restored})
 	t.Cleanup(func() {
-		if p := next.takeAssistant(id); p != nil {
-			stopAndWait([]*nodeassistant.Process{p})
+		if p := next.seat().Take(id); p != nil {
+			nodeassistant.StopAndWait([]*nodeassistant.Process{p}, keeperStopGrace, keeperKillWait)
 		}
 	})
 	if !next.isAssistantSession(id) || next.TranscriptPath(id) != "" {

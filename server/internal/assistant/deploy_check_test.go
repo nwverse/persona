@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -78,7 +79,7 @@ func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.
 	ctx := t.Context()
 	now := time.Now()
 	const pr = "https://github.com/o/r/pull/9"
-	putTodo(s, Todo{ID: "todo_merge", Title: "Confirm delivery", Origin: "conv1", CreatedAt: now})
+	putTodo(s, todobook.Todo{ID: "todo_merge", Title: "Confirm delivery", Origin: "conv1", CreatedAt: now})
 	s.setTaskStage(ctx, "todo_merge", "review", pr)
 	s.sweepDeploys(now)
 	if got := todoNow(s, "todo_merge"); got.Delivery == nil || got.Delivery.State != stages.DeliveryMerged {
@@ -130,9 +131,7 @@ func TestDeployedInTheRunningHub(t *testing.T) {
 	s2, f2, posts2, hub2, _ := deployService(t)
 	hub2.deploy(newHub)
 	big := startedTask(t, s2, f2)
-	s2.todos.mu.Lock()
-	s2.todos.todos[big.ID].Priority = "high"
-	s2.todos.mu.Unlock()
+	bookEditRow(s2, big.ID, func(t *todobook.Todo) { t.Priority = "high" })
 	agentTurn(s2, f2, proto.StatusWorking, "", 0)
 	agentTurn(s2, f2, proto.StatusDone, deployedReply, 0)
 	waitAcceptCard(t, s2, big.ID, posts2)
@@ -177,7 +176,7 @@ func TestDeployCheckFailingIsNotDeployed(t *testing.T) {
 func TestJudgedLiveIsGated(t *testing.T) {
 	s, _, _, hub, _ := deployService(t)
 	ctx := context.Background()
-	todo := Todo{ID: "todo_g", PRURL: "https://github.com/o/r/pull/9"}
+	todo := todobook.Todo{ID: "todo_g", PRURL: "https://github.com/o/r/pull/9"}
 	if d := s.gateDelivery(ctx, todo, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryMerged || d.Gate != "" || d.Unblock == stages.UnblockOther {
 		t.Fatalf("the default floor must check the build without requiring deployment: %+v", d)
 	}
@@ -189,7 +188,7 @@ func TestJudgedLiveIsGated(t *testing.T) {
 	if d := s.gateDelivery(ctx, todo, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryLive {
 		t.Fatalf("deployed: %+v", d)
 	}
-	if d := s.gateDelivery(ctx, Todo{ID: "todo_x"}, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryLive {
+	if d := s.gateDelivery(ctx, todobook.Todo{ID: "todo_x"}, stages.TodoDelivery{State: stages.DeliveryLive}, "", false); d.State != stages.DeliveryLive {
 		t.Fatalf("no PR: %+v", d)
 	}
 }
@@ -217,7 +216,7 @@ func TestMergedPRIsNotAPRToMerge(t *testing.T) {
 	s, _, posts, hub, _ := deployService(t)
 	ctx := context.Background()
 	pr := "https://github.com/o/r/pull/9"
-	putTodo(s, Todo{ID: "todo_m", Title: "主对话任务栏显示全部进度", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
+	putTodo(s, todobook.Todo{ID: "todo_m", Title: "主对话任务栏显示全部进度", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
 	s.setTaskStage(ctx, "todo_m", "review", pr)
 	if got := todoNow(s, "todo_m"); got.PRURL != pr || got.Delivery != nil {
 		t.Fatalf("setup: %+v", got)
@@ -240,7 +239,7 @@ func TestMergedPRIsNotAPRToMerge(t *testing.T) {
 	// An open PR: nothing changes, and the next minute's sweep does not ask GitHub again.
 	s2, _, _, _, forge2 := deployService(t)
 	forge2.merged = false
-	putTodo(s2, Todo{ID: "todo_o", Title: "开着的 PR", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
+	putTodo(s2, todobook.Todo{ID: "todo_o", Title: "开着的 PR", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
 	s2.setTaskStage(ctx, "todo_o", "review", pr)
 	s2.sweepDeploys(time.Now())
 	calls := forge2.calls

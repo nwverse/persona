@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -480,11 +481,11 @@ func TestClaudeDesktopNewPlanLiveCapability(t *testing.T) {
 			n.dir = t.TempDir()
 			writeClaudeProc(t, home, os.Getpid(), map[string]any{"sessionId": sidA, "cwd": home,
 				"kind": "interactive", "entrypoint": tc.entrypoint, "status": "idle"})
-			n.ccPlugins.polled(sidA, os.Getpid(), "0.3.0", "", ccPluginCaps{Permissions: tc.capable}, tc.authorized, false, ccPluginEffort{})
+			n.ccPlugins.Polled(sidA, os.Getpid(), "0.3.0", "", peer.PluginCaps{Permissions: tc.capable}, tc.authorized, false, peer.PluginEffort{}, time.Now())
 			if tc.stale {
 				n.ccPlugins.Mu.Lock()
 				n.ccPlugins.Sessions[sidA].Poll = nil
-				n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-2 * ccPluginStale)
+				n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-2 * peer.PluginStale)
 				n.ccPlugins.Mu.Unlock()
 			}
 			if got := n.desktopPlanReady(""); got != tc.want {

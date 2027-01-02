@@ -17,12 +17,16 @@ import (
 
 type previewRTCStubMedia struct{ ended int }
 
-func (previewRTCStubMedia) Dial(context.Context, json.RawMessage) (any, error)  { return nil, nil }
-func (previewRTCStubMedia) Phone(context.Context, json.RawMessage) (any, error) { return nil, nil }
-func (previewRTCStubMedia) Observe(_ string, c net.Conn) net.Conn               { return c }
-func (previewRTCStubMedia) SignedIn(string) bool                                { return false }
-func (previewRTCStubMedia) AskPermission(string, func())                        {}
-func (m *previewRTCStubMedia) EndAll()                                          { m.ended++ }
+func (previewRTCStubMedia) Dial(context.Context, json.RawMessage) (*DialResult, error) {
+	return nil, nil
+}
+func (previewRTCStubMedia) Phone(context.Context, json.RawMessage) (json.RawMessage, error) {
+	return nil, nil
+}
+func (previewRTCStubMedia) Observe(_ string, c net.Conn) net.Conn { return c }
+func (previewRTCStubMedia) SignedIn(string) bool                  { return false }
+func (previewRTCStubMedia) AskPermission(string, func())          {}
+func (m *previewRTCStubMedia) EndAll()                            { m.ended++ }
 
 type previewRTCStubSignaler struct {
 	previewRTCStubMedia
@@ -92,11 +96,15 @@ type previewRTCGateMedia struct {
 	events []string
 }
 
-func (m *previewRTCGateMedia) Dial(context.Context, json.RawMessage) (any, error)  { return nil, nil }
-func (m *previewRTCGateMedia) Phone(context.Context, json.RawMessage) (any, error) { return nil, nil }
-func (m *previewRTCGateMedia) Observe(_ string, c net.Conn) net.Conn               { return c }
-func (m *previewRTCGateMedia) SignedIn(string) bool                                { return false }
-func (m *previewRTCGateMedia) AskPermission(string, func())                        {}
+func (m *previewRTCGateMedia) Dial(context.Context, json.RawMessage) (*DialResult, error) {
+	return nil, nil
+}
+func (m *previewRTCGateMedia) Phone(context.Context, json.RawMessage) (json.RawMessage, error) {
+	return nil, nil
+}
+func (m *previewRTCGateMedia) Observe(_ string, c net.Conn) net.Conn { return c }
+func (m *previewRTCGateMedia) SignedIn(string) bool                  { return false }
+func (m *previewRTCGateMedia) AskPermission(string, func())          {}
 func (m *previewRTCGateMedia) SetPreviewRTCActive(active bool) {
 	if active {
 		m.events = append(m.events, "active:true")

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -601,13 +602,11 @@ func TestRuntimeUserInputsSingleflightCoalescesIsolatesCancelAndInvalidates(t *t
 		started := make(chan struct{}, 2)
 		flightCanceled := make(chan struct{}, 1)
 
-		n := &Node{runtimes: newRuntimeRegistry()}
+		n := &Node{runtimes: newRuntimeDir()}
 
-		h := n.runtimes.add(nil)
-		h.ready = true
-		h.acceptHello(runtimeHello{Runtime: "agy"})
-		n.runtimes.claim(h, "agy-sf-2")
-		if !n.runtimes.owns(h, "agy-sf-2") {
+		h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "agy"})
+		n.runtimes.Claim(h, "agy-sf-2")
+		if !n.runtimes.Owns(h, "agy-sf-2") {
 			t.Fatal("test setup: runtime registry must own agy-sf-2")
 		}
 
@@ -728,11 +727,10 @@ func TestRuntimeUserInputsSingleflightCoalescesIsolatesCancelAndInvalidates(t *t
 			}
 			return map[string]any{"items": []proto.Item{{ID: "u-new#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "after send"}}, "has_more": false, "history": "post-send", "user_inputs_compact": true}, nil
 		})
-		hSend.hello.Caps.Send, hSend.hello.Caps.Interrupt = true, true
-		nSend := &Node{runtimes: newRuntimeRegistry(), state: newRecords()}
-		if _, _, err := nSend.runtimes.registerHello(hSend, hSend.hello, nil, nil); err != nil {
-			t.Fatal(err)
-		}
+		sendHello := hSend.Facts().Hello()
+		sendHello.Caps.Send, sendHello.Caps.Interrupt = true, true
+		nSend := &Node{runtimes: newRuntimeDir(), state: newRecords()}
+		hSend = linkRuntime(t, nSend.runtimes, hSend.Peer(), 0, sendHello)
 		navParams := json.RawMessage(`{"session_id":"agy-sf-send","user_inputs":true,"meta_only":true,"highlights":true}`)
 
 		preOut := make(chan proto.UserInputIndex, 1)

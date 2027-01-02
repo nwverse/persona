@@ -49,15 +49,15 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 		return it
 	}
 	stale := add("a", nil)
-	current := add("b", func(it *record.InboxItem) { it.TriageRev = inboxTriageRev })
+	current := add("b", func(it *record.InboxItem) { it.TriageRev = record.TierRev })
 	fyi := add("c", func(it *record.InboxItem) { it.Tier = record.TierFYI })
 	handled := add("d", func(it *record.InboxItem) {
-		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
+		it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
 	})
 	policied := add("e", func(it *record.InboxItem) { it.Lark.SenderID = "u9" })
 	setPolicyFor(t, h, ledger.InboxPolicy{Source: "lark", Tag: "sender", Value: "u9", Name: "示例同事", Tier: record.TierAction})
 
-	h.Service.triageInbox(context.Background())
+	h.Service.inbox.triage.Pass(context.Background())
 	// A nonempty pass runs in its own goroutine: its lock can be released again before the model is called.
 	waitFor(t, "the stale item's triage call", func() bool { return len(m.asked()) == 1 })
 	h.Service.inbox.triaging.Lock()
@@ -66,7 +66,7 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 	if n := len(m.asked()); n != 1 {
 		t.Fatalf("%d triage calls, want 1 (the stale one)", n)
 	}
-	if stale.Tier != record.TierFYI || stale.Reason != "不是找你" || stale.TriageRev != inboxTriageRev || stale.Summary != "示例：群里在问别人" || !st.saved("a") {
+	if stale.Tier != record.TierFYI || stale.Reason != "不是找你" || stale.TriageRev != record.TierRev || stale.Summary != "示例：群里在问别人" || !st.saved("a") {
 		t.Fatalf("stale item: %+v", stale)
 	}
 	if last := stale.Chain[len(stale.Chain)-1]; last.Kind != record.ChainTriaged {
@@ -85,7 +85,7 @@ func TestInboxRetriagesStaleNeedsYouOnce(t *testing.T) {
 	h.Service.inbox.Hold()
 	stale.Tier, stale.TriageRev = record.TierAction, 0
 	h.Service.inbox.Release()
-	h.Service.triageInbox(context.Background())
+	h.Service.inbox.triage.Pass(context.Background())
 	h.Service.inbox.triaging.Lock()
 	h.Service.inbox.triaging.Unlock() //nolint:staticcheck // waiting for the pass
 	if n := len(m.asked()); n != 1 {
@@ -100,7 +100,7 @@ func TestInboxRetriageFailureKeepsTheTier(t *testing.T) {
 	it := &record.InboxItem{ID: "lark:F1:1", Source: "lark", Kind: KindDM, Title: "示例", Summary: "示例总结", Tier: record.TierAction, Reason: "示例理由",
 		Context: "示例：在吗", Last: "1", TriagedAt: "1", UpdatedAt: time.Now(), Lark: &InboxLark{FeedID: "F1"}}
 	h.Service.inbox.look().Items()[it.ID] = it
-	h.Service.triageInbox(context.Background())
+	h.Service.inbox.triage.Pass(context.Background())
 	h.Service.inbox.triaging.Lock()
 	h.Service.inbox.triaging.Unlock() //nolint:staticcheck // waiting for the pass
 	if it.Tier != record.TierAction || it.Reason != "示例理由" || it.Summary != "示例总结" || it.TriageRev != 0 {
@@ -114,7 +114,7 @@ func TestInboxGroupSettledFilesTheEvent(t *testing.T) {
 	for _, tc := range []struct {
 		name, settled, tier, doneBy, kind string
 	}{
-		{"over", source.SettledOver, record.TierFYI, doneByManager, record.ChainDone},
+		{"over", source.SettledOver, record.TierFYI, record.DoneByManager, record.ChainDone},
 		{"replied", source.SettledReplied, TierNoise, "replied", record.ChainSelfReplied},
 		{"still needs you", source.SettledOver, record.TierAction, "", ""},
 		{"unknown value", "maybe", record.TierFYI, "", ""},
@@ -141,7 +141,7 @@ func TestInboxGroupSettledFilesTheEvent(t *testing.T) {
 			if last.Kind != tc.kind || last.Detail != "对方说好了" {
 				t.Fatalf("last chain entry %+v", last)
 			}
-			if tc.kind == record.ChainDone && (last.By != doneByManager || last.Text != i18n.T(h.Service.inbox.UserLang(), "assistant-inbox_chain.done_over")) {
+			if tc.kind == record.ChainDone && (last.By != record.DoneByManager || last.Text != i18n.T(h.Service.inbox.UserLang(), "assistant-inbox_chain.done_over")) {
 				t.Fatalf("done entry %+v", last)
 			}
 		})
@@ -298,10 +298,10 @@ func TestInboxSettleCommittedReplyOffersATodo(t *testing.T) {
 		t.Fatalf("filed a promise: %+v", it)
 	}
 	g := record.CurrentSuggestion(it)
-	if g == nil || g.Kind != SuggestTodo || g.Text != "示例：明天把初稿发给丙" {
+	if g == nil || g.Kind != record.SuggestTodo || g.Text != "示例：明天把初稿发给丙" {
 		t.Fatalf("suggestion %+v", g)
 	}
-	if last := it.Chain[len(it.Chain)-1]; last.Kind != ChainHandling || last.Detail != "示例：明天把初稿发给丙" {
+	if last := it.Chain[len(it.Chain)-1]; last.Kind != record.ChainHandling || last.Detail != "示例：明天把初稿发给丙" {
 		t.Fatalf("chain entry %+v", last)
 	}
 	if !h.st.saved(it.ID) {
@@ -332,13 +332,13 @@ func TestInboxSettleGroup(t *testing.T) {
 		{"quoted", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"我","text":"示例：下午","reply_to":"m1051","mine":true}]}`, `{"state":"replied"}`, 1, "replied", nil},
 		{"model over", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
-			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：已经部署好了，不用等了","reply_to":"m1051"}]}`, `{"state":"over","reason":"已部署"}`, 1, doneByManager, nil},
+			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：已经部署好了，不用等了","reply_to":"m1051"}]}`, `{"state":"over","reason":"已部署"}`, 1, record.DoneByManager, nil},
 		{"model open", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"我","text":"示例：午饭吃啥","mine":true}]}`, `{"state":"open","reason":"无关"}`, 1, "", nil},
 		{"chatter", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
 			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：午饭吃啥"}]}`, `{"state":"over"}`, 0, "", nil},
 		{"chatter, no grouping model", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},
-			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：已经部署好了"}]}`, `{"state":"over"}`, 1, doneByManager, nil},
+			{"id":"m1060","pos":"1060","sender":"丁","text":"示例：已经部署好了"}]}`, `{"state":"over"}`, 1, record.DoneByManager, nil},
 		{"nothing after", `{"messages":[{"id":"m1050","pos":"1050","sender":"丙","text":"示例：在吗"},
 			{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"}]}`, `{"state":"over"}`, 0, "", nil},
 		{"cut answer", `{"messages":[{"id":"m1051","pos":"1051","sender":"丙","text":"示例：什么时候部署？"},{"id":"m1060","pos":"1060","sender":"我","text":"示例`,
@@ -396,7 +396,7 @@ func TestInboxSettleSkips(t *testing.T) {
 	for _, change := range []func(*record.InboxItem){
 		func(it *record.InboxItem) { it.Tier = record.TierFYI },
 		func(it *record.InboxItem) {
-			it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
+			it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking}
 		},
 		func(it *record.InboxItem) { it.Lark.ReplyTo = "" },
 		func(it *record.InboxItem) { it.Group = nil; it.Lark.IsGroup = true; it.Kind = KindGroup },
@@ -404,7 +404,7 @@ func TestInboxSettleSkips(t *testing.T) {
 		func(it *record.InboxItem) { it.Group = nil; it.Lark.FeedID = "" },
 		func(it *record.InboxItem) { it.Group = nil; it.Source = "example" },
 		func(it *record.InboxItem) {
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：跟进"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "示例：跟进"}
 		},
 		func(*record.InboxItem) { h.switchOff(t, assistantwire.PurposeInboxTriageRecheck) }, // Settings › Models: no pass at all
 	} {
@@ -532,16 +532,16 @@ func TestInboxRetriageSkipsAndRetries(t *testing.T) {
 	}
 	stale := add("a", nil)
 	add("failed", func(it *record.InboxItem) {
-		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: HandlingFailed}
+		it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingFailed}
 	})
-	add("due", func(it *record.InboxItem) { it.Follow = &InboxFollow{Due: true} })
+	add("due", func(it *record.InboxItem) { it.Follow = &assistantwire.InboxFollow{Due: true} })
 	add("agent", func(it *record.InboxItem) { it.Agent = &record.InboxAgent{State: record.AgentSkipped} })
 	add("github", func(it *record.InboxItem) {
 		it.Source, it.Lark = "github", nil
 		it.Connector = &InboxConnector{Thread: "example-org/example-repo#1", RuleTier: record.TierAction}
 	})
 	pass := func() {
-		h.Service.triageInbox(context.Background())
+		h.Service.inbox.triage.Pass(context.Background())
 		h.Service.inbox.triaging.Lock()
 		h.Service.inbox.triaging.Unlock() //nolint:staticcheck // waiting for the pass
 	}
@@ -644,7 +644,7 @@ func TestInboxSettleReviewCases(t *testing.T) {
 		_, _, model := settleModel(t, `{"state":"replied","reason":"已答复"}`)
 		h, it := settleHub(t, c, model, true)
 		h.settleAndWait()
-		if it.Open() || it.DoneBy != doneByManager {
+		if it.Open() || it.DoneBy != record.DoneByManager {
 			t.Fatalf("item %+v, want done_by manager", it)
 		}
 	})
@@ -678,7 +678,7 @@ func TestInboxGroupSettledSurvivesNoiseFolding(t *testing.T) {
 	h, _ := groupHub(t, g, client)
 	h.collectInbox(context.Background(), roundPoll)
 	h.waitGrouping()
-	if it := h.Service.inbox.look().Items()["lark:F1:1051"]; it.Open() || it.DoneBy != doneByManager {
+	if it := h.Service.inbox.look().Items()["lark:F1:1051"]; it.Open() || it.DoneBy != record.DoneByManager {
 		t.Fatalf("settled event %+v", it)
 	}
 }
@@ -689,9 +689,9 @@ func attachReplyDraft(it *record.InboxItem, mode string) {
 	case "twin":
 		it.SuggestSeq = 2
 		it.Suggestion = &record.InboxSuggestion{Version: 2, Kind: record.SuggestReply, Text: "示例：待确认回复草稿", At: now}
-		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingDone, MachineID: "server", SessionID: "s1"}
+		it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingDone, MachineID: "server", SessionID: "s1"}
 		it.Agent = &record.InboxAgent{State: record.AgentDrafted, Draft: "示例：待确认回复草稿", MachineID: "server", SessionID: "s1", Of: it.Last}
-		it.ReplyInstruction = &record.InboxChainEntry{ID: "c1", Kind: ChainInstructed, Detail: "示例：更简短"}
+		it.ReplyInstruction = &record.InboxChainEntry{ID: "c1", Kind: record.ChainInstructed, Detail: "示例：更简短"}
 	case "legacy":
 		it.Suggestion = nil
 		it.Handling = nil
@@ -704,9 +704,9 @@ func attachReplyDraft(it *record.InboxItem, mode string) {
 	case "failed_attempt":
 		it.SuggestSeq = 1
 		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "示例：发送失败草稿", At: now}
-		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: HandlingFailed, MachineID: "server", SessionID: "s1", Error: "send failed"}
+		it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingFailed, MachineID: "server", SessionID: "s1", Error: "send failed"}
 		it.Agent = &record.InboxAgent{State: AgentFailed, MachineID: "server", SessionID: "s1", Of: it.Last}
-		it.SuggestionAttempts = []*record.InboxSuggestionAttempt{{Version: 1, Status: suggestionFailed, Retryable: true, Text: "示例：发送失败草稿", At: now}}
+		it.SuggestionAttempts = []*record.InboxSuggestionAttempt{{Version: 1, Status: record.SuggestionFailed, Retryable: true, Text: "示例：发送失败草稿", At: now}}
 	}
 }
 
@@ -730,7 +730,7 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 		{"ungrouped dm legacy draft replied", true, false, "legacy", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
 		{"ungrouped dm on_demand draft replied", true, false, "on_demand", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
 		{"grouped failed attempt draft replied", false, false, "failed_attempt", `{"state":"replied","reason":"已回复"}`, "replied", record.ChainSelfReplied},
-		{"ungrouped dm twin over", true, false, "twin", `{"state":"over","reason":"对方取消"}`, doneByManager, record.ChainDone},
+		{"ungrouped dm twin over", true, false, "twin", `{"state":"over","reason":"对方取消"}`, record.DoneByManager, record.ChainDone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &settleLark{groupLark: groupLark{placed: map[string]bool{}}}
@@ -785,7 +785,7 @@ func TestInboxSettleReplyDraftSettledRepliedAndOver(t *testing.T) {
 			}
 			if tc.draftMode == "twin" {
 				wantClose := "self_replied"
-				if tc.wantBy == doneByManager {
+				if tc.wantBy == record.DoneByManager {
 					wantClose = "read"
 				}
 				wantPrompt := "s1: " + inboxProcessingPrompt("", renderNote(record.InboxNote{Name: prompts.NoteClosed, Text: wantClose}, h.Service.owner(context.Background())))
@@ -857,7 +857,7 @@ func TestInboxSettleReplyDraftCommittedReplacesWithTodoIdempotently(t *testing.T
 			draft := it.Agent.Draft
 			replyInstr := it.ReplyInstruction
 			h.Service.inbox.Release()
-			if !open || g == nil || g.Kind != SuggestTodo || g.Text != "示例：明天把初稿发给丙" || g.Version != 3 {
+			if !open || g == nil || g.Kind != record.SuggestTodo || g.Text != "示例：明天把初稿发给丙" || g.Version != 3 {
 				t.Fatalf("open=%v sug=%+v, want open SuggestTodo v3", open, g)
 			}
 			if draft != "" || replyInstr != nil {
@@ -872,7 +872,7 @@ func TestInboxSettleReplyDraftCommittedReplacesWithTodoIdempotently(t *testing.T
 			h.Service.inbox.Hold()
 			g2 := record.CurrentSuggestion(it)
 			h.Service.inbox.Release()
-			if g2 == nil || g2.Kind != SuggestTodo || g2.Version != 3 {
+			if g2 == nil || g2.Kind != record.SuggestTodo || g2.Version != 3 {
 				t.Fatalf("SuggestTodo changed on repeat pass: %+v", g2)
 			}
 
@@ -1396,16 +1396,16 @@ func TestInboxSettleNegativeGuardsWithDrafts(t *testing.T) {
 			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, OnDemand: true, ReplyPublicationFailed: true, Text: "示例：发布失败草稿"}
 		}},
 		{"SuggestTodo", func(it *record.InboxItem) {
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "示例：待办"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "示例：待办"}
 		}},
 		{"SuggestAgent", func(it *record.InboxItem) {
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "示例：查日志"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "示例：查日志"}
 		}},
 		{"SuggestHandoff", func(it *record.InboxItem) {
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestHandoff, Text: "示例：转交", MachineID: "m1", SessionID: "s2"}
 		}},
 		{"SuggestConclusion", func(it *record.InboxItem) {
-			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestConclusion, Text: "示例：结论"}
+			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestConclusion, Text: "示例：结论"}
 		}},
 		{"SuggestReply handback", func(it *record.InboxItem) {
 			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Handback: true, Text: "示例：请确认方向"}

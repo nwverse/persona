@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -109,7 +110,7 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 	}
 	publish(reconnected, sessionID)
 	checkList(sessionID)
-	if _, err := n.runtimeHost.a2aMCPToken(&runtimeConn{daemon: "container"}, json.RawMessage(`{"session_id":"runtime-agent"}`)); err == nil {
+	if _, err := n.runtimeHost.a2aMCPToken(linkDaemon(t, newRuntimeDir(), nil, "container", runtimewire.Hello{Runtime: "container"}), json.RawMessage(`{"session_id":"runtime-agent"}`)); err == nil {
 		t.Fatal("daemon minted a local MCP ticket")
 	}
 }

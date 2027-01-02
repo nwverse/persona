@@ -50,8 +50,10 @@ type Curator struct {
 	Cfg   Config
 	Loc   *time.Location
 	Lang  string
-	Now   func() time.Time
-	Logf  func(format string, args ...any)
+	// HubBuild is the platform build reported at initialization; it binds raw-read checkpoints to platform behavior.
+	HubBuild string
+	Now      func() time.Time
+	Logf     func(format string, args ...any)
 	// Extension is the extension id, for the source written into timelines.
 	Extension string
 	// Live is what pages read without the store's lock: the run's progress and the last snapshot (nil: none).

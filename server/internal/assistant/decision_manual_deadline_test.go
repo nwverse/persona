@@ -37,7 +37,7 @@ func TestLegacyTerminalResumeDecisionRemindedOnceAtDeadline(t *testing.T) {
 		t.Run(tc.lang, func(t *testing.T) {
 			at := time.Now().UTC().Add(-time.Hour)
 			e := dismissalEnv(t, &memStore{}, at, true)
-			e.s.todos.todos["task"].Origin = "conv"
+			bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv" })
 			e.f.mu.Lock()
 			e.f.hello.Locale = tc.lang
 			e.f.mu.Unlock()
@@ -131,7 +131,7 @@ func TestLegacyTerminalResumePressRefusedBeforeAnyWrite(t *testing.T) {
 func TestTerminalResumeReplacesDueDefault(t *testing.T) {
 	at := time.Now().UTC().Add(-time.Hour)
 	e := dismissalEnv(t, &memStore{}, at, true)
-	e.s.todos.todos["task"].Origin = "conv"
+	bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv" })
 	e.s.deadlineDefaultHook = func(id string) {
 		acceptancetest.Edit(e.s.accept, id, func(a *acceptance.Ask) {
 			a.AskedAt = a.AskedAt.Add(time.Second)
@@ -158,7 +158,7 @@ func TestTerminalResumeDeadlineRespectsDismissalAndRecheck(t *testing.T) {
 				at = now.Add(-decisionRecheckAfter - time.Minute)
 			}
 			e := dismissalEnv(t, &memStore{}, at, true)
-			e.s.todos.todos["task"].Origin = "conv"
+			bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv" })
 			acceptancetest.Edit(e.s.accept, "task", func(a *acceptance.Ask) { a.Recommend, a.Options[0].Label = legacyTerminalOption, legacyTerminalOption })
 			if scenario == "dismissed during sweep" {
 				e.s.deadlineDefaultHook = func(string) { dismissReview(t, e, at) }
@@ -212,7 +212,7 @@ func TestTerminalResumeDeadlineRechecksTaskBeforeReminder(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			now := time.Now().UTC()
 			e := dismissalEnv(t, &memStore{}, now.Add(-time.Hour), true)
-			e.s.todos.todos["task"].Origin = "conv"
+			bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv" })
 			acceptancetest.Edit(e.s.accept, "task", func(a *acceptance.Ask) { a.Recommend, a.Options[0].Label = legacyTerminalOption, legacyTerminalOption })
 			changed := false
 			e.s.deadlineDefaultHook = func(id string) {
@@ -229,18 +229,16 @@ func TestTerminalResumeDeadlineRechecksTaskBeforeReminder(t *testing.T) {
 						t.Fatal(err)
 					}
 				case "deleted":
-					e.s.todos.mu.Lock()
-					delete(e.s.todos.todos, id)
-					e.s.todos.mu.Unlock()
+					bookDeleteRow(e.s, id)
 				case "returned", "legacy park":
-					e.s.todos.mu.Lock()
-					r := &e.s.todos.todos[id].Supervision.Reviews[0]
-					if state == "returned" {
-						r.RecheckAt = now
-					} else {
-						r.Verdict, r.WaitingOn = todobook.ReviewParked, todobook.ParkOwnerPriority
-					}
-					e.s.todos.mu.Unlock()
+					bookEditFull(e.s, id, func(cur *todobook.Todo) {
+						r := &cur.Supervision.Reviews[0]
+						if state == "returned" {
+							r.RecheckAt = now
+						} else {
+							r.Verdict, r.WaitingOn = todobook.ReviewParked, todobook.ParkOwnerPriority
+						}
+					})
 				case "agent reply":
 					acceptancetest.Edit(e.s.accept, id, func(a *acceptance.Ask) { a.AgentReply = &acceptance.DecisionAgentReply{At: now} })
 				}
@@ -278,7 +276,7 @@ func TestTerminalResumeOverduePushRechecksRoundAndTask(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			at := time.Now().UTC().Add(-time.Hour)
 			e := dismissalEnv(t, &memStore{}, at, true)
-			e.s.todos.todos["task"].Origin = "conv"
+			bookEditRow(e.s, "task", func(t *todobook.Todo) { t.Origin = "conv" })
 			acceptancetest.Edit(e.s.accept, "task", func(a *acceptance.Ask) {
 				a.Recommend, a.Options[0].Label, a.DueAt = legacyTerminalOption, legacyTerminalOption, time.Now().UTC()
 			})

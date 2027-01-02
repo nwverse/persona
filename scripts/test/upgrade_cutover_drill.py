@@ -313,6 +313,19 @@ def stable_release(run, binary, commit):
     return build_metadata(version, build[1], commit)
 
 
+def archive_source_paths(commit, repo_root=ROOT):
+    paths = ["server", "sdk/go", "integrations"]
+    # Releases that depend on the standalone Messages rollback reader replace it locally from ../extensions/imessage;
+    # older release tags predate that directory, so include it only when present in the archived commit.
+    probe = subprocess.run(
+        ["git", "-C", str(repo_root), "cat-file", "-e", f"{commit}:extensions/imessage"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    )
+    if probe.returncode == 0:
+        paths.append("extensions/imessage")
+    return paths
+
+
 def prepare(root, args, scenarios):
     # Its bridge is this checkout, and its warnings are about clients that the bridge still accepts.
     if "client-compat" in scenarios:
@@ -420,7 +433,7 @@ def prepare(root, args, scenarios):
                 with tempfile.TemporaryDirectory(dir=root) as temporary:
                     archive = Path(temporary) / "source.tar"
                     run("archive-previous", ["git", "-C", ROOT, "archive", "--output", archive, build["commit"],
-                                             "server", "sdk/go", "integrations"], timeout=120)
+                                             *archive_source_paths(build["commit"], ROOT)], timeout=120)
                     run("extract-previous", ["tar", "-xf", archive], cwd=temporary, timeout=120)
                     server = Path(temporary) / "server"
                     run("previous-packages", ["go", "generate", "./internal/runtimepkg"], cwd=server, timeout=120)

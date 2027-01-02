@@ -41,7 +41,7 @@ func BenchmarkOrcaRefresh(b *testing.B) {
 				return map[string]any{"ok": true, "page": q.Page(map[string]any{"epoch": "ep-1", "fence": 2}), "providerSession": map[string]any{"id": "thread"}}
 			})
 			fake.Handle("agentSession.options", func(map[string]any) any { return q.Options(map[string]any{"current": map[string]any{}}) })
-			bridge := NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, nil, queueLocal{}, func(string, ...any) {})
+			bridge := NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, nil, queueDeps(), func(string, ...any) {})
 			bridge.peer = rpc.New("o", io.Discard)
 			bridge.bots.at, bridge.tabsPoll, bridge.botsPoll = time.Now(), time.Hour, time.Hour
 			bridge.refresh(b.Context()) // the first one reads everything

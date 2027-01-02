@@ -819,7 +819,7 @@ func (s *Component) launcherModels(ctx context.Context, machine, launcher string
 		partial = !asked.IsZero()
 		if partial && time.Since(asked) >= partialModelsRetry {
 			c.partial[key] = time.Now()
-			go s.askLauncherModelSet(context.WithoutCancel(s.host.WithoutRequestDeviceMemo(ctx)), machine, launcher)
+			go s.askLauncherModelSet(context.WithoutCancel(WithoutRequestDeviceMemo(ctx)), machine, launcher)
 		}
 		c.CacheMu.Unlock()
 		return set, partial
@@ -1269,13 +1269,13 @@ func findListedChannelModel(ch proto.ChannelSupply, m proto.AgentModel) (proto.C
 // CachedLauncherList reads machine's launchers.list through the cache (assistant/launcherlist): shared by machine and
 // host, a stale answer while it refreshes, a recent failure at once; explicit refreshes and bypass reads ask the node.
 func (c *Component) CachedLauncherList(ctx context.Context, machine string, opts launcherlist.ReadOpts, out any) error {
-	return c.models.LauncherLists.Read(c.host.WithoutRequestDeviceMemo(ctx), launcherListHost{c}, machine, opts, out)
+	return c.models.LauncherLists.Read(WithoutRequestDeviceMemo(ctx), launcherListHost{c}, machine, opts, out)
 }
 
 // launcherListHost is the launcher list cache's Host.
 type launcherListHost struct{ s *Component }
 
-func (h launcherListHost) Canonical(machine string) string { return h.s.host.Canonical(machine) }
+func (h launcherListHost) Canonical(machine string) string { return h.s.canonicalMachine(machine) }
 func (h launcherListHost) ConnectedAt(machine string) time.Time {
 	return h.s.DeviceConnectedAt(machine)
 }
@@ -1296,7 +1296,7 @@ func (c *Component) InvalidateLauncherListCache(machine string) {
 	c.models.LauncherLists.Invalidate(machine)
 	c.InvalidateLocalDefault(machine, "")
 	if machine != "" {
-		if canon := c.host.Canonical(machine); canon != "" && canon != machine {
+		if canon := c.canonicalMachine(machine); canon != "" && canon != machine {
 			c.models.LauncherLists.Invalidate(canon)
 			c.InvalidateLocalDefault(canon, "")
 		}

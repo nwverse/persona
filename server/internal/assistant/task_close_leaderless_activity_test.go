@@ -4,48 +4,54 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"reflect"
-	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 func TestLeaderlessCancellationLateOwnerActivityCommitsNothing(t *testing.T) {
 	for _, boundary := range []string{"ledger", "closure"} {
 		t.Run(boundary, func(t *testing.T) {
 			ctx := context.Background()
-			st := todoTestDB(t)
-			s, f := newQuietServiceOn(t, st)
+			database := todoTestDB(t)
+			st := &reviewActivityStore{DB: database}
+			s, f := newQuietServiceOn(t, overrideDB(database, st))
 			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 			leader := startTaskLeader(t, s, f)
 			worker := planWorker(t, s, f, nil)
 			setSettings(t, s, func(v *Settings) { v.Main = "" })
-			if _, _, err := s.updateSupervision(ctx, leader.ID, func(v *Supervision) bool {
-				v.Supervisor = ""
-				return true
-			}); err != nil {
-				t.Fatal(err)
+			seedCur24, seedOK24 := s.book().Resident(leader.ID)
+			if !seedOK24 {
+				t.Fatalf("todo %s missing", leader.ID)
+			}
+			ledger24 := todobook.Supervision{}
+			if seedCur24.Supervision != nil {
+				ledger24 = *seedCur24.Supervision
+			}
+
+			ledger24.Supervisor = ""
+			if _, _, seedErr := seedSupervisionValue(ctx, s, leader.ID, ledger24); seedErr != nil {
+				t.Fatal(seedErr)
 			}
 			if ok, err := s.autoDoneTodo(ctx, leader.ID, "Finished", time.Now().Add(-time.Minute)); err != nil || !ok {
 				t.Fatalf("closing the leader: %v %v", ok, err)
 			}
 			before := todoNow(s, worker.ID)
-			beforeRows, err := st.ListTodoSupervision(ctx)
+			beforeRows, err := database.ListTodoSupervision(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
-			lock, method := &s.supervise.writeMu, "updateSupervisionWithClose"
-			if boundary == "closure" {
-				lock, method = &s.todos.writing, "updateSupervisionWithClose"
-			}
-			lock.Lock()
-			unlock := sync.OnceFunc(lock.Unlock)
+			gate := newCommitGate(t)
+			st.beforeCommit = gate.enter
+			st.beforeLedger = gate.enter
 			done := make(chan struct{})
-			var cur Todo
+			var cur todobook.Todo
 			var cancelled bool
 			t.Cleanup(func() {
-				unlock()
+				gate.unlock()
 				select {
 				case <-done:
 				case <-time.After(5 * time.Second):
@@ -56,19 +62,10 @@ func TestLeaderlessCancellationLateOwnerActivityCommitsNothing(t *testing.T) {
 				cur, cancelled = s.rehomeWorker(ctx, worker)
 				close(done)
 			}()
-			waitFor(t, "leaderless cancellation at its "+boundary+" boundary", func() bool {
-				for _, stack := range goroutineStacks() {
-					if strings.Contains(stack, "[sync.Mutex.Lock]") &&
-						strings.Contains(stack, "(*Service)."+method) &&
-						strings.Contains(stack, "(*Service).rehomeWorker") {
-						return true
-					}
-				}
-				return false
-			})
+			gate.waitEntered(t)
 			agent := worker.Agents[0]
 			setTaskViewer(t, s, agent.MachineID, agent.SessionID, true)
-			unlock()
+			gate.unlock()
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
@@ -80,14 +77,14 @@ func TestLeaderlessCancellationLateOwnerActivityCommitsNothing(t *testing.T) {
 				t.Fatalf("a refused cancellation changed its ledger or reported success: cancelled=%v before=%+v after=%+v",
 					cancelled, before.Supervision, after.Supervision)
 			}
-			afterRows, err := st.ListTodoSupervision(ctx)
+			afterRows, err := database.ListTodoSupervision(ctx)
 			if err != nil || !reflect.DeepEqual(afterRows, beforeRows) {
 				t.Fatalf("a refused cancellation persisted a ledger change: %+v %v", afterRows, err)
 			}
 			setTaskViewer(t, s, agent.MachineID, agent.SessionID, false)
 			old := time.Now().Add(-time.Hour)
 			s.taskActivity.mu.Lock()
-			s.taskActivity.times[runtimeListID(agent.MachineID, agent.SessionID)] = old
+			s.taskActivity.times[archiveread.RuntimeListID(agent.MachineID, agent.SessionID)] = old
 			s.taskActivity.mu.Unlock()
 			if cur, cancelled := s.rehomeWorker(ctx, after); !cancelled || cur.DoneAt == nil || !cur.Cancelled() {
 				t.Fatalf("the cancellation could not retry after inactivity: %+v %v", cur, cancelled)

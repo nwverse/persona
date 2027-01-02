@@ -27,7 +27,7 @@ import (
 
 // supervisedReview is a supervised task whose agent just finished (the judge says done) with the review configured;
 // its reviewer started (s2).
-func supervisedReview(t *testing.T) (*Service, *fakeHub, Todo, *reviewNode) {
+func supervisedReview(t *testing.T) (*Service, *fakeHub, todobook.Todo, *reviewNode) {
 	t.Helper()
 	s, f, todo, n := autoReviewTask(t, nil)
 	reviewWorkerTurn(s, f, proto.StatusWorking, "")
@@ -97,61 +97,61 @@ func assertNoAutoReviewCalls(t *testing.T, f *fakeHub) {
 func TestAutoReviewAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
-		change       func(*testing.T, *Service, Todo, *proto.Session) []proto.Session
+		change       func(*testing.T, *Service, todobook.Todo, *proto.Session) []proto.Session
 	}{
-		{"readonly", "只读", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"readonly", "只读", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			editReviewPlan(t, s, todo, func(p *PlanTask) { p.Readonly = true })
 			return nil
 		}},
-		{"research", "research", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"research", "research", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			setReviewWorkMode(t, s, todo, assistantwire.WorkModeResearch)
 			return nil
 		}},
-		{"coordinate", "coordinate", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"coordinate", "coordinate", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			setReviewWorkMode(t, s, todo, assistantwire.WorkModeCoordinate)
 			return nil
 		}},
-		{"loop in a second worker", "活跃的 /loop", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"loop in a second worker", "活跃的 /loop", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			peer := reviewPeer("/wt/app/other-login")
 			peer.Loop = &proto.LoopInfo{Kind: "cron"}
 			requireSupervisionOK(t, s.linkTodoAgent(t.Context(), todo.ID, "box", peer.SessionID, "Monitor tests", peer.Cwd, "claude"))
 			return []proto.Session{peer}
 		}},
-		{"parked after judge snapshot", "已停泊", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"parked after judge snapshot", "已停泊", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			parkReviewTask(t, s, todo, nil)
 			return nil
 		}},
-		{"workspace unclaimed", "独占归属", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"workspace unclaimed", "独占归属", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			bindExistingReviewTree(t, s, todo, false)
 			return nil
 		}},
-		{"git metadata absent", "核实", func(_ *testing.T, _ *Service, _ Todo, worker *proto.Session) []proto.Session {
+		{"git metadata absent", "核实", func(_ *testing.T, _ *Service, _ todobook.Todo, worker *proto.Session) []proto.Session {
 			worker.Worktree = ""
 			return nil
 		}},
-		{"binding mismatch", "独占归属", func(_ *testing.T, _ *Service, _ Todo, worker *proto.Session) []proto.Session {
+		{"binding mismatch", "独占归属", func(_ *testing.T, _ *Service, _ todobook.Todo, worker *proto.Session) []proto.Session {
 			worker.Worktree, worker.Cwd, worker.WorkspaceCwd = "/wt/app/unrelated", "/wt/app/unrelated", "/wt/app/unrelated"
 			return nil
 		}},
-		{"peer in a subdirectory of the same tree", "其他活跃会话", func(_ *testing.T, _ *Service, _ Todo, _ *proto.Session) []proto.Session {
+		{"peer in a subdirectory of the same tree", "其他活跃会话", func(_ *testing.T, _ *Service, _ todobook.Todo, _ *proto.Session) []proto.Session {
 			peer := reviewPeer(reviewWork)
 			peer.Cwd, peer.WorkspaceCwd = "/workspace-alias/package", reviewWork+"/package"
 			return []proto.Session{peer}
 		}},
-		{"other unfinished task", "未结束任务", func(t *testing.T, s *Service, _ Todo, _ *proto.Session) []proto.Session {
+		{"other unfinished task", "未结束任务", func(t *testing.T, s *Service, _ todobook.Todo, _ *proto.Session) []proto.Session {
 			addReviewPeerTask(t, s, reviewWork+"/package")
 			return nil // its worker is no longer in the node inventory
 		}},
-		{"claimed existing worktree", "", func(t *testing.T, s *Service, todo Todo, _ *proto.Session) []proto.Session {
+		{"claimed existing worktree", "", func(t *testing.T, s *Service, todo todobook.Todo, _ *proto.Session) []proto.Session {
 			bindExistingReviewTree(t, s, todo, true)
 			return nil
 		}},
-		{"same repository distinct worktree", "", func(t *testing.T, s *Service, _ Todo, _ *proto.Session) []proto.Session {
+		{"same repository distinct worktree", "", func(t *testing.T, s *Service, _ todobook.Todo, _ *proto.Session) []proto.Session {
 			peer := reviewPeer("/wt/app/other-login")
 			addReviewPeerTask(t, s, peer.Cwd)
 			return []proto.Session{peer}
 		}},
-		{"worker uses a subdirectory of its own tree", "", func(_ *testing.T, _ *Service, _ Todo, worker *proto.Session) []proto.Session {
+		{"worker uses a subdirectory of its own tree", "", func(_ *testing.T, _ *Service, _ todobook.Todo, worker *proto.Session) []proto.Session {
 			worker.Cwd, worker.WorkspaceCwd = reviewWork+"/package", reviewWork+"/package"
 			return nil
 		}},
@@ -183,7 +183,7 @@ func TestAutoReviewAdmission(t *testing.T) {
 	}
 }
 
-func bindExistingReviewTree(t *testing.T, s *Service, todo Todo, claim bool) {
+func bindExistingReviewTree(t *testing.T, s *Service, todo todobook.Todo, claim bool) {
 	t.Helper()
 	editReviewPlan(t, s, todo, func(p *PlanTask) {
 		p.Workspace = &TaskWorkspace{Mode: workspaceExisting, Existing: reviewWork}
@@ -198,12 +198,12 @@ func bindExistingReviewTree(t *testing.T, s *Service, todo Todo, claim bool) {
 	}
 }
 
-func parkReviewTask(t *testing.T, s *Service, todo Todo, evidence *ParkEvidence) {
+func parkReviewTask(t *testing.T, s *Service, todo todobook.Todo, evidence *todobook.ParkEvidence) {
 	t.Helper()
-	_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *todobook.Supervision) bool {
 		now := time.Now().UTC()
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: evidence})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: evidence})
 		return true
 	})
 	requireSupervisionOK(t, err)
@@ -224,7 +224,7 @@ func addReviewPeerTask(t *testing.T, s *Service, cwd string) {
 
 func TestAutoReviewPreservesCommandWatch(t *testing.T) {
 	s, f, todo, _ := autoReviewTask(t, nil)
-	parkReviewTask(t, s, todo, &ParkEvidence{Kind: "watch", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}})
+	parkReviewTask(t, s, todo, &todobook.ParkEvidence{Kind: "watch", Watch: &todobook.ParkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}})
 	s.superviseJudged(t.Context(), todo, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone, Reason: "Work reported complete"}, nil)
 	if v := todoNow(s, todo.ID).Supervision; v.Parking() == nil || v.AutoReview != nil {
 		t.Fatalf("agent completion replaced the command watch: %+v", v)
@@ -289,7 +289,7 @@ func TestAutoReviewRechecksBeforeRework(t *testing.T) {
 			n.answer(f, run.SessionID, "P1 login/view.swift:11 Missing regression coverage\n<review-findings count=1 blocking=1/>")
 			s.autoReviewTurnEnded(t.Context(), "box", run.SessionID)
 			v := todoNow(s, todo.ID).Supervision
-			if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != autoBlocking || v.AutoReview.Error == "" || len(sentToAgent(f)) != 0 {
+			if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != todobook.AutoBlocking || v.AutoReview.Error == "" || len(sentToAgent(f)) != 0 {
 				t.Fatalf("unsafe automatic rework was not handed back: state=%s round=%d review=%+v sends=%q", v.State, v.Round, v.AutoReview, sentToAgent(f))
 			}
 			waitFor(t, "findings and the reason in the supervisor's review", func() bool {
@@ -336,7 +336,7 @@ func TestAutoReviewBlockingFindingsRework(t *testing.T) {
 	if !s.isReviewer("box", a.SessionID) || slices.ContainsFunc(s.taskAgents(ctx, todoNow(s, todo.ID)), func(c proto.Session) bool { return c.SessionID == a.SessionID }) {
 		t.Fatalf("the reviewer is not linked apart from the task's agents: %+v", todoNow(s, todo.ID).Agents)
 	}
-	var link TodoAgent
+	var link todobook.TodoAgent
 	for _, ag := range todoNow(s, todo.ID).Agents {
 		if ag.SessionID == a.SessionID {
 			link = ag
@@ -348,10 +348,10 @@ func TestAutoReviewBlockingFindingsRework(t *testing.T) {
 	n.answer(f, a.SessionID, "1. P0 login/view.swift:11 横屏仍会走旧路径 → 改成 layout()\n2. P2 命名\n<review-findings count=\"2\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(ctx, "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking || v.AutoReview.Count != 2 || v.AutoReview.Blocking != 1 {
+	if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != todobook.AutoBlocking || v.AutoReview.Count != 2 || v.AutoReview.Blocking != 1 {
 		t.Fatalf("after blocking findings: state %q round %d run %+v", v.State, v.Round, v.AutoReview)
 	}
-	if last := v.Reviews[len(v.Reviews)-1]; last.By != reviewerBy || last.Verdict != todobook.ReviewRework || !strings.Contains(last.Note, "横屏仍会走旧路径") {
+	if last := v.Reviews[len(v.Reviews)-1]; last.By != "reviewer" || last.Verdict != todobook.ReviewRework || !strings.Contains(last.Note, "横屏仍会走旧路径") {
 		t.Fatalf("the review on the ledger: %+v", last)
 	}
 	sent := sentToAgent(f)
@@ -429,7 +429,7 @@ func TestAutoReviewCleanWaitsForReview(t *testing.T) {
 func TestAutoReviewRoundLimit(t *testing.T) {
 	s, f, todo, n := autoReviewTask(t, nil)
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State, v.Round = todobook.ReviewRework, todobook.MaxReworkRounds
 		return true
 	}); err != nil {
@@ -442,7 +442,7 @@ func TestAutoReviewRoundLimit(t *testing.T) {
 	n.answer(f, a.SessionID, "P0 login/view.swift:11 还是会崩\n<review-findings count=\"1\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(ctx, "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != todobook.ReviewPending || v.Round != todobook.MaxReworkRounds || v.AutoReview.State != autoBlocking || len(sentToAgent(f)) != 0 {
+	if v.State != todobook.ReviewPending || v.Round != todobook.MaxReworkRounds || v.AutoReview.State != todobook.AutoBlocking || len(sentToAgent(f)) != 0 {
 		t.Fatalf("over the limit: state %q round %d run %+v sent %q", v.State, v.Round, v.AutoReview, sentToAgent(f))
 	}
 	waitFor(t, "the supervisor's message", func() bool { return len(f.notices()) == 1 })
@@ -486,7 +486,7 @@ func TestAutoReviewCancelledWhenTheAgentWorks(t *testing.T) {
 	s, f, todo, n := supervisedReview(t)
 	a := autoReviewOf(s, todo.ID)
 	reviewWorkerTurn(s, f, proto.StatusWorking, "")
-	if v := todoNow(s, todo.ID).Supervision; v.AutoReview.State != autoCancelled || v.State != "" {
+	if v := todoNow(s, todo.ID).Supervision; v.AutoReview.State != todobook.AutoCancelled || v.State != "" {
 		t.Fatalf("after the agent went on: %q %+v", v.State, v.AutoReview)
 	}
 	waitFor(t, "cleaned up", func() bool { closed, removed := n.cleaned(f); return len(closed) == 1 && len(removed) == 1 })
@@ -551,12 +551,12 @@ func TestAutoReviewSurvivesRestart(t *testing.T) {
 	}
 	n.answer(f2, a.SessionID, "P1 login/view.swift:11 缺测试\n<review-findings count=\"1\" blocking=\"1\"/>")
 	again.autoReviewTick(context.Background(), time.Now())
-	if v := todoNow(again, todo.ID).Supervision; v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking {
+	if v := todoNow(again, todo.ID).Supervision; v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != todobook.AutoBlocking {
 		t.Fatalf("ended after the restart: %q %d %+v", v.State, v.Round, v.AutoReview)
 	}
 	rows, err := database.ListTodoSupervision(context.Background())
-	var stored AutoReview
-	if err != nil || len(rows) != 1 || json.Unmarshal(rows[0].AutoReview, &stored) != nil || stored.State != autoBlocking || stored.SessionID != a.SessionID {
+	var stored todobook.AutoReview
+	if err != nil || len(rows) != 1 || json.Unmarshal(rows[0].AutoReview, &stored) != nil || stored.State != todobook.AutoBlocking || stored.SessionID != a.SessionID {
 		t.Fatalf("stored: %+v %v", rows, err)
 	}
 }
@@ -765,7 +765,7 @@ func TestAutoReviewAutoDegradedDistinguishesWorkingVsStalled(t *testing.T) {
 		)
 		s.autoReviewTick(ctx, t0.Add(6*time.Minute))
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking {
+		if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != todobook.AutoBlocking {
 			t.Fatalf("AutoDegraded reviewer did not finish normally: state=%q round=%d review=%+v", v.State, v.Round, v.AutoReview)
 		}
 	})
@@ -1071,7 +1071,7 @@ func TestAutoReviewBlockedTrackerCleanupAndConcurrency(t *testing.T) {
 
 		// Worker starts working again -> review cancelled -> tracker entry removed.
 		reviewWorkerTurn(s, f, proto.StatusWorking, "")
-		if autoReviewOf(s, todo.ID).State != autoCancelled {
+		if autoReviewOf(s, todo.ID).State != todobook.AutoCancelled {
 			t.Fatalf("expected review cancelled, got %+v", autoReviewOf(s, todo.ID))
 		}
 		if blockedTrackerCount(s) != 0 {
@@ -1176,9 +1176,9 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		five := 5
 		_, _ = s.updateSettings(ctx, func(st *Settings) error { st.MaxReworkRounds = &five; return nil })
 		a := autoReviewOf(s, todo.ID)
-		_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+		_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 			now := time.Now().UTC()
-			v.Reviews, v.StalledReworkRounds = []TaskReview{{At: now, Verdict: todobook.ReviewRework, By: reviewerBy, Round: 1}, {At: now, Verdict: todobook.ReviewRework, ReworkKind: reworkSubstantiveNew, Round: 2}, {At: now, Verdict: todobook.ReviewRework, By: reviewerBy, Round: 3}}, 0
+			v.Reviews, v.StalledReworkRounds = []todobook.TaskReview{{At: now, Verdict: todobook.ReviewRework, By: "reviewer", Round: 1}, {At: now, Verdict: todobook.ReviewRework, ReworkKind: reworkSubstantiveNew, Round: 2}, {At: now, Verdict: todobook.ReviewRework, By: "reviewer", Round: 3}}, 0
 			return true
 		})
 		n.answer(f, a.SessionID, "P0 bug\n<review-findings count=\"1\" blocking=\"1\"/>")
@@ -1243,7 +1243,7 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 				}
 			}
 			s4.supervise.mu.Unlock()
-			return heldPending == nil && autoReviewOf(s4, todo4.ID).State == autoCancelled
+			return heldPending == nil && autoReviewOf(s4, todo4.ID).State == todobook.AutoCancelled
 		})
 	})
 }

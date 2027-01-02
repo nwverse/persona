@@ -127,7 +127,7 @@ func (n *Node) codexAppHistoryChat(id string) (codexdaemon.Source, appdb.Thread,
 		}
 	}
 	src = withoutGoneRollout(src, nil)
-	if src.Path() != "" || rolloutPath(src.Home(), src.Thread()) != "" {
+	if src.Path() != "" || codexhistory.RolloutPath(src.Home(), src.Thread()) != "" {
 		return codexdaemon.Source{}, appdb.Thread{}, false // a rollout is there: it is the transcript
 	}
 	app, ok := codexAppThreadOfIn(src, nil)
@@ -145,6 +145,9 @@ func (n *Node) codexAppHistoryChat(id string) (codexdaemon.Source, appdb.Thread,
 func (n *Node) refreshCodexAppHistory(id string) error {
 	return n.refreshCodexAppHistoryCtx(context.Background(), id)
 }
+func (p handoffCatalog) RefreshHistory(id string) error {
+	return p.n.refreshCodexAppHistoryCtx(context.Background(), id)
+}
 
 func pruneCodexAppHistory(dir, tag string, live map[string]appdb.Thread) {
 	codexdesktop.PruneHistory(dir, tag, func(thread string) bool {
@@ -160,7 +163,7 @@ func writeCodexAppHistory(ctx context.Context, db string, t appdb.Thread, path s
 		Cwd: t.Cwd, Source: t.Source, UpdatedAtMs: t.UpdatedAtMs, IncludeRunning: t.IncludeRunning,
 	}, path, mark, grow, codexhistory.WriteDeps{
 		ResolveProgram: codexhistory.SQLiteProgram,
-		OpenRollout:    codexRolloutReader,
+		OpenRollout:    transcript.OpenRollout,
 		ProjectItem:    transcript.ProjectCodexAppItem,
 	})
 }

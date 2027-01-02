@@ -28,19 +28,19 @@ func sameTime(a, b *time.Time) bool { return inboxview.SameJSONTime(a, b) }
 // replyMigrated sends the reply (and a document's status moves) of a Feishu item through the plugin. The client id
 // is the one the hub would have used itself, so a retry across the move is still dropped by the Lark gateway.
 func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, error) {
-	it := r.item
+	it := r.Item()
 	clientID := ""
 	if it.Lark != nil {
-		clientID = r.clientID
+		clientID = r.ClientID()
 		if !validClientID(clientID) {
-			clientID = namedClientID(r.id + "\n" + r.text)
+			clientID = namedClientID(r.ID() + "\n" + r.Text())
 		}
-		if s.repeatedReply(ctx, r, clientID) {
+		if s.inbox.replyFlow.Repeated(ctx, r, clientID) {
 			return true, nil
 		}
 	}
 	var changes []connector.StatusChange
-	for _, ch := range r.changes {
+	for _, ch := range r.Changes() {
 		changes = append(changes, connector.StatusChange{Ref: ch.Ref, Field: ch.Field, Value: ch.Value})
 	}
 	if len(changes) > 0 && it.Doc == nil {
@@ -52,13 +52,13 @@ func (s *Service) replyMigrated(ctx context.Context, r inboxReplyReq) (bool, err
 			ctx = approvaldurable.WithInboxReplyScope(ctx, max(it.Lark.AccountID, 1), it.Kind, it.Lark.ReplyTo, inThread)
 		}
 		_, err := s.ConnectorReply(ctx, migratedConnectorID, connector.InboxReply{Thread: record.MigratedThread(&it), ItemID: it.ID, Last: it.Last,
-			Text: r.text, Mentions: r.mentions, ClientID: clientID, Changes: changes}, r.sendID)
+			Text: r.Text(), Mentions: r.Mentions(), ClientID: clientID, Changes: changes}, r.SendID())
 		return err
 	}); err != nil {
 		return false, err
 	}
 	if clientID != "" {
-		r.once.SetClientID(clientID)
+		r.Once().SetClientID(clientID)
 	}
 	return false, nil
 }

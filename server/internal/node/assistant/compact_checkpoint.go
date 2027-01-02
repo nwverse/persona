@@ -81,7 +81,7 @@ func (c Checkpoints) IdleSummary(ctx context.Context, id string, st record.View,
 	if !needsSummary(st) {
 		return ""
 	}
-	command := W122CompactCommand(source.CompactInstructions(id))
+	command := CompactCommand(source.CompactInstructions(id))
 	fresh, _ := c.records.Get(id)
 	if !needsSummary(fresh) || (fresh.CompactProfile() == compaction.Discussion() && !c.capture(ctx, id, fresh, locate)) {
 		return ""

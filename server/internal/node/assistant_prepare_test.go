@@ -22,6 +22,7 @@ import (
 )
 
 func TestAssistantPreparePerDirectory(t *testing.T) {
+	installTestToolPath(t, filepath.Join(t.TempDir(), "tools"))
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	for _, custom := range []bool{false, true} {
@@ -63,7 +64,7 @@ func TestAssistantPreparePerDirectory(t *testing.T) {
 			// A later sync and process launch must still use the first directory's prepare.
 			n.preparations.Sync(first, n.dir, n.home, n.bin, n.logger)
 			for _, cwd := range []string{first, second} {
-				env, release := n.assistantLarkEnv(cwd, "")
+				env, release := n.commandLaunch().Process(cwd, "")
 				release()
 				wantPath := toolgate.AssistantBin(n.dir, n.home, cwd) + string(os.PathListSeparator) + os.Getenv("PATH")
 				if secgate.OpGuardActive(n.dir) {
@@ -132,12 +133,12 @@ func TestAssistantPrepareScopesSkillConsumers(t *testing.T) {
 				t.Fatalf("skill presence for %s/%s: %v", cwd, root, err)
 			}
 		}
-		n.assistantRuntimeSkills(cwd)
+		nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 		checkSkill(".agents")
 		n.preparations.Sync(cwd, n.dir, n.home, n.bin, n.logger)
 		checkSkill(".agents")
 		checkSkill(".claude")
-		_, release := n.assistantLarkEnv(cwd, "")
+		_, release := n.commandLaunch().Process(cwd, "")
 		release()
 		checkSkill(".claude")
 	}
@@ -286,7 +287,7 @@ func TestWorkGuidePrepareAndRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 		cwd := out.(map[string]any)["cwd"].(string)
-		n.assistantRuntimeSkills(cwd)
+		nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 		for _, nonClaude := range []bool{false, true} {
 			want := "full instructions"
 			if guide != "" {
@@ -416,15 +417,15 @@ func TestViewsGuideRuntimeReplacementRestoresFullInstructions(t *testing.T) {
 	if !n.assistantInstructionDirectoryPrepared(cwd) {
 		t.Fatal("the on-disk instruction mode did not restore the managed fallback identity")
 	}
-	n.assistantRuntimeSkillsForSend(cwd)
+	nodeassistant.AssistantRuntimeSkillsForSend(runtimeSkillDeps{n}, cwd)
 	assertInstructions("full instructions")
 
 	// Rediscovery alone must not switch a running directory back to compact text.
 	if err := os.RemoveAll(personal); err != nil {
 		t.Fatal(err)
 	}
-	n.assistantRuntimeSkills(cwd)
-	n.assistantRuntimeSkills(cwd)
+	nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
+	nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 	if !assistantskills.ViewsGuideReady(cwd) {
 		t.Fatal("the managed guide was not rediscovered")
 	}
@@ -462,7 +463,7 @@ func TestWorkGuideSurvivesNodeRestart(t *testing.T) {
 		if index := slices.Index(args, "mcp_tool_list_changed"); index < 1 || args[index-1] != "--enable" {
 			t.Fatal("wrong Codex discovery mode", args)
 		}
-		_, release, _ := n.assistantLarkEnvNamed(cwd, "resumed")
+		_, release, _ := n.commandLaunch().Pending(cwd, "resumed")
 		release()
 		for _, runtime := range []string{".claude", ".agents"} {
 			dir := filepath.Join(cwd, runtime, "skills")
@@ -492,7 +493,7 @@ func TestWorkGuidePrepareAppliesFeatureChanges(t *testing.T) {
 		}
 		cwd := out.(map[string]any)["cwd"].(string)
 		n.preparations = toolgate.Preparations{}
-		n.assistantRuntimeSkills(cwd)
+		nodeassistant.AssistantRuntimeSkills(runtimeSkillDeps{n}, cwd)
 		for _, runtime := range []string{".claude", ".agents"} {
 			dir := filepath.Join(cwd, runtime, "skills", "persona-work", "references")
 			for file, tools := range map[string][]string{"record.md": {"personal_todo_create"}, "progress.md": {"task_gates", "workspace_task_trace"}} {

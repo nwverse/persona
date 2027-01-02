@@ -73,19 +73,19 @@ func TestElicitationHook(t *testing.T) {
 				}
 				go hub.Serve(ctx, n2hR)
 				go n.peer.Serve(ctx, h2nR)
-				in := hookInput{HookEventName: "Elicitation", SessionID: "test-session", MCPServerName: "example-mcp",
+				in := hookwire.Input{HookEventName: "Elicitation", SessionID: "test-session", MCPServerName: "example-mcp",
 					Message: "请选择", Mode: mode, RequestedSchema: hookwire.Payload(`{"type":"object","properties":{"choice":{"type":"string"}}}`),
 					URL: "https://example.com/confirm", ElicitationID: "request-example", AgentID: "agent-example", AgentType: "worker"}
 				raw, _ := json.Marshal(in)
 				callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
 				defer callCancel()
-				out, err := n.handleHook(callCtx, sockRequest{Input: raw, Attempt: "attempt-example"})
+				out, err := n.hookRequest(callCtx, sockRequest{Input: raw, Attempt: "attempt-example"}, nil, nil)
 				if got.Kind != proto.IxElicitation || got.Elicitation.Mode != mode || got.MCPServerName != in.MCPServerName ||
 					got.AgentID != string(in.AgentID) || got.ToolUseID != "" || !got.Resumable {
 					t.Fatalf("lost hook fields or invented a tool association: %+v", got)
 				}
 				if action == "disconnect" {
-					if err != errNodeGone || out != nil {
+					if err != hooks.ErrDisconnected || out != nil {
 						t.Fatalf("disconnect: %v %v", out, err)
 					}
 					return
@@ -110,10 +110,10 @@ func TestElicitationHook(t *testing.T) {
 			})
 		}
 	}
-	var in hookInput
+	var in hookwire.Input
 	_ = json.Unmarshal([]byte(`{"hook_event_name":"Elicitation","mcp_server_name":"example-mcp","message":"请选择","requested_schema":{"type":"object"}}`), &in)
 	ix := proto.Interaction{MCPServerName: in.MCPServerName}
-	if !elicitationInteraction(in, &ix) || ix.Elicitation.Mode != "form" {
+	if !hooks.ElicitationInteraction(in, &ix) || ix.Elicitation.Mode != "form" {
 		t.Fatal("omitted mode must mean form")
 	}
 	in.ToolUseID = "call-example"

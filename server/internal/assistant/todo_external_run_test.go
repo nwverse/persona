@@ -24,7 +24,7 @@ import (
 
 type externalRunList struct {
 	Todos []struct {
-		Todo
+		todobook.Todo
 		View assistantwire.TodoSummary `json:"view"`
 	} `json:"todos"`
 	Counts assistantwire.TodoCounts `json:"counts"`
@@ -237,7 +237,7 @@ func TestTodoExternalRunReviewRollsBackAndRetries(t *testing.T) {
 	if signals := watchSignals(reloaded, nil, at); len(signals) != 1 || signals[0].Kind != supervisequeue.SigReview {
 		t.Fatalf("the reloaded review cannot be recovered: %+v", signals)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if w := serve(s, http.MethodPut, path, done); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"changed":false`) {
@@ -385,7 +385,7 @@ func TestTodoExternalRunUpdateAfterUnlinkDoesNotRelink(t *testing.T) {
 	if w := serve(s, http.MethodDelete, "/api/v1/todos/"+todo.ID+"/external-run", ""); w.Code != http.StatusOK {
 		t.Fatalf("unlink: %d %s", w.Code, w.Body.String())
 	}
-	if _, _, err := s.putTodoExternalRun(context.Background(), todo.ID, run, externalRunUpdate); !errors.Is(err, errTodoExternalRunNotLinked) {
+	if _, _, err := s.putTodoExternalRun(context.Background(), todo.ID, run, externalRunUpdate); !errors.Is(err, todobook.ErrExternalRunNotLinked) {
 		t.Fatalf("update after unlink = %v", err)
 	}
 	if got := todoNow(s, todo.ID); got.ExternalRun != nil {
@@ -413,10 +413,8 @@ func TestTodoExternalRunConcurrentReadWrite(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].UpdatedAt = time.Now().UTC()
-			s.todos.mu.Unlock()
-			s.todoNow(todo.ID)
+			s.book().PublishRuntimeStage(todo.ID, todoStageForTest(todo))
+			s.book().Now(todo.ID)
 			_ = serve(s, http.MethodGet, "/api/v1/todos", "")
 		}
 	}()
@@ -491,7 +489,7 @@ func (s *externalRunRelayFault) CompareSettingRevision(ctx context.Context, key 
 	return s.DB.CompareSettingRevision(ctx, key, expectedRev, value)
 }
 
-func externalRunFollowUpFixture(t *testing.T, store Store) (*Service, Todo, time.Time) {
+func externalRunFollowUpFixture(t *testing.T, store Store) (*Service, todobook.Todo, time.Time) {
 	t.Helper()
 	s, _, _ := briefServiceOn(t, store, "Run the release checks")
 	holdDigest(s)

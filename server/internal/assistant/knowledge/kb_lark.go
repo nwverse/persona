@@ -35,7 +35,7 @@ func (c *Component) LarkMinutes(ctx context.Context, e *kb.Engine, r *Rounds) {
 		return
 	}
 	r.lark = time.Now()
-	if !cliport.Available(c.host.ModuleSwitch()) {
+	if !cliport.Available(c.moduleSwitch) {
 		c.host.Logf("kb: lark minutes: %v", cliport.ErrUnavailable)
 		return
 	}

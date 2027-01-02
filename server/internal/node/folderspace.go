@@ -8,6 +8,8 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,7 +42,7 @@ func spaceFolder(s *proto.Session) string {
 	}
 	dir, project := strings.CutPrefix(s.SpaceID, projectSpace)
 	if !project {
-		if _, engine := engineRuntimes[s.SourceInstanceID]; s.SourceKind != proto.SourceRuntime || engine {
+		if engine := runtimeowner.IsEngine(s.SourceInstanceID); s.SourceKind != proto.SourceRuntime || engine {
 			return ""
 		}
 	}
@@ -63,7 +65,7 @@ func (n *Node) terminalWorkspaces() []folderWorkspace {
 	for kind, l := range n.panes.View().Layouts() {
 		h := n.hosts.Get(kind)
 		for w := range l.SpaceValues() {
-			if w.Cwd != "" && !homeSpaceCandidate(h, w) {
+			if w.Cwd != "" && !scan.HomeSpaceCandidate(h, w) {
 				out = append(out, folderWorkspace{kind, w})
 			}
 		}

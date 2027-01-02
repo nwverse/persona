@@ -32,8 +32,6 @@ type testPhone struct {
 }
 
 func (phone *testPhone) Store() platform.Store                      { return phone.database }
-func (phone *testPhone) Ringer() urgentcall.CallRinger              { return phone }
-func (*testPhone) NorthStarNoted()                                  {}
 func (*testPhone) Event(context.Context, map[string]any)            {}
 func (*testPhone) WorkEvent(string, string, string, map[string]any) {}
 func (phone *testPhone) CallRing(ctx context.Context, ring assistantwire.CallRing) (assistantwire.CallRingResult, error) {
@@ -47,7 +45,9 @@ type callHost struct {
 	starts atomic.Int32
 }
 
-func (host *callHost) Calls() *urgentcall.Component { return urgentcall.New(host.phone) }
+func (host *callHost) Calls() *urgentcall.Component {
+	return urgentcall.New(host.phone, urgentcall.WithRinger(func() urgentcall.CallRinger { return host.phone }))
+}
 func (host *callHost) StartConversation(_ context.Context, review assistantwire.WeeklyReviewID, _, _ string, _ time.Time) (string, string) {
 	host.starts.Add(1)
 	return "assistant", "conversation-" + string(review)

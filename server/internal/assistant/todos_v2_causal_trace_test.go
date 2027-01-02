@@ -101,12 +101,12 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 	prMergedAt := t0.Add(55 * time.Minute)
 	acceptedAt := t0.Add(58 * time.Minute)
 
-	todo := &Todo{
+	todo := &todobook.Todo{
 		ID: "todo_trace_1", Title: "Ship causal audit trace", CreatedAt: t0, UpdatedAt: seenAt, ReopenedAt: &reopenedAt, DoneAt: &doneAt,
 		DoneBy: "review", DoneReason: "all criteria verified", SeenAt: &seenAt,
-		Supervision: &Supervision{
+		Supervision: &todobook.Supervision{
 			Supervisor: "conv1", State: todobook.ReviewAccepted, UpdatedAt: acceptedAt,
-			Reviews: []TaskReview{
+			Reviews: []todobook.TaskReview{
 				{At: reworkAt, Verdict: todobook.ReviewRework, Round: 1, Note: "missing edge case test"},
 				{At: parkedAt, Verdict: todobook.ReviewParked, WaitingOn: "external PR", Reason: "waiting for upstream merge"},
 				{At: needsUserAt, Verdict: todobook.ReviewNeedsUser, Reason: "confirm rollout scope"},
@@ -129,13 +129,11 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 		},
 	}
 
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	if s.todos.todos == nil {
-		s.todos.todos = make(map[string]*Todo)
+	bookForSeed(s)
+	if todoRowsForTest(s) == nil {
+		replaceTodoRowsForTest(s, make(map[string]*todobook.Todo))
 	}
-	s.todos.todos[todo.ID] = todo
-	s.todos.mu.Unlock()
+	putTodoAt(s, todo.ID, *(todo))
 
 	// Seed active plan queue state.
 	plan := TaskPlan{
@@ -257,12 +255,10 @@ func TestTodosV2CausalTrace_EndToEndChronologicalSynthesis(t *testing.T) {
 func TestTodosV2CausalTrace_FoundAndNotFound(t *testing.T) {
 	// The trace is available with a saved Labs opt-out.
 	sOff, _, _ := newCausalTraceTestEnv(t, false)
-	sOff.todos.mu.Lock()
-	sOff.todos.loaded = true
-	sOff.todos.todos = map[string]*Todo{
+	bookForSeed(sOff)
+	replaceTodoRowsForTest(sOff, map[string]*todobook.Todo{
 		"todo_gate": {ID: "todo_gate", Title: "Gated todo", CreatedAt: time.Now().UTC()},
-	}
-	sOff.todos.mu.Unlock()
+	})
 
 	wOff := getCausalTrace(sOff, "todo_gate", nil)
 	if wOff.Code != http.StatusOK {
@@ -271,10 +267,8 @@ func TestTodosV2CausalTrace_FoundAndNotFound(t *testing.T) {
 
 	// Unknown todo under todos_v2=true returns 404 todo_not_found.
 	sOn, _, _ := newCausalTraceTestEnv(t, true)
-	sOn.todos.mu.Lock()
-	sOn.todos.loaded = true
-	sOn.todos.todos = map[string]*Todo{}
-	sOn.todos.mu.Unlock()
+	bookForSeed(sOn)
+	replaceTodoRowsForTest(sOn, map[string]*todobook.Todo{})
 
 	wMissing := getCausalTrace(sOn, "todo_does_not_exist", nil)
 	if wMissing.Code != http.StatusNotFound || !strings.Contains(wMissing.Body.String(), `"todo_not_found"`) {
@@ -292,23 +286,21 @@ func TestTodosV2CausalTrace_ExtensionScopeHidesPrivateTodo(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	bookForSeed(s)
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{
 		"todo_private": {
 			ID: "todo_private", Title: "Private sleep clinic follow-up", CreatedAt: now, UpdatedAt: now,
-			Agents: []TodoAgent{
+			Agents: []todobook.TodoAgent{
 				{MachineID: "server", SessionID: "h1", Cwd: healthDir, LinkedAt: now},
 			},
 		},
 		"todo_public": {
 			ID: "todo_public", Title: "Public task", CreatedAt: now, UpdatedAt: now,
-			Agents: []TodoAgent{
+			Agents: []todobook.TodoAgent{
 				{MachineID: "server", SessionID: "s1", Cwd: "/work/app", LinkedAt: now},
 			},
 		},
-	}
-	s.todos.mu.Unlock()
+	})
 
 	// Normal device can read the private todo's trace.
 	wDevice := getCausalTrace(s, "todo_private", nil)
@@ -335,14 +327,12 @@ func TestTodosV2CausalTrace_ExtensionScopeHidesPrivateTodo(t *testing.T) {
 func TestTodosV2CausalTrace_TimelineUnaffected(t *testing.T) {
 	s, _, _ := newCausalTraceTestEnv(t, true)
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.todos = map[string]*Todo{
+	bookForSeed(s)
+	replaceTodoRowsForTest(s, map[string]*todobook.Todo{
 		"todo_tl": {
 			ID: "todo_tl", Title: "Timeline compatibility check", CreatedAt: now, UpdatedAt: now,
 		},
-	}
-	s.todos.mu.Unlock()
+	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/todos/todo_tl/timeline", nil)
 	w := httptest.NewRecorder()

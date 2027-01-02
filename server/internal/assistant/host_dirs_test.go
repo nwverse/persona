@@ -49,7 +49,7 @@ func TestReuseHintsSkipHostDirsAndOtherMachines(t *testing.T) {
 	} {
 		var got []string
 		for _, h := range s.reuseHints(ctx, "conv1", tc.machine, tc.cwd, 4) {
-			got = append(got, h.sessionID)
+			got = append(got, h.Session())
 		}
 		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 			t.Errorf("reuseHints(%q, %q) = %v, want %v", tc.machine, tc.cwd, got, tc.want)
@@ -151,11 +151,17 @@ func TestRoundInHomeIsStillSkippedForItsPreviousRound(t *testing.T) {
 		t.Fatal(err)
 	}
 	w := httptest.NewRecorder()
-	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{"schedule_grant":true}`)))
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{}`)))
 	waitFor(t, "the first round's agent", func() bool { return startCount(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
 	g.s.schedule().EndRound(machine, session, "deps")
+	if _, ok, err := g.s.schedule().ForgetConversation(context.Background(), "deps"); err != nil || !ok {
+		t.Fatalf("forget the conversation: ok=%v err=%v", ok, err)
+	}
 
 	machine, session2 := g.round("deps", nil)
+	if session2 == session {
+		t.Fatalf("the next round reused the first conversation")
+	}
 	_, err = roundTaskPlan(g, machine, session2, "~")
 	var overlap dispatchOverlap
 	if !errors.As(err, &overlap) || overlap.certainty != assistantwire.PlanOverlapCertaintySuspected {

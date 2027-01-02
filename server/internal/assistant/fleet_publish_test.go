@@ -7,7 +7,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -17,18 +26,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"net/http"
-	"net/http/httptest"
-	"slices"
-	"sync/atomic"
-	"testing"
-	"testing/synctest"
-	"time"
 )
 
 // lineOf is the line the bus writes for an event and its params.
@@ -254,8 +257,8 @@ func TestFleetLogicalIndexUnknownRead(t *testing.T) {
 				s := ft.s
 				if mode.apart {
 					old := proto.Session{MachineID: "mac", SessionID: "archived", Agent: "claude"}
-					if err := store.PutSetting(context.Background(), agentArchivesKey, map[string]agentArchive{
-						runtimeListID("mac", "archived"): {Session: archiveread.KeepSession(archiveread.Snapshot(old)), Archived: true},
+					if err := store.PutSetting(context.Background(), agentarchive.SettingKey, map[string]archiveread.Record{
+						archiveread.RuntimeListID("mac", "archived"): {Session: archiveread.KeepSession(archiveread.Snapshot(old)), Archived: true},
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -287,7 +290,7 @@ func TestFleetLogicalIndexUnknownRead(t *testing.T) {
 					t.Fatalf("listedSessions returned %v for an unknown list", err)
 				}
 				checkMarks("listedSessions")
-				if _, _, err := s.archivedInventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
+				if _, _, err := s.archives().Inventory(context.Background(), "mac"); !errors.Is(err, errUnknownSessionList) {
 					t.Fatalf("archivedInventory returned %v for an unknown list", err)
 				}
 				checkMarks("archivedInventory")
@@ -616,11 +619,8 @@ func TestFleetOfflineDirectionRead(t *testing.T) {
 		if err := s.ensureTodosLoaded(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		task := &Todo{ID: "task", Title: "Review", Agents: []TodoAgent{{MachineID: "mac", SessionID: "b"}}}
-		s.todos.todos[task.ID] = task
-		s.todos.indexTodoLocked(task, true)
-		s.todos.mu.Unlock()
+		task := &todobook.Todo{ID: "task", Title: "Review", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "b"}}}
+		seedTodoMap(s, map[string]*todobook.Todo{task.ID: task})
 		start := time.Now()
 		time.AfterFunc(time.Second, s.directionTreeSoon)
 		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)

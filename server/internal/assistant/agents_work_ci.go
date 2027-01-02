@@ -32,7 +32,7 @@ func sameCIWatch(a, b db.SessionWork) bool { return agentdelivery.SameCIWatch(a,
 
 // startRuntimeCIWatch uses a reported external wait for an exact, tracked PR
 // and fresh pending checks on its current head.
-func startRuntimeCIWatch(t Todo, e *db.SessionWork, now, fallback time.Time) {
+func startRuntimeCIWatch(t todobook.Todo, e *db.SessionWork, now, fallback time.Time) {
 	for _, u := range todobook.PolledPRs(t) {
 		p := todobook.PrFacts(t, u)
 		pending := p != nil && p.State == "open" && p.HeadOID != "" &&
@@ -300,7 +300,7 @@ func (s *Service) ciClosedTodo(ctx context.Context, machine, sid, existingProof 
 	s.work.mu.Lock()
 	started := s.work.started[key]
 	s.work.mu.Unlock()
-	bound, state, identities, latest := s.todos.closedWork(key)
+	bound, state, identities, latest := s.book().ClosedWork(key)
 	if bound {
 		return state == reviewTimedOut || state == reviewClosing, "", nil
 	}

@@ -203,6 +203,8 @@
   "remote_url_loopback_hint": "This address only works on the computer running the Persona server. To use this provider on other computers, enter a LAN or tunnel address below, or assign an address per computer; otherwise other computers will skip it.",
   "remote_base_url": "Address for other computers",
   "remote_base_url_hint": "LAN, tunnel, or public address used by computers other than the Persona server. Leave empty to use the main URL above.",
+  "hub_relay": "Relay remote computers through the Persona server",
+  "hub_relay_hint": "Route requests from remote computers through their existing Persona Link connection so gateways on this computer (such as 127.0.0.1) work without exposing them.",
   "machine_base_urls": "Per-computer address overrides",
   "machine_base_urls_hint": "Set a dedicated address for a specific computer (such as its own tunnel port). Takes priority over the addresses above.",
   "machine_url_add": "Add computer address",

@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func planRepositoryReferences(t PlanTask) (map[string]bool, error) {
@@ -30,15 +29,24 @@ func (s *Service) previewPlanParents(ctx context.Context, machine, self string, 
 	return dispatchmatch.PreviewPlanParents(len(tasks),
 		func(i int) (string, string, string) { return tasks[i].ReuseTodo, tasks[i].Continues, tasks[i].PartOf },
 		func(i int) (map[string]bool, error) { return planRepositoryReferences(tasks[i]) },
+		s.models().PlanLaunchHints(ctx, func() bool {
+			row, ok := s.nodeSession(machine, self)
+			ctx := context.WithValue(ctx, callerSpaceSnapshotKey{}, callerSpaceSnapshot{machine, self, row, ok})
+			if _, known := s.callerSpaceKnown(ctx, machine, self, false); !known || !s.extensionDiscoveryScope(ctx, machine, self) {
+				return false
+			}
+			if s.callerRestrictions(ctx, s.canonical(machine), self) != (callerRestrictions{}) {
+				return false
+			}
+			_, err := s.toolVisibilityRefusal(ctx, machine, self, "machines_list", true)
+			return err == nil
+		}, func(i int) (string, string, string, string) {
+			t := &tasks[i]
+			return placementrank.NormalizeAutoMachine(t.Machine), t.Runtime, t.Channel, t.Launcher
+		}),
 		func(refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error {
 			return s.findPlanParents(ctx, machine, self, tasks, refs, needsLinks, result)
 		})
-}
-
-func (b *todoBook) planParentCandidates(currentID, self string, isLeader bool, recentSince time.Time) (book map[string]Todo, owned []string, recent []Todo, openAgents map[[2]string]bool, latestDone map[[2]string]time.Time) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PlanParentCandidates(b.todos, b.activeBySession, currentID, self, isLeader, recentSince)
 }
 
 func (s *Service) findPlanParents(ctx context.Context, machine, self string, tasks []PlanTask, refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error {
@@ -48,11 +56,7 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 	now, wantParents := time.Now(), slices.ContainsFunc(refs, func(r map[string]bool) bool { return r != nil })
 	current, _ := s.todoOfSession(ctx, machine, self)
 	isHost, isLeader := s.hostDirs(ctx), s.supervisionRoleOf(ctx, self).IsLeader()
-	book, matchIDs, recentTodos, openAgents, latestDone := s.todos.planParentCandidates(current.ID, self, isLeader, now.Add(-dispatchRecentClose))
-	parents := make(map[string]string, len(book))
-	for id, t := range book {
-		parents[id] = t.PartOf
-	}
+	book, matchIDs, recentTodos, openAgents, latestDone := s.book().PlanParentCandidates(current.ID, self, isLeader, now.Add(-dispatchRecentClose))
 	var request *briefs.BriefRequest
 	var selected map[string]bool
 	var batch map[string]*briefs.Entry
@@ -66,19 +70,7 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 			}
 		}
 	}
-	var recList []dispatchmatch.RecentTodoRecord
-	if len(recentTodos) > 0 {
-		stages := s.stages().All(ctx)
-		for _, todo := range recentTodos {
-			var links []dispatchmatch.RecentAgentLink
-			for _, a := range todo.Agents {
-				if a.DismissedAt == nil && a.StartError == "" {
-					links = append(links, dispatchmatch.NewRecentAgentLink(a.MachineID, a.SessionID, a.Cwd, a.LinkedAt))
-				}
-			}
-			recList = append(recList, dispatchmatch.NewRecentTodoRecord(wireids.TodoID(todo.ID), todo.Title, *todo.DoneAt, stages[todo.ID].Readonly, links))
-		}
-	}
+	parents, recList := todobook.ParentPreviewRecords(ctx, book, recentTodos, s.stages().All)
 	return dispatchmatch.RunParentPreview(len(tasks), refs, dispatchmatch.NewParentPreviewHost(
 		wantParents, needsLinks, current.ID, matchIDs, parents,
 		func(id string) string { return book[id].Title },
@@ -171,46 +163,10 @@ func (s *Service) checkPlanRepositoryDuplicateWarnings(ctx context.Context, task
 }
 
 func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []PlanTask, skip map[int]bool) ([]string, error) {
-	var warnings []string
-	var openTodos []Todo
-	var linked []dispatchmatch.LinkedRepoTodo
-	loaded := false
-	for i := range tasks {
+	return todobook.RepositoryWarnings(len(tasks), skip, func(i int) todobook.RepositoryTask {
 		t := &tasks[i]
-		if (skip != nil && skip[i]) || t.Skipped {
-			continue
-		}
-		refs, err := planRepositoryReferences(*t)
-		if err != nil {
-			// URL validation stays a hard input boundary even though link overlap is advisory.
-			return nil, fmt.Errorf("task %d: %w", i+1, err)
-		}
-		if strings.TrimSpace(t.Continues) != "" || t.ReuseTodo != "" || len(refs) == 0 {
-			continue
-		}
-		if !loaded {
-			openTodos = s.todos.openWork(true)
-			for _, todo := range openTodos {
-				links, err := s.savedPlanRepositoryLinks(ctx, todo.ID)
-				if err != nil {
-					s.logf("dispatch reuse: repository links unavailable for %s: %v", todo.ID, err)
-					continue
-				}
-				linked = append(linked, dispatchmatch.NewLinkedRepoTodo(todo.ID, todo.Title, links))
-			}
-			loaded = true
-		}
-		conflicts, _, _ := dispatchmatch.MatchRepositoryDuplicates(linked, refs)
-		if len(conflicts) == 0 {
-			continue
-		}
-		warning := dispatchmatch.FormatRepositoryDuplicateWarning(i+1, t.Title, conflicts)
-		if !slices.Contains(t.RepositoryDuplicateWarnings, warning) {
-			t.RepositoryDuplicateWarnings = append(t.RepositoryDuplicateWarnings, warning)
-		}
-		warnings = append(warnings, warning)
-	}
-	return warnings, nil
+		return todobook.NewRepositoryTask(t.Title, t.Continues, t.ReuseTodo, t.Skipped, &t.RepositoryDuplicateWarnings)
+	}, func(i int) (map[string]bool, error) { return planRepositoryReferences(tasks[i]) }, func() []todobook.Todo { return s.book().OpenWork(true) }, func(id string) ([]string, error) { return s.savedPlanRepositoryLinks(ctx, id) }, s.logf)
 }
 
 func (s *Service) savedPlanRepositoryLinks(ctx context.Context, id string) ([]string, error) {

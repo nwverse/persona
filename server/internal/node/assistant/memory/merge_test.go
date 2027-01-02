@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 )
@@ -48,7 +47,7 @@ func (h testHost) DataDir() string     { return h.dataDir }
 func (h testHost) HomeDir() string     { return h.home }
 func (h testHost) Logf(string, ...any) {}
 func (h testHost) OneMemory(cwd string) bool {
-	return nodeassistant.OneMemory(cwd)
+	return OneMemory(cwd)
 }
 func (h testHost) ConversationBlocked(string, string) bool { return false }
 

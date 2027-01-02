@@ -30,7 +30,7 @@ func (h *Hub) continueInNewChat(w http.ResponseWriter, r *http.Request, m *Machi
 		return
 	}
 	available := func(row *proto.Session) bool {
-		return !h.machineUntrusted(mid) && !h.mainOf(mid, sid) && m.ownerOrCarrier() == owner && sessionhandoff.Available(row, mid, owner)
+		return !h.trust.Untrusted(mid) && !h.mainOf(mid, sid) && m.ownerOrCarrier() == owner && sessionhandoff.Available(row, mid, owner)
 	}
 	if !available(&source) {
 		writeErr(w, http.StatusConflict, i18n.Err("hub-context_handoff.unavailable"))

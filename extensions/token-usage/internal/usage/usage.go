@@ -67,7 +67,8 @@ type Share struct {
 type DayTotal struct {
 	Date string `json:"date"`
 	Tokens
-	recorded bool // distinguishes matching zero counts from a gap in the trend
+	recorded       bool // distinguishes matching zero counts from a gap in the trend
+	beforeRecorded bool // same offset in the preceding span
 }
 
 // Filter keeps the buckets a view shows. An empty field keeps all of that kind.
@@ -91,6 +92,7 @@ type Range struct {
 	Trend               []DayTotal // one entry per day of the span, oldest first, days with nothing included
 	Models              []Share    // largest first
 	Machines, Launchers []Share
+	beforeStart         time.Time // first date of the preceding span, as a UTC calendar label
 }
 
 // The page uses empty strings for all names. Assistant filters can also
@@ -108,7 +110,7 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 	end := dateOf(today, loc)
 	start := end.AddDate(0, 0, -(days - 1))
 	before := start.AddDate(0, 0, -days)
-	r := Range{Days: days, Trend: make([]DayTotal, days)}
+	r := Range{Days: days, Trend: make([]DayTotal, days), beforeStart: before}
 	for i := range r.Trend {
 		r.Trend[i].Date = start.AddDate(0, 0, i).Format("2006-01-02")
 	}
@@ -134,12 +136,57 @@ func Summarize(st *store.State, today time.Time, days int, loc *time.Location, f
 				add(machines, d.Machine, b)
 				add(launchers, b.Launcher, b)
 			} else {
+				r.Trend[days+i].beforeRecorded = true
 				r.Before.add(b)
 			}
 		}
 	}
 	r.Models, r.Machines, r.Launchers = ranked(models), ranked(machines), ranked(launchers)
 	return r
+}
+
+// DateCoverage describes matching records, irrespective of the token counts.
+type DateCoverage struct {
+	StartDate           string   `json:"start_date"`
+	EndDate             string   `json:"end_date"`
+	RecordedDays        int      `json:"recorded_days"`
+	DatesWithoutRecords []string `json:"dates_without_records"`
+}
+
+// ReportCoverage follows the periods returned by a summary.
+type ReportCoverage struct {
+	TimeZone string        `json:"time_zone"`
+	Current  DateCoverage  `json:"current"`
+	Previous *DateCoverage `json:"previous,omitempty"`
+}
+
+// Coverage builds the date lists only on request, from the same buckets as the totals.
+func (r Range) Coverage(loc *time.Location, includePrevious bool) ReportCoverage {
+	c := ReportCoverage{TimeZone: loc.String(), Current: DateCoverage{
+		StartDate: r.Trend[0].Date, EndDate: r.Trend[len(r.Trend)-1].Date,
+		RecordedDays: r.RecordedDays, DatesWithoutRecords: []string{},
+	}}
+	if includePrevious {
+		c.Previous = &DateCoverage{
+			StartDate:           r.beforeStart.Format(time.DateOnly),
+			EndDate:             r.beforeStart.AddDate(0, 0, r.Days-1).Format(time.DateOnly),
+			DatesWithoutRecords: []string{},
+		}
+	}
+	for i, day := range r.Trend {
+		if !day.recorded {
+			c.Current.DatesWithoutRecords = append(c.Current.DatesWithoutRecords, day.Date)
+		}
+		if includePrevious {
+			if day.beforeRecorded {
+				c.Previous.RecordedDays++
+			} else {
+				date := r.beforeStart.AddDate(0, 0, i).Format(time.DateOnly)
+				c.Previous.DatesWithoutRecords = append(c.Previous.DatesWithoutRecords, date)
+			}
+		}
+	}
+	return c
 }
 
 // DayShares returns only dates with matching buckets, in calendar order.

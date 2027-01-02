@@ -21,7 +21,14 @@ type prevRecorder struct {
 	requests []string
 }
 
-func (h *prevRecorder) TimelineImportancePurposeModel() *ai.Client {
+func (h *prevRecorder) newComponent() *Component {
+	return New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
+	)
+}
+
+func (h *prevRecorder) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, func(ctx context.Context, r ai.Request) (ai.Reply, error) {
 		h.requests = append(h.requests, r.Messages[0].Content)
 		return h.Chat(ctx, r)
@@ -75,7 +82,7 @@ func TestTimelineSameHistoryPG(t *testing.T) {
 				run := func(stage, want string) {
 					t.Helper()
 					h.requests = nil
-					New(h).executeTimelineImportanceJob(ctx, job)
+					h.newComponent().executeTimelineImportanceJob(ctx, job)
 					t.Logf("%s calls=%d requests=%v", stage, len(h.requests), h.requests)
 					if want == "" {
 						if len(h.requests) != 0 {
@@ -106,7 +113,7 @@ func TestTimelineSameHistoryPG(t *testing.T) {
 				}
 				all := h.items
 				h.items = all[:2]
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				prior := read("u0#0")
 				original := prior
 				h.items = all
@@ -164,7 +171,7 @@ func TestTimelineSameHistoryPG(t *testing.T) {
 				t.Helper()
 				job.missingIDs = ids
 				h.requests = nil
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				var got []proto.UserInputItemID
 				for _, raw := range h.requests {
 					var in TimelineBatchInput
@@ -198,7 +205,7 @@ func TestTimelineSameHistoryPG(t *testing.T) {
 				// A bounded single read must agree with the previous full backfill.
 				job.backfill = false
 				h.requests = nil
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				if len(h.requests) != 0 {
 					t.Errorf("single rejudged a stable backfill: %v", h.requests)
 				}

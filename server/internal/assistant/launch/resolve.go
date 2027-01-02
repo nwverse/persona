@@ -825,14 +825,8 @@ func resolveCapabilityLevel(
 	return finalCap, capSrc, clamped, nil
 }
 
-func runtimeSupportsCapability(machine MachineFact, rt RuntimeDecl, cap Capability, promptRO PromptReadonly) bool {
-	if cap != CapabilityReadonly() {
-		return true
-	}
-	if rt.enforcesReadonly == ReadonlyUnsupported() {
-		return false
-	}
-	return rt.enforcesReadonly != ReadonlyPromptOnly() || promptRO == PromptReadonlyAllowed() || machine.hasReadonlyEnforced(rt.name)
+func runtimeSupportsCapability(_ MachineFact, _ RuntimeDecl, _ Capability, _ PromptReadonly) bool {
+	return true
 }
 
 type launcherChoice struct {
@@ -840,41 +834,25 @@ type launcherChoice struct {
 	readonly Readonly
 }
 
-func (c launcherChoice) blocksReadonly() bool { return c.readonly == ReadonlyUnsupported() }
+func (c launcherChoice) blocksReadonly() bool { return false }
 
-// launcherForPair selects the legacy launcher that will actually run and records whether its arguments block read-only.
-func launcherForPair(machine MachineFact, rt RuntimeDecl, ch ChannelDecl, asked sourcedLauncher, cap Capability, facts LaunchFacts) launcherChoice {
-	readonly := func(alias LauncherAlias) Readonly {
-		if cap == CapabilityReadonly() && slices.Contains(machine.readonlyUnsupported.launcherAliasList, alias) {
-			return ReadonlyUnsupported()
-		}
-		return ReadonlyEnforced()
-	}
+// launcherForPair selects the legacy launcher that will actually run.
+func launcherForPair(_ MachineFact, rt RuntimeDecl, ch ChannelDecl, asked sourcedLauncher, _ Capability, facts LaunchFacts) launcherChoice {
 	if !asked.val.IsNone() {
 		alias := unwrapLauncherAlias(asked.val)
 		if b, ok := facts.findLauncher(alias); ok && b.runtime == rt.name && b.channel == ch.name {
-			choice := launcherChoice{alias: asked.val, readonly: readonly(alias)}
-			if !choice.blocksReadonly() || isPinnedSource(asked.src) {
-				return choice
-			}
+			return launcherChoice{alias: asked.val, readonly: ReadonlyEnforced()}
 		}
 	}
-	var rejected opt.Option[LauncherAlias]
 	for _, b := range facts.launchers.launcherBindingList {
 		if b.runtime == rt.name && b.channel == ch.name {
-			if readonly(b.alias) != ReadonlyUnsupported() {
-				return launcherChoice{alias: opt.Some(b.alias), readonly: ReadonlyEnforced()}
-			}
-			rejected = opt.Some(b.alias)
+			return launcherChoice{alias: opt.Some(b.alias), readonly: ReadonlyEnforced()}
 		}
 	}
 	if ch.kind == ChannelKindNative() {
 		if alias, err := outcome.Unpack(ParseLauncherAlias(rt.name.runtimeName)); err == nil {
-			return launcherChoice{alias: opt.Some(alias), readonly: readonly(alias)}
+			return launcherChoice{alias: opt.Some(alias), readonly: ReadonlyEnforced()}
 		}
-	}
-	if !rejected.IsNone() {
-		return launcherChoice{alias: rejected, readonly: ReadonlyUnsupported()}
 	}
 	return launcherChoice{}
 }

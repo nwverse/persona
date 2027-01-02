@@ -54,10 +54,10 @@ sleep 30 & echo $! >> "$HOME/jobs"
 
 	n := &Node{}
 	start := time.Now()
-	if dirs := n.larkCLI().TrustedPATH(proto.AssistantLark{})(); !slices.Contains(dirs, tools) {
+	if dirs := n.commands.Lookup(larkShellOutput).TrustedPATH(proto.AssistantLark{})(); !slices.Contains(dirs, tools) {
 		t.Fatalf("login PATH %q has no %s", dirs, tools)
 	}
-	if got, want := n.larkCLI().Bin(&proto.LarkCLI{}), filepath.Join(tools, "lark-cli"); got != want {
+	if got, want := n.commands.Lookup(larkShellOutput).Bin(&proto.LarkCLI{}), filepath.Join(tools, "lark-cli"); got != want {
 		t.Fatalf("lark-cli at %q, want %q", got, want)
 	}
 	if took := time.Since(start); took > 10*time.Second {

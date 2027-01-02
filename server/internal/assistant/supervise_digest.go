@@ -35,7 +35,7 @@ import (
 // inboxReminderReader supplies the Inbox state supervision rechecks before delivering a reminder.
 type inboxReminderReader interface {
 	remindersEnabled(context.Context) bool
-	taskReceivesReminder(Todo, *prompts.SuperviseInbox) bool
+	taskReceivesReminder(todobook.Todo, *prompts.SuperviseInbox) bool
 	eventUnhandled(context.Context, string) bool
 }
 
@@ -236,7 +236,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	groups := map[string][]supervisequeue.Signal{}
 	var order []string
 	leaders := map[[2]string][]supervisequeue.Signal{} // leader agent (machine, session) → the signals of its workers (task_leader.go)
-	var leaderOrder []TodoAgent
+	var leaderOrder []todobook.TodoAgent
 	var wait, suppressed []supervisequeue.Signal // wait: no main conversation; suppressed: deferred to breaker backoff expiry
 	s.rehomeLeaderlessWorkers(ctx)               // a worker whose leader's task closed gets a supervisor that can act, before routing
 	var lostBackground string
@@ -305,7 +305,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 			worker := g
 			g = s.escalateLeaderSignal(ctx, g)
 			if g.Todo == "" { // nobody above it: restore both the durable outbox and this process's retry (#5732)
-				if _, open := s.todoNow(worker.Todo); open && here.Main == "" {
+				if _, open := s.book().Now(worker.Todo); open && here.Main == "" {
 					wait = append(wait, worker) // nobody above it since the check (toldWithoutMain): it waits as that one would
 				} else {
 					s.restoreDigest([]supervisequeue.Signal{original}, now, prev)
@@ -395,12 +395,12 @@ func (s *Service) routeTo(ctx context.Context, here Settings, g supervisequeue.S
 	if (g.MatterWake() || g.BgJob != nil || g.Kind == supervisequeue.SigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		return to // retain an unavailable sender's wake independently of its to-do's route
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() &&
+	if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() &&
 		(to == t.Supervision.Supervisor || to == "") {
 		return to // an unavailable explicit recipient keeps its queue; it never silently falls back to main
 	}
 	if to == "" {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && s.sideDigestWaits(ctx, here, t.Supervision.Supervisor) {
+		if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil && s.sideDigestWaits(ctx, here, t.Supervision.Supervisor) {
 			return "" // the same guard covers an unmarked legacy side assignment before its handover
 		}
 	}
@@ -437,7 +437,7 @@ func (s *Service) toldWithoutMain(ctx context.Context, here Settings, g supervis
 		if reachable {
 			return true
 		}
-		t, ok := s.todoNow(g.Todo)
+		t, ok := s.book().Now(g.Todo)
 		if !ok {
 			return true // its task went meanwhile: nothing is told of it
 		}
@@ -449,7 +449,7 @@ func (s *Service) toldWithoutMain(ctx context.Context, here Settings, g supervis
 
 // Return the first reachable supervisor or origin conversation, excluding leader agent references.
 func (s *Service) dispatcherOf(id string, there func(string) bool) string {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return ""
 	}
@@ -492,7 +492,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		if kept[i].Kind == supervisequeue.SigAllStopped {
 			kept[i].To = to
 			kept[i].RetryHold = kept[i].RetryHold.RememberRoute(to, here.BackgroundSupervisor)
-			if t, ok := s.todoNow(kept[i].Todo); ok && t.Supervision.Assigned() {
+			if t, ok := s.book().Now(kept[i].Todo); ok && t.Supervision.Assigned() {
 				kept[i].Recipient = t.Supervision.SupervisorSource + ":" + t.Supervision.Supervisor
 			}
 		}
@@ -937,7 +937,7 @@ func (s *Service) digestEntryForCurrentSignal(ctx context.Context, g supervisequ
 // card/worker now answers, or the claim still holds) is left to digestEntry, which re-runs the checks against a
 // readable book.
 func (s *Service) cardlessDigestShouldRetry(g supervisequeue.Signal) bool {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil {
 		return false
 	}
@@ -953,7 +953,7 @@ func (s *Service) cardlessDigestShouldRetry(g supervisequeue.Signal) bool {
 }
 
 func (s *Service) admissionWaitDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil || t.DoneAt != nil || t.Cancelled() {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -973,7 +973,7 @@ func (s *Service) admissionWaitDigestEntry(ctx context.Context, g supervisequeue
 // todoReadyDigestEntry builds the supervision entry for a supervisequeue.SigTodoReady signal, returning retry=true on transient
 // repository-store read errors so the wake stays retryable after recovery.
 func (s *Service) todoReadyDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -1081,7 +1081,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 		}
 		return prompts.SuperviseEntry{Kind: g.Kind, Title: s.originDisplayName(ctx, s.settings(ctx), g.RaisedBy), Detail: g.Detail}, g.To != "", false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	acceptedFeedback := g.Kind == supervisequeue.SigInbox && g.Inbox != nil && g.Inbox.AfterAcceptance
 	stuckKind := g.Kind == supervisequeue.SigStuck || g.Kind == supervisequeue.SigStuckEscalated // a failed start's is stored done (#1077)
 	if !ok || t.Supervision == nil && g.Kind != supervisequeue.SigFailed && g.Kind != supervisequeue.SigReport && !g.Unreachable ||
@@ -1090,7 +1090,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 	}
 	v := t.Supervision
 	if v == nil {
-		v = &Supervision{} // a failed start or reporting conversation has no ledger and grants no acceptance authority
+		v = &todobook.Supervision{} // a failed start or reporting conversation has no ledger and grants no acceptance authority
 	}
 	if !triedQueued && routineSupervisionSuppressed(s.relays.Timings(), t, g, time.Now()) {
 		return prompts.SuperviseEntry{}, false, false
@@ -1108,7 +1108,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 	}
 	if at, ok := strings.CutPrefix(g.Key, "wait-until-dialog@"); g.Kind == supervisequeue.SigReport && ok {
 		when, _ := time.Parse(time.RFC3339Nano, at)
-		if r := agentWaitReviewAt(t, when); r == nil || !r.AgentWait.WakeSentAt.IsZero() || r.AgentWait.LastError == "" {
+		if r := todobook.AgentWaitReviewAt(t.Supervision, when); r == nil || !r.AgentWait.WakeSentAt.IsZero() || r.AgentWait.LastError == "" {
 			return prompts.SuperviseEntry{}, false, false
 		}
 	}
@@ -1361,10 +1361,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 			if st != "" && st != todobook.ReviewRework {
 				return prompts.SuperviseEntry{}, false, false
 			}
-			s.todos.mu.RLock()
-			group := completedWorkerSets(s.todos.todos)[t.ID]
-			s.todos.mu.RUnlock()
-			if group.key() != g.WorkerSet {
+			if s.book().CompletedWorkerSetKey(t.ID) != g.WorkerSet {
 				return prompts.SuperviseEntry{}, false, false
 			}
 		}
@@ -1512,7 +1509,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 			Text: replyAsk.AgentReply.Text, Closeout: replyAsk.AgentReply.Closeout}
 		return e, true, false // the reply's exact session is in AgentReply; no arbitrary last Agent is evidence
 	}
-	if a := v.AutoReview; g.Kind == supervisequeue.SigReview && a != nil && a.Round == v.Round && (a.State == autoClean || a.State == autoBlocking || a.State == autoFailed) {
+	if a := v.AutoReview; g.Kind == supervisequeue.SigReview && a != nil && a.Round == v.Round && (a.State == autoClean || a.State == todobook.AutoBlocking || a.State == autoFailed) {
 		e.Review = &prompts.SuperviseReviewed{State: a.State, Count: a.Count, Blocking: a.Blocking, Findings: a.Findings, Error: a.Error,
 			SameModelWarning: a.SameModelWarning, ReviewerModel: codereview.ReviewerDisplayLabel(a.Launcher, a.Model), WorkerModel: codereview.ReviewerDisplayLabel(a.WorkerLauncher, a.WorkerModel)}
 	}
@@ -1581,7 +1578,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g supervisequeue.Signa
 	if g.Kind == supervisequeue.SigParkedDue && e.Parked != nil {
 		p := v.Parking()
 		e.Parked.Resent, _ = parkedDueReminder(p, g.Key)
-		if w := p.AgentWait; w != nil && w.Fallback && w.Outcome == agentWaitOutcomeTimeout && w.LastError != "" {
+		if w := p.AgentWait; w != nil && w.Fallback && w.Outcome == todobook.AgentWaitTimeout && w.LastError != "" {
 			e.Detail = agentWaitFallbackPrefix + w.LastError
 		}
 	}
@@ -1680,7 +1677,7 @@ func (s *Service) agentSendRepliesDigestEntry(ctx context.Context, g supervisequ
 	if g.Todo == "" {
 		return e, true, false
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -1693,40 +1690,31 @@ func sortEntries(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 	return supervisequeue.SortEntries(list)
 }
 
-// originDisplayName returns the human-readable title of conversation id (live session title, direction name, saved
-// title, or short id fallback).
 func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string) string {
 	if id == "" {
 		return ""
 	}
 	machine := s.directionMachine(ctx, cfg, id)
 	c, ok := s.session(ctx, machine, id)
-	if ok {
-		if title := strings.TrimSpace(c.Title); title != "" {
-			return title
-		}
+	if name := s.activeDirectionName(ctx, cfg, id, c.Title); name != "" {
+		return name
 	}
-	if d := s.directions().Of(id); d != nil {
-		if name := strings.TrimSpace(d.Name); name != "" {
-			return name
-		}
+	if title := strings.TrimSpace(c.Title); ok && title != "" {
+		return title
 	}
-	if titles, ok := s.titles.Snapshot(); ok {
-		if title := strings.TrimSpace(titles[id].Title()); title != "" {
-			return title
-		}
+	titles, _ := s.titles.Snapshot()
+	if title := cmp.Or(strings.TrimSpace(s.directions().Of(id).OriginName()), strings.TrimSpace(titles[id].Title())); title != "" {
+		return title
 	}
-	if ok {
-		if name := strings.TrimSpace(conversationName(c, cfg.Main)); name != "" {
-			return name
-		}
+	if name := strings.TrimSpace(conversationName(c, cfg.Main)); ok && name != "" {
+		return name
 	}
 	return short(id)
 }
 
 // originAttribution returns the origin conversation's id, title, and link for a task dispatched from a non-main
 // conversation. Main-chat tasks and task-leader agent refs return empty strings.
-func (s *Service) originAttribution(ctx context.Context, t Todo, web string) (id, title, link string) {
+func (s *Service) originAttribution(ctx context.Context, t todobook.Todo, web string) (id, title, link string) {
 	cfg := s.settings(ctx)
 	if t.Origin == "" || t.Origin == cfg.Main || s.isLeaderRef(t.Origin) {
 		return "", "", ""
@@ -1735,7 +1723,7 @@ func (s *Service) originAttribution(ctx context.Context, t Todo, web string) (id
 }
 
 // setEntryTaskContext sets the audience and origin of a task entry.
-func (s *Service) setEntryTaskContext(ctx context.Context, t Todo, web string, e *prompts.SuperviseEntry) {
+func (s *Service) setEntryTaskContext(ctx context.Context, t todobook.Todo, web string, e *prompts.SuperviseEntry) {
 	e.Audience = t.Audience
 	e.OriginID, e.OriginTitle, e.OriginLink = s.originAttribution(ctx, t, web)
 }
@@ -1762,7 +1750,7 @@ func (s *Service) selectDigestEntries(ctx context.Context, list []supervisequeue
 		g.RenderedDetail = supervisequeue.ReceiptDetail(e)
 		if leader {
 			if g.IsStop() {
-				if task, ok := s.todoNow(g.Todo); ok && task.Supervision != nil {
+				if task, ok := s.book().Now(g.Todo); ok && task.Supervision != nil {
 					g.To = task.Supervision.Supervisor
 					g.Recipient = task.Supervision.SupervisorSource + ":" + g.To
 				}

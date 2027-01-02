@@ -15,10 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
@@ -44,9 +46,9 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 		cwd = filepath.Join(n.home, "proj")
 	}
 	withCodexWaits(t)
-	oldWait := codexStartWait
-	codexStartWait = cmp.Or(setup.Wait, 5*time.Second)
-	t.Cleanup(func() { codexStartWait = oldWait })
+	oldWait := codexterminal.StartWait
+	codexterminal.StartWait = cmp.Or(setup.Wait, 5*time.Second)
+	t.Cleanup(func() { codexterminal.StartWait = oldWait })
 	f.reply("agent.get", map[string]any{"agent": agentOf("codex", thread, proto.StatusBlocked, reviewPane, "w1:t2", "w1", cwd, "")})
 	f.reply("pane.process_info", map[string]any{"process_info": map[string]any{"foreground_processes": []any{map[string]any{"pid": os.Getpid(), "name": "codex"}}}})
 	const footer = "  enter confirm · esc skip\n"
@@ -72,13 +74,13 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 		f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 	}
 	var mu sync.Mutex
-	var files []codexStartFile
+	var files []codexstart.StartFile
 	show := func(text string) { f.setScreen(reviewPane, text) }
 	f.after(func(c herdrCall) {
 		if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
 			if path := codexStartFilePath(str(c.Params["text"])); path != "" {
 				b, _ := os.ReadFile(path)
-				var file codexStartFile
+				var file codexstart.StartFile
 				_ = json.Unmarshal(b, &file)
 				mu.Lock()
 				files = append(files, file)
@@ -89,10 +91,10 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 	})
 	r := codexapptest.ReviewFixture{
 		Thread: cmp.Or(thread, startThread), Frame: frame, Composer: cxReady, Loading: cxLoading, MCP: cxMCP,
-		Trace: f.trace, Show: show, Code: runtimeextras.RPCCode, IsWait: isCodexWaitID, IsReview: isCodexHooksReviewRefusal,
+		Trace: f.trace, Show: show, Code: runtimeextras.RPCCode, IsWait: codexask.IsWaitID, IsReview: codexterminal.HooksReviewRefusal,
 		Sent:      func(string) []map[string]any { return nil },
-		Files:     func() []codexStartFile { mu.Lock(); defer mu.Unlock(); return slices.Clone(files) },
-		Abandoned: func() int { return len(n.codexAbandoned) },
+		Files:     func() []codexstart.StartFile { mu.Lock(); defer mu.Unlock(); return slices.Clone(files) },
+		Abandoned: func() int { return n.failedStarts.Pending("") },
 		Refusal:   func(err error) (string, map[string]any) { return refusalOf(t, err) },
 		Release: func(prompt string) {
 			if !setup.Prepared {
@@ -156,10 +158,10 @@ func reviewFixture(t *testing.T, setup codexapptest.ReviewSetup) codexapptest.Re
 				rf.Responds(codexapptest.ReadOnlyReviewServer(remoteRaw))
 
 				var e error
-				argv, e = n.codexReadonlyArgs("codex", argv, mode)
+				argv, e = n.reportLaunch().CodexArgs("codex", argv, mode)
 				mustNoErr(t, e)
 			}
-			s, err := n.startCodex(ctx, n.defaultHost().(host.Launcher), cwd, "codex", argv, modelExecution{Model: "example", Effort: "low"}, prompt, "w1", "", mode)
+			s, err := n.codexStarter().Launch(ctx, n.defaultHost().(host.Launcher), cwd, "codex", argv, modelExecution{Model: "example", Effort: "low"}, prompt, "w1", "", mode)
 			if err != nil {
 				return proto.Session{}, err
 			}
@@ -207,15 +209,6 @@ func TestCodexReviewPreparedTerminalResolution(t *testing.T) {
 	codexapptest.CheckReviewTerminal(t, reviewFixture)
 }
 
-func TestCodexHooksReviewLocalization(t *testing.T) {
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		got := i18n.T(lang, "node-codex-start.hooks_review")
-		if strings.TrimSpace(got) == "" || !strings.Contains(got, "Hooks need review") {
-			t.Errorf("locale %s hooks_review = %q, want non-empty message mentioning Hooks need review", lang, got)
-		}
-	}
-}
-
 func TestCodexReviewReconnectKeepsOccurrence(t *testing.T) {
 	n, _ := testNode(t)
 	next, _ := testNode(t)
@@ -238,7 +231,7 @@ func TestCodexReviewReconnectKeepsOccurrence(t *testing.T) {
 	defer cancel()
 	frame := codexstart.PauseReview(codexHooksReviewScreen, codexstart.HooksReview(ctx)).(*codexstart.Review)
 	ix := frame.Card(ctx, "sample", remoteRaw, "")
-	res := n.askCodexReview(ctx, ix)
+	res := n.codexStarter().Review.Ask(ctx, ix)
 	got := second.interactions()
 	if len(first.interactions()) != 1 || len(got) != 1 || got[0].ID != ix.ID || !got[0].CreatedAt.Equal(ix.CreatedAt) || res.Answers[ix.Questions[0].Question] != ix.Questions[0].Options[1].Label {
 		t.Fatalf("reconnect: %v %v", got, res)

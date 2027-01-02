@@ -138,7 +138,9 @@ extension ChatView {
         }
         .task(id: FeedScope(key: key, manager: feedManager)) {
             guard style == .assistant else { return }
-            TasksStore.shared.load(key.sessionID, api: model.api(key.group)?.manager(feedManager))
+            // The iPhone action bar reads just this conversation once its Manager advertises support.
+            TasksStore.shared.load(key.sessionID, refreshTodos: !AssistantActionBar.usesConversationTasks,
+                                   api: model.api(key.group)?.manager(feedManager))
             if key == model.assistantMain { TasksStore.shared.loadToday(key.sessionID) }
             #if DEBUG
             // `-showTaskDetail <todo id>` / `-showTaskBoard YES`: a task's detail or the board, for screenshots.

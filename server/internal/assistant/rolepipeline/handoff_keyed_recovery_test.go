@@ -59,7 +59,7 @@ func newUnreadableRig(t *testing.T, failures int32) *unreadableRig {
 			r.mu.Lock()
 			r.receipts++
 			r.mu.Unlock()
-			return ApplyReceipt(r.store.load, r.store.save, in, expected, now)
+			return ApplyReceipt(r.store.load, r.store.save, cleanLook, in, expected, now)
 		},
 		StartWorkerFn: func(context.Context, string, assistantwire.RolePipelineStage, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error) {
 			r.starts.Add(1)

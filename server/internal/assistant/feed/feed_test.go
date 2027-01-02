@@ -50,7 +50,7 @@ func TestPageReadsTheKeptFeedInItsWindow(t *testing.T) {
 		{ID: "elsewhere", Conversation: "other", At: now.Add(-time.Minute), Kind: feedNotice},
 	}
 	h.plans = map[string]keptPlan{"planA": {at: now.Add(-10 * time.Minute)}, "planB": {at: old}}
-	items, next, err := New(h).Page(context.Background(), "conv", since, "", now, nil, false)
+	items, next, err := h.component().Page(context.Background(), "conv", since, "", now, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestPageReadsTheKeptFeedInItsWindow(t *testing.T) {
 
 	// Read before the clear floor, the window ends at the floor: what changed after it is left out.
 	floor := now.Add(-25 * time.Minute)
-	items, _, err = New(h).Page(context.Background(), "conv", since, "", now, &floor, true)
+	items, _, err = h.component().Page(context.Background(), "conv", since, "", now, &floor, true)
 	if err != nil || !slices.Equal(ids(items), []string{"task"}) {
 		t.Fatalf("page before the floor: %v, %v; want [task]", ids(items), err)
 	}
@@ -90,7 +90,7 @@ func TestOpenFeedAddsTheKeptCardsThatStillAsk(t *testing.T) {
 	h.plans = map[string]keptPlan{"planOpen": {at: at, open: true}, "planClosed": {at: at}}
 	floor := now.Add(-3 * time.Hour)
 	page := []assistantwire.FeedItem{h.kept[8]}
-	items, err := New(h).OpenFeed(context.Background(), "conv", before, &floor, page)
+	items, err := h.component().OpenFeed(context.Background(), "conv", before, &floor, page)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestExtensionFeedLeavesOutALineAboutATodoItIsNotShown(t *testing.T) {
 		line("feed_start_1f2e_todo_0000000000000aaa", "Didn’t start: the name it had"),
 		line("feed_start_1f2e_todo_0000000000000bbb", "Didn’t start: one deleted since"),
 	}
-	out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+	out, _, _ := ExtensionFeed(h.component(), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
 	if want := []string{"own", "of-shown", "feed_start_1f2e_todo_0000000000000bbb"}; !slices.Equal(ids(out), want) {
 		t.Errorf("lines %v, want %v", ids(out), want)
 	}
@@ -185,7 +185,7 @@ func TestExtensionFeedFailsClosed(t *testing.T) {
 		"planB": plan([2]string{"hidden", ""}),
 		"planC": plan([2]string{"shown", healthDir}),
 	}
-	out, shownPlans, cardShown := ExtensionFeed(New(h), context.Background(), items, plans, planTasks, h.said)
+	out, shownPlans, cardShown := ExtensionFeed(h.component(), context.Background(), items, plans, planTasks, h.said)
 	if want := []string{"i-shown", "i-notice", "i-message", "i-plan", "i-view"}; !slices.Equal(ids(out), want) {
 		t.Fatalf("items %v, want %v", ids(out), want)
 	}
@@ -214,7 +214,7 @@ func TestHiddenFromExtensionFailsClosed(t *testing.T) {
 	h.assistantRows = map[string]bool{"listed": true, "noted-health": true}
 	h.SetSessions("mac", proto.Session{SessionID: "listed"}, proto.Session{SessionID: "noted-health"})
 	h.spaces = map[string]string{"told": "", "m1/leader": ""}
-	c, ctx := New(h), context.Background()
+	c, ctx := h.component(), context.Background()
 	for id, want := range map[string]bool{
 		"noted-health": true, "listed": false, "told": false, "m1/leader": false, "unknown": true,
 	} {
@@ -254,7 +254,7 @@ func TestExtensionFeedKeepsEmptyNudgeExhaustedNoticeWithAnyOwnerIDSource(t *test
 		{ID: "exhausted-body-only", Conversation: "conv", At: at, Kind: feedNotice, Body: bodyWithOwner},
 		{ID: "exhausted-both", Conversation: "conv", At: at, Kind: feedNotice, Ref: "u1#0", Body: bodyWithOwner},
 	}
-	out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+	out, _, _ := ExtensionFeed(h.component(), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
 	if want := []string{"exhausted-ref-only", "exhausted-body-only", "exhausted-both"}; !slices.Equal(ids(out), want) {
 		t.Fatalf("items %v, want %v (exhaustion notices are conversation notices, not to-do refs)", ids(out), want)
 	}
@@ -283,7 +283,7 @@ func TestExtensionFeedBriefFailsClosedWhenScheduleUnavailable(t *testing.T) {
 		}),
 	}
 
-	out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+	out, _, _ := ExtensionFeed(h.component(), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
 	if want := []string{"b-noref"}; !slices.Equal(ids(out), want) {
 		t.Fatalf("briefs shown when schedule read failed = %v, want %v (routine-scoped briefs must fail closed)", ids(out), want)
 	}
@@ -315,7 +315,7 @@ func TestExtensionFeedBriefAdjustsConfirmationTotalsForHiddenSources(t *testing.
 	}
 	items := []assistantwire.FeedItem{card("b-1", modapi.FeedKindBrief, "", at, brief)}
 
-	out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+	out, _, _ := ExtensionFeed(h.component(), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
 	if len(out) != 1 {
 		t.Fatalf("items = %v, want 1 brief", ids(out))
 	}
@@ -402,7 +402,7 @@ func TestExtensionFeedBriefFailClosedAndTotalsProperty(t *testing.T) {
 			},
 		}
 		items := []assistantwire.FeedItem{card("b-prop", modapi.FeedKindBrief, ref, at, brief)}
-		out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+		out, _, _ := ExtensionFeed(h.component(), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
 
 		expectHidden := hasRef && (scheduleFailed || routineHidden)
 		if expectHidden {

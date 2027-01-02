@@ -9,7 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -49,15 +50,13 @@ func TestAutoArchiveCandidatesFollowTheTodos(t *testing.T) {
 	open := closedAgent(old)
 	open.SessionID, open.Status, open.PaneID = "tab", proto.StatusIdle, "w2:p1"
 	f.setSessions("box", closedAgent(old), free, reviewer, open)
-	s.todos.mu.Lock() // the reviewer's link, as linkReviewer leaves it: released, source review
-	at := time.Now()
-	s.todos.todos[todo.ID].Agents = append(s.todos.todos[todo.ID].Agents,
-		TodoAgent{MachineID: "box", SessionID: "rv", Source: todobook.SourceReview, ReleasedAt: &at})
-	s.todos.mu.Unlock()
+	if err := s.linkReviewer(ctx, todo.ID, "box", "rv", "", "claude", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	ids := func(now time.Time) []string {
 		var out []string
-		for _, k := range s.autoArchiveCandidates(ctx, now) {
+		for _, k := range s.archives().Candidates(ctx, s.agentArchiveHost(), now) {
 			out = append(out, k[1])
 		}
 		slices.Sort(out)
@@ -105,11 +104,15 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 	cut := row("cut-off", old)      // a restart interrupted the closed session
 	cut.Status, cut.State = proto.StatusInterrupted, ""
 	list := []proto.Session{row("closed-old", old), row("closed-new", time.Now().Add(-time.Hour).UTC()), open, asked, cut}
+	pinned := row("current-id", old)
+	pinned.SetAliases([]string{"old-id"})
+	list = append(list, pinned, row("pinned", old))
+	ft.s.agentPrefs().SetPins(assistantwire.Pins{Sessions: []string{"mac/pinned", "mac/old-id"}})
 	ft.d.setSessions("mac", slices.Clone(list))
 
 	off, days := 0, 3
 	setSettings(t, ft.s, func(v *Settings) { v.Archiving.SetClosedDays(off) })
-	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 0 || len(archivedIDs(t, ft.s)) != 0 {
+	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 0 || len(archivedIDs(t, ft.s)) != 0 {
 		t.Fatalf("archived %d while off: %v", n, archivedIDs(t, ft.s))
 	}
 	setSettings(t, ft.s, func(v *Settings) { v.Archiving.SetClosedDays(days) })
@@ -118,13 +121,13 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 			t.Fatalf("lost legacy restart fields in list: status %q, state %q", c.Status, c.State)
 		}
 	}
-	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 2 {
+	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 2 {
 		t.Fatalf("archived %d sessions, want 2", n)
 	}
 	if got := archivedIDs(t, ft.s); len(got) != 2 || !got["closed-old"] || !got["cut-off"] {
 		t.Fatalf("archived: %v", got)
 	}
-	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 0 {
+	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now()); n != 0 {
 		t.Fatalf("archived %d more on the next pass", n)
 	}
 	// A message to it resumes it: new activity restores it, and the pass does not take it straight back.
@@ -133,7 +136,7 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 	if archivedIDs(t, ft.s)["closed-old"] {
 		t.Fatal("new activity did not restore the archive")
 	}
-	if n := ft.s.archiveClosedSessions(ctx, time.Now().Add(2*time.Second)); n != 0 {
+	if n := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), time.Now().Add(2*time.Second)); n != 0 {
 		t.Fatalf("archived %d right after it was restored", n)
 	}
 }
@@ -171,7 +174,7 @@ func TestAutoArchiveLeavesOtherToolsAlone(t *testing.T) {
 			t.Fatalf("the user's archive and restore: %v", asked)
 		}
 		later := time.Now().Add(4 * 24 * time.Hour) // past the restore's own idle time
-		if n, got := ft.s.archiveClosedSessions(ctx, later), archivedIDs(t, ft.s); n != 2 || got["codex-app"] || got["claude-app"] {
+		if n, got := ft.s.archives().ArchiveClosed(ctx, ft.s.agentArchiveHost(), later), archivedIDs(t, ft.s); n != 2 || got["codex-app"] || got["claude-app"] {
 			t.Fatalf("archived %d (%v), want 2 non-desktop", n, got)
 		}
 		nativeArchiveList(ft, list...) // Persona has CLI archived and Codex not: that stays so
@@ -192,33 +195,8 @@ func TestAutoArchiveLeavesOtherToolsAlone(t *testing.T) {
 		}
 		// The user's own archive on a Codex App thread reaches Codex natively.
 		archiveNative(t, ft.s, "codex-app", true)
-		if c := nn.calls(); len(c) != len(asked)+1 || c[len(asked)] != deviceSessionArchive+" codex-app" {
+		if c := nn.calls(); len(c) != len(asked)+1 || c[len(asked)] != nativearchive.SessionArchive+" codex-app" {
 			t.Fatalf("the user's archive: %v", c)
-		}
-	})
-}
-
-// A finished task's automatic close is an automatic archive too: closing the agent does not ask its tool to archive
-// it, whether the close went through or its metadata write failed (#25036).
-func TestAutomaticArchiveCloseLeavesTheToolAlone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ft, rows := archiveTestService(t)
-		nn := playNativeNode(ft, "mac")
-		actx := withArchiveSource(t.Context(), &proto.ArchiveSource{Kind: proto.ArchiveSourceAutoClosed,
-			Action: proto.ArchiveActionAutoClosed, Tool: "auto_close"})
-		row := rows[1] // the Codex session
-		at, err := ft.s.noteAgentArchiveAt(actx, row, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		row.ArchiveChangedAt = &at
-		if _, err := ft.s.noteAgentArchiveClosed(t.Context(), row, time.Now(), true); err != nil {
-			t.Fatal(err)
-		}
-		ft.s.retryNativeArchiveClosed(t.Context(), row)
-		synctest.Wait()
-		if c := nn.calls(); len(c) != 0 {
-			t.Fatalf("the automatic close asked the tool: %v", c)
 		}
 	})
 }

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // Universal misc helpers for every node compile shard. Mechanically split from the former
@@ -95,9 +97,9 @@ const startID = "0e000000-0000-4000-8000-0000000000aa"
 func withWindowsRestore(t *testing.T, config string) {
 	t.Helper()
 	withPaneShell(t, "")
-	old := herdrRestoreShells
-	herdrRestoreShells = windowsRestoreShells
-	t.Cleanup(func() { herdrRestoreShells = old })
+	old := termherdr.RestoreShells
+	termherdr.RestoreShells = termherdr.WindowsRestoreShells
+	t.Cleanup(func() { termherdr.RestoreShells = old })
 	withPowerShellTestBash(t)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	path := filepath.Join(t.TempDir(), "config.toml")

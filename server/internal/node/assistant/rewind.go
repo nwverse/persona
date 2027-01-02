@@ -161,7 +161,7 @@ func (d Rewinds) Claude(ctx context.Context, id string, o RewindRequest, io Clau
 	if version == "" { // a current one: the pending rewind saved below stays when Claude Code refuses its anchor
 		version = io.FreshClaudeVersion(ctx)
 	}
-	if !termhost.VersionAtLeast(version, W123RoundMinClaude) {
+	if !termhost.VersionAtLeast(version, RoundMinClaude) {
 		return nil, rewindError(rewindUnsupported, "Rewinding an assistant conversation requires Claude Code 2.1.322 or later.")
 	}
 
@@ -397,7 +397,7 @@ func ApplyPersistedRewind(rows *record.Store, id string, f *transcript.File) boo
 }
 
 func ClaudeRewindCaps(version string, volatile bool) (bool, bool) {
-	supported := termhost.VersionAtLeast(version, W123RoundMinClaude)
+	supported := termhost.VersionAtLeast(version, RoundMinClaude)
 	return supported, supported && !volatile
 }
 

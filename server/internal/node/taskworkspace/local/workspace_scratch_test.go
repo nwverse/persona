@@ -19,7 +19,7 @@ func TestScratchWorkspaceDryRunCreateAndSafeReuse(t *testing.T) {
 	home := workspaceTemp(t)
 	state := filepath.Join(home, ".persona")
 	host := newA2Host(home, state)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 
 	// DryRun previews exact target path without creating anything on disk.
 	preview, err := callScratchPrepare(t, svc, host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_alpha123", DryRun: true})
@@ -101,7 +101,7 @@ func TestScratchWorkspaceRejectsTraversalAndInvalidIDs(t *testing.T) {
 	home := workspaceTemp(t)
 	state := filepath.Join(home, ".persona")
 	host := newA2Host(home, state)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 
 	badIDs := []string{
 		"",
@@ -132,7 +132,7 @@ func TestScratchWorkspaceRefusesUnmanagedNonEmptyDirAndIdentityTamper(t *testing
 	home := workspaceTemp(t)
 	state := filepath.Join(home, ".persona")
 	host := newA2Host(home, state)
-	svc := New(&State{}, home, state, nil, false, host)
+	svc := newTestService(&State{}, home, state, nil, false, host)
 
 	// 1. Pre-existing non-empty unmanaged directory must be refused and untouched.
 	unmanaged := filepath.Join(state, ScratchDirName, "todo_existing1")
@@ -199,7 +199,7 @@ func TestScratchWorkspaceRefusesSymlinksAndOutOfScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		host := newA2Host(home, state)
-		svc := New(&State{}, home, state, nil, false, host)
+		svc := newTestService(&State{}, home, state, nil, false, host)
 		_, err := callScratchPrepare(t, svc, host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_sym1"})
 		code := rpcCode(err)
 		if code != "scratch_path_unsafe" && code != "agent_assistant_workspace" {
@@ -222,7 +222,7 @@ func TestScratchWorkspaceRefusesSymlinksAndOutOfScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		host := newA2Host(home, state)
-		svc := New(&State{}, home, state, nil, false, host)
+		svc := newTestService(&State{}, home, state, nil, false, host)
 		if _, err := callScratchPrepare(t, svc, host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_sym2"}); rpcCode(err) != "scratch_path_unsafe" {
 			t.Fatalf("root symlink: got %v (code=%q), want scratch_path_unsafe", err, rpcCode(err))
 		}
@@ -241,7 +241,7 @@ func TestScratchWorkspaceRefusesSymlinksAndOutOfScope(t *testing.T) {
 		}
 		state := filepath.Join(linkHome, ".persona")
 		host := newA2Host(linkHome, state)
-		svc := New(&State{}, linkHome, state, nil, false, host)
+		svc := newTestService(&State{}, linkHome, state, nil, false, host)
 		preview, err := callScratchPrepare(t, svc, host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_home1", DryRun: true})
 		if err != nil {
 			t.Fatalf("symlinked home preview: %v", err)
@@ -269,7 +269,7 @@ func TestScratchWorkspaceRefusesSymlinksAndOutOfScope(t *testing.T) {
 		}
 		host := newA2Host(home, state)
 		host.scopeDir = scopeDir
-		svc := New(&State{}, home, state, nil, true, host)
+		svc := newTestService(&State{}, home, state, nil, true, host)
 		if _, err := callScratchPrepare(t, svc, host, nodeproto.ScratchWorkspaceRequest{TodoID: "todo_scope1"}); rpcCode(err) != "scratch_out_of_scope" {
 			t.Fatalf("out of scope: got %v (code=%q), want scratch_out_of_scope", err, rpcCode(err))
 		}

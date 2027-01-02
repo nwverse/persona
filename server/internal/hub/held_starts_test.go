@@ -283,17 +283,13 @@ func TestStartSessionValidationErrorsNeverHeldAndGating(t *testing.T) {
 	}
 
 	// Untrusted machine fails 409 machine_pending and is never held.
-	h.trust.mu.Lock()
-	h.trust.pending = map[string]time.Time{m.cfg.ID: time.Now()}
-	h.trust.mu.Unlock()
+	pendingFixture(h, m.cfg.ID)
 	w := postStart(h, ownerPhone, proto.FeatureAgentStartHold, "aaaaaaaa-aaaa-4aaa-8aaa-000000000008",
 		`{"machine_id":"box","cwd":"/work","launcher":"claude"}`)
 	if w.Code != http.StatusConflict || errorCodeOf(w.Body.Bytes()) != "machine_pending" {
 		t.Fatalf("untrusted machine: %d %s", w.Code, w.Body)
 	}
-	h.trust.mu.Lock()
-	h.trust.pending = nil
-	h.trust.mu.Unlock()
+	pendingFixture(h)
 
 	mgr.mu.Lock()
 	if len(mgr.holdReqs) != 0 {

@@ -508,6 +508,11 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 	if !until.IsZero() {
 		p.Until = until.UTC().Format(time.RFC3339)
 	}
+	key := "assistant.messages:" + id + ":" + p.Since + ":" + p.Until
+	var cached []Turn
+	if kbsrc.LoadSourceCheckpoint(ctx, key, &cached) {
+		return cached, nil
+	}
 	var msgs []hubMessage
 	for i := 0; i < maxPages; i++ {
 		if err := kbsrc.CheckYield(ctx); err != nil {
@@ -523,7 +528,18 @@ func (h Hub) Messages(ctx context.Context, id string, since, until time.Time) ([
 		}
 		msgs = append(msgs, r.Messages...)
 		if r.NextSeq == nil || (p.AfterSeq != nil && *r.NextSeq <= *p.AfterSeq) {
-			break
+			turns := fromHubMessages(msgs)
+			cacheable := true
+			for _, turn := range turns {
+				if turn.User && strings.TrimSpace(turn.Origin) == "" {
+					cacheable = false
+					break
+				}
+			}
+			if cacheable && len(turns) > 0 {
+				kbsrc.SaveSourceCheckpoint(ctx, key, turns)
+			}
+			return turns, nil
 		}
 		next := *r.NextSeq
 		p.AfterSeq = &next

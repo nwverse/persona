@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,7 +88,8 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 		}
 	})
 	t.Run("Cindy", func(t *testing.T) {
-		h := &runtimeConn{}
+		reg := newRuntimeDir()
+		h := linkRuntime(t, reg, nil, 0, runtimewire.Hello{Runtime: "cindy"})
 		for _, step := range steps {
 			result, _ := cindy.MapSessionRow(cindy.DBRow{ID: "sample", ListPreview: step.reply}, false, false, nil)
 			raw, err := json.Marshal(result)
@@ -98,8 +100,8 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 			if err := json.Unmarshal(raw, &row); err != nil {
 				t.Fatal(err)
 			}
-			h.sessions = normalizeRuntimeSessions(h, []proto.Session{row})
-			if got := h.sessions[0].LastText; got != step.want {
+			reg.SetSessions(h, normalizeRuntimeSessions(h, []proto.Session{row}))
+			if got := h.Rows()[0].LastText; got != step.want {
 				t.Fatalf("preview for %q: got %q, want %q", step.reply, got, step.want)
 			}
 		}
@@ -171,7 +173,7 @@ func TestOrcaBridgeCodexChat(t *testing.T) {
 	}
 	call("session.watch", `{"since_seq":2,"history":"orca:ep-1.items4"}`, &struct{}{})
 	waitFor(t, "what the hub missed", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.items) > 0 })
-	if n.runtimes.renewWatches(); (orcaBridgeLocal{runtime: n.runtimeHost}).Watched(orcaisotest.CodexID) {
+	if n.runtimes.RenewWatches(); (orcaBridgeLocal{runtime: n.runtimeHost}).Watched(orcaisotest.CodexID) {
 		t.Fatal("the chat is open without a hub")
 	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
@@ -293,11 +295,11 @@ func TestOrcaBridgeDoesNotClaimOtherSessions(t *testing.T) {
 	n, _, _ := orcaBridgeNode(t)
 	const other = "5d2c7a10-3b4e-4f6a-8c9d-0e1f2a3b4c5d"
 	_, _ = nodeCall(t, n, "session.items", map[string]any{"session_id": other})
-	h, _, known := n.runtimes.belongs(other)
+	h, _, known := n.runtimes.Belongs(other)
 	if h != nil || known {
 		t.Fatalf("the bridge claimed %s", other)
 	}
-	if n.runtimes.ownerOf(orcaisotest.ChatUUID) == nil {
+	if n.runtimes.OwnerOf(orcaisotest.ChatUUID) == nil {
 		t.Fatal("the bridge's own chat lost its owner")
 	}
 }

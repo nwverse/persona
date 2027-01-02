@@ -13,6 +13,8 @@ import {
   accountRestrictedError,
   compactResendKind,
   contextTooLongError,
+  errorObjectHasTerminalStop,
+  errorObjectIsNonRetryable,
   inlineMediaBudgetError,
   safeguardsError,
   isBareContextTooLongLine,
@@ -768,5 +770,37 @@ describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
       expect(viaRetry?.code).not.toBe(ACCOUNT_RESTRICTED_CODE);
       expect(viaRetry?.transient).not.toBe(false);
     }
+  });
+});
+
+describe("bounded error and response.error retry guards", () => {
+  it("detects terminal stops under bounded error and response.error envelopes without misclassifying bare retryable:false", () => {
+    expect(errorObjectHasTerminalStop({ error: { stop_reason: "refusal" } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ error: { code: "safeguards_refusal" } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { stop_reason: "refusal" } } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { code: "safeguards_refusal" } } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { type: "account_suspended" } } })).toBe(true);
+
+    expect(errorObjectIsNonRetryable({ response: { error: { retryable: false } } })).toBe(true);
+    expect(errorObjectIsNonRetryable({ error: { retryable: false } })).toBe(true);
+    expect(errorObjectHasTerminalStop({ response: { error: { retryable: false } } })).toBe(false);
+    expect(errorObjectHasTerminalStop({ error: { retryable: false } })).toBe(false);
+  });
+
+  it("ignores diagnostic echoes, trace fields, and unbounded nesting", () => {
+    const echoAndTrace = {
+      error: {
+        message: "Unavailable",
+        trace: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false },
+      },
+      request: { error: { stop_reason: "refusal", code: "safeguards_refusal", retryable: false } },
+      response: { trace: { retryable: false } },
+    };
+    expect(errorObjectHasTerminalStop(echoAndTrace)).toBe(false);
+    expect(errorObjectIsNonRetryable(echoAndTrace)).toBe(false);
+
+    const tooDeep = { error: { error: { error: { stop_reason: "refusal", retryable: false } } } };
+    expect(errorObjectHasTerminalStop(tooDeep)).toBe(false);
+    expect(errorObjectIsNonRetryable(tooDeep)).toBe(false);
   });
 });

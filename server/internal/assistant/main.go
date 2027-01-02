@@ -360,9 +360,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
 			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
 		},
-		StopLossSnapshot: func(ctx context.Context) (proto.StopLossSnapshot, error) {
-			return stopLossCtrl(svc).Hydrate(ctx)
-		},
+		StopLossSnapshot: func(ctx context.Context) (proto.StopLossSnapshot, error) { return stopLossCtrl(svc).Hydrate(ctx) },
 		StopLossCheck: func(ctx context.Context, target stoploss.Target) stoploss.Decision {
 			return evalStopLossTarget(svc, ctx, target)
 		},
@@ -381,7 +379,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Detached:               func(machine string) { svc.NodeDetached(machine) },
 		HiddenAgentDirsChanged: func(machine string) { svc.HiddenAgentDirsChanged(machine) },
-		ArchivedRow:            func(m, id string) (proto.Session, bool, bool) { return svc.agentArchives.snapshot.Row(m, id) },
+		ArchivedRow:            func(m, id string) (proto.Session, bool, bool) { return svc.agentArchives.Published().Row(m, id) },
 		Location:               func() *time.Location { return svc.location(context.Background()) },
 		UpdateHandoffGrace:     func() time.Duration { return nodeupdate.HandoffGrace(svc.hello(context.Background())) },
 		PromptLanguage:         func() string { return answerLanguage(svc.hello(context.Background()).Locale) },
@@ -404,20 +402,22 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				_ = svc.historySync(ctx, database, machine, live)
 			}
 		},
-		// A new connection gets its settings and Persona's launchers (models_launchers_push.go), and is asked for its Agents'
+		// A new connection gets its settings and Persona's launchers (nodeConnectCalls), and is asked for its Agents'
 		// lines (#25219); one waiting to be confirmed gets them when it is (trustChanged, machine_trust.go).
 		NodeCalls: func(ctx context.Context, machine string) []devicewire.NodeCall {
-			calls := svc.models().NodeConnectCalls(ctx, machine)
+			calls := svc.nodeConnectCalls(ctx, machine)
 			if c, ok := svc.ownerWords().NodeConfigureCall(machine, svc.logicalHistory().PhysicalDevices()); ok && !svc.machinePending(ctx, machine) {
 				calls = append(calls, c)
 			}
 			return calls
 		},
-		LocalLaunchers: func(ctx context.Context, machine string) bool { return svc.models().HasLocalLauncher(ctx, machine) },
-		DialRelay:      dialRelay,
-		Connected:      func() bool { return bh.Client().Peer() != nil },
-		// The official DeepSeek launchers' prepaid balances (#11825): the manager holds their sealed keys.
-		LauncherBalances:    func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) },
+		LocalLaunchers:   func(ctx context.Context, machine string) bool { return svc.models().HasLocalLauncher(ctx, machine) },
+		DialRelay:        dialRelay,
+		Connected:        func() bool { return bh.Client().Peer() != nil },
+		LauncherBalances: func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) }, // DeepSeek balances (#11825)
+		ModelRelayResolve: func(ctx context.Context, m, p string) (devices.ModelRelayTarget, error) {
+			return svc.models().ResolveModelRelayTarget(ctx, m, p)
+		},
 		WriterEpoch:         leaseSession.Epoch,
 		IsProbation:         func() bool { l := leaseSession.Handle().Current(); return l != nil && l.Probation },
 		SideEffectGate:      leaseSession.Gate(),
@@ -709,9 +709,9 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	for key, e := range s.directionEntries(records) {
 		owners.File(key, e.Direction, e.live())
 	}
-	links, _ := s.todos.agentLinks()
+	links, _ := s.book().AgentLinks()
 	for _, l := range links {
-		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
+		owners.Link(l.MachineID, l.SessionID, l.Todo, l.Direction, l.DirectionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(directions map[string]string) map[string]string {
 		items := s.treeTodos()

@@ -15,7 +15,6 @@ import { useSignedURL } from "../../lib/url-sign-reads";
 import { Button, cx, Dialog, Menu, Pill, Spinner, Switch } from "../../ui/atoms";
 import { SignedImg } from "../../ui/SignedImg";
 import { Icon, type IconName } from "../../ui/icons";
-import { SearchField } from "../../ui/SearchField";
 import { contextMenuProps } from "../../ui/context-menu";
 import type { MenuAt, MenuItem } from "../../ui/menu-model";
 import { Slider } from "../../ui/Slider";
@@ -30,6 +29,7 @@ const ImageViewer = lazyPage(() => import("../chat/ImageViewer").then((m) => m.I
 // A tile's gauge (UI version 9, ViewBody9.tsx) is a chunk of its own too, loaded with the first tile that has one: the
 // tile keeps the ring's space meanwhile, and is read out as it will be.
 const GaugeFace = lazyPage<{ tile: UITile; compact?: boolean }>(() => import("./ViewBody9").then((m) => m.GaugeFace));
+const SearchField = lazyPage(() => import("../../ui/SearchField").then((m) => m.SearchField));
 
 /** What UI version 6's components are drawn with, besides a view's handlers. */
 export interface V6Handlers {
@@ -610,7 +610,7 @@ export function MultiChoice({ id, item, value, locked, onChange }: { id: string;
             </Button>
           }
         >
-          <SearchField value={q} onChange={setQ} placeholder={t("extensions-viewbody.search_choices")} />
+          <Suspense fallback={null}><SearchField value={q} onChange={setQ} placeholder={t("extensions-viewbody.search_choices")} /></Suspense>
           <div role="group" aria-label={item.label} className="mt-2 max-h-[50vh] overflow-y-auto">
             {shown.map((c) => {
               const on = chosen.includes(c.value);

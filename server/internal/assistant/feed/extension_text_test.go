@@ -24,7 +24,7 @@ func TestTextToldNamesNoTodoAnExtensionIsNotShown(t *testing.T) {
 		card("ix_untold", "todo_delete", "Delete “Water the plants”", `{"id":"todo_untold"}`),
 		card("ix_agent", "Bash", "Write “Plan a gift” down", `{"command":"true"}`),
 	}
-	s := New(h)
+	s := h.component()
 	for _, c := range []struct {
 		name, text, card string
 		told             bool

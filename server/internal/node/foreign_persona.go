@@ -161,7 +161,7 @@ func (n *Node) ownsSessionRecord(id string) bool {
 		}
 	}
 	if n.runtimes != nil {
-		if _, _, ok := n.runtimes.rowOf(id); ok {
+		if _, _, ok := n.runtimes.RowOf(id); ok {
 			return true
 		}
 	}

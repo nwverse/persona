@@ -106,6 +106,7 @@ function messageActions(
     );
   }
   out.push(...messageContextActions(text, chat, forward, loadFull));
+  if (editMeta?.userMessage?.deleteOnly) return { actions: out, inPlaceEdit: false };
   let inPlaceEdit = false;
   if (chat?.canCompose && isUser && !chat.viewingHistory) {
     const um = editMeta?.userMessage;

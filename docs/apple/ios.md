@@ -1197,7 +1197,7 @@ Apps built with older Xcode do not extend under the status bar and camera on Duo
   those rows has no menu, so it is a plain button, not an empty menu VoiceOver read as List Options (#3680). The Agents list beside an opened chat stays in sight and keeps
   following the hub: whether a page covers it goes by the page's layout (`ownsTop`), as the split's sidebar column reads compact on a phone (#1971, #3680). A new conversation on
   Persona's page is the iPhone's `ShellHome` there (what needs the user over the composer; `AssistantHome` stays the iPad's, #3680). `hidesTabBarWhenShown` puts back only what it found, so Back from a chat does not bring the bar down the side again.
-  Settings covers the window there, one column across with its × at the top left (#9653), not a sheet over half of it (#3701, `PadRoutes`' full-screen cover).
+  Settings covers the window there (`PadRoutes`' full-screen cover, not a sheet over half of it, #3701), with its × at the top left (#9653): in portrait (where side-by-side columns do not fit) it opens as a full-width single-column `NavigationStack`; in landscape (where side-by-side columns fit) it uses a two-column split with the default category selected beside the list.
   The iPad keeps its tab bar along the top and Settings as a sheet. `DuoOpenChromeTests` (taps and long presses only).
 - **Switching pages under side bars** (2026-11-09, TestFlight: switching between Assistant and Agents stuttered on the outer screen): with bars on the side the two pages
   cross-fade in place instead of sliding (`ShellPageSlide`); a drag between them fades with the finger. A page that moved sideways under iPhone Duo's vertical bars, however

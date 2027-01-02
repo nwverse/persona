@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -271,7 +273,7 @@ func TestMCPGateToolsOnTheHookSocketForARuntimesAssistant(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := len(pids)
-		waitFor(t, "the worker report", func() bool { return len(n.runtimes.assistantWorkers()) == want })
+		waitFor(t, "the worker report", func() bool { return len(n.runtimes.AssistantWorkers()) == want })
 	}
 	reportWorker(map[string]int{sid: worker.Process.Pid})
 	before = hubCalls()
@@ -315,6 +317,7 @@ type mcpGateProxyRig struct {
 }
 
 func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule) *mcpGateProxyRig {
+	saveAndRestoreNodeLauncherState(t)
 	t.Helper()
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("no peer process here")
@@ -333,7 +336,7 @@ func newMCPGateProxyRig(t *testing.T, pathPrefix string, rules ...proto.LarkRule
 
 	api := newFakeAPI(t)
 	n, hub := runtimeNode(t)
-	t.Cleanup(func() { n.gates().Close() })
+	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 
 	rig := &mcpGateProxyRig{
@@ -500,7 +503,7 @@ func (r *mcpGateProxyRig) lastSent() proto.LarkSent {
 }
 
 func (r *mcpGateProxyRig) grantsCount() int {
-	gp := r.n.gates()
+	gp := r.n.commandLink().Proxy()
 	return len(gp.Pending())
 }
 
@@ -952,7 +955,7 @@ func TestMCPGateToolFailClosedEditDenyNotesAndDetachedStates(t *testing.T) {
 		r2.n.editPolicy(func(c *proto.AssistantLark) { c.Gates = nil })
 		r2.n.mu.Unlock()
 		ranBefore := r2.ranCount()
-		res := r2.n.assistantGateTool(context.Background(), &removedGate, r2.sid,
+		res := nodeassistant.AssistantGateTool(context.Background(), gateExecDeps{gateCatalogDeps{r2.n}}, &removedGate, r2.sid,
 			json.RawMessage(`{"args":["POST","/conversations/c1/messages","{\"text\":\"removed\"}"]}`))
 		if !res.IsError || len(res.Content) == 0 || strings.TrimSpace(res.Content[0].Text) == "" {
 			t.Fatalf("hot-removed gate = %+v, want fail-closed error", res)

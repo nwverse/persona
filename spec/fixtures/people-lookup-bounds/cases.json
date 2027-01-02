@@ -1,0 +1,390 @@
+{
+  "version": 1,
+  "parse_href_cases": [
+    {
+      "name": "sourceless_111_fits",
+      "description": "111-rune ASCII ID in source-less URI equals exact 128-rune full URI bound and is accepted.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:maxQueryRunes",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "a", "count": 111 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "a", "count": 111 },
+        "source": null
+      }
+    },
+    {
+      "name": "sourceless_112_parsed_for_legacy_fallback",
+      "description": "112-rune ASCII ID in source-less URI parses so older-hub bare-ID fallback stays reachable while newer hubs skip it in resolveBatch.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "a", "count": 112 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "a", "count": 112 },
+        "source": null
+      }
+    },
+    {
+      "name": "sourceless_120_parsed_for_legacy_fallback",
+      "description": "120-rune ASCII ID in source-less URI parses for older-hub bare-ID fallback; resolveBatch enforces the final 128-rune wire bound.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "u", "count": 120 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "u", "count": 120 },
+        "source": null
+      }
+    },
+    {
+      "name": "sourceless_128_parsed_for_legacy_fallback",
+      "description": "128-rune ASCII ID in source-less URI equals exact bare-ID bound for older-hub fallback and parses.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "u", "count": 128 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "u", "count": 128 },
+        "source": null
+      }
+    },
+    {
+      "name": "sourceless_129_rejected",
+      "description": "129-rune ASCII ID in source-less URI exceeds even the bare-ID 128-rune bound and is rejected at parse time.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:maxQueryRunes",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "u", "count": 129 }
+      },
+      "expected": null
+    },
+    {
+      "name": "scoped_github_104_fits",
+      "description": "104-rune ASCII ID under github source equals exact 128-rune bound (24 + 104) and is accepted.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:maxQueryRunes",
+      "input": {
+        "href": { "prefix": "persona://person/github/", "repeat": "b", "count": 104 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/github/", "repeat": "b", "count": 104 },
+        "source": "github"
+      }
+    },
+    {
+      "name": "scoped_github_105_rejected",
+      "description": "105-rune ASCII ID under github source expands to 129 runes and is rejected immediately.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:maxQueryRunes",
+      "input": {
+        "href": { "prefix": "persona://person/github/", "repeat": "b", "count": 105 }
+      },
+      "expected": null
+    },
+    {
+      "name": "scoped_lark_120_rejected",
+      "description": "120-rune ASCII ID under lark source expands to 142 runes and is rejected immediately.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:cleanQueries",
+      "input": {
+        "href": { "prefix": "persona://person/lark/", "repeat": "u", "count": 120 }
+      },
+      "expected": null
+    },
+    {
+      "name": "sourceless_astral_111_fits",
+      "description": "111 astral code points count as 111 runes (17 + 111 = 128), not 222 UTF-16 code units.",
+      "source": "schema/extension/people_lookup.schema.json:PeopleLookupResolveParams.queries",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "😀", "count": 111 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "😀", "count": 111 },
+        "source": null
+      }
+    },
+    {
+      "name": "sourceless_astral_128_parsed",
+      "description": "128 astral code points count as 128 bare runes (256 UTF-16 code units) and parse for older-hub bare-ID fallback.",
+      "source": "schema/extension/people_lookup.schema.json:PeopleLookupResolveParams.queries",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "😀", "count": 128 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "😀", "count": 128 },
+        "source": null
+      }
+    },
+    {
+      "name": "sourceless_astral_129_rejected",
+      "description": "129 astral code points exceed the 128-rune bare-ID bound and are rejected.",
+      "source": "schema/extension/people_lookup.schema.json:PeopleLookupResolveParams.queries",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "😀", "count": 129 }
+      },
+      "expected": null
+    },
+    {
+      "name": "percent_encoded_euro_50_fits",
+      "description": "50 percent-encoded 3-byte UTF-8 code points (450 ASCII chars) decode to 67 runes and are accepted.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "%E2%82%AC", "count": 50 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "€", "count": 50 },
+        "source": null
+      }
+    },
+    {
+      "name": "percent_encoded_astral_128_fits",
+      "description": "128 percent-encoded 4-byte UTF-8 code points (1536 ASCII chars) decode to exact 128 bare runes and parse.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "%F0%9F%98%80", "count": 128 }
+      },
+      "expected": {
+        "query": { "prefix": "persona://person/", "repeat": "😀", "count": 128 },
+        "source": null
+      }
+    },
+    {
+      "name": "percent_encoded_astral_129_rejected",
+      "description": "129 percent-encoded 4-byte UTF-8 code points decode to 129 bare runes and are rejected.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": { "prefix": "persona://person/", "repeat": "%F0%9F%98%80", "count": 129 }
+      },
+      "expected": null
+    },
+    {
+      "name": "control_newline_rejected",
+      "description": "Decoded newline control character is rejected.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:cleanQueries",
+      "input": {
+        "href": "persona://person/lark/bad%0Aid"
+      },
+      "expected": null
+    },
+    {
+      "name": "extra_segment_rejected",
+      "description": "URI with extra path segments is rejected.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": "persona://person/a/b/c"
+      },
+      "expected": null
+    },
+    {
+      "name": "non_persona_scheme_rejected",
+      "description": "Non-persona scheme URI is rejected.",
+      "source": "web/src/lib/person-refs.ts:parsePersonaPersonHref",
+      "input": {
+        "href": "https://example.com/person/alice"
+      },
+      "expected": null
+    }
+  ],
+  "client_wire_cases": [
+    {
+      "name": "legacy_hub_120_bare_fallback",
+      "description": "Older hub without supports_sourceless_uri falls back to bare 120-rune ID, which fits within 128 runes.",
+      "source": "web/src/lib/people-lookup.ts:resolveBatch",
+      "input": {
+        "supports_sourceless_uri": false,
+        "queries": [
+          { "prefix": "persona://person/", "repeat": "u", "count": 120 },
+          "persona://person/alice"
+        ]
+      },
+      "expected": {
+        "wire_queries": [
+          { "prefix": "", "repeat": "u", "count": 120 },
+          "alice"
+        ]
+      }
+    },
+    {
+      "name": "legacy_hub_128_bare_fallback",
+      "description": "Older hub without supports_sourceless_uri falls back to exact 128-rune bare ID and forwards it.",
+      "source": "web/src/lib/people-lookup.ts:resolveBatch",
+      "input": {
+        "supports_sourceless_uri": false,
+        "queries": [
+          { "prefix": "persona://person/", "repeat": "u", "count": 128 },
+          "persona://person/alice"
+        ]
+      },
+      "expected": {
+        "wire_queries": [
+          { "prefix": "", "repeat": "u", "count": 128 },
+          "alice"
+        ]
+      }
+    },
+    {
+      "name": "legacy_hub_129_bare_skipped",
+      "description": "Older hub skips a bare fallback ID exceeding 128 runes while keeping valid sibling queries.",
+      "source": "web/src/lib/people-lookup.ts:resolveBatch",
+      "input": {
+        "supports_sourceless_uri": false,
+        "queries": [
+          { "prefix": "persona://person/", "repeat": "u", "count": 129 },
+          "persona://person/alice"
+        ]
+      },
+      "expected": {
+        "wire_queries": [
+          "alice"
+        ]
+      }
+    },
+    {
+      "name": "modern_hub_111_sourceless_sent",
+      "description": "Newer hub with supports_sourceless_uri forwards exact 128-rune source-less URI (17 + 111).",
+      "source": "web/src/lib/people-lookup.ts:resolveBatch",
+      "input": {
+        "supports_sourceless_uri": true,
+        "queries": [
+          { "prefix": "persona://person/", "repeat": "a", "count": 111 }
+        ]
+      },
+      "expected": {
+        "wire_queries": [
+          { "prefix": "persona://person/", "repeat": "a", "count": 111 }
+        ]
+      }
+    },
+    {
+      "name": "modern_hub_112_sourceless_skipped",
+      "description": "Newer hub skips a 129-rune source-less URI (17 + 112) individually while forwarding valid siblings.",
+      "source": "web/src/lib/people-lookup.ts:resolveBatch",
+      "input": {
+        "supports_sourceless_uri": true,
+        "queries": [
+          { "prefix": "persona://person/", "repeat": "a", "count": 112 },
+          "persona://person/alice"
+        ]
+      },
+      "expected": {
+        "wire_queries": [
+          "persona://person/alice"
+        ]
+      }
+    },
+    {
+      "name": "modern_hub_120_sourceless_skipped",
+      "description": "Newer hub with supports_sourceless_uri skips the 137-rune source-less URI while forwarding valid siblings.",
+      "source": "web/src/lib/people-lookup.ts:resolveBatch",
+      "input": {
+        "supports_sourceless_uri": true,
+        "queries": [
+          { "prefix": "persona://person/", "repeat": "u", "count": 120 },
+          "persona://person/alice"
+        ]
+      },
+      "expected": {
+        "wire_queries": [
+          "persona://person/alice"
+        ]
+      }
+    }
+  ],
+  "provider_wire_cases": [
+    {
+      "name": "hub_sourceless_gh_108_fits",
+      "description": "108-rune source-less URI expanded with prefix gh equals exact 128 runes (20 + 108).",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": ["gh"],
+        "target_source": "",
+        "query": { "prefix": "persona://person/", "repeat": "x", "count": 108 }
+      },
+      "expected": {
+        "ok": true,
+        "wire_query": { "prefix": "persona://person/gh/", "repeat": "x", "count": 108 }
+      }
+    },
+    {
+      "name": "hub_sourceless_gh_109_skipped",
+      "description": "109-rune source-less URI expanded with prefix gh equals 129 runes and is skipped for that provider.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": ["gh"],
+        "target_source": "",
+        "query": { "prefix": "persona://person/", "repeat": "x", "count": 109 }
+      },
+      "expected": {
+        "ok": false,
+        "wire_query": ""
+      }
+    },
+    {
+      "name": "hub_sourceless_prefixless_110_bare",
+      "description": "Provider without declared prefixes strips source-less 110-rune URI to bare ID without fabricating a prefix.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": [],
+        "target_source": "",
+        "query": { "prefix": "persona://person/", "repeat": "u", "count": 110 }
+      },
+      "expected": {
+        "ok": true,
+        "wire_query": { "prefix": "", "repeat": "u", "count": 110 }
+      }
+    },
+    {
+      "name": "hub_scoped_bare_gh_108_fits",
+      "description": "Source-scoped 108-rune bare query rewritten with matching prefix gh fits exact 128 runes.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": ["github", "gh"],
+        "target_source": "gh",
+        "query": { "prefix": "", "repeat": "x", "count": 108 }
+      },
+      "expected": {
+        "ok": true,
+        "wire_query": { "prefix": "persona://person/gh/", "repeat": "x", "count": 108 }
+      }
+    },
+    {
+      "name": "hub_scoped_bare_gh_109_skipped",
+      "description": "Source-scoped 109-rune bare query rewritten with prefix gh overflows to 129 runes and is skipped.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": ["github", "gh"],
+        "target_source": "gh",
+        "query": { "prefix": "", "repeat": "x", "count": 109 }
+      },
+      "expected": {
+        "ok": false,
+        "wire_query": ""
+      }
+    },
+    {
+      "name": "hub_scoped_bare_prefixless_120_kept",
+      "description": "Prefix-less provider keeps source-scoped 120-rune bare query untouched without fabricating a prefix.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": [],
+        "target_source": "custom-dir",
+        "query": { "prefix": "", "repeat": "v", "count": 120 }
+      },
+      "expected": {
+        "ok": true,
+        "wire_query": { "prefix": "", "repeat": "v", "count": 120 }
+      }
+    },
+    {
+      "name": "hub_already_scoped_unchanged",
+      "description": "Already source-scoped persona://person/<source>/<id> URI is never double-wrapped.",
+      "source": "server/internal/extmgr/peoplelookup/service.go:providerWireQuery",
+      "input": {
+        "prefixes": ["github", "gh"],
+        "target_source": "gh",
+        "query": "persona://person/github/octocat"
+      },
+      "expected": {
+        "ok": true,
+        "wire_query": "persona://person/github/octocat"
+      }
+    }
+  ]
+}

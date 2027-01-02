@@ -56,7 +56,7 @@ func TestContinueInNewChatAdmission(t *testing.T) {
 		deny(sid, roleFull, 409)
 	}
 	deny("side", roleFull, 409) // no manager to say it may be carried into a new chat (forks)
-	h.setLeaving("box", true)
+	h.trust.MarkLeaving("box")
 	deny("side", roleFull, 409)
 }
 

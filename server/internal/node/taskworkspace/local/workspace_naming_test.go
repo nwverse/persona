@@ -18,7 +18,7 @@ import (
 
 func namingTestService(home, dir string) (*Service, a2Host) {
 	host := newA2Host(home, dir)
-	return New(&State{}, home, dir, nil, false, host), host
+	return newTestService(&State{}, home, dir, nil, false, host), host
 }
 
 func TestWorkspaceNamingUsesTargetHomeWithoutEngineOrCreation(t *testing.T) {

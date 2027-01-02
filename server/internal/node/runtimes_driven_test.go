@@ -19,7 +19,7 @@ func TestRuntimeDrivenToldToTheRuntimeAlreadyRunningIt(t *testing.T) {
 	files.answer = func(method string, params json.RawMessage) (any, error) {
 		if method == "session.start" {
 			_ = web.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "working"}}})
-			waitFor(t, "listed by pi-web", func() bool { return n.runtimes.ownerOf(id) != nil })
+			waitFor(t, "listed by pi-web", func() bool { return n.runtimes.OwnerOf(id) != nil })
 			return map[string]any{"session": map[string]any{"session_id": id, "cwd": "/w", "status": "offline"}}, nil
 		}
 		return map[string]any{"ok": true}, nil
@@ -85,7 +85,7 @@ func TestRuntimeSendQueuedAndInterruptSettledPassThrough(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 	_ = web.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "working"}}})
-	waitFor(t, "listed", func() bool { return n.runtimes.ownerOf(id) != nil })
+	waitFor(t, "listed", func() bool { return n.runtimes.OwnerOf(id) != nil })
 	result := func(method string, params map[string]any) map[string]any {
 		t.Helper()
 		raw, err := nodeCall(t, n, method, params)

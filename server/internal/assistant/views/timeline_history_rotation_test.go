@@ -54,10 +54,15 @@ func (h *rotationHost) Session(context.Context, string, string) (proto.Session, 
 	return proto.Session{Assistant: true}, true
 }
 
-func (h *rotationHost) TimelineHistory(context.Context) TimelineHistoryStore {
-	h.hist.windowTurns = func() int { return h.most }
-	h.hist.onPage = func(turns int) { h.readTurns = append(h.readTurns, turns) }
-	return h.hist
+func (h *rotationHost) newComponent() *Component {
+	return New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore {
+			h.hist.windowTurns = func() int { return h.most }
+			h.hist.onPage = func(turns int) { h.readTurns = append(h.readTurns, turns) }
+			return h.hist
+		}),
+	)
 }
 
 // failingMove is the database while it does not move judgments to another token, or does not find them (fail).
@@ -88,7 +93,7 @@ func (h *rotationHost) say(n int) {
 		proto.Item{ID: fmt.Sprintf("a%d#0", n), Seq: 2*n + 2, Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("answer %d", n)})
 }
 
-func (h *rotationHost) TimelineImportancePurposeModel() *ai.Client {
+func (h *rotationHost) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, func(_ context.Context, r ai.Request) (ai.Reply, error) {
 		h.calls++
 		var in struct {
@@ -159,7 +164,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		job := &timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + t.Name()), backfill: true, first: "u0#0"}
 		run := func() {
 			h.asked, h.prev = nil, nil
-			New(h).executeTimelineImportanceJob(ctx, *job)
+			h.newComponent().executeTimelineImportanceJob(ctx, *job)
 		}
 		stored := func() map[proto.UserInputItemID]db.TimelineTurnJudgment {
 			rows, err := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
@@ -276,7 +281,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			if wake > 0 { // the wake's turn settles before anyone reads the marks
 				h.say(last - 1)
 				job.backfill, job.missingIDs, h.asked = false, nil, nil
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				if len(h.asked) != 1 {
 					t.Errorf("wake %d: the new turn asked %d time(s)", wake, len(h.asked))
 				}
@@ -286,7 +291,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 				t.Fatal(err)
 			}
 			job.backfill, job.missingIDs, h.asked = true, slices.DeleteFunc(ids(0, last), func(id proto.UserInputItemID) bool { _, ok := rows[id]; return ok }), nil
-			New(h).executeTimelineImportanceJob(ctx, job)
+			h.newComponent().executeTimelineImportanceJob(ctx, job)
 			if want := ids(10, 30); wake == 0 && !slices.Equal(h.asked, want) || wake > 0 && len(h.asked) != 0 {
 				t.Errorf("wake %d: the backfill asked %v", wake, h.asked)
 			}
@@ -302,7 +307,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		// Words changed where the read begins: the turns there are judged again, not carried on.
 		h.history, h.items[2*15+1].Text = "agy:branch:::wake:6", "another answer"
 		job.backfill, job.missingIDs, h.asked = true, ids(0, 35), nil
-		New(h).executeTimelineImportanceJob(ctx, job)
+		h.newComponent().executeTimelineImportanceJob(ctx, job)
 		if want := ids(15, 35); !slices.Equal(h.asked, want) {
 			t.Errorf("after an edit where the read begins it asked %v, want %v", h.asked, want)
 		}
@@ -317,7 +322,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		}
 		h.history = "agy:branch:::wake:1"
 		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "begins"), backfill: true, first: "u0#0"}
-		New(h).executeTimelineImportanceJob(ctx, job)
+		h.newComponent().executeTimelineImportanceJob(ctx, job)
 		if want := []string{"U: question 10 | A: answer 10", "U: question 11 | A: answer 11"}; !slices.Equal(h.prevs["u12#0"], want) {
 			t.Fatalf("the fixture judged u12 with prev %q, want %q", h.prevs["u12#0"], want)
 		}
@@ -328,7 +333,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 				t.Fatal(err)
 			}
 			job.missingIDs, h.prevs = []proto.UserInputItemID{"u13#0"}, nil
-			New(h).executeTimelineImportanceJob(ctx, job)
+			h.newComponent().executeTimelineImportanceJob(ctx, job)
 			if got := h.prevs["u13#0"]; len(got) != 2 || got[0] != "U: question 11 | A: "+tc.summary {
 				t.Errorf("with %q, u13 was judged with prev %q, want the summary %q", tc.answer, got, tc.summary)
 			}
@@ -345,7 +350,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			}
 			h.history = "agy:branch:::wake:1"
 			job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "lender" + answer), backfill: true, first: "u0#0"}
-			New(h).executeTimelineImportanceJob(ctx, job)
+			h.newComponent().executeTimelineImportanceJob(ctx, job)
 			if want := ids(17, 57); !slices.Equal(h.asked, want) {
 				t.Fatalf("the fixture judged %v, want %v", h.asked, want)
 			}
@@ -362,7 +367,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			if err := d.UpsertTimelineTurnJudgments(ctx, []db.TimelineTurnJudgment{u19}); err != nil {
 				t.Fatal(err)
 			}
-			New(h).executeTimelineImportanceJob(ctx, job)
+			h.newComponent().executeTimelineImportanceJob(ctx, job)
 			if got := h.prevs["u19#0"]; len(got) != 2 || got[0] != "U: question 17 | A: "+summary {
 				t.Errorf("u19 was judged with prev %q, want the summary %q", got, summary)
 			}
@@ -389,15 +394,15 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 				}
 				h.history = "agy:branch:::wake:1"
 				job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + tc.name), backfill: true, first: "u0#0"}
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				if tc.edit {
 					h.items[2*11+1].Text = "another answer"
 					job.missingIDs = ids(12, 13)
-					New(h).executeTimelineImportanceJob(ctx, job)
+					h.newComponent().executeTimelineImportanceJob(ctx, job)
 				}
 				h.say(30) // the read now begins at u11
 				h.history, h.asked, h.omit, job.missingIDs = "agy:branch:::wake:2", nil, "", ids(0, 31)
-				New(h).executeTimelineImportanceJob(ctx, job)
+				h.newComponent().executeTimelineImportanceJob(ctx, job)
 				if !slices.Equal(h.asked, tc.want) {
 					t.Errorf("asked %v, want %v", h.asked, tc.want)
 				}
@@ -416,7 +421,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			}
 			h.history = "agy:branch:::wake:1"
 			job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + what), backfill: true, first: "u0#0"}
-			c := New(h)
+			c := h.newComponent()
 			c.executeTimelineImportanceJob(ctx, job)
 			h.say(30)
 			h.history, h.asked, h.omit, store.fail = "agy:branch:::wake:2", nil, "u20#0", what
@@ -460,7 +465,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			if wake == 2 {
 				h.items[3].Text = "another answer"
 			}
-			New(h).executeTimelineImportanceJob(ctx, job)
+			h.newComponent().executeTimelineImportanceJob(ctx, job)
 			if !slices.Equal(h.asked, want) {
 				t.Errorf("wake %d asked %v, want %v", wake, h.asked, want)
 			}
@@ -477,7 +482,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "long"), backfill: true, first: "u0#0"}
 		for wake := 1; wake <= 3; wake++ {
 			h.asked, h.history = nil, fmt.Sprintf("agy:branch:::wake:%d", wake)
-			New(h).executeTimelineImportanceJob(ctx, job)
+			h.newComponent().executeTimelineImportanceJob(ctx, job)
 			if want := ids(20, 60); wake == 1 && !slices.Equal(h.asked, want) || wake > 1 && len(h.asked) != 0 {
 				t.Errorf("wake %d asked %v", wake, h.asked)
 			}

@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	crand "crypto/rand"
-	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -14,9 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Start defaults: what a task Agent starts with beyond what its caller named, by the kind of work. The owner, or an
@@ -76,7 +75,7 @@ func (s *Service) taskSupervisorOf(t *PlanTask) string {
 		todoID, sup = t.Parent, "" // the leader's own task
 	}
 	if todoID != "" {
-		if todo, ok := s.todoNow(todoID); ok && todo.Supervision != nil && todo.Supervision.Supervisor != "" {
+		if todo, ok := s.book().Now(todoID); ok && todo.Supervision != nil && todo.Supervision.Supervisor != "" {
 			sup = todo.Supervision.Supervisor
 		}
 	}
@@ -95,7 +94,7 @@ func (s *Service) taskDirectionOf(ctx context.Context, t *PlanTask) string {
 		todoID = t.Parent
 	}
 	if todoID != "" {
-		if todo, ok := s.todoNow(todoID); ok {
+		if todo, ok := s.book().Now(todoID); ok {
 			if s.isLeader(ctx, todo.Origin) {
 				return todo.Origin
 			}
@@ -143,7 +142,7 @@ func (s *Service) conversationAgyRestriction(ctx context.Context, session string
 	if o, known := s.origins().Of(ctx, session); !known || o.Is(conversationhistory.OriginInbox) {
 		return conversationhistory.OriginInbox, false
 	}
-	if hasInboxAgent, err := s.inboxHasAgentSession(ctx, session); err != nil || hasInboxAgent {
+	if hasInboxAgent, err := s.inboxAccess().HasAgentSession(ctx, session); err != nil || hasInboxAgent {
 		if err != nil {
 			s.logf("agy_mode restriction: inbox store unavailable for %q; failing closed: %v", session, err)
 		}
@@ -175,7 +174,7 @@ func (s *Service) taskOriginAndGuestFor(ctx context.Context, t *PlanTask, extraC
 			if todoID == "" {
 				continue
 			}
-			if todo, ok := s.todoNow(todoID); ok {
+			if todo, ok := s.book().Now(todoID); ok {
 				add(todo.Origin)
 				if todo.Supervision != nil {
 					add(todo.Supervision.Supervisor)
@@ -218,12 +217,12 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 	if t == nil {
 		return "", ""
 	}
-	todos := make(map[string]Todo, 3)
+	todos := make(map[string]todobook.Todo, 3)
 	return startdefaults.ResolveDirectionAndProject(
 		t.Project,
 		[]string{t.TodoID, t.ReuseTodo, t.Parent},
 		func(id string) (string, string, string, bool) {
-			todo, ok := s.todoNow(id)
+			todo, ok := s.book().Now(id)
 			if !ok {
 				return "", "", "", false
 			}
@@ -403,17 +402,4 @@ func (s *Service) applyStartGoal(ctx context.Context, t *PlanTask, d models.Star
 	}
 	params["goal"] = text
 	return byDefault
-}
-
-// goalRefusal: a session.start that carried a goal was refused for it (an old node, an agent other than Claude Code or
-// Codex, a resume or a screenless host). A goal is an extra, so the caller starts the agent again without it and says why.
-func (s *Service) goalRefusal(err error, params map[string]any) (reason string, refused bool) {
-	if on, _ := params["goal"].(string); on == "" {
-		return "", false
-	}
-	var re *rpc.Error
-	if !errors.As(err, &re) || re.Code != proto.CodeStartGoalUnsupported {
-		return "", false
-	}
-	return re.Message, true
 }

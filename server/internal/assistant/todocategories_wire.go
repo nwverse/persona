@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todocategory"
@@ -53,7 +54,7 @@ func (h todoCategoriesHost) Models() *models.Component { return h.s.models() }
 
 // TodoNow is to-do id from the book as the categories read it; false when there is none.
 func (h todoCategoriesHost) TodoNow(id string) (categories.Todo, bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	if !ok {
 		return nil, false
 	}
@@ -63,7 +64,7 @@ func (h todoCategoriesHost) TodoNow(id string) (categories.Todo, bool) {
 // categorizedTodoRow is a copy of a to-do from the book, read for its category.
 type categorizedTodoRow struct {
 	s *Service
-	t Todo
+	t todobook.Todo
 }
 
 func (r categorizedTodoRow) Concern() bool { return r.t.IsConcern() }
@@ -94,7 +95,7 @@ func newTodoCategorySignals(title, project, source string, repositories []string
 	return todocategory.NewSignals(title, project, source, repositories, fromInbox)
 }
 
-func (s *Service) todoCategorySignals(ctx context.Context, t Todo) (todocategory.Signals, error) {
+func (s *Service) todoCategorySignals(ctx context.Context, t todobook.Todo) (todocategory.Signals, error) {
 	source := "manual"
 	fromInbox := false
 	var repositories []string
@@ -153,7 +154,7 @@ func (s *Service) decorateTodoCategories(ctx context.Context, rows []listedTodo)
 	return ok
 }
 
-func (s *Service) decorateTodoCategory(ctx context.Context, todo *Todo) bool {
+func (s *Service) decorateTodoCategory(ctx context.Context, todo *todobook.Todo) bool {
 	assignments, ok := s.todoCategories().Projection(ctx, []string{todo.ID})
 	todo.TodoCategoryAssignment = assignments[todo.ID]
 	return ok

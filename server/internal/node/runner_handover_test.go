@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,7 +67,7 @@ func exitHot(t *testing.T, f *cliFixture, updateID string) {
 		t.Fatalf("the hand-over refused %d conversations", len(stop))
 	}
 	ArmRunnerHandover(updateID)
-	f.n.handsOn.End(residentEnd{}, keeperStopGrace, keeperKillWait)
+	f.n.processes.Resident().End(residentEnd{}, keeperStopGrace, keeperKillWait)
 }
 
 func deltaHellos(f *cliFixture) int {
@@ -166,7 +167,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID) || !(osproc.ProcIdentity{Start: meta.ChildStartTime}).StillIs(meta.ChildPID) {
 		t.Fatal("the hot exit stopped the runner or its CLI")
 	}
-	var rec runnerRecord
+	var rec nodeassistant.RunnerRecord
 	b, err := os.ReadFile(runnerRecordPath(dir, id))
 	if err == nil {
 		err = json.Unmarshal(b, &rec)
@@ -228,8 +229,8 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatalf("node.update.confirm before the takeover: %v", err)
 	}
 	bf.n.installRunnerAdoptions()
-	adopted := bf.n.takeOverAssistants()
-	bf.n.resumeAssistants(adopted)
+	adopted := bf.n.seat().TakeOver()
+	bf.n.seat().ResumeAdopted(bf.n.state, adopted, true, adoptionOutput{bf.n})
 	if len(adopted) != 1 || adopted[0].ID() != id || adopted[0].StartupCatalog() != "launch" {
 		t.Fatalf("adopted %v", adopted)
 	}
@@ -280,7 +281,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	// B dies without handing over: only its periodic record says how far it got.
 	recordRunnersOnce()
 	b, _ = os.ReadFile(runnerRecordPath(dir, id))
-	var brec runnerRecord
+	var brec nodeassistant.RunnerRecord
 	if json.Unmarshal(b, &brec) != nil || brec.LastSeq <= rec.LastSeq || brec.ParentTextAt.IsZero() {
 		t.Fatalf("B recorded seq %d after %d, last parent text %v", brec.LastSeq, rec.LastSeq, brec.ParentTextAt)
 	}
@@ -290,7 +291,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	cf := residentFixture(t, dir, "v1")
 	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	cf.n.installRunnerAdoptions()
-	again := cf.n.takeOverAssistants()
+	again := cf.n.seat().TakeOver()
 	if len(again) != 1 {
 		t.Fatal("the rolled-back image did not take the runner over")
 	}
@@ -421,7 +422,7 @@ func TestRunnerHandoverResumeFailureLeavesGeneration(t *testing.T) {
 	if committed, _ := store.Committed(); committed != 1 {
 		t.Fatalf("the take back left generation 1 open: committed %d", committed)
 	}
-	if got := c.n.takeOverAssistants(); len(got) != 0 {
+	if got := c.n.seat().TakeOver(); len(got) != 0 {
 		t.Fatalf("took over %d sessions of nothing", len(got))
 	}
 }
@@ -477,7 +478,7 @@ func TestRunnerHandoverNodeProcessA(t *testing.T) {
 func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 	resetRunnerHandover(t)
 	dir, id, ctx := replayResident.FirstProcess(t)
-	var rec runnerRecord
+	var rec nodeassistant.RunnerRecord
 	b, err := os.ReadFile(runnerRecordPath(dir, id))
 	if err == nil {
 		err = json.Unmarshal(b, &rec)
@@ -491,7 +492,7 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 	bf := residentFixture(t, dir, "v2")
 	adoptOrReclaimRunnersIn(ctx, dir, "v2", func(string, ...any) {})
 	bf.n.installRunnerAdoptions()
-	adopted := bf.n.takeOverAssistants()
+	adopted := bf.n.seat().TakeOver()
 	if len(adopted) != 1 {
 		t.Fatal("node B did not take the runner over")
 	}
@@ -659,7 +660,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 		t.Fatalf("stale update.json kept: %v", err)
 	}
 	c.n.installRunnerAdoptions()
-	if got := c.n.takeOverAssistants(); len(got) != 0 {
+	if got := c.n.seat().TakeOver(); len(got) != 0 {
 		t.Fatalf("adopted %d conversations without an exit handover", len(got))
 	}
 }
@@ -745,7 +746,7 @@ func TestRunnerHandoverFailedRestoreReleasesExactlyOnce(t *testing.T) {
 	k := residentOf(n)
 	h := &failedAdoption{}
 	e := sessionhost.Hosted{Conv: "missing", Runtime: "unsupported", HostImpl: sessionhost.ImplNodeRunner}
-	if n.restoreRunner(t.Context(), h, e, failedStream{owner: h}) || h.closed != 1 || h.released != 1 || k.holder("missing") != nil || len(n.takeOverAssistants()) != 0 {
+	if n.restoreRunner(t.Context(), h, e, failedStream{owner: h}) || h.closed != 1 || h.released != 1 || k.holder("missing") != nil || len(n.seat().TakeOver()) != 0 {
 		t.Fatalf("closed %d, released %d, kept %v", h.closed, h.released, k.holder("missing"))
 	}
 }
@@ -848,11 +849,11 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 			b.n.installRunnerAdoptions()
 			replayResident.Installed(t, dir, id)
 		}
-		adopted := b.n.takeOverAssistants()
+		adopted := b.n.seat().TakeOver()
 		if len(adopted) != 1 {
 			t.Fatalf("adopted %d", len(adopted))
 		}
-		b.n.resumeAssistants(adopted)
+		b.n.seat().ResumeAdopted(b.n.state, adopted, true, adoptionOutput{b.n})
 		cliWait(t, "gap replay", func() bool { return deltaHellos(b) > 0 })
 		if recoverDisk != nil {
 			recoverDisk()
@@ -867,11 +868,11 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 			adoptOrReclaimRunnersIn(t.Context(), dir, "again", t.Logf)
 			c := residentFixture(t, dir, "again")
 			c.n.installRunnerAdoptions()
-			adopted = c.n.takeOverAssistants()
+			adopted = c.n.seat().TakeOver()
 			if len(adopted) != 1 {
 				t.Fatalf("readopted %d", len(adopted))
 			}
-			c.n.resumeAssistants(adopted)
+			c.n.seat().ResumeAdopted(c.n.state, adopted, true, adoptionOutput{c.n})
 			for _, q := range adopted {
 				if err := q.Control(t.Context(), map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 					t.Fatal(err)
@@ -892,4 +893,20 @@ func TestResidentEmptyAfterCommittedGeneration(t *testing.T) {
 	resetRunnerHandover(t)
 	dir := shortTempDir(t)
 	replayResident.Empty(t, dir)
+}
+
+func TestRunnerRecordKeepsExecutionEncoding(t *testing.T) {
+	old := modelExecution{Model: "model", Effort: "high", ConfigDir: "default", Visitor: true}
+	want, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec nodeassistant.RunnerRecord
+	if err := json.Unmarshal(append(append([]byte(`{"model":`), want...), '}'), &rec); err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(rec.Model)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("restored model %s, want %s, error %v", got, want, err)
+	}
 }

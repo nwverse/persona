@@ -126,3 +126,21 @@ export function jumpLabel(newSince: boolean): string {
 export function followsAfterUnfold(m: { wasAtEnd: boolean; readerMoved: boolean; gap: number }): boolean {
   return m.wasAtEnd && !m.readerMoved && m.gap <= REPIN_NEAR;
 }
+
+/** Outcome for settling a `persona:html-card-resize` anchor (`0`: ignore, `1`: resume following, `2`: stay reading). */
+export type EmbeddedResizeSettle = 0 | 1 | 2;
+
+/** How `ChatView` settles a `persona:html-card-resize` anchor once `UNFOLD_PAUSE` or its quiet timer elapses.
+ *  Unlike a chat disclosure button, embedded card resize recovery must never snap `scrollTop` down to `scrollHeight`:
+ *  small in-card expansions (e.g. collapsible HTML sections growing by 40–100 px) stay anchored at 0 px drift,
+ *  resuming following silently only when the resize started from the end (`hadAtEnd`, including a collapse that brings
+ *  the card back to the bottom) and the viewport is resting at the bottom (`gap <= REPIN_AT_BOTTOM`), and otherwise
+ *  transitioning to reading mode so the Jump-to-bottom pill stays available. Active message navigation always wins. */
+export function decideEmbeddedResizeSettle(
+  hadAtEnd: boolean,
+  readerMoved: boolean,
+  gap: number,
+  navigationActive: boolean,
+): EmbeddedResizeSettle {
+  return navigationActive || !hadAtEnd ? 0 : !readerMoved && gap <= REPIN_AT_BOTTOM ? 1 : 2;
+}

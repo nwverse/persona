@@ -68,13 +68,7 @@ func (s *Service) taskWaitsAfter(t PlanTask, targetID string) bool {
 	if targetID == "" {
 		return false
 	}
-	return s.todos.waitsAfter(firstNonEmpty(t.TodoID, t.ReuseTodo), t.After, targetID)
-}
-
-func (b *todoBook) waitsAfter(todoID string, after []string, targetID string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.WaitsAfter(b.todos, todoID, after, targetID)
+	return s.book().WaitsAfter(firstNonEmpty(t.TodoID, t.ReuseTodo), t.After, targetID)
 }
 
 func (s *Service) workspaceWaitReason(ctx context.Context, machine, cwd, ownerID, ownerTitle string) string {
@@ -142,7 +136,7 @@ func (s *Service) workspaceAfterWaitEntry(ctx context.Context, machine, cwd stri
 }
 
 // workspaceQueuePending reports whether todo currently has a pending workspace-queued start in its bound plan.
-func (s *Service) workspaceQueuePending(ctx context.Context, todo Todo) bool {
+func (s *Service) workspaceQueuePending(ctx context.Context, todo todobook.Todo) bool {
 	plan, index, err := s.currentPlanAssignment(ctx, todo)
 	return err == nil && plan.Tasks[index].Queue != nil && plan.Tasks[index].Queue.Key == workspaceQueueKey
 }
@@ -153,7 +147,7 @@ func (s *Service) workspaceQueuePending(ctx context.Context, todo Todo) bool {
 func (s *Service) queueWorkspaceBusy(planID string, i int, t PlanTask, busy *workspaceBusyQueueError, retry bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), taskFailTimeout)
 	defer cancel()
-	if todo, ok := s.todoNow(t.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || todo.StartError != "" || (todo.SomedayUntil != nil && todo.SomedayUntil.After(time.Now())) {
+	if todo, ok := s.book().Now(t.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || todo.StartError != "" || (todo.SomedayUntil != nil && todo.SomedayUntil.After(time.Now())) {
 		s.clearAdmissionQueue(ctx, planID, i, t.TodoID)
 		return
 	}
@@ -192,7 +186,7 @@ type workspaceQueueCandidate struct {
 	s            *Service
 	conversation string
 	task         PlanTask
-	todo         Todo
+	todo         todobook.Todo
 	prevQueue    *TaskQueue
 }
 
@@ -274,7 +268,7 @@ func (s *Service) WorkspaceWaiters(dctx context.Context, machine, cwd string) (s
 				s.taskDirKey(dctx, q.Workspace.Machine)(q.Workspace.Path) != targetDirKey {
 				continue
 			}
-			todo, ok := s.todoNow(pt.TodoID)
+			todo, ok := s.book().Now(pt.TodoID)
 			if !ok || todo.DoneAt != nil || todo.Cancelled() || todo.StartError != "" || pt.hasOtherAgent(todo) || (todo.SomedayUntil != nil && todo.SomedayUntil.After(time.Now())) {
 				s.clearWorkspaceQueueEntry(dctx, p.ID, i, pt.TodoID)
 				continue
@@ -365,9 +359,9 @@ func (w *workspaceQueueCandidate) Start(ctx context.Context, machine string, fin
 //   - clears its own workspace queue entry if it was cancelled/closed before starting,
 //   - drains the FIFO workspace queue for every workspace it occupied, and
 //   - wakes any workspace-queued task waiting on it as an after prerequisite when maySatisfyAfter is true.
-func (s *Service) onTodoWorkspaceReleased(ctx context.Context, before Todo, maySatisfyAfter bool) {
-	if current, ok := s.todoNow(before.ID); ok && current.DoneAt != nil {
-		s.todos.reclaimWake.Notify()
+func (s *Service) onTodoWorkspaceReleased(ctx context.Context, before todobook.Todo, maySatisfyAfter bool) {
+	if current, ok := s.book().Now(before.ID); ok && current.DoneAt != nil {
+		s.book().NotifyReclaimWake()
 	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
@@ -428,7 +422,7 @@ func (s *Service) onTodoWorkspaceReleased(ctx context.Context, before Todo, mayS
 					continue
 				}
 				after := cleanIDs(pt.After)
-				if td, ok := s.todoNow(pt.TodoID); ok {
+				if td, ok := s.book().Now(pt.TodoID); ok {
 					after = cleanIDs(slices.Concat(after, td.After))
 				}
 				if slices.Contains(after, before.ID) {
@@ -463,7 +457,7 @@ func (s *Service) drainWorkspaceQueuesForPrereq(ctx context.Context, prereqID st
 				continue
 			}
 			after := cleanIDs(pt.After)
-			if td, ok := s.todoNow(pt.TodoID); ok {
+			if td, ok := s.book().Now(pt.TodoID); ok {
 				after = cleanIDs(slices.Concat(after, td.After))
 			}
 			if !slices.Contains(after, prereqID) {
@@ -516,18 +510,12 @@ func (s *Service) sweepWorkspaceQueues(ctx context.Context) {
 	}
 }
 
-func (b *todoBook) stoppedHolders(machine string, sessions []proto.Session) []TodoAgent {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.StoppedHolders(b.todos, machine, sessions)
-}
-
 // drainStoppedWorkspaceHolders runs on machine's session list: an Agent of an open to-do whose session has just ended
 // (listed, and every row naming it stopped or archived) no longer holds its folder (taskAgentHoldsWorkspace), though
 // its to-do stays open and nothing releases it. The waiters that folder blocked are drained on that transition only
 // (the workspace owner remembers the previous list), so a list push costs no plan scan otherwise.
 func (s *Service) drainStoppedWorkspaceHolders(ctx context.Context, machine string, list []proto.Session) {
-	holders := s.todos.stoppedHolders(machine, list)
+	holders := s.book().StoppedHolders(machine, list)
 	ended := make([]managedworkspace.StoppedHolder, 0, len(holders))
 	for _, holder := range holders {
 		ended = append(ended, managedworkspace.Stopped(holder.SessionID, holder.Cwd))

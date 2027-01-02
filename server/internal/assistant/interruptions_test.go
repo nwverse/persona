@@ -10,12 +10,13 @@ import (
 	"testing/synctest"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 // cutTask makes a task from conv1 and writes the interrupted receipt its agent's cut-off turn gets on machine.
-func cutTask(t *testing.T, s *Service, title, machine, errText string) Todo {
+func cutTask(t *testing.T, s *Service, title, machine, errText string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, title, "", "conv1", "")
@@ -50,7 +51,7 @@ func receiptsOf(t *testing.T, s *Service) map[string]receiptBody {
 
 // interruptedAt returns the timestamp of todo's interrupted receipt, so a test can put the next effect strictly
 // after it without sleeping for the wall clock to advance.
-func interruptedAt(t *testing.T, s *Service, todo Todo) time.Time {
+func interruptedAt(t *testing.T, s *Service, todo todobook.Todo) time.Time {
 	t.Helper()
 	items, _, err := s.feed(context.Background(), todo.Origin, time.Time{})
 	if err != nil {
@@ -85,7 +86,7 @@ func TestInterruptedReceiptCancelled(t *testing.T) {
 		t.Fatalf("a fresh interruption: %+v", rb)
 	}
 	now := time.Now().UTC()
-	changeTodo(s, todo.ID, func(x *Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
+	changeTodo(s, todo.ID, func(x *todobook.Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
 	if rb := receiptsOf(t, s)[todo.ID]; rb.Resolution != resolutionCancelled {
 		t.Fatalf("cancelled: %+v", rb)
 	}
@@ -111,22 +112,17 @@ func TestInterruptedReceiptRerouted(t *testing.T) {
 	receiptAt := interruptedAt(t, s, old)
 	createdAt := receiptAt.Add(time.Nanosecond)
 	now := time.Now().UTC()
-	changeTodo(s, old.ID, func(x *Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
+	changeTodo(s, old.ID, func(x *todobook.Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
 	replacement, err := s.createTodo(ctx, "升级依赖", "", "conv1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[replacement.ID].CreatedAt = createdAt
-	s.todos.mu.Unlock()
-	oldNow, ok := s.todoNow(old.ID)
+	bookEditFull(s, replacement.ID, func(t *todobook.Todo) { t.CreatedAt = createdAt })
+	oldNow, ok := s.book().Now(old.ID)
 	if !ok || !oldNow.CreatedAt.Equal(old.CreatedAt) {
 		t.Fatalf("old task CreatedAt changed from %s to %s", old.CreatedAt, oldNow.CreatedAt)
 	}
-	replacementNow, ok := s.todoNow(replacement.ID)
-	if !ok {
-		t.Fatalf("replacement task %s was not retained", replacement.ID)
-	}
+	replacementNow := mustNow(t, s, replacement.ID)
 	if !replacementNow.CreatedAt.Equal(createdAt) || !replacementNow.CreatedAt.After(receiptAt) {
 		t.Fatalf("replacement CreatedAt = %s, want %s, strictly after interrupted receipt %s",
 			replacementNow.CreatedAt, createdAt, receiptAt)
@@ -137,8 +133,8 @@ func TestInterruptedReceiptRerouted(t *testing.T) {
 
 	moved := cutTask(t, s, "整理周报", "mlx", gatewayDown)
 	linkedAt := interruptedAt(t, s, moved).Add(time.Nanosecond)
-	changeTodo(s, moved.ID, func(x *Todo) {
-		x.Agents = append(x.Agents, TodoAgent{MachineID: "box", SessionID: "s9", LinkedAt: linkedAt})
+	changeTodo(s, moved.ID, func(x *todobook.Todo) {
+		x.Agents = append(x.Agents, todobook.TodoAgent{MachineID: "box", SessionID: "s9", LinkedAt: linkedAt})
 	})
 	if rb := receiptsOf(t, s)[moved.ID]; rb.Resolution != resolutionRerouted {
 		t.Fatalf("another agent took it over: %+v", rb)
@@ -172,8 +168,8 @@ func TestInterruptedReceiptResumedAcceptedDone(t *testing.T) {
 	accepted := cutTask(t, s, "改配色", "mlx", gatewayDown)
 	done := cutTask(t, s, "改图标", "mlx", gatewayDown)
 	now := time.Now().UTC()
-	changeTodo(s, accepted.ID, func(x *Todo) { x.DoneAt, x.DoneBy = &now, db.DoneByReview })
-	changeTodo(s, done.ID, func(x *Todo) { x.DoneAt, x.DoneBy = &now, db.DoneByAuto })
+	changeTodo(s, accepted.ID, func(x *todobook.Todo) { x.DoneAt, x.DoneBy = &now, db.DoneByReview })
+	changeTodo(s, done.ID, func(x *todobook.Todo) { x.DoneAt, x.DoneBy = &now, db.DoneByAuto })
 	got := receiptsOf(t, s)
 	if got[accepted.ID].Resolution != resolutionAccepted || got[done.ID].Resolution != resolutionDone {
 		t.Fatalf("accepted %+v, done %+v", got[accepted.ID], got[done.ID])
@@ -198,8 +194,8 @@ func TestInterruptedReceiptsBatch(t *testing.T) {
 		time.Sleep(time.Microsecond) // sleep-ok: synctest fake clock preserves trigger order
 		other := cutTask(t, s, "任务四", "mlx", "API Error: 429 Too Many Requests")
 		now := time.Now().UTC()
-		changeTodo(s, a.ID, func(x *Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
-		changeTodo(s, b.ID, func(x *Todo) { x.DoneAt, x.DoneBy = &now, db.DoneByReview })
+		changeTodo(s, a.ID, func(x *todobook.Todo) { x.CancelledAt, x.DoneAt, x.DoneBy = &now, &now, db.DoneByCancelled })
+		changeTodo(s, b.ID, func(x *todobook.Todo) { x.DoneAt, x.DoneBy = &now, db.DoneByReview })
 
 		got := receiptsOf(t, s)
 		head := got[a.ID]

@@ -53,7 +53,7 @@ func TestWatchSourceCreateWithTargetSessionAlwaysAsksTheOwnerAndDefaultsMachine(
 func TestWatchSourceRejectsTargetSessionFromNonOwnerAndOnWrongActions(t *testing.T) {
 	store := newWatchFakeStore()
 	h := newWatchHost(t, store)
-	c := New(h)
+	c := New(h, h.options()...)
 
 	nonOwnerCtx := requestrole.WithNotOwner(t.Context(), true)
 	res := c.RunWatchTool(nonOwnerCtx, w.ToolCall{MachineID: "server", SessionID: "guest-1"},
@@ -102,7 +102,7 @@ func TestWatchSourceResumeWithTargetSessionAlwaysAsksTheOwnerAndViewHidesIDs(t *
 		t.Fatalf("resume with target_session_id skipped owner card: resumed=%v cards=%d", store.resumed, len(h.cards))
 	}
 
-	c := New(h)
+	c := New(h, h.options()...)
 	rw := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, w.ExternalWatchesPath, nil)
 	(externalWatchRoutes{service: c}).list(rw, req, store)

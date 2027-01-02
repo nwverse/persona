@@ -1,0 +1,27 @@
+{
+  "todo-counts": [
+    "empty_list",
+    "mixed_list",
+    "failed_start_counts_open",
+    "superseded_failed_start",
+    "step_counted_once",
+    "ranked_list",
+    "ranked_steps",
+    "waiting_ranked_by_wake",
+    "can_wait_and_supervisor_held_counts",
+    "parent_child_and_superseded_steps",
+    "dismissed_canonical_running_counts_out_of_in_progress"
+  ],
+  "pref-scope": [
+    "account_only_ignores_device_value",
+    "device_only_ignores_account_value",
+    "follow_account_uses_matching_account_value",
+    "follow_account_conflict_is_account_wins_without_repair",
+    "follow_account_falls_back_to_device",
+    "account_only_falls_back_to_default_not_device",
+    "device_only_falls_back_to_default",
+    "disabled_preserves_device_value",
+    "no_snapshot_value_is_explicit"
+  ],
+  "file-types": ["typescript.ts", "segment.ts"]
+}

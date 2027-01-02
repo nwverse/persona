@@ -7331,6 +7331,11 @@ export interface ConnectorAction {
   format?: string;
   /** Optional canonical outbound message preview for the approval card. */
   preview?: ApprovalMessagePreview;
+  /**
+   * Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+   * resolves the final state; absent or unrecognized values decode as unknown and fail closed.
+   */
+  outbound_review_state?: OutboundReviewState;
 }
 
 /**
@@ -7347,6 +7352,36 @@ export interface ConnectorDescribeResult {
    * extension's own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
    */
   auto_confirm?: ConnectorAutoConfirm;
+  /**
+   * Optional additive declaration of the write's outbound review state. The server authenticates the declaration and
+   * resolves the final state; absent or unrecognized values decode as unknown and fail closed.
+   */
+  outbound_review_state?: OutboundReviewState;
+}
+
+/**
+ * The outbound review state of a connector write. message means the body must come from the canonical message
+ * preview; external_operation_complete means a complete non-message operation whose untruncated summary describes it;
+ * external_operation_incomplete means the summary omits or truncates approval-critical details; opaque_agent_proxy
+ * wraps an opaque agent or proxy; unknown is any absent or unrecognized declaration. Every non-message state fails
+ * closed.
+ */
+export type OutboundReviewState = "message" | "external_operation_complete" | "external_operation_incomplete" | "opaque_agent_proxy" | "unknown";
+export const OUTBOUND_REVIEW_STATES: readonly OutboundReviewState[] = ["message", "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown"];
+
+/** A OutboundReviewState this app does not know, kept as it came. */
+export interface UnknownOutboundReviewState {
+  unknown: string;
+}
+
+/** A raw OutboundReviewState: one this app knows, or UnknownOutboundReviewState with the raw value. */
+export function parseOutboundReviewState(raw: string): OutboundReviewState | UnknownOutboundReviewState {
+  const known = OUTBOUND_REVIEW_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownOutboundReviewState = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -10732,6 +10767,8 @@ export interface KBUpdateParams {
   remove_people?: string[];
   remove_chats?: string[];
   remove_aliases?: string[];
+  /** A project's code directories to take off, as in dirs. */
+  remove_dirs?: string[];
   remove_projects?: string[];
   name?: string;
   /** A project's: short or long. */
@@ -14566,6 +14603,14 @@ export interface MemoryEntriesResult {
    * most important kept.
    */
   standing_bytes?: number;
+  /**
+   * Optional ordering promise for this page: true means every standing entry on this page precedes every non-standing
+   * entry and all earlier pages contained only standing entries. The manager may then stop following cursors at the
+   * first non-standing row, or at the end of the entries, because later pages cannot add a standing row. Omitted or
+   * false gives no such promise and the manager keeps the normal full pagination. Older hubs ignore this unknown
+   * field.
+   */
+  standing_first?: boolean;
 }
 
 /**

@@ -11,13 +11,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // transferPendingAsks moves supervisor-held cards and untried queued signals to the current assignment.
 // Owner-held cards keep their state; in-doubt relays retain their identity and cannot be replayed to the old recipient.
 // routingMu is held by the caller.
-func (s *Service) transferPendingAsks(ctx context.Context, t Todo) error {
+func (s *Service) transferPendingAsks(ctx context.Context, t todobook.Todo) error {
 	return s.retargetPendingAsksLocked(ctx, "", t.Supervision.Supervisor, map[string]bool{t.ID: true}, t.Supervision.TransferID)
 }
 
@@ -32,14 +33,14 @@ func (s *Service) transferCardBelongsToTodo(tid, machine, session string) bool {
 		return false
 	}
 	canon := s.canonical(machine)
-	if t, ok := s.todos.activeTodo([2]string{canon, session}); ok && t.ID == tid {
+	if t, ok := s.book().ActiveTodo([2]string{canon, session}); ok && t.ID == tid {
 		return true // precise active session->task binding
 	}
-	t, ok := s.todoNow(tid)
+	t, ok := s.book().Now(tid)
 	if !ok {
 		return false
 	}
-	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+	return slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
 		return a.SessionID == session && ((canon == "" && a.MachineID == "") ||
 			(canon != "" && a.MachineID != "" && s.canonical(a.MachineID) == canon))
 	})
@@ -75,11 +76,11 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 		if oldID == "" || (queueTo != oldID && g.To != oldID && g.Recipient != oldID && g.RaisedBy != oldID) {
 			return false
 		}
-		cur, ok := s.todoNow(todoID)
+		cur, ok := s.book().Now(todoID)
 		if !ok || cur.ClosedForGood() || cur.Cancelled() {
 			return false
 		}
-		if supervisorOf(cur) == target {
+		if todobook.SupervisorOf(cur) == target {
 			return true
 		}
 		if s.agentSupervised(cur) {
@@ -154,7 +155,7 @@ func (s *Service) retargetPendingAsksLocked(ctx context.Context, oldID, target s
 		// actual supervisor remains a leader session.
 		assignments = map[string]bool{}
 		for id := range todos {
-			if cur, ok := s.todoNow(id); ok && supervisorOf(cur) == target && cur.Supervision != nil {
+			if cur, ok := s.book().Now(id); ok && todobook.SupervisorOf(cur) == target && cur.Supervision != nil {
 				assignments[id] = true
 				snapshot.BindTransfer(id, cur.Supervision.TransferID)
 			}
@@ -234,7 +235,7 @@ func (s *Service) currentSupervisorSignal(g supervisequeue.Signal) supervisequeu
 		return g // a send already bound to a conversation keeps its destination
 	}
 	if g.Kind != supervisequeue.SigAsk {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision.Assigned() && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated {
+		if t, ok := s.book().Now(g.Todo); ok && t.Supervision.Assigned() && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated {
 			to := t.Supervision.Supervisor
 			if (g.TodoV2Wake() || g.IsStop()) && s.agentSupervised(t) {
 				to = "" // the worker signal goes through leaderRoute to the assigned Agent session
@@ -252,7 +253,7 @@ func (s *Service) currentSupervisorSignal(g supervisequeue.Signal) supervisequeu
 		g.To = to
 		g.BatchTo, g.BatchUntil = "", time.Time{}
 	} else if gone && step == "0" {
-		if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() {
+		if t, ok := s.book().Now(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() {
 			g.To = t.Supervision.Supervisor
 		}
 	}

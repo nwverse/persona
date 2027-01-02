@@ -12,7 +12,7 @@ import (
 )
 
 func TestCatchupWindowRoutes(t *testing.T) {
-	_, mux, d := adminEnv(t)
+	_, mux, d, _ := adminEnv(t)
 	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()

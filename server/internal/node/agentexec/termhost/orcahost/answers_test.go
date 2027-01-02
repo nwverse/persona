@@ -43,12 +43,14 @@ func (chatsLocal) AppendClosed(rows []*orcawire.SessionRow, _ map[string]bool, _
 	return rows
 }
 
-func (chatsLocal) Flush()                                         {}
-func (chatsLocal) PublishChats(map[string]string)                 {}
-func (chatsLocal) PublishBotHomes(*BotHomes)                      {}
-func (chatsLocal) Preview(text string) string                     { return text }
-func (chatsLocal) LauncherModelLimit() int                        { return 200 }
-func (chatsLocal) ToolSummary(_ string, _ json.RawMessage) string { return "rm -rf build" }
+func (chatsLocal) Flush()                         {}
+func (chatsLocal) PublishChats(map[string]string) {}
+func (chatsLocal) PublishBotHomes(*BotHomes)      {}
+
+func chatsDeps() BridgeDeps {
+	l := chatsLocal{}
+	return NewBridgeDeps(l, l, nil)
+}
 
 // cardHub is the other end of a bridge on the fake chats: it takes the bridge's rows and cards, and ends a card when it
 // is told to.
@@ -114,7 +116,7 @@ func runCards(t *testing.T, o *orcaisotest.Chats) *cardHub {
 	}
 	ended := make(chan struct{})
 	go func() { _ = peer.Serve(ctx, hubEnd) }()
-	h.bridge = NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, chatsLocal{}, t.Logf)
+	h.bridge = NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, bridgeEnd, chatsDeps(), t.Logf)
 	go func() {
 		defer close(ended)
 		_ = h.bridge.Run(ctx, "test", "instance", 15*time.Millisecond, 15*time.Millisecond, time.Hour)
@@ -337,7 +339,7 @@ func TestOrcaModesOnlyOrcaChanges(t *testing.T) {
 		r := h.row(orcaisotest.ChatID)
 		return r != nil && r.Capabilities != nil && slices.Equal(r.Capabilities.PermissionModes, []string{"acceptEdits", "plan"})
 	})
-	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, chatsLocal{}, t.Logf)
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, chatsDeps(), t.Logf)
 	head := func(o *orcart.Options) { b.heads[orcaisotest.ChatID] = &orcaHead{opts: o} }
 	set := func(mode, effort string) error {
 		return b.setModes(t.Context(), orcaisotest.ChatID, "claude", mode, effort, "")

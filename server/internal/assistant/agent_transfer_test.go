@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,7 +19,7 @@ func TestAgentTransferPreservesRunningWorkAndRoutesSupervision(t *testing.T) {
 	ctx := t.Context()
 	task := onBoxTask(t, s, "work0001", "conv1", false, "Checks pass")
 	s.briefFor(ctx, s.callerOrigin(ctx, "conv1"), task, []string{"Checks pass"}, 30)
-	before, _ := s.todoNow(task.ID)
+	before, _ := s.book().Now(task.ID)
 	brief, ok := s.tbriefs.OfTodo(s, task.ID)
 	failSupervisionIf(t, !ok, "missing original task brief")
 	f.mu.Lock()
@@ -28,7 +29,7 @@ func TestAgentTransferPreservesRunningWorkAndRoutesSupervision(t *testing.T) {
 	for _, destination := range []string{"lead0001", "lead0001", "conv1"} {
 		out, err := s.runTool(ctx, "server", "conv1", "agent_transfer", transferArgs("box", "work0001", destination))
 		failSupervisionIf(t, err != nil || !strings.Contains(out, task.ID) || !strings.Contains(out, "Use agent_transfer with the previous supervisor to move it back."), "transfer to %s: %s %v", destination, out, err)
-		after, _ := s.todoNow(task.ID)
+		after, _ := s.book().Now(task.ID)
 		if after.Supervision == nil || after.Supervision.Supervisor != destination || after.Origin != before.Origin ||
 			after.Title != before.Title || after.Notes != before.Notes || after.DoneAt != nil ||
 			!reflect.DeepEqual(after.Agents, before.Agents) || after.Supervision.ExpectMinutes != before.Supervision.ExpectMinutes ||
@@ -47,9 +48,7 @@ func TestAgentTransferPreservesRunningWorkAndRoutesSupervision(t *testing.T) {
 	if err != nil || len(items) != 1 {
 		t.Fatalf("an idempotent transfer duplicated the direction's card: %d %v", len(items), err)
 	}
-	s.todos.mu.RLock()
-	count := len(s.todos.todos)
-	s.todos.mu.RUnlock()
+	count := len(s.book().TreeRows())
 	failSupervisionIf(t, count != 1, "transfer made another task")
 	assertNoAgentControlCalls(t, f, callsBefore)
 }
@@ -59,7 +58,7 @@ func TestAgentTransferLeadHandsOffOwnTask(t *testing.T) {
 	ctx := t.Context()
 	task := onBoxTask(t, s, "leadw001", "lead0001", false, "Checks pass")
 	s.briefFor(ctx, s.callerOrigin(ctx, "lead0001"), task, []string{"Checks pass"}, 30)
-	before, _ := s.todoNow(task.ID)
+	before, _ := s.book().Now(task.ID)
 	brief, ok := s.tbriefs.OfTodo(s, task.ID)
 	failSupervisionIf(t, !ok, "missing original task brief")
 	f.mu.Lock()
@@ -68,7 +67,7 @@ func TestAgentTransferLeadHandsOffOwnTask(t *testing.T) {
 
 	checkPreserved := func(destination string) {
 		t.Helper()
-		after, _ := s.todoNow(task.ID)
+		after, _ := s.book().Now(task.ID)
 		if after.Supervision == nil || after.Supervision.Supervisor != destination || after.Origin != before.Origin ||
 			after.Title != before.Title || after.Notes != before.Notes || after.DoneAt != nil ||
 			!reflect.DeepEqual(after.Agents, before.Agents) || after.Supervision.ExpectMinutes != before.Supervision.ExpectMinutes ||
@@ -125,9 +124,7 @@ func TestAgentTransferLeadHandsOffOwnTask(t *testing.T) {
 	}
 	checkPreserved("lead0001")
 
-	s.todos.mu.RLock()
-	count := len(s.todos.todos)
-	s.todos.mu.RUnlock()
+	count := len(s.book().TreeRows())
 	failSupervisionIf(t, count != 1, "transfer made another task")
 	assertNoAgentControlCalls(t, f, callsBefore)
 }
@@ -163,7 +160,7 @@ func TestAgentTransferRefusesWithoutChangingTheLedger(t *testing.T) {
 			onBoxTask(t, s, "lead2001", "lead0002", false, "Checks pass")
 			onBoxTask(t, s, "sidew001", "side0001", false, "Checks pass")
 			tldr := onBoxTask(t, s, "tldr0001", "conv1", false, "Checks pass")
-			if _, _, err := s.updateSupervision(t.Context(), tldr.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(t.Context(), tldr.ID, func(v *todobook.Supervision) bool {
 				v.Supervisor = leaderRef("box", "leader01")
 				return true
 			}); err != nil {
@@ -213,7 +210,7 @@ func TestUSM05SpaceAdoption(t *testing.T) {
 		t.Fatal("peer adopted another conversation's agent")
 	}
 	requireSupervisionOK(t, supervisionEditError(s.toolAgentSupervise(t.Context(), "lead-space", args)))
-	if got := todoNow(s, task.ID); supervisorOf(got) != "lead-space" || got.DirectionID != "" {
+	if got := todoNow(s, task.ID); todobook.SupervisorOf(got) != "lead-space" || got.DirectionID != "" {
 		t.Fatal(got)
 	}
 }
@@ -227,14 +224,14 @@ func TestUSM06Transfers(t *testing.T) {
 	for _, to := range []string{"side0001", "lead0001", "side0001", "conv1"} {
 		requireSupervisionOK(t, supervisionEditError(s.planSupervisor(ctx, from, to)))
 		requireSupervisionOK(t, supervisionEditError(s.toolAgentTransfer(ctx, from, transferArgs("box", "work0001", to))))
-		if got := todoNow(s, task.ID); supervisorOf(got) != to || got.DirectionID == "side0001" {
+		if got := todoNow(s, task.ID); todobook.SupervisorOf(got) != to || got.DirectionID == "side0001" {
 			t.Fatal(got)
 		}
 		from = to
 	}
 	for _, to := range []string{"side0001", "lead0001", "side0001", "conv1"} {
 		requireSupervisionOK(t, supervisionEditError(s.reorganizeTodos(ctx, todoReorganizeRequest{IDs: []string{task.ID}, DirectionID: &to, TransferSupervision: true})))
-		if got := todoNow(s, task.ID); supervisorOf(got) != to || got.DirectionID == "side0001" {
+		if got := todoNow(s, task.ID); todobook.SupervisorOf(got) != to || got.DirectionID == "side0001" {
 			t.Fatal(got)
 		}
 	}
@@ -260,7 +257,7 @@ func TestTransferredTaskRejectsFormerSpaceSupervisor(t *testing.T) {
 		if _, err := s.toolTodoUpdate(ctx, "server", "side0001", []byte(`{"id":"`+task.ID+`","notes":"overwritten"}`)); err == nil {
 			t.Fatal("notes changed")
 		}
-		if got := todoNow(s, task.ID); supervisorOf(got) != to || got.Notes != task.Notes {
+		if got := todoNow(s, task.ID); todobook.SupervisorOf(got) != to || got.Notes != task.Notes {
 			t.Fatal(got)
 		}
 	}

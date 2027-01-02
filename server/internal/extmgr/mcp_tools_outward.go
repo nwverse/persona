@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
@@ -289,9 +288,9 @@ func mcpWriteEncode(v any) (json.RawMessage, error) {
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
-// mcpOutwardAuditStore records an approved outward write's sent-as-user row and settles its outcome (db.DB).
+// mcpOutwardAuditStore records an approved outward write's sent-as-user row and settles its outcome (sentstore.Store).
 type mcpOutwardAuditStore interface {
-	RecordSentAsUser(ctx context.Context, s db.SentAsUser) (int64, error)
+	RecordSentAsUser(ctx context.Context, s connectorwire.SentAsUser) (int64, error)
 	SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error
 }
 
@@ -333,7 +332,7 @@ func (h *Manager) mcpOutwardApply(ctx context.Context, by asker, t offeredTool, 
 	if sent != draft {
 		editedFrom = draft
 	}
-	st, _ := h.store.(mcpOutwardAuditStore)
+	st, _ := h.sentLedgerStore().(mcpOutwardAuditStore)
 	if st == nil {
 		return args, func(bool) {}, nil
 	}

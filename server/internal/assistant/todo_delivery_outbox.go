@@ -67,7 +67,7 @@ func (s *Service) enqueueTodoWake(ctx context.Context, g supervisequeue.Signal, 
 	if !s.supervisionAllowed(ctx, g) {
 		return nil
 	}
-	if t, ok := s.todoNow(g.Todo); ok && s.reporterStopped(ctx, t.Origin) {
+	if t, ok := s.book().Now(g.Todo); ok && s.reporterStopped(ctx, t.Origin) {
 		return nil
 	}
 	box, ok := s.todoOutbox()
@@ -104,7 +104,7 @@ func (s *Service) outboxOwnsReviewWake(ctx context.Context, g supervisequeue.Sig
 	if g.Kind != supervisequeue.SigReview || g.Recipient != "" {
 		return false, nil
 	}
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != todobook.ReviewParked {
 		return false, nil
 	}
@@ -314,7 +314,7 @@ func (s *Service) todoSessionReceipt(ctx context.Context, to todoruntime.Transpo
 	}), nil
 }
 
-func (s *Service) beginTodoLeaderDelivery(ctx context.Context, lead TodoAgent, list []supervisequeue.Signal) (string, []todoruntime.Envelope, error) {
+func (s *Service) beginTodoLeaderDelivery(ctx context.Context, lead todobook.TodoAgent, list []supervisequeue.Signal) (string, []todoruntime.Envelope, error) {
 	if !slices.ContainsFunc(list, supervisequeue.Signal.HasTodoDelivery) {
 		return "", nil, nil
 	}

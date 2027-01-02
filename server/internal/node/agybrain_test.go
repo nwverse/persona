@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,10 +29,9 @@ func agyTerminalNode(t *testing.T) (*Node, string) {
 	n, _, _ := herdrNode(t)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", t.TempDir())
 	row := "agy-" + agyTestID
-	n.runtimes = newRuntimeRegistry()
-	companion := n.runtimes.add(nil)
-	readyAs(companion, agyAgent, "")
-	n.runtimes.setSessions(companion, []proto.Session{{SessionID: row, Agent: agyAgent, Status: proto.StatusIdle}})
+	n.runtimes = newRuntimeDir()
+	companion := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyAgent})
+	n.runtimes.SetSessions(companion, []proto.Session{{SessionID: row, Agent: agyAgent, Status: proto.StatusIdle}})
 	return n, row
 }
 
@@ -46,7 +47,7 @@ func TestAgyTerminalWithoutLockRefusesNotForks(t *testing.T) {
 		}
 	}
 	// Nor through a route the manager leased to the companion, nor as a side chat (its native fork loads it).
-	route := proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeRouteID(agyAgent, row)}
+	route := proto.SessionRouteRef{Kind: proto.SessionRouteRuntime, ID: runtimeowner.RouteID(agyAgent, row)}
 	_, err := request(t, n, "session.send", map[string]any{"session_id": row, "text": "hi", "client_msg_id": "c-route", "route": route})
 	if code, _ := refusalOf(t, err); code != codeAgyInTerminal {
 		t.Fatalf("routed send: %v, want %s", err, codeAgyInTerminal)

@@ -459,6 +459,55 @@ func TestClipOverCardTextMatchesHostBound(t *testing.T) {
 	})
 }
 
+// An unchanged receipt put batched with a brand-new message index must keep the
+// receipt revision: the head's FirstSeq belongs to the index op. The next
+// receipt save must still CAS-match the receipt key instead of conflict.
+func TestIdenticalReceiptBytesWithNewIndexKeepsRevision(t *testing.T) {
+	ctx := t.Context()
+	records := newFakeRecords()
+	service := &Service{cfg: config{records: records}}
+	key := receiptKeyOf("same-bytes")
+	doc := &receiptDoc{
+		Ref: "same-bytes", Fingerprint: "fp", State: segSent, MessageID: "om_1",
+		Segments: []segmentDoc{{Index: 0, Kind: "card", UUID: "u", State: segSent, MessageID: "om_1"}},
+	}
+	if err := service.saveReceipt(ctx, key, doc, ""); err != nil {
+		t.Fatal(err)
+	}
+	revision := doc.revision
+
+	if err := service.saveReceipt(ctx, key, doc, "om_1"); err != nil {
+		t.Fatalf("index-only batch failed: %v", err)
+	}
+	if doc.revision != revision {
+		t.Fatalf("receipt revision advanced %d -> %d from the index sequence", revision, doc.revision)
+	}
+	if doc.pendingIndex != "" {
+		t.Fatalf("pending index must clear after a successful indexed commit, got %q", doc.pendingIndex)
+	}
+
+	// The following save carries identical receipt bytes and no index; it must
+	// match the receipt's own revision rather than the index's sequence.
+	if err := service.saveReceipt(ctx, key, doc, ""); err != nil {
+		t.Fatalf("save after an index-only batch must not conflict: %v", err)
+	}
+	if doc.revision != revision {
+		t.Fatalf("receipt revision moved after repeat save: %d -> %d", revision, doc.revision)
+	}
+
+	ref, err := service.receiptForMessage(ctx, "om_1")
+	if err != nil || ref != key {
+		t.Fatalf("message index lookup = %q, %v", ref, err)
+	}
+	loaded, found, err := service.loadReceipt(ctx, key)
+	if err != nil || !found {
+		t.Fatalf("reload receipt: found=%v err=%v", found, err)
+	}
+	if loaded.revision != revision {
+		t.Fatalf("stored receipt revision = %d, want %d", loaded.revision, revision)
+	}
+}
+
 // A policy refresh and the reverse message index both consume revisions from
 // the same collection. Neither may invalidate the next write to our receipt.
 func TestRapidReceiptRevisionsAcrossWrites(t *testing.T) {
@@ -489,6 +538,27 @@ func TestRapidReceiptRevisionsAcrossWrites(t *testing.T) {
 				before := doc.revision
 				if err := service.saveReceipt(ctx, key, doc, ""); err != nil || before != doc.revision {
 					rt.Fatalf("idempotent write advanced the receipt: %v", err)
+				}
+			}
+			if state == segSent && rapid.Bool().Draw(rt, "extra index") {
+				// The receipt bytes are identical; only a fresh index op changes
+				// the batch head. Its sequence must never become the receipt rev.
+				before := doc.revision
+				extra := fmt.Sprintf("message-%d", rapid.IntRange(1, 1<<30).Draw(rt, "extra index id"))
+				if err := service.saveReceipt(ctx, key, doc, extra); err != nil {
+					rt.Fatal(err)
+				}
+				if doc.revision != before {
+					rt.Fatalf("index-only batch advanced receipt revision %d -> %d", before, doc.revision)
+				}
+				if err := service.saveReceipt(ctx, key, doc, ""); err != nil {
+					rt.Fatalf("write after index-only batch conflicted: %v", err)
+				}
+				if doc.revision != before {
+					rt.Fatalf("follow-up write advanced receipt revision %d -> %d", before, doc.revision)
+				}
+				if ref, err := service.receiptForMessage(ctx, extra); err != nil || ref != key {
+					rt.Fatalf("extra index %q missing: ref=%q err=%v", extra, ref, err)
 				}
 			}
 			if rapid.Bool().Draw(rt, "restart") {

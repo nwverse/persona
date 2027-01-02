@@ -47,26 +47,24 @@ func (n *Node) checkTaskDirectory(id, cwd, launcher string) error {
 	st, ok := n.state.Get(id)
 	savedCwd, savedLauncher := st.Cwd(), st.Launcher()
 	launcher = launcherOr(launcher, savedLauncher)
-	if row, owner, listed := n.runtimes.rowOf(id); listed {
+	if row, owner, listed := n.runtimes.RowOf(id); listed {
 		previous := row.Launcher
 		if previous == "" {
 			if ok && savedLauncher != "" && n.assistantRuntime(savedLauncher) == owner {
 				previous = savedLauncher
 			} else {
-				owner.mu.Lock()
-				previous = owner.hello.Launcher
-				owner.mu.Unlock()
+				previous = owner.Facts().Hello().Launcher
 			}
 		}
 		// Match the sender's stored-launcher precedence before falling back to the runtime owner.
 		launcher = launcherOr(launcher, previous)
-		if !owner.assistant() || n.assistantRuntime(launcher) != owner || previous != launcher {
+		if !owner.Assistant() || n.assistantRuntime(launcher) != owner || previous != launcher {
 			return errors.New("task execution context differs from this conversation; start a new conversation")
 		}
 		savedCwd, savedLauncher, ok = row.Cwd, previous, true
 	}
 	if !ok {
-		if _, _, known := n.runtimes.belongs(id); known || n.runtimeResumablePending(id, launcher) {
+		if _, _, known := n.runtimes.Belongs(id); known || n.runtimeResumablePending(id, launcher) {
 			return i18n.Err("assistant-schedule.execution_context_unavailable") // known or still-starting runtime ownership is not proof of a gone conversation
 		}
 		return fmt.Errorf("conversation %s is gone", id)

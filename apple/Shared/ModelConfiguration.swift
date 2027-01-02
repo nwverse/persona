@@ -253,6 +253,13 @@ nonisolated struct ModelConfiguration: Decodable, Sendable {
     var permissionTier: String? = nil
     var permissionTierExplicit: Bool? = nil
     var permissionTiers: [String]? = nil
+    /// Canonical 3+1 permission policy projection and migration state (`GET /api/v1/model-config`, #51621).
+    /// Decoded leniently so an unreadable projection never drops the rest of the configuration.
+    var permissionPolicyRaw: LenientPermissionPolicyProjection? = nil
+    var permissionMigrationRaw: LenientPermissionMigrationView? = nil
+    var permissionTierMigrationHint: String? = nil
+    var permissionPolicy: PermissionPolicyProjection? { permissionPolicyRaw?.value }
+    var permissionMigration: PermissionMigrationView? { permissionMigrationRaw?.value }
 
     enum CodingKeys: String, CodingKey {
         case purposes, providers
@@ -262,6 +269,32 @@ nonisolated struct ModelConfiguration: Decodable, Sendable {
         case permissionTier = "permission_tier"
         case permissionTierExplicit = "permission_tier_explicit"
         case permissionTiers = "permission_tiers"
+        case permissionPolicyRaw = "permission_policy"
+        case permissionMigrationRaw = "permission_migration"
+        case permissionTierMigrationHint = "permission_tier_migration_hint"
+    }
+}
+
+/// Decodes a canonical 3+1 policy projection leniently: a missing or unreadable value reads as nil instead of
+/// failing the whole model-configuration response.
+nonisolated struct LenientPermissionPolicyProjection: Decodable, Equatable, Sendable {
+    let value: PermissionPolicyProjection?
+
+    init(value: PermissionPolicyProjection?) { self.value = value }
+
+    init(from decoder: Decoder) throws {
+        value = try? PermissionPolicyProjection(from: decoder)
+    }
+}
+
+/// Decodes the 3+1 migration view leniently beside the policy.
+nonisolated struct LenientPermissionMigrationView: Decodable, Equatable, Sendable {
+    let value: PermissionMigrationView?
+
+    init(value: PermissionMigrationView?) { self.value = value }
+
+    init(from decoder: Decoder) throws {
+        value = try? PermissionMigrationView(from: decoder)
     }
 }
 

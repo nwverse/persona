@@ -456,7 +456,7 @@ func (h *Hub) ManagerReadChanged() {
 }
 
 func (h *Hub) OwnsList(owner string) bool          { return h.ownsList(owner) }
-func (h *Hub) FleetLeft(keep func(id string) bool) { h.fleetLeft(keep) }
+func (h *Hub) FleetLeft(keep func(id string) bool) { h.trust.FleetLeft(keep) }
 func (h *Hub) WatchAgain(order []*Machine)         { h.watchAgain(order) }
 func (h *Hub) ConnectionEndedIf(m *Machine, why string, current func() bool) {
 	h.connectionEndedIf(m, why, current)

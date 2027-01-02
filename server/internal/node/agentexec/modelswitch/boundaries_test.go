@@ -186,7 +186,7 @@ func TestModelCommandPrefixBoundaryAndBlankRecord(t *testing.T) {
 		before:  "idle\n",
 		screens: []string{scrollback},
 	}
-	err := RunModelCommand(context.Background(), p, "s1", "p1", "opus", "/model opus", "", "opus[1m]", 0, q)
+	err := RunModelCommand(context.Background(), p, p, p.timing(), "s1", "p1", "opus", "/model opus", "", "opus[1m]", 0, q)
 	if !errors.As(err, &ModelUnconfirmed{}) {
 		t.Fatalf("queued /model opus falsely confirmed by /model opus[1m] scrollback: err=%v noted=%v", err, p.noted)
 	}

@@ -45,7 +45,7 @@ func (h *Manager) subscriptionsShown() bool { return h.subs.Shown() }
 // startSubscriptions makes the service and starts its runner (after the connectors, so it finds them).
 func (h *Manager) startSubscriptions(ctx context.Context) {
 	var store subscriptions.Store
-	if d, ok := h.store.(subscriptions.DB); ok {
+	if d, ok := subscriptions.DBOf(h.store); ok {
 		store = subscriptions.NewDBStore(d)
 	} else {
 		store = subscriptions.NewMemStore() // no database (tests): kept in memory only

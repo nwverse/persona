@@ -90,6 +90,7 @@ func (c *Component) searchLoadIncremental(ctx context.Context, st searchStore, i
 	defer c.search.mu.Unlock()
 	c.search.cursors, c.search.readRev, c.search.readAt, c.search.retry, c.search.refusal, c.search.gone = nil, nil, nil, nil, nil, nil
 	c.search.missingRev = nil
+	c.search.refusalsDirty = false
 	c.search.prefix = map[searchKey]string{}
 	c.search.clearVerifyLocked()
 	c.search.init()

@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -164,29 +163,6 @@ func TestAgentStartWithoutUltracodeWhenRefused(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.starts) != 2 || f.agents != 1 {
 		t.Fatalf("starts %v, agents %d: want one refused start and one agent", f.starts, f.agents)
-	}
-}
-
-// Only a refusal of ultracode, of a start that asked for it, starts again without it.
-func TestUltracodeRefusal(t *testing.T) {
-	asked := map[string]any{"ultracode": true}
-	for _, c := range []struct {
-		name   string
-		err    error
-		params map[string]any
-		want   bool
-	}{
-		{"unsupported", &rpc.Error{Code: "ultracode_unsupported", Message: "x"}, asked, true},
-		{"old node", &rpc.Error{Code: proto.CodeNodeOutdated, Message: "x"}, asked, true},
-		{"not asked", &rpc.Error{Code: "ultracode_unsupported", Message: "x"}, map[string]any{}, false},
-		{"another refusal", &rpc.Error{Code: "codex_needs_prompt", Message: "x"}, asked, false},
-		{"not a refusal", errors.New("connection reset"), asked, false},
-		{"no error", nil, asked, false},
-	} {
-		s, _ := newTaskService(t)
-		if _, got := s.ultracodeRefusal(context.Background(), c.err, c.params); got != c.want {
-			t.Errorf("%s: refused %v, want %v", c.name, got, c.want)
-		}
 	}
 }
 

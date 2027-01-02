@@ -102,7 +102,7 @@ func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
 // modeSite is the run of session id in pane as this connection knows it now.
 func (n *Node) modeSite(id, pane string) modelpool.ModeSite {
 	st, _ := n.state.Get(id)
-	pid, process := n.hooks.Process(id)
+	pid, process := n.flow.Turns().Process(id)
 	return modelpool.NewModeSite(id, pane, n.logical.Generation(), st.PaneRun(), st.StartedAt(), st.Incarnation(), pid, process)
 }
 
@@ -155,10 +155,10 @@ func (n *Node) correctMode(pane string, r modelpool.ModeRead, text string) {
 	}
 }
 
-// watchPlan watches the TUI footer while a plan card is open: when the terminal decides the plan it calls decidedHere
+// WatchPlan watches the TUI footer while a plan card is open: when the terminal decides the plan it calls decidedHere
 // once and moves the session to the recorded PlanThen mode if the terminal picked another. It ends with the run and the
 // connection it began on.
-func (n *Node) watchPlan(id string, watch, every time.Duration, decidedHere func()) (stop func()) {
+func (n *Node) WatchPlan(id string, watch, every time.Duration, decidedHere func()) (stop func()) {
 	want, run := n.planThen(id), n.modeSite(id, "")
 	ctx, cancel := context.WithTimeout(context.Background(), watch)
 	go func() {
@@ -179,7 +179,7 @@ func (n *Node) watchPlan(id string, watch, every time.Duration, decidedHere func
 	return cancel
 }
 
-// lookAtPlan is one look of watchPlan, which is over once it says so. It reads, decides and presses in one turn of the
+// lookAtPlan is one look of WatchPlan, which is over once it says so. It reads, decides and presses in one turn of the
 // session's modesInput: a change from the app comes whole before the read or whole after the keys.
 func (n *Node) lookAtPlan(ctx context.Context, id, want string, run modelpool.ModeSite, decidedHere func()) (over bool) {
 	unlock, err := n.books().Picks().Input().Enter(ctx, id)

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -46,7 +47,7 @@ func newOrcaCloseFixture(t *testing.T) orcaCloseFixture {
 	}
 	pane := created.Pane.String()
 	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(ctx, h, pane, sidA), "claude", cwd, "", "", false)
-	n.bindPaneSeen(pane, sidA, time.Now)
+	n.BindPaneSeen(pane, sidA, time.Now)
 	st, _ := recordtest.Get(n.state, sidA)
 	if st.OrcaTerminal == nil || mark.pane != pane {
 		t.Fatalf("new Orca tab has no ownership record: %+v", st.OrcaTerminal)
@@ -113,7 +114,7 @@ func TestOrcaCloseAfterExitVerifiesIdleOriginal(t *testing.T) {
 			case "moved":
 				f.o.Move(f.owner.Handle, "tab_elsewhere", "leaf_elsewhere")
 			case "rebound during check":
-				before = func() error { f.n.bindPaneSeen(f.owner.Pane, sidB, time.Now); return nil }
+				before = func() error { f.n.BindPaneSeen(f.owner.Pane, sidB, time.Now); return nil }
 			case "process changed":
 				before = func() error {
 					f.h.inspectCloseShell = func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool) {
@@ -163,7 +164,7 @@ func TestOrcaRekeyedFinishedTerminalKeepsItsOwner(t *testing.T) {
 			if key := f.o.Orphan(f.owner.Handle); key == "" || key == host.ParsePane(f.owner.Pane).ID {
 				t.Fatal("fixture did not re-key its terminal")
 			}
-			listed, err := f.n.listPanes(t.Context())
+			listed, err := f.n.browser().ListPanes(t.Context(), f.n.defaultKind)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -213,7 +214,7 @@ func TestOrcaGraceCloseLooksAgain(t *testing.T) {
 		looks int // at the shell: at rest, original, screen unchanged, still original
 		comes func(n *Node, pane string)
 	}{
-		{"viewer", 4, func(n *Node, pane string) { n.terms.Set(panePrefix+pane, newTestStream(func() {}, nil)) }},
+		{"viewer", 4, func(n *Node, pane string) { n.terms.Set(scan.PanePrefix+pane, newTestStream(func() {}, nil)) }},
 		{"Codex start", 3, markStarting},
 	} {
 		for at := 1; at <= tc.looks; at++ {
@@ -325,7 +326,7 @@ func TestOrcaFinishedTerminalSurvivesNodeRestart(t *testing.T) {
 	n.hosts = host.NewRegistry(f.h)
 	recordtest.Load(n.state, map[string]recordtest.Row{sidA: st})
 	n.panes = boundPanes(n.state.Panes())
-	listed, err := n.listPanes(t.Context())
+	listed, err := n.browser().ListPanes(t.Context(), n.defaultKind)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +455,7 @@ func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
 				f.o.SetBoxScreen(f.owner.Handle, "❯", "unfinished draft")
 			case "viewer":
 				f.n.mu.Lock()
-				f.n.terms.Set(panePrefix+target.PaneID, &termStream{})
+				f.n.terms.Set(scan.PanePrefix+target.PaneID, &termStream{})
 				f.n.mu.Unlock()
 			case "wrong session":
 				writeClaudePID(t, f.n.home, target.PID, sidB)
@@ -485,5 +486,31 @@ func TestOrcaTaskTerminalCloseAfterAcceptance(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestOrcaNameTabClaimsDelayedTerminalOwner(t *testing.T) {
+	n, _, o, _, home := orcaNode(t)
+	h := n.hosts.Get(host.Orca).(*orcaHost)
+	cwd := mkdir(t, home+"/project")
+	o.SetWorktrees(orcarttest.Worktree("wt", cwd, "refs/heads/main"))
+	o.SetTerminals(orcarttest.Terminal("term_user", "tab_user", "leaf_user", "wt", cwd, "", "Shell", ""))
+	created, err := n.newTab(t.Context(), h, cwd, "", "Agent", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane := created.Pane.String()
+	n.state.StartOtherAgent(sidA, n.resolveAlias, startPlaceOf(t.Context(), h, pane, ""), "codex", cwd, "", "", false)
+	n.BindPaneSeen(pane, sidA, time.Now)
+	if st, _ := recordtest.Get(n.state, sidA); st.OrcaTerminal != nil {
+		t.Fatalf("expected no receipt before NameTab, got %+v", st.OrcaTerminal)
+	}
+	n.reclaimer().NameTab(t.Context(), pane, sidA)
+	st, _ := recordtest.Get(n.state, sidA)
+	if st.OrcaTerminal == nil || st.OrcaTerminal.Pane != pane || st.OrcaTerminal.RootPID <= 0 || st.OrcaTerminal.RootStart == "" {
+		t.Fatalf("NameTab did not persist Orca ownership receipt: %+v", st.OrcaTerminal)
+	}
+	if got := h.ClaimTerminalOwner(pane, sidB); got != nil {
+		t.Fatalf("ClaimTerminalOwner leaked receipt to another session: %+v", got)
 	}
 }

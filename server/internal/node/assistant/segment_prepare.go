@@ -137,7 +137,7 @@ func (d Segments) Request(ctx context.Context, method string, p map[string]any, 
 		return nil, errors.New("segment start returned no identity")
 	}
 	if !state.PrepareSegment(reply.SessionID, operation) {
-		return nil, W122SegmentMissingGeneration(ctx)
+		return nil, SegmentMissingGeneration(ctx)
 	}
 	if workspace {
 		return preparedWorkspaceReply(reply.SessionID)

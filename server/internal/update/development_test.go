@@ -2,6 +2,7 @@ package update
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 )
 
@@ -60,6 +62,8 @@ func TestDevelopmentRequestStreamsBackupWhileHelperRuns(t *testing.T) {
 	const private = "fixture-private-diagnostic"
 	for name, source := range map[string]string{
 		"pg_dump": `import os, pathlib, sys, time
+if "--schema-only" in sys.argv:
+    sys.exit(0)
 print("fixture-private-diagnostic", file=sys.stderr)
 print('{"phase":"backing_up","step":"archive_programs","step_index":4,"step_total":5,"bytes_done":999999}')
 pathlib.Path(sys.argv[-1]).write_bytes(b"PGDMP" + bytes(1024))
@@ -70,6 +74,7 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
     time.sleep(0.02)
 `,
 		"pg_restore": "print('fixture dump inventory')\n",
+		"psql":       "import sys\nprint('fixture-point', flush=True)\nsys.stdin.read()\n",
 	} {
 		if err := os.WriteFile(filepath.Join(tools, name), []byte("#!"+python+"\n"+source), 0700); err != nil {
 			t.Fatal(err)
@@ -103,14 +108,20 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	var saved DevelopmentBackup
 	var events []DevelopmentProgress
 	var gateErr, resumeErr error
-	resume := func() {
-		// Packaging must finish from the pinned file after its live name goes away.
-		resumeErr = os.Remove(binary)
+	pause := func(context.Context) (func(), error) {
+		if staged, _ := filepath.Glob(filepath.Join(store, ".incomplete-*", "files")); len(staged) != 1 {
+			t.Errorf("writers paused before the staging copy: %v", staged)
+		}
+		return func() {
+			// Packaging must finish from the pinned file after its live name goes away,
+			// and a file written now is too late for this snapshot.
+			resumeErr = errors.Join(os.Remove(binary), os.WriteFile(filepath.Join(home, "uploads", "late"), nil, 0600))
+		}, nil
 	}
 	err = DevelopmentRequest(ctx, &DevelopmentConfig{Backup: DevelopmentBackupConfig{Builtin: true, Directory: store}}, dir, "backup",
 		map[string]any{"runtime": home, "candidate": DevelopmentCandidate{Commit: strings.Repeat("a", 40)},
 			"platform": "linux-amd64", "executables": map[string]string{"personad": binary}},
-		&saved, resume, func(p DevelopmentProgress) {
+		&saved, pause, func(p DevelopmentProgress) {
 			events = append(events, p)
 			if p.Step == "database_dump" && p.ItemDone != nil && *p.ItemDone == 0 &&
 				p.BytesDone != nil && *p.BytesDone == 1029 && p.BytesPerSecond != nil && *p.BytesPerSecond > 0 {
@@ -123,7 +134,7 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	if err != nil || gateErr != nil || saved.ID == "" || saved.Retained != 1 {
 		t.Fatalf("backup result %+v, helper %v, gate %v", saved, err, gateErr)
 	}
-	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID, "files.tar.gz"),
+	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID),
 		[]string{"root-0", "root-0/hub.json", "root-0/uploads", "root-0/uploads/attachment"})
 	var steps []string
 	for _, p := range events {
@@ -132,7 +143,7 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 			t.Fatalf("step order differs from progress: %+v", p)
 		}
 	}
-	if got := slices.Compact(steps); !slices.Equal(got, []string{"preflight", "quiesce", "database_dump", "archive_files", "resume_writers", "archive_programs", "verify_snapshot"}) {
+	if got := slices.Compact(steps); !slices.Equal(got, []string{"preflight", "archive_files", "quiesce", "resume_writers", "database_dump", "archive_programs", "verify_snapshot"}) {
 		t.Fatalf("backup steps: %v", got)
 	}
 	var lastDump *DevelopmentProgress
@@ -185,19 +196,30 @@ while not pathlib.Path(os.environ["FIXTURE_DUMP_CONTINUE"]).exists():
 	})
 }
 
-func assertDevelopmentArchiveMembers(t *testing.T, archive string, want []string) {
+func assertDevelopmentArchiveMembers(t *testing.T, snapshot string, want []string) {
 	t.Helper()
-	file, err := os.Open(archive)
-	if err != nil {
-		t.Fatal(err)
+	var stream io.Reader
+	archive := filepath.Join(snapshot, "files.tar.zst")
+	if _, err := os.Stat(archive); err == nil {
+		data, err := exec.CommandContext(t.Context(), "zstd", "-dc", archive).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream = bytes.NewReader(data)
+	} else {
+		file, err := os.Open(filepath.Join(snapshot, "files.tar.gz"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		compressed, err := gzip.NewReader(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer compressed.Close()
+		stream = compressed
 	}
-	defer file.Close()
-	compressed, err := gzip.NewReader(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer compressed.Close()
-	reader := tar.NewReader(compressed)
+	reader := tar.NewReader(stream)
 	var got []string
 	for {
 		header, err := reader.Next()
@@ -635,6 +657,7 @@ func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testin
 	for name, source := range map[string]string{
 		"pg_dump":    "import pathlib, sys\npathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP' + bytes(64))\n",
 		"pg_restore": "print('fixture dump inventory')\n",
+		"psql":       "import sys\nprint('fixture-point', flush=True)\nsys.stdin.read()\n",
 	} {
 		if err := os.WriteFile(filepath.Join(tools, name), []byte("#!"+python+"\n"+source), 0700); err != nil {
 			t.Fatal(err)
@@ -666,7 +689,7 @@ func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testin
 	hookSawQuiesced := false
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	ctx = WithDevelopmentQuiescedHook(ctx, func() {
+	pause := func(context.Context) (func(), error) {
 		if _, err := os.Stat(marker); err == nil {
 			hookSawQuiesced = true
 		}
@@ -674,7 +697,8 @@ func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testin
 		_ = os.MkdirAll(filepath.Dir(machineLink), 0755)
 		_ = os.Symlink(hostBin, machineLink)
 		_ = os.RemoveAll(legacyDir)
-	})
+		return func() {}, nil
+	}
 
 	var saved DevelopmentBackup
 	cfg := &DevelopmentConfig{Backup: DevelopmentBackupConfig{
@@ -685,7 +709,7 @@ func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testin
 	err = DevelopmentRequest(ctx, cfg, dir, "backup",
 		map[string]any{"runtime": home, "candidate": DevelopmentCandidate{Commit: strings.Repeat("a", 40)},
 			"platform": "linux-amd64", "executables": map[string]string{"personad": binary}},
-		&saved, nil, nil)
+		&saved, pause, nil)
 	if err != nil || saved.ID == "" {
 		t.Fatalf("external quiesce backup failed: %v (%+v)", err, saved)
 	}
@@ -695,7 +719,7 @@ func TestDevelopmentRequestExternalQuiescedHookRunsInsideQuiesceWindow(t *testin
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("resume hook did not clear marker: %v", err)
 	}
-	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID, "files.tar.gz"),
+	assertDevelopmentArchiveMembers(t, filepath.Join(store, saved.ID),
 		[]string{"root-0", "root-0/extensions", "root-0/extensions/tools", "root-0/extensions/tools/demo", "root-0/hub.json"})
 }
 
@@ -725,5 +749,25 @@ func TestClearAdoptionRetiresOnlyItsOwnOrdinaryUpdate(t *testing.T) {
 				t.Fatalf("cleared = %t, %v, want %t", !AdoptionUnresolved(dir), err, tc.cleared)
 			}
 		})
+	}
+}
+
+func TestLowBackupSpaceNamesBothSizes(t *testing.T) {
+	dir := t.TempDir()
+	// The fields that webdev.py writes for its space check.
+	path := filepath.Join(dir, "failure.json")
+	if err := os.WriteFile(path, []byte(`{"reason":"space","need_bytes":4520000000,"free_bytes":1240000000}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var failure backupFailure
+	if ok, err := Load(path, &failure); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	reason, args := DevelopmentBackupReason(fmt.Errorf("wrapped: %w", failure))
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		got := i18n.Localize(i18n.Err("hub-selfupdate.backup_reason_"+reason, args), lang)
+		if !strings.Contains(got, "4.5 GB") || !strings.Contains(got, "1.2 GB") {
+			t.Errorf("%s: %q", lang, got)
+		}
 	}
 }

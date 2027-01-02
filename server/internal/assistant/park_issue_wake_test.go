@@ -98,8 +98,8 @@ func TestParkIssueURLIsTheEvidenceItself(t *testing.T) {
 		"https://github.com/o/r/issues/99999999999999999999999":            "",
 		"see https://github.com/o/r/issues/40":                             "",
 	} {
-		r := &TaskReview{WaitingOn: todobook.ParkExternalEvent, Evidence: &ParkEvidence{URL: raw}}
-		if got := parkIssueURL(r); got != want {
+		r := &todobook.TaskReview{WaitingOn: todobook.ParkExternalEvent, Evidence: &todobook.ParkEvidence{URL: raw}}
+		if got := todobook.ParkIssueURL(r); got != want {
 			t.Errorf("parkIssueURL(%q) = %q, want %q", raw, got, want)
 		}
 	}

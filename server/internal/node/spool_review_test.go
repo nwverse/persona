@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -84,7 +85,7 @@ func TestReplayKeepsWhatCouldNotBeHandedOver(t *testing.T) {
 	replay := func() bool {
 		n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 		close(n.stateReady)
-		return n.replaySpool(ctx, sp)
+		return n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed)
 	}
 	busy = true // the manager still has an earlier try: kept, not counted
 	if !replay() {
@@ -115,7 +116,7 @@ func TestReplayKeepsWhatCouldNotBeHandedOver(t *testing.T) {
 	cancel() // the connection is gone: nothing is counted against it
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
-	n.replaySpool(ctx, sp)
+	n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed)
 	if got := sp.Load(); len(got) != 1 || got[0].Tries != 0 {
 		t.Fatalf("a replay on a gone connection: %+v", got)
 	}
@@ -127,7 +128,7 @@ func TestReplayWaitsForTheSessionState(t *testing.T) {
 	_, _ = sp.Add(hooks.NewEntry("h1", time.Now(), "hook", hookReq("Stop", "", func(r *sockRequest) { r.ReportOnly = true })))
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	recordtest.Set(n.state, reportSession, recordtest.Row{}) // Persona's own session: its report-only events are not taken
-	go n.replaySpool(context.Background(), sp)
+	go n.replay().Run(context.Background(), sp, n.replayed, n.stateReady, n.stateMissed)
 	time.Sleep(100 * time.Millisecond) // nothing but the state (or the connection ending) lets it go on
 	select {
 	case <-n.replayed:
@@ -156,7 +157,7 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 	n, rec, sp := newReplayNode(t)
 	const moved, quiet, fresh = "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003"
 	kept := func(id, session, event, pane string) {
-		b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: wireids.SessionID(session), Cwd: "/work/project"})
+		b, _ := json.Marshal(hookwire.Input{HookEventName: event, SessionID: wireids.SessionID(session), Cwd: "/work/project"})
 		_, _ = sp.Add(hooks.NewEntry(id, time.Now(), "hook", sockRequest{Kind: "hook", Input: b, Pane: pane}))
 	}
 	kept("h1", moved, "Stop", "w1:p1")
@@ -165,7 +166,7 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 	n.replayed, n.stateReady, n.stateMissed = make(chan struct{}), make(chan struct{}), make(chan struct{})
 	close(n.stateMissed) // the first state.load failed
 	done := make(chan bool)
-	go func() { done <- n.replaySpool(context.Background(), sp) }()
+	go func() { done <- n.replay().Run(context.Background(), sp, n.replayed, n.stateReady, n.stateMissed) }()
 	select {
 	case <-n.replayed:
 	case <-time.After(time.Second):
@@ -177,15 +178,15 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 	// New hooks go ahead: one of the session that has kept events, on its pane, and one of another session that
 	// took the second kept event's pane.
 	live := func(session, pane string) sockRequest {
-		b, _ := json.Marshal(hookInput{HookEventName: "UserPromptSubmit", SessionID: wireids.SessionID(session)})
+		b, _ := json.Marshal(hookwire.Input{HookEventName: "UserPromptSubmit", SessionID: wireids.SessionID(session)})
 		return sockRequest{Kind: "hook", Input: b, Pane: pane}
 	}
-	n.ahead.Note(live(moved, "w1:p1"))
-	n.ahead.Note(live(fresh, "w1:p2"))
-	n.bindPaneSeen("w1:p2", fresh, time.Now)
+	n.flow.Ahead().Note(live(moved, "w1:p1"))
+	n.flow.Ahead().Note(live(fresh, "w1:p2"))
+	n.BindPaneSeen("w1:p2", fresh, time.Now)
 	reportOnly := live(fresh, "w1:p9")
 	reportOnly.ReportOnly = true
-	if n.ahead.Note(reportOnly); n.ahead.PaneTaken("w1:p9") {
+	if n.flow.Ahead().Note(reportOnly); n.flow.Ahead().PaneTaken("w1:p9") {
 		t.Fatal("a report-only hook binds no pane, so it takes none")
 	}
 	close(n.stateReady) // a later try brought it
@@ -205,18 +206,18 @@ func TestReplayHoldsUntilTheStateComes(t *testing.T) {
 	if left := sp.Load(); len(left) != 0 {
 		t.Fatalf("left %+v", left)
 	}
-	n.ahead.Note(live(quiet, "w1:p3")) // after the replay: nothing is ahead any more
-	if n.ahead.Behind(hooks.NewEntry("", time.Time{}, "hook", live(quiet, ""))) {
+	n.flow.Ahead().Note(live(quiet, "w1:p3")) // after the replay: nothing is ahead any more
+	if n.flow.Ahead().Behind(hooks.NewEntry("", time.Time{}, "hook", live(quiet, ""))) {
 		t.Fatal("a hook after the replay counted as ahead of it")
 	}
 
 	// The connection ending while the replay is held keeps everything.
 	kept("h3", quiet, "Stop", "")
 	n.replayed, n.stateReady, n.stateMissed = make(chan struct{}), make(chan struct{}), make(chan struct{})
-	n.ahead = hooks.ReplayAhead{}
+	*n.flow.Ahead() = hooks.ReplayAhead{}
 	close(n.stateMissed)
 	ctx, cancel := context.WithCancel(context.Background())
-	go func() { done <- n.replaySpool(ctx, sp) }()
+	go func() { done <- n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed) }()
 	<-n.replayed
 	cancel()
 	<-done
@@ -299,18 +300,18 @@ func TestStateRetriedOnTheConnectionReleasesTheReplay(t *testing.T) {
 
 	const moved, asked = "a0000000-0000-4000-8000-000000000001", "b0000000-0000-4000-8000-000000000002"
 	hook := func(session, event, tool string, mod func(*sockRequest)) sockRequest {
-		b, _ := json.Marshal(hookInput{HookEventName: event, SessionID: wireids.SessionID(session), ToolName: tool, ToolInput: hookFixturePayload(map[string]string{"command": "make deploy"}), Cwd: "/work/project"})
+		b, _ := json.Marshal(hookwire.Input{HookEventName: event, SessionID: wireids.SessionID(session), ToolName: tool, ToolInput: hookFixturePayload(map[string]string{"command": "make deploy"}), Cwd: "/work/project"})
 		r := sockRequest{Kind: "hook", Input: b, Pane: "w1:p" + session[:1]}
 		if mod != nil {
 			mod(&r)
 		}
 		return r
 	}
-	n.spool = hooks.OpenSpool(hooks.SpoolPath())
-	_, _ = n.spool.Add(hooks.NewEntry("h1", time.Now(), "hook", hook(moved, "Stop", "", nil)))
+	n.flow.Connect(nil, hooks.OpenSpool(hooks.SpoolPath()))
+	_, _ = n.flow.Spool().Add(hooks.NewEntry("h1", time.Now(), "hook", hook(moved, "Stop", "", nil)))
 	permission := func(r *sockRequest) { r.Attempt = "att-perm" }
-	_, _ = n.spool.Add(hooks.NewEntry("h2", time.Now(), "hook", hook(asked, "PermissionRequest", "Bash", permission)))
-	_, _ = n.spool.Add(hooks.NewEntry("n1", time.Now(), "notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"built"}`)}))
+	_, _ = n.flow.Spool().Add(hooks.NewEntry("h2", time.Now(), "hook", hook(asked, "PermissionRequest", "Bash", permission)))
+	_, _ = n.flow.Spool().Add(hooks.NewEntry("n1", time.Now(), "notify", sockRequest{Kind: "notify", Input: json.RawMessage(`{"title":"built"}`)}))
 	sock, err := os.MkdirTemp("/tmp", "ss")
 	if err != nil {
 		t.Fatal(err)
@@ -345,11 +346,11 @@ func TestStateRetriedOnTheConnectionReleasesTheReplay(t *testing.T) {
 	waitFor(t, "the state to be tried again", func() bool { mu.Lock(); defer mu.Unlock(); return loads >= 2 })
 	live(hook(moved, "UserPromptSubmit", "", nil))                                                          // a new turn of a session with a kept event
 	live(hook(asked, "PermissionRequest", "Bash", func(r *sockRequest) { permission(r); r.Resume = true })) // the kept permission asks again
-	if got := n.spool.Load(); len(got) != 3 || got[0].Tries != 0 || got[2].Tries != 0 {
+	if got := n.flow.Spool().Load(); len(got) != 3 || got[0].Tries != 0 || got[2].Tries != 0 {
 		t.Fatalf("held: kept %+v", got)
 	}
 	close(release)
-	waitFor(t, "the replay and the retried notification", func() bool { return len(n.spool.Load()) == 0 })
+	waitFor(t, "the replay and the retried notification", func() bool { return len(n.flow.Spool().Load()) == 0 })
 	mu.Lock()
 	defer mu.Unlock()
 	if got := strings.Join(events, " "); got != "UserPromptSubmit/a/live PermissionRequest/b/kept" {
@@ -423,7 +424,7 @@ func TestReplayRetriesNotificationsOnTheSameConnection(t *testing.T) {
 	done := make(chan struct{})
 	go func() { // what Serve does with them
 		defer close(done)
-		if n.replaySpool(ctx, sp) {
+		if n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed) {
 			n.replay().RetryNotifications(ctx, sp)
 		}
 	}()
@@ -524,7 +525,7 @@ func TestHubAwayWaitsForTheNextRound(t *testing.T) {
 	}
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
-	if !n.replaySpool(ctx, sp) {
+	if !n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed) {
 		t.Fatal("the replay left nothing to retry")
 	}
 	check("the replay", "first")
@@ -567,7 +568,7 @@ func TestReplayTimeoutsAndDrops(t *testing.T) {
 	n.replayed, n.stateReady = make(chan struct{}), make(chan struct{})
 	close(n.stateReady)
 	start := time.Now()
-	if !n.replaySpool(ctx, sp) {
+	if !n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed) {
 		t.Fatal("notifications not answered left nothing to retry")
 	}
 	if took := time.Since(start); took > time.Second {
@@ -582,7 +583,7 @@ func TestReplayTimeoutsAndDrops(t *testing.T) {
 	_ = h2nW.Close() // the connection drops: a call fails without ctx ending
 	_ = n2hW.Close()
 	n.replayed = make(chan struct{})
-	n.replaySpool(ctx, sp)
+	n.replay().Run(ctx, sp, n.replayed, n.stateReady, n.stateMissed)
 	if got := sp.Load(); len(got) != 2 || got[0].Tries != 1 || got[1].Tries != 0 {
 		t.Fatalf("a dropped connection counted a try: %+v", got)
 	}

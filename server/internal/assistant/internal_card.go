@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"time"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 func questionOwnerSource(ix proto.Interaction) string {
@@ -22,7 +24,7 @@ func (s *Service) internalCard(ix proto.Interaction) bool {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	if ix.ToolName == "ask_user" {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() {
 		return questionOwnerSource(ix) == ""
 	}
 	if src == cardExtensionApproval {
@@ -51,7 +53,7 @@ func (s *Service) activeInternalCard(ix proto.Interaction) bool {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
-	if ix.ToolName == "ask_user" || src == cardConfirmOutbound || src == cardExtensionApproval {
+	if toolcaps.ForQuestion(ix.ToolName).Ask() || src == cardConfirmOutbound || src == cardExtensionApproval {
 		return true
 	}
 	if src == cardDeviceControl {

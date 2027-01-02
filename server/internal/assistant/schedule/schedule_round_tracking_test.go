@@ -108,6 +108,7 @@ func TestRecoverScheduledDispatchWatchRestoresLiveRoundWithoutGrantBasis(t *test
 	}
 
 	c := New(host)
+	c.lastTurnFn = host.LastTurnItems
 	c.SetTurnPoll(10 * time.Millisecond)
 	c.sched.now = func() time.Time { return now.Add(time.Minute) }
 	c.sched.Loaded = true
@@ -262,6 +263,7 @@ func TestWatchScheduledRunSurvivesTransientNeedsYouAndToolMedia(t *testing.T) {
 	}
 
 	c := New(host)
+	c.lastTurnFn = host.LastTurnItems
 	c.SetTurnPoll(15 * time.Millisecond)
 	c.sched.Loaded = true
 	c.sched.Tasks = []Task{task}
