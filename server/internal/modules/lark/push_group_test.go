@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/larkhost"
 )
 
 func groupMirror() assistantwire.LarkMirror {
@@ -157,17 +158,17 @@ func TestGroupMirrorLegacyStatus(t *testing.T) {
 	st.Chats = []string{"oc_private", "oc_group"}
 	to := groupMirror()
 	to.ThreadChatID = "oc_private"
-	if assistantwire.MirrorGroupAllowed(st, to) {
+	if larkhost.MirrorGroupAllowed(st, to) {
 		t.Fatal("an unidentified private chat must not receive a top-level group post")
 	}
 	to.ThreadChatID = "oc_group"
 	st.HomeChat = "oc_group"
-	if !assistantwire.MirrorGroupAllowed(st, to) {
+	if !larkhost.MirrorGroupAllowed(st, to) {
 		t.Fatal("the opted-in home group is known even on older hubs")
 	}
 	st.HomeChat = ""
 	to.ThreadID = "om_known"
-	if !assistantwire.MirrorGroupAllowed(st, to) {
+	if !larkhost.MirrorGroupAllowed(st, to) {
 		t.Fatal("legacy status must still support existing topic delivery")
 	}
 }

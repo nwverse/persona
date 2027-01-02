@@ -144,6 +144,9 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 	}
 	main := p.IsMainOn(ctx, machine, session)
 	task, group := p.TaskOfConversation(ctx, machine, session)
+	if !main && task == "" {
+		return // an ordinary background turn has no plugin mirror, before any session/privacy lookup
+	}
 	if !quietCleared && p.QuietTaskTurn(ctx, machine, session) {
 		return
 	}
@@ -152,9 +155,6 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		return // the runs of a space that redacts stay off the channels (track_registry.go)
 	}
 	if p.TransientRetryTurn(ctx, machine, sess) {
-		return
-	}
-	if !main && task == "" {
 		return
 	}
 	if sess.WokeByTask && !main {

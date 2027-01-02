@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -780,7 +781,7 @@ func (l *Layer) AuthorizedTopicDestination(ctx context.Context, machine, session
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		c.loadBotLocked(ctx)
-		chatID, threadID, bound = assistantwire.TopicBindingForSession(
+		chatID, threadID, bound = larkhost.TopicBindingForSession(
 			b.st.TopicSessions, machine, session, b.clock().UTC(), botThreadsKeepFor)
 	}()
 	if !bound {
@@ -795,7 +796,7 @@ func (l *Layer) AuthorizedTopicDestination(ctx context.Context, machine, session
 		ThreadID:     assistantwire.FeishuThreadID(threadID),
 		TopicSpace:   space,
 	}
-	if !assistantwire.MirrorGroupAllowed(st, to) {
+	if !larkhost.MirrorGroupAllowed(st, to) {
 		return "", "", false
 	}
 	return chatID, threadID, true
