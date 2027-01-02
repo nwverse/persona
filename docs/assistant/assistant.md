@@ -2431,10 +2431,11 @@ Many main-chat rounds are not started by the user: another Persona conversation 
 They used to fill the main chat and push the user's own exchanges out of sight. Since #4314 the apps fold the first two
 the way quiet supervision rounds already were (#1988, `docs/assistant/unified-entry.md` "Supervision"). #6595 applies the
 same folding to the leader conversations (`AssistantInfo.leaders`, "Leader conversations" in
-`docs/assistant/unified-entry.md`): a leader's patrol, supervision and relayed (`conversation`) rounds use the same
-folding and visibility rule as the main chat. The owner's messages and the answers to them stay open.
-It is the same `assistant.main_background_folded` switch (on unless turned off); an ordinary side conversation is
-unchanged. The hub's mid-turn interject note (`prompts/assistant/interject.md`,
+`docs/assistant/unified-entry.md`), and on Web #53150 extends that same folding rule to all assistant conversations
+(since non-leader side conversations also supervise their own dispatched tasks). The owner's messages, formal replies
+(#38608), failures, and pending user actions stay open.
+It is the same `assistant.main_background_folded` switch (on unless turned off); coding Agent sessions are unchanged.
+Native clients still scope folding to main and leader conversations until updated separately. The hub's mid-turn interject note (`prompts/assistant/interject.md`,
 `<persona-context kind="context" title="插话">`) is model instructions and never renders as a quote in the owner's
 bubble on any client. It stays in the model's input.
 
@@ -2443,15 +2444,17 @@ pages and live item updates. The transcript keeps the original words and the ite
 completion with only a placeholder or no written reply adds no finished push. Substantive replies and
 explicit user-facing actions still follow the usual visibility rules.
 
-- **Which rounds**: in the main conversation, a round whose first input has the message source (`Item.source.kind`, else
+- **Which rounds**: in assistant conversations that fold background rounds (all assistant conversations on Web since
+  #53150; main and leader conversations on native clients), a round whose first input has the message source
+  (`Item.source.kind`, else
   the `persona-context kind="message-source"` metadata or the hub's `injected` mark, read by each client's `sourceOf`)
   `conversation`, `followup` or `patrol`. Web also folds `notice` rounds such as delivery PR follow-ups under the same
   setting. A `followup` counts only as a scheduled follow-up (the hub gives those the
   task's title): Persona continuing the user's own work after a usage limit reset (`injected.state: limit_continue`) or on a backup launcher (`limit_fallback`),
   waking the chat for what it waits on (`wake`) or an untitled follow-up is not a background round, so the answer to
   the user's question never folds away. Like a supervision round it lasts until the next genuine input; a queued user
-  message never joins it, and recaps or compactions inside it stay inside. Other conversations and Agent sessions are not
-  affected: a conversation another one opened shows its first message as before.
+  message never joins it, and recaps or compactions inside it stay inside. Coding Agent sessions are not affected, and a
+  formal reply (#38608) in a conversation another one opened still stays visible.
 - **Folded**: one muted line names the source and shows the round's recorded outcome when available. Only a
   collaboration role uses an `@` label. The row can be opened and closed at any time to see the full transcript,
   history included (super rule 2.4). A source marked `owner_subscribed` or `owner_quoted` stays in the main transcript,

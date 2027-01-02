@@ -70,6 +70,42 @@ func TestAutoAdoptPlan(t *testing.T) {
 	}
 }
 
+// A retired entry that reserves its orphan takeover for explicit owner
+// confirmation is refused by the unattended AutoAdoptPlan even when the row is
+// on, the package asks for nothing more and the slot is clean. The manual
+// InstallPlan path is unchanged and still adopts it.
+func TestAutoAdoptPlanRefusesConsentMarkedRetiredBuiltin(t *testing.T) {
+	saveRetiredBuiltins(t)
+	// adoptDormant reads only the marker for held.ID; the frozen manifest bytes
+	// are not parsed on this branch.
+	SetRetiredBuiltins(map[string]RetiredBuiltin{
+		dormantID: NewRetiredBuiltin(json.RawMessage(`{"id":"` + dormantID + `"}`)).WithConsentRequired(),
+	}, func(string) bool { return false })
+
+	ctx, store, dir := t.Context(), newMemStore(), t.TempDir()
+	b := moduleBuild(t, dir, store, dormantBuiltin(t, nil), false)
+	ownerChoices(t, b)
+	if err := b.SetEnabled(ctx, dormantID, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	r := moduleBuild(t, dir, store, nil, false)
+	if p := r.Orphan(dormantID); p == nil {
+		t.Fatal("expected an orphan row")
+	}
+	rows, secrets := storeState(store)
+	pv, err := officialTestMarket(t).preview(t, r, "", dormantManifest("9.0.0", func(m map[string]any) { delete(m, "permissions") }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.AutoAdoptPlan(ctx, pv.ID, pv.Digest, "test"); !errors.Is(err, ErrIdentity) {
+		t.Fatalf("AutoAdoptPlan err = %v, want ErrIdentity", err)
+	}
+	unchanged(t, r, store, rows, secrets)
+	if p, err := r.InstallPlan(ctx, pv.ID, pv.Digest, nil, "test"); err != nil || p.Record.Source != SourceInstalled {
+		t.Fatalf("manual install must still adopt the consent-marked orphan: %+v, %v", p, err)
+	}
+}
+
 // A row of a module that is switched off, or of a built-in this build has, is no orphan.
 func TestOrphanIsOnlyALeftover(t *testing.T) {
 	for name, tc := range map[string]struct{ builtin, off bool }{"module off": {false, true}, "built in": {true, false}} {

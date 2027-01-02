@@ -548,6 +548,17 @@ var movedClusters = []struct {
 		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
 		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
 	}},
+	// Held offline messages and new-Agent start queue persistence (#34788, #53291): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "devices/heldstore", []string{"held_operations"}, []string{
+		"HeldKindMessage", "HeldKindStart",
+		"HeldWaiting", "HeldSending", "HeldFailed",
+		"HeldUnclear", "HeldRefused", "HeldExpired", "HeldUnconfirmed", "HeldSignedOut",
+		"HeldOperation",
+		"HoldOperation", "HeldOperationOf", "HeldOperations", "RecoverHeldOperations",
+		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
+		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
+	}},
 	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
 	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
 	// db.VerifyWriterLease helpers.

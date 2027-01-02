@@ -138,6 +138,75 @@ fn latest_keyframe_replaces_instead_of_extending_the_wake() {
 }
 
 #[test]
+fn mixed_receiver_windows_match_retain_after_every_event() {
+    // Independent model: eagerly filter all timestamps, sort each percentile and never
+    // reintroduce expired samples when the input clock goes backwards.
+    for seed in 0..16u64 {
+        let mut steps = Vec::new();
+        let mut expected = Vec::new();
+        let mut frames = Vec::new();
+        let mut decoded = Vec::new();
+        let mut shown = Vec::new();
+        let mut bursts = 0;
+        for i in 0..160u64 {
+            let at = match (i + seed) % 23 {
+                0 => 0,
+                1 => 2_000_000,
+                2 => 2_000_001,
+                3 => 500_000,
+                4 => u64::MAX,
+                _ => i * 50000,
+            };
+            match (i + 3 * seed) % 9 {
+                0 | 3 | 5 => {
+                    steps.push(frame(at, Some(0), false));
+                    frames.push(at);
+                    bursts += usize::from(at >= 5000);
+                }
+                1 | 6 => {
+                    steps.push(json!({"decoded":{"ms":i,"at":at}}));
+                    decoded.push((at, i));
+                }
+                2 => {
+                    steps.push(json!({"shown":{"at":at,"replaced":i%2==0}}));
+                    shown.push((at, i % 2 == 0));
+                }
+                7 if i % 4 == 0 => {
+                    steps.push(json!({"pathChanged":{}}));
+                    frames.clear();
+                    continue;
+                }
+                _ => steps.push(json!({"take":{"now":at}})),
+            }
+            frames.retain(|&t| at.saturating_sub(t) <= 2_000_000);
+            decoded.retain(|&(t, _)| at.saturating_sub(t) <= 2_000_000);
+            shown.retain(|&(t, _)| at.saturating_sub(t) <= 2_000_000);
+            if steps.last().unwrap().get("take").is_some() {
+                let n = frames.iter().filter(|&&t| at.saturating_sub(t) <= 500_000).count();
+                let mut values: Vec<_> = decoded.iter().map(|&(_, ms)| ms).collect();
+                values.sort_unstable();
+                let p95 = (!values.is_empty()).then(|| values[((values.len() - 1) * 95 + 50) / 100] as f64);
+                let share =
+                    (!shown.is_empty()).then(|| shown.iter().filter(|(_, b)| *b).count() as f64 / shown.len() as f64);
+                expected.push((n, p95, share, bursts));
+                bursts = 0;
+            }
+        }
+        let actual = output(signals::project_json, &json!({"steps":steps}));
+        let snapshots = actual.as_array().unwrap();
+        assert_eq!(snapshots.len(), expected.len());
+        for (snapshot, (n, p95, share, count)) in snapshots.iter().zip(expected) {
+            assert_eq!(snapshot["frames"], n);
+            assert_eq!(snapshot["decodeP95Ms"], json!(p95));
+            assert_eq!(snapshot["replacedShare"], json!(share));
+            assert_eq!(snapshot["burstKbps"].as_array().unwrap().len(), count);
+        }
+        steps.push(json!({"take":{"now":0,"future":true}}));
+        assert!(signals::project_json(&json!({"steps":steps}).to_string()).is_err());
+    }
+}
+
+#[test]
 fn unread_bursts_cross_path_changes_and_are_taken_once_without_the_apple_256_sample_cap() {
     let mut steps = vec![
         json!({"decoded":{"ms":4,"at":0}}),
@@ -187,6 +256,47 @@ fn tick(now: f64, p50: f64, bursts: &[f64]) -> Value {
         "frames":1,"queueP50Ms":p50,"queueP95Ms":p50,"queueLastMs":null,"queueRising":false,"queueFalling":false,
         "deliveredKbps":null,"burstKbps":bursts,"lateShare":null,"decodeP95Ms":null,"replacedShare":null
     }}})
+}
+
+#[test]
+fn repeated_ladder_rebuilds_preserve_fallbacks_and_validate_all_bursts() {
+    let init: Value = serde_json::from_str(INIT).unwrap();
+    let mut steps = Vec::new();
+    for i in 0..48 {
+        steps.push(json!({"setBudget":{"now":i,"capKbps":if i%2==0 {199} else {50000},
+            "maxFps":60,"maxScale":if i%2==0 {0.01} else {4.0}}}));
+        steps.push(json!({"helper":{"kbps":200}}));
+        steps.push(tick(i as f64, 0., &[1., 2., 3., 4.]));
+    }
+    let text = json!({"init":init,"steps":steps}).to_string();
+    let decisions = policy::project_json(&text).unwrap();
+    let result: Value = serde_json::from_str(&decisions).unwrap();
+    let changes = result["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 96);
+    for group in changes.as_chunks::<4>().0 {
+        assert_eq!(group[0]["index"], 0);
+        assert_eq!(group[0]["minKbps"], 200);
+        assert_eq!(group[0]["maxKbps"], 200);
+        assert!(group[1].is_null() && group[3].is_null());
+        assert_eq!(group[2]["reason"], "network_changed");
+    }
+    assert_eq!(
+        decisions,
+        policy::project_json(&text.replace("4.0]", "4.00e0]")).unwrap()
+    );
+    for bad in ["1e999", "null", "[]", "true", r#""4""#] {
+        let invalid = text.replacen("4.0]", &format!("{bad}]"), 1);
+        assert_ne!(invalid, text);
+        assert!(policy::project_json(&invalid).is_err());
+    }
+    let ladder =
+        r#"{"points":[11,9],"pixels":[22,18],"maxSize":0,"bias":"auto","maxFps":30,"capKbps":0,"codec":"hevc"}"#;
+    for name in ["HeVc", "h264", "H264", r"h\u0065vc"] {
+        assert_eq!(
+            ladder::project_json(ladder).unwrap(),
+            ladder::project_json(&ladder.replace("hevc", name)).unwrap()
+        );
+    }
 }
 
 #[test]

@@ -4,10 +4,17 @@
 let count = 0;
 
 // The box of everything drawn: KaTeX moves its pieces with relative offsets (a fraction's numerator, a sum's limits)
-// outside its own box, so its box alone cut the formula off. [x, y, width, height] in the page.
+// outside its own box, so its box alone cut the formula off. What a box clips does not count, the box does: a root's line
+// and a brace are paths 400 em long cut to the formula's width, and every formula with one came out 2048 pt wide.
+// [x, y, width, height] in the page.
 function size(el) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const e of [el, ...el.querySelectorAll("*")]) {
+  const clipped = new Set();
+  for (const e of [el, ...el.querySelectorAll("*")]) { // a parent comes before its children
+    if (e !== el && (clipped.has(e.parentElement) || getComputedStyle(e.parentElement).overflowX !== "visible")) {
+      clipped.add(e);
+      continue;
+    }
     const r = e.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
     x0 = Math.min(x0, r.left); y0 = Math.min(y0, r.top);
@@ -76,6 +83,47 @@ window.renderMath = async (tex, display, points) => {
   await document.fonts.ready;
   await frame();
   return display ? size(out) : [...size(out), ...line(out)];
+};
+
+// Several formulas for lines of text in one pass: each in a row of its own set as #out is for one (`renderMath`), the
+// rows under each other whole pixels apart, so every formula's pixels are what it has drawn alone. The answer has one
+// entry per source, in order: its box and line as `renderMath` gives them, or its source error.
+window.renderMathRows = async (sources, points) => {
+  await loadFonts();
+  const out = document.getElementById("out");
+  out.className = "inline";
+  out.style.fontSize = points + "px";
+  out.style.color = "#000";
+  out.innerHTML = "";
+  const rows = sources.map((tex) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    out.appendChild(row);
+    try {
+      katex.render(tex, row, { displayMode: false, throwOnError: true, output: "html", strict: "ignore", trust: false });
+    } catch (error) {
+      const parseError = window.katex?.ParseError;
+      if (!(parseError && error instanceof parseError)) throw error;
+      row.remove();
+      return { sourceError: error.message };
+    }
+    return row;
+  });
+  out.getBoundingClientRect(); // lay it out, so any font it still needs starts loading
+  await document.fonts.ready;
+  const boxes = rows.map((row) => row.sourceError ? null : [...size(row), ...line(row)]);
+  let next = null; // where the next row's box starts
+  const answers = rows.map((row, i) => {
+    if (row.sourceError) return { sourceError: row.sourceError };
+    const [x, y, width, height, baseline, top, bottom] = boxes[i];
+    if (!width || !height) return [0, 0, 0, 0]; // nothing to see, as `size` says it
+    const down = next === null ? 0 : next - y; // whole pixels: `size` rounds y and height
+    row.style.top = down + "px";
+    next = y + down + height + 16;
+    return [x, y + down, width, height, baseline + down, top + down, bottom + down];
+  });
+  await frame();
+  return answers;
 };
 
 // Mermaid (5.5 MB) is loaded on the first diagram, so a page that draws only formulas never parses it. A failed load

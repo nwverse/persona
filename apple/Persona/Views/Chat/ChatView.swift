@@ -165,6 +165,30 @@ struct ChatView: View {
         var failedAt: [String: String] = [:]
         /// Where failed server-kept undelivered messages were drawn: the line each sat before (`ChatLines.placeFrozenUndelivered`).
         var undeliveredAt: [String: String] = [:]
+        /// What the session said of its models, and the mode changes drawn: the replies keep their model lines and the chat
+        /// its mode lines however it is projected meanwhile. Without them those lines went when the turn ended, and what was
+        /// being read moved by their height (#53195).
+        var models = ReplyModels()
+        var modes: [ChatScratch.ModeStamp] = []
+    }
+
+    /// What the session says of its models, for the newest reply's model line (`ModelChanges.markReplyModels`).
+    struct ReplyModels: Equatable {
+        var asked: String?
+        var agent: String?
+        var fallback: ModelRefusal?
+        var reported: [String: String]?
+    }
+
+    /// The session's models now.
+    var replyModelsNow: ReplyModels {
+        ReplyModels(asked: ModelNames.effectiveRequestedModel(session: session), agent: session?.agent,
+                    fallback: session?.modelFallback, reported: session?.reportedModels)
+    }
+
+    /// The mode changes this chat draws while nothing is held back.
+    var modeStampsNow: [ChatScratch.ModeStamp] {
+        shownModes(until: nil).map { ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) }
     }
     /// The user dragged the list at least once: only then does reaching the top load older pages (a lazy stack may
     /// lay out the top row while settling at the bottom, which used to chain-load history on entry).
@@ -587,16 +611,21 @@ struct ChatView: View {
         #if DEBUG || PERF_SIGNPOST
         ChatBaseline.count("transcriptProjection")
         #endif
-        let ctx = makeLinesKeyContext()
+        if let frozen { holdDrawnLines(frozen) }
+        let ctx = makeLinesKeyContext(frozen: frozen)
         let key = ctx.key
         let scope = ctx.scope
-        if scratch.linesKey == key, scratch.reading.scope == scope {
+        if frozen == nil { scratch.releaseDrawnLines(key) }
+        if scratch.linesKey?.stands(for: key) == true, scratch.reading.scope == scope {
             #if DEBUG
             scratch.linesCacheHits &+= 1
             ChatScratch.debugLinesCacheObserver?(shownKey, true, scratch.lines.count)
             #endif
             return scratch.lines
         }
+        #if DEBUG
+        ChatScratch.debugMissObserver?(shownKey, scratch.linesKey, key)
+        #endif
         // A conversation shown again in a new page: its lines from when it was last shown, if nothing changed since.
         let sharesLines = ChatLinesSwitchCache.eligible(style: style, backgroundActivity: backgroundActivity,
                                                         readOnlyTranscript: readOnlyTranscript, viewingSubagent: viewing != nil,
@@ -608,9 +637,30 @@ struct ChatView: View {
         return buildProjectedLines(ctx: ctx, chatStore: chatStore, sharesLines: sharesLines)
     }
 
+    /// A finger on the list, or reading further up, freezes the chat (`Frozen`): it stays as it is drawn. When it freezes
+    /// with the lines on screen up to date, those are the frozen chat's lines: they are kept under its key instead of being
+    /// projected again. Each drag of a chat where nothing had arrived used to project the whole transcript on the main
+    /// thread as the finger went down, and once more as it came up (#53195).
+    @inline(never) private func holdDrawnLines(_ frozen: Frozen) {
+        guard scratch.heldFor != frozen else { return }
+        scratch.heldFor = frozen
+        // Items newer than the blocks on screen count as frozen in too (`Frozen.seq`): those are still to be drawn.
+        guard !store.isRebuilding else { return }
+        let drawn = makeLinesKeyContext(frozen: nil)
+        guard let key = scratch.linesKey, key.stands(for: drawn.key), scratch.reading.scope == drawn.scope,
+              drawn.publishedFeedWindow == itemsFeedWindow(store.items) else { return }
+        let held = makeLinesKeyContext(frozen: frozen).key
+        guard held.feedSettled == drawn.key.feedSettled else { return }
+        scratch.holdDrawnLines(under: held)
+        #if DEBUG
+        ChatScratch.debugLinesHeldObserver?(shownKey)
+        #endif
+    }
+
     /// Builds `ChatScratch.LinesKey` in its own `@inline(never)` frame so its Debug locals pop before a cache miss enters
     /// `buildProjectedLines` → `ChatLines.projection` (`MainPagesStackTests`, #6735).
-    @inline(never) private func makeLinesKeyContext() -> LinesKeyContext {
+    /// `frozen`: the chat's, or nil for the key its lines have while nothing is held back.
+    @inline(never) private func makeLinesKeyContext(frozen: Frozen?) -> LinesKeyContext {
         let historyActive = editBranches.viewingHistory || editBranches.activeEdit?.optimisticCutItemID != nil
         let viewingBranchHistory = historyActive && editBranches.isViewingHistory(for: shownKey)
         // Frozen: binary-search the prefix cutoff only when frozen and not in branch history (no array copy).
@@ -618,7 +668,11 @@ struct ChatView: View {
             ? frozen.map { f in Self.prefixCount(store.items) { ($0.seq, $0.part) <= (f.seq, f.part) } }
             : nil
         let usesPublishedBlocks = !historyActive && !(frozenCut != nil && ((frozenCut ?? 0) < store.items.count || store.isRebuilding))
-        let publishedFeedWindow: ChatLines.FeedWindow? = usesPublishedBlocks ? {
+        // A frozen chat has the same lines whether they come from the published blocks or, once something newer has arrived,
+        // from the items up to the cut: one key and one feed window (`itemsFeedWindow`) for both, so an arrival does not
+        // project what is on screen again.
+        let keysPublishedBlocks = usesPublishedBlocks && frozenCut == nil
+        let publishedFeedWindow: ChatLines.FeedWindow? = keysPublishedBlocks ? {
             let window = store.blocksWindow
             return ChatLines.feedWindow(
                 assistant: style == .assistant,
@@ -631,7 +685,7 @@ struct ChatView: View {
                 settledUnanchored: store.unanchoredFeedSettled
             )
         }() : nil
-        let unanchoredFeedFlags: ChatScratch.FeedWindowFlags? = usesPublishedBlocks ? nil : ChatScratch.FeedWindowFlags(
+        let unanchoredFeedFlags: ChatScratch.FeedWindowFlags? = keysPublishedBlocks ? nil : ChatScratch.FeedWindowFlags(
             loadedOnce: store.loadedOnce,
             hasMore: store.hasMore,
             reloadingHistory: store.isReloadingHistory,
@@ -641,17 +695,18 @@ struct ChatView: View {
         let u7Conversation = shownKey.sessionID
         let u7BeforeClear = store.showingEarlierHistory && !historyActive
         let u7HasMore = Self.u7PendingHistory(
-            storeHasMore: usesPublishedBlocks ? store.blocksWindow.hasMore : store.hasMore,
+            storeHasMore: keysPublishedBlocks ? store.blocksWindow.hasMore : store.hasMore,
             beforeClear: u7BeforeClear, earlierBefore: store.earlierBefore
         )
+        let roundActive = Self.roundActive(frozen: frozen, running: status.isActive)
         let u7Error = style == .assistant
             && ((session?.failureReason?.isEmpty == false) || (session?.turnError?.isEmpty == false))
-        let u7Working = shownRoundActive || status.isActive || store.hasLiveText
+        let u7Working = roundActive || status.isActive || store.hasLiveText
             || !store.pending.isEmpty || !store.arriving.isEmpty
         let u7Settled = Self.u7IsSettled(
             assistant: style == .assistant,
             viewingBranchHistory: viewingBranchHistory,
-            anchored: usesPublishedBlocks ? store.blocksWindow.anchored : store.anchored,
+            anchored: keysPublishedBlocks ? store.blocksWindow.anchored : store.anchored,
             historyNotFound: store.historyNotFound,
             working: u7Working,
             rebuilding: store.isRebuilding,
@@ -674,7 +729,8 @@ struct ChatView: View {
             modeStamps = []
         } else if let cut = frozenCut {
             let until = store.items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast
-            modeStamps = rawModes.compactMap { $0.at <= until ? ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) : nil }
+            modeStamps = rawModes.map { ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) }
+                .filter { $0.at <= until || frozen?.modes.contains($0) == true }
         } else {
             modeStamps = rawModes.map { ChatScratch.ModeStamp(kind: $0.kind, at: $0.at) }
         }
@@ -693,11 +749,8 @@ struct ChatView: View {
         let engineHistoryKey = ""
         let engineHistoryVersion = 0
         #endif
-        let liveModelState = !viewingBranchHistory && frozen == nil && viewing == nil
-        let askedModel = liveModelState ? ModelNames.effectiveRequestedModel(session: session) : nil
-        let replyModelAgent = liveModelState ? session?.agent : nil
-        let activeModelFallback = liveModelState ? session?.modelFallback : nil
-        let reportedModels = liveModelState ? session?.reportedModels : nil
+        let liveModelState = !viewingBranchHistory && viewing == nil
+        let models = liveModelState ? (frozen?.models ?? replyModelsNow) : ReplyModels()
         let transcript = ChatScratch.Transcript(store, frozenCut: frozenCut, usesPublishedBlocks: usesPublishedBlocks)
         let phoneProcess = phoneProcessActive
         #if os(iOS)
@@ -743,7 +796,7 @@ struct ChatView: View {
                                        feedRevision: feedRevision,
                                        phoneProcess: phoneProcess,
                                        phoneActivity: phoneActivity,
-                                       usesPublishedBlocks: usesPublishedBlocks,
+                                       usesPublishedBlocks: keysPublishedBlocks,
                                        feedEarliest: publishedFeedWindow?.earliest,
                                        holdUnanchoredFeed: holdUnanchoredFeed,
                                        unanchoredFeedFlags: unanchoredFeedFlags,
@@ -760,7 +813,7 @@ struct ChatView: View {
                                        subagents: subagentStamps,
                                        workflowToolUseIDs: workflowToolUseIDs,
                                        day: style == .assistant ? Calendar.current.startOfDay(for: .now) : nil,
-                                       supervision: openSupervision, active: viewingBranchHistory ? false : shownRoundActive, background: foldsBackground,
+                                       supervision: openSupervision, active: viewingBranchHistory ? false : roundActive, background: foldsBackground,
                                        compactBackgroundSources: style == .assistant && shownKey == model.assistantMain && !backgroundActivity,
                                        foldRoutineRelayReplies: foldRoutineRelayReplies, latestReplyNeedsAttention: latestReplyNeedsAttention,
                                        detachBackground: detachBackground,
@@ -772,15 +825,16 @@ struct ChatView: View {
                                        botmuxMode: botmuxMode, botmuxSession: isBotmuxSession, branchStamp: branchStamp,
                                        collaborationRoles: model.collaborationRolesEnabled(for: shownKey),
                                        engineHistoryKey: engineHistoryKey, engineHistoryVersion: engineHistoryVersion,
-                                       askedModel: askedModel, replyModelAgent: replyModelAgent,
-                                       activeModelFallback: activeModelFallback,
-                                       reportedModels: reportedModels,
+                                       askedModel: models.asked, replyModelAgent: models.agent,
+                                       activeModelFallback: models.fallback,
+                                       reportedModels: models.reported,
                                        backgroundFoldStatesVersion: store.backgroundFoldStatesVersion,
                                        plansRevision: plansRevision,
                                        pendingInteractions: pendingInteractionStamps,
                                        timelinePolicyFingerprint: splitPolicy?.fingerprint ?? "",
                                        timelineEntriesVersion: store.timelineEntriesVersion,
-                                       feedTimelineEntriesVersion: style == .assistant ? TasksStore.shared.timelineEntriesVersion(for: u7Conversation) : 0)
+                                       feedTimelineEntriesVersion: style == .assistant ? TasksStore.shared.timelineEntriesVersion(for: u7Conversation) : 0,
+                                       backgroundCallsRevision: frozenCut != nil ? store.backgroundCallsRevision : 0)
         return LinesKeyContext(
             key: key,
             scope: readingScope,
@@ -797,6 +851,20 @@ struct ChatView: View {
             modeStamps: modeStamps,
             liveModelState: liveModelState,
             splitPolicy: splitPolicy
+        )
+    }
+
+    /// The feed's window when the lines come from `items` instead of the published blocks.
+    private func itemsFeedWindow(_ items: some Collection<Item>, viewingBranchHistory: Bool = false) -> ChatLines.FeedWindow {
+        ChatLines.feedWindow(
+            assistant: style == .assistant,
+            viewingBranchHistory: viewingBranchHistory,
+            loadedOnce: store.loadedOnce || store.anchored,
+            hasMore: store.hasMore,
+            reloadingHistory: store.isReloadingHistory,
+            items: items,
+            anchored: store.anchored,
+            settledUnanchored: store.unanchoredFeedSettled
         )
     }
 
@@ -877,16 +945,7 @@ struct ChatView: View {
         if let publishedFeedWindow {
             feedWindow = publishedFeedWindow
         } else {
-            feedWindow = ChatLines.feedWindow(
-                assistant: style == .assistant,
-                viewingBranchHistory: branchView?.viewingHistory == true,
-                loadedOnce: store.loadedOnce || store.anchored,
-                hasMore: store.hasMore,
-                reloadingHistory: store.isReloadingHistory,
-                items: visibleItems,
-                anchored: store.anchored,
-                settledUnanchored: store.unanchoredFeedSettled
-            )
+            feedWindow = itemsFeedWindow(visibleItems, viewingBranchHistory: branchView?.viewingHistory == true)
         }
         let allFeed: [FeedItem]
         if feedWindow.holdUnanchored {
@@ -899,7 +958,8 @@ struct ChatView: View {
             allFeed = []
         }
         let feedEarliest = feedWindow.earliest
-        let modes: [APIClient.ModeChange] = modeStamps.isEmpty ? [] : shownModes(until: frozenCut == nil ? nil : items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast)
+        let modes: [APIClient.ModeChange] = modeStamps.isEmpty ? [] : shownModes(until: nil)
+            .filter { modeStamps.contains(ChatScratch.ModeStamp(kind: $0.kind, at: $0.at)) }
         var blocks = store.blocks
         if branchView != nil {
             blocks = ChatStore.rebuild(items, settled: nil).blocks
@@ -1092,6 +1152,13 @@ struct ChatView: View {
            !scratch.lines.reversed().contains(where: { $0.id == answer.id }) {
             scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
         }
+        // The projection itself moves the U7 timeline on (it takes in the transcript and feed it is given), which the key read
+        // before it does not know: kept under that one, the lines were out of date at once and the next look at them
+        // projected the whole chat again to the same result (#53195).
+        var key = key
+        if u7Context?.timeline != nil, !historyActive {
+            key.feedU7Version = ChatTimelineU7Store.shared.timelineVersion(for: shownKey.sessionID)
+        }
         scratch.lines = lines
         if !lines.isEmpty, scratch.presentationActive { // #40918
             SDKOperations.chatLinesReady(shownKey, tailWindow?.estimatedLines(drawnLines: lines.count) ?? lines.count)
@@ -1108,7 +1175,8 @@ struct ChatView: View {
         scratch.linesKey = tailWindow == nil ? key : nil
         scratch.tailWindow = tailWindow
         if tailWindow != nil { hydrateTailLater() }
-        if sharesLines, tailWindow == nil {
+        // Not a frozen chat's: a page opened again is never frozen, and they would replace lines it can use.
+        if sharesLines, tailWindow == nil, key.frozen == nil {
             ChatLinesSwitchCache.shared.store(.init(lines: lines, processParents: scratch.processParents,
                                                     planRowIDs: scratch.planRowIDs, liveReplyBefore: scratch.liveReplyBefore,
                                                     cardReplyPlaces: scratch.cardReplyPlaces),
@@ -1116,6 +1184,7 @@ struct ChatView: View {
         }
         #if DEBUG
         ChatScratch.debugLinesCacheObserver?(shownKey, false, lines.count)
+        ChatScratch.debugLinesObserver?(shownKey, lines)
         #endif
         ChatTrace.shared.note(shownKey, ChatTrace.screen(lines, live: key.minimalReplies ? 0 : store.liveText.count,
                                                          streaming: key.streaming, running: key.live != nil,
@@ -1226,7 +1295,9 @@ struct ChatView: View {
     }
 
     /// A later turn must not make a frozen historical question look like a live one.
-    var shownRoundActive: Bool { frozen.map { $0.live != nil } ?? status.isActive }
+    var shownRoundActive: Bool { Self.roundActive(frozen: frozen, running: status.isActive) }
+
+    nonisolated static func roundActive(frozen: Frozen?, running: Bool) -> Bool { frozen.map { $0.live != nil } ?? running }
 
     /// Completed Agent exchanges show the Changed Files card (never Assistant conversations or subagent views), only while
     /// Settings › Agent › "Changed files after each reply" is on: the hub's switch, off by default and on a hub without it
