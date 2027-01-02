@@ -26,6 +26,8 @@ const Usage = `  personad dr keygen --output <file> [--force] [--json]
                            decrypt and restore an archive into isolated temporary databases and verify watermarks
   personad dr promote --archive <file> (--key-file <file> | --passphrase-env <VAR>) [options]
                            restore an encrypted DR archive, bump epochs/terms, and activate quarantine safe mode
+  personad dr promote --in-place [--promote-pg] [options]
+                           promote an in-place warm-standby PostgreSQL database pair, bump epochs/terms, and activate quarantine safe mode
   personad dr uncertain list [--state <state>] [--promote-ref <ref>] [--limit N] [--json] [database options]
                            list uncertain side effects quarantined by DR promotion
   personad dr uncertain resolve --seq <N> --state confirmed_sent|discarded|reconciled [--note <text>] [options]
@@ -183,6 +185,8 @@ func runPromote(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	var asJSON bool
 	bindTargetFlags(fs, &opts.targetOpts)
 	fs.StringVar(&opts.archive, "archive", "", "encrypted PSDR0001 DR archive path")
+	fs.BoolVar(&opts.inPlace, "in-place", false, "promote local warm-standby databases in place without an archive")
+	fs.BoolVar(&opts.promotePG, "promote-pg", false, "promote a standby PostgreSQL instance out of recovery before DR fencing (--in-place only)")
 	fs.StringVar(&opts.key.keyFile, "key-file", "", "path to 32-byte DR decryption key file")
 	fs.StringVar(&opts.key.passphraseEnv, "passphrase-env", "", "environment variable holding DR decryption passphrase")
 	fs.StringVar(&opts.selfHubID, "self-hub-id", "", "hub_id to seed/bump in mesh_group if not already present")
@@ -199,17 +203,30 @@ func runPromote(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	finalizeTargetFlags(fs, &opts.targetOpts)
 	if fs.NArg() != 0 {
-		return clitext.UsageError("usage: personad dr promote --archive <file> (--key-file <file> | --passphrase-env <VAR>) [options]")
+		return clitext.UsageError("usage: personad dr promote (--archive <file> (--key-file <file> | --passphrase-env <VAR>) | --in-place [--promote-pg]) [options]")
 	}
 	if opts.databaseURL != "" && !opts.homeExplicit {
 		opts.home = ""
 	}
-	res, err := promoteArchive(ctx, opts)
+	var (
+		res promoteResult
+		err error
+	)
+	if opts.inPlace {
+		res, err = promoteInPlace(ctx, opts)
+	} else {
+		res, err = promoteArchive(ctx, opts)
+	}
 	if err != nil {
 		return redactCommandError(err, opts.targetOpts, opts.key)
 	}
 	if asJSON {
 		return writeJSONOut(stdout, res)
+	}
+	if res.Mode == promoteModeInPlace {
+		fmt.Fprintf(stdout, "promoted DR databases in place (promote_ref=%s, databases=%s, mesh_term=%d, bus_epoch=%d, unresolved_uncertain=%d, pg_promoted=%t, quarantine=active)\n",
+			res.PromoteRef, strings.Join(res.Databases, ","), res.Hub.MeshTerm, res.Hub.MaxBusEpoch, res.UnresolvedUncertain, res.PGPromoted)
+		return nil
 	}
 	fmt.Fprintf(stdout, "promoted DR archive %s (promote_ref=%s, databases=%s, mesh_term=%d, bus_epoch=%d, unresolved_uncertain=%d, quarantine=active)\n",
 		res.Archive, res.PromoteRef, strings.Join(res.Databases, ","), res.Hub.MeshTerm, res.Hub.MaxBusEpoch, res.UnresolvedUncertain)
@@ -250,8 +267,12 @@ func runUncertainList(ctx context.Context, args []string, stdout, stderr io.Writ
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	finalizeTargetFlags(fs, &opts.targetOpts)
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr uncertain list [--state <state>] [--promote-ref <ref>] [--limit N] [--json]")
+	}
+	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit {
+		opts.home = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -283,8 +304,12 @@ func runUncertainResolve(ctx context.Context, args []string, stdout, stderr io.W
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	finalizeTargetFlags(fs, &opts.targetOpts)
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr uncertain resolve --seq <N> --state confirmed_sent|discarded|reconciled [--note <text>] [--json]")
+	}
+	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit {
+		opts.home = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -319,7 +344,7 @@ func runUnquarantine(ctx context.Context, args []string, stdout, stderr io.Write
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr unquarantine --confirm [--operator <name>] [--force-unresolved] [--force-self-fenced] [--hub-url <url> --token <tok>] [--json]")
 	}
-	if (opts.databaseURL != "" || opts.managerDatabaseURL != "") && !opts.homeExplicit {
+	if opts.databaseURL != "" && !opts.homeExplicit {
 		opts.home = ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -372,14 +397,18 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	finalizeTargetFlags(fs, &tOpts)
 	if fs.NArg() != 0 {
 		return clitext.UsageError("usage: personad dr status [--limit N] [--json] [database options]")
+	}
+	if tOpts.databaseURL != "" && !tOpts.homeExplicit {
+		tOpts.home = ""
 	}
 	limit = min(max(limit, 1), 200)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	hubTarget, mgrTarget, hasMgr, err := resolveTargets(tOpts)
+	hubTarget, mgrTarget, hasMgr, err := resolveLiveTargets(ctx, tOpts)
 	if err != nil {
 		return redactCommandError(err, tOpts, keySpec{})
 	}

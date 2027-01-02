@@ -175,6 +175,66 @@ Stop the hub and the built-in manager before replacing anything they write:
   publishes per platform has no program for it: upgrade it to a newer version, or uninstall it with `--keep-data` and
   install it again (its secrets are entered again).
 
+## Warm-standby failover (`personad dr promote --in-place`)
+
+For two local hosts running PostgreSQL physical streaming replication (`hot_standby = on`) plus continuous runtime-home
+sync (for example periodic `rsync` of `~/.persona` excluding temporary locks, sockets, caches and logs), use
+`personad dr promote --in-place` instead of restoring an older `.psdr` archive. It applies the same DR safety invariants
+directly to the replicated databases: epoch/term bumps (`+100`), `dr.instance_id` rotation, stale `hub.event_log`
+cleanup, quarantine activation, and uncertain side-effect capture so a returning stale primary still self-fences.
+
+### Prerequisites on the standby host
+
+- Keep `personad` stopped on the standby while it follows the primary (`systemctl --user stop personad.socket personad`).
+  `personad dr promote --in-place` refuses to run if the local hub for `--home` is still answering on loopback.
+- Replicate both the hub and built-in manager databases (or a combined single database) via PostgreSQL streaming
+  replication, and keep the runtime home (`hub.json`, `secret.key`, `managers/assistant/manager.json`,
+  `managers/assistant/secret.key`, `tls/hub.{crt,key}`, and knowledge-base files) synced to `--home` with mode `0600`
+  on private keys and no symlinks in the key or TLS paths.
+- Before promoting, confirm the old primary is down or isolated from clients and PostgreSQL replication to avoid
+  split-brain writes.
+
+### Failover runbook
+
+1. **Inspect standby state (read-only).** `personad dr status --home <standby-home>` works against a hot standby without
+   writing anything.
+2. **Promote PostgreSQL and run in-place DR fencing.** Either promote PostgreSQL manually first
+   (`pg_ctl promote` / `SELECT pg_promote(true, 60)`) and run:
+
+   ```sh
+   personad dr promote --in-place --home <standby-home> --operator <your-name> --json
+   ```
+
+   Or let `personad` promote the standby PostgreSQL cluster after all read-only home, watermark, sealing-key, and TLS
+   checks pass:
+
+   ```sh
+   personad dr promote --in-place --promote-pg --home <standby-home> --operator <your-name> --json
+   ```
+
+   Without `--promote-pg`, `personad dr promote --in-place` fails closed if `pg_is_in_recovery()` is `true` and leaves
+   both PostgreSQL and the databases untouched. `--in-place` cannot be combined with `--archive`, `--key-file`, or
+   `--passphrase-env`. Optional `--tls-cert`/`--tls-key` or `--promote-next-tls` work the same way as archive promotion.
+3. **Start the promoted hub in quarantine safe mode** and point DNS / client endpoints at the standby host:
+
+   ```sh
+   systemctl --user start personad.socket personad
+   ```
+
+   While quarantined, the hub blocks outbound side effects and schedules so pre-failover work cannot fire twice.
+4. **Inspect and resolve uncertain side effects, then lift quarantine:**
+
+   ```sh
+   personad dr uncertain list --home <standby-home>
+   personad dr uncertain resolve --seq <N> --state confirmed_sent|discarded|reconciled --note "<reason>" --home <standby-home>
+   personad dr unquarantine --confirm --operator <your-name> --home <standby-home>
+   ```
+
+   `unquarantine` clears quarantine in both databases and notifies the running local hub to hot-resume normal operation.
+5. **Re-baseline the old primary before bringing it back.** Because promotion bumped epochs/terms and rotated
+   `dr.instance_id`, an un-rebuilt old primary that reconnects will self-fence (`cause=self_fenced`). Rebuild it as a
+   fresh streaming standby from the new primary (`pg_basebackup`) before rejoining it.
+
 ## Drill
 
 `persona_backup.py drill` restores the latest snapshots into scratch space (`--scratch`, default under the state

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/operations/backup"
@@ -629,4 +631,1086 @@ func TestDRPromoteUncertainAndUnquarantineRealPG(t *testing.T) {
 func formatInt64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func TestDRPromoteInPlaceFlagValidationAndSecurity(t *testing.T) {
+	var out, errOut bytes.Buffer
+
+	keyPath := filepath.Join(t.TempDir(), "dr.key")
+	if _, err := generateKeyFile(keyPath, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PERSONA_DR_INPLACE_TEST_PASS", "test-passphrase")
+
+	// 1. Neither --archive nor --in-place.
+	err := Run(t.Context(), []string{"promote"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--archive or --in-place") {
+		t.Fatalf("expected missing mode error, got %v", err)
+	}
+
+	// 2. --promote-pg without --in-place.
+	err = Run(t.Context(), []string{"promote", "--archive", "/nonexistent", "--key-file", keyPath, "--promote-pg"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "--promote-pg requires --in-place") {
+		t.Fatalf("expected --promote-pg requires --in-place error, got %v", err)
+	}
+
+	// 3. --in-place mutually exclusive with --archive, --key-file, --passphrase-env.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "in-place with archive",
+			args: []string{"promote", "--in-place", "--archive", "/tmp/a.psdr"},
+			want: "--in-place cannot be combined with --archive",
+		},
+		{
+			name: "in-place with key-file",
+			args: []string{"promote", "--in-place", "--key-file", keyPath},
+			want: "--in-place cannot be combined with --key-file or --passphrase-env",
+		},
+		{
+			name: "in-place with passphrase-env",
+			args: []string{"promote", "--in-place", "--passphrase-env", "PERSONA_DR_INPLACE_TEST_PASS"},
+			want: "--in-place cannot be combined with --key-file or --passphrase-env",
+		},
+		{
+			name: "in-place conflicting TLS flags",
+			args: []string{"promote", "--in-place", "--promote-next-tls", "--tls-cert", "a", "--tls-key", "b"},
+			want: "--promote-next-tls",
+		},
+		{
+			name: "in-place unpaired tls-cert",
+			args: []string{"promote", "--in-place", "--tls-cert", "a"},
+			want: "--tls-cert and --tls-key",
+		},
+		{
+			name: "in-place promote-next-tls without home when database-url given",
+			args: []string{"promote", "--in-place", "--database-url", "postgres://127.0.0.1:5432/hub", "--promote-next-tls"},
+			want: "--home is required",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out.Reset()
+			errOut.Reset()
+			err := Run(t.Context(), tc.args, &out, &errOut)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("args=%v: got %v, want substring %q", tc.args, err, tc.want)
+			}
+		})
+	}
+
+	// 4. Symlink refusal under --home (root symlink and nested symlink under tls/).
+	realHome := t.TempDir()
+	symHome := filepath.Join(t.TempDir(), "sym-home")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", symHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected root symlink refusal, got %v", err)
+	}
+
+	nestedHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(nestedHome, "tls"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := filepath.Join(t.TempDir(), "outside.key")
+	if err := os.WriteFile(otherFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherFile, filepath.Join(nestedHome, "tls", "hub.key")); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", nestedHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected nested tls/hub.key symlink refusal, got %v", err)
+	}
+
+	// 5. Corrupt existing TLS keypair in --home is rejected before touching any database.
+	badTLSHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badTLSHome, "tls"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	certA, _, _ := generateTestECDSACert(t, "cert-a")
+	_, keyB, _ := generateTestECDSACert(t, "key-b")
+	if err := os.WriteFile(filepath.Join(badTLSHome, "tls", "hub.crt"), certA, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badTLSHome, "tls", "hub.key"), keyB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", badTLSHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "verify runtime TLS keypair") {
+		t.Fatalf("expected mismatched runtime TLS keypair refusal, got %v", err)
+	}
+
+	// 6. Running local hub configured in --home/hub.json is rejected before touching any database,
+	// even if it returns a non-200 HTTP status (e.g. 401 with a stale/mismatched token).
+	const tok = "local-running-hub-secret-tok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/health" && r.Header.Get("Authorization") == "Bearer "+tok {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	liveHome := t.TempDir()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := os.WriteFile(filepath.Join(liveHome, "hub.json"), []byte(`{"listen":"`+addr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", liveHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "still running") || strings.Contains(err.Error(), tok) {
+		t.Fatalf("expected running local hub refusal without leaking token, got %v", err)
+	}
+
+	staleTokHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staleTokHome, "hub.json"), []byte(`{"listen":"`+addr+`","token":"wrong-stale-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", staleTokHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "still running") || strings.Contains(err.Error(), "wrong-stale-token") {
+		t.Fatalf("expected fail-closed refusal on 401 HTTP response from configured hub port, got %v", err)
+	}
+
+	// 6b. Ambiguous local hub probe failures (connection reset/EOF or timeout) must fail closed,
+	// whereas a definitive ECONNREFUSED on a closed port confirms the local hub is stopped.
+	resetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetAddr := resetLn.Addr().String()
+	go func() {
+		for {
+			c, aErr := resetLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	t.Cleanup(func() { _ = resetLn.Close() })
+	resetHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(resetHome, "hub.json"), []byte(`{"listen":"`+resetAddr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", resetHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify that local hub") || strings.Contains(err.Error(), tok) {
+		t.Fatalf("expected fail-closed refusal on ambiguous EOF/reset hub probe, got %v", err)
+	}
+
+	// Timeout case: listener accepts TCP connections but never writes an HTTP response.
+	hangLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hangAddr := hangLn.Addr().String()
+	hangStop := make(chan struct{})
+	hangExited := make(chan struct{})
+	go func() {
+		defer close(hangExited)
+		c, aErr := hangLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		<-hangStop
+	}()
+	t.Cleanup(func() {
+		close(hangStop)
+		_ = hangLn.Close()
+		<-hangExited
+	})
+	hangHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hangHome, "hub.json"), []byte(`{"listen":"`+hangAddr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hangCtx, hangCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer hangCancel()
+	err = Run(hangCtx, []string{"promote", "--in-place", "--home", hangHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify that local hub") || strings.Contains(err.Error(), tok) {
+		t.Fatalf("expected fail-closed refusal on timed-out hub probe, got %v", err)
+	}
+
+	// Definitive ECONNREFUSED on a closed ephemeral port reports stopped (running=false, err=nil).
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+	stoppedHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stoppedHome, "hub.json"), []byte(`{"listen":"`+closedAddr+`","token":"`+tok+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if running, _, pErr := isLocalHubRunning(t.Context(), stoppedHome); running || pErr != nil {
+		t.Fatalf("expected closed local hub port to report stopped without error, got running=%t err=%v", running, pErr)
+	}
+
+	// 6c. Malformed/unreadable hub.json under --home must fail closed rather than skipping the probe,
+	// even when --database-url is also supplied.
+	malformedHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(malformedHome, "hub.json"), []byte(`{not-valid-json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(t.Context(), []string{"promote", "--in-place", "--home", malformedHome, "--database-url", "postgres://127.0.0.1:5432/hub"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot verify that local hub") || !strings.Contains(err.Error(), "parse") {
+		t.Fatalf("expected fail-closed refusal on malformed hub.json, got %v", err)
+	}
+
+	// 7. Usage documents --in-place and --promote-pg.
+	out.Reset()
+	if err := Run(t.Context(), []string{"--help"}, &out, &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "personad dr promote --in-place") {
+		t.Fatalf("help missing in-place promote usage: %s", out.String())
+	}
+}
+
+func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
+	baseURL := os.Getenv("PERSONA_TEST_DATABASE_URL")
+	if baseURL == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+
+	var rb [6]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		t.Fatal(err)
+	}
+	sfx := hex.EncodeToString(rb[:])
+
+	hubName := "pdr_ip_hub_" + sfx
+	mgrName := "pdr_ip_mgr_" + sfx
+	combName := "pdr_ip_comb_" + sfx
+	hubURL := replaceDBName(t, baseURL, hubName)
+	mgrURL := replaceDBName(t, baseURL, mgrName)
+	combURL := replaceDBName(t, baseURL, combName)
+
+	hubT, err := backup.MakeTarget("hub", hubURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrT, err := backup.MakeTarget("manager", mgrURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	combT, err := backup.MakeTarget("hub", combURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, pair := range []struct {
+		t    backup.Target
+		name string
+	}{{hubT, hubName}, {mgrT, mgrName}, {combT, combName}} {
+		if err := backup.CreateDatabase(ctx, pair.t, pair.name); err != nil {
+			t.Fatal(err)
+		}
+		target, name := pair.t, pair.name
+		t.Cleanup(func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer ccancel()
+			_ = backup.DropDatabase(cctx, target, name)
+		})
+	}
+
+	// Seed split Hub + Manager DBs representing a warm standby replica.
+	hubDB, err := db.Open(ctx, hubURL, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrDB, err := db.Open(ctx, mgrURL, db.ManagerSet)
+	if err != nil {
+		hubDB.Close()
+		t.Fatal(err)
+	}
+	if err := hubDB.SaveMeshGroup(ctx, "hub-ha-1", "hub-ha-1", 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubDB.SaveBusIdentity(ctx, db.BusIdentity{ID: "assistant", Role: "manager", Name: "Assistant"}, "hash-ip-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubDB.PutSetting(ctx, db.DRInstanceSettingKey, "orig-instance-id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hubDB.PutSetting(ctx, "hub.event_log", map[string]any{"seq": 99}); err != nil {
+		t.Fatal(err)
+	}
+	hubKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hubConn, err := backup.Connect(ctx, hubT, hubName, "dr-inplace-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hubConn.Exec(ctx, `UPDATE bus_identities SET bus_epoch = 6, writer_epoch = 4 WHERE id = 'assistant'`); err != nil {
+		_ = hubConn.Close(ctx)
+		t.Fatal(err)
+	}
+	sealedPeerTok, err := secretkey.SealWith(hubKey, "peer-secret-token")
+	if err != nil {
+		_ = hubConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err := hubConn.Exec(ctx, `INSERT INTO peers (hub_id, name, fp, token, credential_id) VALUES ('peer-1', 'Peer 1', 'fp-1', $1, 'cred-1')`, sealedPeerTok); err != nil {
+		_ = hubConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = hubConn.Close(ctx)
+
+	mgrConn, err := backup.Connect(ctx, mgrT, mgrName, "dr-inplace-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrConn.Exec(ctx, `INSERT INTO manager_writer_leases (lease_key, epoch, holder, token, acquired_at, expires_at, released, updated_at)
+		VALUES ('assistant.writer_lease', 8, 'primary-mgr', 'tok-primary', now(), now() + interval '1 hour', false, now())
+		ON CONFLICT (lease_key) DO UPDATE SET epoch = 8, released = false`); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if err := mgrDB.OutboxAdd(ctx, db.OutboxItem{
+		ID: "ip-push-1", Kind: "push", Body: []byte(`{"id":"ip-push-1"}`), CreatedAt: time.Now().UTC(),
+	}, 100, time.Now().UTC().Add(-time.Hour)); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err := mgrDB.ClaimSend(ctx, "ip-send-1", "m1", "s1"); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	mgrKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongMgrKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(home, "secret.key"), hubKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "hub.json"), []byte(`{"database_url":"`+hubURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "managers", "assistant", "manager.json"), []byte(`{"database_url":"`+mgrURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sealedVal, err := secretkey.SealWithAAD(mgrKey, "standby-sealed-secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrConn.Exec(ctx, `INSERT INTO sealing_key (one, fingerprint) VALUES (true, $1) ON CONFLICT (one) DO UPDATE SET fingerprint = EXCLUDED.fingerprint`, secretkey.Fingerprint(mgrKey)); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err := mgrConn.Exec(ctx, `INSERT INTO connector_secrets (connector, sealed) VALUES ('ip-test-conn', $1)`, sealedVal); err != nil {
+		_ = mgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = mgrConn.Close(ctx)
+
+	curCert, curKey, _ := generateTestECDSACert(t, "standby-cur")
+	nextCert, nextKey, nextPin := generateTestECDSACert(t, "standby-next")
+	tlsDir := filepath.Join(home, "tls")
+	if err := os.MkdirAll(tlsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.crt"), curCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.key"), curKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.next.crt"), nextCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tlsDir, "hub.next.key"), nextKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hubDB.Close()
+	mgrDB.Close()
+
+	assertNoDBMutations := func(t *testing.T, label string) {
+		t.Helper()
+		hDB, err := db.AttachReadOnly(ctx, hubURL, db.HubSet)
+		if err != nil {
+			t.Fatalf("%s: attach hub: %v", label, err)
+		}
+		defer hDB.Close()
+		hq, err := hDB.GetDRQuarantineFor(ctx, "hub")
+		if err != nil || hq.Active {
+			t.Fatalf("%s: hub quarantine mutated unexpectedly: %+v err=%v", label, hq, err)
+		}
+		wmH, err := hDB.ReadDRWatermark(ctx, "hub")
+		if err != nil || wmH.MeshTerm != 7 || wmH.MaxBusEpoch != 6 {
+			t.Fatalf("%s: hub watermark mutated unexpectedly: %+v err=%v", label, wmH, err)
+		}
+		mDB, err := db.AttachReadOnly(ctx, mgrURL, db.ManagerSet)
+		if err != nil {
+			t.Fatalf("%s: attach manager: %v", label, err)
+		}
+		defer mDB.Close()
+		mq, err := mDB.GetDRQuarantineFor(ctx, "manager")
+		if err != nil || mq.Active {
+			t.Fatalf("%s: manager quarantine mutated unexpectedly: %+v err=%v", label, mq, err)
+		}
+		wmM, err := mDB.ReadDRWatermark(ctx, "manager")
+		if err != nil || wmM.LeaseEpoch != 8 {
+			t.Fatalf("%s: manager watermark mutated unexpectedly: %+v err=%v", label, wmM, err)
+		}
+	}
+
+	var out, errOut bytes.Buffer
+
+	// Case A: Sealing key mismatch fails closed with zero DB mutations.
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), wrongMgrKey); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "sealing_key") {
+		t.Fatalf("expected sealing_key mismatch failure, got %v", err)
+	}
+	assertNoDBMutations(t, "wrong-sealing-key")
+
+	// Explicit --database-url/--manager-database-url WITHOUT --home must also fail closed when hub or manager DB has sealed credentials.
+	err = Run(ctx, []string{"promote", "--in-place", "--database-url", hubURL, "--manager-database-url", mgrURL, "--json"}, &out, &errOut)
+	if err == nil || (!strings.Contains(err.Error(), "secret.key") && !strings.Contains(err.Error(), "sealing_key")) {
+		t.Fatalf("expected sealing key failure when --home is omitted for sealed DBs, got %v", err)
+	}
+	assertNoDBMutations(t, "no-home-sealed-dbs")
+
+	// Missing hub secret.key under --home when hub DB contains sealed peer/connector credentials must fail closed with zero DB mutations.
+	hubKeyFile := filepath.Join(home, "secret.key")
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(hubKeyFile); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "hub secret.key is missing") {
+		t.Fatalf("expected missing hub secret.key failure, got %v", err)
+	}
+	assertNoDBMutations(t, "missing-hub-sealing-key")
+
+	// Wrong hub secret.key under --home must also fail closed with zero DB mutations.
+	if err := secretkey.WriteKeys(hubKeyFile, wrongMgrKey); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot decrypt peers.token") {
+		t.Fatalf("expected mismatched hub secret.key decrypt failure, got %v", err)
+	}
+	assertNoDBMutations(t, "wrong-hub-sealing-key")
+	if err := secretkey.WriteKeys(hubKeyFile, hubKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt secret.key.prev also fails closed with zero DB mutations even when primary secret.key matches.
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	prevKeyPath := secretkey.PrevPath(filepath.Join(home, "managers", "assistant", "secret.key"))
+	if err := os.WriteFile(prevKeyPath, []byte("corrupt-prev"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "secret.key.prev") {
+		t.Fatalf("expected corrupt secret.key.prev failure, got %v", err)
+	}
+	assertNoDBMutations(t, "corrupt-prev-sealing-key")
+	_ = os.Remove(prevKeyPath)
+
+	// Case B: Replacement TLS keypair mismatch fails closed with zero DB mutations.
+	badCertPath := filepath.Join(t.TempDir(), "bad.crt")
+	badKeyPath := filepath.Join(t.TempDir(), "bad.key")
+	if err := os.WriteFile(badCertPath, curCert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badKeyPath, nextKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--tls-cert", badCertPath, "--tls-key", badKeyPath}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "verify replacement TLS keypair") {
+		t.Fatalf("expected replacement TLS keypair failure, got %v", err)
+	}
+	assertNoDBMutations(t, "bad-replacement-tls")
+
+	// Case C: pg_is_in_recovery() = true without --promote-pg fails closed with zero DB mutations.
+	origQueryRecovery := queryPGInRecovery
+	origExecPromote := execPGPromote
+	t.Cleanup(func() {
+		queryPGInRecovery = origQueryRecovery
+		execPGPromote = origExecPromote
+	})
+
+	var promoteCalls atomic.Int64
+	queryPGInRecovery = func(context.Context, *pgx.Conn) (bool, error) { return true, nil }
+	execPGPromote = func(context.Context, *pgx.Conn, int) (bool, error) {
+		promoteCalls.Add(1)
+		return true, nil
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "still in recovery") {
+		t.Fatalf("expected pg_is_in_recovery refusal without --promote-pg, got %v", err)
+	}
+	if promoteCalls.Load() != 0 {
+		t.Fatalf("pg_promote must not be invoked without --promote-pg; calls=%d", promoteCalls.Load())
+	}
+	assertNoDBMutations(t, "in-recovery-without-promote-pg")
+
+	// Case C2: pg_promote returns false (timeout) fails closed with zero DB mutations.
+	execPGPromote = func(context.Context, *pgx.Conn, int) (bool, error) {
+		promoteCalls.Add(1)
+		return false, nil
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--promote-pg", "--home", home}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "did not complete before timeout") {
+		t.Fatalf("expected pg_promote timeout refusal, got %v", err)
+	}
+	assertNoDBMutations(t, "pg-promote-timeout")
+	promoteCalls.Store(0)
+
+	// Case D: pg_is_in_recovery() = true WITH --promote-pg invokes pg_promote, confirms recovery exit,
+	// and completes split-DB promotion + --promote-next-tls + uncertain/unquarantine end-to-end.
+	var simulatedInRecovery atomic.Bool
+	simulatedInRecovery.Store(true)
+	queryPGInRecovery = func(context.Context, *pgx.Conn) (bool, error) {
+		return simulatedInRecovery.Load(), nil
+	}
+	execPGPromote = func(_ context.Context, _ *pgx.Conn, waitSec int) (bool, error) {
+		if waitSec <= 0 {
+			t.Errorf("expected positive pg_promote wait seconds, got %d", waitSec)
+		}
+		promoteCalls.Add(1)
+		simulatedInRecovery.Store(false)
+		return true, nil
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{
+		"promote", "--in-place", "--promote-pg", "--home", home,
+		"--self-hub-id", "hub-ha-1", "--operator", "ops-ha", "--promote-next-tls", "--json",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("in-place promote with --promote-pg failed: %v stderr=%s", err, errOut.String())
+	}
+	if promoteCalls.Load() != 1 {
+		t.Fatalf("expected pg_promote to be called once on shared PG cluster, got %d", promoteCalls.Load())
+	}
+	var pRes promoteResult
+	if err := json.Unmarshal(out.Bytes(), &pRes); err != nil {
+		t.Fatalf("decode in-place promote result: %v raw=%s", err, out.String())
+	}
+	if pRes.Mode != promoteModeInPlace || pRes.Archive != "" || !pRes.PGPromoted || !pRes.QuarantineActive {
+		t.Fatalf("unexpected in-place promote envelope: %+v", pRes)
+	}
+	if pRes.Hub.MeshTerm != 7+db.DRPromoteEpochBump || pRes.Hub.MaxBusEpoch != 6+db.DRPromoteEpochBump || pRes.Hub.MaxWriterEpoch != 4+db.DRPromoteEpochBump {
+		t.Fatalf("unexpected hub epochs: %+v", pRes.Hub)
+	}
+	if pRes.Hub.Instance == "" || pRes.Hub.Instance == "orig-instance-id" {
+		t.Fatalf("expected dr.instance_id rotation, got %q", pRes.Hub.Instance)
+	}
+	if pRes.Manager == nil || pRes.Manager.LeaseEpoch != 8+db.DRPromoteEpochBump || pRes.Manager.OutboxMoved != 1 || pRes.UnresolvedUncertain < 2 {
+		t.Fatalf("unexpected manager promote result: %+v unresolved=%d", pRes.Manager, pRes.UnresolvedUncertain)
+	}
+	if !pRes.TLSPromotedFromNext || pRes.TLSPin != nextPin {
+		t.Fatalf("expected TLS promoted from next (%s), got promoted=%t pin=%s", nextPin, pRes.TLSPromotedFromNext, pRes.TLSPin)
+	}
+
+	// Verify hub.event_log cleared, dr.instance_id rotated, and promote event detail carries mode="in_place".
+	hCheck, err := db.AttachReadOnly(ctx, hubURL, db.HubSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evLog any
+	if found, err := hCheck.Setting(ctx, "hub.event_log", &evLog); err != nil || found {
+		hCheck.Close()
+		t.Fatalf("expected hub.event_log deleted after in-place promote: found=%t err=%v", found, err)
+	}
+	var newInst string
+	if found, err := hCheck.Setting(ctx, db.DRInstanceSettingKey, &newInst); err != nil || !found || newInst != pRes.Hub.Instance {
+		hCheck.Close()
+		t.Fatalf("dr.instance_id mismatch: found=%t got=%q want=%q err=%v", found, newInst, pRes.Hub.Instance, err)
+	}
+	hEvents, err := hCheck.ListHubDREvents(ctx, db.DREventKindPromote, 5)
+	if err != nil || len(hEvents) == 0 {
+		hCheck.Close()
+		t.Fatalf("expected hub promote event, got %+v err=%v", hEvents, err)
+	}
+	var hDetail map[string]any
+	if err := json.Unmarshal(hEvents[0].Detail, &hDetail); err != nil || hDetail["mode"] != promoteModeInPlace {
+		hCheck.Close()
+		t.Fatalf("expected hub promote event detail mode=%q, got %s err=%v", promoteModeInPlace, string(hEvents[0].Detail), err)
+	}
+	hCheck.Close()
+
+	// Verify manager promote event also carries mode="in_place".
+	mCheck, err := db.AttachReadOnly(ctx, mgrURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mEvents, err := mCheck.ListManagerDREvents(ctx, db.DREventKindPromote, 5)
+	if err != nil || len(mEvents) == 0 {
+		mCheck.Close()
+		t.Fatalf("expected manager promote event, got %+v err=%v", mEvents, err)
+	}
+	var mDetail map[string]any
+	if err := json.Unmarshal(mEvents[0].Detail, &mDetail); err != nil || mDetail["mode"] != promoteModeInPlace {
+		mCheck.Close()
+		t.Fatalf("expected manager promote event detail mode=%q, got %s err=%v", promoteModeInPlace, string(mEvents[0].Detail), err)
+	}
+	mCheck.Close()
+
+	// Verify uncertain list/resolve + unquarantine --confirm flow works seamlessly after in-place promote.
+	out.Reset()
+	if err := Run(ctx, []string{"uncertain", "list", "--state", "uncertain", "--home", home, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr uncertain list after in-place promote failed: %v", err)
+	}
+	var listRes uncertainListResult
+	if err := json.Unmarshal(out.Bytes(), &listRes); err != nil || len(listRes.Items) < 2 {
+		t.Fatalf("unexpected uncertain list: %+v err=%v", listRes, err)
+	}
+	for _, it := range listRes.Items {
+		out.Reset()
+		if err := Run(ctx, []string{
+			"uncertain", "resolve", "--seq", formatInt64(it.Seq), "--state", "discarded",
+			"--operator", "ops-ha", "--note", "standby cutover verified", "--home", home, "--json",
+		}, &out, &errOut); err != nil {
+			t.Fatalf("resolve seq=%d failed: %v", it.Seq, err)
+		}
+	}
+	out.Reset()
+	if err := Run(ctx, []string{"unquarantine", "--confirm", "--operator", "ops-ha", "--home", home, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr unquarantine after in-place promote failed: %v", err)
+	}
+	var uRes unquarantineResult
+	if err := json.Unmarshal(out.Bytes(), &uRes); err != nil || !uRes.HubCleared || !uRes.ManagerCleared || uRes.UnresolvedUncertain != 0 {
+		t.Fatalf("unexpected unquarantine result: %+v err=%v", uRes, err)
+	}
+
+	// Manager-only --manager-database-url override without --database-url must retain default PERSONA_HOME
+	// so `dr status` still discovers hub.json and reports both Hub and Manager parts.
+	t.Setenv("PERSONA_HOME", home)
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"status", "--manager-database-url", mgrURL, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr status with --manager-database-url override and default PERSONA_HOME failed: %v stderr=%s", err, errOut.String())
+	}
+	var mgrOverrideSt drStatusReport
+	if err := json.Unmarshal(out.Bytes(), &mgrOverrideSt); err != nil {
+		t.Fatal(err)
+	}
+	if !mgrOverrideSt.Hub.SchemaReady || mgrOverrideSt.Hub.Database != hubName || mgrOverrideSt.Manager == nil || mgrOverrideSt.Manager.Database != mgrName {
+		t.Fatalf("unexpected status for manager-only override: %+v", mgrOverrideSt)
+	}
+
+	// Restore real recovery hooks for Case E (combined single-DB layout).
+	queryPGInRecovery = origQueryRecovery
+	execPGPromote = origExecPromote
+
+	combDB, err := db.Open(ctx, combURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := combDB.SaveMeshGroup(ctx, "hub-comb-ip", "hub-comb-ip", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := combDB.OutboxAdd(ctx, db.OutboxItem{
+		ID: "comb-push-1", Kind: "push", Body: []byte(`{"id":"comb-push-1"}`), CreatedAt: time.Now().UTC(),
+	}, 100, time.Now().UTC().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	combKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	combConn, err := backup.Connect(ctx, combT, combName, "dr-inplace-comb-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := combConn.Exec(ctx, `INSERT INTO sealing_key (one, fingerprint) VALUES (true, $1) ON CONFLICT (one) DO UPDATE SET fingerprint = EXCLUDED.fingerprint`, secretkey.Fingerprint(combKey)); err != nil {
+		_ = combConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = combConn.Close(ctx)
+	combDB.Close()
+
+	combHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(combHome, "hub.json"), []byte(`{"database_url":"`+combURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(combHome, "secret.key"), combKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Combined single-DB in-place promote via --home discovery (no --database-url), with text output,
+	// also verifying that a post-commit event-mode tagging error does NOT abort hub fencing or fail the promotion.
+	origTagMode := tagDRPromoteMode
+	var tagCalls atomic.Int64
+	tagDRPromoteMode = func(tCtx context.Context, _ backup.Target, _ string, _ int64, _ string) error {
+		if dl, ok := tCtx.Deadline(); !ok || time.Until(dl) > promoteEventTagTimeout+time.Second {
+			t.Errorf("expected short bounded deadline <= %s on post-commit event tag context, got ok=%t rem=%s", promoteEventTagTimeout, ok, time.Until(dl))
+		}
+		tagCalls.Add(1)
+		return context.DeadlineExceeded
+	}
+	out.Reset()
+	errOut.Reset()
+	combPromoteErr := Run(ctx, []string{
+		"promote", "--in-place", "--home", combHome,
+		"--self-hub-id", "hub-comb-ip", "--operator", "ops-comb",
+	}, &out, &errOut)
+	tagDRPromoteMode = origTagMode
+	if combPromoteErr != nil {
+		t.Fatalf("combined single-DB in-place promote via --home failed: %v stderr=%s", combPromoteErr, errOut.String())
+	}
+	if tagCalls.Load() != 2 {
+		t.Fatalf("expected post-commit event mode tagging attempted for both manager and hub, got %d", tagCalls.Load())
+	}
+	if !strings.Contains(out.String(), "promoted DR databases in place") || !strings.Contains(out.String(), "databases=hub,manager") || !strings.Contains(out.String(), "quarantine=active") {
+		t.Fatalf("unexpected text output for in-place promote: %s", out.String())
+	}
+
+	// Verify status, uncertain list/resolve, and unquarantine all work on combined single-DB via --home alone.
+	out.Reset()
+	if err := Run(ctx, []string{"status", "--home", combHome, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr status on combined DB via --home failed: %v", err)
+	}
+	var combSt drStatusReport
+	if err := json.Unmarshal(out.Bytes(), &combSt); err != nil {
+		t.Fatal(err)
+	}
+	if !combSt.Hub.Quarantine.Active || combSt.Manager == nil || !combSt.Manager.Quarantine.Active || combSt.Manager.UnresolvedUncertain != 1 {
+		t.Fatalf("unexpected combined DB status after in-place promote: %+v", combSt)
+	}
+	out.Reset()
+	if err := Run(ctx, []string{"uncertain", "list", "--state", "uncertain", "--home", combHome, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr uncertain list on combined DB via --home failed: %v", err)
+	}
+	var combList uncertainListResult
+	if err := json.Unmarshal(out.Bytes(), &combList); err != nil || len(combList.Items) != 1 {
+		t.Fatalf("unexpected combined DB uncertain list: %+v err=%v", combList, err)
+	}
+	out.Reset()
+	if err := Run(ctx, []string{
+		"uncertain", "resolve", "--seq", formatInt64(combList.Items[0].Seq), "--state", "discarded",
+		"--operator", "ops-comb", "--note", "combined verified", "--home", combHome, "--json",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("dr uncertain resolve on combined DB via --home failed: %v", err)
+	}
+	out.Reset()
+	if err := Run(ctx, []string{"unquarantine", "--confirm", "--operator", "ops-comb", "--home", combHome, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr unquarantine on combined DB via --home failed: %v", err)
+	}
+	var combUnq unquarantineResult
+	if err := json.Unmarshal(out.Bytes(), &combUnq); err != nil || !combUnq.HubCleared || !combUnq.ManagerCleared || combUnq.UnresolvedUncertain != 0 {
+		t.Fatalf("unexpected combined DB unquarantine result: %+v err=%v", combUnq, err)
+	}
+
+	// Case F: Manager-migration states around manager_moved ('in'/'out') and moved_to_own_database:
+	// F1. Pre-move provisioned empty separate DB (manager.json names it without moved_to_own_database,
+	//     and it has no manager_moved='in' row): live manager is still in combURL, NOT the empty DB.
+	preMoveName := "pdr_ip_premove_" + sfx
+	preMoveURL := replaceDBName(t, baseURL, preMoveName)
+	preMoveT, err := backup.MakeTarget("manager", preMoveURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.CreateDatabase(ctx, preMoveT, preMoveName); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = backup.DropDatabase(cctx, preMoveT, preMoveName)
+	})
+	// Migrate the empty provisioned DB (so it has tables, just no manager_moved='in').
+	emptyProvDB, err := db.Open(ctx, preMoveURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyProvDB.Close()
+
+	preMoveHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(preMoveHome, "hub.json"), []byte(`{"database_url":"`+combURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(preMoveHome, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(preMoveHome, "managers", "assistant", "manager.json"), []byte(`{"database_name":"`+preMoveName+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(preMoveHome, "secret.key"), combKey); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a new outbox item on the live shared hub DB to verify promotion fences combURL, not preMoveName.
+	combLiveDB, err := db.Open(ctx, combURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := combLiveDB.OutboxAdd(ctx, db.OutboxItem{
+		ID: "premove-shared-push", Kind: "push", Body: []byte(`{"id":"premove-shared-push"}`), CreatedAt: time.Now().UTC(),
+	}, 100, time.Now().UTC().Add(-time.Hour)); err != nil {
+		combLiveDB.Close()
+		t.Fatal(err)
+	}
+	combLiveDB.Close()
+
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"promote", "--in-place", "--home", preMoveHome, "--operator", "ops-premove", "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("pre-move in-place promote failed: %v stderr=%s", err, errOut.String())
+	}
+	var preMoveRes promoteResult
+	if err := json.Unmarshal(out.Bytes(), &preMoveRes); err != nil {
+		t.Fatal(err)
+	}
+	if preMoveRes.Manager == nil || preMoveRes.Manager.OutboxMoved != 1 {
+		t.Fatalf("pre-move promote must fence the live shared manager (expected OutboxMoved=1), got %+v", preMoveRes.Manager)
+	}
+	// Verify the unmoved provisioned DB was NOT touched or quarantined.
+	provCheck, err := db.AttachReadOnly(ctx, preMoveURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provQ, err := provCheck.GetDRQuarantineFor(ctx, "manager")
+	provCheck.Close()
+	if err != nil || provQ.Active {
+		t.Fatalf("unmoved provisioned DB must remain untouched, got quarantine=%+v err=%v", provQ, err)
+	}
+
+	// F2. Post-move hub DB (manager_moved direction='out' present, stale manager tables still retained):
+	//     passing --database-url WITHOUT --manager-database-url must fail closed instead of promoting stale shared tables.
+	combMovedConn, err := backup.Connect(ctx, combT, combName, "dr-inplace-moved-out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := combMovedConn.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('out', 'separate-mgr') ON CONFLICT (direction) DO NOTHING`); err != nil {
+		_ = combMovedConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = combMovedConn.Close(ctx)
+
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", combHome, "--database-url", combURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved") {
+		t.Fatalf("expected refusal when hub DB has manager_moved='out' and no --manager-database-url, got %v", err)
+	}
+	// Also via --home when the derived separate manager DB is missing: must refuse rather than falling back to stale shared tables.
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", combHome, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "moved out") {
+		t.Fatalf("expected refusal via --home when hub DB has manager_moved='out' and separate manager DB is missing, got %v", err)
+	}
+
+	// F3. Post-move hub DB (manager_moved='out') with an existing inferred separate DB that lacks
+	//     manager_moved='in' (e.g., stale/unrelated DB under the derived name) must fail closed.
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", preMoveHome, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved='in'") {
+		t.Fatalf("expected refusal when inferred manager DB lacks manager_moved='in', got %v", err)
+	}
+
+	// F4. Explicit --manager-database-url (with --home and no --database-url) must be honored rather
+	//     than silently discarded even when the explicit target has no manager_moved='in' row.
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"promote", "--in-place", "--home", preMoveHome, "--manager-database-url", preMoveURL, "--operator", "ops-explicit-mgr", "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("in-place promote with explicit --manager-database-url failed: %v stderr=%s", err, errOut.String())
+	}
+	provCheck2, err := db.AttachReadOnly(ctx, preMoveURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provQ2, err := provCheck2.GetDRQuarantineFor(ctx, "manager")
+	provCheck2.Close()
+	if err != nil || !provQ2.Active {
+		t.Fatalf("explicit --manager-database-url target must be quarantined, got %+v err=%v", provQ2, err)
+	}
+
+	// F5. manager.json with moved_to_own_database pointing to a recreated/empty migrated DB (no manager_moved='in')
+	//     must fail closed (aligning with owndb.BuiltinDatabase), rather than fencing the empty DB.
+	recreatedName := "pdr_ip_recreated_" + sfx
+	recreatedURL := replaceDBName(t, baseURL, recreatedName)
+	recreatedT, err := backup.MakeTarget("manager", recreatedURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.CreateDatabase(ctx, recreatedT, recreatedName); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer ccancel()
+		_ = backup.DropDatabase(cctx, recreatedT, recreatedName)
+	})
+	recreatedDB, err := db.Open(ctx, recreatedURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recreatedDB.Close()
+
+	movedMarkerHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(movedMarkerHome, "hub.json"), []byte(`{"database_url":"`+combURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(movedMarkerHome, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(movedMarkerHome, "managers", "assistant", "manager.json"),
+		[]byte(`{"database_name":"`+recreatedName+`","moved_to_own_database":{"at":"2027-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := secretkey.WriteKeys(filepath.Join(movedMarkerHome, "secret.key"), combKey); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", movedMarkerHome, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved='in'") {
+		t.Fatalf("expected fail-closed refusal when moved_to_own_database target lacks manager_moved='in', got %v", err)
+	}
+	// Verify recreated empty DB was NOT quarantined.
+	recCheck, err := db.AttachReadOnly(ctx, recreatedURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recQ, err := recCheck.GetDRQuarantineFor(ctx, "manager")
+	recCheck.Close()
+	if err != nil || recQ.Active {
+		t.Fatalf("recreated empty DB without manager_moved='in' must not be quarantined, got %+v err=%v", recQ, err)
+	}
+
+	// F6. Partial move state (owndb.moveData: CopyTables committed manager_moved='in' and/or
+	//     manager.json recorded moved_to_own_database, while MarkMovedOut failed so hub DB has NO
+	//     manager_moved='out' row): explicit --database-url WITHOUT --manager-database-url must fail
+	//     closed instead of treating stale shared manager tables as combined.
+	partialHubName := "pdr_ip_pmove_" + sfx
+	partialMgrName := partialHubName + "_manager"
+	partialHubURL := replaceDBName(t, baseURL, partialHubName)
+	partialMgrURL := replaceDBName(t, baseURL, partialMgrName)
+	partialHubT, err := backup.MakeTarget("hub", partialHubURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialMgrT, err := backup.MakeTarget("manager", partialMgrURL, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range []struct {
+		t    backup.Target
+		name string
+	}{{partialHubT, partialHubName}, {partialMgrT, partialMgrName}} {
+		if err := backup.CreateDatabase(ctx, pair.t, pair.name); err != nil {
+			t.Fatal(err)
+		}
+		target, name := pair.t, pair.name
+		t.Cleanup(func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer ccancel()
+			_ = backup.DropDatabase(cctx, target, name)
+		})
+	}
+	partialHubDB, err := db.Open(ctx, partialHubURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialHubDB.Close()
+
+	// Subcase F6a: manager.json under --home records moved_to_own_database while hub lacks manager_moved='out'
+	// and derived DB lacks manager_moved='in' yet.
+	partialMgrDB, err := db.Open(ctx, partialMgrURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	partialMgrDB.Close()
+
+	partialHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partialHome, "hub.json"), []byte(`{"database_url":"`+partialHubURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(partialHome, "managers", "assistant"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialHome, "managers", "assistant", "manager.json"),
+		[]byte(`{"database_name":"`+partialMgrName+`","moved_to_own_database":{"at":"2027-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", partialHome, "--database-url", partialHubURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "moved_to_own_database") {
+		t.Fatalf("expected refusal when --database-url is paired with --home moved_to_own_database, got %v", err)
+	}
+
+	// Subcase F6b: Even WITHOUT --home, if the derived <hub>_manager DB has manager_moved='in'
+	// while hub DB lacks manager_moved='out', explicit --database-url alone must refuse stale shared tables.
+	partialMgrConn, err := backup.Connect(ctx, partialMgrT, partialMgrName, "dr-inplace-partial-in")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := partialMgrConn.Exec(ctx, `INSERT INTO manager_moved (direction, peer) VALUES ('in', 'hub-shared') ON CONFLICT (direction) DO NOTHING`); err != nil {
+		_ = partialMgrConn.Close(ctx)
+		t.Fatal(err)
+	}
+	_ = partialMgrConn.Close(ctx)
+
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--database-url", partialHubURL, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved='in'") {
+		t.Fatalf("expected refusal when derived manager DB has manager_moved='in' and hub lacks manager_moved='out', got %v", err)
+	}
+	// Verify partialHubDB was NOT mutated/quarantined on either refusal.
+	pHubCheck, err := db.AttachReadOnly(ctx, partialHubURL, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pHubQ, err := pHubCheck.GetDRQuarantineFor(ctx, "hub")
+	pMgrQ, mErr := pHubCheck.GetDRQuarantineFor(ctx, "manager")
+	pHubCheck.Close()
+	if err != nil || mErr != nil || pHubQ.Active || pMgrQ.Active {
+		t.Fatalf("partial-move hub DB must remain untouched after refusal, got hubQ=%+v mgrQ=%+v err=%v/%v", pHubQ, pMgrQ, err, mErr)
+	}
+
+	// Once both --home moved_to_own_database and manager_moved='in' match on the separate DB,
+	// --home discovery succeeds and quarantines the real separate manager DB (leaving stale shared tables alone).
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"promote", "--in-place", "--home", partialHome, "--operator", "ops-partial-ok", "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("expected --home promote to succeed once separate manager DB has manager_moved='in', got %v stderr=%s", err, errOut.String())
+	}
+	pMgrLiveCheck, err := db.AttachReadOnly(ctx, partialMgrURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pMgrLiveQ, err := pMgrLiveCheck.GetDRQuarantineFor(ctx, "manager")
+	pMgrLiveCheck.Close()
+	if err != nil || !pMgrLiveQ.Active {
+		t.Fatalf("expected real moved-in separate manager DB to be quarantined, got %+v err=%v", pMgrLiveQ, err)
+	}
 }
