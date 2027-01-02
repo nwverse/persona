@@ -11,7 +11,14 @@ mod frame_replay;
 mod go_unicode;
 mod hub_url;
 mod markdown_syntax;
-#[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
+#[cfg_attr(
+    any(
+        feature = "chat-search",
+        feature = "chat-replay",
+        feature = "lookup-background-presets"
+    ),
+    macro_use
+)]
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
@@ -21,7 +28,8 @@ mod visible_text;
 
 #[cfg(feature = "agent-bots")]
 pub mod agent_bots;
-
+#[cfg(feature = "snapshot-replay")]
+pub mod agent_highlights;
 pub mod agent_names;
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
@@ -66,6 +74,8 @@ pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
 pub mod look_colors;
+#[cfg(feature = "lookup-background-presets")]
+pub mod main_chat_background;
 pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
@@ -77,8 +87,12 @@ pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
+#[cfg(feature = "lookup-background-presets")]
+pub mod onboard_presets;
 #[cfg(feature = "chat-replay")]
 pub mod passed_up_cards;
+#[cfg(feature = "lookup-background-presets")]
+pub mod people_lookup_bounds;
 pub mod permission_title;
 pub mod pref_scope;
 pub mod prompt_cache;
@@ -99,6 +113,8 @@ pub mod session_search;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
+#[cfg(feature = "snapshot-replay")]
+pub mod speakers_align;
 pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;
@@ -107,6 +123,8 @@ pub mod sync;
 pub mod task_index;
 pub mod time_rule;
 pub mod todo_counts;
+#[cfg(feature = "snapshot-replay")]
+pub mod todo_push;
 pub mod todo_writes;
 pub mod token_count;
 #[cfg(feature = "tool-names")]

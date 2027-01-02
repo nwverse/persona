@@ -415,6 +415,12 @@ TABLE = (
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
     ),
+    # Cross-client mapping guard between attention and needs-you shared cases and the counts table.
+    (
+        (("spec/fixtures/attention/*", "spec/fixtures/needs-you/*", "spec/fixtures/counts/*",
+          "scripts/test/test_attention_needs_you_mapping.py"),
+         ("scripts/test/test_attention_needs_you_mapping.py",)),
+    ),
     # Cross-client contract validators for U7/U8/U1 (W0 drift ratchets): a fixture or validator change runs its
     # pure-Python validator in check-fast.
     (

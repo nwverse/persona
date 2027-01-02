@@ -138,6 +138,37 @@ fn sizes_are_checked_before_narrowing() {
 }
 
 #[test]
+fn borrowed_blobs_cross_hex_chunks_without_padding_or_stale_bytes() {
+    for n in [0usize, 1, 2, 255, 256, 257, 511, 512, 513, 4097] {
+        let payload: Vec<_> = (0..n).map(|i| i as u8).collect();
+        let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+        for (codec, code, prefix, key) in [
+            (link as Codec, 1, 9, "bytes_hex"),
+            (video, 3, 13, "sample_hex"),
+            (video, 200, 0, "body_hex"),
+        ] {
+            let mut body = vec![255; prefix];
+            body.extend_from_slice(&payload);
+            let original = frame(code, &body);
+            let raw = original["frame_hex"].as_str().unwrap().to_ascii_uppercase();
+            let decoded = project(codec, &json!({"frame_hex":raw}));
+            assert_eq!(decoded[key], hex);
+            assert_eq!(project(codec, &json!({"encode":decoded})), original);
+            for bad in [
+                format!("{raw}0"),
+                format!("{}G", &raw[..raw.len() - 1]),
+                format!("é{}", &raw[2..]),
+            ] {
+                assert!(codec(&json!({"frame_hex":bad}).to_string()).is_err());
+            }
+        }
+        let sets = json!({"type":"format","parameter_sets_hex":["",hex,"ff",hex]});
+        let encoded = project(video, &json!({"encode":sets}));
+        assert_eq!(project(video, &encoded), sets);
+    }
+}
+
+#[test]
 fn invalid_headers_bodies_and_envelopes_fail_closed() {
     for codec in [link as Codec, video] {
         for bad in [

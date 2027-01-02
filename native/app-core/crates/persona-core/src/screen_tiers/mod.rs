@@ -12,13 +12,17 @@ use serde_json::value::RawValue;
 fn project<'a, I: Deserialize<'a>, O: Serialize>(
     json: &'a str,
     invalid: &'static str,
-    run: impl FnOnce(I) -> O,
+    run: impl FnOnce(I) -> (O, usize),
 ) -> Result<String, &'static str> {
     if json.len() > crate::REPLAY_LIMIT {
         return Err(invalid);
     }
     let input = record(json).ok_or(invalid)?;
-    serde_json::to_string(&run(input)).map_err(|_| invalid)
+    let (output, estimate) = run(input);
+    // Size the first allocation from the actual output. Never truncate a timeline to fit the hint.
+    let mut bytes = Vec::with_capacity(estimate.min(crate::REPLAY_LIMIT));
+    serde_json::to_writer(&mut bytes, &output).map_err(|_| invalid)?;
+    String::from_utf8(bytes).map_err(|_| invalid)
 }
 
 // A one-bit change at a hold time, a queue threshold or an RTT boundary can change every

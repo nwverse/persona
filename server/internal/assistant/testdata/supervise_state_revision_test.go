@@ -73,7 +73,6 @@ func cloneSupervisionRow(r db.TodoSupervisionRow) db.TodoSupervisionRow {
 	cp.Reviews = slices.Clone(r.Reviews)
 	cp.Waits = slices.Clone(r.Waits)
 	cp.OwnerWork = slices.Clone(r.OwnerWork)
-	cp.InvestigationFindings = slices.Clone(r.InvestigationFindings)
 	cp.AutoReview = slices.Clone(r.AutoReview)
 	return cp
 }

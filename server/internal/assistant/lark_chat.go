@@ -67,9 +67,9 @@ func (s *Service) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.Ca
 	}
 	if p.VerifiedOwnerButton {
 		ctx = botcard.WithVerifiedOwnerProof(ctx)
-	}
-	if p.VerifiedOwnerButton && a.Str("a") == "accept" && a.Context.MessageID != "" && a.Str("asked_at") == "" {
-		ctx = withOwnerFindingDrop(ctx)
+		if a.Str("a") == "accept" && a.Context.MessageID != "" && a.Str("asked_at") == "" {
+			ctx = context.WithValue(ctx, ownerDecisionCardKey{}, true)
+		}
 	}
 	resp := s.larkModule().Action(ctx, &a, p.Action)
 	if resp != nil && resp.Card != nil {
@@ -355,9 +355,6 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	}
 	currentCard := hasAsk && (card == "" || card == ask.MessageID || slices.Contains(ask.Messages, card))
 	answerCtx := decisionformat.WithConfirmInAppOnly(withOwnerDecisionAnswer(ctx))
-	if ownerFindingDropRequested(ctx) && card != "" && at == "" {
-		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
-	}
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
 		if currentCard {
 			result.taken, err = s.ownerCannotAnswer(ctx, id, cardRound, resp)
@@ -383,7 +380,7 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before pressing again
 		return "error", note
 	}
-	if errors.Is(err, errFindingDropOwnerRequired) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
+	if errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 		return "error", i18n.Localize(err, l)
 	}
 	if errors.Is(err, acceptance.ErrRoundOver) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -39,7 +40,7 @@ func (s *Service) resumeArtifactPurge(ctx context.Context, st memorypurge.Store,
 	if a == nil || i.ArtifactDone {
 		return i, nil
 	}
-	eraser, ok := s.store().(eraseHistoryStore)
+	eraser, ok := provenancestore.Resolve[eraseHistoryStore](s.host.Store())
 	if !ok {
 		return i, ErrUnavailable
 	}

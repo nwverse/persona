@@ -5,6 +5,7 @@
   "state_planned": "開始待ち",
   "list_sep": "、",
   "waits_for": "{names} 待ち",
+  "hidden_blocker": "別の前提タスク",
   "waits_start": "「開始」を押すのを待っています",
   "no_agent": "Agent 未割り当て",
   "root_words": "あなたの言葉",

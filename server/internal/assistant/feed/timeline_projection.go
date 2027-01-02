@@ -469,13 +469,20 @@ func timelineRoutedFacts(it assistantwire.FeedItem, plans map[string]*timelinePl
 		facts.OwnerContent = true
 	}
 	if timelineIsInboxForward(body.ForwardStatus, body.InboxItem, body.Text) {
-		cards := byTodo[it.Ref]
-		if it.Ref == "" || len(cards) == 0 {
+		// Inbox auto-forward audit receipts are evaluated by their own delivery status and body safety facts
+		// rather than inheriting the linked task/plan's audience or owner-requested locks (#53150); task and
+		// plan cards retain their own protection rules.
+		if body.From != "" && body.From != "assistant" {
 			facts.Unknown = true
 		}
-		for _, c := range cards {
-			timelineTaskCardBlocked(c, facts)
-			timelineCardPlanBlocked(c, plans, facts)
+		if body.Relay == "answer" {
+			facts.OwnerContent = true
+		}
+		if body.Interrupted {
+			facts.FailureOrAlert = true
+		}
+		if body.StillRunning {
+			facts.Pending = true
 		}
 		return timelineForwardFacts(body.ForwardStatus, body.Text, facts)
 	}

@@ -2,10 +2,21 @@ package views
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+var errOutboundGateUnavailable = errors.New("outbound confirmation gate unavailable")
 
 // WithAssistantID wires the manager-id reader (Service.id) so AssistantID leaves Host.
 // A nil reader defaults to "" (built-in assistant).
@@ -36,6 +47,36 @@ func WithTimelineHistory(fn func(context.Context) TimelineHistoryStore) Option {
 // WithModuleCardAction wires the module-owned card-action dispatcher (Health and owner-words progress).
 func WithModuleCardAction(fn ModuleCardActionHandler) Option {
 	return func(c *Component) { c.moduleCardActionFn = fn }
+}
+
+// WithLogicalHistory wires the independent logical-history collaborator (*logicalhistory.Component) for logical
+// timeline paging, canonical machine ids, and physical machine equivalence.
+func WithLogicalHistory(fn func() LogicalHistory) Option {
+	return func(c *Component) { c.logicalHistoryFn = fn }
+}
+
+// WithOutboundGate wires the independent outbound confirmation gate (*outboundonce.Gate) for dashboard mutations.
+// Omitting it or returning nil fails closed with an error without mutating any dashboard.
+func WithOutboundGate(fn func() OutboundConfirmer) Option {
+	return func(c *Component) { c.outboundGateFn = fn }
+}
+
+// WithTimelineSignals wires the live fleet pending-interaction and open-task-plan readers used to anchor timeline
+// highlights. Either reader may be nil and defaults to returning no items.
+func WithTimelineSignals(
+	pending func(machine, session string) []proto.Interaction,
+	openPlans func(ctx context.Context, session string) []time.Time,
+) Option {
+	return func(c *Component) {
+		c.pendingInteractionsFn = pending
+		c.openTaskPlansFn = openPlans
+	}
+}
+
+// WithMainChat wires the main-conversation reader (machine, session) from effective assistant settings.
+// Omitting it returns ("", ""), failing closed so no conversation is mistaken for main and no tap redirects blindly.
+func WithMainChat(fn func(ctx context.Context) (string, string)) Option {
+	return func(c *Component) { c.mainChatFn = fn }
 }
 
 func (c *Component) assistantID() string {
@@ -82,4 +123,85 @@ func (c *Component) handleModuleCardAction(w http.ResponseWriter, r *http.Reques
 		return false
 	}
 	return c.moduleCardActionFn(w, r, st, conversation, key, in)
+}
+
+func (c *Component) logicalHistory() LogicalHistory {
+	if c == nil || c.logicalHistoryFn == nil {
+		return nil
+	}
+	return c.logicalHistoryFn()
+}
+
+func (c *Component) canonicalMachine(machine string) string {
+	if lh := c.logicalHistory(); lh != nil {
+		return lh.CanonicalMachine(machine)
+	}
+	return machine
+}
+
+func (c *Component) sameMachine(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if lh := c.logicalHistory(); lh != nil {
+		if phys := lh.PhysicalDevices(); phys != nil {
+			return conversationhistory.SamePhysicalMachine(phys, a, b)
+		}
+	}
+	return a == b
+}
+
+func (c *Component) logicalTimelinePage(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
+	if c == nil || c.host == nil || conv == nil {
+		return nil, false, nil
+	}
+	lh := c.logicalHistory()
+	if lh == nil {
+		return nil, false, nil
+	}
+	st, ok := c.host.Store().(ports.LogicalConversationStore)
+	if !ok {
+		return nil, false, nil
+	}
+	page, err := lh.Page(ctx, st, conv, durablehistory.Params{SessionID: conv.SessionID, Before: before, Limit: limit, LazyImages: true})
+	if err != nil {
+		return nil, false, err
+	}
+	return page.Items, page.HasMore != nil && *page.HasMore, nil
+}
+
+func (c *Component) confirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
+	if c == nil || c.outboundGateFn == nil {
+		return errOutboundGateUnavailable
+	}
+	gate := c.outboundGateFn()
+	if gate == nil {
+		return errOutboundGateUnavailable
+	}
+	ok, outcome, err := gate.ConfirmTo(ctx, machine, self, targetMachine, targetSession, false, tool, text, summary, args)
+	if err == nil && !ok {
+		return errors.New(outboundonce.NotDone(outcome, "The user declined on the phone: "+nothing+".", nothing))
+	}
+	return err
+}
+
+func (c *Component) pendingInteractionsForSession(machine, session string) []proto.Interaction {
+	if c == nil || c.pendingInteractionsFn == nil {
+		return nil
+	}
+	return c.pendingInteractionsFn(machine, session)
+}
+
+func (c *Component) openTaskPlansForSession(ctx context.Context, session string) []time.Time {
+	if c == nil || c.openTaskPlansFn == nil {
+		return nil
+	}
+	return c.openTaskPlansFn(ctx, session)
+}
+
+func (c *Component) mainChat(ctx context.Context) (string, string) {
+	if c == nil || c.mainChatFn == nil {
+		return "", ""
+	}
+	return c.mainChatFn(ctx)
 }

@@ -33,9 +33,6 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
 				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
 				if tool == "task_review" {
-					bookEditFull(s, task.ID, func(t *todobook.Todo) {
-						t.Supervision.Investigation = &todobook.InvestigationFindings{Version: 1, Items: []todobook.RecordedFinding{{InvestigationFinding: investigateLogs}}}
-					})
 					a := parkEvidenceArgs("watch")
 					a["waiting_on"] = todobook.ParkExternalEvent
 					a["evidence"].(map[string]any)["watch"] = condition
@@ -52,8 +49,8 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 						t.Fatal(resultText(res))
 					}
 				}
-				if p := todoNow(s, task.ID).Supervision.Parking(); p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger || tool == "task_review" && len(todoNow(s, task.ID).Supervision.Investigation.Items) != 1 {
-					t.Fatalf("watch %s not persisted or the unconfirmed finding was not retained", trigger)
+				if p := todoNow(s, task.ID).Supervision.Parking(); p == nil || p.Evidence == nil || p.Evidence.Watch == nil || p.Evidence.Watch.Trigger != trigger {
+					t.Fatalf("watch %s not persisted", trigger)
 				}
 			})
 		}

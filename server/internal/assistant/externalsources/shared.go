@@ -143,6 +143,46 @@ func (c *Component) waitPreparedCard(ctx context.Context, ix proto.Interaction, 
 	return w.Wait(ctx, ix, op)
 }
 
+func (c *Component) todoTitle(id string) (string, bool) {
+	if c == nil || c.todoBookOf == nil {
+		return "", false
+	}
+	b := c.todoBookOf()
+	if b == nil {
+		return "", false
+	}
+	t, ok := b.Now(id)
+	return t.Title, ok
+}
+
+func (c *Component) trackTitle(ctx context.Context, slug string) (string, bool) {
+	if c == nil || c.trackTitleOf == nil {
+		return "", false
+	}
+	return c.trackTitleOf(ctx, slug)
+}
+
+func (c *Component) isMainOn(ctx context.Context, machine, session string) bool {
+	if c == nil || c.mainOn == nil {
+		return false
+	}
+	return c.mainOn(ctx, machine, session)
+}
+
+func (c *Component) savedLeaderIDs(ctx context.Context) ([]string, bool) {
+	if c == nil || c.savedLeaders == nil {
+		return nil, false
+	}
+	return c.savedLeaders(ctx)
+}
+
+func (c *Component) todosChanged(ctx context.Context) {
+	if c == nil || c.onTodosChanged == nil {
+		return
+	}
+	c.onTodosChanged(ctx)
+}
+
 func (c *Component) watchesChanged(ctx context.Context) {
 	if c == nil || c.onWatchesChanged == nil {
 		return

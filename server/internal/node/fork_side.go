@@ -209,10 +209,8 @@ func (n *Node) sideStart(ctx context.Context, parent proto.Session, prompt, clie
 	if err != nil {
 		return "", err
 	}
-	if m, ok := out.(map[string]any); ok {
-		if s, ok := m["session"].(*proto.Session); ok && s != nil && s.SessionID != "" {
-			return s.SessionID, nil
-		}
+	if s := nodekit.StartResultSession(out, nil); s != nil && s.SessionID != "" {
+		return s.SessionID, nil
 	}
 	return "", errors.New("the side chat's session did not start")
 }

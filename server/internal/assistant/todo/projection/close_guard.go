@@ -53,34 +53,14 @@ func (f *Facts) ApplySLA(prioritizeOwner bool, pendingReviewHours, canWaitHours 
 	}
 }
 
-// MarkInvestigationCloseGuard sets the corresponding close-blocker flag on f from an investigation guard i18n key.
-func (f *Facts) MarkInvestigationCloseGuard(key string) {
-	switch key {
-	case "assistant-tasks.investigation_review_required", "assistant-tasks.investigation_review_required_by_supervisor":
-		f.InvestigationReviewRequired = true
-	case "assistant-tasks.investigation_findings_open", "assistant-tasks.investigation_findings_open_by_supervisor":
-		f.InvestigationFindingsOpen = true
-	case "assistant-tasks.investigation_handoff_open":
-		f.InvestigationHandoffOpen = true
-	}
-}
-
 // closeGuard projects the highest-priority deterministic close blocker for an open to-do,
 // matching the guard order enforced by PATCH {done: true}.
 func closeGuard(f *Facts) *assistantwire.TodoCloseGuard {
 	if f == nil || f.closed() {
 		return nil
 	}
-	switch {
-	case f.OutsideDecisionPending:
+	if f.OutsideDecisionPending {
 		return &assistantwire.TodoCloseGuard{Code: assistantwire.TodoCloseGuardCodeOutsideDecisionPending}
-	case f.InvestigationReviewRequired:
-		return &assistantwire.TodoCloseGuard{Code: assistantwire.TodoCloseGuardCodeInvestigationReviewRequired}
-	case f.InvestigationFindingsOpen:
-		return &assistantwire.TodoCloseGuard{Code: assistantwire.TodoCloseGuardCodeInvestigationFindingsOpen}
-	case f.InvestigationHandoffOpen:
-		return &assistantwire.TodoCloseGuard{Code: assistantwire.TodoCloseGuardCodeInvestigationHandoffOpen}
-	default:
-		return nil
 	}
+	return nil
 }

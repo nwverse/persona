@@ -17,6 +17,9 @@ const (
 // decisionVerdict is the visibility verdict for a queued decision or leader report. Same-key ordering is owned by
 // the outbox queue: an event behind a held event for the same key waits.
 func (o *Outbox) decisionVerdict(n notice) int {
+	if o == nil || o.host == nil {
+		return verdictUntold
+	}
 	switch p := n.params.(type) {
 	case assistantwire.TodoDecisionEvent:
 		o.qmu.Lock()
@@ -28,7 +31,7 @@ func (o *Outbox) decisionVerdict(n notice) int {
 		if behind {
 			return verdictUntold
 		}
-		ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+		ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 		defer cancel()
 		if err := o.host.EnsureLoaded(ctx); err != nil {
 			return verdictUntold
@@ -59,7 +62,7 @@ func (o *Outbox) decisionVerdict(n notice) int {
 		if behind {
 			return verdictUntold
 		}
-		ctx, cancel := context.WithTimeout(o.host.RunContext(), noticeTimeout)
+		ctx, cancel := context.WithTimeout(o.runCtx(), noticeTimeout)
 		defer cancel()
 		hidden, untold := o.host.LeaderVisibility(ctx, p)
 		switch {

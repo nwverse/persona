@@ -142,6 +142,38 @@ struct SSHTunnelTests {
         }
     }
 
+    @Test func aLatePathProbeCannotDropTheReplacementSession() async throws {
+        let sshd = try server()
+        let t = tunnel(sshd, pinned: sshd.fingerprint)
+        defer { t.stop() }
+        #expect(t.silentSessionRecovery() == nil)
+        let port = try await t.start()
+        let drop = try #require(t.silentSessionRecovery())
+        drop()
+        try await Self.until { t.phase == .idle }
+        #expect(try await Self.health(port)["ok"] as? Bool == true)
+        drop()
+        #expect(try await Self.health(port)["ok"] as? Bool == true)
+        #expect(t.localPort == port)
+        #expect(sshd.log.components(separatedBy: "Accepted publickey").count - 1 == 2)
+    }
+
+    @Test func siblingTrafficAndSupersededProbesKeepTheSession() async throws {
+        let sshd = try server()
+        let t = tunnel(sshd, pinned: sshd.fingerprint)
+        defer { t.stop() }
+        let port = try await t.start()
+        for count in 1...4 {
+            var recoveries: [@Sendable () -> Void] = []
+            for _ in 0..<count { recoveries.append(try #require(t.silentSessionRecovery())) }
+            for stale in recoveries.dropLast().reversed() { stale() }
+            #expect(try await Self.health(port)["ok"] as? Bool == true)
+            recoveries.last?()
+            #expect(try await Self.health(port)["ok"] as? Bool == true)
+        }
+        #expect(sshd.log.components(separatedBy: "Accepted publickey").count - 1 == 1)
+    }
+
     @Test func reconnectsAfterTheSessionDrops() async throws {
         let sshd = try server()
         let t = tunnel(sshd, pinned: sshd.fingerprint)

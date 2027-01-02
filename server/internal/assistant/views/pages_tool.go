@@ -103,9 +103,9 @@ func (s *Component) PageCallerOf(ctx context.Context, machine, session string, l
 			return PageCaller{}, RefusePage("only an assistant conversation makes dashboards.")
 		}
 	}
-	mainMachine, mainSession := s.host.MainChat(ctx)
-	main := mainSession != "" && mainSession == session && s.host.SameMachine(machine, mainMachine)
-	return PageCaller{machine: s.host.CanonicalMachine(machine), session: session, space: s.host.AgentCallerSpace(ctx, machine, session), main: main}, nil
+	mainMachine, mainSession := s.mainChat(ctx)
+	main := mainSession != "" && mainSession == session && s.sameMachine(machine, mainMachine)
+	return PageCaller{machine: s.canonicalMachine(machine), session: session, space: s.host.AgentCallerSpace(ctx, machine, session), main: main}, nil
 }
 
 // PageToolListed narrows tools for conversation session on machine:
@@ -173,7 +173,7 @@ func (s *Component) pageWrites(c PageCaller, p *db.AssistantPageRow) bool {
 	if p.OwnerKind == db.AssistantPageOwnerMain {
 		return c.main
 	}
-	return p.OwnerRef == c.session && s.host.SameMachine(p.OwnerMachine, c.machine)
+	return p.OwnerRef == c.session && s.sameMachine(p.OwnerMachine, c.machine)
 }
 
 // pageToolInput is the page tool's arguments (prompts/mcp/assistant/page.md).
@@ -275,7 +275,7 @@ func (s *Component) ToolPage(ctx context.Context, machine, self string, args jso
 	st, _ := s.PageStore()
 	if in.Action == "create" || in.Action == "update" || in.Action == "patch" {
 		text := strings.TrimSpace(strings.Join([]string{in.Title, in.Why, in.Note, in.AlertText, string(in.View), string(in.Watch), string(in.Reading), string(in.Items)}, "\n"))
-		if err := s.host.ConfirmOutboundOrErr(ctx, machine, self, "", "", PageToolName, text, "page "+in.Action+": "+textfmt.FirstNonEmpty(strings.TrimSpace(in.Title), strings.TrimSpace(in.ID), "dashboard"), args, "the dashboard was not changed"); err != nil {
+		if err := s.confirmOutboundOrErr(ctx, machine, self, "", "", PageToolName, text, "page "+in.Action+": "+textfmt.FirstNonEmpty(strings.TrimSpace(in.Title), strings.TrimSpace(in.ID), "dashboard"), args, "the dashboard was not changed"); err != nil {
 			return "", err
 		}
 	}
@@ -904,7 +904,11 @@ func (c *Component) ShowView(ctx context.Context, st ViewStore, machine, convers
 	} else if err := st.CreateAssistantView(ctx, row, feed); err != nil {
 		return wire.AssistantView{}, err
 	}
-	c.host.BroadcastFeedItem(ctx, conversation, feedwindow.FeedItemOfRow(feed))
+	c.host.ConversationEvent(ctx, conversation, assistantwire.FeedEvent{
+		Conversation: conversation,
+		Item:         feedwindow.FeedItemOfRow(feed),
+		Type:         assistantwire.FeedItemChanged,
+	})
 	c.ViewChanged(out)
 	return out, nil
 }

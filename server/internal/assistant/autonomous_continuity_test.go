@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -15,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,433 +61,6 @@ func (st *memOwnerDropStore) ListTodoDecisions(_ context.Context, todoID string,
 		}
 	}
 	return rows, nil
-}
-
-func syntheticInvestigationDeadlockTask(t *testing.T, st Store, makeStale bool, findings []todobook.InvestigationFinding, doneWhen ...string) (*Service, *fakeHub, todobook.Todo, *todobook.InvestigationFindings) {
-	t.Helper()
-	ctx := context.Background()
-	s, f := newQuietServiceOn(t, st)
-	holdDigest(s)
-	if len(doneWhen) == 0 {
-		doneWhen = []string{"Audit report delivered"}
-	}
-	raw := json.RawMessage(fmt.Sprintf(`{"tasks":[{"title":"Audit script credential hygiene","prompt":"Scan helper scripts and report any issues.","goal":"Audit report delivered","done_when":%s,"expect_minutes":30,"machine":"box","cwd":"/code/app","readonly":true,"multi_issue_report":true}]}`, mustJSON(doneWhen)))
-	if _, err := s.toolTaskPlan(ctx, "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "investigation worker linked", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	todo := onlyTodo(s)
-	worker := todo.Agents[0]
-
-	_ = reportFindings(t, s, todo, findings)
-	if makeStale {
-		s.supervisedWorking(ctx, todoNow(s, todo.ID))
-		if got := todoNow(s, todo.ID).Supervision.Investigation; got == nil || !got.Stale {
-			t.Fatalf("expected investigation findings to be stale, got %+v", got)
-		}
-	}
-
-	// Put the worker idle and place the task in pending_review past decisionSettle (>10m) with no owner card.
-	f.setSessions(worker.MachineID, proto.Session{
-		SessionID: worker.SessionID,
-		MachineID: worker.MachineID,
-		Cwd:       "/code/app",
-		Agent:     "claude",
-		Status:    proto.StatusIdle,
-		State:     proto.StateUnread,
-		UpdatedAt: time.Now(),
-	})
-	// First enter pending_review, then age PendingSince past decisionSettle (>10m) in a second write
-	// because pendingSince() stamps now on the transition into pending_review.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
-		v.State = todobook.ReviewPending
-		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
-	agePendingReview(t, s, todo.ID)
-	cur := todoNow(s, todo.ID)
-	return s, f, cur, cur.Supervision.Investigation
-}
-
-func TestTaskScopeInvestigationDeadlockBreakAndEstimateDueGuard(t *testing.T) {
-	ctx := context.Background()
-	p0Finding := todobook.InvestigationFinding{
-		ID:      "sec-plain-token",
-		Summary: "Plaintext token in helper script",
-		Next:    "Remove plaintext token from helper script and rotate secret",
-		Source:  "audit#sec-1",
-	}
-	secondaryFinding := todobook.InvestigationFinding{
-		ID:      "audit-missing-check",
-		Summary: "Missing lint guard for secret patterns",
-		Next:    "Add pre-commit secret pattern check",
-		Source:  "audit#sec-2",
-	}
-
-	t.Run("stale_p0_deadlock_done_when_refresh_estimate_refused_and_done_evidence_closure", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{p0Finding})
-		briefBefore, ok := s.tbriefs.OfTodo(s, todo.ID)
-		if !ok || briefBefore.EstimateDueAt.IsZero() {
-			t.Fatalf("expected automatic estimate on planned investigation task, got ok=%v brief=%+v", ok, briefBefore)
-		}
-
-		// 1. Reproduce stale-report guard preconditions:
-		// (i) Direct accepted closure is refused while stale P0 finding is undisposed.
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todo),
-			"note":    "Attempt to close without resolving P0 finding",
-		}); err == nil {
-			t.Fatal("undisposed stale P0 finding did not block accepted closure")
-		}
-		// (ii) Empty or blank dispositions CANNOT clear stale status on a non-empty stale report.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version); err == nil {
-			t.Fatal("empty dispositions cleared stale investigation findings")
-		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID}); err == nil {
-			t.Fatal("blank disposition cleared stale P0 finding")
-		}
-		if got := todoNow(s, todo.ID).Supervision.Investigation; !got.Stale || got.Confirmed != 0 {
-			t.Fatalf("refused stale reviews mutated investigation state: %+v", got)
-		}
-
-		// Scope edits no longer carry estimate/field or PendingSince restrictions; align criteria and keep findings.
-		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Add P0 secret remediation criterion from investigation finding",
-			"why":       "Align done_when so finding done_evidence can be verified and recorded",
-			"done_when": []string{"Audit report delivered", p0Finding.Next},
-		}); err != nil {
-			t.Fatalf("done_when-only task_scope on stale investigation failed: %v", err)
-		}
-		curAfterScope := todoNow(s, todo.ID)
-		if !curAfterScope.Supervision.Investigation.Stale {
-			t.Fatal("task_scope must never clear stale investigation findings")
-		}
-
-		// 4. Undisposed P0 finding STILL blocks closure even after done_when is updated.
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(curAfterScope),
-			"note":    "Attempt closure before recording finding disposition",
-		}); err == nil {
-			t.Fatal("undisposed P0 finding allowed closure after task_scope")
-		}
-
-		// 5. Explicit per-finding done_evidence disposition unlocks compliant closure.
-		const evidence = "Verified token removed in commit abc123 and secret rotated in vault."
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict":         reviewFindings,
-			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{ID: p0Finding.ID, Done: evidence}}},
-			"checks":          []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
-		}); err != nil {
-			t.Fatalf("explicit done_evidence disposition failed: %v", err)
-		}
-		if got := todoNow(s, todo.ID).Supervision.Investigation; got.Stale || got.Confirmed != report.Version {
-			t.Fatalf("explicit disposition did not confirm findings: %+v", got)
-		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
-			"note":    "Audit and P0 remediation verified.",
-		}); err != nil {
-			t.Fatalf("compliant closure after explicit disposition failed: %v", err)
-		}
-		if closed := todoNow(s, todo.ID); closed.DoneAt == nil || closed.Supervision.State != todobook.ReviewAccepted {
-			t.Fatalf("task did not close cleanly: done_at=%v state=%q", closed.DoneAt, closed.Supervision.State)
-		}
-	})
-
-	t.Run("done_evidence_shares_last_criterion_slot", func(t *testing.T) {
-		findings := []todobook.InvestigationFinding{
-			{ID: "usage", Summary: "Usage text needs review", Next: "Check the usage examples", Source: "audit#usage"},
-			{ID: "flags", Summary: "Flag list needs review", Next: "Compare documented flags with help output", Source: "audit#flags"},
-		}
-		initial := []string{"Audit report delivered", "Scripts listed", "Inputs listed", "Outputs listed", "References checked"}
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, findings, initial...)
-		if !reflect.DeepEqual(todo.Supervision.DoneWhen, initial) {
-			t.Fatalf("expected five initial criteria, got %v", todo.Supervision.DoneWhen)
-		}
-		before, ok := s.tbriefs.OfTodo(s, todo.ID)
-		if !ok || before.EstimateDueAt.IsZero() {
-			t.Fatal("expected an estimate deadline before review")
-		}
-
-		const usageEvidence = "Both examples match the usage text."
-		const flagsEvidence = "All documented flags appear in the help output."
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: findings[0].ID, Done: usageEvidence}, todobook.FindingDisposition{ID: findings[1].ID, Done: flagsEvidence}); err != nil {
-			t.Fatal(err)
-		}
-
-		// Read back the ledger through its storage format, including the finding-only binding.
-		ledger := todoNow(s, todo.ID).Supervision
-		if ledger == nil {
-			t.Fatal("missing supervision after review")
-		}
-		saved := todobook.DecodeSupervision(ledger.Row(todo.ID))
-		if saved == nil || saved.Investigation == nil {
-			t.Fatal("missing investigation after review")
-		}
-		if want := append(initial, findings[0].Next); !reflect.DeepEqual(saved.DoneWhen, want) || len(saved.Criteria) != len(want) {
-			t.Fatalf("expected only the first action to fill the last slot, got %v and %d criteria", saved.DoneWhen, len(saved.Criteria))
-		}
-		c := saved.Criteria[len(initial)]
-		if c.Criterion != findings[0].Next || c.State != "met" || c.Evidence != usageEvidence || !strings.HasPrefix(c.By, "supervisor:") {
-			t.Fatalf("last criterion missing supervisor evidence: %+v", c)
-		}
-		got := saved.Investigation
-		if got.Stale || got.Confirmed != report.Version || len(got.Items) != 2 {
-			t.Fatalf("expected both findings confirmed: %+v", got)
-		}
-		first, second := got.Items[0].Disposition, got.Items[1].Disposition
-		if first.ID != findings[0].ID || first.DoneScoped || first.Done != usageEvidence ||
-			second.ID != findings[1].ID || !second.DoneScoped || second.Done != flagsEvidence {
-			t.Fatalf("unexpected evidence bindings: %+v and %+v", first, second)
-		}
-		if after, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || !after.EstimateDueAt.Equal(before.EstimateDueAt) {
-			t.Fatalf("estimate deadline changed from %v to %v", before.EstimateDueAt, after.EstimateDueAt)
-		}
-	})
-
-	t.Run("pending_finding_action_met_fresh_report_exemption_and_lock_reengages_once_disposed", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, false, []todobook.InvestigationFinding{p0Finding})
-		// Fresh report with undisposed finding not yet in done_when: done_when-only task_scope is allowed.
-		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Add finding criterion to done_when",
-			"why":       "Align done_when for findingActionMet",
-			"done_when": []string{"Audit report delivered", p0Finding.Next},
-		}); err != nil {
-			t.Fatalf("done_when-only task_scope on fresh undisposed finding failed: %v", err)
-		}
-		// Dispose finding with done_evidence.
-		const evidence = "Verified removal and rotation."
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict":         reviewFindings,
-			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{ID: p0Finding.ID, Done: evidence}}},
-			"checks":          []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
-		}); err != nil {
-			t.Fatalf("dispose finding: %v", err)
-		}
-	})
-
-	t.Run("stale_p0_closure_via_follow_up_todo_id", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{p0Finding})
-		// Bogus follow-up ID is rejected.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, FollowUp: "todo_nonexistent"}); err == nil {
-			t.Fatal("nonexistent follow_up_todo_id satisfied stale P0 finding")
-		}
-		// Valid supervised follow-up bound to p0Finding.Next succeeds.
-		follow, err := s.newTodo(ctx, "Remediate plaintext token", "", "conv1", "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{p0Finding.Next}, 0); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, FollowUp: follow.ID}); err != nil {
-			t.Fatalf("valid follow_up_todo_id disposition failed: %v", err)
-		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
-			"note":    "Audit delivered; P0 tracked in supervised follow-up.",
-		}); err != nil {
-			t.Fatalf("closure after follow_up_todo_id disposition failed: %v", err)
-		}
-		if todoNow(s, todo.ID).DoneAt == nil {
-			t.Fatal("parent task did not close")
-		}
-	})
-
-	t.Run("stale_p0_closure_via_owner_drop_decision_id", func(t *testing.T) {
-		pts := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, pts, true, []todobook.InvestigationFinding{p0Finding})
-		dropStore := &memOwnerDropStore{profileTaskStore: pts}
-		s.setStore(func() Store { return dropStore })
-		// Forged/unauthenticated decision ID cannot drop P0 finding.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, Drop: "dec_forged"}); err == nil {
-			t.Fatal("forged owner_drop_decision_id dropped stale P0 finding")
-		}
-		// Record explicit owner-authenticated drop decision.
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+todo.ID+"/decisions",
-			strings.NewReader(`{"question":"Drop investigation finding `+p0Finding.ID+`?","choice":"Drop","reason":"Legacy sandbox fixture retired and revoked."}`))
-		req.Header.Set(RoleHeader, roleFull)
-		req.Header.Set(assistantwire.PersonHeader, "1")
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		var out struct {
-			Decision db.TodoDecisionRow `json:"decision"`
-		}
-		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Decision.ID == "" {
-			t.Fatalf("owner drop decision failed: %d %s", rec.Code, rec.Body.String())
-		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: p0Finding.ID, Drop: out.Decision.ID}); err != nil {
-			t.Fatalf("authenticated owner_drop_decision_id failed: %v", err)
-		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
-			"note":    "Closed with owner-approved finding drop.",
-		}); err != nil {
-			t.Fatalf("closure after owner_drop_decision_id failed: %v", err)
-		}
-		if todoNow(s, todo.ID).DoneAt == nil {
-			t.Fatal("task did not close after owner drop decision")
-		}
-	})
-
-	t.Run("stale_p0_closure_via_rework_fresh_verification", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{p0Finding})
-		// Rework is allowed while findings are stale, prompting fresh worker verification.
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewRework,
-			"note":    "Re-verify helper script after token removal and report fresh findings.",
-		}); err != nil {
-			t.Fatalf("rework on stale investigation failed: %v", err)
-		}
-		// Worker re-reports after rework: stale clears and version increments, while P0 finding stays tracked.
-		fresh := reportFindings(t, s, todoNow(s, todo.ID), []todobook.InvestigationFinding{p0Finding})
-		if fresh.Stale || fresh.Version <= report.Version || len(fresh.Items) != 1 {
-			t.Fatalf("rework fresh report did not clear stale cleanly: %+v", fresh)
-		}
-		// Undisposed P0 STILL blocks closure even after fresh report.
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
-		}); err == nil {
-			t.Fatal("undisposed P0 allowed closure after rework fresh report")
-		}
-		// Refresh done_when and dispose with done_evidence -> closes cleanly.
-		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Track P0 remediation criterion",
-			"why":       "Verify remediation after rework",
-			"done_when": []string{"Audit report delivered", p0Finding.Next},
-		}); err != nil {
-			t.Fatalf("task_scope after rework failed: %v", err)
-		}
-		const evidence = "Rework verified clean script and rotated token."
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict":         reviewFindings,
-			"findings_review": todobook.FindingReview{Version: fresh.Version, Dispositions: []todobook.FindingDisposition{{ID: p0Finding.ID, Done: evidence}}},
-			"checks":          []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
-		}); err != nil {
-			t.Fatalf("dispose after rework failed: %v", err)
-		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
-			"note":    "Rework verified and closed.",
-		}); err != nil {
-			t.Fatalf("closure after rework verification failed: %v", err)
-		}
-	})
-
-	t.Run("stale_multi_finding_partial_disposition_cannot_clear_stale", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{secondaryFinding, p0Finding})
-		follow, err := s.newTodo(ctx, "Add secret lint guard", "", "conv1", "", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{secondaryFinding.Next}, 0); err != nil {
-			t.Fatal(err)
-		}
-		// Disposing only the secondary finding while omitting P0 MUST fail and preserve Stale=true.
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
-			ID: secondaryFinding.ID, FollowUp: follow.ID,
-		}); err == nil || !strings.Contains(err.Error(), p0Finding.ID) {
-			t.Fatalf("partial stale disposition should refuse missing P0 finding, got: %v", err)
-		}
-		if got := todoNow(s, todo.ID).Supervision.Investigation; !got.Stale || got.Confirmed != 0 {
-			t.Fatalf("partial stale disposition mutated investigation: %+v", got)
-		}
-		// Refresh done_when for P0, then dispose BOTH findings explicitly -> clears stale and closes!
-		if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
-			"todo_id":   todo.ID,
-			"change":    "Add P0 criterion",
-			"why":       "Align done_when for P0 finding",
-			"done_when": []string{"Audit report delivered", p0Finding.Next},
-		}); err != nil {
-			t.Fatalf("done_when refresh failed: %v", err)
-		}
-		const evidence = "Removed plaintext token and rotated secret."
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": reviewFindings,
-			"findings_review": todobook.FindingReview{
-				Version: report.Version,
-				Dispositions: []todobook.FindingDisposition{
-					{ID: secondaryFinding.ID, FollowUp: follow.ID},
-					{ID: p0Finding.ID, Done: evidence},
-				},
-			},
-			"checks": []todobook.ReviewCheck{{Criterion: p0Finding.Next, Met: true, Evidence: evidence}},
-		}); err != nil {
-			t.Fatalf("complete stale multi-finding disposition failed: %v", err)
-		}
-		if _, err := reviewErr(s, todo.ID, map[string]any{
-			"verdict": todobook.ReviewAccepted,
-			"checks":  completeReviewChecks(todoNow(s, todo.ID)),
-			"note":    "Both findings explicitly disposed.",
-		}); err != nil {
-			t.Fatalf("closure after full multi-finding disposition failed: %v", err)
-		}
-	})
-
-	t.Run("stale_multi_finding_rejects_multiple_wait_targets_without_clearing_stale", func(t *testing.T) {
-		s, _, todo, report := syntheticInvestigationDeadlockTask(t, nil, true, []todobook.InvestigationFinding{secondaryFinding, p0Finding})
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: secondaryFinding.ID, WaitTarget: "Upstream release sign-off"}, todobook.FindingDisposition{ID: p0Finding.ID, WaitTarget: "Security team secret rotation"}); err == nil || !strings.Contains(err.Error(), "at most one investigation finding may use wait_target") {
-			t.Fatalf("expected multi-wait_target refusal, got: %v", err)
-		}
-		got := todoNow(s, todo.ID).Supervision.Investigation
-		if !got.Stale || got.Confirmed != 0 {
-			t.Fatalf("multi-wait_target refusal mutated investigation state: %+v", got)
-		}
-	})
-}
-
-func seedModelLedBacklog(s *Service, origin, blockedByID string) {
-	now := time.Now().UTC()
-	add := func(id, title, todoOrigin, prio string, offset time.Duration, mutate func(*todobook.Todo)) {
-		td := &todobook.Todo{
-			ID:        id,
-			Title:     title,
-			Origin:    todoOrigin,
-			Priority:  prio,
-			CreatedAt: now.Add(offset),
-			UpdatedAt: now.Add(offset),
-		}
-		if mutate != nil {
-			mutate(td)
-		}
-		putTodo(s, *td)
-	}
-	add("todo_ready_norm", "Backfill telemetry checks", origin, "", -40*time.Minute, nil)
-	add("todo_ready_high", "Fix flaky smoke test", origin, "high", -10*time.Minute, nil)
-	if blockedByID != "" {
-		add("todo_dep_blocked", "Depends on waiting task", origin, "high", -50*time.Minute, func(td *todobook.Todo) {
-			td.After = []string{blockedByID}
-		})
-	}
-	add("todo_other_dir", "Unrelated direction item", "lead-other", "high", -60*time.Minute, nil)
-}
-
-func validNeedsUserReviewArgs(todoID, reason string, canWait bool) map[string]any {
-	return map[string]any{
-		"todo_id":         todoID,
-		"verdict":         todobook.ReviewNeedsUser,
-		"why_owner":       "priority",
-		"reason":          reason,
-		"recommend":       "Proceed with option A",
-		"cost_of_waiting": "Delays next release window",
-		"prior_decision":  "none", "new_context": "new case",
-		"can_wait": canWait,
-		"options": []map[string]string{
-			{"label": "Proceed with option A", "leads_to": "Ships fix in current milestone"},
-			{"label": "Defer to next cycle", "leads_to": "Keeps current behavior unchanged"},
-		},
-	}
 }
 
 func TestBacklogHintModelLedParkedAndNeedsUser(t *testing.T) {
@@ -1267,4 +838,46 @@ func TestMaxReworkRoundsConfigAndEnforcement(t *testing.T) {
 			t.Fatalf("unexpected leader model_led round 3 message: %q", text)
 		}
 	})
+}
+func seedModelLedBacklog(s *Service, origin, blockedByID string) {
+	now := time.Now().UTC()
+	add := func(id, title, todoOrigin, prio string, offset time.Duration, mutate func(*todobook.Todo)) {
+		td := &todobook.Todo{
+			ID:        id,
+			Title:     title,
+			Origin:    todoOrigin,
+			Priority:  prio,
+			CreatedAt: now.Add(offset),
+			UpdatedAt: now.Add(offset),
+		}
+		if mutate != nil {
+			mutate(td)
+		}
+		putTodo(s, *td)
+	}
+	add("todo_ready_norm", "Backfill telemetry checks", origin, "", -40*time.Minute, nil)
+	add("todo_ready_high", "Fix flaky smoke test", origin, "high", -10*time.Minute, nil)
+	if blockedByID != "" {
+		add("todo_dep_blocked", "Depends on waiting task", origin, "high", -50*time.Minute, func(td *todobook.Todo) {
+			td.After = []string{blockedByID}
+		})
+	}
+	add("todo_other_dir", "Unrelated direction item", "lead-other", "high", -60*time.Minute, nil)
+}
+
+func validNeedsUserReviewArgs(todoID, reason string, canWait bool) map[string]any {
+	return map[string]any{
+		"todo_id":         todoID,
+		"verdict":         todobook.ReviewNeedsUser,
+		"why_owner":       "priority",
+		"reason":          reason,
+		"recommend":       "Proceed with option A",
+		"cost_of_waiting": "Delays next release window",
+		"prior_decision":  "none", "new_context": "new case",
+		"can_wait": canWait,
+		"options": []map[string]string{
+			{"label": "Proceed with option A", "leads_to": "Ships fix in current milestone"},
+			{"label": "Defer to next cycle", "leads_to": "Keeps current behavior unchanged"},
+		},
+	}
 }

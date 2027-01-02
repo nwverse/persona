@@ -148,6 +148,67 @@ struct ChatTimelineU7PropertyTests {
         #expect(provisional > 0 && confirmed > 0 && clipped > 0 && records > 0 && holds > 0 && fallbacks > 0)
     }
 
+    /// The chat keeps a projection under the version the timeline has after it (`ChatView.postProcessProjectedLines`,
+    /// #53195), so what is projected from the same input again must be the same: new items and cards, a clear, an edited
+    /// message's rewind and cards the rewind retired or holds included.
+    @Test func projectingTheSameInputAgainGivesTheSameOrder() {
+        var moved = 0, rewinds = 0, held = 0, fallbacks = 0
+        for seed in 1...60 {
+            var rng = SplitMix64(state: UInt64(9000 + seed))
+            let timeline = U7.LiveTimeline(conversation: "again-\(seed)")
+            var items: [U7.Item] = [], cards: [U7.FeedCard] = []
+            var turn: Int64 = 0, clock: Int64 = 100, serial = 0
+            for step in 0..<14 {
+                switch rng.int(8) {
+                case 0 where items.count > 4:
+                    // An edited message: the transcript is cut back to an earlier turn and goes on with new items.
+                    let back = 1 + rng.int64(max(1, turn - 1))
+                    items.removeAll { $0.turn >= back }
+                    turn = back
+                    serial += 1
+                    clock += 100
+                    items.append(item("u\(turn)-\(serial)", .user, turn: turn, ns: clock))
+                case 1 where step > 3:
+                    timeline.recordClearBoundary(clearFloorSeq: rng.int64(max(1, turn)), clearFloorAtNs: clock - 40)
+                default:
+                    turn += 1
+                    serial += 1
+                    clock += 100
+                    items.append(item("u\(turn)-\(serial)", .user, turn: turn, ns: clock))
+                    items.append(item("a\(turn)-\(serial)", .assistant, turn: turn, ns: clock + 50))
+                }
+                if rng.chance(2), let near = items.last {
+                    let missing = rng.chance(4)
+                    cards.append(card("c\(seed)-\(step)", causalSeq: rng.chance(3) ? nil : Int64(step + 1), epoch: rng.chance(3) ? nil : 1,
+                                      after: rng.chance(3) ? nil : missing ? "gone-\(step)" : near.id, ns: clock + rng.int64(90)))
+                }
+                let entries = items.map { row in
+                    U7.ProjectedEntry(id: row.id, role: row.role, turn: row.turn, causalSeq: row.causalSeq,
+                                      atNs: row.atNs, atMs: row.atMs, anchors: [U7.Anchor(id: row.id, causalSeq: U7.itemCausalSeq(row))])
+                }
+                var input = U7.LiveProjectInput(entries: entries, cards: cards, transcriptItems: items, settled: rng.chance(2),
+                                                error: rng.chance(9), hasMore: rng.chance(3), transcriptAuthoritative: !rng.chance(6),
+                                                liveCardIDs: rng.chance(2) ? Set(cards.suffix(1).map(\.id)) : [])
+                if rng.chance(3) { input.earliest = items.first?.timestamp }
+                let before = timeline.version
+                let first = timeline.project(input)
+                if timeline.version != before { moved += 1 }
+                if timeline.rewindContext != nil { rewinds += 1 }
+                held += first.held.count
+                let again = timeline.project(input)
+                #expect(again.order == first.order && again.held == first.held && again.causalActive == first.causalActive,
+                        "seed \(seed), step \(step)")
+                // Nor does the feed no longer being settled: a card that showed for it stays (`ChatScratch.LinesKey.stands`).
+                if input.settled {
+                    input.settled = false
+                    #expect(timeline.project(input).order == first.order, "seed \(seed), step \(step): unsettled")
+                    fallbacks += first.settled.count
+                }
+            }
+        }
+        #expect(moved > 0 && rewinds > 0 && held > 0 && fallbacks > 0, "the run moved the timeline, rewound it, held cards and settled some")
+    }
+
     @Test func randomizedOutOfOrderDeliveryAndDuplicatesConverge() {
         var heldObservations = 0
         var resolvedAnchorObservations = 0
