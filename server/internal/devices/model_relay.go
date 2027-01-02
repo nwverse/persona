@@ -186,8 +186,12 @@ func (s *modelRelaySession) markTerminalQueued() {
 	s.terminalOnce.Do(func() {
 		if s.host != nil {
 			s.host.mu.Lock()
+			if s.terminalQueued != nil {
+				close(s.terminalQueued)
+			}
 			delete(s.host.pendingTails, s)
 			s.host.mu.Unlock()
+			return
 		}
 		if s.terminalQueued != nil {
 			close(s.terminalQueued)

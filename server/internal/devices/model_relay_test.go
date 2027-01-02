@@ -1903,6 +1903,61 @@ func TestModelRelayDrainFlushesReleasedPendingTailAndQueuedBulkNotes(t *testing.
 	}
 }
 
+// Regression test (#53367): concurrent release() and markTerminalQueued() must never leak sessions into
+// modelRelayHost.pendingTails regardless of interleaving, and snapshotDrain() must never observe an already-completed
+// session stuck in pendingTails once both calls finish.
+func TestModelRelayReleaseAndMarkTerminalQueuedConcurrentNoLeak(t *testing.T) {
+	var h modelRelayHost
+	m := &Machine{cfg: MachineConfig{ID: "race-node", Name: "Race Node"}}
+
+	const iterations = 2000
+	for i := range iterations {
+		_, cancel := context.WithCancel(context.Background())
+		id := fmt.Sprintf("%srace-%d", nodeproto.ModelStreamInitiatorPrefix, i)
+		sess, code, msg := h.reserve(m, id, "gw", nil, cancel)
+		if code != "" {
+			cancel()
+			t.Fatalf("reserve %d failed: %s %s", i, code, msg)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-start
+			h.release(sess)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			sess.markTerminalQueued()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = h.snapshotDrain()
+		}()
+		close(start)
+		wg.Wait()
+		cancel()
+
+		if !sess.waitTerminalQueued(context.Background()) {
+			t.Fatalf("iteration %d: terminalQueued was not closed", i)
+		}
+	}
+
+	h.mu.Lock()
+	gotActive := len(h.active)
+	gotPending := len(h.pendingTails)
+	gotIdleNil := h.idle == nil
+	h.mu.Unlock()
+	if gotActive != 0 || gotPending != 0 || !gotIdleNil {
+		t.Fatalf("post-race host state: active=%d pendingTails=%d idleNil=%v, want active=0 pendingTails=0 idleNil=true",
+			gotActive, gotPending, gotIdleNil)
+	}
+}
+
 // Property test (#53367, REVIEW.md / server/REVIEW.md): verifies modelRelayHost reserve/release/closeSession/drain
 // and modelRelaySession beginShutdown/setShutdown/terminalQueued invariants across arbitrary interleavings of
 // concurrent dials, releases, pending tail completions, shutdown handshakes, cuts, and drain timeouts/cancellations.
