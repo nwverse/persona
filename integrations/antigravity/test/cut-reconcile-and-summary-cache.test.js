@@ -655,8 +655,9 @@ test('summarizeTranscript reuses prefix cache across active synthetic turns, pen
 })
 
 test('authoritative GetCascadeTrajectory idle verification resolves summary_behind to done/idle and invalidates on any transcript or summary change', async (t) => {
-  const { node, transcript, upsertSummary, trajectoryCalls, refreshList, setNative } = await makeFixture(t, {
+  const { home, node, transcript, upsertSummary, trajectoryCalls, refreshList, setNative } = await makeFixture(t, {
     summary: { status: 'CASCADE_RUN_STATUS_IDLE', step_count: 2, last_modified_time: '2026-01-01T00:00:10Z' },
+    extraState: { blockTrajectory: true },
   })
   const row = () => node.last('runtime.sessions')?.sessions.find((s) => s.session_id === SESSION)
 
@@ -664,20 +665,21 @@ test('authoritative GetCascadeTrajectory idle verification resolves summary_behi
   assert.equal(row().status, 'unknown')
   assert.equal(trajectoryCalls(), 0)
 
-  // Watching from seq 4 has no turn_duration yet; once session.items verifies the idle native trajectory,
-  // cutChecks is cleared before syncTranscriptAppend so the live watch stream receives turn_duration immediately.
+  // Watch catch-up reads items and starts the bounded cut check. Hold the response until the watch is live.
   await node.peer.call('session.watch', { session_id: SESSION, since_seq: 4 })
   const watchedBefore = node.all('session.items').length
-
-  // Reading session.items verifies the native trajectory once; matching idle trajectory resolves status to done and emits turn_duration.
-  const page = await node.peer.call('session.items', { session_id: SESSION })
-  assert.equal(trajectoryCalls(), 1)
-  assert.equal(page.items.at(-1).kind, 'turn_duration')
-  assert.equal(page.items.at(-1).seq, 4)
+  const pending = await node.peer.call('session.items', { session_id: SESSION })
+  assert.notEqual(pending.items.at(-1).kind, 'turn_duration')
+  await until('watch starts trajectory verification', () => trajectoryCalls() === 1, 10_000)
+  writeFileSync(join(home, 'release-trajectory'), '')
   await until('watched stream receives live turn_duration on verified summary_behind', () =>
     node.all('session.items').slice(watchedBefore).some((batch) =>
       batch.session_id === SESSION && batch.items?.some((it) => it.kind === 'turn_duration' && it.seq === 4)),
   )
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(trajectoryCalls(), 1)
+  assert.equal(page.items.at(-1).kind, 'turn_duration')
+  assert.equal(page.items.at(-1).seq, 4)
   await node.peer.call('session.unwatch', { session_id: SESSION })
   await until('inventory updates to done after native trajectory verification', () => row()?.status === 'done')
   assert.equal((await refreshList('Verified done cached')).status, 'done')

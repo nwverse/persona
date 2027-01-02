@@ -7703,26 +7703,40 @@ test('a joined turn goes on while agy waits for a permission', async t => {
 for (const [what, answered] of [['both requests', [0, 1]], ['no request', []]]) {
   test(`a joined turn that fails after a background command ends at the limit when agy answers ${what}`, async t => {
     const task = `${SESSION}/task-1`
-    const one = await failedJoinedTurn(t, { error: '', options: { foregroundLimitMs: 2_000 }, before: ({ step }) => {
+    // The fast profile can settle the export in silence before the matching ACP chunk arrives.
+    // Advance the grace period and deadline only after the runtime has received each chunk.
+    let now = 0
+    const options = { workClock: () => now, quietSettleMs: 0, bgWaitGraceMs: 150, foregroundLimitMs: 2_000 }
+    const one = await failedJoinedTurn(t, { error: '', options, before: ({ step }) => {
       step({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'sleep 60' } }] })
       step({ type: 'GENERIC', source: 'SYSTEM', status: 'RUNNING',
         content: `Created At: ${new Date().toISOString()}\nTool is running as a background task with task id: ${task}\nTask Description: Tests` })
     } })
-    const say = (text, more) => {
+    await one.call('session.watch', { transcript: true })
+    const say = async (text, more) => {
       one.step({ type: 'PLANNER_RESPONSE', content: text, ...more })
       one.fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+      await until('the reply reaches the live stream', () => one.fx.n.last('session.delta')?.text === text, SLOW)
     }
-    say('The tests are running.')
+    await say('The tests are running.')
+    now += options.bgWaitGraceMs
     await until('the reply settles behind the command', () => one.fx.row()?.status === 'done' && one.fx.row().background?.length === 1, SLOW)
     const at = new Date().toISOString()
     one.step({ type: 'SYSTEM_MESSAGE', source: 'SYSTEM',
       content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${at} sender=${task} priority=MESSAGE_PRIORITY_HIGH content=Task id "${task}" finished with result: OK\n</SYSTEM_MESSAGE>` })
-    say('The tests ended. Reading the log.', { tool_calls: [{ name: 'view_file', args: {} }] })
+    await say('The tests ended. Reading the log.', { tool_calls: [{ name: 'view_file', args: {} }] })
     await until('the end of the command wakes agy', () => one.fx.row()?.status === 'working', SLOW)
     one.step({ type: 'ERROR_MESSAGE', source: 'SYSTEM', content: STREAM_ERROR, error: STREAM_ERROR, error_code: 2 })
     one.summary()
     for (const index of answered) one.history.respond(index)
+    if (answered.length) {
+      // Foreground settlement retains only the first prompt as the session observer.
+      const first = one.fx.calls().find(call => call.method === 'session/prompt')
+      await until('the observer receives its answer', () => !one.fx.runtime._debugAcp(SESSION).pending.has(first.id), SLOW)
+    }
+    now += options.foregroundLimitMs
     await until('the limit ends the turn', () => one.fx.row()?.status === 'idle' && one.fx.row().turn_error, SLOW)
+    assert.equal(one.logs.filter(line => line.includes('"agy_foreground_deadline"')).length, 1)
     assert.equal(one.ended(), 0)
     await one.call('session.send', { assistant: true, text: 'Continue', client_msg_id: 'go-on' })
     await until('the next message reaches agy', () => one.history.prompts().length === 3, SLOW)
