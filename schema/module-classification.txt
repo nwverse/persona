@@ -707,6 +707,7 @@ go server/internal/assistant/todocategory core
 go server/internal/assistant/tododir core
 go server/internal/assistant/todohandoff core
 go server/internal/assistant/todolist core
+go server/internal/assistant/todolist/integration core
 go server/internal/assistant/tonecard core
 go server/internal/assistant/tonecard/tonecardadapt core
 go server/internal/assistant/tonecardstore core
@@ -1364,6 +1365,7 @@ go server/internal/sqlitecli core
 go server/internal/startdir core
 go server/internal/startdir/settle core
 go server/internal/stoploss core
+go server/internal/stoploss/stoplossstore core
 go server/internal/streams core
 go server/internal/subscriptions core
 go server/internal/subscriptions/shaping core

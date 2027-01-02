@@ -601,6 +601,12 @@ var movedClusters = []struct {
 		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
 		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
 	}},
+	// Stop-loss directive persistence (#34788, #53485): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d), db.CheckProjectionWriterTx, and db.BeginTxWithOptions.
+	{"db", "stoploss/stoplossstore", []string{"stoploss_directives.go"}, []string{
+		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
+		"ActiveStopLossSnapshot", "ListStopLossDirectives",
+	}},
 	// Project review delivery persistence (#34788, #53491): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d).
 	{"db", "assistant/projectreview/projectreviewstore", []string{"project_review.go"}, []string{
