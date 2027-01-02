@@ -16,7 +16,7 @@ const (
 	OptionalBoolFalse OptionalBool = "false"
 )
 
-// PresetName identifies one of the three preset profiles.
+// PresetName identifies one of the three preset profiles or a custom policy that matches none.
 type PresetName string
 
 // Preset profile names.
@@ -24,7 +24,24 @@ const (
 	PresetStrictControl     PresetName = "strict_control"
 	PresetDeveloperVelocity PresetName = "developer_velocity"
 	PresetFullCustody       PresetName = "full_custody"
+	// PresetCustom is projected on the wire when an explicit policy matches none of the three presets.
+	// It is never accepted as a preset write.
+	PresetCustom PresetName = "custom"
 )
+
+// Valid reports whether p is one of the three preset profiles or the custom projection state.
+func (p PresetName) Valid() bool {
+	switch p {
+	case PresetStrictControl, PresetDeveloperVelocity, PresetFullCustody, PresetCustom:
+		return true
+	}
+	return false
+}
+
+// Selectable reports whether p may be chosen in a preset write.
+func (p PresetName) Selectable() bool {
+	return p == PresetStrictControl || p == PresetDeveloperVelocity || p == PresetFullCustody
+}
 
 // TriggerSource names where one wake or request came from (Axis 1).
 type TriggerSource string
@@ -46,6 +63,11 @@ const (
 	AutomationFullDelegation AutomationTier = "full_delegation"
 )
 
+// Valid reports whether t is one of the three automation tiers.
+func (t AutomationTier) Valid() bool {
+	return t == AutomationDraft || t == AutomationRuleAllowlist || t == AutomationFullDelegation
+}
+
 // ExternalTriggerTier bounds what an untrusted external input may do.
 type ExternalTriggerTier string
 
@@ -57,31 +79,52 @@ const (
 	ExternalFullDelegation ExternalTriggerTier = "full_delegation"
 )
 
+// Valid reports whether t is one of the four external trigger tiers.
+func (t ExternalTriggerTier) Valid() bool {
+	return t == ExternalIgnore || t == ExternalReadOnlyDraft || t == ExternalAllowlisted || t == ExternalFullDelegation
+}
+
 // RuleID identifies one automation rule.
 type RuleID string
 
 // AutomationRuleSpec is one explicit automation allowlist: a declared source, the actions it may
 // run, and the targets it may reach. An empty list matches nothing.
 type AutomationRuleSpec struct {
-	ID              RuleID
-	Source          string
-	AllowedActions  []string
-	TargetAllowlist []string
+	ID              RuleID   `json:"id"`
+	Source          string   `json:"source"`
+	AllowedActions  []string `json:"allowed_actions,omitempty"`
+	TargetAllowlist []string `json:"target_allowlist,omitempty"`
 }
 
 // TriggerPolicy is Axis 1's configuration.
 type TriggerPolicy struct {
-	AutomationTier         AutomationTier
-	ExternalTier           ExternalTriggerTier
-	AutomationRules        []AutomationRuleSpec
-	ExternalAllowedActions []string
+	AutomationTier         AutomationTier       `json:"automation_tier"`
+	ExternalTier           ExternalTriggerTier  `json:"external_tier"`
+	AutomationRules        []AutomationRuleSpec `json:"automation_rules,omitempty"`
+	ExternalAllowedActions []string             `json:"external_allowed_actions,omitempty"`
 }
 
-// TriggerContext describes one request's origin for rule matching.
+// ContentProvenance names where the content an action acts on came from: owner-authored content, trusted
+// internal content (for example an owner-configured automation's own output), or untrusted external content
+// (inbox messages, web pages, external mail, third-party extension results). The empty value is unspecified and
+// keeps the legacy trigger-source behavior for callers that predate content provenance.
+type ContentProvenance string
+
+// Content provenance values.
+const (
+	ProvenanceUnspecified       ContentProvenance = ""
+	ProvenanceOwner             ContentProvenance = "owner"
+	ProvenanceTrusted           ContentProvenance = "trusted"
+	ProvenanceUntrustedExternal ContentProvenance = "untrusted_external"
+)
+
+// TriggerContext describes one request's origin for rule matching and its content provenance for the trigger
+// trust ceiling.
 type TriggerContext struct {
-	Source TriggerSource
-	RuleID RuleID
-	Origin string
+	Source     TriggerSource
+	RuleID     RuleID
+	Origin     string
+	Provenance ContentProvenance
 }
 
 // WorkspaceTier is Track 1's three-tier workspace and device authority.
@@ -93,6 +136,11 @@ const (
 	WorkspaceAutoEdit     WorkspaceTier = "auto_edit"
 	WorkspaceFullAccess   WorkspaceTier = "full_access"
 )
+
+// Valid reports whether t is one of the three workspace tiers.
+func (t WorkspaceTier) Valid() bool {
+	return t == WorkspaceAskEveryTime || t == WorkspaceAutoEdit || t == WorkspaceFullAccess
+}
 
 // HighRiskKind names the high-risk changes the companion toggle governs.
 type HighRiskKind string
@@ -110,8 +158,8 @@ const (
 // StrictControl, and DeveloperVelocity; FullCustody turns it off by design, and turning it off
 // is only meaningful under Full access.
 type WorkspacePolicy struct {
-	Tier                   WorkspaceTier
-	ConfirmHighRiskChanges bool
+	Tier                   WorkspaceTier `json:"tier"`
+	ConfirmHighRiskChanges bool          `json:"confirm_high_risk_changes"`
 }
 
 // OutwardSubDomain is one independent Track 2 personal domain.
@@ -135,26 +183,31 @@ const (
 	PersonalFullDelegation  PersonalTier = "full_delegation"
 )
 
+// Valid reports whether t is one of the four personal tiers.
+func (t PersonalTier) Valid() bool {
+	return t == PersonalDisabled || t == PersonalAskEveryTime || t == PersonalAutoWithinScope || t == PersonalFullDelegation
+}
+
 // ScopeLimits bounds one auto-within-scope personal domain. Amounts are in minor currency units.
 type ScopeLimits struct {
-	PerTransactionCapCents int64
-	DailyCapCents          int64
-	AllowedMerchants       []string
-	AllowedChannels        []string
-	AllowedRecipients      []string
+	PerTransactionCapCents int64    `json:"per_transaction_cap_cents,omitempty"`
+	DailyCapCents          int64    `json:"daily_cap_cents,omitempty"`
+	AllowedMerchants       []string `json:"allowed_merchants,omitempty"`
+	AllowedChannels        []string `json:"allowed_channels,omitempty"`
+	AllowedRecipients      []string `json:"allowed_recipients,omitempty"`
 }
 
 // PersonalDomainPolicy is one Track 2 sub-domain's tier and scope.
 type PersonalDomainPolicy struct {
-	Tier  PersonalTier
-	Scope ScopeLimits
+	Tier  PersonalTier `json:"tier"`
+	Scope ScopeLimits  `json:"scope"`
 }
 
 // PersonalPolicies holds the three independent Track 2 sub-domains.
 type PersonalPolicies struct {
-	MoneySpending   PersonalDomainPolicy
-	HealthPrivacy   PersonalDomainPolicy
-	SpeakingAsOwner PersonalDomainPolicy
+	MoneySpending   PersonalDomainPolicy `json:"money_spending"`
+	HealthPrivacy   PersonalDomainPolicy `json:"health_privacy"`
+	SpeakingAsOwner PersonalDomainPolicy `json:"speaking_as_owner"`
 }
 
 // CredentialSubDomain is one Track 3 credentials and sovereignty domain.
@@ -179,26 +232,67 @@ const (
 	CredentialFullDelegation       CredentialTier = "full_delegation"
 )
 
+// Valid reports whether t is one of the four credential tiers.
+func (t CredentialTier) Valid() bool {
+	return t == CredentialDisabled || t == CredentialOwnerIsolatedOnly || t == CredentialManagedVaultAutoFill || t == CredentialFullDelegation
+}
+
 // CredentialDomainPolicy is one Track 3 sub-domain's tier and allowed vault targets.
 type CredentialDomainPolicy struct {
-	Tier                CredentialTier
-	AllowedVaultTargets []string
+	Tier                CredentialTier `json:"tier"`
+	AllowedVaultTargets []string       `json:"allowed_vault_targets,omitempty"`
 }
 
 // CredentialPolicies holds the four independent Track 3 sub-domains.
 type CredentialPolicies struct {
-	PasswordsLogin         CredentialDomainPolicy
-	SecondFactor           CredentialDomainPolicy
-	DevicePhysicalLock     CredentialDomainPolicy
-	PolicySettingsMutation CredentialDomainPolicy
+	PasswordsLogin         CredentialDomainPolicy `json:"passwords_login"`
+	SecondFactor           CredentialDomainPolicy `json:"second_factor"`
+	DevicePhysicalLock     CredentialDomainPolicy `json:"device_physical_lock"`
+	PolicySettingsMutation CredentialDomainPolicy `json:"policy_settings_mutation"`
 }
 
 // Policy is the complete canonical 3+1 permission policy.
 type Policy struct {
-	Trigger     TriggerPolicy
-	Workspace   WorkspacePolicy
-	Personal    PersonalPolicies
-	Credentials CredentialPolicies
+	Trigger     TriggerPolicy      `json:"trigger"`
+	Workspace   WorkspacePolicy    `json:"workspace"`
+	Personal    PersonalPolicies   `json:"personal"`
+	Credentials CredentialPolicies `json:"credentials"`
+}
+
+// PolicyProjection is the wire projection of one canonical 3+1 policy and the preset it matches.
+// The embedded Policy fields flatten beside Preset in JSON.
+type PolicyProjection struct {
+	Preset PresetName `json:"preset"`
+	Policy
+}
+
+// MigrationSource names where a projected 3+1 policy came from.
+type MigrationSource string
+
+// Migration projection sources.
+const (
+	MigrationSourceExplicitPolicy      MigrationSource = "explicit_policy"
+	MigrationSourceLegacyMigration     MigrationSource = "legacy_migration"
+	MigrationSourceLegacyMixed         MigrationSource = "legacy_mixed"
+	MigrationSourceInvalidStoredPolicy MigrationSource = "invalid_stored_policy"
+)
+
+// Valid reports whether s is a recognized migration source.
+func (s MigrationSource) Valid() bool {
+	switch s {
+	case MigrationSourceExplicitPolicy, MigrationSourceLegacyMigration, MigrationSourceLegacyMixed, MigrationSourceInvalidStoredPolicy:
+		return true
+	}
+	return false
+}
+
+// PermissionMigrationView is the migration state projected beside the 3+1 policy on /assistant and /model-config.
+type PermissionMigrationView struct {
+	Source                 MigrationSource `json:"source"`
+	LegacyMixed            bool            `json:"legacy_mixed"`
+	ReconciliationRequired bool            `json:"reconciliation_required"`
+	Reasons                []string        `json:"reasons,omitempty"`
+	Warnings               []string        `json:"warnings,omitempty"`
 }
 
 // CapabilityTrack is one of the three orthogonal capability tracks.
@@ -216,6 +310,7 @@ type SubDomain string
 
 // Sub-domain values for action descriptors.
 const (
+	SubWorkspaceDevice        SubDomain = "workspace_device"
 	SubMoneySpending          SubDomain = "money_spending"
 	SubHealthPrivacy          SubDomain = "health_privacy"
 	SubSpeakingAsOwner        SubDomain = "speaking_as_owner"
@@ -254,6 +349,16 @@ const (
 	TargetKindGeneric       TargetKind = "generic"
 )
 
+// ToolSourceClass names the tool registry a capability descriptor belongs to.
+type ToolSourceClass string
+
+// Tool source classes.
+const (
+	ToolSourceBuiltin   ToolSourceClass = "builtin"
+	ToolSourceExtension ToolSourceClass = "extension"
+	ToolSourceDispatch  ToolSourceClass = "dispatch"
+)
+
 // TargetInfo is the normalized target metadata an action carries or an extractor returns.
 type TargetInfo struct {
 	Target          string
@@ -277,6 +382,23 @@ type ActionDescriptor struct {
 	TargetKind      TargetKind
 	TargetMetadata  string
 	TargetExtractor TargetExtractor
+}
+
+// ToolCapability is one tool registry entry: its source class and the declarative action descriptor the evaluator
+// uses. ProducesUntrustedData marks a tool whose result is third-party content.
+type ToolCapability struct {
+	Source                ToolSourceClass
+	Descriptor            ActionDescriptor
+	ProducesUntrustedData bool
+}
+
+// ExtensionToolMeta is the manifest metadata an extension mcp_tools item declares: access (read, write or mixed),
+// optional audience, optional sensitivity and whether the tool returns third-party content.
+type ExtensionToolMeta struct {
+	Access       string
+	Audience     string
+	Sensitivity  string
+	ExternalData bool
 }
 
 // Outcome is one evaluator verdict, ordered from least to most restrictive.
@@ -341,6 +463,10 @@ const (
 	ReasonDenyInheritedCeiling             ReasonCode = "deny_inherited_ceiling_clamped"
 	ReasonDenyAgentBrowserUnregistered     ReasonCode = "deny_agent_browser_unregistered_action"
 	ReasonDenyAgentBrowserBlocked          ReasonCode = "deny_agent_browser_blocked_action"
+	ReasonDenyUnregisteredTool             ReasonCode = "deny_unregistered_tool"
+	ReasonDenyInvalidToolDescriptor        ReasonCode = "deny_invalid_tool_descriptor"
+	ReasonDenyInvalidProvenance            ReasonCode = "deny_invalid_provenance"
+	ReasonConfirmExternalUntrustedAction   ReasonCode = "confirm_external_untrusted_action"
 )
 
 // EvalRequest is one deterministic evaluation request.

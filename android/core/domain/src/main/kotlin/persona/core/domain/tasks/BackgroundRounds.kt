@@ -121,6 +121,8 @@ object BackgroundActivityFold {
 data class BackgroundRound(
     val id: String, val source: MessageSource, val live: Boolean, val open: Boolean, val lines: List<ChatLine>,
     val summary: BackgroundSummary? = null,
+    /** Authoritative server timeline class when available, preserved on standalone rounds for `same_class` grouping. */
+    val timelineClass: persona.core.contracts.generated.TimelineEntryClass? = null,
 ) {
     /** A quiet supervision round (Glass), drawn "Handled in the background" rather than with a source mention. */
     val supervision: Boolean get() = source.kind == BackgroundFolding.supervision.kind

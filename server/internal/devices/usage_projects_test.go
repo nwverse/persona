@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const appKey = "git:github.com/acme/app"
@@ -304,10 +305,10 @@ func TestUsageProjectRoutes(t *testing.T) {
 // usageDirsStore records what the manager stores of a node's notification.
 type usageDirsStore struct {
 	*usageMemStore
-	got chan db.UsageWrite
+	got chan usagestore.UsageWrite
 }
 
-func (s *usageDirsStore) PutUsages(_ context.Context, writes []db.UsageWrite) ([]error, error) {
+func (s *usageDirsStore) PutUsages(_ context.Context, writes []usagestore.UsageWrite) ([]error, error) {
 	for _, w := range writes {
 		s.got <- w
 	}
@@ -317,7 +318,7 @@ func (s *usageDirsStore) PutUsages(_ context.Context, writes []db.UsageWrite) ([
 // The resolutions a node sends are stored with its buckets (a refused one left out), and a node asks whether this
 // manager keeps directories at all before it splits its buckets by them.
 func TestUsageDirsAreStored(t *testing.T) {
-	st := &usageDirsStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}, got: make(chan db.UsageWrite, 4)}
+	st := &usageDirsStore{usageMemStore: &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}, got: make(chan usagestore.UsageWrite, 4)}
 	d := New(Options{Hub: &fakeHost{}, Store: st})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -349,13 +350,15 @@ func TestUsageDirsAreStored(t *testing.T) {
 // usageDirsPostgres stands in for Postgres's resolutions and sums (usageProjectStore): what an earlier run stored.
 type usageDirsPostgres struct {
 	*memStore
-	dirs  []db.UsageDirRow
-	spans []db.UsageDirSpan
+	dirs  []usagestore.UsageDirRow
+	spans []usagestore.UsageDirSpan
 }
 
-func (s *usageDirsPostgres) UsageDirs(context.Context) ([]db.UsageDirRow, error) { return s.dirs, nil }
-func (s *usageDirsPostgres) UsageDirSpans(_ context.Context, _ []time.Time, _ bool, dirs []string) ([]db.UsageDirSpan, error) {
-	var out []db.UsageDirSpan
+func (s *usageDirsPostgres) UsageDirs(context.Context) ([]usagestore.UsageDirRow, error) {
+	return s.dirs, nil
+}
+func (s *usageDirsPostgres) UsageDirSpans(_ context.Context, _ []time.Time, _ bool, dirs []string) ([]usagestore.UsageDirSpan, error) {
+	var out []usagestore.UsageDirSpan
 	for _, sp := range s.spans {
 		if dirs == nil || slices.Contains(dirs, sp.Dir) {
 			out = append(out, sp)
@@ -420,7 +423,7 @@ func TestUsageProjectsTempFolders(t *testing.T) {
 		check(t, d)
 	})
 	t.Run("over Postgres", func(t *testing.T) {
-		st := &usageDirsPostgres{memStore: newMemStore(), dirs: []db.UsageDirRow{
+		st := &usageDirsPostgres{memStore: newMemStore(), dirs: []usagestore.UsageDirRow{
 			{Machine: "new", UsageDir: wt},
 			{Machine: "new", UsageDir: proto.UsageDir{Dir: "/tmp/scratch-1", Project: "temp"}},
 			{Machine: "new", UsageDir: proto.UsageDir{Dir: "/tmp/scratch-2", Project: "temp"}},
@@ -431,7 +434,7 @@ func TestUsageProjectsTempFolders(t *testing.T) {
 			if b.Dir == proto.UsageDirTemp {
 				machine = "old"
 			}
-			st.spans = append(st.spans, db.UsageDirSpan{Span: 6, Machine: machine, Dir: b.Dir, Model: "opus", Agent: "claude", Launcher: "claude", Output: b.Output, Requests: 1})
+			st.spans = append(st.spans, usagestore.UsageDirSpan{Span: 6, Machine: wireids.MachineID(machine), Dir: b.Dir, Model: "opus", Agent: "claude", Launcher: "claude", Output: b.Output, Requests: 1})
 		}
 		d := New(Options{Hub: &fakeHost{}, Store: st, Location: func() *time.Location { return loc }})
 		b, _ := json.Marshal(map[string]any{"dirs": []proto.UsageDir{gone}}) // this run's memory: temp

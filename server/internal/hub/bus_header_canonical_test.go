@@ -285,7 +285,7 @@ func TestBusHeaderCanonicalEndToEnd(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
 	m.online = true
 	m.info.Home = "/home/example"
-	h.machines, h.byID["box"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("box", m)
 
 	logs := &syncBuffer{}
 	h.logger = log.New(logs, "", 0)

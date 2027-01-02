@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// The voice conversation's bar (docs/assistant/voice.md 6.2): the composer turned into it in place, in the composer's own shape

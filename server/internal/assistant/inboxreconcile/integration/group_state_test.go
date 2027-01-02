@@ -244,7 +244,7 @@ func TestGroupStateReadOnlyWithPendingSuggestionDoesNotWakeOrRetract(t *testing.
 				"suggest_seq": 1,
 				"suggestion": map[string]any{
 					"version": 1,
-					"kind":    assistant.SuggestTodo,
+					"kind":    record.SuggestTodo,
 					"text":    "Prepare synthetic checklist",
 					"at":      now,
 				},
@@ -274,7 +274,7 @@ func TestGroupStateReadOnlyWithPendingSuggestionDoesNotWakeOrRetract(t *testing.
 				"suggest_seq": 1,
 				"suggestion": map[string]any{
 					"version": 1,
-					"kind":    assistant.SuggestAgent,
+					"kind":    record.SuggestAgent,
 					"text":    "Investigate synthetic regression",
 					"at":      now,
 				},
@@ -289,7 +289,7 @@ func TestGroupStateReadOnlyWithPendingSuggestionDoesNotWakeOrRetract(t *testing.
 				"suggest_seq": 1,
 				"suggestion": map[string]any{
 					"version":    1,
-					"kind":       assistant.SuggestHandoff,
+					"kind":       record.SuggestHandoff,
 					"text":       "Hand off to synthetic conversation",
 					"machine_id": "server",
 					"session_id": "s-target",
@@ -306,7 +306,7 @@ func TestGroupStateReadOnlyWithPendingSuggestionDoesNotWakeOrRetract(t *testing.
 				"suggest_seq": 1,
 				"suggestion": map[string]any{
 					"version": 1,
-					"kind":    assistant.SuggestConclusion,
+					"kind":    record.SuggestConclusion,
 					"text":    "Synthetic FYI summary for owner review",
 					"at":      now,
 				},
@@ -443,7 +443,7 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 			"suggest_seq": 1,
 			"suggestion": map[string]any{
 				"version": 1,
-				"kind":    assistant.SuggestConclusion,
+				"kind":    record.SuggestConclusion,
 				"text":    "Synthetic FYI summary",
 				"at":      now,
 			},
@@ -494,42 +494,42 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 			tier: record.TierAction,
 			suggestion: map[string]any{
 				"version": 1,
-				"kind":    assistant.SuggestTodo,
+				"kind":    record.SuggestTodo,
 				"text":    "Complete external follow-up",
 				"at":      now,
 			},
-			wantKind:   assistant.SuggestTodo,
-			wantStatus: assistant.StatusAction,
-			wantNow:    assistant.NowConfirmTodo,
+			wantKind:   record.SuggestTodo,
+			wantStatus: record.StatusAction,
+			wantNow:    record.NowConfirmTodo,
 		},
 		{
 			name: "suggest_handoff_preserved",
 			tier: record.TierAction,
 			suggestion: map[string]any{
 				"version":    1,
-				"kind":       assistant.SuggestHandoff,
+				"kind":       record.SuggestHandoff,
 				"text":       "Hand off to synthetic tracker",
 				"machine_id": "server",
 				"session_id": "s-target",
 				"at":         now,
 			},
-			wantKind:   assistant.SuggestHandoff,
-			wantStatus: assistant.StatusAction,
-			wantNow:    assistant.NowConfirmHandoff,
+			wantKind:   record.SuggestHandoff,
+			wantStatus: record.StatusAction,
+			wantNow:    record.NowConfirmHandoff,
 		},
 		{
 			name: "suggest_agent_preserved_and_autostart_disarmed",
 			tier: record.TierAction,
 			suggestion: map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Verify synthetic artifact",
 				"auto_start_at": autoStart,
 				"at":            now,
 			},
-			wantKind:       assistant.SuggestAgent,
-			wantStatus:     assistant.StatusAction,
-			wantNow:        assistant.NowConfirmAgent,
+			wantKind:       record.SuggestAgent,
+			wantStatus:     record.StatusAction,
+			wantNow:        record.NowConfirmAgent,
 			wantDisarmAuto: true,
 		},
 		{
@@ -543,8 +543,8 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 				"at":       now,
 			},
 			wantKind:           record.SuggestReply,
-			wantStatus:         assistant.StatusAction,
-			wantNow:            assistant.NowDecide,
+			wantStatus:         record.StatusAction,
+			wantNow:            record.NowDecide,
 			withExistingFollow: true,
 		},
 	}
@@ -647,7 +647,7 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 			"suggest_seq": 1,
 			"suggestion": map[string]any{
 				"version":       1,
-				"kind":          assistant.SuggestAgent,
+				"kind":          record.SuggestAgent,
 				"text":          "Run synthetic verification",
 				"auto_start_at": autoStart,
 				"at":            now,
@@ -663,7 +663,7 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 		if it.DoneAt != nil || it.DoneBy != "" {
 			t.Fatalf("non-replaceable suggestion without conversation was archived: done_at=%v done_by=%q", it.DoneAt, it.DoneBy)
 		}
-		if it.Suggestion == nil || it.Suggestion.Kind != assistant.SuggestAgent ||
+		if it.Suggestion == nil || it.Suggestion.Kind != record.SuggestAgent ||
 			it.Suggestion.AutoStartAt != nil || it.Suggestion.AutoStartPaused != "" {
 			t.Fatalf("suggestion not preserved or auto-start not disarmed cleanly: %+v", it.Suggestion)
 		}
@@ -687,7 +687,7 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 			"suggest_seq": 1,
 			"suggestion": map[string]any{
 				"version": 1,
-				"kind":    assistant.SuggestConclusion,
+				"kind":    record.SuggestConclusion,
 				"text":    "Synthetic FYI summary",
 				"at":      now,
 			},
@@ -719,20 +719,20 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 			{
 				name: "todo",
 				suggestion: map[string]any{
-					"version": 1, "kind": assistant.SuggestTodo, "text": "Complete follow-up", "at": now,
+					"version": 1, "kind": record.SuggestTodo, "text": "Complete follow-up", "at": now,
 				},
 			},
 			{
 				name: "handoff",
 				suggestion: map[string]any{
-					"version": 1, "kind": assistant.SuggestHandoff, "text": "Hand off to tracker",
+					"version": 1, "kind": record.SuggestHandoff, "text": "Hand off to tracker",
 					"machine_id": "server", "session_id": "s-target", "at": now,
 				},
 			},
 			{
 				name: "agent",
 				suggestion: map[string]any{
-					"version": 1, "kind": assistant.SuggestAgent, "text": "Verify build output",
+					"version": 1, "kind": record.SuggestAgent, "text": "Verify build output",
 					"auto_start_at": autoStart, "at": now,
 				},
 			},
@@ -787,8 +787,8 @@ func TestGroupStateRepliedStillWakesAndSupersedesSuggestion(t *testing.T) {
 					t.Fatalf("follow = %+v, want active follow for Teammate", after.Follow)
 				}
 				listed := after.Listed()
-				if listed.Status != assistant.StatusWorking || listed.Now != assistant.NowWaiting {
-					t.Fatalf("listed status/now = (%q, %q), want (%q, %q)", listed.Status, listed.Now, assistant.StatusWorking, assistant.NowWaiting)
+				if listed.Status != record.StatusWorking || listed.Now != record.NowWaiting {
+					t.Fatalf("listed status/now = (%q, %q), want (%q, %q)", listed.Status, listed.Now, record.StatusWorking, record.NowWaiting)
 				}
 			})
 		}
@@ -1103,7 +1103,7 @@ func TestGroupStateReadOnlyNonActiveFYIAndNoiseFilingBoundary(t *testing.T) {
 			overrides: map[string]any{
 				"handling": map[string]any{
 					"owner":      record.HandlingOwner,
-					"state":      assistant.HandlingFailed,
+					"state":      record.HandlingFailed,
 					"machine_id": "server",
 					"session_id": "s-existing",
 					"since":      now,
@@ -1227,7 +1227,7 @@ func TestGroupStateReadOnlyPreservesLegitimateActionSelfReadWake(t *testing.T) {
 		handling string
 	}{
 		{"action_handling_done", record.TierAction, record.HandlingDone},
-		{"action_handling_failed", record.TierAction, assistant.HandlingFailed},
+		{"action_handling_failed", record.TierAction, record.HandlingFailed},
 		{"untriaged_handling_done", "", record.HandlingDone},
 	}
 
@@ -1334,28 +1334,28 @@ func TestShouldClearFollowOnSuggest(t *testing.T) {
 		want          bool
 	}{
 		{"empty_kind_keeps_follow", true, "", "", false, "", false},
-		{"conclusion_fyi_clears_default", true, assistant.SuggestConclusion, "fyi", false, "", true},
-		{"conclusion_done_clears_counterparty", true, assistant.SuggestConclusion, "done", false, w.FollowTargetCounterparty, true},
-		{"conclusion_fyi_clears_task", true, assistant.SuggestConclusion, "fyi", false, w.FollowTargetTask, true},
-		{"conclusion_done_clears_external_entity", true, assistant.SuggestConclusion, "done", false, w.FollowTargetExternalEntity, true},
-		{"conclusion_handback_clears", true, assistant.SuggestConclusion, "fyi", true, w.FollowTargetTask, true},
-		{"todo_clears_default", true, assistant.SuggestTodo, "", false, "", true},
-		{"todo_clears_counterparty", true, assistant.SuggestTodo, "", false, w.FollowTargetCounterparty, true},
-		{"todo_preserves_task", true, assistant.SuggestTodo, "", false, w.FollowTargetTask, false},
-		{"todo_preserves_external_entity", true, assistant.SuggestTodo, "", false, w.FollowTargetExternalEntity, false},
-		{"handoff_clears_default", true, assistant.SuggestHandoff, "", false, "", true},
-		{"handoff_preserves_task", true, assistant.SuggestHandoff, "", false, w.FollowTargetTask, false},
-		{"agent_clears_default", true, assistant.SuggestAgent, "", false, "", true},
-		{"agent_preserves_external_entity", true, assistant.SuggestAgent, "", false, w.FollowTargetExternalEntity, false},
+		{"conclusion_fyi_clears_default", true, record.SuggestConclusion, "fyi", false, "", true},
+		{"conclusion_done_clears_counterparty", true, record.SuggestConclusion, "done", false, w.FollowTargetCounterparty, true},
+		{"conclusion_fyi_clears_task", true, record.SuggestConclusion, "fyi", false, w.FollowTargetTask, true},
+		{"conclusion_done_clears_external_entity", true, record.SuggestConclusion, "done", false, w.FollowTargetExternalEntity, true},
+		{"conclusion_handback_clears", true, record.SuggestConclusion, "fyi", true, w.FollowTargetTask, true},
+		{"todo_clears_default", true, record.SuggestTodo, "", false, "", true},
+		{"todo_clears_counterparty", true, record.SuggestTodo, "", false, w.FollowTargetCounterparty, true},
+		{"todo_preserves_task", true, record.SuggestTodo, "", false, w.FollowTargetTask, false},
+		{"todo_preserves_external_entity", true, record.SuggestTodo, "", false, w.FollowTargetExternalEntity, false},
+		{"handoff_clears_default", true, record.SuggestHandoff, "", false, "", true},
+		{"handoff_preserves_task", true, record.SuggestHandoff, "", false, w.FollowTargetTask, false},
+		{"agent_clears_default", true, record.SuggestAgent, "", false, "", true},
+		{"agent_preserves_external_entity", true, record.SuggestAgent, "", false, w.FollowTargetExternalEntity, false},
 		{"reply_clears_default", true, record.SuggestReply, "", false, "", true},
 		{"reply_handback_preserves_default", true, record.SuggestReply, "", true, "", false},
 		{"reply_handback_preserves_counterparty", true, record.SuggestReply, "", true, w.FollowTargetCounterparty, false},
 		{"reply_preserves_task", true, record.SuggestReply, "", false, w.FollowTargetTask, false},
 		{"handoff_turn_reply_keeps_counterparty_follow", false, record.SuggestReply, "", false, w.FollowTargetCounterparty, false},
-		{"handoff_turn_agent_keeps_default_follow", false, assistant.SuggestAgent, "", false, "", false},
-		{"handoff_turn_conclusion_fyi_keeps_follow", false, assistant.SuggestConclusion, "fyi", false, w.FollowTargetCounterparty, false},
-		{"handoff_turn_conclusion_done_clears_counterparty", false, assistant.SuggestConclusion, "done", false, w.FollowTargetCounterparty, true},
-		{"handoff_turn_conclusion_done_clears_task", false, assistant.SuggestConclusion, "done", false, w.FollowTargetTask, true},
+		{"handoff_turn_agent_keeps_default_follow", false, record.SuggestAgent, "", false, "", false},
+		{"handoff_turn_conclusion_fyi_keeps_follow", false, record.SuggestConclusion, "fyi", false, w.FollowTargetCounterparty, false},
+		{"handoff_turn_conclusion_done_clears_counterparty", false, record.SuggestConclusion, "done", false, w.FollowTargetCounterparty, true},
+		{"handoff_turn_conclusion_done_clears_task", false, record.SuggestConclusion, "done", false, w.FollowTargetTask, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1377,12 +1377,12 @@ func TestShouldClearSuggestionOnFollowAndRecapBackState(t *testing.T) {
 		{"empty_kind", "", false, false},
 		{"reply_non_handback_kept", record.SuggestReply, false, false},
 		{"reply_handback_kept", record.SuggestReply, true, false},
-		{"todo_cleared", assistant.SuggestTodo, false, true},
-		{"todo_handback_kept", assistant.SuggestTodo, true, false},
-		{"handoff_cleared", assistant.SuggestHandoff, false, true},
-		{"agent_cleared", assistant.SuggestAgent, false, true},
-		{"conclusion_fyi_cleared", assistant.SuggestConclusion, false, true},
-		{"conclusion_handback_kept", assistant.SuggestConclusion, true, false},
+		{"todo_cleared", record.SuggestTodo, false, true},
+		{"todo_handback_kept", record.SuggestTodo, true, false},
+		{"handoff_cleared", record.SuggestHandoff, false, true},
+		{"agent_cleared", record.SuggestAgent, false, true},
+		{"conclusion_fyi_cleared", record.SuggestConclusion, false, true},
+		{"conclusion_handback_kept", record.SuggestConclusion, true, false},
 	}
 	for _, tc := range clearCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1392,16 +1392,16 @@ func TestShouldClearSuggestionOnFollowAndRecapBackState(t *testing.T) {
 		})
 	}
 
-	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingWaiting, false, record.HandlingLooking, assistant.HandlingFailed, record.HandlingDone); got != record.HandlingWaiting {
+	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingWaiting, false, record.HandlingLooking, record.HandlingFailed, record.HandlingDone); got != record.HandlingWaiting {
 		t.Fatalf("ResolveRecapOnlyBackState(waiting, no sug) = %q, want waiting", got)
 	}
-	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingWaiting, true, record.HandlingLooking, assistant.HandlingFailed, record.HandlingDone); got != record.HandlingDone {
+	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingWaiting, true, record.HandlingLooking, record.HandlingFailed, record.HandlingDone); got != record.HandlingDone {
 		t.Fatalf("ResolveRecapOnlyBackState(waiting, with sug) = %q, want done", got)
 	}
-	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingLooking, false, record.HandlingLooking, assistant.HandlingFailed, record.HandlingDone); got != record.HandlingDone {
+	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingLooking, false, record.HandlingLooking, record.HandlingFailed, record.HandlingDone); got != record.HandlingDone {
 		t.Fatalf("ResolveRecapOnlyBackState(looking) = %q, want done", got)
 	}
-	if got := inboxreconcile.ResolveRecapOnlyBackState(assistant.HandlingFailed, false, record.HandlingLooking, assistant.HandlingFailed, record.HandlingDone); got != record.HandlingDone {
+	if got := inboxreconcile.ResolveRecapOnlyBackState(record.HandlingFailed, false, record.HandlingLooking, record.HandlingFailed, record.HandlingDone); got != record.HandlingDone {
 		t.Fatalf("ResolveRecapOnlyBackState(failed) = %q, want done", got)
 	}
 	if inboxreconcile.SuggestHasWrite("", false, false, "  ", "", "\t", 0) {
@@ -1461,51 +1461,51 @@ func TestGroupStateSelfRepliedSuggestClearsSyntheticFollow(t *testing.T) {
 	}{
 		{
 			name:       "suggest_todo_clears_synthetic_follow",
-			payload:    map[string]any{"kind": assistant.SuggestTodo, "text": "Finish external checklist", "recap": "Owner replied; follow-up action remains"},
-			wantKind:   assistant.SuggestTodo,
-			wantStatus: assistant.StatusAction,
-			wantNow:    assistant.NowConfirmTodo,
+			payload:    map[string]any{"kind": record.SuggestTodo, "text": "Finish external checklist", "recap": "Owner replied; follow-up action remains"},
+			wantKind:   record.SuggestTodo,
+			wantStatus: record.StatusAction,
+			wantNow:    record.NowConfirmTodo,
 		},
 		{
 			name:        "suggest_handoff_clears_synthetic_follow",
-			payload:     map[string]any{"kind": assistant.SuggestHandoff, "machine": "server", "session": "s-main", "text": "Continue in main session", "recap": "Handing off follow-up"},
-			wantKind:    assistant.SuggestHandoff,
-			wantStatus:  assistant.StatusAction,
-			wantNow:     assistant.NowConfirmHandoff,
+			payload:     map[string]any{"kind": record.SuggestHandoff, "machine": "server", "session": "s-main", "text": "Continue in main session", "recap": "Handing off follow-up"},
+			wantKind:    record.SuggestHandoff,
+			wantStatus:  record.StatusAction,
+			wantNow:     record.NowConfirmHandoff,
 			seedHandoff: true,
 		},
 		{
 			name:       "suggest_agent_clears_synthetic_follow",
-			payload:    map[string]any{"kind": assistant.SuggestAgent, "text": "Inspect build status", "recap": "Proposing read-only verification agent"},
-			wantKind:   assistant.SuggestAgent,
-			wantStatus: assistant.StatusAction,
-			wantNow:    assistant.NowConfirmAgent,
+			payload:    map[string]any{"kind": record.SuggestAgent, "text": "Inspect build status", "recap": "Proposing read-only verification agent"},
+			wantKind:   record.SuggestAgent,
+			wantStatus: record.StatusAction,
+			wantNow:    record.NowConfirmAgent,
 		},
 		{
 			name:       "suggest_reply_non_handback_clears_synthetic_follow",
 			payload:    map[string]any{"kind": record.SuggestReply, "text": "Follow-up reply for new question", "recap": "Drafted follow-up"},
 			wantKind:   record.SuggestReply,
-			wantStatus: assistant.StatusAction,
-			wantNow:    assistant.NowConfirmReply,
+			wantStatus: record.StatusAction,
+			wantNow:    record.NowConfirmReply,
 		},
 		{
 			name:       "suggest_conclusion_fyi_clears_synthetic_follow",
-			payload:    map[string]any{"kind": assistant.SuggestConclusion, "outcome": "fyi", "text": "FYI summary", "recap": "FYI update"},
-			wantKind:   assistant.SuggestConclusion,
-			wantStatus: assistant.StatusFYI,
-			wantNow:    assistant.NowFYI,
+			payload:    map[string]any{"kind": record.SuggestConclusion, "outcome": "fyi", "text": "FYI summary", "recap": "FYI update"},
+			wantKind:   record.SuggestConclusion,
+			wantStatus: record.StatusFYI,
+			wantNow:    record.NowFYI,
 		},
 		{
 			name:     "suggest_conclusion_done_clears_synthetic_follow",
-			payload:  map[string]any{"kind": assistant.SuggestConclusion, "outcome": "done", "text": "All settled", "recap": "Closed"},
+			payload:  map[string]any{"kind": record.SuggestConclusion, "outcome": "done", "text": "All settled", "recap": "Closed"},
 			wantDone: true,
 		},
 		{
 			name:           "suggest_reply_handback_preserves_follow",
 			payload:        map[string]any{"kind": record.SuggestReply, "handback": true, "text": "Confirm next step before sending", "recap": "Waiting on confirmation"},
 			wantKind:       record.SuggestReply,
-			wantStatus:     assistant.StatusAction,
-			wantNow:        assistant.NowDecide,
+			wantStatus:     record.StatusAction,
+			wantNow:        record.NowDecide,
 			wantFollowKept: true,
 		},
 	}
@@ -1612,7 +1612,7 @@ func TestGroupStateSelfRepliedSuggestClearsSyntheticFollow(t *testing.T) {
 
 		// Non-conclusion actionable suggestion preserves FollowTargetTask.
 		argsTodo, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestTodo,
+			"kind":            record.SuggestTodo,
 			"text":            "Check linked task output",
 			"recap":           "Keeping task wait while offering follow-up to-do",
 			"processing_turn": "turn-task-follow",
@@ -1629,7 +1629,7 @@ func TestGroupStateSelfRepliedSuggestClearsSyntheticFollow(t *testing.T) {
 
 		// Conclusion clears FollowTargetTask as well.
 		argsDone, _ := json.Marshal(map[string]any{
-			"kind":            assistant.SuggestConclusion,
+			"kind":            record.SuggestConclusion,
 			"outcome":         "done",
 			"text":            "Task finished and matter settled",
 			"recap":           "Done",

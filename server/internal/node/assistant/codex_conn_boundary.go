@@ -41,6 +41,23 @@ func (c *CodexConn) TrustBoundaryHook(ctx context.Context, want, cwd string, con
 	return nil
 }
 
+// TrustGateHook trusts Persona's session-scoped Bash command-gate hook when the
+// native engine exposes it via hooks/list. Unlike the write boundary, the gate
+// proxy itself enforces fail-closed confirmation, so engines without hooks/list
+// support continue without failing thread startup.
+func (c *CodexConn) TrustGateHook(ctx context.Context, want, cwd string, config map[string]any) bool {
+	var raw json.RawMessage
+	if err := c.Call(ctx, "hooks/list", map[string]any{"cwds": []string{cwd}}, &raw); err != nil {
+		return false
+	}
+	hook, err := codexhooks.VerifyListedGateHook(raw, want)
+	if err != nil {
+		return false
+	}
+	config["hooks.state"] = codexhooks.BoundaryTrustConfig(hook)
+	return true
+}
+
 func (c *CodexConn) AttestBoundaryHook(ctx context.Context, want, thread string) error {
 	hook, err := c.boundaryHook(ctx, want, map[string]any{"threadId": thread})
 	if err != nil {

@@ -33,7 +33,12 @@ type Capabilities struct {
 	items map[Key]assistantwire.CapabilityCatalogItem
 	// programOf leads from a built-in program's entry to the card of the module it is part of (groupPrograms).
 	programOf map[Key]Key
-	lang      i18n.Lang
+	// aliases maps resolution-only legacy/module-host addresses (e.g. builtin_module:<id> for hidden placeholders
+	// and retired connector addresses) to their canonical root key in items without adding duplicate catalog rows.
+	aliases map[Key]Key
+	// rejectedModules names modules whose built-in load failed beyond their switch; those placeholders stay listed.
+	rejectedModules map[assistantwire.CapabilityModuleID]bool
+	lang            i18n.Lang
 }
 
 func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, modules []ModuleState, off []string, lang i18n.Lang) *Capabilities {
@@ -52,7 +57,8 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 			!moduleFeatures[service.ModuleFeature]
 	})
 	book := newBook(manager, input, true)
-	c := &Capabilities{book: book, items: make(map[Key]assistantwire.CapabilityCatalogItem), programOf: make(map[Key]Key), lang: lang}
+	c := &Capabilities{book: book, items: make(map[Key]assistantwire.CapabilityCatalogItem), programOf: make(map[Key]Key),
+		aliases: make(map[Key]Key), rejectedModules: rejectedModules, lang: lang}
 	for key, node := range book.nodes {
 		if book.canonical(key) == key {
 			c.items[key] = capabilityItem(node)
@@ -89,6 +95,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 				c.groupPrograms(key, programs[id])
 			}
 			c.attachModule(key, m, provider.Provider, true)
+			c.recordResolutionAliases(key, m)
 		}
 		delete(providers, id)
 	}
@@ -96,6 +103,7 @@ func NewCapabilities(manager assistantwire.IntegrationManagerID, input Input, mo
 		if provider.Provider.Official {
 			key := Resource(assistantwire.IntegrationKindExtension, provider.ID)
 			c.attachModule(key, ModuleState{manifest: modapi.Info{ID: id.String()}, enabled: !slices.Contains(off, id.String())}, provider.Provider, false)
+			c.recordRetiredConnectorAliases(key, id.String())
 		}
 	}
 	for key, item := range c.items {
@@ -144,7 +152,15 @@ func (c *Capabilities) moduleRoot(m ModuleState, provider assistantwire.Integrat
 			}
 			state = integrationUnavailable(assistantwire.IntegrationReasonManagedElsewhere)
 		} else {
-			state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+			if host.Kind == modapi.HostTargetExtension {
+				// The standalone extension that owns this retired module's program is not installed. This is an
+				// install-from-market placeholder rather than a runtime failure: keep availability neutral so older
+				// clients do not mark it "Error" / Needs attention. The switch below still stamps module_off for a
+				// saved-off choice and runtime_error when the built-in module itself fails to load.
+				state = assistantwire.IntegrationAvailability{State: assistantwire.IntegrationStateNeedsSetup}
+			} else {
+				state = integrationUnavailable(assistantwire.IntegrationReasonRuntimeError)
+			}
 			if c.book.Failed(target.kind) {
 				return Key{}, false
 			}
@@ -219,6 +235,9 @@ func (c *Capabilities) attachModule(key Key, m ModuleState, provider assistantwi
 func (c *Capabilities) Catalog() assistantwire.CapabilityCatalog {
 	items := make([]assistantwire.CapabilityCatalogItem, 0, len(c.items))
 	for _, item := range c.items {
+		if c.hiddenRetiredPlaceholder(item) {
+			continue
+		}
 		item.Contributions = slices.Clone(item.Contributions)
 		for i := range item.Contributions {
 			item.Contributions[i].Names = nil
@@ -231,11 +250,83 @@ func (c *Capabilities) Catalog() assistantwire.CapabilityCatalog {
 	return assistantwire.CapabilityCatalog{Items: items, Categories: catalogCategories(c.lang, items), Total: len(items)}
 }
 
-// Root resolves a detail request to exactly the same resource that appears in the catalog.
+// hiddenRetiredPlaceholder reports a settled catalog-only placeholder for a retired HostTargetExtension module
+// whose standalone extension is not installed. Such a module is not a usable integration and stays out of the list
+// and category counts; the item remains in c.items so direct detail and legacy address routes still resolve. A
+// rejected built-in module is a real failure and stays listed, as does a restart-pending placeholder (so the
+// restart badge and action remain reachable) and any extension-provided (installed) card.
+func (c *Capabilities) hiddenRetiredPlaceholder(item assistantwire.CapabilityCatalogItem) bool {
+	if item.ModuleLifecycle == nil || item.ModuleLifecycle.RestartRequired {
+		return false
+	}
+	key := Resource(assistantwire.IntegrationKind(item.Ref.Kind), assistantwire.IntegrationResourceID(item.Ref.ID))
+	node := c.book.nodes[key]
+	if node == nil || !node.catalogOnly || node.item.Origin != assistantwire.IntegrationOriginBuiltinExtension {
+		return false
+	}
+	return !c.rejectedModules[item.ModuleLifecycle.ModuleID]
+}
+
+// recordResolutionAliases registers resolution-only aliases so direct detail and rolling-upgrade routes keep
+// resolving even when a retired placeholder is omitted from Catalog() or its live connector is absent.
+func (c *Capabilities) recordResolutionAliases(key Key, m ModuleState) {
+	if node := c.book.nodes[key]; node != nil && node.catalogOnly && node.item.Origin == assistantwire.IntegrationOriginBuiltinExtension {
+		builtinKey := Resource(builtinModuleKind, assistantwire.IntegrationResourceID(m.manifest.ID))
+		if builtinKey != key {
+			c.aliases[builtinKey] = key
+		}
+	}
+	if host := m.manifest.HostTarget; host != nil && host.Kind == modapi.HostTargetExtension {
+		c.recordRetiredConnectorAliases(key, m.manifest.ID)
+	}
+}
+
+func (c *Capabilities) recordRetiredConnectorAliases(key Key, moduleID string) {
+	contributions, ok := extension.RetiredModuleContributions(moduleID)
+	if !ok {
+		return
+	}
+	item := c.items[key]
+	item.Contributions = mergeRetiredContributions(item.Contributions, contributions)
+	c.items[key] = item
+	if c.book.Failed(assistantwire.IntegrationKindConnector) {
+		return
+	}
+	for _, contribution := range contributions {
+		point, cid, found := strings.Cut(contribution, "/")
+		if found && (point == "connector" || point == "connectors") && cid != "" {
+			c.aliases[Resource(assistantwire.IntegrationKindConnector, assistantwire.IntegrationResourceID(cid))] = key
+		}
+	}
+}
+
+func mergeRetiredContributions(existing []assistantwire.CapabilityContribution, retired []string) []assistantwire.CapabilityContribution {
+	points := make(map[string][]string, len(existing)+len(retired))
+	for _, entry := range existing {
+		points[entry.Point.String()] = slices.Concat(points[entry.Point.String()], entry.Names)
+	}
+	for _, contribution := range retired {
+		point, name, found := strings.Cut(contribution, "/")
+		if found && point != "" && name != "" {
+			points[point] = append(points[point], name)
+		}
+	}
+	return contributionList(points)
+}
+
+// Root resolves a detail request to exactly the same resource that appears in the catalog,
+// falling back to resolution-only aliases for hidden retired placeholders and legacy connector addresses.
 func (c *Capabilities) Root(key Key) (Key, bool) {
 	root := c.book.canonical(key)
-	_, ok := c.items[root]
-	return root, ok
+	if _, ok := c.items[root]; ok {
+		return root, true
+	}
+	if target, ok := c.aliases[key]; ok {
+		if _, exists := c.items[target]; exists {
+			return target, true
+		}
+	}
+	return root, false
 }
 
 // Incomplete reports when counts would omit an unreadable source.
@@ -311,6 +402,41 @@ func (c *Capabilities) Detail(root Key, groups []string, configErr error) assist
 	if len(out.Sections) == 0 {
 		out.Sections = []assistantwire.CapabilitySection{}
 	}
+	slices.SortFunc(out.Sections, func(a, b assistantwire.CapabilitySection) int {
+		return cmp.Or(cmp.Compare(slices.Index(assistantwire.CapabilitySectionKinds, a.Kind), slices.Index(assistantwire.CapabilitySectionKinds, b.Kind)),
+			cmp.Compare(a.Ref.Kind, b.Ref.Kind), cmp.Compare(a.Ref.ID, b.Ref.ID))
+	})
+	return out
+}
+
+// DetailFor builds the detail payload for a resolved root while keeping legacy alias requests (where
+// requested != root, such as builtin_module:<id> or connector:<id> resolving to extension:<id> with no live
+// section) acceptable to strict older and native clients that require item.ref or a section to match the request.
+func (c *Capabilities) DetailFor(requested, root Key, groups []string, configErr error) assistantwire.CapabilityDetail {
+	out := c.Detail(root, groups, configErr)
+	if requested == root {
+		return out
+	}
+	wantRef := assistantwire.CapabilityRef{
+		Manager: out.Item.Ref.Manager,
+		Kind:    assistantwire.CapabilityKind(requested.kind),
+		ID:      assistantwire.CapabilityResourceID(requested.id),
+	}
+	if out.Item.Ref == wantRef || slices.ContainsFunc(out.Sections, func(section assistantwire.CapabilitySection) bool {
+		return section.Ref == wantRef
+	}) {
+		return out
+	}
+	kind := assistantwire.CapabilitySectionKindConfiguration
+	if requested.kind == assistantwire.IntegrationKindConnector || requested.kind == assistantwire.IntegrationKindChannel {
+		kind = assistantwire.CapabilitySectionKindConnection
+	}
+	out.Sections = append(out.Sections, assistantwire.CapabilitySection{
+		Kind:         kind,
+		Ref:          wantRef,
+		Availability: out.Item.Availability,
+		Edit:         assistantwire.CapabilitySectionEditReadOnly,
+	})
 	slices.SortFunc(out.Sections, func(a, b assistantwire.CapabilitySection) int {
 		return cmp.Or(cmp.Compare(slices.Index(assistantwire.CapabilitySectionKinds, a.Kind), slices.Index(assistantwire.CapabilitySectionKinds, b.Kind)),
 			cmp.Compare(a.Ref.Kind, b.Ref.Kind), cmp.Compare(a.Ref.ID, b.Ref.ID))

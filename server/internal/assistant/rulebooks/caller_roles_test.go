@@ -1,24 +1,20 @@
 package rulebooks
 
 import (
-	"context"
 	"slices"
 	"testing"
 )
 
-type callerHost struct{ leaderHost }
-
-func (callerHost) MainConversation(context.Context) string { return "main-1" }
-
 func TestCallerRoles(t *testing.T) {
-	h := callerHost{leaderHost{
-		kept:    &leaderKept{},
-		leaders: map[string]bool{"lead-1": true, "solo": true, "alpha": true, "ended": true, "missing": true},
+	h := leaderHost{
+		fakeHost: fakeHost{main: "main-1"},
+		kept:     &leaderKept{},
+		leaders:  map[string]bool{"lead-1": true, "solo": true, "alpha": true, "ended": true, "missing": true},
 		directions: map[string]leaderDirection{
 			"lead-1": {"alpha", true}, "solo": {"", true}, "alpha": {"alpha", true}, "ended": {"beta", false},
 		},
-	}}
-	c := &Component{host: h}
+	}
+	c := h.newComponent()
 	for session, want := range map[string][]string{
 		"main-1": {"main"}, "lead-1": {"leader", "leader:lead-1", "leader:alpha"},
 		"solo": {"leader", "leader:solo"}, "alpha": {"leader", "leader:alpha"},

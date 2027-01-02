@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 
 nonisolated struct PortProbe: Decodable, Sendable {

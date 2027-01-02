@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -32,16 +32,9 @@ type backgroundDreamHost struct {
 	style *ownerstyle.Component
 }
 
-func (h backgroundDreamHost) Models() *models.Component         { return h.model }
-func (h backgroundDreamHost) Knowledge() *knowledge.Component   { return h.kb }
-func (h backgroundDreamHost) OwnerStyle() *ownerstyle.Component { return h.style }
 func (backgroundDreamHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
 	return assistantwire.InboxConfig{}, nil
 }
-func (backgroundDreamHost) HasBotInboxItem(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool {
-	return false
-}
-func (backgroundDreamHost) JustMeNow(string, string) bool { return false }
 func (backgroundDreamHost) OriginRecord(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
 	return false, "", "", false, false, false
 }
@@ -50,6 +43,22 @@ func (backgroundDreamHost) ReadNotedSpaces(context.Context, []string) (map[strin
 }
 func (backgroundDreamHost) OriginPolicy(context.Context, string) (bool, string, bool, error) {
 	return false, "", false, nil
+}
+
+func (h *backgroundDreamHost) newComponent() *Component {
+	return New(h,
+		WithCollaborators(
+			func() *knowledge.Component { return h.kb },
+			func() *models.Component { return h.model },
+			func() *ownerstyle.Component { return h.style },
+			nil, nil, nil, nil,
+		),
+		h.rowSpaceOption(),
+		func(c *Component) {
+			c.hasBotInboxHook = func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false }
+			c.justMeHook = func(string, string) bool { return false }
+		},
+	)
 }
 
 type dreamModelHost struct {
@@ -91,16 +100,18 @@ type dreamKnowledgeHost struct {
 	base *platformtest.FakeBase
 }
 
-func (h dreamKnowledgeHost) Hello(ctx context.Context) assistantwire.Hello  { return h.base.Hello(ctx) }
-func (h dreamKnowledgeHost) Store() platform.Store                          { return h.base.Store() }
-func (h dreamKnowledgeHost) Logf(format string, args ...any)                { h.base.Logf(format, args...) }
-func (dreamKnowledgeHost) EventPublisher() knowledge.EventPublisher         { return nil }
-func (dreamKnowledgeHost) SavedZone(context.Context) (*time.Location, bool) { return time.UTC, true }
-func (dreamKnowledgeHost) Owner(context.Context) string                     { return "Example" }
-func (dreamKnowledgeHost) PurposeModel(string) *ai.Client                   { return ai.New(ai.Config{}) }
-func (dreamKnowledgeHost) RecordingHook(*kb.Engine)                         {}
-func (dreamKnowledgeHost) RecordingWait(time.Duration)                      {}
-func (dreamKnowledgeHost) AttendResume(*kb.Engine)                          {}
+func (h dreamKnowledgeHost) Hello(ctx context.Context) assistantwire.Hello { return h.base.Hello(ctx) }
+func (h dreamKnowledgeHost) Store() platform.Store                         { return h.base.Store() }
+func (h dreamKnowledgeHost) Logf(format string, args ...any)               { h.base.Logf(format, args...) }
+func (h dreamKnowledgeHost) Lang(ctx context.Context) i18n.Lang            { return h.base.Lang(ctx) }
+func (h dreamKnowledgeHost) RunCtx() context.Context                       { return h.base.RunCtx() }
+func (dreamKnowledgeHost) SavedProfile(context.Context) (knowledge.SavedProfileView, bool) {
+	return knowledge.NewSavedProfileView(time.UTC, nil), true
+}
+func (dreamKnowledgeHost) RecordingRetention() knowledge.RecordingRetentionView {
+	return knowledge.NewRecordingRetentionView(0, 0, 0)
+}
+func (dreamKnowledgeHost) PurposeModel(string) *ai.Client { return ai.New(ai.Config{}) }
 
 type dreamOwnerStyleHost struct{ ownerstyle.Host }
 
@@ -110,10 +121,10 @@ func (dreamOwnerStyleHost) ConversationVisibilityExcluded(context.Context, owner
 
 type dreamSentStore struct {
 	*platformtest.MemStore
-	rows []db.SentAsUser
+	rows []connectorwire.SentAsUser
 }
 
-func (s dreamSentStore) SentAsUsers(context.Context, int64, int, string) ([]db.SentAsUser, int64, error) {
+func (s dreamSentStore) SentAsUsers(context.Context, int64, int, string) ([]connectorwire.SentAsUser, int64, error) {
 	return s.rows, 0, nil
 }
 
@@ -134,7 +145,7 @@ func seedDreamStyleEdits(t *testing.T, h *backgroundDreamHost) string {
 	if err := e.Store.PutChat(&kb.Chat{ID: chatID, Source: "lark", SourceID: "f_test", Kind: "group", Name: "Project chat"}); err != nil {
 		t.Fatal(err)
 	}
-	row := db.SentAsUser{
+	row := connectorwire.SentAsUser{
 		ID: 2, At: time.Now(), Connector: "lark", Action: "message_send",
 		Text:       "Hi Alice, updated proposal below.",
 		Target:     json.RawMessage(`{"chat":"f_test","identity":"user"}`),
@@ -145,7 +156,7 @@ func seedDreamStyleEdits(t *testing.T, h *backgroundDreamHost) string {
 	older.ID = 1
 	older.Text = "Let me know if anything looks off."
 	older.LetThrough = json.RawMessage(`{"kind":"card","outcome":"sent","edited_from":"Please do not hesitate to reach out if you have any questions."}`)
-	h.store = &dreamSentStore{MemStore: h.MemStore(), rows: []db.SentAsUser{row, older}}
+	h.store = &dreamSentStore{MemStore: h.MemStore(), rows: []connectorwire.SentAsUser{row, older}}
 	return kb.KindChat + ":" + chatID
 }
 
@@ -190,7 +201,7 @@ func TestBackgroundDreamingAndAutoMemory(t *testing.T) {
 					return nil, nil
 				}
 			})
-			New(h).memoryDreamTick(ctx)
+			h.newComponent().memoryDreamTick(ctx)
 			if reads != tc.preferences || int(models.Load()) != tc.preferences || writes != tc.preferences {
 				t.Errorf("preference reads/models/writes = %d/%d/%d, want %d each", reads, models.Load(), writes, tc.preferences)
 			}

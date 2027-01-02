@@ -21,7 +21,7 @@ func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
 		ctx := requestrole.WithVisitor(requestrole.WithNotOwner(t.Context(), true), "visitor-full-session")
 		call := w.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "main"}
 
-		res := New(h).RunWatchTool(ctx, call, args)
+		res := New(h, h.options()...).RunWatchTool(ctx, call, args)
 		if res.IsError {
 			t.Fatalf("create failed: %+v", res)
 		}
@@ -49,7 +49,7 @@ func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
 		ctx := requestrole.WithNotOwner(t.Context(), true)
 		call := w.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "outward"}
 
-		res := New(h).RunWatchTool(ctx, call, args)
+		res := New(h, h.options()...).RunWatchTool(ctx, call, args)
 		if res.IsError {
 			t.Fatalf("create failed: %+v", res)
 		}

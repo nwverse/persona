@@ -101,7 +101,9 @@ func (n *Registry) Configure(c proto.CodexConfig) {
 			retired = append(retired, remote)
 		}
 	}
+	configuredHomes := slices.Clone(r.config.Homes)
 	r.mu.Unlock()
+	r.noteExternalHomes(configuredHomes)
 	for _, remote := range retired {
 		remote.close()
 	}

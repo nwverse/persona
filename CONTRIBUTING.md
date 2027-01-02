@@ -71,9 +71,14 @@ care; the panel and modules do not.
 
 A change that touches only tests inside a core path (`*_test.go`, `*.test.ts(x)`, test source sets, `testdata`, and under
 `native/app-core` only: Cargo integration-test directories `tests/**/*.rs` and `crates/<crate>/tests/**/*.rs`, or
-`src/**/tests.rs` declared `#[cfg(test)] mod tests;`) is not a core change: add tests freely. `Cargo.toml`, `Cargo.lock`,
-`build.rs`, production `.rs` files, `tests/` directories under `src/`, `scripts/`, `examples/` or `benches/`, the C ABI
-smoke test and the packaging test scripts stay core. `python3 scripts/test/core_paths.py --tiers` counts the files.
+`src/**/tests.rs` declared `#[cfg(test)] mod tests;`) is not a core change: add tests freely, except on `guard` paths (below).
+`Cargo.toml`, `Cargo.lock`, `build.rs`, production `.rs` files, `tests/` directories under `src/`, `scripts/`, `examples/` or
+`benches/`, the C ABI smoke test and the packaging test scripts stay core. `python3 scripts/test/core_paths.py --tiers` counts
+the files.
+
+**Exception: tests on `guard` paths.** A `guard` line in [`schema/core-paths.txt`](schema/core-paths.txt) names a check that
+protects Core, or a file or directory such a check relies on. Tests and `testdata` there count as Core changes too. For
+example, follow the steps below even when you change only a `*_test.go` file under `server/internal/archguard`.
 
 **What to do when your PR touches it:**
 
@@ -84,10 +89,16 @@ smoke test and the packaging test scripts stay core. `python3 scripts/test/core_
    a branch setting the repository administrator controls. Core changes get strict review (wire/protocol compatibility,
    no module references, no UI dependency, typed core values, careful data-model changes).
 
-**Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths. Editing the
-description or adding a label reruns the check. The local `scripts/hooks/core-change-check.py <PR number>` stays advisory
-for visibility (#17195), while `ma-review` and `ma-merge` enforce the Extension-First ladder and Q1–Q3 admission rules
-semantically before merging. `scripts/test/test_core_paths.py`,
+**Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths, `guard` tests included.
+It reports what is missing in a notice and does not fail for it. Editing the description or adding a label reruns the check.
+The local `scripts/hooks/core-change-check.py <PR number>` stays advisory for visibility (#17195), while `ma-review` and
+`ma-merge` enforce the Extension-First ladder and Q1–Q3 admission rules semantically before merging non-test Core changes.
+
+The `ma-review` and `ma-merge` instructions currently exempt pure-test changes without singling out `guard` paths. Do not rely
+on them to ask for anything on a PR that changes only `guard` tests: add the label and falsifiable Q1–Q3 answers
+yourself, and ask the Core owners to review it. Whether GitHub requires that review before a merge is the separate branch setting in step 4.
+
+`scripts/test/test_core_paths.py`,
 `scripts/test/test_codeowners.py` (regenerate the block with `python3 scripts/hooks/codeowners.py --write` after editing the
 list) and `scripts/test/test_core_references_no_module.py` (core and panel never import a module) run in `scripts/ci/scripts.sh`.
 Run any of them locally with `python3 scripts/test/<name>.py`.

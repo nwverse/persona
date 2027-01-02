@@ -4,10 +4,96 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+var errCodeReviewUnavailable = errors.New("session review coordinator is unavailable")
+
+// answerRefusal reports why a review card refuses r before anything is sent (it accepts no edited text and no sender).
+func answerRefusal(r proto.Resolution) error {
+	if r.EditedText != "" {
+		return cardanswer.ErrInvalidEditedAnswer
+	}
+	if r.SelectedSender != "" {
+		return cardanswer.ErrInvalidSenderSelection
+	}
+	return nil
+}
+
+func (s *Component) models() *models.Component {
+	if s.modelsOf == nil {
+		return nil
+	}
+	return s.modelsOf()
+}
+
+func (s *Component) requestLang(ctx context.Context) i18n.Lang {
+	if m := s.models(); m != nil {
+		return m.RequestCtxLang(ctx)
+	}
+	return s.host.Lang(ctx)
+}
+
+func (s *Component) codeReviewCollaborators() (*codereview.Coordinator, codereview.RunnerHost, bool) {
+	if s.codeReviewCoordOf == nil || s.codeReviewHostOf == nil {
+		return nil, nil, false
+	}
+	coord, host := s.codeReviewCoordOf(), s.codeReviewHostOf()
+	if coord == nil || host == nil {
+		return nil, nil, false
+	}
+	return coord, host, true
+}
+
+func (s *Component) codeReviewCoord() *codereview.Coordinator {
+	if s.codeReviewCoordOf == nil {
+		return nil
+	}
+	return s.codeReviewCoordOf()
+}
+
+func (s *Component) storeInstalled() bool {
+	if s.storeFn != nil {
+		return s.storeFn.Load() != nil
+	}
+	return s.host != nil && s.host.Store() != nil
+}
+
+func (s *Component) publishSoon() {
+	if s.publishSoonFn != nil {
+		s.publishSoonFn()
+	}
+}
+
+func (s *Component) reviewConfig(ctx context.Context) assistantwire.ReviewConfig {
+	return s.host.Hello(ctx).Agents.Review
+}
+
+func (s *Component) reviewChange(ctx context.Context, machine, cwd string) (*proto.GitReview, string, error) {
+	if s.codeReviewHostOf == nil {
+		return nil, "", errCodeReviewUnavailable
+	}
+	host := s.codeReviewHostOf()
+	if host == nil {
+		return nil, "", errCodeReviewUnavailable
+	}
+	return codereview.ReviewChange(ctx, host, machine, cwd, codereview.GitTimeout)
+}
+
+func (s *Component) isHiddenReviewerBlocked(machine, sessionID string, c proto.Session) bool {
+	if c.Status == proto.StatusBlocked || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
+		return true
+	}
+	return s.host.HasPendingSessionInteraction(machine, sessionID)
+}
 
 // What the session review uses of the root package's small helpers, here so it does not reach back for them. Each is a
 // copy of the root's (named after it), which keeps its own.

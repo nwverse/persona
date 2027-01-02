@@ -29,6 +29,8 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     var main: String?
     var group: String
     var isMain: Bool
+    var finishedScope: AssistantEntries.FinishedScope = .recent
+    var membership: AssistantEntries.Membership = .init()
     var todos: [String: TodoItem]
     /// The agents of each to-do not done (or failed to start), as the store finds them.
     var sessions: [String: [Session]]

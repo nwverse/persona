@@ -95,7 +95,7 @@ func TestLiveClaudesLiteralConfigDir(t *testing.T) {
 			if !ok || gotPID != pid || where != claude.WhereDesktop {
 				t.Errorf("claudeOpenElsewhere = (%d, %q, %v), want (%d, %q, true)", gotPID, where, ok, pid, claude.WhereDesktop)
 			}
-			if err := n.openElsewhereRefusal(id); !isRefusal(err, openElsewhere) {
+			if err := n.OpenElsewhereRefusal(id); !isRefusal(err, openElsewhere) {
 				t.Errorf("openElsewhereRefusal = %v, want open_elsewhere refusal", err)
 			}
 		})

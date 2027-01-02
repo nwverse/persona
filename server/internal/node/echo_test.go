@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/echomatch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -784,7 +785,7 @@ func TestHeldEchoStatusWaitsForCodexTurnEnd(t *testing.T) {
 		}
 	}
 	check(proto.EchoUnknown)
-	path := n.transcriptPath(sidA)
+	path := n.TranscriptPath(sidA)
 	eventAt := func(kind string, at time.Time) string {
 		return fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":%q}}`, at.UTC().Format(time.RFC3339Nano), kind)
 	}
@@ -810,7 +811,7 @@ func TestHeldEchoGuardedSendReplacesOnlyUnseenAttempt(t *testing.T) {
 			f.reply("agent.prompt", herdrFail{Code: "server_error", Message: "host reply lost"})
 			p := map[string]any{"session_id": sidA, "text": "hello", "client_msg_id": "m1"}
 			for range 2 {
-				if _, err := request(t, n, "session.send", p); !maybeDelivered(err) {
+				if _, err := request(t, n, "session.send", p); !sessionexec.MaybeDelivered(err) {
 					t.Fatalf("ordinary send should return the cached ambiguous reply, got %v", err)
 				}
 			}
@@ -835,10 +836,10 @@ func TestHeldEchoGuardedSendReplacesOnlyUnseenAttempt(t *testing.T) {
 				a.AgentStatus = proto.StatusWorking
 				seedLiveAgent(n, sidA, a)
 				unlock()
-				if err := <-done; rpcCode(err) != proto.CodeEchoUnconfirmed {
+				if err := <-done; runtimeextras.RPCCode(err) != proto.CodeEchoUnconfirmed {
 					t.Fatalf("guarded retry while working: %v", err)
 				}
-				if _, err := request(t, n, "session.send", p); !maybeDelivered(err) {
+				if _, err := request(t, n, "session.send", p); !sessionexec.MaybeDelivered(err) {
 					t.Fatalf("the ambiguous send receipt changed: %v", err)
 				}
 				if calls := callsOf(f, "agent.prompt"); len(calls) != 1 {

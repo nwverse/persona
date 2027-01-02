@@ -24,7 +24,7 @@ type guestBook struct {
 }
 
 func larkxComponent(s *Service) *larkxdm.Service {
-	s.guests.dm.Bind(larkxDMHost{s: s}, larkxdm.WithWorkspaceHost(larkxDMHost{s: s}), larkxdm.WithThreadBinder(larkxDMHost{s: s}))
+	s.guests.dm.Bind(larkxDMHost{s: s}, larkxdm.WithWorkspaceHost(larkxDMHost{s: s}), larkxdm.WithThreadBinder(larkxDMHost{s: s}), larkxdm.WithSummaryDecoder(s.knowledge))
 	s.guests.dm.SetUnrestrictedPolicy(larkxdm.SettingsPolicy(s.savedSettings, func(v Settings) *bool { return v.LarkxGuestFullSessionUnrestricted }))
 	return &s.guests.dm
 }
@@ -61,7 +61,7 @@ func (h larkxDMHost) AppCall(ctx context.Context, app, method string, p, out any
 
 func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session string) bool {
 	s, eff := h.s, h.s.guestEffectiveSession(ctx, machine, session)
-	arch, ok, _ := s.archivedRow(ctx, machine, eff)
+	arch, ok, _ := s.archives().Lookup(ctx, machine, eff)
 	_, deleted, _ := s.deletedConversation(ctx, machine, eff)
 	sess, p, err := s.sessionState(ctx, machine, eff)
 	return larkxdm.SessionReusableCheck(s.archive().Has(session) || eff != session && s.archive().Has(eff), ok && arch.Archived, deleted, err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())

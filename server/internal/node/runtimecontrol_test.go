@@ -13,7 +13,10 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -73,7 +76,7 @@ func TestRuntimeLaunchers(t *testing.T) {
 
 	_ = host.peer.Notify("runtime.launchers", map[string]any{"launchers": []map[string]any{{"name": "paseo-grok", "agent": "paseo"}}})
 	waitFor(t, "the new launchers", func() bool {
-		return n.runtimes.launcherRuntime("paseo-grok") != nil && n.runtimes.launcherRuntime("paseo-codex") == nil
+		return n.runtimes.LauncherRuntime("paseo-grok") != nil && n.runtimes.LauncherRuntime("paseo-codex") == nil
 	})
 }
 
@@ -197,7 +200,7 @@ func TestEngineRuntimeStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := nodeCall(t, n, "session.start", map[string]any{"cwd": "/w/app", "launcher": "claude", "async": true})
-	if rpcCode(err) != engineMissing {
+	if runtimeextras.RPCCode(err) != engineMissing {
 		t.Fatalf("Paseo away: %v", err)
 	}
 	host := dialRuntime(t, n, paseoEngineHello())
@@ -277,7 +280,7 @@ func TestEngineRuntimeWithoutResume(t *testing.T) {
 	hello["caps"] = map[string]any{"start": true, "send": true}
 	host := dialRuntime(t, n, hello)
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sdkSession, "text": "x", "client_msg_id": "m-r"})
-	if rpcCode(err) != notRunning || len(host.got("session.start")) != 0 || len(host.got("session.send")) != 0 {
+	if runtimeextras.RPCCode(err) != termflow.NotRunning || len(host.got("session.start")) != 0 || len(host.got("session.send")) != 0 {
 		t.Fatalf("without resume: %v", err)
 	}
 }
@@ -301,7 +304,7 @@ func TestEngineRuntimeSessionOpenElsewhere(t *testing.T) {
 		return map[string]any{"ok": true}, nil
 	}
 	_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sdkSession, "text": "x", "client_msg_id": "m-e"})
-	if rpcCode(err) != openElsewhere || !strings.Contains(err.Error(), "电脑上的一个终端") {
+	if runtimeextras.RPCCode(err) != openElsewhere || !strings.Contains(err.Error(), "电脑上的一个终端") {
 		t.Fatalf("open elsewhere: %v", err)
 	}
 	var start map[string]any
@@ -369,8 +372,8 @@ func TestEngineRuntimeAnExtensionsResumeOfAnUnlistedAgent(t *testing.T) {
 	}
 	starts := len(host.got("session.start"))
 	for _, id := range []string{health, forged} {
-		if err := resume(id, true); rpcCode(err) != proto.CodeResumeUnknown {
-			t.Errorf("the extension's resume of %s: %v (code %q), want %s", id, err, rpcCode(err), proto.CodeResumeUnknown)
+		if err := resume(id, true); runtimeextras.RPCCode(err) != proto.CodeResumeUnknown {
+			t.Errorf("the extension's resume of %s: %v (code %q), want %s", id, err, runtimeextras.RPCCode(err), proto.CodeResumeUnknown)
 		}
 	}
 	if got := len(host.got("session.start")); got != starts {
@@ -393,8 +396,8 @@ func TestEngineRuntimeAnExtensionsResumeOfAnUnlistedAgent(t *testing.T) {
 	waitFor(t, "Paseo away", func() bool { return n.engineRuntime(context.Background()) == nil })
 	for _, id := range []string{own, health, forged} {
 		for _, marked := range []bool{true, false} {
-			if err := resume(id, marked); rpcCode(err) != engineMissing {
-				t.Errorf("resume of %s (marked %v) while Paseo is away: %v (code %q), want %s", id, marked, err, rpcCode(err), engineMissing)
+			if err := resume(id, marked); runtimeextras.RPCCode(err) != engineMissing {
+				t.Errorf("resume of %s (marked %v) while Paseo is away: %v (code %q), want %s", id, marked, err, runtimeextras.RPCCode(err), engineMissing)
 			}
 		}
 	}
@@ -509,7 +512,7 @@ func TestRuntimeLauncherAvailabilityCheck(t *testing.T) {
 func TestRuntimeAvailabilityCheckRequiresOptIn(t *testing.T) {
 	n, _ := runtimeNode(t)
 	host := dialRuntime(t, n, paseoEngineHello())
-	if _, handled := n.runtimeLauncherCheck(context.Background(), n.runtimes.launcherRuntime("paseo-claude"), "paseo-claude", t.TempDir(), "probe", ""); handled {
+	if _, handled := n.runtimeLauncherCheck(context.Background(), n.runtimes.LauncherRuntime("paseo-claude"), "paseo-claude", t.TempDir(), "probe", ""); handled {
 		t.Fatal("older runtime intercepted the shell check")
 	}
 	if len(host.got("launchers.check")) != 0 {
@@ -681,7 +684,7 @@ func TestRuntimeLauncherPromptOptionalPreservedOnHelloLauncher(t *testing.T) {
 }
 
 func TestCleanLaunchersDropsEmptyEfforts(t *testing.T) {
-	got := cleanLaunchers([]runtimeLauncher{{
+	got := cleanLaunchers([]runtimewire.Launcher{{
 		Name:  "paseo-claude",
 		Agent: "claude",
 		Models: []proto.AgentModel{{

@@ -6,5 +6,6 @@
   "err_no_cookies": "No cookies to import",
   "err_which_sites": "Which sites should be cleared?",
   "err_outdated": "Persona on this computer is too old to import cookies. Redeploy it",
-  "err_remote_unsupported": "Persona on this computer is too old to manage cookies in the remote browser. Redeploy it"
+  "err_remote_unsupported": "Persona on this computer is too old to manage cookies in the remote browser. Redeploy it",
+  "err_remote_storage_unsupported": "Persona on this computer is too old to manage browser storage in the remote browser. Redeploy it"
 }

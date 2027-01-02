@@ -123,7 +123,7 @@ func TestTypedModelOfAnAsyncStartRememberedOnceItStarted(t *testing.T) {
 		return map[string]any{}, nil
 	})
 	ta := connectAssistant(t, h)
-	m := h.localMachine("box")
+	m := h.reg().MachineByID("box")
 	remembered := func() []string {
 		var list []struct{ Machine, Launcher, Model string }
 		_, _ = h.store.Setting(context.Background(), "launchers.custom_models", &list)

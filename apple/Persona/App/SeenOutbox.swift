@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The finished agents marked seen here that the hub has not taken yet (#1588). A `seen` over a socket that still says
 /// connected but is gone (the hub restarted, the phone just came back) was lost without a word, and the next list from

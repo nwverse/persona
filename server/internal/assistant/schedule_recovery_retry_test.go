@@ -225,7 +225,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	t.Helper()
 	n := newFakeHub().withMachine()
 	first := newServiceOn(t, n, st)
-	first.runRetry = time.Hour
+	first.schedule().SchedState().RunRetry = time.Hour
 	first.schedule().SetTurnPoll(50 * time.Millisecond)
 
 	recovery := time.Now().UTC().Add(45 * time.Minute).Truncate(time.Minute)
@@ -318,7 +318,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 	runCtx, stop := context.WithCancel(context.Background())
 	t.Cleanup(stop)
 	second := newServiceOn(t, n, st)
-	second.runRetry = time.Hour
+	second.schedule().SchedState().RunRetry = time.Hour
 	second.schedule().SetTurnPoll(20 * time.Millisecond)
 	go second.Run(runCtx)
 
@@ -355,7 +355,7 @@ func testScheduledProviderRecoveryRetrySurvivesRestart(t *testing.T, st Store) {
 
 	// Manager #3 starting from the same store must never dispatch again.
 	third := newServiceOn(t, n, st)
-	third.runRetry = time.Hour
+	third.schedule().SchedState().RunRetry = time.Hour
 	third.schedule().RestoreDelayedWaits(context.Background())
 	if got := n.sent(); got != 1 {
 		t.Fatalf("third manager dispatched again: sends=%d, want 1", got)

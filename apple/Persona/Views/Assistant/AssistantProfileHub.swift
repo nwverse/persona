@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// A single scrolling profile shared by the avatar shortcut and Settings › Assistant.

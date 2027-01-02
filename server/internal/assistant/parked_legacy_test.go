@@ -20,13 +20,13 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func legacyOwnerPark(t *testing.T, s *Service, id string) TaskReview {
+func legacyOwnerPark(t *testing.T, s *Service, id string) todobook.TaskReview {
 	t.Helper()
 	seedLegacyPark(t, s, id, "Whether to publish the prepared update", todobook.ParkOwnerPriority, "7d")
 	return *todoNow(s, id).Supervision.Parking()
 }
 
-func requireLegacyNeedsYou(t *testing.T, s *Service, id string) Todo {
+func requireLegacyNeedsYou(t *testing.T, s *Service, id string) todobook.Todo {
 	t.Helper()
 	cur := todoNow(s, id)
 	if cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewNeedsUser || cur.Supervision.Parked != nil {
@@ -59,7 +59,7 @@ func legacyPastQuestion(t *testing.T, s *Service, id string, reversible bool) ac
 	asked := time.Now().Add(-48 * time.Hour).UTC()
 	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = asked })
 	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.Deadline = asked.Add(24 * time.Hour) })
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool {
 		r := &v.Reviews[len(v.Reviews)-1]
 		r.At = asked
 		if r.Deadline != nil {
@@ -86,8 +86,8 @@ func TestLegacyOwnerPriorityMovesToNeedsYouAndRestates(t *testing.T) {
 	holdDigest(s)
 	ctx := context.Background()
 	before := legacyOwnerPark(t, s, task.ID)
-	waits := &OwnerWait{At: before.At, Work: before.At.Add(-time.Hour), Reason: "The owner must choose whether to publish"}
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	waits := &todobook.OwnerWait{At: before.At, Work: before.At.Add(-time.Hour), Reason: "The owner must choose whether to publish"}
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Waits = waits
 		return true
 	}); err != nil {
@@ -239,7 +239,7 @@ func TestLegacyOwnerPriorityCannotAnswerSupersededCard(t *testing.T) {
 }
 
 func TestLegacyOwnerVerificationStillEligible(t *testing.T) {
-	task := Todo{Supervision: &Supervision{State: todobook.ReviewNeedsUser, Reviews: []TaskReview{{
+	task := todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewNeedsUser, Reviews: []todobook.TaskReview{{
 		Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkOwnerPriority,
 	}}}}
 	for _, conclusion := range []bool{false, true} {
@@ -374,7 +374,7 @@ func TestLegacyOwnerPriorityDoesNotRestateUnknownStoredAnswer(t *testing.T) {
 	ctx := context.Background()
 	legacyOwnerPark(t, s, task.ID)
 	// A restart between migration and restatement; the owner row committed before its park-end write.
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -434,10 +434,7 @@ func TestLegacyOwnerOtherWaitsAndClosedTasksStayUnchanged(t *testing.T) {
 			switch kind {
 			case "closed":
 				legacyOwnerPark(t, s, task.ID)
-				s.todos.mu.Lock()
-				at := time.Now()
-				s.todos.todos[task.ID].DoneAt = &at
-				s.todos.mu.Unlock()
+				bookEditRow(s, task.ID, func(t *todobook.Todo) { at := time.Now(); t.DoneAt = &at })
 			case "newer review":
 				legacyOwnerPark(t, s, task.ID)
 				if _, err := reviewErr(s, task.ID, waitingPark()); err != nil {

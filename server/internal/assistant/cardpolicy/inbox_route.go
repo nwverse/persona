@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/voicelint"
 )
 
@@ -134,9 +135,8 @@ func ScheduleTaskMatchesSession(runSessionID, runMachine, sessionID, taskMachine
 // ManagerOwnedQuestion reports whether a question card was created by the manager's
 // own work, review or tool-loop state machines. Such cards keep their existing
 // owner-facing lifecycle even when no reviewer is configured.
-func ManagerOwnedQuestion(kind, toolName string) bool {
-	return kind == "question" &&
-		(toolName == "persona_triage" || toolName == "persona_session_review" || toolName == "persona_tool_loop")
+func ManagerOwnedQuestion(kind string, class toolcaps.QuestionClass) bool {
+	return kind == "question" && class.ManagerOwned()
 }
 
 // BackgroundStartSucceeded reports whether a shared cold-start outcome can name a

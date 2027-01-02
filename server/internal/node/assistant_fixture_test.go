@@ -214,11 +214,11 @@ func idleRound(n *Node) *nodeassistant.Process {
 
 func roundThenIdle(t *testing.T, n *Node) *nodeassistant.Process {
 	t.Helper()
-	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 		t.Fatalf("the round: %v", out)
 	}
 	p := idleRound(n)
-	if p == nil || !p.StartedWith().Round || p.StartedWith().ToolSet != nodeassistant.W123RoundToolSet {
+	if p == nil || !p.StartedWith().Round || p.StartedWith().ToolSet != nodeassistant.RoundToolSet {
 		t.Fatalf("the round's process: %+v", p)
 	}
 	return p

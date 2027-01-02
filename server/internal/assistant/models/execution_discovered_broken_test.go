@@ -186,7 +186,7 @@ func TestBrokenModelProfilesKeepActiveToolsAndSkipPruning(t *testing.T) {
 				t.Fatal(err)
 			}
 			mem.SetRaw(ModelProfilesKey, []byte(tc.rawProfiles))
-			c := New(h)
+			c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 
 			byName := map[string]proto.Launcher{}
 			for _, l := range launchers {
@@ -474,7 +474,7 @@ func TestBrokenModelRecordMixedWithHealthyKeepsToolsAndProtectsTool(t *testing.T
 				// Corrupt one active model record (agent.new).
 				mem.SetRaw(ModelRecordKey("agent.new"), []byte(tc.rawBrokenRecord))
 
-				c := New(h)
+				c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 
 				// Healthy records' tools must stay ON; unreferenced tool must stay OFF.
 				if !c.IsDiscoveredAllowed(ctx, "box-a", byName["work-shell"]) {
@@ -554,7 +554,7 @@ func TestBrokenDormantModelRecordDoesNotBlockSeeding(t *testing.T) {
 	// Dormant retired key with corrupt JSON must remain inert and never block seeding.
 	mem.SetRaw("model_config.task.rt_dormant", []byte(`{corrupt`))
 
-	c := New(h)
+	c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 	if got := healthRecordNames(c.HealthRecords(ctx, "", "")); !slices.Equal(got, []string{"work-shell"}) {
 		t.Fatalf("HealthRecords with broken dormant key = %v, want [work-shell]", got)
 	}
@@ -616,7 +616,7 @@ func TestDiscoveredNormalDecodeAndGrandfatheringUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := New(h)
+	c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 	view := c.DiscoveredToolsView(ctx, "box-a")
 	refsByLauncher := map[string][]string{}
 	enabledByLauncher := map[string]bool{}
@@ -833,7 +833,7 @@ func TestDiscoveredBrokenValuesRapidProperties(t *testing.T) {
 			})
 		}
 
-		c := New(h)
+		c := New(h, WithRuntimeConfig(nil, h.Standalone, nil, nil, nil, nil, h.SavedLauncher, nil))
 
 		// Invariant 1 & 2: exact allowlist for healthy + salvaged tools, no permission relaxation.
 		for _, l := range toolPool {

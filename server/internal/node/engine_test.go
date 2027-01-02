@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -22,28 +23,28 @@ import (
 
 // The herdr engine's hosts are what every node had before engines: one herdr host, nothing of herdr-core.
 func TestEngineHostsOfHerdrAreHerdrOnly(t *testing.T) {
-	hs := engineHosts(proto.EngineHerdr, nil)
+	hs := engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdr), nil)
 	if len(hs) != 1 {
 		t.Fatalf("hosts %v", hs)
 	}
 	if _, ok := hs[0].(*herdrHost); !ok {
 		t.Fatalf("host %T", hs[0])
 	}
-	hs = engineHosts(proto.EngineHerdrCore, nil)
-	if _, ok := hs[0].(*herdrCoreHost); len(hs) != 1 || !ok {
+	hs = engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdrCore), nil)
+	if _, ok := hs[0].(*termherdr.CoreHost); len(hs) != 1 || !ok {
 		t.Fatalf("herdr-core hosts %v", hs)
 	}
-	hs = engineHosts(proto.EngineHerdrBoth, nil)
+	hs = engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdrBoth), nil)
 	if len(hs) != 2 {
 		t.Fatalf("combined hosts %v", hs)
 	}
 	if _, ok := hs[0].(*herdrHost); !ok {
 		t.Fatalf("the combined engine's first host is %T, want herdr (new sessions start there)", hs[0])
 	}
-	if _, ok := hs[1].(*herdrCoreHost); !ok {
+	if _, ok := hs[1].(*termherdr.CoreHost); !ok {
 		t.Fatalf("the combined engine's second host is %T, want herdr-core", hs[1])
 	}
-	if defaultHostKind(proto.EngineHerdrBoth) != host.Herdr || defaultHostKind(proto.EngineHerdrCore) != host.HerdrCore {
+	if proto.EngineHostsOf(proto.EngineHerdrBoth).Default != host.Herdr || proto.EngineHostsOf(proto.EngineHerdrCore).Default != host.HerdrCore {
 		t.Fatal("pane-less operations of the combined engine must go to classic herdr")
 	}
 }
@@ -245,7 +246,7 @@ func TestEngineDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	n.hosts.Set(engineHosts(proto.EngineHerdrCore, nil)...) // herdr not the engine: its CLI says the version
+	n.hosts.Set(engineDrivers.hosts(proto.EngineHostsOf(proto.EngineHerdrCore), nil)...) // herdr not the engine: its CLI says the version
 	got := n.engines(context.Background(), "")
 	if len(got) != 9 || got[0] != (proto.Engine{ID: "herdr", Name: "herdr", Available: true, Version: "0.9.3"}) ||
 		got[1] != (proto.Engine{ID: "herdr-core", Name: "Herdr App", Available: true, Version: "0.1.16"}) ||

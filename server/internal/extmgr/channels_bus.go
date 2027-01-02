@@ -8,10 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/botport"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/channelcall"
@@ -114,6 +113,10 @@ func (h *Manager) channelsAppCall(ctx context.Context, p assistantwire.AppCall) 
 }
 
 func (h *Manager) feishuCall(ctx context.Context, method string, params json.RawMessage) (any, error) {
+	if !h.bots.admission.TryRLock() {
+		return nil, errBotSettingsUnread
+	}
+	defer h.bots.admission.RUnlock()
 	var a struct {
 		ReplyTo         string             `json:"reply_to"`
 		Card            string             `json:"card"`
@@ -168,7 +171,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		api, set := h.botAPI()
 		nudge := set.nudgeAfter()
 		reportDelay := set.sourceReportDelayMinutes()
-		st := assistantwire.FeishuStatus{Ready: api != nil, Enabled: set.Enabled, Features: assistantwire.FeishuFeatures(set.Features),
+		st := assistantwire.FeishuStatus{Ready: api != nil, Enabled: set.Enabled, Features: set.Features,
 			NudgeAfter: &nudge, SourceReportDelayMinutes: &reportDelay, SourceReportFullReply: set.SourceReportFullReply}
 		if set.Owner != nil {
 			st.Owner, st.PairedAt = set.Owner.OpenID, set.Owner.At
@@ -219,7 +222,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		if method != assistantwire.FeishuPost || api == nil || set.Owner == nil || !set.Features.Pushes ||
 			binding.Owner == "" || binding.PairedAt.IsZero() || binding.Owner != set.Owner.OpenID ||
 			!binding.PairedAt.Equal(set.Owner.At) || set.Owner.ChatID == "" ||
-			a.ChatID != "" || a.ReplyTo != "" || a.InThread || callerKey(a.UUID, feishuMaxUUID-4) == "" {
+			a.ChatID != "" || a.ReplyTo != "" || a.InThread || callerKey(a.UUID, botguard.MaxUUID-4) == "" {
 			return nil, &rpc.Error{Code: assistantwire.CodeChatDenied, Message: "feishu: original reminder pairing unavailable"}
 		}
 	}
@@ -253,7 +256,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 			} else if !h.useAISourceReply(a.ReplyTo, false) {
 				return nil, errBotSourceReply
 			}
-			id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, a.Card, a.Fallback, callerKey(a.UUID, feishuMaxUUID-4), a.InThread, true)
+			id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, a.Card, a.Fallback, callerKey(a.UUID, botguard.MaxUUID-4), a.InThread, true)
 			return map[string]any{"message_id": id}, err
 		}
 		chatID, err := botSendChat(set, a.ChatID)
@@ -266,7 +269,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		}
 		destChat := firstNonEmpty(parent, chatID)
 		card := h.decorateFeishuDMCard(ctx, set, destChat, a.Card)
-		id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, card, a.Fallback, callerKey(a.UUID, feishuMaxUUID-4), a.InThread, a.NoDetour)
+		id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, card, a.Fallback, callerKey(a.UUID, botguard.MaxUUID-4), a.InThread, a.NoDetour)
 		if err == nil {
 			h.rememberMessageChat(id, destChat) // what it sent is in a chat the bot may use
 		}
@@ -298,11 +301,11 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 				return nil, err
 			}
 		}
-		// With no parent the key is unused: replyOrSend sends with its own fresh one-shot key.
+		// With no parent the key is unused: botguard.ReplyOrSend sends with its own fresh one-shot key.
 		// The caller's key, when it names one, in place of the reply's own (parent, purpose, content): two lines with
 		// the same words under one parent are two messages, which the content-derived key would have Feishu drop as a repeat.
-		replyUUID := feishuReplyUUIDIn(a.ReplyTo, "t", a.Text, a.InThread)
-		if k := callerKey(a.UUID, feishuMaxUUID); k != "" {
+		replyUUID := botguard.ReplyUUID(a.ReplyTo, "t", a.Text, a.InThread)
+		if k := callerKey(a.UUID, botguard.MaxUUID); k != "" {
 			replyUUID = k
 		}
 		msgType, content := botcard.TypeText, botcard.TextContent(a.Text)
@@ -325,7 +328,7 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 		if found && !h.useAISourceReply(a.ReplyTo, a.FullAnswer) {
 			return nil, errBotSourceReply
 		}
-		id, _, err := h.replyOrSendOpt(ctx, api, chatID, a.ReplyTo, msgType, content, replyUUID, a.InThread, noDetour)
+		id, _, err := botguard.ReplyOrSend(ctx, api, chatID, a.ReplyTo, msgType, content, replyUUID, a.InThread, noDetour, h.logf)
 		if err == nil && !found {
 			h.rememberMessageChat(id, firstNonEmpty(parent, chatID))
 		}

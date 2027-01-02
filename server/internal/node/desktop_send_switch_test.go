@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -16,7 +16,7 @@ func TestDesktopCreatedCodexDoesNotBypassSwitchNowRefusal(t *testing.T) {
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: codexdesktop.Launcher, Cwd: cwd})
 	n.state.QueueLauncher(id, &proto.PendingSwitch{Launcher: "work", At: time.Now()})
 	err := tellNow(t, n, id, "go on")
-	if code, data := refusalOf(t, err); code != proto.CodeSwitchUnsupported || data["delivered"] != deliveredNone {
+	if code, data := refusalOf(t, err); code != proto.CodeSwitchUnsupported || data["delivered"] != sessionexec.DeliveredNone {
 		t.Fatalf("desktop creation recovery bypassed launcher-switch refusal: %v (%v)", err, data)
 	}
 	if n.switching().Pending(id) != nil {

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The Agents page By Pinned (#4352, `DevGrouping.direction`): a section per direction of the hub's tree, each to-do in
 /// it with its Agents and their sub-Agents under it, in the tree's order. The listed Agents the tree does not have go to

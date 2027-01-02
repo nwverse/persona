@@ -375,7 +375,7 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 	var procs []*nodeassistant.Process
 	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
 		registered := registeredAssistant(p)
-		if registered && handoverCapable(p) {
+		if registered && p.HandoverEncoder(runnerEncoder) != nil {
 			return true // handed to the next node process at the exit (residentShare.end)
 		}
 		if registered {
@@ -386,7 +386,7 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 		procs = append(procs, p)
 		return true
 	})
-	stopAndWait(procs)
+	nodeassistant.StopAndWait(procs, keeperStopGrace, keeperKillWait)
 	if err := ctx.Err(); err != nil {
 		r.Resume()
 		return err

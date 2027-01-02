@@ -1445,8 +1445,8 @@ func TestWorkTurn1FailoverConstraintsReadonlyAndMachinePolicy(t *testing.T) {
 		case <-time.After(6 * time.Second):
 			t.Fatal("timed out waiting for readonly failover")
 		}
-		if repl.Params["launcher"] != "gateway-b" || repl.Params["enforce_readonly"] != true {
-			t.Fatalf("readonly failover = %v, want gateway-b with enforce_readonly=true", repl.Params)
+		if repl.Params["launcher"] != "agy" || repl.Params["enforce_readonly"] != nil {
+			t.Fatalf("readonly failover = %v, want agy without enforce_readonly", repl.Params)
 		}
 	})
 

@@ -321,3 +321,98 @@ func TestClientSurvivesATransportPanic(t *testing.T) {
 		t.Fatalf("nil client tier = %v", r.Tier)
 	}
 }
+
+func TestClientDowngradesBackgroundOnlyL2ToL1(t *testing.T) {
+	cases := []struct {
+		name        string
+		reasons     []string
+		wantTier    Tier
+		wantReasons []string
+	}{
+		{
+			name:        "background_only_all_three",
+			reasons:     []string{"io_psi", "load", "cpu_psi"},
+			wantTier:    L1,
+			wantReasons: []string{"io_psi", "load", "cpu_psi"},
+		},
+		{
+			name:        "background_with_l1_only_fg_active",
+			reasons:     []string{"io_psi", "fg_active", "load"},
+			wantTier:    L1,
+			wantReasons: []string{"io_psi", "fg_active", "load"},
+		},
+		{
+			name:        "background_with_l1_only_db_lock_contention",
+			reasons:     []string{"io_psi", "db_lock_contention"},
+			wantTier:    L1,
+			wantReasons: []string{"io_psi", "db_lock_contention"},
+		},
+		{
+			name:        "background_with_mem_soft_limit_stays_L2",
+			reasons:     []string{"io_psi", "mem_soft_limit"},
+			wantTier:    L2,
+			wantReasons: []string{"io_psi", "mem_soft_limit"},
+		},
+		{
+			name:        "background_with_db_fg_wait_stays_L2",
+			reasons:     []string{"io_psi", "db_fg_wait"},
+			wantTier:    L2,
+			wantReasons: []string{"io_psi", "db_fg_wait"},
+		},
+		{
+			name:        "background_with_db_fg_util_stays_L2",
+			reasons:     []string{"io_psi", "db_fg_util"},
+			wantTier:    L2,
+			wantReasons: []string{"io_psi", "db_fg_util"},
+		},
+		{
+			name:        "background_with_db_pool_saturated_stays_L2",
+			reasons:     []string{"io_psi", "db_pool_saturated"},
+			wantTier:    L2,
+			wantReasons: []string{"io_psi", "db_pool_saturated"},
+		},
+		{
+			name:     "empty_reasons_stays_L2",
+			reasons:  nil,
+			wantTier: L2,
+		},
+		{
+			name:        "unknown_reason_stays_L2",
+			reasons:     []string{"io_psi", "future_pressure_signal"},
+			wantTier:    L2,
+			wantReasons: []string{"io_psi", "future_pressure_signal"},
+		},
+		{
+			name:        "l1_only_reason_without_background_stays_L2",
+			reasons:     []string{"fg_active"},
+			wantTier:    L2,
+			wantReasons: []string{"fg_active"},
+		},
+		{
+			name: "stop_reason_past_maxReasons_truncation_stays_L2",
+			reasons: []string{
+				"io_psi", "cpu_psi", "load", "fg_active", "db_lock_contention",
+				"io_psi", "cpu_psi", "load", "mem_soft_limit",
+			},
+			wantTier:    L2,
+			wantReasons: []string{"io_psi", "cpu_psi", "load", "fg_active", "db_lock_contention", "mem_soft_limit"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewClient(func(context.Context) (ext.Pressure, error) {
+				return ext.Pressure{Tier: ext.PressureL2, Reasons: tc.reasons, RetryAfterMS: 5000}, nil
+			}, nil)
+			r := c.Read(context.Background())
+			if r.Tier != tc.wantTier {
+				t.Fatalf("tier = %v, want %v (reading=%+v)", r.Tier, tc.wantTier, r)
+			}
+			if r.RetryAfter != 5*time.Second {
+				t.Fatalf("retry_after = %v, want 5s", r.RetryAfter)
+			}
+			if !slices.Equal(r.Reasons, tc.wantReasons) {
+				t.Fatalf("reasons = %v, want %v", r.Reasons, tc.wantReasons)
+			}
+		})
+	}
+}

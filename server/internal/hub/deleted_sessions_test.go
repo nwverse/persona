@@ -253,7 +253,7 @@ func TestAgyDeleteFollowsConversation(t *testing.T) {
 			t.Errorf("%s: %d, listed %q, want only %s", path, code, ids(rows), reused.SessionID)
 		}
 	}
-	if restarted.publicSessionForControl(m, own.SessionID) || !restarted.publicSessionForControl(m, reused.SessionID) {
+	if restarted.privateSessions().CanControl(m, own.SessionID) || !restarted.privateSessions().CanControl(m, reused.SessionID) {
 		t.Error("extension controls must allow only the new conversation")
 	}
 	newPane := pane

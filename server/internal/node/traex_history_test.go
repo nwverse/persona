@@ -3,15 +3,16 @@ package node
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -74,7 +75,7 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	n := remoteTestNode(t)
 	traexHistoryFixture(t, n, []historyTurn{{thread: threadMain, id: "turn-1", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "Inspect the export"), answerItem("a1", "The export is correct.")}}})
-	if got := rolloutPath(n.traexHome(), threadMain); got != "" {
+	if got := codexhistory.RolloutPath(n.traexHome(), threadMain); got != "" {
 		t.Fatalf("fixture unexpectedly has a rollout: %s", got)
 	}
 	rows := n.traexSessionsIn(map[string]bool{}, nil)
@@ -103,11 +104,11 @@ func TestTraexPaginatedHistoryListsAndReadsWithoutRollouts(t *testing.T) {
 	if rows := n.traexSessionsIn(map[string]bool{}, nil); len(rows) != 1 || rows[0].LastText != "The export is correct." {
 		t.Fatalf("the summary did not use the already-read transcript: %+v", rows)
 	}
-	if p := n.transcriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
+	if p := n.TranscriptPath(threadMain); !strings.HasPrefix(p, n.dir+string(filepath.Separator)) {
 		t.Fatalf("history materialized outside the node state: %q", p)
 	}
 	// Reading Persona's copy never creates or modifies TRAE's legacy rollouts.
-	if got := rolloutPath(n.traexHome(), threadMain); got != "" {
+	if got := codexhistory.RolloutPath(n.traexHome(), threadMain); got != "" {
 		t.Fatalf("reader wrote a CLI rollout: %s", got)
 	}
 }

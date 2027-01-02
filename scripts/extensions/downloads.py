@@ -95,15 +95,26 @@ def parse_downloads(text):
     return parser.values[0]
 
 
-def package_url(extension_id):
+LEGACY_PACKAGE_REPO = "nwverse/persona-extensions"
+PACKAGE_REPO = "nwverse/persona"
+PACKAGE_PREFIX = "persona/extensions/"
+LEGACY_PACKAGE_PREFIX = "persona-extensions/"
+
+
+def package_url(extension_id, repository=None):
     if (
         not isinstance(extension_id, str)
         or len(extension_id) > 32
         or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", extension_id)
     ):
         raise ValueError("unsafe extension id for downloads")
-    return "https://github.com/nwverse/persona-extensions/pkgs/container/" + urllib.parse.quote(
-        "persona-extensions/" + extension_id, safe="")
+    if repository is None or repository == "nwverse/" + PACKAGE_PREFIX + extension_id:
+        return "https://github.com/" + PACKAGE_REPO + "/pkgs/container/" + urllib.parse.quote(
+            PACKAGE_PREFIX + extension_id, safe="")
+    if repository == "nwverse/" + LEGACY_PACKAGE_PREFIX + extension_id:
+        return "https://github.com/" + LEGACY_PACKAGE_REPO + "/pkgs/container/" + urllib.parse.quote(
+            LEGACY_PACKAGE_PREFIX + extension_id, safe="")
+    raise ValueError("unsafe repository for downloads")
 
 
 def parse_retry_after(value, now=None):
@@ -231,8 +242,8 @@ def _check_content_length(headers):
         raise ValueError("GitHub package statistics page exceeds size limit")
 
 
-def read_downloads(extension_id, pacer=None, sleeper=time.sleep):
-    url = package_url(extension_id)
+def read_downloads(extension_id, pacer=None, sleeper=time.sleep, repository=None):
+    url = package_url(extension_id, repository=repository)
     request = urllib.request.Request(url, headers={"User-Agent": "Persona-Extensions-Catalog/1.0"})
     for attempt in range(MAX_ATTEMPTS):
         if pacer is not None:
@@ -295,19 +306,34 @@ def read_downloads(extension_id, pacer=None, sleeper=time.sleep):
     raise ValueError(UNAVAILABLE_PREFIX + extension_id)
 
 
-def snapshot(extension_ids, reader=read_downloads, first_release_ids=()):
+def snapshot(extension_ids, reader=read_downloads, first_release_ids=(), repositories=None):
     """Exact counters for every id, plus the first releases whose package page is not public yet.
 
-    Only `first_release_ids`, which the signed catalog has never listed, may be `not_public`. The same
-    404 for a listed extension, and any other failure for any extension, stops the whole snapshot.
+    Only `first_release_ids`, which the signed catalog has never listed (or which are publishing their
+    first package to a new OCI namespace), may be `not_public`. The same 404 for a listed extension,
+    and any other failure for any extension, stops the whole snapshot.
+    When `repositories` maps an extension id to one OCI repository path (str) or a sequence of OCI
+    repository paths (e.g. both the new `nwverse/persona/extensions/<id>` and retired
+    `nwverse/persona-extensions/<id>` packages during mixed-namespace transition), each package's
+    public counter is read and summed so cumulative downloads never drop across the namespace move.
     """
     ids = sorted(extension_ids)
     if len(set(ids)) != len(ids):
         raise ValueError("duplicate extension ids in downloads snapshot")
     allowed_not_public = set(first_release_ids)
+    repo_map = dict(repositories) if repositories else {}
     if reader is read_downloads:
         pacer = Pacer(min_interval=MIN_REQUEST_INTERVAL)
-        worker = lambda ext_id: read_downloads(ext_id, pacer=pacer)
+
+        def worker(ext_id):
+            spec = repo_map.get(ext_id)
+            if isinstance(spec, (list, tuple, set)):
+                # Deduplicate while preserving order; every listed repository contributes to cumulative total.
+                repos = list(dict.fromkeys(spec))
+                if not repos:
+                    return read_downloads(ext_id, pacer=pacer)
+                return sum(read_downloads(ext_id, pacer=pacer, repository=repo) for repo in repos)
+            return read_downloads(ext_id, pacer=pacer, repository=spec)
     else:
         worker = reader
 

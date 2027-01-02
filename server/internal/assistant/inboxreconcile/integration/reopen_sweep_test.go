@@ -508,7 +508,7 @@ func newMockReplyPolicyModel(t *testing.T, category, reason string, classifyCall
 
 func hasFailedChain(it record.InboxItem) bool {
 	return slices.ContainsFunc(it.Chain, func(e record.InboxChainEntry) bool {
-		return e.Kind == assistant.ChainFailed
+		return e.Kind == record.ChainFailed
 	})
 }
 
@@ -732,7 +732,7 @@ func TestServiceReopenGenuineNoDraftAndTimeoutStillDetectedAfterNewRoundStarts(t
 
 			waitUntil(t, 5*time.Second, "genuine failure detected on reopened round", func() bool {
 				it := readStoredInboxItem(t, st, itemID)
-				return it.Handling != nil && it.Handling.State == assistant.HandlingFailed
+				return it.Handling != nil && it.Handling.State == record.HandlingFailed
 			})
 
 			failed := readStoredInboxItem(t, st, itemID)

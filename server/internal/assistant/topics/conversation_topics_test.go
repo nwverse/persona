@@ -19,11 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-type topicAliasHost struct{ *tp1Host }
-
-func (topicAliasHost) PhysicalAliases(machine string) []string      { return []string{machine, "old"} }
-func (topicAliasHost) IsGuest(context.Context, string, string) bool { return false }
-
 type topicAliasStore struct {
 	platform.Store
 	conversationTopicStore
@@ -46,13 +41,14 @@ func TestConversationTopicsRejectUnsafeAliases(t *testing.T) {
 		{"different session", db.LogicalConversation{MachineID: "current", SessionID: "other"}, db.ErrConversationEpoch, ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := topicAliasHost{newTP1Host(t)}
+			h := newTP1Host(t)
 			st := topicAliasStore{rows: map[[2]string]*db.LogicalConversation{
 				{"current", "chat"}: {MachineID: "current", SessionID: "chat"},
 				{"old", "chat"}:     &tc.old,
 			}}
 			h.SetStore(st)
-			c := New(h)
+			c := newComponentTP1(h)
+			c.physicalAliasHook = func(machine string) []string { return []string{machine, "old"} }
 			ctx := t.Context()
 			if row, err := c.ReadPhysicalLogicalConversation(ctx, st, "current", "chat"); row != nil || !errors.Is(err, tc.lookupErr) {
 				t.Fatalf("alias lookup = %+v, %v", row, err)

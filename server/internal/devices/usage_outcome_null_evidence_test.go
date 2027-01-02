@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // TestTaskOutcomesNullEvidenceDistinguishesUnknownFromZero pins contract §8:
@@ -22,10 +24,10 @@ func TestTaskOutcomesNullEvidenceDistinguishesUnknownFromZero(t *testing.T) {
 	link := base.Add(-30 * time.Minute)
 	minute := base
 
-	shard := func(id, session string) (db.UsageBucketRow, db.UsageSessionShardRow) {
-		b := db.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/" + id,
+	shard := func(id, session string) (usagestore.UsageBucketRow, usagestore.UsageSessionShardRow) {
+		b := usagestore.UsageBucketRow{MachineID: "m1", Ts: minute, Step: 60, Model: "m", Agent: "claude", Dir: "~/work/" + id,
 			Input: 10, Output: 5, Requests: 1}
-		s := db.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/" + id, SessionID: session,
+		s := usagestore.UsageSessionShardRow{MachineID: "m1", Ts: minute, Model: "m", Agent: "claude", Dir: "~/work/" + id, SessionID: wireids.SessionID(session),
 			Input: 10, Output: 5, Requests: 1}
 		return b, s
 	}
@@ -35,8 +37,8 @@ func TestTaskOutcomesNullEvidenceDistinguishesUnknownFromZero(t *testing.T) {
 
 	st := &fakeTaskStore{
 		enabled: true,
-		buckets: []db.UsageBucketRow{ub, zb, fb},
-		shards:  []db.UsageSessionShardRow{us, zs, fs},
+		buckets: []usagestore.UsageBucketRow{ub, zb, fb},
+		shards:  []usagestore.UsageSessionShardRow{us, zs, fs},
 		agents: []db.TodoAgentRow{
 			{TodoID: "u_unknown", MachineID: "m1", SessionID: "su", LinkedAt: link},
 			{TodoID: "u_zero", MachineID: "m1", SessionID: "sz", LinkedAt: link},

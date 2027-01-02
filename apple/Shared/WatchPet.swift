@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// What the watch's Milk Frog is doing (docs/apple/persona.md "The Milk Frog on the watch").
 nonisolated enum WatchPetState: String, CaseIterable, Sendable {

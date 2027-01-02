@@ -495,6 +495,84 @@ class ServingReceiptTests(unittest.TestCase):
                 self.assertEqual(action.main(), 0)
             self.assertEqual(seen[-1][1:], ["scripts/deploy/deploy.sh", "--prebuilt-dir", str(prebuilt), "web"])
 
+    def test_prebuilt_dir_relative_flag_and_env_are_anchored_to_caller_cwd(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            state.mkdir()
+            worktree = root / "worktree"
+            caller = root / "caller"
+            prebuilt = caller / "my bundle"
+            prebuilt.mkdir(parents=True)
+            sibling = root / "sibling-bundle"
+            sibling.mkdir()
+            link = caller / "bundle-link"
+            link.symlink_to(prebuilt)
+            self._write_web_tree(worktree / "web/dist", {"index.html": "ok"})
+            seen = []
+
+            def fake_call(cmd, cwd=None):
+                seen.append((cmd, cwd))
+                self._run_web_swap(Path(cwd) / "web/dist", state)
+                return 0
+
+            previous_cwd = os.getcwd()
+            try:
+                os.chdir(caller)
+                caller_cwd = Path.cwd()
+
+                with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                        patch.object(action, "state_root", return_value=state), \
+                        patch.object(action.subprocess, "call", side_effect=fake_call), \
+                        patch.object(action, "verify", return_value={"commit": COMMIT, "confirmed": True}), \
+                        patch.object(sys, "argv", ["hub_action.py", "deploy", "--commit", COMMIT,
+                                                   "--worktree", str(worktree), "--machine", "hub",
+                                                   "--prebuilt-dir", "./my bundle"]):
+                    self.assertEqual(action.main(), 0)
+                self.assertEqual(
+                    seen[-1][0][1:],
+                    ["scripts/deploy/deploy.sh", "--prebuilt-dir", str(caller_cwd / "my bundle"), "hub"],
+                )
+                self.assertEqual(seen[-1][1], worktree)
+
+                with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1",
+                                             "PERSONA_DEPLOY_PREBUILT_DIR": "./my bundle"}, clear=False), \
+                        patch.object(action, "state_root", return_value=state), \
+                        patch.object(action.subprocess, "call", side_effect=fake_call), \
+                        patch.object(sys, "argv", ["hub_action.py", "web", "--commit", COMMIT,
+                                                   "--worktree", str(worktree)]):
+                    self.assertEqual(action.main(), 0)
+                self.assertEqual(
+                    seen[-1][0][1:],
+                    ["scripts/deploy/deploy.sh", "--prebuilt-dir", str(caller_cwd / "my bundle"), "web"],
+                )
+
+                with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                        patch.object(action, "state_root", return_value=state), \
+                        patch.object(action.subprocess, "call", side_effect=fake_call), \
+                        patch.object(sys, "argv", ["hub_action.py", "web", "--commit", COMMIT,
+                                                   "--worktree", str(worktree),
+                                                   "--prebuilt-dir", "../sibling-bundle"]):
+                    self.assertEqual(action.main(), 0)
+                forwarded = Path(seen[-1][0][3])
+                self.assertTrue(forwarded.is_absolute())
+                self.assertTrue(os.path.samefile(forwarded, sibling))
+
+                # Anchoring must not dereference symlinks so prebuilt_artifacts.py still rejects symlink roots.
+                with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                        patch.object(action, "state_root", return_value=state), \
+                        patch.object(action.subprocess, "call", side_effect=fake_call), \
+                        patch.object(sys, "argv", ["hub_action.py", "web", "--commit", COMMIT,
+                                                   "--worktree", str(worktree),
+                                                   "--prebuilt-dir", "./bundle-link/"]):
+                    self.assertEqual(action.main(), 0)
+                forwarded_link = Path(seen[-1][0][3])
+                self.assertTrue(forwarded_link.is_absolute())
+                self.assertTrue(forwarded_link.is_symlink())
+                self.assertEqual(forwarded_link, caller_cwd / "bundle-link")
+            finally:
+                os.chdir(previous_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

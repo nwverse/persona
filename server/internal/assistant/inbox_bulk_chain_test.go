@@ -40,8 +40,8 @@ func TestInboxBulkFilterIncludesIntermediatePendingOpen(t *testing.T) {
 						h.Service.inbox.File(it, time.Now().Add(-time.Minute), "user")
 						h.Service.inbox.CloseHandling(it, "user", time.Now().Add(-time.Minute))
 						if depth == 8 {
-							for len(it.Chain) < chainMax {
-								h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: ChainInstructed, Text: "Existing instruction"})
+							for len(it.Chain) < record.ChainMax {
+								h.Service.inbox.ChainAdd(it, record.InboxChainEntry{Kind: record.ChainInstructed, Text: "Existing instruction"})
 							}
 						}
 						initialChain, initialSeq := slices.Clone(it.Chain), it.ChainSeq

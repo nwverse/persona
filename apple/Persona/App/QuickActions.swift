@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import UIKit
 
 /// The home screen icon's long-press menu (#3199): the last conversation opened here (#2191, `RecentChatsStore`), then

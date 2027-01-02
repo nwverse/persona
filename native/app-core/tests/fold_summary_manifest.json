@@ -1,0 +1,30 @@
+{
+  "fold-changes": [
+    "edit_one_line",
+    "write_trailing_newline",
+    "edit_adds_a_line_with_newline",
+    "edit_adds_only_a_final_newline",
+    "both_sides_end_in_newline",
+    "multiedit_sums_its_pieces",
+    "same_file_twice_in_first_order",
+    "paths_are_normalized",
+    "codex_unified_diff",
+    "codex_whole_file",
+    "only_successful_edits",
+    "clipped_input_is_not_exact",
+    "no_edits"
+  ],
+  "fold-sources": [
+    "claude_links",
+    "opened_pages_first",
+    "codex_lines",
+    "clipped_links",
+    "clipped_lines",
+    "only_successful_web_calls",
+    "only_web_urls",
+    "deduplicated_and_capped",
+    "long_title",
+    "several_links_lines",
+    "no_web_calls"
+  ]
+}

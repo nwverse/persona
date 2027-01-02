@@ -107,7 +107,7 @@ func TestPaneScreenReadsNeedAFullDevice(t *testing.T) {
 func TestNewShellIsAFullDevicesAndNamesNoDirectory(t *testing.T) {
 	tn := newTermNode(t)
 	h := tn.hub
-	m := h.byID["m1"]
+	m := h.reg().MachineByID("m1")
 	post := func(role, body string) int {
 		r := httptest.NewRequest("POST", "/api/v1/machines/m1/panes", strings.NewReader(body))
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: role, ID: "dev"}))

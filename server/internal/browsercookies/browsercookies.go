@@ -29,21 +29,16 @@ const (
 	MaxCookieValueBytes = 8192
 )
 
-// ValidateCookieProfile canonicalizes a browser.cookies.* profile name. The empty profile is the existing assistant
-// browser (ego lite / loopback CDP); remote_strict and remote_private_allowed are the sidebar remote browser's two
-// isolated profiles. Any other non-empty value is refused fail-closed.
-func ValidateCookieProfile(profile string) (string, error) {
-	switch profile {
-	case proto.BrowserCookieProfileAssistant, proto.BrowserCookieProfileRemoteStrict, proto.BrowserCookieProfileRemotePrivateAllowed:
-		return profile, nil
-	default:
-		return "", fmt.Errorf("browser.cookies: unknown profile %q", profile)
-	}
+// ValidateCookieProfile parses a browser.cookies.* profile name through the closed proto.BrowserCookieProfile set.
+// The empty profile is the existing assistant browser (ego lite / loopback CDP); remote_strict and
+// remote_private_allowed are the sidebar remote browser's two isolated profiles. Any other value is refused fail-closed.
+func ValidateCookieProfile(profile string) (proto.BrowserCookieProfile, error) {
+	return proto.ParseBrowserCookieProfile(profile)
 }
 
 // IsRemoteCookieProfile reports whether profile names one of the sidebar remote browser profiles.
-func IsRemoteCookieProfile(profile string) bool {
-	return profile == proto.BrowserCookieProfileRemoteStrict || profile == proto.BrowserCookieProfileRemotePrivateAllowed
+func IsRemoteCookieProfile(profile proto.BrowserCookieProfile) bool {
+	return profile.IsRemote()
 }
 
 // IsStrictDNSLabel reports whether label is a non-empty DNS label of at most 63 bytes: lowercase ASCII letters and
@@ -117,6 +112,17 @@ func NormalizeClearSites(in []string) []string {
 	for _, raw := range in {
 		s := strings.ToLower(strings.TrimSpace(raw))
 		if s == "" || strings.HasPrefix(s, "..") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+			continue
+		}
+		// Closed IPv6 loopback is the only colon-bearing site accepted; canonicalize the bracketed form. Host:port
+		// values (example.com:8080, localhost:3000) and non-loopback IPv6 still fail the colon check below.
+		if s == "[::1]" {
+			s = "::1"
+		}
+		if s == "::1" {
+			if !slices.Contains(out, s) {
+				out = append(out, s)
+			}
 			continue
 		}
 		bad := false

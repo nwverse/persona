@@ -32,6 +32,35 @@ func nodeOriginFrom(ctx context.Context) string {
 	return strings.TrimSpace(v)
 }
 
+// SessionOriginTrust holds the fail-closed origin and trust facts read for one (machine, session).
+// Unexported fields keep it immutable and avoid growing app-exported-record.
+type SessionOriginTrust struct {
+	originMachine string
+	originKind    string
+	originExt     string
+	originFound   bool
+	guest         bool
+	inboxLinked   bool
+	reporter      bool
+	pageRoutine   bool
+	externalAgent bool
+}
+
+// NewSessionOriginTrust builds an immutable SessionOriginTrust snapshot for web_publish origin checks.
+func NewSessionOriginTrust(originMachine, originKind, originExt string, originFound, guest, inboxLinked, reporter, pageRoutine, externalAgent bool) SessionOriginTrust {
+	return SessionOriginTrust{
+		originMachine: originMachine,
+		originKind:    originKind,
+		originExt:     originExt,
+		originFound:   originFound,
+		guest:         guest,
+		inboxLinked:   inboxLinked,
+		reporter:      reporter,
+		pageRoutine:   pageRoutine,
+		externalAgent: externalAgent,
+	}
+}
+
 // TodoOriginInfo summarizes one to-do linked to an Agent session for origin checking and provenance display.
 type TodoOriginInfo struct {
 	id                     string
@@ -74,9 +103,9 @@ type resolvedCaller struct {
 	Interactive  bool
 }
 
-// isAllowedOrigin reports whether an explicit non-empty session/conversation origin is owner-initiated
+// IsAllowedOrigin reports whether an explicit non-empty session/conversation origin is owner-initiated
 // (never external content). Unknown non-empty values fail closed.
-func isAllowedOrigin(origin string) bool {
+func IsAllowedOrigin(origin string) bool {
 	switch strings.TrimSpace(origin) {
 	case "", "user", "channel", "task", "spawned", "weekly_review":
 		return true
@@ -86,7 +115,7 @@ func isAllowedOrigin(origin string) bool {
 }
 
 func isExternalOrigin(origin string) bool {
-	return !isAllowedOrigin(origin)
+	return !IsAllowedOrigin(origin)
 }
 
 // CanDraft reports whether caller is allowed to discover and invoke web_publish (fail closed).
@@ -184,27 +213,15 @@ func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishC
 	}
 
 	// Session-level external-origin checks apply to both assistant conversations and Agent sessions.
-	if _, guest, gerr := p.host.GuestOf(ctx, canonMachine, session); gerr != nil || guest {
-		return resolvedCaller{}, errors.New("web_publish: meeting or group guest sessions cannot publish web pages")
-	}
 	if sess.OpenedBy != "" || isExternalOrigin(sess.Origin) {
 		return resolvedCaller{}, errors.New("web_publish: externally initiated sessions cannot publish web pages")
 	}
-	if linked, ierr := p.host.InboxSessionLinked(ctx, canonMachine, session, sess.Assistant); ierr != nil || linked {
-		return resolvedCaller{}, errors.New("web_publish: Inbox-driven sessions cannot publish web pages")
+	trust, terr := p.host.SessionOriginTrust(ctx, canonMachine, session, sess.Assistant, false, !sess.Assistant)
+	if terr != nil {
+		return resolvedCaller{}, errors.New("web_publish: cannot verify session origin; refusing fail-closed")
 	}
-	_, recOrigin, _, recExt, recFound, oerr := p.host.ConversationOrigin(ctx, canonMachine, session)
-	if oerr != nil {
-		return resolvedCaller{}, errors.New("web_publish: conversation origin unavailable; refusing fail-closed")
-	}
-	if recFound && (recExt != "" || isExternalOrigin(recOrigin)) {
-		return resolvedCaller{}, errors.New("web_publish: outward conversations (Inbox AI twin, Lark /agent, extensions) cannot publish web pages")
-	}
-	if rep, rerr := p.host.IsReporter(ctx, session); rerr != nil || rep {
-		return resolvedCaller{}, errors.New("web_publish: external reporting conversations cannot publish web pages")
-	}
-	if _, _, pageRoutine, perr := p.host.PageRoutineOf(ctx, canonMachine, session); perr != nil || pageRoutine {
-		return resolvedCaller{}, errors.New("web_publish: dashboard routines cannot publish web pages")
+	if err := checkSessionOriginTrust(trust, 0); err != nil {
+		return resolvedCaller{}, err
 	}
 
 	sessionCwd := cmp.Or(strings.TrimSpace(sess.WorkspaceCwd), strings.TrimSpace(sess.Cwd))
@@ -215,13 +232,12 @@ func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishC
 	machineName := p.machineDisplayName(ctx, canonMachine)
 
 	if sess.Assistant {
-		if p.host.OutwardReader(ctx, canonMachine, session) {
+		outward, routine, background, aerr := p.host.AssistantActivity(ctx, canonMachine, session)
+		if outward {
 			return resolvedCaller{}, errors.New("web_publish: outward conversations (Inbox AI twin, Lark /agent, extensions) cannot publish web pages")
 		}
-		routine, rerr := p.host.RoutineConversation(ctx, canonMachine, session)
-		background := p.host.IsBackground(ctx, p.host.SupervisionHoldKey(ctx, session))
 		// Routines and background supervisor may only prepare drafts (never auto-update, never offer auto-update opt-in).
-		interactive := rerr == nil && !routine && !background && nodeOrigin != "task" && sess.Origin != "task" && recOrigin != "task"
+		interactive := aerr == nil && !routine && !background && nodeOrigin != "task" && sess.Origin != "task" && trust.originKind != "task"
 		return resolvedCaller{
 			SourceKind:   assistantwire.ArtifactSourceAssistantTool,
 			CanonMachine: canonMachine,
@@ -234,10 +250,6 @@ func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishC
 	}
 
 	// Non-assistant Agent session checks.
-	if _, _, external, eerr := p.host.ExternalAgentOrigin(ctx, canonMachine, session); eerr != nil || external {
-		return resolvedCaller{}, errors.New("web_publish: extension- or scoped-token-initiated Agent sessions cannot publish web pages")
-	}
-
 	todos, terr := p.host.AgentTodoLinks(ctx, canonMachine, session, sessionCwd)
 	if terr != nil {
 		return resolvedCaller{}, errors.New("web_publish: cannot verify task origin for Agent session; refusing fail-closed")
@@ -275,6 +287,27 @@ func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishC
 	}, nil
 }
 
+func checkSessionOriginTrust(trust SessionOriginTrust, slot int) error {
+	var subj [3]string
+	switch {
+	case trust.guest:
+		subj = [3]string{"meeting or group guest sessions", "Agent sessions from guest conversations", "subagents of guest sessions"}
+	case trust.inboxLinked:
+		subj = [3]string{"Inbox-driven sessions", "Agent sessions from Inbox conversations", "subagents of Inbox-driven sessions"}
+	case trust.originFound && (trust.originExt != "" || isExternalOrigin(trust.originKind)):
+		subj = [3]string{"outward conversations (Inbox AI twin, Lark /agent, extensions)", "Agent sessions from outward conversations", "subagents of outward conversations"}
+	case trust.reporter:
+		subj = [3]string{"external reporting conversations", "Agent sessions from external reporting conversations", "subagents of external reporting conversations"}
+	case trust.pageRoutine:
+		subj = [3]string{"dashboard routines", "Agent sessions from dashboard routines", "subagents of dashboard routines"}
+	case trust.externalAgent:
+		subj = [3]string{"extension- or scoped-token-initiated Agent sessions", "extension- or scoped-token-initiated Agent sessions", "subagents of externally initiated Agent sessions"}
+	default:
+		return nil
+	}
+	return errors.New("web_publish: " + subj[slot] + " cannot publish web pages")
+}
+
 func (p *Port) checkTodoOrigin(ctx context.Context, td TodoOriginInfo) (fromRoutine bool, err error) {
 	if strings.TrimSpace(td.inboxItem) != "" {
 		return false, errors.New("web_publish: Agent sessions working on Inbox-origin tasks cannot publish web pages")
@@ -301,32 +334,21 @@ func (p *Port) checkOriginConversation(ctx context.Context, convID string) (from
 	if extwire.IsWebBundleReviewSession(convID) {
 		return false, errors.New("web_publish: restricted review sessions cannot publish web pages")
 	}
-	recMachine, recOrigin, _, recExt, recFound, oerr := p.host.ConversationOrigin(ctx, "", convID)
-	if oerr != nil {
+	trust, terr := p.host.SessionOriginTrust(ctx, "", convID, true, false, false)
+	if terr != nil {
 		return false, errors.New("web_publish: cannot verify originating conversation; refusing fail-closed")
 	}
-	if recFound && (recExt != "" || isExternalOrigin(recOrigin)) {
-		return false, errors.New("web_publish: Agent sessions from outward conversations cannot publish web pages")
+	if err := checkSessionOriginTrust(trust, 1); err != nil {
+		return false, err
 	}
-	convMachine := strings.TrimSpace(recMachine)
+	convMachine := strings.TrimSpace(trust.originMachine)
 	if convMachine != "" {
 		if cm := strings.TrimSpace(p.host.CanonicalMachine(convMachine)); cm != "" {
 			convMachine = cm
 		}
 	}
-	if _, guest, gerr := p.host.GuestOf(ctx, convMachine, convID); gerr != nil || guest {
-		return false, errors.New("web_publish: Agent sessions from guest conversations cannot publish web pages")
-	}
-	if linked, ierr := p.host.InboxSessionLinked(ctx, convMachine, convID, true); ierr != nil || linked {
-		return false, errors.New("web_publish: Agent sessions from Inbox conversations cannot publish web pages")
-	}
-	if rep, rerr := p.host.IsReporter(ctx, convID); rerr != nil || rep {
-		return false, errors.New("web_publish: Agent sessions from external reporting conversations cannot publish web pages")
-	}
-	if _, _, pageRoutine, perr := p.host.PageRoutineOf(ctx, convMachine, convID); perr != nil || pageRoutine {
-		return false, errors.New("web_publish: Agent sessions from dashboard routines cannot publish web pages")
-	}
-	if p.host.OutwardReader(ctx, convMachine, convID) {
+	outward, routine, background, aerr := p.host.AssistantActivity(ctx, convMachine, convID)
+	if outward {
 		return false, errors.New("web_publish: Agent sessions from outward conversations cannot publish web pages")
 	}
 	if sess, ok := p.host.Session(ctx, convMachine, convID); ok {
@@ -337,11 +359,7 @@ func (p *Port) checkOriginConversation(ctx context.Context, convID string) (from
 			fromRoutine = true
 		}
 	}
-	if recOrigin == "task" {
-		fromRoutine = true
-	}
-	routine, rerr := p.host.RoutineConversation(ctx, convMachine, convID)
-	if rerr != nil || routine || p.host.IsBackground(ctx, p.host.SupervisionHoldKey(ctx, convID)) {
+	if trust.originKind == "task" || aerr != nil || routine || background {
 		fromRoutine = true
 	}
 	return fromRoutine, nil
@@ -426,41 +444,25 @@ func (p *Port) walkAncestors(ctx context.Context, canonMachine string, root prot
 		if extwire.IsWebBundleReviewSession(cur.session) {
 			return false, errors.New("web_publish: subagents of restricted review sessions cannot publish web pages")
 		}
-		if _, guest, gerr := p.host.GuestOf(ctx, cur.machine, cur.session); gerr != nil || guest {
-			return false, errors.New("web_publish: subagents of guest sessions cannot publish web pages")
-		}
-		_, recOrigin, _, recExt, recFound, oerr := p.host.ConversationOrigin(ctx, cur.machine, cur.session)
-		if oerr != nil {
+		ancSess, ancOK := p.host.Session(ctx, cur.machine, cur.session)
+		trust, terr := p.host.SessionOriginTrust(ctx, cur.machine, cur.session, ancOK && ancSess.Assistant, true, true)
+		if terr != nil {
 			return false, errors.New("web_publish: cannot verify parent conversation origin; refusing fail-closed")
 		}
-		if recFound && (recExt != "" || isExternalOrigin(recOrigin)) {
-			return false, errors.New("web_publish: subagents of outward conversations cannot publish web pages")
+		if err := checkSessionOriginTrust(trust, 2); err != nil {
+			return false, err
 		}
-		if recOrigin == "task" {
+		if trust.originKind == "task" {
 			fromRoutine = true
 		}
-		if rep, rerr := p.host.IsReporter(ctx, cur.session); rerr != nil || rep {
-			return false, errors.New("web_publish: subagents of external reporting conversations cannot publish web pages")
-		}
-		if _, _, pageRoutine, perr := p.host.PageRoutineOf(ctx, cur.machine, cur.session); perr != nil || pageRoutine {
-			return false, errors.New("web_publish: subagents of dashboard routines cannot publish web pages")
-		}
-		if _, _, external, eerr := p.host.ExternalAgentOrigin(ctx, cur.machine, cur.session); eerr != nil || external {
-			return false, errors.New("web_publish: subagents of externally initiated Agent sessions cannot publish web pages")
-		}
-
-		ancSess, ancOK := p.host.Session(ctx, cur.machine, cur.session)
-		ancAssistant := (ancOK && ancSess.Assistant) || recFound
-		if linked, ierr := p.host.InboxSessionLinked(ctx, cur.machine, cur.session, ancAssistant); ierr != nil || linked {
-			return false, errors.New("web_publish: subagents of Inbox-driven sessions cannot publish web pages")
-		}
+		ancAssistant := (ancOK && ancSess.Assistant) || trust.originFound
 
 		if ancAssistant {
-			if p.host.OutwardReader(ctx, cur.machine, cur.session) {
+			outward, routine, background, aerr := p.host.AssistantActivity(ctx, cur.machine, cur.session)
+			if outward {
 				return false, errors.New("web_publish: subagents of outward conversations cannot publish web pages")
 			}
-			routine, rerr := p.host.RoutineConversation(ctx, cur.machine, cur.session)
-			if rerr != nil || routine || p.host.IsBackground(ctx, p.host.SupervisionHoldKey(ctx, cur.session)) {
+			if aerr != nil || routine || background {
 				fromRoutine = true
 			}
 		}

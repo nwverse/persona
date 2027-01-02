@@ -211,6 +211,7 @@ func TestOversizedFailedDraftIsOmittedFromLegacyView(t *testing.T) {
 		field     string
 		note      string
 		link      string
+		space     string
 		oversized string
 	}{
 		{
@@ -223,6 +224,11 @@ func TestOversizedFailedDraftIsOmittedFromLegacyView(t *testing.T) {
 			link:      linkBase + strings.Repeat("a", fieldValueMost+1-len(linkBase)),
 			oversized: linkBase + strings.Repeat("a", fieldValueMost+1-len(linkBase)),
 		},
+		{
+			name: "space", field: "space",
+			space:     strings.Repeat("空", fieldValueMost+1),
+			oversized: strings.Repeat("空", fieldValueMost+1),
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -233,7 +239,7 @@ func TestOversizedFailedDraftIsOmittedFromLegacyView(t *testing.T) {
 			initial := renderPage(t, program, InboxPage, "en", "")
 			result, err := program.UI[InboxPage].Action(context.Background(), &ext.UIRequest{UIParams: wire.UIParams{
 				Contribution: InboxPage, Action: actionSave, Locale: "en", State: initial.State, UIVersion: 3,
-				Values: map[string]string{"note": test.note, "link": test.link},
+				Values: map[string]string{"note": test.note, "link": test.link, "space": test.space},
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -608,6 +614,74 @@ func TestOversizedDraftStaysEditableWhenOpeningHistory(t *testing.T) {
 				t.Fatalf("edited %s missing under the original operation: found=%v err=%v", test.field, ok, err)
 			}
 		})
+	}
+}
+
+func TestOversizedSpaceDraftIsProtectedAcrossNavigation(t *testing.T) {
+	store := newFixtureStore()
+	service := newTestService(t, store)
+	store.put(testScope, Capture{
+		ID: CaptureID("cap_space"), ClientOperationID: OperationID("op-space-000001"),
+		CreatedAt: testCurrentTime, UpdatedAt: testCurrentTime, Source: SourceWeb, Kind: KindText,
+		Text: "body", Status: StatusNew,
+	})
+	program := programWithService(service)
+	initial := renderPage(t, program, InboxPage, "en", "")
+	oversizedSpace := strings.Repeat("空", fieldValueMost+1)
+	warning := wordsFor("en").text("draft_before_leaving")
+
+	for _, action := range []string{actionHistory, actionHome, actionOlder, actionNewer, actionDetail, actionBack} {
+		t.Run(action, func(t *testing.T) {
+			values := map[string]string{"note": "keep me", "space": oversizedSpace, "id": "cap_space"}
+			for _, version := range []int{4, 5} {
+				params := wire.UIParams{
+					Contribution: InboxPage, Action: action, Locale: "en",
+					State: initial.State, UIVersion: version, Values: values,
+				}
+				result, err := program.UI[InboxPage].Action(t.Context(), &ext.UIRequest{UIParams: params})
+				if err != nil {
+					t.Fatalf("UI %d %s: %v", version, action, err)
+				}
+				if version < 5 {
+					if result.Toast != warning || result.View != nil {
+						t.Fatalf("UI %d %s must only toast the draft warning, got %+v", version, action, result)
+					}
+				} else {
+					want := &wire.ActionResult{Items: []wire.Component{problemComponent(warning)}}
+					if !reflect.DeepEqual(result, want) || result.View != nil {
+						t.Fatalf("UI %d %s must only return the problem row, got %+v", version, action, result)
+					}
+				}
+				raw, err := json.Marshal(result)
+				if err != nil || wire.ValidateJSON("ActionResult", raw) != nil {
+					t.Fatalf("invalid %s result: %s, %v", action, raw, err)
+				}
+				if strings.Contains(string(raw), oversizedSpace) {
+					t.Fatalf("%s leaked the oversized space draft into the response", action)
+				}
+			}
+		})
+	}
+
+	// Saving must not be treated as navigation: the draft is submitted. It fails the space-hint business rule
+	// (over the 128-byte hint limit) with the normal problem row rather than the navigation guard.
+	params := wire.UIParams{
+		Contribution: InboxPage, Action: actionSave, Locale: "en",
+		State: initial.State, UIVersion: 5,
+		Values: map[string]string{"note": "keep me", "space": oversizedSpace},
+	}
+	result, err := program.UI[InboxPage].Action(t.Context(), &ext.UIRequest{UIParams: params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.View != nil || len(result.Items) != 1 || result.Items[0].Key != "capture-problem" {
+		t.Fatalf("save should return the business problem row, got %+v", result)
+	}
+	if result.Items[0].Text == warning {
+		t.Fatalf("save was blocked by the navigation draft guard instead of validation: %+v", result)
+	}
+	if store.count(testScope) != 1 {
+		t.Fatalf("invalid oversized space hint must not create a capture, count=%d", store.count(testScope))
 	}
 }
 

@@ -83,7 +83,7 @@ func (h *Hub) broadcastTestSessions(m *Machine, rows []proto.Session) {
 func TestSessionsDelta(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	live := proto.Session{SessionID: "s1", Status: proto.StatusWorking, LastText: "reading"}
 	idle := proto.Session{SessionID: "s2", Status: proto.StatusIdle}
 	hist := proto.Session{SessionID: "h1", Agent: "codex", SourceKind: "codex_history", Status: proto.StatusOffline}
@@ -155,7 +155,7 @@ func TestSessionsDelta(t *testing.T) {
 func TestSessionsFullListOnlyForOlderApps(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	s1 := proto.Session{SessionID: "s1", Status: proto.StatusWorking, LastText: "reading"}
 	s2 := proto.Session{SessionID: "s2", Status: proto.StatusIdle}
 	m.sessions = []proto.Session{s1, s2}
@@ -225,7 +225,7 @@ func TestSessionsFullListOnlyForOlderApps(t *testing.T) {
 func TestSessionsFirstEmptyList(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	old := &client{out: make(chan []byte, 64), subs: map[[2]string]bool{}, role: roleFull}
 	addTestClient(h, old)
 	h.broadcastSessions(m, nil)
@@ -243,7 +243,7 @@ func TestSessionsFirstEmptyList(t *testing.T) {
 func TestSessionsDeltaOverTheSocket(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusWorking, LastText: "a"},
 		{SessionID: "h1", Agent: "codex", SourceKind: "codex_history", Status: proto.StatusOffline}}
 	m.sessions[0].SetBackgroundEnded([]proto.BackgroundTask{{ID: "t1", Kind: "shell", Status: proto.BackgroundTaskStatusCompleted}})
@@ -335,13 +335,13 @@ func TestSessionsChangedStampsWithoutCopy(t *testing.T) {
 	}
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	m.sessions = busyList()
 	m.sessions[1].Manager = "someone-else"
-	if h.machineOwner("box") == "" {
+	if h.reg().MachineOwner("box") == "" {
 		t.Fatal("the machine has no manager to stamp")
 	}
-	if got, want := encodeStamped(m.keptSessions(), h.machineOwner("box")), encodeSessions(h.decorated(m)); !sameSessions(got, want) {
+	if got, want := encodeStamped(m.keptSessions(), h.reg().MachineOwner("box")), encodeSessions(h.decorated(m)); !sameSessions(got, want) {
 		t.Fatal("the stamped encoding differs from the decorated list's")
 	}
 	if m.sessions[0].Manager != "" || m.sessions[1].Manager != "someone-else" {
@@ -543,7 +543,7 @@ var (
 func TestEligibilityAttentionPerReader(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	h.machines, h.byID["box"] = append(h.machines, m), m
+	h.reg().AddRosterMachine("box", m)
 	const key = "rpc-errors.agy_eligibility"
 	m.sessions = []proto.Session{{SessionID: "s1", Agent: "agy", AttentionReason: i18n.T(i18n.En, key)}}
 	app := &client{out: make(chan []byte, 16), role: roleFull, delta: true, acceptLang: i18n.Ja, have: map[string]map[string][]byte{}}

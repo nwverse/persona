@@ -122,7 +122,8 @@ func (c *Connector) restoreInboxLocked() bool {
 		}
 	}
 	st.seen, st.things, st.ci = saved.Seen, saved.Things, ci
-	st.pruneInboxThings(c.now(), nil, false)
+	// Marks are in memory only: restored things have none and are never inferred read.
+	st.pruneInboxThings(c.now(), nil, false, false, time.Time{})
 	st.restored = len(st.things) != 0
 	return true
 }
@@ -160,7 +161,7 @@ func (c *Connector) saveInboxLocked() {
 }
 
 func (st *inboxState) clear() {
-	st.things, st.seen, st.ci, st.repos, st.billingAt, st.billingThreads = nil, nil, nil, nil, nil, nil
+	st.things, st.seen, st.ci, st.repos, st.marks, st.billingAt, st.billingThreads = nil, nil, nil, nil, nil, nil, nil
 	st.lastModified, st.loadedFor, st.loadedScope = "", "", ""
 	st.lastPoll, st.fullAt = time.Time{}, time.Time{}
 	st.restored, st.dirty = false, false

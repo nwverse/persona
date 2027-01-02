@@ -40,4 +40,4 @@
 {{end}}{{if .Background}}- Background reviews assigned tasks only. Use `task_retry` for transient starts. Never grant trust.
 {{end}}{{if .StartRemedies}}- `failed`/stalled starts: fix placement/launcher/workspace or retry via `task_plan`/`retry` (launcher only to replace a broken one); escalate only for exceptions above or physical host actions.
 {{end}}
-- task_scope expands criteria, restarts user_check. agent_send reuses its Agent. Deployed or new requirements alone never justify distinct_from.
+- task_scope expands criteria, restarts user_check. agent_send reuses its Agent. Similar titles/links are hints; separate work dispatches.

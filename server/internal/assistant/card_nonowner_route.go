@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -12,8 +15,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"time"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // nonOwnerCardTarget resolves who handles a non-six-class card: the task's supervisor, else Main (or the background reviewer for a Main-raised card); standalone means no open to-do.
@@ -26,9 +28,9 @@ func (s *Service) nonOwnerCardTarget(ctx context.Context, machine, sessionID str
 var errCardSessionCwdUnknown = errors.New("card session cwd state unknown")
 
 // cardTodoCwd is the single ownership parse; cwd reuses ix.Cwd for the dedicated-workspace lookup. A real
-func (s *Service) cardTodoCwd(ctx context.Context, machine, sessionID, cwd string) (t Todo, found, loaded bool, queryErr error) {
+func (s *Service) cardTodoCwd(ctx context.Context, machine, sessionID, cwd string) (t todobook.Todo, found, loaded bool, queryErr error) {
 	if machine == "" || sessionID == "" || s.ensureTodosLoaded(ctx) != nil {
-		return Todo{}, false, false, nil
+		return todobook.Todo{}, false, false, nil
 	}
 	canon := s.canonical(machine)
 	t, found = s.todoOfSession(ctx, canon, sessionID)
@@ -43,18 +45,18 @@ func (s *Service) cardTodoCwd(ctx context.Context, machine, sessionID, cwd strin
 			if sessErr == nil {
 				sessErr = errCardSessionCwdUnknown
 			}
-			return Todo{}, false, true, sessErr
+			return todobook.Todo{}, false, true, sessErr
 		}
 		workCwd = strings.TrimSpace(c.Cwd)
 	}
 	if workCwd == "" {
-		return Todo{}, false, true, nil
+		return todobook.Todo{}, false, true, nil
 	}
 	t, found, queryErr = s.dedicatedTaskWorkspaceTodoScan(ctx, machine, workCwd, nil)
 	return t, found, true, queryErr
 }
 
-func ownershipOf(t Todo, found, loaded bool) cardpolicy.InboxOwnership {
+func ownershipOf(t todobook.Todo, found, loaded bool) cardpolicy.InboxOwnership {
 	state := ""
 	if t.Supervision != nil {
 		state = t.Supervision.StateOf(t)
@@ -75,7 +77,7 @@ type cardRouteDecision struct {
 	target     string
 	standalone bool
 	ownership  cardpolicy.InboxOwnership
-	todo       Todo
+	todo       todobook.Todo
 	found      bool
 	queryErr   error
 }
@@ -344,7 +346,7 @@ func (s *Service) syncGoneBackgroundCardRoutes(old, to string, except cardbook.S
 	return moved
 }
 
-func scheduleTodoOpen(t Todo) bool {
+func scheduleTodoOpen(t todobook.Todo) bool {
 	v := t.Supervision
 	return taskOpen(t) && (v == nil || v.State != todobook.ReviewAccepted && v.State != todobook.ReviewCancelled)
 }
@@ -353,8 +355,8 @@ func scheduleTodoOpen(t Todo) bool {
 func (s *Service) scheduleFailureTarget(ctx context.Context, t schedule.Task) (string, bool) {
 	cfg := s.settings(ctx)
 	if t.TodoID != "" {
-		if td, ok := s.todoNow(t.TodoID); ok && scheduleTodoOpen(td) && supervisorOf(td) != "" {
-			return supervisorOf(td), true // match the radar row's linked-to-do owner exactly
+		if td, ok := s.book().Now(t.TodoID); ok && scheduleTodoOpen(td) && todobook.SupervisorOf(td) != "" {
+			return todobook.SupervisorOf(td), true // match the radar row's linked-to-do owner exactly
 		}
 	}
 	if t.SessionID != "" {
@@ -379,7 +381,7 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		return s.showPrivateCard(ix)
 	}
 	// A private internal ask_user cannot go to a supervisor or fall through as an untagged category-0 owner push.
-	if ix.Private && ix.ToolName == "ask_user" && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
+	if ix.Private && toolcaps.ForQuestion(ix.ToolName).Ask() && questionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() {
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": cardAskUser, "reason": "private_turn"})
 		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_private_unavailable"}, false)
 		return true
@@ -524,7 +526,7 @@ func (s *Service) internalAgentReviewExpected(ctx context.Context, ix proto.Inte
 
 // managerOwnedQuestion identifies manager work/review/tool-loop question cards that keep the owner lifecycle without a reviewer.
 func managerOwnedQuestion(ix proto.Interaction) bool {
-	return cardpolicy.ManagerOwnedQuestion(string(ix.Kind), ix.ToolName)
+	return cardpolicy.ManagerOwnedQuestion(string(ix.Kind), toolcaps.ForQuestion(ix.ToolName))
 }
 
 // unroutedInternalAgentCard reports a non-six-class Agent card that must not fall back to an owner push when its route is unavailable.
@@ -570,14 +572,14 @@ func (s *Service) outboundCardTarget(ctx context.Context, ix proto.Interaction, 
 		return prompts.OutboundCardTarget{}
 	}
 	target := prompts.OutboundCardTarget{Machine: address.Machine, SessionID: address.SessionID}
-	todo, open := s.todos.activeTodo([2]string{s.canonical(address.Machine), address.SessionID})
+	todo, open := s.book().ActiveTodo([2]string{s.canonical(address.Machine), address.SessionID})
 	if !open {
 		return target
 	}
 	if space, known := s.selfSpace(ctx, todo.Origin); !known || s.trackPolicy(ctx, space).ConfirmsOutbound() {
 		return target
 	}
-	supervisor := supervisorOf(todo)
+	supervisor := todobook.SupervisorOf(todo)
 	target.TodoID = todo.ID
 	target.CallerOwnsOrSupervises = ix.SessionID != "" && (todo.Origin == ix.SessionID || supervisor == ix.SessionID)
 	target.MainOwnsOrSupervises = main != "" && (todo.Origin == main || supervisor == main)

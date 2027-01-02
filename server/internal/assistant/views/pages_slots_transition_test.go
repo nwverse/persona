@@ -48,8 +48,10 @@ func (r offerSlotRoutines) Arm(context.Context, string, string, time.Time) {
 	r.armed <- struct{}{}
 }
 
-func (host offerSlotHost) PageRoutines() PageRoutines {
-	return offerSlotRoutines{slotPageRoutines: slotPageRoutines{id: host.id}, armed: host.armed}
+func (host offerSlotHost) newComponent() *Component {
+	return New(host, WithPageRoutines(func() PageRoutines {
+		return offerSlotRoutines{slotPageRoutines: slotPageRoutines{id: host.id}, armed: host.armed}
+	}))
 }
 
 func (host offerSlotHost) ShowInSidebar(context.Context, []string) error { return nil }
@@ -75,7 +77,7 @@ func TestPageSlotKeepCommitBarrier(t *testing.T) {
 			store := pageTransitionStore{database, newRefreshBarrier()}
 			host.store = store
 			runner := offerSlotHost{slotHost{host, id}, make(chan struct{}, 1)}
-			service := New(runner)
+			service := runner.newComponent()
 			done := make(chan bool, 1)
 			go func() {
 				request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
@@ -211,8 +213,11 @@ func (failedSlotRoutines) BusyRun(context.Context, string, error) (proto.Session
 	return proto.Session{}, false
 }
 
-func (host failedSlotHost) PageRoutines() PageRoutines {
-	return failedSlotRoutines{slotPageRoutines{id: host.id}}
+func (host failedSlotHost) newComponent() *Component {
+	return New(host,
+		WithPageRoutines(func() PageRoutines { return failedSlotRoutines{slotPageRoutines{id: host.id}} }),
+		WithSchedule(func() ScheduleRefresh { return host }),
+	)
 }
 
 func (host failedSlotHost) RunTaskNow(context.Context, string, time.Time) (proto.Session, error) {
@@ -228,7 +233,7 @@ func (store timeoutSlotStore) WithAssistantPageSlots(context.Context, string, st
 func TestPageSlotFailureCleanupFallback(t *testing.T) {
 	_, runner, database, page := refreshFixture(t)
 	runner.pagesHost.store = timeoutSlotStore{database}
-	service := New(failedSlotHost{runner})
+	service := (failedSlotHost{runner}).newComponent()
 	ctx := t.Context()
 	request := pageRequest{s: service, st: database, device: "phone", now: time.Now()}
 	watch, cancel := context.WithCancel(ctx)
@@ -263,7 +268,7 @@ func TestPageSlotFailureKeepsReplacement(t *testing.T) {
 	_, runner, database, page := refreshFixture(t)
 	store := delayedDiscardStore{timeoutSlotStore{database}, newRefreshBarrier()}
 	runner.pagesHost.store = store
-	service := New(failedSlotHost{runner})
+	service := (failedSlotHost{runner}).newComponent()
 	request := pageRequest{s: service, st: database, device: "phone", now: time.Now()}
 	start := func() int64 {
 		t.Helper()

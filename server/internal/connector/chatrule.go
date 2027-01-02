@@ -360,7 +360,7 @@ func noChatRule(code, format string, args ...any) error {
 }
 
 // ChatRuleFor is the narrowest rule that lets writes into the chat a ledger row went to through without a card, from
-// the row's connector, action and target (db.SentAsUser's fields), or a *NoChatRuleError saying why the row offers
+// the row's connector, action and target (connectorwire.SentAsUser's fields), or a *NoChatRuleError saying why the row offers
 // none. Pure: nothing is stored and the clock is not read (At is the caller's).
 //
 // The row's target.command (the gated command a Lark write went through) is not looked at here: this package does not

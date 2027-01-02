@@ -31,6 +31,7 @@ import { archivedNow } from "../../lib/agent-archive-state";
 import { createItemCoalescer, type ItemCoalescer } from "../../lib/item-coalescer";
 
 import type { Carried } from "./carry-over";
+import type { FollowingViewport } from "../../lib/following-window";
 
 type ReconcileModule = typeof import("../../lib/transcript-reconcile");
 let cachedReconcile: ReconcileModule["reconcileHistoryTail"] | undefined;
@@ -433,6 +434,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   reading?: () => readonly string[] | undefined;
   /** How far down the row named after a message's block is (`followingWindowStart`). */
   viewsDown?: (block: string) => number | undefined;
+  /** Rendered content, viewport heights and viewsDown unit for the live trim viewport-fill invariant. */
+  viewport?: () => FollowingViewport | undefined;
 } = {}): Transcript {
   const { ephemeral } = opts;
   const request = ephemeral?.request ?? api;
@@ -554,6 +557,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   const carried = useRef<Transcript["carried"]>(undefined);
   const viewsDown = useRef(opts.viewsDown);
   viewsDown.current = opts.viewsDown;
+  const viewportFill = useRef(opts.viewport);
+  viewportFill.current = opts.viewport;
   const pendingInput = useRef(opts.pendingInput);
   pendingInput.current = opts.pendingInput;
   const idleRef = useRef(Boolean(opts.idle));
@@ -564,6 +569,7 @@ export function useTranscript(mid: string, sid: string, opts: {
   const trimmedSequence = useRef<number | undefined>(undefined);
   const recoverWindow = useRef<(sequence: number, recovered: Item[]) => void>(() => {});
   const mergeEarlierIntoCache = useRef<(older: Item[], nextHasMore: boolean) => void>(() => {});
+  const restoreEarlierFromMemory = useRef<(before: number) => symbol | undefined>(() => undefined);
   const trimVisible = useRef<(rows: Item[]) => void>(undefined);
   const foldBackgroundRef = useRef(foldBackground);
   foldBackgroundRef.current = foldBackground;
@@ -1145,7 +1151,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (!ready || !authoritative || partialPage || replacing.current || earlierInFlight.current || foldReads.current.size || expandedClear.current ||
           !following.current?.() || pendingGapFill || gapTimer.current !== undefined || pageHub.reading.size) return;
       if (!followingWindowStart && rows.length > 128) void loadReconcile(); // the next push cuts it
-      const start = followingWindowStart?.(rows, expanded.current, viewsDown.current);
+      const start = followingWindowStart?.(rows, expanded.current, viewsDown.current, viewportFill.current?.());
       if (!start) return;
       const tail = withoutOldest(rows, start);
       const first = tail[0].seq;
@@ -1180,6 +1186,22 @@ export function useTranscript(mid: string, sid: string, opts: {
       }
       boundLatestWindow();
       scheduleSave();
+    };
+    restoreEarlierFromMemory.current = (before) => {
+      if (!ready || !authoritative || partialPage || replacing.current || holed || expandedClear.current ||
+          coming.current !== drawnRef.current || foldReads.current.size || pendingGapFill || gapTimer.current !== undefined) return undefined;
+      const first = itemsRef.current[0], at = first ? latest.findIndex((row) => row.id === first.id) : -1;
+      if (at <= 0 || latest[at - 1].seq > before) return undefined;
+      let from = Math.max(0, at - 128);
+      while (from > 0 && latest[from].seq === latest[from - 1].seq) from--;
+      const older = latest.slice(from, at), page = Symbol();
+      coalescer.current?.flush();
+      trimAfterPush.current = false;
+      landed.current = { before, rows: older };
+      if (older.some((row) => row.seq === trimmedSequence.current)) trimmedSequence.current = undefined;
+      apply(older, () => setEarlierPage(page));
+      updateHasMore(from > 0 || latestMore);
+      return page;
     };
     // Keep this session's last committed view on screen while the new history is read. Old answers to
     // page, fold and gap reads cannot join it. The socket keeps collecting pushes for the replacement.
@@ -2684,6 +2706,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       trimVisible.current = undefined;
       recoverWindow.current = () => {};
       mergeEarlierIntoCache.current = () => {};
+      restoreEarlierFromMemory.current = () => undefined;
       reloadForFoldMode.current = () => {};
       flushSave();
       preservedSameSession.current = !dead && itemsRef.current.length > 0 ? {
@@ -2806,6 +2829,15 @@ export function useTranscript(mid: string, sid: string, opts: {
     const stallKey = () => JSON.stringify([mid, sid, history.current, replaceEpochNow.current, before]);
     /** There is something to ask for, from the rows as they are now. */
     const canAsk = () => (before = cursor()) !== undefined && (crossingClear || (hasMoreRef.current && (expandedClear.current || stalledEarlier.current !== stallKey())));
+    if (!waits) {
+      before = cursor();
+      const restored = before !== undefined && !crossingClear && !expandedClear.current && !historyMissing.current ? restoreEarlierFromMemory.current(before) : undefined;
+      if (restored) {
+        earlierRetryAt.current = earlierWait.current = 0;
+        setError("");
+        return Promise.resolve(restored);
+      }
+    }
     if ((delay > 0 && !options?.waitForRetry) || (!waits && (historyMissing.current || !canAsk()))) return Promise.resolve(undefined);
     const read: EarlierRead = { controller: new AbortController(), promise: Promise.resolve(undefined), waits };
     earlierInFlight.current = read;

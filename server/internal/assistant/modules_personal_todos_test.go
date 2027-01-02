@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -434,7 +435,7 @@ func TestPersonalTodosReminderLoopAcrossLiveSwitches(t *testing.T) {
 	awaitReminder(string(first.ID))
 	awaitReminder(string(mixed.ID))
 	switchTestModule(t, e.s, personalModuleID, false)
-	created := personalRequest[struct{ Todo Todo }](t, e, "POST", "/api/v1/todos", schedule("Core reminder while off"), 200)
+	created := personalRequest[struct{ Todo todobook.Todo }](t, e, "POST", "/api/v1/todos", schedule("Core reminder while off"), 200)
 	awaitReminder(created.Todo.ID)
 	switchTestModule(t, e.s, personalModuleID, true)
 	next := personalRequest[personalItemResponse](t, e, "POST", personalItems, schedule("Another checklist reminder"), 201).Item

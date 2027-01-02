@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/delivered"
-	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings/prvalidation"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -30,7 +28,7 @@ func (s *Service) observeWorkspaceMerge(ctx context.Context, todo string, status
 	if status.State != "merged" || proof == nil || !todobook.MergeProofURLMatches(status.URL, proof.PRURL) {
 		return
 	}
-	managedworkspace.SaveWorkspaceDeliveryMerge(ctx, s.store(), s.managerIdentity(), todo, *proof, &s.todos.reclaimWake, s.logf)
+	s.book().SaveWorkspaceDeliveryMerge(ctx, s.store(), s.managerIdentity(), todo, *proof, s.logf)
 }
 
 // prExclusions combines explicit non-delivery roles with removal receipts. Receipts and saved URLs use the same
@@ -62,7 +60,7 @@ func (s *Service) todoRepositoryBindings(ctx context.Context, todoID string) ([]
 }
 
 // todoDeliveryPRs returns the deduplicated set of bound and legacy delivery PR URLs using local state only.
-func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error) {
+func (s *Service) todoDeliveryPRs(ctx context.Context, t todobook.Todo) ([]string, error) {
 	bound, err := s.todoRepositoryBindings(ctx, t.ID)
 	if err != nil {
 		return nil, err
@@ -75,12 +73,12 @@ func (s *Service) todoDeliveryPRs(ctx context.Context, t Todo) ([]string, error)
 	return deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation), nil
 }
 
-func deliveryPRURLsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
+func deliveryPRURLsExcept(t todobook.Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
 	links, _, _ := repository.LinkedDeliveryRefs(bound, taskapp.NormalizePRURL)
 	return deliveryPRURLs(t, links, excluded, prvalidation.Settings{})
 }
 
-func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]bool, prVal prvalidation.Settings) []string {
+func deliveryPRURLs(t todobook.Todo, links []repository.TaskLink, excluded map[string]bool, prVal prvalidation.Settings) []string {
 	return taskapp.DeliveryPRs(links, append([]string{t.PRURL}, t.PRs...), excluded, taskapp.NormalizePRURL, func(url string) bool {
 		return todobook.CiPRURL.MatchString(url) || repository.OtherReviewLink(url) || taskapp.PRKey(url) != "" || prVal.MatchesPRURL(url)
 	})
@@ -88,7 +86,7 @@ func deliveryPRURLs(t Todo, links []repository.TaskLink, excluded map[string]boo
 
 // todoPrerequisiteMergedPRs uses the same repository membership and PR observations as repo_gate.
 // Tasks predating repository bindings fall back to their legacy delivery PRs.
-func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t Todo) ([]string, error) {
+func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t todobook.Todo) ([]string, error) {
 	bound, err := s.todoRepositoryBindings(ctx, t.ID)
 	if err != nil {
 		return nil, err
@@ -100,7 +98,7 @@ func (s *Service) todoPrerequisiteMergedPRs(ctx context.Context, t Todo) ([]stri
 	return prerequisiteMergedPRsExcept(t, bound, excluded), nil
 }
 
-func prerequisiteMergedPRsExcept(t Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
+func prerequisiteMergedPRsExcept(t todobook.Todo, bound []repository.TaskRepository, excluded map[string]bool) []string {
 	if len(bound) > 0 {
 		_, merged := assessRepoDelivery(buildRepoGateInputs(t, bound))
 		return merged
@@ -116,7 +114,7 @@ func prerequisiteMergedPRsExcept(t Todo, bound []repository.TaskRepository, excl
 }
 
 // todoObservedMergedPRs collects historical delivery evidence for display after a prerequisite is otherwise satisfied.
-func todoObservedMergedPRs(t Todo, delivery []string, excluded map[string]bool) []string {
+func todoObservedMergedPRs(t todobook.Todo, delivery []string, excluded map[string]bool) []string {
 	seen := map[string]bool{}
 	var out []string
 	add := func(u string) {
@@ -144,7 +142,7 @@ func todoObservedMergedPRs(t Todo, delivery []string, excluded map[string]bool) 
 	return out
 }
 
-func (s *Service) observedMergedPRs(ctx context.Context, t Todo, delivery []string) []string {
+func (s *Service) observedMergedPRs(ctx context.Context, t todobook.Todo, delivery []string) []string {
 	excluded, err := s.stagePRExclusions(ctx, t.ID)
 	if err != nil {
 		return nil // unavailable role evidence must not turn historical references into delivery display
@@ -154,7 +152,7 @@ func (s *Service) observedMergedPRs(ctx context.Context, t Todo, delivery []stri
 
 // prerequisiteSatisfied checks completion or genuine delivery for legacy after edges and acceptance-gated requests.
 // The readiness callers still pass the graduated experiment flag.
-func (s *Service) prerequisiteSatisfied(ctx context.Context, dep Todo, requireAccepted, _ bool) (prompts.SupervisePrerequisite, bool, error) {
+func (s *Service) prerequisiteSatisfied(ctx context.Context, dep todobook.Todo, requireAccepted, _ bool) (prompts.SupervisePrerequisite, bool, error) {
 	if dep.Cancelled() || dep.StartError != "" || requireAccepted && !todoPrerequisiteAccepted(dep) {
 		return prompts.SupervisePrerequisite{}, false, nil
 	}
@@ -172,14 +170,14 @@ func (s *Service) prerequisiteSatisfied(ctx context.Context, dep Todo, requireAc
 	return p, true, nil
 }
 
-func todoPrerequisiteAccepted(t Todo) bool {
+func todoPrerequisiteAccepted(t todobook.Todo) bool {
 	review := triageLatestReview(t.Supervision)
 	return t.DoneAt != nil && t.DoneBy == db.DoneByReview && t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewAccepted && (review == nil || !review.Cannot)
 }
 
 func (s *Service) todoAfterOutcomes(result todoReadiness) []prompts.SupervisePrerequisite {
 	return taskapp.AfterOutcomes(result.prerequisiteIDs, result.prerequisites, func(id string) prompts.SupervisePrerequisite {
-		dep, _ := s.todoNow(id)
+		dep, _ := s.book().Now(id)
 		p := prompts.SupervisePrerequisite{ID: id, Title: dep.Title}
 		if dep.DoneAt != nil || dep.Cancelled() || dep.StartError != "" {
 			p.Reason, _ = parentCloseoutChildOutcome(dep)
@@ -190,12 +188,12 @@ func (s *Service) todoAfterOutcomes(result todoReadiness) []prompts.SupervisePre
 
 // checkTodoAfterReady checks whether candidate is an open, unstarted dependent to-do whose after prerequisites are
 // all satisfied, distinguishing a transient store read failure (err != nil) from a genuinely unready/ineligible to-do.
-func (s *Service) checkTodoAfterReady(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, bool, error) {
+func (s *Service) checkTodoAfterReady(ctx context.Context, candidate todobook.Todo) ([]prompts.SupervisePrerequisite, bool, error) {
 	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
 	return prereqs, key != "" && !slices.ContainsFunc(prereqs, prompts.SupervisePrerequisite.NeedsAttention), err
 }
 
-func (s *Service) checkTodoAfterReadyRound(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, string, error) {
+func (s *Service) checkTodoAfterReadyRound(ctx context.Context, candidate todobook.Todo) ([]prompts.SupervisePrerequisite, string, error) {
 	if candidate.DoneAt != nil || candidate.Cancelled() || candidate.StartError != "" ||
 		candidate.IsConcern() || isAskTodo(candidate.ID) {
 		return nil, "", nil
@@ -232,7 +230,7 @@ func (s *Service) checkTodoAfterReadyRound(ctx context.Context, candidate Todo) 
 }
 
 // todoAfterReadyState is checkTodoAfterReady when callers only need a boolean readiness verdict.
-func (s *Service) todoAfterReadyState(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, bool) {
+func (s *Service) todoAfterReadyState(ctx context.Context, candidate todobook.Todo) ([]prompts.SupervisePrerequisite, bool) {
 	prereqs, ready, err := s.checkTodoAfterReady(ctx, candidate)
 	return prereqs, ready && err == nil
 }
@@ -246,7 +244,7 @@ func (s *Service) todoAfterReadyState(ctx context.Context, candidate Todo) ([]pr
 // requiring a real owner Pass. A prerequisite that is merely open work, cancelled or failed blocks the advisory.
 // Merged-PR-but-not-closed prerequisites stay on the strict PR-merge wake path and are conservatively not counted
 // here, so this round needs no repository/forge reads and stays cheap on every sweep.
-func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate Todo) ([]prompts.SupervisePrerequisite, string, error) {
+func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate todobook.Todo) ([]prompts.SupervisePrerequisite, string, error) {
 	if candidate.DoneAt != nil || candidate.Cancelled() || candidate.StartError != "" ||
 		candidate.IsConcern() || isAskTodo(candidate.ID) {
 		return nil, "", nil
@@ -275,7 +273,7 @@ func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate Todo) (
 	// open dependents do not, so the periodic sweep skips the per-prerequisite repository reads below for them.
 	hasUserCheck := false
 	for _, id := range ids {
-		if dep, ok := s.todoNow(id); ok && dep.Supervision != nil && dep.Supervision.StateOf(dep) == todobook.ReviewUserCheck {
+		if dep, ok := s.book().Now(id); ok && dep.Supervision != nil && dep.Supervision.StateOf(dep) == todobook.ReviewUserCheck {
 			hasUserCheck = true
 			break
 		}
@@ -285,7 +283,7 @@ func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate Todo) (
 	}
 	edges := make([]delivered.Edge, 0, len(ids))
 	for _, id := range ids {
-		dep, ok := s.todoNow(id)
+		dep, ok := s.book().Now(id)
 		if !ok {
 			return nil, "", nil
 		}
@@ -316,7 +314,7 @@ func (s *Service) checkTodoDeliveredRound(ctx context.Context, candidate Todo) (
 
 // todoUserCheckRoundAt names the owner-verification round a user_check prerequisite is in: the acceptance review
 // that opened it when available, else the supervision ledger's last update.
-func todoUserCheckRoundAt(t Todo) time.Time {
+func todoUserCheckRoundAt(t todobook.Todo) time.Time {
 	if t.Supervision == nil {
 		return time.Time{}
 	}
@@ -362,31 +360,24 @@ func (s *Service) resetTodoReadyWake(ctx context.Context, todoID string) {
 	delete(b.sent, sigID)
 	b.mu.Unlock()
 
-	s.todos.markers.ResetReady(ctx, todoID)
+	s.book().ResetReadyMarker(ctx, todoID)
 
 	s.clearTodoReadyDedup(ctx, todoID)
 }
 
-func todoReadyKey(candidate Todo) string {
+func todoReadyKey(candidate todobook.Todo) string {
 	return afterwake.AfterKey(cleanIDs(candidate.After), candidate.ReopenedAt, nil, "")
 }
 
 // A new prerequisite completion or reopen starts a new readiness round.
-func (s *Service) todoReadyRound(candidate Todo, blockerRound string) string {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return afterwake.AfterKey(cleanIDs(candidate.After), candidate.ReopenedAt, func(id string) *time.Time {
-		if dep := s.todos.todos[id]; dep != nil {
-			return dep.ReopenedAt
-		}
-		return nil
-	}, blockerRound)
+func (s *Service) todoReadyRound(candidate todobook.Todo, blockerRound string) string {
+	return s.book().ReadyRound(candidate, blockerRound)
 }
 
 // todoReadySupervisor resolves the owning supervisor conversation (Leader or Main chat) for an unstarted dependent
 // to-do. A to-do owned by a task leader agent returns "" so leaderRoute delivers to that agent; otherwise Main-owned
 // to-dos go directly to cfg.Main (never to the background supervisor).
-func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candidate Todo) string {
+func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candidate todobook.Todo) string {
 	isLiveConversation := func(id string) bool {
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || s.isLeaderRef(id) {
 			return false
@@ -402,7 +393,7 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 		return false
 	}
 
-	supervisor := supervisorOf(candidate)
+	supervisor := todobook.SupervisorOf(candidate)
 	if supervisor != "" && s.isLeaderRef(supervisor) {
 		return "" // leaderRoute delivers to the task leader Agent.
 	}
@@ -411,8 +402,8 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 		conversation = candidate.ConversationID
 	}
 	return afterwake.AfterOwner(cfg.Main, supervisor, candidate.DirectionID, candidate.Origin, conversation, candidate.PartOf, cleanIDs(candidate.After), isLiveConversation, func(id string) string {
-		if dep, ok := s.todoNow(id); ok {
-			for _, owner := range []string{supervisorOf(dep), dep.Origin} {
+		if dep, ok := s.book().Now(id); ok {
+			for _, owner := range []string{todobook.SupervisorOf(dep), dep.Origin} {
 				if s.supervisionRoleOf(ctx, owner).IsLeader() {
 					return owner
 				}
@@ -425,7 +416,7 @@ func (s *Service) todoReadySupervisor(ctx context.Context, cfg Settings, candida
 // End only the wait that was current when the supervisor was notified.
 // A newer report, a new park or a decision-only advisory must survive replay.
 func (s *Service) releaseAfterWait(ctx context.Context, g supervisequeue.Signal, predates func(time.Time) bool) error {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || (!t.WaitingAfter() && !t.ParkedAfter() && !(t.WaitingKind == db.WaitingKindExternal && len(t.After) > 0)) {
 		return nil
 	}
@@ -435,22 +426,19 @@ func (s *Service) releaseAfterWait(ctx context.Context, g supervisequeue.Signal,
 	}
 	if t.ParkedAfter() && !predates(t.Supervision.Parking().At) {
 		var changed bool
-		_, changed, err = s.updateSupervisionGuardedAt(ctx, t.ID, time.Now().UTC(), func(cur Todo) bool {
-			return cur.DoneAt == nil && slices.Equal(cur.After, t.After) && cur.ParkedAfter() && cur.Supervision.Parking().At.Equal(t.Supervision.Parking().At)
-		}, func(v *Supervision) bool {
-			v.State = ""
-			if v.Round > 0 {
-				v.State = todobook.ReviewRework
-			}
-			return true
-		})
+		var out todobook.LedgerResult
+		out, changed, err = s.book().ReleaseReviewWait(ctx, t.ID, t, s.supervisionDB(), s.todoDB() != nil)
+		if err == nil && changed {
+			s.ledgerCommitEffects(ctx, t.ID, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
 		if err == nil && changed {
 			s.dropPendingSignals(t.ID, supervisequeue.SigParkedDue)
 			s.logf("task %s: prerequisites satisfied, dependency park ended", t.ID)
 		}
 	}
 	if err == nil && t.WaitingAfter() && !predates(t.RuntimeAt) {
-		_, err = s.changeTaskRuntime(ctx, t.ID, func(cur *Todo, f stages.Follower) (bool, error) {
+		_, err = s.changeTaskRuntime(ctx, t.ID, func(cur *todobook.Todo, f stages.Follower) (bool, error) {
 			return s.stages().PrerequisitesDone(ctx, t.ID, t.After, t.RuntimeAt, func() bool { return slices.Equal(cur.After, t.After) }, f)
 		})
 	}
@@ -482,12 +470,12 @@ func (s *Service) todoReadyTold(ctx context.Context, list []supervisequeue.Signa
 	for _, g := range ready {
 		delivered = append(delivered, wakemarks.NewDelivered(g.Todo, g.Key, g.To))
 	}
-	s.todos.markers.RememberReady(ctx, delivered)
+	s.book().RememberReadyMarkers(ctx, delivered)
 }
 
 // maybeEmitTodoReady evaluates candidate and, if ready and not already woken for its current after set, queues a
 // todo_ready supervision signal for its owning supervisor conversation.
-func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
+func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate todobook.Todo) {
 	g, recorded, err := s.todoReadySignal(ctx, candidate)
 	if err != nil {
 		s.logf("todo_ready: check wake for %s: %v", candidate.ID, err)
@@ -500,7 +488,7 @@ func (s *Service) maybeEmitTodoReady(ctx context.Context, candidate Todo) {
 	}
 }
 
-func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervisequeue.Signal, bool, error) {
+func (s *Service) todoReadySignal(ctx context.Context, candidate todobook.Todo) (supervisequeue.Signal, bool, error) {
 	prereqs, key, err := s.checkTodoAfterReadyRound(ctx, candidate)
 	if err != nil {
 		return supervisequeue.Signal{}, false, err
@@ -514,7 +502,7 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 			return supervisequeue.Signal{}, false, err
 		}
 	}
-	if recorded, err := s.todos.markers.ReadyRecorded(ctx, candidate.ID, key); recorded || err != nil {
+	if recorded, err := s.book().ReadyRecorded(ctx, candidate.ID, key); recorded || err != nil {
 		return supervisequeue.Signal{}, recorded, err
 	}
 	// The sweep takes a snapshot before reading the plans and prerequisites. A workspace waiter can
@@ -522,11 +510,11 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 	if s.tasks.workspaces.Dispatching(candidate.ID) {
 		return supervisequeue.Signal{}, false, nil
 	}
-	current, ok := s.todoNow(candidate.ID)
+	current, ok := s.book().Now(candidate.ID)
 	if !ok || current.DoneAt != nil || current.Cancelled() || current.StartError != "" || current.BusyForAfter() ||
 		!slices.Equal(current.After, candidate.After) || current.DirectionID != candidate.DirectionID ||
 		current.PlanID != candidate.PlanID || current.Origin != candidate.Origin ||
-		!topology.SameCompletion(todoRowOf(current), todoRowOf(candidate)) {
+		!topology.SameCompletion(todobook.RowFromTodo(current), todobook.RowFromTodo(candidate)) {
 		return supervisequeue.Signal{}, false, nil
 	}
 	return supervisequeue.Signal{
@@ -538,7 +526,7 @@ func (s *Service) todoReadySignal(ctx context.Context, candidate Todo) (supervis
 	}, false, nil
 }
 
-func (s *Service) todoReadyDetail(ctx context.Context, candidate Todo, prereqs []prompts.SupervisePrerequisite) string {
+func (s *Service) todoReadyDetail(ctx context.Context, candidate todobook.Todo, prereqs []prompts.SupervisePrerequisite) string {
 	var merged []string
 	for _, p := range prereqs {
 		merged = append(merged, p.MergedPRs...)
@@ -564,26 +552,11 @@ func (s *Service) evaluateTodoAfterDependents(ctx context.Context, prereqID stri
 		s.evaluateTodoAdvisories(ctx, prereqID, summary.failedDependents)
 		return
 	}
-	s.todos.mu.RLock()
-	var prereq Todo
-	var hasPrereq bool
-	if p, ok := s.todos.todos[prereqID]; ok {
-		prereq, hasPrereq = copyTodoLocked(p), true
-	}
-	var candidates []Todo
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && slices.Contains(t.After, prereqID) {
-			candidates = append(candidates, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+	prereq, hasPrereq, candidates := s.book().Dependents(prereqID)
 	for _, c := range candidates {
 		s.maybeEmitTodoReady(ctx, c)
 		if hasPrereq && needsUserWakeEligible(c) {
-			s.todos.mu.RLock()
-			requireAccepted := c.PartOf != "" && s.hasRequestGateLocked(c.PartOf)
-			s.todos.mu.RUnlock()
+			requireAccepted := c.PartOf != "" && s.book().HasRequestGate(c.PartOf)
 			if p, ok, err := s.prerequisiteSatisfied(ctx, prereq, requireAccepted, true); err == nil && ok {
 				summary := "Prerequisite " + p.Title + " (" + p.ID + ") is now " + p.Reason
 				if len(p.MergedPRs) > 0 {
@@ -601,7 +574,7 @@ func (s *Service) sweepTodoAfterReady(ctx context.Context) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	s.todos.markers.PruneReady(ctx, s.todos.closedWakeIDs)
+	s.book().PruneReadyMarkers(ctx)
 	var failed map[string]bool
 	if st := s.todoBlockerDB(); st != nil {
 		rows, err := st.ListActiveTodoBlockers(ctx)
@@ -616,17 +589,7 @@ func (s *Service) sweepTodoAfterReady(ctx context.Context) {
 
 // failedTodoDependents includes canonical edges that are absent from the in-memory After list.
 func (s *Service) failedTodoDependents(rows []db.TodoBlockerRow) map[string]bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	failed := make(map[string]bool)
-	for _, row := range rows {
-		if row.Kind == topology.TodoDone {
-			if dep := s.todos.todos[row.TargetRef]; dep != nil && (dep.Cancelled() || dep.StartError != "") {
-				failed[row.TodoID] = true
-			}
-		}
-	}
-	return failed
+	return s.book().FailedDependents(rows)
 }
 
 func (s *Service) evaluateTodoDeliveredDependents(ctx context.Context, prereqID string) {
@@ -635,39 +598,8 @@ func (s *Service) evaluateTodoDeliveredDependents(ctx context.Context, prereqID 
 
 // evaluateTodoAdvisories checks each candidate once, including all legacy edges on a full sweep.
 func (s *Service) evaluateTodoAdvisories(ctx context.Context, prereqID string, failed map[string]bool) {
-	s.todos.mu.RLock()
-	var candidates []Todo
-	for _, t := range s.todos.todos {
-		legacy := len(t.After) > 0 && (prereqID == "" || slices.Contains(t.After, prereqID))
-		if t.DoneAt == nil && (legacy || failed[t.ID]) {
-			candidates = append(candidates, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
+	candidates := s.book().AdvisoryCandidates(prereqID, failed)
 	for _, c := range candidates {
 		s.maybeEmitTodoReady(ctx, c)
 	}
-}
-
-// closedWakeIDs returns the batch todo ids that are missing or done, reading the book under its read lock. It returns
-// nil when the book has not loaded so callers never prune against an empty snapshot. Each marker family calls this
-// exactly once per prune batch while holding its own marker lock.
-func (b *todoBook) closedWakeIDs(ids []string) map[string]bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if !b.loaded {
-		return nil
-	}
-	var closed map[string]bool
-	for _, id := range ids {
-		t := b.todos[id]
-		if t == nil || t.DoneAt != nil {
-			if closed == nil {
-				closed = map[string]bool{}
-			}
-			closed[id] = true
-		}
-	}
-	return closed
 }

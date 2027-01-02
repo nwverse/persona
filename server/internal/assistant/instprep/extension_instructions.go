@@ -164,11 +164,14 @@ func NewVariantInputs(full, workGuide, viewsGuide string, nonClaude nodeproto.As
 // VariantOutputs holds the full inline payloads (always populated for backward compatibility and fallback)
 // plus the optional indexed payload when indexed mode materialized at least one large extension.
 type VariantOutputs struct {
-	claudeMD     string
-	workGuideMD  string
-	viewsGuideMD string
-	nonClaude    nodeproto.AssistantInstructionVariants
-	index        *nodeproto.ExtensionInstructionsIndex
+	digests, guidesDigest, language, baseline string
+	files                                     bool
+	approved                                  map[string]string
+	claudeMD                                  string
+	workGuideMD                               string
+	viewsGuideMD                              string
+	nonClaude                                 nodeproto.AssistantInstructionVariants
+	index                                     *nodeproto.ExtensionInstructionsIndex
 }
 
 // ClaudeMD returns the full inline CLAUDE.md text.
@@ -312,24 +315,39 @@ func isPhoneSystemOpTool(name string) bool {
 // SkillDigests summarizes the plugin skills payload from plugins.assistant so prepareSpaceIf can skip
 // redundant assistant.prepare calls when nothing changed.
 func SkillDigests(raw json.RawMessage) (digests string, files bool) {
+	digests, files, _ = (Workspace{}).skillInventory(raw)
+	return digests, files
+}
+
+func (w Workspace) skillInventory(raw json.RawMessage) (digests string, files bool, approved map[string]string) {
 	var skills []struct {
-		Name    string              `json:"name"`
-		Plugin  string              `json:"plugin"`
-		Digest  string              `json:"digest"`
-		Files   map[string]struct{} `json:"files"`
-		Granted bool                `json:"granted"`
+		Rule    *assistantwire.SkillRule   `json:"operating_rule,omitempty"`
+		Name    string                     `json:"name"`
+		Plugin  string                     `json:"plugin"`
+		Digest  string                     `json:"digest"`
+		Files   map[string]json.RawMessage `json:"files"`
+		Granted bool                       `json:"granted"`
 	}
-	_ = json.Unmarshal(raw, &skills) // null from a manager without plugins: none
+	if len(raw) > 0 && json.Unmarshal(raw, &skills) != nil {
+		return "", true, nil
+	}
 	var b strings.Builder
 	for _, sk := range skills {
 		fmt.Fprintf(&b, "%s/%s %s", sk.Plugin, sk.Name, sk.Digest)
 		if sk.Granted {
 			b.WriteString(" granted")
 		}
+		if w.admits(sk.Rule) {
+			if approved == nil {
+				approved = map[string]string{}
+			}
+			approved[sk.Name] = sk.Rule.Source
+			fmt.Fprintf(&b, " shared %s", sk.Rule.Source)
+		}
 		b.WriteString("\n")
 		files = files || len(sk.Files) > 0
 	}
-	return b.String(), files
+	return b.String(), files, approved
 }
 
 func sanitizeGuideSlug(ext string) string {

@@ -39,8 +39,7 @@ func setupModelPolicyHubWithLaunchers(t *testing.T, nodeLaunchers []any) (*Hub, 
 	h := newTestHub(t)
 	h.store = &batchAssistantStore{assistantStore: &assistantStore{memStore: newMemStore(), cfg: assistant.Settings{MachineID: "box"}}}
 	m := newMachine(h, MachineConfig{ID: "box", Name: "Work Box"})
-	h.byID["box"] = m
-	h.machines = append(h.machines, m)
+	h.reg().AddRosterMachine("box", m)
 
 	hubIn, nodeOut := io.Pipe()
 	nodeIn, hubOut := io.Pipe()

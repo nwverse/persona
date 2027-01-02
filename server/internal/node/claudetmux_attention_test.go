@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/tmux"
@@ -41,7 +42,7 @@ func TestTmuxClaudeWaitingOnADialogIsNotComputerOnly(t *testing.T) {
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	n.hosts.Set(append(n.hosts.All(), newTmuxHostWithClient(tmux.Client{Bin: bin}))...)
+	n.hosts.Set(append(n.hosts.All(), termhost.NewTmuxHost(tmux.Client{Bin: bin}))...)
 
 	p := bgTranscript(t, home, home, sidA, "remove the build")
 	inbox := newFakeInbox(t, p)

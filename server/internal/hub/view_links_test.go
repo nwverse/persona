@@ -27,8 +27,7 @@ func TestViewLinkMintAndReadOnlyEnforcement(t *testing.T) {
 	m := readOnlyFakeNode(t, time.Now().UTC())
 	m.hub = h
 	m.sessions = []proto.Session{{SessionID: "s1", MachineID: "m1", Title: "Main chat", Assistant: true}}
-	h.machines = []*Machine{m}
-	h.byID["m1"] = m
+	h.reg().SetRosterMachine("m1", m)
 	mux := h.routes()
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)

@@ -15,7 +15,7 @@ func TestTopicOpenedOnLegacyDirectMessageKeepsItsOwnBinding(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	const ttl = time.Hour
 	const chat, root, thread = "direct-chat", "root-message", "direct-chat:root-message"
-	chatKey, topicKey := channelroute.DirectKey(chat), channelroute.TopicKey(chat, root)
+	chatKey, topicKey := channelroute.DirectKey(chat), channel.TopicKey(chat, root)
 	main := assistantwire.ChannelTopic{Generation: 3, Binding: assistantwire.ChannelThreadBinding{
 		MachineID: "server", SessionID: "main-session", At: now.Add(-time.Minute),
 	}}
@@ -32,7 +32,7 @@ func TestTopicOpenedOnLegacyDirectMessageKeepsItsOwnBinding(t *testing.T) {
 
 	for _, name := range []string{"no root anchor", "with root anchor"} {
 		t.Run(name, func(t *testing.T) {
-			var anchors channelroute.Anchors
+			var anchors channel.Anchors
 			var wantSession string
 			if name == "with root anchor" {
 				wantSession = string(main.Binding.SessionID)
@@ -66,7 +66,7 @@ func TestHybridTopicDoesNotJoinLegacySharedTopic(t *testing.T) {
 	view := sharedDMView()
 	hybrid := sharedDMRouting(t, view, channel.PrivatePolicyPerChat(), channel.GroupPolicyHybrid())
 	shared := sharedDMRouting(t, view, channel.PrivatePolicyPerChat(), channel.GroupPolicyShared())
-	topicA, topicB := channelroute.TopicKey(chat, rootA), channelroute.TopicKey(chat, rootB)
+	topicA, topicB := channel.TopicKey(chat, rootA), channel.TopicKey(chat, rootB)
 	// Hybrid saved both the alias and StructuredKey for A. Old shared saved B's structured alias in the index,
 	// but omitted the entity's StructuredKey. Both saved conversations must survive when A later reports B's thread.
 	stored := &assistantwire.ChannelTopics{
@@ -100,7 +100,7 @@ func TestDirectChatWithNewChatIDOnlyReusesItsSingleOpaqueThread(t *testing.T) {
 	const ttl = time.Hour
 	const chat, thread = "direct-chat", "unstructured-thread"
 	chatKey := channelroute.DirectKey(chat)
-	otherTopic := channelroute.TopicKey(chat, "other-root")
+	otherTopic := channel.TopicKey(chat, "other-root")
 	old := assistantwire.ChannelTopic{Generation: 2, Binding: assistantwire.ChannelThreadBinding{
 		MachineID: "server", SessionID: "old-session", At: now,
 	}}

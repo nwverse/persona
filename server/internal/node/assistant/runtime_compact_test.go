@@ -26,7 +26,7 @@ func TestRuntimeCompactKeepsTheSendingGeneration(t *testing.T) {
 	if !running.Compaction.Running() {
 		t.Fatal("no running snapshot")
 	}
-	runs.Checkpoint("other", row.SessionID)
+	runs.Checkpoint("other", row.SessionID, "first")
 	select {
 	case <-c.Checkpoint():
 		t.Fatal("another connection released held input")

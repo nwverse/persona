@@ -35,21 +35,21 @@ func scopeFixture(t *testing.T) (*Service, *fakeHub) {
 	ended := now.Add(-2 * time.Hour)
 	for i := range 14 {
 		at := now.Add(-time.Duration(i) * time.Minute)
-		putTodo(s, Todo{ID: fmt.Sprintf("todo_other_%02d", i), Title: fmt.Sprintf("other task %02d", i), Origin: "other",
-			CreatedAt: at, UpdatedAt: at, Supervision: &Supervision{Supervisor: "other"}})
+		putTodo(s, todobook.Todo{ID: fmt.Sprintf("todo_other_%02d", i), Title: fmt.Sprintf("other task %02d", i), Origin: "other",
+			CreatedAt: at, UpdatedAt: at, Supervision: &todobook.Supervision{Supervisor: "other"}})
 	}
 	old := now.Add(-48 * time.Hour)
-	putTodo(s, Todo{ID: "todo_personal", Title: "personal errand", CreatedAt: old, UpdatedAt: old})
-	putTodo(s, Todo{ID: "todo_side_done", Title: "side finished task", Origin: "side", CreatedAt: old, UpdatedAt: ended,
-		DoneAt: &ended, DoneBy: db.DoneByAuto, Supervision: &Supervision{Supervisor: "side"}})
-	putTodo(s, Todo{ID: "todo_side_open", Title: "side open task", Origin: "side", CreatedAt: old.Add(-time.Hour),
-		UpdatedAt: old, Supervision: &Supervision{Supervisor: "side"}})
-	putTodo(s, Todo{ID: "todo_side_watch", Title: "side supervises this", Origin: "other", CreatedAt: old, UpdatedAt: old,
-		Supervision: &Supervision{Supervisor: "side"}})
-	putTodo(s, Todo{ID: "todo_lead_own", Title: "leader hands out", Origin: "lead", CreatedAt: old, UpdatedAt: old,
-		Supervision: &Supervision{Supervisor: "lead"}})
-	putTodo(s, Todo{ID: "todo_lead_watch", Title: "leader supervises", Origin: "main", CreatedAt: old, UpdatedAt: old,
-		Supervision: &Supervision{Supervisor: "lead"}})
+	putTodo(s, todobook.Todo{ID: "todo_personal", Title: "personal errand", CreatedAt: old, UpdatedAt: old})
+	putTodo(s, todobook.Todo{ID: "todo_side_done", Title: "side finished task", Origin: "side", CreatedAt: old, UpdatedAt: ended,
+		DoneAt: &ended, DoneBy: db.DoneByAuto, Supervision: &todobook.Supervision{Supervisor: "side"}})
+	putTodo(s, todobook.Todo{ID: "todo_side_open", Title: "side open task", Origin: "side", CreatedAt: old.Add(-time.Hour),
+		UpdatedAt: old, Supervision: &todobook.Supervision{Supervisor: "side"}})
+	putTodo(s, todobook.Todo{ID: "todo_side_watch", Title: "side supervises this", Origin: "other", CreatedAt: old, UpdatedAt: old,
+		Supervision: &todobook.Supervision{Supervisor: "side"}})
+	putTodo(s, todobook.Todo{ID: "todo_lead_own", Title: "leader hands out", Origin: "lead", CreatedAt: old, UpdatedAt: old,
+		Supervision: &todobook.Supervision{Supervisor: "lead"}})
+	putTodo(s, todobook.Todo{ID: "todo_lead_watch", Title: "leader supervises", Origin: "main", CreatedAt: old, UpdatedAt: old,
+		Supervision: &todobook.Supervision{Supervisor: "lead"}})
 	if !s.accept.Ready(context.Background()) {
 		t.Fatal("acceptance book not loaded")
 	}
@@ -197,7 +197,7 @@ func TestScopeSnapshotLeavesOutPersonalTodos(t *testing.T) {
 	f.settings = &Settings{Main: "main"}
 	s := newStorelessService(t, f)
 	old := time.Now().Add(-48 * time.Hour)
-	putTodo(s, Todo{ID: "todo_personal", Title: "personal errand", CreatedAt: old, UpdatedAt: old})
+	putTodo(s, todobook.Todo{ID: "todo_personal", Title: "personal errand", CreatedAt: old, UpdatedAt: old})
 	side := scopedContext(t, s, "side")
 	if !strings.Contains(side, "要它新查、新做或改方向才用 agent_send）：没有\n") {
 		t.Errorf("no empty task line for a side conversation with only a personal to-do open:\n%s", side)
@@ -244,10 +244,10 @@ func TestLiveSnapshotBacklogScopesKnowledgeAndRoutines(t *testing.T) {
 	overdue := now.Add(-time.Hour)
 	for i := range 34 {
 		created := fitNow.Add(time.Duration(i) * time.Minute)
-		todo := Todo{ID: fmt.Sprintf("todo_backlog_%08d", i), Origin: "side", CreatedAt: created, UpdatedAt: created,
+		todo := todobook.Todo{ID: fmt.Sprintf("todo_backlog_%08d", i), Origin: "side", CreatedAt: created, UpdatedAt: created,
 			Title: fmt.Sprintf("Unstarted example %02d with a detailed title about future work", i)}
 		if i < 6 {
-			todo.Supervision = &Supervision{Supervisor: "lead"}
+			todo.Supervision = &todobook.Supervision{Supervisor: "lead"}
 		}
 		switch i {
 		case 0:
@@ -266,13 +266,13 @@ func TestLiveSnapshotBacklogScopesKnowledgeAndRoutines(t *testing.T) {
 	}
 	f.setSessions("server", append(slices.Clone(active), proto.Session{SessionID: "side", MachineID: "server"})...)
 	for _, agent := range active {
-		putTodo(s, Todo{ID: "todo_" + agent.SessionID, Title: "Active " + agent.SessionID, CreatedAt: fitNow.Add(-time.Hour),
-			UpdatedAt: now, Origin: "side", Supervision: &Supervision{Supervisor: "lead"},
-			Agents: []TodoAgent{{MachineID: "server", SessionID: agent.SessionID, LinkedAt: now}}})
+		putTodo(s, todobook.Todo{ID: "todo_" + agent.SessionID, Title: "Active " + agent.SessionID, CreatedAt: fitNow.Add(-time.Hour),
+			UpdatedAt: now, Origin: "side", Supervision: &todobook.Supervision{Supervisor: "lead"},
+			Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: agent.SessionID, LinkedAt: now}}})
 	}
 	for _, state := range []string{todobook.ReviewNeedsUser, todobook.ReviewPending} {
-		putTodo(s, Todo{ID: "todo_" + state, Title: "Review example " + state, Origin: "side", CreatedAt: fitNow.Add(-time.Hour),
-			UpdatedAt: now, Supervision: &Supervision{Supervisor: "lead", State: state, UpdatedAt: now}})
+		putTodo(s, todobook.Todo{ID: "todo_" + state, Title: "Review example " + state, Origin: "side", CreatedAt: fitNow.Add(-time.Hour),
+			UpdatedAt: now, Supervision: &todobook.Supervision{Supervisor: "lead", State: state, UpdatedAt: now}})
 	}
 
 	s.snapshotStale()
@@ -313,7 +313,7 @@ func TestGoldenSnapshotBacklogLocale(t *testing.T) {
 			f.hello.Locale = locale
 			s := newStorelessService(t, f)
 			for i := range 4 {
-				putTodo(s, Todo{ID: fmt.Sprintf("todo_example_%d", i), Title: "Future work", Origin: "side", CreatedAt: fitNow})
+				putTodo(s, todobook.Todo{ID: fmt.Sprintf("todo_example_%d", i), Title: "Future work", Origin: "side", CreatedAt: fitNow})
 			}
 			text := s.contextSnapshot(t.Context(), "side", false, nil)
 			_, following, _ := strings.Cut(text, "\n") // the standalone backlog hint follows the time

@@ -19,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,7 +49,7 @@ const (
 
 // selfCheckSentAsUserArchiveStore is the sent-as-user audit partition bot candidates read.
 type selfCheckSentAsUserArchiveStore interface {
-	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error)
 }
 
 // northStarStore is the full readout capability the root required before preferring NorthStarCards. Keep every
@@ -438,6 +440,11 @@ const selfCheckBotArchive = "larkcli"
 func (c *Component) collectBotCandidates(ctx context.Context, since, until time.Time) []selfcheck.BotRuleCandidate {
 	h := c.host
 	st, ok := h.Store().(selfCheckSentAsUserArchiveStore)
+	if !ok {
+		if ss := sentstore.StoreOf(h.Store()); ss != nil {
+			st, ok = ss, true
+		}
+	}
 	if !ok {
 		return nil
 	}

@@ -24,7 +24,7 @@ func TestReconcileHeldSendsUsesTranscriptTake(t *testing.T) {
 	appendLines(t, p, `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-09T02:30:00Z","content":"`+text+`"}`)
 	n.heldSends.Add(id, text, dialogwire.HeldSend{From: "Release lead"}, dialogwire.HeldNoMode, true, time.Now(), offset)
 
-	n.heldSends.Reconcile(id, n.transcriptPath(id), "busy", time.Now())
+	n.heldSends.Reconcile(id, n.TranscriptPath(id), "busy", time.Now())
 	if _, _, ok := n.heldSends.Card(id, time.Now()); ok {
 		t.Fatal("Reconcile must drop the record once the transcript shows it taken")
 	}

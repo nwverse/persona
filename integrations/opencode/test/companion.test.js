@@ -4704,3 +4704,818 @@ test('companion assistant session.start preserves context and memory_dir on turn
   assert.deepEqual(permResults[1], { outcome: { outcome: 'selected', optionId: 'once' } })
   assert.equal(n.asked.length, 0)
 })
+
+test('assistant worker sessionPid tracks worker.session across platforms, clears on retirement, and fences stale or failed workers', async (t) => {
+  const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+  t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
+
+  // 1) Windows (ownTools === false): seed.id stays undefined because withTools() is skipped;
+  //    worker process restarts and retirement must still update and clear runtime.session_pids.
+  {
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'win32' })
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    const db = fakeV1Db()
+    const acp = new FakeAcpClient()
+    const workers = []
+    let nextPid = 51000
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: '/home/u',
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const child = new FakeAcpClient()
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        // Simulate a stop() that does not emit a trailing process(0) event.
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+        }
+        workers.push(child)
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    const started = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+    const sid = started.session.session_id
+    const workerAcp = workers[0]
+    await until('initial win32 sessionPid published', () => n.last('runtime.session_pids')?.pids?.[sid] === 51001)
+
+    // Crash and restart on the same worker: sessionPid must clear to absent and update to the new PID.
+    workerAcp.pid = 0
+    workerAcp.emit('process', 0)
+    await until('win32 sessionPid cleared on crash', () => !n.last('runtime.session_pids')?.pids?.[sid])
+
+    workerAcp.pid = 51999
+    workerAcp.emit('process', 51999)
+    await until('win32 sessionPid updated on restart', () => n.last('runtime.session_pids')?.pids?.[sid] === 51999)
+
+    // Close / retire worker: retiring() must clear sessionPid even without a stop() process(0) event.
+    await n.peer.call('session.close', { session_id: sid })
+    await until('win32 sessionPid cleared on close', () => !n.last('runtime.session_pids')?.pids?.[sid])
+  }
+
+  // 2) Duplicate-session start rollback (Linux/macOS): discarding a colliding worker must never
+  //    clobber the already-live session's runtime.session_pids entry.
+  // 3) Retirement + re-acquire + late process event from a retired worker:
+  //    retiring() clears sessionPid, re-acquire republishes the replacement PID, and late events
+  //    from the retired worker cannot overwrite or delete the replacement worker's PID.
+  {
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'linux' })
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    const db = fakeV1Db()
+    const acp = new FakeAcpClient()
+    const createdWorkers = []
+    let nextPid = 52000
+    const nextSessionIds = ['ses_live_owner', 'ses_live_owner', 'ses_fail_mode']
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: '/home/u',
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const child = new FakeAcpClient()
+        const idx = createdWorkers.length
+        if (idx === 3) child.failModeSet = 'plan'
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            // Emit process(pid) on start for workers 0 and 1; omit for worker 2 to also test loadOnce sync.
+            if (idx < 2) child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        child.newSession = async ({ cwd, mcpServers }) => {
+          const sessionId = nextSessionIds.shift() || `ses_extra_${idx}`
+          child.loadedSessions.add(sessionId)
+          return {
+            sessionId,
+            configOptions: [
+              { id: 'mode', category: 'mode', currentValue: 'build', options: [{ value: 'build', name: 'Build' }, { value: 'plan', name: 'Plan' }] },
+              { id: 'model', category: 'model', currentValue: 'opencode-go/claude-sonnet-4-6', options: child.configModels },
+            ],
+          }
+        }
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+          // Worker 1 (colliding start) emits process(0) on stop; worker 0 does not.
+          if (idx === 1) child.emit('process', 0)
+        }
+        createdWorkers.push(child)
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    // Start live session ses_live_owner (worker 0, pid 52001).
+    const liveStarted = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+    assert.equal(liveStarted.session.session_id, 'ses_live_owner')
+    await until('live sessionPid published', () => n.last('runtime.session_pids')?.pids?.ses_live_owner === 52001)
+
+    // Colliding second start returns ses_live_owner -> rejected, worker 1 discarded + emits process(0).
+    await assert.rejects(
+      n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true }),
+      /already-owned/,
+    )
+    // Give any queued notifications a turn to flush, then confirm live PID was NOT clobbered.
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      n.last('runtime.session_pids')?.pids?.ses_live_owner,
+      52001,
+      'discarding a colliding start worker must not clear the live session PID',
+    )
+
+    // Retire worker 0 without stop() emitting process(0): retiring() must still clear sessionPid.
+    const worker0 = createdWorkers[0]
+    await companion.assistantWorkers.discard(companion.live.get('ses_live_owner').worker)
+    await until('sessionPid cleared on retirement', () => !n.last('runtime.session_pids')?.pids?.ses_live_owner)
+
+    // Re-acquire ses_live_owner on send (worker 2, pid 52003, no process event during ensureStarted):
+    // loadOnce() must republish sessionPid alongside assistantPid.
+    await n.peer.call('session.send', { session_id: 'ses_live_owner', text: 'after retire', assistant: true })
+    await companion.live.get('ses_live_owner').tail
+    await until('replacement worker sessionPid published', () => n.last('runtime.session_pids')?.pids?.ses_live_owner === 52003)
+
+    // Late process events from retired worker 0 must be ignored and must never clobber worker 2.
+    worker0.emit('process', 0)
+    worker0.emit('process', 52001)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      n.last('runtime.session_pids')?.pids?.ses_live_owner,
+      52003,
+      'late process events from a retired worker must not overwrite or clear the active worker PID',
+    )
+
+    // Failed start after bind (setConfigOption rejects plan mode): rollback must clear sessionPid.
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: '/home/u/.persona/assistant',
+        assistant: true,
+        mode: 'plan',
+      }),
+    )
+    await until('failed start sessionPid cleared', () => !n.last('runtime.session_pids')?.pids?.ses_fail_mode)
+    assert.equal(n.last('runtime.session_pids')?.pids?.ses_live_owner, 52003)
+
+    // Failed visitor start during withTools() (missing personadBin -> visitor_unsupported):
+    // pre-bind startingSessionId is published before withTools() and rolled back on failure.
+    const visitorId = 'opencode-01a20000-0000-7000-8000-0000000000b4'
+    n.visitorRun = () => ['/usr/bin/env']
+    const seenSessionPids = []
+    const origSessionPid = companion.runtime.sessionPid
+    companion.runtime.sessionPid = (sid, pid) => {
+      if (sid === visitorId) seenSessionPids.push(pid)
+      return origSessionPid(sid, pid)
+    }
+    t.after(() => { companion.runtime.sessionPid = origSessionPid })
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: '/home/u/.persona/assistant',
+        assistant: true,
+        session_id: visitorId,
+      }),
+      (err) => err.code === 'visitor_unsupported',
+    )
+    assert.equal(seenSessionPids.length, 2, 'visitor start must publish pre-bind PID before withTools() and clear it on rollback')
+    assert.ok(seenSessionPids[0] > 0, 'pre-bind visitor sessionPid must be non-zero before withTools()')
+    assert.equal(seenSessionPids[1], 0, 'rolled-back visitor sessionPid must be cleared to 0')
+    await until('failed visitor start sessionPid cleared', () => !n.last('runtime.session_pids')?.pids?.[visitorId])
+    assert.equal(n.last('runtime.session_pids')?.pids?.ses_live_owner, 52003)
+
+    // Duplicate session_id for an already-live visitor/session must reject before spawning a worker or touching sessionPid.
+    const liveWorkerCount = createdWorkers.length
+    const dupGiven = 'opencode-01a20000-0000-7000-8000-0000000000c5'
+    companion.live.set(dupGiven, { id: dupGiven, assistant: true })
+    companion.runtime.sessionPid(dupGiven, 59999)
+    await until('dupGiven live PID set', () => n.last('runtime.session_pids')?.pids?.[dupGiven] === 59999)
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: '/home/u/.persona/assistant',
+        assistant: true,
+        session_id: dupGiven,
+      }),
+      /already-owned/,
+    )
+    assert.equal(createdWorkers.length, liveWorkerCount, 'duplicate given start must not spawn a new worker')
+    assert.equal(n.last('runtime.session_pids')?.pids?.[dupGiven], 59999, 'duplicate given start must not clobber live sessionPid')
+    companion.live.delete(dupGiven)
+    companion.runtime.sessionPid(dupGiven, 0)
+  }
+
+  // 4) Concurrent same-ID visitor retry during post-bind rollback:
+  //    when a failed start deletes `live` and awaits closeSession before retiring its detached worker,
+  //    neither a dying process event nor retiring() from the old worker may clear a concurrent retry's
+  //    pre-bind sessionPid (during withTools) or already-bound live sessionPid/assistantPid.
+  {
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: 'linux' })
+
+    const retryHome = mkdtempSync(join(tmpdir(), 'persona-opencode-pid-retry-'))
+    t.after(() => rmSync(retryHome, { recursive: true, force: true }))
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    n.visitorRun = () => ['/usr/bin/env']
+    const db = fakeV1Db()
+    const acp = new FakeAcpClient()
+    let nextPid = 53000
+    let workerIdx = 0
+
+    let enteredClose1, releaseClose1
+    let enteredRetry1WithTools, releaseRetry1WithTools
+    let enteredClose2, releaseClose2
+
+    const makeDeferred = () => {
+      let resolve
+      const promise = new Promise((r) => { resolve = r })
+      return { promise, resolve }
+    }
+    const close1Entered = makeDeferred()
+    const close1Gate = makeDeferred()
+    enteredClose1 = close1Entered.promise
+    releaseClose1 = close1Gate.resolve
+
+    const retry1ToolsEntered = makeDeferred()
+    const retry1ToolsGate = makeDeferred()
+    enteredRetry1WithTools = retry1ToolsEntered.promise
+    releaseRetry1WithTools = retry1ToolsGate.resolve
+
+    const close2Entered = makeDeferred()
+    const close2Gate = makeDeferred()
+    enteredClose2 = close2Entered.promise
+    releaseClose2 = close2Gate.resolve
+    t.after(() => {
+      releaseClose1()
+      releaseRetry1WithTools()
+      releaseClose2()
+    })
+
+    const writeToolsPid = (mcpServers) => {
+      const env = mcpServers?.[0]?.env || []
+      const plain = env.find((e) => e.name === 'PERSONA_MCP_PLAIN')?.value
+      if (plain) writeFileSync(plain, `${process.pid}\n`)
+    }
+
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: retryHome,
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const child = new FakeAcpClient()
+        const idx = workerIdx++
+        child.nextId = idx * 10 + 1
+        if (idx === 0 || idx === 2) child.failModeSet = 'plan'
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        const origResume = child.resumeSession.bind(child)
+        child.resumeSession = async (params) => {
+          if (idx === 1) {
+            retry1ToolsEntered.resolve()
+            await retry1ToolsGate.promise
+          }
+          writeToolsPid(params.mcpServers)
+          return origResume(params)
+        }
+        const origClose = child.closeSession.bind(child)
+        child.closeSession = async (sessionId) => {
+          if (idx === 0) {
+            close1Entered.resolve()
+            await close1Gate.promise
+            // Simulate a dying process(0) emitted while closeSession finishes before discard().
+            child.emit('process', 0)
+          } else if (idx === 2) {
+            close2Entered.resolve()
+            await close2Gate.promise
+            child.emit('process', 0)
+          }
+          return origClose(sessionId)
+        }
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+        }
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    // 4a) Old post-bind failed start retires while concurrent retry is still pre-bind in withTools().
+    const retryPreBindId = 'opencode-01a20000-0000-7000-8000-0000000000d6'
+    const failedStart1 = n.peer.call('session.start', {
+      cwd: join(retryHome, '.persona', 'assistant'),
+      assistant: true,
+      session_id: retryPreBindId,
+      mode: 'plan',
+    })
+    await enteredClose1
+
+    const retryStart1 = n.peer.call('session.start', {
+      cwd: join(retryHome, '.persona', 'assistant'),
+      assistant: true,
+      session_id: retryPreBindId,
+    })
+    await enteredRetry1WithTools
+    await until('retry pre-bind sessionPid published', () => n.last('runtime.session_pids')?.pids?.[retryPreBindId] === 53002)
+
+    releaseClose1()
+    await assert.rejects(failedStart1)
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(
+      n.last('runtime.session_pids')?.pids?.[retryPreBindId],
+      53002,
+      'retiring a detached failed start must not clear a concurrent retry pre-bind sessionPid',
+    )
+
+    releaseRetry1WithTools()
+    await retryStart1
+    await until('retry bound sessionPid preserved', () => n.last('runtime.session_pids')?.pids?.[retryPreBindId] === 53002)
+    await until('retry bound assistantPid published', () => n.last('runtime.assistant_pids')?.pids?.[retryPreBindId] === 53002)
+
+    // 4b) If a concurrent retry races all the way to bind() before the old worker retires,
+    //     assistantWorkers.bind rejects with busy; both failed starts roll back cleanly with
+    //     zero leaked sessionPid/assistantPid and without disturbing unrelated live sessions.
+    const retryBusyId = 'opencode-01a20000-0000-7000-8000-0000000000e7'
+    const failedStart2 = n.peer.call('session.start', {
+      cwd: join(retryHome, '.persona', 'assistant'),
+      assistant: true,
+      session_id: retryBusyId,
+      mode: 'plan',
+    })
+    await enteredClose2
+
+    await assert.rejects(
+      n.peer.call('session.start', {
+        cwd: join(retryHome, '.persona', 'assistant'),
+        assistant: true,
+        session_id: retryBusyId,
+      }),
+      (err) => err.code === 'busy',
+    )
+
+    releaseClose2()
+    await assert.rejects(failedStart2)
+    await until('both failed starts leave no leaked sessionPid', () => !n.last('runtime.session_pids')?.pids?.[retryBusyId])
+    await until('both failed starts leave no leaked assistantPid', () => !n.last('runtime.assistant_pids')?.pids?.[retryBusyId])
+    assert.equal(n.last('runtime.session_pids')?.pids?.[retryPreBindId], 53002)
+    assert.equal(n.last('runtime.assistant_pids')?.pids?.[retryPreBindId], 53002)
+  }
+})
+
+test('seeded model-based interleaving: assistant worker sessionPid and assistantPid invariants hold across start, rollback, retry, retirement, crash, and late events', async (t) => {
+  const actualPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+  t.after(() => Object.defineProperty(process, 'platform', actualPlatform))
+
+  // Fixed deterministic PRNG seed set (mulberry32) for reproducible bounded interleavings.
+  const SEEDS = [
+    0x52446a1b, 0x1a2b3c4d, 0x9e3779b9, 0x2468ace1,
+    0x7f4a7c15, 0x31415926, 0x8badf00d, 0x13579bdf,
+    0x42424242, 0xc0ffee11, 0xdeadbeef, 0x0f1e2d3c,
+  ]
+  const makeRng = (initialSeed) => {
+    let state = initialSeed | 0
+    return () => {
+      state = (state + 0x6d2b79f5) | 0
+      let z = Math.imul(state ^ (state >>> 15), 1 | state)
+      z ^= z + Math.imul(z ^ (z >>> 7), 61 | z)
+      return ((z ^ (z >>> 14)) >>> 0) / 4294967296
+    }
+  }
+  const makeDeferred = () => {
+    let resolve
+    const promise = new Promise((r) => { resolve = r })
+    return { promise, resolve }
+  }
+
+  const coverage = {
+    win32Rounds: 0,
+    linuxRounds: 0,
+    preBindFails: 0,
+    postBindFails: 0,
+    overlapPreBindRetries: 0,
+    overlapBusyRetries: 0,
+    duplicateStarts: 0,
+    crashRestarts: 0,
+    retireAndReacquires: 0,
+    lateRetiredEvents: 0,
+    closes: 0,
+  }
+
+  const writeToolsPid = (mcpServers) => {
+    const env = mcpServers?.[0]?.env || []
+    const plain = env.find((e) => e.name === 'PERSONA_MCP_PLAIN')?.value
+    if (plain) writeFileSync(plain, `${process.pid}\n`)
+  }
+
+  for (let round = 0; round < SEEDS.length; round++) {
+    const seed = SEEDS[round]
+    const seedHex = `0x${seed.toString(16)}`
+    const nextRand = makeRng(seed)
+    const randInt = (max) => Math.floor(nextRand() * max)
+    const trace = []
+    const isWin = round % 3 === 0
+    if (isWin) coverage.win32Rounds++
+    else coverage.linuxRounds++
+    Object.defineProperty(process, 'platform', { ...actualPlatform, value: isWin ? 'win32' : 'linux' })
+
+    const roundHome = mkdtempSync(join(tmpdir(), `persona-opencode-pid-mbt-${round}-`))
+    t.after(() => rmSync(roundHome, { recursive: true, force: true }))
+    const assistantCwd = join(roundHome, '.persona', 'assistant')
+
+    const n = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running', 'visitor_run'] })
+    n.visitorRun = () => ['/usr/bin/env']
+    const db = fakeV1Db()
+    const sharedAcp = new FakeAcpClient()
+    let nextPid = 60000 + round * 100
+    let workerSeq = 0
+    let nextWorkerSpec = null
+    const retiredWorkers = []
+    const pendingResolvers = []
+    t.after(() => { for (const r of pendingResolvers) r() })
+
+    const companion = createOpencodeCompanion({
+      socketPath: n.path,
+      retryMs: 20,
+      pushDelayMs: 5,
+      home: roundHome,
+      acpIdleMs: 0,
+      openDb: db.openDb,
+      acp: sharedAcp,
+      discoverModels: async () => [{ providerID: 'opencode-go', id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }],
+      assistantAcpFactory: () => {
+        const spec = nextWorkerSpec || {}
+        nextWorkerSpec = null
+        const child = new FakeAcpClient()
+        const idx = workerSeq++
+        child.nextId = idx * 10 + 1
+        if (spec.failModeSet) child.failModeSet = spec.failModeSet
+        child.ensureStarted = async () => {
+          if (!child.pid) {
+            child.pid = ++nextPid
+            child.generation++
+            if (!spec.omitStartProcessEvent) child.emit('process', child.pid)
+          }
+          return { agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } } }
+        }
+        const origNew = child.newSession.bind(child)
+        child.newSession = async (params) => {
+          if (spec.forceNativeId) {
+            child.loadedSessions.add(spec.forceNativeId)
+            return {
+              sessionId: spec.forceNativeId,
+              configOptions: [
+                { id: 'mode', category: 'mode', currentValue: 'build', options: [{ value: 'build', name: 'Build' }, { value: 'plan', name: 'Plan' }] },
+                { id: 'model', category: 'model', currentValue: 'opencode-go/claude-sonnet-4-6', options: child.configModels },
+              ],
+            }
+          }
+          return origNew(params)
+        }
+        const origResume = child.resumeSession.bind(child)
+        child.resumeSession = async (params) => {
+          if (spec.onResume) await spec.onResume(params, child)
+          if (!spec.failWithTools) writeToolsPid(params.mcpServers)
+          return origResume(params)
+        }
+        const origClose = child.closeSession.bind(child)
+        child.closeSession = async (sessionId) => {
+          if (spec.onClose) await spec.onClose(sessionId, child)
+          return origClose(sessionId)
+        }
+        child.stop = async () => {
+          child.pid = 0
+          child.loadedSessions.clear()
+          if (spec.emitZeroOnStop) child.emit('process', 0)
+        }
+        return child
+      },
+    })
+    t.after(() => companion.stop())
+    await companion.start()
+    await n.ready
+
+    // Track exact synchronous runtime.sessionPid / runtime.assistantPid calls alongside wire snapshots.
+    const observedSessionPids = new Map()
+    const observedAssistantPids = new Map()
+    const trackedIds = new Set()
+    const origSessionPid = companion.runtime.sessionPid
+    const origAssistantPid = companion.runtime.assistantPid
+    companion.runtime.sessionPid = (sid, pid) => {
+      if (sid) {
+        trackedIds.add(sid)
+        if (pid > 0) observedSessionPids.set(sid, pid)
+        else observedSessionPids.delete(sid)
+      }
+      return origSessionPid(sid, pid)
+    }
+    companion.runtime.assistantPid = (sid, pid) => {
+      if (sid) {
+        trackedIds.add(sid)
+        if (pid > 0) observedAssistantPids.set(sid, pid)
+        else observedAssistantPids.delete(sid)
+      }
+      return origAssistantPid(sid, pid)
+    }
+    t.after(() => {
+      companion.runtime.sessionPid = origSessionPid
+      companion.runtime.assistantPid = origAssistantPid
+    })
+
+    const assertModelInvariants = (stepLabel) => {
+      const ctx = `${stepLabel} seed=${seedHex} trace=[${trace.join(', ')}]`
+      const activeWorkers = [...companion.assistantWorkers.workers].filter((w) => !w.retiring)
+      const startingBySession = new Map()
+      const boundBySession = new Map()
+      for (const w of activeWorkers) {
+        if (w.startingSessionId) {
+          assert.equal(startingBySession.has(w.startingSessionId), false, `${ctx}: duplicate startingSessionId ${w.startingSessionId}`)
+          startingBySession.set(w.startingSessionId, w)
+        }
+        if (w.session && w.session.worker === w && companion.live.get(w.session.id) === w.session) {
+          assert.equal(boundBySession.has(w.session.id), false, `${ctx}: duplicate live bound worker ${w.session.id}`)
+          boundBySession.set(w.session.id, w)
+        }
+      }
+      for (const sid of trackedIds) {
+        const bound = boundBySession.get(sid)
+        const starting = startingBySession.get(sid)
+        assert.equal(Boolean(bound && starting), false, `${ctx}: session ${sid} simultaneously bound and starting`)
+        const expectedSession = bound ? (bound.acp?.pid || 0) : (starting ? (starting.acp?.pid || 0) : 0)
+        const expectedAssistant = bound ? (bound.acp?.pid || 0) : 0
+        assert.equal(
+          observedSessionPids.get(sid) ?? 0,
+          expectedSession,
+          `${ctx}: sessionPid invariant violated for ${sid}`,
+        )
+        assert.equal(
+          observedAssistantPids.get(sid) ?? 0,
+          expectedAssistant,
+          `${ctx}: assistantPid invariant violated for ${sid}`,
+        )
+      }
+    }
+
+    let visitorSeq = 0
+    const nextVisitorId = () => `opencode-01a20000-0000-7000-8${String(round).padStart(3, '0')}-${String(++visitorSeq).padStart(12, '0')}`
+    const liveIds = () => [...companion.live.keys()]
+
+    // Execute a bounded seeded sequence of concurrent and sequential transitions.
+    for (let step = 0; step < 10; step++) {
+      const label = `round=${round}(${isWin ? 'win32' : 'linux'}) step=${step}`
+      const active = liveIds()
+      const op = active.length === 0 ? 0 : randInt(7)
+
+      if (op === 0) {
+        // Start a new assistant session (visitor on linux when randomly chosen, or standard native session).
+        const useVisitor = !isWin && (step % 2 === 0 || nextRand() < 0.5)
+        const givenId = useVisitor ? nextVisitorId() : undefined
+        const outcome = randInt(4)
+        if (useVisitor && outcome === 1) {
+          // Pre-bind failure inside withTools().
+          trace.push('start:preBindFail')
+          nextWorkerSpec = { failWithTools: true, emitZeroOnStop: nextRand() < 0.5 }
+          await assert.rejects(
+            n.peer.call('session.start', { cwd: assistantCwd, assistant: true, session_id: givenId }),
+            (err) => err.code === 'visitor_unsupported',
+          )
+          coverage.preBindFails++
+        } else if (outcome === 2) {
+          // Post-bind failure inside applySessionConfig('plan').
+          trace.push('start:postBindFail')
+          nextWorkerSpec = { failModeSet: 'plan', emitZeroOnStop: nextRand() < 0.5 }
+          await assert.rejects(
+            n.peer.call('session.start', {
+              cwd: assistantCwd,
+              assistant: true,
+              mode: 'plan',
+              ...(givenId ? { session_id: givenId } : {}),
+            }),
+          )
+          coverage.postBindFails++
+        } else {
+          // Clean start.
+          trace.push(useVisitor ? 'start:visitorOk' : 'start:nativeOk')
+          nextWorkerSpec = { emitZeroOnStop: nextRand() < 0.5 }
+          const started = await n.peer.call('session.start', {
+            cwd: assistantCwd,
+            assistant: true,
+            ...(givenId ? { session_id: givenId } : {}),
+          })
+          trackedIds.add(started.session.session_id)
+        }
+      } else if (op === 1 && !isWin) {
+        // Concurrent post-bind rollback + same-ID visitor retry interleaving.
+        const sid = nextVisitorId()
+        trackedIds.add(sid)
+        const closeEntered = makeDeferred()
+        const closeGate = makeDeferred()
+        pendingResolvers.push(closeGate.resolve)
+        const overlapDuringWithTools = (round + step) % 2 === 0
+        trace.push(overlapDuringWithTools ? 'overlap:withToolsRetry' : 'overlap:busyRetry')
+        nextWorkerSpec = {
+          failModeSet: 'plan',
+          emitZeroOnStop: nextRand() < 0.5,
+          onClose: async (_nativeId, child) => {
+            closeEntered.resolve()
+            await closeGate.promise
+            if (nextRand() < 0.7) child.emit('process', 0)
+            if (nextRand() < 0.4) child.emit('process', 77777)
+          },
+        }
+        const failedStart = n.peer.call('session.start', {
+          cwd: assistantCwd,
+          assistant: true,
+          session_id: sid,
+          mode: 'plan',
+        })
+        await closeEntered.promise
+
+        if (overlapDuringWithTools) {
+          const retryToolsEntered = makeDeferred()
+          const retryToolsGate = makeDeferred()
+          pendingResolvers.push(retryToolsGate.resolve)
+          const retryFailsTools = nextRand() < 0.35
+          let retryChild = null
+          nextWorkerSpec = {
+            failWithTools: retryFailsTools,
+            emitZeroOnStop: nextRand() < 0.5,
+            onResume: async (_params, child) => {
+              retryChild = child
+              retryToolsEntered.resolve()
+              await retryToolsGate.promise
+            },
+          }
+          const retryStart = n.peer.call('session.start', {
+            cwd: assistantCwd,
+            assistant: true,
+            session_id: sid,
+          })
+          await retryToolsEntered.promise
+
+          // Retire the detached failed start while the retry owns startingSessionId inside withTools().
+          closeGate.resolve()
+          await assert.rejects(failedStart)
+          assertModelInvariants(`${label}:mid-retry-withTools`)
+
+          // Exercise the pre-bind connectAcp process-event transition while startingSessionId is active.
+          if (retryChild && nextRand() < 0.6) {
+            const refreshedPid = ++nextPid
+            retryChild.pid = refreshedPid
+            retryChild.emit('process', refreshedPid)
+            assertModelInvariants(`${label}:mid-retry-process-update`)
+          }
+
+          retryToolsGate.resolve()
+          if (retryFailsTools) {
+            await assert.rejects(retryStart, (err) => err.code === 'visitor_unsupported')
+          } else {
+            await retryStart
+          }
+          coverage.overlapPreBindRetries++
+        } else {
+          // Concurrent retry races to bind() before the old worker retires -> rejects with busy.
+          nextWorkerSpec = { emitZeroOnStop: nextRand() < 0.5 }
+          await assert.rejects(
+            n.peer.call('session.start', { cwd: assistantCwd, assistant: true, session_id: sid }),
+            (err) => err.code === 'busy',
+          )
+          closeGate.resolve()
+          await assert.rejects(failedStart)
+          coverage.overlapBusyRetries++
+        }
+      } else if (op === 2) {
+        // Colliding duplicate start against an existing live session.
+        trace.push('duplicateStart')
+        const targetId = active[randInt(active.length)]
+        if (!isWin && targetId.startsWith('opencode-')) {
+          await assert.rejects(
+            n.peer.call('session.start', { cwd: assistantCwd, assistant: true, session_id: targetId }),
+            /already-owned/,
+          )
+        } else {
+          nextWorkerSpec = { forceNativeId: targetId, emitZeroOnStop: true }
+          await assert.rejects(
+            n.peer.call('session.start', { cwd: assistantCwd, assistant: true }),
+            /already-owned/,
+          )
+        }
+        coverage.duplicateStarts++
+      } else if (op === 3) {
+        // Crash & restart an active live session's worker.
+        trace.push('crashRestart')
+        const targetId = active[randInt(active.length)]
+        const s = companion.live.get(targetId)
+        if (s?.worker?.acp) {
+          s.worker.acp.pid = 0
+          s.worker.acp.emit('process', 0)
+          assertModelInvariants(`${label}:after-crash`)
+          const restartedPid = ++nextPid
+          s.worker.acp.pid = restartedPid
+          s.worker.acp.emit('process', restartedPid)
+          coverage.crashRestarts++
+        }
+      } else if (op === 4) {
+        // Retire a live worker, emit late process events from it, then re-acquire on send (testing loadOnce sync).
+        trace.push('retireReacquire')
+        const targetId = active[randInt(active.length)]
+        const s = companion.live.get(targetId)
+        if (s?.worker) {
+          const oldWorker = s.worker
+          const oldAcp = oldWorker.acp
+          await companion.assistantWorkers.discard(oldWorker)
+          retiredWorkers.push(oldAcp)
+          assertModelInvariants(`${label}:after-retire`)
+
+          oldAcp.emit('process', 0)
+          oldAcp.emit('process', ++nextPid)
+          assertModelInvariants(`${label}:after-late-retired-before-reacquire`)
+          coverage.lateRetiredEvents++
+
+          nextWorkerSpec = { omitStartProcessEvent: nextRand() < 0.7, emitZeroOnStop: nextRand() < 0.5 }
+          await n.peer.call('session.send', { session_id: targetId, text: `ping ${step}`, assistant: true })
+          await s.tail
+          assertModelInvariants(`${label}:after-reacquire`)
+
+          oldAcp.emit('process', 0)
+          oldAcp.emit('process', ++nextPid)
+          coverage.retireAndReacquires++
+        }
+      } else if (op === 5 && retiredWorkers.length > 0) {
+        // Inject late process events from any previously retired worker.
+        trace.push('lateRetiredEvent')
+        const staleAcp = retiredWorkers[randInt(retiredWorkers.length)]
+        staleAcp.emit('process', 0)
+        staleAcp.emit('process', ++nextPid)
+        coverage.lateRetiredEvents++
+      } else {
+        // Close a live session and verify PIDs clear completely.
+        trace.push('close')
+        const targetId = active[randInt(active.length)]
+        const oldAcp = companion.live.get(targetId)?.worker?.acp
+        await n.peer.call('session.close', { session_id: targetId })
+        if (oldAcp) {
+          retiredWorkers.push(oldAcp)
+          oldAcp.emit('process', 0)
+          oldAcp.emit('process', ++nextPid)
+          coverage.lateRetiredEvents++
+        }
+        coverage.closes++
+      }
+
+      assertModelInvariants(label)
+    }
+
+    // Verify wire snapshots match the reference model at round quiescence.
+    await until(`round ${round} (seed=${seedHex} trace=[${trace.join(', ')}]) wire session_pids match model`, () => {
+      const wireSession = n.last('runtime.session_pids')?.pids ?? {}
+      const wireAssistant = n.last('runtime.assistant_pids')?.pids ?? {}
+      for (const sid of trackedIds) {
+        if ((wireSession[sid] ?? 0) !== (observedSessionPids.get(sid) ?? 0)) return false
+        if ((wireAssistant[sid] ?? 0) !== (observedAssistantPids.get(sid) ?? 0)) return false
+      }
+      return true
+    })
+
+    await companion.stop()
+    assertModelInvariants(`round=${round}:after-stop`)
+  }
+
+  // Anti-vacuity: confirm every modeled concurrency transition class was actually exercised.
+  for (const [key, count] of Object.entries(coverage)) {
+    assert.ok(count > 0, `expected seeded model-based test to exercise ${key}, got ${count}`)
+  }
+})

@@ -20,7 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,17 +29,17 @@ import (
 type ownerStyleMemLedgerStore struct {
 	*platformtest.MemStore
 	mu    sync.Mutex
-	rows  []db.SentAsUser
+	rows  []connectorwire.SentAsUser
 	fail  bool
 	delay time.Duration
 	reads atomic.Int32
 }
 
-func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.reads.Add(1)
 	st.mu.Lock()
 	delay, fail := st.delay, st.fail
-	rows := append([]db.SentAsUser(nil), st.rows...)
+	rows := append([]connectorwire.SentAsUser(nil), st.rows...)
 	st.mu.Unlock()
 	if delay > 0 {
 		select {
@@ -51,7 +51,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	if fail {
 		return nil, errors.New("sent_as_user ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range rows {
 		if row.Connector == conn && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -60,7 +60,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	return out, nil
 }
 
-func (st *ownerStyleMemLedgerStore) addSent(rows ...db.SentAsUser) {
+func (st *ownerStyleMemLedgerStore) addSent(rows ...connectorwire.SentAsUser) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.rows = append(st.rows, rows...)
@@ -221,33 +221,15 @@ func (h *styleHost) Route(pattern string) http.HandlerFunc { return h.base.Route
 
 func (h *styleHost) Handle(pattern string, fn http.HandlerFunc) { h.base.Handle(pattern, fn) }
 
-func (h *styleHost) SavedZone(context.Context) (*time.Location, bool) { return time.UTC, true }
+func (h *styleHost) SavedProfile(context.Context) (knowledge.SavedProfileView, bool) {
+	return knowledge.NewSavedProfileView(time.UTC, nil), true
+}
 
-func (h *styleHost) Owner(context.Context) string { return h.f.hello.Owner }
-
-func (h *styleHost) OwnerLanguage() i18n.Lang {
-	return i18n.Lang(h.f.hello.Locale).Or(i18n.Default)
+func (h *styleHost) RecordingRetention() knowledge.RecordingRetentionView {
+	return knowledge.NewRecordingRetentionView(0, 0, 0)
 }
 
 func (h *styleHost) PurposeModel(string) *ai.Client { return nil }
-
-func (h *styleHost) TopicsNow() bool { return false }
-
-func (h *styleHost) RecordingHook(*kb.Engine) {}
-
-func (h *styleHost) AttendResume(*kb.Engine) {}
-
-func (h *styleHost) Connected() bool { return true }
-
-func (h *styleHost) EventPublisher() knowledge.EventPublisher { return nil }
-
-func (h *styleHost) RecordingWait(time.Duration) {}
-
-func (h *styleHost) RecordingTextDaysNow() int { return 0 }
-
-func (h *styleHost) RecordingAudioDaysNow() int { return 0 }
-
-func (h *styleHost) MinutesDaysNow() int { return 0 }
 
 func (h *styleHost) TranscriptionReadyCached() bool { return false }
 

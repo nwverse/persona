@@ -33,7 +33,7 @@ func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer files.Close()
-	_ = transport.sockets.binding(transport.config.AttachPath).Close()
+	_ = transport.sockets.Binding(transport.config.AttachPath).Close()
 	// The original accept loop has ended, but the retained descriptor still accepts connections into its backlog.
 	client, err := net.DialTimeout("unix", AttachSocketPath(), time.Second)
 	if err != nil {
@@ -63,7 +63,7 @@ func TestResidentListenerHandoverRetainsBacklogAndLock(t *testing.T) {
 	if err != nil || !os.SameFile(before, after) {
 		t.Fatal("socket was replaced instead of handed over")
 	}
-	binding := next.sockets.binding(next.config.AttachPath)
+	binding := next.sockets.Binding(next.config.AttachPath)
 	_ = binding.ln.SetDeadline(time.Now().Add(time.Second))
 	if _, err := fmt.Fprintln(client, queuedAttach); err != nil {
 		t.Fatal(err)
@@ -94,7 +94,7 @@ func TestResidentListenerHandoverRepairsReplacedAttachSocket(t *testing.T) {
 	transport.Close()
 
 	next := openTestResident(t)
-	binding := next.sockets.binding(path)
+	binding := next.sockets.Binding(path)
 	if binding == nil || !binding.matchesPath() {
 		t.Fatal("resident attach binding does not match its path after handover")
 	}
@@ -137,7 +137,7 @@ func TestResidentListenerHandoverKeepsBacklogWhenAttachRepairFails(t *testing.T)
 	transport.Close()
 
 	next := openTestResident(t)
-	binding := next.sockets.binding(path)
+	binding := next.sockets.Binding(path)
 	if binding == nil || binding.boundFileInfo != nil || binding.matchesPath() {
 		t.Fatal("handover recorded an attach path identity after failed repair")
 	}

@@ -69,7 +69,7 @@ func (e *BrowserEngine) WriteEdit(req proto.MachineFileWriteRequest) (*proto.Mac
 	dir := filepath.Dir(res.CanonicalPath)
 	tmp, err := os.CreateTemp(dir, ".persona-mfedit-*")
 	if err != nil {
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	tmpPath := tmp.Name()
 	committed := false
@@ -95,18 +95,18 @@ func (e *BrowserEngine) WriteEdit(req proto.MachineFileWriteRequest) (*proto.Mac
 		return nil, err
 	}
 
-	if hook := e.host.WriteBeforeVerify(); hook != nil {
+	if hook := e.writeBeforeVerify; hook != nil {
 		hook()
 	}
 
 	// Re-verify target resolves to the exact same canonical path and inode
 	// before atomic rename.
-	rechecked, err := e.host.RealPath(browserAbsPath(res.DisplayPath))
+	rechecked, err := e.guard.RealPath(browserAbsPath(res.DisplayPath))
 	if err != nil {
-		if e.host.IsPathGuardError(err) {
+		if e.guard.IsPathGuardError(err) {
 			return nil, browserBoundaryError(err.Error())
 		}
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	rechecked = filepath.Clean(browserLongPath(rechecked))
 	if res.RootPath != "" && !machinefile.WithinCanonicalRoot(rechecked, res.RootPath) {
@@ -117,17 +117,17 @@ func (e *BrowserEngine) WriteEdit(req proto.MachineFileWriteRequest) (*proto.Mac
 	}
 	now, err := os.Lstat(rechecked)
 	if err != nil {
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	if !now.Mode().IsRegular() || !sameFileRead(st, now) || !now.ModTime().UTC().Equal(curMtime) || now.Size() != st.Size() {
 		return nil, browserChangedError(now, "")
 	}
 
 	if err := os.Rename(tmpPath, rechecked); err != nil {
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 	committed = true
-	e.host.PastRevision(rechecked, st)
+	e.nudgePastRevision(rechecked, st)
 
 	finalSt, err := os.Stat(rechecked)
 	if err != nil {
@@ -165,7 +165,7 @@ func (e *BrowserEngine) Create(req proto.MachineFileCreateRequest) (*proto.Machi
 	}
 	dirSt, err := os.Stat(dirRes.CanonicalPath)
 	if err != nil {
-		return nil, e.host.ExplainDenied(dirRes.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(dirRes.DisplayPath, err)
 	}
 	if !dirSt.IsDir() {
 		return nil, fmt.Errorf("parent path is not a directory")
@@ -194,7 +194,7 @@ func (e *BrowserEngine) Create(req proto.MachineFileCreateRequest) (*proto.Machi
 	if _, err := os.Lstat(targetRes.CanonicalPath); err == nil {
 		return nil, browserExistsError(name)
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, e.host.ExplainDenied(targetRes.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(targetRes.DisplayPath, err)
 	}
 
 	if kind == proto.MachineFileCreateKindDir {
@@ -202,7 +202,7 @@ func (e *BrowserEngine) Create(req proto.MachineFileCreateRequest) (*proto.Machi
 			if errors.Is(err, fs.ErrExist) {
 				return nil, browserExistsError(name)
 			}
-			return nil, e.host.ExplainDenied(targetRes.DisplayPath, err)
+			return nil, e.guard.ExplainDenied(targetRes.DisplayPath, err)
 		}
 		st, err := os.Lstat(targetRes.CanonicalPath)
 		if err != nil {
@@ -220,7 +220,7 @@ func (e *BrowserEngine) Create(req proto.MachineFileCreateRequest) (*proto.Machi
 	}
 	tmp, err := os.CreateTemp(dirRes.CanonicalPath, ".persona-mfnew-*")
 	if err != nil {
-		return nil, e.host.ExplainDenied(targetRes.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(targetRes.DisplayPath, err)
 	}
 	tmpPath := tmp.Name()
 	committed := false
@@ -246,11 +246,11 @@ func (e *BrowserEngine) Create(req proto.MachineFileCreateRequest) (*proto.Machi
 	if err := tmp.Close(); err != nil {
 		return nil, err
 	}
-	if err := e.host.RenameExclusive(tmpPath, targetRes.CanonicalPath); err != nil {
+	if err := e.guard.RenameExclusive(tmpPath, targetRes.CanonicalPath); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil, browserExistsError(name)
 		}
-		return nil, e.host.ExplainDenied(targetRes.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(targetRes.DisplayPath, err)
 	}
 	committed = true
 
@@ -278,7 +278,7 @@ func (e *BrowserEngine) Rename(req proto.MachineFileRenameRequest) (*proto.Machi
 		return nil, browserNotFoundError(srcRes.DisplayPath)
 	}
 	if err != nil {
-		return nil, e.host.ExplainDenied(srcRes.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(srcRes.DisplayPath, err)
 	}
 
 	destRes, err := e.resolveEntryNoFollow(req.DestPath, req.Root)
@@ -287,7 +287,7 @@ func (e *BrowserEngine) Rename(req proto.MachineFileRenameRequest) (*proto.Machi
 	}
 	destParentSt, err := os.Stat(destRes.ParentCanonical)
 	if err != nil {
-		return nil, e.host.ExplainDenied(destRes.ParentDisplay, err)
+		return nil, e.guard.ExplainDenied(destRes.ParentDisplay, err)
 	}
 	if !destParentSt.IsDir() {
 		return nil, fmt.Errorf("destination parent is not a directory")
@@ -328,14 +328,14 @@ func (e *BrowserEngine) Rename(req proto.MachineFileRenameRequest) (*proto.Machi
 	}
 	if caseOnlySameEntry {
 		if err := os.Rename(srcRes.CanonicalLeaf, destRes.CanonicalLeaf); err != nil {
-			return nil, ExplainRename(srcRes.DisplayPath, e.host.ExplainDenied(destRes.DisplayPath, err))
+			return nil, ExplainRename(srcRes.DisplayPath, e.guard.ExplainDenied(destRes.DisplayPath, err))
 		}
 	} else {
-		if err := e.host.RenameExclusive(srcRes.CanonicalLeaf, destRes.CanonicalLeaf); err != nil {
+		if err := e.guard.RenameExclusive(srcRes.CanonicalLeaf, destRes.CanonicalLeaf); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return nil, browserExistsError(destRes.Name)
 			}
-			return nil, ExplainRename(srcRes.DisplayPath, e.host.ExplainDenied(destRes.DisplayPath, err))
+			return nil, ExplainRename(srcRes.DisplayPath, e.guard.ExplainDenied(destRes.DisplayPath, err))
 		}
 	}
 
@@ -365,7 +365,7 @@ func (e *BrowserEngine) Delete(req proto.MachineFileDeleteRequest) (*proto.Machi
 		return nil, browserNotFoundError(res.DisplayPath)
 	}
 	if err != nil {
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 
 	if res.Sensitive && !req.ConfirmSensitive {
@@ -380,12 +380,12 @@ func (e *BrowserEngine) Delete(req proto.MachineFileDeleteRequest) (*proto.Machi
 		kind = proto.MachineFileDeleteKindDir
 		df, derr := os.Open(res.CanonicalLeaf)
 		if derr != nil {
-			return nil, e.host.ExplainDenied(res.DisplayPath, derr)
+			return nil, e.guard.ExplainDenied(res.DisplayPath, derr)
 		}
 		names, rerr := df.Readdirnames(1)
 		_ = df.Close()
 		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			return nil, e.host.ExplainDenied(res.DisplayPath, rerr)
+			return nil, e.guard.ExplainDenied(res.DisplayPath, rerr)
 		}
 		if len(names) > 0 {
 			return nil, machinefile.NotEmptyError()
@@ -401,7 +401,7 @@ func (e *BrowserEngine) Delete(req proto.MachineFileDeleteRequest) (*proto.Machi
 				return nil, machinefile.NotEmptyError()
 			}
 		}
-		return nil, e.host.ExplainDenied(res.DisplayPath, err)
+		return nil, e.guard.ExplainDenied(res.DisplayPath, err)
 	}
 
 	return &proto.MachineFileDeleteResponse{

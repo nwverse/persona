@@ -1,5 +1,13 @@
 {
   "configuration": {
+    "inbox_triage_feed_groups": {
+      "title": "按个人消息分组分拣普通群消息",
+      "description": "可选，默认关闭。填写飞书个人自定义消息分组名称（如 listen）或精确分组 ID（最多 20 个）。连接、重连与低频后台轮询时通过现有 LarkAgentX 只读协议读取分组成员群，与 inbox_triage_chats 取并集准入（排除名单始终优先），即使群已静音也会生成带结构化 feed_group 标签的普通群消息事件；异常或半页响应不会扩大范围。"
+    },
+    "inbox_triage_feed_groups_refresh_seconds": {
+      "title": "个人消息分组后台刷新间隔（秒）",
+      "description": "仅在配置了 inbox_triage_feed_groups 时生效：低频后台刷新飞书个人自定义分组的间隔秒数（60–3600 秒，默认 300 秒）。不阻塞实时消息；未验证实时推送，仅按连接/重连与轮询同步。"
+    },
     "bot_mention_wake": {
       "title": "提及已配对的机器人时唤醒",
       "description": "开启后，你可以用飞书的 @ 功能在群里向已配对的 Persona 机器人提问。需要入群时，Persona 会用你的账号发出邀请，并遵循群审批规则。默认关闭。"

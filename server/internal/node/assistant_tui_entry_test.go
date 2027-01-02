@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit/tuisubmittest"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -274,8 +275,8 @@ func TestInteractiveClaudeCodeDescendsFromTheBridge(t *testing.T) {
 				raw, err := os.ReadFile(child)
 				return err == nil && json.Unmarshal(bytes.TrimSpace(raw), &pid) == nil
 			})
-			line := lineage(pid, parentPID)
-			id, _, ok := n.mcpAssistantOf(pid, nil, parentPID, "main-chat")
+			line := toolgate.Lineage(pid, parentPID)
+			id, _, ok := n.assistantCallers().MCPAssistantOf(pid, nil, parentPID, "main-chat")
 			if !slices.Contains(line, cmd.Process.Pid) {
 				t.Fatalf("%s: child (pid %d) does not descend from bridge (pid %d): %v (stderr: %s)", tc.name, pid, cmd.Process.Pid, line, stderr.String())
 			}
@@ -332,12 +333,8 @@ func TestTUIRecoveryHostGatesAndAttestation(t *testing.T) {
 		specFile := fakeTUIBridge(t, n)
 		cwd := t.TempDir()
 		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, RuntimeAssistant: true})
-		n.mu.Lock()
-		if n.assistantPrepared == nil {
-			n.assistantPrepared = map[string]assistantPrepareState{}
-		}
-		n.assistantPrepared[assistantPrepareDir(cwd)] = assistantPrepareState{categories: "cat-default", categoriesKnown: true}
-		n.mu.Unlock()
+		cats := []string{"cat-default"}
+		n.preparations.Store(cwd, toolgate.Preparation{}.WithTrack("", &cats))
 		if err := tuisubmit.AcceptInput(tui.InputPath(n.dir, sidA), tuisubmittest.Line("pending input")); err != nil {
 			t.Fatal(err)
 		}
@@ -381,18 +378,15 @@ func TestTUIDamagedJournalWarningDoesNotAttachToReplacementProcess(t *testing.T)
 	if damaged, err := filepath.Glob(path + ".damaged-*"); err != nil || len(damaged) == 0 {
 		t.Fatalf("damaged journal was not quarantined: matches=%v err=%v", damaged, err)
 	}
-	n.mu.Lock()
-	_, attached := n.exitErrors[sidA]
-	n.mu.Unlock()
+	shown := decoratedAssistantRow(n, sidA, proto.StatusIdle)
+	attached := shown.TurnError != ""
 	if attached {
 		t.Fatal("background damaged-journal warning attached to the registered replacement process")
 	}
 	tuiRecoveryHost{n: n}.RememberDeliveryUnknown(sidA, "unconfirmed delivery", nil, true)
-	n.mu.Lock()
-	exitErr, attached := n.exitErrors[sidA]
-	n.mu.Unlock()
-	if !attached || exitErr.kind != "delivery_unknown" {
-		t.Fatalf("unconfirmed receipt not preserved for current process: attached=%v err=%+v", attached, exitErr)
+	shown = decoratedAssistantRow(n, sidA, proto.StatusIdle)
+	if shown.TurnError == "" || shown.TurnErrorKind != "delivery_unknown" {
+		t.Fatalf("unconfirmed receipt not preserved for current process: %+v", shown)
 	}
 }
 
@@ -563,7 +557,7 @@ func checkStopBeforeWrite(t *testing.T, cooldown bool) {
 		return err
 	}, func() string {
 		row := proto.Session{SessionID: id, Status: proto.StatusIdle}
-		n.decorateAssistantExitError(&row)
+		n.processes.DecorateExitError(&row)
 		if st, _ := recordtest.Get(n.state, id); !st.StopCause.UserStopped() {
 			return "it no longer counts as stopped"
 		}
@@ -583,11 +577,11 @@ func TestRunnerInputLaunchHandover(t *testing.T) {
 		p := testProc(s)
 		p.WatchedOn(&nodeassistant.Runner{}, nil, false)
 		raw, err := json.Marshal(recordOf(p, 0))
-		var rec runnerRecord
+		var rec nodeassistant.RunnerRecord
 		if err != nil || json.Unmarshal(raw, &rec) != nil {
 			t.Fatalf("runner record: %s, %v", raw, err)
 		}
-		start := rec.start("claude", false, nil, s.Stdin, "")
+		start := rec.Start("claude", false, nil, s.Stdin, "")
 		start.TUI = rec.TUI
 		return testProc(start)
 	}, func(p *nodeassistant.Process, in agentexec.ProcessInput) error { return tellClaude(p, in) })

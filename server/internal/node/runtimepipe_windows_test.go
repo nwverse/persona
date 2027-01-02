@@ -39,8 +39,8 @@ func TestRuntimePipeServesRuntimes(t *testing.T) {
 	if p, _ := rt.helloR["protocol"].(float64); int(p) != RuntimeProtocol {
 		t.Fatalf("hello over the pipe answered %v", rt.helloR)
 	}
-	waitFor(t, "the runtime on the pipe listed as ready", func() bool { return len(rh.reg.ready()) == 1 })
-	if s := rh.reg.launchers(); len(s) != 1 || s[0].Name != "dsh" {
+	waitFor(t, "the runtime on the pipe listed as ready", func() bool { return len(rh.reg.Ready()) == 1 })
+	if s := rh.reg.Launchers(); len(s) != 1 || s[0].Name != "dsh" {
 		t.Fatalf("launchers %+v", s)
 	}
 }

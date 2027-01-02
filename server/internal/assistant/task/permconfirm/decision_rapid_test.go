@@ -650,7 +650,7 @@ func TestRapidConfirmPlanTasksApplyOnceAndTerminal(t *testing.T) {
 					preparedCalls[i]++
 					prepared[i] = st
 				},
-				func(tk *taskState, p assistantwire.TaskPermissionPreview) {
+				func(tk *taskState, p assistantwire.TaskPermissionPreview, _ bool) {
 					appliedCalls[tk.index]++
 					applied[tk.index] = p
 				})

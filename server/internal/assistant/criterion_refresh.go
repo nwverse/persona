@@ -67,7 +67,7 @@ func (s *Service) criterionEvidenceRefreshRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, errors.New("PR observation could not be saved"))
 			return
 		}
-		current, exists := s.todoNow(task.ID)
+		current, exists := s.book().Now(task.ID)
 		if !exists {
 			apierr.Write(w, http.StatusNotFound, errors.New("to-do not found"))
 			return

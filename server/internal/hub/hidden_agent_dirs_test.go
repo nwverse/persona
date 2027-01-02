@@ -10,7 +10,7 @@ import (
 func TestRuntimeDirectoryVisibilityAdapter(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "computer"})
-	h.machines, h.byID["computer"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("computer", m)
 	m.sessions = []proto.Session{
 		{MachineID: "computer", SessionID: "hidden", Title: "Background workspace", Cwd: "/work/automation", Hierarchy: &proto.SessionHierarchy{HiddenByDirectory: true}, State: proto.StateNeedsYou},
 		{MachineID: "computer", SessionID: "visible", Title: "Visible workspace", Cwd: "/work/project", State: proto.StateIdle},

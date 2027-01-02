@@ -232,7 +232,12 @@ extension TodoStore {
 
     /// Sets to-do `id`'s seen mark in the list; a read already in flight cannot put the old one back.
     private func markSeen(_ id: String, _ at: Date?) {
-        guard let idx = todos.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = todos.firstIndex(where: { $0.id == id }) else {
+            guard hasConversationExtras, byID[id] != nil else { return }
+            mutationRevision += 1
+            byID[id]?.seenAt = at
+            return
+        }
         mutationRevision += 1
         var updated = todos
         updated[idx].seenAt = at
@@ -251,6 +256,7 @@ extension TodoStore {
         try await api.deleteTodo(id: id, domain: domain)
         guard generation == targetGeneration else { return }
         mutationRevision += 1
+        if hasConversationExtras { byID[id] = nil }
         var updated = todos
         updated.removeAll { $0.id == id }
         apply(updated)

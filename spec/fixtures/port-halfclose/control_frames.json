@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "subprotocol": "persona-port-halfclose.1",
+  "eof_message": "{\"t\":\"eof\"}",
+  "max_bytes": 256,
+  "control_cases": [
+    {
+      "name": "canonical_eof",
+      "description": "Canonical compact EOF control frame is accepted.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"eof\"}",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "structural_whitespace_eof",
+      "description": "RFC 8259 structural whitespace around tokens inside the 256-byte cap is accepted.",
+      "source": "docs/protocol/protocol.md",
+      "input": " \t{\r\n \"t\" : \"eof\" \n}\t ",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "escaped_string_eof",
+      "description": "Valid JSON unicode escape decoding to literal eof is accepted.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u0065of\"}",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "unicode_escape_leading_plus",
+      "description": "Signed unicode escape with leading plus must be rejected across all runtimes.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u+065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "unicode_escape_leading_minus",
+      "description": "Signed unicode escape with leading minus must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u-065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "unicode_escape_fullwidth_digit",
+      "description": "Unicode escape with non-ASCII fullwidth digit must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u\uff10065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "unicode_escape_arabic_indic_digit",
+      "description": "Unicode escape with non-ASCII Arabic-Indic digit must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"\\u\u0660065of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "exact_256_bytes_eof",
+      "description": "Valid EOF control frame padded with structural spaces to exactly 256 UTF-8 bytes is accepted.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"eof\"}                                                                                                                                                                                                                                                     ",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "internal_space_in_value",
+      "description": "Whitespace inside the string value must be rejected rather than stripped.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"e of\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "internal_space_in_key",
+      "description": "Whitespace inside the member key must be rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\" t \":\"eof\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "uppercase_key",
+      "description": "Key matching is strictly case-sensitive.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"T\":\"eof\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "uppercase_value",
+      "description": "Value matching is strictly case-sensitive.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"EOF\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "extra_field",
+      "description": "Unknown extra fields in the control object are rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"eof\",\"extra\":1}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "duplicate_key_same_value",
+      "description": "Duplicate keys in the control object are rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"eof\",\"t\":\"eof\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "duplicate_key_override",
+      "description": "Duplicate keys attempting last-write-wins override are rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"bad\",\"t\":\"eof\"}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "trailing_tokens",
+      "description": "Trailing JSON values after the object are rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"eof\"}{}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "empty_object",
+      "description": "Empty JSON object is rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "non_string_value",
+      "description": "Non-string value for t is rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":1}",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "plain_text_eof",
+      "description": "Bare text without JSON object framing is rejected.",
+      "source": "docs/protocol/protocol.md",
+      "input": "eof",
+      "expected": {
+        "valid": false
+      }
+    },
+    {
+      "name": "oversized_257_bytes_eof",
+      "description": "Control frame exceeding 256 UTF-8 bytes is rejected even if JSON is otherwise valid.",
+      "source": "docs/protocol/protocol.md",
+      "input": "{\"t\":\"eof\"}                                                                                                                                                                                                                                                      ",
+      "expected": {
+        "valid": false
+      }
+    }
+  ],
+  "sequence_cases": [
+    {
+      "name": "single_eof_after_data",
+      "description": "Binary payload followed by one valid EOF delivers data and write-EOF without aborting.",
+      "source": "docs/protocol/protocol.md",
+      "frames": [
+        { "kind": "binary", "payload": "hello" },
+        { "kind": "text", "payload": "{\"t\":\"eof\"}" }
+      ],
+      "expected": {
+        "abort": false,
+        "eof_delivered": true,
+        "data": "hello"
+      }
+    },
+    {
+      "name": "duplicate_eof_aborts",
+      "description": "A second EOF control frame is a protocol violation and aborts immediately.",
+      "source": "docs/protocol/protocol.md",
+      "frames": [
+        { "kind": "text", "payload": "{\"t\":\"eof\"}" },
+        { "kind": "text", "payload": "{\"t\":\"eof\"}" }
+      ],
+      "expected": {
+        "abort": true,
+        "eof_delivered": true,
+        "data": ""
+      }
+    },
+    {
+      "name": "binary_after_eof_aborts",
+      "description": "Binary payload received after EOF is a protocol violation and aborts immediately.",
+      "source": "docs/protocol/protocol.md",
+      "frames": [
+        { "kind": "text", "payload": "{\"t\":\"eof\"}" },
+        { "kind": "binary", "payload": "late" }
+      ],
+      "expected": {
+        "abort": true,
+        "eof_delivered": true,
+        "data": ""
+      }
+    },
+    {
+      "name": "invalid_first_frame_aborts",
+      "description": "An invalid text control frame as the first frame aborts immediately without delivering EOF.",
+      "source": "docs/protocol/protocol.md",
+      "frames": [
+        { "kind": "text", "payload": "{\"t\":\"e of\"}" }
+      ],
+      "expected": {
+        "abort": true,
+        "eof_delivered": false,
+        "data": ""
+      }
+    },
+    {
+      "name": "oversized_first_frame_aborts",
+      "description": "An oversized text control frame (> 256 bytes) aborts immediately without blocking.",
+      "source": "docs/protocol/protocol.md",
+      "frames": [
+        { "kind": "text", "payload": "{\"t\":\"eof\"}                                                                                                                                                                                                                                                      " }
+      ],
+      "expected": {
+        "abort": true,
+        "eof_delivered": false,
+        "data": ""
+      }
+    }
+  ]
+}

@@ -48,26 +48,24 @@ func orgSnapshotFromTreeCase(t *testing.T, fixture testkit.OrgTreeFixture, index
 	itemsBySession := map[string][]proto.Item{}
 	for _, taskFixture := range input.Tasks {
 		taskFixture := taskFixture
-		generatedID := e.task(taskFixture.Title, func(todo *Todo) {
-			todo.Supervision = &Supervision{Supervisor: taskFixture.Supervisor, DoneWhen: taskFixture.DoneWhen,
+		generatedID := e.task(taskFixture.Title, func(todo *todobook.Todo) {
+			todo.Supervision = &todobook.Supervision{Supervisor: taskFixture.Supervisor, DoneWhen: taskFixture.DoneWhen,
 				State: taskFixture.ReviewState, UpdatedAt: input.GeneratedAt}
 			todo.DirectionID = taskFixture.DirectionID
 			todo.CreatedAt, todo.UpdatedAt = input.GeneratedAt, input.GeneratedAt
 			if taskFixture.ReviewState != "" {
-				todo.Supervision.Reviews = []TaskReview{{At: input.GeneratedAt.Add(-10 * time.Minute), Verdict: todobook.ReviewRework}}
+				todo.Supervision.Reviews = []todobook.TaskReview{{At: input.GeneratedAt.Add(-10 * time.Minute), Verdict: todobook.ReviewRework}}
 			}
 			for _, agent := range taskFixture.Agents {
-				todo.Agents = append(todo.Agents, TodoAgent{MachineID: agent.Machine, SessionID: agent.Session,
+				todo.Agents = append(todo.Agents, todobook.TodoAgent{MachineID: agent.Machine, SessionID: agent.Session,
 					Title: agent.Title, Agent: "claude", LinkedAt: input.GeneratedAt.Add(-time.Hour)})
 			}
 		})
 		if generatedID != taskFixture.ID {
-			e.s.todos.mu.Lock()
-			todo := e.s.todos.todos[generatedID]
-			delete(e.s.todos.todos, generatedID)
-			todo.ID = taskFixture.ID
-			e.s.todos.todos[taskFixture.ID] = todo
-			e.s.todos.mu.Unlock()
+			renamed, _ := e.s.book().Resident(generatedID)
+			bookDeleteRow(e.s, generatedID)
+			renamed.ID = taskFixture.ID
+			putTodo(e.s, renamed)
 		}
 		for _, agent := range taskFixture.Agents {
 			requested := agent.RequestedModel
@@ -279,13 +277,13 @@ func TestOrganizationSnapshotStateMappingFixtures(t *testing.T) {
 				BackgroundWaiting: input.BackgroundWaiting, AwaitsReply: input.AwaitsReply}
 			var task *listedTodo
 			if input.Planned || input.OwnerDecision || input.SupervisorWait {
-				task = &listedTodo{Todo: Todo{ID: "todo_state", Agents: []TodoAgent{}}}
+				task = &listedTodo{Todo: todobook.Todo{ID: "todo_state", Agents: []todobook.TodoAgent{}}}
 				if input.OwnerDecision {
 					task.Ask = &todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: "decide", AskedAt: time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)}}
 				}
 				if input.SupervisorWait {
-					task.Supervision = &Supervision{Waits: &OwnerWait{}}
-					task.Agents = []TodoAgent{{MachineID: "machine", SessionID: "session"}}
+					task.Supervision = &todobook.Supervision{Waits: &todobook.OwnerWait{}}
+					task.Agents = []todobook.TodoAgent{{MachineID: "machine", SessionID: "session"}}
 				}
 			}
 			fresh := orgObserved(input.MachineStatus, "", "test", nil)
@@ -312,8 +310,8 @@ func orgRegressionEnv(t *testing.T, store *memStore) *todoEventEnv {
 	return e
 }
 
-func orgPutTask(e *todoEventEnv, id, supervisor string, agents ...TodoAgent) {
-	putTodo(e.s, Todo{ID: id, Title: id, Supervision: &Supervision{Supervisor: supervisor},
+func orgPutTask(e *todoEventEnv, id, supervisor string, agents ...todobook.TodoAgent) {
+	putTodo(e.s, todobook.Todo{ID: id, Title: id, Supervision: &todobook.Supervision{Supervisor: supervisor},
 		Agents: agents, CreatedAt: time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC), UpdatedAt: time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)})
 }
 
@@ -344,14 +342,14 @@ func orgNodeCount(snapshot orgSnapshot, id string) int {
 func TestOrganizationSnapshotParentDeduplicationAndConflicts(t *testing.T) {
 	e := orgRegressionEnv(t, &memStore{})
 	orgPutTask(e, "todo_same", "conv_lead_a",
-		TodoAgent{MachineID: "mac", SessionID: "parent", Title: "Parent"},
-		TodoAgent{MachineID: "mac", SessionID: "child", Title: "Child", Source: sourceSpawned, Via: "mac/parent"})
+		todobook.TodoAgent{MachineID: "mac", SessionID: "parent", Title: "Parent"},
+		todobook.TodoAgent{MachineID: "mac", SessionID: "child", Title: "Child", Source: sourceSpawned, Via: "mac/parent"})
 	orgPutTask(e, "todo_conflict", "conv_lead_b",
-		TodoAgent{MachineID: "mac", SessionID: "parent-a", Title: "Parent A"},
-		TodoAgent{MachineID: "mac", SessionID: "parent-b", Title: "Parent B"},
-		TodoAgent{MachineID: "mac", SessionID: "child-conflict", Title: "Conflicting child", Source: sourceSpawned, Via: "mac/parent-a"})
+		todobook.TodoAgent{MachineID: "mac", SessionID: "parent-a", Title: "Parent A"},
+		todobook.TodoAgent{MachineID: "mac", SessionID: "parent-b", Title: "Parent B"},
+		todobook.TodoAgent{MachineID: "mac", SessionID: "child-conflict", Title: "Conflicting child", Source: sourceSpawned, Via: "mac/parent-a"})
 	orgPutTask(e, "todo_missing", "conv_main",
-		TodoAgent{MachineID: "mac", SessionID: "child-missing", Title: "Missing parent child", Source: sourceSpawned, Via: "mac/absent"})
+		todobook.TodoAgent{MachineID: "mac", SessionID: "child-missing", Title: "Missing parent child", Source: sourceSpawned, Via: "mac/absent"})
 	sameChild := orgWorkingSession("mac", "child")
 	sameChild.ParentSessionID = "parent"
 	conflictChild := orgWorkingSession("mac", "child-conflict")
@@ -385,8 +383,8 @@ func TestOrganizationSnapshotParentCyclesKeepEveryNode(t *testing.T) {
 	e := orgRegressionEnv(t, &memStore{})
 	set := func(id, supervisor, session, via string) {
 		orgPutTask(e, id, supervisor,
-			TodoAgent{MachineID: "mac", SessionID: session, Title: session + " leader", Source: sourceLeader},
-			TodoAgent{MachineID: "mac", SessionID: session + "-w", Title: session + " worker", Source: sourceWorker, Via: via})
+			todobook.TodoAgent{MachineID: "mac", SessionID: session, Title: session + " leader", Source: sourceLeader},
+			todobook.TodoAgent{MachineID: "mac", SessionID: session + "-w", Title: session + " worker", Source: sourceWorker, Via: via})
 	}
 	set("todo_loop_a", "mac/session-b", "session-a", "todo_loop_b")
 	set("todo_loop_b", "mac/session-a", "session-b", "todo_loop_a")
@@ -421,9 +419,9 @@ func orgBriefLinks(t *testing.T, e *todoEventEnv, links map[string]briefs.TaskBr
 func TestOrganizationSnapshotContinuationIsSeparateFromParentage(t *testing.T) {
 	e := orgRegressionEnv(t, &memStore{})
 	released := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
-	orgPutTask(e, "todo_old", "conv_lead_a", TodoAgent{MachineID: "mac", SessionID: "old", Title: "Old", ReleasedAt: &released})
-	orgPutTask(e, "todo_current", "conv_lead_a", TodoAgent{MachineID: "mac", SessionID: "current", Title: "Current"})
-	orgPutTask(e, "todo_split", "conv_lead_a", TodoAgent{MachineID: "mac", SessionID: "split", Title: "Split"})
+	orgPutTask(e, "todo_old", "conv_lead_a", todobook.TodoAgent{MachineID: "mac", SessionID: "old", Title: "Old", ReleasedAt: &released})
+	orgPutTask(e, "todo_current", "conv_lead_a", todobook.TodoAgent{MachineID: "mac", SessionID: "current", Title: "Current"})
+	orgPutTask(e, "todo_split", "conv_lead_a", todobook.TodoAgent{MachineID: "mac", SessionID: "split", Title: "Split"})
 	e.f.setSessions("mac", orgWorkingSession("mac", "current"), orgWorkingSession("mac", "split"))
 	orgBriefLinks(t, e, map[string]briefs.TaskBriefLink{
 		"todo_old":     {Brief: "brief", At: released},
@@ -445,7 +443,7 @@ func TestOrganizationSnapshotContinuationIsSeparateFromParentage(t *testing.T) {
 
 	// An old to-do that is still independently open and active is not deleted
 	// merely because a continuation points at a newer one.
-	orgPutTask(e, "todo_old", "conv_lead_a", TodoAgent{MachineID: "mac", SessionID: "old", Title: "Old"})
+	orgPutTask(e, "todo_old", "conv_lead_a", todobook.TodoAgent{MachineID: "mac", SessionID: "old", Title: "Old"})
 	e.f.setSessions("mac", orgWorkingSession("mac", "old"), orgWorkingSession("mac", "current"), orgWorkingSession("mac", "split"))
 	snapshot = orgSnapshotNow(t, e)
 	if orgNodeCount(snapshot, "agent:mac/old") != 1 {
@@ -532,7 +530,7 @@ func TestOrganizationSnapshotSupervisorUnknownOwnStateSurvivesStoppedWorker(t *t
 			e.f.sessionsFail = map[string]int{tc.ownMachine: 1}
 			e.f.setSessions(tc.ownMachine, orgWorkingSession(tc.ownMachine, tc.ownSession))
 			e.f.setSessions("mac")
-			orgPutTask(e, "todo_failed", tc.supervisor, TodoAgent{
+			orgPutTask(e, "todo_failed", tc.supervisor, todobook.TodoAgent{
 				MachineID: "mac", SessionID: "failed-worker", Title: "Failed worker", StartError: "boom",
 			})
 
@@ -625,7 +623,7 @@ func TestOrganizationSnapshotOwnerOnlyMethodsAndRepeatedReads(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the seed direction publish did not finish")
 	}
-	orgPutTask(e, "todo_worker", "conv_lead_a", TodoAgent{MachineID: "mac", SessionID: "worker", Title: "Worker"})
+	orgPutTask(e, "todo_worker", "conv_lead_a", todobook.TodoAgent{MachineID: "mac", SessionID: "worker", Title: "Worker"})
 	e.f.setSessions("mac", orgWorkingSession("mac", "worker"))
 	e.f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) { return historyPage{}, nil })
 	for _, role := range []string{"answer", "extension", "link", "peer", "readonly"} {
@@ -727,10 +725,8 @@ func TestOrganizationSnapshotMultipleProjectsMakeDirectionLimitUnknown(t *testin
 	e := orgRegressionEnv(t, &memStore{})
 	orgPutTask(e, "todo_project_a", "conv_lead_a")
 	orgPutTask(e, "todo_project_b", "conv_lead_a")
-	e.s.todos.mu.Lock()
-	e.s.todos.todos["todo_project_a"].Project = "project-a"
-	e.s.todos.todos["todo_project_b"].Project = "project-b"
-	e.s.todos.mu.Unlock()
+	bookEditRow(e.s, "todo_project_a", func(t *todobook.Todo) { t.Project = "project-a" })
+	bookEditRow(e.s, "todo_project_b", func(t *todobook.Todo) { t.Project = "project-b" })
 	snapshot := orgSnapshotNow(t, e)
 	node := orgNodesByID(snapshot)["direction:conv_lead_a"]
 	if node.Concurrency == nil || node.Concurrency.Limit.Value != nil || node.Concurrency.Limit.Status != orgUnknown {
@@ -740,7 +736,7 @@ func TestOrganizationSnapshotMultipleProjectsMakeDirectionLimitUnknown(t *testin
 
 func TestOrganizationSnapshotUniqueIDsAcrossEveryRead(t *testing.T) {
 	e := orgRegressionEnv(t, &memStore{})
-	orgPutTask(e, "todo_unique", "conv_lead_a", TodoAgent{MachineID: "mac", SessionID: "worker", Title: "Worker"})
+	orgPutTask(e, "todo_unique", "conv_lead_a", todobook.TodoAgent{MachineID: "mac", SessionID: "worker", Title: "Worker"})
 	e.f.setSessions("mac", orgWorkingSession("mac", "worker"))
 	for range 3 {
 		snapshot := orgSnapshotNow(t, e)

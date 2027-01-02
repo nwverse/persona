@@ -21,7 +21,6 @@ HOST = "web/src/views/ConversationActions.tsx"
 PUBLISHER = "server/internal/extmgr/builtin_ui.go"
 MANIFEST = "integrations/example/persona-extension.json"
 CACHE_MONITOR = "extensions/cache-monitor/persona-extension.json"
-LEGACY_CACHE_MONITOR = "server/extensions/cache-monitor/manifest.json"
 CATALOG = parity.CATALOG
 
 
@@ -987,18 +986,6 @@ class GuardTests(unittest.TestCase):
                 code, out = self.run_guard()
                 self.assertNotEqual(code, 0)
                 self.assertIn(f"overview_card/cache-monitor/{expected}", out)
-
-    def test_legacy_cache_monitor_copy_is_accepted_while_present_and_removable(self):
-        self.write(LEGACY_CACHE_MONITOR, (ROOT / CACHE_MONITOR).read_text(encoding="utf-8"))
-        self.git("init", "-qb", "main")
-        base = self.commit("Keep both canonical and legacy cache-monitor manifests")
-        code, out = self.run_guard()
-        self.assertEqual(code, 0, out)
-        (self.root / LEGACY_CACHE_MONITOR).unlink()
-        code, out = self.run_guard()
-        self.assertEqual(code, 0, out)
-        failures, _, _ = changed_ratchets.check(self.root, base, self.commit("Retire legacy server/extensions/cache-monitor"))
-        self.assertEqual(failures, [])
 
     def test_shipped_manifest_cards_and_grouped_navigation_are_visible(self):
         self.git("init", "-qb", "main")

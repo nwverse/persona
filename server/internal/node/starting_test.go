@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -46,7 +49,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 	if err := n.starts.add(sessions["a start that just failed"], failed); err != nil {
 		t.Fatal(err)
 	}
-	_, done := n.beginExternalStartup(context.Background(), sessions["an external start under way"])
+	_, done := n.processes.BeginExternalStart(context.Background(), sessions["an external start under way"])
 	defer done()
 	for what, id := range sessions {
 		res, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"`+id+`","turns":2}`))
@@ -62,7 +65,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 		}
 	}
 	_, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"99999999-2222-3333-4444-555555555555"}`))
-	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
+	if runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
 		t.Fatalf("an unknown session should still fail, got %v", err)
 	}
 }
@@ -226,7 +229,7 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	}
 	gone := func(what, id string) {
 		t.Helper()
-		if _, err := items(id); rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
+		if _, err := items(id); runtimeextras.RPCCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 			t.Errorf("%s: want not_found no_transcript, got %v", what, err)
 		}
 	}
@@ -244,7 +247,7 @@ func TestItemsOfMoreSessionsThatHaveNotWrittenYet(t *testing.T) {
 	empty("a Codex thread an app-server has loaded", thread)
 
 	// A Codex waiting row long open, which no host refresh has registered again yet; once it left its pane, gone.
-	row := codexWaitID()
+	row := codexask.WaitID()
 	recordtest.Put(n.state, row, recordtest.Row{Pane: "w1:p1", Launcher: "codex", Cwd: home, StartedAt: long})
 	empty("a Codex waiting row", row)
 	n.state.DetachPane(row)
@@ -295,7 +298,7 @@ func TestItemsOfASessionWhileItsResumeRuns(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("the Resume never typed its line")
 			}
-			if refused && n.transcriptPath(id) != "" {
+			if refused && n.TranscriptPath(id) != "" {
 				t.Error("the refused turn's file is still there")
 			}
 			if res, err := read(); err != nil {

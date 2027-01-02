@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,6 +34,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node"
@@ -64,13 +64,12 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *ar
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
-			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
 			store:   st,
 		})
 		testPush(h)
 		h.public.id = id
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 		srv := httptest.NewTLSServer(h.routes())
 		port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -152,7 +151,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	makeEnrolled := func(subject string) string {
 		t.Helper()
 		id := "dev_" + randomHex(6)
-		raw := "jd_" + randomToken()
+		raw := "jd_" + httpauth.RandomToken()
 		if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: id, Name: "web", Kind: "web", Role: roleFull}, hashToken(raw)); err != nil {
 			t.Fatalf("CreateDeviceToken: %v", err)
 		}
@@ -167,7 +166,7 @@ func TestArtifactsTwoHubUnifiedWebPublishingAndIdentity(t *testing.T) {
 	watchTok := artifactTestDevice(t, store, db.DeviceToken{Name: "watch", Kind: "watch", Role: roleAnswer})
 
 	// Local token present ONLY in member's store (not handed over / unknown to center).
-	memberOnlyTok := "jd_" + randomToken()
+	memberOnlyTok := "jd_" + httpauth.RandomToken()
 	if err := memberStore.CreateDeviceToken(ctx, db.DeviceToken{ID: "dev_local_" + randomHex(4), Name: "local-only", Kind: "web", Role: roleFull}, hashToken(memberOnlyTok)); err != nil {
 		t.Fatalf("member CreateDeviceToken: %v", err)
 	}
@@ -390,7 +389,12 @@ type memberBusWebPublishHost struct {
 	waiters map[string]chan proto.Resolution
 }
 
-func (h *memberBusWebPublishHost) AssistantID() string              { return assistantwire.AssistantID }
+func (h *memberBusWebPublishHost) portOptions() []webpublishadapt.Option {
+	return []webpublishadapt.Option{
+		webpublishadapt.WithAssistantID(func() string { return assistantwire.AssistantID }),
+		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return h.hubClient }),
+	}
+}
 func (h *memberBusWebPublishHost) CanonicalMachine(m string) string { return m }
 func (h *memberBusWebPublishHost) ExecutionMachine(_ context.Context, m, _ string, _ bool) string {
 	return m
@@ -399,21 +403,11 @@ func (h *memberBusWebPublishHost) Session(_ context.Context, _, id string) (prot
 	s, ok := h.sessions[id]
 	return s, ok
 }
-func (h *memberBusWebPublishHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
-	return nil, false, nil
+func (h *memberBusWebPublishHost) SessionOriginTrust(context.Context, string, string, bool, bool, bool) (webpublishadapt.SessionOriginTrust, error) {
+	return webpublishadapt.SessionOriginTrust{}, nil
 }
-func (h *memberBusWebPublishHost) OutwardReader(context.Context, string, string) bool { return false }
-func (h *memberBusWebPublishHost) ConversationOrigin(context.Context, string, string) (string, string, string, string, bool, error) {
-	return "", "", "", "", false, nil
-}
-func (h *memberBusWebPublishHost) IsReporter(context.Context, string) (bool, error) {
-	return false, nil
-}
-func (h *memberBusWebPublishHost) ExternalAgentOrigin(context.Context, string, string) (string, string, bool, error) {
-	return "", "", false, nil
-}
-func (h *memberBusWebPublishHost) InboxSessionLinked(context.Context, string, string, bool) (bool, error) {
-	return false, nil
+func (h *memberBusWebPublishHost) AssistantActivity(context.Context, string, string) (bool, bool, bool, error) {
+	return false, false, false, nil
 }
 func (h *memberBusWebPublishHost) AgentTodoLinks(_ context.Context, _, session, _ string) ([]webpublishadapt.TodoOriginInfo, error) {
 	if session == "ag-entry-1" {
@@ -426,14 +420,6 @@ func (h *memberBusWebPublishHost) AgentTodoLinks(_ context.Context, _, session, 
 func (h *memberBusWebPublishHost) AgentParentSession(context.Context, string, string) (string, string, string, bool, error) {
 	return "", "", "", false, nil
 }
-func (h *memberBusWebPublishHost) PageRoutineOf(context.Context, string, string) (string, string, bool, error) {
-	return "", "", false, nil
-}
-func (h *memberBusWebPublishHost) RoutineConversation(context.Context, string, string) (bool, error) {
-	return false, nil
-}
-func (h *memberBusWebPublishHost) IsBackground(context.Context, string) bool         { return false }
-func (h *memberBusWebPublishHost) SupervisionHoldKey(context.Context, string) string { return "" }
 func (h *memberBusWebPublishHost) ConfirmOutboundOrErr(context.Context, string, string, string, string, string, string, string, json.RawMessage, string) error {
 	return nil
 }
@@ -443,7 +429,6 @@ func (h *memberBusWebPublishHost) ReadViewHTML(context.Context, string, string, 
 func (h *memberBusWebPublishHost) DeviceList(context.Context) []assistantwire.Device {
 	return []assistantwire.Device{{ID: h.machineID, Name: "Entry Workstation", Online: true}}
 }
-func (h *memberBusWebPublishHost) PhysicalDevices() filetransfer.Physical     { return nil }
 func (h *memberBusWebPublishHost) MachineTrust(context.Context, string) error { return nil }
 func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string, params, out any) error {
 	if device != h.machineID {
@@ -474,7 +459,6 @@ func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string,
 		return errors.New("unexpected node method " + method)
 	}
 }
-func (h *memberBusWebPublishHost) HubClient() webpublishadapt.HubClient { return h.hubClient }
 func (h *memberBusWebPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	ch := make(chan proto.Resolution, 1)
 	h.mu.Lock()
@@ -507,7 +491,6 @@ func (h *memberBusWebPublishHost) DismissQuestion(_ context.Context, id string) 
 	_ = h.busClient.Notify(assistantwire.EventFleetResolved, assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(id)})
 }
 func (h *memberBusWebPublishHost) Lang(context.Context) i18n.Lang { return i18n.En }
-func (h *memberBusWebPublishHost) Now() time.Time                 { return time.Now().UTC() }
 
 type busClientProvider struct{ c *bus.Client }
 
@@ -528,7 +511,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -619,7 +602,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 			},
 		},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := webpublishadapt.NewPort(host, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -988,7 +971,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		t.Fatalf("CreateOwnerSubject: %v", err)
 	}
 	devID := "dev_" + randomHex(6)
-	ownerTok := "jd_" + randomToken()
+	ownerTok := "jd_" + httpauth.RandomToken()
 	if err := store.CreateDeviceToken(ctx, db.DeviceToken{ID: devID, Name: "web", Kind: "web", Role: roleFull}, hashToken(ownerTok)); err != nil {
 		t.Fatalf("CreateDeviceToken: %v", err)
 	}
@@ -1060,7 +1043,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		},
 	}
 	manager := integration.Manager(t)
-	p := webpublishadapt.Bind(host, func() any { return manager }, nil)
+	p := webpublishadapt.Bind(host, func() any { return manager }, nil, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -1526,7 +1509,7 @@ func TestArtifactsTwoHubPageStorage(t *testing.T) {
 	if n := failures(); n != 0 {
 		t.Fatalf("visitor 401s counted as %d token guesses", n)
 	}
-	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + randomToken()}); code != http.StatusUnauthorized || failures() != 1 {
+	if code := publicReq("https://entry.example.com/api/v1/artifacts", map[string]string{"Authorization": "Bearer jd_" + httpauth.RandomToken()}); code != http.StatusUnauthorized || failures() != 1 {
 		t.Fatalf("a wrong token = %d, counted %d", code, failures())
 	}
 

@@ -75,7 +75,7 @@ func (s *Service) readCapabilities(w http.ResponseWriter, r *http.Request) {
 		if catalog.ConfigurationAvailable(root) {
 			groups, configErr = reads.configuration(ctx, root)
 		}
-		apierr.WriteJSON(w, catalog.Detail(root, groups, configErr))
+		apierr.WriteJSON(w, catalog.DetailFor(key, root, groups, configErr))
 		return
 	}
 	if catalog.MissingSourceFailed(key) {

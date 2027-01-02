@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -36,7 +37,7 @@ import (
 var quietNoticeDelay = 15 * time.Second
 
 type quietNotice struct {
-	todo    Todo
+	todo    todobook.Todo
 	machine string
 	state   string // done | needs | interrupted | failed
 	earlier []string
@@ -60,7 +61,7 @@ var noticeStates = map[string]string{"done": "做完过一次", "needs": "等过
 // quietNotify tells the main conversation about quiet task t (a no-op for any other): state, and what it asks (needs)
 // or what its agent last said (text); files: what a done turn handed over, on the conversation's computer (task_files.go).
 // machine is where its agent runs (a name).
-func (s *Service) quietNotify(ctx context.Context, t Todo, machine, state, ask, text string, files []taskFile) {
+func (s *Service) quietNotify(ctx context.Context, t todobook.Todo, machine, state, ask, text string, files []taskFile) {
 	if !t.Quiet || t.Origin == "" {
 		return
 	}
@@ -277,7 +278,7 @@ func (s *Service) dropQueuedNeeds(todoID string) bool {
 // stays its origin; a calling lead or live assistant side conversation supervises its own work, otherwise main does.
 // Quiet controls notification behavior, never whether the work is tracked. The supervisor also gets a card when it differs
 // from the origin.
-func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefs.BriefRecord, distinct []briefs.TaskDistinctFrom, binding taskCardBody) (Todo, string, bool) {
+func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefs.BriefRecord, distinct []briefs.TaskDistinctFrom, binding taskCardBody) (todobook.Todo, string, bool) {
 	supervisor := s.settings(ctx).Main
 	source := ""
 	if s.supervisionRoleOf(ctx, conversation).IsLeader() || s.liveSideSupervisor(ctx, conversation) {
@@ -294,7 +295,7 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 	todo, err := s.newTodo(ctx, title, taskPrompt, conversation, "", s.quietTask(ctx, conversation))
 	if err != nil {
 		s.logf("agent_start on %s: todo: %v", m.ID, err)
-		return Todo{}, "", false
+		return todobook.Todo{}, "", false
 	}
 	if retitle {
 		s.nameTodoLater(ctx, todo.ID, title, taskPrompt)
@@ -302,7 +303,7 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 	if supervisor != "" {
 		if err := s.superviseTodo(ctx, todo.ID, supervisor, nil, 0, source); err != nil {
 			s.dropAdoption(ctx, todo.ID, err)
-			return Todo{}, "", false
+			return todobook.Todo{}, "", false
 		}
 	}
 	if len(distinct) == 0 {
@@ -311,7 +312,7 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 		origin.DistinctFrom, origin.Goal = distinct, todo.Title
 		if _, err := s.tbriefs.Create(ctx, s, origin, todo.ID); err != nil {
 			s.dropAdoption(ctx, todo.ID, err)
-			return Todo{}, "", false
+			return todobook.Todo{}, "", false
 		}
 	}
 	if _, err := s.appendFeedAt(ctx, conversation, feedTask, todo.ID, binding, time.Now()); err != nil {
@@ -324,7 +325,7 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 		}
 		told = startToldMain
 	}
-	if current, ok := s.todoNow(todo.ID); ok {
+	if current, ok := s.book().Now(todo.ID); ok {
 		todo = current
 	}
 	return todo, told, true
@@ -332,11 +333,11 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 
 // prepareAgentTaskForStart reuses an explicitly associated to-do without replacing its ledger, supervisor or cards.
 func (s *Service) prepareAgentTaskForStart(ctx context.Context, conversation string, m Device, cwd, prompt string, tab any, origin briefs.BriefRecord,
-	distinct []briefs.TaskDistinctFrom, binding taskCardBody, existing Todo) (Todo, string, bool) {
+	distinct []briefs.TaskDistinctFrom, binding taskCardBody, existing todobook.Todo) (todobook.Todo, string, bool) {
 	if existing.ID == "" {
 		return s.prepareAgentTask(ctx, conversation, m, cwd, prompt, tab, origin, distinct, binding)
 	}
-	if current, ok := s.todoNow(existing.ID); ok {
+	if current, ok := s.book().Now(existing.ID); ok {
 		current.SomedayUntil = existing.SomedayUntil // as it was when the start was asked for (linkPreparedAgentTask)
 		existing = current
 	}
@@ -344,12 +345,12 @@ func (s *Service) prepareAgentTaskForStart(ctx context.Context, conversation str
 }
 
 // linkPreparedAgentTask attaches the node's answered session and its actual agent kind to the task made before its start.
-func (s *Service) linkPreparedAgentTask(ctx context.Context, todo Todo, m Device, cwd, sid, agent string, runs ...*db.TodoRun) error {
+func (s *Service) linkPreparedAgentTask(ctx context.Context, todo todobook.Todo, m Device, cwd, sid, agent string, runs ...*db.TodoRun) error {
 	if sid == "" {
 		return fmt.Errorf("empty session id")
 	}
 	s.recordAgentIntroduced(m.ID, sid)
-	if err := s.linkTodoAgentMembership(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent, "", "manual", "", todoAgentLinkMode{handedOver: func(t Todo) bool {
+	if err := s.linkTodoAgentMembership(ctx, todo.ID, m.ID, sid, todo.Title, cwd, agent, "", "manual", "", todoAgentLinkMode{handedOver: func(t todobook.Todo) bool {
 		return todo.SomedayUntil != nil && todo.SomedayUntil.Equal(*t.SomedayUntil) // one put on since the start was asked for stays
 	}}, runs...); err != nil {
 		s.logf("agent_start %s: link %s: %v", short(sid), todo.ID, err)

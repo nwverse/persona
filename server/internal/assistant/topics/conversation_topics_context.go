@@ -29,14 +29,14 @@ type ContextStore interface {
 }
 
 func (s *Component) ReadPhysicalLogicalConversation(ctx context.Context, st ContextStore, machine, session string) (*db.LogicalConversation, error) {
-	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, s.host.PhysicalAliases(machine), session)
+	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, s.physicalAliases(machine), session)
 }
 
 // conversationTopicsForContext loads the current logical conversation's durable topic board strictly within
 // (machine, expectedSpace, logicalConversationID). It is read-only, bounded in latency, and fails open on any
 // store unavailability or error without fabricating an empty state.
 func (s *Component) conversationTopicsForContext(ctx context.Context, machine, session, expectedSpace string) (*db.AssistantConversationTopicSnapshot, string) {
-	if machine == "" || !validSessionID(session) || s.host.IsGuest(ctx, machine, session) {
+	if machine == "" || !validSessionID(session) || s.isGuest(ctx, machine, session) {
 		return nil, ""
 	}
 	st, ok := s.host.Store().(ContextStore)
@@ -50,7 +50,7 @@ func (s *Component) conversationTopicsForContext(ctx context.Context, machine, s
 	if err != nil || c == nil {
 		return nil, ""
 	}
-	if space, known := s.host.LogicalConversationSpace(readCtx, c); known && space != expectedSpace {
+	if space, known := s.logicalConversationSpace(readCtx, c); known && space != expectedSpace {
 		return nil, ""
 	}
 	key, err := conversationtopicsadapt.Key(c.MachineID, expectedSpace, c.SessionID)
@@ -69,7 +69,7 @@ func (s *Component) conversationTopicsForContext(ctx context.Context, machine, s
 	if snap == nil {
 		return nil, ""
 	}
-	if snap.Board.LogicalConversationID != c.SessionID || snap.Board.Space != expectedSpace || !s.host.PhysicalSameMachine(snap.Board.MachineID, c.MachineID) {
+	if snap.Board.LogicalConversationID != c.SessionID || snap.Board.Space != expectedSpace || !s.physicalSameMachine(snap.Board.MachineID, c.MachineID) {
 		return nil, ""
 	}
 	return snap, c.SessionID
@@ -78,7 +78,7 @@ func (s *Component) conversationTopicsForContext(ctx context.Context, machine, s
 // Section renders the current conversation's bounded <persona-context> topics section, or "" when
 // the setting is off, no active topics exist or the store is unavailable. Off reads nothing from the topic store.
 func (c *Component) Section(ctx context.Context, machine, session, expectedSpace string) string {
-	if !c.host.ContextOn(ctx) {
+	if !c.host.Settings(ctx).Context() {
 		return ""
 	}
 	snap, _ := c.conversationTopicsForContext(ctx, machine, session, expectedSpace)
@@ -92,7 +92,7 @@ func (c *Component) Section(ctx context.Context, machine, session, expectedSpace
 // mid-turn compaction hooks (where no live <persona-context> snapshot accompanies the hook). Normal post-compaction
 // turns receive the live topics section directly via Context and omit this entry to avoid duplication.
 func (c *Component) RecoveryEntry(ctx context.Context, p assistantwire.ContextParams) (prompts.RecoveryEntry, bool) {
-	if !c.host.ContextOn(ctx) || p.MachineID == "" || !validSessionID(p.SessionID) || c.host.IsGuest(ctx, p.MachineID, p.SessionID) || c.host.IsBackgroundSession(ctx, p.SessionID) {
+	if !c.host.Settings(ctx).Context() || p.MachineID == "" || !validSessionID(p.SessionID) || c.isGuest(ctx, p.MachineID, p.SessionID) || c.host.IsBackgroundSession(ctx, p.SessionID) {
 		return prompts.RecoveryEntry{}, false
 	}
 	expectedSpace, ok := c.host.RecoverySpace(ctx, p)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -96,7 +97,7 @@ func ctxStartHub(f Hub) *hubOver {
 	}}
 }
 
-func startReconcileTask(t *testing.T, s *Service, machine, policy string) Todo {
+func startReconcileTask(t *testing.T, s *Service, machine, policy string) todobook.Todo {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "超时对账", "把活干完", "conv1", "plan_x")

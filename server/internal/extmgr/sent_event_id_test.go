@@ -10,7 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,7 +69,7 @@ func TestSentLedgerPathsStampOutboundEventIDAndPreserveExisting(t *testing.T) {
 
 	// 3. writeSentRow preserves an existing outbound_event_id and stamps one when absent.
 	const existingID = "obe_0123456789abcdef0123456789abcdef"
-	h.writeSentRow(ctx, db.SentAsUser{
+	h.writeSentRow(ctx, connectorwire.SentAsUser{
 		Connector:  "example",
 		Action:     "message_send",
 		Text:       "Keep id",

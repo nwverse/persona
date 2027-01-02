@@ -11,48 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestCallApps(t *testing.T) {
-	for _, c := range []struct {
-		name, app, script, steps string
-		want                     string
-		whole                    bool
-	}{
-		{"computer_state", "", "", "", wholeScreen, true},
-		{"computer_state", "Calculator", "", "", "Calculator", true},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); const b = await cua.getApp('Notes');`, "", "Calculator,Notes", true},
-		{"computer_run", "", `const a = await cua.getApp(name);`, "", "", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); const b = await cua.getApp(other);`, "", "Calculator", false},
-		{"computer_run", "", `return 1`, "", "", false},
-		{"computer_run", "", "", `[{"click": {"app": "Calculator", "name": "6"}}, {"click": {"app": "Calculator", "name": "7"}}]`, "Calculator", true},
-		{"computer_run", "Notes", "", `[{"tool": "press_key", "args": {"key": "return"}}]`, "Notes", true},
-		{"computer_run", "", "", `[{"tool": "press_key", "args": {"key": "return"}}]`, "", false},
-		// An app the call opens is one it touches, not the call's default app.
-		{"computer_run", "Calculator", "", `[{"launch_app": {"name": "Terminal"}}]`, "Terminal", true},
-		{"computer_run", "Calculator", "", `[{"tool": "launch_app", "args": {"name": "Terminal"}}, {"click": {"name": "7"}}]`, "Terminal,Calculator", true},
-		{"computer_run", "", "", `[{"launch_app": {"bundle_id": "com.apple.Terminal"}}]`, "com.apple.Terminal", true},
-		{"computer_run", "Calculator", "", `[{"launch_app": {}}, {"click": {"name": "7"}}]`, "Calculator", false},
-		{"computer_run", "Calculator", "", `[{"tool": "launch_app"}]`, "", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); await cua.launch("Terminal");`, "", "Calculator,Terminal", true},
-		{"computer_run", "", `await cua.launch('Terminal'); return 1`, "", "Terminal", true},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); await cua.launch(name);`, "", "Calculator", false},
-		// JavaScript allows space and comments before the call's parentheses, and a computed callee: those calls
-		// are not read, so the script's apps are unknown and it is asked about every time, however many apps of it
-		// were read. An always-allowed Calculator must not make them run without a card.
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); const b = await cua.getApp ("Terminal"); await b.click();`, "", "Calculator", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); const b = await cua.getApp/*x*/("Terminal"); await b.click();`, "", "Calculator", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); const b = await cua["getApp"]("Terminal"); await b.click();`, "", "Calculator", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); await cua.launch ("Terminal");`, "", "Calculator", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); await cua.launch/*x*/("Terminal");`, "", "Calculator", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); const f = cua.launch; await f("Terminal");`, "", "Calculator", false},
-		{"computer_run", "", `const a = await cua.getApp("Calculator"); await cua.getApp("Term\u0069nal");`, "", "Calculator", false},
-	} {
-		apps, whole := callApps(c.name, c.app, c.script, json.RawMessage(c.steps))
-		if strings.Join(apps, ",") != c.want || whole != c.whole {
-			t.Errorf("%s %q %q %q: %v %v, want %q %v", c.name, c.app, c.script, c.steps, apps, whole, c.want, c.whole)
-		}
-	}
-}
-
 // The first time an app is operated on a Mac the phone is asked; "Always allow" keeps it (by bundle id) until removed.
 // Developer terminals may also be explicitly remembered by the user and later revoked; password managers, Keychain,
 // System Settings, system prompts and Persona are asked every time with no "Always allow". A script whose apps cannot

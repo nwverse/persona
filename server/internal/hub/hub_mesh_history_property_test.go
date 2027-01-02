@@ -282,7 +282,7 @@ func TestMeshHistory(t *testing.T) {
 				}
 			}
 			retired[mid] = append(retired[mid], key)
-			if n, err := h.revokeComputer(t.Context(), mid); err != nil || n != 1 {
+			if n, err := h.machineTrust().RevokeComputer(t.Context(), mid); err != nil || n != 1 {
 				t.Fatalf("retire %s: %d %v", mid, n, err)
 			}
 			if _, ok, err := h.devtok.devices.Resolve[principal](t.Context(), key, h.credentialLookupDeps()); err != nil || ok {

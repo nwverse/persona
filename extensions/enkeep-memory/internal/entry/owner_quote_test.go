@@ -246,7 +246,6 @@ func TestChannelOfWithHintForcesDerivedOnAutomatedHints(t *testing.T) {
 	}
 	for name, hint := range map[string]SessionQuoteHint{
 		"by_persona":       {ByPersona: true},
-		"dispatched_hint":  {SessionClass: SessionDispatchedTask},
 		"scheduled_hint":   {SessionClass: SessionScheduled},
 		"first_msg_notice": {FirstMsgOrigin: "notice"},
 		"first_msg_strong": {FirstMsgRelay: "persona_strong"},
@@ -256,6 +255,11 @@ func TestChannelOfWithHintForcesDerivedOnAutomatedHints(t *testing.T) {
 				t.Fatalf("ChannelOfWithHint(%s) = %q, want derived", name, got)
 			}
 		})
+	}
+	// An ordinary dispatched hint can yield to the row's direct-owner class; explicit
+	// persona/relay and scheduled hints above still force the derived ceiling.
+	if got := ChannelOfWithHint(mislabeled, UnitMeta{}, SessionQuoteHint{SessionClass: SessionDispatchedTask}); got != ChannelCorrect {
+		t.Fatalf("ordinary dispatched hint with own direct class = %q, want correct", got)
 	}
 	// Clean direct human agent correction still maps to ChannelCorrect.
 	if got := ChannelOfWithHint(mislabeled, UnitMeta{}, SessionQuoteHint{SessionClass: SessionDirectHuman}); got != ChannelCorrect {

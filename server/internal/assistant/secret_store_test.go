@@ -5,15 +5,16 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"sync"
-	"testing"
-	"time"
 )
 
 type storeFake struct {

@@ -44,9 +44,7 @@ func TestQueueSweepKeepsQueueWhenTodoColdReadFails(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	delete(s.todos.todos, todoID)
-	s.todos.mu.Unlock()
+	bookDeleteRow(s, todoID)
 
 	var logs []string
 	s.logf = func(format string, args ...any) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -100,7 +101,7 @@ func TestWorkerReportDeadLetterArguments(t *testing.T) {
 				return
 			}
 			got := request[struct {
-				Todos []assistant.Todo `json:"todos"`
+				Todos []todobook.Todo `json:"todos"`
 			}](t, svc, "GET", "/api/v1/todos", "full", nil, 200)
 			if len(got.Todos) != 1 || (got.Todos[0].WaitState != nil) != tc.wantWait {
 				t.Fatalf("task state = %+v, want wait present: %t", got, tc.wantWait)
@@ -131,7 +132,7 @@ func TestWorkerReportExplicitEmptyFindings(t *testing.T) {
 		t.Fatalf("clean report not recorded: %s (%v)", ledger.InvestigationFindings, err)
 	}
 	view := request[struct {
-		Todos []assistant.Todo `json:"todos"`
+		Todos []todobook.Todo `json:"todos"`
 	}](t, svc, "GET", "/api/v1/todos", "full", nil, 200)
 	if len(view.Todos) != 1 || view.Todos[0].Phase != assistantwire.TaskPhaseDone {
 		t.Fatalf("completion phase not recorded: %+v", view)

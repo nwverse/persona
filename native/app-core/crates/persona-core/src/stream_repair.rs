@@ -48,18 +48,6 @@ fn trimmed(line: &str) -> &str {
     line.trim_matches([' ', '\t', '\r'])
 }
 
-fn opening(line: &str) -> Option<(char, usize)> {
-    let character = line.chars().next()?;
-    if !matches!(character, '`' | '~') {
-        return None;
-    }
-    let count = line.chars().take_while(|next| *next == character).count();
-    if count < 3 || character == '`' && line.chars().skip(count).any(|next| next == '`') {
-        return None;
-    }
-    Some((character, count))
-}
-
 fn closes(fence: &Fence, line: &str) -> bool {
     let count = line.chars().take_while(|next| *next == fence.character).count();
     count >= fence.count && line.chars().skip(count).all(|next| matches!(next, ' ' | '\t'))
@@ -231,7 +219,7 @@ impl<'a> Scan<'a> {
                 }
                 continue;
             }
-            if let Some((character, count)) = opening(value) {
+            if let Some((character, count)) = crate::markdown_syntax::opening_fence(value) {
                 fence = Some(Fence {
                     character,
                     count,

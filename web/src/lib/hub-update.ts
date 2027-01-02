@@ -65,6 +65,8 @@ export interface HubUpdateStatus {
     /** The hub pauses its own writers instead of running hub.json hooks. */
     builtin_quiesce?: boolean;
   };
+  /** This update has already made its snapshot and is waiting for idle again. */
+  waiting_after_backup?: boolean;
   backup?: { id: string; retained: number; pruned: string[] | null };
   version: string;
   build: number;
@@ -236,7 +238,7 @@ export interface Skill {
 }
 
 export interface StartHubUpdateOptions {
-  /** Don't wait for the assistant and agents to be idle. Never bypasses compatibility confirmation. */
+  /** Skip the bounded activity wait before restart. Never bypasses compatibility confirmation. */
   now?: boolean;
   target?: string;
   /** One-time confirmation token returned by GET /hub/update or 409 POST /hub/update. */
@@ -244,7 +246,7 @@ export interface StartHubUpdateOptions {
 }
 
 export const hubUpdate = (options?: { signal?: AbortSignal; dedupe?: boolean }) => api<HubUpdateStatus>("/hub/update", options);
-/** `now`: don't wait for the assistant and the agents to be idle. */
+/** `now`: skip the bounded activity wait. */
 export const startHubUpdate = (nowOrOptions: boolean | StartHubUpdateOptions = false) => {
   const opts = typeof nowOrOptions === "boolean" ? { now: nowOrOptions } : nowOrOptions;
   const body: Record<string, unknown> = {};

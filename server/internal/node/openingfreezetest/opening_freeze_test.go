@@ -1262,7 +1262,7 @@ if (mode === 'runtime') {
 				}
 			})
 		}
-		waitUntil(t, 10*time.Second, "agy runtime registered", func() bool {
+		waitUntil(t, 10*time.Second, "agy runtime and initial model catalog", func() bool {
 			var rows struct {
 				Launchers []proto.Launcher `json:"launchers"`
 			}
@@ -1270,8 +1270,19 @@ if (mode === 'runtime') {
 				return false
 			}
 			for _, l := range rows.Launchers {
-				if l.Name == "fixture-agy" && l.Assistant {
-					return true
+				if l.Name != "fixture-agy" || !l.Assistant {
+					continue
+				}
+				// The initial model catalog arrives after hello. A start
+				// spanning that capability change must be refused.
+				var catalog proto.LauncherModels
+				if h.call("launchers.models", map[string]any{"name": l.Name, "purpose": "assistant"}, &catalog) != nil {
+					return false
+				}
+				for _, model := range catalog.Models {
+					if model.ID == "agy-test-model" {
+						return true
+					}
 				}
 			}
 			return false

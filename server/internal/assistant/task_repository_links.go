@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -81,7 +82,7 @@ func (s *Service) projectSavedRepositoryTaskLink(set repository.TaskSet, match f
 	for _, row := range set.Repositories {
 		for _, link := range row.Links {
 			if match(row, link) {
-				todo, _ := s.todoNow(set.TodoID)
+				todo, _ := s.book().Now(set.TodoID)
 				return repositoryTaskLinkRecord(row, link, todo), nil
 			}
 		}
@@ -89,7 +90,7 @@ func (s *Service) projectSavedRepositoryTaskLink(set repository.TaskSet, match f
 	return assistantwire.TaskLinkRecord{}, pgx.ErrNoRows
 }
 
-func repositoryTaskLinkRecord(row repository.TaskRepository, link repository.TaskLink, todo Todo) assistantwire.TaskLinkRecord {
+func repositoryTaskLinkRecord(row repository.TaskRepository, link repository.TaskLink, todo todobook.Todo) assistantwire.TaskLinkRecord {
 	identity := row.SourceSnapshot.Identity
 	provider := identity.Provider
 	if provider != repository.GitHub && provider != repository.GitLab {
@@ -116,7 +117,7 @@ func repositoryTaskLinkRecord(row repository.TaskRepository, link repository.Tas
 	return out
 }
 
-func observedRepositoryTaskLinkState(todo Todo, raw string) assistantwire.TaskLinkDeliveryState {
+func observedRepositoryTaskLinkState(todo todobook.Todo, raw string) assistantwire.TaskLinkDeliveryState {
 	key := normalizeRepoGateURL(raw)
 	state := ""
 	if todo.PRStatus != nil && normalizeRepoGateURL(todo.PRStatus.URL) == key {

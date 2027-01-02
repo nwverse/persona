@@ -27,7 +27,7 @@ func TestScheduledRunImmediateErrorPredatesWatcherBaseline(t *testing.T) {
 				runCtx, cancel := context.WithCancel(context.Background())
 				s.running.Store(&runCtx)
 				s.schedule().SetTurnPoll(time.Second)
-				s.runRetry = time.Minute
+				s.schedule().SchedState().RunRetry = time.Minute
 				task := schedule.Task{ID: "immediate", Title: "Immediate check", Prompt: "Check now", Repeat: schedule.RepeatOnce,
 					At: time.Now(), Enabled: true, MachineID: "server"}
 				f.items = []proto.Item{{ID: "old", Role: "assistant", Kind: proto.KindText, Text: "Previous answer"}}
@@ -71,7 +71,7 @@ func TestScheduledRunWatchTimeoutRecordsFailureWithoutReplay(t *testing.T) {
 		f := readyHub()
 		s := New(Options{Hub: f, Logf: testLogf(t)})
 		s.schedule().SetTurnPoll(time.Second)
-		s.runRetry = time.Second
+		s.schedule().SchedState().RunRetry = time.Second
 		task := schedule.Task{ID: "timeout", Title: "Long check", Prompt: "Check", Repeat: schedule.RepeatInterval,
 			EveryMinutes: 60, At: time.Now(), Enabled: true, MachineID: "server"}
 		setTasks(s, task)
@@ -104,7 +104,7 @@ func TestScheduledRunWatchTimeoutRecordsFailureWithoutReplay(t *testing.T) {
 		if len(pushes) == 0 || pushes[len(pushes)-1].Body != failureText {
 			t.Fatalf("timed-out watch did not alert the owner: %+v", pushes)
 		}
-		<-time.After(2 * s.runRetry)
+		<-time.After(2 * s.schedule().SchedState().RunRetry)
 		synctest.Wait()
 		if got := f.sent(); got != 0 {
 			t.Fatalf("unknown watch outcome replayed the task %d times", got)

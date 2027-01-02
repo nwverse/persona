@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Destination decoration style applied to routes registered by `AgentRouteDestinations`.

@@ -12,7 +12,7 @@ import (
 
 // admitPRWait applies draft/closed admission rules to a new PR-bound wait, not to one on the PR the current park (prior)
 // waits on: the PR sweep owns its facts. Provider failures defer to observation; a draft terminal wait gets a warning.
-func (s *Service) admitPRWait(ctx context.Context, e *ParkEvidence, prior *TaskReview) (string, error) {
+func (s *Service) admitPRWait(ctx context.Context, e *todobook.ParkEvidence, prior *todobook.TaskReview) (string, error) {
 	if e == nil || prior != nil && prior.Evidence != nil && prwait.SamePR(prior.Evidence.URL, e.URL) {
 		return "", nil
 	}
@@ -36,11 +36,10 @@ var errPRWaitForgeUnavailable = fmt.Errorf("PR status forge unavailable")
 
 const (
 	prEventMerged           = prwait.PREventMerged
-	prEventTerminal         = prwait.PREventTerminal
 	prEventTerminalOrReview = prwait.PREventTerminalOrReview
 )
 
-func externalParkAcceptsStatus(cur Todo, held *TaskReview, status stages.TodoPRStatus) bool {
+func externalParkAcceptsStatus(cur todobook.Todo, held *todobook.TaskReview, status stages.TodoPRStatus) bool {
 	source := todobook.ExternalParkPRURL(held)
 	if !taskOpen(cur) || source == "" || source != triageNormalizePRURL(status.URL) || held.At.IsZero() ||
 		status.CheckedAt.IsZero() || status.CheckedAt.Before(held.At) ||
@@ -59,14 +58,14 @@ func externalParkAcceptsStatus(cur Todo, held *TaskReview, status stages.TodoPRS
 	return true
 }
 
-func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *TaskReview, status stages.TodoPRStatus, delivers, conflictRouted, reviewRouted bool, wake func(supervisequeue.Signal)) (bool, error) {
+func (s *Service) applyExternalParkPRStatus(ctx context.Context, t todobook.Todo, held *todobook.TaskReview, status stages.TodoPRStatus, delivers, conflictRouted, reviewRouted bool, wake func(supervisequeue.Signal)) (bool, error) {
 	source := todobook.ExternalParkPRURL(held)
 	if source == "" || source != triageNormalizePRURL(status.URL) || held.At.IsZero() ||
 		status.CheckedAt.IsZero() || status.CheckedAt.Before(held.At) ||
 		status.State != "open" && status.State != "merged" && status.State != "closed" {
 		return false, nil
 	}
-	observation := externalPRObservation{URL: source, State: status.State, CheckedAt: status.CheckedAt,
+	observation := todobook.ExternalPRObservation{URL: source, State: status.State, CheckedAt: status.CheckedAt,
 		HeadOID: status.HeadOID, Conflicts: status.Conflicts, Delivers: delivers, Review: status.SubmittedReview}
 	hint := ""
 	if status.State == "closed" { // closed unmerged: name the linked PRs that may continue it (#14049)
@@ -76,36 +75,16 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		wake(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(t.Supervision), Detail: hint})
 		return true, nil
 	}
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-		p := v.Parking()
-		cur, ok := s.todoNow(t.ID)
-		if !ok || !taskOpen(cur) || p == nil || !p.At.Equal(held.At) || todobook.ExternalParkPRURL(p) != source ||
-			todobook.ParkPREvent(p) != todobook.ParkPREvent(held) ||
-			p.ExternalPR != nil && !status.CheckedAt.After(p.ExternalPR.CheckedAt) {
-			return false
-		}
-		if f := todobook.PrFacts(cur, status.URL); f != nil && status.CheckedAt.Before(f.CheckedAt) {
-			return false
-		}
-		if status.State == "open" && !status.Draft && status.HeadOID != "" && status.CurrentHeadReviewed != nil {
-			observation.CurrentHeadReviewed = status.CurrentHeadReviewed
-			observation.ReadySince = status.CheckedAt
-			if prev := p.ExternalPR; prev != nil && prev.HeadOID == observation.HeadOID && !prev.ReadySince.IsZero() {
-				observation.ReadySince = prev.ReadySince
-			}
-		}
-		p.ExternalPR = &observation
-		if observation.WakesWithoutRouted(p, conflictRouted, reviewRouted) {
-			v.State = todobook.ReviewPending
-		}
-		return true
-	})
+	out, changed, _, err := s.book().ObserveParkPR(ctx, t.ID, source, held, observation, status, conflictRouted, reviewRouted, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		return false, err
 	}
-	if changed && v.State == todobook.ReviewPending {
+	if changed && out.Ledger().State == todobook.ReviewPending {
+		v := out.Ledger()
 		wake(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: hint})
 		return true, nil
 	}

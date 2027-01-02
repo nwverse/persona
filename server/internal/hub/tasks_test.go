@@ -464,7 +464,7 @@ func TestTaskRetryWithTheMachineOffline(t *testing.T) {
 	}
 	todo := failedStart(t, h, "did not become ready")
 	waitForTaskLauncherRecovery(t, h)
-	m := h.byID["box"]
+	m := h.reg().MachineByID("box")
 	m.mu.Lock()
 	tnPeer := m.peer
 	m.peer, m.online = nil, false
@@ -624,7 +624,7 @@ func TestTaskAnsweredAndRouted(t *testing.T) {
 	}
 	waitFor(t, "the link", func() bool { ts := taskTodos(h); return len(ts) == 1 && len(ts[0].Agents) == 1 })
 	todo := taskTodos(h)[0]
-	h.byID["box"].setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}})
+	h.reg().MachineByID("box").setSessions([]proto.Session{{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: time.Now()}})
 
 	yes := true
 	// The manager tells its own Agents business a card was answered (fleet_ix.go there), as the hub did.

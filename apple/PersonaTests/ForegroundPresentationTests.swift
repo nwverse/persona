@@ -1,6 +1,7 @@
 import Testing
 import UserNotifications
 @testable import Persona
+import PersonaWire
 
 /// A notification while Persona is in front (#18008): another chat's is a light banner in the app, not the system's
 /// banner and sound; an urgent one and one that names no chat stay the system's; the chat on screen shows nothing.

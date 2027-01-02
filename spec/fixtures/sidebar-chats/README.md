@@ -7,7 +7,10 @@ and tags are made up.
 Replayed by:
 
 - web: `web/src/views/sidebar-chats.fixture.test.ts` (`personaChatOrder`);
-- iPhone and iPad: `apple/PersonaTests/SidebarChatsFixtureTests.swift` (`AssistantSidebarGroups.arrange`).
+- iPhone and iPad: `apple/PersonaTests/SidebarChatsFixtureTests.swift` (`AssistantSidebarGroups.arrange`);
+- [the shared Rust projection](../../../native/app-core/README.md#sidebar-chats-52106), the independent C11 client,
+  host JNI and the ArkTS host. The [native manifest](../../../native/app-core/tests/sidebar_chats_manifest.json)
+  pins only the 39 names and their order. All four read this file's inputs and expected sections.
 
 `cases.json` is `{schema_version: 1, operation: "sidebar_chats", cases: [...]}`. A case has a `name`, a `description` of
 the rule it holds, and:
@@ -31,5 +34,5 @@ Not here, because the clients differ on purpose:
 - a filed chat that is open, or has something of its own waiting on the owner: the iPhone keeps its row in Recent; the web
   adds the open chat's row beside this list.
 
-A changed rule changes `expected` and both clients in one pull request. Add a case for a new rule instead of a test in one
-client only.
+A changed rule changes `expected` and the shared readers in one pull request. Add a case for a new rule instead of a test
+in one client only, and update the native name list and replay counts together.

@@ -260,6 +260,10 @@ type failingSavePersonalHost struct {
 	doc *assistantwire.RolePipeline
 }
 
+func (h *failingSavePersonalHost) Call(_ context.Context, _, method string, _, out any) error {
+	err, _ := cleanCheckout(func() (*assistantwire.RolePipeline, error) { return h.doc, nil }, method, out)
+	return err
+}
 func (h *failingSavePersonalHost) ConnectorTool(string) bool { return true }
 func (h *failingSavePersonalHost) CallTool(context.Context, string, string, string, json.RawMessage, bool) (proto.ToolResult, bool) {
 	return proto.ToolResult{}, false

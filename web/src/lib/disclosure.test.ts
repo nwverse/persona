@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { anchoredScroll, collapseMounted, followsAfterUnfold, followsAgain, FOLLOW_MARGIN, FOLLOW_STEP, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel } from "./disclosure";
+import { REPIN_AT_BOTTOM, REPIN_NEAR, anchoredScroll, collapseMounted, decideEmbeddedResizeSettle, followsAfterUnfold, followsAgain, FOLLOW_MARGIN, FOLLOW_STEP, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel } from "./disclosure";
 
 // A 1000 px tall list in an 800 px view at the top of the window.
 const view = { clientHeight: 800, viewTop: 0 };
@@ -124,5 +124,24 @@ describe("followsAfterUnfold", () => {
     expect(followsAfterUnfold({ wasAtEnd: true, readerMoved: true, gap: 40 })).toBe(false);
     expect(followsAfterUnfold({ wasAtEnd: false, readerMoved: false, gap: 0 })).toBe(false);
     expect(followsAfterUnfold({ wasAtEnd: true, readerMoved: false, gap: 400 })).toBe(false);
+  });
+});
+
+describe("decideEmbeddedResizeSettle", () => {
+  it("resumes following only when resting at the bottom (gap <= REPIN_AT_BOTTOM) without reader movement or active navigation", () => {
+    expect(decideEmbeddedResizeSettle(true, false, 0, false)).toBe(1);
+    expect(decideEmbeddedResizeSettle(true, false, REPIN_AT_BOTTOM, false)).toBe(1);
+    // Small in-embed growth (+9..REPIN_NEAR px) must stay in reading mode at 0px drift rather than snapping to bottom.
+    expect(decideEmbeddedResizeSettle(true, false, REPIN_AT_BOTTOM + 1, false)).toBe(2);
+    expect(decideEmbeddedResizeSettle(true, false, 40, false)).toBe(2);
+    expect(decideEmbeddedResizeSettle(true, false, REPIN_NEAR, false)).toBe(2);
+    expect(decideEmbeddedResizeSettle(true, false, 400, false)).toBe(2);
+    // Reader movement during pause never resumes following even if gap is 0.
+    expect(decideEmbeddedResizeSettle(true, true, 0, false)).toBe(2);
+    // Resizes while already scrolled away stay untouched.
+    expect(decideEmbeddedResizeSettle(false, false, 0, false)).toBe(0);
+    // Active navigation always wins regardless of gap.
+    expect(decideEmbeddedResizeSettle(true, false, 0, true)).toBe(0);
+    expect(decideEmbeddedResizeSettle(true, false, 80, true)).toBe(0);
   });
 });

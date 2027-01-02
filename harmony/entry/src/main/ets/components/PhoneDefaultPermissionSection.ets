@@ -1,4 +1,5 @@
 import { PhoneStyle } from '../design/PhoneStyle';
+import { PermissionPolicyHomeSection } from './settings/PermissionPolicyHomeSection';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
@@ -66,6 +67,7 @@ export struct PhoneDefaultPermissionSection {
   @Computed get canEditUnifiedTier():boolean {
     return !this.form.saving && !this.form.loading && this.model.connected && !Wire.bool(this.form.data,'read_only');
   }
+  @Computed get policyAvailable():boolean { return this.form.permissionPolicyState().available; }
 
   @Computed get mode():string { return this.unifiedTierSupported ? '' : Wire.text(this.form.data,'default_permission_mode'); }
   @Computed get hasPersonaConfig():boolean { return !this.unifiedTierSupported && Wire.has(this.form.data,'permission_defaults'); }
@@ -270,6 +272,14 @@ export struct PhoneDefaultPermissionSection {
   }
 
   build() {
+    if (this.policyAvailable) {
+      PermissionPolicyHomeSection({ model: this.model, elevated: this.elevated, form: this.form })
+    } else {
+      this.legacySections()
+    }
+  }
+
+  @Builder private legacySections() {
     ListItemGroup() {
     if (this.unifiedTierSupported) {
       ListItem() {

@@ -225,6 +225,10 @@ func TestForgetClearsRejectionsAndReports(t *testing.T) {
 	const larkClaim, otherClaim = "飞书群里说下周三上线新版本", "微信里说周五聚餐"
 	c.reject(larkCall, "daily", verify.QuoteNotFound, larkClaim, "2026-11-04")
 	c.reject(otherCall, "daily", verify.QuoteNotFound, otherClaim, "2026-11-04")
+	c.St.S.Rejections = append(c.St.S.Rejections,
+		store.Rejection{Key: "wd-lark", Code: store.RejectionWrongLineageBlock, Source: "chats/lark-dm-1"},
+		store.Rejection{Key: "wd-wechat", Code: store.RejectionWrongLineageBlock, Source: "chats/wechat-x"},
+	)
 	if err := c.St.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -241,10 +245,21 @@ func TestForgetClearsRejectionsAndReports(t *testing.T) {
 			t.Fatalf("%q is still in state.json after Forget(\"lark\")", text)
 		}
 	}
+	wechatWrongDropKept := false
 	for _, r := range c.St.S.Rejections {
-		if r.Claim == larkClaim {
+		if r.Claim == larkClaim || r.Key == "wd-lark" {
 			t.Fatal("the lark rejection is kept")
 		}
+		if r.Key == "wd-wechat" {
+			wechatWrongDropKept = true
+		}
+	}
+	if !wechatWrongDropKept {
+		t.Fatal("wrong-lineage drop from another source was removed")
+	}
+	rejDisk := rejectionDiskBytes(t, c.St.Dir)
+	if strings.Contains(string(rejDisk), "wd-lark") || !strings.Contains(string(rejDisk), "wd-wechat") {
+		t.Fatalf("rejection disk retention mismatch: %s", rejDisk)
 	}
 	if !strings.Contains(string(disk), otherClaim) || !strings.Contains(string(disk), "entry-from-wechat") {
 		t.Fatal("what came from other sources goes too")

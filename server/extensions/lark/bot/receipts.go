@@ -1,11 +1,13 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 
 const receiptCollection = "chat"
 const receiptKeyPrefix = "send/"
+const messageIndexPrefix = "mid/"
 
 const (
 	segPending = "pending" // planned; a live run moves it before dispatch, a restart treats it as unknown
@@ -38,15 +41,25 @@ type segmentDoc struct {
 // receiptDoc is the durable intent and per-segment outcome of one channel.send ref. The fingerprint binds
 // the exact structured payload, so a reused ref with different content is a conflict, never a second send.
 type receiptDoc struct {
-	Pair        string       `json:"pair,omitempty"`
-	Generation  int64        `json:"generation,omitempty"`
-	Ref         string       `json:"ref"`
-	Fingerprint string       `json:"fp"`
-	State       string       `json:"state"`
-	MessageID   string       `json:"mid,omitempty"`
-	Segments    []segmentDoc `json:"segs"`
-	At          time.Time    `json:"at"`
-	Err         string       `json:"err,omitempty"`
+	revision int64 // Assigned by the collection, never encoded in the document.
+	// stored is the exact serialized bytes of the receipt as last read from
+	// storage or successfully written. It lets saveReceipt tell a real receipt
+	// write from an index-only batch, whose head sequence belongs to the index.
+	// It is runtime state and never encoded.
+	stored []byte
+	// pendingIndex is a message-id reverse index that must accompany the next
+	// successful commit after an indexed save failed. It is runtime state and
+	// never encoded.
+	pendingIndex string
+	Pair         string       `json:"pair,omitempty"`
+	Generation   int64        `json:"generation,omitempty"`
+	Ref          string       `json:"ref"`
+	Fingerprint  string       `json:"fp"`
+	State        string       `json:"state"`
+	MessageID    string       `json:"mid,omitempty"`
+	Segments     []segmentDoc `json:"segs"`
+	At           time.Time    `json:"at"`
+	Err          string       `json:"err,omitempty"`
 	// CardText is the original question of a button card, clipped to the same
 	// bound the hub uses when it takes the card down (channelpace.maxOverText).
 	// It is cleared once the hub edits the card. Absent on receipts written by
@@ -90,7 +103,7 @@ func receiptKeyOf(ref string) string {
 
 func messageIndexKey(messageID string) string {
 	sum := sha256.Sum256([]byte("mid:" + messageID))
-	return "mid/" + hex.EncodeToString(sum[:])
+	return messageIndexPrefix + hex.EncodeToString(sum[:])
 }
 
 // fingerprintMarshal is the JSON encoder the fingerprint hashes. It is a test seam for the encode-error path.
@@ -107,13 +120,13 @@ func fingerprintOf(p wire.ChannelSendParams) (string, error) {
 	return hex.EncodeToString(sum[:16]), nil
 }
 
-func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, int64, bool, error) {
+func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, bool, error) {
 	if s.cfg.records == nil {
-		return nil, 0, false, errors.New("records storage unavailable")
+		return nil, false, errors.New("records storage unavailable")
 	}
 	res, err := s.cfg.records.RecordsGet(ctx, wire.RecordsGetParams{Collection: receiptCollection, Keys: []string{key}})
 	if err != nil {
-		return nil, 0, false, err
+		return nil, false, err
 	}
 	for _, lookup := range res.Results {
 		if lookup.Key != key || !lookup.Found || lookup.Record == nil {
@@ -121,65 +134,89 @@ func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, int
 		}
 		data, err := ext.StorageValue(lookup.Record.DataB64)
 		if err != nil {
-			return nil, 0, false, err
+			return nil, false, err
 		}
 		var doc receiptDoc
 		if err := json.Unmarshal(data, &doc); err != nil {
-			return nil, 0, false, err
+			return nil, false, err
 		}
-		rev, _ := parseRevision(lookup.Record.Revision)
-		return &doc, rev, true, nil
+		doc.revision, err = strconv.ParseInt(lookup.Record.Revision, 10, 64)
+		if err != nil || doc.revision <= 0 {
+			return nil, false, errReceiptConflict
+		}
+		doc.stored = data
+		return &doc, true, nil
 	}
-	return nil, 0, false, nil
+	return nil, false, nil
 }
 
-func parseRevision(v string) (int64, error) {
-	var n int64
-	for _, ch := range v {
-		if ch < '0' || ch > '9' {
-			return 0, errors.New("bad revision")
-		}
-		n = n*10 + int64(ch-'0')
-	}
-	return n, nil
-}
-
-// putReceipt commits one record at the expected revision. A commit error means the claim is not known to be
-// stored; the caller must not dispatch a message.
-func (s *Service) putReceipt(ctx context.Context, key string, expected int64, doc *receiptDoc) error {
+// saveReceipt puts the receipt first, followed by the optional reverse index
+// in the same batch. Revisions are collection sequences. Other records can
+// advance them between any two writes, including the pairing and index.
+//
+// The hub assigns each changed op its own sequence and returns the first
+// changed op as FirstSeq. When the receipt put is an identical no-op while the
+// index op is created, FirstSeq describes the index, so doc.revision is only
+// derived from it when the receipt's own bytes changed. An index request that
+// fails to commit stays pending and is re-attached to later saves until a batch
+// carrying it succeeds. A conflict is returned without re-reading or
+// overwriting the receipt.
+func (s *Service) saveReceipt(ctx context.Context, key string, doc *receiptDoc, index string) error {
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err
 	}
-	op, err := ext.RecordPut(receiptCollection, key, expected, []byte(key), data)
+	if index != "" {
+		doc.pendingIndex = index
+	}
+	indexID := doc.pendingIndex
+	op, err := ext.RecordPut(receiptCollection, key, doc.revision, []byte(key), data)
 	if err != nil {
 		return err
+	}
+	ops := []wire.RecordOperation{op}
+	if indexID != "" {
+		id := messageIndexKey(indexID)
+		idx, err := ext.RecordPut(receiptCollection, id, 0, []byte(id), []byte(key))
+		if err != nil {
+			return err
+		}
+		ops = append(ops, idx)
 	}
 	req, err := s.cfg.records.StorageRequest(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = s.cfg.records.RecordsCommit(ctx, ext.RecordBatch{RequestID: req.RequestID, Ops: []wire.RecordOperation{op}})
+	result, err := s.cfg.records.RecordsCommit(ctx, ext.RecordBatch{RequestID: req.RequestID, Ops: ops})
 	if err != nil {
+		// The batch may not have applied. Keep the previous revision and the
+		// pending index so a later save retries the same CAS with the index.
+		return err
+	}
+	if len(result.Heads) != 1 || result.Heads[0].Collection != receiptCollection {
 		return errReceiptConflict
 	}
+	head := result.Heads[0]
+	receiptChanged := doc.stored == nil || !bytes.Equal(data, doc.stored)
+	if head.Changed == 0 {
+		if doc.revision == 0 {
+			// A first create must change the receipt; an empty head is malformed.
+			return errReceiptConflict
+		}
+		// Fully idempotent batch: the receipt and any index were already stored.
+	} else if receiptChanged {
+		// The receipt is op 1; its own write is the first changed sequence.
+		rev, err := strconv.ParseInt(head.FirstSeq, 10, 64)
+		if err != nil || rev <= doc.revision {
+			return errReceiptConflict
+		}
+		doc.revision = rev
+	}
+	doc.stored = data
+	if indexID != "" {
+		doc.pendingIndex = ""
+	}
 	return nil
-}
-
-func (s *Service) indexMessage(ctx context.Context, messageID, key string) error {
-	if messageID == "" {
-		return nil
-	}
-	op, err := ext.RecordPut(receiptCollection, messageIndexKey(messageID), 0, []byte(messageIndexKey(messageID)), []byte(key))
-	if err != nil {
-		return err
-	}
-	req, err := s.cfg.records.StorageRequest(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = s.cfg.records.RecordsCommit(ctx, ext.RecordBatch{RequestID: req.RequestID, Ops: []wire.RecordOperation{op}})
-	return err
 }
 
 func (s *Service) receiptForMessage(ctx context.Context, messageID string) (string, error) {
@@ -203,32 +240,6 @@ func (s *Service) receiptForMessage(ctx context.Context, messageID string) (stri
 	return "", nil
 }
 
-// commitReceiptAndIndex writes the sent receipt and its message-id index in one atomic batch, so a crash
-// cannot leave an editable message without its kind.
-func (s *Service) commitReceiptAndIndex(ctx context.Context, key string, expected int64, doc *receiptDoc, messageID string) error {
-	data, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	receiptOp, err := ext.RecordPut(receiptCollection, key, expected, []byte(key), data)
-	if err != nil {
-		return err
-	}
-	indexKey := messageIndexKey(messageID)
-	indexOp, err := ext.RecordPut(receiptCollection, indexKey, 0, []byte(indexKey), []byte(key))
-	if err != nil {
-		return err
-	}
-	req, err := s.cfg.records.StorageRequest(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = s.cfg.records.RecordsCommit(ctx, ext.RecordBatch{
-		RequestID: req.RequestID, Ops: []wire.RecordOperation{receiptOp, indexOp},
-	})
-	return err
-}
-
 // segmentKindForMessage resolves the segment kind through the atomic message-id index. The plugin has
 // never been registered before the atomic index existed, so there are no older receipts to scan.
 func (s *Service) segmentKindForMessage(ctx context.Context, messageID string) (kind string, found bool, err error) {
@@ -236,7 +247,7 @@ func (s *Service) segmentKindForMessage(ctx context.Context, messageID string) (
 	if err != nil || ref == "" {
 		return "", false, err
 	}
-	doc, _, ok, err := s.loadReceipt(ctx, ref)
+	doc, ok, err := s.loadReceipt(ctx, ref)
 	if err != nil || !ok {
 		return "", false, err
 	}
@@ -259,7 +270,7 @@ func (s *Service) cardTextForMessage(parent context.Context, messageID string) s
 	if err != nil || ref == "" {
 		return ""
 	}
-	doc, _, found, err := s.loadReceipt(ctx, ref)
+	doc, found, err := s.loadReceipt(ctx, ref)
 	if err != nil || !found {
 		return ""
 	}
@@ -281,12 +292,12 @@ func (s *Service) clearCardText(parent context.Context, messageID string) {
 	if err != nil || ref == "" {
 		return
 	}
-	doc, rev, found, err := s.loadReceipt(ctx, ref)
+	doc, found, err := s.loadReceipt(ctx, ref)
 	if err != nil || !found || doc.CardText == "" {
 		return
 	}
 	doc.CardText = ""
-	if err := s.putReceipt(ctx, ref, rev, doc); err != nil {
+	if err := s.saveReceipt(ctx, ref, doc, ""); err != nil {
 		s.cfg.logf("lark bot: clear ended card body: %v", err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // A manager keeps only the most recent causal event per task. A new card
@@ -57,7 +58,7 @@ func (b *Book) ObserveCard(ix proto.Interaction, status string, r proto.Resoluti
 
 // ObserveCardAfter includes the card's own ordered decision writes in its baseline.
 func (b *Book) ObserveCardAfter(ix proto.Interaction, status string, r proto.Resolution, last time.Time) {
-	if ix.TodoID == "" || ix.ID == "" || ix.CreatedAt.IsZero() || ix.Private || ix.MirrorOf != "" || ix.ToolName == "ask_user" && cardpolicy.QuestionOwnerSource(ix) == "" {
+	if ix.TodoID == "" || ix.ID == "" || ix.CreatedAt.IsZero() || ix.Private || ix.MirrorOf != "" || toolcaps.ForQuestion(ix.ToolName).Ask() && cardpolicy.QuestionOwnerSource(ix) == "" {
 		return
 	}
 	switch ix.Kind {

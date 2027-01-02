@@ -140,7 +140,7 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 			names = append(names, d)
 		}
 	}
-	for _, name := range []string{c.host.LauncherNow(ctx), d} {
+	for _, name := range []string{c.LauncherNow(ctx), d} {
 		if slices.Contains(runtimes, name) && !slices.Contains(names, name) {
 			names = append(names, name)
 			if whileFailing == nil {
@@ -294,7 +294,7 @@ func (c *Component) recordTransientHealthMiss(ctx context.Context, machine, laun
 // HealthMachineConnected clears machine's cached online state and wakes HealthLoop when a non-OK health record
 // is due for an online recheck, so fast node restarts (< HealthTick) trigger cameOnline recovery promptly.
 func (c *Component) HealthMachineConnected(ctx context.Context, machine string) {
-	id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+	id := cmp.Or(c.canonicalMachine(machine), strings.TrimSpace(machine))
 	if id == "" {
 		return
 	}
@@ -783,26 +783,26 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 		if d.ID == except {
 			continue
 		}
-		c.host.PlacementCandidate(ctx, d.ID, nil)
+		c.placementCandidate(ctx, d.ID, nil)
 		if !d.Reachable {
-			c.host.PlacementHit(ctx, d.ID, "offline", nil)
+			c.placementHit(ctx, d.ID, "offline", nil)
 			continue
 		}
 		r, ok := c.LauncherHealth(ctx, d.ID, launcher)
 		n := 1
 		switch {
 		case ok && r.Unusable() && !r.AgyQuota():
-			c.host.PlacementHit(ctx, d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
+			c.placementHit(ctx, d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
 			continue
 		case ok && r.State == HealthOK:
 			n = 0
 		}
-		c.host.PlacementCandidate(ctx, d.ID, &n)
+		c.placementCandidate(ctx, d.ID, &n)
 		if n >= rank {
 			continue
 		}
 		if !c.LauncherOn(ctx, d.ID, launcher) {
-			c.host.PlacementHit(ctx, d.ID, "launcher_missing", nil)
+			c.placementHit(ctx, d.ID, "launcher_missing", nil)
 			continue
 		}
 		if slices.ContainsFunc(suitable, func(accept func(assistantwire.Device) bool) bool { return !accept(d) }) {
@@ -1027,10 +1027,10 @@ func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, la
 	if !bad {
 		return m, "", false
 	}
-	c.host.PlacementHit(ctx, m.ID, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": r.Kind})
+	c.placementHit(ctx, m.ID, "launcher_unhealthy", i18n.Args{"launcher": launcher, "kind": r.Kind})
 	alt, moved := c.HealthyMachine(ctx, launcher, m.ID, suitable...)
 	if moved {
-		c.host.PlacementReason(ctx, "healthy_launcher")
+		c.placementReason(ctx, "healthy_launcher")
 	}
 	// The pool is provider-level: resolve it once from the failed machine. Missing or stale data gives no note, and
 	// a pool with any schedulable account stays quiet too. Read only after the on-the-spot recheck, since a passing

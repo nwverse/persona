@@ -11,9 +11,9 @@ func deliverRefusal(t *testing.T, ctx context.Context, name string, reject func(
 	h := newTestHub(t)
 	pipeNode(t, h, "box", reject)
 	if name != "" {
-		h.byID["box"].setName(name)
+		h.reg().MachineByID("box").setName(name)
 	}
-	status, body, _ := h.deliverOnce(ctx, h.byID["box"], map[string]any{"session": "s1", "text": "hi"})
+	status, body, _ := h.deliverOnce(ctx, h.reg().MachineByID("box"), map[string]any{"session": "s1", "text": "hi"})
 	return status, body
 }
 

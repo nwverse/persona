@@ -11,51 +11,37 @@ package machinehandoff
 
 import (
 	"context"
-	"net/http"
+	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host is what the machine handoff takes from the rest of the assistant (docs/server/architecture.md "The assistant
-// root package"): the platform.Base methods it uses (Store, Logf, Device, DeviceList), named here rather than
-// embedding the whole base, the routes, the fleet's session rows, the main conversation's feed, and what the root
-// keeps of the to-do book and the to-do handoff. kernel/assembly/machinehandoff.go implements it over typed root
-// ports.
+var errMainChatUnavailable = errors.New("machinehandoff: main conversation collaborator unavailable")
+
+// Host is what the machine handoff takes from the rest of the assistant beyond platform.Base, platform.Routes,
+// platform.SessionLookup, and its construction-time collaborators (docs/server/architecture.md "The assistant root
+// package"): machine identity equivalence, the main conversation's feed writes/broadcasts, and what the root keeps of
+// the to-do book and the to-do handoff. kernel/assembly/machinehandoff.go implements it over typed root ports.
 type Host interface {
-	// Store is the assistant's durable state; the handoffs run only on one that implements Store.
-	Store() platform.Store
-	// Logf writes to the assistant's log.
-	Logf(format string, args ...any)
-	// Device is the computer id names, as the hub lists it; false when the hub has none.
-	Device(ctx context.Context, id string) (assistantwire.Device, bool)
-	// DeviceList is the owner's computers, as the hub lists them.
-	DeviceList(ctx context.Context) []assistantwire.Device
+	platform.Base
+	platform.Routes
+	platform.SessionLookup
+
 	// SameMachine says whether a and b name one computer.
 	SameMachine(a string, b string) bool
-	// Handle serves pattern with fn, among the routes the hub relays.
-	Handle(pattern string, fn http.HandlerFunc)
-	// DecoratedSession is machine's session sid with the assistant's decorations on it; false when there is none.
-	DecoratedSession(machine string, sid string) (proto.Session, bool)
 	// EnsureTodosLoaded loads the to-do book; its error is the one the route answers with.
 	EnsureTodosLoaded(ctx context.Context) error
 	// HandoffTodo is the open to-do machine's agent session works on, when a batch move may carry it (that agent is
 	// the to-do's only active one): its id and title.
 	HandoffTodo(machine string, session string) (id string, title string, ok bool)
-	// Main is the owner's main conversation; on a fresh installation it is reserved without sending a turn to its
-	// model.
-	Main(ctx context.Context) (string, error)
 	// AppendFeedItem adds an item of kind to conversation's feed, once per id when once is set: the item, and whether
 	// it is new.
 	AppendFeedItem(ctx context.Context, id string, once bool, conversation string, kind string, ref string, body any, at time.Time) (assistantwire.FeedItem, bool, error)
-	// FeedItem is the feed item id; nil when there is none.
-	FeedItem(ctx context.Context, id string) (*assistantwire.FeedItem, error)
 	// BroadcastFeedItem tells the apps that item of conversation's feed changed.
 	BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem)
-	// Wake is the Service's channel that wakes the loop: a send that would block is dropped.
-	Wake() chan struct{}
 	// HandoffByOp is to-do todoID's handoff of operation operationID; nil when there is none.
 	HandoffByOp(ctx context.Context, todoID string, operationID string) (*assistantwire.TodoContextHandoff, error)
 	// ExecuteHandoff moves to-do todoID's agent from source to computer target as the owner's handoff of operation
@@ -63,11 +49,52 @@ type Host interface {
 	ExecuteHandoff(ctx context.Context, todoID string, opID string, target string, source assistantwire.SessionRef) (*assistantwire.TodoContextHandoff, string, error)
 }
 
-// Component is the machine handoff. It holds no state of its own (the loop's wake channel is the Service's, through
-// Host.Wake), so the root makes one on each use.
-type Component struct {
-	host Host
+// Option configures direct collaborators on Component at construction time.
+type Option func(*Component)
+
+// WithWake wires the Service's channel that wakes the background handoff loop.
+func WithWake(ch chan struct{}) Option {
+	return func(c *Component) { c.wake = ch }
 }
 
-// New is the machine handoff on h.
-func New(h Host) *Component { return &Component{host: h} }
+// WithMainChat wires the main conversation owner directly (*mainchat.Chat) so handoff jobs reserve the main
+// conversation without routing through Host.
+func WithMainChat(fn func() *mainchat.Chat) Option {
+	return func(c *Component) { c.mainChatOf = fn }
+}
+
+// Component is the machine handoff. It holds no state of its own (the loop's wake channel is the Service's, wired via
+// WithWake), so the root makes one on each use.
+type Component struct {
+	host       Host
+	wake       chan struct{}
+	mainChatOf func() *mainchat.Chat
+
+	// Package-internal test hook for main conversation reservation; nil in production.
+	reserveMainHook func(ctx context.Context) (string, error)
+}
+
+// New is the machine handoff on h with its construction-time collaborators.
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func (c *Component) reserveMain(ctx context.Context) (string, error) {
+	if c.reserveMainHook != nil {
+		return c.reserveMainHook(ctx)
+	}
+	if c.mainChatOf == nil {
+		return "", errMainChatUnavailable
+	}
+	mc := c.mainChatOf()
+	if mc == nil {
+		return "", errMainChatUnavailable
+	}
+	return mc.ReserveMain(ctx)
+}

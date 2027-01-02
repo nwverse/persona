@@ -207,7 +207,7 @@ func TestOptionalObject(t *testing.T) {
 // reading about the cap, not 400 with Go's "request body too large"; a small malformed body is still 400.
 func TestAppHandlersBodyLimitTooLarge(t *testing.T) {
 	h := newTestHub(t)
-	h.byID["m1"] = newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
+	h.reg().PutMachine("m1", newMachine(h, MachineConfig{ID: "m1", Name: "m1"}))
 	mux := h.routes()
 	const opID = "0b6f3c2e-6d1a-4c55-9a43-2f8e6f6b9c10"
 	for _, c := range []struct {

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -212,18 +213,19 @@ func TestDirectionRuleOneHoldsShelvedAndAcceptedTasks(t *testing.T) {
 			// Both were filed under B before the Agent joined A's task.
 			directionFilingMustPut(t, e.s, "box", "agent-quiet", "conv_lead_b")
 			directionFilingMustPut(t, e.s, "box", "agent-quiet-kid", "conv_lead_b")
-			taskID := e.task("Quiet supervised task", func(todo *Todo) {
-				todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-				todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-quiet", Agent: "codex", LinkedAt: old}}
+			taskID := e.task("Quiet supervised task", func(todo *todobook.Todo) {
+				todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+				todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-quiet", Agent: "codex", LinkedAt: old}}
 				todo.CreatedAt, todo.UpdatedAt = old, old
 				if state == "accepted" {
 					todo.Supervision.State = todobook.ReviewAccepted
-					todo.Supervision.Reviews = []TaskReview{{At: now, Verdict: todobook.ReviewAccepted}}
+					todo.Supervision.Reviews = []todobook.TaskReview{{At: now, Verdict: todobook.ReviewAccepted}}
 				}
 			})
-			e.s.todos.mu.Lock()
-			e.s.todos.activeBySession[[2]string{"box", "agent-quiet"}] = taskID
-			e.s.todos.mu.Unlock()
+			if err := e.s.linkTodoAgentWithSource(context.Background(), taskID, "box", "agent-quiet", "", "", "", "", "manual", ""); err != nil {
+				t.Fatal(err)
+			}
+			bookEditRow(e.s, taskID, func(todo *todobook.Todo) { todo.CreatedAt, todo.UpdatedAt = old, old })
 
 			tb, _, _ := e.s.directionTreeParts(ctx, time.Now())
 			placed := tb.placed[taskID]
@@ -283,14 +285,14 @@ func TestDirectionTreeListsATaskAgentsSubAgentOnce(t *testing.T) {
 		Status: proto.StatusWorking, State: proto.StateWorking, Title: "Sub-agent"}
 	e.f.setSessions("box", lead, kid)
 	directionFilingMustPut(t, e.s, "box", "agent-kid", "conv_lead_b")
-	taskID := e.task("Supervised work", func(todo *Todo) {
+	taskID := e.task("Supervised work", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-lead", Agent: "codex"}}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-lead", Agent: "codex"}}
 	})
-	e.s.todos.mu.Lock()
-	e.s.todos.activeBySession[[2]string{"box", "agent-lead"}] = taskID
-	e.s.todos.mu.Unlock()
+	if err := e.s.linkTodoAgentWithSource(context.Background(), taskID, "box", "agent-lead", "", "", "", "", "manual", ""); err != nil {
+		t.Fatal(err)
+	}
 
 	tree := e.tree()
 	if n := directionTreeCount(tree, "agent-kid"); n != 1 {
@@ -426,13 +428,13 @@ func TestDirectionLimitCountsOnlyWhatTheReadPlaces(t *testing.T) {
 	}
 	setSettings(t, e.s, func(v *Settings) { v.Leaders = append(v.Leaders, "chat-limit-00") })
 	e.s.directionsSync(ctx)
-	taskID := e.task("B's supervised task", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_b"}
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-limit", Agent: "claude"}}
+	taskID := e.task("B's supervised task", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_b"}
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-limit", Agent: "claude"}}
 	})
-	e.s.todos.mu.Lock()
-	e.s.todos.activeBySession[[2]string{"box", "agent-limit"}] = taskID
-	e.s.todos.mu.Unlock()
+	if err := e.s.linkTodoAgentWithSource(context.Background(), taskID, "box", "agent-limit", "", "", "", "", "manual", ""); err != nil {
+		t.Fatal(err)
+	}
 	if got := directionMustRead(t, e.s, "", "conv_lead_a"); len(got.Sessions) != directionSessionsPerDirection-2 {
 		t.Fatalf("A places %d sessions, want %d: %+v", len(got.Sessions), directionSessionsPerDirection-2, got.Sessions)
 	}
@@ -452,7 +454,7 @@ func TestDirectionEntryUnderAnAbsorbedComputerIDIsReplaced(t *testing.T) {
 	st := newFleetMem()
 	filedAt := time.Now().Add(-time.Hour).UTC()
 	if err := st.PutSetting(ctx, directionSessionsSettingKey, map[string]map[string]any{
-		runtimeListID("a-mac", "chat-a"): {"direction": "conv_lead_a", "by": titleByUser, "at": filedAt, "title": "Original chat title"},
+		archiveread.RuntimeListID("a-mac", "chat-a"): {"direction": "conv_lead_a", "by": titleByUser, "at": filedAt, "title": "Original chat title"},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +476,7 @@ func TestDirectionEntryUnderAnAbsorbedComputerIDIsReplaced(t *testing.T) {
 	if _, err := st.Setting(ctx, directionSessionsSettingKey, &book); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := book[runtimeListID("mac", "chat-a")]; len(book) != 1 || !ok {
+	if _, ok := book[archiveread.RuntimeListID("mac", "chat-a")]; len(book) != 1 || !ok {
 		t.Fatalf("the session has more than its one canonical entry: %v", book)
 	}
 }
@@ -575,7 +577,7 @@ func (st *directionCountingStore) ledger(ctx context.Context) map[string]json.Ra
 
 func (st *directionCountingStore) PutConversationDeletion(ctx context.Context, machine, session string, row json.RawMessage) error {
 	rows := st.ledger(ctx)
-	rows[runtimeListID(machine, session)] = row
+	rows[archiveread.RuntimeListID(machine, session)] = row
 	return st.memStore.PutSetting(ctx, deletedConversationsKey, rows)
 }
 
@@ -587,7 +589,7 @@ func (st *directionCountingStore) ConversationDeletion(ctx context.Context, mach
 	if failing {
 		return nil, false, errDirectionDeletionRecord
 	}
-	raw, ok := st.ledger(ctx)[runtimeListID(machine, session)]
+	raw, ok := st.ledger(ctx)[archiveread.RuntimeListID(machine, session)]
 	return raw, ok, nil
 }
 
@@ -641,9 +643,9 @@ func TestDirectionReadKeepsEndedTasksWhenSessionsCannotBeChecked(t *testing.T) {
 	e := directionFilingEnv(t, st)
 	e.s.originSet(ctx, "server", "chat-opened", conversationhistory.OriginSpawned, "conv_lead_a", "")
 	now := time.Now().UTC()
-	taskID := e.task("Ended under A", func(todo *Todo) {
+	taskID := e.task("Ended under A", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &now
 	})
 	st.fail(true)
@@ -685,8 +687,8 @@ func TestDirectionFilingRefusesOtherDevicesWithItsOwnSentence(t *testing.T) {
 func TestDirectionReadAndWriteRefusalCodes(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	now := time.Now().UTC()
-	e.task("Ended under A", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+	e.task("Ended under A", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &now
 	})
 	for path, want := range map[string]struct {
@@ -1050,7 +1052,7 @@ func TestDirectionRemovalMarkerPastItsWeekIsNoUndo(t *testing.T) {
 			removed := time.Now().Add(-tc.age).UTC()
 			filed := removed.Add(-time.Hour)
 			if err := e.s.store().PutSetting(ctx, directionSessionsSettingKey, map[string]map[string]any{
-				runtimeListID("box", "agent-gone"): {"direction": "conv_lead_a", "by": titleByUser, "at": filed, "title": "Filed title", "removed_at": removed},
+				archiveread.RuntimeListID("box", "agent-gone"): {"direction": "conv_lead_a", "by": titleByUser, "at": filed, "title": "Filed title", "removed_at": removed},
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -1104,13 +1106,13 @@ func TestDirectionTreeFallbackLeavesOutASessionNowUnderATask(t *testing.T) {
 	if got := e.tree().Directions[0]; !slices.Contains(directionSessionViews(got.Sessions), "agent-joins") {
 		t.Fatalf("precondition: the working filed Agent is in A's sessions: %+v", got.Sessions)
 	}
-	taskID := e.task("B's supervised task", func(todo *Todo) {
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_b"}
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-joins", Agent: "claude"}}
+	taskID := e.task("B's supervised task", func(todo *todobook.Todo) {
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_b"}
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-joins", Agent: "claude"}}
 	})
-	e.s.todos.mu.Lock()
-	e.s.todos.activeBySession[[2]string{"box", "agent-joins"}] = taskID
-	e.s.todos.mu.Unlock()
+	if err := e.s.linkTodoAgentWithSource(context.Background(), taskID, "box", "agent-joins", "", "", "", "", "manual", ""); err != nil {
+		t.Fatal(err)
+	}
 	st.fail(true)
 	tree := e.tree()
 	if n := directionTreeCount(tree, "agent-joins"); n != 1 {

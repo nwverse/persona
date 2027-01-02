@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/host"
 )
 
@@ -27,14 +29,14 @@ func TestTranscriptPathKeepsAFoundRolloutWithoutReadingProjects(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000a1"
 	writeTranscript(t, home, "/work/other", "0e000000-0000-4000-8000-0000000000a2", time.Now())
 	writeMetaRollout(t, n.traexHome(), thread, `{"id":"`+thread+`","cwd":"/work/app","source":"cli"}`, time.Now())
-	want := rolloutPath(n.traexHome(), thread)
-	if got := n.transcriptPath(thread); got != want || want == "" {
+	want := codexhistory.RolloutPath(n.traexHome(), thread)
+	if got := n.TranscriptPath(thread); got != want || want == "" {
 		t.Fatalf("first lookup %q, want the rollout %q", got, want)
 	}
 	for range 3 {
 		age(n, thread)
 		before := n.projectGlobs.Load()
-		if got := n.transcriptPath(thread); got != want {
+		if got := n.TranscriptPath(thread); got != want {
 			t.Fatalf("looked again: %q, want %q", got, want)
 		}
 		if read := n.projectGlobs.Load() - before; read != 0 {
@@ -45,7 +47,7 @@ func TestTranscriptPathKeepsAFoundRolloutWithoutReadingProjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	age(n, thread)
-	if got := n.transcriptPath(thread); got != "" {
+	if got := n.TranscriptPath(thread); got != "" {
 		t.Fatalf("a removed rollout is still the thread's file: %q", got)
 	}
 }
@@ -63,13 +65,13 @@ func TestTranscriptPathOfARolloutAgentReadsNoProjects(t *testing.T) {
 	seedLiveAgent(n, codex, host.Agent{Agent: "codex"})
 	seedLiveAgent(n, gone, host.Agent{Agent: traexAgent})
 	before := n.projectGlobs.Load()
-	if got, want := n.transcriptPath(traex), rolloutPath(n.traexHome(), traex); got != want || want == "" {
+	if got, want := n.TranscriptPath(traex), codexhistory.RolloutPath(n.traexHome(), traex); got != want || want == "" {
 		t.Fatalf("compatible CLI thread: %q, want %q", got, want)
 	}
-	if got, want := n.transcriptPath(codex), rolloutPath(n.codexHome(), codex); got != want || want == "" {
+	if got, want := n.TranscriptPath(codex), codexhistory.RolloutPath(n.codexHome(), codex); got != want || want == "" {
 		t.Fatalf("Codex thread: %q, want %q", got, want)
 	}
-	if got := n.transcriptPath(gone); got != "" {
+	if got := n.TranscriptPath(gone); got != "" {
 		t.Fatalf("a thread with no rollout: %q, want none", got)
 	}
 	if read := n.projectGlobs.Load() - before; read != 0 {
@@ -86,16 +88,16 @@ func TestTranscriptPathFollowsContinuationForRolloutAgent(t *testing.T) {
 	// coarse clock, up to a tick behind time.Now(), so the continuation written next read as the older file (#7381).
 	writeRollout(t, home, thread, "/work/app", time.Now(), time.Now().Add(-time.Hour))
 	seedLiveAgent(n, thread, host.Agent{Agent: "codex"})
-	base := rolloutPath(n.codexHome(), thread)
-	if got := n.transcriptPath(thread); got != base || base == "" {
+	base := codexhistory.RolloutPath(n.codexHome(), thread)
+	if got := n.TranscriptPath(thread); got != base || base == "" {
 		t.Fatalf("cached base = %q, want %q", got, base)
 	}
 	path := strings.TrimSuffix(base, ".jsonl") + "_" + continuationSegment + ".jsonl"
 	continuationFixture(t, path, thread, "")
-	expireRollouts(n.codexHome(), true)
+	codexhistory.Expire(n.codexHome(), true)
 	age(n, thread)
 	before := n.projectGlobs.Load()
-	if got := n.transcriptPath(thread); got != path {
+	if got := n.TranscriptPath(thread); got != path {
 		t.Fatalf("transcript = %q, want the continuation %q", got, path)
 	}
 	if read := n.projectGlobs.Load() - before; read != 0 {

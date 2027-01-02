@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -36,9 +37,7 @@ func TestInboxTaskOwnerBotHandoffPolicy(t *testing.T) {
 func TestInboxTaskOwnerBotHandoffSkipsBothRouters(t *testing.T) {
 	h, todo, it := taskRecheckHub(t)
 	const pr = "https://github.com/example/project/pull/123"
-	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[todo.ID].PRURL = pr
-	h.Service.todos.mu.Unlock()
+	h.Service.book().SetStage(todo.ID, stages.TodoStage{PR: pr})
 	it.Source, it.Kind, it.Connector, it.SourceTrusted = "larkcli", "bot_handoff", taskNotification("ou_example"), boolPtr(true)
 	it.Context = pr
 	model, calls := captureModel(t, `{"task_id":"`+todo.ID+`","evidence":"`+todo.Title+`"}`)
@@ -62,7 +61,7 @@ func TestInboxTaskOwnerBotHandoffClearsStoredLinkOnly(t *testing.T) {
 	h, todo, it := taskRecheckHub(t)
 	it.Source, it.Kind, it.Connector, it.SourceTrusted = "larkcli", "bot_handoff", taskNotification("ou_example"), boolPtr(true)
 	it.Agent.TodoID = todo.ID
-	it.Handoffs = []InboxHandoff{{MachineID: "box", SessionID: "main", At: time.Now().UTC()}}
+	it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "box", SessionID: "main", At: time.Now().UTC()}}
 	before := *it.Agent
 	handoffs := string(rawJSON(it.Handoffs))
 	chain := string(rawJSON(it.Chain))

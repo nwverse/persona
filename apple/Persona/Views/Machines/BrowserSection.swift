@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Browser (ego lite) on a Mac's page while the hub's plugin ego is on (docs/plans/plan-ego-browser.md): the switch that lets

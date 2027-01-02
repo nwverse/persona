@@ -16,7 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,6 +57,11 @@ func TestNodeRPCDecodesParamsIntoTheMethodsType(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("the handler ran on params that did not decode: %+v", got)
 	}
+}
+
+func joinTestResident(n *Node, share *residentShare) *Node {
+	n.processes.JoinResident(share.kept)
+	return n
 }
 
 // A method that takes json.RawMessage is handed the params themselves, the same bytes: secret.run and model.run clear
@@ -167,7 +174,7 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return secrets.Run(ctx, n.home, p) }, "secret.run: bad params"},
 		{proto.MethodSecretStage, `{"env":`, plain,
 			func(n *Node, _ context.Context, p json.RawMessage) (any, error) {
-				return secrets.Process().Answer(p, n.handsOn != nil)
+				return secrets.Process().Answer(p, n.processes.Resident() != nil)
 			}, "unexpected end of JSON input"},
 		{proto.MethodModelHTTP, `{"url":1}`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return modelhttp.Send(ctx, p) }, ""},
 		{proto.MethodModelRun, `{"launcher":`, plain, (*Node).modelRun, "model.run: bad params"},
@@ -230,7 +237,7 @@ func TestBindSessionAdmission(t *testing.T) {
 		if a.SessionID() != current {
 			t.Errorf("admitted %q", a.SessionID())
 		}
-		if route, ok := sessionRouteFrom(ctx); !ok || route.ID != "pane" {
+		if route, ok := sessionexec.RouteFrom(ctx); !ok || route.ID != "pane" {
 			t.Errorf("missing route: %+v", route)
 		}
 		return p.Value, nil
@@ -245,7 +252,7 @@ func TestBindSessionAdmission(t *testing.T) {
 	}
 	resetCodexPool(n)
 	n.codexPool.Configure(proto.CodexConfig{BlockedIDs: []string{current}})
-	if _, err := n.handle(t.Context(), "session.planted", raw); rpcCode(err) != "identity_conflict" {
+	if _, err := n.handle(t.Context(), "session.planted", raw); runtimeextras.RPCCode(err) != "identity_conflict" {
 		t.Fatalf("blocked alias: %v", err)
 	}
 	resetCodexPool(n)
@@ -309,15 +316,12 @@ func TestBindDrainsAfterReplyWrite(t *testing.T) {
 	waitFor(t, "reply to release admission", func() bool { return n.reload.admitted() == 0 })
 }
 
-// InstallHelper lets fakeLinkMedia (screenlink_test.go) answer screen.helper_install, driven from this file.
-func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (any, error) {
-	return "installed", nil
-}
-
 func TestScreenHelperInstallReachesTheInstaller(t *testing.T) {
 	needsScreenLinkModule(t)
-	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil || out != "installed" {
-		t.Fatalf("answered %v, %v, want installed", out, err)
+	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("answered %v, %v", out, err)
+	} else if raw, merr := json.Marshal(out); merr != nil || string(raw) != `{"version":"1.0.0","sha256":"installed"}` {
+		t.Fatalf("marshaled %s (%v), want version/sha256", raw, merr)
 	}
 }
 

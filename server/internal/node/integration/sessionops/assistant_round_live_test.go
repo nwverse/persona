@@ -262,7 +262,7 @@ func (l *roundLive) transcriptOf(id string) string {
 func TestAssistantRoundLive(t *testing.T) {
 	l := roundLiveSetup(t)
 	id := uuid.NewString()
-	tools := nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools)
+	tools := nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.RoundBuiltinTools)
 	if v := os.Getenv("ROUNDLIVE_TOOLS"); v != "" {
 		tools = v
 	}
@@ -276,7 +276,7 @@ func TestAssistantRoundLive(t *testing.T) {
 	}
 	path := l.transcriptOf(id)
 	tr, err := nodeassistant.ParseRoundAnchor(path)
-	if err != nil || tr.Anchor() == "" || !termhost.VersionAtLeast(tr.Version(), nodeassistant.W123RoundMinClaude) {
+	if err != nil || tr.Anchor() == "" || !termhost.VersionAtLeast(tr.Version(), nodeassistant.RoundMinClaude) {
 		t.Fatalf("after the start: %+v %v", tr, err)
 	}
 	anchor := tr.Anchor()
@@ -304,7 +304,7 @@ func TestAssistantRoundLive(t *testing.T) {
 		}
 		t.Logf("round %d: the model was asked %v after the start; tools %v", n, took.Round(time.Millisecond), ask.tools)
 		for _, tool := range ask.tools {
-			if !slices.Contains(strings.Split(nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools), ","), tool) {
+			if !slices.Contains(strings.Split(nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.RoundBuiltinTools), ","), tool) {
 				t.Errorf("round %d lists %q", n, tool)
 			}
 		}
