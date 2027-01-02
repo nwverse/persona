@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/eventbus"
 )
 
-// installEventPackage installs the test UI package as extension id (only example-ui's program runs: it says it is that one) with these permissions and subscriptions.
 func installEventPackage(t *testing.T, h *Manager, id string, permissions map[string]any, subscribe []string) {
 	t.Helper()
 	dir := uiPackage(t)
@@ -45,7 +45,6 @@ func installEventPackage(t *testing.T, h *Manager, id string, permissions map[st
 	}
 }
 
-// eventAudits are the implied-grant audit rows of extension id, as "action topics".
 func eventAudits(store *extensionStore, id string) []string {
 	var out []string
 	for _, a := range store.audits() {
@@ -60,48 +59,43 @@ func eventAudits(store *extensionStore, id string) []string {
 	return out
 }
 
-// restartEventGrants reads the grants again as a new start of the manager does, after a Load that listed every row.
 func restartEventGrants(ps *extensions) { restartEventGrantsListed(ps, true) }
 
-// restartEventGrantsListed is a new start whose registry Load did (listed) or did not list every row.
 func restartEventGrantsListed(ps *extensions, listed bool) {
 	ps.eventGrants.mu.Lock()
-	ps.eventGrants.settings = eventGrantSettings{}
+	ps.eventGrants.settings = eventbus.ImpliedGrantState{}
 	ps.eventGrants.audits = nil
 	ps.eventGrants.mu.Unlock()
 	ps.loadEventGrants(context.Background(), listed)
 }
 
-// storedEventGrants is the setting as the database has it.
-func storedEventGrants(t *testing.T, store *extensionStore) eventGrantSettings {
+func storedEventGrants(t *testing.T, store *extensionStore) eventbus.ImpliedGrantState {
 	t.Helper()
-	var saved eventGrantSettings
-	if _, err := store.Setting(context.Background(), extensionEventGrantsKey, &saved); err != nil {
+	var saved eventbus.ImpliedGrantState
+	if _, err := store.Setting(context.Background(), eventbus.ImpliedEventGrantsKey, &saved); err != nil {
 		t.Fatal(err)
 	}
 	return saved
 }
 
-// editEventGrants changes the stored setting, as another start (or another manager) left it.
-func editEventGrants(t *testing.T, store *extensionStore, edit func(*eventGrantSettings)) {
+func editEventGrantsRaw(t *testing.T, store *extensionStore, edit func(map[string]any)) {
 	t.Helper()
-	saved := storedEventGrants(t, store)
-	if saved.Considered == nil {
-		saved.Considered = map[string]installRevision{}
+	var raw map[string]any
+	if _, err := store.Setting(context.Background(), eventbus.ImpliedEventGrantsKey, &raw); err != nil {
+		t.Fatal(err)
 	}
-	if saved.Grants == nil {
-		saved.Grants = map[string]impliedGrant{}
+	if raw == nil {
+		raw = map[string]any{}
 	}
-	edit(&saved)
-	if err := store.PutSetting(context.Background(), extensionEventGrantsKey, saved); err != nil {
+	edit(raw)
+	if err := store.PutSetting(context.Background(), eventbus.ImpliedEventGrantsKey, raw); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// #19435: an extension installed before agent.needs_you, agent.finished and inbox.changed needed a scope keeps hearing
-// what it subscribed to through a one-time implied grant: recorded and audited once, idempotent across restarts,
-// shown with its permissions, revocable (and then not told), forgotten with the extension. One installed after, one
-// that declares a scope and a legacy full-hub one are given none, and the full-hub one is told as before.
+// #19435 & #19652: end-to-end manager wiring for implied event grants, server-computed can_revoke_implied_events,
+// DELETE …/-/implied-events, delivery, audits, restart idempotency, and uninstall cleanup.
+// Pure state-machine edge cases (install isolation, pruning, upgrade transitions) live in eventbus/implied_grants_test.go.
 func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 	h, store := extensionTestHub(t)
 	ps := h.extensions
@@ -113,8 +107,7 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 	installEventPackage(t, h, "example-legacy", map[string]any{"hub_api": true}, all)
 
 	told := func(topic string) []string { return ps.eventSubscribers(topic) }
-	// As a hub of this change first starts: nothing was seeded yet.
-	if err := store.PutSetting(ctx, extensionEventGrantsKey, eventGrantSettings{}); err != nil {
+	if err := store.PutSetting(ctx, eventbus.ImpliedEventGrantsKey, eventbus.ImpliedGrantState{}); err != nil {
 		t.Fatal(err)
 	}
 	restartEventGrants(ps)
@@ -138,11 +131,10 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 			t.Fatalf("%s holds a scope and needs no implied grant: %v", id, got)
 		}
 	}
-	if saved := storedEventGrants(t, store); len(saved.Grants["example-ui"].Topics) != 3 || len(saved.Considered) != 4 {
-		t.Fatalf("saved %+v", saved)
+	if saved := storedEventGrants(t, store); len(saved.GrantTopics("example-ui")) != 3 || saved.ConsideredCount() != 4 {
+		t.Fatalf("saved topics=%v considered=%d", saved.GrantTopics("example-ui"), saved.ConsideredCount())
 	}
 
-	// A restart grants nothing again, and keeps what it granted.
 	restartEventGrants(ps)
 	restartEventGrants(ps)
 	if got := eventAudits(store, "example-ui"); len(got) != 1 {
@@ -152,7 +144,6 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 		t.Fatal("a restart dropped the implied grant")
 	}
 
-	// Shown with its permissions, in the request's language, along with the server-computed revoke affordance.
 	mux := h.routes()
 	master := h.cfg.Token
 	implied := func() (string, bool) {
@@ -165,40 +156,34 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 		}
 		return "", canRevoke
 	}
-	if got, canRevoke := implied(); !strings.Contains(got, "Agent") || !strings.Contains(got, "收件箱") || !canRevoke { // the hub's default language in tests
-		t.Fatalf("the implied grant is shown with its permissions and revoke affordance: detail=%q canRevoke=%v", got, canRevoke)
+	if got, canRevoke := implied(); !strings.Contains(got, "Agent") || !strings.Contains(got, "收件箱") || !canRevoke {
+		t.Fatalf("implied grant & affordance: detail=%q canRevoke=%v", got, canRevoke)
 	}
 	if code, d := call(t, mux, "GET", "/api/v1/extensions/example-ui/-/", deviceToken("dev_phone", roleFull), ""); code != 200 || d["can_revoke_implied_events"] != true {
-		t.Fatalf("full-rights device detail must advertise can_revoke_implied_events=true: code=%d got=%v", code, d["can_revoke_implied_events"])
+		t.Fatalf("full-rights device must see can_revoke_implied_events=true: code=%d got=%v", code, d["can_revoke_implied_events"])
 	}
 	if code, _ := call(t, mux, "GET", "/api/v1/extensions/example-ui/-/", deviceToken("dev_watch", "readonly"), ""); code != 403 {
 		t.Fatalf("restricted device detail must be refused: code=%d", code)
 	}
-	// Even when detail() is evaluated directly for a restricted principal, can_revoke_implied_events stays false;
-	// for a full-rights principal it matches DELETE …/-/implied-events (full() checks Role == roleFull and does not gate on ReadOnly).
+	// Direct detail() parity with full(): restricted roles stay false; full owner (including SourceHubJSON) stays true.
 	if snap := ps.reg.Snapshot("example-ui"); snap != nil {
 		for _, role := range []string{"readonly", roleAnswer, "scoped", roleExtension} {
-			restrictedDetail := ps.detail(withPrincipal(context.Background(), principal{ID: "dev_" + role, Role: role}), snap)
-			if restrictedDetail.CanRevokeImpliedEvents {
+			if ps.detail(withPrincipal(ctx, principal{ID: "dev_" + role, Role: role}), snap).CanRevokeImpliedEvents {
 				t.Fatalf("role %q must not receive CanRevokeImpliedEvents=true", role)
 			}
 		}
-		ownerDetail := ps.detail(withPrincipal(context.Background(), principal{Role: roleFull, Owner: true}), snap)
-		if !ownerDetail.CanRevokeImpliedEvents {
-			t.Fatal("owner full principal must receive CanRevokeImpliedEvents=true")
-		}
 		roSnap := *snap
 		roSnap.Record.Source = extension.SourceHubJSON
-		roDetail := ps.detail(withPrincipal(context.Background(), principal{Role: roleFull, Owner: true}), &roSnap)
-		if !roDetail.CanRevokeImpliedEvents {
-			t.Fatal("read-only hub.json extension with implied grants must still match full() and advertise CanRevokeImpliedEvents=true")
+		for _, target := range []*extension.Extension{snap, &roSnap} {
+			if !ps.detail(withPrincipal(ctx, principal{Role: roleFull, Owner: true}), target).CanRevokeImpliedEvents {
+				t.Fatalf("full owner must receive CanRevokeImpliedEvents=true for source=%s", target.Record.Source)
+			}
 		}
 	}
 	if _, d := call(t, mux, "GET", "/api/v1/extensions/example-declared/-/", master, ""); strings.Contains(fmt.Sprint(d["permissions"]), "implied_events") || d["can_revoke_implied_events"] != nil {
-		t.Fatalf("an extension granted its scopes shows no implied grant or revoke affordance: %v", d["can_revoke_implied_events"])
+		t.Fatalf("declared extension must omit implied_events and can_revoke_implied_events: %v", d["can_revoke_implied_events"])
 	}
 
-	// Delivered to the program as it was before.
 	waitLong(t, "example-ui running", func() bool { p := ps.get("example-ui"); return p != nil && p.proc != nil && p.proc.Ready() })
 	b1Emit(h, "agent.finished", map[string]any{"machine_id": "mac", "session_id": "s1", "title": "Done"})
 	waitLong(t, "agent.finished told through the implied grant", func() bool {
@@ -206,7 +191,6 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 		return strings.Contains(fmt.Sprint(out["view"]), "value:1")
 	})
 
-	// Revoked by the owner: one topic, then the rest. A device that can only read cannot.
 	if code, _ := call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events?topic=inbox.changed", deviceToken("dev_watch", "readonly"), ""); code == 200 {
 		t.Fatal("a read-only device revoked a grant")
 	}
@@ -230,19 +214,16 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 	if got, canRevoke := implied(); got != "" || canRevoke {
 		t.Fatalf("a revoked grant is still shown: detail=%q canRevoke=%v", got, canRevoke)
 	}
-	// Revoking again changes nothing and writes nothing.
 	call(t, mux, "DELETE", "/api/v1/extensions/example-ui/-/implied-events", master, "")
 	got := eventAudits(store, "example-ui")
 	if len(got) != 3 || got[1] != "event_scope_implied_revoke inbox.changed" || got[2] != "event_scope_implied_revoke agent.needs_you,agent.finished" {
 		t.Fatalf("the audit of the revokes: %v", got)
 	}
-	// A restart does not grant it again.
 	restartEventGrants(ps)
 	if slices.Contains(told("agent.finished"), "example-ui") || len(eventAudits(store, "example-ui")) != 3 {
 		t.Fatal("a restart gave back a revoked grant")
 	}
 
-	// Installed after the one-time pass: never given one, restart or not.
 	installEventPackage(t, h, "example-newer", map[string]any{}, all)
 	restartEventGrants(ps)
 	for _, topic := range all {
@@ -250,25 +231,17 @@ func TestImpliedEventGrantsForOlderInstalls(t *testing.T) {
 			t.Errorf("%s: a new install without the scope is told", topic)
 		}
 	}
-
-	// Uninstalled, its grant goes with it.
 	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/example-kb/-/", master, ""); code != 200 {
 		t.Fatalf("uninstall: %d %v", code, out)
 	}
 	after := storedEventGrants(t, store)
-	if _, ok := after.Grants["example-kb"]; ok {
-		t.Fatalf("an uninstalled extension's grant stays: %+v", after)
-	}
-	if _, ok := after.Considered["example-kb"]; ok {
-		t.Fatalf("an uninstalled extension stays considered: %+v", after)
+	if after.HasGrant("example-kb") || after.HasConsidered("example-kb") {
+		t.Fatalf("uninstalled extension grant/considered stayed")
 	}
 }
 
-// The check is kept per install, not as one flag for the hub (#19435): a start whose Load failed checks nothing and
-// leaves the rows to the next; an install written by a manager without this code (rolled back to) is checked at the
-// next start; a grant made for an earlier install of the id holds nothing for a new one, and one of a key installed no
-// more is dropped; an update of this manager's ends the grant (audited); a revoked topic stays revoked when the install
-// is checked again; and an install whose note could not be saved is not granted at the next start.
+// Manager persistence & retry integration (#19435): failed Load lists nothing, rollback re-check preserves
+// revoked topics, and a failed setting write retries in the background.
 func TestImpliedEventGrantsArePerInstall(t *testing.T) {
 	retry := eventGrantsRetry
 	eventGrantsRetry = 10 * time.Millisecond
@@ -283,85 +256,51 @@ func TestImpliedEventGrantsArePerInstall(t *testing.T) {
 		t.Fatal("installed by this manager without a scope, and told")
 	}
 
-	// As before the change: nothing considered. A start whose Load failed grants nothing and marks nothing.
-	editEventGrants(t, store, func(s *eventGrantSettings) { *s = eventGrantSettings{} })
+	editEventGrantsRaw(t, store, func(m map[string]any) { clear(m) })
 	restartEventGrantsListed(ps, false)
-	if told("agent.finished", "example-ui") || len(eventAudits(store, "example-ui")) != 0 || len(storedEventGrants(t, store).Considered) != 0 {
-		t.Fatalf("a start that did not list every row granted or marked: %+v", storedEventGrants(t, store))
+	if told("agent.finished", "example-ui") || len(eventAudits(store, "example-ui")) != 0 || storedEventGrants(t, store).ConsideredCount() != 0 {
+		t.Fatal("a start that did not list every row granted or marked")
 	}
 	restartEventGrants(ps)
 	if !told("agent.finished", "example-ui") || len(eventAudits(store, "example-ui")) != 1 {
 		t.Fatal("the next start that listed it did not grant it")
 	}
 
-	// Installed by an older manager after a rollback (this code never noted it): granted at the next start, once.
 	installEventPackage(t, h, "example-late", map[string]any{}, all)
-	editEventGrants(t, store, func(s *eventGrantSettings) { delete(s.Considered, "example-late") })
+	editEventGrantsRaw(t, store, func(m map[string]any) {
+		if c, _ := m["considered"].(map[string]any); c != nil {
+			delete(c, "example-late")
+		}
+	})
 	restartEventGrants(ps)
 	restartEventGrants(ps)
 	if !told("inbox.changed", "example-late") || len(eventAudits(store, "example-late")) != 1 {
 		t.Fatalf("an install by an older manager is granted once: %v", eventAudits(store, "example-late"))
 	}
-	// Revoked, then written again by an older manager (same install): checked again, the revoked topic stays revoked.
 	if err := ps.revokeImpliedEvents(ctx, ps.reg.Snapshot("example-late"), "inbox.changed", "owner"); err != nil {
 		t.Fatal(err)
 	}
-	editEventGrants(t, store, func(s *eventGrantSettings) { delete(s.Considered, "example-late") })
+	editEventGrantsRaw(t, store, func(m map[string]any) {
+		if c, _ := m["considered"].(map[string]any); c != nil {
+			delete(c, "example-late")
+		}
+	})
 	restartEventGrants(ps)
 	if told("inbox.changed", "example-late") || !told("agent.finished", "example-late") {
 		t.Fatal("a check of the same install gave back a revoked topic")
 	}
 
-	// A grant made for an earlier install of the id holds nothing for this one; one of a key not installed is dropped.
-	editEventGrants(t, store, func(s *eventGrantSettings) {
-		g := s.Grants["example-ui"]
-		g.Rev.InstalledAt -= 3600
-		s.Grants["example-ui"] = g
-		s.Grants["example-gone"] = impliedGrant{Rev: installRevision{InstalledAt: 1, Version: "1.0.0"}, Topics: []impliedEvent{{Topic: "inbox.changed"}}}
-		s.Considered["example-gone"] = installRevision{InstalledAt: 1, Version: "1.0.0"}
-	})
-	restartEventGrants(ps)
-	if told("agent.finished", "example-ui") {
-		t.Fatal("a grant of an earlier install of the id is inherited")
-	}
-	if saved := storedEventGrants(t, store); saved.Grants["example-gone"].Topics != nil || saved.Considered["example-gone"] != (installRevision{}) {
-		t.Fatalf("the grant of an extension installed no more stays: %+v", saved)
-	}
-
-	// An update of this manager's that still declares no scope ends the grant, audited; the update is never checked.
-	p := ps.reg.Snapshot("example-late")
-	old := *p
-	old.Record.Version = "0.9.0"
-	ps.eventGrants.mu.Lock()
-	g := ps.eventGrants.settings.Grants["example-late"]
-	g.Rev.Version = "0.9.0"
-	ps.eventGrants.settings.Grants["example-late"] = g
-	ps.eventGrants.settings.Considered["example-late"] = g.Rev
-	ps.eventGrants.mu.Unlock()
-	ps.eventGrantsChanged(ctx, extension.Change{ID: "example-late", Kind: "upgraded", Old: &old})
-	if told("agent.finished", "example-late") {
-		t.Fatal("an update without the scope is still told")
-	}
-	if got := eventAudits(store, "example-late"); got[len(got)-1] != "event_scope_implied_ended agent.needs_you,agent.finished" {
-		t.Fatalf("the end of the grant with the update is audited: %v", got)
-	}
-	restartEventGrants(ps)
-	if told("agent.finished", "example-late") {
-		t.Fatal("the update was checked at the next start and granted")
-	}
-
-	// An install whose note could not be written is kept by the retry, and not granted at the next start.
 	store.mu.Lock()
-	store.failSetting = extensionEventGrantsKey
+	store.failSetting = eventbus.ImpliedEventGrantsKey
 	store.mu.Unlock()
 	installEventPackage(t, h, "example-y", map[string]any{}, all)
-	if _, ok := storedEventGrants(t, store).Considered["example-y"]; ok {
+	if storedEventGrants(t, store).HasConsidered("example-y") {
 		t.Fatal("written while the database refused")
 	}
 	store.mu.Lock()
 	store.failSetting = ""
 	store.mu.Unlock()
-	waitLong(t, "the note kept by the retry", func() bool { _, ok := storedEventGrants(t, store).Considered["example-y"]; return ok })
+	waitLong(t, "the note kept by the retry", func() bool { return storedEventGrants(t, store).HasConsidered("example-y") })
 	restartEventGrants(ps)
 	if told("inbox.changed", "example-y") || len(eventAudits(store, "example-y")) != 0 {
 		t.Fatal("an install of this manager's was granted after its note failed to save")
