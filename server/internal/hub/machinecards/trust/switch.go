@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
@@ -61,8 +62,8 @@ func (s Service[M, C]) RecordSwitch(ctx context.Context, manager string, mid, op
 	return s.writeAudit(ctx, mid, "link_switch", "manager:"+manager, b)
 }
 
-// EditKept changes keys of a kept machine's entry (the admin page's connector address): got from its keeper,
-// changed, put back. false: no manager keeps mid.
+// EditKept changes keys of a kept machine's entry (the admin page's connector address/proxy): got from its keeper,
+// changed, put back. A nil value deletes the key. false: no manager keeps mid.
 func (s Service[M, C]) EditKept(ctx context.Context, mid string, set map[string]any) (bool, error) {
 	return s.editKeptIf(ctx, mid, nil, set)
 }
@@ -80,7 +81,17 @@ func (s Service[M, C]) editKeptIf(ctx context.Context, mid string, check func(js
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range set {
+		keys := make([]string, 0, len(set))
+		for k := range set {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			v := set[k]
+			if v == nil {
+				obj.Del(k)
+				continue
+			}
 			if err := obj.Set(k, v); err != nil {
 				return nil, err
 			}

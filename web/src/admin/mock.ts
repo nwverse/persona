@@ -744,13 +744,26 @@ export function installMock(scenario: string) {
       if (m[2] === "/connector") {
         if (machine.kind !== "service") return fail(400, "not_service");
         const link = String(body.pair_link ?? "");
+        const hasProxy = body.proxy !== undefined && body.proxy !== null;
+        const nextProxy = hasProxy ? String(body.proxy).trim() : (machine.proxy ?? "");
+        if (hasProxy && nextProxy !== "" && !validProxy(nextProxy)) {
+          return fail(400, "invalid_proxy", "proxy 要写成 http://主机:端口 或 socks5://主机:端口");
+        }
         if (!/^persona:\/\/connector/.test(link)) return fail(502, "pair_failed", "这不是连接器的配对链接（persona://connector?…）");
         await wait(1200);
         if (link.includes("fail")) return fail(502, "pair_failed", "配对码不对、用过了或过期了：在那台电脑上重新生成");
         const address = body.address || machine.address || "";
-        const moved = address !== machine.address;
-        Object.assign(machine, { error: undefined, online: true, transport: "service", address, paths: [{ via: "service", hub_id: SELF, id, ok: true, rtt_ms: 7, active: true }] });
-        return json({ ok: true, address, version: VERSION, restart_required: moved });
+        const redactedProxy = nextProxy ? nextProxy.replace(/^((?:http|socks5h?):\/\/[^:@\s]+):[^@\s]*@/i, "$1@") : "";
+        const moved = address !== machine.address || (hasProxy && nextProxy !== (machine.proxy ?? ""));
+        Object.assign(machine, {
+          error: undefined,
+          online: true,
+          transport: "service",
+          address,
+          proxy: redactedProxy || undefined,
+          paths: [{ via: "service", hub_id: SELF, id, ok: true, rtt_ms: 7, active: true }],
+        });
+        return json({ ok: true, address, proxy: redactedProxy, version: VERSION, restart_required: moved });
       }
       if (method === "DELETE") {
         // One only a member has goes there, at once (its manager's own list): nothing of this hub waits for a restart.

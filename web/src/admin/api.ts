@@ -194,8 +194,12 @@ export const addServiceMachine = (m: { id: string; name: string; icon: string; p
 
 export const linkPair = (id: string) => adminApi<LinkPair>(`/machines/${enc(id)}/link-pair`, "POST");
 
-export const repairConnector = (id: string, pairLink: string, address?: string) =>
-  adminApi<ConnectorRepair>(`/machines/${enc(id)}/connector`, "POST", { pair_link: pairLink, address: address || undefined });
+export const repairConnector = (id: string, pairLink: string, address?: string, proxy?: string) =>
+  adminApi<ConnectorRepair>(`/machines/${enc(id)}/connector`, "POST", {
+    pair_link: pairLink,
+    address: address || undefined,
+    ...(proxy !== undefined ? { proxy } : {}),
+  });
 
 // ── extensions (docs/operations/admin.md "Extensions"): install, upgrade, roll back, uninstall, switch ──
 

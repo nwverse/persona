@@ -145,6 +145,7 @@ export interface RemovedMachine {
 export interface ConnectorRepair {
   ok: boolean;
   address: string;
+  proxy?: string;
   version: string;
   restart_required: boolean;
 }

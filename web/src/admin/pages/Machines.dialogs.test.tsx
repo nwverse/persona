@@ -253,4 +253,84 @@ describe("admin Machines dialogs and row mutations", () => {
     renameGate.resolve(jsonResponse({ name: "box" }));
     await flush();
   });
+
+  it("supports keeping, validating, updating, and clearing proxy in RepairDialog", async () => {
+    const repairBodies: Array<Record<string, unknown>> = [];
+    const repairErr = "连接器不认这台 Persona 服务器的凭据：重新配对";
+    let machines: AdminMachine[] = [
+      sampleMachine("vke-node", {
+        kind: "service",
+        online: false,
+        address: "127.0.0.1:18683",
+        proxy: "socks5://192.0.2.5:1080",
+        error: repairErr,
+      }),
+    ];
+
+    setTransport(async (path, init) => {
+      if (path === "/api/v1/admin/machines") {
+        return jsonResponse({ machines, tls: true, restart: { required: false, reasons: [] } });
+      }
+      if (path === "/api/v1/admin/machines/vke-node/connector" && init.method === "POST") {
+        const payload = JSON.parse(String(init.body)) as Record<string, unknown>;
+        repairBodies.push(payload);
+        return jsonResponse({ ok: true, address: String(payload.address ?? "127.0.0.1:18683"), proxy: String(payload.proxy ?? ""), version: "1.0.0", restart_required: false });
+      }
+      return jsonResponse({});
+    });
+
+    act(() => root.render(<Machines />));
+    await flush();
+
+    const dialog = () => document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    const submitBtn = () => findExactButton(t("admin-pages-machines.repair"), dialog())!;
+
+    // 1. Open RepairDialog, omit proxy → payload omits proxy.
+    await act(async () => findButton(t("admin-pages-machines.repair"), host)!.click());
+    await flush();
+    await setInputValue(findInputByLabel(t("admin-pages-machines.pair_link"), dialog()), VALID_LINK);
+    expect(submitBtn().disabled).toBe(false);
+    await act(async () => submitBtn().click());
+    await flush();
+    expect(repairBodies[0]).toEqual({ pair_link: VALID_LINK });
+
+    // 2. Reopen, enter invalid proxy → submit disabled with validation error; fix to http:// proxy + new address → submits both.
+    await act(async () => findButton(t("admin-pages-machines.repair"), host)!.click());
+    await flush();
+    await setInputValue(findInputByLabel(t("admin-pages-machines.pair_link"), dialog()), VALID_LINK);
+    await setInputValue(findInputByLabel(t("admin-pages-machines.address_optional"), dialog()), "198.51.100.80:18683");
+    await setInputValue(findInputByLabel(t("admin-pages-machines.proxy_optional"), dialog()), "https://192.0.2.225:3128");
+    expect(submitBtn().disabled).toBe(true);
+    expect(dialog().textContent).toContain(t("admin-pages-machines.proxy_invalid"));
+    await setInputValue(findInputByLabel(t("admin-pages-machines.proxy_optional"), dialog()), "http://192.0.2.225:3128");
+    expect(submitBtn().disabled).toBe(false);
+    await act(async () => submitBtn().click());
+    await flush();
+    expect(repairBodies[1]).toEqual({ pair_link: VALID_LINK, address: "198.51.100.80:18683", proxy: "http://192.0.2.225:3128" });
+
+    // 3. Reopen, toggle clear proxy checkbox → disables input and sends proxy: "".
+    machines = [
+      sampleMachine("vke-node", {
+        kind: "service",
+        online: false,
+        address: "198.51.100.80:18683",
+        proxy: "http://192.0.2.225:3128",
+        error: repairErr,
+      }),
+    ];
+    await act(async () => findButton(t("admin-pages-machines.repair"), host)!.click());
+    await flush();
+    await setInputValue(findInputByLabel(t("admin-pages-machines.pair_link"), dialog()), VALID_LINK);
+    const clearCheckbox = [...dialog().querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find((el) =>
+      el.parentElement?.textContent?.includes(t("admin-pages-machines.repair_clear_proxy")),
+    )!;
+    expect(clearCheckbox).toBeDefined();
+    await act(async () => clearCheckbox.click());
+    await flush();
+    expect(findInputByLabel(t("admin-pages-machines.proxy_optional"), dialog()).disabled).toBe(true);
+    expect(submitBtn().disabled).toBe(false);
+    await act(async () => submitBtn().click());
+    await flush();
+    expect(repairBodies[2]).toEqual({ pair_link: VALID_LINK, proxy: "" });
+  });
 });

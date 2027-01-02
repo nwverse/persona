@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -250,8 +251,9 @@ func (a *Admin) HandleMachineConnector(w http.ResponseWriter, r *http.Request) {
 	d := a.d.Machines
 	id := r.PathValue("id")
 	var in struct {
-		PairLink string `json:"pair_link"`
-		Address  string `json:"address"`
+		PairLink string  `json:"pair_link"`
+		Address  string  `json:"address"`
+		Proxy    *string `json:"proxy"`
 	}
 	if !ReadAdminJSON(w, r, &in) {
 		return
@@ -269,24 +271,47 @@ func (a *Admin) HandleMachineConnector(w http.ResponseWriter, r *http.Request) {
 	if address == "" {
 		address = mc.Address
 	}
+	proxyURL := mc.Proxy
+	proxyChanged := false
+	if in.Proxy != nil {
+		proxyURL = strings.TrimSpace(*in.Proxy)
+		if proxyURL != "" {
+			if err := ValidProxy(proxyURL); err != nil {
+				writeErrCode(w, http.StatusBadRequest, "invalid_proxy", err)
+				return
+			}
+		}
+		proxyChanged = proxyURL != mc.Proxy
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
-	addr, version, err := d.PairConnector(ctx, in.PairLink, id, address, mc.Proxy)
+	addr, version, err := d.PairConnector(ctx, in.PairLink, id, address, proxyURL)
 	if err != nil {
 		writeErrCode(w, http.StatusBadGateway, "pair_failed", err)
 		return
 	}
 	restart := false
+	changes := map[string]any{}
 	if addr != mc.Address {
+		changes["address"] = addr
+	}
+	if proxyChanged {
+		if proxyURL == "" {
+			changes["proxy"] = nil
+		} else {
+			changes["proxy"] = proxyURL
+		}
+	}
+	if len(changes) > 0 {
 		// One its manager keeps: changed in its list, connected again at once (machines_kept.go).
-		if kept, err := d.EditKept(r.Context(), id, map[string]any{"address": addr}); kept {
+		if kept, err := d.EditKept(r.Context(), id, changes); kept {
 			if err != nil {
 				status, code := d.KeeperErr(err)
 				writeErrCode(w, status, code, err)
 				return
 			}
 		} else {
-			err := EditHubJSON(a.d.Dir, func(o *JSONObject) error { return SetMachineField(o, id, "address", addr) })
+			err := EditHubJSON(a.d.Dir, func(o *JSONObject) error { return SetMachineFields(o, id, changes) })
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, err)
 				return
@@ -294,7 +319,13 @@ func (a *Admin) HandleMachineConnector(w http.ResponseWriter, r *http.Request) {
 			restart = true
 		}
 	}
-	writeJSON(w, map[string]any{"ok": true, "address": addr, "version": version, "restart_required": restart})
+	writeJSON(w, connectorRepairResponse{
+		OK:              true,
+		Address:         addr,
+		Proxy:           machinecards.RedactProxy(proxyURL),
+		Version:         version,
+		RestartRequired: restart,
+	})
 }
 
 // HandleMachineReconnect is POST /api/v1/admin/machines/{id}/reconnect.
@@ -370,8 +401,14 @@ func MachineEntryID(raw json.RawMessage) string {
 	return m.ID
 }
 
-// SetMachineField sets one key of a hub.json machine entry, keeping the others as they are.
+// SetMachineField sets one key of a hub.json machine entry, keeping the others as they are. A nil value deletes key.
 func SetMachineField(o *JSONObject, id, key string, v any) error {
+	return SetMachineFields(o, id, map[string]any{key: v})
+}
+
+// SetMachineFields applies fields to one hub.json machine entry atomically, keeping other keys intact.
+// A nil value removes that key from the entry.
+func SetMachineFields(o *JSONObject, id string, fields map[string]any) error {
 	list, err := MachineEntries(o)
 	if err != nil {
 		return err
@@ -384,8 +421,20 @@ func SetMachineField(o *JSONObject, id, key string, v any) error {
 		if err != nil {
 			return err
 		}
-		if err := entry.Set(key, v); err != nil {
-			return err
+		keys := make([]string, 0, len(fields))
+		for key := range fields {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			v := fields[key]
+			if v == nil {
+				entry.Del(key)
+				continue
+			}
+			if err := entry.Set(key, v); err != nil {
+				return err
+			}
 		}
 		list[i] = entry.Marshal()
 		return o.Set("machines", list)
