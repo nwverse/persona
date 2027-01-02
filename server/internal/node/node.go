@@ -3154,9 +3154,7 @@ func (n *Node) capabilities() []string {
 	if n.residentPending() { // serving itself where a resident node is installed: it moves there (attach_watch.go)
 		capabilities = append(capabilities, nodeproto.ResidentPending)
 	}
-	if n.updater.ManagedBy() == proto.UpdateManagedByPersonaLinkApp {
-		capabilities = append(capabilities, nodeproto.MacBundleUpdate)
-	}
+	capabilities = n.updater.AnnouncedCapabilities(capabilities)
 	// A resident node that hands its sessions over at an update's exit announces session_host_v1, and reports
 	// node.info.handover for the hub's verified deployment (devices/deploy_rpc.go). The legacy node_runner_v1 and
 	// node_hot_update_v1 names are no longer announced by the current node; they remain reserved wire identifiers for

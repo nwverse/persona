@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"slices"
 	"strings"
 	"testing"
 
@@ -41,5 +42,28 @@ func TestServiceWithoutAManager(t *testing.T) {
 			continue
 		}
 		done()
+	}
+}
+
+func TestAnnouncedCapabilitiesLocalMirror(t *testing.T) {
+	var nilSvc *Service
+
+	t.Setenv(nodeupdate.EnvNodeUpdateLocalBase, "")
+	if caps := nilSvc.AnnouncedCapabilities(slices.Clone(nodeproto.Announced)); slices.Contains(caps, nodeproto.NodeUpdateLocalMirror) {
+		t.Fatalf("unset env must not announce %q", nodeproto.NodeUpdateLocalMirror)
+	}
+
+	t.Setenv(nodeupdate.EnvNodeUpdateLocalBase, "http://user:secret@mirror.internal:8080")
+	if caps := nilSvc.AnnouncedCapabilities(slices.Clone(nodeproto.Announced)); slices.Contains(caps, nodeproto.NodeUpdateLocalMirror) {
+		t.Fatalf("invalid env must not announce %q", nodeproto.NodeUpdateLocalMirror)
+	}
+
+	t.Setenv(nodeupdate.EnvNodeUpdateLocalBase, "http://artifacts.example.local:8080")
+	caps := nilSvc.AnnouncedCapabilities(slices.Clone(nodeproto.Announced))
+	if !slices.Contains(caps, nodeproto.NodeUpdateLocalMirror) {
+		t.Fatalf("valid env must announce %q", nodeproto.NodeUpdateLocalMirror)
+	}
+	if !slices.Contains(caps, nodeproto.NodeUpdatePull) {
+		t.Fatalf("valid env must still announce %q", nodeproto.NodeUpdatePull)
 	}
 }

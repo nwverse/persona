@@ -408,9 +408,9 @@ func fallbackDowngradeErr(info proto.NodeInfo, pkg nodePackage) error {
 	return fmt.Errorf("node already runs %s; refusing to downgrade to fallback build %s", info.Version, pkg.Version)
 }
 
-// publishedPackageManifestVersion reads the version recorded by PublishPackages (package-manifest.json) or a
-// symlinked release publisher directory (manifest.json) in dir. Returns "" when no valid manifest is present.
-func publishedPackageManifestVersion(dir string) string {
+// publishedPackageManifest reads the manifest recorded by PublishPackages (package-manifest.json) or a
+// symlinked release publisher directory (manifest.json) in dir. Returns nil when no valid manifest is present.
+func publishedPackageManifest(dir string) *update.Manifest {
 	b, err := os.ReadFile(filepath.Join(dir, update.PackageIndex))
 	if errors.Is(err, os.ErrNotExist) {
 		if info, statErr := os.Lstat(dir); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
@@ -418,15 +418,38 @@ func publishedPackageManifestVersion(dir string) string {
 		}
 	}
 	if err != nil {
-		return ""
+		return nil
 	}
-	var m struct {
-		Version string `json:"version"`
-	}
+	var m update.Manifest
 	if json.Unmarshal(b, &m) != nil {
+		return nil
+	}
+	return &m
+}
+
+// publishedPackageManifestVersion reads the version recorded by PublishPackages (package-manifest.json) or a
+// symlinked release publisher directory (manifest.json) in dir. Returns "" when no valid manifest is present.
+func publishedPackageManifestVersion(dir string) string {
+	m := publishedPackageManifest(dir)
+	if m == nil {
 		return ""
 	}
 	return strings.TrimSpace(m.Version)
+}
+
+// binaryVCSRevision reads the vcs.revision setting from a Go binary's embedded build info.
+// Returns "" when path is not a Go binary or carries no vcs.revision.
+func binaryVCSRevision(path string) string {
+	info, err := buildinfo.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" {
+			return strings.TrimSpace(s.Value)
+		}
+	}
+	return ""
 }
 
 // hostPersonadPath returns the hub's own <dataDir>/bin/personad path when k targets same-platform ProgramPersonad.

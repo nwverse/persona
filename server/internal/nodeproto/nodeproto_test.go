@@ -340,6 +340,18 @@ func TestNodeUpdatePullCapabilityAnnouncedAndOptional(t *testing.T) {
 	}
 }
 
+func TestNodeUpdateLocalMirrorCapabilityOptInAndOptional(t *testing.T) {
+	if NodeUpdateLocalMirror != "node_update_local_mirror_v1" {
+		t.Fatalf("NodeUpdateLocalMirror = %q, want node_update_local_mirror_v1", NodeUpdateLocalMirror)
+	}
+	if slices.Contains(Announced, NodeUpdateLocalMirror) {
+		t.Fatalf("%q must be default off and not in Announced", NodeUpdateLocalMirror)
+	}
+	if slices.Contains(Required, NodeUpdateLocalMirror) {
+		t.Fatalf("%q must be optional, never in Required", NodeUpdateLocalMirror)
+	}
+}
+
 func TestResolveComputerCallBackend(t *testing.T) {
 	const native = PersonaControlBackend
 	tests := []struct {

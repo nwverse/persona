@@ -856,3 +856,222 @@ func TestLinkedDeployDirectPullTimeoutCancelsNodeAndAllowsBegin(t *testing.T) {
 		t.Fatalf("begin calls = %d, want 1", len(n.beginParams))
 	}
 }
+
+func TestLocalMirrorPullDeploy(t *testing.T) {
+	raw := bytes.Repeat([]byte("persona-local-mirror-node-binary-"), 128)
+	rawSum := sha256.Sum256(raw)
+	rawSHA := hex.EncodeToString(rawSum[:])
+	commit := strings.Repeat("b", 40)
+
+	writeLocalPkg := func(t *testing.T, withManifest bool) nodePackage {
+		t.Helper()
+		dir := t.TempDir()
+		binPath := filepath.Join(dir, "persona-node-linux-amd64")
+		if err := os.WriteFile(binPath, raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if withManifest {
+			m := update.Manifest{
+				Version: "v1.2.3",
+				Build:   202612070000,
+				Commit:  commit,
+				Nodes: map[string]map[string]update.File{
+					nodeproto.ProgramPersonaNode: {
+						"linux-amd64": {
+							Name:         "persona-node-linux-amd64",
+							Size:         int64(len(raw)),
+							SHA256:       rawSHA,
+							BinarySHA256: rawSHA,
+						},
+					},
+				},
+			}
+			b, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, update.PackageIndex), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nodePackage{
+			Version: "v1.2.3",
+			Program: nodeproto.ProgramPersonaNode,
+			goos:    "linux",
+			arch:    "amd64",
+			path:    binPath,
+		}
+	}
+
+	t.Run("local-mirror-capable-pulls-without-rpc-chunks", func(t *testing.T) {
+		pkg := writeLocalPkg(t, true)
+		info := proto.NodeInfo{
+			OS: "linux", Arch: "amd64", Version: "v1.0.0", NodeUpdate: true,
+			Protocol: nodeproto.Version,
+			Instance: &proto.NodeInstance{ID: "inst-old", PID: 100, StartedAt: time.Now().UTC()},
+			Handover: &sessionhost.Report{Generation: 1, Outcome: sessionhost.OutcomeCommitted},
+			Capabilities: []string{
+				nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.SessionHost,
+				nodeproto.NodeUpdateGzip, nodeproto.NodeUpdatePull, nodeproto.NodeUpdateLocalMirror,
+			},
+		}
+		_, m, n := setupPullDeployFixture(t, info, "v1.2.3", true)
+		n.pullOffset = int64(len(raw))
+		record := nodeDeployRecord{
+			Target: "v1.2.3", State: "queued", SessionHost: true,
+			PreviousInstance: "inst-old", PreviousGeneration: 1, ExpectedGeneration: 2,
+		}
+		if !m.canPullDeployment(pkg, record) {
+			t.Fatal("expected local package to be pull-eligible for node_update_local_mirror_v1")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		// Even when bin is already populated (matching runRPCDeploymentWith or direct callers),
+		// uploadOrPullNodeUpdate must attempt local mirror pull first.
+		if err := m.performRPCDeploymentPkg(ctx, pkg, pkg.path, &record, false); err != nil {
+			t.Fatalf("local mirror deploy failed: %v", err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if len(n.pullParams) != 1 {
+			t.Fatalf("pull calls = %d, want 1", len(n.pullParams))
+		}
+		p := n.pullParams[0]
+		if len(p.URLs) != 0 {
+			t.Fatalf("local mirror pull must send empty URLs, got %v", p.URLs)
+		}
+		if p.Version != "v1.2.3" || p.BinarySize != int64(len(raw)) || p.BinarySHA256 != rawSHA ||
+			p.Commit != commit || p.Program != nodeproto.ProgramPersonaNode || p.OS != "linux" || p.Arch != "amd64" {
+			t.Fatalf("unexpected local mirror pull params: %+v", p)
+		}
+		if len(n.beginParams) != 0 || len(n.chunkBytes) != 0 {
+			t.Fatalf("expected no RPC chunks after local mirror pull, got begin=%d chunks=%d", len(n.beginParams), len(n.chunkBytes))
+		}
+		if len(n.commitIDs) != 1 || n.confirms != 1 {
+			t.Fatalf("expected commit and confirm, got commits=%v confirms=%d", n.commitIDs, n.confirms)
+		}
+	})
+
+	t.Run("local-mirror-pull-failure-falls-back-to-gzip-rpc-upload", func(t *testing.T) {
+		pkg := writeLocalPkg(t, false)
+		info := proto.NodeInfo{
+			OS: "linux", Arch: "amd64", Version: "v1.0.0", NodeUpdate: true,
+			Protocol: nodeproto.Version,
+			Instance: &proto.NodeInstance{ID: "inst-old", PID: 100, StartedAt: time.Now().UTC()},
+			Handover: &sessionhost.Report{Generation: 1, Outcome: sessionhost.OutcomeCommitted},
+			Capabilities: []string{
+				nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.SessionHost,
+				nodeproto.NodeUpdateGzip, nodeproto.NodeUpdatePull, nodeproto.NodeUpdateLocalMirror,
+			},
+		}
+		h, m, n := setupPullDeployFixture(t, info, "v1.2.3", true)
+		var logs logLines
+		h.logf = logs.logf
+		n.pullErr = errors.New("local mirror download: HTTP 404")
+		record := nodeDeployRecord{
+			Target: "v1.2.3", State: "queued", SessionHost: true,
+			PreviousInstance: "inst-old", PreviousGeneration: 1, ExpectedGeneration: 2,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if err := m.performRPCDeploymentPkg(ctx, pkg, "", &record, false); err != nil {
+			t.Fatalf("fallback RPC deploy failed: %v", err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if len(n.pullParams) != 1 {
+			t.Fatalf("pull calls = %d, want 1", len(n.pullParams))
+		}
+		if n.pullParams[0].BinarySize != int64(len(raw)) || n.pullParams[0].BinarySHA256 != rawSHA {
+			t.Fatalf("computed local binary hash/size mismatch: %+v", n.pullParams[0])
+		}
+		if len(n.beginParams) != 1 || n.beginParams[0].Encoding != proto.NodeUpdateEncodingGzip || n.beginParams[0].SHA256 != rawSHA {
+			t.Fatalf("expected gzip RPC fallback begin, got %+v", n.beginParams)
+		}
+		if len(n.chunkBytes) == 0 {
+			t.Fatal("expected gzip RPC chunks on fallback")
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(n.chunkBytes))
+		if err != nil {
+			t.Fatalf("gzip fallback payload invalid: %v", err)
+		}
+		gotRaw, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil || !bytes.Equal(gotRaw, raw) {
+			t.Fatalf("decompressed fallback payload mismatch: err=%v len=%d", err, len(gotRaw))
+		}
+		if len(logs.with("local mirror pull", "falling back to hub RPC transfer")) == 0 {
+			t.Fatal("expected clear fallback log line")
+		}
+	})
+
+	t.Run("node-without-local-mirror-capability-skips-pull-and-uploads-directly", func(t *testing.T) {
+		pkg := writeLocalPkg(t, true)
+		info := proto.NodeInfo{
+			OS: "linux", Arch: "amd64", Version: "v1.0.0", NodeUpdate: true,
+			Protocol: nodeproto.Version,
+			Instance: &proto.NodeInstance{ID: "inst-old", PID: 100, StartedAt: time.Now().UTC()},
+			Handover: &sessionhost.Report{Generation: 1, Outcome: sessionhost.OutcomeCommitted},
+			Capabilities: []string{
+				nodeproto.Sessions, nodeproto.NodeUpdate, nodeproto.SessionHost,
+				nodeproto.NodeUpdateGzip, nodeproto.NodeUpdatePull,
+			},
+		}
+		_, m, n := setupPullDeployFixture(t, info, "v1.2.3", true)
+		record := nodeDeployRecord{
+			Target: "v1.2.3", State: "queued", SessionHost: true,
+			PreviousInstance: "inst-old", PreviousGeneration: 1, ExpectedGeneration: 2,
+		}
+		if m.canPullDeployment(pkg, record) {
+			t.Fatal("local package must not be pull-eligible when node lacks node_update_local_mirror_v1")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if err := m.performRPCDeploymentPkg(ctx, pkg, pkg.path, &record, false); err != nil {
+			t.Fatalf("direct RPC upload failed: %v", err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if len(n.pullParams) != 0 {
+			t.Fatalf("unexpected pull calls without capability: %d", len(n.pullParams))
+		}
+		if len(n.beginParams) != 1 || n.beginParams[0].Encoding != proto.NodeUpdateEncodingGzip {
+			t.Fatalf("expected direct gzip RPC upload, got %+v", n.beginParams)
+		}
+	})
+
+	t.Run("manifest-size-mismatch-recomputes-actual-binary-sha256", func(t *testing.T) {
+		dir := t.TempDir()
+		binPath := filepath.Join(dir, "persona-node-linux-amd64")
+		if err := os.WriteFile(binPath, raw, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stale := update.Manifest{
+			Version: "v1.2.3",
+			Commit:  commit,
+			Nodes: map[string]map[string]update.File{
+				nodeproto.ProgramPersonaNode: {
+					"linux-amd64": {
+						Name:         "persona-node-linux-amd64",
+						Size:         int64(len(raw)) + 99,
+						SHA256:       strings.Repeat("0", 64),
+						BinarySHA256: strings.Repeat("0", 64),
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(stale)
+		if err := os.WriteFile(filepath.Join(dir, update.PackageIndex), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		params, ok := nodeUpdateLocalMirrorPullParams(nodePackage{
+			Version: "v1.2.3", Program: nodeproto.ProgramPersonaNode, goos: "linux", arch: "amd64", path: binPath,
+		})
+		if !ok {
+			t.Fatal("expected params when recomputing hash")
+		}
+		if params.BinarySize != int64(len(raw)) || params.BinarySHA256 != rawSHA {
+			t.Fatalf("got size=%d sha=%s, want size=%d sha=%s", params.BinarySize, params.BinarySHA256, len(raw), rawSHA)
+		}
+	})
+}

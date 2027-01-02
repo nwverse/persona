@@ -29,15 +29,24 @@ type NodeUpdateBeginResult struct {
 }
 
 // NodeUpdatePullParams instructs a node advertising node_update_pull_v1 to download
-// a gzipped release artifact directly from public HTTPS URLs and stage it into a normal
-// nodeupdate transaction ready for node.update.commit.
-// Size and SHA256 verify the compressed archive; BinarySHA256 verifies the unpacked binary.
+// a release artifact directly and stage it into a normal nodeupdate transaction ready
+// for node.update.commit.
+// When URLs is non-empty, Size and SHA256 verify the compressed archive from public HTTPS
+// URLs and BinarySHA256 verifies the unpacked binary.
+// When URLs is empty (node_update_local_mirror_v1), the node resolves candidate URLs strictly
+// under its own PERSONA_NODE_UPDATE_LOCAL_BASE using BinarySHA256, Commit, Program, OS and Arch,
+// and verifies the unpacked executable against BinarySize and BinarySHA256.
 type NodeUpdatePullParams struct {
 	Version      string   `json:"version"`
-	URLs         []string `json:"urls"`
-	Size         int64    `json:"size"`
-	SHA256       string   `json:"sha256"`
+	URLs         []string `json:"urls,omitempty"`
+	Size         int64    `json:"size,omitempty"`
+	SHA256       string   `json:"sha256,omitempty"`
 	BinarySHA256 string   `json:"binary_sha256"`
+	BinarySize   int64    `json:"binary_size,omitempty"`
+	Commit       string   `json:"commit,omitempty"`
+	Program      string   `json:"program,omitempty"`
+	OS           string   `json:"os,omitempty"`
+	Arch         string   `json:"arch,omitempty"`
 }
 
 // NodeUpdatePullResult returns the staged transaction ID and verified unpacked byte count.

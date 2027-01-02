@@ -104,6 +104,14 @@ func TestNodeHasReadsOldFlagsForNodesFromBeforeTheHandshake(t *testing.T) {
 	if !nodeHas(info, nodeproto.NodeUpdatePull) {
 		t.Fatal("an announced node_update_pull_v1 was not read")
 	}
+	// Node-local artifact mirror pull is opt-in and arrived after the handshake.
+	if nodeHas(proto.NodeInfo{Version: "b1", NodeUpdate: true}, nodeproto.NodeUpdateLocalMirror) || nodeHas(info, nodeproto.NodeUpdateLocalMirror) {
+		t.Fatal("a node that never announced node_update_local_mirror_v1 was taken to accept local mirror pulls")
+	}
+	info.Capabilities = append(info.Capabilities, nodeproto.NodeUpdateLocalMirror)
+	if !nodeHas(info, nodeproto.NodeUpdateLocalMirror) {
+		t.Fatal("an announced node_update_local_mirror_v1 was not read")
+	}
 	info.Capabilities = append(info.Capabilities, nodeproto.AssistantStyleInstructions)
 	if !nodeHas(info, nodeproto.AssistantStyleInstructions) {
 		t.Fatal("an announced assistant_style_instructions was not read")
