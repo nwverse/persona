@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -94,6 +95,9 @@ internal fun rememberChatPageTaskHost(
     val backgroundRecords = assistantPresentation.background
     val feedback = persona.core.designsystem.LocalAppFeedback.current
     val archived by (tasks?.archivedAgents ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptySet()) }).collectAsStateWithLifecycle()
+    // Read through a state inside the receipt's own composition: a changing outbox never makes the host again.
+    val outgoing = sender.outbox.collectAsStateWithLifecycle()
+    val frontLaneBacks = remember(key, outgoing) { derivedStateOf { frontLaneBacksShown(outgoing.value, key) } }
     val taskHost = remember(
         tasks, key, namespace, archived, hostSessions, hostMachines, machineDisplayNames, hostPending,
         manager, backgroundRecords, hasOpenSetup, hasOpenTerminal, scope, res, sender, taskSheet, backgroundOpenState, feedback, chrome.review,
@@ -141,9 +145,21 @@ internal fun rememberChatPageTaskHost(
                 onOpenTerminal = if (hasOpenTerminal) { k: SessionKey -> currentOnOpenTerminal?.invoke(GroupKeys.key(k, namespace)) } else null,
                 onAskDecisionInChat = currentOnAskDecisionInChat,
                 archived = archived,
+                frontLaneBacks = { frontLaneBacks.value },
+                // Straight to the outbox with the first message's id: nothing is resumed, started or routed for it.
+                onFrontLaneBack = { receipt ->
+                    try {
+                        sender.takeBackFromLead(key, receipt.said, UUID.randomUUID().toString(), receipt.clientMessageId, receipt.part)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        currentOnNotice(operationFeedback(error).text.resolve(res))
+                    }
+                },
             )
         }
     }
+    FrontLaneOutboxEffects(key, tasks, sender, onNotice)
     return ChatPageTaskHost(taskHost, backgroundOpenState)
 }
 

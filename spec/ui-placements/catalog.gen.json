@@ -4213,6 +4213,38 @@
       "domain": "chat",
       "count_rule": "none",
       "scopes": {
+        "android:compact": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
+        "android:regular": {
+          "released": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          },
+          "recommended": {
+            "count_rule": "none",
+            "order": [
+              "core/conversation.front-lane-lead-chat",
+              "core/conversation.front-lane-take-back"
+            ]
+          }
+        },
         "ios:compact": {
           "released": {
             "count_rule": "none",
@@ -4298,6 +4330,22 @@
         {
           "id": "core/conversation.front-lane-lead-chat",
           "scopes": {
+            "android:compact": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "android:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
             "ios:compact": {
               "released": {
                 "visibility": "more"
@@ -4343,6 +4391,22 @@
         {
           "id": "core/conversation.front-lane-take-back",
           "scopes": {
+            "android:compact": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
+            "android:regular": {
+              "released": {
+                "visibility": "more"
+              },
+              "recommended": {
+                "visibility": "more"
+              }
+            },
             "ios:compact": {
               "released": {
                 "visibility": "more"

@@ -90,6 +90,7 @@ class HttpChatComposerService internal constructor(
             if (message.applySwitch) put("apply_switch", true)
             message.via?.let { put("via", it) }
             message.steer?.let { put("steer", it) }
+            message.frontLaneFields.forEach { (name, value) -> put(name, value) }
             if (message.images.isNotEmpty()) {
                 put("images", buildJsonArray {
                     message.images.forEach { image ->
@@ -124,6 +125,11 @@ class HttpChatComposerService internal constructor(
                             catch (_: Exception) { /* A later session snapshot also carries the queue. */ }
                         }
                         return@use later.result
+                    }
+                    if (answeredBeside(fields)) {
+                        // Taken beside the busy main conversation (#52083): the feed has the message, and no line comes.
+                        refused.remove(message.clientMessageId)
+                        return@use MessageTransportResult.AnsweredBeside
                     }
                     try { transport.onAccepted(message.session, fields) }
                     catch (cancelled: CancellationException) { throw cancelled }
@@ -187,7 +193,8 @@ class HttpChatComposerService internal constructor(
             throw cancelled
         }
         val outcome = when (result) {
-            MessageTransportResult.Accepted -> ComposerDelivery(DeliveryState.Sent)
+            // AnsweredBeside: the hub has it and the outbox puts its bubble away ([OutboxMessageSender.recordComposerDelivery]).
+            MessageTransportResult.Accepted, MessageTransportResult.AnsweredBeside -> ComposerDelivery(DeliveryState.Sent)
             MessageTransportResult.Kept, MessageTransportResult.Held -> ComposerDelivery(DeliveryState.Held)
             MessageTransportResult.NotSent -> ComposerDelivery(DeliveryState.Refused, refusal)
             is MessageTransportResult.HubError -> when {

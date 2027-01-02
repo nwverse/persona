@@ -273,6 +273,11 @@ internal class ChatInteractionController(
         onCleared: (List<ChatLinkContext>) -> Unit,
         routeConflictAllowed: Boolean = false,
         steer: Boolean? = null,
+        /**
+         * The page is the open main assistant conversation (#52083): the owner's own typed message then declares the
+         * front lane ([MessageSender.sendTypedInMain]). A command, a switch and every other chat never do.
+         */
+        mainConversation: Boolean = false,
     ): Boolean {
         if (readOnly.value || !canSend.value) return false
         if (sending.value || submittedDraft.value != null) return false
@@ -293,7 +298,7 @@ internal class ChatInteractionController(
                     routeAttachmentPrompt.value = null
                     store.setRoute(key.sessionId, null)
                     send(command, draft, contexts, hasContent, ready, wireText, paneId, conversationLauncher, conversationModel,
-                        agentChat, onFailed, onCleared, routeConflictAllowed = true, steer = steer)
+                        agentChat, onFailed, onCleared, routeConflictAllowed = true, steer = steer, mainConversation = mainConversation)
                 }
                 return false
             }
@@ -363,6 +368,8 @@ internal class ChatInteractionController(
                     if (applyingSwitch) {
                         sender.sendApplyingSwitch(targetKey, wireText, id)
                         drawerSwitch.value = null
+                    } else if (command == null && mainConversation && !agentChat && targetKey == key) {
+                        sender.sendTypedInMain(targetKey, wireText, id, conversationLauncher, conversationModel, steer)
                     } else {
                         sender.send(targetKey, wireText, id, null, conversationLauncher, conversationModel, null, emptyList(), steer)
                     }

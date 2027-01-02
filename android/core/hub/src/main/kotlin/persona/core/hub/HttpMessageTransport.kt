@@ -12,6 +12,7 @@ import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.MessageTransportResult
+import persona.core.contracts.api.answeredBeside
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
@@ -163,6 +164,8 @@ class HttpMessageTransport(
                 val later = decodeLaterReply(reply, opId)
                 return DecodedResult(later.result, later.undelivered)
             }
+            // Taken beside the busy main conversation (#52083): the feed has it, and no session started for it.
+            if (answeredBeside(reply)) return DecodedResult(MessageTransportResult.AnsweredBeside)
             onAccepted(target, reply)
             return DecodedResult(MessageTransportResult.Accepted)
         }
@@ -210,6 +213,7 @@ class HttpMessageTransport(
             if (request.applySwitch) put("apply_switch", true)
             request.via?.let { put("via", it) }
             request.steer?.let { put("steer", it) }
+            request.frontLaneFields.forEach { (name, value) -> put(name, value) }
             if (request.images.isNotEmpty()) {
                 put("images", buildJsonArray {
                     request.images.forEach { image ->

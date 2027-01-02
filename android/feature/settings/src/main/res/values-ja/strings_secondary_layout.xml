@@ -140,4 +140,7 @@
     <string name="settings_layout_action_sidebar_search">チャットを検索</string>
     <string name="settings_layout_action_main_edit_tags">タグを編集（メイン会話）</string>
     <string name="settings_layout_group_navigation">ナビゲーション</string>
+    <string name="settings_layout_front_lane_receipt">Persona の作業中に処理されたメッセージ</string>
+    <string name="settings_layout_action_front_lane_lead_chat">引き継ぎ先のチャットを開く</string>
+    <string name="settings_layout_action_front_lane_take_back">Persona に送る</string>
 </resources>

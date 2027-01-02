@@ -18,6 +18,10 @@
     <string name="settings_labs_timeline_highlights_subtitle">默认关闭。在对话时间轴上突出显示待确认、出错、已收藏、确认点与成果交付轮次；随时关闭即可恢复，不影响对话历史。</string>
     <string name="settings_labs_agents_highlights_title">Agents 推荐视图（Highlights）</string>
     <string name="settings_labs_agents_highlights_subtitle">开启后，在 Agents 列表的分组菜单中选择「推荐」，即可查看当前助手下需要你处理、已置顶、正在进行和最近看过的会话。关闭后会恢复原来的分组。</string>
+    <string name="settings_labs_front_lane_title">忙碌时先回答</string>
+    <string name="settings_labs_front_lane_subtitle">默认关闭。主对话正在处理事情时，如果待办、日程或笔记里就有答案，Persona 会马上回答你。明显属于某个方向的消息会直接交给它的负责人，结果再发回主对话。如果你是在纠正它正在做的事，消息会立刻送进去。其他消息仍像以前一样排队等主对话处理。主对话忙碌时，每条消息会多一到两次简短的模型调用，最多三次，可能要等几秒。空闲时没有。关闭后，所有消息都重新交给主对话。</string>
+    <string name="settings_labs_front_lane_shadow_title">测量忙碌时的消息分流</string>
+    <string name="settings_labs_front_lane_shadow_subtitle">默认关闭。主对话正在处理事情时，你发来的消息会多做一次判断：能否马上回答，或者交给某个方向。这里只统计判断结果。消息仍按原来的方式处理，也不保存消息文字。主对话忙碌时，每条消息多一次简短的模型调用，空闲时没有。关闭后停止测量。已有的统计会在 30 天后删除。</string>
     <string name="settings_labs_unsupported">请更新当前助手以使用此设置。</string>
     <string name="settings_labs_saved">已保存，更改已立即应用到当前助手。</string>
     <string name="settings_labs_conflict">此设置已在其他设备上更改，已刷新并显示 Hub 上的最新状态。</string>

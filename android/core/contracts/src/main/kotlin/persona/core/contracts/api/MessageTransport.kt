@@ -9,6 +9,8 @@ import persona.core.contracts.SessionKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 data class MessageRequest(
     val scope: HubScope,
@@ -35,9 +37,41 @@ data class MessageRequest(
     val steer: Boolean? = null,
     /** Only the hub's own receipt may tell what became of it: its chat is handled in Orca only and is not read. */
     val receiptOnly: Boolean = false,
+    /**
+     * The sender declares [FrontLaneFeature] (#52083): the owner typed it in the open main conversation's composer, or
+     * it is a take-back, and the app draws the feed's receipt. The hub may then take the message without a transcript
+     * line ([MessageTransportResult.AnsweredBeside]). Off by default: share, widgets, the capsule, intents, notification
+     * replies, cards, app-written messages and every Agent chat never set it.
+     */
+    val frontLane: Boolean = false,
+    /**
+     * The message this one was typed right after in the main conversation (`front_lane_follows`). It is part of the
+     * body the hub hashes under the operation id, so every try under that id repeats it and a try under a new id has none.
+     */
+    val frontLaneFollows: String? = null,
+    /** The message handed to a lead whose words this one has, for the main conversation instead (`front_lane_back`). */
+    val frontLaneBack: String? = null,
+    /** Which of two requests in that message (`front_lane_back_part`); null for the whole message. */
+    val frontLaneBackPart: Int? = null,
 ) {
-    val headers: Map<String, String> get() = ProtocolCompatibility.operationHeaders(opId) + ("X-Persona-Features" to AgentMessageHoldFeature)
+    val headers: Map<String, String> get() = ProtocolCompatibility.operationHeaders(opId) +
+        ("X-Persona-Features" to if (frontLane) "$AgentMessageHoldFeature, $FrontLaneFeature" else AgentMessageHoldFeature)
+
+    /** The front lane's own body fields, for every transport that writes this request. */
+    val frontLaneFields: Map<String, JsonPrimitive> get() = buildMap {
+        frontLaneFollows?.takeIf { it.isNotBlank() }?.let { put("front_lane_follows", JsonPrimitive(it)) }
+        frontLaneBack?.takeIf { it.isNotBlank() }?.let { back ->
+            put("front_lane_back", JsonPrimitive(back))
+            frontLaneBackPart?.let { put("front_lane_back_part", JsonPrimitive(it)) }
+        }
+    }
 }
+
+/**
+ * What a message send declares in X-Persona-Features, beside [AgentMessageHoldFeature], when its app shows an answer
+ * given beside the busy main conversation (#52083, docs/assistant/assistant.md "Front lane").
+ */
+const val FrontLaneFeature = "front_lane"
 
 sealed interface MessageTransportResult {
     data object Accepted : MessageTransportResult
@@ -45,6 +79,11 @@ sealed interface MessageTransportResult {
     data object Kept : MessageTransportResult
     /** An offline Agent's manager has custody. Only a later transcript echo proves arrival. */
     data object Held : MessageTransportResult
+    /**
+     * Taken beside the busy main conversation (#52083, a 2xx with `front_lane`): no transcript line comes for it, and the
+     * conversation's feed has the message with what became of it. Never a failure and never sent again.
+     */
+    data object AnsweredBeside : MessageTransportResult
     /** Only use this when no request bytes could have reached the hub. */
     data object NotSent : MessageTransportResult
     data object NoReceipt : MessageTransportResult
@@ -78,6 +117,16 @@ interface MessageTransport {
     /** Read authoritative evidence even before readyToSend is released. Null means unresolved. */
     suspend fun reconcile(request: MessageRequest, createdAt: Long, allowTextMatch: Boolean = true): MessageEvidence? = null
 }
+
+/**
+ * Whether a successful send reply says the front lane took the message (`{"ok":true,"front_lane":"answer"}`, #52083).
+ * Only that exact value is it: a bare receipt, an older hub's reply and any other `front_lane` are an ordinary reply.
+ */
+fun answeredBeside(reply: JsonObject?): Boolean =
+    (reply?.get("front_lane") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull == FrontLaneTaken
+
+/** The one `front_lane` value of a send reply that means the message was taken (server/internal/hub/send.go). */
+const val FrontLaneTaken = "answer"
 
 private val AlwaysFalseSendGrace: StateFlow<Boolean> = MutableStateFlow(false)
 

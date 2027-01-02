@@ -58,6 +58,7 @@ class SecondaryPlacementTest {
         "conversation.delivery-actions" to "|| stop-background-and-send",
         "conversation.header-overflow" to "|| todo-detail take-over continue-takeover review-session review-session-with attach-live side-sessions resume-terminal peers fork-session",
         "projects.spaces-actions" to "|| space-edit-readme space-archive",
+        "conversation.front-lane-receipt" to "| front-lane-lead-chat front-lane-take-back",
     )
 
     private val host = UIPlacementBinding(hosts = listOf("web", "android"))

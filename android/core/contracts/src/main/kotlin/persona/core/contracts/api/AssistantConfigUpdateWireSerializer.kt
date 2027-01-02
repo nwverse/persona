@@ -1,4 +1,4 @@
-// Structural split for #36078: AssistantConfigUpdate's 88-field generated serializer
+// Structural split for #36078: AssistantConfigUpdate's 91-field generated serializer
 // had a single deserialize() over ART's 10000 code-unit compiled-method limit. The public
 // data class, its constructor and every wire name/type stay unchanged; decoding and
 // encoding are split into these nine small generated projection groups. Keep the field
@@ -92,6 +92,9 @@ internal data class AssistantConfigUpdateKernelHighlightsGroup(
     @SerialName("expected_visual_answers_density") val expectedVisualAnswersDensity: String? = null,
     @SerialName("intelligent_ui_v1") val intelligentUiV1: Boolean? = null,
     @SerialName("expected_intelligent_ui_v1") val expectedIntelligentUiV1: Boolean? = null,
+    @SerialName("front_lane") val frontLane: Boolean? = null,
+    @SerialName("front_lane_shadow") val frontLaneShadow: Boolean? = null,
+    @SerialName("expected_ui_labs") val expectedUiLabs: JsonObject? = null,
 )
 
 @Serializable
@@ -197,7 +200,7 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         val obj = jsonDecoder.decodeJsonElement() as? JsonObject
             ?: throw SerializationException("AssistantConfigUpdate requires a JSON object")
         val json = jsonDecoder.json
-        // Each projection only knows its own slice of the flat 88-key object. Feed it
+        // Each projection only knows its own slice of the flat 91-key object. Feed it
         // that slice so a key owned by another group is not seen as unknown when the
         // caller's Json is strict (ignoreUnknownKeys = false). Genuinely unknown top-level
         // keys keep the generated serializer's strict behavior: let a group decoder raise
@@ -323,6 +326,9 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         expectedVisualAnswersDensity = this.expectedVisualAnswersDensity,
         intelligentUiV1 = this.intelligentUiV1,
         expectedIntelligentUiV1 = this.expectedIntelligentUiV1,
+        frontLane = this.frontLane,
+        frontLaneShadow = this.frontLaneShadow,
+        expectedUiLabs = this.expectedUiLabs,
     )
 
     private fun AssistantConfigUpdate.toTodosV2Group(): AssistantConfigUpdateTodosV2Group = AssistantConfigUpdateTodosV2Group(
@@ -423,6 +429,9 @@ object AssistantConfigUpdateSerializer : KSerializer<AssistantConfigUpdate> {
         expectedVisualAnswersDensity = kernelHighlights.expectedVisualAnswersDensity,
         intelligentUiV1 = kernelHighlights.intelligentUiV1,
         expectedIntelligentUiV1 = kernelHighlights.expectedIntelligentUiV1,
+        frontLane = kernelHighlights.frontLane,
+        frontLaneShadow = kernelHighlights.frontLaneShadow,
+        expectedUiLabs = kernelHighlights.expectedUiLabs,
         kbTopics = todosV.kbTopics,
         todosV2AutoSeen = todosV.todosV2AutoSeen,
         todosV2PendingReviewSlaHours = todosV.todosV2PendingReviewSlaHours,

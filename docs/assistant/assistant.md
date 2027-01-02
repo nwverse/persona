@@ -3050,9 +3050,12 @@ switch, both off by default:
   its usage limit, and none at all in Just me or when the dispatch policy bars the main conversation from sending to leads.
 - **What came just before.** It also reads what was answered or handed on in the last hour (at most four messages, 200
   characters each, and a lead only while it may still be offered), so a follow-up goes where that subject went.
-- **Messages sent together** are one thought and get one decision. The Web and the Apple apps name the message before one
-  that was sent within 2 seconds of it (`front_lane_follows`), since the manager sees only when a message arrives and each
-  app sends one at a time. The second message takes the first one's claim: the queue, the running turn or the same lead, and the queue when
+- **Messages sent together** are one thought and get one decision. The Web and the native apps name the message before
+  one that was sent within 2 seconds of it (`front_lane_follows`), since the manager sees only when a message arrives
+  and an app sends one at a time. The native apps name it only for a message typed in the open main conversation's
+  composer and keep the name with the message: a retry under the same id repeats it, since the hub compares a retry's
+  whole body with the first try's, and a message sent again under a new id has none. The second message takes the first
+  one's claim: the queue, the running turn or the same lead, and the queue when
   that lead is no longer offered or the first one has no claim. After an answer it is decided about by itself. A message
   that opens with a lead's name goes to that lead.
 - **What is counted.** Only the owner's own messages (not a shared link, another person's words or an automatic message),
@@ -3076,11 +3079,10 @@ it for the main conversation. Two things cannot then act on one message, and non
   those before it. An answer waits for none.
 - **What never comes here:** a message with a picture, a command, an edit, a reply to a card, one the owner sent at once
   or with a picked model, one said on a call, and any from an app that does not declare `front_lane`.
-- **Which apps declare it.** The Web, and the iPhone, iPad, Mac and Apple Vision Pro apps, which share one composer and
-  one feed (`docs/apple/ios.md`, "Messages answered beside the busy main chat"). The Apple apps say `front_lane` in
-  `X-Persona-Features` only for a message typed in the composer of the open main conversation, and for Send to Persona
-  instead. The Android app and the watch declare nothing, and neither do the share sheet, Siri and Shortcuts, widgets, a
-  notification's reply, calls, cards and the messages an app writes itself: those messages go to the main conversation.
+- **Which apps declare it.** The Web declares it on every send. The Android phone app and the iPhone, iPad, Mac and Apple
+  Vision Pro apps declare it only for a message typed in the composer of the open main conversation and for **Send to
+  Persona instead**. Nothing else does: not a share, a widget, the capsule, Siri and Shortcuts, a notification's reply, a
+  call, a card, an Agent chat, a watch or a message an app writes itself. Those messages go to the main conversation.
 
 ### The answer
 
@@ -3089,8 +3091,8 @@ it for the main conversation. Two things cannot then act on one message, and non
   send or approve anything. Without an answer in there it says nothing, and the message is the main conversation's.
 - **Where it shows.** One `notice` in the conversation's feed, with `front_lane: {client_msg_id, said, answer}`, since the
   transcript has neither the message nor the answer. `text` says both for an older client. The hub answers the send
-  `{"ok":true,"front_lane":"answer"}` and delivers nothing. The Web and the Apple apps draw the receipt where the feed
-  puts it. An app that does not read `front_lane` yet, the Android app among them, shows `text` where it shows notices.
+  `{"ok":true,"front_lane":"answer"}` and delivers nothing. The Web and the native apps draw the receipt where the
+  feed puts it. A surface that does not read `front_lane` shows `text` where it shows notices.
 - **What the main conversation knows.** The owner's next message to it carries what was answered since the last one
   (`assistant/front_lane_told.md`), so it neither answers again nor contradicts it. This starts no turn. A retry carries
   the same again, and a message that did not go in leaves it to the next one.

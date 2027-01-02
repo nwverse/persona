@@ -756,7 +756,18 @@ private class ChatPageContext(
                 saveables.linkContexts.value = saveables.linkContexts.value.filterNot { ref -> refs.any { it.id == ref.id } }
             },
             steer = plan.steer,
+            mainConversation = isMainConversation(),
         )
+    }
+
+    /**
+     * Whether this page is the main assistant conversation, as the hub names it (the tasks store's, else the
+     * assistant snapshot's). Unknown is no: only its composer declares the front lane (#52083).
+     */
+    private fun isMainConversation(): Boolean {
+        val chrome = inputs.chrome
+        val main = chrome.tasks?.mainConversation?.value ?: chrome.mainConversation
+        return !agentChat && main != null && main == key.sessionId
     }
 
     val quoteTarget: (MessageTarget) -> Unit = { target ->

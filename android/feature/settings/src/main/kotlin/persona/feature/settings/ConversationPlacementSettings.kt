@@ -1123,6 +1123,8 @@ private val fixedMenuOnlyRegions = setOf(
 /** Hosts render these entries in a fixed in-place slot: only Show/Hide are offered and ordering is disabled. */
 private val fixedInPlaceRegions = setOf(
     SecondaryPlacementRegion.SidebarHeader,
+    // The front lane's receipt draws its two controls in the receipt (#52083).
+    SecondaryPlacementRegion.FrontLaneReceipt,
 )
 
 /** Rows that can be reordered: bound, visible, not fixed-position and not the bots section's own place. */

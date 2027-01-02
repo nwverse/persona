@@ -2,6 +2,7 @@ package persona.core.data
 
 import persona.core.contracts.OrcaOnly
 import persona.core.contracts.BotBlockedCode
+import persona.core.contracts.FrontLaneGrouping
 import persona.core.contracts.GroupKeys
 import persona.core.contracts.HubScope
 import persona.core.contracts.ImagePayload
@@ -158,6 +159,13 @@ class OutboxMessageSender(
     private fun releaseComposer(id: String) = synchronized(composerAttempts) { composerAttempts.remove(id) }
     /** Whether a session is at work (connectActivity): its turn may write a delivered message only when it ends. */
     @Volatile private var busy: (SessionKey) -> Boolean = { false }
+    /**
+     * The last message typed in each main conversation's composer and when (#52083, [sendTypedInMain]). Memory only: two
+     * seconds never span a restart, and what a message follows is stored with it.
+     */
+    private val grouping = FrontLaneGrouping()
+    private val mutableFrontLaneKept = MutableSharedFlow<SessionKey>(extraBufferCapacity = 16)
+    override val frontLaneKept: SharedFlow<SessionKey> = mutableFrontLaneKept
 
     override val writtenAt = store.entries.map { entries ->
         entries.associate { it.clientMessageId to it.createdAt }
@@ -166,7 +174,7 @@ class OutboxMessageSender(
     override val outbox = store.entries.map { entries ->
         entries.filter { it.state !in hidden }.map {
             OutboxMessage(it.clientMessageId, it.session, it.text, it.state.delivery, it.error, it.mainTarget, it.createdAt, it.opId,
-                it.reason)
+                it.reason, frontLaneBack = it.frontLaneBack, frontLaneBackPart = it.frontLaneBackPart)
         }
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
@@ -293,10 +301,68 @@ class OutboxMessageSender(
         }
     }
 
+    /**
+     * The one send that declares `front_lane` beside a take-back (#52083): the mark and the message it was typed right
+     * after are stored with it before anything goes out, so every try under its id, also after a restart, says the same.
+     */
+    override suspend fun sendTypedInMain(
+        session: SessionKey, text: String, clientMessageId: String, launcher: String?, model: String?, steer: Boolean?,
+    ) {
+        val createdAt = now()
+        val after = grouping.sentAfter(session.path, clientMessageId, createdAt)
+        try {
+            enqueue(OutboxEntry(clientMessageId, session, text, createdAt = createdAt, launcher = launcher, model = model,
+                steer = steer, frontLane = true, frontLaneFollows = after))
+        } catch (error: Throwable) {
+            // It was never written: the next message follows the one before this.
+            grouping.forget(session.path, clientMessageId)
+            throw error
+        }
+    }
+
+    override suspend fun takeBackFromLead(session: SessionKey, text: String, clientMessageId: String, back: String, part: Int?): Boolean {
+        require(back.isNotBlank()) { "No message to take back" }
+        // A take-back declares the lane as well: the hub answers it as taken when the lead has the message by now.
+        val entry = OutboxEntry(clientMessageId, session, text, createdAt = now(), frontLaneBack = back, frontLaneBackPart = part,
+            frontLane = true)
+        return lifecycle.withLock {
+            check(job.isActive) { "Pairing scope is closed" }
+            // One per message and part: a second tap, or a tap after the app came back, finds the first. Only one the
+            // user deleted, or one the hub answered as the lead's by now, lets another ask.
+            val asked = store.entries.first().any {
+                it.frontLaneBack == back && it.frontLaneBackPart == part && it.session == session &&
+                    it.state != OutboxState.Cancelled && it.state != OutboxState.Kept
+            }
+            if (asked) return@withLock false
+            enqueueLocked(entry)
+            true
+        }
+    }
+
+    override suspend fun settleAnsweredBeside(session: SessionKey, clientMessageId: String): Boolean = lifecycle.withLock {
+        check(job.isActive) { "Pairing scope is closed" }
+        val entry = store.entries.first().firstOrNull {
+            it.session == session && it.state !in hidden &&
+                (it.clientMessageId.equals(clientMessageId, ignoreCase = true) || it.opId?.equals(clientMessageId, ignoreCase = true) == true)
+        } ?: return@withLock false
+        // Whatever its send came to (on its way, in doubt, refused): the feed has the message, so this copy is over.
+        val moved = store.transition(entry.clientMessageId, OutboxState.entries.toSet() - hidden, OutboxState.Kept)
+        if (moved) {
+            receiptState.discard(entry.clientMessageId)
+            inlineImages.remove(entry.clientMessageId)
+            unstall(entry.clientMessageId)
+            wake.trySend(Unit)
+        }
+        moved
+    }
+
     override suspend fun sendApplyingSwitch(session: SessionKey, text: String, clientMessageId: String) =
         enqueue(OutboxEntry(clientMessageId, session, text, createdAt = now(), applySwitch = true))
 
-    private suspend fun enqueue(entry: OutboxEntry) = lifecycle.withLock {
+    private suspend fun enqueue(entry: OutboxEntry) = lifecycle.withLock { enqueueLocked(entry) }
+
+    /** Under [lifecycle]. */
+    private suspend fun enqueueLocked(entry: OutboxEntry) {
         check(job.isActive) { "Pairing scope is closed" }
         val hasInlineImages = !inlineImages[entry.clientMessageId].isNullOrEmpty()
         require((entry.text.isNotBlank() || hasInlineImages) && entry.clientMessageId.isNotBlank())
@@ -312,7 +378,6 @@ class OutboxMessageSender(
         store.enqueue(stored)
         if (canPrepareSend(stored.createdAt)) receiptState.preparing(stored.session, stored.clientMessageId, false)
         wake.trySend(Unit)
-        Unit
     }
 
     private fun canPrepareSend(createdAt: Long): Boolean =
@@ -622,7 +687,9 @@ class OutboxMessageSender(
             return@withLock
         }
         val attempt = request(entry).copy(opId = opId ?: entry.operationId)
-        val state = if (result == MessageTransportResult.Kept) OutboxState.Kept
+        // Taken beside the conversation (#52083): put away like a kept one, with no receipt to reread a row for.
+        val beside = result == MessageTransportResult.AnsweredBeside
+        val state = if (result == MessageTransportResult.Kept || beside) OutboxState.Kept
             else OutboxState.entries.first { it.delivery == delivery.state }
         val from = if (starting) setOf(OutboxState.Refused, OutboxState.Sending) else awaitingReceipt
         // Refused again: nothing was delivered under that id either, so a later retry takes another.
@@ -644,6 +711,7 @@ class OutboxMessageSender(
         } else check(moved) { "Message state changed" }
         // Composer retries bypass attempt(), but their fresh operation still belongs to this same visible message.
         if (state == OutboxState.Sending) receiptState.begin(attempt, entry.mainTarget)
+        else if (beside) receiptState.result(attempt, MessageTransportResult.AnsweredBeside)
         else receiptState.result(attempt, when (state) {
             OutboxState.Kept, OutboxState.Held -> MessageTransportResult.Kept
             OutboxState.Sent, OutboxState.Shown -> MessageTransportResult.Accepted
@@ -1132,6 +1200,10 @@ class OutboxMessageSender(
         if (moved && (state in settled || state in hidden)) {
             inlineImages.remove(id)
         }
+        // The hub answered a take-back as somebody's by now (#52083): the lead has it, and the owner is told once.
+        if (moved && result == MessageTransportResult.AnsweredBeside && entry.frontLaneBack != null) {
+            mutableFrontLaneKept.tryEmit(entry.session)
+        }
         if (moved && state == OutboxState.WaitingForNetwork) stall(id, error) else unstall(id)
         return Settlement(state, publish, moved)
     }
@@ -1231,6 +1303,12 @@ class OutboxMessageSender(
         opId = entry.operationId, launcher = entry.launcher, model = entry.model, applySwitch = entry.applySwitch, via = entry.via,
         images = inlineImages[entry.clientMessageId].orEmpty(),
         steer = entry.steer,
+        // Only a message typed in the open main conversation's composer and a take-back declare the lane (#52083);
+        // the stored mark says so for every try. What it follows goes with its first operation id only.
+        frontLane = entry.frontLane,
+        frontLaneFollows = entry.followsForAttempt,
+        frontLaneBack = entry.frontLaneBack,
+        frontLaneBackPart = entry.frontLaneBackPart,
     )
 
     private sealed interface MainTarget {
@@ -1331,12 +1409,16 @@ class OutboxMessageSender(
 
         private fun MessageTransportResult.provesServerReceived(): Boolean =
             this == MessageTransportResult.Accepted || this == MessageTransportResult.Kept ||
-                this == MessageTransportResult.Held || (this as? MessageTransportResult.HubError)?.delivered == "yes"
+                this == MessageTransportResult.Held || this == MessageTransportResult.AnsweredBeside ||
+                (this as? MessageTransportResult.HubError)?.delivered == "yes"
 
         fun classify(result: MessageTransportResult): OutboxState = when (result) {
             MessageTransportResult.Held -> OutboxState.Held
             MessageTransportResult.Accepted -> OutboxState.Sent
             MessageTransportResult.Kept -> OutboxState.Kept
+            // Taken beside the main conversation (#52083): its feed draws the message, so the bubble goes for good,
+            // with no error, no retry and no delivery published. An ordinary bare receipt stays [Accepted].
+            MessageTransportResult.AnsweredBeside -> OutboxState.Kept
             MessageTransportResult.NotSent -> OutboxState.WaitingForNetwork
             MessageTransportResult.NoReceipt -> OutboxState.Unknown
             is MessageTransportResult.HubError -> when {

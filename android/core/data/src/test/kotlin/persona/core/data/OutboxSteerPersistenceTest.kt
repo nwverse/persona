@@ -117,7 +117,8 @@ class OutboxSteerPersistenceTest {
             sqlite.close()
         }
         val db = open(file)
-        assertEquals(9, db.openHelper.readableDatabase.version)
+        // Through every later version too (10 adds the take-back columns, #52083).
+        assertEquals(10, db.openHelper.readableDatabase.version)
         val restored = RoomOutboxStore(db, scope).entries.first().single()
         assertEquals("old-v8", restored.clientMessageId)
         assertNull(restored.steer)
