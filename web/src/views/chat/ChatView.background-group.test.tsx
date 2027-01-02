@@ -848,7 +848,7 @@ describe("per-class timeline outside placement (#45548)", () => {
     const baseFetch = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (input, init) => {
       const url = new URL(String(input), "http://localhost");
-      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(sideAssistant);
+      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(getState().assistant ?? sideAssistant);
       if (url.pathname.endsWith(`/${SIDE}/items`) && !url.searchParams.has("user_inputs")) {
         reads.push(url.searchParams);
         return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
@@ -883,7 +883,7 @@ describe("per-class timeline outside placement (#45548)", () => {
     await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} assistant />); });
     await settle();
     expect(groups()).toHaveLength(0);
-    expect(host.textContent).toContain("Patrol 1 ok");
+    expect(host.textContent).toContain("Patrol 9 ok");
 
     // An assistant session mounted without the assistant prop (e.g. TeamPanel / TaskPanel relying on session.assistant)
     // still requests fold_background=1 and folds patrol background rounds; a coding Agent session does neither.
@@ -908,7 +908,10 @@ describe("per-class timeline outside placement (#45548)", () => {
     await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} />); });
     await settle();
     expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
-    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(1);
+    expect(groups()).toHaveLength(1);
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    expect(host.querySelectorAll('[data-background-fold-body] [data-background-round="patrol"]')).toHaveLength(1);
 
     // A coding Agent session (neither assistant prop nor session.assistant) never enables assistant background folding.
     await act(async () => root.unmount());
@@ -1077,5 +1080,192 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(groups()).toHaveLength(1);
     expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
     expect(groups()[0]!.textContent).not.toContain("External reviewer posted follow-up notes");
+  });
+});
+
+describe("session-derived assistant chats without explicit assistant prop (#53150)", () => {
+  const DERIVED = "derived-assistant-chat";
+  const AGENT = "coding-agent-control";
+  const derivedRow: Session = {
+    machine_id: MID, session_id: DERIVED, title: "Derived Assistant", cwd: "/example", status: "idle", state: "idle", assistant: true,
+  };
+  const agentRow: Session = {
+    machine_id: MID, session_id: AGENT, title: "Coding Agent", cwd: "/example", status: "idle", state: "idle",
+  };
+  const derivedAssistant = { ...assistant, main_background_folded: true, leaders: [], conversations: [row, derivedRow] };
+  const supRound = (n: number, baseSeq: number, minute: number, summary: string): Item[] => [
+    {
+      id: `drv-s${n}-u#0`, seq: baseSeq, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:00Z`, role: "user", kind: "text",
+      text: `Supervise task ${n}`, source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    },
+    {
+      id: `drv-s${n}-tu#0`, seq: baseSeq + 1, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:05Z`, role: "assistant", kind: "tool_use",
+      tool_use_id: `drv-sf-${n}`, tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary },
+    },
+    {
+      id: `drv-s${n}-tr#0`, seq: baseSeq + 2, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:10Z`, role: "user", kind: "tool_result",
+      tool_use_id: `drv-sf-${n}`, text: '{"visibility":"silent"}',
+    },
+  ];
+
+  function setupSessionFetch(
+    sid: string,
+    pageItems: readonly Item[],
+    expandedRangeItems: readonly Item[] = [],
+  ) {
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(derivedAssistant);
+      if (url.pathname.endsWith(`/${sid}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        if (url.searchParams.has("from_seq") && url.searchParams.has("through_seq")) {
+          const from = Number(url.searchParams.get("from_seq"));
+          const through = Number(url.searchParams.get("through_seq"));
+          return Response.json({
+            history: "h1",
+            to_seq: pageItems.at(-1)?.seq ?? through,
+            items: expandedRangeItems.filter((it) => it.seq >= from && it.seq <= through),
+          });
+        }
+        return Response.json(readItems(pageItems, url.searchParams, answer.itemMeta));
+      }
+      return baseFetch(input, init);
+    });
+  }
+
+  beforeEach(() => {
+    Object.assign(getState(), { assistant: derivedAssistant });
+    applyCompleteSessions([row, derivedRow, agentRow]);
+    history.replaceState(null, "", `/s/${MID}/${DERIVED}`);
+  });
+
+  it("renders and expands server background_fold items without losing the folded round", async () => {
+    const bgFold: Item = {
+      id: "bg:10:15",
+      seq: 10,
+      ts: "2026-12-21T08:15:00Z",
+      role: "assistant",
+      kind: "fold",
+      fold: {
+        scope: "background",
+        through_seq: 15,
+        items: 6,
+        tools: 2,
+        thoughts: 0,
+        rounds: 2,
+        until: "2026-12-21T08:16:10Z",
+        categories: [{ kind: "supervision", count: 2 }],
+      },
+    };
+    const expandedItems: Item[] = [
+      ...supRound(1, 10, 15, "Server fold check 1 ok"),
+      ...supRound(2, 13, 16, "Server fold check 2 ok"),
+    ];
+    setupSessionFetch(DERIVED, [bgFold, ...owner(20, 40, "Latest")], expandedItems);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await settle();
+
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+    expect(groups()[0]!.querySelector('[data-testid="background-fold-toggle"]')).not.toBeNull();
+    expect(host.textContent).toContain("Answer to Latest");
+    expect(host.textContent).not.toContain("Supervise task 1");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    await act(async () => {
+      await vi.waitFor(() => expect(host.querySelector('[data-server-fold-body="bg:10:15"]')).not.toBeNull(), { timeout: 3_000 });
+    });
+    await settle();
+
+    const rangeRead = reads.find((q) => q.get("from_seq") === "10" && q.get("through_seq") === "15");
+    expect(rangeRead).toBeDefined();
+    expect(rangeRead!.has("fold_background")).toBe(false);
+    const expanded = host.querySelector('[data-server-fold-body="bg:10:15"]');
+    expect(expanded).not.toBeNull();
+    expect(expanded!.querySelectorAll("[data-background-fold-item]")).toHaveLength(2);
+    expect(expanded!.textContent).toContain("Server fold check 1 ok");
+    expect(expanded!.textContent).toContain("Server fold check 2 ok");
+    const firstRoundToggle = expanded!.querySelector("[data-background-fold-item] button") as HTMLButtonElement | null;
+    expect(firstRoundToggle).not.toBeNull();
+    await act(async () => { firstRoundToggle!.click(); });
+    await settle();
+    expect(expanded!.textContent).toContain("Supervise task 1");
+  });
+
+  it("coalesces consecutive supervision rounds into one BackgroundFoldGroup", async () => {
+    const items: Item[] = [
+      ...supRound(1, 10, 11, "Derived check 1 ok"),
+      ...supRound(2, 13, 12, "Derived check 2 ok"),
+      ...supRound(3, 16, 13, "Derived check 3 ok"),
+      ...owner(20, 40, "Status"),
+    ];
+    setupSessionFetch(DERIVED, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await settle();
+
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("3");
+    expect(host.textContent).not.toContain("Derived check 1 ok");
+    expect(host.textContent).toContain("Answer to Status");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const body = host.querySelector("[data-background-fold-body]");
+    expect(body).not.toBeNull();
+    expect(body!.querySelectorAll("[data-background-fold-item]")).toHaveLength(3);
+  });
+
+  it("requests timeline_meta and fold_classes (without legacy fold_background) when a timeline policy is adopted", async () => {
+    placements.value = everyClassInside;
+    const items: Item[] = [
+      ...supRound(1, 10, 11, "Adopted check 1 ok"),
+      ...supRound(2, 13, 12, "Adopted check 2 ok"),
+      ...owner(20, 40, "Adopted status"),
+    ];
+    setupSessionFetch(DERIVED, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await settle();
+
+    const pageReads = reads.filter((q) => q.has("turns"));
+    expect(pageReads.length).toBeGreaterThan(0);
+    expect(pageReads.some((q) => q.get("timeline_meta") === "1" && Boolean(q.get("fold_classes")))).toBe(true);
+    expect(pageReads.some((q) => q.has("fold_background"))).toBe(false);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("keeps ordinary coding Agent sessions unfolded on the regular chatRows path", async () => {
+    placements.value = everyClassInside;
+    const items: Item[] = [
+      {
+        id: "ag-p1#0", seq: 10, ts: "2026-12-21T08:15:00Z", role: "user", kind: "text",
+        text: "Run quiet patrol", source: { kind: "patrol", title: "Quiet patrol" },
+        injected: { kind: "followup", state: "daily", title: "Quiet patrol", line: "Scheduled patrol" },
+      },
+      { id: "ag-p2#0", seq: 11, ts: "2026-12-21T08:15:05Z", role: "assistant", kind: "text", text: "Coding agent narration stays visible.", narration: true },
+      ...owner(20, 40, "Agent task"),
+    ];
+    history.replaceState(null, "", `/s/${MID}/${AGENT}`);
+    setupSessionFetch(AGENT, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={AGENT} />); });
+    await settle();
+
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.some((q) => q.has("fold_background"))).toBe(false);
+    expect(reads.some((q) => q.has("timeline_meta"))).toBe(false);
+    expect(reads.some((q) => q.has("fold_classes"))).toBe(false);
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Coding agent narration stays visible.");
+    expect(host.textContent).toContain("Answer to Agent task");
   });
 });
