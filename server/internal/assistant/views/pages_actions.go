@@ -228,7 +228,7 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 			if interject, _ := params["interject_background"].(bool); interject {
 				c.pages.preempted.Add(1) // counted, so the daily line would show it: never (PageTapParams)
 			}
-			err = c.host.SendOnce(ctx, machine, params)
+			err = c.sendOnce(ctx, machine, params)
 		}
 		switch {
 		case err == nil:
@@ -252,7 +252,7 @@ func (c *Component) sendPageTap(ctx context.Context, p *db.AssistantPageRow, a *
 // setting says, and the owner's preemption of a background round (ownerInterjects) is never asked.
 func (c *Component) PageTapParams(ctx context.Context, machine, conversation string, a *db.AssistantPageActionRow) (map[string]any, error) {
 	params := map[string]any{"session_id": conversation, "client_msg_id": a.MessageID, "text": a.Text, "resume_only": true}
-	if err := c.host.PrepareOwnerSend(ctx, machine, conversation, params, c.host.Lang(ctx), false); err != nil {
+	if err := c.prepareOwnerSend(ctx, machine, conversation, params, c.host.Lang(ctx), false); err != nil {
 		return nil, err
 	}
 	params["interject_background"] = false // sendModel set it when the owner moves work aside for their messages
@@ -447,7 +447,7 @@ func (c *Component) CleanPages(ctx context.Context, st PageStore, now time.Time)
 // LogPageTaps logs yesterday's taps (once a day): how many, the queue time (tap to delivered) and the turn wait
 // (delivered to the turn that took them up), and the deliveries that would have interrupted a turn (always 0).
 func (c *Component) LogPageTaps(ctx context.Context, st PageStore, now time.Time) {
-	zone := c.host.ViewSettings(ctx).zone() // a name the database knows too; "Local" is Go's alone
+	zone := c.viewSettings(ctx).zone() // a name the database knows too; "Local" is Go's alone
 	loc, err := time.LoadLocation(zone)
 	if zone == "" || err != nil {
 		zone, loc = "UTC", time.UTC

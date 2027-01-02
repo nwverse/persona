@@ -13,10 +13,15 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-var errOutboundGateUnavailable = errors.New("outbound confirmation gate unavailable")
+var (
+	errOutboundGateUnavailable        = errors.New("outbound confirmation gate unavailable")
+	errConversationDeliveryUnavailable = errors.New("conversation delivery unavailable")
+	errSidebarUnavailable             = errors.New("sidebar navigation unavailable")
+)
 
 // WithAssistantID wires the manager-id reader (Service.id) so AssistantID leaves Host.
 // A nil reader defaults to "" (built-in assistant).
@@ -77,6 +82,41 @@ func WithTimelineSignals(
 // Omitting it returns ("", ""), failing closed so no conversation is mistaken for main and no tap redirects blindly.
 func WithMainChat(fn func(ctx context.Context) (string, string)) Option {
 	return func(c *Component) { c.mainChatFn = fn }
+}
+
+// WithViewSettings wires the read-only assistant settings snapshot reader (dashboards, timeline highlights, timezone).
+// Omitting it or passing nil fails closed with the zero SettingsView (dashboards off, timeline highlights off, UTC).
+func WithViewSettings(fn func(ctx context.Context) SettingsView) Option {
+	return func(c *Component) { c.viewSettingsFn = fn }
+}
+
+// WithConversationDelivery wires the conversation availability check, conversation-scoped event publisher, owner send
+// preparation, and session.send_once sender. Omitting it or passing nil callbacks fails closed with an unavailable
+// error for availability/send calls and treats event publishing as a safe no-op.
+func WithConversationDelivery(
+	available func(ctx context.Context, machine string, id string) error,
+	event func(ctx context.Context, conversation string, ev any),
+	prepareOwnerSend func(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error,
+	sendOnce func(ctx context.Context, machine string, params map[string]any) error,
+) Option {
+	return func(c *Component) {
+		c.conversationAvailableFn = available
+		c.conversationEventFn = event
+		c.prepareOwnerSendFn = prepareOwnerSend
+		c.sendOnceFn = sendOnce
+	}
+}
+
+// WithSidebar wires the sidebar navigation updater for kept or pinned dashboard pages.
+// Omitting it or passing nil fails closed with an unavailable error.
+func WithSidebar(fn func(ctx context.Context, keys []string) error) Option {
+	return func(c *Component) { c.showInSidebarFn = fn }
+}
+
+// WithCallerSpace wires the caller-space resolver for dashboard tool invocations.
+// Omitting it or passing nil returns "" (no space claimed), preserving PageOwnerSpaceHidden space isolation.
+func WithCallerSpace(fn func(ctx context.Context, machine string, self string) string) Option {
+	return func(c *Component) { c.agentCallerSpaceFn = fn }
 }
 
 func (c *Component) assistantID() string {
@@ -204,4 +244,53 @@ func (c *Component) mainChat(ctx context.Context) (string, string) {
 		return "", ""
 	}
 	return c.mainChatFn(ctx)
+}
+
+func (c *Component) viewSettings(ctx context.Context) SettingsView {
+	if c == nil || c.viewSettingsFn == nil {
+		return SettingsView{}
+	}
+	return c.viewSettingsFn(ctx)
+}
+
+func (c *Component) conversationAvailable(ctx context.Context, machine, id string) error {
+	if c == nil || c.conversationAvailableFn == nil {
+		return errConversationDeliveryUnavailable
+	}
+	return c.conversationAvailableFn(ctx, machine, id)
+}
+
+func (c *Component) conversationEvent(ctx context.Context, conversation string, ev any) {
+	if c == nil || c.conversationEventFn == nil {
+		return
+	}
+	c.conversationEventFn(ctx, conversation, ev)
+}
+
+func (c *Component) prepareOwnerSend(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
+	if c == nil || c.prepareOwnerSendFn == nil {
+		return errConversationDeliveryUnavailable
+	}
+	return c.prepareOwnerSendFn(ctx, machine, conversation, params, lang, preempt)
+}
+
+func (c *Component) sendOnce(ctx context.Context, machine string, params map[string]any) error {
+	if c == nil || c.sendOnceFn == nil {
+		return errConversationDeliveryUnavailable
+	}
+	return c.sendOnceFn(ctx, machine, params)
+}
+
+func (c *Component) showInSidebar(ctx context.Context, keys []string) error {
+	if c == nil || c.showInSidebarFn == nil {
+		return errSidebarUnavailable
+	}
+	return c.showInSidebarFn(ctx, keys)
+}
+
+func (c *Component) agentCallerSpace(ctx context.Context, machine, self string) string {
+	if c == nil || c.agentCallerSpaceFn == nil {
+		return ""
+	}
+	return c.agentCallerSpaceFn(ctx, machine, self)
 }
