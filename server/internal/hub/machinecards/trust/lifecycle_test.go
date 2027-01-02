@@ -9,7 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 )
 
 var errWrite = errors.New("write failed")
@@ -46,7 +46,7 @@ func (f *fixture) check(want ...string) {
 		f.t.Fatalf("events %v, want %v", f.events, want)
 	}
 }
-func (f *fixture) PendingMachines(context.Context) ([]db.PendingMachine, error) {
+func (f *fixture) PendingMachines(context.Context) ([]truststore.PendingMachine, error) {
 	return nil, f.event("load")
 }
 func (f *fixture) SetMachinePending(context.Context, string, string) error { return f.event("pending") }

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
@@ -39,11 +40,11 @@ func (d sshSetupTestManager) Request(ctx context.Context, method string, params 
 
 type sshSetupAuditStore struct {
 	*memPairTrustStore
-	audits []db.MachineAudit
+	audits []truststore.MachineAudit
 }
 
 func (s *sshSetupAuditStore) AddMachineAudit(_ context.Context, machine, action, actor string, detail json.RawMessage) error {
-	s.audits = append(s.audits, db.MachineAudit{MachineID: machine, Action: action, Actor: actor, Detail: detail})
+	s.audits = append(s.audits, truststore.MachineAudit{MachineID: machine, Action: action, Actor: actor, Detail: detail})
 	return nil
 }
 

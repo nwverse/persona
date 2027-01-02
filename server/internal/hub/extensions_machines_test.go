@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -35,14 +36,14 @@ type memPairTrustStore struct {
 	*pairStore
 	managerStore
 	trustMu  sync.Mutex
-	pending  map[string]db.PendingMachine
+	pending  map[string]truststore.PendingMachine
 	settings map[string]json.RawMessage
 }
 
 func newMemPairTrustStore() *memPairTrustStore {
 	return &memPairTrustStore{
 		pairStore: newPairStore(),
-		pending:   map[string]db.PendingMachine{},
+		pending:   map[string]truststore.PendingMachine{},
 		settings:  map[string]json.RawMessage{},
 	}
 }
@@ -89,10 +90,10 @@ func (s *memPairTrustStore) PutSetting(_ context.Context, key string, v any) err
 	return nil
 }
 
-func (s *memPairTrustStore) PendingMachines(context.Context) ([]db.PendingMachine, error) {
+func (s *memPairTrustStore) PendingMachines(context.Context) ([]truststore.PendingMachine, error) {
 	s.trustMu.Lock()
 	defer s.trustMu.Unlock()
-	out := make([]db.PendingMachine, 0, len(s.pending))
+	out := make([]truststore.PendingMachine, 0, len(s.pending))
 	for _, p := range s.pending {
 		out = append(out, p)
 	}
@@ -102,7 +103,7 @@ func (s *memPairTrustStore) PendingMachines(context.Context) ([]db.PendingMachin
 func (s *memPairTrustStore) SetMachinePending(_ context.Context, id, actor string) error {
 	s.trustMu.Lock()
 	defer s.trustMu.Unlock()
-	s.pending[id] = db.PendingMachine{ID: id, AddedBy: actor, CreatedAt: time.Now()}
+	s.pending[id] = truststore.PendingMachine{ID: id, AddedBy: actor, CreatedAt: time.Now()}
 	return nil
 }
 

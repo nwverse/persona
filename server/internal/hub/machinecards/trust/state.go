@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -131,7 +131,7 @@ func (t *State) due(now time.Time) []string {
 
 // Load publishes a complete read or fails closed, retaining the previous
 // rows for display until a successful retry. It reports recovery from failure.
-func (t *State) Load(ctx context.Context, read func(context.Context) ([]db.PendingMachine, error)) (bool, error) {
+func (t *State) Load(ctx context.Context, read func(context.Context) ([]truststore.PendingMachine, error)) (bool, error) {
 	rows, err := read(ctx)
 	if err != nil {
 		t.mu.Lock()
@@ -174,7 +174,7 @@ func (t *State) Decorate(s *proto.Machine, kind string, lang func() i18n.Lang) {
 	if !t.Pending(s.ID) {
 		return
 	}
-	s.Trust = db.TrustPending
+	s.Trust = truststore.TrustPending
 	if s.Error == "" {
 		s.Error = i18n.T(lang(), "hub-machine_trust.pending")
 	} else {

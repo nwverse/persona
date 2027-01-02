@@ -99,6 +99,12 @@ func (d *DB) RevokeDeviceToken(ctx context.Context, id string) (bool, error) {
 	return revoked, err
 }
 
+// DropDeviceRowsTx invalidates pairing credentials tied to a revoked credential and removes its
+// registered push devices and phone tools inside the caller's transaction.
+func DropDeviceRowsTx(ctx context.Context, tx pgx.Tx, id string) error {
+	return dropDeviceRows(ctx, tx, id)
+}
+
 // dropDeviceRows invalidates its pairing credentials and removes what a revoked credential registered.
 func dropDeviceRows(ctx context.Context, tx pgx.Tx, id string) error {
 	if _, err := tx.Exec(ctx, `UPDATE pair_tokens SET expires_at = `+endedNow+` WHERE device_id = $1`, id, time.Now()); err != nil {

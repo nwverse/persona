@@ -6,9 +6,9 @@ import (
 	"errors"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -21,9 +21,9 @@ const trustSweepEvery = 10 * time.Minute
 // RetryEvery is how often the pending computers are read again while the store has not answered.
 const RetryEvery = 5 * time.Second
 
-// Store is the store's side of it (db.DB has it; a store without it has no pending computers).
+// Store is the store's side of it (truststore.Store has it; a store without it has no pending computers).
 type Store interface {
-	PendingMachines(ctx context.Context) ([]db.PendingMachine, error)
+	PendingMachines(ctx context.Context) ([]truststore.PendingMachine, error)
 	SetMachinePending(ctx context.Context, id, actor string) error
 	ConfirmMachine(ctx context.Context, id string) (bool, error)
 	ForgetMachineTrust(ctx context.Context, id string) error
@@ -31,8 +31,8 @@ type Store interface {
 	AddMachineAudit(ctx context.Context, machine, action, actor string, detail json.RawMessage) error
 }
 
-// CredentialRevoker revokes a computer's Persona Link (db.DB has it): its credentials, and its pairing codes not used
-// yet. The ids of the credentials revoked.
+// CredentialRevoker revokes a computer's Persona Link (truststore.Store has it): its credentials, and its pairing codes
+// not used yet. The ids of the credentials revoked.
 type CredentialRevoker interface {
 	RevokeMachineCredentials(ctx context.Context, machine string) ([]string, error)
 }
@@ -59,6 +59,13 @@ type Service[M, C comparable] struct {
 
 func New[M, C comparable](access Access, reg *registry.Service[M, C], store Store, creds CredentialRevoker, effects Effects, dir string) Service[M, C] {
 	return Service[M, C]{access, reg, store, creds, effects, dir}
+}
+
+// NewFromRaw resolves optional trust.Store and CredentialRevoker capabilities from raw via truststore.Resolve.
+func NewFromRaw[M, C comparable](access Access, reg *registry.Service[M, C], raw any, effects Effects, dir string) Service[M, C] {
+	ts, _ := truststore.Resolve[Store](raw)
+	cr, _ := truststore.Resolve[CredentialRevoker](raw)
+	return New(access, reg, ts, cr, effects, dir)
 }
 
 // Load reads pending computers before links connect and on retry after a failed read.

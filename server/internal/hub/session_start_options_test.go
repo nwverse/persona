@@ -12,9 +12,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -172,7 +172,7 @@ func TestWorkStartOptionsAndAgentStartAgreeOnTheComputer(t *testing.T) {
 			if !c.takes && (w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "machine_pending") || asked["session.start.options"]+asked["session.start"] != 0) {
 				t.Fatalf("refused unlike before: options %d %s, node asked %v", w.Code, w.Body, asked)
 			}
-			pending := slices.ContainsFunc(h.reg().MachineList(), func(m proto.Machine) bool { return m.ID == "box" && m.Trust == db.TrustPending })
+			pending := slices.ContainsFunc(h.reg().MachineList(), func(m proto.Machine) bool { return m.ID == "box" && m.Trust == truststore.TrustPending })
 			if pending != c.confirm {
 				t.Fatalf("the apps' list says pending %v, want %v: %+v", pending, c.confirm, h.reg().MachineList())
 			}

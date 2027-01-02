@@ -276,9 +276,8 @@ type Store interface {
 	CreatePairToken(ctx context.Context, hash string, expiresAt time.Time, machine string) error
 	PairTokenByHash(ctx context.Context, hash string) (*db.PairToken, error)
 	RedeemPairToken(ctx context.Context, pairHash string, device db.DeviceToken, tokenHash string) (bool, error)
-	// A switch of an ssh computer to Persona Link (link_switch.go): whether it has a link already, and undoing exactly
+	// A switch of an ssh computer to Persona Link (link_switch.go): undoing exactly
 	// the code a switch made and the credential it became.
-	MachineLinkInUse(ctx context.Context, machine string) (bool, error)
 	RevokeLinkPair(ctx context.Context, hash, machine string) (credentialID string, found bool, err error)
 }
 

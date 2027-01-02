@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
-	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
@@ -32,10 +32,10 @@ func addHub(t *testing.T) (*Hub, *db.DB, string) {
 	database := testDB(t)
 	ctx := context.Background()
 	for _, id := range addTestIDs {
-		if err := database.ForgetMachineTrust(ctx, id); err != nil {
+		if err := truststore.NewFromDB(database).ForgetMachineTrust(ctx, id); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := database.RevokeMachineCredentials(ctx, id); err != nil {
+		if _, err := truststore.NewFromDB(database).RevokeMachineCredentials(ctx, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -139,7 +139,7 @@ func TestDeviceAddsAComputer(t *testing.T) {
 		t.Fatalf("chinese name %+v", c3)
 	}
 	// Each code is in the audit.
-	audit, err := database.MachineAudits(context.Background(), "onb-laptop")
+	audit, err := truststore.NewFromDB(database).MachineAudits(context.Background(), "onb-laptop")
 	n := 0
 	for _, a := range audit {
 		if a.Action == "code" {
@@ -430,7 +430,7 @@ func TestAdminDeleteRevokesTheComputer(t *testing.T) {
 	if _, ok := h.devtok.devices.Authenticate[principal](ctx, code.Token, h.credentialLookupDeps()); ok {
 		t.Fatal("an unused pairing code for it still works after the delete")
 	}
-	audit, err := database.MachineAudits(ctx, "onb-own")
+	audit, err := truststore.NewFromDB(database).MachineAudits(ctx, "onb-own")
 	if err != nil || len(audit) == 0 {
 		t.Fatalf("audit %v %v", audit, err)
 	}
@@ -457,14 +457,14 @@ func TestAdminDeleteOfAPendingComputer(t *testing.T) {
 	if h.trust.Pending("onb-c") || h.cfgEntry("onb-c") != nil || slices.Contains(hubJSONIDs(t, h), "onb-c") {
 		t.Fatal("still pending or still there")
 	}
-	list, err := database.PendingMachines(ctx)
-	if err != nil || slices.ContainsFunc(list, func(p db.PendingMachine) bool { return p.ID == "onb-c" }) {
+	list, err := truststore.NewFromDB(database).PendingMachines(ctx)
+	if err != nil || slices.ContainsFunc(list, func(p truststore.PendingMachine) bool { return p.ID == "onb-c" }) {
 		t.Fatalf("its pending row stays: %v %v", list, err)
 	}
 	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the delete")
 	}
-	audit, err := database.MachineAudits(ctx, "onb-c")
+	audit, err := truststore.NewFromDB(database).MachineAudits(ctx, "onb-c")
 	if err != nil || len(audit) == 0 || audit[len(audit)-1].Action != "remove" || audit[len(audit)-1].Actor != "admin" {
 		t.Fatalf("audit %+v %v", audit, err)
 	}
@@ -644,8 +644,8 @@ func TestDeviceAddsAComputerToAManager(t *testing.T) {
 		if _, reserved := idents.owners(t)[tc.id]; reserved {
 			t.Fatalf("%s: an owner was reserved", tc.code)
 		}
-		rows, err := h.store.(trust.Store).PendingMachines(ctx)
-		if err != nil || slices.ContainsFunc(rows, func(p db.PendingMachine) bool { return p.ID == tc.id }) {
+		rows, err := truststore.StoreOf(h.store).PendingMachines(ctx)
+		if err != nil || slices.ContainsFunc(rows, func(p truststore.PendingMachine) bool { return p.ID == tc.id }) {
 			t.Fatalf("%s: a pending row: %v %v", tc.code, rows, err)
 		}
 	}
@@ -787,8 +787,8 @@ func TestAComputerAddedToAManagerThatIsRemoved(t *testing.T) {
 	if h.trust.Pending("onb-keep") || len(h.trust.PendingIDs()) != 1 {
 		t.Fatalf("it still takes a pending place: %d pending", len(h.trust.PendingIDs()))
 	}
-	rows, err := h.store.(trust.Store).PendingMachines(ctx)
-	if err != nil || slices.ContainsFunc(rows, func(p db.PendingMachine) bool { return p.ID == "onb-keep" }) {
+	rows, err := truststore.StoreOf(h.store).PendingMachines(ctx)
+	if err != nil || slices.ContainsFunc(rows, func(p truststore.PendingMachine) bool { return p.ID == "onb-keep" }) {
 		t.Fatalf("its pending row stays: %v %v", rows, err)
 	}
 	for what, token := range map[string]string{"its Persona Link credential": keptLink, "its pairing code": kept.Token} {

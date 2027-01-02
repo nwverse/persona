@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 )
 
 // Exercise switch recovery from both retained state and durable audit rows.
@@ -23,7 +24,7 @@ import (
 // switchSteps is operation op's steps in computer mid's audit, oldest first.
 func switchSteps(t *testing.T, database *db.DB, mid, op string) []string {
 	t.Helper()
-	rows, err := database.LinkSwitchHistory(context.Background(), mid, op)
+	rows, err := truststore.NewFromDB(database).LinkSwitchHistory(context.Background(), mid, op)
 	requireNoError(t, err)
 	var steps []string
 	for _, r := range rows {
@@ -34,7 +35,7 @@ func switchSteps(t *testing.T, database *db.DB, mid, op string) []string {
 
 func linkInUse(t *testing.T, h *Hub, mid string) bool {
 	t.Helper()
-	used, err := h.store.MachineLinkInUse(context.Background(), mid)
+	used, err := h.linkInUseStore().MachineLinkInUse(context.Background(), mid)
 	requireNoError(t, err)
 	return used
 }
@@ -51,7 +52,7 @@ func (s *gatedStore) MachineLinkInUse(ctx context.Context, machine string) (bool
 		close(s.entered)
 		<-s.release
 	})
-	return s.DB.MachineLinkInUse(ctx, machine)
+	return truststore.NewFromDB(s.DB).MachineLinkInUse(ctx, machine)
 }
 
 // An end that comes while its begin is under way waits for it, then reads what the begin did: the rollback undoes it.
@@ -90,7 +91,7 @@ type countingStore struct {
 
 func (s *countingStore) MachineLinkInUse(ctx context.Context, machine string) (bool, error) {
 	s.checks++
-	return s.DB.MachineLinkInUse(ctx, machine)
+	return truststore.NewFromDB(s.DB).MachineLinkInUse(ctx, machine)
 }
 
 // A begin whose manager stopped waiting while it waited for its turn changes nothing, and asks nothing more.
@@ -145,19 +146,22 @@ func TestLinkSwitchHubStoppedMidBegin(t *testing.T) {
 }
 
 // noBegunRow is the database refusing the row that records a begin's code.
-type noBegunRow struct{ *db.DB }
+type noBegunRow struct {
+	*db.DB
+	*truststore.Store
+}
 
 func (s noBegunRow) AddMachineAudit(ctx context.Context, machine, action, actor string, detail json.RawMessage) error {
 	if strings.Contains(string(detail), `"step":"begun"`) {
 		return errors.New("the audit refused")
 	}
-	return s.DB.AddMachineAudit(ctx, machine, action, actor, detail)
+	return s.Store.AddMachineAudit(ctx, machine, action, actor, detail)
 }
 
 // A code whose row cannot be written is taken back: revoked, the kind put back, the begin ended as failed.
 func TestLinkSwitchBeginUndoneWithoutItsRow(t *testing.T) {
 	h, database, _ := switchHub(t)
-	h.store = noBegunRow{database}
+	h.store = noBegunRow{database, truststore.NewFromDB(database)}
 	op := newSwitchOp()
 	requireThat(t, resultError(beginFixtureSwitch(h, "lsw-box", op)) != nil, "begun without its row")
 	if linkInUse(t, h, "lsw-box") || diskKind(t, h, "lsw-box") != "ssh" || h.cfgEntry("lsw-box").Kind != "ssh" || h.linkSwitch.live("lsw-box", time.Now()) {
@@ -260,7 +264,7 @@ func TestLinkSwitchTimeRunsOut(t *testing.T) {
 	requireNoError(t, err)
 	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-box", "m-0e0e0e")), errLinkSwitchInProgress)
 	// Check both the in-memory hold and its durable counterpart across expiry.
-	rows, err := database.LinkSwitchHistory(ctx, "lsw-box", op)
+	rows, err := truststore.NewFromDB(database).LinkSwitchHistory(ctx, "lsw-box", op)
 	requireThat(t, err == nil && len(rows) != 0 && rows[0].Step == switchBegin, "missing persisted begin: %v", err)
 	expires := max(clock.Load(), rows[0].At.UnixNano()) + int64(linkSwitchFor)
 	clock.Store(expires - 1)
@@ -331,6 +335,7 @@ func wantSwitchSteps(t *testing.T, database *db.DB, mid, op string, want ...stri
 
 type failedSwitchAudit struct {
 	*db.DB
+	*truststore.Store
 	entered, release chan struct{}
 }
 
@@ -341,12 +346,12 @@ func (s *failedSwitchAudit) AddMachineAudit(ctx context.Context, mid, kind, acto
 		<-s.release
 		return errors.New("unavailable audit")
 	}
-	return s.DB.AddMachineAudit(ctx, mid, kind, actor, raw)
+	return s.Store.AddMachineAudit(ctx, mid, kind, actor, raw)
 }
 
 func TestLinkSwitchFailedBeginHidesProvisionalPairing(t *testing.T) {
 	h, database, _ := switchHub(t)
-	s := &failedSwitchAudit{database, make(chan struct{}), make(chan struct{})}
+	s := &failedSwitchAudit{database, truststore.NewFromDB(database), make(chan struct{}), make(chan struct{})}
 	h.store = s
 	done := make(chan error, 1)
 	go func() { _, err := beginFixtureSwitch(h, "lsw-box", newSwitchOp()); done <- err }()
