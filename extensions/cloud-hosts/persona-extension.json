@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "cloud-hosts",
   "name": "Cloud Hosts",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "icon": "assets/icon.png",
   "description": "Puts your rented servers and serverless containers on the computers' page: lists your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render, Lightning AI Studios, LiveTerminal and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the hub's sealed secrets and never leave this extension.",
   "publisher": "nwverse",
