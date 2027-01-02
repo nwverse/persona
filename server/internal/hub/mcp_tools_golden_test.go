@@ -54,7 +54,7 @@ func TestGoldenMCPTools(t *testing.T) {
 		})
 	}
 	manager("assistant")
-	connectAssistantWithModulesOff(t, h, assistant.ReadModuleSwitch(t.Context(), nil, t.Logf))
+	connectAssistantWithModulesOff(t, h, false, assistant.ReadModuleSwitch(t.Context(), nil, t.Logf))
 	assistantTools := checked(h.mcpTools(true))
 	mcptoolgolden.CheckList(t, dir, "assistant", assistantTools)
 	mcptoolgolden.CheckList(t, dir, "agent", checked(h.mcpTools(false)))

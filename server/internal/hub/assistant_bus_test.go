@@ -41,9 +41,9 @@ type testAssistant struct {
 // connectAssistant connects h's assistant over a bus-only test server and waits for readiness.
 func connectAssistant(t *testing.T, h *Hub, stores ...assistant.Store) *testAssistant {
 	t.Helper()
-	return connectAssistantWithModulesOff(t, h, nil, stores...)
+	return connectAssistantWithModulesOff(t, h, false, nil, stores...)
 }
-func connectAssistantWithModulesOff(t *testing.T, h *Hub, modulesOff []string, stores ...assistant.Store) *testAssistant {
+func connectAssistantWithModulesOff(t *testing.T, h *Hub, schedule bool, modulesOff []string, stores ...assistant.Store) *testAssistant {
 	t.Helper()
 	if h.busStore() == nil {
 		h.bus.idents = &memIdents{}
@@ -56,7 +56,7 @@ func connectAssistantWithModulesOff(t *testing.T, h *Hub, modulesOff []string, s
 	if len(stores) > 0 {
 		store = stores[0]
 	}
-	return dialAssistantWithModulesOff(t, h, srv.URL, false, store, modulesOff)
+	return dialAssistantWithModulesOff(t, h, srv.URL, schedule, store, modulesOff)
 }
 func TestSetupRoutesThroughHub(t *testing.T) {
 	h := newTestHub(t)
