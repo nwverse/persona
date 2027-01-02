@@ -257,11 +257,21 @@ func (n *Service) GitPull(ctx context.Context, cwd string) (*GitPullResult, erro
 // ParseStatusV2 reads `git status --porcelain=v2 --branch -z`. Git prints branch.ab only when the upstream's commit
 // is there: an upstream without it is gone (`git status -sb` says [gone]).
 func ParseStatusV2(out string, st *GitStatus) []GitFile {
+	return parseStatusV2(out, st, -1)
+}
+
+// FirstStatusFiles reads at most limit files for a watcher. A rename and its
+// original path count as one file. Branch metadata requires a full parse.
+func FirstStatusFiles(out string, limit int) []GitFile {
+	return parseStatusV2(out, &GitStatus{}, limit)
+}
+
+func parseStatusV2(out string, st *GitStatus, limit int) []GitFile {
 	files := []GitFile{}
 	counted := false
-	recs := strings.Split(out, "\x00")
-	for i := 0; i < len(recs); i++ {
-		r := recs[i]
+	for out != "" && (limit < 0 || len(files) < limit) {
+		var r string
+		r, out, _ = strings.Cut(out, "\x00")
 		switch {
 		case strings.HasPrefix(r, "# branch.head "):
 			if b := strings.TrimPrefix(r, "# branch.head "); b != "(detached)" {
@@ -288,10 +298,7 @@ func ParseStatusV2(out string, st *GitStatus) []GitFile {
 			f := strings.SplitN(r, " ", 10)
 			if len(f) == 10 {
 				g := GitFile{Path: f[9], Index: f[1][:1], Worktree: f[1][1:]}
-				if i+1 < len(recs) {
-					g.OrigPath = recs[i+1]
-					i++
-				}
+				g.OrigPath, out, _ = strings.Cut(out, "\x00")
 				files = append(files, g)
 			}
 		case strings.HasPrefix(r, "u "): // unmerged: u XY sub m1 m2 m3 mW h1 h2 h3 path
