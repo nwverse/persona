@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -25,7 +26,7 @@ type receiptTestStore struct {
 	*integrationStore
 	mu           sync.Mutex
 	interactions []db.InteractionRecord
-	sentAsUsers  []db.SentAsUser
+	sentAsUsers  []connectorwire.SentAsUser
 }
 
 var _ outboundreceipt.Store = (*receiptTestStore)(nil)
@@ -42,7 +43,7 @@ func (s *receiptTestStore) Interactions(_ context.Context, machine, session stri
 	return out, nil
 }
 
-func (s *receiptTestStore) SentAsUsersForInteractions(_ context.Context, _ []string, _ time.Time) ([]db.SentAsUser, error) {
+func (s *receiptTestStore) SentAsUsersForInteractions(_ context.Context, _ []string, _ time.Time) ([]connectorwire.SentAsUser, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.sentAsUsers), nil
@@ -272,7 +273,7 @@ func TestExternalReceiptCardSourceAndSelfCheckZeroCardBugs(t *testing.T) {
 			ResolvedAt: &resolvedAt,
 		},
 	}
-	st.sentAsUsers = []db.SentAsUser{
+	st.sentAsUsers = []connectorwire.SentAsUser{
 		{
 			At:         resolvedAt,
 			Connector:  "larkcli",

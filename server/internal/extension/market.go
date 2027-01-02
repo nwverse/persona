@@ -87,6 +87,8 @@ func ParseMarket(s string) (MarketSpec, error) {
 	return MarketSpec{Kind: "https", URL: u.String()}, nil
 }
 
+func (s MarketSpec) isGitHub() bool { return s.Kind == "github" }
+
 // String is the spec as kept and shown.
 func (s MarketSpec) String() string {
 	if s.Kind == "git" {
@@ -96,7 +98,7 @@ func (s MarketSpec) String() string {
 		}
 		return out
 	}
-	if s.Kind == "github" {
+	if s.isGitHub() {
 		out := "github:" + s.Owner + "/" + s.Repo
 		if s.Ref != "" {
 			out += "@" + s.Ref

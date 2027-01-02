@@ -847,7 +847,7 @@ func utf8ValidNoNUL(s string) bool {
 
 func (s *okrStore) legacyHeads(ctx context.Context) (map[string]uint64, error) {
 	heads := map[string]uint64{}
-	for _, collection := range []string{okrStateCollection, okrObservationCollection, okrEvidenceCollection, okrRollupCollection} {
+	for _, collection := range legacyHeadCollections {
 		seq, err := s.collectionHighSeq(ctx, collection)
 		if err != nil {
 			return nil, err
@@ -871,12 +871,23 @@ func (s *okrStore) legacyChanged(ctx context.Context, direction string) (bool, e
 	if err := json.Unmarshal(record.Data, &receipt); err != nil {
 		return false, okrCorruptf("import receipt %q: %v", record.Key, err)
 	}
-	for _, collection := range []string{okrStateCollection, okrObservationCollection, okrEvidenceCollection, okrRollupCollection} {
-		seq, err := s.collectionHighSeq(ctx, collection)
-		if err != nil {
-			return false, err
-		}
-		if seq != receipt.SourceHeads[collection] {
+	heads, err := s.legacyHeads(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.receiptLegacyChanged(ctx, direction, &receipt, heads)
+}
+
+// legacyHeadCollections are the frozen legacy collections whose high-water marks gate change detection.
+var legacyHeadCollections = []string{
+	okrStateCollection, okrObservationCollection, okrEvidenceCollection, okrRollupCollection,
+}
+
+// receiptLegacyChanged compares the supplied collection heads with the receipt and only digests the direction whose
+// collection high-water moved. The overview supplies one shared heads snapshot for all directions.
+func (s *okrStore) receiptLegacyChanged(ctx context.Context, direction string, receipt *legacyImport, heads map[string]uint64) (bool, error) {
+	for _, collection := range legacyHeadCollections {
+		if heads[collection] != receipt.SourceHeads[collection] {
 			digest, err := s.computeLegacyDigest(ctx, direction, receipt.SourceTenureID, receipt.SourceCycleID)
 			var apiErr *okrAPIError
 			if errors.As(err, &apiErr) && apiErr.code == okrCodeTooLarge {

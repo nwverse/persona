@@ -47,7 +47,7 @@ func TestExternalReviewParkPollsConfiguredGitLab(t *testing.T) {
 func TestUnobservedExternalParkDefaultsRecheck(t *testing.T) {
 	now := time.Now()
 	for _, address := range []string{"https://forge.example.test/team/app/merge_requests/7", "https://gitlab.example.test/team/app/-/merge_requests/7", "https://build.example.test/jobs/7"} {
-		e := &ParkEvidence{Kind: "external_event", NextActor: nextActorExternal, Target: "External job", URL: address, Wake: "The external result changes"}
+		e := &todobook.ParkEvidence{Kind: "external_event", NextActor: todobook.NextActorExternal, Target: "External job", URL: address, Wake: "The external result changes"}
 		if p, err := readPark("Waiting for the external result", "", todobook.ParkExternalEvent, e, now); err != nil || !p.Until.Equal(now.Add(2*time.Hour)) {
 			t.Fatalf("unobserved wait default: %s %+v %v", address, p, err)
 		}
@@ -55,11 +55,11 @@ func TestUnobservedExternalParkDefaultsRecheck(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reviewOnly := &ParkEvidence{Kind: "external_event", NextActor: nextActorExternal, Target: "Review", URL: "https://gitlab.example.test/team/app/-/merge_requests/7", Wake: "Review changes", PREvent: prEventTerminalOrReview}
+	reviewOnly := &todobook.ParkEvidence{Kind: "external_event", NextActor: todobook.NextActorExternal, Target: "Review", URL: "https://gitlab.example.test/team/app/-/merge_requests/7", Wake: "Review changes", PREvent: prEventTerminalOrReview}
 	if _, err := readPark("Waiting for review", "1h", todobook.ParkExternalEvent, reviewOnly, now); err == nil {
 		t.Fatal("state-only MR reader promised review events instead of requiring watch")
 	}
-	e := &ParkEvidence{Kind: "watch", NextActor: nextActorExternal, Target: "External job", Wake: "The result changes", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}
+	e := &todobook.ParkEvidence{Kind: "watch", NextActor: todobook.NextActorExternal, Target: "External job", Wake: "The result changes", Watch: &todobook.ParkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}
 	if _, err := readPark("Waiting for watched result", "", todobook.ParkExternalEvent, e, now); err != nil {
 		t.Fatalf("existing bounded watch refused: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestProgressExternalWaitDefaultsDeadline(t *testing.T) {
 				t.Fatal(err)
 			}
 			current := todoNow(s, task.ID)
-			current.Agents = append(current.Agents, TodoAgent{MachineID: a.MachineID, SessionID: "peer", LinkedAt: current.RuntimeAt.Add(-time.Minute)})
+			current.Agents = append(current.Agents, todobook.TodoAgent{MachineID: a.MachineID, SessionID: "peer", LinkedAt: current.RuntimeAt.Add(-time.Minute)})
 			agents := []proto.Session{
 				{MachineID: a.MachineID, SessionID: a.SessionID, Status: proto.StatusIdle, State: proto.StateIdle},
 				{MachineID: a.MachineID, SessionID: "peer", Status: proto.StatusIdle, State: proto.StateWorking},
@@ -103,26 +103,26 @@ func TestLegacyProgressWaitDeadlineProducesStableSupervisorSignal(t *testing.T) 
 	since := now.Add(-3 * time.Hour)
 	for _, tc := range []struct {
 		name string
-		edit func(*Todo, *proto.Session)
+		edit func(*todobook.Todo, *proto.Session)
 		want bool
 	}{
 		{"due progress receipt", nil, true},
-		{"legacy missing deadline", func(t *Todo, _ *proto.Session) { t.WaitState.Until = time.Time{} }, true},
-		{"before deadline", func(t *Todo, _ *proto.Session) { t.WaitState.Until = now.Add(time.Hour) }, false},
-		{"worker is active", func(_ *Todo, c *proto.Session) { c.State = proto.StateWorking }, false},
-		{"accepted personal check", func(t *Todo, _ *proto.Session) { t.Supervision.State = todobook.ReviewUserCheck }, false},
-		{"closed task", func(t *Todo, _ *proto.Session) { t.DoneAt = &now }, false},
-		{"newer session binding", func(t *Todo, _ *proto.Session) { t.Agents[0].LinkedAt = now }, false},
+		{"legacy missing deadline", func(t *todobook.Todo, _ *proto.Session) { t.WaitState.Until = time.Time{} }, true},
+		{"before deadline", func(t *todobook.Todo, _ *proto.Session) { t.WaitState.Until = now.Add(time.Hour) }, false},
+		{"worker is active", func(_ *todobook.Todo, c *proto.Session) { c.State = proto.StateWorking }, false},
+		{"accepted personal check", func(t *todobook.Todo, _ *proto.Session) { t.Supervision.State = todobook.ReviewUserCheck }, false},
+		{"closed task", func(t *todobook.Todo, _ *proto.Session) { t.DoneAt = &now }, false},
+		{"newer session binding", func(t *todobook.Todo, _ *proto.Session) { t.Agents[0].LinkedAt = now }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			task := Todo{ID: "todo_wait", Supervision: &Supervision{Supervisor: "conv1"}, Phase: assistantwire.TaskPhaseWaiting, RuntimeAt: since,
-				Agents:    []TodoAgent{{MachineID: "box", SessionID: "worker", LinkedAt: since.Add(-time.Hour)}},
+			task := todobook.Todo{ID: "todo_wait", Supervision: &todobook.Supervision{Supervisor: "conv1"}, Phase: assistantwire.TaskPhaseWaiting, RuntimeAt: since,
+				Agents:    []todobook.TodoAgent{{MachineID: "box", SessionID: "worker", LinkedAt: since.Add(-time.Hour)}},
 				WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Ref: "build and deployment"}, Reason: "Waiting for external completion", Until: now.Add(-time.Minute)}}
 			c := proto.Session{MachineID: "box", SessionID: "worker", State: proto.StateIdle, Status: proto.StatusIdle, UpdatedAt: since}
 			if tc.edit != nil {
 				tc.edit(&task, &c)
 			}
-			find := func(todo Todo) *supervisequeue.Signal {
+			find := func(todo todobook.Todo) *supervisequeue.Signal {
 				signals := watchSignals(todo, []proto.Session{c}, now)
 				i := slices.IndexFunc(signals, func(g supervisequeue.Signal) bool { return g.ReportedBlock() })
 				if i < 0 {
@@ -143,7 +143,7 @@ func TestLegacyProgressWaitDeadlineProducesStableSupervisorSignal(t *testing.T) 
 			if err := json.Unmarshal(raw, &stage); err != nil {
 				t.Fatal(err)
 			}
-			applyRuntime(stage, &task)
+			task.Phase, task.WaitState, task.RuntimeAt = stage.Phase, stage.WaitState, stage.RuntimeAt
 			reloaded := find(task)
 			if reloaded == nil || reloaded.Key != signal.Key {
 				t.Fatalf("deadline identity changed after reload: %+v %+v", signal, reloaded)

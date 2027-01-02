@@ -191,6 +191,46 @@ func TestCallReconcileKeepsLatchesAgainstStaleSnapshots(t *testing.T) {
 	}
 }
 
+func TestCallReconcileEpochlessHubPreemptionAfterReset(t *testing.T) {
+	var kinds []skydive.InterruptKind
+	limits := skydive.VideoLimits{MaxWidth: 100, MaxHeight: 100, MaxBytes: 64, MaxFPS: 1000, MinFPS: 1, Queue: 4}
+	call := NewCall(callTestCaps(), true, skydive.ModeAutopilot, 5, 2, limits, func(kind skydive.InterruptKind) {
+		kinds = append(kinds, kind)
+	})
+	call.HumanPreempted(9)
+	call.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhaseRunning, Generation: 2, HumanEpoch: 12})
+	if st := call.Snapshot(); st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning || st.HumanPreempted || st.HumanEpoch != 12 {
+		t.Fatalf("owner reset state = %+v", st)
+	}
+	kinds = nil
+	call.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhasePaused, HumanPreempted: true, HumanEpoch: 11})
+	if st := call.Snapshot(); st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning || st.HumanPreempted || st.HumanEpoch != 12 {
+		t.Fatalf("explicit stale preemption changed state: %+v", st)
+	}
+	if len(kinds) != 0 {
+		t.Fatalf("stale preemption fired hooks: %v", kinds)
+	}
+	frame := skydive.ScreenFrame{Data: []byte{1}, Width: 10, Height: 10, Format: skydive.VideoFormatJPEG, Seq: 1}
+	if res := call.video.SubmitAt(frame, time.Unix(1000, 0)); res.Status != skydive.VideoAccepted {
+		t.Fatalf("submit = %+v", res)
+	}
+	// The hub error state carries no human epoch; it must still downgrade after an owner reset and keep the floor.
+	call.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhasePaused, HumanPreempted: true})
+	if st := call.Snapshot(); st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 12 {
+		t.Fatalf("epochless hub preemption state = %+v", st)
+	}
+	if len(kinds) != 1 || kinds[0] != skydive.InterruptHumanPreempt {
+		t.Fatalf("epochless hub preemption hooks = %v", kinds)
+	}
+	if queued := call.VideoStats().Queued; queued != 0 {
+		t.Fatalf("queued after epochless preemption = %d, want 0", queued)
+	}
+	call.HumanPreempted(0)
+	if st := call.Snapshot(); st.HumanEpoch != 12 || !st.HumanPreempted || st.Phase != skydive.PhasePaused {
+		t.Fatalf("HumanPreempted(0) regressed state = %+v", st)
+	}
+}
+
 func TestCallReconcileResetAppliesNewerAutopilotLease(t *testing.T) {
 	var kinds []skydive.InterruptKind
 	call := NewCall(callTestCaps(), false, skydive.ModeAutopilot, 5, 2, skydive.VideoLimits{}, func(kind skydive.InterruptKind) {

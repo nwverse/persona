@@ -24,7 +24,7 @@ func (h *Hub) busPreparedSettingDiscard(_ context.Context, c *busConn, p assista
 }
 
 func (h *Hub) settingCoordinator() httpauth.SettingCoordinator {
-	return h.prepared.Coordinate(h.askVia, h.machineOwner, func(ctx context.Context, manager, method string, params, out any) error {
+	return h.prepared.Coordinate(h.askVia, h.reg().MachineOwner, func(ctx context.Context, manager, method string, params, out any) error {
 		return h.asstOf(manager).callAsIs(ctx, method, params, out)
 	})
 }
@@ -32,7 +32,7 @@ func (h *Hub) settingCoordinator() httpauth.SettingCoordinator {
 type settingsHost struct{ h *Hub }
 
 func (a settingsHost) Computers() []httpauth.SettingComputer {
-	machines := a.h.machinesNow()
+	machines := a.h.reg().MachinesNow()
 	out := make([]httpauth.SettingComputer, len(machines))
 	for i, m := range machines {
 		out[i] = settingComputer{m}
@@ -41,7 +41,7 @@ func (a settingsHost) Computers() []httpauth.SettingComputer {
 }
 
 func (a settingsHost) Computer(id string) httpauth.SettingComputer {
-	m := a.h.localMachine(id)
+	m := a.h.reg().MachineByID(id)
 	if m == nil {
 		return nil
 	}
@@ -134,13 +134,13 @@ func (h *Hub) selfSettings() *httpauth.SelfSettings {
 	}
 	httpauth.HubSelfSettingSpecs(h.userLang, pushOn, setPush, rd, wr, h.assistantUpdated, rm, sm, out.AddScalar)
 	if withStore {
-		httpauth.OpGuardSetting(h.userLang, h.machineList, func(id string) string {
-			if m := h.localMachine(id); m != nil {
+		httpauth.OpGuardSetting(h.userLang, h.reg().MachineList, func(id string) string {
+			if m := h.reg().MachineByID(id); m != nil {
 				return m.cfg.ID
 			}
 			return id
 		}, func(c context.Context, mid, method, path string, body, out any) error {
-			return h.managerHTTP(c, h.machineOwner(mid), method, path, body, out)
+			return h.managerHTTP(c, h.reg().MachineOwner(mid), method, path, body, out)
 		}, out.AddScalar)
 	}
 	return out

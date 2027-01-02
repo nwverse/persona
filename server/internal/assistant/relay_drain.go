@@ -4,6 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -17,9 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // relayRetryGap is how long a conversation that did not take a message waits for the next try.
@@ -48,15 +49,7 @@ func (s *Service) holdMainBackground(ctx context.Context, to string, msg relay.M
 }
 
 func runHold(limits relay.Timing, present map[string]time.Time, t schedule.Task, due, now time.Time) time.Duration {
-	id := t.RunSessionID
-	if t.ContinuesSource() {
-		id = t.SessionID
-	}
-	if id == "" {
-		return 0
-	}
-	spoke, ok := present[id]
-	return supervisequeue.RunHold(spoke, ok, due, now, limits.Present, limits.Decision)
+	return schedule.RunHold(limits, present, t, due, now)
 }
 
 // drainRelays delivers the next queued message to every conversation of the machine that is not running (called
@@ -162,11 +155,11 @@ func (s *Service) sendPicked(d *relaySend) {
 	defer s.relays.EndPicked()
 	var settled relay.Settled
 	var settledOK bool
-	// After the head really left the queue and nothing waits behind it, recheck the owner answer whose turn ended
-	// while it was blocked. Registered before the routing lock so the deferred order releases that lock (and the
-	// settlement's relay lock) before the outside-lock recheck, and endInflight runs last.
+	// Recheck the blocked owner answer after the last head leaves, unless its accepted send opened a turn still
+	// running; the answer's own head may confirm the earlier end. Deferred after the routing and settlement locks.
 	defer func() {
-		if settledOK && settled.Left() && !settled.More() {
+		openedTurn := !d.landed && !d.stale && !d.refused && d.err == nil && !settled.TurnEnded()
+		if settledOK && settled.Left() && !settled.More() && (!openedTurn || d.msg.Owner && d.msg.Tool == relay.AskAnswerTool) {
 			s.recoverCardWakes(s.runCtx(), d.machine, d.Session, true)
 		}
 	}()
@@ -289,8 +282,10 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 	if !d.stale && d.msg.Tool == relay.NoticeTool && d.msg.Signals != "" {
 		// A resolved association retires its notice even when a previous send is in doubt.
 		if signals, valid := supervisequeue.DecodeSignals[supervisequeue.Signal](d.msg.Signals); valid && len(signals) == 1 && signals[0].DeliveryAssociationPR != "" {
-			if task, found, err := s.todo(ctx, signals[0].Todo); err == nil && found {
-				d.stale = s.deliveryAssociationResolved(ctx, task, signals[0].DeliveryAssociationPR)
+			if err := s.ensureTodosLoaded(ctx); err == nil {
+				if task, found, detailErr := s.book().Detail(ctx, signals[0].Todo); detailErr == nil && found {
+					d.stale = s.deliveryAssociationResolved(ctx, task, signals[0].DeliveryAssociationPR)
+				}
 			}
 		}
 	}
@@ -301,11 +296,13 @@ func (s *Service) deliverPicked(fenced context.Context, d *relaySend) (lost bool
 	}
 	if !d.stale && d.msg.Tool == relay.NoticeTool && d.msg.State == "needs" {
 		// The loading read covers a hub restart whose first drain runs before the todos were read in:
-		if t, ok, _ := s.todo(ctx, d.msg.From); ok && t.Quiet {
-			if waits, known := s.taskNeedsRecheck(ctx, t); !known {
-				d.keep = true
-			} else if !waits {
-				d.stale = true
+		if err := s.ensureTodosLoaded(ctx); err == nil {
+			if t, ok, _ := s.book().Detail(ctx, d.msg.From); ok && t.Quiet {
+				if waits, known := s.taskNeedsRecheck(ctx, t); !known {
+					d.keep = true
+				} else if !waits {
+					d.stale = true
+				}
 			}
 		}
 	}
@@ -677,7 +674,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 		}
 		name, running, starting, offline := short(a.To), false, false, false
 		if c, ok := s.session(ctx, machine, a.To); ok {
-			name = conversationName(c, here.Main)
+			name = s.conversationDisplayName(ctx, c, here)
 			running, starting, offline = c.Status == proto.StatusWorking, c.Starting, c.Status == proto.StatusOffline
 		} else if machine != "" && s.a2aHop.A2ATargetMachineOffline(ctx, a2ahop.Ref{Machine: machine, Session: a.To}) {
 			offline = true

@@ -75,7 +75,7 @@ const ANCHORED_CATEGORIES = {
     "proactive", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "inbox-twin", "quiet-tasks", "background-folded", "main-background-to-notifications", "follow-up-behavior",
     "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate", "auto-fresh-segment",
     "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "reply-wake-default", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
-    "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
+    "supervision-orchestration", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "supervision-digest", "supervision-batch-minutes", "supervision-todo-interval-minutes", "supervision-dedup-window-minutes",
     "delivery-gate",
     "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",
@@ -90,6 +90,7 @@ const ANCHORED_CATEGORIES = {
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "approval-inline-preview", "approval-inline-preview-max-chars", "rule-suggestions", "owner-reply-approval",
     "standing-authorizations", "assistant-write-boundary", "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing",
+    "permissions-home", "permission-presets", "workspace-device", "outward-personal", "credentials-sovereignty", "trigger-trust", "permission-boundaries",
   ],
   "background-ai": [],
   models: [
@@ -144,7 +145,9 @@ export function resolveSettingsV2Route(
   const [, , pathTab] = pathname.split("/");
   const tab = (parseSettingsPath(pathname)?.tab ?? decodeURIComponentSafe(pathTab ?? "")) || query.get("tab");
   const fragment = hash.startsWith("#") ? hash.slice(1) : "";
-  const anchor = /^[A-Za-z0-9_-]+$/.test(fragment) ? fragment : undefined;
+  const requestedAnchor = /^[A-Za-z0-9_-]+$/.test(fragment) ? fragment : undefined;
+  // The old Automation group name points at the same supervision and orchestration section.
+  const anchor = requestedAnchor === "advanced-automation" ? "supervision-orchestration" : requestedAnchor;
 
   if (tab === "hub") {
     if (pathname === "/settings/hub/recovery" || query.get("page") === "recovery") {

@@ -160,7 +160,7 @@ func (r Rule) SettingWithHolder(ctx context.Context, store SettingReader, point,
 }
 
 // Switch makes to the owner of the capability that governs point after held, and answers the new tenure.
-func (r Rule) Switch(ctx context.Context, store any, point string, held capabilitywire.Tenure, to capabilitywire.Owner) (capabilitywire.Tenure, error) {
+func (r Rule) Switch(ctx context.Context, store any, point string, held capabilitywire.Tenure, to capabilitywire.Owner, write func(pgx.Tx) error) (capabilitywire.Tenure, error) {
 	st, ok := store.(interface {
 		ChangeCapabilityOwner(context.Context, string, capabilitywire.Tenure, capabilitywire.Owner, capabilitywire.SuccessorID, func(pgx.Tx) error) (capabilitywire.Tenure, error)
 	})
@@ -172,7 +172,7 @@ func (r Rule) Switch(ctx context.Context, store any, point string, held capabili
 	if to == capabilitywire.OwnerExtension {
 		extension = decl.ExtensionID
 	}
-	return st.ChangeCapabilityOwner(ctx, decl.Capability, held, to, extension, func(pgx.Tx) error { return nil })
+	return st.ChangeCapabilityOwner(ctx, decl.Capability, held, to, extension, write)
 }
 
 // Owns reports whether extID may currently serve the reserved contribution id at point under the

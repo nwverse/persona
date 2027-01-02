@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -240,7 +241,7 @@ func (s core) sendResolvedAs(ctx context.Context, as string, ev *botcard.Message
 		Persona:     !t.Agent(),
 		Topic:       topic != nil,
 		ImagesOut:   !t.Agent(),
-		LocalImages: !t.Agent() && topic == nil && t.Space == "" && s.h.canSendLocalImage(ctx, rt.Machine, rt.Session.Cwd, rt.IsNew),
+		LocalImages: s.h.canSendLocalImage(ctx, &channel.Run{MachineID: rt.Machine, TargetKind: t.Kind, Ext: map[string]string{"chat": topic.target().ChatID, "public": t.Space}}, rt.Session.Cwd, rt.IsNew),
 		Owner:       strings.TrimSpace(hello.Owner),
 		Assistant:   hello.AssistantName,
 		Language:    s.h.AnswerLanguage(hello.Locale),

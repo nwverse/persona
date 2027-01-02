@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -63,7 +64,7 @@ func TestWithoutAMainConversationOnlyWhatNobodyCanBeToldWaits(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
 	f.known["side1"] = true
 	f.setSessions("server", proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	task := func(title, conversation string) Todo {
+	task := func(title, conversation string) todobook.Todo {
 		todo, err := s.createTodo(ctx, title, "做"+title, conversation, "")
 		requireSupervisionOK(t, err)
 		s.superviseTodo(ctx, todo.ID, conversation, []string{"PR 合并"}, 0)
@@ -117,16 +118,9 @@ func TestUnreachableLeaderWithNobodyAboveWaitsWithoutAMainConversation(t *testin
 	todo := startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
 	setSettings(t, s, func(v *Settings) { v.Main = "" })
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = ""; return true })))
 	// The leader's agent row is released (it was replaced): there is no leader agent to reach.
-	s.todos.mu.Lock()
-	for i := range s.todos.todos[todo.ID].Agents {
-		if a := &s.todos.todos[todo.ID].Agents[i]; a.SessionID == "s1" {
-			now := time.Now().UTC()
-			a.ReleasedAt = &now
-		}
-	}
-	s.todos.mu.Unlock()
+	bookReleaseFirstAgent(s, todo.ID)
 	if lead, handled, ok := s.leaderSupervisor(todoNow(s, w.ID)); !handled || ok {
 		t.Fatalf("setup: the leader is reachable or not the worker's supervisor: %+v %v %v", lead, handled, ok)
 	}

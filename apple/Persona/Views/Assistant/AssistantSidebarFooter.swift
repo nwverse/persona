@@ -28,7 +28,6 @@ extension AssistantSidebar {
                 .foregroundStyle(.white)
                 .scaledFrame(width: Theme.Shell.systemBarItem, height: Theme.Shell.systemBarItem)
                 .background(Theme.accent, in: .circle)
-                .shadow(color: StyleSpec.current.softShadow, radius: Theme.Space.s, y: Theme.Space.xxs)
                 .contentShape(.circle)
         } else {
             Label("New Chat [Quick Actions ea4b29]", systemImage: Theme.Icon.compose)

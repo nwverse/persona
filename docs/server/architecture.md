@@ -159,7 +159,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 
 - **App auth and public sharing do not use cookies**: the web App stores its bearer token in origin-isolated `localStorage` (`web/src/lib/api.ts`) and sends `Authorization: Bearer …`; the public share viewer authenticates via URL capability tokens and `server/internal/shareproxy/shareproxy.go` strips inbound `Cookie` and rejects upstream `Set-Cookie`; isolated dev previews already use host-only `__Host-persona_preview` (`server/internal/hub/preview_origin.go`).
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
-  - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
+  - Hub admin session (`server/internal/hub/httpauth/admin_gate.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
   - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
@@ -2003,10 +2003,9 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   state, so the `Service` gains no field: the root makes it at each use through `s.inboxVisibility()`, whose `Host`
   over `platform.Base` the root answers in `inbox_visibility.go`. The `Host` asks the extension manager about a tool in
   its own words (the source it reads, whether its provider declares the boundary's preflight), so no root type is in
-  its signatures. The Inbox's side of the boundary stays in `inbox_visibility.go`, because it reads and writes the
-  Inbox's book under its lock and names the Inbox's item, book and write, which wait for the Inbox plan's steps S8 and
-  S9: an item's exclusion with its merged members, the quarantine, the check before a model reads an item, the reply
-  preview and the owner style's inbox checks. The root's integration tests of the boundary run it through a whole
+  its signatures. The Inbox's side of the boundary now lives in `inbox/assist/access`: an item's exclusion with its merged members, the
+  quarantine, the check before a model reads an item, the reply preview and the owner style's inbox checks. The root
+  `inbox_visibility.go` is the narrow Host adapter and the construction of the tool-call component. The root's integration tests of the boundary run it through a whole
   `Service` and stay in the root; the component's own tests run on a `platformtest.FakeBase`.
 - **The memory dreaming** is `assistant/memorydream` (#7891): the loop that settles the runs a restart or a lost reply
   left open and runs the two passes (the preferences pass, which turns the owner's new words in the idle main
@@ -2037,8 +2036,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   signatures. Its tests are the component's, on a `platformtest.FakeBase`; the root keeps only the test of that source's
   held push (`TestSuppressedCategoryZeroPushRecordedInNotificationsLog`), and `TestAllAssistantPushesTagCardSource`
   reads the component's files too.
-- **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
-  cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
+- **The conversation attention** is `assistant/convattention` (#7891): the silent-round unread
+  cache (`persona_settings` `assistant.conversation_attention.v3`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
   verdict. `conversation_attention.go` moved with the codemod (`server/scripts/assistant_extract/convattention.map`
   has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`,
@@ -2857,24 +2856,23 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   devices). The root's switch tests run it through a whole `Service` and reach the queue through `hooks.go`; both
   tools' moves and refusals, the plans, the batch, and the queue's runs, drops, retries and load are the component's
   own tests, on a fake `Host`.
-- **The native archive** is `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`): an archive or
-  restore the user makes in Persona is asked of the tool that owns the session too (`session.archive` /
-  `session.unarchive` on its node), what the tool answered is kept per session under the `sessions.archived.native`
-  setting, a pending one is tried again with a backoff when its computer's session list comes in, a refusal is asked
-  again when the node lists new evidence about the session, and a restore Persona makes by itself on new activity is
-  followed, unless the archive was Persona's alone. `agent_archive_native.go`'s body moved with the codemod
-  (`server/scripts/assistant_extract/nativearchive.map` has the replay command and the hand edits). Its state is the
-  `Service`'s `agentNative` field, whose type `agentNativeBook` is an alias of the component's `Book`, so the `Service`
-  gains no field: the root makes the component at each use on that field through `s.nativeArchives()`. The root keeps
-  `agent_archive_native.go` for its side: the alias, the node's methods and the states under their old names, the
-  accessor, the `Host` adapter, and one-line forwarders that keep `agent_archives.go`, `agent_archive_close.go`,
-  `agent_archive_idle.go`, `agent_archive_tools.go` and `service.go` unchanged. Its `Host` names the store, the log,
-  the node call, the node's own listing of a session (the root reads the physical devices), the read receipt, and
-  Persona's own archive records, which the adapter hands over as one loaded snapshot per session list, so no root
-  type is in the `Host`. The root's native archive tests run it through a whole `Service` and reach the records' key,
-  the records' read after a restart, a book read with one pending archive and one call of the worker through
-  `hooks.go`; the backoff, a refusal's clearing, the answers of the tool, a wish made during a call, the wait for the
-  answer and the follow of Persona's own restore are the component's own tests, on a fake `Host`.
+- **Agent archives and terminal shutdown** live in `assistant/agent/archive`. The manager wires one owner for
+  each service. It owns the archive records, pending restores, tail index, write generations, native worker and
+  idle audit. Fleet and task readers use `Published`. A list keeps an opaque version for comparison and a read-only
+  partition for deferred rows. The ledger gate precedes the publication lock. Readers of a published list can
+  finish while a storage write is pending.
+  A guarded idle close takes a session reservation, checks the session and archive generation, then asks the task
+  side to check open links and responsibility and reserve the close under its write lock. The task side releases
+  that lock before returning. The owner rechecks the computer, session activity, interactions and archive generation
+  before calling the node. Only the writer of the current provisional generation can roll it back. Task writers
+  wait on the fence outside their write lock. Automatic archival also respects pinned and snoozed conversations.
+- **The native archive** lives in `assistant/nativearchive` (#7891, #88, `docs/integrations/codex.md`). The archive
+  owner creates the worker and its book together. The worker asks the tool that owns the session to archive or
+  restore it (`session.archive` or `session.unarchive`) and saves the result under `sessions.archived.native`.
+  A new computer list retries pending requests with backoff. A refusal waits for new evidence about the session.
+  Automatic restores follow new activity unless the original archive applied only to Persona. The worker reads
+  a single published snapshot per list via the owner's adapter. The manager tests exercise the complete wiring,
+  while the archive and native worker packages test stale replies and competing requests.
 - **The extension memory read** is `assistant/memoryread` (#7891, `docs/extensions/extensions.md` "Assistant memory"):
   what an extension granted `assistant.memory.read` reads of the assistant's memory (`assistant.memory`), the memory
   files of every space it may be shown, the main track's first, without the index, with their frontmatter read and,
@@ -2931,8 +2929,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   handler keeps it. The root keeps `space_close.go` for its side: the alias, the outcomes its tests compare under their
   old names, the forwarder `spaceCloseRoutes` (which keeps `service.go` unchanged) and the `Host` adapter. Its `Host`
   embeds nothing: it names the `platform.Base` methods it uses (`Call`, `Logf`), the route, the machine's id and its
-  list as the archive sees it, and the archive's rules and operations, which stay in `agent_archives.go` and
-  `agent_archive_close.go`: whether an Agent is busy, the archive-and-close answered as its outcome, reason key and
+  list as the archive sees it, and the operations of `assistant/agent/archive`. These include the busy check,
+  the archive-and-close result with its outcome, reason key and
   detail, a refusal's status and code, a restore, the archive's error answer, the list's publish and the archive's
   source. The list timeout and the three archive-and-close outcomes it reads are `New`'s arguments, not copies. The
   root's space close tests run the route through a whole `Service`; the tokens' expiry, the outcomes of the preview, the
@@ -3311,3 +3309,20 @@ Every database caller in the hub and managers follows four structural rules enfo
 **A message never waits long for its live context (#38846).** A computer asks for `assistant.context` before every message and gives up after 8s. `Service.Context` runs on `:fg` and makes many reads, some of which wait on a lock or a connection whatever the request's deadline says, so the whole answer has one budget: `logicalhistory.Component.AnswerNode` runs it, the caller's checks included, on its own goroutine through `server/internal/assistant/logicalhistory/contextbudget`. A message waits 2.5s when the conversation's last answer (at most 5 minutes old, same computer, same conversation, and only once the late read passed its authority checks) can stand in, 4s when none can. It then goes with that text at the current time, or with no context: never with part of one, which the node would read as sections that are gone. The late read goes on for up to 10s and serves the next message; until it ends, further messages do not wait. The log names each step's time for a context that was late or took over 1.5s. Keep new reads on this path short all the same: connector snapshots stop after 3s, in a read a message waits at most 1.5s for while it has a snapshot; scene memory stops after 350ms; standing and project memory come from the cached batch; project context is read from local files; nothing opens extension storage.
 
 Deep health exposes each pool's maximum, total, acquired, idle and waiting connections. `db_lock_waiting` counts this process's backends currently waiting for a Postgres lock, with bounded per-backend rows; `db_lock_not_available_total` counts SQLSTATE `55P03` from both `lock_timeout` and `NOWAIT`. They are telemetry only: they add no alert, restart, or other private operational policy.
+
+### Database store boundary
+
+`server/internal/db` is linked by both `persona-hub` and `persona-manager`, and its `*db.DB` receiver is frozen against further domain growth (#34788, #52508). Two shrink-only guards in `server/internal/archguard/db_root_test.go` enforce this boundary:
+
+- `TestDBExportedMethodsOnlyShrink` holds exported `(*DB)` / `(DB)` methods in `server/internal/db` non-test Go files to `server/internal/archguard/testdata/db_root.txt` (`python3 scripts/ci/lower_baselines.py --only db-root`).
+- `TestDBInternalImportsOnlyShrink` holds repository-internal non-test imports of `server/internal/db` to `server/internal/archguard/testdata/db_imports.txt` (`python3 scripts/ci/lower_baselines.py --only db-imports`), which only loses lines.
+
+New bounded-context persistence does not add methods to `*db.DB` or import domain/`*wire` packages from `server/internal/db`. Instead, the owning domain package defines its own store over the narrow low-level SQL/transaction interfaces in `server/internal/db/executor.go`:
+
+- `db.Querier` (`Exec`, `Query`, `QueryRow`), implemented by both `db.SQLHandle` and `pgx.Tx` so SQL helpers work identically outside or inside a transaction;
+- `db.TxRunner` (`Transaction`, `TransactionContext`, `ReadSnapshot`);
+- `db.Executor` (`Querier` + `TxRunner` + `SendBatch`), satisfied by `db.NewExecutor(database)`;
+- `db.RequireWriterLeaseTx(ctx, tx)` for domain writes that must fail closed when the manager's writer lease is missing, stale, or in probation.
+
+`db.NewExecutor(database)` routes every call through `DB`'s `guardedPool`, preserving role bulkheads (`db.Background`, `db.Control`, `db.WithRole`), `#18578` bounded acquires and re-entry detection (`TransactionContext`), and manager writer-lease fencing without expanding `*db.DB`'s exported method set. Domain stores follow the same `#18578` rules (never hold `pgx.Tx` or open `pgx.Rows` across I/O or callbacks) and declare only the narrowest interface they need (or accept `db.Executor` / `db.TxRunner` directly); see `server/internal/assistant/bgjob/jobstore/store.go` for the reference domain store.
+

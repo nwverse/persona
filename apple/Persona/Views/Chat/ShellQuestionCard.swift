@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// The terminal's startup question, using the design system's notice card and measured, non-wrapping choice buttons.

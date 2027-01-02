@@ -1,23 +1,20 @@
 package hub
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 )
 
-// registerMachine adds m to the machines the apps see, under h.fleet.mu: a connected assistant reads them from its
-// own goroutine (FleetUp lists the fleet through machinesNow), so a test that adds a machine after connectAssistant
-// must not write h.machines and h.byID bare.
+// Publish the order and ID together while a connected manager can read the fleet.
 func registerMachine(h *Hub, m *Machine) {
-	h.fleet.mu.Lock()
-	defer h.fleet.mu.Unlock()
-	h.machines = append(h.machines, m)
-	h.byID[m.cfg.ID] = m
+	h.reg().AddRosterMachine(m.cfg.ID, m)
 }
 
 func TestMachineDiagnosticRoutesRequireFullCredentials(t *testing.T) {
@@ -51,48 +48,44 @@ func TestMachineDiagnosticRoutesRequireFullCredentials(t *testing.T) {
 	}
 }
 
-func TestMachineRosterSnapshotIsolationAndRace(t *testing.T) {
-	h := newTestHub(t)
-	a, b := newMachine(h, MachineConfig{ID: "a"}), newMachine(h, MachineConfig{ID: "b"})
-	registerMachine(h, a)
-	registerMachine(h, b)
-	sn := h.snapshotRoster()
-	if sn.order[0] != a || sn.index["b"] != b {
-		t.Fatal("snapshot must copy the current order and index")
+// Load fixtures through the same restore operations as startup. The stored
+// roster can predate the configuration, including a machine that just left.
+type registryFixture map[string]map[string]string
+
+func (f registryFixture) OwnerStore() assignment.Store {
+	store := &ownersStore{kept: map[string]json.RawMessage{}}
+	for key, records := range f {
+		store.kept[key], _ = json.Marshal(records)
 	}
-	sn.order[0], sn.index["a"] = nil, nil // mutate the private copies
-	if got := h.machinesNow(); got[0] != a {
-		t.Fatal("returned order mutation polluted the live fleet")
+	return store
+}
+
+func (f registryFixture) OwnerRoster() (assignment.Roster, bool) { return f, true }
+func (registryFixture) Configured(string) bool                   { return true }
+func (registryFixture) Has(context.Context, string) (bool, bool) { return true, true }
+
+func (h *Hub) restoreOwner(id, owner string) {
+	m := map[string]string{}
+	for _, mid := range h.reg().AssignedIDs() {
+		m[mid] = h.reg().ReservedOwner(mid)
 	}
-	if h.machineByID("a") != a {
-		t.Fatal("snapshot index mutation polluted the live byID map")
+	if owner == "" {
+		delete(m, id)
+	} else {
+		m[id] = owner
 	}
-	var wg sync.WaitGroup
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := 0; i < 100; i++ {
-				if w == 0 { // a report replaces order and index whole under fleet.mu
-					order := []*Machine{a, b}
-					if i&1 == 1 {
-						order[0], order[1] = b, a
-					}
-					h.fleet.mu.Lock()
-					h.machines, h.byID = order, map[string]*Machine{"a": a, "b": b}
-					h.fleet.mu.Unlock()
-					continue
-				}
-				s := h.snapshotRoster()
-				for _, m := range s.order {
-					if s.index[m.cfg.ID] != m {
-						t.Error("snapshot index and order are not one generation")
-					}
-				}
-				s.order[0], s.index["a"] = nil, nil // private copies may mutate while others run
-				_ = h.machineByID("b")
-			}
-		}(w)
+	if err := h.reg().LoadOwners(context.Background(), registryFixture{"managers.machines": m}); err != nil {
+		panic(err)
 	}
-	wg.Wait()
+}
+
+func (h *Hub) restoreKeepers(kept map[string]string) {
+	if err := h.reg().LoadKept(context.Background(), registryFixture{machinesKeptKey: kept}); err != nil {
+		panic(err)
+	}
+}
+
+func withHubRoster(h *Hub, byID map[string]*Machine, machines []*Machine) *Hub {
+	h.reg().ReplaceRoster(machines, byID)
+	return h
 }

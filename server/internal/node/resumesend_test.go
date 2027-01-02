@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -84,7 +85,7 @@ func TestResumedSessionWithADialogIsNotTypedInto(t *testing.T) {
 	n.transcriptMetaCache.ClearMetaAndScans()
 	recordtest.Put(n.state, id, recordtest.Row{Cwd: home, Launcher: "claude"})
 	n.freshForks = map[string]bool{id: true}
-	err := n.send(context.Background(), id, "部署到线上", nil, sendOpts{})
+	err := n.sender().Send(context.Background(), id, "部署到线上", nil, inputwire.SendOptions{})
 	if code, _ := refusalOf(t, err); code != "dialog_open" {
 		t.Fatalf("send: %v", err)
 	}

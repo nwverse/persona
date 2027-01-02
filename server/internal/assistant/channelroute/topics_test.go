@@ -113,8 +113,8 @@ func TestCloneTopicsNilAndIsolation(t *testing.T) {
 
 func TestMatchingKeysProtectsAgainstReusedOpaqueKey(t *testing.T) {
 	view := channel.View{ID: "chat", Source: channel.SourcePlugin, Installed: true, Capabilities: channel.Capabilities{Threads: true}}
-	topicA := channelroute.TopicKey("g1", "tA")
-	topicB := channelroute.TopicKey("g1", "tB")
+	topicA := channel.TopicKey("g1", "tA")
+	topicB := channel.TopicKey("g1", "tB")
 
 	topics := &assistantwire.ChannelTopics{
 		Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{
@@ -272,13 +272,13 @@ func TestResetBindingPreservesAliasesAndStructuredKey(t *testing.T) {
 		Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{
 			"t1": {
 				Generation:    1,
-				StructuredKey: channelroute.TopicKey("g", "root"),
+				StructuredKey: channel.TopicKey("g", "root"),
 				Binding:       assistantwire.ChannelThreadBinding{MachineID: "m1", SessionID: "s1", At: t0},
 			},
 		},
 		Aliases: map[string]assistantwire.ChannelTopicID{
-			channelroute.TopicKey("g", "root"): "t1",
-			"g:root":                           "t1",
+			channel.TopicKey("g", "root"): "t1",
+			"g:root":                      "t1",
 		},
 	}
 	snapshot := channelroute.CloneTopics(orig)
@@ -291,13 +291,13 @@ func TestResetBindingPreservesAliasesAndStructuredKey(t *testing.T) {
 	if topic.Generation != 2 || topic.Binding.SessionID != "" || topic.Binding.MachineID != "" || !topic.Binding.At.Equal(t1) {
 		t.Fatalf("after first reset: %+v", topic)
 	}
-	if topic.StructuredKey != channelroute.TopicKey("g", "root") || len(reset1.Aliases) != 2 {
+	if topic.StructuredKey != channel.TopicKey("g", "root") || len(reset1.Aliases) != 2 {
 		t.Fatalf("reset lost structured key or aliases: %+v", reset1)
 	}
 	if channelroute.BindingActive(topic.Binding, t1, channelroute.ThreadsKeepFor) {
 		t.Fatal("reset binding must not be active")
 	}
-	if legacy := channelroute.LegacyBindings(reset1); len(legacy) != 0 {
+	if legacy := channel.LegacyBindings(reset1); len(legacy) != 0 {
 		t.Fatalf("reset topic must not appear in LegacyBindings: %+v", legacy)
 	}
 
@@ -350,7 +350,7 @@ func TestPruneExactExpiryKeptProtectionAndTieBreaking(t *testing.T) {
 			}
 			// Create ThreadsKeep+3 aliases across entities sharing the exact same timestamp.
 			// Entity "id-000" owns 2 aliases; evicting id-000 (2), id-001 (1) brings len(Aliases) to ThreadsKeep.
-			for i := range channelroute.ThreadsKeep + 2 {
+			for i := range channel.ThreadsKeep + 2 {
 				id := assistantwire.ChannelTopicID(fmt.Sprintf("id-%04d", i))
 				topics.Entities[id] = assistantwire.ChannelTopic{
 					Generation: 1,
@@ -363,8 +363,8 @@ func TestPruneExactExpiryKeptProtectionAndTieBreaking(t *testing.T) {
 			channelroute.Prune(topics, now, keepFor, func(id assistantwire.ChannelTopicID) bool {
 				return id == "id-0001" // protect id-0001 despite earlier ID
 			})
-			if len(topics.Aliases) != channelroute.ThreadsKeep {
-				t.Fatalf("round %d: aliases = %d, want %d", round, len(topics.Aliases), channelroute.ThreadsKeep)
+			if len(topics.Aliases) != channel.ThreadsKeep {
+				t.Fatalf("round %d: aliases = %d, want %d", round, len(topics.Aliases), channel.ThreadsKeep)
 			}
 			if _, ok := topics.Entities["id-0000"]; ok || topics.Aliases["a-0000"] != "" || topics.Aliases["a-0000-second"] != "" {
 				t.Fatalf("round %d: lowest non-kept tied id-0000 and both its aliases should be evicted", round)
@@ -386,7 +386,7 @@ func TestPruneExactExpiryKeptProtectionAndTieBreaking(t *testing.T) {
 			Entities: map[assistantwire.ChannelTopicID]assistantwire.ChannelTopic{},
 			Aliases:  map[string]assistantwire.ChannelTopicID{},
 		}
-		for i := range channelroute.ThreadsKeep + 5 {
+		for i := range channel.ThreadsKeep + 5 {
 			id := assistantwire.ChannelTopicID(fmt.Sprintf("kept-%04d", i))
 			topics.Entities[id] = assistantwire.ChannelTopic{
 				Generation: 1,
@@ -406,15 +406,15 @@ func TestPruneExactExpiryKeptProtectionAndTieBreaking(t *testing.T) {
 		if _, ok := topics.Entities["unkept"]; ok || topics.Aliases["k-unkept"] != "" {
 			t.Fatal("non-kept entity should be evicted when kept entities exceed budget")
 		}
-		if len(topics.Entities) != channelroute.ThreadsKeep+5 || len(topics.Aliases) != channelroute.ThreadsKeep+5 {
+		if len(topics.Entities) != channel.ThreadsKeep+5 || len(topics.Aliases) != channel.ThreadsKeep+5 {
 			t.Fatalf("kept entities count = %d/%d, want all %d preserved",
-				len(topics.Entities), len(topics.Aliases), channelroute.ThreadsKeep+5)
+				len(topics.Entities), len(topics.Aliases), channel.ThreadsKeep+5)
 		}
 	})
 }
 
 func TestLegacyBindingsAndRestoreTopicsBoundaries(t *testing.T) {
-	if got := channelroute.LegacyBindings(nil); got != nil {
+	if got := channel.LegacyBindings(nil); got != nil {
 		t.Fatalf("LegacyBindings(nil) = %v, want nil", got)
 	}
 
@@ -432,7 +432,7 @@ func TestLegacyBindingsAndRestoreTopicsBoundaries(t *testing.T) {
 			"k-dangling": "ghost",
 		},
 	}
-	rows := channelroute.LegacyBindings(topics)
+	rows := channel.LegacyBindings(topics)
 	if len(rows) != 1 || rows["k-bound"] == nil || rows["k-bound"].SessionID != "s1" {
 		t.Fatalf("LegacyBindings = %+v, want only k-bound", rows)
 	}
@@ -444,7 +444,7 @@ func TestLegacyBindingsAndRestoreTopicsBoundaries(t *testing.T) {
 
 	// RestoreTopics ignores empty keys, nil bindings, and empty sessions; isolates same session across machines;
 	// merges same (machine, session) keeping latest At and v2:topic: StructuredKey.
-	topicKey := channelroute.TopicKey("g1", "root")
+	topicKey := channel.TopicKey("g1", "root")
 	restored1 := channelroute.RestoreTopics(map[string]*assistantwire.ChannelThreadBinding{
 		"":         {MachineID: "m1", SessionID: "s1", At: now},
 		"nil-row":  nil,
@@ -496,7 +496,7 @@ func TestRapidRestoreTopicsAndLegacyBindingsRoundTrip(t *testing.T) {
 			var key string
 			switch rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("keyKind%d", i)) {
 			case 0:
-				key = channelroute.TopicKey(
+				key = channel.TopicKey(
 					rapid.SampledFrom([]string{"g1", "g2", "g:3"}).Draw(rt, fmt.Sprintf("chat%d", i)),
 					fmt.Sprintf("t%d", i),
 				)
@@ -572,7 +572,7 @@ func TestRapidRestoreTopicsAndLegacyBindingsRoundTrip(t *testing.T) {
 		}
 
 		// Projecting back to LegacyBindings and restoring again with the same seed is strictly idempotent.
-		projected := channelroute.LegacyBindings(restored)
+		projected := channel.LegacyBindings(restored)
 		if len(projected) != len(validByKey) {
 			rt.Fatalf("projected len = %d, want %d", len(projected), len(validByKey))
 		}
@@ -856,7 +856,7 @@ func (m *topicsMachine) Check(rt *rapid.T) {
 		m.maxGenSeen[id] = ent.Generation
 	}
 	// 3. LegacyBindings matches the exact set of aliases pointing to entities with non-empty SessionID.
-	legacy := channelroute.LegacyBindings(m.topics)
+	legacy := channel.LegacyBindings(m.topics)
 	expectedCount := 0
 	for key, id := range m.topics.Aliases {
 		ent := m.topics.Entities[id]

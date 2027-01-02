@@ -146,11 +146,11 @@ func adminTestHub(t *testing.T) (*Hub, *adminMemStore, http.Handler) {
 	store := newAdminMemStore()
 	h.store = store
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix {
-		return []ifacePrefix{
-			{prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")},
-			{prefix: netip.MustParsePrefix("2001:db8:1::/64")},
-			{prefix: netip.MustParsePrefix("2001:db8:9::/64"), vpn: true},
+	h.admin.prefixes = func() []httpauth.InterfacePrefix {
+		return []httpauth.InterfacePrefix{
+			{Prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")},
+			{Prefix: netip.MustParsePrefix("2001:db8:1::/64")},
+			{Prefix: netip.MustParsePrefix("2001:db8:9::/64"), VPN: true},
 		}
 	}
 	h.admin.restart = func() {}
@@ -158,11 +158,8 @@ func adminTestHub(t *testing.T) (*Hub, *adminMemStore, http.Handler) {
 }
 
 // setAdmin replaces the admin section as if hub.json had it from the start.
-func setAdmin(h *Hub, cfg AdminConfig) {
-	h.adminInit()
-	h.admin.mu.Lock()
-	h.admin.file = cfg
-	h.admin.mu.Unlock()
+func setAdmin(h *Hub, cfg httpauth.AdminConfig) {
+	h.adminCore().ReplaceFile(cfg)
 }
 
 type adminClient struct {
@@ -212,62 +209,6 @@ func (c *adminClient) do(method, path, body string) (int, map[string]any, *httpt
 		c.csrf = s
 	}
 	return w.Code, out, w
-}
-
-func TestAdminScopeAddresses(t *testing.T) {
-	h, _, _ := adminTestHub(t)
-	lan := adminScope{access: accessLAN, trusted: []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10")}}
-	cases := []struct {
-		scope adminScope
-		ip    string
-		want  bool
-	}{
-		{lan, "127.0.0.1", true},
-		{lan, "::1", true},
-		{lan, ip4(192, 168, 1, 20), true},  // same network
-		{lan, ip4(192, 168, 2, 20), false}, // another private network: not this LAN
-		{lan, ip4(10, 0, 0, 5), false},     // private, not on any of this machine's networks
-		{lan, "fe80::1", true},             // link-local is on-link by definition
-		{lan, "2001:db8:1::42", true},      // global IPv6 on this machine's /64
-		{lan, "2001:db8:9::42", false},     // a VPN's /64 does not count
-		{lan, "203.0.113.9", false},        // the internet
-		{lan, "100.100.1.1", true},         // security.trusted_cidrs
-		{adminScope{access: accessLoopback}, ip4(192, 168, 1, 20), false},
-		{adminScope{access: accessLoopback}, "127.0.0.1", true},
-		{adminScope{access: accessCIDRs, cidrs: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}}, "198.51.100.7", true},
-		{adminScope{access: accessCIDRs, cidrs: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}}, ip4(192, 168, 1, 20), false},
-		{adminScope{access: accessAny}, "203.0.113.9", false}, // over plaintext "any" is "lan"
-		{adminScope{access: accessAny}, ip4(192, 168, 1, 20), true},
-	}
-	for _, c := range cases {
-		if got := h.addrInScope(c.scope, netip.MustParseAddr(c.ip)); got != c.want {
-			t.Errorf("%s %s: %v, want %v", c.scope.access, c.ip, got, c.want)
-		}
-	}
-	// In a container the host's LAN is not visible: any private address counts, the internet still does not, and
-	// neither does the container's gateway: docker-proxy relays everyone from there, the internet included.
-	h.admin.container = func() bool { return true }
-	gateway := ip4(172, 18, 0, 1)
-	h.admin.gateways = func() []netip.Addr {
-		return []netip.Addr{netip.MustParseAddr(gateway), netip.MustParseAddr("fd00:1::1")}
-	}
-	for ip, want := range map[string]bool{
-		ip4(10, 0, 0, 5): true, ip4(172, 18, 0, 7): true, ip4(192, 168, 7, 7): true, "fe80::5": true, "fd00:1::7": true,
-		"203.0.113.9": false, "2001:db8:1::42": false, gateway: false, "fd00:1::1": false, "127.0.0.1": true,
-	} {
-		if got := h.addrInScope(lan, netip.MustParseAddr(ip)); got != want {
-			t.Errorf("container %s: %v, want %v", ip, got, want)
-		}
-	}
-	// Only a deliberate choice lets the gateway in: security.trusted_cidrs, or admin.cidrs.
-	trusting := adminScope{access: accessLAN, trusted: []netip.Prefix{netip.MustParsePrefix(gateway + "/32")}}
-	listed := adminScope{access: accessCIDRs, cidrs: []netip.Prefix{netip.MustParsePrefix(gateway + "/32")}}
-	if !h.addrInScope(trusting, netip.MustParseAddr(gateway)) || !h.addrInScope(listed, netip.MustParseAddr(gateway)) {
-		t.Error("a gateway the user listed is still refused")
-	}
-	if h.addrInScope(adminScope{access: accessAny}, netip.MustParseAddr(gateway)) {
-		t.Error("any over plaintext lets the gateway in")
-	}
 }
 
 // Through docker-proxy everything comes from the gateway: there the admin UI does not exist, first-run setup included.
@@ -328,7 +269,7 @@ func TestAdminForwardedHeadersOnlyNarrow(t *testing.T) {
 		{"203.0.113.9:1", map[string]string{"X-Forwarded-For": ip4(192, 168, 1, 30)}, false},
 	}
 	for i, c := range cases {
-		if got := h.adminInScope(req(c.remote, c.headers)); got != c.want {
+		if got := h.adminCore().InScope(req(c.remote, c.headers)); got != c.want {
 			t.Errorf("case %d: %v, want %v", i, got, c.want)
 		}
 	}
@@ -383,7 +324,7 @@ func TestAdminOutOfScopeLooksAbsent(t *testing.T) {
 		t.Fatalf("outside with a token: %d", w.Code)
 	}
 	// "any" lets the internet in, over TLS only; plaintext from there sees nothing.
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	if code, body := get("203.0.113.9:5", "/admin", true); code != 200 || body != "ADMIN" {
 		t.Fatalf("any over TLS: %d %q", code, body)
 	}
@@ -413,7 +354,7 @@ func TestAdminSetupLoginSessionCSRF(t *testing.T) {
 		t.Fatalf("setup: %d %v", code, st)
 	}
 	ck := w.Result().Cookies()[0]
-	if !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode || ck.Path != adminCookiePath || ck.Secure || ck.Name != "persona_admin" {
+	if !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode || ck.Path != httpauth.AdminCookiePath || ck.Secure || ck.Name != "persona_admin" {
 		t.Fatalf("cookie %+v", ck)
 	}
 	if store.hash == "" || strings.Contains(store.hash, "a good password") {
@@ -532,7 +473,7 @@ func TestAdminLogoutDeleteFails(t *testing.T) {
 
 func TestAdminTLSCookieAndPublicPlaintext(t *testing.T) {
 	h, _, mux := adminTestHub(t)
-	setAdmin(h, AdminConfig{Access: accessCIDRs, CIDRs: []string{"198.51.100.0/24"}})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessCIDRs, CIDRs: []string{"198.51.100.0/24"}})
 	plain := &adminClient{t: t, h: mux, remote: "198.51.100.7:1"}
 	if code, out, _ := plain.do("GET", "/api/v1/admin/state", ""); code != 403 || out["code"] != "tls_required" {
 		t.Fatalf("public cidr over plaintext: %d %v", code, out)
@@ -554,7 +495,7 @@ func TestAdminTLSCookieAndPublicPlaintext(t *testing.T) {
 
 func TestAdminSetupUnderAnyIsLocalOnly(t *testing.T) {
 	h, _, mux := adminTestHub(t)
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	remote := &adminClient{t: t, h: mux, remote: "203.0.113.9:1", tls: true}
 	if code, st, _ := remote.do("GET", "/api/v1/admin/state", ""); code != 200 || st["can_setup"] != false {
 		t.Fatalf("internet state: %d %v", code, st)
@@ -618,7 +559,7 @@ func signedIn(t *testing.T, mux http.Handler, remote string) *adminClient {
 func TestAdminAccessOnlyNarrows(t *testing.T) {
 	h, _, mux := adminTestHub(t)
 	_ = os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"token":"t","future_field":{"x":1},"admin":{"access":"any","note":"keep"}}`), 0o600)
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 	c := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")
 	if code, out, _ := c.do("PUT", "/api/v1/admin/network/access", `{"access":"cidrs","cidrs":["198.51.100.0/24"]}`); code != 409 || out["code"] != "would_lock_you_out" {
 		t.Fatalf("lock out: %d %v", code, out)
@@ -626,7 +567,7 @@ func TestAdminAccessOnlyNarrows(t *testing.T) {
 	if code, out, _ := c.do("PUT", "/api/v1/admin/network/access", `{"access":"lan"}`); code != 200 {
 		t.Fatalf("any → lan: %d %v", code, out)
 	}
-	if h.adminScope().access != accessLAN {
+	if h.adminCore().Scope().Access != httpauth.AccessLAN {
 		t.Fatal("not live")
 	}
 	if code, out, _ := c.do("PUT", "/api/v1/admin/network/access", `{"access":"any"}`); code != 403 || out["code"] != "widen_cli_only" {
@@ -651,7 +592,7 @@ func TestAdminAccessOnlyNarrows(t *testing.T) {
 	}
 	// A scope from the environment is the deployment's: the page cannot change it.
 	t.Setenv("PERSONA_ADMIN_ACCESS", "lan")
-	if err := h.adminReload(); err != nil {
+	if err := h.adminCore().Reload(); err != nil {
 		t.Fatal(err)
 	}
 	c2 := signedIn(t, mux, ip4(192, 168, 1, 20)+":1")
@@ -872,20 +813,20 @@ func TestAdminReloadNeedsMasterTokenOverLoopback(t *testing.T) {
 	if code := try("127.0.0.1:1", h.cfg.Token); code != 200 {
 		t.Fatalf("reload: %d", code)
 	}
-	if h.adminScope().access != accessLoopback || h.hubName() != "新名字" {
-		t.Fatalf("not reloaded: %s %s", h.adminScope().access, h.hubName())
+	if h.adminCore().Scope().Access != httpauth.AccessLoopback || h.hubName() != "新名字" {
+		t.Fatalf("not reloaded: %s %s", h.adminCore().Scope().Access, h.hubName())
 	}
 }
 
 func TestAdminBadScopeFailsClosed(t *testing.T) {
 	h, _, _ := adminTestHub(t)
-	setAdmin(h, AdminConfig{Access: "everyone"})
-	if s := h.adminScope(); s.access != accessLoopback {
-		t.Fatalf("bad access: %s", s.access)
+	setAdmin(h, httpauth.AdminConfig{Access: "everyone"})
+	if s := h.adminCore().Scope(); s.Access != httpauth.AccessLoopback {
+		t.Fatalf("bad access: %s", s.Access)
 	}
-	setAdmin(h, AdminConfig{Access: accessCIDRs, CIDRs: []string{"not a network"}})
-	if s := h.adminScope(); s.access != accessLoopback {
-		t.Fatalf("bad cidrs: %s", s.access)
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessCIDRs, CIDRs: []string{"not a network"}})
+	if s := h.adminCore().Scope(); s.Access != httpauth.AccessLoopback {
+		t.Fatalf("bad cidrs: %s", s.Access)
 	}
 }
 

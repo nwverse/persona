@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -145,7 +146,7 @@ func TestPowerShell7ScriptTargets(t *testing.T) {
 				t.Fatalf("exit: %v", err)
 			}
 			if ext == ".ps1" {
-				outer, _, err := writeStartScriptContent(t.TempDir(), "& "+powerShellQuote(path)+" 'exit'", "", windowsPowerShellPane)
+				outer, _, err := startfile.WriteStartScriptContent(t.TempDir(), "& "+powerShellQuote(path)+" 'exit'", "", agentUnsetNames(), windowsPowerShellPane)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -180,7 +181,7 @@ func TestWindowsHerdrRestorePowerShellUsesNativeScript(t *testing.T) {
 	}
 	withWindowsRestore(t, "bash.exe")
 	n, _ := testNode(t)
-	if _, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, startID); ok {
+	if _, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, startID); ok {
 		t.Fatal("Windows Bash restore was registered")
 	}
 }
@@ -324,7 +325,7 @@ func TestPowerShell7StartFileIsShortSelfRemovingAndRestoresEnvironment(t *testin
 	n := &Node{dir: filepath.Join(t.TempDir(), "node ' 中文 [x]")}
 	want := strings.Repeat("long $'`&[] 中文\n", 200)
 	command = n.agentStartCommand(command+localShellArgs([]string{want}), powerShellQuote, windowsPowerShellPane)
-	path, content, err := writeStartScriptContent(n.dir, command, "", windowsPowerShellPane)
+	path, content, err := startfile.WriteStartScriptContent(n.dir, command, "", agentUnsetNames(), windowsPowerShellPane)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,8 +517,8 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 	t.Setenv("PERSONA_PWSH_TEST_RECORD", record)
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", t.TempDir())
 	n, _ := testNode(t)
-	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.agy().bin = program
+	n.runtimeHost = testRuntimeHost(t, "test", "runtime.sock")
+	stageAgy(t, n.runtimeHost, "builtin", 0, program)
 	params := proto.ModelRunParams{Launcher: "builtin-agy-test", Model: "model ' $[]", Effort: "high", Prompt: "exact 中文\r\n' $[]", System: "isolated system"}
 	answer, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded})
 	if err != nil || answer.Text != "agy-ok" {

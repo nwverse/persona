@@ -40,6 +40,9 @@ type cdpConn struct {
 	done    chan struct{}
 	err     error // why it ended, once done is closed
 
+	watchMu  sync.Mutex
+	watchers map[string]func(method string, params json.RawMessage)
+
 	onEvent func(session, method string, params json.RawMessage)
 }
 
@@ -70,6 +73,10 @@ func (c *cdpConn) read(r io.Reader) {
 			continue
 		}
 		if m.Method != "" {
+			if fn := c.sessionWatcher(m.SessionID); fn != nil && m.SessionID != "" {
+				fn(m.Method, m.Params)
+				continue
+			}
 			if c.onEvent != nil {
 				c.onEvent(m.SessionID, m.Method, m.Params)
 			}
@@ -194,6 +201,42 @@ func (c *cdpConn) forget(id int64) {
 	c.mu.Lock()
 	delete(c.pending, id)
 	c.mu.Unlock()
+}
+
+// watchSession routes events of one flattened CDP session to fn instead of onEvent until the returned unwatch
+// function runs. fn is called on the connection's read loop and must not block or call.
+func (c *cdpConn) watchSession(session string, fn func(method string, params json.RawMessage)) (func(), error) {
+	if session == "" || fn == nil {
+		return nil, errors.New("cdp: watchSession needs a session and a handler")
+	}
+	c.watchMu.Lock()
+	if c.watchers == nil {
+		c.watchers = map[string]func(method string, params json.RawMessage){}
+	}
+	if _, exists := c.watchers[session]; exists {
+		c.watchMu.Unlock()
+		return nil, errors.New("cdp: session already watched")
+	}
+	c.watchers[session] = fn
+	c.watchMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.watchMu.Lock()
+			delete(c.watchers, session)
+			c.watchMu.Unlock()
+		})
+	}, nil
+}
+
+func (c *cdpConn) sessionWatcher(session string) func(method string, params json.RawMessage) {
+	if session == "" {
+		return nil
+	}
+	c.watchMu.Lock()
+	fn := c.watchers[session]
+	c.watchMu.Unlock()
+	return fn
 }
 
 func (c *cdpConn) close() { _ = c.w.Close() }

@@ -24,7 +24,8 @@ SWITCH = 'PERSONA_LEAN_DEV_BUILD'
 # What the iPhone app depends on in every build, in project.yml's order, and what only the whole build adds. A package
 # that gives the app more than one product is listed once per product, as package/product.
 ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWire/PersonaExtensionWire', 'PersonaClientInfo',
-          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaAssistant', 'PersonaWidgets', 'PersonaNotify', 'MarkdownUI',
+          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaAssistant', 'PersonaDesign',
+          'PersonaWidgets', 'PersonaNotify', 'MarkdownUI',
           'BeautifulUI', 'PersonaSSH', 'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry',
           'PersonaScreenKit', 'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations',
           'PersonaAgentSwitch', 'TasksKernel/TasksKernel', 'TasksKernel/PersonalTodos', 'TasksKernel/TaskWorkspace']
@@ -102,12 +103,16 @@ class LeanDevBuildTests(unittest.TestCase):
 
     def test_package_consumers_do_not_depend_on_optional_modules_or_lean_builds(self):
         consumers = {
+            'PersonaWire': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
+                            'PersonaWidgets', 'PersonaWatchWidgets', 'PersonaVisionWidgets', 'PersonaTests',
+                            'PersonaNotify', 'PersonaVisionNotify'},
             'PersonaClientInfo': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare',
                                   'PersonaWidgets', 'PersonaWatchWidgets', 'PersonaVisionWidgets', 'PersonaTests'},
             'PersonaAppCore': {'Persona', 'PersonaVision', 'PersonaTests'},
             'PersonaSettings': {'Persona', 'PersonaVision'},
             'PersonaChat': {'Persona', 'PersonaVision'},
             'PersonaAssistant': {'Persona', 'PersonaVision', 'PersonaTests'},
+            'PersonaDesign': {'Persona', 'PersonaVision', 'PersonaWatch', 'PersonaShare', 'PersonaVisionShare'},
         }
         for switches in ({}, {SWITCH: 'YES'}, {'PERSONA_CORE_ONLY': 'YES'}, {SWITCH: 'YES', 'PERSONA_CORE_ONLY': 'YES'}):
             with self.subTest(switches=switches):
@@ -117,8 +122,9 @@ class LeanDevBuildTests(unittest.TestCase):
                     linked = {name for name, target in project['targets'].items()
                               if {'package': package} in target.get('dependencies', [])}
                     self.assertEqual(linked, expected, package)
-                # The chart views use the wire types directly, even though Settings also depends on them.
-                for name in consumers['PersonaSettings']:
+                # Identity never comes through a re-export of the extension product.
+                for name in consumers['PersonaWire']:
+                    self.assertEqual(dependencies(project, name).count('PersonaWire'), 1, name)
                     self.assertEqual(dependencies(project, name).count('PersonaWire/PersonaExtensionWire'), 1, name)
                 if 'PERSONA_CORE_ONLY' in switches:
                     for name in ('Persona', 'PersonaVision'):
@@ -359,9 +365,9 @@ class LeanBuildNoteTests(unittest.TestCase):
     def test_the_folders_it_watches_are_the_real_ones(self):
         text = (ROOT / NOTE).read_text()
         folders = [f for line in re.findall(r'^(?:WATCH|WATCH_AND_SHARE)=\((.*)\)$', text, re.M) for f in line.split()]
-        self.assertEqual(sorted(folders), ['apple/Packages/PersonaClientInfo', 'apple/Packages/PersonaWire',
-                                           'apple/PersonaShare', 'apple/PersonaWatch', 'apple/PersonaWatchWidgets',
-                                           'apple/Shared'])
+        self.assertEqual(sorted(folders), ['apple/Packages/PersonaClientInfo', 'apple/Packages/PersonaDesign',
+                                           'apple/Packages/PersonaWire', 'apple/PersonaShare', 'apple/PersonaWatch',
+                                           'apple/PersonaWatchWidgets', 'apple/Shared'])
         for folder in folders:
             with self.subTest(folder=folder):
                 self.assertTrue((ROOT / folder).is_dir(), folder)
@@ -437,6 +443,13 @@ class LeanBuildNoteTests(unittest.TestCase):
         self.write('apple/Packages/PersonaAssistant/Sources/PersonaAssistant/ConversationOrder.swift', 'new\n')
         self.commit('conversation order')
         self.assertEqual(self.note(), '')
+
+    def test_a_design_package_change_names_the_whole_build(self):
+        self.write('apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift', 'new\n')
+        self.commit('sidebar metrics')
+        out = self.note()
+        self.assertIn('changes apple/Packages/PersonaDesign/;', out)
+        self.assertTrue(out.rstrip().endswith('scripts/app/sim.sh --with-watch'), out)
 
     def test_a_client_info_package_change_names_the_whole_build(self):
         self.write('apple/Packages/PersonaClientInfo/Sources/PersonaClientInfo/AppVersion.swift', 'new\n')

@@ -128,7 +128,7 @@ func (n *Node) serveTerminalOutput(ctx context.Context, c net.Conn, input json.R
 	check, cancel := context.WithTimeout(ctx, devicewire.TerminalOutputLease)
 	defer cancel()
 	nonce, ok := termhost.OutputNonce(input)
-	if !ok || n.awaitStateLoaded(check) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+	if !ok || n.awaitStateLoaded(check) != nil || n.guestCaller(c) || n.assistantCallers().ClosedRuntimeWorkerCaller(c) {
 		termhost.RefuseOutput(c)
 		return
 	}

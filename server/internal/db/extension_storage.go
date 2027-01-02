@@ -717,29 +717,91 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 			return false, err
 		}
 		if installed == nil {
-			// An older writer recorded no installation. Its settings are
-			// independently addressable, never inferred from the public ID.
+			var retainedSpace bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM extension_storage_spaces
+				WHERE extension_key=$1 AND retained AND coalesce(retained_installed_at,retired_at)=$2)`, id, generation).Scan(&retainedSpace); err != nil {
+				return false, err
+			}
+			if retainedSpace {
+				return true, extensionCommitResult(tx.Commit(ctx))
+			}
+			// An older writer recorded no installation. Do not infer a Mail storage key from the public ID; only
+			// keys attested by this generation's explicit name snapshots are in scope.
+			rows, queryErr := tx.Query(ctx, `SELECT storage_key FROM mail_name_recovery
+				WHERE extension_key=$1 AND installed_at=$2`, id, generation)
+			if queryErr != nil {
+				return false, queryErr
+			}
+			var keys []string
+			for rows.Next() {
+				var key string
+				if queryErr = rows.Scan(&key); queryErr != nil {
+					rows.Close()
+					return false, queryErr
+				}
+				keys = append(keys, key)
+			}
+			rows.Close()
+			if queryErr = rows.Err(); queryErr != nil {
+				return false, queryErr
+			}
+			scopes := make([]string, 0, len(keys))
+			for _, key := range keys {
+				scopes = append(scopes, ExtensionInstallationScope(key, generation))
+			}
+			if queryErr = deleteMailScopedScopes(ctx, tx, scopes); queryErr != nil {
+				return false, queryErr
+			}
+			if _, queryErr = tx.Exec(ctx, `DELETE FROM mail_name_recovery
+				WHERE extension_key=$1 AND installed_at=$2`, id, generation); queryErr != nil {
+				return false, queryErr
+			}
 			return true, extensionCommitResult(tx.Commit(ctx))
 		}
 	}
 
-	// Resolve the stable storage key while this generation's settings row still exists. Mail scopes are derived
-	// from it, not from the public ID, so a renamed installation is purged in the right slot.
-	mailStorageKey := id
-	var retainedStorageID string
-	if err = tx.QueryRow(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1 AND installed_at=$2`, id, generation).Scan(&retainedStorageID); err == nil {
-		mailStorageKey = retainedStorageID
-	} else if !errors.Is(err, pgx.ErrNoRows) {
+	// Resolve every stable storage key for this generation while its settings row still exists. Mail scopes are
+	// derived from those keys, not inferred from the public ID, so renamed slots and consumed settings cannot
+	// leave an account or a display-name snapshot behind.
+	mailStorageKeys := []string{}
+	if source != "settings" {
+		mailStorageKeys = append(mailStorageKeys, id)
+	}
+	mailKeys, err := tx.Query(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1 AND installed_at=$2
+		UNION SELECT storage_key FROM mail_name_recovery WHERE extension_key=$1 AND installed_at=$2`, id, generation)
+	if err != nil {
 		return false, err
 	}
+	for mailKeys.Next() {
+		var key string
+		if err := mailKeys.Scan(&key); err != nil {
+			mailKeys.Close()
+			return false, err
+		}
+		mailStorageKeys = append(mailStorageKeys, key)
+	}
+	mailKeys.Close()
+	if err := mailKeys.Err(); err != nil {
+		return false, err
+	}
+	slices.Sort(mailStorageKeys)
+	mailStorageKeys = slices.Compact(mailStorageKeys)
 
 	var slot string
 	err = tx.QueryRow(ctx, `DELETE FROM extension_retained_settings WHERE extension_key=$1 AND installed_at=$2
 		AND NOT EXISTS(SELECT FROM extension_storage_spaces WHERE extension_key=$1 AND retained AND retained_installed_at=$2)
 		RETURNING storage_id`, id, generation).Scan(&slot)
+	deletedSettings := err == nil
 	if errors.Is(err, pgx.ErrNoRows) {
 		if source == "settings" {
-			return false, nil
+			var retainedSpace bool
+			if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM extension_storage_spaces
+				WHERE extension_key=$1 AND retained AND coalesce(retained_installed_at,retired_at)=$2)`, id, generation).Scan(&retainedSpace); err != nil {
+				return false, err
+			}
+			if retainedSpace || len(mailStorageKeys) == 0 {
+				return false, nil
+			}
 		}
 	} else if err != nil {
 		return false, err
@@ -764,10 +826,25 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 	if _, err = tx.Exec(ctx, `DELETE FROM extension_import_sources WHERE extension_key=$1 AND retained_installed_at=$2`, id, generation); err != nil {
 		return false, err
 	}
-	if err := deleteMailScopedScopes(ctx, tx, []string{ExtensionInstallationScope(mailStorageKey, generation)}); err != nil {
+	var retainedSpace bool
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM extension_storage_spaces
+		WHERE extension_key=$1 AND retained AND coalesce(retained_installed_at,retired_at)=$2)`, id, generation).Scan(&retainedSpace); err != nil {
 		return false, err
 	}
-	return true, extensionCommitResult(tx.Commit(ctx))
+	if retainedSpace {
+		return true, extensionCommitResult(tx.Commit(ctx))
+	}
+	mailScopes := make([]string, 0, len(mailStorageKeys))
+	for _, key := range mailStorageKeys {
+		mailScopes = append(mailScopes, ExtensionInstallationScope(key, generation))
+	}
+	if err := deleteMailScopedScopes(ctx, tx, mailScopes); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM mail_name_recovery WHERE extension_key=$1 AND installed_at=$2`, id, generation); err != nil {
+		return false, err
+	}
+	return deletedSettings || len(mailStorageKeys) != 0 || source != "settings", extensionCommitResult(tx.Commit(ctx))
 }
 
 // HasRetainedSettings resolves an interrupted filesystem move against the same
@@ -788,7 +865,8 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 	}
 	defer storageRollback(tx)
 	storageKeys := []string{id}
-	keys, err := tx.Query(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1`, id)
+	keys, err := tx.Query(ctx, `SELECT storage_id FROM extension_retained_settings WHERE extension_key=$1
+		UNION SELECT storage_key FROM mail_name_recovery WHERE extension_key=$1`, id)
 	if err != nil {
 		return false, err
 	}
@@ -848,6 +926,10 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 	if err != nil {
 		return false, err
 	}
+	var hadMailNames bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM mail_name_recovery WHERE extension_key=$1)`, id).Scan(&hadMailNames); err != nil {
+		return false, err
+	}
 	if err := deleteMailScopedStorageKeys(ctx, tx, storageKeys); err != nil {
 		return false, err
 	}
@@ -859,7 +941,7 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 			return false, err
 		}
 	}
-	return found || len(spaceIDs) != 0 || sources.RowsAffected() != 0, extensionCommitResult(tx.Commit(ctx))
+	return found || len(spaceIDs) != 0 || sources.RowsAffected() != 0 || hadMailNames, extensionCommitResult(tx.Commit(ctx))
 }
 
 // ExtensionNodeData is one installation's data on computers.
@@ -1019,6 +1101,9 @@ func (d *DB) uninstallExtension(ctx context.Context, row extension.Record, keepD
 		return err
 	}
 	if keepData {
+		if err := retainMailNamesTx(ctx, tx, row); err != nil {
+			return err
+		}
 		// At most eight retained namespaces per logical extension identity. A full
 		// retention set fails uninstall before any data/credential deletion.
 		var count int

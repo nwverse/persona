@@ -11,9 +11,16 @@ export const GSTATIC_TAILWIND_URL = "https://www.gstatic.com/antigravity/web/dev
 export const LOCAL_TAILWIND_PATH = "/agent-embed/tailwindcss.min.js";
 
 export const AGENT_EMBED_NARROW_BREAKPOINT_PX = 640;
-export const AGENT_EMBED_MAX_HEIGHT_NARROW = 450;
-export const AGENT_EMBED_MAX_HEIGHT_WIDE = 800;
+export const AGENT_EMBED_MAX_HEIGHT_NARROW = 12_000;
+export const AGENT_EMBED_MAX_HEIGHT_WIDE = 20_000;
 export const AGENT_EMBED_MIN_HEIGHT = 48;
+
+export const AGENT_EMBED_OSCILLATION_WINDOW_MS = 1_500;
+export const AGENT_EMBED_OSCILLATION_COOLDOWN_MS = 3_000;
+export const AGENT_EMBED_OSCILLATION_THRESHOLD = 4;
+export const AGENT_EMBED_RUNAWAY_GROWTH_THRESHOLD = 8;
+export const AGENT_EMBED_LIGHTBOX_MAX_IMAGES = 100;
+export const AGENT_EMBED_LIGHTBOX_MAX_SRC_BYTES = 16 * 1024 * 1024;
 
 export const ANTIGRAVITY_THEME_VAR_NAMES = [
   "--background",
@@ -234,6 +241,73 @@ D.addEventListener("click",function(e){
     }
   }
 },true);
+function safeImgSrc(raw){
+  if(typeof raw!=="string"||/[\\x00-\\x1f\\x7f]/.test(raw))return "";
+  var s=raw.trim();
+  if(!s)return "";
+  if(/^data:image\\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\\.microsoft\\.icon)(?:;[a-z0-9.+-]+=[a-z0-9._+-]+)*(?:;base64)?,/i.test(s)){
+    return s;
+  }
+  if(/^blob:/i.test(s))return s;
+  return "";
+}
+function imgSrcForLightbox(im){
+  var raw=im.currentSrc||im.getAttribute("src")||"";
+  var src=safeImgSrc(raw);
+  if(!src)return "";
+  if(/^blob:/i.test(src)&&im.complete&&im.naturalWidth>0&&im.naturalHeight>0&&im.naturalWidth*im.naturalHeight<=16000000){
+    try{
+      var cv=D.createElement("canvas");
+      cv.width=im.naturalWidth;
+      cv.height=im.naturalHeight;
+      var ctx=cv.getContext("2d");
+      if(ctx){
+        ctx.drawImage(im,0,0);
+        var dataUrl=cv.toDataURL("image/png");
+        if(safeImgSrc(dataUrl))return dataUrl;
+      }
+    }catch(err){}
+  }
+  return src;
+}
+function postOpenImage(src,name,images,index){
+  if(!window.parent||window.parent===window)return;
+  window.parent.postMessage({
+    __personaAgentEmbed:true,
+    nonce:CFG.nonce,
+    kind:"open-image",
+    src:src,
+    name:name,
+    images:images,
+    index:index
+  },"*");
+}
+D.addEventListener("click",function(e){
+  if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+  var t=e.target;
+  if(!t||t.nodeType!==1||t.tagName!=="IMG")return;
+  if(typeof t.closest==="function"&&t.closest("a,button,label,summary,[role=button],[role=link],[data-no-lightbox]"))return;
+  var src=imgSrcForLightbox(t);
+  if(!src)return;
+  var imgs=D.querySelectorAll("img");
+  var list=[];
+  var idx=0;
+  var matched=false;
+  for(var i=0;i<imgs.length&&list.length<100;i++){
+    var im=imgs[i];
+    if(typeof im.closest==="function"&&im.closest("a,button,label,summary,[role=button],[role=link],[data-no-lightbox]"))continue;
+    var imSrc=im===t?src:imgSrcForLightbox(im);
+    if(!imSrc)continue;
+    var imName=String(im.getAttribute("alt")||im.getAttribute("title")||"").trim().slice(0,200);
+    if(im===t){idx=list.length;matched=true;}
+    list.push({src:imSrc,name:imName});
+  }
+  if(!matched){
+    idx=0;
+    list=[{src:src,name:String(t.getAttribute("alt")||t.getAttribute("title")||"").trim().slice(0,200)}];
+  }
+  postOpenImage(src,list[idx].name,list,idx);
+},false);
 var lastH=-1;
 var rafId=0;
 function measure(){
@@ -415,17 +489,150 @@ export function buildAgentEmbedDocument({
   return { srcDoc, tailwindReplaced: replaced, csp };
 }
 
-/** Clamps reported embed height to the responsive viewport cap (<= 450px narrow, <= 800px wide). */
+/** Clamps reported embed height to the responsive viewport cap (<= 12,000px narrow, <= 20,000px wide). */
 export function clampAgentEmbedHeight(measuredHeight: number, narrowViewport: boolean): number {
   const max = narrowViewport ? AGENT_EMBED_MAX_HEIGHT_NARROW : AGENT_EMBED_MAX_HEIGHT_WIDE;
   if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) return AGENT_EMBED_MIN_HEIGHT;
   return Math.max(AGENT_EMBED_MIN_HEIGHT, Math.min(Math.ceil(measuredHeight), max));
 }
 
+export interface AgentEmbedLightboxImage {
+  src: string;
+  name?: string;
+}
+
+export interface AgentEmbedLightboxRequest {
+  images: AgentEmbedLightboxImage[];
+  index: number;
+}
+
+const SAFE_LIGHTBOX_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)(?:;[a-z0-9.+-]+=[a-z0-9._+-]+)*(?:;base64)?,/i;
+const SAFE_OPAQUE_BLOB_RE = /^blob:null\/[^\s"'<>`]+$/i;
+const LIGHTBOX_CTRL_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * Validates an image URL sent from an opaque-origin `<agent-embed>` iframe for opening in Persona's
+ * host ImageViewer. Only non-scriptable raster `data:image/*` (excluding SVG/HTML) and opaque-origin
+ * or same-origin `blob:` URLs within size limits are permitted; `http(s):`, cross-origin `blob:`,
+ * `javascript:`, `file:`, `data:text/html`, and `data:image/svg+xml` are rejected.
+ */
+export function sanitizeAgentEmbedImageSrc(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (LIGHTBOX_CTRL_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > AGENT_EMBED_LIGHTBOX_MAX_SRC_BYTES) {
+    return null;
+  }
+  if (SAFE_LIGHTBOX_DATA_IMAGE_RE.test(trimmed)) return trimmed;
+  if (SAFE_OPAQUE_BLOB_RE.test(trimmed)) return trimmed;
+  if (
+    typeof location !== "undefined" &&
+    location.origin &&
+    location.origin !== "null" &&
+    trimmed.startsWith(`blob:${location.origin}/`) &&
+    !/[\s"'<>`]/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
+function sanitizeImageLabel(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const clean = raw.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 200);
+  return clean || undefined;
+}
+
+/**
+ * Parses an image-lightbox request sent by an `<agent-embed>` iframe:
+ * - Shim / native protocol: `{ __personaAgentEmbed: true, nonce, kind: "open-image", src?, name?, images?, index? }`
+ * - Compatible notification protocol: `{ method: "t3/notifications/open-image" | "persona/notifications/open-image", nonce, params: { src?, name?, images?, index? } }`
+ *
+ * Both protocols require an exact non-empty `nonce` match (preventing arbitrary scripts inside the
+ * `allow-scripts` iframe from invoking host-chrome ImageViewer spoofing) and strict URL sanitization.
+ */
+export function parseAgentEmbedLightboxMessage(
+  data: unknown,
+  expectedNonce: string,
+): AgentEmbedLightboxRequest | null {
+  if (!data || typeof data !== "object") return null;
+  if (typeof expectedNonce !== "string" || !expectedNonce) return null;
+  const msg = data as Record<string, unknown>;
+  if (msg.nonce !== expectedNonce) return null;
+  let payload: Record<string, unknown> | null = null;
+  if (msg.__personaAgentEmbed === true) {
+    if (msg.kind !== "open-image") return null;
+    payload = msg;
+  } else if (
+    (msg.method === "t3/notifications/open-image" || msg.method === "persona/notifications/open-image") &&
+    msg.params &&
+    typeof msg.params === "object"
+  ) {
+    payload = msg.params as Record<string, unknown>;
+  } else {
+    return null;
+  }
+
+  const images: AgentEmbedLightboxImage[] = [];
+  let requestedIndex =
+    typeof payload.index === "number" && Number.isFinite(payload.index) ? Math.floor(payload.index) : 0;
+  let mappedIndex = -1;
+
+  if (Array.isArray(payload.images)) {
+    const rawList = payload.images;
+    for (let i = 0; i < rawList.length && images.length < AGENT_EMBED_LIGHTBOX_MAX_IMAGES; i++) {
+      const entry = rawList[i];
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const src = sanitizeAgentEmbedImageSrc(rec.src);
+      if (!src) continue;
+      if (i === requestedIndex) mappedIndex = images.length;
+      const name = sanitizeImageLabel(rec.name ?? rec.alt ?? rec.label);
+      images.push(name ? { src, name } : { src });
+    }
+  }
+
+  const fallbackSrc = sanitizeAgentEmbedImageSrc(payload.src);
+  if (images.length === 0) {
+    if (!fallbackSrc) return null;
+    const name = sanitizeImageLabel(payload.name ?? payload.alt ?? payload.label);
+    return { images: [name ? { src: fallbackSrc, name } : { src: fallbackSrc }], index: 0 };
+  }
+
+  if (mappedIndex < 0) {
+    if (fallbackSrc) {
+      const found = images.findIndex((it) => it.src === fallbackSrc);
+      mappedIndex = found >= 0 ? found : 0;
+    } else {
+      mappedIndex = Math.min(Math.max(requestedIndex, 0), images.length - 1);
+    }
+  }
+
+  return { images, index: mappedIndex };
+}
+
 export interface AgentEmbedResizeState {
   settled: boolean;
   renderedHeight: number;
   pendingShrink: number | null;
+  /** Direction of the previous settled height change (`+1` grew, `-1` shrank, `0` none). */
+  lastResizeDir?: -1 | 0 | 1;
+  /** Count of consecutive alternating direction flips within the oscillation window. */
+  oscillationFlips?: number;
+  /** Count of consecutive non-decreasing accelerating growth steps within the oscillation window (catches `110vh` runaway feedback). */
+  runawayGrowthSteps?: number;
+  /** Previous positive height delta in the current accelerating-growth run. */
+  lastGrowthDelta?: number;
+  /** Initial positive height delta of the current accelerating-growth run (requires super-linear growth `delta > runawayFirstDelta`). */
+  runawayFirstDelta?: number;
+  /** Timestamp (ms) of the start of the current oscillation/runaway detection window. */
+  oscillationWindowStartMs?: number;
+  /** Timestamp (ms) of the last observed resize report (used to release a lock only after a full quiet cooldown). */
+  lastResizeEventMs?: number;
+  /** Peak clamped height observed during the current oscillation burst. */
+  oscillationPeakHeight?: number;
+  /** When set, height is locked to this peak value to stop `vh`/feedback oscillation loops until a quiet cooldown elapses. */
+  oscillationLockedHeight?: number | null;
 }
 
 export interface AgentEmbedResizeInput {
@@ -434,6 +641,8 @@ export interface AgentEmbedResizeInput {
   visible: boolean;
   scrollable: boolean;
   belowSpace: number;
+  /** Monotonic timestamp in ms for host-side oscillation detection. */
+  nowMs?: number;
 }
 
 export interface AgentEmbedResizeTransition {
@@ -441,40 +650,240 @@ export interface AgentEmbedResizeTransition {
   changed: boolean;
   dispatchAnchor: boolean;
   captureAnchor: boolean;
+  /** True when the resize state machine has locked height after detecting rapid grow/shrink oscillation. */
+  oscillationLocked?: boolean;
 }
 
 /**
- * Pure state-transition kernel for AgentEmbed height updates (initial settle, off-screen bypass,
- * deferred bottom-edge shrink, and visible scroll-anchor emission).
+ * Pure state-transition kernel for AgentEmbed height updates (initial settle, oscillation lock,
+ * off-screen bypass, deferred bottom-edge shrink, and visible scroll-anchor emission).
  */
 export function stepAgentEmbedResize(
   prev: AgentEmbedResizeState,
   input: AgentEmbedResizeInput,
 ): AgentEmbedResizeTransition {
-  const targetH = Math.max(AGENT_EMBED_MIN_HEIGHT, clampAgentEmbedHeight(input.rawHeight, input.narrowViewport));
+  const rawClamped = Math.max(AGENT_EMBED_MIN_HEIGHT, clampAgentEmbedHeight(input.rawHeight, input.narrowViewport));
+  const nowMs = typeof input.nowMs === "number" && Number.isFinite(input.nowMs) ? input.nowMs : null;
+
   if (!prev.settled) {
     return {
-      state: { settled: true, renderedHeight: targetH, pendingShrink: null },
+      state: {
+        settled: true,
+        renderedHeight: rawClamped,
+        pendingShrink: null,
+        lastResizeDir: 0,
+        oscillationFlips: 0,
+        runawayGrowthSteps: 0,
+        lastGrowthDelta: 0,
+        runawayFirstDelta: 0,
+        oscillationWindowStartMs: 0,
+        lastResizeEventMs: nowMs ?? 0,
+        oscillationPeakHeight: rawClamped,
+        oscillationLockedHeight: null,
+      },
       changed: true,
       dispatchAnchor: false,
       captureAnchor: false,
+      oscillationLocked: false,
     };
   }
-  const currH = prev.renderedHeight;
+
+  // Once oscillation-locked (e.g. a `100vh`/`110vh` feedback loop), ignore further churn while
+  // updates keep arriving, and release the lock only after a full quiet cooldown with no resize
+  // reports so legitimate later user interactions or deferred layout changes can still resize.
+  let effectivePrev = prev;
+  if (prev.oscillationLockedHeight != null) {
+    const quietElapsed =
+      nowMs !== null &&
+      typeof prev.lastResizeEventMs === "number" &&
+      prev.lastResizeEventMs > 0 &&
+      nowMs >= prev.lastResizeEventMs &&
+      nowMs - prev.lastResizeEventMs >= AGENT_EMBED_OSCILLATION_COOLDOWN_MS;
+    if (quietElapsed) {
+      effectivePrev = {
+        ...prev,
+        lastResizeDir: 0,
+        oscillationFlips: 0,
+        runawayGrowthSteps: 0,
+        lastGrowthDelta: 0,
+        runawayFirstDelta: 0,
+        oscillationWindowStartMs: 0,
+        oscillationPeakHeight: prev.renderedHeight,
+        oscillationLockedHeight: null,
+      };
+    } else {
+      const lockedCap = clampAgentEmbedHeight(prev.oscillationLockedHeight, input.narrowViewport);
+      const currH = prev.renderedHeight;
+      const nextLastEventMs =
+        nowMs !== null && rawClamped !== lockedCap ? nowMs : (prev.lastResizeEventMs ?? 0);
+      if (lockedCap === currH) {
+        return {
+          state: {
+            ...prev,
+            pendingShrink: null,
+            lastResizeEventMs: nextLastEventMs,
+            oscillationLockedHeight: lockedCap,
+          },
+          changed: false,
+          dispatchAnchor: false,
+          captureAnchor: false,
+          oscillationLocked: true,
+        };
+      }
+      if (!input.visible) {
+        return {
+          state: {
+            ...prev,
+            renderedHeight: lockedCap,
+            pendingShrink: null,
+            lastResizeEventMs: nextLastEventMs,
+            oscillationLockedHeight: lockedCap,
+          },
+          changed: true,
+          dispatchAnchor: false,
+          captureAnchor: false,
+          oscillationLocked: true,
+        };
+      }
+      let appliedH = lockedCap;
+      let pendingShrink: number | null = null;
+      if (lockedCap < currH && input.scrollable) {
+        const maxShrink = Math.floor(Math.max(0, input.belowSpace));
+        if (currH - lockedCap > maxShrink) {
+          appliedH = Math.max(lockedCap, currH - maxShrink);
+          pendingShrink = lockedCap;
+        }
+      }
+      if (appliedH === currH) {
+        return {
+          state: {
+            ...prev,
+            pendingShrink,
+            lastResizeEventMs: nextLastEventMs,
+            oscillationLockedHeight: lockedCap,
+          },
+          changed: false,
+          dispatchAnchor: false,
+          captureAnchor: false,
+          oscillationLocked: true,
+        };
+      }
+      return {
+        state: {
+          ...prev,
+          renderedHeight: appliedH,
+          pendingShrink,
+          lastResizeEventMs: nextLastEventMs,
+          oscillationLockedHeight: lockedCap,
+        },
+        changed: true,
+        dispatchAnchor: true,
+        captureAnchor: true,
+        oscillationLocked: true,
+      };
+    }
+  }
+
+  const currH = effectivePrev.renderedHeight;
+  let targetH = rawClamped;
+  let lastResizeDir: -1 | 0 | 1 = effectivePrev.lastResizeDir ?? 0;
+  let oscillationFlips = effectivePrev.oscillationFlips ?? 0;
+  let runawayGrowthSteps = effectivePrev.runawayGrowthSteps ?? 0;
+  let lastGrowthDelta = effectivePrev.lastGrowthDelta ?? 0;
+  let runawayFirstDelta = effectivePrev.runawayFirstDelta ?? 0;
+  let oscillationWindowStartMs = effectivePrev.oscillationWindowStartMs ?? 0;
+  let lastResizeEventMs = effectivePrev.lastResizeEventMs ?? 0;
+  let oscillationPeakHeight = Math.max(effectivePrev.oscillationPeakHeight ?? currH, currH);
+  let oscillationLockedHeight: number | null = null;
+
+  if (targetH !== currH) {
+    const dir: -1 | 1 = targetH > currH ? 1 : -1;
+    const delta = Math.abs(targetH - currH);
+    if (nowMs !== null) {
+      lastResizeEventMs = nowMs;
+      const withinWindow =
+        oscillationWindowStartMs > 0 &&
+        nowMs >= oscillationWindowStartMs &&
+        nowMs - oscillationWindowStartMs <= AGENT_EMBED_OSCILLATION_WINDOW_MS;
+      if (!withinWindow) {
+        oscillationFlips = 0;
+        runawayGrowthSteps = dir === 1 ? 1 : 0;
+        lastGrowthDelta = dir === 1 ? delta : 0;
+        runawayFirstDelta = dir === 1 ? delta : 0;
+        oscillationWindowStartMs = nowMs;
+        oscillationPeakHeight = Math.max(currH, targetH);
+      } else if (lastResizeDir !== 0 && dir !== lastResizeDir) {
+        oscillationFlips += 1;
+        runawayGrowthSteps = dir === 1 ? 1 : 0;
+        lastGrowthDelta = dir === 1 ? delta : 0;
+        runawayFirstDelta = dir === 1 ? delta : 0;
+        oscillationPeakHeight = Math.max(oscillationPeakHeight, currH, targetH);
+        if (oscillationFlips >= AGENT_EMBED_OSCILLATION_THRESHOLD) {
+          oscillationLockedHeight = clampAgentEmbedHeight(oscillationPeakHeight, input.narrowViewport);
+          targetH = oscillationLockedHeight;
+        }
+      } else {
+        oscillationPeakHeight = Math.max(oscillationPeakHeight, currH, targetH);
+        if (dir === 1) {
+          if (lastGrowthDelta <= 0) {
+            runawayGrowthSteps = 1;
+            lastGrowthDelta = delta;
+            runawayFirstDelta = delta;
+          } else if (delta >= lastGrowthDelta) {
+            runawayGrowthSteps += 1;
+            lastGrowthDelta = delta;
+            if (
+              runawayGrowthSteps >= AGENT_EMBED_RUNAWAY_GROWTH_THRESHOLD &&
+              delta > runawayFirstDelta
+            ) {
+              oscillationLockedHeight = clampAgentEmbedHeight(oscillationPeakHeight, input.narrowViewport);
+              targetH = oscillationLockedHeight;
+            }
+          } else {
+            // Ordinary progressive or decelerating growth (e.g. images decoding across frames)
+            // resets the accelerating-runaway counter instead of tripping the lock.
+            runawayGrowthSteps = 1;
+            lastGrowthDelta = delta;
+            runawayFirstDelta = delta;
+          }
+        } else {
+          runawayGrowthSteps = 0;
+          lastGrowthDelta = 0;
+          runawayFirstDelta = 0;
+        }
+      }
+    }
+    lastResizeDir = dir;
+  }
+
+  const oscState = {
+    lastResizeDir,
+    oscillationFlips,
+    runawayGrowthSteps,
+    lastGrowthDelta,
+    runawayFirstDelta,
+    oscillationWindowStartMs,
+    lastResizeEventMs,
+    oscillationPeakHeight,
+    oscillationLockedHeight,
+  };
+
   if (targetH === currH) {
     return {
-      state: { settled: true, renderedHeight: currH, pendingShrink: null },
+      state: { settled: true, renderedHeight: currH, pendingShrink: null, ...oscState },
       changed: false,
       dispatchAnchor: false,
       captureAnchor: false,
+      oscillationLocked: oscillationLockedHeight !== null,
     };
   }
   if (!input.visible) {
     return {
-      state: { settled: true, renderedHeight: targetH, pendingShrink: null },
+      state: { settled: true, renderedHeight: targetH, pendingShrink: null, ...oscState },
       changed: true,
       dispatchAnchor: false,
       captureAnchor: false,
+      oscillationLocked: oscillationLockedHeight !== null,
     };
   }
   let appliedH = targetH;
@@ -488,17 +897,19 @@ export function stepAgentEmbedResize(
   }
   if (appliedH === currH) {
     return {
-      state: { settled: true, renderedHeight: currH, pendingShrink },
+      state: { settled: true, renderedHeight: currH, pendingShrink, ...oscState },
       changed: false,
       dispatchAnchor: false,
       captureAnchor: false,
+      oscillationLocked: oscillationLockedHeight !== null,
     };
   }
   return {
-    state: { settled: true, renderedHeight: appliedH, pendingShrink },
+    state: { settled: true, renderedHeight: appliedH, pendingShrink, ...oscState },
     changed: true,
     dispatchAnchor: true,
     captureAnchor: true,
+    oscillationLocked: oscillationLockedHeight !== null,
   };
 }
 
@@ -512,7 +923,13 @@ export function releaseAgentEmbedPendingShrink(
 ): AgentEmbedResizeTransition {
   const targetH = prev.pendingShrink;
   if (targetH === null) {
-    return { state: prev, changed: false, dispatchAnchor: false, captureAnchor: false };
+    return {
+      state: prev,
+      changed: false,
+      dispatchAnchor: false,
+      captureAnchor: false,
+      oscillationLocked: prev.oscillationLockedHeight != null,
+    };
   }
   const currH = prev.renderedHeight;
   if (targetH >= currH) {
@@ -521,28 +938,37 @@ export function releaseAgentEmbedPendingShrink(
       changed: false,
       dispatchAnchor: false,
       captureAnchor: false,
+      oscillationLocked: prev.oscillationLockedHeight != null,
     };
   }
   if (input.scrollable === false) {
     return {
-      state: { settled: prev.settled, renderedHeight: targetH, pendingShrink: null },
+      state: { ...prev, settled: prev.settled, renderedHeight: targetH, pendingShrink: null },
       changed: true,
       dispatchAnchor: false,
       captureAnchor: false,
+      oscillationLocked: prev.oscillationLockedHeight != null,
     };
   }
   const maxShrink = Math.floor(Math.max(0, input.belowSpace));
   if (maxShrink <= 0) {
-    return { state: prev, changed: false, dispatchAnchor: false, captureAnchor: false };
+    return {
+      state: prev,
+      changed: false,
+      dispatchAnchor: false,
+      captureAnchor: false,
+      oscillationLocked: prev.oscillationLockedHeight != null,
+    };
   }
   const appliedH = Math.max(targetH, currH - maxShrink);
   const nextPending = appliedH === targetH ? null : targetH;
   return {
-    state: { settled: prev.settled, renderedHeight: appliedH, pendingShrink: nextPending },
+    state: { ...prev, settled: prev.settled, renderedHeight: appliedH, pendingShrink: nextPending },
     changed: appliedH !== currH,
     // Scroll-driven shrink release must not emit `persona:html-card-resize`, so it never
     // cancels an active message-navigation glide or landing in ChatView (mirrors HtmlCard).
     dispatchAnchor: false,
     captureAnchor: appliedH !== currH && input.visible,
+    oscillationLocked: prev.oscillationLockedHeight != null,
   };
 }

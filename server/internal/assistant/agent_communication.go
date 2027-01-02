@@ -150,7 +150,7 @@ func (s *Service) CommunicationTask(ctx context.Context, id string) (found, done
 }
 
 func (s *Service) AttachedTask(machine, session string) (string, bool) {
-	t, ok := s.todos.activeTodo([2]string{machine, session})
+	t, ok := s.book().ActiveTodo([2]string{machine, session})
 	if !ok {
 		return "", false
 	}

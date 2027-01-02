@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"cmp"
 	"context"
 	"strings"
@@ -11,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -136,8 +136,8 @@ func TestWithdrawnWhenTranscriptAndTerminalSaySo(t *testing.T) {
 	}
 	// A lost readback cannot authorize clearing another copy on retry.
 	defer n.execution().Writes().Take(withdrawID)()
-	opts := sendOpts{lockedSession: withdrawID}
-	check := func() error { return n.checkPaneReady(t.Context(), "w1:p1", "claude", opts) }
+	opts := inputwire.SendOptions{LockedSession: withdrawID}
+	check := func() error { return n.cli("claude").PaneReady(t.Context(), "w1:p1", opts) }
 	sim.unreadAfterClear = true
 	if check() == nil || sim.box != "" {
 		t.Fatal("send must wait for a verified empty input")
@@ -240,7 +240,7 @@ func TestWithdrawnRecordAfterRestart(t *testing.T) {
 	}
 	sim.box = "按这个做"
 	defer n.execution().Writes().Take(withdrawID)()
-	if err := n.checkPaneReady(t.Context(), "w1:p1", "claude", sendOpts{lockedSession: withdrawID}); err != nil || sim.box != "" {
+	if err := n.cli("claude").PaneReady(t.Context(), "w1:p1", inputwire.SendOptions{LockedSession: withdrawID}); err != nil || sim.box != "" {
 		t.Fatalf("recheck after restart: %v", err)
 	}
 }
@@ -289,13 +289,13 @@ func TestSendAfterWithdrawnEmptiesTheBox(t *testing.T) {
 			default:
 				sim.box = cmp.Or(tc.edit, sim.box)
 			}
-			var opts sendOpts
+			var opts inputwire.SendOptions
 			if tc.name != "unlocked" {
 				defer n.execution().Writes().Take(withdrawID)()
-				opts.lockedSession = withdrawID
+				opts.LockedSession = withdrawID
 			}
 			before := sim.box
-			check := func() error { return n.checkPaneReady(t.Context(), "w1:p1", "claude", opts) }
+			check := func() error { return n.cli("claude").PaneReady(t.Context(), "w1:p1", opts) }
 			err := check()
 			if tc.keys != "" {
 				if err != nil || sim.box != "" || check() != nil {
@@ -334,7 +334,7 @@ func TestWithdrawnOnSend(t *testing.T) {
 			if n.isWithdrawn(t, "u2") || n.withdraws.first(withdrawID, at) {
 				t.Fatal("expected missed checks")
 			}
-			if err := n.send(t.Context(), withdrawID, next, nil, sendOpts{}); err != nil {
+			if err := n.sender().Send(t.Context(), withdrawID, next, nil, inputwire.SendOptions{}); err != nil {
 				t.Fatal(err)
 			}
 			r, _ := n.echoes.Record(withdrawID, "cid")

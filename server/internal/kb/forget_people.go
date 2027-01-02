@@ -29,6 +29,8 @@ func purgeProfileSourceKey(source string) string {
 // and index rows have been replaced, so a partial failure remains retryable.
 func (e *Engine) purgePersonSources(pid, source string, chats []string, linked bool, deleted, live map[string]bool, unindex func(string, []string) error) error {
 	s := e.Store
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.personMu.Lock()
 	defer s.personMu.Unlock()
 	p, ok, err := s.PersonStrict(pid)
@@ -131,6 +133,9 @@ func (e *Engine) purgePersonSources(pid, source string, chats []string, linked b
 	if p.Status == "ignored" {
 		if err := removeForgottenFile(s.path(KindPerson, pid, "summary.md")); err != nil {
 			return err
+		}
+		if !changed {
+			s.notifyContextPut(KindPerson, pid, nil, "", true)
 		}
 	} else if err := s.putSummary(KindPerson, pid, e.renderPersonSummary(p, profiles), true); err != nil {
 		return err

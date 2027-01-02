@@ -12,7 +12,7 @@ import (
 func todoItemType(raw string) (string, error) { return tododir.ItemType(raw) }
 
 // workspaceHasTaskWork also recognizes execution on rows marked personal by an older client.
-func workspaceHasTaskWork(t Todo, linkedWork bool) bool {
+func workspaceHasTaskWork(t todobook.Todo, linkedWork bool) bool {
 	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todobook.HasTaskWork(t, linkedWork)
 }
 
@@ -34,7 +34,7 @@ func todoSessionActive(c proto.Session) bool {
 // todoHasActiveAgents reports whether completing t would stop or close any still-running linked Agent (#15758).
 // Released and dismissed agents do not count. If a machine with an unreleased linked agent cannot be reached,
 // this conservatively returns true so the owner is still asked to confirm.
-func (s *Service) todoHasActiveAgents(ctx context.Context, t Todo) bool {
+func (s *Service) todoHasActiveAgents(ctx context.Context, t todobook.Todo) bool {
 	want := map[string]map[string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {

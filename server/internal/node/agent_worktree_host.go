@@ -8,12 +8,13 @@ package node
 // (force): uncommitted changes, or a branch with commits the main checkout's branch lacks, are refusals first.
 
 import (
-	"cmp"
 	"context"
 	"path/filepath"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,19 +25,19 @@ func (n *Node) worktreeAdd(ctx context.Context, kind, cwd, branch, nameHint stri
 	// (runtimeworkspaces.go): a bare git worktree would be a folder it files under a project of its own.
 	if rt, runtime, err := n.worktreeRuntime(ctx, kind); runtime {
 		if err != nil {
-			return res, refusal("worktree_failed", err.Error(), nil)
+			return res, sessionexec.Refusal("worktree_failed", err.Error(), nil)
 		}
 		return n.runtimeWorktreeAdd(ctx, rt, cwd, branch, nameHint)
 	}
 	dir := proto.ExpandHome(strings.TrimSpace(cwd), n.home)
 	if dir == "" || !filepath.IsAbs(dir) {
-		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
 	repo, err := localws.RepoAt(ctx, dir)
 	if err != nil {
-		return res, refusal("not_a_repository", "the folder is not in a Git repository", nil)
+		return res, sessionexec.Refusal("not_a_repository", "the folder is not in a Git repository", nil)
 	}
-	h, _ := n.hostOfKind(kind) // the host's checkouts directory; without one, herdr's
+	h, _ := n.browser().HostOfKind(kind, n.defaultKind) // the host's checkouts directory; without one, herdr's
 	branch = strings.TrimSpace(branch)
 	// On Orca, Orca makes it, under the Orca worktree the folder is (hostorca_agentworktree.go).
 	if o, ok := h.(*orcaHost); ok {
@@ -54,12 +55,12 @@ func (n *Node) worktreeStatus(ctx context.Context, kind, cwd string) (proto.Work
 
 // worktreeStatusOn is worktreeStatus where rt makes kind's worktrees (runtime: an engine runtime, nil when it cannot;
 // not runtime: a terminal host, whose worktrees the node makes itself).
-func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runtimeConn, runtime bool) (proto.WorktreeStatus, error) {
+func (n *Node) worktreeStatusOn(ctx context.Context, kind, cwd string, rt *runtimeowner.Conn, runtime bool) (proto.WorktreeStatus, error) {
 	var place localws.CheckoutPlace
 	if runtime {
 		place = runtimeCheckoutPlace{n: n, rt: rt}
 	} else {
-		h, _ := n.hostOfKind(kind)
+		h, _ := n.browser().HostOfKind(kind, n.defaultKind)
 		place = terminalCheckoutPlace{n: n, h: h}
 	}
 	return n.localWorkspace().AgentWorktreeStatus(ctx, cwd, place, runtime)
@@ -79,14 +80,14 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	// made it (taskworkspace/local/review_copy.go). An engine runtime made no workspace of it, so the runtime's way refused it as
 	// not_our_worktree, which the manager reads as gone already: every copy stayed on the disk (#8135).
 	if runtime {
-		h, _ := n.hostOfKind(kind)
+		h, _ := n.browser().HostOfKind(kind, n.defaultKind)
 		if n.localWorkspace().IsReviewCopy(ctx, h, p) {
 			rt, runtime = nil, false
 		}
 	}
 	if runtime { // the checks and the runtime's archive, inside the hub's 150 s
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, cmp.Or(n.runtimes.removeWait, runtimeRemoveDeadline))
+		ctx, cancel = context.WithTimeout(ctx, n.runtimes.RemovePatience())
 		defer cancel()
 	}
 	st, err := n.worktreeStatusOn(ctx, kind, p, rt, runtime)
@@ -103,16 +104,16 @@ func (n *Node) worktreeRemove(ctx context.Context, kind, path string, deleteBran
 	// Orca holds as a project of its own (a folder project's, made with Git, #13363) goes the git way, and Orca then
 	// forgets the project.
 	var forget func()
-	if h, _ := n.hostOfKind(kind); h != nil {
+	if h, _ := n.browser().HostOfKind(kind, n.defaultKind); h != nil {
 		if o, ok := h.(*orcaHost); ok {
 			w, lookupErr := o.AgentWorktreeAt(ctx, st.Path)
 			if lookupErr != nil {
-				return res, refusal("worktree_failed", lookupErr.Error(), nil)
+				return res, sessionexec.Refusal("worktree_failed", lookupErr.Error(), nil)
 			}
 			if w != nil {
 				if project := o.orcaProjectRootAt(ctx, w); project != "" {
 					if len(w.ChildWorktreeIDs) > 0 {
-						return res, refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
+						return res, sessionexec.Refusal("worktree_failed", composerError(ctx, "children").Error(), nil)
 					}
 					forget = func() {
 						if err := o.c.RepoRemove(ctx, project); err != nil {
@@ -159,7 +160,7 @@ func (n *Node) workspaceAgent(dir string) (string, string, string) {
 
 type runtimeCheckoutPlace struct {
 	n  *Node
-	rt *runtimeConn
+	rt *runtimeowner.Conn
 }
 
 func (p runtimeCheckoutPlace) Checkouts(ctx context.Context, repo localws.Repo) string {
@@ -170,7 +171,7 @@ func (p runtimeCheckoutPlace) Checkouts(ctx context.Context, repo localws.Repo) 
 // the runtime made, which worktree.remove then has the runtime archive (runtimeAgentWorktreeRemove); removing only
 // the checkout would leave the runtime a workspace in a folder that is gone.
 func (p runtimeCheckoutPlace) Made(_ context.Context, st proto.WorktreeStatus) bool {
-	_, ok := p.rt.ownedWorktreeAt(st.Path)
+	_, ok := p.rt.OwnedWorktreeAt(st.Path)
 	return ok
 }
 

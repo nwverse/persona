@@ -6,10 +6,10 @@ import (
 	"io/fs"
 	"slices"
 	"sync"
-	"testing/fstest"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/webasset"
 )
 
 type lookFetchFlight[T any] struct {
@@ -231,7 +231,7 @@ func ResolveCachedLookByID[T any](
 
 // BuildExtensionLookBundleFS verifies bundle's files against its own Digest and ref.Digest, then builds the
 // in-memory persona package filesystem.
-func BuildExtensionLookBundleFS(ref extwire.LookRef, bundle extwire.LookBundle, l extension.LookItem) (fstest.MapFS, error) {
+func BuildExtensionLookBundleFS(ref extwire.LookRef, bundle extwire.LookBundle, l extension.LookItem) (webasset.BundleFiles, error) {
 	actualDigest := extension.LookPackageDigest(bundle.Files)
 	if bundle.Digest != "" && bundle.Digest != actualDigest {
 		return nil, fmt.Errorf("bundle digest mismatch")

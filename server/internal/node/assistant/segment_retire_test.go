@@ -71,8 +71,8 @@ type segmentQueue struct {
 	row proto.Session
 }
 
-func (q *segmentQueue) SegmentRuntime(string) W122SegmentRuntimeState {
-	return NewW122SegmentRuntimeState(q.row, false, false, func() (string, bool) { return proto.StatusIdle, true })
+func (q *segmentQueue) SegmentRuntime(string) SegmentRuntimeState {
+	return NewSegmentRuntimeState(q.row, false, false, func() (string, bool) { return proto.StatusIdle, true })
 }
 func (*segmentQueue) SegmentPending(string) (bool, bool)            { return false, false }
 func (*segmentQueue) RefreshSegmentTasks(context.Context, *Process) {}
@@ -87,11 +87,11 @@ func TestSegmentWaitsForHiddenInput(t *testing.T) {
 
 	// A supervisor message still belongs to the segment even when the visible queue is empty.
 	q.row.SetQueuedInternal(1)
-	if _, state := W122SegmentTurn(turns, id); state.Reason() != W122InterruptBusy() {
+	if _, state := SegmentTurn(turns, id); state.Reason() != InterruptBusy() {
 		t.Errorf("interrupt with hidden input = %v, want busy", state.Reason())
 	}
 	_, err := ops.Retire(t.Context(), rows, id, 1, 0)
-	if refused, ok := errors.AsType[*rpc.Error](err); !ok || refused.Code != W122InterruptCodeBusy {
+	if refused, ok := errors.AsType[*rpc.Error](err); !ok || refused.Code != InterruptCodeBusy {
 		t.Fatalf("retire with hidden input = %v, want busy", err)
 	}
 	if row, _ := recordtest.Get(rows, id); row.SegmentRetired {
@@ -99,7 +99,7 @@ func TestSegmentWaitsForHiddenInput(t *testing.T) {
 	}
 
 	q.row.SetQueuedInternal(0)
-	if _, state := W122SegmentTurn(turns, id); state.Reason().Refused() || state.Status() != proto.StatusIdle {
+	if _, state := SegmentTurn(turns, id); state.Reason().Refused() || state.Status() != proto.StatusIdle {
 		t.Fatalf("drained turn = %v, %v", state.Status(), state.Reason())
 	}
 	if _, err := ops.Retire(t.Context(), rows, id, 1, 0); err != nil {

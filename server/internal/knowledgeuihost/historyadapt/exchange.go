@@ -60,7 +60,7 @@ func (req engineRequest) send(ctx context.Context, slot knowledgeuihost.Installa
 	case http.StatusRequestEntityTooLarge:
 		return op, errFrame
 	case http.StatusBadRequest:
-		if req.Kind == "probe" {
+		if req.Kind == "probe" || req.Kind == "probe_rest_limit" {
 			return op, errVersion
 		}
 	case http.StatusUpgradeRequired, http.StatusNotFound, http.StatusMethodNotAllowed:
@@ -82,6 +82,23 @@ func (req engineRequest) send(ctx context.Context, slot knowledgeuihost.Installa
 		return op, errStep
 	}
 	return op, nil
+}
+
+// An optional probe kind leaves the version-2 default contract unchanged.
+// Older programs reject it before receiving any source configuration.
+func checkRestLimit(ctx context.Context, slot knowledgeuihost.Installation) error {
+	if slot == nil {
+		return errVersion
+	}
+	req := engineRequest{V: bridgeVersion, Round: rand.Text(), Kind: "probe_rest_limit", Now: time.Now().UTC()}
+	op, err := req.send(ctx, slot)
+	if err != nil {
+		return errors.Join(errVersion, err)
+	}
+	if op.Op != "done" || len(op.Args) != 0 {
+		return errVersion
+	}
+	return nil
 }
 
 var errFrame = errors.New("history frame too large")

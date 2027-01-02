@@ -6,9 +6,11 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 // Controlled read-only verification sessions: temporary, opt-in credentials (roleReadOnly / tokenKindReadOnly)
@@ -53,21 +55,6 @@ func (h *Hub) setAllowReadOnlySessions(allow bool) {
 	if !allow {
 		h.devtok.probes.Revoke()
 	}
-}
-
-// readOnlyPrincipalAllowed reports whether a roleReadOnly credential of the given kind may currently
-// access read-only routes and WebSockets. Admin-issued read-only verification sessions require
-// security.allow_readonly_sessions; ephemeral DM view links (httpauth.ViewLinkKind) are always permitted
-// until their expiry.
-func (h *Hub) readOnlyPrincipalAllowed(kind string) bool {
-	return kind == httpauth.ViewLinkKind || h.readOnlySessionsAllowed()
-}
-
-// tryAdminReadOnlyAuth authenticates a signed-in admin session on /api/v1/auth/readonly-sessions*
-// when no bearer token is provided. Out-of-scope callers or missing cookies return handled=false
-// so Hub.auth falls through to its standard 401 path.
-func (h *Hub) tryAdminReadOnlyAuth(w http.ResponseWriter, r *http.Request) (*http.Request, bool, bool) {
-	return h.adminCore().TryReadOnlyAuth(w, r)
 }
 
 // readOnlySessionRoutes registers the management surface through hub/httpauth, which owns the pure admission rules
@@ -152,14 +139,6 @@ func (h *Hub) readOnlyAllowsTarget(r *http.Request, p principal) bool {
 	return allowed
 }
 
-// authorizeReadOnly enforces default-deny GET/HEAD + exact ServeMux pattern matching for roleReadOnly.
-func (h *Hub) authorizeReadOnly(w http.ResponseWriter, r *http.Request, p principal) bool {
-	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/url-sign" && !signedURLOf(r.Context()) {
-		return true
-	}
-	return httpauth.AuthorizeReadOnly(w, r, h.apiMux, p.Scopes)
-}
-
 // hiddenFromReadOnly returns true when an interaction card must not be disclosed to a read-only session
 // (Private turns, SecretHandoffTool cards, or cards belonging to hidden/space conversations).
 func (h *Hub) hiddenFromReadOnly(ix proto.Interaction) bool {
@@ -169,7 +148,7 @@ func (h *Hub) hiddenFromReadOnly(ix proto.Interaction) bool {
 	if h == nil {
 		return false
 	}
-	return h.hiddenFromExtensions(ix)
+	return extsocket.HiddenFromExtensions(ix, h.extensionSessionSpace)
 }
 
 // readOnlySocketFrame filters outbound WS frames for roleReadOnly clients using a strict
@@ -302,13 +281,13 @@ func (c *client) readOnlySocketFrame(data []byte) []byte {
 
 func filterVisibleSessions(rows []proto.Session) []proto.Session {
 	for i := range rows {
-		if !spaceSession(&rows[i]) {
+		if !sessionlist.SpaceSession(&rows[i]) {
 			continue
 		}
 		out := make([]proto.Session, i, len(rows)-1)
 		copy(out, rows[:i])
 		for j := i + 1; j < len(rows); j++ {
-			if !spaceSession(&rows[j]) {
+			if !sessionlist.SpaceSession(&rows[j]) {
 				out = append(out, rows[j])
 			}
 		}

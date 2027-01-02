@@ -3,10 +3,12 @@ package assistant
 import (
 	"context"
 	"errors"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // acceptOpenDecisionError protects the current owner request for a task with a declared contract.
-func (s *Service) acceptOpenDecisionError(ctx context.Context, t Todo) error {
+func (s *Service) acceptOpenDecisionError(ctx context.Context, t todobook.Todo) error {
 	if t.Supervision == nil || len(t.Supervision.DoneWhen) == 0 {
 		return nil
 	}

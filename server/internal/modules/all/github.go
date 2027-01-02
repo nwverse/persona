@@ -13,7 +13,7 @@ func (githubMetadata) Info() modapi.Info {
 	return modapi.Info{
 		ID: "github", API: modapi.API, Origin: modapi.OriginBuiltin, Feature: "module.github",
 		Title: "GitHub", Categories: []string{"data"}, Tier: modapi.TierFeatured, HotReload: true,
-		HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetConnector, ID: "github"},
+		HostTarget: &modapi.HostTarget{Kind: modapi.HostTargetExtension, ID: "github"},
 	}
 }
 

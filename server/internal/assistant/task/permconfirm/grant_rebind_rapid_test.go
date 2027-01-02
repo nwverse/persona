@@ -133,12 +133,29 @@ func rapidResolvedForGrant(t *rapid.T, grant db.TodoDecisionRow) *assistantwire.
 	if rapid.Bool().Draw(t, "resolved_nil") {
 		return nil
 	}
-	machine := rapid.SampledFrom([]string{"", grant.SourceMachine, "box", "mac"}).Draw(t, "resolved_machine")
+	machine := rapid.SampledFrom([]string{"", grant.SourceMachine, grant.SourceMachine + "-renamed", "box", "mac", "box-renamed", "mac-renamed"}).Draw(t, "resolved_machine")
 	path := rapid.SampledFrom([]string{"", "relative/path", grant.ExecutionWorkspace, "/code/app", "/wt/app/todo_1"}).Draw(t, "resolved_path")
 	return &assistantwire.TaskWorkspaceResolved{Machine: machine, Path: path}
 }
 
-func admittedWorkspaceOracle(grant db.TodoDecisionRow, confirmation *assistantwire.TaskPermissionPreview, resolved *assistantwire.TaskWorkspaceResolved, execDecisionID string, grantOK, readonlyGrant, isolated bool) bool {
+func rapidMachineAlias(a, b string) bool {
+	return a != "" && b != "" && strings.TrimSuffix(a, "-renamed") == strings.TrimSuffix(b, "-renamed")
+}
+
+func rapidAdmittedMachinesOK(grantMachine, resolvedMachine string, aliasMachines bool) bool {
+	if grantMachine == "" && resolvedMachine == "" {
+		return true
+	}
+	if grantMachine == "" || resolvedMachine == "" {
+		return false
+	}
+	if aliasMachines {
+		return strings.TrimSuffix(grantMachine, "-renamed") == strings.TrimSuffix(resolvedMachine, "-renamed")
+	}
+	return grantMachine == resolvedMachine
+}
+
+func admittedWorkspaceOracle(grant db.TodoDecisionRow, confirmation *assistantwire.TaskPermissionPreview, resolved *assistantwire.TaskWorkspaceResolved, execDecisionID string, grantOK, readonlyGrant, isolated, aliasMachines bool) bool {
 	if execDecisionID == "" && confirmation == nil {
 		return true
 	}
@@ -149,7 +166,8 @@ func admittedWorkspaceOracle(grant db.TodoDecisionRow, confirmation *assistantwi
 		if !grantOK || grant.ExecutionWorkspace == "" || !proto.NodeAbs(grant.ExecutionWorkspace) {
 			return false
 		}
-		if (grant.SourceMachine != "" || resolved.Machine != "") && grant.SourceMachine != resolved.Machine {
+		if (grant.SourceMachine != "" || resolved.Machine != "") &&
+			!rapidAdmittedMachinesOK(grant.SourceMachine, resolved.Machine, aliasMachines) {
 			return false
 		}
 		rebind := readonlyGrant && isolated
@@ -178,6 +196,11 @@ func TestRapidCheckAdmittedWorkspaceStaysFailClosed(t *testing.T) {
 		grantOK := rapid.Bool().Draw(t, "grant_ok")
 		readonlyGrant := rapid.Bool().Draw(t, "readonly_grant")
 		isolated := rapid.Bool().Draw(t, "isolated")
+		aliasMachines := rapid.Bool().Draw(t, "alias_machines")
+		var sameMachines func(string, string) bool
+		if aliasMachines {
+			sameMachines = rapidMachineAlias
+		}
 		var confirmation *assistantwire.TaskPermissionPreview
 		if rapid.Bool().Draw(t, "has_confirmation") {
 			resolvedPath := ""
@@ -187,11 +210,11 @@ func TestRapidCheckAdmittedWorkspaceStaysFailClosed(t *testing.T) {
 			confirmation = &assistantwire.TaskPermissionPreview{Workspace: rapid.SampledFrom([]string{"", resolvedPath, grant.ExecutionWorkspace, "/code/app", "/code/other", "relative/path"}).Draw(t, "confirmation_workspace"), Effective: proto.ModeBypass}
 		}
 
-		err := CheckAdmittedWorkspace(execDecisionID, confirmation, resolved, grant, grantOK, readonlyGrant, isolated)
-		wantOK := admittedWorkspaceOracle(grant, confirmation, resolved, execDecisionID, grantOK, readonlyGrant, isolated)
+		err := CheckAdmittedWorkspace(execDecisionID, confirmation, resolved, grant, grantOK, readonlyGrant, isolated, sameMachines)
+		wantOK := admittedWorkspaceOracle(grant, confirmation, resolved, execDecisionID, grantOK, readonlyGrant, isolated, aliasMachines)
 		if (err == nil) != wantOK {
-			t.Fatalf("CheckAdmittedWorkspace(grant=%+v decision=%q confirmation=%+v resolved=%+v grantOK=%v readonly=%v isolated=%v) = %v, want ok=%v",
-				grant, execDecisionID, confirmation, resolved, grantOK, readonlyGrant, isolated, err, wantOK)
+			t.Fatalf("CheckAdmittedWorkspace(grant=%+v decision=%q confirmation=%+v resolved=%+v grantOK=%v readonly=%v isolated=%v alias=%v) = %v, want ok=%v",
+				grant, execDecisionID, confirmation, resolved, grantOK, readonlyGrant, isolated, aliasMachines, err, wantOK)
 		}
 		if err != nil && !errors.Is(err, ErrExecutionPermissionChanged) {
 			t.Fatalf("unexpected error kind: %v", err)
@@ -228,9 +251,10 @@ func TestRapidBindWorkspaceStaysFailClosed(t *testing.T) {
 		launcher := rapid.SampledFrom([]string{"", "claude", "codex", "cc-wrap"}).Draw(t, "launcher")
 		host := rapid.SampledFrom([]string{"", "herdr", "orca"}).Draw(t, "host")
 		tier := rapid.SampledFrom([]string{"", "dev", "review", "other"}).Draw(t, "tier")
-		machine := rapid.SampledFrom([]string{"", grant.SourceMachine, "box", "mac"}).Draw(t, "machine")
+		machine := rapid.SampledFrom([]string{"", grant.SourceMachine, grant.SourceMachine + "-renamed", "box", "mac", "box-renamed", "mac-renamed"}).Draw(t, "machine")
 		permission := rapid.SampledFrom([]string{"", proto.ModeDefault, "acceptEdits", "auto", proto.ModeBypass}).Draw(t, "permission")
 		capability := rapid.SampledFrom([]string{"", "workspace", "full", "readonly"}).Draw(t, "capability")
+		aliasMachines := rapid.Bool().Draw(t, "alias_machines")
 
 		effectiveMode := mode
 		var workspace *assistantwire.TaskWorkspace
@@ -241,6 +265,9 @@ func TestRapidBindWorkspaceStaysFailClosed(t *testing.T) {
 		}
 		cwd := cwdIn
 		same := func(a, b string) bool { return a == b }
+		if aliasMachines {
+			same = rapidMachineAlias
+		}
 		err := BindWorkspace(grant, "/home/user", "", launcher, host, tier, runDir, machine, permission, capability, same, &cwd, &workspace, readonlyGrant, resolved)
 
 		isolated := effectiveMode == assistantwire.WorkspaceModeNew || effectiveMode == assistantwire.WorkspaceModeScratch || effectiveMode == assistantwire.WorkspaceModeSpace
@@ -249,18 +276,21 @@ func TestRapidBindWorkspaceStaysFailClosed(t *testing.T) {
 		admitted := false
 		wantOK := true
 		if resolved != nil {
-			wantOK = admittedWorkspaceOracle(grant, nil, resolved, grant.ID, true, readonlyGrant, isolated)
+			wantOK = admittedWorkspaceOracle(grant, nil, resolved, grant.ID, true, readonlyGrant, isolated, aliasMachines)
 			admitted = isolated && resolved.Path == grant.ExecutionWorkspace
 		}
 		if wantOK {
+			machineMatch := machine != "" && grant.SourceMachine != "" &&
+				(aliasMachines && rapidMachineAlias(machine, grant.SourceMachine) ||
+					!aliasMachines && machine == grant.SourceMachine)
 			wantOK = validateExecutionGrantOracle(grant, launcher, host, tier, cwdIn, runDir,
-				machine != "" && same(machine, grant.SourceMachine), machine != "", permission, capability,
+				machineMatch, machine != "", permission, capability,
 				effectiveMode != assistantwire.WorkspaceModeNone && !admitted, effectiveMode == assistantwire.WorkspaceModeExisting, existing,
 				readonlyGrant, isolated)
 		}
 		if (err == nil) != wantOK {
-			t.Fatalf("BindWorkspace(grant=%+v readonly=%v mode=%q nil=%v existing=%q cwd=%q run=%q launcher=%q host=%q tier=%q machine=%q perm=%q cap=%q resolved=%+v) = %v, want ok=%v",
-				grant, readonlyGrant, mode, workspaceNil, existing, cwdIn, runDir, launcher, host, tier, machine, permission, capability, resolved, err, wantOK)
+			t.Fatalf("BindWorkspace(grant=%+v readonly=%v mode=%q nil=%v existing=%q cwd=%q run=%q launcher=%q host=%q tier=%q machine=%q perm=%q cap=%q resolved=%+v alias=%v) = %v, want ok=%v",
+				grant, readonlyGrant, mode, workspaceNil, existing, cwdIn, runDir, launcher, host, tier, machine, permission, capability, resolved, aliasMachines, err, wantOK)
 		}
 		if err != nil && !errors.Is(err, ErrExecutionPermissionChanged) {
 			t.Fatalf("unexpected error kind: %v", err)

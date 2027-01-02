@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,11 +19,11 @@ func displayedRevision(ctx context.Context) string {
 // codexTerminalQueueDispatch is whether a message sent to the terminal of a Codex goes to its app-server instead: the
 // one that runs the thread there has a turn under way.
 func (n *Node) codexTerminalQueueDispatch(ctx context.Context, id string) (bool, error) {
-	route, routed := sessionRouteFrom(ctx)
+	route, routed := sessionexec.RouteFrom(ctx)
 	if !routed || route.Kind != proto.SessionRouteTerminal {
 		return false, nil
 	}
-	if _, err := n.paneForRoute(id, route); err != nil {
+	if _, err := n.PaneForRoute(id, route); err != nil {
 		return false, err
 	}
 	c, t, err := n.codexPool.Owner(id)
@@ -33,17 +35,17 @@ func (n *Node) codexTerminalQueueDispatch(ctx context.Context, id string) (bool,
 // interrupted turn, which stops Codex from draining its queue, it starts the next one (#34268). After a turn that ended
 // by itself it is refused: Codex is about to run it.
 func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	c, t, err := n.codexPool.OwnerCtx(ctx, id)
-	if rpcCode(err) == codeRouteUnavailable {
+	if runtimeextras.RPCCode(err) == sessionexec.CodeRouteUnavailable {
 		return err
 	}
 	if err != nil || !c.Connected() || t.ID() == "" {
-		return refusal("send_now_unsupported", "This Codex conversation has no shared app-server route Persona can send through.", nil)
+		return sessionexec.Refusal("send_now_unsupported", "This Codex conversation has no shared app-server route Persona can send through.", nil)
 	}
 	want := displayedRevision(ctx)
 	queue := codexqueue.NewThread(c.Call, t.ID())
@@ -66,10 +68,10 @@ func (n *Node) sendCodexQueuedNow(ctx context.Context, id string) error {
 			c.QueueStarted(t, turn)
 		})
 	default:
-		err = refusal("send_now_unsupported", "The Codex turn just ended, so Send now cannot steer into it without starting a new turn.", nil)
+		err = sessionexec.Refusal("send_now_unsupported", "The Codex turn just ended, so Send now cannot steer into it without starting a new turn.", nil)
 	}
 	if err != nil {
-		if rpcCode(err) == "send_now_unrecognized" || rpcCode(err) == "nothing_queued" {
+		if runtimeextras.RPCCode(err) == "send_now_unrecognized" || runtimeextras.RPCCode(err) == "nothing_queued" {
 			c.RefreshQueue(t)
 		}
 		return err
@@ -88,7 +90,7 @@ func (n *Node) editCodexQueue(ctx context.Context, id string, keep []int, shown 
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := n.inputTurn(ctx, id)
+	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +100,7 @@ func (n *Node) editCodexQueue(ctx context.Context, id string, keep []int, shown 
 		return nil, err
 	}
 	if !c.Connected() || t.ID() == "" || t.Parent() != "" {
-		return nil, refusal("queue_edit_unsupported", "This Codex conversation has no writable app-server queue.", nil)
+		return nil, sessionexec.Refusal("queue_edit_unsupported", "This Codex conversation has no writable app-server queue.", nil)
 	}
 	queue := codexqueue.NewThread(c.Call, t.ID())
 	entry, err := edit.Find(ctx, queue)

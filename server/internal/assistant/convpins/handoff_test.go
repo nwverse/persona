@@ -71,6 +71,7 @@ type fakeHandoffHost struct {
 	transferCount int
 	transferCalls int
 	finishCalls   int
+	spaces        map[string]string // by conversation; unknown while "?"
 }
 
 func (f *fakeHandoffHost) Store() platform.Store          { return f.store }
@@ -81,6 +82,9 @@ func (f *fakeHandoffHost) Location(context.Context) *time.Location {
 }
 func (f *fakeHandoffHost) ConversationAvailable(context.Context, string, string) error {
 	return f.availableErr
+}
+func (f *fakeHandoffHost) ConversationSpace(_ context.Context, id string) (string, bool) {
+	return f.spaces[id], f.spaces[id] != "?"
 }
 func (f *fakeHandoffHost) ValidateSource(context.Context, string) (string, string, string, bool, error) {
 	return f.srcMachine, f.srcName, f.srcProject, f.srcHasHistory, f.srcErr
@@ -270,6 +274,49 @@ func TestDirectionHandoffRunAndPendingConsume(t *testing.T) {
 			t.Fatalf("failed CommitSwap must clear pending handoff, got:\n%s", got)
 		}
 	})
+}
+
+// The next lead is given the direction's history, so it must be in the space the history is from, and a space that
+// cannot be told is another one. Nothing is started, committed or kept for later.
+func TestHandoffStaysInItsSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to, target string
+		refused                bool
+	}{
+		{name: "both outside every space", target: "next"},
+		{name: "both in one space", from: "garden", to: "garden", target: "next"},
+		{name: "into a space", to: "garden", target: "next", refused: true},
+		{name: "out of a space", from: "garden", target: "next", refused: true},
+		{name: "between spaces", from: "garden", to: "finance", target: "next", refused: true},
+		{name: "target unknown", to: "?", target: "next", refused: true},
+		{name: "source unknown", from: "?", target: "next", refused: true},
+		{name: "a new conversation for one outside"},
+		{name: "a new conversation for one in a space", from: "garden", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var dh DirectionHandoff
+			host := &fakeHandoffHost{store: new(grouptest.Store), lang: i18n.En, srcMachine: "mac", srcHasHistory: true,
+				readSummary: "history of the space", targetID: "next", targetMachine: "mac", startID: "new", startMachine: "mac",
+				spaces: map[string]string{"old": tc.from, "next": tc.to}}
+			_, err := dh.Run(t.Context(), host, "old", assistantwire.DirectionHandoffRequest{
+				TargetConversationID: wireids.ConversationID(tc.target), Prompt: map[bool]string{true: "go on"}[tc.target == ""]})
+			if !tc.refused {
+				if err != nil || host.commitCalls != 1 {
+					t.Fatalf("handoff: %v, %d commits", err, host.commitCalls)
+				}
+				return
+			}
+			if !errors.Is(err, ErrHandoffSpace) || !errors.Is(err, ErrHandoffConflict) {
+				t.Fatalf("handoff: %v, want a refusal for the space", err)
+			}
+			if host.commitCalls != 0 || host.startedText != "" {
+				t.Fatalf("refused, yet %d commits and started with %q", host.commitCalls, host.startedText)
+			}
+			if got := dh.ConsumeForAgent(t.Context(), host, "next", "", "hi"); got != "hi" {
+				t.Fatalf("refused, yet the history waits for the target:\n%s", got)
+			}
+		})
+	}
 }
 
 func TestHandoffRequiresConfirmedTarget(t *testing.T) {

@@ -1,13 +1,8 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func elicitationInteraction(in hookInput, ix *proto.Interaction) bool {
-	return hooks.ElicitationInteraction(in, ix)
-}
 
 func elicitationOutput(ix proto.Interaction, res proto.Resolution) any {
 	if res.Dismiss || (res.Action != "accept" && res.Action != "decline" && res.Action != "cancel") {

@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
@@ -26,7 +26,7 @@ import (
 
 // gateCommandOf is the command a gate-proxy row went through and whether the row is one at all: "" with true is a row
 // that names none, or whose target cannot be read (null, an array, a number, no command).
-func gateCommandOf(row db.SentAsUser) (command string, gateRow bool) {
+func gateCommandOf(row connectorwire.SentAsUser) (command string, gateRow bool) {
 	if !isGateCall(row.Action) { // "METHOD /path", as the per-chat rules take it (chat_rules.go): not a tool's name or sent.record
 		return "", false
 	}
@@ -41,7 +41,7 @@ func gateCommandOf(row db.SentAsUser) (command string, gateRow bool) {
 // extension that provides c may be asked. It is part of recallCheck, so that a page of the ledger offers a recall only for
 // what a recall can ask about. A connector that no extension provides (a built-in one) passes unless the row is a gate
 // proxy's.
-func (h *Manager) recallOwnerCheck(c connector.Connector, row db.SentAsUser) *RecallError {
+func (h *Manager) recallOwnerCheck(c connector.Connector, row connectorwire.SentAsUser) *RecallError {
 	owner := h.extensions.ownerOf(c)
 	// The connector checks it again when it is asked (proc.Config.RecallNotBefore): this one is for the ledger's page.
 	if owner != nil && !owner.recallNotBefore.IsZero() && row.At.Before(owner.recallNotBefore) {

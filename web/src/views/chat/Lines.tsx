@@ -24,16 +24,18 @@ import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { SegmentView, type RenderTraceInput } from "./SegmentView";
 import { LatestReplyId } from "./latest-message-time";
-import { CompactDivider } from "./CompactDivider";
 import { t } from "../../i18n";
 import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
-import { turnErrorHelp } from "../after-paint";
+import { CompactDivider, turnErrorHelp } from "../after-paint";
+import { onDemand } from "../../lib/on-demand";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { summarizeBackgroundRound, supervisionRoundTaskTitle } from "./background-round-summary";
 import { rowLoading } from "../../ui/row-loading";
+
+const backgroundRoundSummary = onDemand(() => import("./background-round-summary"));
+export const preloadBackgroundRoundSummary = () => backgroundRoundSummary.load();
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPart(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
@@ -173,7 +175,8 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   const detail = useId();
   const [open, setOpen] = useExpanded(`${scope}supervision:${line.id}`);
   const ids = useMemo(() => lineItemIds(line), [line]);
-  const summary = useMemo(() => summarizeBackgroundRound(line), [line]);
+  const summaryMod = backgroundRoundSummary.useModule(true);
+  const summary = useMemo(() => summaryMod?.summarizeBackgroundRound(line), [summaryMod, line]);
   const source = line.source ?? { kind: line.foldCategory ?? "supervision" };
   const role = source.kind === "supervision";
   const rpgIcons = useRpgRoleIcons();
@@ -189,7 +192,7 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   }, manager);
   const name = activity ? resolvedRole.name : sourceLabel(source);
   const binding = activity ? roleActivityBinding(resolvedRole.engine, last?.replyModel?.answered) : undefined;
-  const taskTitle = useMemo(() => (activity && !summary ? supervisionRoundTaskTitle(line) : undefined), [activity, summary, line]);
+  const taskTitle = useMemo(() => (activity && !summary ? summaryMod?.supervisionRoundTaskTitle(line) : undefined), [activity, summary, summaryMod, line]);
   const title = activity
     ? (summary?.kind === "review"
         ? t("chat-supervision.activity_review", { title: summary.title })
@@ -462,7 +465,15 @@ function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAn
   const accountRestricted = info.code === ACCOUNT_RESTRICTED_CODE || turnErrorCode === ACCOUNT_RESTRICTED_CODE;
   const freshContext = compactKind === MEDIA_BUDGET_CODE || compactKind === CONTEXT_STALLED_CODE;
   let reason = fix ? fix.title : info.reason || t("chat-lines.reply_failed");
-  let sub = fix ? fix.detail : info.transient === true ? t("chat-lines.api_transient") : info.transient === false ? t("chat-lines.api_permanent") : "";
+  let sub = fix
+    ? fix.detail
+    : info.unconfirmed
+      ? t("lib-api-errors.unconfirmed_failure_hint")
+      : info.transient === true
+        ? t("chat-lines.api_transient")
+        : info.transient === false
+          ? t("chat-lines.api_permanent")
+          : "";
   if (accountRestricted) {
     reason = t("lib-api-errors.account_restricted");
     sub = t("chat-lines.api_permanent");

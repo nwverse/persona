@@ -28,7 +28,7 @@ func TestTaskExecutionResumesRuntimeOwnedConversation(t *testing.T) {
 		{"session_id": id, "cwd": dir, "launcher": "dsh", "started_by_persona": true, "status": "idle"},
 		{"session_id": uuid, "cwd": dir, "started_by_persona": true, "status": "idle"},
 	}})
-	waitFor(t, "runtime task listed", func() bool { _, _, ok := n.runtimes.rowOf(id); return ok })
+	waitFor(t, "runtime task listed", func() bool { _, _, ok := n.runtimes.RowOf(id); return ok })
 	if _, ok := recordtest.Get(n.state, id); ok {
 		t.Fatal("fixture must exercise runtime-only state")
 	}
@@ -91,7 +91,7 @@ func TestTaskExecutionResumesRuntimeOwnedConversation(t *testing.T) {
 	}
 	// A known runtime without authoritative execution metadata is uncertain, not a confirmed missing session.
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{}})
-	waitFor(t, "runtime list cleared", func() bool { _, _, ok := n.runtimes.rowOf(id); return !ok })
+	waitFor(t, "runtime list cleared", func() bool { _, _, ok := n.runtimes.RowOf(id); return !ok })
 	n.state.AbandonStart(id)
 	if err := send(id, dir, "dsh"); err == nil || strings.Contains(err.Error(), "is gone") || len(host.got("session.send")) != 9 {
 		t.Fatalf("uncertain runtime ownership was treated as gone or sent without validation: %v", err)

@@ -65,7 +65,7 @@ func (m *Machine) encodeKept(list []proto.Session, owner string, raws map[string
 // is connected, once for all of them. The lock is held until everything is queued, so what was recorded is what the
 // apps got last. The immutable kept list is its own version (keptListOf).
 func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
-	owner := h.machineOwner(m.cfg.ID)
+	owner := h.reg().MachineOwner(m.cfg.ID)
 	shown := h.deletions().Shown(m.cfg.ID, list)
 	enc := m.kept.Encode(shown, owner, m.rawsFor(list))
 	h.sessionsMu.Lock()
@@ -211,7 +211,7 @@ func (h *Hub) snapshotSessions(c *client, m *Machine) {
 	defer h.sessionsMu.Unlock()
 	kept := m.keptSessions()
 	visible := h.deletions().Shown(m.cfg.ID, kept)
-	rows := m.kept.Encode(visible, h.machineOwner(m.cfg.ID), m.rawsFor(kept))
+	rows := m.kept.Encode(visible, h.reg().MachineOwner(m.cfg.ID), m.rawsFor(kept))
 	var localized sessioncache.AttentionFrames
 	if !c.delta {
 		if visible == nil {

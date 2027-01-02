@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -74,14 +75,13 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 			cfg:     cfg,
 			version: "test",
 			logger:  log.New(io.Discard, "", 0),
-			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
 			store:   st,
 		}
 		testPush(h)
 		h.live = newLiveActivities(h)
 		h.public.id = id
-		setAdmin(h, AdminConfig{Access: accessAny})
+		setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessAny})
 
 		srv := httptest.NewTLSServer(h.routes())
 		port := srv.Listener.Addr().(*net.TCPAddr).Port
@@ -121,7 +121,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 	}
 	const machine = "synthetic-entry-machine"
 	center.h.cfg.Machines = []MachineConfig{{ID: machine, Kind: "local"}}
-	center.h.byID[machine] = &Machine{cfg: MachineConfig{ID: machine}}
+	center.h.reg().PutMachine(machine, &Machine{cfg: MachineConfig{ID: machine}})
 	route, err := centerStore.ShareRouting(ctx, centerID, machine, devicesOwner)
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +191,7 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 		return origin == entryOrigin && !dedicated
 	})
 
-	if got := center.h.devicesConfigFor(devicesOwner).SharePublicOrigin; got != entryOrigin {
+	if got := center.h.reg().ConfigForManager(devicesOwner).SharePublicOrigin; got != entryOrigin {
 		t.Fatalf("manager SharePublicOrigin = %q, want %q", got, entryOrigin)
 	}
 

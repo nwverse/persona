@@ -274,7 +274,7 @@ private struct AnswerPartWords: View {
     var message: String
 
     var body: some View {
-        LinkedMarkdown(plain: text.markdown, paths: text.paths, key: key)
+        LinkedMarkdown(plain: text.markdown, paths: text.paths, key: key, peopleCandidates: text.peopleCandidates)
             .markdownTheme(.persona)
             .readingContent()
             .environment(\.replyKey, message) // its quotes' folds, the lifted copy's too (as `AssistantText`)

@@ -2,7 +2,7 @@
 import { pinDraftPreview } from "../../test/composer-placements";
 import { act, StrictMode, useCallback, useRef, useState, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
@@ -151,6 +151,13 @@ function seedComment(draftKey: string, itemId: string, fullText: string, target:
   });
   return id;
 }
+
+// What the cases load on their way, so that none starts with its first load.
+beforeAll(() => Promise.all([
+  import("../../lib/image-scale"), import("../../lib/payload-images-idb"), import("../../lib/saved-prompts"), import("../../lib/selection-translation"),
+  import("../../lib/side-question-tabs"), import("../../ui/Markdown"), import("../shell/chat/Composer"), import("./CommentBar"), import("./ComposerOverlays"),
+  import("./ComposerQuoteBars"), import("./ForwardCard"), import("./staged-scroll"),
+]), 60_000);
 
 beforeEach(() => {
   highlightsMap = new Map();

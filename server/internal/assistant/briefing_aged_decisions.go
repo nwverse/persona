@@ -24,7 +24,7 @@ func (s *Service) agedDecisionBrief(ctx context.Context, now time.Time) string {
 		if a.WhyOwner != whyIrreversible || !agedTaskDecision(a, now) {
 			continue
 		}
-		t, ok := s.todoNow(w.todo)
+		t, ok := s.book().Now(w.todo)
 		if !ok || t.Supervision.StateOf(t) != todobook.ReviewNeedsUser || !a.Open(taskFacts(t)) {
 			continue
 		}

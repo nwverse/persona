@@ -258,6 +258,29 @@ func TestSkydiveIdleExternalHumanPreemptedWithoutVideoInterrupts(t *testing.T) {
 	}
 }
 
+func TestReconcileHubErrorAfterResetPreservesEpochAndDowngrades(t *testing.T) {
+	hub := newFakeHub(t)
+	_, conv, _ := skydiveAutopilotCall(t, hub)
+	sk := queueOneVideoFrame(t, conv)
+	sk.HumanPreempted(9)
+	sk.Reconcile(skydivecore.State{Mode: skydivecore.ModeCopilot, Phase: skydivecore.PhaseRunning, Generation: 1, HumanEpoch: 12})
+	if st := sk.Snapshot(); st.Phase != skydivecore.PhaseRunning || st.HumanPreempted || st.HumanEpoch != 12 {
+		t.Fatalf("owner reset state = %+v", st)
+	}
+	reconcileHubError(sk, string(skydivecore.CodeHumanPreempted), "human preempted")
+	if st := sk.Snapshot(); st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 12 {
+		t.Fatalf("epochless human_preempted error after reset = %+v", st)
+	}
+	sk.Reconcile(skydivecore.State{Mode: skydivecore.ModeCopilot, Phase: skydivecore.PhaseRunning, Generation: 2, HumanEpoch: 15})
+	reconcileHubError(sk, string(skydivecore.CodePaused), "paused")
+	if st := sk.Snapshot(); st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 15 {
+		t.Fatalf("epochless paused error after reset = %+v", st)
+	}
+	if queued := sk.VideoStats().Queued; queued != 0 {
+		t.Fatalf("queued after epochless paused error = %d, want 0", queued)
+	}
+}
+
 func TestSkydiveIdleExternalModeChangePushesStateToApp(t *testing.T) {
 	hub := newFakeHub(t)
 	a, _, up, sk := skydiveVideoOffCall(t, hub)

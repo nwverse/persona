@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -350,15 +351,19 @@ func TestExecutionPoolStickyContinuesAndAdmissionCap(t *testing.T) {
 	}
 
 	// 2. Sticky continuation: applyTaskPool prefers the previous todo's linked agent machine (m2).
-	s.todos.mu.Lock()
-	if s.todos.todos == nil {
-		s.todos.todos = map[string]*Todo{}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_prev": {
+		ID: "todo_prev",
+	}})
+	_, err := s.book().LinkAgent(ctx, todobook.NewAgentLinkRequest(
+		todobook.WithAgentLinkRequestTodoID("todo_prev"),
+		todobook.WithAgentLinkRequestMachineID("m2"),
+		todobook.WithAgentLinkRequestSessionID("s_prev"),
+		todobook.WithAgentLinkRequestSource("test"),
+		todobook.WithAgentLinkRequestStoreLink(func(time.Time) ([]string, error) { return nil, nil }),
+	))
+	if err != nil {
+		t.Fatalf("seed continuation agent: %v", err)
 	}
-	s.todos.todos["todo_prev"] = &Todo{
-		ID:     "todo_prev",
-		Agents: []TodoAgent{{MachineID: "m2", SessionID: "s_prev"}},
-	}
-	s.todos.mu.Unlock()
 	contTask := PlanTask{Pool: "coding", Continues: "todo_prev"}
 	if err := s.applyTaskPool(ctx, &contTask); err != nil {
 		t.Fatalf("applyTaskPool continues: %v", err)

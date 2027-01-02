@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
@@ -96,7 +97,7 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 			if route == "admin/relay" {
 				const csrf = "revocation-test-csrf"
 				session := "revocation-test-" + randomHex(16)
-				sessionHash := sha256Hex(session)
+				sessionHash := httpauth.SHA256Hex(session)
 				if err := store.CreateAdminSession(ctx, db.AdminSession{IDHash: sessionHash, CSRF: csrf, ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 					t.Fatal(err)
 				}

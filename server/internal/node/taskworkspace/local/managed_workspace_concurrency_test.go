@@ -17,10 +17,8 @@ type blockingManagedHost struct {
 }
 
 func (h *blockingManagedHost) RealPath(p string) (string, error) { return realPath(p), nil }
-func (h *blockingManagedHost) VisiblePath(p string) string       { return p }
 func (h *blockingManagedHost) OffLimitsResolved(string) error    { return nil }
 func (h *blockingManagedHost) SessionScopeAllows(string) bool    { return true }
-func (h *blockingManagedHost) HomeSpelling(string) string        { return "" }
 func (h *blockingManagedHost) GuardAgentDirectory(_ context.Context, _ string) error {
 	if h.guards.Add(1) == 1 {
 		h.once.Do(func() { close(h.entered) })

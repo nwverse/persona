@@ -1,4 +1,5 @@
 #if os(iOS)
+import PersonaWire
 import SwiftUI
 
 /// Editing a text file (#5829): the editor under Cancel and Save. Cancel with changes asks first; Save writes only over

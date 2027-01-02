@@ -101,7 +101,7 @@ func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall,
 			if *book == nil {
 				*book = make(WorkReceipts)
 			}
-			(*book)[channelroute.AnchorID(v.ID, reply.ReplyTo)] = workReceipt{Channel: v.ID, Plugin: v.Plugin, Session: session, Receipt: receipt}
+			(*book)[channel.AnchorID(v.ID, reply.ReplyTo)] = workReceipt{Channel: v.ID, Plugin: v.Plugin, Session: session, Receipt: receipt}
 			if saveErr := p.SaveStateLocked(ctx); err == nil {
 				err = saveErr
 			}

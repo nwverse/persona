@@ -36,6 +36,26 @@ func TestIdentityHelpers(t *testing.T) {
 	if len(id) != 37 || id[:5] != "c0de-" || id != SourceID("/tmp/home", "raw", "/tmp/legacy") {
 		t.Fatalf("opaque source id = %q", id)
 	}
+	if !IsOpaqueSourceID(id) {
+		t.Fatalf("IsOpaqueSourceID(%q) = false, want true", id)
+	}
+	match := OpaqueThreadMatcher(id, "/tmp/legacy", []string{"/tmp/home"})
+	if !match(id) || !match("raw") || match("other") {
+		t.Fatalf("OpaqueThreadMatcher did not match expected ids for %q", id)
+	}
+	for _, bad := range []string{
+		"", "c0de-", "c0de-1234",
+		"c0de-0000000000000000000000000000000",
+		"c0de-000000000000000000000000000000000",
+		"c0de-00000000-0000-0000-0000-00000000",
+		"c0de-0000000000000000000000000000000A",
+		"c0de-0000000000000000000000000000000g",
+		"11111111-2222-3333-4444-555555555555",
+	} {
+		if IsOpaqueSourceID(bad) {
+			t.Fatalf("IsOpaqueSourceID(%q) = true, want false", bad)
+		}
+	}
 }
 
 func TestMergeControlServersKeepsDistinctJoins(t *testing.T) {

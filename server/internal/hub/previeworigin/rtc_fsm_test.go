@@ -51,11 +51,11 @@ func TestRTCFSMTransitions(t *testing.T) {
 	if st := m.Offer(base.Add(3*time.Second), 1, 6); !st.Accepted || st.To != RTCStateWebRTC {
 		t.Fatalf("renegotiation offer = %+v, want accepted and webrtc", st)
 	}
-	if st := m.Degrade(base.Add(3*time.Second), 1, 7, RTCFallbackError); !st.Accepted || st.From != RTCStateWebRTC || st.To != RTCStateDegradedCDP || st.Reason != RTCFallbackError {
+	if st := m.Degrade(base.Add(3*time.Second), 1, 7, string(RTCFallbackError)); !st.Accepted || st.From != RTCStateWebRTC || st.To != RTCStateDegradedCDP || st.Reason != string(RTCFallbackError) {
 		t.Fatalf("degrade = %+v, want webrtc -> degraded_cdp/error", st)
 	}
 	// Degraded is terminal for transport: a fresh offer never restores WebRTC.
-	if st := m.Offer(base.Add(3*time.Second), 1, 8); !st.Accepted || st.To != RTCStateDegradedCDP || st.Reason != RTCFallbackError {
+	if st := m.Offer(base.Add(3*time.Second), 1, 8); !st.Accepted || st.To != RTCStateDegradedCDP || st.Reason != string(RTCFallbackError) {
 		t.Fatalf("offer after degrade = %+v, want degraded_cdp kept", st)
 	}
 	if st := m.Close(); !st.Changed || st.To != RTCStateClosed || st.Reason != RTCCloseReason {
@@ -80,7 +80,7 @@ func TestRTCFSMTimeoutAndExplicitFallbacks(t *testing.T) {
 		if st := m.Tick(base.Add(RTCConnectTimeout - time.Millisecond)); st.To != RTCStateConnecting {
 			t.Fatalf("tick before deadline = %+v, want connecting", st)
 		}
-		if st := m.Tick(base.Add(RTCConnectTimeout)); st.To != RTCStateDegradedCDP || st.Reason != RTCFallbackICETimeout || st.From != RTCStateConnecting {
+		if st := m.Tick(base.Add(RTCConnectTimeout)); st.To != RTCStateDegradedCDP || st.Reason != string(RTCFallbackICETimeout) || st.From != RTCStateConnecting {
 			t.Fatalf("tick at deadline = %+v, want connecting -> degraded_cdp/ice_timeout", st)
 		}
 		if st := m.Connected(base.Add(RTCConnectTimeout), 1, 2); st.To != RTCStateDegradedCDP {
@@ -89,7 +89,7 @@ func TestRTCFSMTimeoutAndExplicitFallbacks(t *testing.T) {
 	})
 
 	t.Run("explicit capability and error fallback from idle", func(t *testing.T) {
-		for _, reason := range []string{RTCFallbackCapabilityAbsent, RTCFallbackError, RTCFallbackUnsupported} {
+		for _, reason := range []string{string(RTCFallbackCapabilityAbsent), string(RTCFallbackError), string(RTCFallbackUnsupported)} {
 			m := NewRTCMachine(RTCOptions{Capable: true})
 			st := m.Degrade(base, 1, 1, reason)
 			if st.To != RTCStateDegradedCDP || st.Reason != reason || st.From != RTCStateIdle {
@@ -98,14 +98,14 @@ func TestRTCFSMTimeoutAndExplicitFallbacks(t *testing.T) {
 		}
 		// An unknown or empty reason normalizes to error instead of leaving a vague state.
 		m := NewRTCMachine(RTCOptions{Capable: true})
-		if st := m.Degrade(base, 1, 1, "nonsense"); st.To != RTCStateDegradedCDP || st.Reason != RTCFallbackError {
+		if st := m.Degrade(base, 1, 1, "nonsense"); st.To != RTCStateDegradedCDP || st.Reason != string(RTCFallbackError) {
 			t.Fatalf("unknown degrade reason = %+v, want error", st)
 		}
 	})
 
 	t.Run("capability absent starts on cdp", func(t *testing.T) {
 		m := NewRTCMachine(RTCOptions{Capable: false})
-		if m.State() != RTCStateDegradedCDP || m.Reason() != RTCFallbackCapabilityAbsent {
+		if m.State() != RTCStateDegradedCDP || m.Reason() != string(RTCFallbackCapabilityAbsent) {
 			t.Fatalf("capability-absent machine = %s/%q, want degraded_cdp/capability_absent", m.State(), m.Reason())
 		}
 		if st := m.Offer(base, 1, 1); st.To != RTCStateDegradedCDP {
@@ -168,12 +168,12 @@ func TestRTCFSMNoDeadlockAndMonotonicRapid(t *testing.T) {
 		if prevRank < 0 {
 			rt.Fatalf("initial state %q is not in the closed set", m.State())
 		}
-		if !capable && (m.State() != RTCStateDegradedCDP || m.Reason() != RTCFallbackCapabilityAbsent) {
+		if !capable && (m.State() != RTCStateDegradedCDP || m.Reason() != string(RTCFallbackCapabilityAbsent)) {
 			rt.Fatalf("capability-absent start = %s/%q", m.State(), m.Reason())
 		}
 		steps := rapid.IntRange(1, 60).Draw(rt, "steps")
 		ops := []string{"offer", "answer", "candidate", "connected", "degrade", "tick", "close"}
-		reasons := []string{RTCFallbackCapabilityAbsent, RTCFallbackICETimeout, RTCFallbackError, RTCFallbackUnsupported, "", "bogus"}
+		reasons := []string{string(RTCFallbackCapabilityAbsent), string(RTCFallbackICETimeout), string(RTCFallbackError), string(RTCFallbackUnsupported), "", "bogus"}
 		for i := 0; i < steps; i++ {
 			at = at.Add(time.Duration(rapid.IntRange(0, 2000).Draw(rt, "dtMs")) * time.Millisecond)
 			epoch := rapid.Uint64Range(0, 3).Draw(rt, "epoch")
@@ -253,7 +253,7 @@ func TestRTCFSMTimeoutBoundedRapid(t *testing.T) {
 		if st := m.Tick(start.Add(timeout - time.Nanosecond)); st.To != RTCStateConnecting {
 			rt.Fatalf("tick just before deadline = %+v, want connecting", st)
 		}
-		if st := m.Tick(start.Add(timeout)); st.From != RTCStateConnecting || st.To != RTCStateDegradedCDP || st.Reason != RTCFallbackICETimeout {
+		if st := m.Tick(start.Add(timeout)); st.From != RTCStateConnecting || st.To != RTCStateDegradedCDP || st.Reason != string(RTCFallbackICETimeout) {
 			rt.Fatalf("tick at deadline = %+v, want degraded_cdp/ice_timeout", st)
 		}
 		if st := m.Offer(start.Add(timeout+time.Second), epoch+1, generation); st.To != RTCStateDegradedCDP {
@@ -291,7 +291,7 @@ func TestRTCFSMStaleGenerationRejectedRapid(t *testing.T) {
 			case "connected":
 				st = m.Connected(at, epoch, generation)
 			case "degrade":
-				st = m.Degrade(at, epoch, generation, RTCFallbackError)
+				st = m.Degrade(at, epoch, generation, string(RTCFallbackError))
 			}
 			if st.Accepted != fresh {
 				rt.Fatalf("step %d (%s epoch=%d generation=%d): Accepted=%v, want %v (last %d/%d)",
@@ -328,13 +328,13 @@ func TestRTCFSMCapabilityAbsentFallsBackToCDPRapid(t *testing.T) {
 		}
 		// New hub + old node: CDP fallback with capability_absent, signaling never routed.
 		d := NegotiateRTCTransport(true, caps)
-		if d.Transport != RTCTransportCDP || d.Fallback != RTCFallbackCapabilityAbsent || d.Routed {
+		if d.Transport != RTCTransportCDP || string(d.Fallback) != string(RTCFallbackCapabilityAbsent) || d.Routed {
 			rt.Fatalf("old node negotiation = %+v, want cdp/capability_absent", d)
 		}
 		// Old hub + new node: no signaling route, stays on CDP.
 		withRTC := append(append([]string{}, caps...), nodeproto.PreviewWebRTCV1)
 		dOld := NegotiateRTCTransport(false, withRTC)
-		if dOld.Transport != RTCTransportCDP || dOld.Fallback != RTCFallbackHubLegacy || dOld.Routed {
+		if dOld.Transport != RTCTransportCDP || string(dOld.Fallback) != string(RTCFallbackHubLegacy) || dOld.Routed {
 			rt.Fatalf("old hub negotiation = %+v, want cdp/hub_legacy", dOld)
 		}
 		// New hub + new node: WebRTC signaling is routed.
@@ -344,7 +344,7 @@ func TestRTCFSMCapabilityAbsentFallsBackToCDPRapid(t *testing.T) {
 		}
 
 		m := NewRTCMachine(RTCOptions{Capable: false, Timeout: time.Second})
-		if m.State() != RTCStateDegradedCDP || m.Reason() != RTCFallbackCapabilityAbsent {
+		if m.State() != RTCStateDegradedCDP || m.Reason() != string(RTCFallbackCapabilityAbsent) {
 			rt.Fatalf("capability-absent start = %s/%q", m.State(), m.Reason())
 		}
 		at := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -408,7 +408,7 @@ func TestRTCFSMConcurrentNoDeadlock(t *testing.T) {
 				case 3:
 					m.Connected(at, epoch, gen)
 				case 4:
-					m.Degrade(at, epoch, gen, RTCFallbackError)
+					m.Degrade(at, epoch, gen, string(RTCFallbackError))
 				case 5:
 					m.Tick(at)
 				case 6:

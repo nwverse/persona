@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,7 +59,8 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 	if _, err := single.handle(context.Background(), proto.MethodSecretStage, json.RawMessage(`{"check":true}`)); err == nil || !strings.Contains(err.Error(), "resident") {
 		t.Fatalf("one connection's node took a hand-off: %v", err)
 	}
-	if caps := (&Node{handsOn: newResidentShare().kept}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
+	resident := joinTestResident(&Node{}, newResidentShare())
+	if caps := resident.capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
 		t.Fatalf("a resident node: %v", caps)
 	}
 }
@@ -92,7 +95,7 @@ func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		line := start.Command(n.claudeCommandLine(claudeLaunch{Launcher: name}, "--session-id x", shellQuote), n.launcherConfig().LauncherCommandQ(name, shellQuote), n.bin, shellQuote)
+		line := start.Command(n.claudeCommandLine(termherdr.Launch{Launcher: name}, "--session-id x", shellQuote), n.launcherConfig().LauncherCommandQ(name, shellQuote), n.bin, shellQuote)
 		if !strings.HasPrefix(line, want[0]+ticket+want[1]) {
 			t.Errorf("%s: %s", name, line)
 		}
@@ -100,7 +103,7 @@ func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
 	}
 	ticket := stagedTicket(t, n)
 	for _, name := range []string{"cx", "cx-alias", "rt", "lost-script", "not-listed", "ca;rm"} {
-		if _, err := secrets.Process().Reserve(ticket, "claude", "", n.secretLauncher(name)); rpcCode(err) != "secret_env_agent" {
+		if _, err := secrets.Process().Reserve(ticket, "claude", "", n.secretLauncher(name)); runtimeextras.RPCCode(err) != "secret_env_agent" {
 			t.Errorf("%s took a hand-off: %v", name, err)
 		}
 	}

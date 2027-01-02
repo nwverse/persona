@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -24,11 +25,6 @@ import (
 // ownerWords is the queue of the owner's words (ownerwords) with this service as its host; it holds no state.
 func (s *Service) ownerWords() ownerwords.Words {
 	return ownerwords.New(s, ownerwords.WithNodeCaller(s))
-}
-
-// ownerWordsProgress is the owner's-words progress card's port (ownerwords/progress), whose form a view action may be.
-func (s *Service) ownerWordsProgress() modapi.OwnerWordsProgressPort {
-	return s.moduleRuntime.Current().Kernel().OwnerWordsProgress()
 }
 
 // noteOwnerAgentInput records an owner message that AgentInput says to keep, and queues its words and known session
@@ -58,9 +54,11 @@ func (h ownerWordsHost) TriageSetting(ctx context.Context, key string) []byte {
 	return h.s.settings(ctx).Modules.Of(key)
 }
 
+// supervisequeue.SigOwnerWords tells a supervisor the owner's new words the triage attached to its task waiting on the owner (#29394).
+
 // Supervisor is where a supervision message about task goes ("" unsupervised); WakeSupervisor sends one (triage/wake.go).
 func (h ownerWordsHost) Supervisor(ctx context.Context, task string) string {
-	if t, ok := h.s.todoNow(task); ok && t.Supervision != nil {
+	if t, ok := h.s.book().Now(task); ok && t.Supervision != nil {
 		return h.s.digestTarget(ctx, h.s.settings(ctx), supervisequeue.Signal{Todo: task, Kind: supervisequeue.SigOwnerWords})
 	}
 	return ""
@@ -89,9 +87,12 @@ func (h ownerWordsHost) CreateTask(ctx context.Context, id, title, notes, projec
 func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Time) []proto.Session {
 	list, main := h.s.searchIndex().Conversations(ctx) // the older ones too: the live list keeps a week (#25046)
 	out := list[:0]
+	cfg := h.s.settings(ctx)
+	titles, _ := h.s.titles.Snapshot()
+	names := botcard.DisplayNames(h.s.directionSessionNames(ctx, cfg, titles), list, func(c proto.Session) string { return conversationName(c, main) })
 	for _, c := range list {
 		if (c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(c) != SpaceHealth {
-			c.Title = conversationName(c, main)
+			c.Title = names[c.SessionID]
 			out = append(out, c)
 		}
 	}
@@ -102,7 +103,7 @@ func (h ownerWordsHost) PersonaConversations(ctx context.Context, since time.Tim
 // fence the index holds.
 func (s *Service) searchOwnerLines(ctx context.Context, c proto.Session, rows []db.SearchItemRow, items []proto.Item) {
 	s.ownerWords().ConversationLines(ctx, c,
-		func() string { return conversationName(c, s.settings(ctx).Main) },
+		func() string { return s.conversationDisplayName(ctx, c, s.settings(ctx)) },
 		rows, items, time.Now().Add(-workKeep))
 }
 
@@ -124,13 +125,16 @@ func (h ownerWordsHost) activityReader() conversationReader {
 }
 
 func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]string]string, error) {
-	list, main, err := h.activityReader().list(ctx, true)
+	list, _, err := h.activityReader().list(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 	titles := make(map[[2]string]string, len(list))
+	cfg := h.s.settings(ctx)
+	saved, _ := h.s.titles.Snapshot()
+	names := botcard.DisplayNames(h.s.directionSessionNames(ctx, cfg, saved), list, func(c proto.Session) string { return conversationName(c, cfg.Main) })
 	for _, session := range list {
-		titles[[2]string{session.MachineID, session.SessionID}] = conversationName(session, main)
+		titles[[2]string{session.MachineID, session.SessionID}] = names[session.SessionID]
 	}
 	return titles, nil
 }
@@ -190,7 +194,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
 		return nil, nil, err
 	}
-	p, err := h.s.todoViewsOf(ctx, h.s.todos.aroundIDs(ids), h.s.viewBook.Now())
+	p, err := h.s.todoViewsOf(ctx, h.s.book().AroundIDs(ids), h.s.viewBook.Now())
 	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 

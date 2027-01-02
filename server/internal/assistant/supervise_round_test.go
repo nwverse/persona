@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/channel"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -40,7 +42,7 @@ const (
 )
 
 // newRoundService adds an in-memory store for archiving retired supervisors.
-func newRoundService(t *testing.T) (*Service, *fakeHub, Todo, Store) {
+func newRoundService(t *testing.T) (*Service, *fakeHub, todobook.Todo, Store) {
 	t.Helper()
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newBackgroundServiceOn(t, st)
@@ -812,7 +814,7 @@ func TestBackgroundRoundLease(t *testing.T) {
 			}
 			noOps := 1
 			if paged {
-				_, exists := s.todoNow(todo.ID)
+				_, exists := s.book().Now(todo.ID)
 				failSupervisionIf(t, exists, "memory-only task survived restart")
 				noOps = 0
 			}
@@ -1154,7 +1156,7 @@ func TestBackgroundRoundObservation(t *testing.T) {
 				deliver := func(label string) {
 					signal := supervisequeue.Signal{Kind: supervisequeue.SigIdle, Todo: label}
 					if entry == "owner" {
-						putTodo(s, Todo{ID: label, Supervision: &Supervision{}})
+						putTodo(s, todobook.Todo{ID: label, Supervision: &todobook.Supervision{}})
 						signal.Kind = supervisequeue.SigAllStopped
 					}
 					msg := roundMessage(signal)
@@ -1429,7 +1431,7 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 
 	// Working: it stays, and the explicitly legacy wake queues for it.
 	listRound(f, old, proto.StatusWorking, false)
-	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = ""; return true })
+	_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = ""; return true })
 	requireSupervisionOK(t, err)
 	wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigStalled, Key: "k1", Minutes: 50})
 	during := s.settings(ctx).BackgroundSupervisor
@@ -1504,7 +1506,7 @@ func TestRoundToolSet(t *testing.T) {
 		return got
 	}
 	failSupervisionIf(t, slices.Contains(names(toolSetSupervise), channelroute.ReplyTool), "a supervision round without a channel request lists channel_reply")
-	anchors := channelroute.Anchors(nil).With("server", "conv1", assistantwire.ChannelAnchor{
+	anchors := channel.Anchors(nil).With("server", "conv1", assistantwire.ChannelAnchor{
 		Contribution: "examplechat", ChatID: "chat", ReplyTo: "request", Sequence: 1,
 	})
 	if err := s.store().PutSetting(t.Context(), channelbook.StateKey, storedChannels{ChannelAnchor: anchors}); err != nil {

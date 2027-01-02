@@ -155,7 +155,7 @@ func TestScheduleDefaultsWhenNothingStored(t *testing.T) {
 
 func TestUntilDoesNotStopAOneOff(t *testing.T) {
 	h, _ := untilServiceSK(t)
-	h.host.(*hostST).f.runRetry = time.Hour // the failed start's retry is not this test
+	h.SchedState().RunRetry = time.Hour // the failed start's retry is not this test
 	now := time.Now()
 	at := now.Add(-time.Minute)
 	setTasks(h, Task{ID: "f", Title: "提醒", Prompt: "y", Repeat: RepeatOnce, At: at,

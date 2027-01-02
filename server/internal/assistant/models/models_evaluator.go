@@ -204,7 +204,7 @@ func (e modelEvaluator) rootBaseline(p ModelPurpose) (assistantwire.ModelBinding
 	}
 	if p.ID == "assistant" {
 		if e.persisted != nil {
-			launcher, ok := s.host.SavedEffectiveLauncher(ctx)
+			launcher, ok := s.savedEffectiveLauncher(ctx)
 			if !ok {
 				return assistantwire.ModelBinding{}, "", errors.New("the assistant's settings could not be read")
 			}
@@ -212,7 +212,7 @@ func (e modelEvaluator) rootBaseline(p ModelPurpose) (assistantwire.ModelBinding
 		}
 		if e.providerOnly {
 			// Preview and a no-op rollback must leave the live settings cache untouched.
-			return assistantwire.ModelBinding{Provider: LauncherProvider(s.host.AssistantDefaultLauncher(ctx))}, Mc(l, "source_assistant_default"), nil
+			return assistantwire.ModelBinding{Provider: LauncherProvider(s.assistantDefaultLauncher(ctx))}, Mc(l, "source_assistant_default"), nil
 		}
 		return assistantwire.ModelBinding{Provider: "launcher." + s.host.Settings(ctx).launcher}, Mc(l, "source_assistant_default"), nil
 	}

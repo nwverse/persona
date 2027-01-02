@@ -249,10 +249,24 @@ func StrongerFirstMsgRelay(prev, next string) string {
 	return p
 }
 
+func isExplicitSessionOverride(reason string) bool {
+	sr := strings.TrimSpace(reason)
+	return sr == "explicit_override" || strings.HasPrefix(sr, "explicit_override:")
+}
+
+func ExplicitAutomatedSessionOverride(prev, next SessionQuoteHint) (SessionClass, string, bool) {
+	for _, h := range []SessionQuoteHint{prev, next} {
+		if isExplicitSessionOverride(h.StickyBy) && isManagedSessionClass(h.SessionClass) {
+			return h.SessionClass, h.StickyBy, true
+		}
+	}
+	return "", "", false
+}
+
 // ResolveSessionProvenance combines persisted session metadata and current-turn input
 // into one (SessionClass, reason, managed) judgment; unknown sessions fail closed.
 func ResolveSessionProvenance(savedClass SessionClass, savedReason string, savedByPersona bool, live SessionStructuralInput, rules *SessionProvenanceRules) (SessionClass, string, bool) {
-	if sr := strings.TrimSpace(savedReason); sr == "explicit_override" || strings.HasPrefix(sr, "explicit_override:") || sr == "platform_started_by_persona_false_user_first" {
+	if isExplicitSessionOverride(savedReason) || strings.TrimSpace(savedReason) == "platform_started_by_persona_false_user_first" {
 		return savedClass, savedReason, savedByPersona || isManagedSessionClass(savedClass)
 	}
 	live.ByPersona = live.ByPersona || savedByPersona
@@ -288,30 +302,41 @@ func isPersonaDispatchedHint(hint SessionQuoteHint) bool {
 func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) EvidenceSessionProvenance {
 	// A per-message unresolved-speaker mark is decisive: session metadata may neither promote
 	// that row to owner nor turn it into a definite non-owner/automated row.
-	if strings.TrimSpace(ev.Speaker) == norm.UnverifiedSpeaker {
+	speaker := strings.TrimSpace(ev.Speaker)
+	if speaker == norm.UnverifiedSpeaker {
 		return EvidenceSessionProvenance{Unverified: true}
 	}
-	if isPersonaDispatchedHint(hint) ||
-		isManagedSessionClass(hint.SessionClass) || ev.Authority == AuthAutomatedDispatch ||
-		isManagedSessionClass(ev.SessionClass) {
+	revoked := strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy
+	evClass := ev.SessionClass
+	if !evClass.Valid() {
+		evClass = ""
+	}
+	// Explicit dispatch/relay marks cannot be overridden by a row's old class.
+	ownerRow := ev.Who == WhoSelf && strings.EqualFold(strings.TrimSpace(ev.Role), "user") &&
+		!ev.Reported && ev.Authority != AuthReportedByOther && ev.Authority != AuthAIInferred
+	overrideDispatch := ownerRow && evClass == SessionDirectHuman && !IsNonOwnerOrUnverifiedSpeaker(speaker) && !revoked &&
+		!isExplicitSessionOverride(hint.StickyBy) &&
+		(hint.SessionClass == SessionDispatchedTask || hint.SessionClass == SessionMetaDev)
+	if isPersonaDispatchedHint(hint) || ev.Authority == AuthAutomatedDispatch ||
+		isManagedSessionClass(evClass) || (isManagedSessionClass(hint.SessionClass) && !overrideDispatch) {
 		cls := hint.SessionClass
-		if !isManagedSessionClass(cls) && isManagedSessionClass(ev.SessionClass) {
-			cls = ev.SessionClass
+		if !isManagedSessionClass(cls) && isManagedSessionClass(evClass) {
+			cls = evClass
 		}
 		if cls == "" {
-			cls = ev.SessionClass
+			cls = evClass
 		}
 		if cls == "" {
 			cls = SessionDispatchedTask
 		}
 		return EvidenceSessionProvenance{Class: cls, Managed: true}
 	}
-	if hint.SessionClass == "" && strings.TrimSpace(hint.StickyBy) == ReasonRevokedUnverifiedLegacy {
+	if revoked || IsNonOwnerOrUnverifiedSpeaker(speaker) {
 		return EvidenceSessionProvenance{Unverified: true}
 	}
 	// Only the evidence row's own class can fill the effective class. Session hints remain
 	// exclusion signals above, but must not promote an old row whose own class is empty.
-	cls := ev.SessionClass
+	cls := evClass
 	if strings.TrimSpace(ev.Source) == SrcAgent && cls == "" && strings.Contains(strings.ToLower(strings.TrimSpace(ev.Ref)), "enkeep.ses_") {
 		return EvidenceSessionProvenance{LegacyEnkeep: true}
 	}

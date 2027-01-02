@@ -3,12 +3,13 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
@@ -37,7 +38,7 @@ func TestCodexWriterLockHeldInRealFlockOnExistingFile(t *testing.T) {
 
 	// Cold pass caches lockDir names and sees the existing file unlocked.
 	pass, _, reads := countedPollDirNamesPass(t, n, at)
-	if n.codexWriterLockHeldIn(src, pass.codexFacts()) || reads[lockDir] != 1 {
+	if n.handoff().OS.Held(src, n.inspectRound(pass.codexFacts())) || reads[lockDir] != 1 {
 		t.Fatalf("cold pass reported unlocked file held or wrong read count: reads=%d", reads[lockDir])
 	}
 
@@ -53,7 +54,7 @@ func TestCodexWriterLockHeldInRealFlockOnExistingFile(t *testing.T) {
 
 	// Warm pass uses cached lockDir names (0 dir reads) yet STILL flock-probes the existing file and sees it held.
 	pass, _, reads = countedPollDirNamesPass(t, n, at.Add(time.Second))
-	if !n.codexWriterLockHeldIn(src, pass.codexFacts()) || reads[lockDir] != 0 {
+	if !n.handoff().OS.Held(src, n.inspectRound(pass.codexFacts())) || reads[lockDir] != 0 {
 		t.Fatalf("warm pass missed real flock on existing lock file (reads=%d)", reads[lockDir])
 	}
 
@@ -62,7 +63,7 @@ func TestCodexWriterLockHeldInRealFlockOnExistingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	pass, _, reads = countedPollDirNamesPass(t, n, at.Add(2*time.Second))
-	if n.codexWriterLockHeldIn(src, pass.codexFacts()) || reads[lockDir] != 0 {
+	if n.handoff().OS.Held(src, n.inspectRound(pass.codexFacts())) || reads[lockDir] != 0 {
 		t.Fatalf("warm pass missed flock release on existing lock file (reads=%d)", reads[lockDir])
 	}
 }

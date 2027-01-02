@@ -5,6 +5,8 @@
  * Zero ArkUI dependencies so host Node test suites can import directly.
  */
 
+import { BackgroundProjection } from './BackgroundProjection.ts';
+import type { ProjectionWorker } from './BackgroundProjection.ts';
 import type { SearchTextPart } from './PhoneSearchExcerpt.ts';
 import { phoneSearchExcerpt, searchHitRanges } from './PhoneSearchExcerpt.ts';
 
@@ -439,6 +441,56 @@ export function localAssistantChatMatches<T extends AssistantSearchSessionInput>
   return filtered.slice().sort((a: T, b: T) => sessionTimestamp(b) - sessionTimestamp(a));
 }
 
+const sessionOrder = new BackgroundProjection();
+
+export function bindSessionSearchCore(worker: ProjectionWorker | undefined): void {
+  sessionOrder.bind(worker);
+}
+
+export function clearSessionSearchCore(): void {
+  sessionOrder.clear();
+}
+
+// Local Agents search matches literal words, not palette operators, and sorts by recency alone.
+// Rank the already matched rows with an empty query and one activity class. Ordinal keys preserve
+// stable millisecond ties and let a cached permutation address only this call's original objects.
+function coreSessionOrder<T extends AssistantSearchSessionInput>(matches: readonly T[]): T[] | undefined {
+  if (!sessionOrder.enabled || matches.length < 2 || matches.length > 128) return undefined;
+  const times: number[] = [];
+  const sessions: Record<string, Object>[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    if ((matches[i].updated_at || '').length > 64) return undefined;
+    const time = sessionTimestamp(matches[i]);
+    if (time < 0 || time > 253402300799999) return undefined;
+    times.push(time);
+    sessions.push({ 'machine_id': 'local', 'session_id': String(i).padStart(3, '0'), 'state': 'idle',
+      'updated_at': new Date(time).toISOString() });
+  }
+  const pins: Record<string, Object> = { 'sessions': new Array<string>() };
+  const request: Record<string, Object> = { 'query': '', 'now': '1970-01-01T00:00:00Z', 'sessions': sessions,
+    'pins': pins, 'machines': new Array<Object>(), 'interactions': new Array<Object>() };
+  const raw = sessionOrder.read(JSON.stringify(request));
+  if (!raw) return undefined;
+  try {
+    const hits = JSON.parse(raw) as Record<string, Object>[];
+    if (!Array.isArray(hits) || hits.length !== matches.length) return undefined;
+    const ordered: T[] = [];
+    let previous = -1;
+    for (const hit of hits) {
+      const index = Number(hit['session_id']);
+      if (hit['machine_id'] !== 'local' || hit['score'] !== 6 || !Number.isInteger(index) ||
+        index < 0 || index >= matches.length || hit['session_id'] !== sessions[index]['session_id']) return undefined;
+      if (previous >= 0 && (times[index] > times[previous] ||
+        (times[index] === times[previous] && index <= previous))) return undefined;
+      ordered.push(matches[index]);
+      previous = index;
+    }
+    return ordered;
+  } catch (_) {
+    return undefined;
+  }
+}
+
 export function localAgentSearchMatches<T extends AssistantSearchSessionInput>(
   sessions: readonly T[],
   query: string,
@@ -459,10 +511,8 @@ export function localAgentSearchMatches<T extends AssistantSearchSessionInput>(
     ].join(' ').toLowerCase();
     return words.every((word: string) => haystack.includes(word));
   });
-  return filtered
-    .slice()
-    .sort((a: T, b: T) => sessionTimestamp(b) - sessionTimestamp(a))
-    .slice(0, Math.max(1, limit));
+  const ordered = coreSessionOrder(filtered) ?? filtered.slice().sort((a: T, b: T) => sessionTimestamp(b) - sessionTimestamp(a));
+  return ordered.slice(0, Math.max(1, limit));
 }
 
 interface KnownSearchIndex<T extends AssistantSearchSessionInput> {

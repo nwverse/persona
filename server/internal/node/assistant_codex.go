@@ -1,7 +1,6 @@
 package node
 
 import (
-	"strings"
 	"time"
 )
 
@@ -28,25 +27,6 @@ const codexStartTimeout = 90 * time.Second
 func short(id string) string {
 	if len(id) > 8 {
 		return id[:8]
-	}
-	return id
-}
-
-// resolveAssistantKey turns the key a Codex conversation's MCP server was started with into its session id (the
-// thread id, known only after thread/start). Anything else is returned as it is.
-func (n *Node) resolveAssistantKey(id string) string {
-	if !strings.HasPrefix(id, "proc-") {
-		return id
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if p := n.processes.Provisional(id); p != nil {
-		if p.Codex() != nil && p.Codex().StartedWith().VisitorID != "" {
-			return string(p.Codex().StartedWith().VisitorID)
-		}
-		if p.ID() != "" {
-			return p.ID()
-		}
 	}
 	return id
 }

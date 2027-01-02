@@ -2,6 +2,7 @@ package persona.core.domain
 
 import java.net.URLDecoder
 import java.util.Locale
+import persona.core.contracts.api.PeopleLookupPrefix
 
 /** One plain-text `@handle` candidate with its `[start, end)` range in the scanned string. */
 data class PersonTextRef(
@@ -23,6 +24,7 @@ data class PersonCandidate(
  *
  * Supports:
  * - Bare inline code handles (e.g. `` `alice_chen` ``, `` `alice.1024` ``, `` `@alice` ``)
+ * - Explicit inline code shorthands using active provider-declared prefixes from `/api/v1/people-lookup/state`
  * - Plain-text `@handle` mentions outside code, links, and email addresses
  * - Explicit `persona://person/<source>/<id>` or `persona://person/<id>` URIs
  *
@@ -86,8 +88,20 @@ object PersonRefs {
 
     private val PASCAL_INTERNAL_UPPER_RE = Regex("^[A-Z][a-z]+[A-Z]")
 
+    /** Hub `people_lookup` query upper bound in Unicode code points (matches `maxQueryRunes = 128`
+     *  in `server/internal/extmgr/peoplelookup/service.go` and `people_lookup.schema.json`). */
+    const val MAX_QUERY_CODE_POINTS = 128
+
+    // Up to 128 * 12 = 1536 raw ASCII chars for worst-case percent-encoded 4-byte UTF-8 code points
+    // before enforcing the decoded 128-code-point bound (full query for source-scoped URIs, bare ID for
+    // source-less URIs so older-hub bare-ID fallback in PeopleLookupRepository stays reachable).
     private val PERSONA_PERSON_RE = Regex(
-        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,128})$""",
+        """^persona://person/(?:([a-z0-9][a-z0-9_-]{0,31})/)?([^/?#\s]{1,1536})$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val EXPLICIT_PREFIX_RE = Regex(
+        """^([a-z0-9][a-z0-9_-]{0,31}):@?([A-Za-z0-9][A-Za-z0-9._-]{0,62}[A-Za-z0-9])$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -101,13 +115,37 @@ object PersonRefs {
     )
 
     private val PERSONA_LINK_SCAN_RE = Regex(
-        """persona://person/(?:[a-z0-9][a-z0-9_-]{0,31}/)?[^/?#\s)"'`<>]{1,128}""",
+        """persona://person/(?:[a-z0-9][a-z0-9_-]{0,31}/)?[^/?#\s)"'`<>]+""",
         RegexOption.IGNORE_CASE,
     )
 
     private val INLINE_CODE_SCAN_RE = Regex("""(?<!`)`([^`\n]{2,64})`(?!`)""")
 
-    /** Parses an explicit `persona://person/<source>/<id>` or `persona://person/<id>` URI. */
+    private fun parseExplicitPrefixPerson(raw: String, allowedPrefixes: Set<PeopleLookupPrefix>): PersonCandidate? {
+        if (allowedPrefixes.isEmpty()) return null
+        val m = EXPLICIT_PREFIX_RE.matchEntire(raw) ?: return null
+        val prefix = PeopleLookupPrefix.parseOrNull(m.groupValues[1]) ?: return null
+        if (prefix !in allowedPrefixes) return null
+        val id = m.groupValues[2]
+        if (".." in id || "__" in id || "--" in id) return null
+        return PersonCandidate(query = "${prefix.raw}:$id", source = prefix.raw)
+    }
+
+    /** Extracts `<id>` from a source-less `persona://person/<id>` query, or null otherwise. */
+    fun sourcelessPersonaPersonId(query: String): String? {
+        if (!query.startsWith("persona://person/", ignoreCase = true)) return null
+        val rest = query.substring("persona://person/".length)
+        if (rest.isEmpty() || '/' in rest) return null
+        val id = rest.trim()
+        return id.takeIf { it.isNotEmpty() }
+    }
+
+    /** Parses an explicit `persona://person/<source>/<id>` or source-less `persona://person/<id>` URI,
+     *  preserving the full URI so providers keep explicit person intent. Source-scoped URIs enforce the
+     *  128-code-point full-query bound immediately; source-less URIs enforce the 128-code-point bare ID
+     *  bound here so older hubs (which fall back to bare `<id>` in `PeopleLookupRepository.resolveBatch`)
+     *  can still resolve 112–128-code-point IDs, while `resolveBatch` enforces the final 128-code-point
+     *  wire bound after fallback. */
     fun parsePersonaPersonHref(href: String): PersonCandidate? {
         val m = PERSONA_PERSON_RE.matchEntire(href.trim()) ?: return null
         val source = m.groupValues[1].takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
@@ -115,17 +153,21 @@ object PersonRefs {
         val id = runCatching { URLDecoder.decode(rawId.replace("+", "%2B"), "UTF-8") }
             .getOrDefault(rawId)
             .trim()
-        if (id.isEmpty() || id.length > 128 || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
-        val query = if (source != null) "persona://person/$source/$id" else id
+        if (id.isEmpty() || id.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
+        val query = if (source != null) "persona://person/$source/$id" else "persona://person/$id"
+        val bounded = if (source != null) query else id
+        if (bounded.codePointCount(0, bounded.length) > MAX_QUERY_CODE_POINTS) return null
         return PersonCandidate(query = query, source = source)
     }
 
-    /** Returns a [PersonCandidate] if an inline code span token [raw] is a plausible person handle, or null. */
-    fun codePersonCandidate(raw: String): PersonCandidate? {
+    /** Returns a [PersonCandidate] if an inline code span token [raw] is a plausible person handle, or null.
+     *  When [allowedPrefixes] is non-empty (from active `people_lookup` provider state), also accepts
+     *  `<prefix>:<id>` shorthands whose prefix is declared by a running provider. */
+    fun codePersonCandidate(raw: String, allowedPrefixes: Set<PeopleLookupPrefix> = emptySet()): PersonCandidate? {
         val s = raw.trim()
         if (s.length < 2 || s.length > 64) return null
         if (DISALLOWED_CODE_CHARS_RE.containsMatchIn(s)) {
-            return parsePersonaPersonHref(s)
+            return parsePersonaPersonHref(s) ?: parseExplicitPrefixPerson(s, allowedPrefixes)
         }
         val hasAt = s.startsWith("@")
         val core = if (hasAt) s.substring(1) else s
@@ -159,7 +201,7 @@ object PersonRefs {
     }
 
     /** Collects unique candidate queries from Markdown [source], skipping fenced code blocks. */
-    fun extractMarkdownCandidates(source: String): List<String> {
+    fun extractMarkdownCandidates(source: String, allowedPrefixes: Set<PeopleLookupPrefix> = emptySet()): List<String> {
         if (source.isEmpty()) return emptyList()
         val queries = LinkedHashSet<String>()
         val withoutFences = FENCE_BLOCK_RE.replace(source, "\n")
@@ -169,7 +211,7 @@ object PersonRefs {
         }
 
         for (m in INLINE_CODE_SCAN_RE.findAll(withoutFences)) {
-            codePersonCandidate(m.groupValues[1])?.let { queries.add(it.query) }
+            codePersonCandidate(m.groupValues[1], allowedPrefixes)?.let { queries.add(it.query) }
         }
 
         val plainText = INLINE_CODE_SCAN_RE.replace(withoutFences, " ")

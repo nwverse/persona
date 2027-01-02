@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 )
 
 func TestShareAuthorityHandoverIncludesOnlyTrustedKeptMachines(t *testing.T) {
@@ -24,10 +25,10 @@ func TestShareAuthorityHandoverIncludesOnlyTrustedKeptMachines(t *testing.T) {
 	}
 	const ownMachine, foreignMachine, reportedOnly = "synthetic-trusted-kept", "synthetic-foreign-kept", "synthetic-report-only"
 	h.cfg.Machines = nil
-	h.devices.kept = map[string]string{ownMachine: devicesOwner, foreignMachine: foreign}
+	h.restoreKeepers(map[string]string{ownMachine: devicesOwner, foreignMachine: foreign})
 	claim, _ := json.Marshal(MachineConfig{ID: reportedOnly, Kind: "local"})
-	h.devices.reported = reportedMachines{devicesOwner: map[string]reportedEntry{reportedOnly: {Cfg: claim}}}
-	cfg := h.devicesConfigFor(devicesOwner)
+	h.reg().ReplaceReported(registry.ReportedMachines{devicesOwner: map[string]registry.ReportedEntry{reportedOnly: {Cfg: claim}}}, h.reg().ReportedReadState())
+	cfg := h.reg().ConfigForManager(devicesOwner)
 	a, ok := cfg.ShareAuthorities[ownMachine]
 	if !ok {
 		t.Fatal("trusted kept machine absent from sharing-authority handover")
@@ -45,8 +46,8 @@ func TestShareAuthorityHandoverIncludesOnlyTrustedKeptMachines(t *testing.T) {
 	if err != nil || route.Authority != a {
 		t.Fatal("handover and live request authorities differ")
 	}
-	delete(h.devices.kept, ownMachine)
-	if _, ok := h.devicesConfigFor(devicesOwner).ShareAuthorities[ownMachine]; ok {
+	requireNoError(t, h.reg().ChangeKept(ctx, ownMachine, ""))
+	if _, ok := h.reg().ConfigForManager(devicesOwner).ShareAuthorities[ownMachine]; ok {
 		t.Fatal("removed keeper retained authority")
 	}
 }

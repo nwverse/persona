@@ -101,7 +101,7 @@ func TestLaunchRequestCarriesTheKey(t *testing.T) {
 func TestLaunchKeyIsOffLimitsToFileAPIs(t *testing.T) {
 	home := launchKeyHome(t)
 	n := &Node{home: home}
-	if err := n.offLimits(nodeclient.LaunchKeyPath()); !errors.Is(err, localpath.ErrOffLimits) {
+	if err := n.pathGuard().OffLimits(nodeclient.LaunchKeyPath()); !errors.Is(err, localpath.ErrOffLimits) {
 		t.Fatalf("%s through the file APIs: %v", nodeclient.LaunchKeyPath(), err)
 	}
 }

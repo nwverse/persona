@@ -1,3 +1,4 @@
+import PersonaWire
 import SwiftUI
 
 /// Wraps an extension page with a native collaboration host mounted through

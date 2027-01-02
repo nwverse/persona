@@ -6,14 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -109,7 +111,7 @@ func (s *Service) getChatReplyMutedChats(ctx context.Context) (string, error) {
 		}
 	}
 
-	ledger, ok := s.store().(chatSentStore)
+	ledger, ok := sentstore.Resolve[chatSentStore](s.store())
 	if !ok || cfg.MachineID == "" {
 		return strings.TrimRight(b.String(), "\n"), nil
 	}

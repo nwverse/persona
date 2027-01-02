@@ -26,7 +26,7 @@ func disabledTwinItem(h *inboxHub, id, handling, agent, session string) *record.
 			Wake: true, Back: record.HandlingWaiting, RetryAfter: &retry,
 			Pending: []record.InboxNote{{Name: prompts.NoteNewMessages, Context: "Please review this request"}}}}
 	if handling != "" {
-		it.Handling = &InboxHandling{Owner: record.HandlingOwner, State: handling, MachineID: "server", SessionID: session, Since: &now}
+		it.Handling = &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: handling, MachineID: "server", SessionID: session, Since: &now}
 	}
 	h.Service.inbox.look().Items()[id] = it
 	return it
@@ -38,14 +38,14 @@ func checkTwinReleased(t *testing.T, it *record.InboxItem, lang i18n.Lang) {
 	if want == "assistant-inbox_agent.disabled" || want == "" {
 		t.Fatal("the disabled reason is missing from the catalog")
 	}
-	if !it.Open() || it.Section() != StatusAction || it.Handled() || it.Handling == nil ||
-		it.Handling.State != HandlingFailed || it.Handling.Error != want || it.Suggestion != nil {
+	if !it.Open() || it.Section() != record.StatusAction || it.Handled() || it.Handling == nil ||
+		it.Handling.State != record.HandlingFailed || it.Handling.Error != want || it.Suggestion != nil {
 		t.Fatalf("item was not returned to Needs you: status=%s handling=%+v suggestion=%+v", it.Section(), it.Handling, it.Suggestion)
 	}
 	if a := it.Agent; a != nil && (a.State != AgentFailed || a.Error != want || len(a.Pending) != 0 || a.Wake || a.Back != "" || a.RetryAfter != nil) {
 		t.Fatalf("disabled twin kept queued work: %+v", a)
 	}
-	if len(it.Chain) == 0 || it.Chain[len(it.Chain)-1].Kind != ChainFailed || it.Chain[len(it.Chain)-1].Detail != want {
+	if len(it.Chain) == 0 || it.Chain[len(it.Chain)-1].Kind != record.ChainFailed || it.Chain[len(it.Chain)-1].Detail != want {
 		t.Fatalf("missing explanation in the handling chain: %+v", it.Chain)
 	}
 }
@@ -221,13 +221,13 @@ func TestInboxReenabledResumesOnlyDisabledInterruption(t *testing.T) {
 			genuine := &record.InboxItem{ID: "genuine-failure", Source: "example", Kind: KindDM, Tier: record.TierAction,
 				Last: "1", TriagedAt: "1", Context: "Please review this request", UpdatedAt: now,
 				Agent:    &record.InboxAgent{State: record.AgentRunning, MachineID: "server", SessionID: "failed-session", Of: "1", StartedAt: &now},
-				Handling: &InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "failed-session", Since: &now}}
+				Handling: &assistantwire.InboxHandling{Owner: record.HandlingOwner, State: record.HandlingLooking, MachineID: "server", SessionID: "failed-session", Since: &now}}
 			reloaded.inbox.Hold()
 			reloaded.inbox.look().Items()[genuine.ID] = genuine
 			reloaded.inbox.FailHandlingLocked(genuine, "a genuine processing failure", now)
 			reloaded.inbox.Release()
 			reloaded.handPass(context.Background())
-			if genuine.Handling == nil || genuine.Handling.State != HandlingFailed {
+			if genuine.Handling == nil || genuine.Handling.State != record.HandlingFailed {
 				t.Fatalf("a genuine failure was resumed: %+v", genuine.Handling)
 			}
 			if got := inboxProcessingStarts(h) + len(h.f.sentToAgents()); got != resumed {
@@ -248,7 +248,7 @@ func TestInboxReenabledKeepsFailureAfterDisabledInterruption(t *testing.T) {
 	h.Service.inbox.Release()
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 	h.Service.handPass(context.Background())
-	if it.Handling == nil || it.Handling.State != HandlingFailed || it.Handling.Error != "a later genuine processing failure" {
+	if it.Handling == nil || it.Handling.State != record.HandlingFailed || it.Handling.Error != "a later genuine processing failure" {
 		t.Fatalf("a genuine failure after the off transition was resumed: %+v", it.Handling)
 	}
 	checkNoTwinWork(t, h)
@@ -309,20 +309,20 @@ func TestInboxDisabledPreservesSettledItems(t *testing.T) {
 	suggestion := disabledTwinItem(h, "suggestion", record.HandlingDone, record.AgentDrafted, "suggestion-session")
 	suggestion.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Please send the details", At: now}
 	suggestion.Agent.Draft = suggestion.Suggestion.Text
-	failed := disabledTwinItem(h, "failed", HandlingFailed, AgentFailed, "failed-session")
+	failed := disabledTwinItem(h, "failed", record.HandlingFailed, AgentFailed, "failed-session")
 	failed.Handling.Error, failed.Agent.Error = "a genuine processing failure", "a genuine processing failure"
 	checkSettled := func() {
-		if waiting.Handling.State != record.HandlingWaiting || waiting.Section() != StatusWorking || !waiting.Open() {
+		if waiting.Handling.State != record.HandlingWaiting || waiting.Section() != record.StatusWorking || !waiting.Open() {
 			t.Fatalf("an already confirmed action changed: %+v", waiting)
 		}
 		if done.Open() || done.Handling.State != record.HandlingDone || done.DoneBy != "user" {
 			t.Fatalf("a filed item was reopened: %+v", done)
 		}
 		if suggestion.Suggestion == nil || suggestion.Suggestion.Text != "Please send the details" || suggestion.Agent.Draft != suggestion.Suggestion.Text ||
-			suggestion.Handling.State != record.HandlingDone || suggestion.Section() != StatusAction {
+			suggestion.Handling.State != record.HandlingDone || suggestion.Section() != record.StatusAction {
 			t.Fatalf("an existing suggestion was discarded: %+v", suggestion)
 		}
-		if failed.Handling.State != HandlingFailed || failed.Handling.Error != "a genuine processing failure" {
+		if failed.Handling.State != record.HandlingFailed || failed.Handling.Error != "a genuine processing failure" {
 			t.Fatalf("a genuine failure was resumed: %+v", failed.Handling)
 		}
 		for _, it := range []*record.InboxItem{waiting, done, suggestion, failed} {
@@ -350,12 +350,12 @@ func TestInboxDisabledSuggestionActions(t *testing.T) {
 					it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestReply, Text: "Please send the details", At: time.Now()}
 					words := "Ask for the deadline first"
 					in := suggestionReq{Version: 1, Action: action}
-					kind := ChainRejected
+					kind := record.ChainRejected
 					if action == suggestInstruct {
-						in.Text, kind = &words, ChainInstructed
+						in.Text, kind = &words, record.ChainInstructed
 					}
 					if action == "handback" {
-						in.Action, it.Suggestion.Handback, kind = suggestConfirm, true, ChainConfirmed
+						in.Action, it.Suggestion.Handback, kind = suggestConfirm, true, record.ChainConfirmed
 					}
 					out, err := h.Service.actOnSuggestion(context.Background(), it.ID, in, true)
 					if err != nil {
@@ -441,11 +441,11 @@ func TestInboxDisabledLateAgentStart(t *testing.T) {
 	h.Service.handPass(ctx)
 	checkTwinReleased(t, it, i18n.Default)
 	h.Service.inboxAgentStarted(ctx, "parent-session", "server", "child-session", "Inspect the request")
-	if it.Handling.State != HandlingFailed || it.Section() != StatusAction || it.Handled() || it.Agent.State != AgentFailed {
+	if it.Handling.State != record.HandlingFailed || it.Section() != record.StatusAction || it.Handled() || it.Agent.State != AgentFailed {
 		t.Fatalf("a late sub-session start resumed the disabled twin: %+v", it.Handling)
 	}
 	entry := it.Chain[len(it.Chain)-1]
-	if entry.Kind != ChainAgent || entry.Link == nil || entry.Link.SessionID != "child-session" {
+	if entry.Kind != record.ChainAgent || entry.Link == nil || entry.Link.SessionID != "child-session" {
 		t.Fatalf("the started sub-session lost its history link: %+v", entry)
 	}
 	checkNoTwinWork(t, h)
@@ -456,7 +456,7 @@ func TestInboxDisabledConfirmAgent(t *testing.T) {
 		h := agentHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = false })
 		it := disabledTwinItem(h, "item", record.HandlingDone, record.AgentSkipped, "parent-session")
-		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the request", At: time.Now(),
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the request", At: time.Now(),
 			MachineID: "server", Cwd: "/code/example"}
 		out, err := h.Service.actOnSuggestion(context.Background(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true)
 		if err != nil {
@@ -473,7 +473,7 @@ func TestInboxDisabledConfirmAgent(t *testing.T) {
 		checkNoTwinWork(t, h)
 		linked := false
 		for _, entry := range it.Chain {
-			if entry.Kind == ChainAgent && entry.Link != nil && entry.Link.SessionID != "" {
+			if entry.Kind == record.ChainAgent && entry.Link != nil && entry.Link.SessionID != "" {
 				linked = true
 			}
 		}
@@ -504,9 +504,9 @@ func TestInboxDisabledNewMessagesRetriage(t *testing.T) {
 	h.in.setModel(client)
 	h.Service.inbox.Hold()
 	it.Last, it.Context = "2", "The request has already been resolved"
-	it.TitleBy, it.Summary = TitleByAssistant, "Waiting for an answer"
+	it.TitleBy, it.Summary = record.TitleByAssistant, "Waiting for an answer"
 	h.Service.inbox.Release()
-	h.Service.triageInbox(context.Background())
+	h.Service.inbox.triage.Pass(context.Background())
 	// triageInbox takes this lock before returning and releases it after saving the result.
 	h.Service.inbox.triaging.Lock()
 	h.Service.inbox.triaging.Unlock()
@@ -528,7 +528,7 @@ func TestInboxOrphanedSuggestionRetriagesNewMessages(t *testing.T) {
 	it.Last, it.Context = "13", "The review is set for Tuesday"
 	h.Service.inbox.look().Items()[it.ID] = it
 
-	h.Service.triageInbox(context.Background())
+	h.Service.inbox.triage.Pass(context.Background())
 	waitTriage(h)
 	calls := model.asked()
 	h.Service.inbox.Hold()

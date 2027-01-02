@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/localpath"
 )
 
 // Project is one native Codex Desktop project as returned by the app-server
@@ -114,7 +116,7 @@ func ProjectIDForDir(projects []Project, cwd string, realPath func(string) strin
 	if !filepath.IsAbs(cwd) {
 		return ""
 	}
-	cwd = FolderKey(realPath(filepath.Clean(cwd)))
+	cwd = localpath.FolderKey(realPath(filepath.Clean(cwd)))
 	var best Project
 	bestRoot := ""
 	for _, project := range projects {
@@ -125,7 +127,7 @@ func ProjectIDForDir(projects []Project, cwd string, realPath func(string) strin
 			if !filepath.IsAbs(root.path) {
 				continue
 			}
-			path := FolderKey(realPath(filepath.Clean(root.path)))
+			path := localpath.FolderKey(realPath(filepath.Clean(root.path)))
 			if !PathWithin(cwd, path) {
 				continue
 			}

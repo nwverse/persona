@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 )
 
 // startRequest posts a new conversation's start (its first message), with op as X-Persona-Op-Id when set.
@@ -323,7 +324,7 @@ func TestAssistantStartCutOffReconcilesWhenManagerSupportsOpID(t *testing.T) {
 			}
 			eventually(t, 5*time.Second, "owner offline", func() bool { return h.busConnOf(owner) == nil })
 			post(caller, owner, body, 503)
-			requireNoError(t, h.managerStore().PutSetting(t.Context(), managerDefaultKey, team))
+			requireNoError(t, h.managerStore().PutSetting(t.Context(), federation.ManagerDefaultKey, team))
 			h.ownersChanged()
 			if caller.Role == roleFull {
 				post(caller, "", body, 409)

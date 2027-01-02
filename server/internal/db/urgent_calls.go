@@ -56,7 +56,7 @@ func (d *DB) InsertUrgentCall(ctx context.Context, c UrgentCall) error {
 	return InsertUrgentCallTx(ctx, d.pool, c)
 }
 
-func InsertUrgentCallTx(ctx context.Context, executor dbExec, c UrgentCall) error {
+func InsertUrgentCallTx(ctx context.Context, executor Querier, c UrgentCall) error {
 	_, err := executor.Exec(ctx, `INSERT INTO urgent_calls (id, machine_id, conversation, matter, title, body, why, rule_id, rule_text,
 		happening, owner_quote, interaction_id, state, attempt, created_at, rang_at, next_at, step)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,

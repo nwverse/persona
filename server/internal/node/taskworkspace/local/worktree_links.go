@@ -62,7 +62,7 @@ func (n *Service) PortableWorktreeLinks(dest string) {
 	}
 	if !filepath.IsAbs(admin) {
 		admin = filepath.Join(dest, admin)
-	} else if p := n.host.VisiblePath(admin); p != admin {
+	} else if p := localpath.VisiblePath(admin, n.home); p != admin {
 		if err := replaceLink(dotGit, "gitdir: "+p+"\n"); err != nil {
 			n.logf("worktree %s: could not rewrite its .git link: %v", dest, err)
 		}
@@ -75,7 +75,7 @@ func (n *Service) PortableWorktreeLinks(dest string) {
 	if !filepath.IsAbs(target) || strings.ContainsAny(target, "\n") {
 		return
 	}
-	if p := n.host.VisiblePath(target); p != target {
+	if p := localpath.VisiblePath(target, n.home); p != target {
 		if err := replaceLink(back, p+"\n"); err != nil {
 			n.logf("worktree %s: could not rewrite its repository's gitdir link: %v", dest, err)
 		}

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import UserNotifications
 
 /// Buttons on interaction pushes. The hub sends `category: INTERACTION_<KIND>` (server/internal/hub/push.go), and

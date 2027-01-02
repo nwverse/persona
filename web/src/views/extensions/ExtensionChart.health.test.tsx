@@ -6,6 +6,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UIItem } from "../../lib/extension-ui";
+import { labelWidth } from "../../lib/extension-ui-presentation";
 import { ExtensionChart } from "./ExtensionChart";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -301,5 +302,50 @@ describe("a donut of the day's calories", () => {
     act(() => root.render(<ExtensionChart item={{ ...calories, center: "86%" }} />));
     const hole = host.querySelector(".absolute.inset-0")!;
     expect([...hole.querySelectorAll("span")].map((s) => s.textContent)).toEqual(["86%"]);
+  });
+});
+
+describe("narrow high-value price axes", () => {
+  const btcLabels = ["10:00", "10:05", "10:10", "10:15", "10:20"];
+  const btcPrices = [49198.5, 49204.2, 49217.3, 49209.8, 49206.3];
+
+  it("renders distinct tick labels and measures axis width from them on a narrow high-price line chart", () => {
+    const item: UIItem = {
+      type: "chart",
+      kind: "line",
+      title: "BTCUSDT",
+      unit: "USDT",
+      series: [{ name: "Price", points: btcLabels.map((label, i) => ({ label, value: btcPrices[i], display: `$${btcPrices[i].toFixed(2)}` })) }],
+    };
+    act(() => root.render(<ExtensionChart item={item} />));
+    const ticks = [...svg().querySelectorAll("g > text")].map((el) => el.textContent ?? "");
+    expect(ticks).toEqual(["49190", "49200", "49210", "49220", "49230"]);
+    expect(new Set(ticks).size).toBe(ticks.length);
+    const expectedAxisW = Math.max(28, ...ticks.map((text) => labelWidth(text, 10.5) + 8));
+    expect(WIDTH - Number(hit().getAttribute("width"))).toBeCloseTo(expectedAxisW, 4);
+  });
+
+  it("renders distinct price ticks on a narrow high-price candlestick chart", () => {
+    const item: UIItem = {
+      type: "chart",
+      kind: "candlestick",
+      title: "BTCUSDT 5m",
+      series: [{
+        name: "Price",
+        points: btcLabels.map((label, i) => ({
+          label,
+          value: btcPrices[i],
+          open: btcPrices[i] - 1,
+          high: btcPrices[i] + 1.5,
+          low: btcPrices[i] - 2,
+          close: btcPrices[i],
+        })),
+      }],
+    };
+    act(() => root.render(<ExtensionChart item={item} />));
+    const ticks = [...svg().querySelectorAll("g > text")].map((el) => el.textContent ?? "");
+    expect(ticks.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(ticks).size).toBe(ticks.length);
+    expect(ticks.every((text) => text !== "49.2K")).toBe(true);
   });
 });

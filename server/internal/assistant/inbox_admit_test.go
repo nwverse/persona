@@ -506,11 +506,11 @@ func TestInboxAdmitWindow(t *testing.T) {
 	}
 	h, _ := admitHub(t, client, &inboxConnector{things: things})
 	collectAndAdmit(h)
-	if n := len(model.asked()); n != triageConcurrency {
+	if n := len(model.asked()); n != 4 {
 		t.Fatalf("%d asked in the window", n)
 	}
 	in := cameIn(h, things)
-	if _, status := inboxTriageOf(t, h); in != triageConcurrency || status.State != assist.Behind || status.Waiting != len(things)-in {
+	if _, status := inboxTriageOf(t, h); in != 4 || status.State != assist.Behind || status.Waiting != len(things)-in {
 		t.Fatalf("%d in, triage %+v", in, status)
 	}
 	if h.in.kicks == 0 {

@@ -163,10 +163,13 @@ fun liveAccounts(accounts: List<UsageAccount>, now: Instant): List<UsageAccount>
     val sampled = parseTime(a.sampledAt)
     if (sampled != null && now.epochSecond - sampled.epochSecond > SAMPLE_MAX_AGE_SECONDS) return@mapNotNull null
     val windows = a.windows.filter { w -> parseTime(w.resetsAt)?.isAfter(now) ?: true }
-    val stale = a.stale || parseTime(a.staleAt)?.let { !now.isBefore(it) } == true
+    val stale = a.isStaleAt(now)
     if (stale && a.hideStaleWindows) return@mapNotNull null
     if (windows.isEmpty()) null else a.copy(windows = windows, stale = stale, accountLabel = normalizeUsageAccountLabel(a.accountLabel))
 }
+
+/** Staleness is independent of whether this account still has a visible window. */
+fun UsageAccount.isStaleAt(now: Instant): Boolean = stale || parseTime(staleAt)?.let { !now.isBefore(it) } == true
 
 fun isWarn(percent: Double) = percent >= WARN_PERCENT
 

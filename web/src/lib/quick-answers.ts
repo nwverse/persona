@@ -4,7 +4,7 @@
 // are the chat card's (views/chat/Interactions.tsx sends them through the same resolve).
 import { approvalReviewMayApply, approvalRules } from "./approval-impact-load";
 import { confirmationEnabled } from "./approval-confirmation";
-import { isOutwardCard, outboundApprovalAllowed } from "./outbound-body";
+import { isOutwardCard, outboundApprovalAllowed, parseOutboundReviewState } from "./outbound-body";
 import { t } from "../i18n";
 import type { Resolution } from "./answered";
 import { isCommandInput, isSecretHandoff, isSecretRun } from "./tool-detail";
@@ -58,6 +58,9 @@ export function quickAnswers(ix: Interaction): QuickChoice[] | null {
   switch (ix.kind) {
     case "permission": {
       const deny = { key: "deny", label: t("chat-interactions.deny"), body: denyBody() };
+      // U1: any card that carries a server-declared outbound review state keeps quick Deny only; one-tap Allow is
+      // never offered from a row, even for a complete external operation without requires_review.
+      if (parseOutboundReviewState(ix.outbound_review_state) !== null) return [deny];
       // #44271: no one-tap Allow for a review-required card; the row opens the complete card. Deny stays quick: the
       // protocol preserves Deny and dismissal unless another field changes them.
       if (requiresReview(ix)) return [deny];

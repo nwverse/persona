@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/extensions/lark/bot"
 	"github.com/nwverse/persona/server/extensions/lark/inboxjob"
 	"github.com/nwverse/persona/server/extensions/lark/syncjob"
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
@@ -36,19 +37,63 @@ var messages embed.FS
 func Program() ext.Program { return program(newTokenSource()) }
 
 func program(tokens *tokenSource) ext.Program {
+	var service *bot.Service
+	var work workers
+	work.gate.Enable(true)
 	sync, inbox := syncjob.New(tokens, tokens.now), inboxjob.New(tokens.now)
 	return ext.Program{ID: "lark", Version: "0.1.0", Manifest: Manifest, Init: func(ctx context.Context, init *ext.Init, hub *ext.Hub) (map[string]any, error) {
 		if err := tokens.start(ctx, init, hub); err != nil {
 			return nil, err
 		}
+		// A hub predating explicit activation cannot assign the bot.
+		if init.Active != nil && init.On(ext.ChannelNamespace, "feishu") {
+			var cfg struct {
+				Domain string `json:"domain"`
+			}
+			if err := init.Config(&cfg); err != nil {
+				return nil, err
+			}
+			domain := strings.TrimRight(cfg.Domain, "/")
+			if domain == "" {
+				domain = "https://open.feishu.cn"
+			}
+			api, err := tokens.client(wire.LarkAppID(tokens.appID), domain)
+			if err != nil {
+				return nil, err
+			}
+			service, err = bot.New(ctx, tokens.appID, "feishu", api, hub, bot.WithDomain(domain))
+			if err != nil {
+				return nil, err
+			}
+		}
 		sync.Use(hub)
 		sync.ConfigureSites(*siteConfig(init))
 		inbox.Use(hub)
-		go sync.Loop(ctx)
 		go inbox.Loop(ctx)
+		work.start(ctx, func(run context.Context) {
+			if service == nil {
+				sync.Loop(run)
+				return
+			}
+			done := make(chan struct{})
+			go func() { defer close(done); service.Run(run) }()
+			sync.Loop(run)
+			<-done
+		})
 		return nil, nil
-	}, Namespaces: map[string]ext.Handler{tokensNamespace: tokens.handler(), ext.ConnectorNamespace: connectors(map[string]ext.Handler{
-		syncread.ConnectorID: sync.Handler(), inboxjob.ConnectorID: inbox.Handler()})}, UI: map[string]ext.Page{
+	}, Drain: work.drain, Namespaces: map[string]ext.Handler{
+		tokensNamespace: work.guard(tokens.handler()),
+		ext.ConnectorNamespace: work.guard(connectors(map[string]ext.Handler{
+			syncread.ConnectorID: sync.Handler(),
+			inboxjob.ConnectorID: inbox.Handler(),
+		})),
+		ext.ChannelNamespace: work.guard(func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if service == nil {
+				return nil, ext.NoContribution("feishu")
+			}
+			return service.ChannelHandler()(ctx, method, params)
+		}),
+	}, UI: map[string]ext.Page{
 		statusPage: {Render: func(_ context.Context, request *ext.UIRequest) (*wire.View, error) {
 			return &wire.View{Title: "Lark", Sections: []wire.Section{{Items: []wire.Component{
 				{Type: wire.ComponentText, Text: status(request.Locale)},

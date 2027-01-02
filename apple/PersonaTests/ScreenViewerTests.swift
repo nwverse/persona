@@ -2,6 +2,7 @@ import Foundation
 import Security
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The live screen's sign-in kept on this device. The app draws the live screen itself and never opens the hub's /screen
 /// page; no address carries this device's token.

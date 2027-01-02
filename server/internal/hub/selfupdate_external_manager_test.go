@@ -119,7 +119,7 @@ func TestCommittedReleaseResumesConfirmationOnRestart(t *testing.T) {
 func TestControlledHubConfirmsWhileExternalNodeIsOffline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newTestHub(t)
-		h.byID["box"] = newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "ssh"})
+		h.reg().PutMachine("box", newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "ssh"}))
 		h.bus.current = map[string]*busConn{busAssistant: {presence: busPresence{Version: h.version}}}
 		p := committedHubPending(t, h, []string{"box"})
 		if n, ok := (hubActivity{h}).NodeConnection("box"); !ok || n != updateprogram.NewNodeConnection("box", kindSSH, false) {

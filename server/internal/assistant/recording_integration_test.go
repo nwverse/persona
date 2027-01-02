@@ -5,10 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
-	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
-	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +15,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistant/donealert/donealerttest"
@@ -356,7 +358,7 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 	// Through the recording module's route, as the apps confirm them.
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/recordings/"+id+"/minutes/todos", strings.NewReader(`{"version":1,"actions":["a1","a2","a3","a4"]}`)))
-	var confirmed struct{ Todos []Todo }
+	var confirmed struct{ Todos []todobook.Todo }
 	if err := json.Unmarshal(w.Body.Bytes(), &confirmed); w.Code != http.StatusOK || err != nil || len(confirmed.Todos) != 4 {
 		t.Fatalf("confirm: %d %s", w.Code, w.Body)
 	}
@@ -372,9 +374,11 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	s.todos.mu.Lock()
-	s.todos.todos[todos[3].ID].CancelledAt, s.todos.todos[todos[3].ID].DoneAt = &now, &now
-	s.todos.mu.Unlock()
+	bookEditRow(s, todos[3].ID, func(t *todobook.Todo) {
+		t.CancelledAt = &now
+		t.DoneAt = &now
+		t.DoneBy = db.DoneByCancelled
+	})
 	dueDay, _ := time.Parse("2006-01-02", due)
 	out, err = runTool(s, "c1", "kb_get", map[string]any{"kind": "recordings", "id": id})
 	want := "\nAction items as they stand (one becomes a to-do only when the user confirms it):\n" +

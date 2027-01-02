@@ -24,16 +24,6 @@ func init() {
 		Scope: assistantwire.SettingScopeAccount, Exposure: assistantwire.SettingExposureAdvanced,
 		Risk: assistantwire.SettingRiskHigh, Default: "choice:default",
 	}})
-	describe.Setting("title_readonly_mode", modapi.Setting{Key: "assistant.readonly_mode", Meta: &modapi.SettingMeta{
-		Title: "Read-only task protection",
-		About: "sandbox (the default) keeps current runtime protection: Codex uses a read-only sandbox, while Claude uses " +
-			"bypassPermissions and a first-message read-only instruction. prompt keeps the instruction without forcing plan " +
-			"mode or a read-only sandbox; normal launcher permissions still apply. Instructions are not a security boundary. " +
-			"Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default",
-		Value: "sandbox or prompt",
-		Scope: assistantwire.SettingScopeAccount, Exposure: assistantwire.SettingExposureAdvanced,
-		Risk: assistantwire.SettingRiskHigh, Default: "choice:sandbox",
-	}})
 	describe.Setting("title_orchestration_policy", modapi.Setting{Key: OrchestrationPolicyKey, Meta: &modapi.SettingMeta{
 		Title: "Task orchestration policy",
 		About: "two tiers. guided (Default) keeps step-by-step workflow instructions and strict ceremony checks. autonomous " +

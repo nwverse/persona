@@ -1,6 +1,7 @@
 #if canImport(CarPlay) && os(iOS)
 import CarPlay
 import Observation
+import PersonaWire
 import UIKit
 
 /// The voice states' action buttons (`CPVoiceControlState.actionButtons`, iOS 26.4). Set through the Objective-C

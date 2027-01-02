@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // SettledSession resolves an end event and classifies its failure without
@@ -140,6 +142,12 @@ func (h *turnReplyHost) AppendFeedOnce(ctx context.Context, id, conversation, ki
 	return h.Host.AppendFeedOnce(ctx, id, conversation, kind, ref, body)
 }
 
+// ownerReceiptTracker loads owner receipts through the same history path as the conversation read, including the
+// logical root, its segments and machine aliases. Ordinary app sends record under the public logical ids.
+type ownerReceiptTracker interface {
+	TrackOwnerReceipts(ctx context.Context, c proto.Session) conversationhistory.OwnerReceipts
+}
+
 // replyNoticeID names the one notice of an owner input. The ordinary recovery uses the same
 // id, so the feed keeps a single notice whichever of the two writes it.
 func replyNoticeID(machine, sid, input string) string {
@@ -158,8 +166,22 @@ func RestartNotice(h platform.Base, publish func(context.Context, string, assist
 		if itemID == "" {
 			id = replyNoticeID(turn.Machine, turn.Session, "restart:"+turn.ClientMsgID)
 		}
+		text := i18n.T(h.Lang(ctx), "injected.restart_interrupted")
+		if reason == transcript.TurnResumeNoOwner {
+			// After the input grace period, show the owner's own words in the
+			// existing notice. Never send the missing input to the runtime again.
+			text = i18n.T(h.Lang(ctx), "injected.restart_undelivered")
+			if tracker, ok := h.(ownerReceiptTracker); ok {
+				receipts := tracker.TrackOwnerReceipts(ctx, proto.Session{
+					MachineID: turn.SegmentMachine, SessionID: turn.SegmentSession,
+				})
+				if original := receipts.OwnerText(turn.ClientMsgID, turn.FirstOwnerInput); original != "" {
+					text += "\n" + original
+				}
+			}
+		}
 		settled, _, err := finishTurnNotice(ctx, store, publish, turn, reason, id, itemID,
-			assistantwire.FeedNoticeBody{Text: i18n.T(h.Lang(ctx), "injected.restart_interrupted"), Cause: assistantwire.NoticeCauseRestart})
+			assistantwire.FeedNoticeBody{Text: text, Cause: assistantwire.NoticeCauseRestart})
 		return settled, err
 	}
 }

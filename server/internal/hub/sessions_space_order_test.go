@@ -38,7 +38,9 @@ func spaceOrderOf(refs []spaceRef) string {
 func TestRuntimePageWithSpaceOrder(t *testing.T) {
 	h := newTestHub(t)
 	ma, mb := newMachine(h, MachineConfig{ID: "ma"}), newMachine(h, MachineConfig{ID: "mb"})
-	h.machines, h.byID["ma"], h.byID["mb"] = []*Machine{ma, mb}, ma, mb
+	h.reg().ReplaceRosterOrder([]*Machine{ma, mb})
+	h.reg().PutMachine("ma", ma)
+	h.reg().PutMachine("mb", mb)
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "ma",
 		Sessions: []proto.Session{{MachineID: "ma", SessionID: "s1", SpaceID: "w1", State: proto.StateWorking}, {MachineID: "ma", SessionID: "s2", State: proto.StateIdle}},
 		Spaces:   []assistantwire.FleetSpace{{Group: "w1", Key: "b"}, {Group: "", Key: "d"}}})
@@ -120,9 +122,9 @@ func TestRuntimePageWithSpaceOrder(t *testing.T) {
 	// every computer (limited).
 	h.takeFleetSessions(assistantwire.FleetSessions{MachineID: "mb", Sessions: []proto.Session{{MachineID: "mb", SessionID: "b1", SpaceID: "x"}},
 		Spaces: []assistantwire.FleetSpace{{Group: "x", Key: "a"}}})
-	h.devices.mu.Lock()
-	h.devices.kept = map[string]string{"mb": "m-0b0b0b"}
-	h.devices.mu.Unlock()
+
+	h.restoreKeepers(map[string]string{"mb": "m-0b0b0b"})
+
 	for _, tc := range []struct {
 		name    string
 		opts    sessionlist.Options
@@ -141,8 +143,8 @@ func TestRuntimePageWithSpaceOrder(t *testing.T) {
 		}
 	}
 	// A computer the hub no longer has is in no order.
-	h.machines = []*Machine{ma}
-	delete(h.byID, "mb")
+	h.reg().ReplaceRosterOrder([]*Machine{ma})
+	h.reg().RemoveMachineID("mb")
 	if got := spaceOrderOf(ordered("summary=1&limit=50&with_space_order=1").SpaceOrder); got != "ma/w1 ma/" {
 		t.Errorf("a computer gone: %q", got)
 	}
@@ -154,7 +156,7 @@ func TestRuntimePageWithSpaceOrder(t *testing.T) {
 func TestSpaceOrderHintWhenNoRowChanged(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "ma"})
-	h.machines, h.byID["ma"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("ma", m)
 	rows := []proto.Session{{MachineID: "ma", SessionID: "s1", SpaceID: "w1", State: proto.StateNeedsYou},
 		{MachineID: "ma", SessionID: "s2", SpaceID: "w2", State: proto.StateIdle}}
 	tell := func(rows []proto.Session, spaces ...assistantwire.FleetSpace) {

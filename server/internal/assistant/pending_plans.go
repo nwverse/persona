@@ -116,7 +116,7 @@ func (s *Service) supersededBy(ctx context.Context, p *TaskPlan, task PlanTask) 
 	if err != nil || !ok || t.PlanID == p.ID || t.FailedStart() {
 		return nil
 	}
-	if !t.ClosedForGood() && (s.todosConfig(ctx).AllowMultiAgentReuseOn() || !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+	if !t.ClosedForGood() && (s.todosConfig(ctx).AllowMultiAgentReuseOn() || !slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
 		row, ok := s.nodeSession(a.MachineID, a.SessionID)
 		return ok && a.Active() && a.StartError == "" && a.LinkedAt.After(p.CreatedAt) &&
 			(row.Status == proto.StatusWorking || row.State == proto.StateWorking || row.State == proto.StateNeedsYou)
@@ -126,7 +126,7 @@ func (s *Service) supersededBy(ctx context.Context, p *TaskPlan, task PlanTask) 
 	return dispatchmatch.CoveredBy(s.makeOverlapMatch(ctx, 0, assistantwire.PlanOverlapCertaintyConfirmed, true, t).overlap, true)
 }
 
-func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
+func (s *Service) republishTodoPlan(ctx context.Context, todo todobook.Todo) {
 	p, _, err := s.currentPlanAssignment(ctx, todo)
 	if err != nil {
 		return
@@ -151,7 +151,7 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 			ids = append(ids, task.TodoID)
 		}
 	}
-	recovered := s.todos.recoveredStarts(ids)
+	recovered := s.book().RecoveredStarts(ids)
 	for i, task := range p.Tasks {
 		changed := false
 		if irreversible && task.Schedule != "" {
@@ -192,12 +192,6 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 		cp.Start = s.planStartPresentation(ctx, &cp)
 	}
 	return &cp
-}
-
-func (b *todoBook) recoveredStarts(ids []string) map[string]bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.RecoveredStarts(b.todos, ids)
 }
 
 // planStartPresentation keeps Start These Directly tied to a rule Start can actually remember. The start authorization

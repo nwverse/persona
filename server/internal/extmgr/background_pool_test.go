@@ -334,7 +334,7 @@ func TestInboxLoopAndConnectedUseBackgroundPool(t *testing.T) {
 		}}}
 		h.connectors = connector.NewRegistry(nil)
 		h.registerConnectors()
-		h.subs.Use(subscriptions.New(h.subscriptionOptions(subscriptions.NewDBStore(database))))
+		h.subs.Use(subscriptions.New(h.subscriptionOptions(subscriptions.NewDBStoreOf(database))))
 		fm := &fakeManager{items: map[string]json.RawMessage{}, repos: map[string][]string{}}
 		h.opts.Assistant = func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 			out, err := fm.handle(ctx, method, params)

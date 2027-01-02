@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -31,7 +32,7 @@ func TestClaudeDesktopOpenSlashCommands(t *testing.T) {
 			n, f, home := herdrNode(t)
 			noPaneEnv(t)
 			shortPeerWait(t, time.Second)
-			shortPluginWaits(t)
+			shortPluginWaits(n)
 			shortDesktopWaits(t, 2*time.Second, 100*time.Millisecond)
 			first, _ := useDesktopDirs(t)
 			p := bgTranscript(t, home, home, sidA, "plan")
@@ -73,7 +74,7 @@ func TestClaudeDesktopOpenSlashCommands(t *testing.T) {
 			if (tc.accepted && err != nil) || (!tc.accepted && !isRefusal(err, peerCommand)) {
 				t.Fatalf("send: %v, accepted=%v", err, tc.accepted)
 			}
-			if tc.accepted && delivery.as != deliveredUserInput {
+			if tc.accepted && delivery.as != peer.DeliveredUserInput {
 				t.Errorf("delivery = %+v", delivery)
 			}
 			if len(links) != tc.opens {

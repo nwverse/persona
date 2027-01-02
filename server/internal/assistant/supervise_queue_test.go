@@ -40,7 +40,7 @@ func TestQueuedLeaderDecisionFreshness(t *testing.T) {
 
 func TestQueuedRoutineSignalsStayQuietWhenTaskWaitsForUser(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Waiting for owner", "Still active")
-	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -163,9 +163,7 @@ func TestQueuedDigestRechecksAfterRestart(t *testing.T) {
 
 func TestQueuedDigestUsesCurrentSupervisor(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Reassigned example")
-	s.todos.mu.Lock()
-	s.todos.todos[tasks[0].ID].Supervision.Supervisor = "conv2"
-	s.todos.mu.Unlock()
+	bookEditFull(s, tasks[0].ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "conv2" })
 	drainQueuedDigest(t, s, f)
 	failSupervisionIf(t, len(f.notices()) != 0 || s.relays.QueueCount("conv1") != 0 || s.relays.QueueCount("conv2") != 1, "wrong routing: sends=%q old=%d new=%d", f.notices(), s.relays.QueueCount("conv1"), s.relays.QueueCount("conv2"))
 	idle := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
@@ -199,16 +197,13 @@ func TestQueuedDigestKeepsUnreadableTasks(t *testing.T) {
 	oldStore := s.storeAccessor()
 	mem := &memStore{}
 	s.setStore(func() Store { return unreadableDigestTasks{Store: mem} })
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	rows := todoRowsForTest(s)
+	resetColdBookForTest(s)
 	// The relay book is already loaded; the task read is the only failed dependency.
 	drainQueuedDigest(t, s, f)
 	failSupervisionIf(t, len(f.notices()) != 0 || s.relays.QueueCount("conv1") != 1, "unknown task state sent or dropped")
 	s.setStore(oldStore)
-	s.todos.mu.Lock()
-	s.todos.loaded = true
-	s.todos.mu.Unlock()
+	replaceTodoRowsForTest(s, rows)
 	drainQueuedDigest(t, s, f)
 	failSupervisionIf(t, len(f.notices()) != 1 || s.relays.QueueCount("conv1") != 0, "pending work did not recover")
 }
@@ -384,7 +379,7 @@ func TestQueuedDigestMovesPastWhatADrainedTargetHas(t *testing.T) {
 			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}, side)
 			s.queueRelay("conv2", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "told there", At: time.Now().UTC(), Signals: supervisequeue.EncodeSignals(told)})
 			for _, task := range tasks {
-				_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool { v.Supervisor = "conv2"; return true })
+				_, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv2"; return true })
 				requireSupervisionOK(t, err)
 			}
 			drainRelayTest(t, s, side)

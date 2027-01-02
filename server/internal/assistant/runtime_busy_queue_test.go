@@ -11,13 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // busyStart parks one task on a busy runtime: the node answers its start with agy_pool_full.
-func busyStart(t *testing.T) (*Service, *fakeHub, *TaskPlan, Todo) {
+func busyStart(t *testing.T) (*Service, *fakeHub, *TaskPlan, todobook.Todo) {
 	t.Helper()
 	s, f, d := admissionHub(t)
 	busyHealthy(d)
@@ -151,9 +152,7 @@ func TestRuntimeBusyQueueBoundsRequestGatedTask(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].PartOf = "todo_req_root" // a piece of the confirmed request, its gate open
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.PartOf = "todo_req_root" }) // a piece of the confirmed request, its gate open
 		task := admissionPlanTask("busy", machineFixed)
 		task.TodoID, task.RequestGate, task.OwnerStarted = todo.ID, "todo_req_root", true
 		task.Queue = &TaskQueue{Key: runtimeBusyQueueKey, Reason: "busy", Attempt: 3,

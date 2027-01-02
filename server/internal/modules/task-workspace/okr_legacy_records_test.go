@@ -44,11 +44,27 @@ func (l *fakeLeadAuthority) AuthorizeDirectionLead(_ context.Context, _ modapi.T
 }
 
 type fakeDirectionReader struct {
-	dirs map[string]modapi.WorkspaceDirection
-	err  error
+	dirs    map[string]modapi.WorkspaceDirection
+	listed  []modapi.WorkspaceDirection
+	listErr error
+	err     error
 }
 
 var errTestNoDirection = errors.New("no such direction: GET /api/v1/assistant/leaders lists them")
+
+func (f *fakeDirectionReader) Directions(_ context.Context) ([]modapi.WorkspaceDirection, error) {
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	if f.listed != nil {
+		return f.listed, nil
+	}
+	out := make([]modapi.WorkspaceDirection, 0, len(f.dirs))
+	for _, view := range f.dirs {
+		out = append(out, view)
+	}
+	return out, nil
+}
 
 func (f *fakeDirectionReader) Direction(_ context.Context, id modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
 	if f.err != nil {

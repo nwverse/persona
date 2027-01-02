@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -104,8 +105,8 @@ func TestTodoPiecesTools(t *testing.T) {
 
 func TestTodoPiecesAPI(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
-		send := func(method, path, body string) Todo {
-			var res struct{ Todo Todo }
+		send := func(method, path, body string) todobook.Todo {
+			var res struct{ Todo todobook.Todo }
 			_ = json.Unmarshal(e.must(method, path, body).Body.Bytes(), &res)
 			return res.Todo
 		}
@@ -191,13 +192,11 @@ func TestTaskPlanPieces(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		got, _ := s.todoNow(api.ID)
+		got, _ := s.book().Now(api.ID)
 		if got.PartOf != root.ID || len(got.Agents) != 1 {
 			t.Fatalf("the recorded piece: %+v", got)
 		}
-		s.todos.mu.RLock()
-		n := len(s.todos.todos)
-		s.todos.mu.RUnlock()
+		n := len(s.book().TreeRows())
 		if n != 3 {
 			t.Fatalf("%d to-dos, want the request, the API fields and the back end (no second to-do for the API fields)", n)
 		}
@@ -221,10 +220,10 @@ func TestTodoPiecesMoveWhileWaitedFor(t *testing.T) {
 		}
 		pieceTool(t, s, "conv1", "todo_update", map[string]any{"id": x.ID, "part_of": ""})
 		reloadTodos(t, s)
-		if got, _ := s.todoNow(x.ID); got.PartOf != "" {
+		if got, _ := s.book().Now(x.ID); got.PartOf != "" {
 			t.Fatalf("moved out: %+v", got)
 		}
-		if got, _ := s.todoNow(y.ID); got.PartOf != r.ID || !slices.Equal(got.After, []string{x.ID}) {
+		if got, _ := s.book().Now(y.ID); got.PartOf != r.ID || !slices.Equal(got.After, []string{x.ID}) {
 			t.Fatalf("what waits for it: %+v", got)
 		}
 	})

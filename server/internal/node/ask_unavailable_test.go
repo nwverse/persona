@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,8 +34,8 @@ func TestAskOnceHubUnavailableIsNodeGoneOnlyForResumableCard(t *testing.T) {
 			if ok {
 				t.Fatal("a failed hub call must not answer the interaction")
 			}
-			if got := errors.Is(err, errNodeGone); got != tc.wantGone {
-				t.Fatalf("errNodeGone = %v (%v), want %v", got, err, tc.wantGone)
+			if got := errors.Is(err, hooks.ErrDisconnected); got != tc.wantGone {
+				t.Fatalf("hooks.ErrDisconnected = %v (%v), want %v", got, err, tc.wantGone)
 			}
 		})
 	}

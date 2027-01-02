@@ -1,8 +1,17 @@
 package persona.core.domain.tasks
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import persona.core.contracts.FeedItem
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.TaskPlan
+import persona.core.contracts.generated.TimelineEntryClass
+import persona.core.contracts.generated.TimelineEntryMeta
+import persona.core.contracts.generated.TimelineSourceKind
+import persona.core.contracts.generated.UIPlacementTimelineGrouping
+import persona.core.domain.lines.ChatLine
 
 /**
  * Live pending signals for one chat's unified fold classification (#35466). Pending interactions keep their ask /
@@ -67,8 +76,8 @@ data class ActivePendingSignals(
 data class BackgroundCategoryCount(val kind: String, val count: Int)
 
 /**
- * One chronological member of a unified background group: a client-classified background round or a server-side
- * `KindFold(scope="background")` placeholder.
+ * One chronological member of a unified background group: a client-classified background round, a server-side
+ * `KindFold(scope="background")` placeholder, or an automated background feed receipt.
  */
 sealed interface UnifiedFoldMember {
     val id: String
@@ -77,12 +86,15 @@ sealed interface UnifiedFoldMember {
     /** Logical events/rounds this member represents (a server fold may summarize many rounds). */
     val count: Int
     val live: Boolean
+    /** Authoritative server timeline class when available, used for `same_class` grouping. */
+    val timelineClass: TimelineEntryClass?
 
     data class Round(
         val round: BackgroundRound,
         override val category: String,
         /** True when the round's owner-facing ask/plan has settled and it is presented as a collapsed approval. */
         val settledApproval: Boolean = false,
+        override val timelineClass: TimelineEntryClass? = null,
     ) : UnifiedFoldMember {
         override val id: String get() = round.id
         override val count: Int get() = 1
@@ -94,9 +106,21 @@ sealed interface UnifiedFoldMember {
         override val category: String,
         val rounds: Int,
         val categories: List<BackgroundCategoryCount>,
+        override val timelineClass: TimelineEntryClass? = null,
     ) : UnifiedFoldMember {
         override val id: String get() = foldItem.id
         override val count: Int get() = rounds.coerceAtLeast(1)
+        override val live: Boolean get() = false
+    }
+
+    /** An automated background feed receipt (such as an assistant `routed` message or confirmed Inbox auto-forward). */
+    data class Feed(
+        val item: FeedItem,
+        override val category: String,
+        override val timelineClass: TimelineEntryClass? = null,
+    ) : UnifiedFoldMember {
+        override val id: String get() = "feed-" + item.id
+        override val count: Int get() = 1
         override val live: Boolean get() = false
     }
 }
@@ -162,6 +186,7 @@ fun tallyUnifiedMembers(members: List<UnifiedFoldMember>): List<BackgroundCatego
         when (member) {
             is UnifiedFoldMember.ServerFold -> member.categories.forEach { bump(it.kind, it.count) }
             is UnifiedFoldMember.Round -> bump(member.category, member.count)
+            is UnifiedFoldMember.Feed -> bump(member.category, member.count)
         }
     }
     return orderedCounts(raw)
@@ -203,7 +228,9 @@ fun coalesceUnifiedGroups(
     // The projection already resolved each member round's own open state from the open set and a search/?at= reveal
     // matched against that round's item ids; propagate it so a hit inside one member opens the whole group (#35946).
     val open = id in openIds || members.any {
-        it.id == revealId || it.id in openIds || (it as? UnifiedFoldMember.Round)?.round?.open == true
+        (revealId != null && (it.id == revealId || (it as? UnifiedFoldMember.Feed)?.item?.id == revealId)) ||
+            it.id in openIds ||
+            (it as? UnifiedFoldMember.Round)?.round?.open == true
     }
     return listOf(
         UnifiedBackgroundGroup(
@@ -215,4 +242,508 @@ fun coalesceUnifiedGroups(
             members = members,
         ),
     )
+}
+
+private val inboxAutoForwardPrefixRe = Regex("""^Inbox auto-forward \(([^)]+)\):""", RegexOption.IGNORE_CASE)
+private val confirmedInboxForwardStatuses = setOf("forwarded", "queued", "resumed")
+private val automatedFeedOwnerBlockFlags = listOf(
+    "still_running", "needs_user", "owner_action", "owner_quoted", "owner_subscribed", "owner_referenced",
+)
+private val allowedRoutedTimelineClasses = setOf(
+    TimelineEntryClass.Supervision,
+    TimelineEntryClass.SettledDispatch,
+    TimelineEntryClass.InboxAutoForward,
+)
+
+private fun FeedItem.bodyBoolean(key: String): Boolean =
+    ((body as? JsonObject)?.get(key) as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull == true
+
+private const val MAX_OWNER_PROVENANCE_SCAN_DEPTH = 16
+private const val MAX_OWNER_PROVENANCE_SCAN_NODES = 256
+
+/**
+ * Recursively scans [element] (matching server `timelineScanOwnerProvenance`) for owner provenance flags:
+ * `owner_quoted`, `owner_subscribed`, `owner_referenced`, or non-null/non-blank `owner_reference`.
+ */
+private fun hasNestedOwnerProvenance(element: kotlinx.serialization.json.JsonElement?): Boolean {
+    if (element == null) return false
+    var visited = 0
+    fun scan(node: kotlinx.serialization.json.JsonElement, depth: Int): Boolean {
+        if (depth > MAX_OWNER_PROVENANCE_SCAN_DEPTH || ++visited > MAX_OWNER_PROVENANCE_SCAN_NODES) return true
+        return when (node) {
+            is JsonObject -> node.entries.any { (key, value) ->
+                when (key) {
+                    "owner_quoted", "owner_subscribed", "owner_referenced" ->
+                        (value as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull == true
+                    "owner_reference" -> when (value) {
+                        is kotlinx.serialization.json.JsonNull -> false
+                        is JsonPrimitive -> !value.isString || value.content.isNotBlank()
+                        else -> true
+                    }
+                    else -> scan(value, depth + 1)
+                }
+            }
+            is kotlinx.serialization.json.JsonArray -> node.any { scan(it, depth + 1) }
+            else -> false
+        }
+    }
+    return scan(element, 0)
+}
+
+/** Persisted delivery status of an Inbox auto-forward audit receipt (structured field or legacy prefix). */
+fun FeedItem.inboxAutoForwardStatus(): String? {
+    field("todo_forward_status")?.trim()?.lowercase()?.takeIf(String::isNotEmpty)?.let { return it }
+    val text = field("text") ?: return null
+    return inboxAutoForwardPrefixRe.find(text)?.groupValues?.getOrNull(1)?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
+}
+
+/** Whether [this] is an Inbox auto-forward audit receipt (`todo_forward_status` or legacy summary prefix). */
+fun FeedItem.isInboxAutoForward(): Boolean {
+    if (!sentByPersona) return false
+    if (!field("todo_forward_status").isNullOrBlank()) return true
+    if (!field("inbox_item").isNullOrBlank()) return true
+    return field("text").orEmpty().trimStart().startsWith("Inbox auto-forward (", ignoreCase = true)
+}
+
+/** Only confirmed Inbox auto-forwards (`forwarded`, `queued`, `resumed`) are safe to fold; failed/fallback stay visible. */
+fun FeedItem.isConfirmedInboxAutoForward(): Boolean = inboxAutoForwardStatus() in confirmedInboxForwardStatuses
+
+/**
+ * Whether [item] is a safe automated assistant `routed` feed receipt eligible to coalesce into a unified background
+ * fold group. Strictly excludes user-authored `routed` messages, relayed owner answers (`relay == "answer"`),
+ * interrupted or still-running receipts, `new_agent` successor dispatches, owner-provenance items, and unconfirmed or
+ * failed Inbox auto-forwards.
+ */
+fun isAutomatedBackgroundFeedItem(item: FeedItem, active: ActivePendingSignals? = null): Boolean {
+    if (item.kind != "routed" || !item.sentByPersona) return false
+    if (item.relayedAnswer || item.field("relay") == "answer") return false
+    if (item.interrupting) return false
+    if (!item.field("new_agent").isNullOrBlank() || !item.field("new_agent_machine").isNullOrBlank()) return false
+    if (hasNestedOwnerProvenance(item.body)) return false
+    if (automatedFeedOwnerBlockFlags.any { item.bodyBoolean(it) }) return false
+    if (item.field("text").isNullOrBlank()) return false
+    if (item.isInboxAutoForward() && !item.isConfirmedInboxAutoForward()) return false
+    if (active != null) {
+        if (item.field("interaction_id")?.let { it in active.activeInteractionIds } == true) return false
+        if (item.field("tool_use_id")?.let { it in active.activeToolUseIds } == true) return false
+        if (item.field("plan_id")?.let { it in active.activePlanIds } == true) return false
+    }
+    return true
+}
+
+/** Summary category key for an automated background feed item. */
+fun automatedBackgroundFeedCategory(item: FeedItem): String = when {
+    item.isInboxAutoForward() -> BackgroundFoldCategories.AUTO_FORWARD
+    item.kind == "routed" -> BackgroundFoldCategories.AUTO_ROUTED
+    else -> BackgroundFoldCategories.NOTICE
+}
+
+/** Maps a client background-fold summary category onto its configurable timeline class. */
+internal fun backgroundCategoryTimelineClass(category: String): TimelineEntryClass? = when (category) {
+    BackgroundFoldCategories.SUPERVISION -> TimelineEntryClass.Supervision
+    BackgroundFoldCategories.CONVERSATION -> TimelineEntryClass.ConversationRelay
+    BackgroundFoldCategories.PATROL -> TimelineEntryClass.PatrolFollowup
+    BackgroundFoldCategories.SCHEDULED_TASK -> TimelineEntryClass.ScheduledTask
+    BackgroundFoldCategories.INTERNAL_REVIEW -> TimelineEntryClass.SettledDispatch
+    BackgroundFoldCategories.SETTLED_APPROVAL -> TimelineEntryClass.SettledApproval
+    BackgroundFoldCategories.EXTENSION -> TimelineEntryClass.ExtensionInfo
+    BackgroundFoldCategories.NOTICE -> TimelineEntryClass.TaskDoneNotice
+    BackgroundFoldCategories.AUTO_FORWARD -> TimelineEntryClass.InboxAutoForward
+    BackgroundFoldCategories.AUTO_ROUTED -> TimelineEntryClass.Supervision
+    BackgroundFoldCategories.AUTO_SECTION -> TimelineEntryClass.AutoRollover
+    else -> null
+}
+
+/**
+ * Resolves the authoritative feed [TimelineEntryMeta] for [item], failing closed on any locked/protected/unknown
+ * entry or conflicting duplicate entries for the same feed item id.
+ */
+private fun resolveFeedTimelineMeta(
+    item: FeedItem,
+    entries: List<TimelineEntryMeta>,
+): Pair<TimelineEntryMeta?, Boolean> {
+    if (item.id.isBlank() || entries.isEmpty()) return null to false
+    var matched: TimelineEntryMeta? = null
+    for (entry in entries) {
+        if (entry.anchor.sourceKind != TimelineSourceKind.Feed) continue
+        if (entry.anchor.itemId?.raw != item.id) continue
+        if (entry.eligibility != persona.core.contracts.generated.TimelineEligibility.Movable ||
+            entry.lockReason != null ||
+            entry.classId == TimelineEntryClass.Protected ||
+            entry.classId == TimelineEntryClass.UnknownValue ||
+            entry.classId is TimelineEntryClass.Unknown
+        ) {
+            return entry to true
+        }
+        if (matched != null && matched != entry) {
+            return null to true
+        }
+        matched = entry
+    }
+    return matched to false
+}
+
+/**
+ * Decides whether an automated `routed` feed item may join a unified background group, returning the resolved
+ * [TimelineEntryClass] when eligible or null when it must remain directly visible outside the group.
+ *
+ * When [timelinePolicy] is non-null:
+ * - Authoritative server `TimelineEntryMeta` is required (fail-closed when missing, locked, protected, unknown,
+ *   conflicting, mismatched-class, or outside).
+ * - Accepted classes for `routed` are `supervision`, `settled_dispatch`, and `inbox_auto_forward`.
+ * When [timelinePolicy] is null (legacy unadopted folding):
+ * - Any matching server metadata is still honored (locked/conflicting/mismatched entries fail closed); otherwise
+ *   body safety guards and fallback class (`inbox_auto_forward` / `supervision`) apply.
+ */
+private fun eligibleAutomatedFeedClass(
+    item: FeedItem,
+    timelinePolicy: TimelineReadPolicy?,
+    feedTimelineEntries: List<TimelineEntryMeta>,
+    active: ActivePendingSignals?,
+): TimelineEntryClass? {
+    if (!isAutomatedBackgroundFeedItem(item, active)) return null
+    val (meta, conflictedOrLocked) = resolveFeedTimelineMeta(item, feedTimelineEntries)
+    if (conflictedOrLocked) return null
+    val fallbackClass = if (item.isInboxAutoForward()) {
+        TimelineEntryClass.InboxAutoForward
+    } else {
+        TimelineEntryClass.Supervision
+    }
+    if (timelinePolicy != null) {
+        if (!timelinePolicy.valid) return null
+        if (meta == null) return null
+        val assessment = assessTimelineEntry(meta, timelinePolicy)
+        if (assessment.disposition != TimelineDisposition.Inside) return null
+        val classId = assessment.classId ?: return null
+        if (classId !in allowedRoutedTimelineClasses) return null
+        return classId
+    }
+    if (meta != null) {
+        if (meta.classId !in allowedRoutedTimelineClasses) return null
+        return meta.classId
+    }
+    return fallbackClass
+}
+
+/**
+ * Post-interleave unified background coalescing pass (#52315): merges consecutive background fold rows
+ * ([UnifiedBackgroundGroup], [BackgroundRound], [UnifiedFoldMember.ServerFold]) and eligible automated assistant
+ * `routed` feed receipts ([AssistantExtra.Feed]) into a single [UnifiedBackgroundGroup] summary row, bridging day
+ * dividers inside a run so interleaved automated `routed` receipts never split adjacent background groups.
+ *
+ * Preserves fail-visible invariants: a lone automated `routed` receipt with no adjacent background member keeps its
+ * standalone line; user-authored `routed` bubbles, `relay == "answer"`, interrupted/still-running receipts, `new_agent`
+ * dispatches, active `task`/`plan` cards, and locked/unconfirmed entries never fold.
+ */
+fun coalesceBackgroundLines(
+    lines: List<ChatLine>,
+    folding: BackgroundFolding?,
+    feedTimelineEntries: List<TimelineEntryMeta> = emptyList(),
+): List<ChatLine> {
+    if (folding == null || !folding.unified || lines.isEmpty()) return lines
+    val policy = folding.timelinePolicy
+    val grouping = policy?.grouping
+    val combinedFeedMeta = if (feedTimelineEntries.isNotEmpty()) {
+        feedTimelineEntries
+    } else {
+        folding.timelineEntries.filter { it.anchor.sourceKind == TimelineSourceKind.Feed }
+    }
+
+    class Unit(
+        val members: List<UnifiedFoldMember>,
+        val expandedLines: List<ChatLine>,
+        val collapsedKeep: List<ChatLine>,
+        val existingGroupId: String?,
+        val sharedClass: TimelineEntryClass?,
+        val onlyAutomatedFeed: Boolean,
+        val rawLines: List<ChatLine>,
+    )
+
+    fun memberTimelineClass(member: UnifiedFoldMember): TimelineEntryClass? = when (member) {
+        is UnifiedFoldMember.Round -> member.timelineClass
+            ?: if (policy != null) null else backgroundCategoryTimelineClass(member.category)
+        is UnifiedFoldMember.Feed -> member.timelineClass
+            ?: if (policy != null) null else backgroundCategoryTimelineClass(member.category)
+        is UnifiedFoldMember.ServerFold -> member.timelineClass
+            ?: if (policy != null) null else member.categories.singleOrNull()?.let { backgroundCategoryTimelineClass(it.kind) }
+    }
+
+    fun sharedTimelineClass(members: List<UnifiedFoldMember>): TimelineEntryClass? {
+        var shared: TimelineEntryClass? = null
+        for (member in members) {
+            val c = memberTimelineClass(member) ?: return null
+            if (shared == null) shared = c else if (shared != c) return null
+        }
+        return shared
+    }
+
+    // Parse lines into top-level units so expanded children belonging to a group or round move atomically with it.
+    val units = ArrayList<Pair<Unit?, ChatLine?>>(lines.size)
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        val extra = line as? ChatLine.Extra
+        when (val payload = extra?.payload) {
+            is UnifiedBackgroundGroup -> {
+                val raw = ArrayList<ChatLine>()
+                raw += line
+                i++
+                val children = ArrayList<ChatLine>()
+                val collapsedKeep = ArrayList<ChatLine>()
+                if (payload.open) {
+                    val memberIds = payload.members.mapTo(HashSet()) { it.id }
+                    val roundMemberLineIds = payload.members
+                        .filterIsInstance<UnifiedFoldMember.Round>()
+                        .flatMapTo(HashSet()) { m -> m.round.lines.map { it.id } }
+                    while (i < lines.size) {
+                        val next = lines[i]
+                        val belongs = next.id in memberIds ||
+                            next.id in roundMemberLineIds ||
+                            next is ChatLine.Collaboration ||
+                            ((next as? ChatLine.Extra)?.payload is BackgroundRound && next.id in memberIds) ||
+                            ((next as? ChatLine.Extra)?.payload is UnifiedFoldMember.ServerFold && next.id in memberIds)
+                        if (!belongs) break
+                        children += next
+                        if (next is ChatLine.Collaboration) collapsedKeep += next
+                        raw += next
+                        i++
+                    }
+                } else {
+                    // Consume any trailing Collaboration lines emitted under the collapsed group.
+                    while (i < lines.size && lines[i] is ChatLine.Collaboration) {
+                        collapsedKeep += lines[i]
+                        raw += lines[i]
+                        i++
+                    }
+                    // Build the expanded children representation in case another unit opens this merged group.
+                    for (member in payload.members) {
+                        when (member) {
+                            is UnifiedFoldMember.Round -> {
+                                children += ChatLine.Extra(member.id, member.round)
+                                if (member.round.open) children += member.round.lines
+                            }
+                            is UnifiedFoldMember.ServerFold -> children += ChatLine.Extra(member.id, member)
+                            is UnifiedFoldMember.Feed -> children += ChatLine.Extra(member.id, AssistantExtra.Feed(member.item))
+                        }
+                    }
+                    children += collapsedKeep
+                }
+                units += Unit(
+                    members = payload.members,
+                    expandedLines = children,
+                    collapsedKeep = collapsedKeep,
+                    existingGroupId = payload.id,
+                    sharedClass = sharedTimelineClass(payload.members),
+                    onlyAutomatedFeed = false,
+                    rawLines = raw,
+                ) to null
+            }
+            is BackgroundRound -> {
+                val raw = ArrayList<ChatLine>()
+                raw += line
+                i++
+                val body = ArrayList<ChatLine>()
+                val collapsedKeep = ArrayList<ChatLine>()
+                if (payload.open) {
+                    val roundLineIds = payload.lines.mapTo(HashSet()) { it.id }
+                    while (i < lines.size && (lines[i].id in roundLineIds || lines[i] is ChatLine.Collaboration)) {
+                        body += lines[i]
+                        raw += lines[i]
+                        i++
+                    }
+                } else {
+                    while (i < lines.size && lines[i] is ChatLine.Collaboration) {
+                        collapsedKeep += lines[i]
+                        raw += lines[i]
+                        i++
+                    }
+                }
+                val cat = when {
+                    payload.cardReview -> BackgroundFoldCategories.INTERNAL_REVIEW
+                    payload.supervision -> BackgroundFoldCategories.SUPERVISION
+                    payload.source.kind == "conversation" -> BackgroundFoldCategories.CONVERSATION
+                    payload.source.kind == "patrol" || payload.source.kind == "followup" -> BackgroundFoldCategories.PATROL
+                    payload.source.kind in setOf("scheduled_task", "routine", "schedule") -> BackgroundFoldCategories.SCHEDULED_TASK
+                    payload.source.kind == "extension" -> BackgroundFoldCategories.EXTENSION
+                    else -> BackgroundFoldCategories.NOTICE
+                }
+                val member = UnifiedFoldMember.Round(payload, cat, timelineClass = payload.timelineClass)
+                val expanded = buildList {
+                    add(line)
+                    if (payload.open) addAll(body) else addAll(collapsedKeep)
+                }
+                units += Unit(
+                    members = listOf(member),
+                    expandedLines = expanded,
+                    collapsedKeep = collapsedKeep,
+                    existingGroupId = null,
+                    sharedClass = memberTimelineClass(member),
+                    onlyAutomatedFeed = false,
+                    rawLines = raw,
+                ) to null
+            }
+            is UnifiedFoldMember.ServerFold -> {
+                i++
+                units += Unit(
+                    members = listOf(payload),
+                    expandedLines = listOf(line),
+                    collapsedKeep = emptyList(),
+                    existingGroupId = null,
+                    sharedClass = memberTimelineClass(payload),
+                    onlyAutomatedFeed = false,
+                    rawLines = listOf(line),
+                ) to null
+            }
+            is AssistantExtra.Feed -> {
+                i++
+                val feedClass = eligibleAutomatedFeedClass(payload.item, policy, combinedFeedMeta, folding.active)
+                if (feedClass != null) {
+                    val member = UnifiedFoldMember.Feed(
+                        item = payload.item,
+                        category = automatedBackgroundFeedCategory(payload.item),
+                        timelineClass = feedClass,
+                    )
+                    units += Unit(
+                        members = listOf(member),
+                        expandedLines = listOf(line),
+                        collapsedKeep = emptyList(),
+                        existingGroupId = null,
+                        sharedClass = feedClass,
+                        onlyAutomatedFeed = true,
+                        rawLines = listOf(line),
+                    ) to null
+                } else {
+                    units += null to line
+                }
+            }
+            else -> {
+                i++
+                units += null to line
+            }
+        }
+    }
+
+    fun isDayLine(entry: Pair<Unit?, ChatLine?>): Boolean =
+        entry.first == null && ((entry.second as? ChatLine.Extra)?.payload is AssistantExtra.Day)
+
+    fun canJoin(first: Unit, candidate: Unit): Boolean = when (grouping) {
+        null, UIPlacementTimelineGrouping.Adjacent -> true
+        UIPlacementTimelineGrouping.SameClass ->
+            first.sharedClass != null && candidate.sharedClass != null && first.sharedClass == candidate.sharedClass
+        UIPlacementTimelineGrouping.Single, is UIPlacementTimelineGrouping.Unknown -> false
+    }
+
+    val out = ArrayList<ChatLine>(lines.size)
+    var idx = 0
+    while (idx < units.size) {
+        val (unit, plain) = units[idx]
+        if (unit == null) {
+            if (plain != null) out += plain
+            idx++
+            continue
+        }
+        val run = ArrayList<Unit>()
+        run += unit
+        var bridgedDay: ChatLine? = null
+        var j = idx + 1
+        while (j < units.size) {
+            var k = j
+            var lastDay: ChatLine? = null
+            while (k < units.size && isDayLine(units[k])) {
+                lastDay = units[k].second
+                k++
+            }
+            val nextUnit = if (k < units.size) units[k].first else null
+            if (nextUnit == null || !canJoin(run.first(), nextUnit)) break
+            run += nextUnit
+            if (lastDay != null) bridgedDay = lastDay
+            j = k + 1
+        }
+        if (run.size == 1) {
+            // Preserve a single unit untouched (including a lone automated routed receipt or lone round/server fold).
+            out += run.single().rawLines
+            idx = j
+            continue
+        }
+        // Deduplicate members by id across units in the run: when an open UnifiedBackgroundGroup had an automated
+        // feed item or day divider interleaved between two of its pre-coalesced member rounds by AssistantLines.lines,
+        // the trailing member round appears as a standalone unit right after the feed item and must not be counted or
+        // emitted twice (which would also violate LazyColumn unique item keys).
+        val entriesById = LinkedHashMap<String, Pair<UnifiedFoldMember, List<ChatLine>>>()
+        fun recordMember(member: UnifiedFoldMember, memberLines: List<ChatLine>, preferReplace: Boolean) {
+            val existing = entriesById[member.id]
+            if (existing == null || (preferReplace && memberLines.size >= existing.second.size)) {
+                entriesById[member.id] = member to memberLines
+            }
+        }
+        val extraCollaborations = LinkedHashMap<String, ChatLine>()
+        for (u in run) {
+            for (c in u.collapsedKeep) extraCollaborations.putIfAbsent(c.id, c)
+            if (u.members.size == 1) {
+                recordMember(u.members.single(), u.expandedLines, preferReplace = true)
+            } else {
+                for (member in u.members) {
+                    val memberLines: List<ChatLine> = when (member) {
+                        is UnifiedFoldMember.Round -> buildList<ChatLine> {
+                            add(ChatLine.Extra(member.id, member.round))
+                            if (member.round.open) addAll(member.round.lines)
+                        }
+                        is UnifiedFoldMember.ServerFold -> listOf(ChatLine.Extra(member.id, member))
+                        is UnifiedFoldMember.Feed -> listOf(ChatLine.Extra(member.id, AssistantExtra.Feed(member.item)))
+                    }
+                    recordMember(member, memberLines, preferReplace = false)
+                }
+            }
+        }
+        val dedupedEntries = entriesById.values.toList()
+        // When transcript rounds were pre-coalesced into a UnifiedBackgroundGroup before feed interleaving,
+        // AssistantLines.lines placed feed items after the group; restore chronological order when all members
+        // have parseable timestamps so expanded timelines show [round1, routed, round2, …] in true time order.
+        val timedEntries = dedupedEntries.mapIndexed { pos, pair ->
+            Triple(unifiedMemberTimestamp(pair.first), pos, pair)
+        }
+        val orderedEntries = if (timedEntries.all { it.first != null }) {
+            timedEntries.sortedWith(compareBy<Triple<java.time.Instant?, Int, Pair<UnifiedFoldMember, List<ChatLine>>>> { it.first }.thenBy { it.second })
+                .map { it.third }
+        } else {
+            dedupedEntries
+        }
+        val orderedMembers = orderedEntries.map { it.first }
+        val baseGroup = coalesceUnifiedGroups(orderedMembers, folding.open, folding.reveal).single()
+        val stableId = run.firstNotNullOfOrNull { it.existingGroupId } ?: baseGroup.id
+        val groupOpen = stableId in folding.open || baseGroup.open
+        val group = baseGroup.copy(id = stableId, open = groupOpen)
+        val emittedIds = HashSet<String>()
+        fun emitUnique(line: ChatLine) {
+            if (emittedIds.add(line.id)) out += line
+        }
+        emitUnique(ChatLine.Extra(group.id, group))
+        if (group.open) {
+            for ((_, memberLines) in orderedEntries) {
+                for (ml in memberLines) emitUnique(ml)
+            }
+            for (c in extraCollaborations.values) emitUnique(c)
+        } else {
+            for (c in extraCollaborations.values) emitUnique(c)
+        }
+        if (bridgedDay != null && j < units.size && !isDayLine(units[j])) {
+            out += bridgedDay
+        }
+        idx = j
+    }
+    return out
+}
+
+private fun unifiedMemberTimestamp(member: UnifiedFoldMember): java.time.Instant? = when (member) {
+    is UnifiedFoldMember.Round -> member.round.lines.firstNotNullOfOrNull { line ->
+        when (line) {
+            is ChatLine.Row -> line.row.start
+            is ChatLine.Work -> line.start
+            is ChatLine.UserImages -> line.images.firstOrNull()?.time
+            is ChatLine.ApiError -> line.item.time
+            else -> null
+        }
+    }
+    is UnifiedFoldMember.ServerFold -> AssistantLines.time(member.foldItem.ts)
+    is UnifiedFoldMember.Feed -> AssistantLines.time(member.item.at)
 }

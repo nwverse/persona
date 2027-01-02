@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Which source slice the Messages page shows (orthogonal to the Unread filter).
 nonisolated enum LarkFeedScope: Hashable, Sendable {

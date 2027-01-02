@@ -258,18 +258,26 @@ func TestRollbackRefusesMissingOfficialPreviousDigest(t *testing.T) {
 	}
 }
 
-// An official previous package is recognized by production's market id even without a saved market key or
-// fingerprint; rollback refuses it and the detail affordance does not offer it.
+// An official previous package is recognized by production's current or legacy official market id even without a
+// saved market key or fingerprint; rollback refuses it and the detail affordance does not offer it.
 func TestRollbackRefusesOfficialMarketOriginWithoutDigest(t *testing.T) {
-	r, store := upgradedNotes(t)
-	r = rewriteRow(t, r, store, func(row *Record) {
-		row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = MarketOrigin(officialMarketID(), "example-notes"), "", ""
-	})
-	if version, builtin, ok := r.RollbackTargetFor(r.Get("example-notes")); ok || version != "" || builtin {
-		t.Fatalf("affordance for missing official fingerprint = version %q builtin=%v ok=%v, want unavailable", version, builtin, ok)
-	}
-	if _, err := r.Rollback(t.Context(), "example-notes", "cli"); messageKey(err) != "extension-identity.rollback_digest_missing" {
-		t.Fatalf("missing official market fingerprint error = %v", err)
+	for _, rawSpec := range append([]string{Official.Spec}, Official.LegacySpecs...) {
+		t.Run(rawSpec, func(t *testing.T) {
+			spec, err := ParseMarket(rawSpec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, store := upgradedNotes(t)
+			r = rewriteRow(t, r, store, func(row *Record) {
+				row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = MarketOrigin(MarketID(spec), "example-notes"), "", ""
+			})
+			if version, builtin, ok := r.RollbackTargetFor(r.Get("example-notes")); ok || version != "" || builtin {
+				t.Fatalf("affordance for missing official fingerprint = version %q builtin=%v ok=%v, want unavailable", version, builtin, ok)
+			}
+			if _, err := r.Rollback(t.Context(), "example-notes", "cli"); messageKey(err) != "extension-identity.rollback_digest_missing" {
+				t.Fatalf("missing official market fingerprint error = %v", err)
+			}
+		})
 	}
 }
 

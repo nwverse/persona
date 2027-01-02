@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
 )
@@ -33,9 +34,9 @@ var errEmptyReport = errors.New("the report cannot be empty: say what the owner 
 
 // createConcern records a concern of the owner's: origin the main conversation, no agent; plan sets its due date,
 // priority and project as for any to-do. It needs the hub's database, or it could never be reported and closed.
-func (s *Service) createConcernWithImages(ctx context.Context, title, notes string, plan db.TodoEdit, ownerRequested bool, images []db.TodoImage, bindings ...*repository.CreateBindings) (Todo, error) {
+func (s *Service) createConcernWithImages(ctx context.Context, title, notes string, plan db.TodoEdit, ownerRequested bool, images []db.TodoImage, bindings ...*repository.CreateBindings) (todobook.Todo, error) {
 	if s.todoDB() == nil {
-		return Todo{}, errConcernNoStore
+		return todobook.Todo{}, errConcernNoStore
 	}
 	row := newPlannedTodo(title, notes, plan)
 	row.Origin, row.Kind, row.Images, row.OwnerRequested = s.settings(ctx).Main, db.KindConcern, images, ownerRequested
@@ -45,36 +46,32 @@ func (s *Service) createConcernWithImages(ctx context.Context, title, notes stri
 // reportConcern writes report, what the owner was told of concern id's outcome, as its reported decision and closes it
 // with it (db.ReportConcern); machine and session are the conversation that told them ("" by hand). closed is false
 // when it was closed already (the report is kept). db.ErrTodoNotFound, db.ErrNotConcern as the store says.
-func (s *Service) reportConcern(ctx context.Context, id, report, machine, session string) (Todo, bool, error) {
+func (s *Service) reportConcern(ctx context.Context, id, report, machine, session string) (todobook.Todo, bool, error) {
 	st := s.todoDB()
 	if st == nil {
-		return Todo{}, false, errConcernNoStore
+		return todobook.Todo{}, false, errConcernNoStore
 	}
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	if !ok {
-		return Todo{}, false, db.ErrTodoNotFound
+		return todobook.Todo{}, false, db.ErrTodoNotFound
 	}
 	if !cur.IsConcern() {
-		return Todo{}, false, db.ErrNotConcern
+		return todobook.Todo{}, false, db.ErrNotConcern
 	}
 	text := decisionText(report)
 	if text == "" {
-		return Todo{}, false, errEmptyReport
+		return todobook.Todo{}, false, errEmptyReport
 	}
 	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, Question: decisionText(cur.Title), Choice: text,
 		Source: db.DecisionReported, SourceMachine: machine, SourceSession: session, CreatedAt: decisionNow()}
-	s.todos.writing.Lock() // memory takes the rows in the order the store committed them (todoBook.writing)
-	stored, closed, err := st.ReportConcern(ctx, row, clip(oneLine(text), 300))
+	effects, closed, err := s.book().ReportConcern(ctx, row, clip(oneLine(text), 300), st)
 	if err != nil {
-		s.todos.writing.Unlock()
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
-	out, doneKeys, applied := s.setTodoRow(id, *stored, nil)
-	s.todos.writing.Unlock()
-	if !applied {
-		return Todo{}, false, db.ErrTodoNotFound // deleted meanwhile
-	}
-	s.todoRowSet(ctx, doneKeys)
+	out := formatOwnedTodo(effects.Out())
+	effects.SetOut(out)
+	s.runTodoRowEffects(effects)
+	s.todoRowSet(ctx, effects.DoneKeys())
 	s.todoDecisionEvent(row)
 	if !closed && postable(row) {
 		// A close already posts the report as its done line (setTodoRow): only a report on a closed one is posted here.
@@ -100,7 +97,7 @@ func (s *Service) toolConcernReport(ctx context.Context, machine, self string, a
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %w", err)
 	}
-	t, ok := s.todoNow(strings.TrimSpace(a.ID))
+	t, ok := s.book().Now(strings.TrimSpace(a.ID))
 	if !ok {
 		return "", fmt.Errorf("no to-do %q: todo_list kind concern has the open concerns", a.ID)
 	}

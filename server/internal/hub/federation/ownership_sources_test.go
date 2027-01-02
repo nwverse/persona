@@ -57,7 +57,12 @@ func TestSourceMoveIndeterminateKeepsOriginal(t *testing.T) {
 	doubt := errors.New("in doubt")
 	var steps []string
 	var raw json.RawMessage
-	move := moves.Bind(removal.RLocker(), func(context.Context, string) bool { return true }, func(id string) buswire.Caller {
+	withManagers := func(move func() (string, error)) (string, error) {
+		removal.RLock()
+		defer removal.RUnlock()
+		return move()
+	}
+	move := moves.Bind(withManagers, func(context.Context, string) bool { return true }, func(id string) buswire.Caller {
 		return peerCallerFunc(func(ctx context.Context, method string, params, out any) error {
 			if removal.TryLock() {
 				removal.Unlock()

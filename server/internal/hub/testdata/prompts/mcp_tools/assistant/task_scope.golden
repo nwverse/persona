@@ -1,6 +1,6 @@
 {
   "name": "task_scope",
-  "description": "Revise title, criteria, modes or estimate. The owner digest keeps the original brief, edits (incl. agent_supervise/agent_send) and reasons. Removed criteria appear at completion. For owner-only steps, use ask_user or task_review needs_user; retry in the owner's reply turn. Tell the Agent via agent_send. Scope resets overdue; estimates reset estimate_due. After the settle window, use task_review first if done without an owner card. Use needs_user or accepted with user_check if the owner must act.",
+  "description": "Revise title, criteria, modes or estimate. The owner digest keeps the original brief, edits (incl. agent_supervise/agent_send) and reasons. Removed criteria appear at completion. Scope edits are not blocked by wording or review age; privilege expansion needs the recorded `decision_id`, and outward, money and irreversible actions keep their own confirmation. Tell the Agent via agent_send. Scope resets overdue; estimates reset estimate_due.",
   "input_schema": {
     "type": "object",
     "required": [

@@ -1248,7 +1248,6 @@ func TestFleetAutonomyPermanentHardLocks(t *testing.T) {
 		{"set", "assistant.standing_authorizations", `{"rules":[{"id":"r1","scope":"internal","summary":"test"}]}`},
 		{"set", "assistant.rulebooks", `{"enabled":true}`},
 		{"add", "tasks.trust", `{"machine":"box","dir":"/srv/dev/code/app","access":"edit"}`},
-		{"set", "assistant.readonly_mode", `"off"`},
 		{"set", "assistant.tool_folding_sensitive", `"fold"`},
 		{"set", "assistant.start_requested_tasks", `false`},
 		{"set", "assistant.agent_card_supervision", `"all"`},

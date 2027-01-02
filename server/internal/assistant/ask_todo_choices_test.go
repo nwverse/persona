@@ -14,13 +14,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Read the public payload through the real ask wire type, so the same regressions compile on the base and new
 // wire fields (ask_conversation, #1617) are asserted without a parallel anonymous shape.
 type expiredQuestionView struct {
-	Todo
+	todobook.Todo
 	Ask *todoAsk `json:"ask"`
 }
 

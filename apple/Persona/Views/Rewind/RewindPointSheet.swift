@@ -1,4 +1,5 @@
 import PersonaKit
+import PersonaWire
 import SwiftUI
 
 /// Where a Persona conversation goes back to (`capabilities.rewind_any_point`; the web's `RewindPicker`): the confirmation

@@ -43,11 +43,15 @@ var rulebookSlugPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // LoadRulebooks are the rulebooks the owner set up (assistant.rulebooks), each valid one in the order saved.
 func (s *Component) LoadRulebooks(ctx context.Context) []assistantwire.RulebookConfig {
-	if !s.host.StoreInstalled() {
+	if !s.storeInstalled() {
 		return []assistantwire.RulebookConfig{}
 	}
+	return filterValidRulebooks(s.host.Settings(ctx).rulebooks)
+}
+
+func filterValidRulebooks(saved []assistantwire.RulebookConfig) []assistantwire.RulebookConfig {
 	out := []assistantwire.RulebookConfig{}
-	for _, c := range s.host.SavedRulebooks(ctx) {
+	for _, c := range saved {
 		if validRulebook(c) == nil {
 			out = append(out, c)
 		}
@@ -294,7 +298,6 @@ func (s *Component) SetRulebooks(ctx context.Context, raw json.RawMessage) (*Cha
 		if err := s.host.SaveRulebooks(ctx, value); err != nil {
 			return "", err
 		}
-		s.host.SettingsChanged(ctx)
 		s.rulebookViewsChanged(ctx) // a target, a computer or the order may be new: the copies follow (rulebook_materialize.go)
 		return i18n.T(s.host.Lang(ctx), "assistant-settings_tool.rulebooks_saved", i18n.Args{"value": slugs(s.host.Lang(ctx), value)}), nil
 	}}, nil
@@ -303,11 +306,15 @@ func (s *Component) SetRulebooks(ctx context.Context, raw json.RawMessage) (*Cha
 // loadFactbooks are the managed factbooks the owner set up (assistant.factbooks), each valid one in the order saved.
 // The pure configuration policy lives in internal/assistant/factbooks.
 func (s *Component) loadFactbooks(ctx context.Context) []assistantwire.FactbookConfig {
-	if !s.host.StoreInstalled() {
+	if !s.storeInstalled() {
 		return []assistantwire.FactbookConfig{}
 	}
+	return filterValidFactbooks(s.host.Settings(ctx).factbooks)
+}
+
+func filterValidFactbooks(saved []assistantwire.FactbookConfig) []assistantwire.FactbookConfig {
 	out := []assistantwire.FactbookConfig{}
-	for _, c := range s.host.SavedFactbooks(ctx) {
+	for _, c := range saved {
 		if factbooks.ValidateConfig(c) == nil {
 			out = append(out, c)
 		}
@@ -341,7 +348,6 @@ func (c *Component) SetFactbooks(ctx context.Context, raw json.RawMessage) (*Cha
 		if err := c.host.SaveFactbooks(ctx, value); err != nil {
 			return "", err
 		}
-		c.host.SettingsChanged(ctx)
 		return factbooks.SavedMessage(c.host.Lang(ctx), value), nil
 	}}, nil
 }

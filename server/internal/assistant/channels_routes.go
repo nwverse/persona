@@ -367,7 +367,7 @@ func (s *Service) testChannel(ctx context.Context, v channel.View) (channelTestR
 		}
 		return channelTestResult{OK: true}, nil
 	}
-	if err := s.channelTell(ctx, v.ID, "", i18n.T(l, "assistant-channels.test_message"), channel.OutNote); err != nil {
+	if err := (channelPorts{s}).Tell(ctx, v.ID, "", i18n.T(l, "assistant-channels.test_message"), channel.OutNote); err != nil {
 		return channelTestResult{}, err
 	}
 	return channelTestResult{OK: true}, nil

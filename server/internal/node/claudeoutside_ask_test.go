@@ -5,11 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/screen"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +12,13 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 func toolResult(id, toolUse, text string) string {
@@ -53,16 +55,16 @@ func TestOutsideAskPluginPermissionsOwnQuestionUntilInactive(t *testing.T) {
 				}
 			}
 			assertFallback(true)
-			n.syncCodexCards(context.Background()) // exercise an already-published clq_ during plugin authorization
+			n.codexQuestions().Publish(context.Background()) // exercise an already-published clq_ during plugin authorization
 			status, out := pluginPost(t, pluginSocket(t, n), "poll", map[string]any{
 				"session_id": sidA, "plugin_version": "0.3.0", "capabilities": []string{"permissions"}, "wait_ms": 50,
 			})
-			if status != 200 || out["permissions"] != true || !n.ccPluginPermissionsCapable(sidA, os.Getpid()) {
+			if status != 200 || out["permissions"] != true || !n.ccPlugins.PermissionsCapable(sidA, os.Getpid(), time.Now()) {
 				t.Fatalf("plugin permission authorization: %d %v", status, out)
 			}
 			assertFallback(false) // native ix_ owns the ask even before its permission request arrives
 			n.ccPlugins.Mu.Lock()
-			n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-ccPluginStale - time.Second)
+			n.ccPlugins.Sessions[sidA].Seen = time.Now().Add(-peer.PluginStale - time.Second)
 			n.ccPlugins.Mu.Unlock()
 			assertFallback(true)
 		})
@@ -74,6 +76,7 @@ func TestOutsideAskPluginPermissionsOwnQuestionUntilInactive(t *testing.T) {
 // a card listed with the Codex cards, every question with its options and multi-select, the row says the apps may
 // answer it, and the card's answer goes through the session's inbox at priority now as the user's answers.
 func TestAnOutsideClaudesQuestionIsACard(t *testing.T) {
+	var listed string
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 3*time.Second)
@@ -103,9 +106,9 @@ func TestAnOutsideClaudesQuestionIsACard(t *testing.T) {
 		!ix.Questions[2].MultiSelect || len(ix.Questions[2].Options) != 3 || ix.Questions[3].MultiSelect {
 		t.Fatalf("questions %+v", ix.Questions)
 	}
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != ix.ID {
-		t.Fatalf("listed %q, want %q", n.cx.sent, ix.ID)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != ix.ID {
+		t.Fatalf("listed %q, want %q", listed, ix.ID)
 	}
 	answers := map[string]string{"Which setting wins?": "Account", "Which counts show?": "Unread, Mentions",
 		"How are long rows shown?": "Only the first two lines", "Alert on a mention?": "Never"}
@@ -135,16 +138,16 @@ func TestAnOutsideClaudesQuestionIsACard(t *testing.T) {
 	if strings.Index(content, "Which setting wins?") > strings.Index(content, "Alert on a mention?") {
 		t.Fatalf("answers out of the card's order: %q", content)
 	}
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != "" {
-		t.Fatalf("an answered card listed again at once: %q", n.cx.sent)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != "" {
+		t.Fatalf("an answered card listed again at once: %q", listed)
 	}
 	// Claude Code ends the question when the answer comes in at now: the call has its result, no card is left.
 	appendLines(t, p, toolResult(sidA, "toolu_multi", "Tool permission request aborted"))
 	if cards := n.outsideAskCards(); len(cards) != 0 {
 		t.Fatalf("an ended question is still a card: %+v", cards)
 	}
-	if err := n.codexAnswerAtDelivery(context.Background(), sidA, ix.ID, ix.CreatedAt, proto.Resolution{Answers: answers}, true, true); refusalCode(err) != screen.PromptChanged || !strings.Contains(err.Error(), outsideAskGone) {
+	if err := n.answerInteraction(context.Background(), sidA, ix.ID, ix.CreatedAt, proto.Resolution{Answers: answers}, true, true); refusalCode(err) != screen.PromptChanged || !strings.Contains(err.Error(), outsideAskGone) {
 		t.Fatalf("an answer to an ended question: %v", err)
 	}
 }
@@ -167,11 +170,11 @@ func TestOutsideAnswerRequiresExplicitInterruptWithoutHook(t *testing.T) {
 	if !cards[0].CanQueueAnswer || !cards[0].CanInterruptAnswer || cards[0].CanAnswerWorking {
 		t.Fatalf("unsafe fallback capabilities: %+v", cards[0])
 	}
-	if err := n.codexAnswerAtDelivery(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, true); refusalCode(err) != proto.CodexAnswerBusy || len(inbox.users()) != 0 {
+	if err := n.answerInteraction(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, true); refusalCode(err) != proto.CodexAnswerBusy || len(inbox.users()) != 0 {
 		t.Fatalf("an ordinary answer interrupted the question: %v", err)
 	}
 	resolution.Action = "interrupt_and_deliver"
-	if err := n.codexAnswerAtDelivery(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, true); err != nil {
+	if err := n.answerInteraction(t.Context(), sidA, cards[0].ID, cards[0].CreatedAt, resolution, true, true); err != nil {
 		t.Fatalf("answer returned error: %v", err)
 	}
 	priority, _ := inboxPriority(t, inbox, 0)
@@ -184,6 +187,7 @@ func TestOutsideAnswerRequiresExplicitInterruptWithoutHook(t *testing.T) {
 // permission prompt (the latest call is not a question), a question answered on the computer, a busy claude. Handed
 // back to the computer, a card stays off the phone while the claude asks it.
 func TestAnOutsideClaudesQuestionCardOnlyWhileAnswerable(t *testing.T) {
+	var listed string
 	n, f, home := herdrNode(t)
 	noPaneEnv(t)
 	shortPeerWait(t, 3*time.Second)
@@ -209,20 +213,20 @@ func TestAnOutsideClaudesQuestionCardOnlyWhileAnswerable(t *testing.T) {
 		t.Fatalf("cards %+v", cards)
 	}
 	id := cards[0].ID
-	if err := n.codexAnswer(context.Background(), sidA, id, proto.Resolution{Dismiss: true}); err != nil {
+	if err := n.answerInteraction(context.Background(), sidA, id, time.Time{}, proto.Resolution{Dismiss: true}, false, false); err != nil {
 		t.Fatal(err)
 	}
-	n.syncCodexCards(context.Background())
-	if n.cx.sent != "" {
-		t.Fatalf("handed back, yet listed: %q", n.cx.sent)
+	listed, _ = n.codexQuestions().Publish(context.Background())
+	if listed != "" {
+		t.Fatalf("handed back, yet listed: %q", listed)
 	}
 	if len(inbox.users()) != 0 {
 		t.Fatalf("a hand-back sent something: %v", inbox.users())
 	}
-	if err := n.codexAnswer(context.Background(), sidA, id, proto.Resolution{Cancel: true}); err == nil {
+	if err := n.answerInteraction(context.Background(), sidA, id, time.Time{}, proto.Resolution{Cancel: true}, false, false); err == nil {
 		t.Fatal("Skip went through")
 	}
-	if err := n.codexAnswer(context.Background(), sidA, id, proto.Resolution{Answers: map[string]string{"Which one?": "  "}}); err == nil {
+	if err := n.answerInteraction(context.Background(), sidA, id, time.Time{}, proto.Resolution{Answers: map[string]string{"Which one?": "  "}}, false, false); err == nil {
 		t.Fatal("an empty answer went through")
 	}
 	// Answered on the computer, then a permission prompt: no card for either.
@@ -432,7 +436,7 @@ func TestOutsideAskCardChangesPokeSessionsAndSurviveFlicker(t *testing.T) {
 	// New AskUserQuestion appears -> syncCodexCards must poke and push Approve=true BEFORE codex.interactions.
 	appendLines(t, p, askCall(sidA, "toolu_poke", `{"questions":[{"question":"Ship now?","header":"Release","options":[{"label":"Yes"},{"label":"Later"}],"multiSelect":false}]}`))
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 	if !n.events.Drained() {
 		t.Fatal("adding clq_ card did not poke session watcher")
 	}
@@ -460,7 +464,7 @@ func TestOutsideAskCardChangesPokeSessionsAndSurviveFlicker(t *testing.T) {
 	appendLines(t, p, toolResult(sidA, "toolu_poke", "Yes"),
 		`{"type":"assistant","uuid":"a2","timestamp":"2026-11-04T09:02:00Z","sessionId":"`+sidA+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bash","name":"Bash","input":{"command":"ls"}}]}}`)
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 	if !n.events.Drained() {
 		t.Fatal("removing clq_ card did not poke session watcher")
 	}
@@ -510,7 +514,7 @@ func TestFallbackHookSessionKeepsApproveWhileHookActive(t *testing.T) {
 	}
 	rec.clear()
 	hookDone := make(chan error, 1)
-	rawIn, _ := json.Marshal(hookInput{
+	rawIn, _ := json.Marshal(hookwire.Input{
 		HookEventName: "PermissionRequest",
 		SessionID:     sidA,
 		Cwd:           home,
@@ -519,7 +523,7 @@ func TestFallbackHookSessionKeepsApproveWhileHookActive(t *testing.T) {
 		ToolInput:     hookwire.Payload(`{"command":"go test ./..."}`),
 	})
 	go func() {
-		_, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", SessionID: sidA, Input: rawIn})
+		_, err := n.hookRequest(context.Background(), sockRequest{Kind: "hook", SessionID: sidA, Input: rawIn}, nil, nil)
 		hookDone <- err
 	}()
 	select {
@@ -549,13 +553,13 @@ func TestFallbackHookSessionKeepsApproveWhileHookActive(t *testing.T) {
 	}
 	// Only an active AskUserQuestion hook covering the same tool_use_id suppresses the duplicate clq_ card, while a
 	// different tool_use_id stays visible.
-	_, leaveOtherAsk := n.activeAsks.Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_other_ask"})
+	_, leaveOtherAsk := n.flow.Asks().Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_other_ask"})
 	if cards := n.outsideAskCards(); len(cards) != 1 || cards[0].ToolUseID != "toolu_hook_ask" {
 		leaveOtherAsk()
 		t.Fatalf("AskUserQuestion hook for a different tool_use_id hid clq_ card: %+v", cards)
 	}
 	leaveOtherAsk()
-	_, leaveSameAsk := n.activeAsks.Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_hook_ask"})
+	_, leaveSameAsk := n.flow.Asks().Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion, ToolName: askTool, ToolUseID: "toolu_hook_ask"})
 	if cards := n.outsideAskCards(); len(cards) != 0 {
 		leaveSameAsk()
 		t.Fatalf("AskUserQuestion hook for the same tool_use_id emitted duplicate clq_ card: %+v", cards)
@@ -618,7 +622,7 @@ func TestHookSessionFallingBackMidHookKeepsApproveUntilAllAsksFinish(t *testing.
 	}
 	hookDone := make(chan error, 2)
 	for _, toolID := range []string{"toolu_mid_1", "toolu_mid_2"} {
-		rawIn, _ := json.Marshal(hookInput{
+		rawIn, _ := json.Marshal(hookwire.Input{
 			HookEventName: "PermissionRequest",
 			SessionID:     sidA,
 			Cwd:           home,
@@ -627,7 +631,7 @@ func TestHookSessionFallingBackMidHookKeepsApproveUntilAllAsksFinish(t *testing.
 			ToolInput:     hookwire.Payload(`{"command":"echo hi"}`),
 		})
 		go func(input json.RawMessage) {
-			_, err := n.handleHook(context.Background(), sockRequest{Kind: "hook", SessionID: sidA, Input: input})
+			_, err := n.hookRequest(context.Background(), sockRequest{Kind: "hook", SessionID: sidA, Input: input}, nil, nil)
 			hookDone <- err
 		}(rawIn)
 	}
@@ -794,7 +798,7 @@ func TestOutsideAskFlushesApproveEvenWhenLastListPreUpdated(t *testing.T) {
 	preList := n.sessionList(context.Background(), false)
 	n.inventory.SetKey(listKey(preList))
 
-	n.syncCodexCards(context.Background())
+	n.codexQuestions().Publish(context.Background())
 
 	waitFor(t, "ordered add events on wire", func() bool { return len(rec.snapshot()) >= 2 })
 	evs := rec.snapshot()

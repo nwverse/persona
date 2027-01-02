@@ -13,10 +13,39 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func (h *Host) runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	if h.gitFn != nil {
+		return h.gitFn(ctx, dir, args...)
+	}
+	return localws.Git(ctx, dir, args...)
+}
+
+func (h *Host) addWorktree(ctx context.Context, dir string, args ...string) (string, error) {
+	if h.addWorktreeFn != nil {
+		return h.addWorktreeFn(ctx, dir, args...)
+	}
+	return localws.GitTimed(ctx, dir, 2*time.Minute, args...)
+}
+
+func (h *Host) composerRepo(ctx context.Context, path string) (proto.WorktreePrepare, error) {
+	if h.repoAtFn != nil {
+		return h.repoAtFn(ctx, path)
+	}
+	repo, err := localws.RepoAt(ctx, path)
+	if err != nil {
+		return proto.WorktreePrepare{}, err
+	}
+	if err = localws.RequireCommit(ctx, repo); err != nil {
+		return proto.WorktreePrepare{}, err
+	}
+	return proto.WorktreePrepare{Root: repo.Root(), RepoName: repo.Name(), Branch: repo.Branch()}, nil
+}
 
 func composerError(ctx context.Context, key string, args ...i18n.Args) error {
 	return errors.New(i18n.T(i18n.From(ctx), "worktree-composer."+key, args...))
@@ -246,7 +275,7 @@ func (resolve Composer) Prepare(ctx context.Context, kind, id string) (proto.Wor
 	if err != nil {
 		return proto.WorktreePrepare{}, err
 	}
-	repo, err := o.local.ComposerRepo(ctx, w.Path)
+	repo, err := o.composerRepo(ctx, w.Path)
 	if err != nil {
 		return proto.WorktreePrepare{}, err
 	}
@@ -269,7 +298,7 @@ func (resolve Composer) Prepare(ctx context.Context, kind, id string) (proto.Wor
 	if err = o.c.Call(ctx, orcart.CallTimeout, "repo.sparsePresets", repoParams{Repo: selector}, &presets); err != nil {
 		return proto.WorktreePrepare{}, RuntimeError(err)
 	}
-	refs, err := o.local.Git(ctx, repo.Root, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags")
+	refs, err := o.runGit(ctx, repo.Root, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes", "refs/tags")
 	if err != nil {
 		return proto.WorktreePrepare{}, err
 	}
@@ -285,7 +314,7 @@ func (resolve Composer) Prepare(ctx context.Context, kind, id string) (proto.Wor
 	base := info.Repo.BaseRef
 	if base == "" {
 		// Match Orca's repository default rather than implicitly stacking on the parent's current branch.
-		if head, e := o.local.Git(ctx, repo.Root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); e == nil {
+		if head, e := o.runGit(ctx, repo.Root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"); e == nil {
 			base = strings.TrimSpace(head)
 		}
 		if base == "" {
@@ -373,10 +402,10 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 		if !slices.Contains(prepared.Composer.Capabilities, "branch_override") {
 			return res, composerError(ctx, "update_composer")
 		}
-		if err = o.local.CheckBranch(ctx, w.Path, branch); err != nil {
+		if err = localws.CheckBranch(ctx, w.Path, branch); err != nil {
 			return res, err
 		}
-		if at, e := managedworkspace.BranchCheckedOutAt(ctx, w.Path, branch, o.local.Git); e != nil {
+		if at, e := managedworkspace.BranchCheckedOutAt(ctx, w.Path, branch, o.runGit); e != nil {
 			return res, e
 		} else if at != "" {
 			return res, composerError(ctx, "branch_taken", i18n.Args{"branch": branch, "path": at})
@@ -391,7 +420,7 @@ func (resolve Composer) Create(ctx context.Context, kind, id string, raw json.Ra
 	}
 	// Reusing a free local branch means checking it out as-is. Orca's implicit reuse otherwise depends on its base
 	// matching that branch's tip and may silently choose a suffixed branch when the two commits differ.
-	reuseBranch := branch != "" && o.local.BranchExists(ctx, w.Path, branch)
+	reuseBranch := branch != "" && localws.BranchExists(ctx, w.Path, branch)
 	if reuseBranch {
 		base = branch
 	}

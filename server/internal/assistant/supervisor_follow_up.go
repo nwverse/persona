@@ -14,7 +14,7 @@ const supervisorFollowUpAfter = 15 * time.Minute
 
 // supervisorFollowUpSignals uses the persisted assignment ledger, independently of report delivery and the judge.
 // A fresh assignment does not settle the owner's outstanding verification, but its stopped worker still needs supervision.
-func supervisorFollowUpSignals(t Todo, agents []proto.Session, now time.Time) []supervisequeue.Signal {
+func supervisorFollowUpSignals(t todobook.Todo, agents []proto.Session, now time.Time) []supervisequeue.Signal {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
 		return nil

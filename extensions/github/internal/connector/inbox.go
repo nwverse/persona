@@ -45,6 +45,8 @@ type InboxThing struct {
 	LegacyLast string    `json:"legacy_last,omitempty"`
 	HeadOID    string    `json:"head_oid,omitempty"`
 	URL        string    `json:"url,omitempty"` // the thread on the web, opened in the app
+	// ThreadState is the observed lifecycle of a GitHub pull request: open, closed or merged.
+	ThreadState string `json:"thread_state,omitempty"`
 	// OpenURL is a link the system opens instead (sms:…: reply in Messages), kept apart from URL.
 	OpenURL string `json:"open_url,omitempty"`
 	// ReplyTo says where a reply goes and who sees it ("Comment on example-org/example-repo#12 (visible to anyone with repository access)");
@@ -110,6 +112,8 @@ const (
 	TagChat   = "chat"
 	TagSender = "sender"
 	TagBranch = "branch"
+	// TagExternalObject is a canonical source object URL when the row opens a related view instead.
+	TagExternalObject = "external_object"
 )
 
 // Inbox is a connector with things for the inbox. Collect answers from the connector's memory (it is called on

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 // Channels (docs/extensions/channels.md): the wire types of GET /api/v1/channels and where a message came from. Shared with the
 // watch, which marks a message that came in from a channel as the phone does; the settings pages are the app's
