@@ -125,6 +125,7 @@ class OutboxFrontLaneTest {
         // Nothing reached the hub the first time, and the second answer is lost: three tries of one message.
         val transport = Transport(MessageTransportResult.Accepted, MessageTransportResult.NotSent, MessageTransportResult.NoReceipt)
         val sender = OutboxMessageSender(scope, store, transport, backgroundScope)
+        runCurrent() // what the outbox does as it starts, so that one wake is one try
 
         assertTrue(sender.takeBackFromLead(main, "book the dentist for Friday", "back-1", "m1", 1))
         runCurrent()
@@ -359,6 +360,7 @@ class OutboxFrontLaneTest {
         assertEquals(OutboxState.Unknown, store.state("m1"))
 
         assertTrue(sender.settleAnsweredBeside(main, op))
+        runCurrent()
         assertTrue(sender.shown().isEmpty())
         sender.close()
     }
@@ -507,6 +509,7 @@ class OutboxFrontLaneTest {
         val store = MemoryOutboxStore()
         val transport = Transport(MessageTransportResult.AnsweredBeside, MessageTransportResult.NotSent)
         val sender = OutboxMessageSender(scope, store, transport, backgroundScope)
+        runCurrent() // what the outbox does as it starts, so that one wake is one try
 
         assertTrue(sender.takeBackFromLead(main, "book the dentist", "back-1", "m1", 1))
         runCurrent()
