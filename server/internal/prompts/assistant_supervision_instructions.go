@@ -41,6 +41,8 @@ type SupervisionParts struct {
 	// OwnerWaits: the owner keeps priority and acceptance decisions waiting (assistant.direction_decisions_wait).
 	OwnerWaits       bool
 	LeaderAcceptance string
+	// Depth is how closely finished work is checked: light, standard or close. Empty is standard.
+	Depth string
 }
 
 type supervisionInstructionData struct {
@@ -51,10 +53,11 @@ type supervisionInstructionData struct {
 	TasksKernel      bool
 	OwnerWaits       bool
 	LeaderAcceptance string
+	Light, Close     bool
 }
 
 // RenderSupervisionInstructions returns the full policy union for its golden and size budget, with the settings at
-// their defaults: the sentence OwnerWaits adds is not in it.
+// their defaults: what OwnerWaits and Depth add is not in it.
 // Conversations use RenderSupervisionInstructionsFor instead.
 func RenderSupervisionInstructions() string {
 	return render("assistant/supervision_instructions", supervisionInstructionData{Main: true, Leader: true, Background: true, StartRemedies: true})
@@ -83,6 +86,8 @@ func RenderSupervisionReference(p SupervisionParts) string {
 		TasksKernel:      p.TasksKernel,
 		OwnerWaits:       p.OwnerWaits,
 		LeaderAcceptance: p.LeaderAcceptance,
+		Light:            p.Depth == "light",
+		Close:            p.Depth == "close",
 	})
 }
 
