@@ -9,6 +9,7 @@
   "todo": "ToDo",
   "tool": "ツール",
   "workspace": "作業フォルダ",
+  "main_repo": "メインリポジトリ：{repo} · {path}",
   "background_work": "バックグラウンドの進捗",
   "task_count_one": "{count} 件のタスク",
   "task_count_other": "{count} 件のタスク"

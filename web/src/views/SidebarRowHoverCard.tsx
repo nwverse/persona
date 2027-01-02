@@ -18,7 +18,8 @@ import { conversationDirections, DIRECTION_STATE_TONE, directionStateName, hasCo
 import { computeConversationSubtaskStatuses, type ConversationSubtaskStatus } from "../lib/conversation-subtask-status";
 import { storedPageDraft } from "../lib/drafts";
 import { useFeed } from "../lib/feed";
-import { backgroundWaiting, sessionCan, sessionPreview, sourceSubtitle, stateOf } from "../lib/format";
+import { backgroundWaiting, baseName, sessionCan, sessionPreview, shortPath, sourceSubtitle, stateOf } from "../lib/format";
+import { pathKey, trimmed, withinPath } from "../lib/agent-repos-core";
 import { executionMachineId, machineWithHub } from "../lib/mesh";
 import { plainMarkdown } from "../lib/plain-markdown";
 import { launcherTitle, useProviderNames } from "../lib/provider-names";
@@ -233,6 +234,21 @@ function Launcher({ session, launcher, tool }: { session: Session; launcher: str
   return <>{tool && tool.toLowerCase() !== label.toLowerCase() ? `${tool} · ${label}` : label}</>;
 }
 
+function linkedMainRepo(s: Pick<Session, "repo_root" | "worktree" | "workspace_cwd" | "cwd">): { name: string; path: string } | null {
+  const repoRoot = s.repo_root ? trimmed(s.repo_root) : "";
+  if (!repoRoot) return null;
+  const rootKey = pathKey(repoRoot);
+  const worktree = s.worktree ? trimmed(s.worktree) : "";
+  if (worktree) {
+    if (pathKey(worktree) === rootKey) return null;
+  } else {
+    const dir = s.workspace_cwd || s.cwd || "";
+    if (!dir || withinPath(pathKey(dir), rootKey)) return null;
+  }
+  const name = baseName(repoRoot);
+  return name ? { name, path: repoRoot } : null;
+}
+
 function SessionDetails({ detail, row, placement }: { detail: Extract<RowHoverDetail, { session: Session }>; row: HTMLElement; placement: ProjectedSidebarHoverCard }) {
   const { session: s } = detail;
   const { machine, ix, awaiting, finished, todos } = useStore((store) => {
@@ -272,6 +288,7 @@ function SessionDetails({ detail, row, placement }: { detail: Extract<RowHoverDe
   const origin = row.querySelector("[data-origin-mark]")?.getAttribute("aria-label");
   const sourceDetail = s.source_kind && !sessionCan(s, "send") ? sourceSubtitle(s) : origin || (source && sourceName(source));
   const workspace = s.workspace_cwd || s.cwd || s.worktree || spaceLabel(s);
+  const mainRepo = linkedMainRepo(s);
   const chips = <>
     <span className="flex items-center gap-1.5 rounded-full bg-hover px-2 py-0.5 text-ink-2">
       <span className="sr-only">{statusLabel()}</span>
@@ -290,7 +307,18 @@ function SessionDetails({ detail, row, placement }: { detail: Extract<RowHoverDe
     } else if (id === NAV_HOVER_MACHINE && machine) {
       details.push(<Detail key={id} label={t("sidebar-row-hover.computer")} icon="machine" placementId={id}>{machine}</Detail>);
     } else if (id === NAV_HOVER_WORKSPACE && workspace) {
-      details.push(<Detail key={id} label={t("sidebar-row-hover.workspace")} icon="folder" placementId={id}>{workspace}</Detail>);
+      details.push(
+        <Detail key={id} label={t("sidebar-row-hover.workspace")} icon="folder" placementId={id}>
+          {mainRepo ? (
+            <>
+              <span className="block">{workspace}</span>
+              <span data-sidebar-hover-main-repo className="mt-0.5 block text-ink-3">
+                {t("sidebar-row-hover.main_repo", { repo: mainRepo.name, path: shortPath(mainRepo.path) })}
+              </span>
+            </>
+          ) : workspace}
+        </Detail>,
+      );
     } else if (id === NAV_HOVER_BRANCH && s.branch) {
       details.push(<Detail key={id} label={t("sidebar-row-hover.branch")} icon="branch" placementId={id}>{s.branch}</Detail>);
     } else if (id === NAV_HOVER_SOURCE && where) {

@@ -300,4 +300,53 @@ describe("core/navigation.sidebar-hover-card placements", () => {
     expect(card().querySelector(`[data-ui-placement="${NAV_HOVER_CHIPS}"]`)).toBeNull();
     expect(card().querySelector("dl")).toBeNull();
   });
+
+  it("keeps linked worktree main repository inside NAV_HOVER_WORKSPACE without adding a placement row and hides it with workspace", () => {
+    const worktreeSession: Session = {
+      ...sampleSession,
+      cwd: "/home/user/workspace/task-wt-1",
+      workspace_cwd: "/home/user/workspace/task-wt-1",
+      worktree: "/home/user/workspace/task-wt-1",
+      repo_root: "/home/user/repos/app",
+      branch: "feature/task-1",
+    };
+    const renderWorktreeCard = () => {
+      act(() => {
+        root.render(
+          <SidebarRowHoverCard
+            hover={{
+              row,
+              sidebar,
+              detail: {
+                title: worktreeSession.title!,
+                session: worktreeSession,
+                tab: "Main Tab",
+              },
+            }}
+            onClose={() => {}}
+          />,
+        );
+      });
+    };
+
+    hoverPlacementsState.value = makeHoverSnapshot([], false);
+    renderWorktreeCard();
+    const card = () => document.querySelector<HTMLElement>("[data-sidebar-row-hover-card]")!;
+    expect(card().querySelectorAll("dl > [data-ui-placement]").length).toBe(5);
+    const ws = card().querySelector(`[data-ui-placement="${NAV_HOVER_WORKSPACE}"]`);
+    expect(ws?.querySelector("[data-sidebar-hover-main-repo]")?.textContent).toBe("Main repository: app · ~/repos/app");
+
+    hoverPlacementsState.value = makeHoverSnapshot([
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_HOVER_CARD_REGION),
+        entries: [
+          { id: uIPlacementID(NAV_HOVER_WORKSPACE), visibility: "hidden" },
+        ],
+      },
+    ]);
+    renderWorktreeCard();
+    expect(card().querySelector(`[data-ui-placement="${NAV_HOVER_WORKSPACE}"]`)).toBeNull();
+    expect(card().querySelector("[data-sidebar-hover-main-repo]")).toBeNull();
+  });
 });
