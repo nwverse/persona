@@ -5,6 +5,9 @@ package linuxcontrol
 import (
 	"context"
 	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -285,6 +288,71 @@ func TestATSPIRoleInteractiveAliases(t *testing.T) {
 		if atspiRoleInteractive(role) {
 			t.Errorf("atspiRoleInteractive(%q) = true, want false", role)
 		}
+	}
+}
+
+func TestDialSessionBusPersistentHangingBusTimesOut(t *testing.T) {
+	dir, err := os.MkdirTemp("", "pbus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "bus")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		for {
+			select {
+			case conn := <-accepted:
+				_ = conn.Close()
+			default:
+				return
+			}
+		}
+	})
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+path)
+	oldTimeout := dialTimeout
+	dialTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { dialTimeout = oldTimeout })
+
+	if network, address, err := parseUnixBusAddress("unix:path=" + path + ",guid=abc"); err != nil || network != "unix" || address != path {
+		t.Fatalf("parseUnixBusAddress = %q %q %v", network, address, err)
+	}
+
+	start := time.Now()
+	conn, err := dialSessionBusPersistent()
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("dial succeeded on a hanging bus")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("hanging dial error = %v, want deadline exceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("hanging dial took %s, want bounded by dialTimeout", elapsed)
+	}
+
+	platform := &linuxPlatform{backend: "wayland-portal", consent: "required"}
+	if _, err := platform.startPortalSession(context.Background()); err == nil {
+		t.Fatal("startPortalSession succeeded on a hanging bus")
+	}
+	caps := platform.capabilities(context.Background())
+	if !caps.Available || caps.Consent != "required" || !strings.Contains(caps.LastError, "timed out") {
+		t.Fatalf("hanging bus left backend sticky: %+v", caps)
 	}
 }
 
