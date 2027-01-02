@@ -587,7 +587,8 @@ extension Composer {
         }
         if let gate { gate.action() } else {
             let raw = text
-            Task { await sendText(raw) }
+            let choice = model.runningSendModeOverride(for: key)?.steerChoice
+            Task { await sendText(raw, steerChoice: choice) }
         }
     }
 
@@ -598,7 +599,7 @@ extension Composer {
     }
 
     @discardableResult
-    func sendText(_ raw: String, draftClearedByBar: Bool = false) async -> Bool {
+    func sendText(_ raw: String, draftClearedByBar: Bool = false, steerChoice: Bool? = nil) async -> Bool {
         if startDirectionClear(raw) { return true }
         // `/permissions` typed and sent opens the mode list, as picking it does; nothing goes to the agent (#6513). With
         // anything attached it is a message (#7996 review).
@@ -668,16 +669,19 @@ extension Composer {
         }
         // On screen at once; the request runs in the background (a failure turns the bubble into "Resend").
         // For an eligible stopped Agent on iOS, transparently resume it first and preserve the draft on failure (#40706).
+        let resolvedSteer = steerChoice ?? model.runningSendModeOverride(for: key)?.steerChoice
         #if os(iOS)
         let targetKey: SessionKey
-        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) {
+        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: snapshot.imagePayloads,
+                                                      isOwnerComposer: true, steerChoice: resolvedSteer) {
         case .sent(let destination):
             targetKey = destination
         case .resumeInFlight, .failed:
             return false
         }
         #else
-        guard model.sendNow(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) else { return false }
+        guard model.sendNow(key, text: message, images: snapshot.imagePayloads,
+                            isOwnerComposer: true, steerChoice: resolvedSteer) else { return false }
         let targetKey = key
         #endif
         if model.consumeSentComposerSnapshot(snapshot, for: key) { selection = nil }

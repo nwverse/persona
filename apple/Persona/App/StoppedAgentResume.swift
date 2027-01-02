@@ -248,7 +248,8 @@ extension AppModel {
         images: [ImagePayload] = [],
         via: APIClient.MessageVia? = nil,
         isOwnerComposer: Bool = false,
-        readOnly: Bool = false
+        readOnly: Bool = false,
+        steerChoice: Bool? = nil
     ) async -> StoppedAgentSendResult {
         guard let session = latest(key) else {
             let reason = String(localized: "This conversation isn't available")
@@ -264,7 +265,7 @@ extension AppModel {
         }
         if session.canSend {
             if stoppedAgentResumeErrors[key] != nil { stoppedAgentResumeErrors.removeValue(forKey: key) }
-            if sendNow(key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer) {
+            if sendNow(key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer, steerChoice: steerChoice) {
                 return .sent(key)
             }
             return .failed(toast?.message ?? String(localized: "Couldn't send the message"))
@@ -307,7 +308,7 @@ extension AppModel {
             }
             stoppedAgentResumeErrors.removeValue(forKey: key)
             stoppedAgentResumeErrors.removeValue(forKey: targetKey)
-            guard sendNow(targetKey, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer) else {
+            guard sendNow(targetKey, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer, steerChoice: steerChoice) else {
                 let reason = toast?.message ?? String(localized: "Couldn't send the message")
                 return .failed(reason)
             }

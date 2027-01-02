@@ -200,7 +200,7 @@ extension AppModel {
         let store = chat(key)
         let index = store.pending.firstIndex { $0.id == msg.id }
         if let index, let saved = store.pending[index].delivery { return saved }
-        let delivery = FollowUpDelivery(steer: msg.steer.flatMap { followUpSteer(key, text: msg.text, choice: $0) },
+        let delivery = FollowUpDelivery(steer: msg.steer.flatMap { followUpSteer(key, text: msg.text, choice: $0, hasAttachments: !msg.images.isEmpty) },
                                         launcher: assistantLaunchers[key], model: assistantModels[key])
         if let index {
             let news = msg.steer != nil || store.pending[index].dispatched != true

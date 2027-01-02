@@ -58,6 +58,12 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     var hasAttachments = false
     /// Set while the agent works: a stop button takes send's place while nothing is typed.
     var stop: (() -> Void)?
+    /// Active running-turn delivery mode (Steer or Queue) when a session is actively working (#53107).
+    var runningSendMode: ComposerRunningSendMode? = nil
+    /// Whether the running session supports switching between Steer and Queue from the primary button menu (#53107).
+    var canChooseRunningSendMode = false
+    /// Updates the session-scoped running delivery mode without mutating global Hub preferences.
+    var onSelectRunningSendMode: ((ComposerRunningSendMode) -> Void)? = nil
     /// Voice Chat (docs/assistant/voice.md 6.1): set where the conversation offers a voice call; nil, the composer is as it was.
     var voice: (() -> Void)? = nil
     /// What the voice button says to VoiceOver: what its tap does here (#9887 one button, `VoiceEntry.iconLabel`); nil,
@@ -467,7 +473,10 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
             sentFromPage = false
         }) {
             ComposerPageEditor(placeholder: placeholder, text: $text, selection: $selection, focusRequest: pageFocusRequest,
-                               canSend: canSend, stop: stop.map { stop in { endDictation(then: stop) } }, quotes: quotes,
+                               canSend: canSend, stop: stop.map { stop in { endDictation(then: stop) } },
+                               running: resolvedRunningAction,
+                               onSelectRunningSendMode: onSelectRunningSendMode,
+                               quotes: quotes,
                                collapse: { enlarged = false }, send: sendFromPage)
                 .presentationContentInteraction(.scrolls)
                 .presentationSizing(.page) // the iPad's too: a page's height, not the small form
@@ -978,18 +987,62 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     }
     #endif
 
+    private var resolvedRunningAction: (mode: ComposerRunningSendMode, canChooseMode: Bool, canStop: Bool)? {
+        let canChoose = canChooseRunningSendMode && onSelectRunningSendMode != nil
+        let primaryAction = ComposerPrimaryAction.resolve(
+            isRunning: runningSendMode != nil,
+            canSend: canSend,
+            canInterrupt: stop != nil,
+            canChooseMode: canChoose,
+            forcesExplicitQueue: runningSendMode != nil && !canChoose,
+            activeMode: runningSendMode ?? .queue,
+            draftText: text,
+            hasAttachments: hasAttachments || !(quotes?.wrappedValue.isEmpty ?? true)
+        )
+        if case .runningSend(let mode, let canChooseMode, let canStop) = primaryAction {
+            return (mode, canChooseMode, canStop)
+        }
+        return nil
+    }
+
     private var sendSlot: ComposerSendSlot {
+        let resolvedRunning = resolvedRunningAction
         #if os(iOS)
         if page {
-            return ComposerPageEditor.sendSlot(inline: true, enabled: canSend && !sendPaused) {
-                guard page else { return } // sendTyped folds the page before sending.
-                endDictation(then: sendTyped)
-            }
+            return ComposerPageEditor.sendSlot(
+                inline: true,
+                enabled: canSend && !sendPaused,
+                running: resolvedRunning,
+                selectMode: { onSelectRunningSendMode?($0) },
+                stop: stop.map { stopAction in { endDictation(then: stopAction) } },
+                sendOnce: {
+                    guard page else { return } // sendTyped folds the page before sending.
+                    endDictation(then: sendTyped)
+                }
+            )
         }
         #endif
-        let button = ComposerRoundButton(symbol: Theme.Icon.send, label: String(localized: "Send"), id: "shell-composer-send",
-                                         pressScales: telegramMotion, prominent: onPhone, phoneSend: phone) { endDictation(then: sendTyped) }
-        return ComposerSendSlot(button: button, enabled: canSend)
+        let button = ComposerRoundButton(
+            symbol: resolvedRunning?.mode.symbol ?? Theme.Icon.send,
+            label: resolvedRunning?.mode.label ?? String(localized: "Send"),
+            id: "shell-composer-send",
+            pressScales: telegramMotion,
+            prominent: onPhone,
+            phoneSend: phone
+        ) { endDictation(then: sendTyped) }
+        let runningMenu = resolvedRunning.map { running in
+            ComposerRunningSendMenu(
+                mode: running.mode,
+                canChooseMode: running.canChooseMode,
+                id: "shell-composer-send",
+                prominent: onPhone,
+                phoneSend: phone,
+                send: { endDictation(then: sendTyped) },
+                selectMode: { onSelectRunningSendMode?($0) },
+                stop: running.canStop ? stop.map { stopAction in { endDictation(then: stopAction) } } : nil
+            )
+        }
+        return ComposerSendSlot(button: button, enabled: canSend, runningMenu: runningMenu)
     }
 
     private func stopButton(_ stop: @escaping () -> Void) -> some View {
@@ -2241,9 +2294,16 @@ struct ComposerSurface: ViewModifier {
 private struct ComposerSendSlot {
     let button: ComposerRoundButton
     let enabled: Bool
+    var runningMenu: ComposerRunningSendMenu? = nil
 
-    @MainActor var control: some View {
-        button.disabled(!enabled).opacity(enabled ? 1 : 0.45)
+    @MainActor @ViewBuilder var control: some View {
+        if let runningMenu {
+            runningMenu
+                .disabled(!enabled)
+                .opacity(enabled ? 1 : 0.45)
+        } else {
+            button.disabled(!enabled).opacity(enabled ? 1 : 0.45)
+        }
     }
 }
 
@@ -2262,6 +2322,8 @@ private struct ComposerPageEditor: View {
     var focusRequest: Int
     var canSend: Bool
     var stop: (() -> Void)?
+    var running: (mode: ComposerRunningSendMode, canChooseMode: Bool, canStop: Bool)? = nil
+    var onSelectRunningSendMode: ((ComposerRunningSendMode) -> Void)? = nil
     var quotes: Binding<[ContextRef]>?
     var collapse: () -> Void
     @Environment(\.chatWideWidth) private var wideWidth
@@ -2339,9 +2401,15 @@ private struct ComposerPageEditor: View {
                     if !canSend, let stop {
                         ComposerRoundButton.stop(id: "composer-page-stop", stop)
                     } else {
-                        Self.sendSlot(inline: false, enabled: canSend, sendOnce: sendOnce).button
+                        Self.sendSlot(
+                            inline: false,
+                            enabled: canSend,
+                            running: running,
+                            selectMode: { onSelectRunningSendMode?($0) },
+                            stop: stop,
+                            sendOnce: sendOnce
+                        ).control
                             .keyboardShortcut(.return, modifiers: .command)
-                            .disabled(!canSend)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -2373,11 +2441,37 @@ private struct ComposerPageEditor: View {
         }
     }
 
-    /// The inline page uses the same action and identifier, with the bar's press style and size.
-    static func sendSlot(inline: Bool, enabled: Bool, sendOnce: @escaping () -> Void) -> ComposerSendSlot {
-        let button = ComposerRoundButton(symbol: Theme.Icon.send, label: String(localized: "Send"), id: "composer-page-send",
-                                         pressScales: inline, prominent: inline, phoneSend: inline, action: sendOnce)
-        return ComposerSendSlot(button: button, enabled: enabled)
+    /// The inline page uses the same action, running Steer/Queue menu, and identifier, with the bar's press style and size.
+    static func sendSlot(
+        inline: Bool,
+        enabled: Bool,
+        running: (mode: ComposerRunningSendMode, canChooseMode: Bool, canStop: Bool)? = nil,
+        selectMode: @escaping (ComposerRunningSendMode) -> Void = { _ in },
+        stop: (() -> Void)? = nil,
+        sendOnce: @escaping () -> Void
+    ) -> ComposerSendSlot {
+        let button = ComposerRoundButton(
+            symbol: running?.mode.symbol ?? Theme.Icon.send,
+            label: running?.mode.label ?? String(localized: "Send"),
+            id: "composer-page-send",
+            pressScales: inline,
+            prominent: inline,
+            phoneSend: inline,
+            action: sendOnce
+        )
+        let runningMenu = running.map { active in
+            ComposerRunningSendMenu(
+                mode: active.mode,
+                canChooseMode: active.canChooseMode,
+                id: "composer-page-send",
+                prominent: inline,
+                phoneSend: inline,
+                send: sendOnce,
+                selectMode: selectMode,
+                stop: active.canStop ? stop : nil
+            )
+        }
+        return ComposerSendSlot(button: button, enabled: enabled, runningMenu: runningMenu)
     }
 
     private func sendOnce() {

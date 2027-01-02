@@ -382,8 +382,10 @@ struct Composer: View, Equatable {
         let voice = model.voice
         let inCall = voice?.isLive(on: key) ?? false
         let session = model.session(key)
+        let canChooseRunningMode = status.isActive && model.canChooseRunningSendMode(for: key, session: session)
+        let activeRunningMode = model.runningSendMode(for: key, session: session)
         // Keep the ordinary placeholder for Steer. Only the send path needs to inspect pending cards.
-        let showQueueHint = status.isActive && session.flatMap { model.followUpPreference(for: $0) } != true
+        let showQueueHint = status.isActive && (!canChooseRunningMode || activeRunningMode == .queue)
         let showsUltracodeLost = session.map { Ultracode.lostShown($0, features: model.features(key.group)) } == true
         let showsAgyQuota = !status.isActive && session.map(AgyQuotaNotice.applies) == true
         let showsModelFallback = session.flatMap { ModelFallbackText.card($0, headless: $0.assistant == true) } != nil
@@ -1271,8 +1273,12 @@ private struct ComposerNotesStackView: View {
         let voice = model.voice
         let inCall = voice?.isLive(on: key) ?? false
         let session = model.session(key)
-        // Keep the ordinary placeholder for Steer. Only the send path needs to inspect pending cards.
-        let showQueueHint = status.isActive && session.flatMap { model.followUpPreference(for: $0) } != true
+        let isTaskRouted = model.hasActiveTaskRoute(for: key)
+        let canChooseRunningMode = status.isActive && model.canChooseRunningSendMode(for: key, session: session, isTaskRouted: isTaskRouted)
+        let forcesExplicitQueue = status.isActive && !canChooseRunningMode && model.forcesExplicitQueue(for: key, session: session, isTaskRouted: isTaskRouted)
+        let activeRunningMode = model.runningSendMode(for: key, session: session)
+        // Keep the ordinary placeholder for Steer or task-routed sends. Only the send path needs to inspect pending cards.
+        let showQueueHint = status.isActive && !isTaskRouted && (!canChooseRunningMode || activeRunningMode == .queue)
         let showsUltracodeLost = session.map { Ultracode.lostShown($0, features: model.features(key.group)) } == true
         let showsAgyQuota = !status.isActive && session.map(AgyQuotaNotice.applies) == true
         let showsModelFallback = session.flatMap { ModelFallbackText.card($0, headless: $0.assistant == true) } != nil
@@ -1371,6 +1377,9 @@ private struct ComposerNotesStackView: View {
                 showsVoiceEnded: showsVoiceEnded,
                 allowVoiceEnded: allowAdvisory(.voiceEnded),
                 showQueueHint: showQueueHint,
+                runningSendMode: canChooseRunningMode ? activeRunningMode : (forcesExplicitQueue ? .queue : nil),
+                canChooseRunningSendMode: canChooseRunningMode,
+                onSelectRunningSendMode: { model.setRunningSendMode($0, for: key) },
                 suggestion: suggestion,
                 assistantPlaceholder: assistantPlaceholder,
                 draftState: draftState,
@@ -1430,6 +1439,9 @@ private struct ComposerIOSInputBarView: View {
     let showsVoiceEnded: Bool
     let allowVoiceEnded: Bool
     let showQueueHint: Bool
+    let runningSendMode: ComposerRunningSendMode?
+    let canChooseRunningSendMode: Bool
+    let onSelectRunningSendMode: (ComposerRunningSendMode) -> Void
     let suggestion: String?
     let assistantPlaceholder: String
     let draftState: ComposerDraftState
@@ -1500,6 +1512,9 @@ private struct ComposerIOSInputBarView: View {
                               focused: $shellFocused, canSend: canSend,
                               hasAttachments: hasAttachments,
                               stop: status.isActive && session?.canInterrupt == true ? { Task { await model.interrupt(key) } } : nil,
+                              runningSendMode: runningSendMode,
+                              canChooseRunningSendMode: canChooseRunningSendMode,
+                              onSelectRunningSendMode: onSelectRunningSendMode,
                               voice: voiceEntry,
                               voiceLabel: model.voice?.iconLabel(key),
                               modesTitle: modesTitle,

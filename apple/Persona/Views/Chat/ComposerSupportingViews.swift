@@ -74,6 +74,9 @@ struct ComposerShellHost<Attach: View, Modes: View & Equatable, Top: View>: View
     var canSend: Bool
     var hasAttachments: Bool
     var stop: (() -> Void)?
+    var runningSendMode: ComposerRunningSendMode? = nil
+    var canChooseRunningSendMode = false
+    var onSelectRunningSendMode: ((ComposerRunningSendMode) -> Void)? = nil
     var voice: (() -> Void)?
     var voiceLabel: String?
     var modesTitle: SessionModes.ComposerTitle?
@@ -104,6 +107,9 @@ struct ComposerShellHost<Attach: View, Modes: View & Equatable, Top: View>: View
             canSend: canSend,
             hasAttachments: hasAttachments,
             stop: stop,
+            runningSendMode: runningSendMode,
+            canChooseRunningSendMode: canChooseRunningSendMode,
+            onSelectRunningSendMode: onSelectRunningSendMode,
             voice: voice,
             voiceLabel: voiceLabel,
             modesTitle: modesTitle,
