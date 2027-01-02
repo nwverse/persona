@@ -175,13 +175,6 @@ func readSceneTrustedSources(ctx context.Context, provider any, scene memoryapp.
 	return sources, true
 }
 
-// Automatic reads require complete results. Only a screened personal main turn may include owner-only entries.
-// timeoutScope attributes a caller budget to its independent timeout backoff; empty leaves the read exempt.
-func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool, timeoutScope extwire.MemoryTimeoutScope) (memoryapp.Merged, bool) {
-	reads := primaryFactReads(ctx, reader, p, includeAssistantOnly, timeoutScope, "")
-	return mergePrimaryRecall(ctx, reads, true)
-}
-
 func primaryFactReads(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, includeAssistantOnly bool, timeoutScope extwire.MemoryTimeoutScope, fallback string) []extmgr.MemorySourceRead {
 	p.Query = memoryapp.TurnEntityQuery(p.Query)
 	if ctx.Err() != nil || !memoryQueryAllowed(p.Query) {

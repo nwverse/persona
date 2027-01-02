@@ -169,20 +169,6 @@ func (c *Component) readSharedFacts(ctx context.Context, query string, scope wor
 	return merged.Entries(), ok && ctx.Err() == nil
 }
 
-// HandoffFacts runs before a worker session exists. The dispatch host owns
-// the task grant and rechecks it after the bounded read.
-func (c *Component) HandoffFacts(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) []proto.AssistantEntry {
-	rows, _ := c.PrepareHandoff(ctx, query, project, lang, authorize)
-	return rows
-}
-
-// PrepareHandoff keeps the live grant separate from the bounded provider read.
-// Every launch attempt validates the selected sources without querying the
-// provider again or relying on the already expired read context.
-func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
-	return c.prepareHandoff(ctx, query, project, lang, authorize, BeginWorkerHandoff())
-}
-
 func (c *Component) prepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool, trace *handoffTrace) ([]proto.AssistantEntry, func(context.Context) bool) {
 	trace.outcome = "todo_denied"
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
