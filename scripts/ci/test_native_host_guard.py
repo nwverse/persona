@@ -544,6 +544,8 @@ class NativeHosts(unittest.TestCase):
                     button, 'Button')
         self.mutate(tasks, 'ForEach(this.topTaskActions()', button, 'Button', before=True)
         self.blocked(tasks, '', '@Builder detailBody() { Row() { ' + button + ' } }', 'Button')
+        self.mutate(guard.VIEWS + 'Chat/MessageMenu.swift',
+                    r'ForEach(placement.pinnedDeviceEntries, id: \.self) { id in', swift, 'MessagePinnedActions: 1 new Button extra')
 
     def test_android_new_enum_cases_must_explicitly_hide(self):
         path = parity.ANDROID_HEADER
