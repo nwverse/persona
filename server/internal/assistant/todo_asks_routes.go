@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -86,8 +87,8 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if ownerFindingDropRequest(r) {
-		ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
+	if lifecycleapi.OwnPersonFullDevice(r) {
+		ctx = context.WithValue(ctx, ownerDecisionCardKey{}, true)
 	}
 	if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
 		ctx = approvaldurable.WithoutCompositeOneShot(ctx)
@@ -116,7 +117,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ctx, ok = permconfirm.ParseRouteExecution(ctx, in.ExecutionMode, in.ExecutionRevision,
-		in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !ownerFindingDropRequest(r),
+		in.Option == "" || ask.kind != assistantwire.OwnerAskKindDecision || isAskTodo(ask.todo) || !lifecycleapi.OwnPersonFullDevice(r),
 		func() { writeTypedNothing(w, http.StatusBadRequest, "", errDecisionOption) }); !ok {
 		return
 	}
@@ -391,13 +392,11 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		s.writeAskStale(w, r, id, err)
 	case errors.Is(err, errCloseNotConfirmed):
 		writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
-	case errors.Is(err, errFindingDropOwnerRequired):
-		writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
 	case errors.Is(err, errNotDeclinable):
 		writeTypedNothing(w, http.StatusConflict, "not_declinable", err)
 	case errors.As(err, new(answerRecorded)):
 		writeTypedNothing(w, http.StatusConflict, "answer_recorded", err)
-	case errors.Is(err, errDecisionOption), errors.Is(err, errFindingDropTextCannotDrop), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
+	case errors.Is(err, errDecisionOption), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):
 		writeTypedNothing(w, http.StatusBadRequest, "", err)
 	case errors.Is(err, acceptance.ErrStore):
 		writeTypedNothing(w, http.StatusServiceUnavailable, "", i18n.Err("http-status.unavailable"))

@@ -878,7 +878,7 @@ struct DecisionRow: View {
                 }
             } label: {
                 Text(label(option, index: index))
-                if let leadsTo = option.effect, !leadsTo.isEmpty { Text(leadsTo) }
+                if let leadsTo = option.leadsTo, !leadsTo.isEmpty { Text(leadsTo) }
             }
             .disabled(busy || choice?.blocked == true)
         }
@@ -928,7 +928,7 @@ struct DecisionRow: View {
         let options = ask.decisionOptions
         let lines = options.map { o in o.leadsTo.map { $0.isEmpty ? "- \(o.label)" : "- \(o.label): \($0)" } ?? "- \(o.label)" }
         let recommended = [ask.recommend, options.first?.label].compactMap { $0 }.first { !$0.isEmpty }
-        let text = ([ask.structuredQuestion, ""] + lines
+        let text = ([ask.questionLine, ""] + lines
             + (recommended.map { ["", String(localized: "Recommended: \($0)")] } ?? [])
             + ["", String(localized: "The owner is asking about this pending decision. Explain the background or consequences and leave it open until the owner explicitly decides in a separate message or on the card.")])
             .joined(separator: "\n")
@@ -973,7 +973,7 @@ struct DecisionRowTextBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            let question = options.isEmpty ? ask.questionLine : ask.structuredQuestion
+            let question = ask.questionLine
             Text(question)
                 .font(Theme.Font.secondaryMedium)
                 .lineLimit(expanded ? nil : 5)
@@ -1032,19 +1032,7 @@ struct DecisionRowTextBody: View {
                     if recommended { RecommendedTag() }
                 }
             }
-            if let ids = option.dropsFindings, !ids.isEmpty {
-                Text("Findings to drop")
-                    .font(Theme.Font.captionStrong)
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: ids.joined(separator: "\n"))
-                    .font(Theme.Font.caption)
-                    .lineLimit(nil)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("decision.drops.\(index)")
-            }
-            if let leadsTo = option.effect, !leadsTo.isEmpty {
+            if let leadsTo = option.leadsTo, !leadsTo.isEmpty {
                 Text(leadsTo)
                     .font(Theme.Font.caption)
                     .foregroundStyle(.secondary)
@@ -1060,7 +1048,7 @@ struct DecisionRowTextBody: View {
     private func optionLabel(_ option: TodoAsk.Option, clampId: Int) -> some View {
         Text(option.label)
             .font(Theme.Font.captionStrong)
-            .lineLimit(expanded || option.dropsFindings?.isEmpty == false ? nil : 2)
+            .lineLimit(expanded ? nil : 2)
             .fixedSize(horizontal: false, vertical: true)
             .background { ClampMeasure(text: AttributedString(option.label), lines: 2, font: Theme.Font.captionStrong, id: clampId, cuts: $cuts) }
     }

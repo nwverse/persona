@@ -53,11 +53,6 @@ func TestFormatWorkerReportArgsErrorFieldPaths(t *testing.T) {
 			want: []string{`field "evidence"`, "JSON array of strings"},
 		},
 		{
-			name: "findings is a string",
-			raw:  `{"findings":"not-an-array"}`,
-			want: []string{`field "findings"`, "JSON array of objects", workerReportFindingsExample},
-		},
-		{
 			name: "handoff head is a number",
 			raw:  `{"handoff_receipt":{"todo_id":"t","id":"i","check":"c","head":7}}`,
 			want: []string{`field "handoff_receipt.head"`, "expects a string"},
@@ -118,5 +113,37 @@ func TestDecodeWorkerReportAcceptsValidShapes(t *testing.T) {
 	}
 	if args.Wait == nil || !args.Wait.Until.IsZero() {
 		t.Fatalf("empty until should be treated as omitted: %+v", args.Wait)
+	}
+}
+
+// TestWorkerReportAcceptsOrdinaryAndRetiredFields verifies PR 1: report text is ordinary and
+// the retired findings/multi-issue payloads are ignored on receipt, including empty lists and
+// malformed old shapes. Report identity and timestamps still decode.
+func TestWorkerReportAcceptsOrdinaryAndRetiredFields(t *testing.T) {
+	cases := map[string]string{
+		"plain text":          `{"kind":"done","text":"Fixed the retry and the login race."}`,
+		"empty findings list": `{"kind":"done","text":"Both checks pass.","findings":[]}`,
+		"old string findings": `{"kind":"done","text":"See details.","findings":"not-an-array"}`,
+		"old object findings": `{"kind":"blocked","text":"Two independent issues remain.","findings":{"items":[{"id":"a"}]}}`,
+		"multi-issue prose":   `{"kind":"done","text":"Issue one: timeout. Issue two: stale cache. Both described in this text.","multi_issue_report":true}`,
+		"strict identity":     `{"kind":"done","text":"done","report_id":"rid-1","report_todo_id":"todo-1","reported_at":"2026-12-31T10:00:00Z"}`,
+	}
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			args, err := DecodeWorkerReport(json.RawMessage(raw))
+			if err != nil {
+				t.Fatalf("ordinary report rejected: %v", err)
+			}
+			if args.Text == "" {
+				t.Fatal("report text was not preserved")
+			}
+		})
+	}
+	args, err := DecodeWorkerReport(json.RawMessage(`{"kind":"done","text":"x","report_id":"rid-1","report_todo_id":"todo-1","reported_at":"2026-12-31T10:00:00Z"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args.ReportID != "rid-1" || args.ReportTask != "todo-1" {
+		t.Fatalf("identity not preserved: %+v", args)
 	}
 }

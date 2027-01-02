@@ -58,7 +58,6 @@ import { CriterionLine } from "../assistant/CriterionLine";
 import { acceptanceRecheckText } from "../assistant/acceptance-recheck";
 import { TaskGlanceCard } from "../assistant/TaskGlance";
 import RolePipelineUpgradeDialog from "../assistant/RolePipelineUpgradeDialog";
-import { FindingDropScope } from "../assistant/FindingDropScope";
 import { PlanStepRows } from "../assistant/PlanStepRows";
 import { EvidenceLinks } from "../assistant/EvidenceLink";
 import { TaskStoryDiagramScene, TaskStoryJourney, TaskStoryJourneyProvider, TaskStoryServedCriteria, TaskStorySummary, taskDetailStoryTodo } from "../assistant/TaskStory";
@@ -76,7 +75,6 @@ import type { MenuItem } from "../../ui/menu-model";
 import { RepositoryMark } from "../../ui/RepositoryMark";
 import { TodoStageBar } from "../TodoStageBar";
 import "./task-detail.css";
-import { cancelFollowUp } from "../../lib/owner-cancel";
 import { AgentCommunicationScopes } from "../settings/AgentCommunicationScopes";
 import {
   acceptTask,
@@ -1098,14 +1096,6 @@ export function TaskDetailView({
     if (!task || !canWrite) return;
     const nextDone = !isTerminalTaskPhase(task.phase);
     void runAction("done", async () => {
-      if (nextDone && task.close_guard?.code === "investigation_handoff_open") {
-        if (await cancelFollowUp(task, "POST", targetManager)) {
-          toast(t("task-story.event_cancelled"), "ok");
-          onMutated?.();
-          reload();
-        }
-        return;
-      }
       const reply = await editTask(task.id, { done: nextDone }, targetManager);
       applyTaskWrittenToCache(reply.task);
       // closed while its Agent still runs something (#25811): say what, with View and Undo
@@ -1147,9 +1137,7 @@ export function TaskDetailView({
   const confirmDelete = () => {
     if (!task || !canWrite) return;
     void runAction("delete", async () => {
-      if (task.close_guard?.code === "investigation_handoff_open") {
-        if (!await cancelFollowUp(task, "DELETE", targetManager)) return;
-      } else await deleteTask(task.id, targetManager);
+      await deleteTask(task.id, targetManager);
       removeTaskFromCache(targetManager, task.id);
       setDeleteDialogOpen(false);
       toast(t("tasks-core.deleted"), "ok");
@@ -2131,7 +2119,7 @@ export function TaskDetailView({
               onClick={toggleDone}
               className="whitespace-nowrap"
             >
-              {t(task.close_guard?.code === "investigation_handoff_open" ? "tasks-core.cancel_follow_up" : "tasks-core.action_complete")}
+              {t("tasks-core.action_complete")}
             </Button>
           )}
         </>
@@ -2163,7 +2151,7 @@ export function TaskDetailView({
             onClick={toggleDone}
             className="whitespace-nowrap"
           >
-            {t(task.close_guard?.code === "investigation_handoff_open" ? "tasks-core.cancel_follow_up" : "tasks-core.action_complete")}
+            {t("tasks-core.action_complete")}
           </Button>
         </>
       ) : canWrite ? (
@@ -2666,20 +2654,11 @@ export function TaskDetailView({
                               {isRec ? ` · ${t("tasks-core.ask_recommended")}` : ""}
                             </Button>
                           );
-                          const option = opt.drops_findings?.length ? (
-                            <div key={opt.label} className="flex min-w-0 basis-full flex-col gap-2">
-                              <div className="min-w-0 [overflow-wrap:anywhere]">
-                                <strong>{opt.label}</strong>
-                                <FindingDropScope ids={opt.drops_findings} />
-                              </div>
-                              {action}
-                            </div>
-                          ) : action;
-                          if (!permission) return option;
+                          if (!permission) return action;
                           return (
                             <div key={permission.key} className="flex min-w-0 basis-full flex-col gap-2">
                               <ExecutionPermission choice={permission} disabled={!canWrite || Boolean(busyAction)} />
-                              {option}
+                              {action}
                             </div>
                           );
                         })}
@@ -2768,11 +2747,6 @@ export function TaskDetailView({
                                 {t("tasks-core.ask_send")}
                               </Button>
                             </div>
-                            {options.some((o) => o.drops_findings?.length) && (
-                              <p data-finding-drop-reply-note className="text-label text-ink-2">
-                                {t("assistant-decisionrow.finding_drop_reply_note")}
-                              </p>
-                            )}
                           </div>
                         )}
                       </>

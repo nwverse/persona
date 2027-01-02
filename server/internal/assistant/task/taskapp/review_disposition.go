@@ -161,13 +161,13 @@ func ValidateFollowUpDisposition(
 }
 
 // FollowUpDecisionPieceAllowed reports whether a supervisor may attach a needs_user owner
-// decision directly to an unsupervised linked follow-up child of an ordinary (non-multi-issue)
-// supervised parent task without starting an Agent on the child first (#25852).
+// decision directly to an unsupervised linked follow-up child of an ordinary supervised
+// parent task without starting an Agent on the child first (#25852).
 func FollowUpDecisionPieceAllowed(
-	parentFound, parentClosed, parentHasInvestigation, parentSupervised, canReviewParent bool,
+	parentFound, parentClosed, parentSupervised, canReviewParent bool,
 	childClosed, childHasSupervision, childLinkedToParent bool,
 ) bool {
-	return parentFound && !parentClosed && !parentHasInvestigation && parentSupervised && canReviewParent &&
+	return parentFound && !parentClosed && parentSupervised && canReviewParent &&
 		!childClosed && !childHasSupervision && childLinkedToParent
 }
 
