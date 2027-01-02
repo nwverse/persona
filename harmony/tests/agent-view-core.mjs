@@ -187,6 +187,18 @@ export function hostScreenVideo(input) {
   return project(12, 'screen_video', input);
 }
 
+export function hostScreenTierLadder(input) {
+  return project(12, 'screen_tier_ladder', input);
+}
+
+export function hostScreenTierSignals(input) {
+  return project(12, 'screen_tier_signals', input);
+}
+
+export function hostScreenTierPolicy(input) {
+  return project(12, 'screen_tier_policy', input);
+}
+
 export function hostUsageWindows(input) {
   return project(12, 'usage_windows', input);
 }

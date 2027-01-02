@@ -4577,8 +4577,104 @@ static void check_approval_screen(const char *fixtures, const char *manifest_pat
     jfree(manifest);
 }
 
+/* Each timeline is one independent request. Strip expected values before the call,
+ * including explicit nulls, then check the complete ordered reply after it. */
+static int replay_tier_case(Projection project, const JValue *doc) {
+    const char *const events[] = {"frame", "decoded", "shown", "pathChanged", "take", NULL};
+    const char *const decisions[] = {"helper", "tick", "path", "setBias", "setBudget", NULL};
+    int ladder = project == persona_core_project_screen_tier_ladder;
+    int policy = project == persona_core_project_screen_tier_policy;
+    JValue *input = ladder ? jclone(jget(doc, "input")) : jnew(J_OBJECT);
+    JValue *want = ladder ? jclone(jget(doc, "expected")) : jnew(policy ? J_OBJECT : J_ARRAY);
+    int ok = input && want;
+    if (ok && !ladder) {
+        const JValue *steps = jget(doc, "steps");
+        ok = steps && steps->kind == J_ARRAY && jset(input, "steps", jnew(J_ARRAY));
+        if (ok && policy) {
+            ok = jset(input, "init", jclone(jget(doc, "init"))) &&
+                 jset(want, "start", jclone(jget(doc, "start"))) && jset(want, "changes", jnew(J_ARRAY));
+        }
+        JValue *queries = jget(input, "steps"), *answers = policy ? jget(want, "changes") : want;
+        for (size_t i = 0; ok && i < jcount(steps); ++i) {
+            const JValue *step = jat(steps, i), *answer = jget(step, "expected");
+            int responds = policy ? !jget(step, "helper") : !!jget(step, "take");
+            JValue *query = pick_fields(step, policy ? decisions : events);
+            ok = jcount(query) == 1 && !!answer == responds && jcount(step) == 1u + responds;
+            jpush(queries, query);
+            if (answer) {
+                size_t before = jcount(answers);
+                jpush(answers, jclone(answer));
+                ok = ok && jcount(answers) == before + 1;
+            }
+            ok = ok && jcount(queries) == i + 1;
+        }
+        ok = ok && (policy || jcount(answers) > 0);
+    }
+    JValue *got = ok ? project_case(project, input) : NULL;
+    ok = projection_close(got, want);
+    if (ok) {
+        JValue *first = policy ? jget(want, "start") : jat(want, 0);
+        ok = jset(first, policy || ladder ? "width" : "frames", jnumber(-1)) && !projection_close(got, want);
+    }
+    jfree(got);
+    jfree(want);
+    jfree(input);
+    return ok;
+}
+
+static void check_screen_tiers(const char *fixtures, const char *manifest_path) {
+    static const struct { const char *kind; size_t count; Projection project; } suites[] = {
+        {"ladder", 13, persona_core_project_screen_tier_ladder},
+        {"signals", 14, persona_core_project_screen_tier_signals},
+        {"policy", 29, persona_core_project_screen_tier_policy},
+    };
+    JValue *manifest = load_json(manifest_path);
+    if (jcount(manifest) != 3 || !jget(manifest, "ladder") || !jget(manifest, "signals") || !jget(manifest, "policy")) {
+        fail("screen_tiers", "manifest", "expected ladder, signals and policy");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind;
+        Projection project = suites[s].project;
+        const JValue *names = jget(manifest, kind);
+        if (names->kind != J_ARRAY || jcount(names) != suites[s].count) {
+            fail("screen_tiers", "manifest", "wrong number of scenario files");
+            continue;
+        }
+        size_t matched = 0;
+        const char *previous = "";
+        for (size_t i = 0; i < jcount(names); ++i) {
+            const JValue *entry = jat(names, i);
+            const char *name = jstr(entry);
+            if (!name || strcmp(previous, name) >= 0 ||
+                strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_") != entry->u.string.length) {
+                fail("screen_tiers", "manifest", "invalid, duplicate or unordered scenario name");
+                break;
+            }
+            previous = name;
+            char path[4096];
+            int length = snprintf(path, sizeof(path), "%s/screen-tiers/%s/%s.json", fixtures, kind, name);
+            JValue *doc = length > 0 && (size_t)length < sizeof(path) ? load_json(path) : NULL;
+            if (!jstr(jget(doc, "name")) || !jequal(jget(doc, "name"), entry) || !replay_tier_case(project, doc)) {
+                fail(kind, name, "missing scenario, incorrect reply or missed negative control");
+            } else {
+                ++matched;
+            }
+            jfree(doc);
+        }
+        check_display_errors(project, kind);
+        PersonaCoreBytes bad = project(NULL, 1);
+        if (bad.data || bad.length || bad.capacity) fail(kind, "null", "accepted null with nonzero length");
+        persona_core_bytes_free(bad);
+        expect_empty(project, kind, "nested_answer", "{\"steps\":[{\"take\":{\"now\":0},\"expected\":null}]}");
+        printf("c-abi: screen_tiers/%s %zu/%zu full scenarios\n", kind, matched, suites[s].count);
+    }
+    jfree(manifest);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 29) {
+    if (argc != 30) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -4588,7 +4684,7 @@ int main(int argc, char **argv) {
                         "<to-do counts, preference scope and file types manifest> <rewind edit manifest> "
                         "<graph layout, minutes wait and prompt cache manifest> <agent summaries manifest> "
                         "<session, provider and Inbox sources manifest> <chat projections manifest> "
-                        "<due, decay and scroll manifest> <approval and frame manifest>\n");
+                        "<due, decay and scroll manifest> <approval and frame manifest> <screen tier manifest>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -4670,6 +4766,7 @@ int main(int argc, char **argv) {
     check_chat_projections(argv[1], argv[26]);
     check_due_decay_scroll(argv[27]);
     check_approval_screen(argv[1], argv[28]);
+    check_screen_tiers(argv[1], argv[29]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

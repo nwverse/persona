@@ -344,6 +344,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_ladder(input: String) -> Result<String> {
+        persona_core::screen_tiers::ladder::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_signals(input: String) -> Result<String> {
+        persona_core::screen_tiers::signals::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_screen_tier_policy(input: String) -> Result<String> {
+        persona_core::screen_tiers::policy::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

@@ -86,6 +86,9 @@ export interface CoreProjectionHooks {
   coreProjectApprovalPolicy?: (input: string) => string;
   coreProjectScreenLink?: (input: string) => string;
   coreProjectScreenVideo?: (input: string) => string;
+  coreProjectScreenTierLadder?: (input: string) => string;
+  coreProjectScreenTierSignals?: (input: string) => string;
+  coreProjectScreenTierPolicy?: (input: string) => string;
   /** Optional replays only. Keep the hub's counts, effective settings and MIME authoritative. */
   coreProjectTodoCounts?: (input: string) => string;
   coreProjectPrefScope?: (input: string) => string;
@@ -164,6 +167,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectApprovalPolicy) next.coreProjectApprovalPolicy = source.coreProjectApprovalPolicy;
   if (source.coreProjectScreenLink) next.coreProjectScreenLink = source.coreProjectScreenLink;
   if (source.coreProjectScreenVideo) next.coreProjectScreenVideo = source.coreProjectScreenVideo;
+  if (source.coreProjectScreenTierLadder) next.coreProjectScreenTierLadder = source.coreProjectScreenTierLadder;
+  if (source.coreProjectScreenTierSignals) next.coreProjectScreenTierSignals = source.coreProjectScreenTierSignals;
+  if (source.coreProjectScreenTierPolicy) next.coreProjectScreenTierPolicy = source.coreProjectScreenTierPolicy;
   if (source.coreProjectTodoCounts) next.coreProjectTodoCounts = source.coreProjectTodoCounts;
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
@@ -252,6 +258,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectApprovalPolicy) merged.coreProjectApprovalPolicy = hooks.coreProjectApprovalPolicy;
   if (hooks.coreProjectScreenLink) merged.coreProjectScreenLink = hooks.coreProjectScreenLink;
   if (hooks.coreProjectScreenVideo) merged.coreProjectScreenVideo = hooks.coreProjectScreenVideo;
+  if (hooks.coreProjectScreenTierLadder) merged.coreProjectScreenTierLadder = hooks.coreProjectScreenTierLadder;
+  if (hooks.coreProjectScreenTierSignals) merged.coreProjectScreenTierSignals = hooks.coreProjectScreenTierSignals;
+  if (hooks.coreProjectScreenTierPolicy) merged.coreProjectScreenTierPolicy = hooks.coreProjectScreenTierPolicy;
   if (hooks.coreProjectTodoCounts) merged.coreProjectTodoCounts = hooks.coreProjectTodoCounts;
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
@@ -418,6 +427,18 @@ export function projectScreenLinkOrFallback<T>(input: string, decode: (json: str
 
 export function projectScreenVideoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectScreenVideo, input, decode, pureTS);
+}
+
+export function projectScreenTierLadderOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenTierLadder, input, decode, pureTS);
+}
+
+export function projectScreenTierSignalsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenTierSignals, input, decode, pureTS);
+}
+
+export function projectScreenTierPolicyOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectScreenTierPolicy, input, decode, pureTS);
 }
 
 export function projectLookColorsOrFallback(rgba: Uint8Array, pureTS: () => string): string {

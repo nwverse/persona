@@ -151,6 +151,7 @@ emulator results never fill the physical-device column.
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
 | `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
+| `screen_tiers` | [13 ladders, 14 receiver timelines and 29 policy timelines](../../spec/fixtures/screen-tiers/README.md), threshold and refusal tests | All 56 under CheckJNI, host/debug only | All 56, independent C11 client | | All 56 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53105) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1303,6 +1304,40 @@ require identical bytes. The other 15 require the same decoded contents after en
 (cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay)
 PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
   node --experimental-transform-types --test native/app-core/tests/approval_screen_differential.mjs
+```
+
+## Display quality timelines (#53105)
+
+For native client maintainers reproducing a decision offline. The `screen-tiers` feature runs one read-only
+projection per call. It does not capture frames, sample a clock, choose a transport or change a live reader.
+Use the [original scenario format](../../spec/fixtures/screen-tiers/README.md), omitting names, descriptions
+and answers. The [manifest](tests/screen_tiers_manifest.json) pins filenames only.
+
+- `screen_tier_ladder`: pass `input` directly. The result is the best-first array. Round the scaled short
+  edge before making both dimensions even. Merge by actual size and fps before filtering by bitrate. Keep
+  the last distinct tier with a floor of 200 kbit/s. `pixelsPerPoint`, not the requested scale, limits detail.
+- `screen_tier_signals`: pass `{steps}` with times in microseconds. The array contains one snapshot per
+  `take`. A route change clears the delay floor, queue, arrivals and keyframe window. Decode and replacement
+  measurements survive, as do unread bursts. A missing measurement stays null.
+- `screen_tier_policy`: pass `{init, steps}` with times in seconds. The result is `{start, changes}`. A
+  helper report has no reply. All other steps append a complete change or null. The helper's bitrate proves
+  headroom once; skips count for less than 1.25 seconds from the first tick that consumes the report.
+
+The shared cases do not distinguish two receiver rules. For this bounded offline replay the Web reader is
+also the differential reference: a new keyframe replaces the wake deadline, and `take` drains all unread
+bursts. Apple keeps the later deadline and the newest 256 bursts. Separate tests pin both differences;
+this is not a claim of parity outside the shared inputs on a device.
+
+Requests over 512 KiB, unknown tags and malformed records fail the call. Free the C buffer even on failure.
+Android Release excludes the feature and all six C/JNI symbols. The HarmonyOS hooks are optional and call
+the supplied fallback once on failure. Run the [differential](tests/screen_tiers_differential.mjs) from the
+repository root with Node.js 24. It invokes the actual TypeScript readers on the 56 files and 8,192 seeded
+inputs, including successive keyframes, more than 256 unread bursts and multi-step policy changes.
+
+```sh
+(cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay)
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  node --test native/app-core/tests/screen_tiers_differential.mjs
 ```
 
 ## Due dates, attention and pixel scrolling (#52866)

@@ -20,6 +20,7 @@
 # session info (53), provider import links (61) and Inbox sources (7),
 # bot sessions (30), passed-up cards (13) and Markdown exports (5),
 # approval policies (40 current + 40 unified), link and video frames (17 + 20 in both directions),
+# display tiers (13 ladders, 14 receiver timelines and 29 policy timelines),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
@@ -64,7 +65,8 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$OUT/session_provider_inbox_manifest.json" \
   "$WORK/tests/chat_projections_manifest.json" \
   "$OUT/due_decay_scroll.json" \
-  "$WORK/tests/approval_screen_manifest.json")
+  "$WORK/tests/approval_screen_manifest.json" \
+  "$WORK/tests/screen_tiers_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
 expect_failure() {
@@ -94,6 +96,11 @@ printf 'test-c-abi: ok missing argument 27 (exit 2), swapped arguments 26/27 (ex
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:27}" "${args[@]:28}"
 expect_failure 1 'FAIL approval_screen/manifest' "${args[@]:0:26}" "${args[27]}" "${args[26]}" "${args[@]:28}"
 printf 'test-c-abi: ok missing argument 28 (exit 2), swapped arguments 27/28 (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:28}" "${args[@]:29}"
+expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:27}" "${args[28]}" "${args[27]}" "${args[@]:29}"
+# Same arity as the tier manifest. A count-only guard would accept these three unrelated keys.
+expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:28}" "${args[25]}" "${args[@]:29}"
+printf 'test-c-abi: ok missing argument 29 (exit 2), swapped arguments 28/29 and wrong three-key manifest (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -107,7 +114,7 @@ extra=sorted(actual-set(required))
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 # Also catch removals from both the header and the library. Future projections may add exports.
-minimum = 69 + 3  # Existing C API plus approval policy, link and video frames.
+minimum = 72 + 3  # Existing C API plus tier ladder, signals and policy.
 if len(actual) < minimum:
     raise SystemExit(f"test-c-abi: FAIL expected at least {minimum} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \
