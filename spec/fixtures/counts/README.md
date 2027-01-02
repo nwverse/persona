@@ -35,15 +35,17 @@ count (`docs/design/PRINCIPLES.md`, "Consistency first" and "Rules are checkable
 | `why` | In a sentence, what the client counts that the count does not, or why it matches |
 | `view` | Only once the client draws the view (the plan's steps 8 to 10): `{"fallback": {file, symbol}}`, the frozen fallback that today's rule moves into |
 
-`differs` rows today: 26 (25 recorded at step 4, and the web's assistant switcher since D11). They may only go down: a
+`differs` rows today: 27 (26 recorded at step 4, and the web's assistant switcher since D11). They may only go down: a
 row that comes to match leaves the list, and the guard refuses a new one, except in the change that records a decided
-refinement of a count the row draws (`refined_by`), where a row may come to differ naming it. Of the 32 rows, the 6 that
-match are the roster's Inbox part, the Inbox tab on iOS, Android and the web, the manager's To-dos counts
-(`GET /api/v1/todos`), and the iOS Agents section header and filter (D6, D11). When D11 was recorded, every row that
-draws `agents_needs_you` counted a session whose only cards are held, so each named D11 (the web's switcher, which
-matched before, by it alone). The iOS Agents section now leaves held cards out and matches; the iOS Agents tab, the
-Home Agents widget and Android's Agents tab, page header and filter no longer name D11, while the rows that still count
-a held session name it.
+refinement of a count the row draws (`refined_by`), where a row may come to differ naming it. Of the 32 rows, the 5 that
+match are the roster's Inbox part, the Inbox tab on iOS, Android and the web, and the manager's To-dos counts
+(`GET /api/v1/todos`). When D11 was recorded, every row that draws `agents_needs_you` counted a session whose only
+cards are held, so each named D11 (the web's switcher, which matched before, by it alone). The iOS Agents section now
+counts its header and filter by the badge's rows and leaves held cards out (D6 and D11 cleared); it keeps D1 because
+it counts the loaded list, so on hubs with bounded lists it can miss a waiting session with no card loaded (the
+needs-you cases file has 0 known differences on all 18 cases). The iOS Agents tab, the Home Agents widget and
+Android's Agents tab, page header and filter no longer name D11, while the rows that still count a held session name
+it.
 
 - `replays`: for each fixture that clients replay with the report switch, the `lanes` that report on it and, per
   surface, the keys of a case's `expected` that hold its number (`value`; a list counts its rows) and its rows (`keys`).

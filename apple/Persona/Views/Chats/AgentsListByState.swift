@@ -110,8 +110,9 @@ extension AgentsList {
     /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
     /// ones need no word, the section says it. The Needs You section (`needsYouSection`) comes right after Error, as the
     /// phases go (#19617): what stopped first, then what waits for the owner. It is By Status's Needs you list, so the
-    /// `needs` phase bucket yields to it while it is drawn (not searching, with a Needs you row in scope) and is never
-    /// shown beside it with a second, unaligned total.
+    /// `needs` phase bucket drops the rows it already shows (`AgentsNeedsYou.stateNeedsPhaseRows`) and keeps only rows
+    /// it leaves out (hidden sessions kept by Show hidden sessions); those residual rows count from the loaded list,
+    /// never the hub's global Needs you total.
     @ViewBuilder func stateSections(_ live: [Session], needsYou: [AgentsNeedsYou.Row]) -> some View {
         let order = self.order
         let byRank = Dictionary(grouping: live, by: order.section)
@@ -121,14 +122,17 @@ extension AgentsList {
         // seen rows leaving with their chat, the open one counts as it always did.
         let stay = model.seenRows == .stay
         let open = model.heldInList
-        let showsNeedsPhase = AgentsNeedsYou.showsStateNeedsPhase(needsYou: needsYou, query: query)
         ForEach(buckets, id: \.key) { b in
-            let rows = order.ordered(b.rows)
+            let isNeedsPhase = b.key == AgentPhaseSection.needsYou.key
+            let rows = order.ordered(isNeedsPhase ? AgentsNeedsYou.stateNeedsPhaseRows(b.rows, needsYou: needsYou, query: query) : b.rows)
             let id = "state/" + b.key
             let seen = stay ? rows.filter { order.isHeldSeen($0) && $0.key != open }.map(\.key) : []
             // As the quick filters count: not a subtask that is a row only because its parent is not drawn.
             let counted = rows.filter { !$0.isNestedSubtask && !(stay && order.isHeldSeen($0)) }.count
-            if !rows.isEmpty && (b.key != AgentPhaseSection.needsYou.key || showsNeedsPhase) {
+            // While the Needs you section is drawn, the residual `needs` rows are the ones it leaves out: count them
+            // from the loaded list, never the hub's global Needs you total.
+            let loadedNeedsCount = isNeedsPhase && !needsYou.isEmpty && query.isEmpty
+            if !rows.isEmpty {
                 listSection(foldable: true) {
                     if isFolded(id) {
                     } else {
@@ -137,7 +141,8 @@ extension AgentsList {
                         cappedRows(rows, key: id) { s in slotRow(s, context: true, inStateSection: says) }
                     }
                 } header: {
-                    stateSectionHeader(key: b.key, id: id, title: b.title, count: stateSectionCount(b.key, loaded: counted),
+                    stateSectionHeader(key: b.key, id: id, title: b.title,
+                                       count: loadedNeedsCount ? counted : stateSectionCount(b.key, loaded: counted),
                                        tint: b.tint, rows: rows, seen: seen)
                 }
                 .listSectionSpacing(isFolded(id) ? .custom(0) : .default)

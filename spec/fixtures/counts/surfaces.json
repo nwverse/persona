@@ -75,8 +75,9 @@
         {"file": "apple/Persona/Views/Chats/AgentsListView.swift", "symbol": "AgentsList.needsYouCount"}
       ],
       "tests": [{"file": "apple/PersonaTests/AgentsNeedsYouFixtureTests.swift", "symbol": "AgentsNeedsYouFixtureTests"}],
-      "status": "matches",
-      "why": "Its header and filter count the rows the badge counts: muted agents, quiet tasks' agents and sessions whose only cards are held are left out (D6, D11), while their rows stay listed in the section."
+      "status": "differs",
+      "decisions": ["D1"],
+      "why": "Its header and filter count the rows the badge counts: muted agents, quiet tasks' agents and sessions whose only cards are held are left out (D6, D11), while their rows stay listed in the section. It counts the loaded list, so on hubs with bounded lists it can miss a waiting session with no card loaded (D1)."
     },
     {
       "client": "ios",

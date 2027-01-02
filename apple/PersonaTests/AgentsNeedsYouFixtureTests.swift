@@ -279,12 +279,14 @@ final class AgentsNeedsYouFixtureTests: XCTestCase {
             XCTAssertEqual(g.counted.count, want.badge, "\(c.name): By Status's Needs you count equals the badge")
             XCTAssertEqual(g.counted.count, badge, "\(c.name): the badge counts the same rows")
             XCTAssertEqual(want.header, want.badge, "\(c.name): header and badge agree")
-            XCTAssertEqual(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: ""), r.rows.isEmpty,
-                           "\(c.name): By Status draws the needs phase only without a Needs you section")
-            XCTAssertTrue(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: "needle"),
-                          "\(c.name): searching keeps the needs phase")
-            XCTAssertTrue(AgentsNeedsYou.showsStateNeedsPhase(needsYou: [], query: ""),
-                          "\(c.name): no Needs you row keeps the needs phase")
+            let waiting = AgentsNeedsYou.waiting(SideFold.fold(c.input.sessions, groups: [""]).listed)
+            XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(waiting, needsYou: r.rows, query: "").map(\.key),
+                           r.rows.isEmpty ? waiting.map(\.key) : [],
+                           "\(c.name): rows the section lists leave the needs phase bucket; none leaves it unchanged")
+            XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(waiting, needsYou: r.rows, query: "needle").map(\.key),
+                           waiting.map(\.key), "\(c.name): searching keeps the needs phase rows")
+            XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(waiting, needsYou: [], query: "").map(\.key),
+                           waiting.map(\.key), "\(c.name): no Needs you row keeps the needs phase rows")
         }
 
         // The case the review named: five rows, two counted; By Status shows 2, never the old 5-row phase total.
@@ -292,13 +294,62 @@ final class AgentsNeedsYouFixtureTests: XCTestCase {
         let r = Self.replay(c)
         XCTAssertEqual(r.rows.count, 5)
         XCTAssertEqual(Self.groups(c).counted.count, 2)
-        XCTAssertFalse(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: ""),
-                       "By Status does not draw the 5-row needs phase bucket beside the Needs you section")
-        XCTAssertTrue(AgentsNeedsYou.showsStateNeedsPhase(needsYou: r.rows, query: "weather"),
-                      "search still draws the needs phase bucket")
+        let waiting = AgentsNeedsYou.waiting(SideFold.fold(c.input.sessions, groups: [""]).listed)
+        XCTAssertTrue(AgentsNeedsYou.stateNeedsPhaseRows(waiting, needsYou: r.rows, query: "").isEmpty,
+                      "By Status does not draw the 5-row needs phase bucket beside the Needs you section")
+        XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(waiting, needsYou: r.rows, query: "weather").map(\.key),
+                       waiting.map(\.key), "search still draws the needs phase bucket")
 
-        // By Status applies that rule to its needs bucket, so the old all-row total is gone from the view.
+        // By Status applies that rule to its needs bucket and counts residual rows from the loaded list, so the old
+        // all-row total is gone from the view and a paged hub's global Needs you total cannot leak in.
         let byState = try String(contentsOf: Self.repo.appending(path: "apple/Persona/Views/Chats/AgentsListByState.swift"), encoding: .utf8)
-        XCTAssertTrue(byState.contains("AgentsNeedsYou.showsStateNeedsPhase(needsYou: needsYou, query: query)"))
+        XCTAssertTrue(byState.contains("AgentsNeedsYou.stateNeedsPhaseRows(b.rows, needsYou: needsYou, query: query)"))
+        XCTAssertTrue(byState.contains("loadedNeedsCount ? counted : stateSectionCount(b.key, loaded: counted)"))
+    }
+
+    /// By Status keeps the `needs` phase rows that the Needs you section does not show: waiting rows it already lists
+    /// (counted, muted or looking) leave the phase bucket; a hidden session kept by Show hidden sessions stays; a
+    /// folded child's card is represented by its parent's row; search and an empty Needs you scope keep every phase row.
+    func testStateNeedsPhaseRowsKeepOnlyRowsNotShownByTheNeedsYouSection() throws {
+        // (a) All waiting rows the section lists, counted, muted or looking: nothing stays in a second Needs you bucket.
+        let mutedAndQuiet = try Self.caseNamed("muted_and_quiet_agents_are_rows_but_not_on_the_badge")
+        let mqRun = Self.replay(mutedAndQuiet)
+        let mqWaiting = AgentsNeedsYou.waiting(SideFold.fold(mutedAndQuiet.input.sessions, groups: [""]).listed)
+        XCTAssertEqual(mqWaiting.count, 5)
+        let mqGroups = Self.groups(mutedAndQuiet)
+        XCTAssertEqual(mqGroups.counted.count, 2, "2 counted, 2 muted, 1 looking")
+        XCTAssertEqual(mqGroups.muted.count, 2)
+        XCTAssertEqual(mqGroups.looking.count, 1)
+        XCTAssertTrue(AgentsNeedsYou.stateNeedsPhaseRows(mqWaiting, needsYou: mqRun.rows, query: "").isEmpty,
+                      "rows the section lists leave the needs phase bucket")
+
+        // (b) Show hidden sessions keeps an unpinned hidden waiting session in the list, which never gets a Needs you
+        // row: the visible waiting row leaves the bucket, the hidden session stays visible in it.
+        let hidden = try Self.caseNamed("a_directory_hidden_card_counts_nowhere")
+        let hiddenRun = Self.replay(hidden)
+        XCTAssertEqual(hiddenRun.rows.map(\.id), ["agent:studio/v"], "the hidden session has no Needs you row")
+        let residual = AgentsNeedsYou.stateNeedsPhaseRows(hidden.input.sessions, needsYou: hiddenRun.rows, query: "")
+        let hiddenSession = try XCTUnwrap(hidden.input.sessions.first { $0.sessionID == "h" })
+        XCTAssertEqual(residual.map(\.key), [hiddenSession.key], "only the hidden waiting session stays in the needs phase bucket")
+        XCTAssertEqual(residual.map(\.title), ["Scratch"])
+
+        // A folded child's card sits under its parent's row: the child session does not come back in the bucket.
+        let child = try Self.caseNamed("a_childs_card_counts_under_its_parent")
+        let childRun = Self.replay(child)
+        let worker = try XCTUnwrap(child.input.sessions.first { $0.sessionID == "worker" })
+        XCTAssertEqual(childRun.rows.map(\.id), ["agent:studio/lead"])
+        XCTAssertTrue(AgentsNeedsYou.stateNeedsPhaseRows([worker], needsYou: childRun.rows, query: "").isEmpty,
+                      "a folded child's card is represented by its parent's row")
+
+        // (c) Searching, or a Needs you scope with no row, returns every phase row unchanged.
+        XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(mqWaiting, needsYou: mqRun.rows, query: "weather").map(\.key),
+                       mqWaiting.map(\.key), "search keeps every phase row")
+        XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(mqWaiting, needsYou: [], query: "").map(\.key),
+                       mqWaiting.map(\.key), "no Needs you row keeps every phase row")
+        let held = try Self.caseNamed("a_routed_terminal_question_is_held")
+        let heldRun = Self.replay(held)
+        XCTAssertTrue(heldRun.rows.isEmpty)
+        XCTAssertEqual(AgentsNeedsYou.stateNeedsPhaseRows(held.input.sessions, needsYou: heldRun.rows, query: "").map(\.key),
+                       held.input.sessions.map(\.key), "an empty Needs you scope leaves the needs phase bucket as it was")
     }
 }
