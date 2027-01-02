@@ -212,7 +212,7 @@ see [Extensions](#extensions).
 
 #### Connect accounts and manage approvals
 
-- [`docs/extensions/agent-bypass-allow.md`](extensions/agent-bypass-allow.md) Claude Code confirmation rules
+- [`docs/extensions/agent-bypass-allow.md`](extensions/agent-bypass-allow.md) Claude Code confirmation rules and manual review when the extension first moves Codex or TRAE hooks to `hook-bin`
 - [`docs/extensions/chatgpt-apps.md`](extensions/chatgpt-apps.md) Connected apps and actions
 - [`docs/extensions/onepassword.md`](extensions/onepassword.md) Vault access and write approvals
 - [`docs/extensions/persona-phone.md`](extensions/persona-phone.md) Target phone and handoffs
@@ -243,8 +243,8 @@ see [Extensions](#extensions).
 - [`docs/extensions/cloud-hosts.md`](extensions/cloud-hosts.md) Cloud regions and service coverage
 - [`docs/extensions/cursor-cloud.md`](extensions/cursor-cloud.md) Automated pull requests
 - [`docs/extensions/disklessly.md`](extensions/disklessly.md) Cache cleanup and session offload
-- [`docs/extensions/github.md`](extensions/github.md) Pull requests outside the Inbox
-- [`docs/extensions/magpie-usage.md`](extensions/magpie-usage.md) Sidebar allowances
+- [`docs/extensions/github.md`](extensions/github.md) Pull requests outside the Inbox, contribution counts and commit audits
+- [`docs/extensions/magpie-usage.md`](extensions/magpie-usage.md) Sidebar allowances and provider mappings
 - [`docs/extensions/direction-workspace.md`](extensions/direction-workspace.md) Direction briefs, decisions, handoffs and reviewed suggestions
 - [`docs/extensions/project-hub.md`](extensions/project-hub.md) Project coordination, causal evolution topology and controlled KB write-back
 - [`docs/extensions/model-vitals.md`](extensions/model-vitals.md) Local model speed, reasoning and tool telemetry
@@ -256,8 +256,8 @@ see [Extensions](#extensions).
 - [`docs/extensions/relingo.md`](extensions/relingo.md) Saved words
 - [`docs/extensions/search-as-code.md`](extensions/search-as-code.md) Archived conversation search
 - [`docs/extensions/space-conversations.md`](extensions/space-conversations.md) Conversations by topic
-- [`docs/extensions/spaces.md`](extensions/spaces.md) Boards for structured records
-- [`docs/extensions/study.md`](extensions/study.md) Note sources and review limits
+- [`docs/extensions/spaces.md`](extensions/spaces.md) Boards for structured records, bookmark imports, project plans, subscription spending and trips
+- [`docs/extensions/study.md`](extensions/study.md) Note sources and review limits, plus forecasts and exam preparation
 
 #### Personalize the interface
 
@@ -269,7 +269,7 @@ see [Extensions](#extensions).
 #### Plan daily activities
 
 - [`docs/extensions/amap.md`](extensions/amap.md) Map request limits
-- [`docs/extensions/household.md`](extensions/household.md) Household reminders
+- [`docs/extensions/household.md`](extensions/household.md) Household reminders, shared chores, meal plans and groceries
 - [`docs/extensions/opengym.md`](extensions/opengym.md) Missing workouts
 - [`docs/extensions/steam.md`](extensions/steam.md) Steam connection options
 - [`docs/extensions/water.md`](extensions/water.md) Move tracking to Health
