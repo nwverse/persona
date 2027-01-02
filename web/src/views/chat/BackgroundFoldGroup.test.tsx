@@ -1357,4 +1357,40 @@ describe("consecutive routine supervision check folding", () => {
     expect(grouped[0]!.kind === "background_group" && grouped[0]!.lines).toHaveLength(2);
     expect(isRoutineSupervisionGroup([routine1[0] as BackgroundFoldLine, urgent[0] as BackgroundFoldLine])).toBe(false);
   });
+
+  it("coalesces PR event + confirmed queued inbox auto-forward + supervision rounds into one BackgroundFoldGroup while keeping body-locked forwards out (#53150)", () => {
+    const items: Item[] = [
+      supervisionInput("sup-1#0", 1, at("2026-12-10T09:12:00Z")),
+      folded("sup-1a#0", 2, at("2026-12-10T09:12:05Z"), "Check 1 ok"),
+      supervisionInput("sup-2#0", 3, at("2026-12-10T09:13:00Z")),
+      folded("sup-2a#0", 4, at("2026-12-10T09:13:05Z"), "Check 2 ok"),
+    ];
+    const lines = chatLines(items, { background: true, main: true, pushGrading: true });
+    const prEvent: FeedItem = {
+      id: "pr-ev-1", conversation: "main", at: at("2026-12-10T09:10:00Z"), kind: "routed", ref: "todo-1",
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification]\nChecks updated" },
+    };
+    const queuedForward: FeedItem = {
+      id: "fwd-q-1", conversation: "main", at: at("2026-12-10T09:11:00Z"), kind: "routed", ref: "todo-1",
+      body: { from: "assistant", inbox_item: "in-1", todo_forward_status: "queued", text: "Inbox auto-forward (queued): https://example.com/pr/1 from Alice (in-1)" },
+    };
+    const tailRouted: FeedItem = {
+      id: "pr-ev-2", conversation: "main", at: at("2026-12-10T09:14:00Z"), kind: "routed", ref: "todo-1",
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification]\nReview added" },
+    };
+    const grouped = groupAssistantLines(displayLines(lines, [prEvent, queuedForward, tailRouted]), { coalesceBackground: true });
+    expect(grouped.map((g) => g.kind)).toEqual(["day", "background_group"]);
+    const group = grouped[1] as Extract<(typeof grouped)[number], { kind: "background_group" }>;
+    expect(group.entries?.map((e) => e.id)).toEqual(["feed-pr-ev-1", "feed-fwd-q-1", "seg:sup-1#0", "seg:sup-2#0", "feed-pr-ev-2"]);
+    expect(summarizeBackgroundGroup(group.lines as readonly BackgroundFoldLine[], group.entries)).toBe("后台汇报 · 5 条（督办 2 · 自动转发 1 · 自动转达 2）");
+
+    // Standalone confirmed inbox forwards with owner_quoted or locked_outside never enter inbox_forward_run either.
+    const locked1: FeedItem = { ...queuedForward, id: "fwd-locked-1", body: { ...queuedForward.body, owner_quoted: true } };
+    const locked2: FeedItem = { ...queuedForward, id: "fwd-locked-2", at: at("2026-12-10T09:11:30Z"), timeline: { id: "feed:fwd-locked-2", class_id: "inbox_auto_forward", eligibility: "locked_outside", lock_reason: "owner_content", anchor: { source_kind: "feed", item_id: "fwd-locked-2", at: at("2026-12-10T09:11:30Z") } } as never };
+    const standalone = groupAssistantLines([
+      { kind: "feed", id: "feed-fwd-locked-1", item: locked1 },
+      { kind: "feed", id: "feed-fwd-locked-2", item: locked2 },
+    ]);
+    expect(standalone.map((g) => g.kind)).toEqual(["feed", "feed"]);
+  });
 });

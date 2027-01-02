@@ -548,6 +548,17 @@ var movedClusters = []struct {
 		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
 		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
 	}},
+	// Held offline messages and new-Agent start queue persistence (#34788, #53291): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "devices/heldstore", []string{"held_operations"}, []string{
+		"HeldKindMessage", "HeldKindStart",
+		"HeldWaiting", "HeldSending", "HeldFailed",
+		"HeldUnclear", "HeldRefused", "HeldExpired", "HeldUnconfirmed", "HeldSignedOut",
+		"HeldOperation",
+		"HoldOperation", "HeldOperationOf", "HeldOperations", "RecoverHeldOperations",
+		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
+		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
