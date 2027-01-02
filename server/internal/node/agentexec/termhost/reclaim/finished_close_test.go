@@ -506,7 +506,7 @@ func TestFinishedAtRestStates(t *testing.T) {
 	if err := n.RefreshHostInventory(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
-	cs := n.finishedPanes(time.Time{}, "w1:p1", nil)
+	cs := n.finishedPanes(time.Time{}, "w1:p1", nil, nil)
 	if len(cs) != 1 {
 		t.Fatalf("finished panes %v", cs)
 	}
@@ -619,5 +619,193 @@ func TestExplicitGraceAlsoGovernsTheManagerQuery(t *testing.T) {
 	staysOpen(t, n, f, now, 0, time.Minute, testGrace)
 	if got := rounds(t, n, now, testGrace+time.Minute); !slices.Equal(got[0], []string{"w1:p1"}) {
 		t.Fatalf("manager did not see the explicit grace: %v", got)
+	}
+}
+
+// AfterExit closing the workspace's only tab must fall back to workspace.close when herdr refuses
+// pane.close as the last tab, while non-last-tab failures keep the workspace untouched.
+func TestAfterExitLastTabReapsWorkspace(t *testing.T) {
+	n, f, cwd := keptAgent(t)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w9:p1", "w9:t1", "w9", cwd, sidA)}))
+	f.reply("pane.close", herdrFail{Code: "tab_close_failed", Message: "cannot close the last tab in a workspace"})
+	f.reply("workspace.close", map[string]any{"type": "ok"})
+	st, _ := n.state.Get(sidA)
+	if err := n.RefreshHostInventory(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := n.AfterExit(t.Context(), sidA, st, nil)
+	if err != nil || !closed {
+		t.Fatalf("AfterExit last tab = (%v, %v), want (true, nil)", closed, err)
+	}
+	if got := f.trace("workspace.close"); len(got) != 1 || !strings.Contains(got[0], `"workspace_id":"w9"`) {
+		t.Fatalf("workspace.close trace = %v", got)
+	}
+}
+
+// A transient pane.report_metadata failure when marking an agent worktree's first shell must not
+// permanently strand that shell and its workspace; the same herdr server reconciles and reclaims it,
+// while a restarted herdr server drops the fallback mark so reused pane IDs are never misclaimed.
+func TestWorktreeShellFallbackMarkReconcilesOnSameServerOnly(t *testing.T) {
+	t.Run("same server", func(t *testing.T) {
+		n, f, cwd := keptAgent(t)
+		h := n.hosts.Get(host.Herdr)
+		f.reply("pane.report_metadata", herdrFail{Code: "internal", Message: "busy"})
+		created := &host.Created{SpaceID: "w5", SlotID: "w5:t1", Pane: host.PaneRef{Kind: host.Herdr, ID: "w5:p1"}}
+		n.MarkWorktreeShell(WithAgentWorktree(t.Context(), true), h, created)
+
+		f.reply("session.snapshot", snapshot(nil, nil, nil, []any{
+			shellPane("w5:p1", "w5:t1", "w5", cwd, ""),
+			shellPane("w5:p2", "w5:t2", "w5", cwd, sidA),
+		}))
+		f.setScreen("w5:p1", "% ")
+		f.setScreen("w5:p2", "% ")
+		t0 := time.Now()
+		got := rounds(t, n, t0, 0, testGrace)
+		slices.Sort(got[1])
+		if !slices.Equal(got[1], []string{"w5:p1", "w5:p2"}) {
+			t.Fatalf("same-server worktree fallback closed %v, want [w5:p1 w5:p2]", got[1])
+		}
+	})
+	t.Run("restarted server drops fallback", func(t *testing.T) {
+		n, f, cwd := keptAgent(t)
+		h := n.hosts.Get(host.Herdr)
+		f.reply("pane.report_metadata", herdrFail{Code: "internal", Message: "busy"})
+		created := &host.Created{SpaceID: "w5", SlotID: "w5:t1", Pane: host.PaneRef{Kind: host.Herdr, ID: "w5:p1"}}
+		n.MarkWorktreeShell(WithAgentWorktree(t.Context(), true), h, created)
+		// Simulate herdr restart by advancing the socket mtime so ServerID changes.
+		later := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(f.sock, later, later); err != nil {
+			t.Fatal(err)
+		}
+		f.reply("session.snapshot", snapshot(nil, nil, nil, []any{
+			shellPane("w5:p1", "w5:t1", "w5", cwd, ""),
+		}))
+		f.setScreen("w5:p1", "% ")
+		staysOpen(t, n, f, time.Now(), 0, testGrace, 3*testGrace)
+	})
+}
+
+func TestAfterExitNonLastTabErrorDoesNotCloseWorkspace(t *testing.T) {
+	n, f, cwd := keptAgent(t)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w9:p1", "w9:t1", "w9", cwd, sidA)}))
+	f.reply("pane.close", herdrFail{Code: "tab_close_failed", Message: "tab is busy"})
+	f.reply("workspace.close", map[string]any{"type": "ok"})
+	st, _ := n.state.Get(sidA)
+	if err := n.RefreshHostInventory(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if closed, err := n.AfterExit(t.Context(), sidA, st, nil); err == nil || closed {
+		t.Fatalf("AfterExit non-last-tab failure = (%v, %v), want (false, error)", closed, err)
+	}
+	if got := f.trace("workspace.close"); len(got) != 0 {
+		t.Fatalf("must not close workspace on non-last-tab failure: %v", got)
+	}
+}
+
+func TestSamePaneDirWindowsCaseAndSlashes(t *testing.T) {
+	if !samePaneDirForOS(`C:\Users\Dev\Repo`, `c:/users/dev/repo/`, true) {
+		t.Fatal("Windows samePaneDirForOS should match differing drive/path case and slash spellings")
+	}
+	if samePaneDirForOS(`C:\Users\Dev\Repo`, `C:\Users\Dev\Other`, true) {
+		t.Fatal("Windows samePaneDirForOS matched distinct directories")
+	}
+	if samePaneDirForOS(`/tmp/Repo`, `/tmp/repo`, false) {
+		t.Fatal("Unix samePaneDirForOS should stay case-sensitive for non-existent paths")
+	}
+}
+
+func TestAllShellsWindowsPromptShells(t *testing.T) {
+	if !allShellsForOS([]string{`C:\Program Files\PowerShell\7\pwsh.exe`, `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`}, true) {
+		t.Fatal("allShellsForOS(windows=true) should accept pwsh.exe and powershell.exe")
+	}
+	if allShellsForOS([]string{`C:\Windows\System32\cmd.exe`}, true) {
+		t.Fatal("allShellsForOS(windows=true) must keep cmd.exe out of prompt shells")
+	}
+	if allShellsForOS([]string{"codex.exe"}, true) {
+		t.Fatal("allShellsForOS(windows=true) must reject non-shell programs")
+	}
+}
+
+func TestCloseWorktreeShellsUsesSameServerFallbackOnly(t *testing.T) {
+	n, f, cwd := keptAgent(t)
+	h := n.hosts.Get(host.Herdr)
+	launch := h.(host.Launcher)
+	f.reply("pane.report_metadata", herdrFail{Code: "internal", Message: "busy"})
+	created := &host.Created{SpaceID: "w5", SlotID: "w5:t1", Pane: host.PaneRef{Kind: host.Herdr, ID: "w5:p1"}}
+	n.MarkWorktreeShell(WithAgentWorktree(t.Context(), true), h, created)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{
+		shellPane("w5:p1", "w5:t1", "w5", cwd, ""),
+		shellPane("w5:p2", "w5:t2", "w5", cwd, sidA),
+	}))
+	if err := n.RefreshHostInventory(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	f.reset()
+	f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": "w5:p1", "tab_id": "w5:t1"}}})
+	n.CloseWorktreeShells(t.Context(), launch, "w5", "w5:p2")
+	if got := f.trace("tab.close"); len(got) != 1 || !strings.Contains(got[0], `"tab_id":"w5:t1"`) {
+		t.Fatalf("CloseWorktreeShells did not close fallback-marked shell: %v", got)
+	}
+}
+
+func TestFinishedTerminalLastTabReapsWorkspaceAndLeavesUserShell(t *testing.T) {
+	n, f, cwd := keptAgent(t)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{
+		shellPane("w9:p1", "w9:t1", "w9", cwd, sidA),
+		shellPane("w10:p1", "w10:t1", "w10", cwd, ""),
+	}))
+	f.setScreen("w9:p1", "done.\n% ")
+	f.setScreen("w10:p1", "% ")
+	f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": "w9:p1", "tab_id": "w9:t1"}}})
+	f.reply("tab.close", herdrFail{Code: "tab_close_failed", Message: "cannot close the last tab in a workspace"})
+	f.reply("workspace.close", map[string]any{"type": "ok"})
+	t0 := time.Now()
+	staysOpen(t, n, f, t0, 0, testGrace-time.Second)
+	got := rounds(t, n, t0, testGrace)
+	if !slices.Equal(got[0], []string{"w9:p1"}) {
+		t.Fatalf("closed %v, want [w9:p1]", got[0])
+	}
+	if ws := f.trace("workspace.close"); len(ws) != 1 || !strings.Contains(ws[0], `"workspace_id":"w9"`) {
+		t.Fatalf("expected workspace.close for w9, got %v", ws)
+	}
+	// User's unmarked workspace w10 stays open forever.
+	f.reset()
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w10:p1", "w10:t1", "w10", cwd, "")}))
+	zshInFront(f)
+	staysOpen(t, n, f, t0, 2*testGrace, 5*testGrace)
+}
+
+func TestWorktreeMarksSnapshotAdopt(t *testing.T) {
+	old := Book{herdrWorktreeMarks: map[string]string{"w5:p1": "srv1", "w5:p2": "srv1"}}
+	carry := old.Snapshot()
+	delete(old.herdrWorktreeMarks, "w5:p1")
+	next := Book{herdrWorktreeMarks: map[string]string{"w5:p2": "srv2", "w6:p1": "srv2"}}
+	next.Adopt(carry)
+	if got := next.herdrWorktreeMarks["w5:p1"]; got != "srv1" {
+		t.Fatalf("adopted w5:p1 = %q, want srv1", got)
+	}
+	if got := next.herdrWorktreeMarks["w5:p2"]; got != "srv2" {
+		t.Fatalf("Adopt overwrote newer w5:p2 mark: got %q, want srv2", got)
+	}
+	if got := next.herdrWorktreeMarks["w6:p1"]; got != "srv2" {
+		t.Fatalf("Adopt dropped new connection mark w6:p1: got %q, want srv2", got)
+	}
+}
+
+func TestFinishedTerminalPrunesStaleWorktreeMarks(t *testing.T) {
+	n, f, cwd := keptAgent(t)
+	hh := n.hosts.Get(host.Herdr).(*classic.Host)
+	f.reply("pane.report_metadata", herdrFail{Code: "internal", Message: "busy"})
+	n.mu.Lock()
+	n.book.RememberWorktree("w5:p1", hh.Client().ServerID())
+	n.mu.Unlock()
+	// Fresh snapshot no longer lists w5:p1, so Round must prune its pending worktree mark.
+	f.reply("session.snapshot", snapshot(nil, nil, nil, []any{shellPane("w1:p1", "w1:t1", "w1", cwd, "")}))
+	rounds(t, n, time.Now(), 0)
+	n.mu.Lock()
+	_, left := n.book.herdrWorktreeMarks["w5:p1"]
+	n.mu.Unlock()
+	if left {
+		t.Fatal("stale herdrWorktreeMarks entry survived after pane disappeared from fresh layout")
 	}
 }

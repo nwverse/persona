@@ -4,7 +4,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -18,10 +21,27 @@ import (
 )
 
 // samePaneDir reports whether a pane's directory matches the session's recorded directory, allowing symlink spellings
-// (such as /var vs /private/var on macOS) to agree without relaxing distinct directories.
+// (such as /var vs /private/var on macOS) and Windows drive/case/separator spellings to agree without relaxing distinct directories.
 func samePaneDir(pane, cwd string) bool {
+	return samePaneDirForOS(pane, cwd, runtime.GOOS == "windows")
+}
+
+func samePaneDirForOS(pane, cwd string, windows bool) bool {
 	if pane == "" || cwd == "" {
 		return false
+	}
+	if windows {
+		cleanWin := func(p string) string {
+			p = strings.ReplaceAll(p, `\`, "/")
+			p = path.Clean(p)
+			if len(p) > 3 {
+				p = strings.TrimRight(p, "/")
+			}
+			return p
+		}
+		if strings.EqualFold(cleanWin(pane), cleanWin(cwd)) {
+			return true
+		}
 	}
 	cleanPane, cleanCwd := filepath.Clean(pane), filepath.Clean(cwd)
 	return cleanPane == cleanCwd || localpath.ResolveExisting(cleanPane, filepath.EvalSymlinks) == localpath.ResolveExisting(cleanCwd, filepath.EvalSymlinks)
@@ -100,8 +120,9 @@ func (n Flow) AfterExit(ctx context.Context, id string, st record.View, beforeCl
 	}
 	busy := orca.TerminalChangedRefusal
 	// closeIt closes just this pane (herdr removes its parent tab only if it becomes empty), after quitting the agent in
-	// it when quit. Snapshot checks and close are separate calls, not an atomic engine claim.
-	closeIt := func(quit, saveTail bool) (bool, error) {
+	// it when quit. When herdr refuses because this pane is the workspace's only tab, it falls back to workspace.close,
+	// matching classic.Host.Close. Snapshot checks and close are separate calls, not an atomic engine claim.
+	closeIt := func(quit, saveTail bool, workspace string) (bool, error) {
 		if saveTail {
 			if err := SaveTerminalTail(ctx, hh, ref, id, n.dir, localpath.WriteAtomic); err != nil {
 				if herdr.IsPaneNotFound(err) {
@@ -125,7 +146,13 @@ func (n Flow) AfterExit(ctx context.Context, id string, st record.View, beforeCl
 			}
 		}
 		err := target.Client().PaneClose(ctx, target.PaneID())
-		if herdr.IsPaneNotFound(err) {
+		if classic.IsLastTabCloseError(err) && workspace != "" {
+			_, wsID := herdr.SplitID(workspace)
+			if wsID != "" {
+				err = target.Client().WorkspaceClose(ctx, wsID)
+			}
+		}
+		if herdr.IsPaneNotFound(err) || herdr.IsNotFound(err) {
 			return n.herdrPaneGone(ctx, id, pane)
 		}
 		if err != nil {
@@ -143,7 +170,7 @@ func (n Flow) AfterExit(ctx context.Context, id string, st record.View, beforeCl
 		if gone {
 			return false, nil // the target server confirms the pane is gone, as below
 		}
-		return closeIt(quit, false)
+		return closeIt(quit, false, look.pane.WorkspaceID)
 	}
 	before, err := n.lookKeptHerdrPane(ctx, hh, target, id, pane, st)
 	if err != nil || !before.present {
@@ -152,7 +179,7 @@ func (n Flow) AfterExit(ctx context.Context, id string, st record.View, beforeCl
 	if before.same(id) {
 		// This very conversation still runs there (its process's session file says so): the user's Stop and Close
 		// of it closes it as a running Agent's does.
-		return closeIt(true, true)
+		return closeIt(true, true, before.pane.WorkspaceID)
 	}
 	if before.foreign {
 		return occupied(before)
@@ -175,13 +202,14 @@ func (n Flow) AfterExit(ctx context.Context, id string, st record.View, beforeCl
 		cmp.Or(after.pane.ForegroundCwd, after.pane.Cwd) != cmp.Or(before.pane.ForegroundCwd, before.pane.Cwd) {
 		return false, busy()
 	}
-	return closeIt(false, true)
+	return closeIt(false, true, after.pane.WorkspaceID)
 }
 
 func (n Flow) forgetFinishedPane(pane string) {
 	n.mu.Lock()
 	delete(n.book.finishedSince, pane)
 	delete(n.book.herdrTabMarks, pane)
+	delete(n.book.herdrWorktreeMarks, pane)
 	n.mu.Unlock()
 }
 

@@ -15,15 +15,22 @@ import (
 // Book owns the evidence for finished terminals. All accesses are under the
 // connection lock, including those made by starts and session moves.
 type Book struct {
-	finishedSince map[string]finishedClock
-	agentTerms    map[string]string
-	agentRoots    map[string]bool
-	herdrTabMarks map[string]herdrTabMark
+	finishedSince      map[string]finishedClock
+	agentTerms         map[string]string
+	agentRoots         map[string]bool
+	herdrTabMarks      map[string]herdrTabMark
+	herdrWorktreeMarks map[string]string
 }
 
 // Snapshot gives the next connection a separate copy of the evidence.
 func (b *Book) Snapshot() Book {
-	return Book{maps.Clone(b.finishedSince), maps.Clone(b.agentTerms), maps.Clone(b.agentRoots), maps.Clone(b.herdrTabMarks)}
+	return Book{
+		maps.Clone(b.finishedSince),
+		maps.Clone(b.agentTerms),
+		maps.Clone(b.agentRoots),
+		maps.Clone(b.herdrTabMarks),
+		maps.Clone(b.herdrWorktreeMarks),
+	}
 }
 
 // Adopt keeps any newer observation the incoming connection has already made.
@@ -32,6 +39,7 @@ func (b *Book) Adopt(prev Book) {
 	b.agentTerms = merge(b.agentTerms, prev.agentTerms)
 	b.agentRoots = merge(b.agentRoots, prev.agentRoots)
 	b.herdrTabMarks = merge(b.herdrTabMarks, prev.herdrTabMarks)
+	b.herdrWorktreeMarks = merge(b.herdrWorktreeMarks, prev.herdrWorktreeMarks)
 }
 
 func merge[V any](current, earlier map[string]V) map[string]V {
@@ -73,6 +81,12 @@ func (b *Book) Remember(pane, server, id string) {
 		b.herdrTabMarks = map[string]herdrTabMark{}
 	}
 	b.herdrTabMarks[pane] = herdrTabMark{server: server, id: id}
+}
+func (b *Book) RememberWorktree(pane, server string) {
+	if b.herdrWorktreeMarks == nil {
+		b.herdrWorktreeMarks = map[string]string{}
+	}
+	b.herdrWorktreeMarks[pane] = server
 }
 func (b *Book) Timed(pane string) bool { _, ok := b.finishedSince[pane]; return ok }
 
@@ -162,6 +176,50 @@ func (n Flow) reconcileHerdrTabMarks(ctx context.Context) map[string]string {
 	return valid
 }
 
+// reconcileHerdrWorktreeMarks retries any pending server-scoped herdr persona_worktree marks and returns those
+// confirmed to belong to the current herdr server instance. Marks from an older server instance are dropped
+// immediately so reused pane IDs after a herdr restart never inherit pre-restart ownership.
+func (n Flow) reconcileHerdrWorktreeMarks(ctx context.Context) map[string]bool {
+	n.mu.Lock()
+	if len(n.book.herdrWorktreeMarks) == 0 {
+		n.mu.Unlock()
+		return nil
+	}
+	pending := maps.Clone(n.book.herdrWorktreeMarks)
+	n.mu.Unlock()
+
+	hh, ok := n.hosts.Get(host.Herdr).(markReporter)
+	if !ok || hh == nil {
+		return nil
+	}
+	valid := map[string]bool{}
+	mark := "1"
+	for pane, server := range pending {
+		ref := host.ParsePane(pane)
+		cur := hh.ServerID(ctx, ref)
+		if cur == "" {
+			continue
+		}
+		if cur != server {
+			n.mu.Lock()
+			if curServer, ok := n.book.herdrWorktreeMarks[pane]; ok && curServer == server {
+				delete(n.book.herdrWorktreeMarks, pane)
+			}
+			n.mu.Unlock()
+			continue
+		}
+		valid[pane] = true
+		if err := hh.ReportMetadata(ctx, ref, "persona", map[string]*string{WorktreeToken: &mark}); err == nil {
+			n.mu.Lock()
+			if curServer, ok := n.book.herdrWorktreeMarks[pane]; ok && curServer == server {
+				delete(n.book.herdrWorktreeMarks, pane)
+			}
+			n.mu.Unlock()
+		}
+	}
+	return valid
+}
+
 // Owner is the mark of a pane Persona opened for an Agent: the session id it was opened for, "agent" when
 // the start did not know it yet, "" for a pane the user opened. herdr's persona_tab token, else the node's own record
 // on an engine that keeps no marks. On Orca a matching creation receipt can restore the mark after a node restart.
@@ -240,6 +298,10 @@ func (n Flow) CloseWorktreeShells(ctx context.Context, launch host.Launcher, ws,
 		return
 	}
 	_, marks := h.(host.MetadataReporter)
+	var herdrWorktreeMarks map[string]bool
+	if h.Kind() == host.Herdr {
+		herdrWorktreeMarks = n.reconcileHerdrWorktreeMarks(ctx)
+	}
 	var shells []host.Agent
 	n.mu.Lock()
 	v := n.panes.View()
@@ -249,7 +311,7 @@ func (n Flow) CloseWorktreeShells(ctx context.Context, launch host.Launcher, ws,
 	}
 	l, _ := v.LayoutOf(h.Kind())
 	for p := range l.Panes() {
-		if p.WorkspaceID == ws && p.PaneID != "" && p.PaneID != keep && n.worktreeShellLocked(v, p, marks, inUse) {
+		if p.WorkspaceID == ws && p.PaneID != "" && p.PaneID != keep && n.worktreeShellLocked(v, p, marks, inUse, herdrWorktreeMarks) {
 			shells = append(shells, p)
 		}
 	}
@@ -260,6 +322,7 @@ func (n Flow) CloseWorktreeShells(ctx context.Context, launch host.Launcher, ws,
 		}
 		n.mu.Lock()
 		delete(n.book.agentRoots, p.PaneID)
+		delete(n.book.herdrWorktreeMarks, p.PaneID)
 		n.mu.Unlock()
 	}
 }

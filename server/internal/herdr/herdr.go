@@ -38,9 +38,10 @@ type Client struct {
 	// Snapshot also logs once per streak of truncated session snapshots.
 	Log func(format string, args ...any)
 
-	seq     atomic.Int64
-	peerPID atomic.Int64
-	trips   episode
+	seq         atomic.Int64
+	peerPID     atomic.Int64
+	peerStarted atomic.Int64
+	trips       episode
 	// noServer backs off the CLI while it, too, finds no server (call).
 	noServer cliBackoff
 	// lists keeps a `herdr session list` that found nothing running while that cannot have changed (sessionlist.go).
@@ -293,12 +294,14 @@ func (c *Client) rpcOnce(ctx context.Context, method string, params any, out any
 		return fmt.Errorf("herdr %s: %w", method, cerr)
 	}
 	if c.Socket == "" {
+		c.clearPeerIdentity()
 		return errNoSocket
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeoutOf(method))
 	defer cancel()
 	conn, err := dialSocket(dctx, c.Socket)
 	if err != nil {
+		c.clearPeerIdentity()
 		// A caller that gave up while connecting gets its own error, not "no socket": the CLI fallback would only
 		// start herdr under a context that has already ended and report that failure instead (#16008).
 		if cerr := ctx.Err(); cerr != nil {
@@ -868,15 +871,18 @@ func (c *Client) PaneClose(ctx context.Context, pane string) error {
 // Attempted is true once the request may have reached the original server.
 func (c *Client) PaneCloseIf(ctx context.Context, pane string, check func() bool) (attempted bool, err error) {
 	if c.Socket == "" {
+		c.clearPeerIdentity()
 		return false, errNoSocket
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeoutOf("session.snapshot")+timeoutOf("pane.close"))
 	defer cancel()
 	conn, err := dialSocket(ctx, c.Socket)
 	if err != nil {
+		c.clearPeerIdentity()
 		return false, err
 	}
 	defer conn.Close()
+	c.recordPeerPID(conn)
 	if !check() || ctx.Err() != nil {
 		return false, nil
 	}
@@ -1017,18 +1023,21 @@ func (c *Client) Subscribe(ctx context.Context, subs []Subscription, fn func(Eve
 		return err
 	}
 	if c.Socket == "" {
+		c.clearPeerIdentity()
 		return errNoSocket
 	}
 	dctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	conn, err := dialSocket(dctx, c.Socket)
 	cancel()
 	if err != nil {
+		c.clearPeerIdentity()
 		if cerr := ctx.Err(); cerr != nil {
 			return cerr
 		}
 		return fmt.Errorf("%w: %w", errNoSocket, err)
 	}
 	defer conn.Close()
+	c.recordPeerPID(conn)
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	req, err := json.Marshal(map[string]any{"id": "persona:events", "method": "events.subscribe",
@@ -1137,18 +1146,47 @@ func (c *Client) PaneReportResume(ctx context.Context, pane, source, agent, sess
 	return err
 }
 
+// clearPeerIdentity clears cached peer PID and process creation time so a failed
+// dial or handle probe never reports a previous server instance's identity.
+func (c *Client) clearPeerIdentity() {
+	c.peerPID.Store(0)
+	c.peerStarted.Store(0)
+}
+
+// applyPeerIdentity records a probed server PID and creation timestamp, clearing
+// any stale cached values whenever the probe fails or returns an empty result.
+func (c *Client) applyPeerIdentity(pid uint32, startedNS int64, ok bool) {
+	if !ok || pid == 0 {
+		c.clearPeerIdentity()
+		return
+	}
+	c.peerPID.Store(int64(pid))
+	if startedNS <= 0 {
+		c.peerStarted.Store(0)
+		return
+	}
+	c.peerStarted.Store(startedNS)
+}
+
 // ServerStartedAt returns when the server listening on c's socket bound it (the socket file's modification time in
-// UTC), or the zero Time when there is no socket or it cannot be stated. Every server start (a restart, a live
-// handoff, an upgrade) binds the socket anew.
+// UTC on Unix, or the connected server process creation time on Windows where the socket is a named pipe), or the zero
+// Time when there is no socket or it cannot be determined. Every server start (a restart, a live handoff, an upgrade)
+// binds the socket or starts a new server process anew.
 func (c *Client) ServerStartedAt() time.Time {
 	if c.Socket == "" {
 		return time.Time{}
 	}
-	fi, err := os.Stat(c.Socket)
-	if err != nil {
-		return time.Time{}
+	return serverStartedAt(c.Socket, c.peerStarted.Load(), os.Stat, socketExists)
+}
+
+func serverStartedAt(sock string, peerStarted int64, stat func(string) (os.FileInfo, error), exists func(string) bool) time.Time {
+	if fi, err := stat(sock); err == nil {
+		return fi.ModTime().UTC()
 	}
-	return fi.ModTime().UTC()
+	if peerStarted > 0 && exists(sock) {
+		return time.Unix(0, peerStarted).UTC()
+	}
+	return time.Time{}
 }
 
 // ServerID names the server instance listening on c's socket: every server start (a restart, a live handoff, an

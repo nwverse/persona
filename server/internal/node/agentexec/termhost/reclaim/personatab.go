@@ -25,10 +25,35 @@ func (n local) MarkWorktreeShell(ctx context.Context, h host.Host, created *host
 	}
 	if r, ok := h.(host.MetadataReporter); ok {
 		mark := "1"
-		_ = r.ReportMetadata(ctx, created.Pane, "persona", map[string]*string{WorktreeToken: &mark})
+		if err := r.ReportMetadata(ctx, created.Pane, "persona", map[string]*string{WorktreeToken: &mark}); err != nil {
+			if hh, ok := h.(markReporter); ok {
+				n.noteHerdrWorktreeMark(ctx, hh, created.Pane)
+			}
+			return
+		}
+		n.clearHerdrWorktreeMark(created.Pane.String())
 		return
 	}
 	n.mu.Lock()
 	n.book.MarkWorktree(created.Pane.String())
+	n.mu.Unlock()
+}
+
+func (n local) noteHerdrWorktreeMark(ctx context.Context, hh markReporter, pane host.PaneRef) {
+	if hh == nil || pane.ID == "" {
+		return
+	}
+	server := hh.ServerID(ctx, pane)
+	if server == "" {
+		return
+	}
+	n.mu.Lock()
+	n.book.RememberWorktree(pane.String(), server)
+	n.mu.Unlock()
+}
+
+func (n local) clearHerdrWorktreeMark(pane string) {
+	n.mu.Lock()
+	delete(n.book.herdrWorktreeMarks, pane)
 	n.mu.Unlock()
 }

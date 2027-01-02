@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -117,14 +119,49 @@ func WithHerdrAgent(agent, cmd string) string {
 	return HerdrAgentEnv + "=" + agent + " " + cmd
 }
 
-// shellProgram reports whether a foreground program's name or path identifies
-// a shell, delegating to the shared host classifier.
-func shellProgram(name string) bool { return host.ShellProgram(name) }
+// shellProgramForOS reports whether a foreground program's name or path
+// identifies an idle shell on the target OS. Windows accepts PowerShell
+// (pwsh.exe, powershell.exe), cmd.exe, and the shared shells.
+func shellProgramForOS(name string, windows bool) bool {
+	if windows {
+		return termhost.IsWindowsShellProgram(name)
+	}
+	return host.ShellProgram(name)
+}
+
+// windowsConsoleHelper reports whether cmd is a Windows ConPTY console host
+// helper (conhost.exe or OpenConsole.exe).
+func windowsConsoleHelper(cmd string) bool {
+	switch termhost.NormalizeShellName(cmd) {
+	case "conhost", "openconsole":
+		return true
+	}
+	return false
+}
 
 // shellPromptHelper reports whether a shell's child is a long-lived helper its
 // prompt theme starts (powerlevel10k's gitstatusd).
 func shellPromptHelper(cmd string) bool {
 	return strings.HasPrefix(filepath.Base(cmd), "gitstatusd")
+}
+
+// idleShellChild reports whether child pid under a resting shell is an inert
+// helper rather than a background or foreground job. On Windows, ConPTY
+// console hosts (conhost.exe / OpenConsole.exe) count as idle helpers only
+// when they have no child processes of their own.
+func idleShellChild(procs map[int]hostproc.Proc, pid int, pr hostproc.Proc, windows bool) bool {
+	if shellPromptHelper(pr.Cmd()) {
+		return true
+	}
+	if !windows || !windowsConsoleHelper(pr.Cmd()) {
+		return false
+	}
+	for childPID, child := range procs {
+		if childPID != pid && child.PPID() == pid {
+			return false
+		}
+	}
+	return true
 }
 
 // realPath resolves an existing path through the shared local-path resolver,

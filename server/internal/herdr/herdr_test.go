@@ -332,6 +332,51 @@ func TestClientServerStartedAt(t *testing.T) {
 	}
 }
 
+func TestServerStartedAtPeerFallback(t *testing.T) {
+	missingStat := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	want := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	if got := serverStartedAt(`C:\herdr\herdr.sock`, want.UnixNano(), missingStat, func(string) bool { return true }); !got.Equal(want) {
+		t.Fatalf("peer fallback with live pipe = %v, want %v", got, want)
+	}
+	if got := serverStartedAt(`C:\herdr\herdr.sock`, want.UnixNano(), missingStat, func(string) bool { return false }); !got.IsZero() {
+		t.Fatalf("peer fallback with missing pipe = %v, want zero", got)
+	}
+	if got := serverStartedAt(`C:\herdr\herdr.sock`, 0, missingStat, func(string) bool { return true }); !got.IsZero() {
+		t.Fatalf("zero peerStarted = %v, want zero", got)
+	}
+}
+
+func TestClientDialFailureClearsStalePeerIdentity(t *testing.T) {
+	c := &Client{Socket: filepath.Join(t.TempDir(), "gone.sock")}
+	oldStart := time.Date(2027, 1, 2, 11, 0, 0, 0, time.UTC).UnixNano()
+	c.peerPID.Store(4242)
+	c.peerStarted.Store(oldStart)
+	if err := c.rpcOnce(context.Background(), "ping", nil, nil); err == nil {
+		t.Fatal("expected dial failure against missing socket")
+	}
+	if got := c.peerStarted.Load(); got != 0 {
+		t.Fatalf("stale peerStarted survived failed dial: got %d, want 0", got)
+	}
+	if got := c.peerPID.Load(); got != 0 {
+		t.Fatalf("stale peerPID survived failed dial: got %d, want 0", got)
+	}
+	missingStat := func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	if got := serverStartedAt(`C:\herdr\herdr.sock`, c.peerStarted.Load(), missingStat, func(string) bool { return true }); !got.IsZero() {
+		t.Fatalf("ServerStartedAt after failed dial = %v, want zero", got)
+	}
+	// Missing handle or failed process-times probe must also clear stale peerStarted.
+	c.applyPeerIdentity(4242, oldStart, true)
+	c.applyPeerIdentity(0, 0, false)
+	if c.peerPID.Load() != 0 || c.peerStarted.Load() != 0 {
+		t.Fatalf("failed handle probe kept stale identity: pid=%d started=%d", c.peerPID.Load(), c.peerStarted.Load())
+	}
+	c.applyPeerIdentity(4242, oldStart, true)
+	c.applyPeerIdentity(4242, 0, true)
+	if c.peerPID.Load() != 4242 || c.peerStarted.Load() != 0 {
+		t.Fatalf("zero process start kept stale peerStarted: pid=%d started=%d", c.peerPID.Load(), c.peerStarted.Load())
+	}
+}
+
 func TestFailureEpisodesLogOnce(t *testing.T) {
 	var lines []string
 	c := &Client{Socket: filepath.Join(t.TempDir(), "gone.sock"), Log: func(f string, a ...any) { lines = append(lines, f) }}

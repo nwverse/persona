@@ -80,3 +80,60 @@ func TestHerdrCloseOtherTabCloseFailureDoesNotReapWorkspace(t *testing.T) {
 		t.Fatalf("must not reap the workspace for another cause: %v", got)
 	}
 }
+
+func TestHerdrClosePaneCloseFailedLastTabReapsWorkspace(t *testing.T) {
+	f := newFakeHerdr(t)
+	h := NewHost(&herdr.Client{Socket: f.sock}, nil)
+
+	f.reply("pane.list", herdrFail{Code: "internal", Message: "count unavailable"})
+	f.reply("pane.close", herdrFail{Code: "pane_close_failed", Message: "cannot close the last tab in a workspace"})
+	f.reply("workspace.close", map[string]any{"type": "ok"})
+
+	if err := h.Close(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w4:p1"}, "w4", "w4:t1"); err != nil {
+		t.Fatalf("pane_close_failed last-tab refusal must reap the workspace: %v", err)
+	}
+	if got := f.trace("workspace.close"); len(got) != 1 || !strings.Contains(got[0], `"workspace_id":"w4"`) {
+		t.Fatalf("workspace.close trace = %v", got)
+	}
+}
+
+func TestHerdrClosePaneCloseFailedOtherCauseDoesNotReapWorkspace(t *testing.T) {
+	f := newFakeHerdr(t)
+	h := NewHost(&herdr.Client{Socket: f.sock}, nil)
+
+	f.reply("pane.list", herdrFail{Code: "internal", Message: "count unavailable"})
+	f.reply("pane.close", herdrFail{Code: "pane_close_failed", Message: "pane is locked"})
+	f.reply("workspace.close", map[string]any{"type": "ok"})
+
+	err := h.Close(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w5:p1"}, "w5", "w5:t1")
+	if err == nil {
+		t.Fatal("non-last-tab pane_close_failed must return an error")
+	}
+	if got := f.trace("workspace.close"); len(got) != 0 {
+		t.Fatalf("must not reap workspace on non-last-tab pane_close_failed: %v", got)
+	}
+}
+
+func TestHerdrCloseEmptySlotUsesPaneCloseAndReapsLastTab(t *testing.T) {
+	f := newFakeHerdr(t)
+	h := NewHost(&herdr.Client{Socket: f.sock}, nil)
+
+	f.reply("pane.list", map[string]any{"panes": []any{
+		map[string]any{"pane_id": "w6:p1", "tab_id": "w6:t1"},
+	}})
+	f.reply("pane.close", herdrFail{Code: "tab_close_failed", Message: "cannot close the last tab in a workspace"})
+	f.reply("workspace.close", map[string]any{"type": "ok"})
+
+	if err := h.Close(context.Background(), host.PaneRef{Kind: host.Herdr, ID: "w6:p1"}, "w6", ""); err != nil {
+		t.Fatalf("Close with empty slot failed: %v", err)
+	}
+	if got := f.trace("tab.close"); len(got) != 0 {
+		t.Fatalf("empty slot must not call tab.close: %v", got)
+	}
+	if got := f.trace("pane.close"); len(got) != 1 || !strings.Contains(got[0], `"pane_id":"w6:p1"`) {
+		t.Fatalf("expected pane.close for empty slot, got %v", got)
+	}
+	if got := f.trace("workspace.close"); len(got) != 1 || !strings.Contains(got[0], `"workspace_id":"w6"`) {
+		t.Fatalf("expected workspace.close fallback, got %v", got)
+	}
+}

@@ -3,9 +3,11 @@ package reclaim
 import (
 	"context"
 	"log"
+	"runtime"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +15,17 @@ import (
 
 // AllShells reports whether every program in front of a pane is a shell.
 func AllShells(names []string) bool {
+	return allShellsForOS(names, runtime.GOOS == "windows")
+}
+
+func allShellsForOS(names []string, windows bool) bool {
 	for _, name := range names {
+		if windows {
+			if !termhost.IsWindowsPromptShell(name) {
+				return false
+			}
+			continue
+		}
 		if !host.ShellProgram(name) {
 			return false
 		}

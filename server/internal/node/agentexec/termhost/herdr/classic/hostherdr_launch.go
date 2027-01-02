@@ -111,15 +111,15 @@ func (h *Host) Close(ctx context.Context, pane host.PaneRef, space, slot string)
 	}
 	space, slot = ids[0], ids[1]
 	panes, err := t.c.TabPanes(ctx, space, slot)
-	if err != nil || panes > 1 {
-		if err := t.c.PaneClose(ctx, t.id); err != nil && isLastTabCloseError(err) && space != "" {
+	if slot == "" || err != nil || panes > 1 {
+		if err := t.c.PaneClose(ctx, t.id); err != nil && IsLastTabCloseError(err) && space != "" {
 			return t.c.WorkspaceClose(ctx, space)
 		} else {
 			return err
 		}
 	}
 	if err := t.c.TabClose(ctx, slot); err != nil {
-		if isLastTabCloseError(err) && space != "" {
+		if IsLastTabCloseError(err) && space != "" {
 			return t.c.WorkspaceClose(ctx, space)
 		}
 		return err
@@ -127,11 +127,11 @@ func (h *Host) Close(ctx context.Context, pane host.PaneRef, space, slot string)
 	return nil
 }
 
-// isLastTabCloseError reports herdr's refusal to close a workspace's only tab. The code is stable; the message
-// fragment guards against a future tab_close_failed with another cause.
-func isLastTabCloseError(err error) bool {
+// IsLastTabCloseError reports herdr's refusal to close a workspace's only tab. The error code and message
+// fragment guard against converting any other tab_close_failed or pane_close_failed error into a workspace close.
+func IsLastTabCloseError(err error) bool {
 	var he *herdr.Error
-	if !errors.As(err, &he) || he.Code != "tab_close_failed" {
+	if !errors.As(err, &he) || (he.Code != "tab_close_failed" && he.Code != "pane_close_failed") {
 		return false
 	}
 	return strings.Contains(strings.ToLower(he.Message), "last tab")
