@@ -251,4 +251,38 @@ struct HintWindowTests {
         await #expect(throws: CancellationError.self) { try await waiting.value }
         #expect(window.remaining == HintWindow.length - .milliseconds(500))
     }
+
+    /// A read that may wait longer does, until something that should not wait comes: then it goes at the window's own end.
+    @Test func aLongerWaitLastsUntilItIsHurried() async throws {
+        var now = ContinuousClock.now
+        var asked: [Duration] = []
+        var sleepers: [CheckedContinuation<Void, Never>] = []
+        let window = HintWindow(now: { now }, sleep: { wait in
+            asked.append(wait)
+            await withCheckedContinuation { sleepers.append($0) }
+        })
+        defer { window.reset(); sleepers.forEach { $0.resume() } }
+        try await window.enter(within: .seconds(5))
+        #expect(asked.isEmpty, "the first read after a quiet spell starts at once, however long it may wait")
+        window.hurry()
+        #expect(asked.isEmpty, "nothing waits")
+
+        now = now.advanced(by: .milliseconds(500))
+        var entered = false
+        let waiting = Task {
+            try await window.enter(within: .seconds(5))
+            entered = true
+        }
+        defer { waiting.cancel() }
+        try await waitForRefreshTest { asked == [.milliseconds(4500)] }
+        window.hurry()
+        try await waitForRefreshTest { asked == [.milliseconds(4500), .milliseconds(1500)] }
+        window.hurry()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(asked.count == 2 && !entered, "hurried once, it waits for the window's end")
+        now = now.advanced(by: .seconds(2))
+        window.hurry()
+        try await waiting.value
+        #expect(entered && window.remaining == HintWindow.length, "past the window's end it goes at once")
+    }
 }

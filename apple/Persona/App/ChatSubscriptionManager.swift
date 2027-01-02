@@ -520,9 +520,9 @@ final class ChatSubscriptionManager {
               model.sessionLists.lists[key.group]?.paged == true,
               subscribers[key] != nil,
               let api = model.api(key.group),
-              model.socket(key.group)?.state == .connected,
-              ChildSessions.needsRead(parent: model.session(key), known: model.everyFoldedChild(key)) else { return }
+              model.socket(key.group)?.state == .connected else { return }
         if let hint, childIndex.checkpoint(key) == hint { return }
+        guard ChildSessions.needsRead(parent: model.session(key), known: model.everyFoldedChild(key)) else { return }
         await runChildRefresh(key, api: api, hint: hint, force: false, in: model)
     }
 

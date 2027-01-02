@@ -56,6 +56,12 @@ private extension HubLink {
     /// them at once (`listInSight`).
     nonisolated static let agentsOnlyOutOfSight: Duration = .seconds(10)
     private var agentsOnlyWindowLength: Duration { inSight.isEmpty ? Self.agentsOnlyOutOfSight : HintWindow.inSight }
+    /// How long after its last hint read the hub's list may read for a hint that only names Agents at work
+    /// (`AppModel.namesOnlyAgentsAtWork`) while no Agents list is in sight: 5 s is the limit for what is not critical
+    /// (docs/apple/ios-state.md "Timely"). At `HintWindow.length` a busy fleet's steps had the list read and land 20 to
+    /// 30 times a minute behind the Persona page (#53196). Everything else keeps that window, and what may mean that one
+    /// of them stopped or needs the user ends the wait (`hurry`).
+    nonisolated static let stepsOutOfSight: Duration = .seconds(5)
     /// Builds the hint windows of the lists, sections and counts here; a unit test builds them on a clock it moves.
     @ObservationIgnored var makeHintWindow: @MainActor (_ length: @escaping @MainActor () -> Duration) -> HintWindow = { HintWindow(length: $0) }
     /// A hint window whose length follows whether an Agents list is in sight.
@@ -141,24 +147,27 @@ private extension HubLink {
                 return try await link.api.sessionListCounts(query)
             }, hintWindow: hintWindow())
         var wasPaged = false
+        // `computers`: the only ones a delta touched; nil lands every one of the hub's.
+        let landCopy = { [weak model] (list: SessionListModel<Session>, computers: Set<MachineRef>?) in
+            guard let model else { return }
+            // The query's manager filter (empty: every manager). A held other-manager chat is kept only when this
+            // landing filtered it out (#8748); an unfiltered landing still drops a missing row.
+            let filter = list.query.manager.isEmpty ? nil : list.query.manager
+            model.landCompleteSessionList(list.rows, group: group, manager: filter, computers: computers)
+            // A complete copy from a hub that leaves hidden sessions out stands for its list like a page (nil from
+            // an older hub); a card's session it does not hold is looked up.
+            model.rememberListedRows(group)
+            model.lookUpCardSessions()
+            model.countBadges()
+            // Whether the list is a window or the whole collection decides where the switcher's counts come from.
+            if group == model.hub?.group { model.followNeedsYou() }
+        }
         list.changed = { [weak model, weak list] rows in
             guard let model, let list else { return }
             defer { wasPaged = list.paged }
-            if list.paged {
-                model.landSessionSummaries(rows, group: group)
-                if !wasPaged { model.refreshHeldSessionDetails(group) }
-            } else {
-                // The query's manager filter (empty: every manager). A held other-manager chat is kept only when this
-                // landing filtered it out (#8748); an unfiltered landing still drops a missing row.
-                let filter = list.query.manager.isEmpty ? nil : list.query.manager
-                model.landCompleteSessionList(rows, group: group, manager: filter)
-                // A complete copy from a hub that leaves hidden sessions out stands for its list like a page (nil from
-                // an older hub); a card's session it does not hold is looked up.
-                model.rememberListedRows(group)
-                model.lookUpCardSessions()
-                model.countBadges()
-            }
-            // Whether the list is a window or the whole collection decides where the switcher's counts come from.
+            guard list.paged else { return landCopy(list, nil) }
+            model.landSessionSummaries(rows, group: group)
+            if !wasPaged { model.refreshHeldSessionDetails(group) }
             if group == model.hub?.group { model.followNeedsYou() }
         }
         list.outside = { [weak model] rows in model?.landSessionSummaries(rows, group: group) }
@@ -166,6 +175,10 @@ private extension HubLink {
             guard let model, let list else { return }
             model.landSessionDelta(rows, of: list.rows, group: group)
             if group == model.hub?.group { model.followNeedsYou() }
+        }
+        list.changedCopy = { [weak list] rows in
+            guard let list else { return }
+            landCopy(list, Set(rows.map(\.machineRef)))
         }
         lists[group] = list
         return list
@@ -408,10 +421,12 @@ private extension HubLink {
     /// A `sessions_list` hint: `revision` is the hub's list revision it carries; what already holds it reads nothing,
     /// but the Agents list when the hint says the space order changed (`spaceOrder`, #19150) and its hub sends the
     /// order (one without the feature: the app orders the spaces, so there is nothing to read). The sections and the
-    /// counts read nothing for it: their rows did not change.
-    func invalidate(_ group: String, revision: String? = nil, spaceOrder: Bool = false) {
+    /// counts read nothing for it: their rows did not change. `changes`: the rows the hint names, when it can say. While
+    /// no Agents list is in sight, a hint that names only Agents at work may wait longer (`stepsOutOfSight`).
+    func invalidate(_ group: String, revision: String? = nil, changes: SessionListChanges? = nil, spaceOrder: Bool = false) {
         let reordered = spaceOrder && model?.features(group).contains(SpaceOrder.feature) == true
-        lists[group]?.invalidate(revision: revision, spaceOrder: reordered)
+        let steps = inSight.isEmpty && model?.namesOnlyAgentsAtWork(changes, group: group) == true
+        lists[group]?.invalidate(revision: revision, spaceOrder: reordered, within: steps ? Self.stepsOutOfSight : .zero)
         for (scope, page) in sections where scope.hub == group { page.invalidate(revision: revision) }
         // A hint without a revision asks for every scope; one with a revision only for the counts not at it.
         if let held = countsHints[group] { countsHints[group] = held == nil || revision == nil ? .some(nil) : revision }
@@ -431,6 +446,11 @@ private extension HubLink {
             }
         }
     }
+
+    /// A question or approval came or went, or a number that says who waits for the user moved: the Agents at work may
+    /// have stopped, so a read waiting on their steps goes at its window's own end.
+    func hurry(_ group: String) { lists[group]?.hurryHints() }
+
     func forget() {
         countsReads.values.forEach { $0.cancel() }
         countsReads = [:]
@@ -448,6 +468,19 @@ private extension HubLink {
 }
 
 extension AppModel {
+    /// Whether a `sessions_list` hint names nothing but Agents held as working: almost always another step of theirs, whose
+    /// last line and time are not critical (docs/apple/ios-state.md "Timely"). Anything the hint does not say, and every
+    /// other row, counts as more than that: a hint without `changes`, a session not held, a Persona conversation, an Agent
+    /// that was not working, and one an open chat shows or stands over.
+    func namesOnlyAgentsAtWork(_ changes: SessionListChanges?, group: String) -> Bool {
+        guard let changes else { return false }
+        let shown = heldSessionKeys(group: group)
+        return changes.keys(group: group).allSatisfy { key in
+            guard let row = sessionIndex[key], !row.assistant, row.state == .working, !shown.contains(key) else { return false }
+            return ChildSessions.parentKey(row).map { !shown.contains($0) } ?? true
+        }
+    }
+
     /// Only summaries land here; complete fields already fetched for a chat stay intact.
     /// Rows keep their places and new ones go at the end: a read that brings the same rows again leaves every list
     /// equal, so nothing that reads the sessions redraws (#4683).
