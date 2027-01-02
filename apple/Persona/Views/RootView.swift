@@ -197,7 +197,8 @@ struct RootView: View {
     // Keep the shell choice in a computed child view. Body has a direct, small witness, avoiding the opaque conditional
     // tree's View.Body resolution in the iOS 27 TestFlight crash after applying the template.
     private func rootPages(barEdge: HorizontalEdge?) -> some View {
-        Group {
+        let usesSidebar = self.usesSidebar(barEdge: barEdge)
+        return Group {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
             } else if model.isPaired, model.showsChecklist {
@@ -213,7 +214,7 @@ struct RootView: View {
                         .background { ToastWindowHook() }
                         .modifier(BuiltTreeRoot())
                 }
-                else if usesSidebar(barEdge: barEdge) { SidebarRoot().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
+                else if usesSidebar { SidebarRoot().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
                 else if usesShell { ShellView().modifier(BuiltTreeRoot()) }
                 else { RootTabs().background { ToastWindowHook() }.modifier(BuiltTreeRoot()) }
                 #endif
