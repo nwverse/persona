@@ -30,7 +30,7 @@ export interface CoreProjectionHooks {
   coreProjectChatSearch?: (input: string) => string;
   /** The section bar can consume this projection after client-specific filtering. */
   coreProjectInbox?: (input: string) => string;
-  /** Replay only. An empty string signals unavailability, never a rejected URL. */
+  /** Verified extension page targets only. An empty string is not a rejected URL. */
   coreProjectDeepLinks?: (input: string) => string;
   /** Optional background reuse of validated side placements, paged states and card destinations. */
   coreProjectSideFold?: (input: string) => string;
@@ -40,7 +40,7 @@ export interface CoreProjectionHooks {
   coreProjectLinkRouting?: (input: string) => string;
   /** Background reuse of an equivalent local title spec, never a replacement for a hub summary. */
   coreProjectPermissionTitle?: (input: string) => string;
-  /** Replay only. JSON null is ordinary text, not a missing or failed hook. */
+  /** Unmarked legacy text only. JSON null is ordinary text, not a missing or failed hook. */
   coreProjectInjected?: (input: string) => string;
   /** One caller-timed prompt event, without updating the device. */
   coreProjectStarPrompt?: (input: string) => string;
@@ -102,6 +102,7 @@ export interface CoreProjectionHooks {
   coreProjectAgentHighlights?: (input: string) => string;
   coreProjectTodoPush?: (input: string) => string;
   coreProjectPeopleLookupBounds?: (input: string) => string;
+  /** Verified opening evidence, not permission to detach an entire transcript. */
   coreProjectMainChatBackground?: (input: string) => string;
   coreProjectOnboardPresets?: (input: string) => string;
   /** Optional off-thread checks only. Never open a link or replace a live count from a replay. */
@@ -268,12 +269,14 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
   if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
   if (hooks.coreProjectInbox) merged.coreProjectInbox = hooks.coreProjectInbox;
-  if (hooks.coreProjectDeepLinks) merged.coreProjectDeepLinks = hooks.coreProjectDeepLinks;
+  const pages = optionalReplay(() => hooks.coreProjectDeepLinks);
+  if (pages) merged.coreProjectDeepLinks = pages;
   if (hooks.coreProjectSideFold) merged.coreProjectSideFold = hooks.coreProjectSideFold;
   if (hooks.coreProjectCardActions) merged.coreProjectCardActions = hooks.coreProjectCardActions;
   if (hooks.coreProjectLinkRouting) merged.coreProjectLinkRouting = hooks.coreProjectLinkRouting;
   if (hooks.coreProjectPermissionTitle) merged.coreProjectPermissionTitle = hooks.coreProjectPermissionTitle;
-  if (hooks.coreProjectInjected) merged.coreProjectInjected = hooks.coreProjectInjected;
+  const injected = optionalReplay(() => hooks.coreProjectInjected);
+  if (injected) merged.coreProjectInjected = injected;
   if (hooks.coreProjectStarPrompt) merged.coreProjectStarPrompt = hooks.coreProjectStarPrompt;
   if (hooks.coreProjectModelNames) merged.coreProjectModelNames = hooks.coreProjectModelNames;
   if (hooks.coreProjectFileKinds) merged.coreProjectFileKinds = hooks.coreProjectFileKinds;
@@ -564,8 +567,8 @@ export function projectPeopleLookupBoundsOrFallback<T>(input: string, decode: (j
 }
 
 export function projectMainChatBackgroundOrFallback<T>(input: string, decode: (json: string) => T | undefined,
-  pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectMainChatBackground, input, decode, pureTS);
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectMainChatBackground), input, decode, pureTS);
 }
 
 export function projectOnboardPresetsOrFallback<T>(input: string, decode: (json: string) => T | undefined,

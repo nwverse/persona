@@ -320,7 +320,7 @@ func TestRunsScheduledTaskRealStartPaths(t *testing.T) {
 
 			h := newProofNode(t, ctx, "gateway-a")
 			w := &startWindowNode{proofNode: h, startErr: errors.New("node start refused")}
-			h.c = NewWithFeatures(w, nil, nil, w.PushRoutine, WithTestPorts())
+			h.c = NewWithFeatures(w, nil, nil, w.PushRoutine, WithTestPorts(), w.wiredOptions())
 			h.c.lastTurnFn = w.LastTurnItems
 
 			var attempted string
@@ -353,7 +353,7 @@ func TestRunsScheduledTaskRealStartPaths(t *testing.T) {
 
 			h := newProofNode(t, ctx, "gateway-b")
 			w := &startWindowNode{proofNode: h, sendErr: errors.New("resume send refused")}
-			h.c = NewWithFeatures(w, nil, nil, w.PushRoutine, WithTestPorts())
+			h.c = NewWithFeatures(w, nil, nil, w.PushRoutine, WithTestPorts(), w.wiredOptions())
 			h.c.lastTurnFn = w.LastTurnItems
 
 			var attempted string

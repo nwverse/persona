@@ -83,7 +83,7 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	for _, row := range rows {
 		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
 	}
-	records.ExtraSteps(list, func(t listedTodo) string { return t.PartOf }, func(t listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
+	records.ExtraSteps(list, func(t *listedTodo) string { return t.PartOf }, func(t *listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
 	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, true, ids, loc)
 }
 
@@ -146,7 +146,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// errPlanNotFound did, and another read error keeps failing the whole list.
 	var plans map[string]*TaskPlan
 	var saved taskapp.SavedPrerequisites
-	if slices.ContainsFunc(list, func(r listedTodo) bool { return r.needsPiecePrerequisites() }) {
+	if todolist.Any(list, (*listedTodo).needsPiecePrerequisites) {
 		if history == nil {
 			history = historicalRows(list)
 		}

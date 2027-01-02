@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/stoploss"
+	"github.com/nwverse/persona/server/internal/stoploss/stoplossstore"
 )
 
 const (
@@ -285,7 +286,7 @@ func EnsureStopLossController(slot *atomic.Pointer[stoploss.Controller], rawStor
 		}
 		return c
 	}
-	st, _ := rawStore.(stoploss.Store)
+	st, _ := stoplossstore.Resolve[stoploss.Store](rawStore)
 	c := stoploss.NewController(st)
 	if st != nil {
 		hctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

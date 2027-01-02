@@ -213,6 +213,11 @@ struct ChatsView: View {
             }
             .animation(Theme.Motion.state, value: ownsTop ? false : searching) // the bar only: not the list under it
         }
+        .overlay(alignment: .top) {
+            if let shell {
+                AgentsStatusBarScreenshotMark(shell: shell, header: header, atRoot: path.isEmpty, searching: searching)
+            }
+        }
         .overlay {
             if ownsTop, path.isEmpty, SecondaryLayout<AgentDirectoryPlacement>(model.hub).choice(.search) != .hidden {
                 AgentsSearchOverlay(header: header, shell: shell != nil, query: $query, begin: beginSearch,
@@ -856,12 +861,17 @@ extension CompactSlotRow {
 extension AgentsTopBar {
     @ViewBuilder var topBarNewTrigger: some View {
         if SecondaryLayout<AgentDirectoryPlacement>(model.hub).shows(.newAgent) {
-            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"), id: "agents-new", action: newSession)
+            ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"),
+                              id: "agents-new", phoneMore: usesPhoneChatBar, action: newSession)
         }
     }
 
-    var topBarDrawerTrigger: some View {
-        ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+    @ViewBuilder var topBarDrawerTrigger: some View {
+        if usesPhoneChatBar {
+            ShellPersonaButton.capsule(id: "work-sidebar-button", key: nil, history: true) { shell.drawer.open() }
+        } else {
+            ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+        }
     }
 }
 
