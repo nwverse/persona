@@ -1,5 +1,13 @@
 # HarmonyOS client lessons
 
+## Equal JSON objects need not produce equal video bytes (#53314)
+
+Start writes `display` in a different position on the two hosts. Compare every byte, including the
+length and type, and keep advancing frames off the replay queue. For tiers, a single missing point
+axis triggers different sizing rules. For archived sessions, reuse the identity decision only: a list
+row is not an unlisted history grant, a list failure is not an `/info` miss, and `/items` retry policy
+has no original lookup target. Return the current row and never widen a lookup from a replay.
+
 ## Check what the replay can actually decide (#53184)
 
 `triage` relates to-dos, not session switches or Inbox counts. Keep plan IDs out of the open-replacement join,

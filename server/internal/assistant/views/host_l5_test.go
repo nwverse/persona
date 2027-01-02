@@ -131,16 +131,6 @@ func (h *nodeHostL5) ConversationEvent(ctx context.Context, _ string, ev any) {
 	}
 }
 
-// BroadcastFeedItem is the root's broadcastFeedItem: item told to the apps as a feed change (no conversation here is
-// deleted).
-func (h *nodeHostL5) BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem) {
-	h.ConversationEvent(ctx, conversation, assistantwire.FeedEvent{
-		Conversation: conversation,
-		Item:         item,
-		Type:         assistantwire.FeedItemChanged,
-	})
-}
-
 // inlineFullHub is the root's inlineFullHub: the node answers session.item with full.
 type inlineFullHub struct {
 	*nodeHostL5
@@ -371,7 +361,7 @@ func pagesTestServiceL5(t *testing.T, also ...func(string, ...any)) (*Component,
 	if len(also) > 0 {
 		h.also = also[0]
 	}
-	return New(h, h.routinesOption()), h, database
+	return New(h, h.routinesOption(), WithMainChat(func(context.Context) (string, string) { return "server", "main-1" })), h, database
 }
 
 // setSettingsL5 is setSettings for a component on pagesHostL5.
@@ -390,13 +380,6 @@ func (h *pagesHostL5) Logf(format string, args ...any) {
 		h.also(format, args...)
 	}
 }
-
-// MainChat is the root's mainChat on the settings pagesTestService saves, which no test here changes: the main
-// conversation main-1 on "server".
-func (h *pagesHostL5) MainChat(context.Context) (string, string) { return "server", "main-1" }
-
-// CanonicalMachine keeps the supplied ID when there is no device layer.
-func (h *pagesHostL5) CanonicalMachine(machine string) string { return machine }
 
 // The rest of a tap's delivery (pages_actions.go's PageTapParams and sendPageTap) is the root's send path:
 // PrepareOwnerSend (model fields, UserSpoke and approval detachment) and sendOnce, the node's session.send_once,

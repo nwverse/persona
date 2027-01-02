@@ -57,13 +57,17 @@ func (e *Engine) externalPeople(ids []string) []string {
 }
 
 func (e *Engine) notePersonNote(c *Chat, name, note string) {
-	_, _ = e.notePersonNoteWritten(c, name, note)
+	p, written := e.notePersonNoteWritten(c, name, note)
+	if written {
+		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+	}
 }
 
-func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (string, bool) {
+// notePersonNoteWritten persists a note without invoking remote index callbacks.
+func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (*Person, bool) {
 	name, note = strings.TrimSpace(name), strings.TrimSpace(note)
 	if name == "" || note == "" {
-		return "", false
+		return nil, false
 	}
 	normalized := oneLine(note)
 	for _, pid := range c.People {
@@ -82,13 +86,12 @@ func (e *Engine) notePersonNoteWritten(c *Chat, name, note string) (string, bool
 		})
 		if named {
 			if written {
-				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
-				return p.ID, true
+				return p, true
 			}
-			return p.ID, false
+			return p, false
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // WritePersonSummary renders people/<id>/summary.md from what is known (no model call): who, where, which projects,

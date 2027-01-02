@@ -24,7 +24,46 @@ import (
 	"github.com/nwverse/persona/server/internal/healthhost"
 )
 
-func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
+var (
+	healthExtensionBinaryOnce sync.Once
+	healthExtensionBinaryDir  string
+	healthExtensionBinaryPath string
+	healthExtensionBinaryErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := dbtest.Main(m)
+	if healthExtensionBinaryDir != "" {
+		_ = os.RemoveAll(healthExtensionBinaryDir)
+	}
+	os.Exit(code)
+}
+
+func healthExtensionBinary(t *testing.T) string {
+	t.Helper()
+	healthExtensionBinaryOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "persona-health-ext-*")
+		if err != nil {
+			healthExtensionBinaryErr = fmt.Errorf("create temp dir for Health extension: %w", err)
+			return
+		}
+		binary := filepath.Join(dir, "health")
+		build := exec.Command("go", "build", "-o", binary, ".")
+		build.Dir = "../../../../extensions/health"
+		build.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := build.CombinedOutput(); err != nil {
+			_ = os.RemoveAll(dir)
+			healthExtensionBinaryErr = fmt.Errorf("build the Health extension: %v\n%s", err, out)
+			return
+		}
+		healthExtensionBinaryDir = dir
+		healthExtensionBinaryPath = binary
+	})
+	if healthExtensionBinaryErr != nil {
+		t.Fatal(healthExtensionBinaryErr)
+	}
+	return healthExtensionBinaryPath
+}
 
 const (
 	claimTestSpace   = "health-claim-managerhost-0001"
@@ -84,12 +123,8 @@ func newClaimTest(t *testing.T) *claimTest {
 	if err := database.TruncateForTest(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(t.TempDir(), "health")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
-	build.Dir, build.Env = "../../../../extensions/health", append(os.Environ(), "GOWORK=off")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build the Health extension: %v\n%s", err, out)
-	}
+	binary := healthExtensionBinary(t)
+	workDir := t.TempDir()
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	f := &claimTest{T: t, db: database, available: 1 << 40, binary: binary}
 	f.exec(`INSERT INTO extension_storage_spaces(id,plugin,extension_key,installed_at,state)
@@ -113,7 +148,7 @@ func newClaimTest(t *testing.T) *claimTest {
 	f.converter.MigrationConverter = &healthMigrationConverter{
 		start: func(ctx context.Context, target db.HealthMigrationTarget) (healthMigrationProcess, error) {
 			f.starts++
-			process, err := (&extmgr.Manager{}).StartOfflineMigrationConverter(ctx, target, binary, filepath.Dir(binary))
+			process, err := (&extmgr.Manager{}).StartOfflineMigrationConverter(ctx, target, binary, workDir)
 			if err != nil {
 				return nil, err
 			}

@@ -373,20 +373,7 @@ func (s *Service) viewsComp() *views.Component {
 		return c
 	}
 	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace: s.agentCallerSpace, BroadcastFeedItem: s.broadcastFeedItem, CanonicalMachine: s.canonical,
-		ConfirmOutboundOrErr: s.confirmOutboundOrErr, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
-		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
-			st, ok := s.store().(logicalhistory.LogicalConversationStore)
-			if !ok {
-				return nil, false, nil
-			}
-			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{SessionID: conv.SessionID, Before: before, Limit: limit, LazyImages: true})
-			if err != nil {
-				return nil, false, err
-			}
-			return page.Items, page.HasMore != nil && *page.HasMore, nil
-		},
-		MainChat: s.mainChat, OpenTaskPlansForSession: s.openTaskPlansForSession,
+		AgentCallerSpace: s.agentCallerSpace, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
 		PageCallerBlock: func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
 			if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
 				return views.PageCallerGuest
@@ -414,7 +401,6 @@ func (s *Service) viewsComp() *views.Component {
 			sp, known := s.conversationSpace(ctx, ownerRef)
 			return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DeniesMainRead())
 		},
-		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PrepareOwnerSend: func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
 			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
 				return err
@@ -432,7 +418,7 @@ func (s *Service) viewsComp() *views.Component {
 			}
 			return title, body
 		},
-		SameMachine: s.sameMachine, SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
+		SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
 		ViewSettings: func(ctx context.Context) views.SettingsView {
 			v, ok := ctx.Value(&s.prefs.profile).(*Settings)
 			if !ok {
@@ -456,7 +442,12 @@ func (s *Service) viewsComp() *views.Component {
 			}
 			return false
 		},
-	)))
+	),
+		views.WithLogicalHistory(func() views.LogicalHistory { return s.logicalHistory() }),
+		views.WithOutboundGate(func() views.OutboundConfirmer { return s.outboundGate() }),
+		views.WithTimelineSignals(s.pendingInteractionsForSession, s.openTaskPlansForSession),
+		views.WithMainChat(s.mainChat),
+	))
 	return s.viewsComponent.Load()
 }
 
@@ -591,6 +582,19 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		logicalhistory.WithScheduleServices(w),
 		logicalhistory.WithSwitchPlatformServices(w),
 		logicalhistory.WithCollaborators(s.durableHistory, func() ports.Hub { return s.hub }),
+		logicalhistory.WithBranchFeed(s.tasks.memory.History, s.rawFeedAll, func(ctx context.Context, items []assistantwire.FeedItem) {
+			for i, item := range items {
+				items[i] = s.presentFeedItem(ctx, item, nil)
+			}
+			s.settleCards(ctx, items)
+			s.fileCards(ctx, items)
+		}),
+		logicalhistory.WithSupersedeQuotes(s.supersedeQuotes),
+		logicalhistory.WithHiddenFromExtension(s.feedHiddenFromExtension),
+		logicalhistory.WithConversationRoles(func(ctx context.Context, machine, sid string) bool {
+			cfg := s.settings(ctx)
+			return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
+		}, s.supervises),
 		logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
 		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
 		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {

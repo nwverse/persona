@@ -441,8 +441,9 @@ export function projectPromptCacheOrFallback<T>(input: string, decode: (json: st
   return replayOrFallback(activeHooks.coreProjectPromptCache, input, decode, pureTS);
 }
 
-export function projectSessionInfoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectSessionInfo, input, decode, pureTS);
+export function projectSessionInfoOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectSessionInfo), input, decode, pureTS);
 }
 
 export function projectProviderImportLinkOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
@@ -488,12 +489,14 @@ export function projectScreenLinkOrFallback<T>(input: string, decode: (json: str
   return replayOrFallback(activeHooks.coreProjectScreenLink, input, decode, pureTS);
 }
 
-export function projectScreenVideoOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectScreenVideo, input, decode, pureTS);
+export function projectScreenVideoOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectScreenVideo), input, decode, pureTS);
 }
 
-export function projectScreenTierLadderOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
-  return replayOrFallback(activeHooks.coreProjectScreenTierLadder, input, decode, pureTS);
+export function projectScreenTierLadderOrFallback<T>(input: string, decode: (json: string) => T | undefined,
+  pureTS: () => T, cache?: BackgroundProjection): T {
+  return replayOrFallback(reader(cache, activeHooks.coreProjectScreenTierLadder), input, decode, pureTS);
 }
 
 export function projectScreenTierSignalsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

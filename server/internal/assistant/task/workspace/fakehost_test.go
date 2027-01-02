@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -50,8 +51,8 @@ func newTask(id, title string) fakeTask {
 }
 
 // fakeHost is the read views' Host in their tests: the platform's fake, the to-do book (tasks, by id) and what an
-// extension may not see of it, each to-do's queue places, blockers, wait on the owner and neighbours, the merge train's
-// to-dos and exclusions, and what the views asked of it, in order.
+// extension may not see of it, each to-do's queue places, wait on the owner and neighbours, the merge train's
+// to-dos, and what the views asked of it, in order.
 type fakeHost struct {
 	*platformtest.FakeBase
 	loadErr       error
@@ -59,8 +60,6 @@ type fakeHost struct {
 	tasks         map[string]fakeTask
 	hidden        map[string]bool
 	queue         map[string][]journey.QueueItem
-	blockers      map[string][]db.TodoBlockerRow
-	blockersErr   error
 	waitingSince  map[string]time.Time
 	cannotWaiting map[string]bool
 	askReadFailed bool
@@ -69,16 +68,25 @@ type fakeHost struct {
 	neighbors     map[string][]string
 	now           time.Time
 	trains        []MergeTrainTask
-	exclusions    map[string]map[string]bool
-	exclusionsErr error
 	mu            sync.Mutex
 	asked         []string
 	hiddenAsked   [][]string
-	exclusionIDs  [][]string
 }
 
 func newHost(base *platformtest.FakeBase) *fakeHost {
 	return &fakeHost{FakeBase: base, tasks: map[string]fakeTask{}, now: time.Date(2026, 12, 11, 8, 0, 0, 0, time.UTC)}
+}
+
+func newComponent(h *fakeHost, extra ...Option) *Component {
+	opts := []Option{
+		WithClock(func() time.Time { return h.now }),
+		WithUnavailableErr(errBookDown),
+		WithQueueReader(h.queueOf),
+		WithRunSessions(h.runSessions),
+		WithMergeTrainTasks(h.mergeTrainTasks),
+	}
+	opts = append(opts, extra...)
+	return New(h, opts...)
 }
 
 func (h *fakeHost) note(what string) {
@@ -103,8 +111,6 @@ func (h *fakeHost) LoadTodoInventory(context.Context) (bool, error) {
 	return h.inventoryErr == nil, h.inventoryErr
 }
 
-func (h *fakeHost) TodosUnavailable() error { return errBookDown }
-
 func (h *fakeHost) TodosHidden(_ context.Context, ids []string, _ map[[2]string]proto.Session) map[string]bool {
 	h.note("hidden")
 	h.mu.Lock()
@@ -119,8 +125,6 @@ func (h *fakeHost) TodosHidden(_ context.Context, ids []string, _ map[[2]string]
 	return out
 }
 
-func (h *fakeHost) TodoViewNow() time.Time { return h.now }
-
 func (h *fakeHost) TaskNow(_ context.Context, id string, full bool) (TraceTask, bool, error) {
 	h.note("task " + id)
 	h.lastTaskFull = full
@@ -131,17 +135,12 @@ func (h *fakeHost) TaskNow(_ context.Context, id string, full bool) (TraceTask, 
 	return t, true, nil
 }
 
-func (h *fakeHost) QueueOf(_ context.Context, id string) []journey.QueueItem {
+func (h *fakeHost) queueOf(_ context.Context, id string) []journey.QueueItem {
 	h.note("queue " + id)
 	return h.queue[id]
 }
 
-func (h *fakeHost) ListTodoBlockers(_ context.Context, id string) ([]db.TodoBlockerRow, error) {
-	h.note("blockers " + id)
-	return h.blockers[id], h.blockersErr
-}
-
-func (h *fakeHost) RunSessions(_ context.Context, machine string, _ map[string]bool) ([]proto.Session, error) {
+func (h *fakeHost) runSessions(_ context.Context, machine string, _ map[string]bool) ([]proto.Session, error) {
 	h.note("runs " + machine)
 	return nil, nil
 }
@@ -162,31 +161,28 @@ func (h *fakeHost) Neighbors(task TraceTask) []TraceTask {
 	return out
 }
 
-func (h *fakeHost) MergeTrainTasks() []MergeTrainTask {
+func (h *fakeHost) mergeTrainTasks() []MergeTrainTask {
 	h.note("trains")
 	return h.trains
 }
 
-func (h *fakeHost) PRExclusions(_ context.Context, ids []string) (map[string]map[string]bool, error) {
-	h.note("exclusions")
-	h.mu.Lock()
-	h.exclusionIDs = append(h.exclusionIDs, slices.Clone(ids))
-	h.mu.Unlock()
-	return h.exclusions, h.exclusionsErr
-}
-
-// traceStore is the store a trace reads besides the platform's: a to-do's restart checkpoint, its recorded decisions
-// and its row, each counted when read.
+// traceStore is the store a trace reads besides the platform's: a to-do's blockers, restart checkpoint, recorded
+// decisions, row, feed, and repository links, each counted when read.
 type traceStore struct {
 	*platformtest.MemStore
+	blockers    map[string][]db.TodoBlockerRow
+	blockersErr error
 	recovery    db.TodoRecoveryState
 	decisions   []db.TodoDecisionRow
 	decisionErr error
 	row         *db.TodoRow
 	feed        []db.FeedRow
 	feedErr     error
+	repos       map[string][]repository.TaskRepository
+	reposErr    error
 	mu          sync.Mutex
 	reads       []string
+	repoBatchID [][]string
 }
 
 func (s *traceStore) FeedByRef(_ context.Context, ref string, _ []string, _ int) ([]db.FeedRow, error) {
@@ -198,6 +194,11 @@ func (s *traceStore) read(what string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads = append(s.reads, what)
+}
+
+func (s *traceStore) ListTodoBlockersByTodo(_ context.Context, id string) ([]db.TodoBlockerRow, error) {
+	s.read("blockers " + id)
+	return s.blockers[id], s.blockersErr
 }
 
 func (s *traceStore) GetTodoRecoveryState(_ context.Context, id string) (db.TodoRecoveryState, bool, error) {
@@ -216,4 +217,40 @@ func (s *traceStore) ListTodoDecisions(_ context.Context, id string, all bool) (
 func (s *traceStore) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
 	s.read("row " + id)
 	return s.row, nil
+}
+
+func (s *traceStore) ListTodoRepositories(_ context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
+	s.read("repos")
+	s.mu.Lock()
+	s.repoBatchID = append(s.repoBatchID, slices.Clone(ids))
+	s.mu.Unlock()
+	if s.reposErr != nil {
+		return nil, s.reposErr
+	}
+	out := make(map[string][]repository.TaskRepository, len(ids))
+	for _, id := range ids {
+		if rows, ok := s.repos[id]; ok {
+			out[id] = rows
+		}
+	}
+	return out, nil
+}
+
+// singleRepoStore implements only single-todo TodoRepositories (without batch ListTodoRepositories).
+type singleRepoStore struct {
+	*platformtest.MemStore
+	repos map[string]repository.TaskSet
+	errs  map[string]error
+	mu    sync.Mutex
+	reads []string
+}
+
+func (s *singleRepoStore) TodoRepositories(_ context.Context, id string) (repository.TaskSet, error) {
+	s.mu.Lock()
+	s.reads = append(s.reads, id)
+	s.mu.Unlock()
+	if err := s.errs[id]; err != nil {
+		return repository.TaskSet{}, err
+	}
+	return s.repos[id], nil
 }
