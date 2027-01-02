@@ -103,6 +103,8 @@ expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:28}" "${args[@]:29}"
 expect_failure 1 'FAIL todo_comments_map/manifest' "${args[@]:0:27}" "${args[28]}" "${args[27]}" "${args[@]:29}"
 printf 'test-c-abi: ok missing argument 29 (exit 2), swapped arguments 28/29 (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:29}" "${args[@]:30}"
+# A duplicate of argument 29 is also invalid, even when that slot itself is correct.
+expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:29}" "${args[28]}"
 expect_failure 1 'FAIL meeting_projections/manifest' "${args[@]:0:28}" "${args[29]}" "${args[28]}" "${args[@]:30}"
 printf 'test-c-abi: ok missing argument 30 (exit 2), swapped arguments 29/30 (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
