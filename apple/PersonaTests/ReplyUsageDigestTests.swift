@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 import Testing
 import UIKit
@@ -54,7 +55,7 @@ struct ReplyUsageDigestTests {
                     items.append(Item(id: "\(seq)#0", seq: seq, ts: nil, role: "assistant", kind: .toolUse, toolUseID: call,
                                       toolName: Bool.random(using: &rng) ? "Agent" : "Bash"))
                     let said = ["running in background with ID: \(task)", "done. agentId: \(task) (use it to go on)", "plain output"]
-                    items.append(Item(id: "\(seq)#1", seq: seq, part: 1, ts: nil, role: "user", kind: .toolResult,
+                    items.append(Item(id: "\(seq)#1", seq: seq, ts: nil, role: "user", kind: .toolResult,
                                       text: said.randomElement(using: &rng), toolUseID: call))
                     launched.append((call, task))
                 default:
@@ -121,7 +122,7 @@ struct ReplyUsageDigestTests {
         #expect(Set(ReplyUsageText.render(input).views.keys) == ["2#0", "4#0"], "without a price the tokens show")
     }
 
-    @MainActor @Observable private final class Turn {
+    @MainActor @Observable final class Turn {
         var hide: String?
         var items: [Item]
         /// The replies Translate goes under, as the rows see them.
