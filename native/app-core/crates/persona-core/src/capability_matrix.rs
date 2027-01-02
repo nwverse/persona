@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::projection_input::replay_record;
+use crate::projection_input::{encode_sized, replay_record};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,5 +116,12 @@ impl Snapshot {
 pub fn project_json(json: &str) -> Result<String, &'static str> {
     const INVALID: &str = "capability_matrix: invalid input";
     let snapshot: Snapshot = replay_record(json).ok_or(INVALID)?;
-    serde_json::to_string(&snapshot.report()).map_err(|_| INVALID)
+    let report = snapshot.report();
+    // Five fixed rows. Each unavailable capability adds a reason and a next step.
+    let estimate = report
+        .capabilities
+        .iter()
+        .map(|row| 56 * usize::from(row.code.is_some()) + 14 * usize::from(row.queued))
+        .sum::<usize>();
+    encode_sized(&report, 192 + estimate).ok_or(INVALID)
 }

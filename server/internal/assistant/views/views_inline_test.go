@@ -65,6 +65,10 @@ func (h *inlineCallHost) Store() platform.Store { return h.store }
 
 func (h *inlineCallHost) ConversationAvailable(context.Context, string, string) error { return nil }
 
+func (h *inlineCallHost) newComponent() *Component {
+	return New(h, WithConversationDelivery(h.ConversationAvailable, nil, nil, nil))
+}
+
 func (h *inlineCallHost) Call(ctx context.Context, device, method string, params, out any) error {
 	if method == assistantwire.DeviceSessionItems && h.onItems != nil {
 		items, err := h.onItems(ctx, params)
@@ -137,7 +141,7 @@ func TestWorkingInlineReconcileThrottlesActiveTurnAndArmsRetriesOnlyOnNewCard(t 
 				return slices.Clone(items), nil
 			},
 		}
-		comp := New(host)
+		comp := host.newComponent()
 		advance := func(d time.Duration) {
 			<-time.After(d)
 			synctest.Wait()
@@ -217,7 +221,7 @@ func TestWorkingInlineReconcileTurnBoundaryCoversDelayedAGYExport(t *testing.T) 
 				return slices.Clone(items), nil
 			},
 		}
-		comp := New(host)
+		comp := host.newComponent()
 		advance := func(d time.Duration) {
 			<-time.After(d)
 			synctest.Wait()
@@ -273,7 +277,7 @@ func TestWorkingInlineTimerStoppedOnContextCancelAndClear(t *testing.T) {
 				return nil, nil
 			},
 		}
-		comp := New(host)
+		comp := host.newComponent()
 		// Run 1st working scan, then queue a cooldown timer via a 2nd tick, then cancel ctx.
 		comp.ReconcileWorkingInlineTurn(ctx, ref, false, false)
 		synctest.Wait()
@@ -313,7 +317,7 @@ func TestNonAntigravityReconcileUsesDurableHistoryPath(t *testing.T) {
 			return nil, nil
 		},
 	}
-	comp := New(host)
+	comp := host.newComponent()
 	comp.ReconcileInlineTurn(ctx, assistantwire.SessionRef{MachineID: "server", SessionID: sid})
 	if sawSourceKey.Load() {
 		t.Fatal("non-AGY reconcile must not set InlineViewSourceKey (should allow durable Postgres history and shared reads)")

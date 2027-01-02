@@ -192,7 +192,7 @@ func (h *proofNode) carriedSnapshot(session string) bool {
 
 func (h *proofNode) restart(t testing.TB) {
 	t.Helper()
-	h.c = NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	h.c = NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts(), h.wiredOptions())
 	h.c.lastTurnFn = h.LastTurnItems
 	if _, err := h.c.LockedSchedule(context.Background()); err != nil {
 		t.Fatal(err)
@@ -207,7 +207,8 @@ func newProofNode(t *testing.T, ctx context.Context, launcher string) *proofNode
 	h := &proofNode{fallbackHost: fh, actual: map[string]string{}, items: map[string][]proto.Item{}, carried: map[string]bool{}}
 	h.sendUnknown = func(error) bool { return false }
 	store := fh.base.MemStore()
-	fh.models = models.New(proofModels{fallbackModelsHost{&busyModelsHost{store: store, taskID: "job"}, fh.base}})
+	pm := proofModels{fallbackModelsHost{&busyModelsHost{store: store, taskID: "job"}, fh.base}}
+	fh.models = models.New(pm, models.WithSchedule(func() models.ScheduleCollaborator { return pm }))
 	var stored []models.StoredLauncher
 	for name, agent := range map[string]string{"gateway-a": "claude", "gateway-b": "codex", "claude-style": "agy"} {
 		stored = append(stored, models.StoredLauncher{Share: models.ShareAll,

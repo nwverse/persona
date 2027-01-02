@@ -49,9 +49,13 @@ func (r offerSlotRoutines) Arm(context.Context, string, string, time.Time) {
 }
 
 func (host offerSlotHost) newComponent() *Component {
-	return New(host, WithPageRoutines(func() PageRoutines {
-		return offerSlotRoutines{slotPageRoutines: slotPageRoutines{id: host.id}, armed: host.armed}
-	}))
+	return New(host,
+		WithPageRoutines(func() PageRoutines {
+			return offerSlotRoutines{slotPageRoutines: slotPageRoutines{id: host.id}, armed: host.armed}
+		}),
+		WithViewSettings(host.ViewSettings),
+		WithSidebar(host.ShowInSidebar),
+	)
 }
 
 func (host offerSlotHost) ShowInSidebar(context.Context, []string) error { return nil }
@@ -217,6 +221,7 @@ func (host failedSlotHost) newComponent() *Component {
 	return New(host,
 		WithPageRoutines(func() PageRoutines { return failedSlotRoutines{slotPageRoutines{id: host.id}} }),
 		WithSchedule(func() ScheduleRefresh { return host }),
+		WithViewSettings(host.ViewSettings),
 	)
 }
 

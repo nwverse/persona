@@ -105,7 +105,7 @@ func (s *Component) PageCallerOf(ctx context.Context, machine, session string, l
 	}
 	mainMachine, mainSession := s.mainChat(ctx)
 	main := mainSession != "" && mainSession == session && s.sameMachine(machine, mainMachine)
-	return PageCaller{machine: s.canonicalMachine(machine), session: session, space: s.host.AgentCallerSpace(ctx, machine, session), main: main}, nil
+	return PageCaller{machine: s.canonicalMachine(machine), session: session, space: s.agentCallerSpace(ctx, machine, session), main: main}, nil
 }
 
 // PageToolListed narrows tools for conversation session on machine:
@@ -904,7 +904,7 @@ func (c *Component) ShowView(ctx context.Context, st ViewStore, machine, convers
 	} else if err := st.CreateAssistantView(ctx, row, feed); err != nil {
 		return wire.AssistantView{}, err
 	}
-	c.host.ConversationEvent(ctx, conversation, assistantwire.FeedEvent{
+	c.conversationEvent(ctx, conversation, assistantwire.FeedEvent{
 		Conversation: conversation,
 		Item:         feedwindow.FeedItemOfRow(feed),
 		Type:         assistantwire.FeedItemChanged,

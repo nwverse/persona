@@ -27,6 +27,8 @@ func (h *timelineBatchRecorder) newComponent() *Component {
 	return New(h,
 		WithTimelineModels(func() TimelineModels { return h }),
 		WithTimelineHistory(func(context.Context) TimelineHistoryStore { return h.hist }),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, h.ConversationEvent, nil, nil),
 	)
 }
 

@@ -761,7 +761,7 @@ func (c *Component) SaveLiveTiers(ctx context.Context, edit func(int64, []ModelP
 	active, err := c.saveLiveTiersLocked(ctx, edit)
 	c.models.Mu.Unlock()
 	if err == nil {
-		c.host.ProfileChanged(ctx)
+		c.profileChanged(ctx)
 		c.ProfileEvent(ctx, active)
 	}
 	return active, err

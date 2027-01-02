@@ -368,7 +368,7 @@ func activeDirectivesAt(in []proto.StopLossDirective, now time.Time) []proto.Sto
 	return out
 }
 
-// Store is the persistence contract implemented by the Manager database (*db.DB).
+// Store is the persistence contract implemented by the Manager stop-loss store (*stoplossstore.Store).
 type Store interface {
 	ActivateStopLossDirective(ctx context.Context, req proto.StopLossDirective, ttlMillis int64) (proto.StopLossDirective, error)
 	ClearStopLossDirective(ctx context.Context, id proto.StopLossDirectiveID, clearedBy string) (proto.StopLossDirective, bool, error)

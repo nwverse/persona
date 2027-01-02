@@ -444,5 +444,191 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
             self.assertTrue(err_fp.closed)
 
 
+class ScheduleSampleTimeoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.schedule_sample = _load("schedule_sample_timeout_test", CI_DIR / "schedule-sample.py")
+
+    def _new_runner(self, deadline):
+        runner = object.__new__(self.schedule_sample.ScheduleE2E)
+        runner.deadline = deadline
+        runner.container = "test-pg"
+        runner.env = {"HOME": "/tmp/fake-home"}
+        runner.bindir = Path("/tmp/fake-bin")
+        runner.work = Path("/tmp/fake-work")
+        return runner
+
+    def test_wait_retries_transient_timeout_and_propagates_overall_and_failed(self):
+        mod = self.schedule_sample
+
+        with self.subTest("retries transient probe TimedOut until success"):
+            runner = self._new_runner(deadline=200.0)
+            now = [100.0]
+            sleeps = []
+            attempts = [0]
+
+            def probe():
+                attempts[0] += 1
+                if attempts[0] < 3:
+                    now[0] += 1.0
+                    raise mod.TimedOut(f"psql attempt {attempts[0]} timed out")
+                return True
+
+            with patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                    patch.object(mod.time, "sleep", side_effect=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s))):
+                runner.wait("rows deleted", 10.0, probe, interval=0.25)
+            self.assertEqual(attempts[0], 3)
+            self.assertEqual(sleeps, [0.25, 0.25])
+
+        with self.subTest("records probe timeout count and last error on wait deadline expiry"):
+            runner = self._new_runner(deadline=200.0)
+            now = [100.0]
+            sleeps = []
+            attempts = [0]
+
+            def probe():
+                attempts[0] += 1
+                now[0] += 4.5
+                raise mod.TimedOut(f"psql timed out #{attempts[0]}")
+
+            with patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                    patch.object(mod.time, "sleep", side_effect=lambda s: (sleeps.append(s), now.__setitem__(0, now[0] + s))):
+                with self.assertRaises(mod.TimedOut) as ctx:
+                    runner.wait("rows deleted", 10.0, probe, interval=0.25)
+            self.assertNotIsInstance(ctx.exception, mod.OverallTimedOut)
+            self.assertEqual(attempts[0], 3)
+            self.assertEqual(sleeps, [0.25, 0.25])
+            msg = str(ctx.exception)
+            self.assertIn("rows deleted", msg)
+            self.assertIn("3 probe timeouts", msg)
+            self.assertIn("last error: psql timed out #3", msg)
+
+        with self.subTest("propagates OverallTimedOut and Failed immediately without sleeping"):
+            for exc_cls, label in ((mod.OverallTimedOut, "overall"), (mod.Failed, "failed")):
+                runner = self._new_runner(deadline=200.0)
+                with patch.object(mod.time, "monotonic", return_value=100.0), \
+                        patch.object(mod.time, "sleep") as sleep:
+                    with self.assertRaises(exc_cls):
+                        runner.wait(label, 10.0, lambda: (_ for _ in ()).throw(exc_cls(label)))
+                sleep.assert_not_called()
+
+        with self.subTest("raises OverallTimedOut when overall deadline expires during wait"):
+            runner = self._new_runner(deadline=105.0)
+            now = [100.0]
+
+            def probe():
+                now[0] += 5.0
+                raise mod.TimedOut("slow probe")
+
+            with patch.object(mod.time, "monotonic", side_effect=lambda: now[0]), \
+                    patch.object(mod.time, "sleep") as sleep:
+                with self.assertRaises(mod.OverallTimedOut) as ctx:
+                    runner.wait("rows deleted", 30.0, probe, interval=0.25)
+            sleep.assert_not_called()
+            self.assertIn("1 probe timeouts", str(ctx.exception))
+            self.assertIn("slow probe", str(ctx.exception))
+
+    def test_psql_caps_timeout_to_remaining_budget_and_enriches_timeout_error(self):
+        mod = self.schedule_sample
+        self.assertGreaterEqual(mod.PSQL_TIMEOUT, 60)
+        stmt = "SELECT   count(*)\nFROM extension_schedules WHERE extension='reminders'"
+
+        for logs_timeout in (False, True):
+            with self.subTest(logs_timeout=logs_timeout):
+                runner = self._new_runner(deadline=125.0)
+                now = [100.0]
+                calls = []
+
+                def fake_run(args, timeout, **kw):
+                    calls.append((list(args), timeout))
+                    if args[1] == "exec":
+                        now[0] += 20.0
+                        raise mod.TimedOut("docker exec test-pg")
+                    if args[1] == "logs":
+                        if logs_timeout:
+                            raise mod.TimedOut("docker logs test-pg")
+                        return MagicMock(returncode=0, stdout="", stderr="LOG: checkpoint starting: time\n")
+                    raise AssertionError(f"unexpected command: {args}")
+
+                with patch.object(mod.smoke, "run", side_effect=fake_run), \
+                        patch.object(mod.time, "monotonic", side_effect=lambda: now[0]):
+                    with self.assertRaises(mod.TimedOut) as ctx:
+                        runner.psql(stmt, "persona_manager", scalar=True)
+
+                self.assertNotIsInstance(ctx.exception, mod.OverallTimedOut)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][1], 25.0)
+                self.assertEqual(calls[1], ([mod.DOCKER, "logs", "--tail", "50", "test-pg"], 5.0))
+                msg = str(ctx.exception)
+                self.assertIn("psql on persona_manager timed out after 25.0s:", msg)
+                self.assertIn("SELECT count(*) FROM extension_schedules WHERE extension='reminders'", msg)
+                self.assertIn("docker logs --tail 50 test-pg:", msg)
+                if logs_timeout:
+                    self.assertIn("<docker logs unavailable: docker logs test-pg>", msg)
+                else:
+                    self.assertIn("LOG: checkpoint starting: time", msg)
+
+    def test_docker_and_psql_raise_overall_timeout_when_budget_exhausted(self):
+        mod = self.schedule_sample
+
+        with self.subTest("docker raises OverallTimedOut before invoking smoke.run when deadline expired"):
+            runner = self._new_runner(deadline=100.0)
+            with patch.object(mod.time, "monotonic", return_value=100.0), \
+                    patch.object(mod.smoke, "run") as run_mock:
+                with self.assertRaises(mod.OverallTimedOut) as ctx:
+                    runner.docker("exec", "test-pg", "true")
+            run_mock.assert_not_called()
+            self.assertIn("docker exec test-pg", str(ctx.exception))
+
+        with self.subTest("psql raises OverallTimedOut before invoking smoke.run when deadline expired"):
+            runner = self._new_runner(deadline=100.0)
+            with patch.object(mod.time, "monotonic", return_value=100.5), \
+                    patch.object(mod.smoke, "run") as run_mock:
+                with self.assertRaises(mod.OverallTimedOut) as ctx:
+                    runner.psql("SELECT 1", "persona_manager", scalar=True)
+            run_mock.assert_not_called()
+            self.assertIn("persona_manager", str(ctx.exception))
+            self.assertIn("SELECT 1", str(ctx.exception))
+
+        with self.subTest("psql escalates to OverallTimedOut without docker logs if deadline expires mid-call"):
+            runner = self._new_runner(deadline=112.0)
+            now = [100.0]
+            calls = []
+
+            def fake_run(args, timeout, **kw):
+                calls.append((list(args), timeout))
+                now[0] += timeout
+                raise mod.TimedOut("docker exec test-pg")
+
+            with patch.object(mod.smoke, "run", side_effect=fake_run), \
+                    patch.object(mod.time, "monotonic", side_effect=lambda: now[0]):
+                with self.assertRaises(mod.OverallTimedOut) as ctx:
+                    runner.psql("UPDATE extension_schedules SET next_due = now()", "persona_manager")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], 12.0)
+            self.assertIn("persona_manager", str(ctx.exception))
+            self.assertIn("UPDATE extension_schedules SET next_due = now()", str(ctx.exception))
+
+        with self.subTest("run_hub_cli caps timeout to remaining budget and raises OverallTimedOut when expired"):
+            runner = self._new_runner(deadline=140.0)
+            seen = []
+
+            def fake_run(args, timeout, **kw):
+                seen.append(timeout)
+                return MagicMock(returncode=0, stdout="done\n", stderr="")
+
+            with patch.object(mod.smoke, "run", side_effect=fake_run), \
+                    patch.object(mod.time, "monotonic", return_value=100.0):
+                code, out = runner.run_hub_cli(["hub", "switch", "--hub-only"], timeout=300)
+            self.assertEqual((code, out), (0, "done"))
+            self.assertEqual(seen, [40.0])
+
+            with patch.object(mod.smoke, "run") as run_mock, \
+                    patch.object(mod.time, "monotonic", return_value=140.0):
+                with self.assertRaises(mod.OverallTimedOut):
+                    runner.run_hub_cli(["hub", "switch", "--hub-only"], timeout=300)
+            run_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

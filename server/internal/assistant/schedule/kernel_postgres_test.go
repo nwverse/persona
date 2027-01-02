@@ -192,7 +192,8 @@ func TestKernelPostgresIndependentDueClaims(t *testing.T) {
 	}
 	component, host := kernelManager(t, store, task)
 	host.base.SetSessions(task.MachineID, sessions...)
-	host.models = models.New(kernelTaskModels{&busyModelsHost{store: host.base.MemStore()}, tasks})
+	km := kernelTaskModels{&busyModelsHost{store: host.base.MemStore()}, tasks}
+	host.models = models.New(km, models.WithSchedule(func() models.ScheduleCollaborator { return km }))
 	component.RunDue(t.Context(), time.Now())
 	component.sched.Inflight.Wait()
 	if host.sendCount() != len(tasks) {

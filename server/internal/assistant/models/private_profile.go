@@ -176,7 +176,11 @@ func (c *Component) SignedOutFallback(ctx context.Context, machine, target, ran 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	raw, err := c.host.PhysicalDeviceLayer().CallNode(ctx, machine, assistantwire.DeviceClaudeAuthStatus, params)
+	phys := c.physicalDeviceLayer()
+	if phys == nil {
+		return false
+	}
+	raw, err := phys.CallNode(ctx, machine, assistantwire.DeviceClaudeAuthStatus, params)
 	var st proto.ClaudeAuthStatus
 	return err == nil && json.Unmarshal(raw, &st) == nil && st.State == proto.ClaudeNotLoggedIn
 }

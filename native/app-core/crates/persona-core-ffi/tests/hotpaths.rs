@@ -9,11 +9,23 @@ use persona_core_domain as domain;
 #[path = "../../../tests/hotpath_readers.rs"]
 mod readers;
 
-#[cfg(all(feature = "frame-replay", feature = "screen-tiers"))]
+#[cfg(all(
+    feature = "frame-replay",
+    feature = "screen-tiers",
+    feature = "meeting-echo",
+    feature = "status-replay",
+    feature = "snapshot-replay"
+))]
 #[path = "../../../tests/hotpath_projections.rs"]
 mod projections;
 
-#[cfg(all(feature = "frame-replay", feature = "screen-tiers"))]
+#[cfg(all(
+    feature = "frame-replay",
+    feature = "screen-tiers",
+    feature = "meeting-echo",
+    feature = "status-replay",
+    feature = "snapshot-replay"
+))]
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]
 fn batch_hotpaths() {

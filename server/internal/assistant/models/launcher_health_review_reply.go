@@ -14,7 +14,7 @@ import (
 // the reply already visible at the block, even when the node has yet to report a start time.
 func (c *Component) captureTerminalReviewReplies(ctx context.Context, machine, launcher string) map[string]terminalReviewReply {
 	var rows []proto.Session
-	if c.host.DeviceLayer() != nil {
+	if c.deviceLayer() != nil {
 		rows = c.nodeSessionsWhere(machine, func(row *proto.Session) bool {
 			return row.Launcher == launcher && (row.Status == proto.StatusDone || row.Status == proto.StatusIdle)
 		})

@@ -13,6 +13,7 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 src = runpy.run_path(str(HERE / 'hotpath_projections.py'))
 clients = runpy.run_path(str(HERE / 'hotpath_reader_diff.py'))
+decisions = runpy.run_path(str(HERE / 'hotpath_decision_diff.py'))
 encode = src['encode']
 SEED = 53223
 FRAMES = ('screen_link', 'screen_video')
@@ -96,9 +97,11 @@ def generated(suites):
                                                burstKbps=[rng.randrange(50000) for _ in range(i % 7)])
         rng.shuffle(trace['steps'])
         yield 'screen_tier_policy', trace
+    yield from decisions['generated'](src['decisions'], suites)
 
 
 def mutations(suites):
+    yield from decisions['mutations'](src['decisions'], suites, encode)
     for name, rows in suites.items():
         for row in rows:
             item = row['input']
@@ -175,12 +178,14 @@ def matches(got, want, epsilon):
                 all(matches(x, y, epsilon) for x, y in zip(got, want)))
     if type(want) in (int, float):
         return type(got) in (int, float) and abs(got - want) <= epsilon
-    return got == want
+    return type(got) is type(want) and got == want
 
 
 def check_fixture(name, row, got):
     # Only the independent fixture answers use their published tolerances. Versions compare as bytes.
     epsilon = 1e-6 if name.startswith('screen_tier_') else 1e-8 if row['input'].get('operation') == 'gcj02' else 0
+    if name == 'speakers_align':
+        epsilon = 1e-9  # Same independent decimal answers as snapshot_replay.rs, not an A/B tolerance.
     assert matches(got, row['expected'], epsilon), name
 
 
@@ -218,6 +223,8 @@ def check_load(batch, got):
         assert len(got['changes']) == 448 and any(got['changes']) and None in got['changes']
     elif batch == 'screen_tier_policy.rebuild512':
         assert len(got['changes']) == 512 and all(got['changes'])
+    else:
+        decisions['check_load'](batch, got)
 
 
 def compare(builds, section, requests):

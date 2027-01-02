@@ -48,7 +48,7 @@ func (c *Component) reconcileAdmission(ctx context.Context, attempt *uncertainAd
 	for _, r := range skipped {
 		c.RecordRun(r)
 	}
-	c.host.SnapshotOld()
+	c.snapshotOld()
 	c.BroadcastSchedule()
 	c.resumePendingDispatches(ctx, ready)
 }

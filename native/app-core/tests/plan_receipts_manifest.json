@@ -1,0 +1,49 @@
+{
+  "cases": [
+    {
+      "name": "wrapper_at_start_exposes_failure",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"c\",\"tool\":\"TaskCreate\",\"input\":{\"subject\":\"Read\"},\"result\":\"Task #1 created successfully\"},{\"tool_use_id\":\"u\",\"tool\":\"TaskUpdate\",\"input\":{\"taskId\":\"1\",\"status\":\"completed\"},\"result\":\"Created At: 2026-01-01T00:00:00Z\\nCompleted At: 2026-01-01T00:01:00Z\\nOutput:\\n{\\\"success\\\":false}\"}]}",
+      "expected": {"plan_snapshots":[{"items":[{"id":"task:1","subject":"Read","status":"pending"}],"done":0,"total":1},null]}
+    },
+    {
+      "name": "leading_newline_keeps_wrapper_as_text",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"c\",\"tool\":\"TaskCreate\",\"input\":{\"subject\":\"Read\"},\"result\":\"Task #1 created successfully\"},{\"tool_use_id\":\"u\",\"tool\":\"TaskUpdate\",\"input\":{\"taskId\":\"1\",\"status\":\"completed\"},\"result\":\"\\nCreated At: 2026-01-01T00:00:00Z\\nCompleted At: 2026-01-01T00:01:00Z\\nOutput:\\n{\\\"success\\\":false}\"}]}",
+      "expected": {"plan_snapshots":[{"items":[{"id":"task:1","subject":"Read","status":"pending"}],"done":0,"total":1},{"items":[{"id":"task:1","subject":"Read","status":"completed"}],"done":1,"total":1}]}
+    },
+    {
+      "name": "wrapped_list_clears",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"c\",\"tool\":\"TaskCreate\",\"input\":{\"subject\":\"Read\"},\"result\":\"Task #1 created successfully\"},{\"tool_use_id\":\"l\",\"tool\":\"TaskList\",\"input\":{},\"result\":\"Created At: 2026-01-01T00:00:00Z\\nCompleted At: 2026-01-01T00:01:00Z\\nOutput:\\n[]\"}]}",
+      "expected": {"plan_snapshots":[{"items":[{"id":"task:1","subject":"Read","status":"pending"}],"done":0,"total":1},{"items":[],"done":0,"total":0}]}
+    },
+    {
+      "name": "leading_space_is_not_a_wrapped_list",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"c\",\"tool\":\"TaskCreate\",\"input\":{\"subject\":\"Read\"},\"result\":\"Task #1 created successfully\"},{\"tool_use_id\":\"l\",\"tool\":\"TaskList\",\"input\":{},\"result\":\" Created At: 2026-01-01T00:00:00Z\\nCompleted At: 2026-01-01T00:01:00Z\\nOutput:\\n[]\"}]}",
+      "expected": {"plan_snapshots":[{"items":[{"id":"task:1","subject":"Read","status":"pending"}],"done":0,"total":1},null]}
+    },
+    {
+      "name": "null_then_array",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"p\",\"tool\":\"update_plan\",\"input\":{\"plan\":null,\"plan\":[{\"step\":\"x\",\"status\":\"pending\"}]},\"result\":\"Plan updated\"}]}",
+      "expected": {"plan_snapshots":[{"items":[{"id":"todo:0","subject":"x","status":"pending"}],"done":0,"total":1}]}
+    },
+    {
+      "name": "array_then_null",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"p\",\"tool\":\"update_plan\",\"input\":{\"plan\":[{\"step\":\"x\",\"status\":\"pending\"}],\"plan\":null},\"result\":\"Plan updated\"}]}",
+      "expected": {"plan_snapshots":[null]}
+    },
+    {
+      "name": "null_then_empty_array",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"p\",\"tool\":\"update_plan\",\"input\":{\"PLAN\":null,\"plan\":[]},\"result\":\"Plan updated\"}]}",
+      "expected": {"plan_snapshots":[{"items":[],"done":0,"total":0}]}
+    },
+    {
+      "name": "null_resets_prior_slots",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"p\",\"tool\":\"update_plan\",\"input\":{\"plan\":[{\"step\":\"x\",\"status\":\"pending\"}],\"PLAN\":null,\"Plan\":[{\"status\":\"completed\"}]},\"result\":\"Plan updated\"}]}",
+      "expected": {"plan_snapshots":[null]}
+    },
+    {
+      "name": "type_error_is_not_null",
+      "raw": "{\"calls\":[{\"tool_use_id\":\"p\",\"tool\":\"update_plan\",\"input\":{\"plan\":false,\"plan\":[{\"step\":\"x\",\"status\":\"pending\"}]},\"result\":\"Plan updated\"}]}",
+      "expected": {"plan_snapshots":[null]}
+    }
+  ]
+}

@@ -32,8 +32,13 @@ def stop(process, grace=0):
         process.wait()
 
 
-def wait_booted(udid, timeout):
+def wait_booted(udid, timeout, diagnostic_window=None):
+    if diagnostic_window is not None and not 0 < diagnostic_window < float("inf"):
+        raise ValueError("diagnostic_window must be positive and finite")
     deadline = time.monotonic() + timeout
+    window = (min(DIAGNOSTIC_WINDOW, timeout / 2)
+              if diagnostic_window is None
+              else min(diagnostic_window, timeout))
     diagnostics = []
     try:
         boot = subprocess.Popen(["xcrun", "simctl", "bootstatus", udid, "-b"],
@@ -44,8 +49,7 @@ def wait_booted(udid, timeout):
     try:
         # Diagnostics share the original deadline; they never reset the boot timer.
         try:
-            code = boot.wait(timeout=max(0, deadline - time.monotonic()
-                                         - min(DIAGNOSTIC_WINDOW, timeout / 2)))
+            code = boot.wait(timeout=max(0, deadline - time.monotonic() - window))
         except subprocess.TimeoutExpired:
             log(f"bootstatus still pending for {udid}; collecting live diagnostics (pid {boot.pid})")
             commands = [
@@ -87,13 +91,21 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--udid", type=uuid.UUID, required=True)
     parser.add_argument("--timeout", type=float, default=900)
-    args = parser.parse_args()
+    parser.add_argument("--diagnostic-window", type=float, default=None)
+    args = parser.parse_args(argv)
     if not 0 < args.timeout < float("inf"):
         parser.error("timeout must be positive and finite")
+    if args.diagnostic_window is not None and not 0 < args.diagnostic_window < float("inf"):
+        parser.error("diagnostic window must be positive and finite")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, interrupted)
-    sys.exit(wait_booted(str(args.udid).upper(), args.timeout))
+    sys.exit(wait_booted(str(args.udid).upper(), args.timeout, args.diagnostic_window))
