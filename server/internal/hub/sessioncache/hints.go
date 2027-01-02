@@ -7,10 +7,12 @@ import (
 	"time"
 )
 
-// hintQueueDepth is the queue depth per destination and hintSendWait the longest one send may wait for the bus.
-// Vars so tests change them.
+// hintQueueDepth is the queue depth per destination, hintQueueBytes the encoded bytes its hints may hold (the one
+// being sent included), and hintSendWait the longest one send may wait for the bus. A hint carrying an opened item
+// can carry its images, so the count alone would let a stalled bus hold 64 of them. Vars so tests change them.
 var (
 	hintQueueDepth = 64
+	hintQueueBytes = 4 << 20
 	hintSendWait   = 5 * time.Second
 )
 
@@ -20,8 +22,9 @@ var (
 // write, so while the bus to the manager was backed up the read, whose node call took 2ms, answered after 11-15s, or
 // not at all within the client's timeout. The manager treats these events as hints and drops them itself when its
 // own queue is full, so the hub can drop them as well: each destination has a short queue drained in order by one
-// goroutine, each send is bounded by a deadline, and a hint offered to a full queue is dropped. Its zero value is
-// ready to use.
+// goroutine, each send is bounded by a deadline, and a hint offered to a full queue is dropped. A queue is full at
+// hintQueueDepth hints or hintQueueBytes bytes; a single hint larger than that goes out only into an empty queue, so a
+// destination holds at most the budget or one hint. Its zero value is ready to use.
 type Hints struct {
 	mu      sync.Mutex
 	queues  map[string]*hintQueue
@@ -30,8 +33,14 @@ type Hints struct {
 }
 
 type hintQueue struct {
-	pending []func(context.Context) error
+	pending []queuedHint
+	bytes   int // the encoded size of the pending hints and of the one being sent
 	running bool
+}
+
+type queuedHint struct {
+	send func(context.Context) error
+	size int
 }
 
 // Hints is the cache's hint sender (Hints). Its zero value is ready to use.
@@ -46,7 +55,7 @@ func (s *Hints) Send(to, event string, params any, notify func(ctx context.Conte
 	if err != nil {
 		return
 	}
-	if s.Offer(to, func(ctx context.Context) error { return notify(ctx, to, event, json.RawMessage(raw)) }) {
+	if s.offer(to, len(raw), func(ctx context.Context) error { return notify(ctx, to, event, json.RawMessage(raw)) }) {
 		return
 	}
 	if n := s.Dropped(); n%100 == 1 && logf != nil {
@@ -56,7 +65,10 @@ func (s *Hints) Send(to, event string, params any, notify func(ctx context.Conte
 
 // Offer queues send for destination to and returns at once. send gets a context bounded by hintSendWait. It reports
 // false when the destination's queue is full and the hint was dropped.
-func (s *Hints) Offer(to string, send func(context.Context) error) bool {
+func (s *Hints) Offer(to string, send func(context.Context) error) bool { return s.offer(to, 0, send) }
+
+// offer is Offer for a hint holding size encoded bytes until it is sent.
+func (s *Hints) offer(to string, size int, send func(context.Context) error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.queues == nil {
@@ -67,11 +79,12 @@ func (s *Hints) Offer(to string, send func(context.Context) error) bool {
 		q = &hintQueue{}
 		s.queues[to] = q
 	}
-	if len(q.pending) >= hintQueueDepth {
+	if len(q.pending) >= hintQueueDepth || q.bytes > 0 && q.bytes+size > hintQueueBytes {
 		s.dropped++
 		return false
 	}
-	q.pending = append(q.pending, send)
+	q.pending = append(q.pending, queuedHint{send: send, size: size})
+	q.bytes += size
 	if !q.running {
 		q.running = true
 		go s.drain(to, q, hintSendWait)
@@ -79,7 +92,7 @@ func (s *Hints) Offer(to string, send func(context.Context) error) bool {
 	return true
 }
 
-// Dropped is how many hints were dropped on a full queue so far.
+// Dropped is how many hints were dropped on a full queue (by count or by bytes) so far.
 func (s *Hints) Dropped() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -122,12 +135,15 @@ func (s *Hints) drain(to string, q *hintQueue, wait time.Duration) {
 			s.mu.Unlock()
 			return
 		}
-		send := q.pending[0]
-		q.pending[0] = nil
+		next := q.pending[0]
+		q.pending[0] = queuedHint{}
 		q.pending = q.pending[1:]
 		s.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), wait)
-		_ = send(ctx)
+		_ = next.send(ctx)
 		cancel()
+		s.mu.Lock()
+		q.bytes -= next.size
+		s.mu.Unlock()
 	}
 }
