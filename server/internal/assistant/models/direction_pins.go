@@ -146,6 +146,8 @@ func (c *Component) updateDirectionPin(ctx context.Context, dir string, pin *ass
 
 // MigrateDirectionPin moves a direction model pin from old direction conversation from to replacement to
 // when from has a pin and to does not. A store without revision checks is a no-op.
+// A handoff records no takeover yet, so the replacement leads a direction with a key of its own and the pin must move to
+// it. Once it does (#52733, step 4), to goes on under from's key and this move must go in the same change.
 func (c *Component) MigrateDirectionPin(ctx context.Context, from, to string) error {
 	from, to = strings.TrimSpace(from), strings.TrimSpace(to)
 	if from == "" || to == "" || from == to {

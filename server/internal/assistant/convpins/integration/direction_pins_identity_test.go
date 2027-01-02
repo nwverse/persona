@@ -122,3 +122,30 @@ func TestDirectionModelPinSameNameDifferentDirection(t *testing.T) {
 		t.Fatalf("y's pin must survive x deleting its new direction: %v", got)
 	}
 }
+
+// The handoff of today records no takeover: the replacement leads under its own id, and the pin is there for it.
+func TestDirectionModelPinSurvivesTodaysHandoff(t *testing.T) {
+	store, observer, _ := postgres(t)
+	seedSessionProfile(t, store, "dir-a")
+	seedDirectionPin(t, store, "dir-a")
+	svc, _ := newHandoffService(t, store, idleAssistant("main-0001"), idleAssistant("dir-a"), idleAssistant("dir-b"))
+	if pins := pinList(t, svc); len(pins) != 1 || pins[0]["direction_id"] != "dir-a" {
+		t.Fatalf("pins before = %v, want dir-a", pins)
+	}
+	postHandoff(t, svc, "dir-a", w.DirectionHandoffRequest{TargetConversationID: "dir-b"}, http.StatusOK)
+
+	var takeovers int
+	if err := observer.QueryRow(t.Context(), `SELECT count(*) FROM assistant_direction_successions`).Scan(&takeovers); err != nil || takeovers != 0 {
+		t.Fatalf("takeovers = %d (%v): the pin is found under the direction's own id now, and must no longer be moved", takeovers, err)
+	}
+	pins := pinList(t, svc)
+	if len(pins) != 1 || pins[0]["direction_id"] != "dir-b" || pins[0]["model"] != "sonnet" {
+		t.Fatalf("pins after = %v, want dir-b's", pins)
+	}
+	if got := storedPins(t, store); len(got) != 1 || got["dir-b"] == nil {
+		t.Fatalf("stored keys = %v, want dir-b", got)
+	}
+	if code := deletePin(t, svc, "dir-b"); code != http.StatusOK || len(storedPins(t, store)) != 0 {
+		t.Fatalf("delete through the new lead: %d", code)
+	}
+}
