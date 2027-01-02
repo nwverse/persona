@@ -930,6 +930,36 @@ pub unsafe extern "C" fn persona_core_project_prompt_cache(input: *const u8, len
     unsafe { replay_json(input, length, persona_core_domain::prompt_cache::project_json) }
 }
 
+/// Project resolved deadlines, join visible rows or compute one boundary wait.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_due_groups(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::due_groups::project_json) }
+}
+
+/// Replay content-free attention statistics or an offline policy decision.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_attention_decay(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::attention_decay::project_json) }
+}
+
+/// Encode or decode a pixel scroll, without sending it.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_screen_input(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::screen_input::project_json) }
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

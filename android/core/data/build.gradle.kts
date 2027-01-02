@@ -50,6 +50,14 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
+// The hub is JVM-only. Let Debug use its existing request constructor and internal detail readers
+// without exposing them as a public API or putting callbacks in the shared jar.
+val hubReader = configurations.create("hubReader") { isTransitive = false }
+dependencies { add(hubReader.name, project(":core:hub")) }
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile>().configureEach {
+    if (name == "compileDebugKotlin" || name == "compileDebugUnitTestKotlin") friendPaths.from(hubReader)
+}
+
 // Release unit tests (src/testRelease: no native or shadow class in Release) rerun the whole suite against the release
 // variant, so they are off by default; -Ppersona.releaseUnitTests=true turns them on, and scripts/ci/android.sh does.
 val releaseUnitTests = providers.gradleProperty("persona.releaseUnitTests").map(String::toBoolean).getOrElse(false)

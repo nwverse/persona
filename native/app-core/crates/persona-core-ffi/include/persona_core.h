@@ -189,6 +189,15 @@ PersonaCoreBytes persona_core_project_file_types_ext(const uint8_t *input, size_
 // Borrow raw probe bytes (0..65536), not JSON -> JSON string "text/typescript", "video/mp2t" or "".
 // A non-null, zero-length probe is text. Null or oversized inputs return the empty failure buffer.
 PersonaCoreBytes persona_core_project_file_types(const uint8_t *head, size_t length);
+// Off-thread JSON replays, not exported on Android Release. Empty buffer on malformed requests only.
+// {operation: "groups" | "join" | "fallback" | "wait", ...}. The host resolves local dates and offsets.
+// A wait result of JSON null means stop, not failure.
+PersonaCoreBytes persona_core_project_due_groups(const uint8_t *input, size_t length);
+// {stats: {config, now, events}} or {policy: {config, notice, stats, restored?}}. No storage or delivery.
+PersonaCoreBytes persona_core_project_attention_decay(const uint8_t *input, size_t length);
+// {operation: "decode", hex} -> fields and canonical hex; "encode" takes fields and returns a hex string.
+// A record refusal returns {error: check}, distinct from an empty buffer.
+PersonaCoreBytes persona_core_project_screen_input(const uint8_t *input, size_t length);
 // Off-thread host replays, not Android Release exports. Input and output are UTF-8 JSON.
 // {items, pending_tool_use_ids?, starred_item_ids?, receipt_reader?} or {inputs, stars} -> {inputs}.
 // Optional origin_format: display (default) or wire. Only the cold overlay accepts raw saved stars.

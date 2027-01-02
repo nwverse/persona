@@ -826,6 +826,12 @@ than Web, and the client title tables cover different routes. Compare every shar
 result on the disagreement cases too. In particular, the node applies simple lowercase before IDNA. Using full
 lowercase for a dotted capital I can add a combining dot and change a metadata block to a public result.
 
+## Check the bits when replaying a binary float (#52866)
+
+JSON equality alone cannot tell a negative zero from a positive one. For scroll records, compare the canonical
+bytes too: the three reserved bytes reset to zero, but both finite deltas keep their exact bits. Swift passes
+non-finite values through while the node refuses them. Test both readers before comparing Rust with the node.
+
 ## Keep an ordinary message distinct from a failed native call (#52502)
 
 An unrecognized transcript line returns the four JSON bytes `null`. Compare the complete parsed value, but first
