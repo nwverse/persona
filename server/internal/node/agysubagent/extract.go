@@ -818,6 +818,7 @@ func markRunningInPendingSends(slots []pendingCall, id string) {
 		if slots[i].sendRecipient == id && !slots[i].used {
 			slots[i].sendPrevRunning = true
 			slots[i].sendPrevUpdated = time.Time{}
+			slots[i].sendPrevEnd = subEnd{}
 		}
 	}
 }

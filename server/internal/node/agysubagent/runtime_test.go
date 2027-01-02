@@ -264,6 +264,9 @@ func TestApplyRuntimeRowsAndEnds(t *testing.T) {
 	killAll := []Step{call(2, 5, "manage_subagents", `{"Action":"kill_all"}`), result(3, 5, "Killed 1 subagent.")}
 	with := func(steps []Step, more ...Step) []Step { return append(slices.Clone(steps), more...) }
 	send := `{"Recipient":"` + sub + `","Message":"go on"}`
+	listed := func(state string) string {
+		return `You have 1 active subagent(s): [{"conversationId":"` + sub + `","state":"` + state + `"}]`
+	}
 
 	// The row was last updated at minute 7.
 	ends := map[string]struct {
@@ -285,9 +288,16 @@ func TestApplyRuntimeRowsAndEnds(t *testing.T) {
 		"kill_all, then a failed send": {
 			with(killAll, call(4, 6, "send_message", send), result(5, 6, "Error: subagent is not running")), false, false,
 		},
+		"kill_all, then listed running, idle and a failed send in one turn": {
+			with(killAll, NewStep(5, idx(4), "PLANNER_RESPONSE", "DONE", at(6), "", "", "", "5@p", "", false, []*ToolCall{
+				NewToolCall("manage_subagents", json.RawMessage(`{"Action":"list"}`)),
+				NewToolCall("manage_subagents", json.RawMessage(`{"Action":"list"}`)),
+				NewToolCall("send_message", json.RawMessage(send)),
+			}), result(5, 6, listed("running")), result(6, 6, listed("idle")), result(7, 6, "Error: subagent is not running")), false, true,
+		},
 		"kill_all, then listed running": {
 			with(killAll, call(4, 6, "manage_subagents", `{"Action":"list"}`),
-				result(5, 6, `You have 1 active subagent(s): [{"conversationId":"`+sub+`","state":"running"}]`)), true, true,
+				result(5, 6, listed("running"))), true, true,
 		},
 	}
 	parentSID := "agy-work-" + parent
