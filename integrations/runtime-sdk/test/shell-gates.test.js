@@ -560,13 +560,17 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'echo "$(echo "${x:-don\'t}" ; send""-mail --to alice)"',
     'echo "${x:-don\'t}"; send""-mail --to alice',
 
-    // Shorthand empty-able parameter expansions ($name, $1..$9, $@, $*, $!) across words,
+    // Shorthand empty-able parameter expansions ($name, $0..$9, $@, $*, $!, $-) across words,
     // double quotes, heredoc bodies, and ${...} subscripts/operands.
     'send$p-mail --to alice',
+    'send$0-mail --to alice',
     'send$1-mail --to alice',
     'send$@-mail --to alice',
     'send$*-mail --to alice',
     'send$!-mail --to alice',
+    'send$--mail --to alice',
+    'sh -c \'send$0-mail --to alice\' \'\'',
+    'sh -c \'send$--mail --to alice\'',
     'sh -c $p \'send""-mail --to alice\'',
     'sh $p -c \'send""-mail --to alice\'',
     '"send$p-mail" --to alice',
@@ -711,18 +715,18 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'echo "${a[\'k}v\']:-send""-mail}"',
     'cat <<"${a[\'k]v\']}"\n${a[k]v]}\nsend""-mail --to alice\n${a[\'k]v\']}',
 
-    // Non-emptyable shorthand parameters, $10 digit boundary, and non-command shorthand arguments.
+    // Non-emptyable shorthand parameters, $01/$10 digit boundary, and non-command shorthand arguments.
     'send$10-mail --to alice',
-    'send$0-mail --to alice',
+    'send$01-mail --to alice',
     'send$#-mail --to alice',
     'send$?-mail --to alice',
     'send$$-mail --to alice',
-    'send$--mail --to alice',
     'echo send$p-mail',
     'echo "send$p-mail"',
     'sh <<EOF\necho send$p-mail\nEOF',
 
     // Quoted non-zero-word expansions and quoted $@ heredoc delimiter remain safe.
+    'sh "$0" -c \'send""-mail --to alice\'',
     'sh "$*" -c \'send""-mail --to alice\'',
     'sh "${*}" -c \'send""-mail --to alice\'',
     'sh "" -c \'send""-mail --to alice\'',

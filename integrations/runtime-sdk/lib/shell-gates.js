@@ -84,7 +84,7 @@ function readShortParam(s, start) {
     }
     return { raw: `$${name}`, end: i, at: false }
   }
-  if (/[1-9@*!]/.test(ch)) return { raw: `$${ch}`, end: start + 1, at: ch === '@' }
+  if (/[0-9@*!-]/.test(ch)) return { raw: `$${ch}`, end: start + 1, at: ch === '@' }
   return null
 }
 
