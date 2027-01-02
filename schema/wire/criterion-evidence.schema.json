@@ -59,6 +59,10 @@
         "head_oid": {
           "type": "string"
         },
+        "version_unverified": {
+          "type": "boolean",
+          "description": "Server-set when a PR artifact had no valid or observed head_oid; unverified artifacts are never treated as verified or merged proof."
+        },
         "build": {
           "type": "string"
         },

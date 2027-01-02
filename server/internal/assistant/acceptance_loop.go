@@ -86,7 +86,7 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	if v := t.Supervision; v != nil {
 		out.ReviewState = assistantwire.ReconcileReviewState(v.State)
 		out.UnverifiedCriteria = len(v.Criteria) != len(v.DoneWhen) || slices.ContainsFunc(v.Criteria, func(c db.TodoCriterion) bool {
-			return c.State != "met" || slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
+			return c.State != "met" || slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale || a.VersionUnverified })
 		})
 	}
 	ask, readable, ok := s.accept.Read(row.ID)

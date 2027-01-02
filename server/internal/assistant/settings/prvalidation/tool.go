@@ -2,10 +2,12 @@ package prvalidation
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -33,24 +35,53 @@ func (h funcHost) UpdatePRValidationSettings(ctx context.Context, fn func(*Setti
 	return h.update(ctx, fn)
 }
 
-// ValidateCriterionPR checks a kind "pr" criterion artifact URL and head_oid under s.
-// Standard GitHub PRs keep the strict head_oid requirement; URLs matching configured custom
-// prefixes are admitted without requiring an observed GitHub head_oid.
-func (s Settings) ValidateCriterionPR(a *assistantwire.CriterionArtifact, isGitHubPR bool, observedHead func(url string) string) error {
+// ValidateCriterionPR checks a kind "pr" criterion artifact URL and optional head_oid under s.
+// When head_oid is omitted or malformed, it tries observedHead; if still unavailable it admits
+// the artifact marked version_unverified so downstream logic never treats it as verified or merged.
+// A malformed caller-supplied head_oid is ignored and reported as a non-empty reminder warning.
+func (s Settings) ValidateCriterionPR(a *assistantwire.CriterionArtifact, isGitHubPR bool, observedHead func(url string) string) (string, error) {
 	isCustomPR := !isGitHubPR && s.MatchesPRURL(a.URL)
 	if !isGitHubPR && !isCustomPR {
 		if len(s.Prefixes()) > 0 {
-			return fmt.Errorf(`artifacts: pull-request URL required: kind "pr" takes a GitHub pull request (https://github.com/<owner>/<repo>/pull/<n>) or a URL matching assistant.pr_url_prefixes; put other merge requests in kind "url"`)
+			return "", fmt.Errorf(`artifacts: pull-request URL required: kind "pr" takes a GitHub pull request (https://github.com/<owner>/<repo>/pull/<n>) or a URL matching assistant.pr_url_prefixes; put other merge requests in kind "url"`)
 		}
-		return fmt.Errorf(`artifacts: pull-request URL required: kind "pr" takes a GitHub pull request (https://github.com/<owner>/<repo>/pull/<n>); put a merge request on another host in kind "url"`)
+		return "", fmt.Errorf(`artifacts: pull-request URL required: kind "pr" takes a GitHub pull request (https://github.com/<owner>/<repo>/pull/<n>); put a merge request on another host in kind "url"`)
 	}
-	if a.HeadOid == "" && observedHead != nil {
-		a.HeadOid = observedHead(a.URL)
+	a.VersionUnverified = false
+	var warning string
+	if raw := strings.TrimSpace(a.HeadOid); raw != "" {
+		if validPRCommitSHA(raw) {
+			a.HeadOid = strings.ToLower(raw)
+			return "", nil
+		}
+		a.HeadOid = ""
+		warning = `ignored invalid PR head_oid format (expected a 40- or 64-character hex SHA)`
 	}
-	if a.HeadOid == "" && !isCustomPR {
-		return fmt.Errorf("head_oid required when no PR head has been observed for this URL: pass the 40-character head SHA in \"head_oid\", or put the pull-request link in report \"evidence\" or a kind \"url\" artifact")
+	if observedHead != nil {
+		if obs := strings.TrimSpace(observedHead(a.URL)); obs != "" {
+			if validPRCommitSHA(obs) {
+				obs = strings.ToLower(obs)
+			}
+			a.HeadOid = obs
+			if warning != "" {
+				warning += "; filled from the observed PR head."
+			}
+			return warning, nil
+		}
 	}
-	return nil
+	a.VersionUnverified = true
+	if warning != "" {
+		warning += "; no observed PR head was found, so the PR artifact is marked version_unverified."
+	}
+	return warning, nil
+}
+
+func validPRCommitSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 // SetRequireDeliveryPR prepares a persona_settings change for assistant.require_delivery_pr.
