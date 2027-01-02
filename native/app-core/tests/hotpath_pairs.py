@@ -1,7 +1,7 @@
-"""Run the prebuilt Linux hot paths once, or pool untrimmed runs in A/B pairs (#53223, #53352).
+"""Run the prebuilt Linux hot paths once, or pool untrimmed runs in A/B pairs (#53223, #53352, #53494).
 
 Use the projection batch procedure in native/app-core/README.md. The six additional readers
-bring the totals to 546 warm and 96 first-use rows. Keep raw A1 B1 ... A6 B6 files in pair
+bring the totals to 666 warm and 120 first-use rows. Keep raw A1 B1 ... A6 B6 files in pair
 order for summary, alternating execution order and using one idle CPU for all subprocesses.
 """
 import argparse
@@ -56,8 +56,9 @@ def read(path):
     assert times.keys() == allocations.keys(), path
     # Preserve all previous controls. Require each new batch and first use on every host.
     hosts = ('rust', 'ffi_codec', 'ohos_codec', 'c11')
-    decisions = runpy.run_path(str(Path(__file__).with_name('hotpath_decisions.py')))
-    batches = decisions['BATCHES']
+    batches = {}
+    for script in ('hotpath_decisions.py', 'hotpath_handoffs.py'):
+        batches.update(runpy.run_path(str(Path(__file__).with_name(script)))['BATCHES'])
     expected = {f'{host}.{domain}.{name}' for host in hosts for domain, names in batches.items() for name in names}
     expected.update(f'first.{host}.{domain}' for host in hosts for domain in batches)
     assert expected <= times.keys() and len(times) == 430 + 72 + len(expected), path
