@@ -79,6 +79,24 @@ func PlanRequired(launcher string) error {
 	return i18n.Err("assistant-tasks.plan_mode_required", i18n.Args{"launcher": launcher})
 }
 
+// errWokenReading: an Agent started without a plan leaves no record of the turn that asked for it, so its later stages
+// would count as the conversation's own.
+var errWokenReading = errors.New("an external watch opened this turn, so agent_start starts no read-only work here; use task_plan, which keeps that work in plan mode until the user taps Start. Nothing was started")
+
+// CheckDirectReading refuses a read-only start without a plan that would not stay in plan: no card here asks the owner
+// about writing. woken says an external watch opened the caller's turn.
+func CheckDirectReading(capability, launcher string, params map[string]any, woken bool, trusted func() bool) error {
+	switch {
+	case capability != "readonly":
+		return nil
+	case woken:
+		return errWokenReading
+	case params["permission_mode"] != proto.ModePlan && !trusted():
+		return PlanRequired(launcher)
+	}
+	return nil
+}
+
 // HoldToPlan names plan for a read-only start that nobody the hub trusts approved, or refuses it (PlanRequired).
 func HoldToPlan(fit StartLauncher, launcher string, params map[string]any) error {
 	if fit.StartMode(proto.ModePlan) == "" {

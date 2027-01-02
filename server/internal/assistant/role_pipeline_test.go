@@ -1953,3 +1953,16 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	wAgain := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/resume", `{}`)
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
 }
+
+// A turn an external watch opened is over when a later stage starts, and only a plan remembers it.
+func TestAWokenTurnReadsOnlyThroughAPlan(t *testing.T) {
+	for _, woken := range []bool{false, true} {
+		s, f, _ := newDispatchService(t, true)
+		if woken {
+			s.noteExternalWatchWake("server", "conv1", "w_1", time.Now(), time.Now())
+		}
+		out, err := s.runTool(t.Context(), "server", "conv1", "agent_start", json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"Read the code.","capability":"readonly"}`))
+		require(t, (err != nil && strings.Contains(err.Error(), "use task_plan")) == woken && (len(f.starts) == 0) == woken, "woken %t: %d started: %s %v", woken, len(f.starts), out, err)
+		require(t, s.startsInPlan(t.Context(), "conv1", PlanTask{Readonly: true}) == woken, "woken %t: the plan does not remember it", woken)
+	}
+}
