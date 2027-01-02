@@ -547,4 +547,3 @@ func TestRepositoryStoreExposesOutlineStore(t *testing.T) {
 		t.Fatalf("GET /overview-outline with detached *repositorystore.Store = %d (%s), want 500", rec.Code, rec.Body.String())
 	}
 }
-
