@@ -87,11 +87,11 @@ type fakeExecutor struct{}
 func (*fakeExecutor) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
 	return pgconn.CommandTag{}, nil
 }
-func (*fakeExecutor) Query(context.Context, string, ...any) (pgx.Rows, error)   { return nil, nil }
-func (*fakeExecutor) QueryRow(context.Context, string, ...any) pgx.Row          { return nil }
-func (*fakeExecutor) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults    { return nil }
-func (*fakeExecutor) Transaction(context.Context, func(pgx.Tx) error) error     { return nil }
-func (*fakeExecutor) ReadSnapshot(context.Context, func(pgx.Tx) error) error    { return nil }
+func (*fakeExecutor) Query(context.Context, string, ...any) (pgx.Rows, error) { return nil, nil }
+func (*fakeExecutor) QueryRow(context.Context, string, ...any) pgx.Row        { return nil }
+func (*fakeExecutor) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults  { return nil }
+func (*fakeExecutor) Transaction(context.Context, func(pgx.Tx) error) error   { return nil }
+func (*fakeExecutor) ReadSnapshot(context.Context, func(pgx.Tx) error) error  { return nil }
 func (*fakeExecutor) TransactionContext(context.Context, func(context.Context, pgx.Tx) error) error {
 	return nil
 }
