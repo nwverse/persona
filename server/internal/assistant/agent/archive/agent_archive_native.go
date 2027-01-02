@@ -17,10 +17,10 @@ type nativeHost struct{ o *Owner }
 func (h nativeHost) Store() platform.Store           { return h.o.host.Store() }
 func (h nativeHost) Logf(format string, args ...any) { h.o.host.Logf(format, args...) }
 func (h nativeHost) NodeCall(ctx context.Context, m, method string, params, out any) error {
-	return h.o.host.NodeCall(ctx, m, method, params, out)
+	return h.o.nodeCall(ctx, m, method, params, out)
 }
 func (h nativeHost) PhysicalSession(m, id string) (proto.Session, bool) {
-	return h.o.host.PhysicalSession(m, id)
+	return h.o.physicalSession(m, id)
 }
 func (h nativeHost) RecordSessionSeenAt(ctx context.Context, m, id string, at time.Time) {
 	h.o.host.MarkSeen(ctx, m, id, at)

@@ -224,6 +224,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectScreenVideo(input: String): String
 
+    /** Offline quality projections only; Android Release has none of these symbols. */
+    @JvmStatic external fun projectScreenTierLadder(input: String): String
+
+    @JvmStatic external fun projectScreenTierSignals(input: String): String
+
+    @JvmStatic external fun projectScreenTierPolicy(input: String): String
+
     /** Off-thread host/debug only. JSON null is a result; an empty string is a failed call. */
     @JvmStatic external fun projectTodoWrites(input: String): String
 

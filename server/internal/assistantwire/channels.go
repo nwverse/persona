@@ -369,6 +369,29 @@ type FeishuMentionWake struct {
 	Images       []proto.Image  `json:"images,omitempty"`
 }
 
+func (w *FeishuMentionWake) MarshalJSON() ([]byte, error) {
+	type wire FeishuMentionWake
+	return json.Marshal(struct {
+		wire
+		LarkxChatID FeishuChatID `json:"larkx_chat_id"`
+	}{wire: wire(*w), LarkxChatID: w.SourceChatID})
+}
+
+func (w *FeishuMentionWake) UnmarshalJSON(data []byte) error {
+	type wire FeishuMentionWake
+	raw := struct {
+		*wire
+		LarkxChatID FeishuChatID `json:"larkx_chat_id"`
+	}{wire: (*wire)(w)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if w.SourceChatID == "" {
+		w.SourceChatID = raw.LarkxChatID
+	}
+	return nil
+}
+
 // FeishuFromMentionWake is the paired owner's structured mention handed over by the wake connector extension.
 const FeishuFromMentionWake = "mention_wake"
 
