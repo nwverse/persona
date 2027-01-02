@@ -151,11 +151,15 @@ nonisolated struct TriageComparable: Equatable, Sendable {
         Decision(section: core.section, rule: core.rule, last: JSON.parseDate(core.last) ?? .distantPast)
     }
 
-    static func groups(native snapshot: TriageShadowSnapshot, lookup: @escaping TodosLogic.SessionLookup) -> Groups {
+    static func nativeResult(_ snapshot: TriageShadowSnapshot,
+                             lookup: @escaping TodosLogic.SessionLookup) -> TodoTriageResult {
         let visible = visibleTodos(snapshot)
-        let result = TodoTriageLogic.triageTodos(visible, lookup: lookup, now: snapshot.now, restored: [:],
-                                                 quiet: true, calendar: snapshot.calendar, views: [:],
-                                                 allTodos: snapshot.todos)
+        return TodoTriageLogic.triageTodos(visible, lookup: lookup, now: snapshot.now, restored: [:],
+                                           quiet: true, calendar: snapshot.calendar, views: [:],
+                                           allTodos: snapshot.todos)
+    }
+
+    static func groups(native result: TodoTriageResult) -> Groups {
         var sections: [String: [[String]]] = [:]
         for section in TodoSection.allCases {
             let rows = result.groups(section).map { $0.members.map(\.id) }
@@ -163,6 +167,17 @@ nonisolated struct TriageComparable: Equatable, Sendable {
         }
         return Groups(sections: sections, open: result.open, shelved: result.shelved,
                       finished: result.finished, cancelled: result.cancelled)
+    }
+
+    /// Each member's own production placement, including superseded and roll-up decisions, by id.
+    static func placements(_ result: TodoTriageResult) -> [String: TodoTriage] {
+        var out: [String: TodoTriage] = [:]
+        for section in TodoSection.allCases {
+            for group in result.groups(section) {
+                for (id, triage) in group.triage { out[id] = triage }
+            }
+        }
+        return out
     }
 
     static func groups(core: TriageCoreGroups) -> Groups {
@@ -188,21 +203,74 @@ nonisolated struct TriageComparable: Equatable, Sendable {
         return out
     }
 
-    /// Counts derived from section membership the same way both implementations count a list, so a difference can be
-    /// attributed to ordinary or known-gap todos instead of a whole-snapshot flag.
-    static func counts(from sections: [String: [[String]]], todoByID: [String: TodoItem]) -> GroupCounts {
-        var open = 0, shelved = 0, finished = 0, cancelled = 0
+    /// The bucket one to-do contributes to a count total.
+    enum CountBucket: Equatable, Sendable {
+        case open, shelved, finished, cancelled
+    }
+
+    /// The production `TodoTriageLogic.triageTodos` count for one placement: cancelled and shelved by section, open by
+    /// `countsAsOpen`, and the rest finished.
+    static func nativeBucket(_ todo: TodoItem, _ triage: TodoTriage) -> CountBucket {
+        if triage.section == .cancelled { return .cancelled }
+        if triage.section == .shelved { return .shelved }
+        return TodoTriageLogic.countsAsOpen(todo, triage) ? .open : .finished
+    }
+
+    /// The shared core's `triage.rs` count for one placement: cancelled, shelved and done by section, `just_done` with
+    /// the `closed` rule finished, and the rest open.
+    static func coreBucket(_ decision: Decision) -> CountBucket {
+        switch decision.section {
+        case "cancelled": return .cancelled
+        case "shelved": return .shelved
+        case "done": return .finished
+        case "just_done" where decision.rule == "closed": return .finished
+        default: return .open
+        }
+    }
+
+    static func buckets(native todos: [TodoItem], placements: [String: TodoTriage]) -> [String: CountBucket] {
+        var out: [String: CountBucket] = [:]
+        for todo in todos {
+            guard let triage = placements[todo.id] else { continue }
+            out[todo.id] = nativeBucket(todo, triage)
+        }
+        return out
+    }
+
+    static func buckets(core decisions: [String: Decision], native placements: [String: TodoTriage],
+                        sections: [String: [[String]]]) -> [String: CountBucket] {
+        var sectionOf: [String: String] = [:]
         for (section, rows) in sections {
             for row in rows {
-                for id in row {
-                    switch section {
-                    case "cancelled": cancelled += 1
-                    case "shelved": shelved += 1
-                    case "done": finished += 1
-                    case "just_done": if todoByID[id]?.isConcern == true { finished += 1 } else { open += 1 }
-                    default: open += 1
-                    }
-                }
+                for id in row { sectionOf[id] = section }
+            }
+        }
+        var out: [String: CountBucket] = [:]
+        for (id, decision) in decisions {
+            let bucket = coreBucket(decision)
+            // Core's single-to-do operation always decides with superseded false, while its grouped rows apply
+            // coverage. A failed start that native supersedes and the core's rows place under done or just_done is
+            // counted finished by the core.
+            if bucket == .open, let placement = placements[id], placement.section == .done,
+               placement.rule == .superseded, sectionOf[id] == "done" || sectionOf[id] == "just_done" {
+                out[id] = .finished
+            } else {
+                out[id] = bucket
+            }
+        }
+        return out
+    }
+
+    /// Counts per to-do bucket, attributed from each to-do's own placement instead of its merged row's section.
+    static func counts(_ buckets: [String: CountBucket], ids: Set<String>) -> GroupCounts {
+        var open = 0, shelved = 0, finished = 0, cancelled = 0
+        for id in ids {
+            guard let bucket = buckets[id] else { continue }
+            switch bucket {
+            case .open: open += 1
+            case .shelved: shelved += 1
+            case .finished: finished += 1
+            case .cancelled: cancelled += 1
             }
         }
         return GroupCounts(open: open, shelved: shelved, finished: finished, cancelled: cancelled)
@@ -302,6 +370,8 @@ nonisolated enum TriageShadowComparator {
         if dueTimezone { add("due-date-timezone-gap") }
         if hasWait { add("wait-state-schema-gap") }
         if pendingCardGap { add("pending-card-state-gap") }
+        // Kept even when a decision matches so grouped counts attribute each to-do from its own core decision.
+        var coreDecisions: [String: TriageComparable.Decision] = [:]
         if !hasViews && !dueTimezone && !hasWait && !pendingCardGap {
             for todo in visible {
                 guard let todoJSON = todoJSONs[todo.id] else { continue }
@@ -317,6 +387,7 @@ nonisolated enum TriageShadowComparator {
                 catch { add("core-decode-error"); continue }
                 let native = TriageComparable.decision(todo, snapshot: snapshot, lookup: lookup)
                 let coreDecision = TriageComparable.decision(core: core)
+                coreDecisions[todo.id] = coreDecision
                 if native == coreDecision { continue }
                 // Known local-semantics gaps are named, never silently swallowed.
                 if todo.isConcern {
@@ -345,7 +416,8 @@ nonisolated enum TriageShadowComparator {
             let core: TriageCoreGroups
             do { core = try JSONDecoder().decode(TriageCoreGroups.self, from: Data(output.utf8)) }
             catch { add("core-decode-error"); return .init(compared: compared, rules: rules) }
-            let native = TriageComparable.groups(native: snapshot, lookup: lookup)
+            let nativeResult = TriageComparable.nativeResult(snapshot, lookup: lookup)
+            let native = TriageComparable.groups(native: nativeResult)
             let coreGroups = TriageComparable.groups(core: core)
             let nativeCounts = TriageComparable.GroupCounts(open: native.open, shelved: native.shelved,
                                                             finished: native.finished, cancelled: native.cancelled)
@@ -354,26 +426,40 @@ nonisolated enum TriageShadowComparator {
             let sectionsDiffer = native.sections != coreGroups.sections
             let countsDiffer = nativeCounts != coreCounts
             if sectionsDiffer || countsDiffer {
-                let todoByID = Dictionary(visible.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                let visibleIDs = Set(visible.map(\.id))
+                let nativePlacements = TriageComparable.placements(nativeResult)
+                let nativeBuckets = TriageComparable.buckets(native: visible, placements: nativePlacements)
+                let coreBuckets = TriageComparable.buckets(core: coreDecisions, native: nativePlacements,
+                                                           sections: coreGroups.sections)
                 let concernIDs = Set(visible.filter(\.isConcern).map(\.id))
                 let parkedIDs = Set(visible.filter { $0.supervision?.state == "parked" }.map(\.id))
                 let gapIDs = concernIDs.union(parkedIDs)
+                let ordinaryIDs = visibleIDs.subtracting(gapIDs)
                 let ordinaryNative = TriageComparable.sections(native.sections) { !gapIDs.contains($0) }
                 let ordinaryCore = TriageComparable.sections(coreGroups.sections) { !gapIDs.contains($0) }
                 let ordinarySectionsDiffer = ordinaryNative != ordinaryCore
-                let ordinaryCountsDiffer = TriageComparable.counts(from: ordinaryNative, todoByID: todoByID)
-                    != TriageComparable.counts(from: ordinaryCore, todoByID: todoByID)
+                let ordinaryCountsDiffer = ordinaryIDs.allSatisfy { nativeBuckets[$0] != nil && coreBuckets[$0] != nil }
+                    && TriageComparable.counts(nativeBuckets, ids: ordinaryIDs)
+                    != TriageComparable.counts(coreBuckets, ids: ordinaryIDs)
                 func gapDiffer(_ ids: Set<String>) -> Bool {
                     let n = TriageComparable.sections(native.sections) { ids.contains($0) }
                     let c = TriageComparable.sections(coreGroups.sections) { ids.contains($0) }
-                    return n != c || TriageComparable.counts(from: n, todoByID: todoByID)
-                        != TriageComparable.counts(from: c, todoByID: todoByID)
+                    if n != c { return true }
+                    guard ids.allSatisfy({ nativeBuckets[$0] != nil && coreBuckets[$0] != nil }) else { return false }
+                    return TriageComparable.counts(nativeBuckets, ids: ids)
+                        != TriageComparable.counts(coreBuckets, ids: ids)
                 }
                 let concernDiffer = !concernIDs.isEmpty && gapDiffer(concernIDs)
                 let parkedDiffer = !parkedIDs.isEmpty && gapDiffer(parkedIDs)
-                let derivedNative = TriageComparable.counts(from: native.sections, todoByID: todoByID)
-                let derivedCore = TriageComparable.counts(from: coreGroups.sections, todoByID: todoByID)
-                let countsInconsistent = nativeCounts != derivedNative || coreCounts != derivedCore
+                // Native and core totals each come from their own per-to-do placements; a mismatch between a
+                // reported total and its own placements is a count inconsistency, separate from a known gap.
+                let derivedNative = TriageComparable.counts(nativeBuckets, ids: visibleIDs)
+                let derivedCore = TriageComparable.counts(coreBuckets, ids: visibleIDs)
+                let nativeCountsConsistent = visibleIDs.allSatisfy { nativeBuckets[$0] != nil }
+                    ? nativeCounts == derivedNative : true
+                let coreCountsConsistent = visibleIDs.allSatisfy { coreBuckets[$0] != nil }
+                    ? coreCounts == derivedCore : true
+                let countsInconsistent = !nativeCountsConsistent || !coreCountsConsistent
 
                 if ordinarySectionsDiffer { add("group-sections") }
                 if countsDiffer, ordinaryCountsDiffer || countsInconsistent || (!concernDiffer && !parkedDiffer) {

@@ -81,7 +81,8 @@ func TestClaudeFragmentsMergeAndHashedState(t *testing.T) {
 	}
 	c := row.Counters
 	if c.Steps != 1 || c.OutN != 1 || c.Out != 100 || c.ReasonN != 1 || c.Reason != 1234 || c.Active != 1 ||
-		c.VisibleN != 1 || c.Visible != 1 || c.ToolN != 1 || c.Tools != 1 || c.ToolSteps != 1 || c.Multi != 0 ||
+		c.VisibleN != 1 || c.Visible != 1 || c.ReasonEstN != 1 || c.ReasonEst != 1 ||
+		c.ToolN != 1 || c.Tools != 1 || c.ToolSteps != 1 || c.Multi != 0 ||
 		c.Peak != 1 || c.TTFTN != 0 || c.EstimateN != 1 || c.EstimateTokens != 100 || c.EstimateMs != 2000 ||
 		c.TimedMulti != 0 {
 		t.Fatalf("unexpected merged counters: %+v", c)
@@ -239,6 +240,56 @@ func TestClaudeContradictoryZeroAndSyntheticAndTTFT(t *testing.T) {
 		c := sink.orderedRows()[0].Counters
 		if c.TTFTMs != 0 || c.EstimateMs != 0 {
 			t.Fatalf("negative interval must not emit timing: %+v", c)
+		}
+	})
+}
+
+func TestClaudeThinkingDurationAndEstimatedTokens(t *testing.T) {
+	t.Run("deduplicates per apiBlockIndex taking max and sums distinct slots", func(t *testing.T) {
+		st := map[string]any{"file": "file-hash"}
+		sink := newUpsertSink()
+		ParseClaude(claudeRequest("req-think", 0), st, sink.emit)
+
+		// Slot 0 initial partial snapshot (4 ASCII chars => 1 tok, 900ms).
+		frag0a := claudeAssistant(0, []any{map[string]any{"type": "thinking", "thinking": "abcd"}}, 1, "req-think", "msg-think", "", "m", "high", 0, 10)
+		frag0a["thinkingDurationMs"] = 900
+		ParseClaude(frag0a, st, sink.emit)
+
+		// Slot 0 updated snapshot takes max (12 ASCII chars => 3 tok, 1600ms).
+		frag0b := claudeAssistant(0, []any{map[string]any{"type": "thinking", "thinking": "abcd1234efgh"}}, 2, "req-think", "msg-think", "", "m", "high", 0, 20)
+		frag0b["thinkingDurationMs"] = 1600
+		ParseClaude(frag0b, st, sink.emit)
+
+		// Slot 0 older/smaller replay must not overwrite max.
+		frag0c := claudeAssistant(0, []any{map[string]any{"type": "thinking", "thinking": "ab"}}, 2, "req-think", "msg-think", "", "m", "high", 0, 20)
+		frag0c["thinkingDurationMs"] = 400
+		ParseClaude(frag0c, st, sink.emit)
+
+		// Slot 1 distinct thinking block sums cleanly (3 CJK runes => 2 tok, 500ms).
+		frag1 := claudeAssistant(1, []any{map[string]any{"type": "thinking", "thinking": "第一步"}}, 3, "req-think", "msg-think", "end_turn", "m", "high", 0, 50)
+		frag1["thinkingDurationMs"] = 500
+		ParseClaude(frag1, st, sink.emit)
+
+		c := sink.orderedRows()[0].Counters
+		// Contradictory zero thinking_tokens still suppresses ReasonN while keeping proxy telemetry.
+		if c.ReasonN != 0 || c.VisibleN != 1 || c.Visible != 1 ||
+			c.ReasonEstN != 1 || c.ReasonEst != 5 ||
+			c.ThinkMsN != 1 || c.ThinkMs != 2100 {
+			t.Fatalf("unexpected thinking proxy counters: %+v", c)
+		}
+	})
+
+	t.Run("ignores non-positive and over-cap thinkingDurationMs", func(t *testing.T) {
+		st := map[string]any{"file": "file-hash"}
+		sink := newUpsertSink()
+		for i, badMs := range []int{0, -100, MaxThinkMs + 1} {
+			rec := claudeAssistant(i, []any{map[string]any{"type": "text", "text": "ok"}}, i+1, "req-bad-think", "msg-bad-think", "end_turn", "m", "high", nil, 10)
+			rec["thinkingDurationMs"] = badMs
+			ParseClaude(rec, st, sink.emit)
+		}
+		c := sink.orderedRows()[0].Counters
+		if c.ThinkMsN != 0 || c.ThinkMs != 0 {
+			t.Fatalf("invalid thinkingDurationMs must be ignored: %+v", c)
 		}
 	})
 }

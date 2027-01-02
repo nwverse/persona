@@ -11,8 +11,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -151,13 +151,13 @@ func TestLateReceiptScheduleProperties(t *testing.T) {
 				want = local
 			}
 			if want == "" {
-				if row.State != db.AssistantStartOpUnknown || got.Code == 200 || joined.Code == 200 {
+				if row.State != startopstore.AssistantStartOpUnknown || got.Code == 200 || joined.Code == 200 {
 					rt.Fatalf("no proof: %v, %d/%d", row.State, got.Code, joined.Code)
 				}
 				return
 			}
 			var result storedResult
-			if row.State != db.AssistantStartOpDone || json.Unmarshal(row.Result, &result) != nil || result.Status != 200 || string(result.Body) != want || got.Code != 200 || got.Body.String() != want {
+			if row.State != startopstore.AssistantStartOpDone || json.Unmarshal(row.Result, &result) != nil || result.Status != 200 || string(result.Body) != want || got.Code != 200 || got.Body.String() != want {
 				rt.Fatalf("stored=%s relay=%d %s want=%s", result.Body, got.Code, got.Body, want)
 			}
 			if abandonDuplicate && joined.Code != 502 || !abandonDuplicate && (joined.Code != 200 || joined.Body.String() != want) {
@@ -177,11 +177,11 @@ func TestLateReceiptScheduleProperties(t *testing.T) {
 
 type readbackStore struct {
 	Store
-	row *db.AssistantStartOp
+	row *startopstore.AssistantStartOp
 	err error
 }
 
-func (s readbackStore) AssistantStartOp(context.Context, proto.StartOpID) (*db.AssistantStartOp, error) {
+func (s readbackStore) AssistantStartOp(context.Context, proto.StartOpID) (*startopstore.AssistantStartOp, error) {
 	return s.row, s.err
 }
 
@@ -193,7 +193,7 @@ func TestLateReceiptNeedsDurableWinner(t *testing.T) {
 	}
 	for _, change := range []string{"expired", "error", "absent", "id", "caller", "digest", "target", "pending", "unknown", "invalid"} {
 		t.Run(change, func(t *testing.T) {
-			st := readbackStore{row: &db.AssistantStartOp{OpID: id, Caller: "caller", Digest: "digest", TargetMachineID: "first", State: db.AssistantStartOpDone, Result: raw}}
+			st := readbackStore{row: &startopstore.AssistantStartOp{OpID: id, Caller: "caller", Digest: "digest", TargetMachineID: "first", State: startopstore.AssistantStartOpDone, Result: raw}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			switch change {
@@ -212,9 +212,9 @@ func TestLateReceiptNeedsDurableWinner(t *testing.T) {
 			case "target":
 				st.row.TargetMachineID = "other"
 			case "pending":
-				st.row.State = db.AssistantStartOpPending
+				st.row.State = startopstore.AssistantStartOpPending
 			case "unknown":
-				st.row.State = db.AssistantStartOpUnknown
+				st.row.State = startopstore.AssistantStartOpUnknown
 			case "invalid":
 				st.row.Result = nil
 			}
@@ -316,14 +316,14 @@ type interruptedFinishStore struct {
 	reads  atomic.Int32
 }
 
-func (s *interruptedFinishStore) FinishAssistantStartOp(ctx context.Context, id proto.StartOpID, state db.AssistantStartOpState, raw []byte) (bool, error) {
+func (s *interruptedFinishStore) FinishAssistantStartOp(ctx context.Context, id proto.StartOpID, state startopstore.AssistantStartOpState, raw []byte) (bool, error) {
 	if s.commit {
 		_, _ = s.MemStore.FinishAssistantStartOp(ctx, id, state, raw)
 	}
 	return false, errors.New("write response lost")
 }
 
-func (s *interruptedFinishStore) AssistantStartOp(ctx context.Context, id proto.StartOpID) (*db.AssistantStartOp, error) {
+func (s *interruptedFinishStore) AssistantStartOp(ctx context.Context, id proto.StartOpID) (*startopstore.AssistantStartOp, error) {
 	if s.reads.Add(1) == 3 { // original readback, joined lookup, then a failed poll
 		return nil, errors.New("poll failed")
 	}

@@ -109,6 +109,14 @@ func (h *pagesHost) routinesOption() Option {
 	return WithPageRoutines(func() PageRoutines { return pagesHostRoutines{} })
 }
 
+func (h *pagesHost) options(extra ...Option) []Option {
+	opts := []Option{
+		h.routinesOption(),
+		WithViewSettings(h.ViewSettings),
+	}
+	return append(opts, extra...)
+}
+
 func noPageRoutine(routineID string) {
 	if routineID != "" {
 		panic("views test host: page routine " + routineID + " needs the root's schedule")
@@ -141,7 +149,7 @@ func pagesTestService(t *testing.T) (*Component, *pagesHost, *db.DB) {
 	f.base.SetWebBase("https://hub.example.com")
 	on := true
 	h := &pagesHost{fakeHub: f, store: repositorystore.New(database), set: pagesSettings{Dashboards: &on}}
-	return New(h, h.routinesOption()), h, database
+	return New(h, h.options()...), h, database
 }
 
 // setSettings is the root's setSettings for the views: fn applied to the settings the host answers from, read again

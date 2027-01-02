@@ -33,6 +33,7 @@ func (host failedRoutineHost) newComponent() *Component {
 			return failedRoutineTimes{slotPageRoutines: slotPageRoutines{id: host.id}, failedAt: host.failedAt}
 		}),
 		WithSchedule(func() ScheduleRefresh { return host }),
+		WithViewSettings(host.ViewSettings),
 	)
 }
 

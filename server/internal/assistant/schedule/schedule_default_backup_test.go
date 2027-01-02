@@ -133,7 +133,7 @@ func TestScheduleDefaultProbe(t *testing.T) {
 	task.Cwd = "/workspace"
 	setTasks(c, task)
 	setScheduleChain(t, c, "workout-cli")
-	book := c.host.Models().PurposeHealthState()
+	book := c.modelsComp().PurposeHealthState()
 	now := task.At
 	book.Now = func() time.Time { return now }
 	key := models.PurposeHealthKey{Purpose: models.PurposeScheduleDefault, Provider: "launcher.workout-cli"}

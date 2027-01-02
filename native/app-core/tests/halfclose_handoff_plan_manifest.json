@@ -1,0 +1,55 @@
+{
+  "port_halfclose": {
+    "control": [
+      "canonical_eof",
+      "structural_whitespace_eof",
+      "escaped_string_eof",
+      "unicode_escape_leading_plus",
+      "unicode_escape_leading_minus",
+      "unicode_escape_fullwidth_digit",
+      "unicode_escape_arabic_indic_digit",
+      "exact_256_bytes_eof",
+      "internal_space_in_value",
+      "internal_space_in_key",
+      "uppercase_key",
+      "uppercase_value",
+      "extra_field",
+      "duplicate_key_same_value",
+      "duplicate_key_override",
+      "trailing_tokens",
+      "empty_object",
+      "non_string_value",
+      "plain_text_eof",
+      "oversized_257_bytes_eof"
+    ],
+    "sequence": [
+      "single_eof_after_data",
+      "duplicate_eof_aborts",
+      "binary_after_eof_aborts",
+      "invalid_first_frame_aborts",
+      "oversized_first_frame_aborts"
+    ]
+  },
+  "handoff_todo_sync": [
+    "behind-watermark-stays-starting",
+    "caught-up-and-still-missing-is-gone",
+    "newer-list-also-proves-absence",
+    "read-in-flight-never-gone",
+    "placement-wait-precedes-gone",
+    "no-successful-list-yet",
+    "legacy-explicit-refetch-and-grace-elapsed",
+    "legacy-grace-window-not-elapsed",
+    "mixed-fleet-without-list-watermark-uses-legacy-proof",
+    "legacy-without-explicit-refetch",
+    "legacy-refetch-in-flight-after-grace"
+  ],
+  "plan_snapshot": [
+    "task_tools_create_update_complete",
+    "failed_refused_unknown_and_unanswered_calls_change_nothing",
+    "a_deleted_task_goes",
+    "a_task_list_in_text_replaces_the_list_and_known_tasks_keep_their_subject",
+    "a_task_list_in_json_keeps_the_status_of_an_entry_that_names_none",
+    "a_task_list_as_a_bare_array_replaces_the_list_and_an_empty_one_clears_it",
+    "todo_write_and_the_task_tools_share_one_plan"
+  ]
+}

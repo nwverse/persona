@@ -44,6 +44,7 @@ class AndroidPackageReportTests(unittest.TestCase):
                     self.assertNotIn('snapshot-replay', features, target)
                     self.assertNotIn('lookup-background-presets', features, target)
                     self.assertNotIn('handoff-replay', features, target)
+                    self.assertNotIn('halfclose-handoff-plan', features, target)
 
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,6 +175,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectPreviewHandoff', 'persona_core_project_preview_handoff',
                                'Java_persona_core_rustcore_NativeBridge_projectPlanContinuation', 'persona_core_project_plan_continuation',
                                'Java_persona_core_rustcore_NativeBridge_projectPersonaCards', 'persona_core_project_persona_cards',
+                               'Java_persona_core_rustcore_NativeHandoffReplay_projectPortHalfclose', 'persona_core_project_port_halfclose',
+                               'Java_persona_core_rustcore_NativeHandoffReplay_projectHandoffTodoSync', 'persona_core_project_handoff_todo_sync',
+                               'Java_persona_core_rustcore_NativeHandoffReplay_projectPlanSnapshot', 'persona_core_project_plan_snapshot',
                                'Java_persona_core_rustcore_NativeBridge_projectSpeakersNames', 'persona_core_project_speakers_names',
                                'Java_persona_core_rustcore_NativeBridge_projectMinutesOverview', 'persona_core_project_minutes_overview',
                                'Java_persona_core_rustcore_NativeBridge_projectMinutesDebates', 'persona_core_project_minutes_debates',

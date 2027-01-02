@@ -939,6 +939,12 @@ export_replay!(persona_core_project_preview_handoff, preview_handoff, REPLAY_LIM
 export_replay!(persona_core_project_plan_continuation, plan_continuation, REPLAY_LIMIT);
 #[cfg(feature = "handoff-replay")]
 export_replay!(persona_core_project_persona_cards, persona_cards, REPLAY_LIMIT);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(persona_core_project_port_halfclose, port_halfclose, REPLAY_LIMIT);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(persona_core_project_handoff_todo_sync, handoff_todo_sync, REPLAY_LIMIT);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(persona_core_project_plan_snapshot, plan_snapshot, REPLAY_LIMIT);
 
 #[cfg(feature = "meeting-replay")]
 export_replay!(persona_core_project_speakers_names, speakers_names, REPLAY_LIMIT);

@@ -864,13 +864,13 @@ func (s *Component) RestoreDelayedWaits(ctx context.Context) bool {
 		case DelayedReceiptRecheck:
 			if w.Receipt != nil && w.Claim == "" {
 				s.delayedRestored[w.ID] = true
-				s.host.ArmReceiptRecheck(w, true)
+				s.armReceiptRecheck(w, true)
 			}
 		case DelayedFanoutWake:
 			if w.Fanout != nil && w.Claim == "" {
 				s.ensureFanoutLoaded(ctx)
 				s.delayedRestored[w.ID] = true
-				s.host.ArmFanoutWake(w, true)
+				s.armFanoutWake(w, true)
 			}
 		}
 	}

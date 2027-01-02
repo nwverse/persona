@@ -4104,7 +4104,7 @@ Unlike iOS, Android can switch the assistant machine. Warn "Memory and chat hist
 
 ## Tests
 
-Running them is in `docs/operations/testing.md`; the scheduler's tests are in `server/internal/assistant/schedule_test.go`
+Running them is in `docs/operations/testing.md`; the scheduler's tests are in `server/internal/assistant/schedule/integration/schedule_test.go`
 (`TestNextRun`, `TestParseWhen`, `TestScheduleAcrossHubRestart`), the app's in `AssistantScheduleTests`, `AssistantRoutinesModelTests`
 and the UI suite `AssistantProfileTests`, and the 2026-10-26 to 2026-10-30 measurements in `docs/archive/assistant/assistant-records.md`.
 

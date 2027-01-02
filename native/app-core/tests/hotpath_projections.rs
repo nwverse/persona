@@ -16,10 +16,16 @@ fn project(name: &str) -> readers::Project {
         "screen_tier_ladder" => screen_tiers::ladder::project_json,
         "screen_tier_signals" => screen_tiers::signals::project_json,
         "screen_tier_policy" => screen_tiers::policy::project_json,
+        "meeting_echo" => domain::meeting_echo::project_json,
+        "meeting_transcription_problems" => domain::meeting_transcription_problems::project_json,
+        "capability_matrix" => domain::capability_matrix::project_json,
+        "speakers_align" => domain::speakers_align::project_json,
+        "agent_highlights" => domain::agent_highlights::project_json,
+        "todo_push" => domain::todo_push::project_json,
         _ => panic!("unknown projection"),
     }
 }
 
 pub(super) fn measure<T: AsRef<[u8]>>(prefix: &str, call: impl Fn(readers::Project, &str) -> T) {
-    readers::measure_suite(prefix, "hotpath_projections.py", project, call);
+    readers::measure_suite(prefix, "hotpath_projections.py", 15, project, call);
 }

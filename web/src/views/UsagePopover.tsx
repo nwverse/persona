@@ -12,6 +12,7 @@ import { getState } from "../lib/store";
 import { balanceEmpty, balanceText } from "../lib/usage-balance";
 import { useCloseOnBack } from "../lib/back-close";
 import { useUsageAlertAt } from "../lib/sidebar-usage";
+import { maskUsageAccountText, setUsageAccountsHidden, usageAccountsHidden, useUsageAccountsHidden } from "../lib/usage-account-mask";
 import { refreshUsageWindows } from "../lib/usage-refresh";
 import { AGY_QUOTA_COOLDOWN_MS, checkAGYQuota, readUsageWindows } from "../lib/manual-quota";
 import { accountPace } from "../lib/usage-pace";
@@ -49,6 +50,7 @@ import { reducedMotion } from "../ui/motion";
 import { NARROW_QUERY, returnFocus, useMedia } from "../ui/overlay";
 import { PanelHeader } from "../ui/PanelHeader";
 import { TONE_BG, TONE_TEXT } from "./UsageBars";
+import { UsageAccountText } from "./UsageAccountText";
 import { USAGE_SEGMENT_TRACK_CLASS, usageSegmentOptionClass } from "./SidebarLazyAtoms";
 import { Meter } from "./UsageMeter";
 export { Meter };
@@ -56,6 +58,7 @@ import { UsageUnconnectedLoader } from "./UsageUnconnectedLoader";
 import { usePublicUIPlacements } from "../lib/ui-placements-client";
 import {
   projectUsagePopover,
+  USAGE_HIDE_ACCOUNTS,
   USAGE_PINNED_BAR,
   USAGE_REFRESH,
   USAGE_RESET_TIMELINE,
@@ -747,6 +750,11 @@ export function UsagePopover({
   );
 
   const persistedScale = useUsagePercentScale();
+  const hideAccountsButton = useUsageHideAccountsControl(
+    publicPlacements,
+    narrow ? "compact" : "regular",
+    accounts.length > 0,
+  );
   const [localScale, setLocalScale] = useState<UsagePercentScale | undefined>(defaultPercentScale);
   const percentScale: UsagePercentScale = defaultPercentScale !== undefined ? (localScale ?? defaultPercentScale) : persistedScale;
   const pickPercentScale = useCallback(
@@ -903,6 +911,8 @@ export function UsagePopover({
                 <IconButton data-ui-placement={USAGE_REFRESH} icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
               </span>
             ) : null;
+          case USAGE_HIDE_ACCOUNTS:
+            return hideAccountsButton;
           case USAGE_SCALE_TOGGLE:
             return usagePlacement.showScaleToggle && hasAnyScaleData ? (
               <UsageScaleToggle key={id} placementId={USAGE_SCALE_TOGGLE} scale={percentScale} onPick={pickPercentScale} />
@@ -1088,6 +1098,33 @@ export function UsagePopover({
 
 const EMPTY_PANEL_UNCONNECTED: readonly UnconnectedProvider[] = [];
 
+function useUsageHideAccountsControl(
+  placements: ReturnType<typeof usePublicUIPlacements>,
+  formFactor: "compact" | "regular",
+  hasAccounts: boolean,
+) {
+  const accountsHidden = useUsageAccountsHidden();
+  const toggleHideAccounts = useCallback(() => setUsageAccountsHidden(!usageAccountsHidden()), []);
+  const usagePlacement = useMemo(
+    () => projectUsagePopover(placements, formFactor),
+    [placements, formFactor],
+  );
+  const hideAccountsButton = usagePlacement.showHideAccounts && hasAccounts ? (
+    <span key={USAGE_HIDE_ACCOUNTS} data-usage-hide-accounts data-ui-placement={USAGE_HIDE_ACCOUNTS} className="shrink-0">
+      <IconButton
+        data-ui-placement={USAGE_HIDE_ACCOUNTS}
+        icon={accountsHidden ? "eye-off" : "eye"}
+        size={24}
+        iconSize={13}
+        label={tr(accountsHidden ? "usage.show_accounts" : "usage.hide_accounts")}
+        pressed={accountsHidden}
+        onClick={toggleHideAccounts}
+      />
+    </span>
+  ) : null;
+  return hideAccountsButton;
+}
+
 function UsageScaleToggle({ scale, onPick, placementId }: { scale: UsagePercentScale; onPick: (scale: UsagePercentScale) => void; placementId?: string }) {
   return (
     <div
@@ -1167,6 +1204,7 @@ function ProviderCard({
   className?: string;
 }) {
   const title = providerTitle(g.provider);
+  const accountsHidden = useUsageAccountsHidden();
   const headerAge = g.sampledAt ? sampleAge(g.sampledAt, now) : "";
   const compactPlan = compact ? formatPlanLabel(g.accounts[0]?.plan) : "";
   const mergedPlan = Boolean(compactPlan) && shouldMergeSingleAccountHeader(g, `${title} ${compactPlan}`);
@@ -1208,8 +1246,8 @@ function ProviderCard({
           <AgentMark agent={g.provider} label={title} size={14} decorative className="text-ink" />
           <AliasName account={singleAcct} name={title}><h3 className="truncate text-meta font-semibold text-ink">{title}</h3></AliasName>
           {mergedSingle && singlePlan && (
-            <span data-usage-plan className={cx("truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2", compact ? "max-w-1/2" : "max-w-36 shrink-0")} title={singlePlan}>
-              {singlePlan}
+            <span data-usage-plan className={cx("truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2", compact ? "max-w-1/2" : "max-w-36 shrink-0")} title={maskUsageAccountText(singlePlan, accountsHidden)}>
+              <UsageAccountText text={singlePlan} hidden={accountsHidden} />
             </span>
           )}
           {(g.accounts.length > 1 || g.historicalReadings.length > 0) && (
@@ -1231,8 +1269,10 @@ function ProviderCard({
             {mergedSingle && singleShowPin && (
               <PinToggle
                 pinned={singlePinned}
-                pinAttr={singleAcct.id}
-                label={singlePinned ? tr("usage.unpin_account", { name: singleAcct.name }) : tr("usage.pin_account", { name: singleAcct.name })}
+                pinAttr={maskUsageAccountText(singleAcct.id, accountsHidden)}
+                label={singlePinned
+                  ? tr("usage.unpin_account", { name: maskUsageAccountText(singleAcct.name, accountsHidden) })
+                  : tr("usage.pin_account", { name: maskUsageAccountText(singleAcct.name, accountsHidden) })}
                 onClick={() => togglePinnedUsageAccount(singleAcct.id)}
                 className="usage-row-action"
               />
@@ -1330,6 +1370,11 @@ export function UsagePanel({
   );
 
   const persistedScale = useUsagePercentScale();
+  const hideAccountsButton = useUsageHideAccountsControl(
+    publicPlacements,
+    narrow ? "compact" : "regular",
+    accounts.length > 0,
+  );
   const [localScale, setLocalScale] = useState<UsagePercentScale | undefined>(defaultPercentScale);
   const percentScale: UsagePercentScale = defaultPercentScale !== undefined ? (localScale ?? defaultPercentScale) : persistedScale;
   const pickPercentScale = useCallback(
@@ -1390,6 +1435,9 @@ export function UsagePanel({
                     <IconButton icon="retry" size={24} iconSize={13} label={tr("usage.refresh_now")} active={refreshStatus === "loading"} onClick={refreshNow} />
                   </span>
                 ) : null;
+              }
+              if (id === USAGE_HIDE_ACCOUNTS) {
+                return hideAccountsButton;
               }
               if (id === USAGE_SCALE_TOGGLE) {
                 return hasAnyScaleData ? (
@@ -1478,11 +1526,16 @@ interface CardWindowAlign {
   hasPinnedWindow: boolean;
 }
 
-function windowPinLabel(name: string, w: UsageWindow, pinned: boolean): string {
-  const scope = w.model?.trim()
+function safeWindowPinAttr(safeId: string, pinId: string, w: UsageWindow, accountsHidden: boolean): string {
+  return accountsHidden ? maskUsageAccountText(usageWindowPinId(safeId, w), true) : pinId;
+}
+
+function windowPinLabel(name: string, w: UsageWindow, pinned: boolean, accountsHidden = false): string {
+  const rawScope = w.model?.trim()
     || (w.title?.trim() && w.title.trim().toLowerCase() !== w.label.trim().toLowerCase() ? w.title.trim() : "")
     || w.group?.trim()
     || "";
+  const scope = rawScope ? maskUsageAccountText(rawScope, accountsHidden) : "";
   if (scope) {
     return pinned
       ? tr("usage.unpin_window_model", { name, window: w.label, model: scope })
@@ -1544,10 +1597,11 @@ function AliasButton({
   iconSize?: number;
   className?: string;
 }) {
+  const accountsHidden = useUsageAccountsHidden();
   if (!canAliasUsageAccount(account)) return null;
-  const label = tr("usage.edit_alias", { name: account.alias ?? account.name });
+  const label = tr("usage.edit_alias", { name: maskUsageAccountText(account.alias ?? account.name, accountsHidden) });
   return (
-    <span data-usage-alias={account.id} className={cx("shrink-0 transition-opacity", className)}>
+    <span data-usage-alias={maskUsageAccountText(account.id, accountsHidden)} className={cx("shrink-0 transition-opacity", className)}>
       <IconButton icon="pencil" size={size} iconSize={iconSize} label={label} onClick={() => onEdit(account)} />
     </span>
   );
@@ -1652,7 +1706,12 @@ function AccountSection({
 }) {
   const [staleOverlapOpen, setStaleOverlapOpen] = useState(false);
   const detailsId = useId();
+  const accountsHidden = useUsageAccountsHidden();
   const name = a.alias ?? a.name;
+  const safeName = maskUsageAccountText(name, accountsHidden);
+  const safeOverlap = overlapWith ? maskUsageAccountText(overlapWith, accountsHidden) : "";
+  const safeAccountLabel = a.account_label ? maskUsageAccountText(a.account_label, accountsHidden) : undefined;
+  const safeId = maskUsageAccountText(a.id, accountsHidden);
   const from = sourceNames(a);
   const plan = planNote(a);
   const pinned = pinnedSet.has(a.id);
@@ -1686,7 +1745,7 @@ function AccountSection({
             <div key={`plain:${idx}`} className="flex flex-col gap-1.5">
               {section.windows.map((w) => {
                 const pinId = usageWindowPinId(a.id, w);
-                return <WindowRow key={windowKey(w)} name={name} w={w} stale={Boolean(a.stale)} scale={scale} now={now} pinId={pinId} pinned={pinnedSet.has(pinId)} align={align} />;
+                return <WindowRow key={windowKey(w)} name={safeName} w={w} stale={Boolean(a.stale)} scale={scale} now={now} pinId={pinId} pinAttr={safeWindowPinAttr(safeId, pinId, w, accountsHidden)} pinned={pinnedSet.has(pinId)} align={align} />;
               })}
             </div>
           );
@@ -1696,34 +1755,36 @@ function AccountSection({
           return (
             <WindowRow
               key={windowKey(section.window)}
-              name={name}
+              name={safeName}
               w={section.window}
               inlineModel={section.model}
               stale={Boolean(a.stale)}
               scale={scale}
               now={now}
               pinId={pinId}
+              pinAttr={safeWindowPinAttr(safeId, pinId, section.window, accountsHidden)}
               pinned={pinnedSet.has(pinId)}
               align={align}
             />
           );
         }
         const groupMark = section.source === "model" ? modelMarkAgent(section.title) : undefined;
+        const safeGroupTitle = maskUsageAccountText(section.title, accountsHidden);
         return (
-          <div key={section.key} data-usage-window-group={section.title} className="flex flex-col gap-1 border-l-2 border-line pl-2">
+          <div key={section.key} data-usage-window-group={safeGroupTitle} className="flex flex-col gap-1 border-l-2 border-line pl-2">
             <div
               data-usage-group-title
-              data-usage-model={section.source === "model" ? section.title : undefined}
+              data-usage-model={section.source === "model" ? safeGroupTitle : undefined}
               className="flex items-center gap-1 truncate text-submeta font-medium text-ink-2"
-              title={section.title}
+              title={safeGroupTitle}
             >
               {groupMark && <AgentMark agent={groupMark} size={11} decorative className="text-ink" />}
-              <span className="min-w-0 truncate">{section.title}</span>
+              <span className="min-w-0 truncate"><UsageAccountText text={section.title} hidden={accountsHidden} /></span>
             </div>
             <div className="flex flex-col gap-1">
               {section.windows.map((w) => {
                 const pinId = usageWindowPinId(a.id, w);
-                return <WindowRow key={windowKey(w)} name={name} w={w} groupContext={section.title} stale={Boolean(a.stale)} scale={scale} now={now} pinId={pinId} pinned={pinnedSet.has(pinId)} align={align} />;
+                return <WindowRow key={windowKey(w)} name={safeName} w={w} groupContext={section.title} stale={Boolean(a.stale)} scale={scale} now={now} pinId={pinId} pinAttr={safeWindowPinAttr(safeId, pinId, w, accountsHidden)} pinned={pinnedSet.has(pinId)} align={align} />;
               })}
             </div>
           </div>
@@ -1734,24 +1795,24 @@ function AccountSection({
 
   if (collapseStaleOverlap && overlapWith) {
     const staleSummary = tr("usage.overlap_stale_summary", { name: overlapWith });
-    const fullTip = [name, acctAge ? tr("usage.stale_age", { age: acctAge }) : "", tr("usage.overlap_hint_title", { name: overlapWith })].filter(Boolean).join(" · ");
+    const fullTip = [safeName, acctAge ? tr("usage.stale_age", { age: acctAge }) : "", tr("usage.overlap_hint_title", { name: safeOverlap })].filter(Boolean).join(" · ");
     return (
-      <section aria-label={name} data-usage-stale="true" data-usage-stale-overlap={staleOverlapOpen ? "expanded" : "collapsed"} className="flex flex-col gap-1">
+      <section aria-label={safeName} data-usage-stale="true" data-usage-stale-overlap={staleOverlapOpen ? "expanded" : "collapsed"} className="flex flex-col gap-1">
         <div className="flex items-center gap-1">
           <AliasName account={a} name={name}>
             <button
               type="button"
               data-usage-stale-overlap-toggle
               aria-expanded={staleOverlapOpen}
-              aria-label={staleOverlapOpen ? tr("usage.overlap_stale_hide", { name }) : tr("usage.overlap_stale_show", { name })}
+              aria-label={staleOverlapOpen ? tr("usage.overlap_stale_hide", { name: safeName }) : tr("usage.overlap_stale_show", { name: safeName })}
               title={fullTip}
               onClick={() => setStaleOverlapOpen((v) => !v)}
               className="flex min-w-0 flex-1 items-center gap-1.5 rounded-control px-1 py-0.5 text-left text-submeta text-ink-3 transition-colors hover:bg-hover/60"
             >
               <Icon name="info" size={11} className="shrink-0" />
-              <span className="max-w-[42%] shrink-0 truncate font-medium text-ink-2">{name}</span>
+              <span className="max-w-[42%] shrink-0 truncate font-medium text-ink-2"><UsageAccountText text={name} hidden={accountsHidden} /></span>
               <span data-usage-overlap-hint className="min-w-0 flex-1 truncate text-ink-3">
-                {staleSummary}
+                <UsageAccountText text={staleSummary} hidden={accountsHidden} />
               </span>
               <span aria-hidden className={cx("inline-flex shrink-0 items-center transition-transform", staleOverlapOpen ? "rotate-180" : "-rotate-90")}>
                 <Icon name="chevron" size={10} />
@@ -1762,8 +1823,8 @@ function AccountSection({
           {pinned && (
             <PinToggle
               pinned={pinned}
-              pinAttr={a.id}
-              label={tr("usage.unpin_account", { name })}
+              pinAttr={safeId}
+              label={tr("usage.unpin_account", { name: safeName })}
               onClick={() => togglePinnedUsageAccount(a.id)}
             />
           )}
@@ -1774,7 +1835,7 @@ function AccountSection({
               <span className="flex min-w-0 items-center gap-1.5">
                 {plan && (
                   <span data-usage-plan className="shrink-0 whitespace-nowrap rounded-chip bg-inset px-1.5 py-px font-medium text-ink-2">
-                    {plan}
+                    <UsageAccountText text={plan} hidden={accountsHidden} />
                   </span>
                 )}
                 {from.length > 0 && (
@@ -1788,8 +1849,8 @@ function AccountSection({
                 {showPin && !pinned && (
                   <PinToggle
                     pinned={false}
-                    pinAttr={a.id}
-                    label={tr("usage.pin_account", { name })}
+                    pinAttr={safeId}
+                    label={tr("usage.pin_account", { name: safeName })}
                     onClick={() => togglePinnedUsageAccount(a.id)}
                   />
                 )}
@@ -1797,8 +1858,8 @@ function AccountSection({
             </div>
             {useLine}
             {problem && <div className="text-submeta leading-snug text-orange">{problem}</div>}
-            {a.headline?.trim() && <div data-usage-headline className="text-submeta leading-snug text-ink-2">{a.headline.trim()}</div>}
-            {a.notice?.trim() && <div data-usage-notice className="text-submeta leading-snug text-ink-3">{a.notice.trim()}</div>}
+            {a.headline?.trim() && <div data-usage-headline className="text-submeta leading-snug text-ink-2"><UsageAccountText text={a.headline.trim()} hidden={accountsHidden} /></div>}
+            {a.notice?.trim() && <div data-usage-notice className="text-submeta leading-snug text-ink-3"><UsageAccountText text={a.notice.trim()} hidden={accountsHidden} /></div>}
             {renderBody()}
           </div>
         </Collapse>
@@ -1810,7 +1871,7 @@ function AccountSection({
   const hasSubMeta = hasDetails || Boolean(overlapWith || problem || a.headline?.trim() || a.notice?.trim());
   return (
     <section
-      aria-label={name}
+      aria-label={safeName}
       data-usage-stale={a.stale ? "true" : undefined}
       data-usage-merged-header={mergedHeader ? "true" : undefined}
       className="flex flex-col gap-1.5"
@@ -1820,13 +1881,13 @@ function AccountSection({
           {!mergedHeader && (
             <div className="relative flex items-center gap-1.5">
               <AliasName account={a} name={name}>
-                <h3 className={cx("min-w-0 flex-1 truncate text-label font-medium", a.stale ? "text-ink-2" : "text-ink")} title={name}>
-                  {name}
+                <h3 className={cx("min-w-0 flex-1 truncate text-label font-medium", a.stale ? "text-ink-2" : "text-ink")} title={safeName}>
+                  <UsageAccountText text={name} hidden={accountsHidden} />
                 </h3>
               </AliasName>
               {plan && (
-                <span data-usage-plan className={cx("truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2", compact ? "max-w-1/2" : "max-w-36 shrink-0")} title={plan}>
-                  {plan}
+                <span data-usage-plan className={cx("truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2", compact ? "max-w-1/2" : "max-w-36 shrink-0")} title={maskUsageAccountText(plan, accountsHidden)}>
+                  <UsageAccountText text={plan} hidden={accountsHidden} />
                 </span>
               )}
               {(canAliasUsageAccount(a) || showPin) && (
@@ -1835,8 +1896,8 @@ function AccountSection({
                   {showPin && (
                     <PinToggle
                       pinned={pinned}
-                      pinAttr={a.id}
-                      label={pinned ? tr("usage.unpin_account", { name }) : tr("usage.pin_account", { name })}
+                      pinAttr={safeId}
+                      label={pinned ? tr("usage.unpin_account", { name: safeName }) : tr("usage.pin_account", { name: safeName })}
                       onClick={() => togglePinnedUsageAccount(a.id)}
                       className="usage-row-action"
                     />
@@ -1853,16 +1914,24 @@ function AccountSection({
               headerClassName="flex w-full min-w-0 items-center gap-1 rounded-control py-0.5 text-submeta text-ink-3 hover:text-ink"
               bodyClassName="usage-wrap flex flex-col gap-0.5 pb-1 text-submeta leading-snug text-ink-3"
               chevronSize={10}
-              header={<span title={a.account_label || undefined}>{tr("usage.account_details")}</span>}
+              header={<span title={safeAccountLabel}>{tr("usage.account_details")}</span>}
             >
-              {a.account_label && <span data-usage-account-label className="text-ink-2">{a.account_label}</span>}
+              {a.account_label && (
+                <span data-usage-account-label className="text-ink-2">
+                  <UsageAccountText text={a.account_label} hidden={accountsHidden} />
+                </span>
+              )}
               {from.length > 0 && <span data-usage-source>{tr("usage.sources_title", { sources: from.join(" · ") })}</span>}
               {acctAge && <span data-usage-account-age>{a.stale ? tr("usage.stale_age", { age: acctAge }) : acctAge}</span>}
               {useLine}
             </DisclosureSection>
           ) : (
             <>
-              {a.account_label && <div data-usage-account-label className="truncate text-submeta text-ink-2" title={a.account_label}>{a.account_label}</div>}
+              {a.account_label && (
+                <div data-usage-account-label className="truncate text-submeta text-ink-2" title={safeAccountLabel}>
+                  <UsageAccountText text={a.account_label} hidden={accountsHidden} />
+                </div>
+              )}
               {(from.length > 0 || showAge) && (
                 <div className="flex min-w-0 items-baseline justify-between gap-2 text-submeta text-ink-3">
                   {from.length > 0 ? (
@@ -1885,16 +1954,18 @@ function AccountSection({
             <div
               data-usage-overlap-hint
               className="flex min-w-0 items-center gap-1 text-submeta text-ink-3"
-              title={tr("usage.overlap_hint_title", { name: overlapWith })}
+              title={tr("usage.overlap_hint_title", { name: safeOverlap })}
             >
               <Icon name="info" size={11} className="shrink-0" />
-              <span className="min-w-0 truncate">{tr("usage.overlap_hint", { name: overlapWith })}</span>
+              <span className="min-w-0 truncate">
+                <UsageAccountText text={tr("usage.overlap_hint", { name: overlapWith })} hidden={accountsHidden} />
+              </span>
             </div>
           )}
           {!compact && useLine}
           {problem && <div className="text-submeta leading-snug text-orange">{problem}</div>}
-          {a.headline?.trim() && <div data-usage-headline className="text-submeta leading-snug text-ink-2">{a.headline.trim()}</div>}
-          {a.notice?.trim() && <div data-usage-notice className="text-submeta leading-snug text-ink-3">{a.notice.trim()}</div>}
+          {a.headline?.trim() && <div data-usage-headline className="text-submeta leading-snug text-ink-2"><UsageAccountText text={a.headline.trim()} hidden={accountsHidden} /></div>}
+          {a.notice?.trim() && <div data-usage-notice className="text-submeta leading-snug text-ink-3"><UsageAccountText text={a.notice.trim()} hidden={accountsHidden} /></div>}
         </header>
       )}
       {renderBody()}
@@ -1922,6 +1993,7 @@ function UsageTable({
   now: number;
 }) {
   const [expandedStaleIds, setExpandedStaleIds] = useState<Set<string>>(() => new Set());
+  const accountsHidden = useUsageAccountsHidden();
   const toggleStaleRow = (id: string) =>
     setExpandedStaleIds((prev) => {
       const next = new Set(prev);
@@ -1991,10 +2063,14 @@ function UsageTable({
           {model.rows.map((row, idx) => {
             const { account: a, provider, plan } = row;
             const name = a.alias ?? a.name;
+            const safeName = maskUsageAccountText(name, accountsHidden);
+            const safeAccountLabel = a.account_label ? maskUsageAccountText(a.account_label, accountsHidden) : undefined;
+            const safeId = maskUsageAccountText(a.id, accountsHidden);
             const from = sourceNames(a);
             const showPin = isPinnableUsageAccount(a) || pinnedSet.has(a.id);
             const problem = isBalanceAccount(a) ? balanceProblemText(a) : problemText(a);
             const overlapWith = overlaps.get(a.id);
+            const safeOverlap = overlapWith ? maskUsageAccountText(overlapWith, accountsHidden) : "";
             const providerBreak = !sort && idx > 0 && model.rows[idx - 1].provider !== provider;
             const rowBorder = idx === 0 ? "" : providerBreak ? "border-t border-line-strong" : "border-t border-line";
             const age = a.stale ? tr("usage.stale_age", { age: sampleAge(a.sampled_at, now) }) : sampleAge(a.sampled_at, now);
@@ -2005,7 +2081,7 @@ function UsageTable({
               return (
                 <tr
                   key={a.id}
-                  data-usage-table-row={a.id}
+                  data-usage-table-row={safeId}
                   data-usage-provider={provider}
                   data-usage-stale="true"
                   data-usage-stale-overlap="collapsed"
@@ -2015,16 +2091,16 @@ function UsageTable({
                       type="button"
                       data-usage-stale-overlap-toggle
                       aria-expanded={false}
-                      aria-label={tr("usage.overlap_stale_show", { name })}
-                      title={[name, age, tr("usage.overlap_hint_title", { name: overlapWith })].filter(Boolean).join(" · ")}
+                      aria-label={tr("usage.overlap_stale_show", { name: safeName })}
+                      title={[safeName, age, tr("usage.overlap_hint_title", { name: safeOverlap })].filter(Boolean).join(" · ")}
                       onClick={() => toggleStaleRow(a.id)}
                       className="flex w-full items-center gap-1.5 rounded-control text-left text-submeta text-ink-3 transition-colors hover:text-ink"
                     >
                       <span aria-hidden data-provider-dot={provider} className="size-1.5 shrink-0 rounded-full opacity-60" style={{ background: providerHue(provider) }} />
                       <Icon name="info" size={11} className="shrink-0" />
-                      <span className="max-w-[42%] shrink-0 truncate font-medium text-ink-2">{name}</span>
+                      <span className="max-w-[42%] shrink-0 truncate font-medium text-ink-2"><UsageAccountText text={name} hidden={accountsHidden} /></span>
                       <span data-usage-overlap-hint className="min-w-0 flex-1 truncate">
-                        {tr("usage.overlap_stale_summary", { name: overlapWith })}
+                        <UsageAccountText text={tr("usage.overlap_stale_summary", { name: overlapWith })} hidden={accountsHidden} />
                       </span>
                       <span aria-hidden className="inline-flex shrink-0 -rotate-90 items-center">
                         <Icon name="chevron" size={10} />
@@ -2038,7 +2114,7 @@ function UsageTable({
             return (
               <tr
                 key={a.id}
-                data-usage-table-row={a.id}
+                data-usage-table-row={safeId}
                 data-usage-provider={provider}
                 data-usage-stale={a.stale ? "true" : undefined}
                 data-usage-stale-overlap={a.stale && overlapWith ? "expanded" : undefined}
@@ -2049,8 +2125,8 @@ function UsageTable({
                     <div className="min-w-0 flex-1">
                       <div className="relative flex min-w-0 items-center gap-1">
                         <AliasName account={a} name={name}>
-                          <span className={cx("min-w-0 flex-1 truncate text-label font-medium", a.stale ? "text-ink-2" : "text-ink")} title={name}>
-                            {name}
+                          <span className={cx("min-w-0 flex-1 truncate text-label font-medium", a.stale ? "text-ink-2" : "text-ink")} title={safeName}>
+                            <UsageAccountText text={name} hidden={accountsHidden} />
                           </span>
                         </AliasName>
                         {(showPin || canAliasUsageAccount(a)) && (
@@ -2059,8 +2135,8 @@ function UsageTable({
                             {showPin && (
                               <PinToggle
                                 pinned={pinnedSet.has(a.id)}
-                                pinAttr={a.id}
-                                label={pinnedSet.has(a.id) ? tr("usage.unpin_account", { name }) : tr("usage.pin_account", { name })}
+                                pinAttr={safeId}
+                                label={pinnedSet.has(a.id) ? tr("usage.unpin_account", { name: safeName }) : tr("usage.pin_account", { name: safeName })}
                                 onClick={() => togglePinnedUsageAccount(a.id)}
                                 iconSize={11}
                                 className="usage-row-action"
@@ -2069,12 +2145,16 @@ function UsageTable({
                           </div>
                         )}
                       </div>
-                      {a.account_label && <div data-usage-account-label className="truncate text-submeta text-ink-2" title={a.account_label}>{a.account_label}</div>}
+                      {a.account_label && (
+                        <div data-usage-account-label className="truncate text-submeta text-ink-2" title={safeAccountLabel}>
+                          <UsageAccountText text={a.account_label} hidden={accountsHidden} />
+                        </div>
+                      )}
                       {(plan || metaLine) && (
                         <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-submeta text-ink-3">
                           {plan && (
-                            <span data-usage-plan className="max-w-full truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2" title={plan}>
-                              {plan}
+                            <span data-usage-plan className="max-w-full truncate whitespace-nowrap rounded-chip bg-inset px-1.5 py-px text-submeta font-medium text-ink-2" title={maskUsageAccountText(plan, accountsHidden)}>
+                              <UsageAccountText text={plan} hidden={accountsHidden} />
                             </span>
                           )}
                           {metaLine && (
@@ -2090,27 +2170,31 @@ function UsageTable({
                             type="button"
                             data-usage-stale-overlap-toggle
                             aria-expanded={true}
-                            aria-label={tr("usage.overlap_stale_hide", { name })}
+                            aria-label={tr("usage.overlap_stale_hide", { name: safeName })}
                             onClick={() => toggleStaleRow(a.id)}
                             className="mt-0.5 flex max-w-full items-center gap-1 text-submeta text-ink-3 hover:text-ink"
                           >
                             <Icon name="info" size={10} className="shrink-0" />
-                            <span data-usage-overlap-hint className="min-w-0 truncate">{tr("usage.overlap_hint", { name: overlapWith })}</span>
+                            <span data-usage-overlap-hint className="min-w-0 truncate">
+                              <UsageAccountText text={tr("usage.overlap_hint", { name: overlapWith })} hidden={accountsHidden} />
+                            </span>
                           </button>
                         ) : (
                           <div
                             data-usage-overlap-hint
                             className="mt-0.5 flex items-center gap-1 text-submeta text-ink-3"
-                            title={tr("usage.overlap_hint_title", { name: overlapWith })}
+                            title={tr("usage.overlap_hint_title", { name: safeOverlap })}
                           >
                             <Icon name="info" size={10} className="shrink-0" />
-                            <span className="min-w-0 truncate">{tr("usage.overlap_hint", { name: overlapWith })}</span>
+                            <span className="min-w-0 truncate">
+                              <UsageAccountText text={tr("usage.overlap_hint", { name: overlapWith })} hidden={accountsHidden} />
+                            </span>
                           </div>
                         )
                       )}
                       {problem && <div className="mt-0.5 text-submeta leading-snug text-orange">{problem}</div>}
-                      {a.headline?.trim() && <div data-usage-headline className="mt-0.5 text-submeta leading-snug text-ink-2">{a.headline.trim()}</div>}
-                      {!row.noticeOnly && a.notice?.trim() && <div data-usage-notice className="mt-0.5 text-submeta leading-snug text-ink-3">{a.notice.trim()}</div>}
+                      {a.headline?.trim() && <div data-usage-headline className="mt-0.5 text-submeta leading-snug text-ink-2"><UsageAccountText text={a.headline.trim()} hidden={accountsHidden} /></div>}
+                      {!row.noticeOnly && a.notice?.trim() && <div data-usage-notice className="mt-0.5 text-submeta leading-snug text-ink-3"><UsageAccountText text={a.notice.trim()} hidden={accountsHidden} /></div>}
                     </div>
                   </div>
                 </td>
@@ -2129,7 +2213,7 @@ function UsageTable({
                   </td>
                 ) : row.noticeOnly ? (
                   <td colSpan={dataColSpan} className={cx("px-3 py-2.5 align-middle text-submeta text-ink-3", rowBorder)}>
-                    {a.notice?.trim() && <div data-usage-notice>{a.notice.trim()}</div>}
+                    {a.notice?.trim() && <div data-usage-notice><UsageAccountText text={a.notice.trim()} hidden={accountsHidden} /></div>}
                   </td>
                 ) : (
                   <>
@@ -2144,13 +2228,14 @@ function UsageTable({
                                 return (
                                   <TableWindowCell
                                     key={windowKey(w)}
-                                    name={name}
+                                    name={safeName}
                                     w={w}
                                     subLabel={tableWindowSubLabel(w, col.head, list.length, tr("usage.table_plan_window"))}
                                     stale={Boolean(a.stale)}
                                     scale={scale}
                                     now={now}
                                     pinId={pinId}
+                                    pinAttr={safeWindowPinAttr(safeId, pinId, w, accountsHidden)}
                                     pinned={pinnedSet.has(pinId)}
                                   />
                                 );
@@ -2171,7 +2256,7 @@ function UsageTable({
                             return (
                               <TableWindowCell
                                 key={windowKey(w)}
-                                name={name}
+                                name={safeName}
                                 w={w}
                                 subLabel={{
                                   text: sub.text ? `${w.label} · ${sub.text}` : w.label,
@@ -2181,6 +2266,7 @@ function UsageTable({
                                 scale={scale}
                                 now={now}
                                 pinId={pinId}
+                                pinAttr={safeWindowPinAttr(safeId, pinId, w, accountsHidden)}
                                 pinned={pinnedSet.has(pinId)}
                               />
                             );
@@ -2212,6 +2298,7 @@ function TableWindowCell({
   scale = "remaining",
   now,
   pinId,
+  pinAttr = pinId,
   pinned,
 }: {
   name: string;
@@ -2221,8 +2308,10 @@ function TableWindowCell({
   scale?: UsagePercentScale;
   now: number;
   pinId: string;
+  pinAttr?: string;
   pinned: boolean;
 }) {
+  const accountsHidden = useUsageAccountsHidden();
   const p = accountPace({ stale }, w, now);
   const remaining = remainingPercent(w.used_percent);
   const used = usedPercent(w.used_percent);
@@ -2236,9 +2325,12 @@ function TableWindowCell({
   const shortReset = compactResetText(w.resets_at, now);
   const pausedLabel = paused ? tr("usage.paused") : "";
   const note = w.note?.trim() ?? "";
+  const safeNote = maskUsageAccountText(note, accountsHidden);
+  const safeSubFull = maskUsageAccountText(subLabel.full, accountsHidden);
   const tipMetric = scale === "used" ? tr("usage.used_short", { percent: shown(used) }) : tr("usage.left_short", { percent: shown(remaining) });
-  const tip = [subLabel.full, tipMetric, paceVerdict, pausedLabel, fullReset, note].filter(Boolean).join(" · ");
-  const scope = w.model?.trim() || w.group?.trim() || w.title?.trim();
+  const tip = [safeSubFull, tipMetric, paceVerdict, pausedLabel, fullReset, safeNote].filter(Boolean).join(" · ");
+  const rawScope = w.model?.trim() || w.group?.trim() || w.title?.trim();
+  const scope = rawScope ? maskUsageAccountText(rawScope, accountsHidden) : "";
   const meterBase = scale === "used"
     ? (scope
       ? tr("usage.window_model_used_label", { name, window: w.label, model: scope, percent: shown(used) })
@@ -2246,7 +2338,7 @@ function TableWindowCell({
     : (scope
       ? tr("usage.window_model_remaining_label", { name, window: w.label, model: scope, percent: shown(remaining) })
       : tr("usage.window_remaining_label", { name, window: w.label, percent: shown(remaining) }));
-  const pinLabel = windowPinLabel(name, w, pinned);
+  const pinLabel = windowPinLabel(name, w, pinned, accountsHidden);
   const hasReset = Boolean(shortReset || paused);
   return (
     <div data-window-row={w.label} data-window-paused={paused ? "true" : undefined} className="usage-table-cell flex min-w-0 flex-col gap-1.5" title={tip}>
@@ -2254,11 +2346,11 @@ function TableWindowCell({
         <div className="flex min-w-0 flex-1 items-baseline gap-1">
           {subLabel.text && (
             <span
-              data-usage-model={w.model?.trim() ? w.model.trim() : undefined}
+              data-usage-model={w.model?.trim() ? maskUsageAccountText(w.model.trim(), accountsHidden) : undefined}
               className="min-w-0 truncate text-submeta text-ink-2"
-              title={subLabel.full}
+              title={safeSubFull}
             >
-              {subLabel.text}
+              <UsageAccountText text={subLabel.text} hidden={accountsHidden} />
             </span>
           )}
           {hasReset && (
@@ -2279,7 +2371,7 @@ function TableWindowCell({
         </span>
         <PinToggle
           pinned={pinned}
-          windowAttr={pinId}
+          windowAttr={pinAttr}
           pinOverlay={!pinned}
           label={pinLabel}
           onClick={() => togglePinnedUsageAccount(pinId)}
@@ -2298,7 +2390,7 @@ function TableWindowCell({
           tall
         />
       </div>
-      {note && <div data-usage-window-note className="truncate text-submeta text-ink-3" title={note}>{note}</div>}
+      {note && <div data-usage-window-note className="truncate text-submeta text-ink-3" title={safeNote}><UsageAccountText text={note} hidden={accountsHidden} /></div>}
     </div>
   );
 }
@@ -2336,12 +2428,12 @@ function uniqueLaneLabels(rows: readonly UnifiedTimelineRow[], long: boolean): s
   return out;
 }
 
-function formatLaneSummary(l: TimelineLane, now: number): string {
+function formatLaneSummary(l: TimelineLane, now: number, accountsHidden = false): string {
   const paused = l.paused ? ` · ${tr("usage.paused")}` : "";
   if (l.models.length > 0) {
     const entries: string[] = [];
     if (l.planResetsAt) entries.push(`${l.label} · ${resetLabel(l.planResetsAt, now)}`);
-    for (const m of l.models) entries.push(`${m.model} · ${resetLabel(m.resetsAt, now)}`);
+    for (const m of l.models) entries.push(`${maskUsageAccountText(m.model, accountsHidden)} · ${resetLabel(m.resetsAt, now)}`);
     return `${l.label}${paused} (${entries.join(", ")})`;
   }
   return `${l.label}${paused} · ${resetLabel(l.resetsAt, now)}`;
@@ -2366,8 +2458,10 @@ function UnifiedTimelineSection({
   compact?: boolean;
 }) {
   const bodyId = useId();
+  const accountsHidden = useUsageAccountsHidden();
   if (!rows.length) return null;
   const next = nextTimelineReset(rows);
+  const safeNextName = next ? maskUsageAccountText(next.accountName, accountsHidden) : "";
   return usagePlacement.showResetTimeline && (
     <div data-usage-timeline-section className="usage-popover-span">
       <DisclosureHeader
@@ -2390,10 +2484,12 @@ function UnifiedTimelineSection({
           <span
             data-usage-timeline-summary
             className="flex min-w-0 flex-1 items-baseline justify-end gap-1 overflow-hidden text-ink-3"
-            title={tr("usage.timeline_next", { name: next.accountName, window: next.label, remaining: remainingText(next.remainingMs) })}
+            title={tr("usage.timeline_next", { name: safeNextName, window: next.label, remaining: remainingText(next.remainingMs) })}
           >
             {!compact && <span className="shrink-0 whitespace-nowrap">{tr("usage.timeline_next_prefix")}</span>}
-            <span data-usage-timeline-next-name className={compact ? "sr-only" : "min-w-0 truncate"}>{next.accountName}</span>
+            <span data-usage-timeline-next-name className={compact ? "sr-only" : "min-w-0 truncate"}>
+              {compact ? safeNextName : <UsageAccountText text={next.accountName} hidden={accountsHidden} />}
+            </span>
             <span data-usage-timeline-next-time className={cx("tabular-nums text-ink-2", compact ? "usage-wrap min-w-0 text-right" : "shrink-0 whitespace-nowrap")}>
               {compact ? `${next.label} · ${compactResetText(next.resetsAt, now)}` : `· ${next.label} · ${compactResetText(next.resetsAt, now)}`}
             </span>
@@ -2523,6 +2619,7 @@ export function UnifiedTimeline({
 }) {
   const rows = precomputed ?? unifiedTimeline(groups, now);
   const [axisRef, axisWidth] = useAxisWidth();
+  const accountsHidden = useUsageAccountsHidden();
   if (!rows.length) return null;
   const ticks = visibleTimelineTickHours(axisWidth);
   const shortLabels = uniqueLaneLabels(rows, false);
@@ -2566,40 +2663,43 @@ export function UnifiedTimeline({
         </div>
         {rows.map((r, i) => {
           const providerBreak = i > 0 && rows[i - 1].provider !== r.provider;
-          const parts = r.lanes.map((l) => formatLaneSummary(l, now));
+          const parts = r.lanes.map((l) => formatLaneSummary(l, now, accountsHidden));
           const firstPool = i === 0 || rows[i - 1].account.id !== r.account.id || providerBreak;
           const poolName = r.pool ? r.pool.name || tr("usage.table_plan_window") : "";
+          const safePoolName = maskUsageAccountText(poolName, accountsHidden);
           const plan = planNote(r.account);
           const name = r.account.alias ?? r.account.name;
+          const safeName = maskUsageAccountText(name, accountsHidden);
           const accountLabel = r.account.account_label;
+          const safeAccountLabel = accountLabel ? maskUsageAccountText(accountLabel, accountsHidden) : undefined;
           const labelFit = compact ? "usage-wrap" : "truncate";
           const shaded = i % 2 === 0;
           return (
             <div
               key={JSON.stringify([r.provider, r.account.id, r.pool?.key])}
-              data-timeline-row={r.account.id}
+              data-timeline-row={maskUsageAccountText(r.account.id, accountsHidden)}
               data-timeline-provider={r.provider}
               data-timeline-paused={r.paused ? "true" : undefined}
               role="img"
-              aria-label={`${[name, poolName].filter(Boolean).join(" · ")}: ${parts.join("; ")}`}
-              title={[poolName, ...parts].filter(Boolean).join("\n")}
+              aria-label={`${[safeName, safePoolName].filter(Boolean).join(" · ")}: ${parts.join("; ")}`}
+              title={[safePoolName, ...parts].filter(Boolean).join("\n")}
               className={cx("usage-timeline-grid relative min-h-7 items-center py-0.5", shaded && "rounded-md bg-inset")}
             >
               {providerBreak && <span aria-hidden data-timeline-provider-divider className="absolute inset-x-0 top-0 z-[2] border-t border-line" />}
               <span className="z-[1] flex min-w-0 flex-col justify-center pr-2 pl-1.5 text-submeta leading-tight text-ink-2">
                 {firstPool && (
                   <>
-                    <span className="flex min-w-0 items-center gap-1.5" title={name}>
+                    <span className="flex min-w-0 items-center gap-1.5" title={safeName}>
                       <span aria-hidden data-timeline-provider-dot={r.provider} className="size-1.5 shrink-0 rounded-full" style={{ background: providerHue(r.provider) }} />
-                      <span data-timeline-account-name className={cx("min-w-0", labelFit)}>{r.displayName}</span>
+                      <span data-timeline-account-name className={cx("min-w-0", labelFit)}><UsageAccountText text={r.displayName} hidden={accountsHidden} /></span>
                     </span>
                     {accountLabel && (!compact || accountLabel !== r.displayName) && (
-                      <small data-usage-account-label className={cx("pl-3 text-ink-2", labelFit)} title={accountLabel}>{accountLabel}</small>
+                      <small data-usage-account-label className={cx("pl-3 text-ink-2", labelFit)} title={safeAccountLabel}><UsageAccountText text={accountLabel} hidden={accountsHidden} /></small>
                     )}
-                    {plan && <small className={cx("pl-3 text-ink-3", labelFit)}>{plan}</small>}
+                    {plan && <small className={cx("pl-3 text-ink-3", labelFit)}><UsageAccountText text={plan} hidden={accountsHidden} /></small>}
                   </>
                 )}
-                {r.pool && <span data-timeline-pool className="break-words pl-3" title={poolName}>{shortPoolLabel(poolName)}</span>}
+                {r.pool && <span data-timeline-pool className="break-words pl-3" title={safePoolName}><UsageAccountText text={shortPoolLabel(poolName)} hidden={accountsHidden} /></span>}
               </span>
               <div className="relative z-[2] flex min-w-0 flex-col justify-center gap-0.5">
                 {r.lanes.map((l) => {
@@ -2665,6 +2765,7 @@ function WindowRow({
   scale = "remaining",
   now,
   pinId,
+  pinAttr = pinId,
   pinned,
   align,
 }: {
@@ -2676,10 +2777,12 @@ function WindowRow({
   scale?: UsagePercentScale;
   now: number;
   pinId: string;
+  pinAttr?: string;
   pinned: boolean;
   align: CardWindowAlign;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const accountsHidden = useUsageAccountsHidden();
   const p = accountPace({ stale }, w, now);
   const remaining = remainingPercent(w.used_percent);
   const used = usedPercent(w.used_percent);
@@ -2697,23 +2800,30 @@ function WindowRow({
   const hasDetail = Boolean(paceVerdict || fullResetWithPaused);
   const display = windowRowDisplay(w, inlineModel, groupContext);
   const scopeLabel = w.model?.trim() || groupContext || "";
+  const safeScopeLabel = maskUsageAccountText(scopeLabel, accountsHidden);
   const distinctTitle = w.title?.trim()
     && w.title.trim().toLowerCase() !== w.label.trim().toLowerCase()
     && (!scopeLabel || w.title.trim().toLowerCase() !== scopeLabel.toLowerCase())
     ? w.title.trim()
     : "";
-  const windowLabelForAria = distinctTitle ? `${distinctTitle} (${w.label})` : w.label;
+  const safeDistinctTitle = maskUsageAccountText(distinctTitle, accountsHidden);
+  const windowLabelForAria = safeDistinctTitle ? `${safeDistinctTitle} (${w.label})` : w.label;
   const meterBaseLabel = scale === "used"
-    ? (scopeLabel
-      ? tr("usage.window_model_used_label", { name, window: windowLabelForAria, model: scopeLabel, percent: shown(used) })
+    ? (safeScopeLabel
+      ? tr("usage.window_model_used_label", { name, window: windowLabelForAria, model: safeScopeLabel, percent: shown(used) })
       : tr("usage.window_used_label", { name, window: windowLabelForAria, percent: shown(used) }))
-    : (scopeLabel
-      ? tr("usage.window_model_remaining_label", { name, window: windowLabelForAria, model: scopeLabel, percent: shown(remaining) })
+    : (safeScopeLabel
+      ? tr("usage.window_model_remaining_label", { name, window: windowLabelForAria, model: safeScopeLabel, percent: shown(remaining) })
       : tr("usage.window_remaining_label", { name, window: windowLabelForAria, percent: shown(remaining) }));
   const meterLabel = paceVerdict ? `${meterBaseLabel}, ${paceVerdict}` : meterBaseLabel;
   const rowMetric = scale === "used" ? tr("usage.used_short", { percent: shown(used) }) : tr("usage.left_short", { percent: shown(remaining) });
-  const rowTitle = [display.span, display.caption, rowMetric, paceVerdict, fullResetWithPaused, display.note].filter(Boolean).join(" · ");
-  const pinLabel = windowPinLabel(name, w, pinned);
+  const safeCaption = maskUsageAccountText(display.caption, accountsHidden);
+  const safeNote = maskUsageAccountText(display.note, accountsHidden);
+  const safeModelAttr = display.isModelCaption
+    ? ((inlineModel ?? w.model) ? maskUsageAccountText((inlineModel ?? w.model)!, accountsHidden) : undefined)
+    : undefined;
+  const rowTitle = [display.span, safeCaption, rowMetric, paceVerdict, fullResetWithPaused, safeNote].filter(Boolean).join(" · ");
+  const pinLabel = windowPinLabel(name, w, pinned, accountsHidden);
   const gridCols = align.hasReset
     ? "grid-cols-[1.5rem_minmax(1.5rem,1fr)_2.125rem_3rem_0.625rem] @[300px]:grid-cols-[1.75rem_minmax(2.5rem,1fr)_2.25rem_6.75rem_0.75rem]"
     : align.hasDetail
@@ -2742,15 +2852,15 @@ function WindowRow({
         >
           {display.caption && (
             <span
-              data-usage-model={display.isModelCaption ? (inlineModel ?? w.model) : undefined}
-              data-usage-window-title={display.hasTitle ? display.caption : undefined}
+              data-usage-model={safeModelAttr}
+              data-usage-window-title={display.hasTitle ? safeCaption : undefined}
               className={cx(
                 "col-start-2 col-end-[-1] min-w-0 truncate text-submeta leading-tight text-ink-3",
                 hasProtect ? "pb-4" : "pb-0.5",
               )}
-              title={display.caption}
+              title={safeCaption}
             >
-              {display.caption}
+              <UsageAccountText text={display.caption} hidden={accountsHidden} />
             </span>
           )}
           <span data-window-span className="col-start-1 truncate text-ink-2">{display.span}</span>
@@ -2797,7 +2907,7 @@ function WindowRow({
         </button>
         <PinToggle
           pinned={pinned}
-          windowAttr={pinId}
+          windowAttr={pinAttr}
           pinOverlay={pinOverlay}
           label={pinLabel}
           onClick={() => togglePinnedUsageAccount(pinId)}
@@ -2807,7 +2917,7 @@ function WindowRow({
       </div>
       {display.note && (
         <div data-usage-window-note className="pl-[2.125rem] pt-0.5 text-submeta leading-snug text-ink-3">
-          {display.note}
+          <UsageAccountText text={display.note} hidden={accountsHidden} />
         </div>
       )}
       {hasDetail && (

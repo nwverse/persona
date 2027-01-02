@@ -34,6 +34,8 @@ class KotlinAgentListAdapter : AgentListAdapter {
     override fun project(input: AgentListAdapter.Input): AgentListResult = with(input) {
         // scopedAgentList retains range, forest and history preprocessing outside this boundary.
         val withHeld = sessions.map { it.copy(heldInList = held != null && it.id == held) }
-        buildFlatAgentList(withHeld, machines, pins, mutes, settings.copy(now = now), todos, directions)
+        val result = buildFlatAgentList(withHeld, machines, pins, mutes, settings.copy(now = now), todos, directions)
+        if (ProjectionAdapters.enabled) ProjectionAdapters.sortOrder(input, result)
+        result
     }
 }

@@ -866,6 +866,21 @@ export_replay!(
     Java_persona_core_rustcore_NativeBridge_projectPersonaCards,
     persona_cards
 );
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(
+    Java_persona_core_rustcore_NativeHandoffReplay_projectPortHalfclose,
+    port_halfclose
+);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(
+    Java_persona_core_rustcore_NativeHandoffReplay_projectHandoffTodoSync,
+    handoff_todo_sync
+);
+#[cfg(feature = "halfclose-handoff-plan")]
+export_replay!(
+    Java_persona_core_rustcore_NativeHandoffReplay_projectPlanSnapshot,
+    plan_snapshot
+);
 #[cfg(feature = "meeting-replay")]
 export_replay!(
     Java_persona_core_rustcore_NativeBridge_projectSpeakersNames,

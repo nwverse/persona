@@ -54,7 +54,7 @@ func newStartSequenceHarness(t *testing.T, runCtx context.Context, errs ...error
 	_, fh := newFallbackHarness(t, false, runCtx)
 	h := &startSequenceHost{fallbackHost: fh, errs: errs}
 	h.sendUnknown = func(error) bool { return false }
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts(), h.wiredOptions())
 	c.sendUnknownFn = h.SendUnknown
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })

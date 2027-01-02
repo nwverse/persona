@@ -434,6 +434,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_port_halfclose(input: String) -> Result<String> {
+        persona_core::port_halfclose::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_handoff_todo_sync(input: String) -> Result<String> {
+        persona_core::handoff_todo_sync::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_plan_snapshot(input: String) -> Result<String> {
+        persona_core::plan_snapshot::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_speakers_names(input: String) -> Result<String> {
         persona_core::speakers_names::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

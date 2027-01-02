@@ -5059,6 +5059,86 @@ static void check_handoff(const char *fixtures, const char *manifest_path) {
     jfree(manifest);
 }
 
+static void check_halfclose_handoff_plan(const char *fixtures, const char *manifest_path) {
+    static const struct {
+        const char *kind, *file, *section, *operation;
+        size_t count;
+        Projection project;
+    } suites[] = {
+        {"port_halfclose", "port-halfclose/control_frames.json", "control_cases", "control", 20,
+         persona_core_project_port_halfclose},
+        {"port_halfclose", "port-halfclose/control_frames.json", "sequence_cases", "sequence", 5,
+         persona_core_project_port_halfclose},
+        {"handoff_todo_sync", "handoff-todo-sync/cases.json", "cases", NULL, 11, persona_core_project_handoff_todo_sync},
+        {"plan_snapshot", "plan-snapshot/cases.json", "cases", NULL, 7, persona_core_project_plan_snapshot},
+    };
+    JValue *manifest = load_json(manifest_path);
+    const JValue *port = jget(manifest, "port_halfclose");
+    if (jcount(manifest) != 3 || !port || !jget(manifest, "handoff_todo_sync") || !jget(manifest, "plan_snapshot") ||
+        jcount(port) != 2 || !jget(port, "control") || !jget(port, "sequence")) {
+        fail("halfclose_handoff_plan", "manifest", "wrong suite set");
+        jfree(manifest);
+        return;
+    }
+    for (size_t s = 0; s < sizeof(suites) / sizeof(*suites); ++s) {
+        const char *kind = suites[s].kind, *op = suites[s].operation;
+        Projection project = suites[s].project;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", fixtures, suites[s].file);
+        JValue *doc = load_json(path);
+        const JValue *cases = jget(doc, suites[s].section), *names = op ? jget(port, op) : jget(manifest, kind);
+        long value = 0;
+        int grace = project == persona_core_project_handoff_todo_sync;
+        if (!jint(jget(doc, grace ? "grace_ms" : "version"), &value) || value != (grace ? 2000 : 1) ||
+            (op && (!jint(jget(doc, "max_bytes"), &value) || value != 256)) ||
+            !ordered_manifest_matches(cases, names, suites[s].count)) {
+            fail(kind, "manifest", "constants, names or order differ");
+            jfree(doc);
+            continue;
+        }
+        reject_swapped_names(kind, suites[s].section, cases, names);
+        size_t matched = 0;
+        for (size_t i = 0; i < suites[s].count; ++i) {
+            const JValue *row = jat(cases, i), *input = jget(row, "input"), *want = jget(row, "expected");
+            const char *name = jstr(jat(names, i));
+            JValue *request = NULL;
+            if (op) {
+                request = jnew(J_OBJECT);
+                if (!jset(request, "operation", jstring(op)) ||
+                    !jset(request, "input", jclone(!strcmp(op, "sequence") ? jget(row, "frames") : input))) {
+                    fail(kind, name, "cannot construct frame request");
+                    jfree(request);
+                    continue;
+                }
+                input = request;
+            }
+            if (!input || !want || want->kind != J_OBJECT) {
+                fail(kind, name, "missing input or answer");
+                jfree(request);
+                continue;
+            }
+            if (!i) check_snapshot_limits(project, kind, input);
+            JValue *got = project_case(project, input);
+            if (!got || !jequal(got, want)) {
+                fail(kind, name, "complete result differs");
+            } else {
+                ++matched;
+                JValue *wrong = jclone(want);
+                if (!jset(wrong, "unexpected", jbool_value(1)) || jequal(got, wrong))
+                    fail(kind, name, "wrong expectation not detected");
+                jfree(wrong);
+            }
+            jfree(got);
+            jfree(request);
+        }
+        if (matched != suites[s].count) fail(kind, "manifest", "incomplete replay");
+        printf("c-abi: %s/%s %zu/%zu complete results; swapped names, null and malformed input checked\n",
+               kind, suites[s].section, matched, suites[s].count);
+        jfree(doc);
+    }
+    jfree(manifest);
+}
+
 /* Re-submit the returned ops, not a fixture inverse. Counts keep increasing; only people roll back. */
 static int speaker_roundtrip(const JValue *request, const JValue *result) {
     JValue *reverse = jclone(request), *restored = NULL;
@@ -5155,7 +5235,7 @@ static void check_meeting_projections(const char *fixtures, const char *manifest
 }
 
 int main(int argc, char **argv) {
-    if (argc != 36) {
+    if (argc != 37) {
         fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest> <session search manifest> "
                         "<inbox manifest> <triage manifest> <sidebar chats manifest> <chat search manifest> "
                         "<fold summary manifest> <deep links manifest> <side fold manifest> <card actions manifest> "
@@ -5169,7 +5249,7 @@ int main(int argc, char **argv) {
                         "<to-do writes, comments and map tiles manifest> <screen tier manifest> "
                         "<meeting and capability manifest> "
                         "<alignment, highlights and push manifest> <lookup, background and presets manifest> "
-                        "<handoff manifest> "
+                        "<handoff manifest> <half-close, handoff and plan manifest> "
                         "<meeting projections manifest>\n");
         return 2;
     }
@@ -5210,6 +5290,7 @@ int main(int argc, char **argv) {
         "speakers-align/cases.json", "agent-highlights/ranking.json", "todo-push/todo_decide_push.json",
         "people-lookup-bounds/cases.json", "main-chat-background/cases.json", "onboard-presets/cases.json",
         "preview-handoff/cases.json", "plan-continuation/cases.json", "persona-cards/cases.json",
+        "port-halfclose/control_frames.json", "handoff-todo-sync/cases.json", "plan-snapshot/cases.json",
         "speakers-names/cases.json", "minutes-overview/cases.json", "minutes-debates/cases.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
@@ -5264,7 +5345,8 @@ int main(int argc, char **argv) {
     check_alignment_highlights_push(argv[1], argv[32]);
     check_lookup_background_presets(argv[1], argv[33]);
     check_handoff(argv[1], argv[34]);
-    check_meeting_projections(argv[1], argv[35]);
+    check_halfclose_handoff_plan(argv[1], argv[35]);
+    check_meeting_projections(argv[1], argv[36]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();

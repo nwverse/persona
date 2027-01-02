@@ -168,7 +168,7 @@ func (c *Component) ViewChanged(v wire.AssistantView) {
 		b.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		c.host.ConversationEvent(ctx, latest.Conversation, assistantwire.AssistantViewEvent{
+		c.conversationEvent(ctx, latest.Conversation, assistantwire.AssistantViewEvent{
 			Conversation: wireids.ConversationID(latest.Conversation), Type: assistantwire.AssistantViewChanged, View: latest})
 	})
 }
