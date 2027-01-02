@@ -144,7 +144,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return true },
 			func(int) { cancelled++ },
 			func(int) (bool, bool, error) { interrupted++; return true, false, nil },
-			func(int) error { notified++; return nil },
+			func(int, string) (bool, error) { notified++; return true, nil },
 			func(keys map[int]string) { cleared++; gotKeys = keys },
 		)
 		if err != nil || cancelled != 1 || interrupted != 1 || notified != 0 || cleared != 1 || gotKeys[0] != "turn-A" {
@@ -161,7 +161,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return false },
 			func(int) {},
 			func(int) (bool, bool, error) { interrupted++; return true, false, nil },
-			func(int) error { return nil },
+			func(int, string) (bool, error) { return true, nil },
 			func(map[int]string) { cleared++ },
 		)
 		if err != nil || interrupted != 0 || cleared != 0 {
@@ -178,7 +178,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return true },
 			func(int) {},
 			func(int) (bool, bool, error) { return false, false, nil },
-			func(int) error { notified++; return nil },
+			func(int, string) (bool, error) { notified++; return true, nil },
 			func(map[int]string) { cleared++ },
 		)
 		if err != nil || notified != 0 || cleared != 0 {
@@ -195,7 +195,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return true },
 			func(int) {},
 			func(int) (bool, bool, error) { interrupted++; return true, false, nil },
-			func(int) error { notified++; return nil },
+			func(int, string) (bool, error) { notified++; return true, nil },
 			func(map[int]string) { cleared++ },
 		)
 		if err != nil || interrupted != 0 || notified != 0 || cleared != 0 {
@@ -213,7 +213,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return true },
 			func(int) {},
 			func(int) (bool, bool, error) { return false, true, nil },
-			func(int) error { notified++; return wantErr },
+			func(int, string) (bool, error) { notified++; return false, wantErr },
 			func(map[int]string) { cleared++ },
 		)
 		if !errors.Is(err, wantErr) || notified != 1 || cleared != 0 {
@@ -231,7 +231,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return sameRound },
 			func(int) { cancelled++; sameRound = false },
 			func(int) (bool, bool, error) { interrupted++; return true, false, nil },
-			func(int) error { notified++; return nil },
+			func(int, string) (bool, error) { notified++; return true, nil },
 			func(map[int]string) { cleared++ },
 		)
 		if err != nil || cancelled != 1 || interrupted != 0 || notified != 0 || cleared != 0 {
@@ -253,7 +253,7 @@ func TestStopMergedPRRework(t *testing.T) {
 			func(int, string) bool { return true },
 			func(int) {},
 			func(int) (bool, bool, error) { interrupted++; return true, false, nil },
-			func(int) error { return nil },
+			func(int, string) (bool, error) { return true, nil },
 			func(map[int]string) { cleared++ },
 		)
 		if err != nil || interrupted != 1 || cleared != 0 {
@@ -336,15 +336,15 @@ func TestMergedPRNodeHelpers(t *testing.T) {
 		// Non-interruptible remote session must NOT send steer=true (avoids steer_interrupt_failed).
 		noInt := proto.Session{MachineID: "m1", SessionID: "s2", SourceKind: "remote", Capabilities: &proto.SessionCapabilities{Send: true, Interrupt: false}}
 		var noIntParams map[string]any
-		if err := NotifyMergedPRRework(ctx, noInt, "session.send", "Fix", "todo_1", "https://github.com/example/app/pull/12", "cid-no-int", func(_ context.Context, _, _ string, params, _ any) error {
+		if sent, err := NotifyMergedPRRework(ctx, noInt, "session.send", "Fix", "todo_1", "https://github.com/example/app/pull/12", "cid-no-int", func(_ context.Context, _, _ string, params, _ any) error {
 			noIntParams = params.(map[string]any)
 			return nil
-		}); err != nil || noIntParams["steer"] != nil || noIntParams["client_msg_id"] != "cid-no-int" {
-			t.Fatalf("non-interruptible notify params = %+v, err = %v", noIntParams, err)
+		}, func() bool { return true }); !sent || err != nil || noIntParams["steer"] != nil || noIntParams["client_msg_id"] != "cid-no-int" {
+			t.Fatalf("non-interruptible notify params = %+v, sent=%v err=%v", noIntParams, sent, err)
 		}
 		// Interruptible session tries steer=true and retries once without steer on steer_interrupt_failed.
 		var calls []bool
-		if err := NotifyMergedPRRework(ctx, sess, "session.send", "Fix", "todo_1", "https://github.com/example/app/pull/12", "cid-1", func(_ context.Context, _, _ string, params, _ any) error {
+		if sent, err := NotifyMergedPRRework(ctx, sess, "session.send", "Fix", "todo_1", "https://github.com/example/app/pull/12", "cid-1", func(_ context.Context, _, _ string, params, _ any) error {
 			m := params.(map[string]any)
 			_, hasSteer := m["steer"]
 			calls = append(calls, hasSteer)
@@ -352,11 +352,42 @@ func TestMergedPRNodeHelpers(t *testing.T) {
 				return &rpc.Error{Code: "steer_interrupt_failed", Message: "no steer"}
 			}
 			return nil
-		}); err != nil || len(calls) != 2 || !calls[0] || calls[1] {
-			t.Fatalf("steer fallback calls = %v, err = %v", calls, err)
+		}, func() bool { return true }); !sent || err != nil || len(calls) != 2 || !calls[0] || calls[1] {
+			t.Fatalf("steer fallback calls = %v, sent=%v err=%v", calls, sent, err)
 		}
 		now := time.Now().UTC()
 		const prURL = "https://github.com/example/app/pull/12"
+		for _, code := range []string{"steer_interrupt_failed", "steer_timeout"} {
+			t.Run(code+" skips fallback after turn switch", func(t *testing.T) {
+				calls := 0
+				sent, err := NotifyMergedPRRework(ctx, sess, "session.send", "Fix", "todo_1", prURL, "cid-switched", func(_ context.Context, _, _ string, params, _ any) error {
+					calls++
+					if params.(map[string]any)["steer"] == true {
+						return &rpc.Error{Code: code, Message: code}
+					}
+					return nil
+				}, func() bool { return false })
+				if sent || err != nil || calls != 1 {
+					t.Fatalf("changed turn fallback calls=%d sent=%v err=%v", calls, sent, err)
+				}
+			})
+			t.Run(code+" retries on same turn", func(t *testing.T) {
+				calls := 0
+				sent, err := NotifyMergedPRRework(ctx, sess, "session.send", "Fix", "todo_1", prURL, "cid-same", func(_ context.Context, _, _ string, params, _ any) error {
+					calls++
+					if params.(map[string]any)["steer"] == true {
+						return &rpc.Error{Code: code, Message: code}
+					}
+					if params.(map[string]any)["client_msg_id"] != "cid-same" {
+						t.Fatalf("retry client_msg_id = %v", params.(map[string]any)["client_msg_id"])
+					}
+					return nil
+				}, func() bool { return true })
+				if !sent || err != nil || calls != 2 {
+					t.Fatalf("same turn fallback calls=%d sent=%v err=%v", calls, sent, err)
+				}
+			})
+		}
 		reworkPrompt := NewPREvent(PREventCIFailure, prURL, "abc", "").ForAgent("Fix", "todo_1")
 		// Automated rework prompt followed by tool_use, user tool_result, task notice, assistant text, queued/withdrawn -> must return reworkPrompt.
 		txt, key, ok := LastActiveUserTurnItems([]proto.Item{
