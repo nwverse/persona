@@ -18,7 +18,7 @@ models                25   # embeds platform.Base, platform.Routes, platform.Ses
 views                 18   # embeds platform.Base, platform.Routes, platform.SessionLookup
 knowledge             12   # embeds platform.Base
 topics                14   # embeds platform.Base, platform.Routes
-webpublishadapt       15   # embeds nothing
+webpublishadapt       7    # embeds platform.Base
 memorydream           10   # embeds platform.Base, platform.Routes
 agentswitch           11   # embeds nothing
 logicalhistory        13   # embeds platform.Base, platform.Routes
