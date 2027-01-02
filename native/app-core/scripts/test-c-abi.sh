@@ -26,6 +26,7 @@
 # speaker alignment (23), agent highlights (4) and to-do push (8),
 # people lookup (17 hrefs + 6 batches + 7 rewrites), main-chat background (46) and preset previews (7),
 # preview handoffs (36), plan continuation (37) and pending Persona cards (4),
+# port half-close (20 controls + 5 sequences), handoff sync (11) and plan snapshots (7),
 # timeline highlights (7 transcripts + 3 cold overlays), to-do waits (14), onboarding (8 traces),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -79,6 +80,7 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$WORK/tests/alignment_highlights_push_manifest.json" \
   "$WORK/tests/lookup_background_presets_manifest.json" \
   "$WORK/tests/handoff_manifest.json" \
+  "$WORK/tests/halfclose_handoff_plan_manifest.json" \
   "$WORK/tests/timeline_wait_onboarding_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
@@ -159,13 +161,31 @@ expect_failure 1 'FAIL handoff/manifest: wrong suite set' "${args[@]:0:33}" "$OU
 printf '{"preview_handoff":[],"plan_continuation":[],"plan_continuation":[]}' > "$OUT/duplicate-suite.json"
 expect_failure 1 'FAIL handoff/manifest: wrong suite set' "${args[@]:0:33}" "$OUT/duplicate-suite.json" "${args[@]:34}"
 printf 'test-c-abi: ok missing/extra argument 34 (exit 2), swapped arguments 33/34, duplicate and malformed manifests (exit 1)\n'
+# A duplicate in either slot and an adjacent swap must fail even with three top-level keys apiece.
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:34}" "${args[@]:35}"
 expect_failure 2 'usage: c_abi_smoke' "${args[@]}" "${args[34]}"
-expect_failure 1 'FAIL timeline_wait_onboarding/manifest: missing or unexpected sections' "${args[@]:0:33}" "${args[34]}" "${args[33]}" "${args[@]:35}"
-grep -Fq 'FAIL handoff/manifest: wrong suite set' "$OUT/negative.log"
-expect_failure 1 'FAIL timeline_wait_onboarding/manifest: missing or unexpected sections' "${args[@]:0:34}" "${args[33]}" "${args[@]:35}"
+expect_failure 1 'FAIL handoff/manifest: wrong suite set' "${args[@]:0:33}" "${args[34]}" "${args[33]}" "${args[@]:35}"
+grep -Fq 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "$OUT/negative.log"
 expect_failure 1 'FAIL handoff/manifest: wrong suite set' "${args[@]:0:33}" "${args[34]}" "${args[@]:34}"
-printf 'test-c-abi: ok missing/extra argument 35 (exit 2), swapped arguments 34/35 and single replacements (exit 1)\n'
+for bad in "${args[33]}" "$OUT/bad-manifest.json"; do
+  expect_failure 1 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "${args[@]:0:34}" "$bad" "${args[@]:35}"
+done
+python3 -I -c 'from pathlib import Path
+import sys
+raw = Path(sys.argv[1]).read_text()
+for old, new in [("handoff_todo_sync", "plan_snapshot"), ("control", "sequence")]:
+    Path(sys.argv[2], old + ".json").write_text(raw.replace(f"\"{old}\"", f"\"{new}\"", 1))' "${args[34]}" "$OUT"
+for bad in "$OUT/handoff_todo_sync.json" "$OUT/control.json"; do
+  expect_failure 1 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "${args[@]:0:34}" "$bad" "${args[@]:35}"
+done
+printf 'test-c-abi: ok missing or extra argument 35 (exit 2), swapped arguments 34/35, duplicate manifests, duplicate keys and bad JSON (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:35}" "${args[@]:36}"
+expect_failure 2 'usage: c_abi_smoke' "${args[@]}" "${args[35]}"
+expect_failure 1 'FAIL timeline_wait_onboarding/manifest: missing or unexpected sections' "${args[@]:0:34}" "${args[35]}" "${args[34]}" "${args[@]:36}"
+grep -Fq 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "$OUT/negative.log"
+expect_failure 1 'FAIL timeline_wait_onboarding/manifest: missing or unexpected sections' "${args[@]:0:35}" "${args[34]}" "${args[@]:36}"
+expect_failure 1 'FAIL halfclose_handoff_plan/manifest: wrong suite set' "${args[@]:0:34}" "${args[35]}" "${args[@]:35}"
+printf 'test-c-abi: ok missing/extra argument 36 (exit 2), swapped arguments 35/36 and single replacements (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -179,7 +199,7 @@ extra=sorted(actual-set(required))
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 # Detect a declaration and its definition disappearing together, too.
-expected = 90 + 3  # Existing C API plus timeline highlights, to-do waits and onboarding.
+expected = 93 + 3  # Existing C API plus timeline highlights, to-do waits and onboarding.
 if len(actual) != expected:
     raise SystemExit(f"test-c-abi: FAIL expected {expected} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \

@@ -586,7 +586,7 @@ func (c *Component) DeliverViewAction(parent context.Context, conversation, key 
 	} else {
 		var params map[string]any
 		if params, err = c.ViewActionParams(ctx, *a); err == nil {
-			err = c.host.SendOnce(ctx, a.MachineID, params)
+			err = c.sendOnce(ctx, a.MachineID, params)
 		}
 		if err != nil {
 			status, reason = "failed", err.Error()
@@ -616,7 +616,7 @@ func (c *Component) DeliverViewAction(parent context.Context, conversation, key 
 // typed is (what it runs on, UserSpoke, and a round they did not start preempted: owner_preempt.go).
 func (c *Component) ViewActionParams(ctx context.Context, a db.AssistantViewActionRow) (map[string]any, error) {
 	params := map[string]any{"session_id": a.Conversation, "client_msg_id": a.MessageID, "text": a.Text, "resume_only": true}
-	if err := c.host.PrepareOwnerSend(ctx, a.MachineID, a.Conversation, params, c.host.Lang(ctx), true); err != nil {
+	if err := c.prepareOwnerSend(ctx, a.MachineID, a.Conversation, params, c.host.Lang(ctx), true); err != nil {
 		return nil, err
 	}
 	return params, nil

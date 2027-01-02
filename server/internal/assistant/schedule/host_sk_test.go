@@ -40,6 +40,8 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 	c.prepareWorkoutRunFn = sk.PrepareWorkoutRun
 	c.taskKnowledgeFn = sk.TaskKnowledge
 	c.retargetFormerMainTaskFn = sk.RetargetFormerMainTask
+	c.spaceCwdFn = sk.SpaceCwd
+	c.missingAssistantMachFn = sk.MissingAssistantMachine
 	mh := &modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: h.FakeBase}}, FakeBase: h.FakeBase, schedule: c}
 	h.models = models.New(&modelsHostSK{mh})
 	// As newServiceOnST (the root's withSettings): the fake hub's launchers are each taken as opted in.

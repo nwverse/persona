@@ -121,6 +121,8 @@ func (h *contractViewsHost) newComponent() *Component {
 		WithAssistantID(func() string { return assistantwire.AssistantID }),
 		WithPageRoutines(func() PageRoutines { return h.routines }),
 		WithMainChat(func(context.Context) (string, string) { return "server", "main-1" }),
+		WithViewSettings(h.ViewSettings),
+		WithCallerSpace(h.AgentCallerSpace),
 	)
 }
 
