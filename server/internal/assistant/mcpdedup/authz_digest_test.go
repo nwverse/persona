@@ -283,7 +283,7 @@ func TestReceiptOfAnotherAuthzVersionIsMatchedOnDigestAlone(t *testing.T) {
 	}
 }
 
-// What the node sends for one call before and after a restart (node TestAssistantOriginAcrossNodeRestart): inbox and
+// What the node sends for one call before and after a restart (sessionops TestMCPCallOriginAcrossNodeRestart): inbox and
 // aside are attested again, and a conversation the owner started loses its "user".
 func TestRetryAfterRestartKeepsItsReceipt(t *testing.T) {
 	for _, tc := range []struct{ before, after string }{{"inbox", "inbox"}, {"aside", "aside"}, {"user", ""}, {"", "user"}} {
