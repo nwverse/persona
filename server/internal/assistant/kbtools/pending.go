@@ -44,6 +44,9 @@ type pendingWrite struct {
 	Retain   bool   `json:"retain"`
 	Target   string `json:"target"`
 	Stamp    int64  `json:"stamp"`
+	// Gen is the stable creation incarnation of the target (created/seen
+	// timestamp); empty when the target was absent at capture.
+	Gen string `json:"gen,omitempty"`
 	// Sidecars fingerprints whole-value files that an update can replace without
 	// touching the primary metadata file (chat summary, person profile).
 	Sidecars map[string]int64 `json:"sidecars,omitempty"`
@@ -53,19 +56,27 @@ type pendingWrite struct {
 type pendingFingerprint struct {
 	target   string
 	stamp    int64
+	gen      string
 	sidecars map[string]int64
 }
 
 // capturePendingFingerprint pins the destination before classification starts,
 // so an edit landing during a slow or failed model call is not folded into the
-// baseline and later replayed over the newer content.
+// baseline and later replayed over the newer content. All stats run under the
+// same apply lock that serializes user updates.
 func capturePendingFingerprint(e *kb.Engine, tool string, args json.RawMessage) (pendingFingerprint, error) {
 	p := pendingWrite{Tool: tool, Args: args}
-	id, stamp, sidecars, err := p.target(e)
-	if err != nil {
-		return pendingFingerprint{}, err
-	}
-	return pendingFingerprint{target: id, stamp: stamp, sidecars: sidecars}, nil
+	var fp pendingFingerprint
+	var err error
+	e.WithApplyLock(func() {
+		id, stamp, gen, sidecars, targetErr := p.target(e)
+		if targetErr != nil {
+			err = targetErr
+			return
+		}
+		fp = pendingFingerprint{target: id, stamp: stamp, gen: gen, sidecars: sidecars}
+	})
+	return fp, err
 }
 
 func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, args json.RawMessage, refusal error, fp pendingFingerprint, fpErr error) (string, error) {
@@ -84,7 +95,7 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 	p := pendingWrite{Category: "unknown", Tool: tool, Space: caller.Space, Args: args,
 		NotOwner: caller.Guest || c.host.OutwardReader(ctx) || requestrole.NotOwner(ctx),
 		Retain:   canRetainSummary(ctx),
-		Target:   fp.target, Stamp: fp.stamp, Sidecars: fp.sidecars}
+		Target:   fp.target, Stamp: fp.stamp, Gen: fp.gen, Sidecars: fp.sidecars}
 	if err := p.store(e.Store.Dir); err != nil {
 		return "", errors.New("could not save the private pending knowledge write")
 	}
@@ -123,14 +134,14 @@ func pendingCredentials(args json.RawMessage) bool {
 // append-only project log may coexist with other appends to the same project.
 // Sidecar files are included because chat summaries and person profiles are
 // whole-value writes that leave meta.json untouched once origin and locks are set.
-func (p pendingWrite) target(e *kb.Engine) (string, int64, map[string]int64, error) {
+func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]int64, error) {
 	var a struct{ Kind, ID string }
 	if json.Unmarshal(p.Args, &a) != nil || !knowledge.RPCKind(a.Kind) || strings.TrimSpace(a.ID) == "" {
-		return "", 0, nil, kb.ErrNotFound
+		return "", 0, "", nil, kb.ErrNotFound
 	}
 	id, _ := e.ResolveEntityID(a.Kind, a.ID, nil)
 	if e.ArchiveHidden(a.Kind, id) {
-		return "", 0, nil, kb.ErrNotFound
+		return "", 0, "", nil, kb.ErrNotFound
 	}
 	path := e.Store.Path(a.Kind, id, "meta.json")
 	switch a.Kind {
@@ -142,16 +153,18 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, map[string]int64, err
 	}
 	st, err := os.Stat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", 0, nil, kb.ErrNotFound
+		return "", 0, "", nil, kb.ErrNotFound
 	}
 	// A queued create pinned while the entity was absent must not resurrect a
 	// project that was created and then deleted during the classification wait.
-	if errors.Is(err, os.ErrNotExist) && a.Kind == kb.KindProject && projectTrashed(e, id) {
-		return "", 0, nil, kb.ErrNotFound
+	if errors.Is(err, os.ErrNotExist) && a.Kind == kb.KindProject && e.TrashedProject(id) {
+		return "", 0, "", nil, kb.ErrNotFound
 	}
 	var stamp int64
+	var gen string
 	if err == nil {
 		stamp = st.ModTime().UnixNano()
+		gen = entityGeneration(path)
 	}
 	sidecars := map[string]int64{}
 	if p.Tool == "kb_update" {
@@ -161,24 +174,32 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, map[string]int64, err
 			case errors.Is(statErr, os.ErrNotExist):
 				sidecars[name] = -1
 			case statErr != nil:
-				return "", 0, nil, kb.ErrNotFound
+				return "", 0, "", nil, kb.ErrNotFound
 			default:
 				sidecars[name] = info.ModTime().UnixNano()
 			}
 		}
 	}
-	return id, stamp, sidecars, nil
+	return id, stamp, gen, sidecars, nil
 }
 
-// projectTrashed reports whether a soft-deleted project batch still exists for
-// the resolved slug, so deletion wins over a queued create.
-func projectTrashed(e *kb.Engine, id string) bool {
-	for _, entry := range e.Trash() {
-		if entry.ID == id || entry.Slug == id {
-			return true
+// entityGeneration reads the stable creation marker from the primary entity
+// JSON. Projects, chats, people and topics use "created"; items use "seen".
+func entityGeneration(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return ""
+	}
+	for _, key := range []string{"created", "seen"} {
+		if value, ok := fields[key]; ok {
+			return string(bytes.TrimSpace(value))
 		}
 	}
-	return false
+	return ""
 }
 
 // sidecarFiles lists whole-value files that user updates replace without
@@ -197,16 +218,18 @@ func sidecarFiles(kind string) []string {
 }
 
 func (p pendingWrite) unchanged(e *kb.Engine) bool {
-	id, stamp, sidecars, err := p.target(e)
+	id, stamp, gen, sidecars, err := p.target(e)
 	if err != nil || p.Target != id {
 		return false
 	}
-	if stamp == p.Stamp && maps.Equal(sidecars, p.Sidecars) {
+	if stamp == p.Stamp && gen == p.Gen && maps.Equal(sidecars, p.Sidecars) {
 		return true
 	}
-	// An append-only project log never replaces a sidecar, so it may coexist
-	// with a summary edit that changed meta.json or summary.md meanwhile.
-	if p.Tool != "kb_update" || p.Stamp != 0 && stamp == 0 {
+	// An append-only project log never replaces a sidecar, but it may only
+	// coexist with edits in the same creation incarnation. A delete/recreate
+	// cycle must hold the stale log for review instead of appending to the new
+	// project.
+	if p.Tool != "kb_update" || p.Stamp != 0 && stamp == 0 || gen != p.Gen {
 		return false
 	}
 	var a updateArgs

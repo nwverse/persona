@@ -202,6 +202,28 @@ func (e *Engine) Trash() []TrashEntry {
 	return out
 }
 
+// TrashedProject reports whether id names a soft-deleted project batch by its
+// trash id, slug, display name, alias, or a merged slug. A stale queue write
+// keyed by a non-slug display name must still lose to the deletion.
+func (e *Engine) TrashedProject(id string) bool {
+	if e == nil || id == "" {
+		return false
+	}
+	for _, entry := range e.Trash() {
+		if entry.ID == id || entry.Slug == id || entry.Name == id || slices.Contains(entry.Merged, id) {
+			return true
+		}
+	}
+	for _, batch := range e.Store.trashedProjects() {
+		for _, p := range batch {
+			if p.Slug == id || p.Name == id || slices.Contains(p.Aliases, id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // trashedProjects are the projects in each trash entry (the deleted one and those merged into it), by entry id.
 func (s *Store) trashedProjects() map[string][]*Project {
 	out := map[string][]*Project{}

@@ -89,6 +89,15 @@ func (e *Engine) applyUser(kind, id string, u UserUpdate, ownerRetain bool) (str
 	return saved, err
 }
 
+// WithApplyLock runs fn while the global user-write lock is held. It lets a
+// caller snapshot all write inputs (metadata and sidecars) atomically with the
+// updates that apply the same lock.
+func (e *Engine) WithApplyLock(fn func()) {
+	e.Store.applyMu.Lock()
+	defer e.Store.applyMu.Unlock()
+	fn()
+}
+
 // ApplyUserChecked applies a user update under applyMu. When fresh is non-nil it runs while the
 // same write lock is held; a false result skips the mutation and reports applied=false, letting a
 // caller revalidate a fingerprint atomically with the write.
