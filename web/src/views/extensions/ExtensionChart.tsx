@@ -668,7 +668,7 @@ function RoundChart({ item, compact }: { item: UIItem; compact?: boolean }) {
           ))}
         </ul>
       </div>
-      {item.detail && <p className={cx("mt-1.5 text-ink-3", compact ? "text-[11px]" : "text-submeta")}>{item.detail}</p>}
+      {item.detail && <p className="mt-1.5 text-submeta text-ink-3">{item.detail}</p>}
     </div>
   );
 }

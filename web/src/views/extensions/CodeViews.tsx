@@ -266,7 +266,7 @@ export function FileTree({ item, act, busy, reveal, onPicked, local }: { item: U
           )}
           <span className={cx("min-w-0 flex-1 truncate", (e.status === "deleted" || seen || generated) && "text-ink-3", e.status === "deleted" && "line-through")}>{n.name}</span>
           {!!e.comments && (
-            <span className="flex shrink-0 items-center gap-0.5 text-[11px] text-ink-3 tabular-nums">
+            <span className="flex shrink-0 items-center gap-0.5 text-submeta text-ink-3 tabular-nums">
               <Icon name="chat" size={11} />
               {e.comments}
             </span>

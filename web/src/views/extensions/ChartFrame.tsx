@@ -63,7 +63,7 @@ export function ChartFrame({ item, compact, colors, children }: { item: UIItem; 
           {series.length > 1 && (
             <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5">
               {series.map((s, i) => (
-                <span key={i} className="flex min-w-0 items-center gap-1.5 text-[11px] text-ink-2">
+                <span key={i} className="flex min-w-0 items-center gap-1.5 text-submeta text-ink-2">
                   {(s.kind ?? kind) === "bar" || (s.kind ?? kind) === "area" ? (
                     <span aria-hidden className="inline-block size-2 shrink-0 rounded-[2px]" style={{ background: swatches[i] }} />
                   ) : (
@@ -77,7 +77,7 @@ export function ChartFrame({ item, compact, colors, children }: { item: UIItem; 
         </div>
       )}
       {children}
-      {item.detail && <p className={cx("mt-1 text-ink-3", compact ? "text-[11px]" : "text-submeta")}>{item.detail}</p>}
+      {item.detail && <p className="mt-1 text-submeta text-ink-3">{item.detail}</p>}
     </div>
   );
 }

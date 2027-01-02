@@ -1212,7 +1212,7 @@ export function DiffView({ item, act, busy, local, stateStore, fetch, canFetch, 
           <Icon name="chevronRight" size={12} stroke={2.2} className={cx("transition-transform duration-150", open && "rotate-90")} />
         </button>
         {mark && (
-          <span className={cx("w-3 shrink-0 text-center font-mono text-[11px] font-semibold", MARK[mark.tone])} aria-label={item.status}>
+          <span className={cx("w-3 shrink-0 text-center font-mono text-submeta font-semibold", MARK[mark.tone])} aria-label={item.status}>
             {mark.letter}
           </span>
         )}
@@ -1222,7 +1222,7 @@ export function DiffView({ item, act, busy, local, stateStore, fetch, canFetch, 
             {path}
           </bdi>
         </span>
-        {item.status === "renamed" && item.similarity !== undefined && <span className="hidden shrink-0 text-[11px] text-ink-3 tabular-nums sm:inline">{t("extensions-review.similar", { n: item.similarity })}</span>}
+        {item.status === "renamed" && item.similarity !== undefined && <span className="hidden shrink-0 text-submeta text-ink-3 tabular-nums sm:inline">{t("extensions-review.similar", { n: item.similarity })}</span>}
         {reason === "generated" && <span className="hidden shrink-0 sm:inline"><Pill>{t("extensions-review.generated")}</Pill></span>}
         {threads > 0 && (
           <span className="flex shrink-0 items-center gap-0.5 text-submeta text-ink-3 tabular-nums">
