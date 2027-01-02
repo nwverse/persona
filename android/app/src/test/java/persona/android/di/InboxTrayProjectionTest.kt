@@ -14,8 +14,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.android.ui.ComponentActivityHostRule
 import persona.core.contracts.InboxEventFields
 import persona.core.contracts.InboxSuggestion
 import persona.core.contracts.InboxSuggestionAttempt
@@ -44,7 +46,8 @@ import persona.feature.inbox.observeLocalSuggestionAttemptLocks
 @RunWith(AndroidJUnit4::class)
 @Config(application = Application::class, sdk = [35], qualifiers = "en-w500dp-h1200dp-xhdpi")
 class InboxTrayProjectionTest {
-    @get:Rule val rule = createComposeRule()
+    private val rule = createComposeRule()
+    @get:Rule val host = RuleChain.outerRule(ComponentActivityHostRule()).around(rule)
 
     private fun replyRecord(
         id: String,
