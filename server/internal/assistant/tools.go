@@ -1039,10 +1039,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 							a.Effort = ""
 						}
 					}
-					if err = revalidateEffortTarget(ctx); err != nil {
-						rollbackResume()
-						return "", task.sendFailed(ctx, s, compensateEffort(err, false))
-					}
+				}
+			}
+			if effortMutated || applyErr != nil { // the call may have taken long: the target is checked again either way
+				if err = revalidateEffortTarget(ctx); err != nil {
+					rollbackResume()
+					return "", task.sendFailed(ctx, s, compensateEffort(err, false))
 				}
 			}
 		}

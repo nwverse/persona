@@ -84,10 +84,10 @@ func CheckSendTaskOpenPartOf(label, taskPartOf, openPartOf string, withNoSent bo
 }
 
 // OtherWorkNote returns the advisory for a differently titled agent_send task on the Agent's current task, or ""
-// when the titles match. Both orchestration tiers send the message under the existing task with this note.
+// when the titles match. Both orchestration tiers send the message under the existing task with this note, which continues the receipt.
 func OtherWorkNote(label, openID, openTitle, wantClipped, openClipped string) string {
 	if wantClipped != "" && wantClipped != openClipped {
-		return fmt.Sprintf("Note: %s is already working on your task %s (%q); your message was routed under that task.", label, openID, openTitle)
+		return fmt.Sprintf(" Note: %s is already working on your task %s (%q); your message was routed under that task.", label, openID, openTitle)
 	}
 	return ""
 }

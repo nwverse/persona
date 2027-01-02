@@ -111,7 +111,7 @@ func TestOtherWorkNote(t *testing.T) {
 	}
 
 	got := OtherWorkNote(label, id, title, "另一件事", "周报")
-	want := `Note: Agent sec00001 is already working on your task todo_1 ("周报"); your message was routed under that task.`
+	want := ` Note: Agent sec00001 is already working on your task todo_1 ("周报"); your message was routed under that task.`
 	if got != want {
 		t.Fatalf("OtherWorkNote = %q, want %q", got, want)
 	}

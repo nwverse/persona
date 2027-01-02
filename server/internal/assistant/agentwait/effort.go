@@ -319,10 +319,10 @@ func ApplySendEffort(
 		"queue_effort": true,
 	}
 	if err := call(ctx, params, &reply); err != nil {
-		return "", false, false, fmt.Errorf("%s on %s: %w; nothing was sent", label, machineName, err)
+		return "", false, false, fmt.Errorf("%s on %s: %w", label, machineName, err)
 	}
 	if reply.Applied == "resume" {
-		return "", false, false, fmt.Errorf("%s on %s stopped and deferred effort %s to next start; nothing was sent", label, machineName, effort)
+		return "", false, false, fmt.Errorf("%s on %s stopped and deferred effort %s to next start", label, machineName, effort)
 	}
 	if reply.PendingEffort != "" {
 		return fmt.Sprintf(" Effort %s queued for end of current turn.", reply.PendingEffort), true, true, nil

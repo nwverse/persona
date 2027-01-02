@@ -1071,6 +1071,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		resolved.Workdir = t.Cwd
 		resolved.DelegatedReadScopes, resolved.BoundaryConstraints = t.DelegatedReadScopes, t.BoundaryConstraints.Clone()
 		resolved.Agent, resolved.ActualModel = cmp.Or(sess.Agent, resolved.Agent), sess.Model
+		resolved.Notices = taskapp.KeepStartNotices(t.Resolved, resolved)
 		t.Resolved = &resolved
 		if dispatch := t.Dispatch; dispatch != nil {
 			dispatch.RequestedTier = resolved.RequestedPreset
@@ -1434,7 +1435,9 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 		cp.ReadonlyMode = ""
 		cp.LegacyMode = t.Permission
 	}
-	t.Resolved = &cp
+	recorded := cp // its notes are for the launch record: the caller reads a note in the result as a swapped launcher
+	recorded.Notices = taskapp.KeepStartNotices(t.Resolved, cp)
+	t.Resolved = &recorded
 	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	return cp, pick, agent, params, nil
 }

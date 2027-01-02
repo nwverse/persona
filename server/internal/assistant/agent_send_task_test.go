@@ -159,7 +159,7 @@ func TestAgentSendTaskAgainKeepsOneTask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("other work must be sent with a note: %v", err)
 	}
-	if !strings.Contains(res, "already working on your task "+id) || !strings.Contains(res, "routed under that task") {
+	if !strings.Contains(res, `no new task was made, done_when "表格链接贴回来; 有上周对比列". Note: 秘书 is already working on your task `+id+` ("拉周报数据"); your message was routed under that task.`) {
 		t.Fatalf("routing note missing: %s", res)
 	}
 	if n := len(sentToAgent(f)); n != 3 || len(s.book().ConversationHistory(t.Context(), "*")) != 1 {

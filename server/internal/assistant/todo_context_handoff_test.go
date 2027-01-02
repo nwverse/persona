@@ -1045,6 +1045,12 @@ func TestTodoContextHandoffOwnerValidationBeforeStoppingPredecessor(t *testing.T
 				(tc.req.Permission != "" && e.f.starts[0]["permission_mode"] != nil) {
 				t.Fatalf("unexpected handoff: %+v starts=%v", records, e.f.starts)
 			}
+			if tc.name == "unsupported_permission" { // dropped, and the launch record says so once
+				launch, _ := e.s.resolvedLaunchFor(t.Context(), "box", "s1")
+				if notices := string(mustMarshal(launch.Notices)); len(launch.Notices) != 1 || launch.Notices[0].Original != tc.req.Permission || !strings.Contains(launch.Notices[0].Text, "traex") {
+					t.Fatalf("launch record notices: %s", notices)
+				}
+			}
 			if tc.stale && !tc.req.Preview {
 				if len(e.f.checkParams) != 1 || e.f.checkParams[0]["model"] != "carbon" {
 					t.Fatalf("expected a recovery probe for carbon, got %v", e.f.checkParams)

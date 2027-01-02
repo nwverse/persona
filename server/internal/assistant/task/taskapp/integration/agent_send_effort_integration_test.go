@@ -3,11 +3,14 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,6 +33,12 @@ func effortIntegSession(id string, efforts []string) proto.Session {
 // effortIntegService builds the service on the isolated manager DB with the main conversation conv1.
 func effortIntegService(t *testing.T, hub effortIntegSessionHub) *assistant.Service {
 	t.Helper()
+	s, _ := effortIntegServiceDB(t, hub)
+	return s
+}
+
+func effortIntegServiceDB(t *testing.T, hub effortIntegSessionHub) (*assistant.Service, *db.DB) {
+	t.Helper()
 	pg := openIsolatedManagerDB(t)
 	if err := pg.PutSetting(t.Context(), "assistant", map[string]any{
 		"machine_id": "server",
@@ -47,7 +56,7 @@ func effortIntegService(t *testing.T, hub effortIntegSessionHub) *assistant.Serv
 		Logf:  func(string, ...any) {},
 	})
 	t.Cleanup(func() { svc.Close() })
-	return svc
+	return svc, pg
 }
 
 // effortIntegModesFailHub answers session.modes with a queued effort while marking the row failed, as a node does
@@ -106,5 +115,63 @@ func TestEffortIntegFailedEffortStillSends(t *testing.T) {
 	}
 	if n := len(hub.sends); n != 1 {
 		t.Fatalf("sent %d messages, want 1", n)
+	}
+}
+
+// effortIntegRefusingHub fails session.modes after running during, as a slow node call that ends in an error.
+type effortIntegRefusingHub struct {
+	*resumeFakeHub
+	during func()
+}
+
+func (h *effortIntegRefusingHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == assistantwire.DeviceSessionModes {
+		h.during()
+		return nil, errors.New("the node gave up")
+	}
+	return h.resumeFakeHub.DeviceCall(ctx, p)
+}
+
+// A refused effort change sends the message with a notice, unless the sender lost the Agent while the call ran.
+func TestEffortIntegRefusedEffortRechecksCustody(t *testing.T) {
+	for _, revoked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "kept", true: "revoked"}[revoked], func(t *testing.T) {
+			hub := &effortIntegRefusingHub{resumeFakeHub: newResumeFakeHub(), during: func() {}}
+			hub.setSessions("box", effortIntegSession("e00003", nil))
+			s, pg := effortIntegServiceDB(t, hub)
+			hub.setSessions("server",
+				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/u/.persona/assistant"},
+				proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/u/.persona/assistant"})
+			now := time.Now().UTC()
+			if err := pg.CreateTodo(t.Context(), db.TodoRow{ID: "todo_effort", Title: "Effort", Origin: "conv2", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			if err := pg.PutTodoSupervision(t.Context(), db.TodoSupervisionRow{TodoID: "todo_effort", Supervisor: "conv2", Reviews: json.RawMessage(`[]`), UpdatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pg.LinkTodoAgent(t.Context(), "todo_effort", "box", "e00003", "Effort", "/code/desk", "claude", "", now); err != nil {
+				t.Fatal(err)
+			}
+			if revoked {
+				hub.during = func() {
+					if res, err := runToolJSON(t, s, "conv1", "agent_transfer", map[string]any{"machine": "box", "session_id": "e00003", "supervisor": "conv1"}); err != nil {
+						t.Errorf("transfer = %q, %v", res, err)
+					}
+				}
+			}
+
+			res, err := runToolJSON(t, s, "conv2", "agent_send", map[string]any{
+				"machine": "box", "session_id": "e00003", "text": "hi", "effort": "high",
+			})
+			if revoked {
+				if err == nil || !strings.Contains(err.Error(), "changed while updating effort") || len(hub.sends) != 0 {
+					t.Fatalf("revoked send = %q, err = %v, sends = %d", res, err, len(hub.sends))
+				}
+				return
+			}
+			if err != nil || !strings.Contains(res, "effort high may not have taken effect (") || !strings.Contains(res, "the node gave up); the message is sent as usual.") || len(hub.sends) != 1 {
+				t.Fatalf("kept send = %q, err = %v, sends = %d", res, err, len(hub.sends))
+			}
+		})
 	}
 }
