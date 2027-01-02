@@ -29,14 +29,20 @@ type durableHistoryPorts struct {
 	AfterHistorySync      func(ctx context.Context, st durablehistory.PageStore, machine string, c proto.Session)
 }
 
-// NewDurableHistory constructs durable history on the root's narrow ports. Required host and post-sync ports are
-// verified at construction time so none can be silently dropped.
+// NewDurableHistory constructs durable history on the root's narrow ports. Required platform, collaborator, and
+// post-sync ports are verified at construction time so none can be silently dropped.
 func NewDurableHistory(base platform.Base, routes platform.Routes, p DurableHistoryPorts, opts ...durablehistory.Option) *durablehistory.Component {
 	requireDurableHistoryPorts(base, routes, p)
-	allOpts := make([]durablehistory.Option, 0, len(opts)+1)
-	allOpts = append(allOpts, durablehistory.WithAfterHistorySync(p.AfterHistorySync))
+	allOpts := make([]durablehistory.Option, 0, len(opts)+5)
+	allOpts = append(allOpts,
+		durablehistory.WithAvailability(p.ConversationAvailable, p.Eligible, p.Shadows),
+		durablehistory.WithFleetSessions(p.ListedSession, p.ListedSessions),
+		durablehistory.WithLogicalHistory(p.LogicalConversation, p.ObserveLogical),
+		durablehistory.WithMachineIdentity(p.PhysicalAliases, p.SameMachine),
+		durablehistory.WithAfterHistorySync(p.AfterHistorySync),
+	)
 	allOpts = append(allOpts, opts...)
-	return durablehistory.New(durableHistoryHost{Base: base, Routes: routes, durableHistoryPorts: p}, allOpts...)
+	return durablehistory.New(durableHistoryHost{Base: base, Routes: routes}, allOpts...)
 }
 
 func requireDurableHistoryPorts(base platform.Base, routes platform.Routes, p DurableHistoryPorts) {
@@ -59,46 +65,9 @@ func requireDurableHistoryPorts(base platform.Base, routes platform.Routes, p Du
 type durableHistoryHost struct {
 	platform.Base
 	platform.Routes
-	durableHistoryPorts
 }
 
 var _ durablehistory.Host = durableHistoryHost{}
-
-func (h durableHistoryHost) ConversationAvailable(ctx context.Context, machine, id string) error {
-	return h.durableHistoryPorts.ConversationAvailable(ctx, machine, id)
-}
-
-func (h durableHistoryHost) Eligible(ctx context.Context, machine, sid string) bool {
-	return h.durableHistoryPorts.Eligible(ctx, machine, sid)
-}
-
-func (h durableHistoryHost) ListedSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
-	return h.durableHistoryPorts.ListedSession(ctx, machine, sid)
-}
-
-func (h durableHistoryHost) ListedSessions(ctx context.Context, machine string) ([]proto.Session, bool) {
-	return h.durableHistoryPorts.ListedSessions(ctx, machine)
-}
-
-func (h durableHistoryHost) LogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	return h.durableHistoryPorts.LogicalConversation(ctx, machine, sid)
-}
-
-func (h durableHistoryHost) ObserveLogical(ctx context.Context, machine, sid, previous, history string, end int, revision int64) error {
-	return h.durableHistoryPorts.ObserveLogical(ctx, machine, sid, previous, history, end, revision)
-}
-
-func (h durableHistoryHost) PhysicalAliases(machine string) []string {
-	return h.durableHistoryPorts.PhysicalAliases(machine)
-}
-
-func (h durableHistoryHost) SameMachine(a, b string) bool {
-	return h.durableHistoryPorts.SameMachine(a, b)
-}
-
-func (h durableHistoryHost) Shadows(ctx context.Context) func(machine, sid string) bool {
-	return h.durableHistoryPorts.Shadows(ctx)
-}
 
 // HistoryLoopPorts are the other sweeps the durable-history loop drives and the current logical-index question.
 type HistoryLoopPorts = historyLoopPorts

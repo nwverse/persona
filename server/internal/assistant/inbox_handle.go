@@ -516,6 +516,8 @@ func (s *Service) linkTaskFor(ctx context.Context, r ledger.Ref, tasks []prompts
 	return !blocked && s.inboxLinks().Judged(j, id, preserved, w)
 }
 
+const judgeEvidenceMin = 4
+
 func (s *Service) judgeInboxAssociation(ctx context.Context, r ledger.Ref, frozen *record.InboxItem, tasks []prompts.InboxTask, routing bool, operation string) (string, string, bool, error) {
 	var current record.InboxItem
 	asked := frozen
@@ -528,7 +530,7 @@ func (s *Service) judgeInboxAssociation(ctx context.Context, r ledger.Ref, froze
 	}
 	repo, keys := inboxlink.Scope(asked)
 	prs, _ := inboxlink.PRs(asked)
-	if tasks = s.scopeInboxTasks(repo, keys, tasks); len(tasks) == 0 {
+	if tasks = inboxlink.ScopeTasks(s.book(), repo, keys, tasks); len(tasks) == 0 {
 		return "", "", false, nil
 	}
 	allowed, visibilityErr := s.inboxAccess().IDAllowed(ctx, asked.ID)

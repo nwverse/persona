@@ -23,22 +23,26 @@ var errNoSource = errors.New("the source was asked")
 // storedHost is durable history's Host for a conversation its machine lists no more: the stored pages answer it.
 type storedHost struct{ *platformtest.FakeBase }
 
-func (storedHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (storedHost) Eligible(context.Context, string, string) bool               { return true }
-func (storedHost) ListedSession(context.Context, string, string) (proto.Session, bool) {
-	return proto.Session{}, false
-}
-func (storedHost) ListedSessions(context.Context, string) ([]proto.Session, bool) { return nil, false }
-func (storedHost) LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
-func (storedHost) ObserveLogical(context.Context, string, string, string, string, int, int64) error {
-	return nil
-}
-func (storedHost) PhysicalAliases(machine string) []string { return []string{machine} }
-func (storedHost) SameMachine(a, b string) bool            { return a == b }
-func (storedHost) Shadows(context.Context) func(string, string) bool {
-	return func(string, string) bool { return false }
+func storedHostOpts() []durablehistory.Option {
+	return []durablehistory.Option{
+		durablehistory.WithAvailability(
+			func(context.Context, string, string) error { return nil },
+			func(context.Context, string, string) bool { return true },
+			func(context.Context) func(string, string) bool { return func(string, string) bool { return false } },
+		),
+		durablehistory.WithFleetSessions(
+			func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
+			func(context.Context, string) ([]proto.Session, bool) { return nil, false },
+		),
+		durablehistory.WithLogicalHistory(
+			func(context.Context, string, string) (*db.LogicalConversation, error) { return nil, nil },
+			func(context.Context, string, string, string, string, int, int64) error { return nil },
+		),
+		durablehistory.WithMachineIdentity(
+			func(machine string) []string { return []string{machine} },
+			func(a, b string) bool { return a == b },
+		),
+	}
 }
 
 // turnPageHost is logical history's Host over the real durable history component.
@@ -81,7 +85,7 @@ func newTurnPages(tb testing.TB, session string) *turnPages {
 	base := platformtest.NewBase(tb)
 	base.SetStore(store)
 	base.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, errNoSource })
-	p.durable = durablehistory.New(storedHost{base})
+	p.durable = durablehistory.New(storedHost{base}, storedHostOpts()...)
 	p.logical = New(turnPageHost{fakeHost{base}, p.durable.Answer})
 	return p
 }

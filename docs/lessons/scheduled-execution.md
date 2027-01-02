@@ -5,6 +5,11 @@ Keep Task dispatch helpers in Task-owned modules and leave shared scheduler and 
 
 ## Assistant scheduling and delivery
 
+- A runtime can end a refused turn normally, with the refusal as its only reply, and report the turn error seconds
+  later (#53376). A run settled in between took Antigravity's quota line for a report and was stored as succeeded, while
+  the same failure read a little later was stored as failed. When a runtime gains a new error wording, teach both its
+  companion and the hub's `CutOff`, and match the whole reply: a report may quote the line or open with it. Test the
+  ended snapshot without `turn_error` first, then with it.
 - A nonblocking card can let the scheduler see an idle conversation while the owner's decision is still pending
   (#49753). Test that the question's own final reply and a cursor saved before the answer cannot close the run.
   Keep the original card occurrence and the exact answer delivery ID across restarts. A later message in the same

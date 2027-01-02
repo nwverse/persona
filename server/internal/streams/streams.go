@@ -46,7 +46,8 @@ type goneID struct {
 
 // Mux holds the streams of one RPC connection.
 type Mux struct {
-	send func(event string, params any) error
+	send     func(event string, params any) error
+	onRetire func(id string)
 
 	mu      sync.Mutex
 	streams map[string]*stream // includes IDs reserved until their last control send returns
@@ -60,6 +61,15 @@ type Mux struct {
 // can return rpc.NotSent for an ACK it refused before writing any bytes.
 func New(send func(event string, params any) error) *Mux {
 	return &Mux{send: send, streams: map[string]*stream{}}
+}
+
+// SetOnRetire registers a callback invoked once per retired stream ID after any final close frame
+// (including one deferred behind an in-flight credit ACK) has been passed to send and the ID has
+// been removed from the mux.
+func (m *Mux) SetOnRetire(fn func(id string)) {
+	m.mu.Lock()
+	m.onRetire = fn
+	m.mu.Unlock()
 }
 
 type stream struct {
@@ -549,7 +559,11 @@ func (s *stream) retire(msg *dataMsg) {
 	}
 	s.m.mu.Lock()
 	delete(s.m.streams, s.id)
+	onRetire := s.m.onRetire
 	s.m.mu.Unlock()
+	if onRetire != nil {
+		onRetire(s.id)
+	}
 }
 
 // Admit the close only while this connection still owns the original reservation.

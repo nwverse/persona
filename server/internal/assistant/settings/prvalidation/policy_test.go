@@ -139,34 +139,66 @@ func (h *memHost) UpdatePRValidationSettings(_ context.Context, fn func(*Setting
 
 func TestValidateCriterionPR(t *testing.T) {
 	customURL := "https://code.example.com/data/project/merge_requests/571"
+	ghURL := "https://github.com/example/demo/pull/12"
+	observedSHA := strings.Repeat("a", 40)
+	callerSHA := strings.Repeat("b", 40)
+	sha256 := strings.Repeat("c", 64)
 
 	// Default rejects non-GitHub URLs with the original message.
 	var empty Settings
 	a := assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: customURL}
-	if err := empty.ValidateCriterionPR(&a, false, nil); err == nil || !strings.Contains(err.Error(), `pull-request URL required: kind "pr" takes a GitHub pull request`) {
+	if _, err := empty.ValidateCriterionPR(&a, false, nil); err == nil || !strings.Contains(err.Error(), `pull-request URL required: kind "pr" takes a GitHub pull request`) {
 		t.Fatalf("default ValidateCriterionPR error = %v", err)
 	}
 
-	// Custom prefix accepts matching URL without requiring head_oid.
+	// Custom prefix accepts matching URL without head_oid and marks version_unverified.
 	var withPrefix Settings
 	if err := withPrefix.SetPrefixes([]string{"https://code.example.com/"}); err != nil {
 		t.Fatal(err)
 	}
 	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: customURL}
-	if err := withPrefix.ValidateCriterionPR(&a, false, nil); err != nil {
-		t.Fatalf("matching custom prefix rejected: %v", err)
+	if warn, err := withPrefix.ValidateCriterionPR(&a, false, nil); err != nil || warn != "" || !a.VersionUnverified || a.HeadOid != "" {
+		t.Fatalf("matching custom prefix = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
 	}
 
 	// Non-matching host still fails.
 	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://other.example.com/data/project/merge_requests/571"}
-	if err := withPrefix.ValidateCriterionPR(&a, false, nil); err == nil {
+	if _, err := withPrefix.ValidateCriterionPR(&a, false, nil); err == nil {
 		t.Fatal("non-matching host succeeded, want error")
 	}
 
-	// Standard GitHub PR still requires head_oid when unobserved.
-	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/12"}
-	if err := withPrefix.ValidateCriterionPR(&a, true, nil); err == nil || !strings.Contains(err.Error(), "head_oid required") {
-		t.Fatalf("unobserved GitHub PR error = %v, want head_oid required", err)
+	// Omitted head_oid on GitHub PR fills from observedHead when available.
+	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: ghURL}
+	if warn, err := empty.ValidateCriterionPR(&a, true, func(string) string { return observedSHA }); err != nil || warn != "" || a.HeadOid != observedSHA || a.VersionUnverified {
+		t.Fatalf("omitted with observed head = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
+	}
+
+	// Omitted head_oid on GitHub PR without observedHead admits marked version_unverified.
+	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: ghURL}
+	if warn, err := empty.ValidateCriterionPR(&a, true, nil); err != nil || warn != "" || a.HeadOid != "" || !a.VersionUnverified {
+		t.Fatalf("omitted unobserved = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
+	}
+
+	// Malformed head_oid is ignored with a reminder and falls back to observedHead when available.
+	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: ghURL, HeadOid: "not-a-sha"}
+	if warn, err := empty.ValidateCriterionPR(&a, true, func(string) string { return observedSHA }); err != nil || !strings.Contains(warn, "ignored invalid PR head_oid") || a.HeadOid != observedSHA || a.VersionUnverified {
+		t.Fatalf("malformed with observed head = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
+	}
+
+	// Malformed head_oid without observedHead is ignored with a reminder and marks version_unverified.
+	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: ghURL, HeadOid: "short123"}
+	if warn, err := empty.ValidateCriterionPR(&a, true, nil); err != nil || !strings.Contains(warn, "ignored invalid PR head_oid") || a.HeadOid != "" || !a.VersionUnverified {
+		t.Fatalf("malformed unobserved = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
+	}
+
+	// Valid caller-supplied head_oid (40- or 64-char hex, case-normalized) is preserved even when it differs from observedHead.
+	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: ghURL, HeadOid: strings.ToUpper(callerSHA)}
+	if warn, err := empty.ValidateCriterionPR(&a, true, func(string) string { return observedSHA }); err != nil || warn != "" || a.HeadOid != callerSHA || a.VersionUnverified {
+		t.Fatalf("valid differing head_oid = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
+	}
+	a = assistantwire.CriterionArtifact{Kind: assistantwire.CriterionArtifactKindPr, URL: ghURL, HeadOid: sha256}
+	if warn, err := empty.ValidateCriterionPR(&a, true, nil); err != nil || warn != "" || a.HeadOid != sha256 || a.VersionUnverified {
+		t.Fatalf("valid 64-char sha = (warn=%q, err=%v, artifact=%+v)", warn, err, a)
 	}
 }
 

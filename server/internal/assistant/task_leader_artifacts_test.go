@@ -38,7 +38,7 @@ func TestTaskLeaderReviewValidatesArtifacts(t *testing.T) {
 			for _, bad := range [][]assistantwire.CriterionArtifact{
 				{{Kind: assistantwire.CriterionArtifactKindURL, URL: "javascript:alert(1)"}},
 				{{Kind: assistantwire.CriterionArtifactKindFile, MachineID: "unrelated", Path: "/tmp/export.html"}},
-				{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/example/demo/pull/12"}},
+				{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://example.com/not-a-pr"}},
 				{{Kind: assistantwire.CriterionArtifactKindDeploy}},
 				{{Kind: assistantwire.CriterionArtifactKind("unknown")}},
 				make([]assistantwire.CriterionArtifact, 9),

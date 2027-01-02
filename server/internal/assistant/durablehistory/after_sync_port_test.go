@@ -26,7 +26,7 @@ func newDeltaFixtureWithOpts(t *testing.T, opts ...Option) (*Component, *deltaHo
 	host := &deltaHost{FakeBase: base, sessions: map[string]proto.Session{}}
 	node := &deltaNode{}
 	base.HandleCalls(node.answer)
-	return New(host, opts...), host, node, st
+	return New(host, host.opts(opts...)...), host, node, st
 }
 
 // TestWithAfterHistorySyncInvokedOnAllSyncPaths proves the explicit WithAfterHistorySync option replaces all three

@@ -73,7 +73,7 @@ func TestCommitWaitStopsActiveProjectionPollStormAndSettlesOnTurnEnd(t *testing.
 		return nil, fmt.Errorf("unexpected call %s", method)
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()
@@ -186,7 +186,7 @@ func TestCommitWaitSettlingBackoffAndDirectSyncBypass(t *testing.T) {
 		}, nil
 	})
 
-	c := New(h)
+	c := New(h, h.opts()...)
 	UseClock(c, func() time.Time {
 		mu.Lock()
 		defer mu.Unlock()

@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -172,15 +171,5 @@ func TestInboxStaleGitHubLinkIsCleared(t *testing.T) {
 	}
 	if got := storedItem(t, st, stale.ID); got.Agent == nil || got.Agent.TodoID != "" || got.ID != stale.ID {
 		t.Fatalf("the cleared link was not stored: %+v", got.Agent)
-	}
-}
-
-func TestInboxScopeOf(t *testing.T) {
-	repo, keys := inboxlink.Scope(&record.InboxItem{Source: "github", Connector: &InboxConnector{Tags: []connector.Tag{{Key: "repo", Value: "Example/Project"}}}})
-	if _, none := inboxlink.Scope(&record.InboxItem{}); repo != "example/project" || len(keys) != 0 || len(none) != 0 {
-		t.Errorf("repo tag: %s %v", repo, keys) // the cases are with taskapp.ResolveInboxScope
-	}
-	if !taskOfRepo(todobook.Todo{Agents: []todobook.TodoAgent{{Cwd: "/home/u/src/project-fix-12"}}}, "example/project") || taskOfRepo(todobook.Todo{Agents: []todobook.TodoAgent{{Cwd: "/home/u/src/other"}}}, "example/project") {
-		t.Error("taskOfRepo by working directory")
 	}
 }

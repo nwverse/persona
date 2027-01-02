@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -660,7 +661,7 @@ func (s *Service) lineageStep(id string, cold map[string]todobook.Todo) (todoboo
 func (s *Service) withBrief(t todobook.Todo) todobook.Todo {
 	if v, ok := s.tbriefs.OfTodo(s, t.ID); ok {
 		t.Brief = &v
-		t = withoutRequestEcho(t, v)
+		t = readmodel.WithoutRequestEcho(t, v)
 		t.Lineage = s.taskLineage(t.ID)
 	}
 	return t
@@ -674,7 +675,7 @@ func (s *Service) withBriefFrom(t todobook.Todo, links briefLinks) todobook.Todo
 	}
 	if ok {
 		t.Brief = &v
-		t = withoutRequestEcho(t, v)
+		t = readmodel.WithoutRequestEcho(t, v)
 	}
 	if ok || links.Of()[t.ID] != "" {
 		t.Lineage = s.lineageOf(t.ID, links.On()[links.Of()[t.ID]], links.cold)

@@ -2,12 +2,14 @@ const GENERIC_AGENT_ERROR_RE = /^agent execution terminated due to error\.?$/i;
 const INTERRUPTED_ERROR_RE = /^(?:api error:\s*)?the stream was interrupted\.?(?:\s+please continue\b.*)?$/is;
 const STEP_DESYNC_RE =
   /^agent executor error: expected (?:pending )?tool step at index \d+, got (?:status CORTEX_STEP_STATUS_[A-Z_]+|CORTEX_STEP_TYPE_[A-Z_]+)$/;
-const STREAMED_ERROR_RE = /^⚠ ([A-Z][A-Z_]* \(code (\d{3})\): [^\n]+)$/;
+const STREAMED_ERROR_RE = /^⚠ [A-Z][A-Z_]* \(code (\d{3})\): /;
 const STREAMED_TRANSPORT_ERROR_RE =
-  /^⚠\uFE0F?\s+((?:API error \(attempt \d+\): )?transport error \([A-Za-z][A-Za-z0-9_]*, HTTP (\d{3})\): [^\n]+)$/;
-const STREAMED_VERIFICATION_REQUIRED_RE = /^⚠\uFE0F?\s+(Verification Required\b[^\n]*)$/i;
+  /^(?:API error \(attempt \d+\): )?transport error \([A-Za-z][A-Za-z0-9_]*, HTTP (\d{3})\): /;
+// An exhausted model quota (HTTP 429) names no status in front: agy streams the provider's sentence at once, or its
+// executor's wrapping of it after its own retries (#53376). The hub's AgyExhaustedText reads the same lines.
+const STREAMED_QUOTA_RE =
+  /^(?:You have exhausted your (?:quota|capacity) on this model\.?(?: (?:Your quota will reset after|Resets in) [\w ]+\.?)?|agent executor error: [^\n]*\bError 429, Message: [^\n]+, Status: RESOURCE_EXHAUSTED, Details: \[[^\n]*\])$/;
 const VERIFICATION_REQUIRED_TEXT_RE = /^(?:⚠\uFE0F?\s*)?Verification Required\b/i;
-const CANCELLED_STATUSES = ["CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"] as const;
 const AUTH_REQUIRED_RE = /\bauth(?:entication)?[ _-]required\b/i;
 const CAPACITY_UNAVAILABLE_RE = /\b(?:no capacity(?:\s+available)?|at capacity|capacity\s+(?:is\s+)?(?:temporarily\s+)?unavailable)\b/i;
 // Antigravity's mediaresolve pre-request inline media budget error (24 MiB / 25,165,824 B hard limit across mixed
@@ -29,29 +31,26 @@ const ENTITY_MISSING = "Requested entity was not found";
 const NOT_FOUND = "NOT_FOUND (code 404): " + ENTITY_MISSING;
 const WARNING = "⚠ " + NOT_FOUND;
 
+const isStr = (value: unknown): value is string => typeof value === "string";
+const trimStr = (value: unknown): string => (isStr(value) ? value.trim() : "");
+const isEmptyOrNullArray = (value: unknown): boolean => value == null || (Array.isArray(value) && !value.length);
+const matchesOptionalDot = (text: string, expected: string): boolean => text === expected || text === expected + ".";
+
 function genericNotFound(text: unknown) {
-  if (typeof text !== "string") return false;
-  const line = text.trim().replace(/\.$/, "");
+  const line = trimStr(text).replace(/\.$/, "");
   return line === ENTITY_MISSING || line === NOT_FOUND;
 }
 
 // Buffer a possible warning while streaming. Only a complete line can trigger recovery.
 export function streamedNotFound(text: string, partial = false) {
   const line = text.trim();
-  return partial ? !!line && (WARNING + ".").startsWith(line) : line === WARNING || line === WARNING + ".";
+  return partial ? !!line && (WARNING + ".").startsWith(line) : matchesOptionalDot(line, WARNING);
 }
 
-export function normalizeStepType(type: unknown): string {
-  return typeof type === "string" ? type.trim().toUpperCase().replace(/^CORTEX_STEP_TYPE_/, "") : "";
-}
-
-export function normalizeStepSource(source: unknown): string {
-  return typeof source === "string" ? source.trim().toUpperCase().replace(/^CORTEX_STEP_SOURCE_/, "") : "";
-}
-
-export function normalizeStepStatus(status: unknown): string {
-  return typeof status === "string" ? status.trim().toUpperCase().replace(/^CORTEX_STEP_STATUS_/, "") : "";
-}
+const normStep = (value: unknown, prefix: RegExp): string => trimStr(value).toUpperCase().replace(prefix, "");
+export const normalizeStepType = (type: unknown): string => normStep(type, /^CORTEX_STEP_TYPE_/);
+export const normalizeStepSource = (source: unknown): string => normStep(source, /^CORTEX_STEP_SOURCE_/);
+export const normalizeStepStatus = (status: unknown): string => normStep(status, /^CORTEX_STEP_STATUS_/);
 
 export function isDoneStepStatus(status: unknown): boolean {
   const norm = normalizeStepStatus(status);
@@ -64,8 +63,8 @@ export function exportedNotFound(step: { type?: string; content?: string; error?
   if (normalizeStepType(step.type) !== "ERROR_MESSAGE") return false;
   const native = step.turn_error;
   if (native && (native.turn_error_kind !== "transient" || native.turn_error_code)) return false;
-  const texts = [step.error, step.content, native?.turn_error].filter(Boolean);
-  return texts.length > 0 && texts.every(text => text === NOT_FOUND || text === NOT_FOUND + ".");
+  const texts = [step.error, step.content, native?.turn_error].filter(Boolean) as string[];
+  return texts.length > 0 && texts.every((text) => matchesOptionalDot(text, NOT_FOUND));
 }
 
 export interface TurnErrorInfo {
@@ -139,15 +138,17 @@ export interface NativeAuthError extends Error {
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function acpResourceError(error: { code?: unknown; message?: unknown; data?: unknown }) {
   const data = isObjectRecord(error.data) ? error.data : undefined;
   const nested = isObjectRecord(data?.error) ? data.error : undefined;
-  const tokens = [error.code, data?.code, data?.reason, data?.status, nested?.code, nested?.reason, nested?.status]
-    .map(value => typeof value === "string" ? value.toLowerCase() : value);
-  const message = typeof error.message === "string" ? error.message.trim() : "";
+  const tokens = [error.code, data?.code, data?.reason, data?.status, nested?.code, nested?.reason, nested?.status].map(
+    (value) => (isStr(value) ? value.toLowerCase() : value),
+  );
+  const has = (value: unknown) => tokens.includes(value);
+  const message = trimStr(error.message);
   // These are agy's own handle lookup failures, returned before it accepts a prompt.
   // A mention in arbitrary provider text or nested request data does not have that meaning.
   const missing = /^session[ _-]not[ _-]found(?:\. load it with session\/load)?\.?$/i.test(message);
@@ -155,10 +156,10 @@ function acpResourceError(error: { code?: unknown; message?: unknown; data?: unk
   const unreadable = /^failed to read session ([\da-f-]{36}); retry, or load it with session\/load\.?$/i.exec(message);
   const sessionId = unreadable?.[1];
   const lookupRefusal = missing || invalid || !!unreadable;
-  const resourceError = tokens.includes("model_not_found") || /\bmodel[ _-]not[ _-]found\b/i.test(message) ? "model_not_found"
-    : tokens.includes("session_not_found") || missing || unreadable ? "session_not_found"
-    : tokens.includes("invalid_session") || invalid ? "invalid_session"
-    : tokens.includes("not_found") || tokens.includes(404) || /\b404\b/.test(message) ? "not_found"
+  const resourceError = has("model_not_found") || /\bmodel[ _-]not[ _-]found\b/i.test(message) ? "model_not_found"
+    : has("session_not_found") || missing || unreadable ? "session_not_found"
+    : has("invalid_session") || invalid ? "invalid_session"
+    : has("not_found") || has(404) || /\b404\b/.test(message) ? "not_found"
     : "unknown";
   // Any conflicting delivery evidence takes precedence over the legacy lookup messages.
   const delivery = [data?.delivered, nested?.delivered].filter(value => value !== undefined);
@@ -170,7 +171,7 @@ function acpModelId(result: { models?: { currentModelId?: string }; configOption
   const model = Array.isArray(result.configOptions)
     ? result.configOptions.find(option => option?.category === "model" || option?.id === "model")?.currentValue
     : undefined;
-  return typeof model === "string" ? model : result.models?.currentModelId;
+  return isStr(model) ? model : result.models?.currentModelId;
 }
 
 function acpErrorLog(stage: string, error: { code?: unknown; message?: unknown; data?: unknown }, model: unknown, notExecuted: boolean) {
@@ -178,7 +179,7 @@ function acpErrorLog(stage: string, error: { code?: unknown; message?: unknown; 
     event: "agy_acp_error",
     stage,
     // Model IDs and catalog names only. Never serialize upstream error text, data or request parameters.
-    model: typeof model === "string" && /^[a-z0-9][a-z0-9 ._()+/-]{0,95}$/i.test(model) ? model : null,
+    model: isStr(model) && /^[a-z0-9][a-z0-9 ._()+/-]{0,95}$/i.test(model) ? model : null,
     resource_error: acpResourceError(error).resourceError,
     rpc_code: Number.isSafeInteger(error.code) ? error.code : null,
     not_executed: notExecuted,
@@ -186,7 +187,7 @@ function acpErrorLog(stage: string, error: { code?: unknown; message?: unknown; 
 }
 
 function isInterruptedErrorText(text: unknown): boolean {
-  return typeof text === "string" && INTERRUPTED_ERROR_RE.test(text.trim());
+  return INTERRUPTED_ERROR_RE.test(trimStr(text));
 }
 
 function isInterruptedErrorStep(step: { type?: unknown; error?: unknown; content?: unknown } | null | undefined): boolean {
@@ -194,7 +195,7 @@ function isInterruptedErrorStep(step: { type?: unknown; error?: unknown; content
 }
 
 function isInlineMediaBudgetError(text: unknown): boolean {
-  return typeof text === "string" && INLINE_MEDIA_BUDGET_RE.test(text);
+  return INLINE_MEDIA_BUDGET_RE.test(trimStr(text));
 }
 
 // bareInvalidArgument: the words are the service's generic 400 and nothing more. Any detail that names a cause (a
@@ -202,14 +203,14 @@ function isInlineMediaBudgetError(text: unknown): boolean {
 // the error the user's to fix.
 function bareInvalidArgument(text: string, details: readonly ErrorDetailEntry[], providerMessage?: unknown): boolean {
   if (!BARE_INVALID_ARGUMENT_RE.test(text.trim())) return false;
-  if (providerMessage !== undefined && !(typeof providerMessage === "string" && BARE_INVALID_ARGUMENT_RE.test(providerMessage.trim()))) {
+  if (providerMessage !== undefined && !BARE_INVALID_ARGUMENT_RE.test(trimStr(providerMessage))) {
     return false;
   }
   return details.every(
     (entry) =>
       isObjectRecord(entry) &&
-      !(typeof entry.reason === "string" && entry.reason) &&
-      (Array.isArray(entry.fieldViolations) ? entry.fieldViolations.length === 0 : entry.fieldViolations == null),
+      !(isStr(entry.reason) && entry.reason) &&
+      isEmptyOrNullArray(entry.fieldViolations),
   );
 }
 
@@ -229,20 +230,21 @@ function applyHttpErrorClassification(
     out.turn_error_code = "upstream_invalid_argument";
     return;
   }
+  const is4xx = errorCode >= 400 && errorCode < 500;
   if (errorCode === 429) {
     out.turn_error_code = "rate_limited";
   }
-  if (errorCode >= 400 && errorCode < 500 && ![401, 408, 429].includes(errorCode) && !out.turn_error_kind) {
+  if (is4xx && ![401, 408, 429].includes(errorCode) && !out.turn_error_kind) {
     out.turn_error_kind = "user";
-    const reason = details.find((entry) => typeof entry?.reason === "string" && entry.reason)?.reason;
-    if (typeof reason === "string" && !out.turn_error.includes(reason)) {
+    const reason = details.find((entry) => isStr(entry?.reason) && entry.reason)?.reason as string | undefined;
+    if (reason && !out.turn_error.includes(reason)) {
       out.turn_error += ` (${reason})`;
     }
   }
   if (
     !out.turn_error_kind &&
     !out.turn_error_code &&
-    !(errorCode >= 400 && errorCode < 500) &&
+    !is4xx &&
     (errorCode === 503 || CAPACITY_UNAVAILABLE_RE.test(out.turn_error))
   ) {
     out.turn_error_kind = "transient";
@@ -254,10 +256,10 @@ function applyHttpErrorClassification(
 function bareNativeNotFound(err: NativeErrorPayload, provider?: Record<string, unknown>) {
   if (![err.shortError, err.modelErrorMessage].every(v => v == null || v === "" || genericNotFound(v))) return false;
   if (err.details == null || err.details === "") return true;
-  return !!provider && (provider.code == null || provider.code === 404) &&
-    (provider.status == null || provider.status === "NOT_FOUND") &&
+  return !!provider && (provider.code ?? 404) === 404 &&
+    (provider.status ?? "NOT_FOUND") === "NOT_FOUND" &&
     (provider.message == null || genericNotFound(provider.message)) && provider.reason == null &&
-    (provider.details == null || Array.isArray(provider.details) && !provider.details.length);
+    isEmptyOrNullArray(provider.details);
 }
 
 function nativeErrorStep(
@@ -267,27 +269,25 @@ function nativeErrorStep(
 ): NativeErrorStepResult | null {
   if (
     step?.type !== "CORTEX_STEP_TYPE_ERROR_MESSAGE" ||
-    (typeof step.status === "string" && (CANCELLED_STATUSES as readonly string[]).includes(step.status))
+    (isStr(step.status) && /^CORTEX_STEP_STATUS_CANCELL?ED$/.test(step.status))
   ) {
     return null;
   }
   const err = step.errorMessage?.error;
   if (!err) return null;
-  const specificFallback = [err.shortError, err.modelErrorMessage].find(
-    (candidate): candidate is string =>
-      typeof candidate === "string" && Boolean(candidate.trim()) && !GENERIC_AGENT_ERROR_RE.test(candidate.trim()),
-  );
+  const isGeneric = (v: unknown) => GENERIC_AGENT_ERROR_RE.test(trimStr(v));
   let message = err.userErrorMessage || err.modelErrorMessage || err.shortError;
-  if (typeof message === "string" && GENERIC_AGENT_ERROR_RE.test(message.trim()) && specificFallback) {
-    message = specificFallback;
+  if (isGeneric(message)) {
+    message = [err.shortError, err.modelErrorMessage].find((v) => trimStr(v) && !isGeneric(v)) || message;
   }
-  if (typeof message !== "string" || !message.trim() || isInterruptedErrorText(message)) {
+  const trimmedMessage = trimStr(message);
+  if (!trimmedMessage || isInterruptedErrorText(trimmedMessage)) {
     return null;
   }
-  const turnError: TurnErrorInfo = { turn_error: message.trim() };
+  const turnError: TurnErrorInfo = { turn_error: trimmedMessage };
   let parsedDetails: unknown;
   try {
-    parsedDetails = typeof err.details === "string" ? JSON.parse(err.details) : err.details;
+    parsedDetails = isStr(err.details) ? JSON.parse(err.details) : err.details;
   } catch {
     // Ignore malformed JSON details in provider error payloads.
   }
@@ -296,37 +296,40 @@ function nativeErrorStep(
     ? (errorContainer.details as ErrorDetailEntry[])
     : [];
   const quotaReset = detailEntries.find((entry) => entry?.reason === "QUOTA_EXHAUSTED")?.metadata?.quotaResetTimeStamp;
-  if (typeof quotaReset === "string" && Number.isFinite(Date.parse(quotaReset))) {
+  if (isStr(quotaReset) && Number.isFinite(Date.parse(quotaReset))) {
     turnError.turn_error_kind = "usage_limit";
     turnError.turn_error_resets_at = new Date(quotaReset).toISOString();
   } else if (VERIFICATION_REQUIRED_TEXT_RE.test(turnError.turn_error)) {
     turnError.turn_error_kind = "user";
   }
-  if (Number(err.errorCode) === 404 && !turnError.turn_error_kind && genericNotFound(turnError.turn_error) &&
+  const rawErrorCode = Number(err.errorCode);
+  if (rawErrorCode === 404 && !turnError.turn_error_kind && genericNotFound(turnError.turn_error) &&
       bareNativeNotFound(err, errorContainer)) {
     turnError.turn_error_kind = "transient";
   }
-  const rawErrorCode = Number(err.errorCode);
+  const isPos = (n: number) => Number.isFinite(n) && n > 0;
   const providerErrorCode = Number(errorContainer?.code);
-  const effectiveErrorCode =
-    Number.isFinite(rawErrorCode) && rawErrorCode > 0
-      ? rawErrorCode
-      : (!(Number.isFinite(providerErrorCode) && providerErrorCode > 0) || providerErrorCode === 400) &&
-          EXPLICIT_INVALID_ARGUMENT_400_PREFIX_RE.test(turnError.turn_error)
-        ? 400
-        : rawErrorCode;
+  const effectiveErrorCode = isPos(rawErrorCode)
+    ? rawErrorCode
+    : (!isPos(providerErrorCode) || providerErrorCode === 400) &&
+        EXPLICIT_INVALID_ARGUMENT_400_PREFIX_RE.test(turnError.turn_error)
+      ? 400
+      : rawErrorCode;
   applyHttpErrorClassification(turnError, effectiveErrorCode, detailEntries, errorContainer?.message);
   // Name the planned tool steps the runtime cancelled after the refusal, only when the caller vouches for them as it
   // does for a desync (the turn's own steps, not a cancel by the user or the companion).
-  if (recoverOpts?.recover && recoverOpts.tools?.length && turnError.turn_error_code === "upstream_invalid_argument") {
-    turnError.turn_error += ` (not run: ${recoverOpts.tools.join(", ")})`;
-  }
-  if (recoverOpts?.recover && STEP_DESYNC_RE.test(turnError.turn_error)) {
-    if (recoverOpts.tools?.length && /CANCELL?ED$/.test(turnError.turn_error)) {
+  if (recoverOpts?.recover) {
+    const desync = STEP_DESYNC_RE.test(turnError.turn_error);
+    if (
+      recoverOpts.tools?.length &&
+      (turnError.turn_error_code === "upstream_invalid_argument" || (desync && /CANCELL?ED$/.test(turnError.turn_error)))
+    ) {
       turnError.turn_error += ` (not run: ${recoverOpts.tools.join(", ")})`;
     }
-    turnError.turn_error_kind = "transient";
-    turnError.turn_error_code = "runtime_step_desync";
+    if (desync) {
+      turnError.turn_error_kind = "transient";
+      turnError.turn_error_code = "runtime_step_desync";
+    }
   }
   return {
     step_index: stepIndex,
@@ -339,31 +342,27 @@ function nativeErrorStep(
 }
 
 function streamedErrorInfo(text: unknown): TurnErrorInfo | null {
-  const trimmed = typeof text === "string" ? text.trim() : "";
+  const trimmed = trimStr(text);
   // The warning prefix distinguishes a terminal signal from quoted prose.
   // With no native cause, do not guess that it is safe to replay the input.
   const warning = /^⚠\uFE0F?\s+([^\n]+)$/.exec(trimmed)?.[1];
-  if (warning && GENERIC_AGENT_ERROR_RE.test(warning)) {
-    return { turn_error: warning, turn_error_kind: "user" };
+  if (warning) {
+    if (GENERIC_AGENT_ERROR_RE.test(warning) || (!warning.startsWith("⚠") && VERIFICATION_REQUIRED_TEXT_RE.test(warning))) {
+      return { turn_error: warning, turn_error_kind: "user" };
+    }
+    const match = STREAMED_ERROR_RE.exec(trimmed);
+    const code = match?.[1] ?? STREAMED_TRANSPORT_ERROR_RE.exec(warning)?.[1];
+    if (code || STREAMED_QUOTA_RE.test(warning)) {
+      const turnError: TurnErrorInfo = { turn_error: warning };
+      if (match && streamedNotFound(trimmed)) turnError.turn_error_kind = "transient";
+      applyHttpErrorClassification(turnError, code ? Number(code) : 429);
+      return turnError;
+    }
   }
-  const match = trimmed ? STREAMED_ERROR_RE.exec(trimmed) ?? STREAMED_TRANSPORT_ERROR_RE.exec(trimmed) : null;
-  if (match?.[1]) {
-    const turnError: TurnErrorInfo = { turn_error: match[1] };
-    if (streamedNotFound(trimmed)) turnError.turn_error_kind = "transient";
-    applyHttpErrorClassification(turnError, Number(match[2]));
-    return turnError;
-  }
-  const verifyMatch = trimmed ? STREAMED_VERIFICATION_REQUIRED_RE.exec(trimmed) : null;
-  if (verifyMatch?.[1]) {
-    return {
-      turn_error: verifyMatch[1].trim(),
-      turn_error_kind: "user",
-    };
-  }
-  const mediaMatch = trimmed ? STREAMED_INLINE_MEDIA_BUDGET_RE.exec(trimmed) : null;
+  const mediaMatch = STREAMED_INLINE_MEDIA_BUDGET_RE.exec(trimmed);
   if (mediaMatch?.[1]) {
     return {
-      turn_error: mediaMatch[1].trim(),
+      turn_error: mediaMatch[1],
       turn_error_kind: "user",
       turn_error_code: "media_budget_exceeded",
     };
@@ -373,20 +372,16 @@ function streamedErrorInfo(text: unknown): TurnErrorInfo | null {
 
 // Inspect only protocol error discriminators; never copy provider payloads into recovery errors.
 function isAuthenticationRequired(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const errObj = error as {
-    code?: unknown;
-    message?: unknown;
-    data?: {
-      code?: unknown;
-      reason?: unknown;
-      error?: {
-        code?: unknown;
-      };
-    };
-  };
-  return [errObj.code, errObj.message, errObj.data?.code, errObj.data?.reason, errObj.data?.error?.code].some(
-    (value) => typeof value === "string" && AUTH_REQUIRED_RE.test(value),
+  return (
+    !!error &&
+    typeof error === "object" &&
+    [
+      (error as { code?: unknown }).code,
+      (error as { message?: unknown }).message,
+      (error as { data?: { code?: unknown } }).data?.code,
+      (error as { data?: { reason?: unknown } }).data?.reason,
+      (error as { data?: { error?: { code?: unknown } } }).data?.error?.code,
+    ].some((value) => isStr(value) && AUTH_REQUIRED_RE.test(value))
   );
 }
 
@@ -411,7 +406,6 @@ function nativeAuthError(reason: AuthRecoveryReason): NativeAuthError {
 }
 
 export {
-  STEP_DESYNC_RE as STEP_DESYNC,
   acpErrorLog,
   acpModelId,
   acpResourceError,

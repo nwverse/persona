@@ -1469,6 +1469,10 @@ the prompt normally, leave the error out of the export and leave its summary beh
 warning is classified like a native error even after tool activity (`streamedErrorInfo` in
 `integrations/antigravity/src/errors.ts`). It is kept as an `API Error:` notice on the
 turn's input, so it stays in history after later steps export, and that input settles the session `idle`.
+An exhausted model quota comes without a status in front (#53376): `⚠ You have exhausted your quota on this model.` at
+once, or `⚠ agent executor error: … Error 429, Message: …` after agy's own retries. Both are `rate_limited`, like the
+native 429 step. The hub reads the same whole-reply lines (`assistantwire.AgyExhaustedText`), so a scheduled run on an
+older companion fails too instead of succeeding with the error as its report.
 The history token includes the error format so connected clients refresh items cached before this representation.
 
 The other exception is `NOT_FOUND (code 404): Requested entity was not found.` without a specific cause (#19451).

@@ -332,7 +332,9 @@ func (s *Service) verifiedOwnerAutoReviewDecision(ctx context.Context, t todoboo
 	return id
 }
 
-func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage, report ...*todobook.ReviewVisibility) (string, error) {
+func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage, report ...*todobook.ReviewVisibility) (out string, err error) {
+	var artifactWarns []string
+	defer func() { out = taskapp.AppendArtifactWarnings(out, err, artifactWarns) }()
 	modelLed := s.autonomousOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
 	rc, err := readTaskReviewArgs(ctx, args, modelLed, time.Now(), s.settings(ctx).Features.On(featurechannel.FeatureCoveredByTask()))
@@ -469,7 +471,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if decided && slices.ContainsFunc(decision.Options, func(o todobook.DecisionOption) bool { return terminalResumeLabel(o.Label, t.Agents) }) {
 		return "", errors.New("Resume on a terminal page is an action only the owner can perform. Put that instruction in the reason and give options the supervisor can carry out, such as starting a replacement or waiting for the owner. A decision button cannot resume an Agent")
 	}
-	if err := restated(t, a.Verdict, decision); err != nil {
+	if err := s.restatedDecision(ctx, self, t, a.Verdict, decision); err != nil {
 		return "", err
 	}
 	if a.Verdict == todobook.ReviewRework {
@@ -494,7 +496,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	checks, err := taskapp.PrepareReviewChecks(a.Checks, returnedCriteria, func(artifacts []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
-		return cleanCriterionArtifactsForSession(t, toolCallerMachine(ctx), "", artifacts, s.settings(ctx).PRValidation)
+		return cleanCriterionArtifactsForSession(t, toolCallerMachine(ctx), "", artifacts, s.settings(ctx).PRValidation, &artifactWarns)
 	})
 	if err != nil {
 		return "", err
@@ -1783,21 +1785,21 @@ func (s *Service) resumeStoppedTaskAgent(ctx context.Context, t todobook.Todo, c
 	return s.resumeAndSend(ctx, cmp.Or(t.Origin, todobook.SupervisorOf(t)), am, c, params, "rework of this task", text, "", nil)
 }
 
-// restated checks a needs_user against what the owner answered the task's decision before (decision.go): after "You
-// decide" the same question is not asked again, and one that cannot be undone or that others will see comes back only
-// as a plain approval (two options: go ahead or not).
+// restated enforces the same-round "You decide" limit (taskapp.RestatedDecisionError).
 func restated(t todobook.Todo, verdict string, d reviewDecision) error {
-	v := t.Supervision
-	if verdict != todobook.ReviewNeedsUser || v == nil || len(v.Reviews) == 0 {
-		return nil
-	}
-	prev := v.Reviews[len(v.Reviews)-1]
-	prevHead := prev.Headline
-	if prevHead == "" && prev.Reason != "" {
-		prevHead, _ = splitDecisionText(prev.Reason, decisionHeadlineMaxRunes)
-	}
-	return taskapp.RestatedDecisionError(verdict, prev.Verdict, prev.OwnerResponse, prev.WhyOwner,
-		prevHead, prev.Reason, d.Headline, d.Reason, decisionElse, acceptance.NeverDefault(prev.WhyOwner), len(d.Options))
+	return restatedCheck(t, verdict, d, false)
+}
+func (s *Service) restatedDecision(ctx context.Context, self string, t todobook.Todo, verdict string, d reviewDecision) error {
+	anchor := todobook.DecideYourselfReviewAnchor(t)
+	wrote := !anchor.IsZero() && (s.userWroteSince(ctx, cmp.Or(toolCallerMachine(ctx), s.settings(ctx).MachineID), self, anchor) ||
+		slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
+			return a.Active() && s.userWroteSince(ctx, a.MachineID, a.SessionID, anchor)
+		}))
+	return restatedCheck(t, verdict, d, wrote)
+}
+func restatedCheck(t todobook.Todo, verdict string, d reviewDecision, ownerWrote bool) error {
+	return todobook.RestatedDecisionError(t, verdict, d.WhyOwner, decisionElse, ownerWrote,
+		acceptance.NeverDefault(d.WhyOwner) || slices.ContainsFunc(d.OptionFollowUps, func(m *assistantwire.CompositeBotMessage) bool { return m != nil }), len(d.Options))
 }
 
 // settleCancelledTask settles pending supervision cards scoped to a cancelled task and best-effort

@@ -375,8 +375,10 @@ func TestRapidQuietCoverageStateAndAliases(t *testing.T) {
 	checkNext(t, "pc", false)
 
 	// Quiet lookup across physical aliases.
-	aliasesHost := &rapidDHAliasHost{fakeHost: fakeHost{platformtest.NewBase(t)}, aliases: []string{"pc", "pc-old"}}
-	aliasC := New(aliasesHost)
+	aliasC := New(fakeHost{platformtest.NewBase(t)}, append(fakeHostOpts(), WithMachineIdentity(
+		func(string) []string { return []string{"pc", "pc-old"} },
+		func(a, b string) bool { return a == b },
+	))...)
 	aliasC.history.quiet.found = map[string]map[string]proto.Session{
 		"pc-old": {"s-old": {SessionID: "s-old", Rev: 7}},
 		"other":  {"s-other": {SessionID: "s-other", Rev: 8}},
@@ -480,23 +482,11 @@ func TestRapidQuietCoverageStateAndAliases(t *testing.T) {
 		"quiet_requeue", "quiet_alias_lookup")
 }
 
-type rapidDHAliasHost struct {
-	fakeHost
-	aliases []string
-}
-
-func (h *rapidDHAliasHost) PhysicalAliases(string) []string { return h.aliases }
-
 // rapidDHQuietHost judges a quiet row by its assistant mark or its directory,
 // as production's historyEligible does, and never accepts a pane row.
 type rapidDHQuietHost struct {
 	fakeHost
 	c *Component
-}
-
-func (h *rapidDHQuietHost) Eligible(_ context.Context, machine, sid string) bool {
-	row, ok := h.c.Quiet(machine, sid)
-	return ok && row.PaneID == "" && (row.Assistant || identity.IsAssistantDir(row.Cwd))
 }
 
 func rapidDHQuietFixture(t *testing.T) (*Component, *rapidDHQuietHost, *quietNode, *pageStore) {
@@ -508,7 +498,14 @@ func rapidDHQuietFixture(t *testing.T) (*Component, *rapidDHQuietHost, *quietNod
 	node := &quietNode{pages: map[string]int{}, transcripts: map[string]bool{}}
 	base.HandleCalls(node.answer)
 	h := &rapidDHQuietHost{fakeHost: fakeHost{base}}
-	h.c = New(h)
+	h.c = New(h, append(fakeHostOpts(), WithAvailability(
+		func(context.Context, string, string) error { return nil },
+		func(_ context.Context, machine, sid string) bool {
+			row, ok := h.c.Quiet(machine, sid)
+			return ok && row.PaneID == "" && (row.Assistant || identity.IsAssistantDir(row.Cwd))
+		},
+		func(context.Context) func(string, string) bool { return func(string, string) bool { return false } },
+	))...)
 	return h.c, h, node, st
 }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,7 +97,7 @@ func fillHistoricalTodo(r *listedTodo, t *todobook.Todo) bool {
 	if b := t.Historical.Brief; b != nil {
 		v := b.View()
 		r.Brief = &v
-		r.Todo = withoutRequestEcho(r.Todo, v)
+		r.Todo = readmodel.WithoutRequestEcho(r.Todo, v)
 	}
 	return true
 }

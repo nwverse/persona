@@ -16,22 +16,26 @@ import (
 // fakeHost is a Host on platformtest's base that knows of no machine, setting or logical conversation.
 type fakeHost struct{ *platformtest.FakeBase }
 
-func (fakeHost) ConversationAvailable(context.Context, string, string) error { return nil }
-func (fakeHost) Eligible(context.Context, string, string) bool               { return false }
-func (fakeHost) ListedSession(context.Context, string, string) (proto.Session, bool) {
-	return proto.Session{}, false
-}
-func (fakeHost) ListedSessions(context.Context, string) ([]proto.Session, bool) { return nil, false }
-func (fakeHost) LogicalConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
-func (fakeHost) ObserveLogical(context.Context, string, string, string, string, int, int64) error {
-	return nil
-}
-func (fakeHost) PhysicalAliases(machine string) []string { return []string{machine} }
-func (fakeHost) SameMachine(a, b string) bool            { return a == b }
-func (fakeHost) Shadows(context.Context) func(string, string) bool {
-	return func(string, string) bool { return false }
+func fakeHostOpts() []Option {
+	return []Option{
+		WithAvailability(
+			func(context.Context, string, string) error { return nil },
+			func(context.Context, string, string) bool { return false },
+			func(context.Context) func(string, string) bool { return func(string, string) bool { return false } },
+		),
+		WithFleetSessions(
+			func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
+			func(context.Context, string) ([]proto.Session, bool) { return nil, false },
+		),
+		WithLogicalHistory(
+			func(context.Context, string, string) (*db.LogicalConversation, error) { return nil, nil },
+			func(context.Context, string, string, string, string, int, int64) error { return nil },
+		),
+		WithMachineIdentity(
+			func(machine string) []string { return []string{machine} },
+			func(a, b string) bool { return a == b },
+		),
+	}
 }
 
 func TestNewTakesNoService(t *testing.T) {

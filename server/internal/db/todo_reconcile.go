@@ -138,7 +138,7 @@ func (d *DB) ReadTodoReconcileProtectionTx(ctx context.Context, tx pgx.Tx, todoI
 		row.Criteria = AlignTodoCriteria(row.DoneWhen, row.Criteria)
 		snapshot.ReviewState = assistantwire.ReconcileReviewState(state)
 		snapshot.UnverifiedCriteria = len(row.Criteria) != len(row.DoneWhen) || slices.ContainsFunc(row.Criteria, func(c TodoCriterion) bool {
-			return c.State != "met" || slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale })
+			return c.State != "met" || slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale || a.VersionUnverified })
 		})
 	}
 	var rawAsk json.RawMessage

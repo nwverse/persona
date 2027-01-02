@@ -2262,6 +2262,12 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   tests drive the real `Service` and `entities.session_links`.
   The `entitylinks/entitylinkstest` test kit checks the same visible resources, links and revision through the
   service and the component's routes on a `platformtest.FakeBase`. It needs no production test hook.
+- **The to-dos' read model** is `assistant/todo/readmodel`: the validator of a pushed read (`tr1`) with the settings it
+  covers, the delivery gate over a to-do's repositories, the feed items and decisions its timeline is told from, and the
+  acceptance checks a brief already says. A `readmodel.Reader` holds the view book and the write revision it is given and
+  no state of its own, so the root makes one at each read (`todoReads`, `todo_revision.go`) and the `Service` gains no
+  field. It asks the root for nothing, so it has no `Host`. The listed rows and their projection, the routes, who may
+  read a row and the settings stay in the root.
 - **The Task Workspace board's projection** is `assistant/task/workspace` (#7891; step 2 of the move plan on #19908):
   the To-dos board's status groups with goal folding, its direction groups, sidebar tree and counts, its project groups,
   a to-do's effective direction, and the projected-view predicates they share. `todo_board_projection.go` moved with the
