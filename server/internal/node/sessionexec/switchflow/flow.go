@@ -393,3 +393,7 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
+
+// EngineOf is the CLI a live agent is switched from ("claude", "codex", "agy"), "" for an agent no switch leaves; an empty
+// agent field is Claude Code, as the apps take it.
+func (f Flow) EngineOf(a host.Agent) string { return f.sessions.CLI(a.Agent).Name() }

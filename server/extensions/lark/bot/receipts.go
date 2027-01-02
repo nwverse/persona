@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 
 const receiptCollection = "chat"
 const receiptKeyPrefix = "send/"
+const messageIndexPrefix = "mid/"
 
 const (
 	segPending = "pending" // planned; a live run moves it before dispatch, a restart treats it as unknown
@@ -39,16 +41,25 @@ type segmentDoc struct {
 // receiptDoc is the durable intent and per-segment outcome of one channel.send ref. The fingerprint binds
 // the exact structured payload, so a reused ref with different content is a conflict, never a second send.
 type receiptDoc struct {
-	revision    int64        // Assigned by the collection, never encoded in the document.
-	Pair        string       `json:"pair,omitempty"`
-	Generation  int64        `json:"generation,omitempty"`
-	Ref         string       `json:"ref"`
-	Fingerprint string       `json:"fp"`
-	State       string       `json:"state"`
-	MessageID   string       `json:"mid,omitempty"`
-	Segments    []segmentDoc `json:"segs"`
-	At          time.Time    `json:"at"`
-	Err         string       `json:"err,omitempty"`
+	revision int64 // Assigned by the collection, never encoded in the document.
+	// stored is the exact serialized bytes of the receipt as last read from
+	// storage or successfully written. It lets saveReceipt tell a real receipt
+	// write from an index-only batch, whose head sequence belongs to the index.
+	// It is runtime state and never encoded.
+	stored []byte
+	// pendingIndex is a message-id reverse index that must accompany the next
+	// successful commit after an indexed save failed. It is runtime state and
+	// never encoded.
+	pendingIndex string
+	Pair         string       `json:"pair,omitempty"`
+	Generation   int64        `json:"generation,omitempty"`
+	Ref          string       `json:"ref"`
+	Fingerprint  string       `json:"fp"`
+	State        string       `json:"state"`
+	MessageID    string       `json:"mid,omitempty"`
+	Segments     []segmentDoc `json:"segs"`
+	At           time.Time    `json:"at"`
+	Err          string       `json:"err,omitempty"`
 	// CardText is the original question of a button card, clipped to the same
 	// bound the hub uses when it takes the card down (channelpace.maxOverText).
 	// It is cleared once the hub edits the card. Absent on receipts written by
@@ -92,7 +103,7 @@ func receiptKeyOf(ref string) string {
 
 func messageIndexKey(messageID string) string {
 	sum := sha256.Sum256([]byte("mid:" + messageID))
-	return "mid/" + hex.EncodeToString(sum[:])
+	return messageIndexPrefix + hex.EncodeToString(sum[:])
 }
 
 // fingerprintMarshal is the JSON encoder the fingerprint hashes. It is a test seam for the encode-error path.
@@ -133,6 +144,7 @@ func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, boo
 		if err != nil || doc.revision <= 0 {
 			return nil, false, errReceiptConflict
 		}
+		doc.stored = data
 		return &doc, true, nil
 	}
 	return nil, false, nil
@@ -141,18 +153,30 @@ func (s *Service) loadReceipt(ctx context.Context, key string) (*receiptDoc, boo
 // saveReceipt puts the receipt first, followed by the optional reverse index
 // in the same batch. Revisions are collection sequences. Other records can
 // advance them between any two writes, including the pairing and index.
+//
+// The hub assigns each changed op its own sequence and returns the first
+// changed op as FirstSeq. When the receipt put is an identical no-op while the
+// index op is created, FirstSeq describes the index, so doc.revision is only
+// derived from it when the receipt's own bytes changed. An index request that
+// fails to commit stays pending and is re-attached to later saves until a batch
+// carrying it succeeds. A conflict is returned without re-reading or
+// overwriting the receipt.
 func (s *Service) saveReceipt(ctx context.Context, key string, doc *receiptDoc, index string) error {
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err
 	}
+	if index != "" {
+		doc.pendingIndex = index
+	}
+	indexID := doc.pendingIndex
 	op, err := ext.RecordPut(receiptCollection, key, doc.revision, []byte(key), data)
 	if err != nil {
 		return err
 	}
 	ops := []wire.RecordOperation{op}
-	if index != "" {
-		id := messageIndexKey(index)
+	if indexID != "" {
+		id := messageIndexKey(indexID)
 		idx, err := ext.RecordPut(receiptCollection, id, 0, []byte(id), []byte(key))
 		if err != nil {
 			return err
@@ -165,20 +189,33 @@ func (s *Service) saveReceipt(ctx context.Context, key string, doc *receiptDoc, 
 	}
 	result, err := s.cfg.records.RecordsCommit(ctx, ext.RecordBatch{RequestID: req.RequestID, Ops: ops})
 	if err != nil {
+		// The batch may not have applied. Keep the previous revision and the
+		// pending index so a later save retries the same CAS with the index.
 		return err
 	}
 	if len(result.Heads) != 1 || result.Heads[0].Collection != receiptCollection {
 		return errReceiptConflict
 	}
 	head := result.Heads[0]
-	if head.Changed == 0 && doc.revision > 0 {
-		return nil
+	receiptChanged := doc.stored == nil || !bytes.Equal(data, doc.stored)
+	if head.Changed == 0 {
+		if doc.revision == 0 {
+			// A first create must change the receipt; an empty head is malformed.
+			return errReceiptConflict
+		}
+		// Fully idempotent batch: the receipt and any index were already stored.
+	} else if receiptChanged {
+		// The receipt is op 1; its own write is the first changed sequence.
+		rev, err := strconv.ParseInt(head.FirstSeq, 10, 64)
+		if err != nil || rev <= doc.revision {
+			return errReceiptConflict
+		}
+		doc.revision = rev
 	}
-	rev, err := strconv.ParseInt(head.FirstSeq, 10, 64)
-	if err != nil || rev <= doc.revision {
-		return errReceiptConflict
+	doc.stored = data
+	if indexID != "" {
+		doc.pendingIndex = ""
 	}
-	doc.revision = rev
 	return nil
 }
 

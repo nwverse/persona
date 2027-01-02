@@ -5,10 +5,7 @@ agy_desktop_mcp_test.go 2
 agy_launcher_runtime_test.go 9
 agy_profiles_test.go 2
 agy_remote_cli_test.go 3
-agybridge_test.go 2
-agydesktopbridge_test.go 1
 agyhooks_test.go 1
-archive_test.go 1
 assistant_model_probe_test.go 1
 assistant_runner_test.go 3
 assistant_runtime_env_test.go 4
@@ -46,7 +43,6 @@ guest_launcher_env_test.go 1
 herdragent_shell_test.go 1
 hostherdr_sessions_test.go 1
 inbox_memory_policy_test.go 2
-kirobridge_test.go 2
 lark_false_positive_test.go 1
 larkcli_runtime_test.go 1
 larkcligate_test.go 3
@@ -59,7 +55,6 @@ model_probe_test.go 1
 model_source_codex_test.go 1
 modelrun_agy_pool_test.go 0
 modelrun_test.go 7
-opencodebridge_test.go 1
 paseobridge_test.go 1
 prompts_golden_test.go 1
 routine_check_test.go 1

@@ -3,6 +3,8 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"time"
+
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -15,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
-	"time"
 )
 
 // PhysicalBasis says on what authority a logical physical call reaches a node. The root keeps the security boundary

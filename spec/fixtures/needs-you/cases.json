@@ -1267,29 +1267,6 @@
         "badge": 0,
         "header": 0
       },
-      "known_differences": {
-        "android": {
-          "decision": "D11",
-          "why": "Android lists the card its task's supervisor holds under its session; the manager's view leaves the session uncounted, so the badge, the header and the filter do not count it.",
-          "source": [
-            "android/core/domain/src/main/kotlin/persona/core/domain/sort/AgentsNeedsYou.kt needsYouRows",
-            "android/core/domain/src/main/kotlin/persona/core/domain/sort/AgentsNeedsYou.kt needsYouBadgeRows",
-            "android/app/src/main/java/persona/android/ui/ShellCounts.kt agentRows",
-            "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsListInfo.kt agentNeedsYouRows",
-            "docs/plans/plan-derived-counts.md 6.1"
-          ],
-          "replace": {
-            "rows": [
-              {
-                "id": "agent:studio/t",
-                "cards": [
-                  "ix-terminal"
-                ]
-              }
-            ]
-          }
-        }
-      },
       "source": [
         "server/internal/assistant/ask_route.go routeAsk, askLadder, askTick",
         "apple/Shared/Models.swift Interaction.supervisorHeld",
@@ -1371,39 +1348,6 @@
         ],
         "badge": 1,
         "header": 1
-      },
-      "known_differences": {
-        "android": {
-          "decision": "D11",
-          "why": "Android reads no delegating: the permission its task's supervisor holds sits in the session's row beside the question.",
-          "source": [
-            "android/core/domain/src/main/kotlin/persona/core/domain/sort/AgentsNeedsYou.kt needsYouRows",
-            "android/core/domain/src/main/kotlin/persona/core/domain/sort/AgentsNeedsYou.kt needsYouBadgeRows",
-            "android/app/src/main/java/persona/android/ui/ShellCounts.kt agentRows",
-            "android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsListInfo.kt agentNeedsYouRows",
-            "docs/plans/plan-derived-counts.md 6.1"
-          ],
-          "replace": {
-            "rows": [
-              {
-                "id": "agent:studio/p",
-                "cards": [
-                  "ix-held-permission",
-                  "ix-asked"
-                ]
-              }
-            ],
-            "badge_rows": [
-              {
-                "id": "agent:studio/p",
-                "cards": [
-                  "ix-held-permission",
-                  "ix-asked"
-                ]
-              }
-            ]
-          }
-        }
       },
       "source": [
         "server/internal/assistant/ask_route.go routeAsk",

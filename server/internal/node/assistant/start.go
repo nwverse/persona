@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -27,6 +28,8 @@ const (
 // Launch is a start the node has prepared: the process as it is to be, with its command, the runner that waits to run
 // it, and what its start holds. Whoever prepared it lets go of all that when the process does not come to run.
 type Launch struct {
+	seat      Seat
+	spare     bool
 	start     agentexec.ProcessStart
 	execution modelswitch.Execution
 	opening   *record.OpeningRecord
@@ -81,26 +84,65 @@ type StartEffects interface {
 	// Launched: r runs the process. A start that was cancelled meanwhile has r end it; the process is read and cleaned up
 	// like any other, and whoever asked for it finds the start cancelled.
 	Launched(id string, r *Runner)
-	// Installed puts p where it is found: on its connection, among the live ones, and by its conversation or provisional
-	// key unless it is to be kept warm.
+	// Installed binds external resources to the newly started process.
 	Installed(p *Process)
 	// OpenThread has the app-server p open its conversation's thread, which names a new conversation.
 	OpenThread(p *Process) error
-	// ThreadOpened puts p where its conversation is found, unless it is to be kept warm.
-	ThreadOpened(p *Process)
+	// Published records the launch policy of a named conversation.
+	Published(p *Process)
 }
 
-// Start runs l, binds the request to the new process and looks after it from there. It
+// StartPrepared runs a prepared start of conversation id, "" for one its CLI is still to name. The process
+// comes with an error too when it ran and the start failed all the same.
+func (s Seat) StartPrepared(ctx context.Context, id, cwd, launcher string, spare bool, launch *Launch) (*Process, error) {
+	target, err := s.owner.Bind(id, Input{})
+	if err != nil {
+		return nil, err
+	}
+	plan := agentexec.LaunchPlan{LaunchRequest: agentexec.LaunchRequest{Purpose: agentexec.HostedAssistant, Launcher: proto.Launcher{Name: launcher}}}
+	launch.seat, launch.spare = s, spare
+	was := target.Ref()
+	_, err = target.start(ctx, plan, agentexec.StartParams{SessionID: wireids.SessionID(id), Dir: cwd}, launch)
+	if err != nil && target.Ref() == was {
+		if !proto.IsExternalLauncher(launcher) { // with why the runner could not start the child (noderunner Launch)
+			err = fmt.Errorf("start %s: %w", launcher, err)
+		}
+		return nil, err
+	}
+	return target.Ref().Process(), err
+}
+
+// install publishes a provisional app-server key before opening the thread.
+// A warm spare has a process but no published conversation yet.
+func (l *Launch) install(p *Process) {
+	l.effects.Installed(p)
+	if p.cx != nil {
+		l.seat.owner.Register("", p.cx.StartedWith().Key, p)
+	}
+	l.seat.Connects(p)
+	p.Lives()
+	if p.cx == nil {
+		l.publish(p)
+	}
+}
+
+func (l *Launch) publish(p *Process) {
+	if !l.spare && l.seat.Publish(p) {
+		l.effects.Published(p)
+	}
+}
+
+// start runs l, binds the request to the new process and looks after it from there. It
 // proves that the conversation has a process, not that a message got anywhere. After an error the request is bound to
 // the process only if one ran.
-func (t Target) Start(ctx context.Context, plan agentexec.LaunchPlan, params agentexec.StartParams, l *Launch) (agentexec.Binding, error) {
+func (t Target) start(ctx context.Context, plan agentexec.LaunchPlan, params agentexec.StartParams, l *Launch) (agentexec.Binding, error) {
 	id := string(params.SessionID)
 	if err := l.run(ctx, id); err != nil {
 		return agentexec.Binding{}, err
 	}
 	p := l.process(id, params.Dir, plan.Launcher.Name)
 	t.bindTo(id, p)
-	l.effects.Installed(p)
+	l.install(p)
 	p.Watch(l.release...)
 	if p.cx == nil {
 		return t.Binding(), l.answers(ctx, p)
@@ -109,7 +151,7 @@ func (t Target) Start(ctx context.Context, plan agentexec.LaunchPlan, params age
 		p.Stop()
 		return agentexec.Binding{}, fmt.Errorf("%s\uff08%s app-server\uff09\u6ca1\u6709\u542f\u52a8\u8d77\u6765: %w", p.start.Launcher, p.start.Agent, err)
 	}
-	l.effects.ThreadOpened(p)
+	l.publish(p)
 	named, _ := ExitSnapshot(p)
 	t.bindTo(named, p)
 	return t.Binding(), nil

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
+	"github.com/nwverse/persona/server/internal/extmgr/botmention"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -136,15 +137,15 @@ const (
 )
 
 type botHub struct {
-	wakes     botguard.WakeState
-	wakeWait  func(context.Context, time.Duration) bool
-	admission sync.RWMutex
-	mu        sync.Mutex
-	loaded    bool
-	loading   bool
-	reads     uint64 // a read begun before followRole moved it is void
-	loadErr   error
-	loadAfter time.Time
+	mentionsMu  sync.Mutex
+	botMentions *botmention.Service
+	admission   sync.RWMutex
+	mu          sync.Mutex
+	loaded      bool
+	loading     bool
+	reads       uint64 // a read begun before followRole moved it is void
+	loadErr     error
+	loadAfter   time.Time
 	// pairLifecycle advances after a committed unpair, including an already-unpaired cancellation.
 	pairLifecycle uint64
 	set           FeishuBotSettings

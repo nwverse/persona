@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -45,9 +46,9 @@ func TestOfflineClaudeDesktopSessionAdvertisesSendableCapabilities(t *testing.T)
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), string(line),
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("ready ", 400)+`"}]}}`)
 
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	row := byID(n.sessionList(context.Background(), false))[sidA]
+	row := byID(n.listing().List(context.Background(), false))[sidA]
 	if row.SessionID != sidA || row.Status != proto.StatusOffline || row.SourceKind != proto.SourceClaudeDesktop ||
 		row.AgentName != "Claude Desktop" || row.AgentSurface != transcript.SurfaceDesktop {
 		t.Fatalf("offline desktop row = %+v", row)

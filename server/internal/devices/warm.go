@@ -132,8 +132,8 @@ func (m *Machine) warmExpired(ch chan struct{}) {
 	}
 	m.recordDeltaLocked(SessionDelta{full: true})
 	why := m.err
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	m.d.logf("[%s] offline: its node did not come back in time", m.cfg.ID)
 	if why != "" {
 		m.tellLinks(false, why)

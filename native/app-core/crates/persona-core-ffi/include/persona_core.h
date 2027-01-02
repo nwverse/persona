@@ -86,7 +86,8 @@ PersonaCoreBytes persona_core_project_triage(const uint8_t *input, size_t length
 // Projects sidebar_chats::Input off the UI thread into {directions, pinned, groups, waiting, recent}.
 // A successful empty sidebar has five empty arrays. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_sidebar_chats(const uint8_t *input, size_t length);
-// Projects {items} for one settled background round into {folds, lock?, marked?} off the UI thread.
+// Projects {items, display?} for one settled round into {folds, lock?, marked?} off the UI thread.
+// Optional display "structured" can recover a scheduler failure mark, never authorize a fold.
 // A failed call is not permission to fold. Not exported by Android Release.
 PersonaCoreBytes persona_core_project_background_fold(const uint8_t *input, size_t length);
 // Searches a session_search::Input off the UI thread. Returns an ordered JSON array of
@@ -158,6 +159,34 @@ PersonaCoreBytes persona_core_project_input_clip(const uint8_t *input, size_t le
 // rewind point or read-only branch projection. Never executes a rewind. No Android Release export.
 PersonaCoreBytes persona_core_project_rewind_edit(const uint8_t *input, size_t length);
 // Off-thread host/debug replays, all excluded from Android Release.
+// {nodes, edges?, folded?, layout?, direction?, options?} -> {at, size, edges, order, depth, folds, frames} in slots.
+PersonaCoreBytes persona_core_project_graph_layout(const uint8_t *input, size_t length);
+// {hub} -> published progress, or {transcription?, minutes_state?, has_minutes} -> line and optional minute counts.
+PersonaCoreBytes persona_core_project_minutes_wait(const uint8_t *input, size_t length);
+// {prompt_cache, now, price?} -> {expired, extra_usd}. Missing prices yield JSON null for the amount, not failure.
+PersonaCoreBytes persona_core_project_prompt_cache(const uint8_t *input, size_t length);
+// {operation, input}, at most 512 KiB. Invalid requests return empty bytes; free every result.
+// detail | errors | server: exact lookup decision, normalized row or hub reply.
+PersonaCoreBytes persona_core_project_session_info(const uint8_t *input, size_t length);
+// encode | links: compact payload and fragment or drafts and notes. May contain a pasted key; do not log.
+PersonaCoreBytes persona_core_project_provider_import_link(const uint8_t *input, size_t length);
+// presence | options: visibility by offered source or ordered, labelled options.
+PersonaCoreBytes persona_core_project_inbox_sources(const uint8_t *input, size_t length);
+// Off-thread host replays. The row and tray requests allow 512 KiB each; export allows 16 MiB.
+// {row, seen_at} -> {state, awaits_reply, unseen_result, asks, bot}. For undecorated node rows only.
+PersonaCoreBytes persona_core_project_bot_sessions(const uint8_t *input, size_t length);
+// {main, lead, manager, sessions, interactions, mutes?} -> {main, lead} in authoritative request order.
+PersonaCoreBytes persona_core_project_passed_up_cards(const uint8_t *input, size_t length);
+// {items, words, meta, work, partial, time: "utc" | "formatted"} -> a JSON string of Markdown.
+PersonaCoreBytes persona_core_project_chat_export(const uint8_t *input, size_t length);
+// Off-thread only. No Android Release exports. Empty bytes on failure; free every buffer.
+// {profile, entry, kind, locked} -> {actions}. A null available_now never grants permission.
+PersonaCoreBytes persona_core_project_approval_policy(const uint8_t *input, size_t length);
+// {frame_hex} -> message, or {encode: message} -> {frame_hex}. One frame, big endian.
+// Link (1 MiB): supply body_hex with an unknown code to re-encode the skipped payload.
+PersonaCoreBytes persona_core_project_screen_link(const uint8_t *input, size_t length);
+// Video (4 MiB): unknown messages keep their body_hex in both directions.
+PersonaCoreBytes persona_core_project_screen_video(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);
@@ -168,6 +197,15 @@ PersonaCoreBytes persona_core_project_file_types_ext(const uint8_t *input, size_
 // Borrow raw probe bytes (0..65536), not JSON -> JSON string "text/typescript", "video/mp2t" or "".
 // A non-null, zero-length probe is text. Null or oversized inputs return the empty failure buffer.
 PersonaCoreBytes persona_core_project_file_types(const uint8_t *head, size_t length);
+// Off-thread JSON replays, not exported on Android Release. Empty buffer on malformed requests only.
+// {operation: "groups" | "join" | "fallback" | "wait", ...}. The host resolves local dates and offsets.
+// A wait result of JSON null means stop, not failure.
+PersonaCoreBytes persona_core_project_due_groups(const uint8_t *input, size_t length);
+// {stats: {config, now, events}} or {policy: {config, notice, stats, restored?}}. No storage or delivery.
+PersonaCoreBytes persona_core_project_attention_decay(const uint8_t *input, size_t length);
+// {operation: "decode", hex} -> fields and canonical hex; "encode" takes fields and returns a hex string.
+// A record refusal returns {error: check}, distinct from an empty buffer.
+PersonaCoreBytes persona_core_project_screen_input(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);
@@ -196,6 +234,11 @@ PersonaCoreBytes persona_core_project_recents(const uint8_t *input, size_t lengt
 // Projects background-task calls, descriptions and notice status sequences (task_index::Input). Returns the complete
 // Index JSON.
 PersonaCoreBytes persona_core_project_task_index(const uint8_t *input, size_t length);
+// Host replays only; run off the UI thread. Neither is exported by Android Release.
+// operation: row (computer, roster), order (rows, pins), or chats (machineId, node, mayCreate).
+PersonaCoreBytes persona_core_project_agent_bots(const uint8_t *input, size_t length);
+// One {sessions, interactions, mutes, cap?} snapshot -> {needs_you, more, items}. No push is sent.
+PersonaCoreBytes persona_core_project_attention(const uint8_t *input, size_t length);
 
 #ifdef __cplusplus
 }

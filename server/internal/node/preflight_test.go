@@ -17,6 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 // preflightHome is a home with Claude Code's directory (settings, a skill linked from elsewhere, a link to nothing) and
@@ -439,10 +441,10 @@ func TestDoctorRunsThePreflightOnce(t *testing.T) {
 func TestNodeWorkDirs(t *testing.T) {
 	e := newDoctorEnv(t)
 	now := time.Now()
-	e.n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{
-		"/p/a/1.jsonl": {cwd: "/w/a", mtime: now.Add(-time.Hour)},
-		"/p/a/2.jsonl": {cwd: "/w/a", mtime: now},
-		"/p/b/1.jsonl": {cwd: "/w/b", mtime: now.Add(-time.Minute)},
+	e.n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{
+		"/p/a/1.jsonl": metadata.FromTail(transcripttail.QuickMeta{Cwd: "/w/a", Mtime: now.Add(-time.Hour)}),
+		"/p/a/2.jsonl": metadata.FromTail(transcripttail.QuickMeta{Cwd: "/w/a", Mtime: now}),
+		"/p/b/1.jsonl": metadata.FromTail(transcripttail.QuickMeta{Cwd: "/w/b", Mtime: now.Add(-time.Minute)}),
 	})
 	got := e.n.workDirs(3)
 	if len(got) != 3 || got[1] != "/w/a" || got[2] != "/w/b" || !strings.HasSuffix(got[0], "assistant") {

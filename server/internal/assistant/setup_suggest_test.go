@@ -3,13 +3,14 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -188,10 +189,10 @@ func TestSetupCountTrustIsStartsOfAKindAlreadyStarted(t *testing.T) {
 	}
 }
 
-func setupReviewed(id string, daysAgo float64, change func(*Todo)) Todo {
-	t := Todo{ID: id, Title: id, Origin: "conv1", Delivery: &stages.TodoDelivery{State: stages.DeliveryLive},
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"tests pass", "deployed"}, State: todobook.ReviewAccepted,
-			Reviews: []TaskReview{{At: setupAt(daysAgo), Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{
+func setupReviewed(id string, daysAgo float64, change func(*todobook.Todo)) todobook.Todo {
+	t := todobook.Todo{ID: id, Title: id, Origin: "conv1", Delivery: &stages.TodoDelivery{State: stages.DeliveryLive},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", DoneWhen: []string{"tests pass", "deployed"}, State: todobook.ReviewAccepted,
+			Reviews: []todobook.TaskReview{{At: setupAt(daysAgo), Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{
 				{Criterion: "tests pass", Met: true, Evidence: "CI run"}, {Criterion: "deployed", Met: true, Evidence: "version page"}}}}}}
 	if change != nil {
 		change(&t)
@@ -201,23 +202,23 @@ func setupReviewed(id string, daysAgo float64, change func(*Todo)) Todo {
 
 func TestSetupCountRetiredReviewSampleRecommendation(t *testing.T) {
 	reopened := setupAt(1)
-	got := setupCounted(setupEvidence{todos: []Todo{
+	got := setupCounted(setupEvidence{todos: []todobook.Todo{
 		setupReviewed("t1", 1, nil),
 		setupReviewed("t2", 6, nil),
 		setupReviewed("t3", 9, nil), // before the window
-		setupReviewed("t4", 1, func(t *Todo) { t.Supervision.Reviews[0].Checks[1].Met = false }),
-		setupReviewed("t5", 1, func(t *Todo) { t.Supervision.Reviews[0].Checks[1].Evidence = " " }),
-		setupReviewed("t6", 1, func(t *Todo) { t.Supervision.Reviews[0].Checks = t.Supervision.Reviews[0].Checks[:1] }),
-		setupReviewed("t7", 1, func(t *Todo) { t.Supervision.Reviews[0].UserCheck = true }),
-		setupReviewed("t8", 1, func(t *Todo) { t.Supervision.Reviews[0].By = reviewerJudge }), // the judge closed it already
-		setupReviewed("t9", 1, func(t *Todo) { t.Delivery = &stages.TodoDelivery{State: stages.DeliveryPR} }),
-		setupReviewed("t10", 1, func(t *Todo) { t.Delivery = nil }),
-		setupReviewed("t11", 1, func(t *Todo) { t.ReopenedAt = &reopened }),
-		setupReviewed("t12", 1, func(t *Todo) { // accepted after a rework: the judge closes only a first round
+		setupReviewed("t4", 1, func(t *todobook.Todo) { t.Supervision.Reviews[0].Checks[1].Met = false }),
+		setupReviewed("t5", 1, func(t *todobook.Todo) { t.Supervision.Reviews[0].Checks[1].Evidence = " " }),
+		setupReviewed("t6", 1, func(t *todobook.Todo) { t.Supervision.Reviews[0].Checks = t.Supervision.Reviews[0].Checks[:1] }),
+		setupReviewed("t7", 1, func(t *todobook.Todo) { t.Supervision.Reviews[0].UserCheck = true }),
+		setupReviewed("t8", 1, func(t *todobook.Todo) { t.Supervision.Reviews[0].By = reviewerJudge }), // the judge closed it already
+		setupReviewed("t9", 1, func(t *todobook.Todo) { t.Delivery = &stages.TodoDelivery{State: stages.DeliveryPR} }),
+		setupReviewed("t10", 1, func(t *todobook.Todo) { t.Delivery = nil }),
+		setupReviewed("t11", 1, func(t *todobook.Todo) { t.ReopenedAt = &reopened }),
+		setupReviewed("t12", 1, func(t *todobook.Todo) { // accepted after a rework: the judge closes only a first round
 			t.Supervision.Round = 1
-			t.Supervision.Reviews = append([]TaskReview{{At: setupAt(2), Verdict: todobook.ReviewRework}}, t.Supervision.Reviews...)
+			t.Supervision.Reviews = append([]todobook.TaskReview{{At: setupAt(2), Verdict: todobook.ReviewRework}}, t.Supervision.Reviews...)
 		}),
-		setupReviewed("t13", 1, func(t *Todo) { t.Supervision.DoneWhen, t.Supervision.Reviews[0].Checks = nil, nil }),
+		setupReviewed("t13", 1, func(t *todobook.Todo) { t.Supervision.DoneWhen, t.Supervision.Reviews[0].Checks = nil, nil }),
 		{ID: "t14", Title: "unsupervised", Origin: "conv1"},
 	}})
 	if c := got[setupSample]; c.n != 0 {

@@ -45,7 +45,7 @@ import {
   type PersonalTier,
   type SelectablePermissionPreset,
   type WorkspaceTier
-} from '../core/PermissionPolicy.ts';
+} from '../core/PermissionPolicy';
 
 const MACHINE_PAGES: Record<string,string> = {
   'phone_agent_folders':'agent-dirs/hidden', 'phone_claude_config':'claude-settings',

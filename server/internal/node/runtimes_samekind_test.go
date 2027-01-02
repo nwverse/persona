@@ -8,6 +8,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -86,7 +90,7 @@ func TestPaseoHostRunsOnlyItsOwnLaunchers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: start options refused a launcher a start accepts: %v", c.name, err)
 		}
-		var opts workStartOptions
+		var opts inputwire.WorkOptions
 		_ = json.Unmarshal(raw, &opts)
 		if opts.PromptRequired != c.prompted {
 			t.Fatalf("%s: %s", c.name, raw)
@@ -200,13 +204,13 @@ func TestTerminalHostBesidePaseoKeepsTheShellsLaunchers(t *testing.T) {
 	if paseo := launchersFor(t, n, proto.EnginePaseo); !paseo.HostRuntime || !slices.Contains(paseo.names(), "krcc/paseo") || slices.Contains(paseo.names(), "claude/zshrc") {
 		t.Fatalf("Paseo's list: %v", paseo.names())
 	}
-	if h := n.runtimeOfIn(withStartHost(context.Background(), proto.EngineHerdr), "krcc"); h != nil {
+	if h := n.runtimeOfIn(startflow.WithHost(context.Background(), proto.EngineHerdr), "krcc"); h != nil {
 		t.Fatal("a start in herdr runs the shell's krcc, not Paseo's")
 	}
 	if h := n.runtimeOfIn(context.Background(), "krcc"); h != nil {
 		t.Fatal("the default host is herdr: the shell's krcc")
 	}
-	if h := n.runtimeOfIn(withStartHost(context.Background(), proto.EnginePaseo), "krcc"); h == nil || h.ID() != proto.EnginePaseo {
+	if h := n.runtimeOfIn(startflow.WithHost(context.Background(), proto.EnginePaseo), "krcc"); h == nil || h.ID() != proto.EnginePaseo {
 		t.Fatal("a start in Paseo runs Paseo's krcc")
 	}
 }

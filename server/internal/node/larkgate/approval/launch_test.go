@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -42,7 +41,7 @@ func testLaunch(t *testing.T, cfg proto.AssistantLark) Launch {
 	logger := log.New(io.Discard, "", 0)
 	link := g.Bind(localSessions{}, localSessions{}, nil, true, logger)
 	t.Cleanup(link.Proxy().Close)
-	return NewLaunch(link, g.Lookup(nil), "", t.TempDir()).WithSkills(&tools.Preparations{}, &sync.Mutex{}, logger, func(string, string) (string, bool) { return "", false })
+	return NewLaunch(link, g.Lookup(nil), "", t.TempDir()).WithSkills(&tools.Preparations{}, logger, func(string, string) (string, bool) { return "", false })
 }
 
 func TestAssistantLarkAccountEnvironment(t *testing.T) {

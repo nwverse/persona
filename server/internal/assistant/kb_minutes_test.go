@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -101,8 +102,8 @@ func TestMinutesHTTP(t *testing.T) {
 	// Confirming: one to-do per action, the same one however often; the minutes say which.
 	todosPath := path + "/minutes/todos"
 	var out struct {
-		Todos   []Todo     `json:"todos"`
-		Minutes kb.Minutes `json:"minutes"`
+		Todos   []todobook.Todo `json:"todos"`
+		Minutes kb.Minutes      `json:"minutes"`
 	}
 	_ = json.Unmarshal([]byte(request("POST", todosPath, "", map[string]any{"version": 1, "actions": []string{"a1"}}, 200)), &out)
 	if len(out.Todos) != 1 || out.Todos[0].Title != "Bo: 补上回归测试" || out.Todos[0].DueDate != "2026-11-13" ||
@@ -116,13 +117,11 @@ func TestMinutesHTTP(t *testing.T) {
 		t.Fatalf("again %+v", out)
 	}
 	mine := 0
-	s.todos.mu.RLock()
-	for tid := range s.todos.todos {
+	for tid := range todoRowsForTest(s) {
 		if strings.HasPrefix(tid, "todo_mtg_") {
 			mine++
 		}
 	}
-	s.todos.mu.RUnlock()
 	if mine != 2 {
 		t.Fatalf("%d to-dos from the minutes, want 2", mine)
 	}

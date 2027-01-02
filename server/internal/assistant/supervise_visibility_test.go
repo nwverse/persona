@@ -261,10 +261,10 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 		wantBackground bool
 	}{
 		{name: "independent clean review", verdict: todobook.ReviewAccepted, autoReview: true, wantBackground: true},
-		{name: "independent blocking review", verdict: todobook.ReviewAccepted, autoReview: true, autoState: autoBlocking, wantBackground: true},
+		{name: "independent blocking review", verdict: todobook.ReviewAccepted, autoReview: true, autoState: todobook.AutoBlocking, wantBackground: true},
 		{name: "running review stays visible", verdict: todobook.ReviewAccepted, autoReview: true, autoState: todobook.AutoRunning},
 		{name: "failed review stays visible", verdict: todobook.ReviewAccepted, autoReview: true, autoState: autoFailed},
-		{name: "cancelled review stays visible", verdict: todobook.ReviewAccepted, autoReview: true, autoState: autoCancelled},
+		{name: "cancelled review stays visible", verdict: todobook.ReviewAccepted, autoReview: true, autoState: todobook.AutoCancelled},
 		{name: "old-round review stays visible", verdict: todobook.ReviewAccepted, autoReview: true, autoRound: 1},
 		{name: "rework", verdict: todobook.ReviewAccepted, round: 1, wantBackground: true},
 		{name: "internal subtask", verdict: todobook.ReviewAccepted, parent: "todo_parent", wantBackground: true},
@@ -279,18 +279,17 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 			ctx := context.Background()
 			s, f, todo := newSupervisedService(t)
 			planID := "plan_" + todo.ID
-			s.todos.mu.Lock()
-			cur := s.todos.todos[todo.ID]
+			cur, _ := s.book().Resident(todo.ID)
 			cur.PlanID = planID
 			if tc.autoReview {
 				state := tc.autoState
 				if state == "" {
 					state = autoClean
 				}
-				cur.Supervision.AutoReview = &AutoReview{ID: "rv_test", State: state, Round: tc.autoRound}
+				cur.Supervision.AutoReview = &todobook.AutoReview{ID: "rv_test", State: state, Round: tc.autoRound}
 			}
 			cur.Supervision.Round = tc.round
-			s.todos.mu.Unlock()
+			seedTodoMap(s, map[string]*todobook.Todo{todo.ID: &cur})
 			if tc.missingPlan || tc.continued {
 				for _, plan := range s.queueCandidatePlans(ctx) {
 					for i := range plan.Tasks {
@@ -309,9 +308,7 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 					t.Fatal(err)
 				}
 				if tc.continued {
-					s.todos.mu.Lock()
-					s.todos.todos[todo.ID].PlanID = "plan_historical_" + todo.ID
-					s.todos.mu.Unlock()
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.PlanID = "plan_historical_" + todo.ID })
 					if err := s.savePlan(ctx, &TaskPlan{ID: "plan_historical_" + todo.ID, Conversation: "conv1", State: planStarted, CreatedAt: now, UpdatedAt: now, Tasks: []PlanTask{{
 						Title: todo.Title, UserRequested: true,
 					}}}); err != nil {
@@ -322,7 +319,7 @@ func TestInternalAcceptedReviewDisposition(t *testing.T) {
 			startHeldSupervision(t, s, f, "server", "conv1")
 			s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 			args := map[string]any{"verdict": tc.verdict, "user_check": tc.userCheck}
-			args["auto_review_waiver"] = map[bool]any{true: map[string]any{"reason": "visibility fixture accepts the recorded review"}, false: nil}[tc.autoState == autoBlocking || tc.autoState == autoFailed]
+			args["auto_review_waiver"] = map[bool]any{true: map[string]any{"reason": "visibility fixture accepts the recorded review"}, false: nil}[tc.autoState == todobook.AutoBlocking || tc.autoState == autoFailed]
 			if tc.verdict == todobook.ReviewNeedsUser {
 				args["reason"] = "Choose whether the internal result should be published"
 				args["recommend"] = "Publish it"

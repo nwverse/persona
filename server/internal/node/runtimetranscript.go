@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -92,7 +94,7 @@ func (n *Node) t3codeThreadOf(c claudeProc, parent func(int) (int, error)) strin
 // machine has it. A subagent ("<session>@<agent>") goes with its session.
 func (n *Node) runtimeTranscript(id string) string {
 	parent := id
-	if p, _, ok := strings.Cut(id, subagentSep); ok {
+	if p, _, ok := strings.Cut(id, stream.SubagentSep); ok {
 		parent = p
 	}
 	t := n.runtimes.TranscriptOf(parent)
@@ -110,12 +112,12 @@ var transcriptCalls = map[string]bool{"session.items": true, "session.item": tru
 // here (runtimeTranscript); handled is false for the calls the runtime answers as for any of its sessions.
 func (n *Node) runtimeTranscriptCall(ctx context.Context, h *runtimeowner.Conn, method string, p runtimeCallParams,
 	call func(m string, params any) (json.RawMessage, error)) (res any, err error, handled bool) {
-	parent, _, sub := strings.Cut(p.SessionID, subagentSep)
+	parent, _, sub := strings.Cut(p.SessionID, stream.SubagentSep)
 	switch {
 	case method == "session.watch":
 		// The transcript's lines from the node, the live text from the runtime (it pushes no items for this session).
 		connCtx := rpc.ConnContext(ctx)
-		if err := n.watchFor(connCtx, p.SessionID, p.SinceSeq); err != nil {
+		if err := n.WatchFor(connCtx, p.SessionID, p.SinceSeq); err != nil {
 			return nil, err, true
 		}
 		if !sub {
@@ -174,7 +176,7 @@ func (n *Node) transcriptMoved(h *runtimeowner.Conn, id string, attempt runtimer
 	}
 	n.unwatch(id)
 	if parent != nil && n.runtimeTranscript(id) != "" {
-		if err := n.watchFor(parent, id, 0); err != nil {
+		if err := n.WatchFor(parent, id, 0); err != nil {
 			n.logf("runtime %s: watch %s's transcript: %v", h.ID(), id, err)
 		}
 	}
@@ -212,29 +214,29 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if err != nil {
 		return ""
 	}
-	m := n.metaOfRow(p, st, s)
+	m := n.metadata().ForRow(p, st, s)
 	if s.Title == "" || s.Title == "Claude Code" {
-		s.Title = m.title
+		s.Title = m.Tail().Title
 	}
 	if s.Model == "" {
-		s.Model = m.model
+		s.Model = m.Tail().Model
 	}
 	if s.PermissionMode == "" && s.Effort == "" {
 		s.PermissionMode, s.Effort = n.currentModes(s.SessionID, m)
 	}
 	n.setRuntimeSessionContext(s, m)
-	s.ModelFallback = m.modelFallback
-	if words := snippet(m.lastText); words != "" {
+	s.ModelFallback = m.Tail().ModelFallback
+	if words := metadata.Snippet(m.Tail().LastText); words != "" {
 		s.LastText = words
 	}
-	m.putQuietEnd(s)
+	m.PutQuietEnd(s)
 	s.Rev = st.Size()
-	if u := lastUsed(m, st); u.After(s.UpdatedAt) {
+	if u := metadata.LastUsed(m, st); u.After(s.UpdatedAt) {
 		s.UpdatedAt = u.UTC()
 	}
-	m.putActivity(s)
-	s.WokeByTask = m.wake
-	runtimeextras.TranscriptQueue(s, m.queue, m.queueInternal)
+	m.PutActivity(s)
+	s.WokeByTask = m.Tail().Wake
+	runtimeextras.TranscriptQueue(s, m.Tail().Queue, m.Tail().QueuedInternal)
 	own := s.Background
 	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them
 	if held, ok := n.runtimes.BackgroundHeldOf(s.SessionID); ok { // …less those the runtime ended (#31310)
@@ -243,7 +245,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	// Paseo's native inventory can name the same Claude task as the transcript. Keep the transcript's richer
 	// details (including its local output file), and add only work it does not already describe.
 	s.Background = runtimeextras.MergeUniqueBackground(s.Background, own)
-	s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+	s.Loop, s.Goal, s.Plan = m.Loop(), m.Goal(), m.Plan()
 	s.Subagents = n.subagentsInPass(s.SessionID, nil)
 	return t
 }

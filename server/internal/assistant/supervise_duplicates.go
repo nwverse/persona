@@ -19,16 +19,10 @@ import (
 func (s *Service) startDuplicates(ctx context.Context, self string, t PlanTask, list []proto.Session) string {
 	var todos []duphints.Todo
 	if s.ensureTodosLoaded(ctx) == nil {
-		todos = s.todos.machineDuplicates(t.Machine)
+		todos = s.book().MachineDuplicates(t.Machine)
 	}
 	w := duphints.NewWork(todos, list, s.hostDirs(ctx), switchStopped)
 	return duphints.StartNote(self, dupTask(t), w, &s.tasks.starting, func(id string) string { return s.conversationWords(ctx, id) })
-}
-
-func (b *todoBook) machineDuplicates(machine string) []duphints.Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.MachineDuplicates(b.todos, machine)
 }
 
 // dupTask is a task as package duphints reads it.
@@ -53,7 +47,7 @@ func (s *Service) reuseHints(ctx context.Context, self, machine, cwd string, lim
 	if isHost(machine, cwd) {
 		return nil
 	}
-	candidates := s.todos.reuseCandidates(self, cwd)
+	candidates := s.book().ReuseCandidates(self, cwd)
 	// Machines and their homes are read outside the to-do lock.
 	var out []reuseHint
 	for _, c := range candidates {
@@ -72,23 +66,10 @@ func (s *Service) activeReuseHints(ctx context.Context, self string, limit int) 
 		return nil
 	}
 	var out []reuseHint
-	for _, c := range s.todos.reuseCandidates(self, "") {
+	for _, c := range s.book().ReuseCandidates(self, "") {
 		out = append(out, reuseHintOf(c))
 	}
 	return s.liveReuseHints(ctx, out, limit)
-}
-
-func (b *todoBook) openDuplicates(own map[string]bool) []duphints.Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.OpenDuplicates(b.todos, own)
-}
-
-// reuseCandidates are the active agents on self's open to-dos: near cwd, or all of them when cwd is "".
-func (b *todoBook) reuseCandidates(self, cwd string) []todobook.ReuseCandidate {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.ReuseCandidates(b.todos, self, cwd)
 }
 
 func reuseHintOf(c todobook.ReuseCandidate) reuseHint {
@@ -152,7 +133,7 @@ func (s *Service) planDuplicates(ctx context.Context, tasks []PlanTask, reuseSpa
 				own[t.ReuseTodo] = true
 			}
 		}
-		open = s.todos.openDuplicates(own)
+		open = s.book().OpenDuplicates(own)
 	}
 	var sessions []proto.Session
 	devices := s.devices(ctx)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -190,8 +191,8 @@ func newFleetPost(t *testing.T) *fleetPost {
 	clk := newFakeClock()
 	clk.install(ft.s)
 	seedTopicAnchor(t, ft.s, ft.f, testChat, testThread, "om_anchor")
-	putTodo(ft.s, Todo{ID: "todo_f", Title: "修登录", Thread: &TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread},
-		Agents: []TodoAgent{{MachineID: "mac", SessionID: "s1"}}})
+	putTodo(ft.s, todobook.Todo{ID: "todo_f", Title: "修登录", Thread: &db.TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread},
+		Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s1"}}})
 	return &fleetPost{ft, clk}
 }
 

@@ -53,7 +53,7 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 		h.Service.inbox.look().Items()[id] = &record.InboxItem{ID: id, Kind: KindGroup, Last: "1", Context: "张三：周五灰度", UpdatedAt: time.Now()}
 	}
 	pass := func() {
-		h.Service.triageInbox(ctx)
+		h.Service.inbox.triage.Pass(ctx)
 		h.Service.inbox.triaging.Lock() // the pass runs in the background: wait for it
 		h.Service.inbox.triaging.Unlock()
 	}
@@ -69,7 +69,7 @@ func TestInboxTriageWaitsOutAnExhaustedQuota(t *testing.T) {
 	}
 
 	pass()
-	if n := sent.Load(); n < 1 || n > triageConcurrency {
+	if n := sent.Load(); n < 1 || n > 4 {
 		t.Fatalf("sent %d request(s) in the first pass", n)
 	}
 	h.Service.inbox.Hold()

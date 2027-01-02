@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -796,16 +797,14 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 	}
 
 	// 5. Overlapping different-instance preemption (external agy taking over from built-in agy) revokes the preempted instance's URLs.
-	n.runtimeHost.agy().mu.Lock()
-	n.runtimeHost.agy().instance = "agy-inst-2"
-	n.runtimeHost.agy().mu.Unlock()
+	stageAgy(t, n.runtimeHost, "agy-inst-2", 0, "")
 	workerMu.Lock()
 	workerEnv = nil
 	workerMu.Unlock()
 	hello3 := assistantRuntimeHello()
 	hello3["runtime"], hello3["agent"], hello3["launcher"] = agyRuntimeID, agyRuntimeID, agyRuntimeID
 	hello3["instance"] = "agy-inst-external"
-	hello3["companion_hash"] = builtinAgyPackageHash() // Exercise live handoff with a current external companion.
+	hello3["companion_hash"] = companions.PackageHash() // Exercise live handoff with a current external companion.
 	hello3["caps"].(map[string]any)["assistant_environment"] = true
 	host4 := dialRuntime(t, n, hello3)
 	bindWorker(host4)

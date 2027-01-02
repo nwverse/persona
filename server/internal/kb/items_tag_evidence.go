@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -92,7 +93,15 @@ func (e *Engine) tagPromptItem(it *Item, key string, at time.Time, where string)
 }
 
 func (s *Store) tagBodyPreview(kind, id string) string {
-	f, err := os.Open(filepath.Join(s.Dir, kind, SafeID(id)+".json"))
+	path := filepath.Join(s.Dir, kind, SafeID(id)+".json")
+	if codec, _ := s.blobCodecConfig(); codec != nil {
+		raw, err := s.readFileOpened(path)
+		if err != nil {
+			return ""
+		}
+		return tagPreviewFromJSON(bytes.NewReader(raw))
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return ""
 	}

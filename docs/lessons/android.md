@@ -1,5 +1,24 @@
 # Lessons: Android
 
+## A null session row loses the reason (#52981)
+
+`lookupLink` returns the same empty row for a deleted session and a non-detail. A 404 on the exact list can also
+continue to `/info` instead of allowing prefix matching. Capture each lookup separately in Debug, before group ID
+translation. Compare the buffered reply and the feature flag that the actual reader used, then check its returned
+row, continued request or propagated failure. Never repeat a network read for diagnostics.
+
+## Compare a relative time before formatting it (#52927)
+
+The chat and Agents readers floor elapsed units, even across midnight. The shared rule can choose a
+calendar date or round up instead. Pass both original instants, the viewing zone and the actual selected
+unit and count. Reconstructing the answer from a translated string or a second clock reading hides drift.
+
+## Sample at the caller of a JVM-only reader (#52883)
+
+The same domain jar reaches Debug and Release. A callback in `injectedOf` would ship even when nobody
+installs it. Sample the actual return value where Android has build variants. Put cross-module method
+references in the Debug app and compare unshrunk synthetic members against the base, not just the APK.
+
 ## Replay the original quota instant and reset string (#52757)
 
 `liveAccounts` compares sample ages in whole epoch seconds and treats an invalid reset as absent. Reformatting

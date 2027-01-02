@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,15 +32,11 @@ const (
 	testListTimeout = time.Second
 )
 
-// refusal is the fake's archive refusal, read by ArchiveRefusal as the root reads its agentArchiveError.
-type refusal struct {
-	status int
-	code   string
+func testRefusal(status int, code string) error {
+	return agentarchive.Refuse(status, code, fmt.Errorf("refused %d %s", status, code))
 }
 
-func (r *refusal) Error() string { return fmt.Sprintf("refused %d %s", r.status, r.code) }
-
-// closeAnswer is what the fake's ArchiveAndClose answers for one session.
+// closeAnswer is what the fake archive's ArchiveAndClose answers for one session.
 type closeAnswer struct {
 	outcome, reasonKey, detail string
 	err                        error
@@ -50,29 +48,25 @@ type nodeCall struct {
 	params          map[string]any
 }
 
-// archiveOp is one ArchiveAndClose or SetAgentArchive the component made, with the archive source its ctx carried.
+// archiveOp is one ArchiveAndClose or Set the component made, with the archive source its ctx carried.
 type archiveOp struct {
 	op, machine, id string
 	archived        bool
 	source          proto.ArchiveSource
 }
 
-type sourceKey struct{}
-
-// fakeHost answers the space close's Host from fixed rows and answers, and records every call it gets, whole.
+// fakeHost answers the space close's Host and ArchiveService from fixed rows and answers, and records every call it gets, whole.
 type fakeHost struct {
 	mu  sync.Mutex
 	mux *http.ServeMux
 
-	machines   map[string]string // the id a request names -> the machine's own id
-	lists      [][]proto.Session // ArchivedInventory's answers, in turn; the last one repeats
-	listErr    error
-	archiveBsy map[string]bool // AgentArchiveBusy, by session id
-	closeBsy   map[string]bool // AgentCloseBusy, by session id
-	closes     map[string]closeAnswer
-	sets       map[string]error
-	node       map[string]func(params map[string]any) (any, error)
-	onClose    func() // runs, under the fake's lock, at each ArchiveAndClose
+	machines map[string]string // the id a request names -> the machine's own id
+	lists    [][]proto.Session // Inventory's answers, in turn; the last one repeats
+	listErr  error
+	closes   map[string]closeAnswer
+	sets     map[string]error
+	node     map[string]func(params map[string]any) (any, error)
+	onClose  func() // runs, under the fake's lock, at each ArchiveAndClose
 	// arrived, when set, hears of each ArchiveAndClose as it starts, and release then holds it until the test closes
 	// release, which the test does on every path; most is the most that were in flight at once.
 	arrived        chan<- struct{}
@@ -83,15 +77,14 @@ type fakeHost struct {
 }
 
 // kept is everything the fake records, for a test to compare whole: every call that reads the list, calls the node,
-// changes the archive, publishes, logs, answers an error or reads a request's archive source.
+// changes the archive, publishes, logs, or answers an error.
 type kept struct {
-	reads     []string // the machine of each ArchivedInventory, marked when the list timeout did not bound it
+	reads     []string // the machine of each Inventory, marked when the list timeout did not bound it
 	calls     []nodeCall
 	ops       []archiveOp
 	published []string
 	logs      []string
-	written   []error // WriteAgentArchiveError's errors
-	requested []proto.ArchiveSource
+	written   []error // WriteError's errors
 }
 
 // take is what the fake recorded since the last take; it starts again from nothing.
@@ -118,8 +111,8 @@ func sameKept(t *testing.T, got, want kept) {
 }
 
 func newFakeHost() *fakeHost {
-	return &fakeHost{mux: http.NewServeMux(), machines: map[string]string{"mac": "mac"}, archiveBsy: map[string]bool{},
-		closeBsy: map[string]bool{}, closes: map[string]closeAnswer{}, sets: map[string]error{},
+	return &fakeHost{mux: http.NewServeMux(), machines: map[string]string{"mac": "mac"},
+		closes: map[string]closeAnswer{}, sets: map[string]error{},
 		node: map[string]func(map[string]any) (any, error){}}
 }
 
@@ -153,7 +146,27 @@ func (h *fakeHost) MachineID(id string) (string, bool) {
 	return m, ok
 }
 
-func (h *fakeHost) ArchivedInventory(ctx context.Context, machine string) ([]proto.Session, bool, error) {
+func (h *fakeHost) PublishList(machine string) []proto.Session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.published = append(h.published, machine)
+	return nil
+}
+
+func sourceOf(ctx context.Context) proto.ArchiveSource {
+	if src := idleclose.ArchiveSourceFrom(ctx); src != nil {
+		return *src
+	}
+	return proto.ArchiveSource{}
+}
+
+// fakeArchives implements ArchiveService over fakeHost's test fixtures.
+type fakeArchives struct{ h *fakeHost }
+
+var _ ArchiveService = fakeArchives{}
+
+func (a fakeArchives) Inventory(ctx context.Context, machine string) ([]proto.Session, bool, error) {
+	h := a.h
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	// A read the list's timeout does not bound is recorded as such.
@@ -171,15 +184,8 @@ func (h *fakeHost) ArchivedInventory(ctx context.Context, machine string) ([]pro
 	return rows, true, nil
 }
 
-func (h *fakeHost) AgentArchiveBusy(row proto.Session) bool { return h.archiveBsy[row.SessionID] }
-func (h *fakeHost) AgentCloseBusy(row proto.Session) bool   { return h.closeBsy[row.SessionID] }
-
-func sourceOf(ctx context.Context) proto.ArchiveSource {
-	src, _ := ctx.Value(sourceKey{}).(proto.ArchiveSource)
-	return src
-}
-
-func (h *fakeHost) ArchiveAndClose(ctx context.Context, machine, id string) (string, string, string, error) {
+func (a fakeArchives) ArchiveAndClose(ctx context.Context, machine, id string) (agentarchive.CloseResult, error) {
+	h := a.h
 	h.mu.Lock()
 	h.inFlight++
 	h.most = max(h.most, h.inFlight)
@@ -196,57 +202,30 @@ func (h *fakeHost) ArchiveAndClose(ctx context.Context, machine, id string) (str
 	if h.onClose != nil {
 		h.onClose()
 	}
-	a := h.closes[id]
-	return a.outcome, a.reasonKey, a.detail, a.err
+	ans := h.closes[id]
+	return agentarchive.NewCloseResult(ans.outcome, ans.reasonKey, ans.detail), ans.err
 }
 
-func (h *fakeHost) ArchiveRefusal(err error) (int, string, bool) {
-	var r *refusal
-	if !errors.As(err, &r) {
-		return 0, "", false
-	}
-	return r.status, r.code, true
-}
-
-func (h *fakeHost) SetAgentArchive(ctx context.Context, machine, id string, archived bool) (proto.Session, error) {
+func (a fakeArchives) Set(ctx context.Context, machine, id string, archived bool) (proto.Session, error) {
+	h := a.h
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ops = append(h.ops, archiveOp{op: "set", machine: machine, id: id, archived: archived, source: sourceOf(ctx)})
 	return proto.Session{MachineID: machine, SessionID: id}, h.sets[id]
 }
 
-func (h *fakeHost) WriteAgentArchiveError(w http.ResponseWriter, err error) {
+func (a fakeArchives) WriteError(w http.ResponseWriter, err error) {
+	h := a.h
 	h.mu.Lock()
 	h.written = append(h.written, err)
 	h.mu.Unlock()
 	http.Error(w, "archive error", http.StatusTeapot)
 }
 
-func (h *fakeHost) PublishList(machine string) []proto.Session {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.published = append(h.published, machine)
-	return nil
-}
-
-func (h *fakeHost) RequestArchiveSource(r *http.Request, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context {
-	src := proto.ArchiveSource{Kind: kind, Action: action, Device: r.Header.Get(assistantwire.DeviceNameHeader)}
-	h.mu.Lock()
-	h.requested = append(h.requested, src)
-	h.mu.Unlock()
-	return context.WithValue(r.Context(), sourceKey{}, src)
-}
-
-func (h *fakeHost) EnsureArchiveSource(ctx context.Context, kind proto.ArchiveSourceKind, action proto.ArchiveSourceAction) context.Context {
-	if _, ok := ctx.Value(sourceKey{}).(proto.ArchiveSource); ok {
-		return ctx
-	}
-	return context.WithValue(ctx, sourceKey{}, proto.ArchiveSource{Kind: kind, Action: action})
-}
-
 func newTestClose(h *fakeHost) (*Component, *Book) {
 	b := &Book{}
-	return New(h, b, testListTimeout, testClosed, testNotRunning, testFailed), b
+	return New(h, b, testListTimeout, testClosed, testNotRunning, testFailed,
+		WithArchives(func() ArchiveService { return fakeArchives{h} })), b
 }
 
 // row is a listed Agent of herdr workspace w1 on mac: running unless offline says otherwise.
@@ -325,13 +304,13 @@ func TestPreviewSaysWhatHappensToEachAgent(t *testing.T) {
 
 func TestPreviewSaysWhyABusyAgentBlocksIt(t *testing.T) {
 	h := newFakeHost()
-	h.lists = [][]proto.Session{{row("waits", func(r *proto.Session) { r.Status = proto.StatusBlocked }),
-		row("asks", func(r *proto.Session) { r.State = proto.StateNeedsYou }), row("pending", func(r *proto.Session) { r.PendingInteractions = 1 }),
-		row("loop", nil), row("works", nil)}}
-	for _, id := range []string{"waits", "asks", "pending", "loop", "works"} {
-		h.closeBsy[id] = true
-	}
-	h.archiveBsy["works"] = true
+	h.lists = [][]proto.Session{{
+		row("waits", func(r *proto.Session) { r.Status = proto.StatusBlocked }),
+		row("asks", func(r *proto.Session) { r.State = proto.StateNeedsYou }),
+		row("pending", func(r *proto.Session) { r.PendingInteractions = 1 }),
+		row("loop", func(r *proto.Session) { r.Loop = &proto.LoopInfo{} }),
+		row("works", func(r *proto.Session) { r.Status = proto.StatusWorking }),
+	}}
 	c, b := newTestClose(h)
 	out, err := c.previewSpaceClose(context.Background(), en, "mac", spaceCloseRequest{Sessions: []string{"waits", "asks", "pending", "loop", "works"}}, time.Now())
 	if err != nil {
@@ -447,10 +426,8 @@ func TestTheRouteRefusesWhatItCannotDo(t *testing.T) {
 	if status, _ := post(t, h, "mac", "", string(raw)); status != http.StatusBadRequest {
 		t.Errorf("too many Agents: %d", status)
 	}
-	// Only the stale list was read; the unknown token and undo read their request's source first.
-	sameKept(t, h.take(), kept{reads: []string{"mac"}, requested: []proto.ArchiveSource{
-		{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceClose, Device: "Laptop"},
-		{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceCloseUndo, Device: "Laptop"}}})
+	// Only the stale list was read.
+	sameKept(t, h.take(), kept{reads: []string{"mac"}})
 	// A failed read of the list is the archive's error to answer.
 	h.listErr = errors.New("no list")
 	if status, _ := post(t, h, "mac", "", `{"preview":true,"sessions":["a1"]}`); status != http.StatusTeapot {
@@ -470,8 +447,8 @@ func TestConfirmAnswersEachAgentsOutcome(t *testing.T) {
 	h.closes = map[string]closeAnswer{
 		"closed": {outcome: testClosed, detail: "bye"},
 		"open":   {outcome: "refused", reasonKey: "hub-space_close.agent_keeps", detail: "another tool"},
-		"gone":   {err: &refusal{status: http.StatusNotFound}},
-		"busy":   {err: &refusal{status: http.StatusConflict, code: "agent_busy"}},
+		"gone":   {err: testRefusal(http.StatusNotFound, "")},
+		"busy":   {err: testRefusal(http.StatusConflict, "agent_busy")},
 		"broken": {err: errors.New("disk full")},
 		"idle":   {outcome: testNotRunning},
 	}
@@ -523,8 +500,7 @@ func closeOps(ids ...string) []archiveOp {
 
 func TestConfirmRefusesWhatChangedSinceThePreview(t *testing.T) {
 	h := newFakeHost()
-	h.lists = [][]proto.Session{{row("a1", nil), row("a2", nil)}}
-	h.closeBsy["a2"] = true
+	h.lists = [][]proto.Session{{row("a1", nil), row("a2", func(r *proto.Session) { r.Loop = &proto.LoopInfo{} })}}
 	c, b := newTestClose(h)
 	now := time.Now().UTC()
 	plan := spaceClosePlan{machine: "mac", sessions: []string{"a1", "a2"}, workspace: "w1", expires: now.Add(spaceCloseTTL)}
@@ -533,7 +509,6 @@ func TestConfirmRefusesWhatChangedSinceThePreview(t *testing.T) {
 		err.Error() != i18n.Err("hub-space_close.busy").Error() {
 		t.Fatalf("busy since the preview: %v", err)
 	}
-	delete(h.closeBsy, "a2")
 	h.lists = [][]proto.Session{{row("a1", nil), row("a2", nil), row("a3", nil)}}
 	token, _ = b.plan(plan, now)
 	if _, err := c.confirmSpaceClose(context.Background(), en, "mac", token, now); !isRefusal(err, http.StatusConflict, "space_changed") {
@@ -567,7 +542,7 @@ func closeAll(t *testing.T, h *fakeHost, after []proto.Session) *spaceCloseWorks
 	t.Helper()
 	h.lists = [][]proto.Session{{row("a1", nil), row("a2", nil)}, after}
 	h.closes = map[string]closeAnswer{"a1": {outcome: testClosed}, "a2": {outcome: testNotRunning},
-		"a3": {err: &refusal{status: http.StatusNotFound}}}
+		"a3": {err: testRefusal(http.StatusNotFound, "")}}
 	c, b := newTestClose(h)
 	now := time.Now().UTC()
 	token, _ := b.plan(spaceClosePlan{machine: "mac", sessions: []string{"a1", "a2", "a3"}, workspace: "w1", expires: now.Add(spaceCloseTTL)}, now)
@@ -742,7 +717,7 @@ func TestConfirmKeepsTheWorkspaceWhenItCannotCloseIt(t *testing.T) {
 
 func TestUndoRestoresWhatTheCloseArchived(t *testing.T) {
 	h := newFakeHost()
-	h.sets = map[string]error{"gone": &refusal{status: http.StatusNotFound}, "stuck": errors.New("disk full"), "busy": &refusal{status: http.StatusConflict, code: "agent_busy"}}
+	h.sets = map[string]error{"gone": testRefusal(http.StatusNotFound, ""), "stuck": errors.New("disk full"), "busy": testRefusal(http.StatusConflict, "agent_busy")}
 	c, b := newTestClose(h)
 	now := time.Now().UTC()
 	token, _ := b.undo(spaceCloseUndo{machine: "mac", sessions: []string{"back", "gone", "stuck", "busy"}, expires: now.Add(spaceCloseTTL)}, now)
@@ -764,7 +739,7 @@ func TestUndoRestoresWhatTheCloseArchived(t *testing.T) {
 	// The undo restores in the close's order, reads no list, publishes nothing and logs nothing.
 	sameKept(t, h.take(), kept{ops: wantOps})
 	// Nothing restored still answers an empty list, and the token is spent.
-	h.sets = map[string]error{"gone": &refusal{status: http.StatusNotFound}}
+	h.sets = map[string]error{"gone": testRefusal(http.StatusNotFound, "")}
 	token, _ = b.undo(spaceCloseUndo{machine: "mac", sessions: []string{"gone"}, expires: now.Add(spaceCloseTTL)}, now)
 	out, err = c.undoSpaceClose(context.Background(), en, "mac", token, now)
 	if err != nil || out.Restored == nil || len(out.Restored) != 0 {
@@ -803,6 +778,84 @@ func TestTheRouteCarriesTheRequestsSource(t *testing.T) {
 	undoSrc := proto.ArchiveSource{Kind: proto.ArchiveSourceSpaceClose, Action: proto.ArchiveActionSpaceCloseUndo, Device: "Laptop"}
 	ops := []archiveOp{{op: "archive_close", machine: "mac", id: "a1", archived: true, source: closeSrc},
 		{op: "set", machine: "mac", id: "a1", source: undoSrc}}
-	sameKept(t, h.take(), kept{reads: []string{"mac", "mac"}, ops: ops, published: []string{"mac"},
-		requested: []proto.ArchiveSource{closeSrc, undoSrc}})
+	sameKept(t, h.take(), kept{reads: []string{"mac", "mac"}, ops: ops, published: []string{"mac"}})
+}
+
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "omitted WithArchives", opts: nil},
+		{name: "WithArchives returning nil", opts: []Option{WithArchives(func() ArchiveService { return nil })}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFakeHost()
+			b := &Book{}
+			c := New(h, b, testListTimeout, testClosed, testNotRunning, testFailed, tc.opts...)
+			c.Routes()
+			now := time.Now().UTC()
+
+			// Preview via HTTP returns 503 and issues no token.
+			status, body := post(t, h, "mac", "full", `{"preview":true,"sessions":["a1"]}`)
+			if status != http.StatusServiceUnavailable || body["error"] != i18n.T(en, "hub-agent_archives.storage") || len(b.plans) != 0 {
+				t.Fatalf("preview HTTP: status=%d body=%+v plans=%v", status, body, b.plans)
+			}
+
+			// Confirm via HTTP returns 503, does not spend the plan token, closes no workspace, and publishes nothing.
+			planToken, _ := b.plan(spaceClosePlan{machine: "mac", sessions: []string{"a1"}, workspace: "w1", expires: now.Add(spaceCloseTTL)}, now)
+			raw, _ := json.Marshal(map[string]any{"token": planToken})
+			status, body = post(t, h, "mac", "full", string(raw))
+			if status != http.StatusServiceUnavailable || body["error"] != i18n.T(en, "hub-agent_archives.storage") {
+				t.Fatalf("confirm HTTP: status=%d body=%+v", status, body)
+			}
+			if _, ok := b.plans[planToken]; !ok {
+				t.Fatal("confirm with nil archive collaborator spent the plan token")
+			}
+
+			// Undo via HTTP returns 503 and does not spend the undo token.
+			undoToken, _ := b.undo(spaceCloseUndo{machine: "mac", sessions: []string{"a1"}, expires: now.Add(spaceCloseTTL)}, now)
+			raw, _ = json.Marshal(map[string]any{"undo_token": undoToken})
+			status, body = post(t, h, "mac", "full", string(raw))
+			if status != http.StatusServiceUnavailable || body["error"] != i18n.T(en, "hub-agent_archives.storage") {
+				t.Fatalf("undo HTTP: status=%d body=%+v", status, body)
+			}
+			if _, ok := b.undos[undoToken]; !ok {
+				t.Fatal("undo with nil archive collaborator spent the undo token")
+			}
+
+			// Direct closeSpaceAgent and closeSpaceWorkspace calls also fail closed without panicking.
+			gotAgent := c.closeSpaceAgent(context.Background(), en, "mac", "a1", row("a1", nil))
+			if gotAgent.Archived || gotAgent.Outcome != testFailed || gotAgent.Reason != i18n.T(en, "hub-agent_archives.storage") {
+				t.Fatalf("closeSpaceAgent with nil archive collaborator: %+v", gotAgent)
+			}
+			gotWS := c.closeSpaceWorkspace(context.Background(), en, "mac", "w1", true)
+			if gotWS.Action != WorkspaceKeep || gotWS.Reason != i18n.T(en, "hub-space_close.workspace_failed") {
+				t.Fatalf("closeSpaceWorkspace with nil archive collaborator: %+v", gotWS)
+			}
+
+			// Error writing when archives becomes nil between read and write fails closed with 503 and logs.
+			sameKept(t, h.take(), kept{})
+		})
+	}
+
+	t.Run("HTTP error write fails closed if archives turns nil after returning an error", func(t *testing.T) {
+		h := newFakeHost()
+		h.listErr = errors.New("boom")
+		calls := 0
+		b := &Book{}
+		c := New(h, b, testListTimeout, testClosed, testNotRunning, testFailed, WithArchives(func() ArchiveService {
+			calls++
+			if calls == 1 {
+				return fakeArchives{h}
+			}
+			return nil
+		}))
+		c.Routes()
+		status, body := post(t, h, "mac", "full", `{"preview":true,"sessions":["a1"]}`)
+		if status != http.StatusServiceUnavailable || body["error"] != i18n.T(en, "hub-agent_archives.storage") {
+			t.Fatalf("nil WriteError fallback: status=%d body=%+v", status, body)
+		}
+		sameKept(t, h.take(), kept{reads: []string{"mac"}, logs: []string{"space close: boom"}})
+	})
 }

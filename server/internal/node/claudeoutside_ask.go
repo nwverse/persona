@@ -72,8 +72,8 @@ func (n *Node) outsideAskCard(c claudeProc) (proto.Interaction, bool) {
 	var metaTitle, metaCwd string
 	if p := n.TranscriptPath(id); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			m := n.meta(p, st)
-			metaTitle, metaCwd = m.title, m.cwd
+			m := n.metadata().Read(p, st)
+			metaTitle, metaCwd = m.Tail().Title, m.Tail().Cwd
 		}
 	}
 	cardID := outsideAskPrefix + codexask.ShortHash(id+"\x00"+call.ToolUseID)

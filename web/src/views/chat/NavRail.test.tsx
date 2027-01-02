@@ -1023,4 +1023,85 @@ describe("NavRail", () => {
       expect(narrow.attributes.length).toBe(0);
     }
   });
+
+  it("does not re-render or re-read tracked rows while scrolling 70+ ticks within one active tick", async () => {
+    vi.useFakeTimers();
+    const sc = scrollerWith(700, 600);
+    const content = sc.firstElementChild!;
+    const tops = Array.from({ length: 72 }, (_, i) => i * 100);
+    const boxes = tops.map((_, i) => {
+      const row = document.createElement("div");
+      row.dataset.line = `seg:${i}`;
+      const child = document.createElement("div");
+      child.getBoundingClientRect = vi.fn(() => ({ top: tops[i] - sc.scrollTop } as DOMRect));
+      row.append(child);
+      content.append(row);
+      return child;
+    });
+    const ticks = Array.from({ length: 72 }, (_, i) => tick(i));
+    act(() => root.render(
+      <Profiler id="rail" onRender={() => commits++}>
+        <NavRail ticks={ticks} scroller={sc} onJump={() => {}} reset="example/heavy-scroll" />
+      </Profiler>,
+    ));
+    act(() => { vi.advanceTimersByTime(32); });
+    expect(host.querySelector('[aria-current="true"]')?.getAttribute("data-tick")).toBe("0");
+    for (const child of boxes) vi.mocked(child.getBoundingClientRect).mockClear();
+    const settled = commits;
+
+    // Four scroll frames that stay inside tick 0: no state write, no per-row layout read.
+    for (const top of [10, 20, 30, 35]) {
+      act(() => { sc.scrollTop = top; sc.dispatchEvent(new Event("scroll")); });
+      act(() => { vi.advanceTimersByTime(17); });
+    }
+    expect(commits).toBe(settled);
+    for (const child of boxes) expect(child.getBoundingClientRect).not.toHaveBeenCalled();
+
+    // Crossing into tick 1 updates the active mark once, still without scanning the tracked rows.
+    act(() => { sc.scrollTop = 130; sc.dispatchEvent(new Event("scroll")); });
+    act(() => { vi.advanceTimersByTime(32); });
+    expect(host.querySelector('[aria-current="true"]')?.getAttribute("data-tick")).toBe("1");
+    expect(commits).toBeGreaterThan(settled);
+    for (const child of boxes) expect(child.getBoundingClientRect).not.toHaveBeenCalled();
+  });
+
+  it("ignores virtual transcript recycling mutations instead of re-measuring every tracked row", async () => {
+    vi.useFakeTimers();
+    const sc = scrollerWith(700, 600);
+    const content = sc.firstElementChild!;
+    const virtual = document.createElement("div");
+    virtual.setAttribute("data-virtual-transcript", "");
+    content.append(virtual);
+    const mountedRow = (i: number) => {
+      const row = document.createElement("div");
+      row.setAttribute("data-virtual-row", "");
+      row.dataset.line = `seg:${i}`;
+      const child = document.createElement("div");
+      child.getBoundingClientRect = vi.fn(() => ({ top: i * 100 - sc.scrollTop } as DOMRect));
+      row.append(child);
+      virtual.append(row);
+      return row;
+    };
+    const rows = [0, 1, 2].map(mountedRow);
+    const ticks = Array.from({ length: 72 }, (_, i) => tick(i));
+    act(() => root.render(
+      <Profiler id="rail" onRender={() => commits++}>
+        <NavRail ticks={ticks} scroller={sc} onJump={() => {}} reset="example/virtual-recycle" />
+      </Profiler>,
+    ));
+    act(() => { vi.advanceTimersByTime(32); });
+    const settled = commits;
+    const scRect = vi.spyOn(sc, "getBoundingClientRect");
+
+    // The virtualizer unmounts rows that scrolled away and mounts new ones while the reader scrolls.
+    for (let step = 0; step < 4; step++) {
+      rows.shift()?.remove();
+      rows.push(mountedRow(3 + step));
+      await Promise.resolve();
+      act(() => { sc.scrollTop = 100 + step * 200; sc.dispatchEvent(new Event("scroll")); });
+      act(() => { vi.advanceTimersByTime(NAV_RAIL_OBSERVER_MS + 32); });
+    }
+    expect(commits).toBe(settled);
+    expect(scRect).not.toHaveBeenCalled();
+  });
 });

@@ -16,7 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,20 +33,14 @@ import (
 const (
 
 	// chatReplyWindow: a send older than this opens nothing, and what was told is forgotten after it.
-	chatReplyWindow = 24 * time.Hour
-	// chatReplyGap: one conversation hears of one chat at most this often.
-	chatReplyGap = 10 * time.Minute
-	// chatReplyMutedChatsKey is the persona_settings key listing Lark chats muted from chat_reply relays.
+	chatReplyWindow        = 24 * time.Hour
+	chatReplyGap           = 10 * time.Minute
 	chatReplyMutedChatsKey = "assistant.chat_reply_relay_muted_chats"
 	chatReplyMutedChatsMax = 200
-	// chatReplyTakeoverKey persists per-chat owner takeover timestamps in the settings store for chatReplyWindow.
-	chatReplyTakeoverKey = "assistant.chat_reply_takeover"
-	// chatReplyAround is how many messages either side of the newest batch message to fetch for owner-reply detection.
-	chatReplyAround = 10
-	// chatReplyCheckTimeout bounds the GroupMessagesAround call per batch.
-	chatReplyCheckTimeout = 10 * time.Second
-	// chatReplyClockSkew tolerates clock skew when matching unreferenced assistant sends by timestamp.
-	chatReplyClockSkew = 2 * time.Minute
+	chatReplyTakeoverKey   = "assistant.chat_reply_takeover"
+	chatReplyAround        = 10
+	chatReplyCheckTimeout  = 10 * time.Second
+	chatReplyClockSkew     = 2 * time.Minute
 )
 
 type chatReplyMeta struct {
@@ -124,9 +119,8 @@ func (b *chatReplyBook) pruneLocked(now time.Time) {
 	}
 }
 
-// chatSentStore is the part of the assistant's store that reads the sent-as-user ledger (the manager's Postgres).
 type chatSentStore interface {
-	SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]connectorwire.SentAsUser, error)
 }
 
 // dropQueuedChatReplies removes matching chat_reply messages still waiting in relay queues: every one for an empty
@@ -322,7 +316,7 @@ func (s *Service) tellChatTakeover(ctx context.Context, to string, t connector.I
 // tellChatBatches tells each conversation that wrote into a batch's chat as the user (in the last chatReplyWindow and
 // before the batch's newest message) the messages it was not told yet. Only this machine's own, unarchived conversations count.
 func (s *Service) tellChatBatches(ctx context.Context, batches []connector.InboxThing, now time.Time) {
-	ledger, ok := s.store().(chatSentStore)
+	ledger, ok := sentstore.Resolve[chatSentStore](s.store())
 	machine := s.settings(ctx).MachineID
 	if !ok || machine == "" {
 		return
@@ -441,7 +435,7 @@ type chatWriter struct {
 
 // chatWriters are the conversations of machine that wrote a message into chat feed as the user, by the ledger's rows,
 // each with its latest such send. A recalled message counts as not sent.
-func chatWriters(rows []db.SentAsUser, machine, feed string) []chatWriter {
+func chatWriters(rows []connectorwire.SentAsUser, machine, feed string) []chatWriter {
 	var out []chatWriter
 	for _, r := range rows {
 		if r.RecalledAt != nil || !wroteInto(r, feed) {
@@ -467,7 +461,7 @@ func chatWriters(rows []db.SentAsUser, machine, feed string) []chatWriter {
 	return out
 }
 
-func outboundChatSession(r db.SentAsUser) (SessionRef, bool) {
+func outboundChatSession(r connectorwire.SentAsUser) (SessionRef, bool) {
 	var origin SessionRef
 	if json.Unmarshal(r.Origin, &origin) != nil || origin.SessionID == "" || origin.MachineID == "" {
 		return SessionRef{}, false
@@ -480,7 +474,7 @@ var chatMessageRoutes = []string{"messages", "images", "files", "attachments"}
 
 // wroteFeed extracts the Lark chat feed ID from ledger row r when it wrote into a chat (a gated
 // POST /conversations/<feed>/<route>, or a connector send naming conversation/chat but no single message).
-func wroteFeed(r db.SentAsUser) (string, bool) {
+func wroteFeed(r connectorwire.SentAsUser) (string, bool) {
 	var t map[string]any
 	if json.Unmarshal(r.Target, &t) != nil {
 		return "", false
@@ -507,7 +501,7 @@ func wroteFeed(r db.SentAsUser) (string, bool) {
 }
 
 // wroteInto says whether ledger row r is a message written into chat feed.
-func wroteInto(r db.SentAsUser, feed string) bool {
+func wroteInto(r connectorwire.SentAsUser, feed string) bool {
 	got, ok := wroteFeed(r)
 	return ok && got == feed
 }
@@ -556,7 +550,7 @@ func (s *Service) fetchChatMessagesAround(ctx context.Context, thread, messageID
 
 // ownerSpokeAfterSend checks the chat history around the latest batch message for a non-recalled message the owner
 // wrote personally after send w (reconciled 1-to-1 against sent_as_user rows, so recorded sends don't swallow later personal messages).
-func ownerSpokeAfterSend(msgs []settleMsg, feed string, rows []db.SentAsUser, w chatWriter) (time.Time, bool) {
+func ownerSpokeAfterSend(msgs []settleMsg, feed string, rows []connectorwire.SentAsUser, w chatWriter) (time.Time, bool) {
 	msgAt := make([]time.Time, len(msgs))
 	msgHasAt := make([]bool, len(msgs))
 	msgNorm := make([]string, len(msgs))
@@ -571,7 +565,7 @@ func ownerSpokeAfterSend(msgs []settleMsg, feed string, rows []db.SentAsUser, w 
 	claimedRow := make([]bool, len(rows))
 	var wPos string
 	var wMsgAt time.Time
-	isWriterRow := func(r db.SentAsUser) bool {
+	isWriterRow := func(r connectorwire.SentAsUser) bool {
 		if w.rowID != 0 {
 			return r.ID == w.rowID
 		}
@@ -717,7 +711,7 @@ func ownerSpokeAfterSend(msgs []settleMsg, feed string, rows []db.SentAsUser, w 
 	return latest, !latest.IsZero()
 }
 
-func matchUnreferencedRow(r db.SentAsUser, msgs []settleMsg, msgAt []time.Time, msgHasAt, claimedMsg []bool,
+func matchUnreferencedRow(r connectorwire.SentAsUser, msgs []settleMsg, msgAt []time.Time, msgHasAt, claimedMsg []bool,
 	requireTime bool, match func(mi int, m settleMsg) bool) (int, bool) {
 	best, bestDelta := -1, time.Duration(0)
 	timedCount, untimedCount, untimedIdx := 0, 0, -1

@@ -5,6 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -16,11 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 // The node lists a native Claude Code conversation without an agent. Its first explicit switch adopts it as a
@@ -379,7 +380,7 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 			if segments := visibleSegments(c); c.Epoch != 2 || len(segments) != 2 || segments[0].SessionID != "side-chat" || segments[1].SessionID != "lead-target" {
 				t.Fatal(c)
 			}
-			if stored, ok := s.todoNow(todo.ID); !ok || stored.Origin != "side-chat" {
+			if stored, ok := s.book().Now(todo.ID); !ok || stored.Origin != "side-chat" {
 				t.Fatal("rotation moved the direction's to-do")
 			}
 			if len(policies) != 2 || policies[0] != policy || policies[1] != policy {

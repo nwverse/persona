@@ -4,24 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -60,21 +54,21 @@ func TestNativeArchiveCodexThroughItsAppServer(t *testing.T) {
 	waitFor(t, "owner", func() bool { _, _, err := n.codexPool.Owner(id); return err == nil })
 	ctx := context.Background()
 
-	res, err := n.nativeArchive(ctx, id, true)
-	if err != nil || res.Native != nativeArchiveDone || res.Via != "app_server" || res.Already {
+	res, err := n.archives().Native(ctx, id, true)
+	if err != nil || res.Native != startflow.NativeArchiveDone || res.Via != "app_server" || res.Already {
 		t.Fatalf("archive: %+v %v", res, err)
 	}
 	if !archiveIn(t, home, remoteRaw) || f.Count("thread/archive") != 1 {
 		t.Fatalf("not archived through the app-server: %d calls", f.Count("thread/archive"))
 	}
-	if res, err := n.nativeArchive(ctx, id, true); err != nil || !res.Already || f.Count("thread/archive") != 1 {
+	if res, err := n.archives().Native(ctx, id, true); err != nil || !res.Already || f.Count("thread/archive") != 1 {
 		t.Fatalf("again: %+v %v (calls %d)", res, err, f.Count("thread/archive"))
 	}
-	res, err = n.nativeArchive(ctx, id, false)
-	if err != nil || res.Native != nativeArchiveDone || archiveIn(t, home, remoteRaw) || f.Count("thread/unarchive") != 1 {
+	res, err = n.archives().Native(ctx, id, false)
+	if err != nil || res.Native != startflow.NativeArchiveDone || archiveIn(t, home, remoteRaw) || f.Count("thread/unarchive") != 1 {
 		t.Fatalf("unarchive: %+v %v", res, err)
 	}
-	if res, err := n.nativeArchive(ctx, id, false); err != nil || !res.Already || f.Count("thread/unarchive") != 1 {
+	if res, err := n.archives().Native(ctx, id, false); err != nil || !res.Already || f.Count("thread/unarchive") != 1 {
 		t.Fatalf("unarchive again: %+v %v", res, err)
 	}
 }
@@ -92,27 +86,27 @@ func TestNativeArchiveCodexAnswersAreCheckedOnDisk(t *testing.T) {
 	f.Mu.Lock()
 	f.Reject = "thread/archive"
 	f.Mu.Unlock()
-	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveFailed || archiveIn(t, home, remoteRaw) {
+	if _, err := n.archives().Native(ctx, id, true); refusalCode(err) != startflow.NativeArchiveFailed || archiveIn(t, home, remoteRaw) {
 		t.Fatalf("a refused archive: %v", err)
 	}
 	f.Mu.Lock()
 	f.Archive = rolloutMover{t: t, home: home}
 	f.Mu.Unlock()
-	if res, err := n.nativeArchive(ctx, id, true); err != nil || res.Native != nativeArchiveDone || !archiveIn(t, home, remoteRaw) {
+	if res, err := n.archives().Native(ctx, id, true); err != nil || res.Native != startflow.NativeArchiveDone || !archiveIn(t, home, remoteRaw) {
 		t.Fatalf("moved, answer lost: %+v %v", res, err)
 	}
-	if _, err := n.nativeArchive(ctx, id, false); err != nil {
+	if _, err := n.archives().Native(ctx, id, false); err != nil {
 		t.Fatal(err)
 	}
 
 	fixtureTurn(c, remoteRaw, "turn-1")
 	calls := f.Count("thread/archive")
-	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveBusy || f.Count("thread/archive") != calls {
+	if _, err := n.archives().Native(ctx, id, true); refusalCode(err) != startflow.NativeArchiveBusy || f.Count("thread/archive") != calls {
 		t.Fatalf("a running turn: %v", err)
 	}
 	fixtureEvent(c, remoteRaw, "turn/completed", map[string]any{"turn": map[string]any{"id": "turn-1"}})
 	seedLiveAgent(n, id, host.Agent{Agent: "codex", PaneID: "w1:p3", AgentStatus: proto.StatusIdle}) // its TUI on the daemon
-	if _, err := n.nativeArchive(ctx, id, true); refusalCode(err) != nativeArchiveLive || f.Count("thread/archive") != calls {
+	if _, err := n.archives().Native(ctx, id, true); refusalCode(err) != startflow.NativeArchiveLive || f.Count("thread/archive") != calls {
 		t.Fatalf("open in a pane: %v", err)
 	}
 }
@@ -158,42 +152,42 @@ func TestNativeArchiveCodexCommandLine(t *testing.T) {
 	ctx := context.Background()
 
 	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, false }) // the processes could not all be read
-	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveLive || len(r.runs) != 0 {
+	if _, err := n.archives().Native(ctx, remoteOther, true); refusalCode(err) != startflow.NativeArchiveLive || len(r.runs) != 0 {
 		t.Fatalf("unknown holders: %v (runs %v)", err, r.runs)
 	}
 	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
 	seedLiveAgent(n, remoteOther, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusWorking})
-	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveBusy {
+	if _, err := n.archives().Native(ctx, remoteOther, true); refusalCode(err) != startflow.NativeArchiveBusy {
 		t.Fatalf("working: %v", err)
 	}
 	seedLiveAgent(n, remoteOther, host.Agent{Agent: "codex", PaneID: "w1:p1", AgentStatus: proto.StatusIdle})
-	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveLive || len(r.runs) != 0 {
+	if _, err := n.archives().Native(ctx, remoteOther, true); refusalCode(err) != startflow.NativeArchiveLive || len(r.runs) != 0 {
 		t.Fatalf("open in a pane: %v (runs %v)", err, r.runs)
 	}
 	deleteLiveAgent(n, remoteOther)
 
-	res, err := n.nativeArchive(ctx, remoteOther, true)
-	if err != nil || res.Native != nativeArchiveDone || res.Via != "cli" || !archiveIn(t, home, remoteOther) {
+	res, err := n.archives().Native(ctx, remoteOther, true)
+	if err != nil || res.Native != startflow.NativeArchiveDone || res.Via != "cli" || !archiveIn(t, home, remoteOther) {
 		t.Fatalf("archive: %+v %v", res, err)
 	}
 	if want := []string{"codex", home, "archive", remoteOther}; !reflect.DeepEqual(r.runs[0], want) {
 		t.Fatalf("ran %q, want %q", r.runs[0], want)
 	}
-	res, err = n.nativeArchive(ctx, remoteOther, false)
-	if err != nil || res.Native != nativeArchiveDone || archiveIn(t, home, remoteOther) || r.runs[1][2] != "unarchive" {
+	res, err = n.archives().Native(ctx, remoteOther, false)
+	if err != nil || res.Native != startflow.NativeArchiveDone || archiveIn(t, home, remoteOther) || r.runs[1][2] != "unarchive" {
 		t.Fatalf("unarchive: %+v %v %v", res, err, r.runs)
 	}
 
 	r.mu.Lock()
 	r.move, r.fail, r.out = false, true, "Error: failed to archive session"
 	r.mu.Unlock()
-	if _, err := n.nativeArchive(ctx, remoteOther, true); refusalCode(err) != nativeArchiveFailed || !strings.Contains(err.Error(), "failed to archive session") {
+	if _, err := n.archives().Native(ctx, remoteOther, true); refusalCode(err) != startflow.NativeArchiveFailed || !strings.Contains(err.Error(), "failed to archive session") {
 		t.Fatalf("refused: %v", err)
 	}
 	r.mu.Lock()
 	r.out = "error: unrecognized subcommand 'archive'"
 	r.mu.Unlock()
-	if res, err := n.nativeArchive(ctx, remoteOther, true); err != nil || res.Native != nativeArchiveUnsupported {
+	if res, err := n.archives().Native(ctx, remoteOther, true); err != nil || res.Native != startflow.NativeArchiveUnsupported {
 		t.Fatalf("an older codex: %+v %v", res, err)
 	}
 }
@@ -206,8 +200,8 @@ func TestNativeArchiveClaudeIsPersonaOnly(t *testing.T) {
 	seedLiveAgent(n, id, host.Agent{Agent: "claude", PaneID: "w1:p2"})
 	for _, method := range []string{"session.archive", "session.unarchive"} {
 		raw, err := n.handle(context.Background(), method, json.RawMessage(`{"session_id":"`+id+`"}`))
-		res, _ := raw.(nativeArchiveResult)
-		if err != nil || res.Native != nativeArchiveUnsupported {
+		res, _ := raw.(inputwire.ArchiveResult)
+		if err != nil || res.Native != startflow.NativeArchiveUnsupported {
 			t.Fatalf("%s: %+v %v", method, raw, err)
 		}
 	}
@@ -226,9 +220,9 @@ func TestRuntimeNativeArchive(t *testing.T) {
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["session-a"]; return ok })
 	for _, method := range []string{"session.archive", "session.unarchive"} {
 		raw, err := nodeCall(t, n, method, map[string]any{"session_id": "session-a"})
-		var res nativeArchiveResult
+		var res inputwire.ArchiveResult
 		_ = json.Unmarshal(raw, &res)
-		if err != nil || res.Native != nativeArchiveDone || res.Via != "runtime" || len(h.got(method)) != 1 {
+		if err != nil || res.Native != startflow.NativeArchiveDone || res.Via != "runtime" || len(h.got(method)) != 1 {
 			t.Fatalf("%s: %s %v", method, raw, err)
 		}
 	}
@@ -238,57 +232,10 @@ func TestRuntimeNativeArchive(t *testing.T) {
 	_ = o.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "session-b", "status": "idle"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["session-b"]; return ok })
 	raw, err := nodeCall(t, n, "session.archive", map[string]any{"session_id": "session-b"})
-	var res nativeArchiveResult
+	var res inputwire.ArchiveResult
 	_ = json.Unmarshal(raw, &res)
-	if err != nil || res.Native != nativeArchiveUnsupported || len(o.got("session.archive")) != 0 {
+	if err != nil || res.Native != startflow.NativeArchiveUnsupported || len(o.got("session.archive")) != 0 {
 		t.Fatalf("without the cap: %s %v", raw, err)
-	}
-}
-
-// The command runs `<launcher words> archive <thread>`: an alias's words go before the subcommand.
-func TestCodexSubcommandShellBash(t *testing.T) {
-	bash, err := exec.LookPath("bash")
-	if err != nil {
-		t.Skip("bash is not installed")
-	}
-	for _, tt := range []struct {
-		name, rc, launcher string
-		flags              []string
-	}{
-		{name: "plain", launcher: "codex"},
-		{name: "launcher alias", rc: "alias cx='command codex -c model=\"x y\"'\n", launcher: "cx", flags: []string{"-c", "model=x y"}},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			home := t.TempDir()
-			bin := filepath.Join(home, "bin")
-			if err := os.Mkdir(bin, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(home, ".bashrc"), []byte(tt.rc), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			// The arguments go to a file: an interactive bash may print a notice of its own on stdout (Ubuntu's
-			// system-wide bashrc does for a sudo user, #1109).
-			args := filepath.Join(home, "args")
-			if err := os.WriteFile(filepath.Join(bin, "codex"), []byte("#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$HOME/args\"\n"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, bash, "-ic", codexwrapper.CodexSubcommandShell(tt.launcher, "archive"), "persona", remoteRaw)
-			cmd.Env = []string{"HOME=" + home, "PATH=" + bin + ":/usr/bin:/bin"}
-			if err := cmd.Run(); err != nil {
-				t.Fatal(err)
-			}
-			out, err := os.ReadFile(args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := append(append([]string{}, tt.flags...), "archive", remoteRaw)
-			if got := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00"); !reflect.DeepEqual(got, want) {
-				t.Fatalf("arguments = %q, want %q", got, want)
-			}
-		})
 	}
 }
 

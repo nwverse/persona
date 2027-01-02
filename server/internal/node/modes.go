@@ -10,12 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
-
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
@@ -25,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -32,6 +32,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -49,7 +51,7 @@ func validModes(mode, effort string) error {
 	return nil
 }
 func validModesFor(launcher, mode, effort string) error {
-	return modelpool.ValidateModesForAgent(launcherAgentType(launcher), mode, effort)
+	return modelpool.ValidateModesForAgent(string(agentexec.FamilyForName(launcher)), mode, effort)
 }
 func (n *Node) validAssistantModes(ctx context.Context, launcher, mode, effort string) error {
 	return modelpool.ValidateAssistantModes(ctx, launcher, mode, effort, assistantValidationPort{n})
@@ -67,7 +69,7 @@ func (p assistantValidationPort) AssistantAgent(ctx context.Context, launcher st
 	return p.n.assistantAgent(ctx, launcher)
 }
 func (p assistantValidationPort) LauncherAgentType(name string) string {
-	return launcherAgentType(name)
+	return string(agentexec.FamilyForName(name))
 }
 func (p assistantValidationPort) SessionProc(id string) (string, bool, bool) {
 	status := p.n.Assistants().Status(id)
@@ -103,7 +105,7 @@ func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, conf
 		args, configDir = managed.Args, cmp.Or(configDir, launchers.ManagedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
 	} else {
 		if launcher != "" && !agentexec.IsClaudeAgentType(launcher) {
-			if agent := launcherAgentType(launcher); agent != "" && !agentexec.IsClaudeAgentType(agent) {
+			if agent := string(agentexec.FamilyForName(launcher)); agent != "" && !agentexec.IsClaudeAgentType(agent) {
 				return ""
 			}
 			if p, err := n.keptProbe(ctx, launcher); err == nil {
@@ -226,19 +228,19 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 	n.state.SaveModes(id, cwd, mode, effort, prevMode, explicit, modelEffort)
 }
 func claudeResumeRecord(st record.View) bool {
-	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit(), st.Pane(), st.Launcher(), launcherAgentType(st.Launcher()), st.ExternalResume())
+	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit(), st.Pane(), st.Launcher(), string(agentexec.FamilyForName(st.Launcher())), st.ExternalResume())
 }
-func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
+func (n *Node) currentModes(id string, m metadata.Meta) (mode, effort string) {
 	return n.currentModesWithEffort(id, m, "", time.Time{})
 }
-func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, observedAt time.Time) (mode, effort string) {
+func (n *Node) currentModesWithEffort(id string, m metadata.Meta, confirmed string, observedAt time.Time) (mode, effort string) {
 	appMode, appEffort := "", ""
 	resumeRecord, appModeAfterTranscript := false, false
 	if n.state != nil {
 		if st, ok := n.state.Get(id); ok {
 			appMode, appEffort = st.AppMode(), st.AppEffort()
 			resumeRecord = claudeResumeRecord(st)
-			appModeAfterTranscript = st.AppModeAt() > 0 && time.Unix(0, st.AppModeAt()).After(m.modeAt)
+			appModeAfterTranscript = st.AppModeAt() > 0 && time.Unix(0, st.AppModeAt()).After(m.Tail().ModeAt)
 		}
 	}
 	var memoryMode, memoryEffort string
@@ -247,7 +249,7 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 	memoryMode, memoryEffort, memoryModeAt, memoryEffortAt = n.settings.ModeEffort(id)
 	n.mu.Unlock()
 	return modelpool.MergeModes(modelpool.NewModeMerge(
-		m.mode, m.effort, m.sandbox, m.modeAt, m.effortAt, n.isAssistantSession(id),
+		m.Tail().Mode, m.Tail().Effort, m.Tail().Sandbox, m.Tail().ModeAt, m.Tail().EffortAt, n.isAssistantSession(id),
 		appMode, appEffort, resumeRecord, appModeAfterTranscript,
 		memoryMode, memoryEffort, memoryModeAt, memoryEffortAt,
 		confirmed, observedAt, n.isDispatchReadonly(id),
@@ -473,7 +475,7 @@ func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string
 	e := &modesEdit{id, mode, effort, pending, changed, appliedKind, queued}
 	guest, room, kind, tools, cwd := n.guests(nil).Resolve(id, "")
 	if guest {
-		if strings.Contains(id, subagentSep) {
+		if strings.Contains(id, stream.SubagentSep) {
 			return fmt.Errorf("guest subagent sessions do not support mode changes")
 		}
 		if sessionassistant.CheckGuestToolsForKind(kind, tools) != nil {
@@ -757,7 +759,7 @@ func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
 		}
 	}
 	if e.queued == nil {
-		unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+		unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 		if err != nil {
 			return err
 		}
@@ -898,7 +900,7 @@ func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 	if launcher == "" {
 		return true
 	}
-	if isDesktopLauncher(launcher) {
+	if desktopLauncher(launcher) {
 		return false
 	}
 	if h, _ := n.startRuntime(launcher); h != nil {
@@ -908,7 +910,7 @@ func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 		a := l.AgentType()
 		return a == "" || a == "claude"
 	}
-	return launcherAgentType(launcher) == "claude"
+	return string(agentexec.FamilyForName(launcher)) == "claude"
 }
 
 // saveStoppedClaudeSettings records permission_mode, model and/or effort picks on a stopped Claude Code terminal
@@ -952,7 +954,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	modeAt, cwd := time.Now().UnixNano(), ""
 	if !had {
 		if cwd = n.sessionCwd(id); cwd == "" {
-			cwd = n.metaOf(id).cwd
+			cwd = n.metaOf(id).Tail().Cwd
 		}
 	}
 	if !n.state.SaveStoppedChoice(id, cwd, had, recordwire.StoppedChoice{Mode: mode, PrevMode: prevMode, Effort: effort, RequestedModel: model, StoredModel: storedModel, ModeAt: modeAt}) && had {
@@ -972,7 +974,7 @@ func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, e
 	if mode != "" && had {
 		n.FollowClaudeResumeMode(id, mode, true)
 	}
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	n.notifySessions()
 	n.logf("session %s: not running; recorded mode=%q effort=%q model=%q to apply on next start", id, mode, effort, model)
 	return true, changed, nil

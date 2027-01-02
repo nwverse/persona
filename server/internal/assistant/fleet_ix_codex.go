@@ -3,8 +3,9 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"

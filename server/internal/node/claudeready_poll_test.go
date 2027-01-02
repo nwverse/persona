@@ -127,7 +127,9 @@ func TestClaudeDetectsShellReturnBeforeAgentDiscovery(t *testing.T) {
 			frames: []string{"a launcher quit immediately\n$ "}, missing: true}}
 		n.hosts = host.NewRegistry(h)
 		started := time.Now()
-		_, err := n.waitReady(t.Context(), "orca:t1:l1", &startProbe{startFile: consumed})
+		probe := testShellProbe("", "", "", "", nil)
+		probe.TypedLine(consumed, "")
+		_, err := n.waitReady(t.Context(), "orca:t1:l1", probe)
 		if err == nil || !strings.Contains(err.Error(), "a launcher quit immediately") || time.Since(started) > 4*time.Second {
 			t.Fatalf("launcher exit took %s: %v", time.Since(started), err)
 		}

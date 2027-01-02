@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/githubwire"
 	_ "github.com/nwverse/persona/server/internal/modules/all"
 	"github.com/nwverse/persona/server/internal/subscriptions"
+	"github.com/nwverse/persona/server/internal/subscriptions/substore"
 )
 
 func init() { githubtest.RunChild() }
@@ -103,8 +104,8 @@ type brokenGitHubItems struct {
 }
 
 func (d *brokenGitHubItems) CommitSubscriptionRun(ctx context.Context, id string,
-	merge func([]byte, int64, map[string]bool) ([]byte, error), seen []db.SubscriptionSeenRow,
-	items []db.SubscriptionItemRow, read []string, now time.Time) error {
+	merge func([]byte, int64, map[string]bool) ([]byte, error), seen []substore.SubscriptionSeenRow,
+	items []substore.SubscriptionItemRow, read []string, now time.Time) error {
 	if id == subscriptions.MigrationID(githubwire.ID) && len(items) > 0 {
 		items[0].Data = []byte("{")
 		d.failed = true
@@ -141,14 +142,15 @@ func TestGitHubSubscriptionCheckpointPostgres(t *testing.T) {
 			},
 		})
 	}
-	broken := &brokenGitHubItems{DB: d}
+	subDB := substore.NewFromDB(d)
+	broken := &brokenGitHubItems{DB: subDB}
 	svc := service(broken)
 	sub, err := svc.Migrate(ctx, subscriptions.Migration{Connector: githubwire.ID, Source: githubwire.ID,
 		Label: c.Name(), Recipe: githubInboxRecipe()}, true, subscriptions.Actor{ID: "device:phone"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := subscriptions.NewDBStore(d)
+	store := subscriptions.NewDBStore(subDB)
 	defer store.DeleteSubscription(ctx, sub.ID)
 	load := func() subscriptions.Subscription {
 		cur, err := store.GetSubscription(ctx, sub.ID)
@@ -169,7 +171,7 @@ func TestGitHubSubscriptionCheckpointPostgres(t *testing.T) {
 		cur.AnswerAt != nil || len(switchedRows(t, svc, githubwire.ID)) != 0 {
 		t.Fatalf("failed run escaped the transaction: %+v, deliveries %d", cur, deliveries)
 	}
-	restarted := service(d)
+	restarted := service(subDB)
 	restarted.RunDue(ctx)
 	if load().AnswerAt != nil {
 		t.Fatal("the replacement ran before the failed worker's lease expired")
@@ -183,7 +185,7 @@ func TestGitHubSubscriptionCheckpointPostgres(t *testing.T) {
 	sameRows(t, "retry", switchedRows(t, restarted, githubwire.ID), want)
 	clock.step(time.Hour)
 	c = githubtest.OpenInbox(t)
-	replay := service(d)
+	replay := service(subDB)
 	replay.RunDue(ctx)
 	after := load()
 	held, err := store.HeldItems(ctx, sub.ID, subscriptions.ItemQuery{Limit: 10})

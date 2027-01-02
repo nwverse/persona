@@ -229,7 +229,7 @@ func TestTheDesktopLauncherIsOfferedWhereTheAppKeepsSessions(t *testing.T) {
 
 	fakeClaudeOnPath(t)
 	shellLaunchers(t, "claude-desktop")
-	if _, added := n.withDesktopLauncher([]proto.Launcher{{Name: "claude-desktop"}}); added || isDesktopLauncher("claude-desktop") {
+	if _, added := n.withDesktopLauncher([]proto.Launcher{{Name: "claude-desktop"}}); added || desktopLauncher("claude-desktop") {
 		t.Fatal("the login shell's claude-desktop is not the app's")
 	}
 }

@@ -11,23 +11,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type aliasCaptureStore struct {
 	*sentClaimStore
 	mu    sync.Mutex
-	edges []db.OutboundTargetAlias
+	edges []sentstore.OutboundTargetAlias
 }
 
 func newAliasCaptureStore() *aliasCaptureStore {
 	return &aliasCaptureStore{sentClaimStore: newSentClaimStore()}
 }
 
-func (s *aliasCaptureStore) UpsertOutboundTargetAlias(_ context.Context, edge db.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error) {
-	canon, err := db.CanonicalizeOutboundTargetAlias(edge)
+func (s *aliasCaptureStore) UpsertOutboundTargetAlias(_ context.Context, edge sentstore.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error) {
+	canon, err := sentstore.CanonicalizeOutboundTargetAlias(edge)
 	if err != nil {
 		return "", false, err
 	}
@@ -37,10 +37,10 @@ func (s *aliasCaptureStore) UpsertOutboundTargetAlias(_ context.Context, edge db
 	return connectorwire.AliasStatusActive, false, nil
 }
 
-func (s *aliasCaptureStore) captured() []db.OutboundTargetAlias {
+func (s *aliasCaptureStore) captured() []sentstore.OutboundTargetAlias {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]db.OutboundTargetAlias, len(s.edges))
+	out := make([]sentstore.OutboundTargetAlias, len(s.edges))
 	copy(out, s.edges)
 	return out
 }

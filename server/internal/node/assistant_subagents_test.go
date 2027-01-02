@@ -30,7 +30,7 @@ func TestBackgroundTasksChangedNotifiesSessionsSoon(t *testing.T) {
 	})
 }
 
-// assistantSessionsIn must report native subagents for a headless assistant/Space conversation just like a pane or a
+// AssistantSessionsIn must report native subagents for a headless assistant/Space conversation just like a pane or a
 // background Claude process; otherwise the manager sees the turn end and no running child work (#29846).
 func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	n, home := testNode(t)
@@ -55,7 +55,7 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	}
 	n.processes.Register(id, "", p)
 
-	rows := n.assistantSessionsIn(nil)
+	rows := n.AssistantSessionsIn(nil)
 	row := -1
 	for i := range rows {
 		if rows[i].SessionID == id {

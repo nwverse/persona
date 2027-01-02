@@ -53,7 +53,7 @@ func TestTodoTitledByTheModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.s.nameTodoLater(ctx, todo.ID, title, prompt)
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 	if got := e.get(todo.ID).Title; got != "待办改用短标题" {
 		t.Fatalf("title = %q", got)
 	}
@@ -68,7 +68,7 @@ func TestTodoTitledByTheModel(t *testing.T) {
 	todo2, _ := e.s.createTodo(ctx, title, prompt, "conv1", "")
 	e.must("PATCH", "/api/v1/todos/"+todo2.ID, `{"title":"我自己起的"}`)
 	e.s.nameTodoLater(ctx, todo2.ID, title, prompt)
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 	if got := e.get(todo2.ID).Title; got != "我自己起的" {
 		t.Fatalf("the user's title was replaced: %q", got)
 	}
@@ -79,7 +79,7 @@ func TestTodoTitledByTheModel(t *testing.T) {
 	e.f.mu.Unlock()
 	todo3, _ := e.s.createTodo(ctx, title, prompt, "conv1", "")
 	e.s.nameTodoLater(ctx, todo3.ID, title, prompt)
-	e.s.todos.titling.Wait()
+	e.s.tasks.titling.Wait()
 	if got := e.get(todo3.ID).Title; got != title {
 		t.Fatalf("title = %q, want %q", got, title)
 	}

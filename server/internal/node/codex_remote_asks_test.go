@@ -38,12 +38,6 @@ func codexRemoteAskFixture(t *testing.T) (*Node, *fakeHub, *codexdriver.Server, 
 	return n, hub, f, c, id
 }
 
-func (h *fakeHub) answers(f func(proto.Interaction) proto.Resolution) {
-	h.mu.Lock()
-	h.answer = f
-	h.mu.Unlock()
-}
-
 func codexRemoteAskAnswer(t *testing.T, hub *fakeHub, f *codexdriver.Server, c *codexdaemon.Remote, m agentexec.CodexMessage, res proto.Resolution) (proto.Interaction, map[string]any) {
 	t.Helper()
 	hub.answers(func(proto.Interaction) proto.Resolution { return res })

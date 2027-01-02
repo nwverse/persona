@@ -17,16 +17,16 @@ import (
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type outboundTargetAliasStore interface {
-	UpsertOutboundTargetAlias(ctx context.Context, edge db.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error)
+	UpsertOutboundTargetAlias(ctx context.Context, edge sentstore.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error)
 }
 
-var _ outboundTargetAliasStore = (*db.DB)(nil)
+var _ outboundTargetAliasStore = (*sentstore.Store)(nil)
 
 // Bounds for outbound prepare fan-out and single-channel dispatch. Variables
 // so tests can tighten timeouts deterministically without sleeping.
@@ -593,7 +593,7 @@ func (h *Manager) capturePrepareTargetAliases(ctx context.Context, target, sourc
 	if h == nil || h.store == nil {
 		return
 	}
-	if _, ok := h.store.(outboundTargetAliasStore); !ok {
+	if _, ok := h.sentLedgerStore().(outboundTargetAliasStore); !ok {
 		return
 	}
 	phase2Set := map[int]bool{}
@@ -635,14 +635,14 @@ func (h *Manager) capturePrepareTargetAliases(ctx context.Context, target, sourc
 				if srcTarget == "" || srcTarget == canonicalTarget {
 					continue
 				}
-				h.recordOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+				h.recordOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 					AccountScope: acct,
 					Kind:         srcKind,
-					Left: db.OutboundTargetAliasEndpoint{
+					Left: sentstore.OutboundTargetAliasEndpoint{
 						Connector: src.connectorID,
 						Target:    srcTarget,
 					},
-					Right: db.OutboundTargetAliasEndpoint{
+					Right: sentstore.OutboundTargetAliasEndpoint{
 						Connector: dst.connectorID,
 						Target:    canonicalTarget,
 					},
@@ -677,14 +677,14 @@ func (h *Manager) capturePrepareTargetAliases(ctx context.Context, target, sourc
 			if !ok1 || !ok2 || nativeKind != peerKind {
 				continue
 			}
-			h.recordOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+			h.recordOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 				AccountScope: acct,
 				Kind:         nativeKind,
-				Left: db.OutboundTargetAliasEndpoint{
+				Left: sentstore.OutboundTargetAliasEndpoint{
 					Connector: native.connectorID,
 					Target:    target,
 				},
-				Right: db.OutboundTargetAliasEndpoint{
+				Right: sentstore.OutboundTargetAliasEndpoint{
 					Connector: peer.connectorID,
 					Target:    resolvedTarget,
 				},
@@ -698,7 +698,7 @@ func (h *Manager) captureSendReceiptTargetAlias(ctx context.Context, connID, opt
 	if h == nil || h.store == nil || len(receiptTarget) == 0 {
 		return
 	}
-	if _, ok := h.store.(outboundTargetAliasStore); !ok {
+	if _, ok := h.sentLedgerStore().(outboundTargetAliasStore); !ok {
 		return
 	}
 	// Reject any plugin attempting to forge cross-connector aliasing via receipt metadata;
@@ -744,14 +744,14 @@ func (h *Manager) captureSendReceiptTargetAlias(ctx context.Context, connID, opt
 			return
 		}
 	}
-	h.recordOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+	h.recordOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 		AccountScope: effectiveScope,
 		Kind:         kind,
-		Left: db.OutboundTargetAliasEndpoint{
+		Left: sentstore.OutboundTargetAliasEndpoint{
 			Connector: connID,
 			Target:    target,
 		},
-		Right: db.OutboundTargetAliasEndpoint{
+		Right: sentstore.OutboundTargetAliasEndpoint{
 			Connector: connID,
 			Target:    conv,
 		},
@@ -759,14 +759,14 @@ func (h *Manager) captureSendReceiptTargetAlias(ctx context.Context, connID, opt
 	})
 }
 
-func (h *Manager) recordOutboundTargetAlias(ctx context.Context, edge db.OutboundTargetAlias) {
-	st, ok := h.store.(outboundTargetAliasStore)
+func (h *Manager) recordOutboundTargetAlias(ctx context.Context, edge sentstore.OutboundTargetAlias) {
+	st, ok := h.sentLedgerStore().(outboundTargetAliasStore)
 	if !ok {
 		return
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	if _, _, err := st.UpsertOutboundTargetAlias(writeCtx, edge); err != nil && !errors.Is(err, db.ErrInvalidTargetAlias) {
+	if _, _, err := st.UpsertOutboundTargetAlias(writeCtx, edge); err != nil && !errors.Is(err, sentstore.ErrInvalidTargetAlias) {
 		h.logf("extmgr: record outbound target alias (%s/%s): %v", edge.AccountScope, edge.Kind, err)
 	}
 }

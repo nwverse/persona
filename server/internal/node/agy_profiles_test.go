@@ -84,9 +84,7 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[{"windo
 		t.Fatal(err)
 	}
 	t.Setenv("GEMINI_API_KEY", "fixture-api-key")
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return bin }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	n.quotaWindows().Refresh(t.Context(), orchestrator.Manual)
 	found := map[string]proto.UsageNodeAccount{}
 	for _, account := range n.quotaWindows().Snapshot().Accounts {
@@ -154,9 +152,7 @@ printf '%s\n' '` + refresh + `' >&2
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return bin }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var login, status bytes.Buffer
 	if err := LoginAgyProfile(t.Context(), home, "work", true, strings.NewReader("fake-verification-code\n"), &login); err != nil {
 		t.Fatal(err)
@@ -224,9 +220,7 @@ func TestModelRunAgyProfileFailureStaysOnItsAccount(t *testing.T) {
 	t.Setenv("ACCOUNTS", asked)
 	addAgyProfileFixture(t, home, "work")
 	writeAgyProfileFixture(t, filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken), `{"refresh_token":"fixture-work"}`)
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return filepath.Join(home, "bin", "agy") }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(filepath.Join(home, "bin", "agy"))+string(os.PathListSeparator)+os.Getenv("PATH"))
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	t.Cleanup(n.adapters.agy.Close)
 	if ans, err := invokeModel(t.Context(), n, agyAgent, proto.ModelRunParams{Launcher: "agy@work", Prompt: "hi"}); err == nil || !strings.Contains(err.Error(), "quota exhausted") {

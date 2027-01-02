@@ -69,7 +69,7 @@ func (c *Component) originBlocked(
 			return false
 		}
 		seenMachines[mid] = true
-		if c.host.JustMeNow(mid, session) {
+		if c.justMeNow(mid, session) {
 			return true
 		}
 		if row, ok, offline, deletedSpace, deleted, delErr := c.host.OriginMachineRow(ctx, mid, session); ok {

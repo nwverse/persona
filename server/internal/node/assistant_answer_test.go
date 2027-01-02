@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 )
 
 // The push for a finished main-chat turn carries the conversation row's LastText (assistant.fleet_push.go doneAlert).
@@ -21,7 +23,7 @@ func TestAssistantRowSaysTheTurnsAnswerFromItsFirstWords(t *testing.T) {
 	n.transcriptMetaCache.ClearMetaAndScans()
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
 	report := "今天的进展：第一项已经合并，" + strings.Repeat("第二项在等 CI，第三项需要你决定是否上线。", 12)
-	dir := filepath.Join(n.home, ".claude", "projects", n.assistantProject())
+	dir := filepath.Join(n.home, ".claude", "projects", sessionexec.AssistantProjectName(n.home))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -39,11 +41,11 @@ func TestAssistantRowSaysTheTurnsAnswerFromItsFirstWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.meta(p, st)
-	if m.lastText != "已经发给它了。" {
-		t.Fatalf("lastText %q", m.lastText)
+	m := n.metadata().Read(p, st)
+	if m.Tail().LastText != "已经发给它了。" {
+		t.Fatalf("lastText %q", m.Tail().LastText)
 	}
-	row := snippet(nodeassistant.AnswerText(m.answer, m.lastText)) // what assistantSessionsIn puts in LastText
+	row := metadata.Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText)) // what AssistantSessionsIn puts in LastText
 	if !strings.HasPrefix(row, "今天的进展：第一项已经合并，") || !strings.HasSuffix(row, "…") {
 		t.Fatalf("row %q: want the report's first words, cut", row)
 	}
@@ -72,8 +74,8 @@ func TestAssistantRowOmitsProgressBeforeCompleteReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := n.meta(p, st)
-	if got := snippet(nodeassistant.AnswerText(m.answer, m.lastText)); got != final {
+	m := n.metadata().Read(p, st)
+	if got := metadata.Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText)); got != final {
 		t.Fatalf("push row = %q, want %q", got, final)
 	}
 }

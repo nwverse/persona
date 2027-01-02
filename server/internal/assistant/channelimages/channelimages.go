@@ -31,9 +31,38 @@ type blockImage struct{ alt, address string }
 // pictures, when no line is a block image; otherwise the text keeps no Markdown image a plain channel would show as
 // code, even when no picture could be sent.
 func Take(text string, send func(alt, address string) (channel.Blob, bool), name func(alt, address string) string) (string, []channel.Blob) {
-	lines := strings.Split(text, "\n")
-	gone := make([]bool, len(lines)) // lines that were nothing but pictures, all sent
 	var blobs []channel.Blob
+	out := ScanBlockLines(text, func(trimmed string) (string, bool, bool) {
+		pics, ok := blockImages(trimmed)
+		if !ok {
+			return "", false, false
+		}
+		var kept []string
+		for _, pic := range pics {
+			if len(blobs) >= channel.ImagesMost {
+				kept = append(kept, name(pic.alt, pic.address))
+				continue
+			}
+			blob, ok := send(pic.alt, pic.address)
+			if !ok {
+				kept = append(kept, name(pic.alt, pic.address))
+				continue
+			}
+			blobs = append(blobs, blob)
+		}
+		return strings.Join(kept, "\n"), len(kept) == 0, true
+	})
+	return out, blobs
+}
+
+// ScanBlockLines walks text line by line using CommonMark block rules (skipping fenced and
+// indented code blocks, tracking list-item content columns, and handling blank lines). For each
+// candidate block line it calls take with the trimmed line. When handled is true, replacement
+// takes that line's place, or the line (and any leading or doubled blank line it leaves) is
+// removed when gone is true. When no line is handled, text is returned unchanged.
+func ScanBlockLines(text string, take func(trimmed string) (replacement string, gone, handled bool)) string {
+	lines := strings.Split(text, "\n")
+	gone := make([]bool, len(lines)) // lines that were completely removed
 	changed := false
 	fence := ""
 	// para: the line before was a paragraph's, which an indented line continues; code: in an indented code block;
@@ -66,7 +95,7 @@ func Take(text string, send func(alt, address string) (channel.Blob, bool), name
 				base = items[len(items)-1]
 			}
 		}
-		if indent >= base+4 && (!para || code) { // CommonMark indented code: its pictures stay text
+		if indent >= base+4 && (!para || code) { // CommonMark indented code: its contents stay text
 			code = true
 			continue
 		}
@@ -82,29 +111,16 @@ func Take(text string, send func(alt, address string) (channel.Blob, bool), name
 			fence, para = mark, false
 			continue
 		}
-		pics, ok := blockImages(trimmed)
+		replacement, remove, ok := take(trimmed)
 		if !ok {
 			continue
 		}
-		var kept []string
-		for _, pic := range pics {
-			if len(blobs) >= channel.ImagesMost {
-				kept = append(kept, name(pic.alt, pic.address))
-				continue
-			}
-			blob, ok := send(pic.alt, pic.address)
-			if !ok {
-				kept = append(kept, name(pic.alt, pic.address))
-				continue
-			}
-			blobs = append(blobs, blob)
-		}
-		lines[i], gone[i], changed = strings.Join(kept, "\n"), len(kept) == 0, true
+		lines[i], gone[i], changed = replacement, remove, true
 	}
 	if !changed {
-		return text, nil
+		return text
 	}
-	return withoutLines(lines, gone), blobs
+	return withoutLines(lines, gone)
 }
 
 // indentOf is how far line is indented, a tab counting to the next multiple of four columns.

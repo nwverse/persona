@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-func transferPlannedTask(t *testing.T, s *Service, f *fakeHub, task Todo, destination string) {
+func transferPlannedTask(t *testing.T, s *Service, f *fakeHub, task todobook.Todo, destination string) {
 	t.Helper()
 	a := task.Agents[0]
 	f.setSessions(a.MachineID, proto.Session{SessionID: a.SessionID, MachineID: a.MachineID, Status: proto.StatusWorking})
@@ -44,7 +44,7 @@ func TestAgentTransferPlanSignalsAndReload(t *testing.T) {
 	check := func(s *Service) {
 		t.Helper()
 		for _, state := range []string{"", todobook.ReviewNeedsUser, todobook.ReviewPending} {
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool { v.State = state; return true })))
 			for _, kind := range kinds {
 				for _, pinned := range []string{"", "conv1"} {
 					g := supervisequeue.Signal{Todo: task.ID, Kind: kind, To: pinned}
@@ -88,7 +88,7 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 			e := newRouteEnv(t, database, true)
 			s := e.s
 			// Start with a main-owned task; hold its digest while main is busy.
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })))
 			e.supervisorState(proto.StatusWorking, proto.StatusWorking)
 			card := func(id string) proto.Interaction {
 				ix := askQuestion(id, "worker-1")
@@ -113,7 +113,7 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 			if _, ok := s.fleet.cards.AnswersFrom("before", "lead1", false); !ok {
 				t.Fatal("card pending before transfer kept its old route")
 			}
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
 			raise(card("after"))
 			waitFor(t, "new card's route", func() bool { _, ok := s.fleet.cards.AnswersFrom("after", "lead1", false); return ok })
 			// Let any gather finish while both supervisors are still busy, then restart with the durable queue.
@@ -199,7 +199,7 @@ func TestAgentTransferMovesDeliveredPendingCardsOnceAndKeepsOwnerEscalation(t *t
 
 func TestAgentTransferDoesNotWaitForBusyFormerSupervisor(t *testing.T) {
 	e := newRouteEnv(t, todoTestDB(t), true)
-	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })))
+	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })))
 	e.supervisorState(proto.StatusWorking, proto.StatusIdle)
 	e.raise(askQuestion("queued", "worker-1"))
 	waitFor(t, "old supervisor queue", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
@@ -213,7 +213,7 @@ func TestAgentTransferQueuedOrdinarySignalOnlyReachesNewSupervisor(t *testing.T)
 	s, f, tasks := queuedDigestFixture(t, "Transferred task", "Unchanged task")
 	f.known["lead1"] = true
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *todobook.Supervision) bool {
 		v.Supervisor, v.SupervisorSource = "lead1", "explicit"
 		return true
 	}); err != nil {
@@ -277,7 +277,7 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 				case supervisequeue.SigReview:
 					state = todobook.ReviewPending
 				}
-				requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
+				requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool { v.State = state; return true })))
 				f.mu.Lock()
 				f.sends = nil
 				f.mu.Unlock()
@@ -306,7 +306,7 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 
 func TestAgentTransferInDoubtCardKeepsRelayIdentityAndMovesPendingQuestion(t *testing.T) {
 	e := newRouteEnvWith(t, nil, true, func(rows []proto.Session) { rows[0].Status = proto.StatusWorking })
-	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })))
+	requireSupervisionOK(t, supervisionChangeError(e.s.updateSupervision(t.Context(), e.todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv1"; return true })))
 	e.raise(askQuestion("in-doubt", "worker-1"))
 	waitFor(t, "queued question", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
 	editRelay(t, e.s, func(rs *savedRelay) {

@@ -2,12 +2,13 @@ package assistant
 
 import (
 	"context"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	identitypkg "github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/update"
 	"slices"
 	"strings"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	identitypkg "github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/update"
 
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -27,7 +28,7 @@ func (s *Service) externalDeploymentVerifier(ctx context.Context) deployverify.V
 	return nil
 }
 
-func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *record.InboxItem, t Todo, url string) (todoForwardDelivery, bool) {
+func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *record.InboxItem, t todobook.Todo, url string) (todoForwardDelivery, bool) {
 	p := todobook.TodoParking(t)
 	d, bound := todobook.ParkedDeployment(p)
 	if !bound || !d.Local() || p.AgentWait == nil || it.Connector == nil ||
@@ -56,18 +57,11 @@ func (s *Service) forwardDeploymentSkipToWait(ctx context.Context, it *record.In
 		}
 	}
 	worker := p.AgentWait
-	_, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		return taskOpen(cur) && !cur.AgentAborted(worker.Machine, worker.Session)
-	}, func(v *Supervision) bool {
-		cur := v.Parking()
-		if cur == nil || !cur.At.Equal(p.At) || cur.AgentWait == nil || cur.AgentWait.Identity() != worker.Identity() ||
-			cur.AgentWait.Outcome != "" || !cur.DeployObservation.CheckedAt.IsZero() {
-			return false
-		}
-		cur.AgentWait.Outcome = agentWaitOutcomeDeploySkipped
-		cur.AgentWait.Failure = clip(it.Context, 3500)
-		return true
-	})
+	out, changed, err := s.book().ForwardDeploymentSkipToWait(ctx, t.ID, p.At, worker, clip(it.Context, 3500), s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		return todoForwardDelivery{status: TodoForwardFailed, reason: err.Error()}, true
 	}
@@ -86,14 +80,8 @@ func (s *Service) sweepParkDeployments(now time.Time, hub string) {
 		if hub == "" && verifier == nil || s.ensureTodosLoaded(ctx) != nil {
 			return
 		}
-		s.todos.mu.RLock()
-		var tasks []Todo
-		for _, t := range s.todos.todos {
-			if d, ok := todobook.ParkedDeployment(todobook.TodoParking(*t)); ok && taskOpen(*t) && (d.Local() && hub != "" || !d.Local() && verifier != nil) {
-				tasks = append(tasks, copyTodoLocked(t))
-			}
-		}
-		s.todos.mu.RUnlock()
+		externalAvailable := verifier != nil
+		tasks := s.book().ParkedDeployments(hub, externalAvailable)
 		if len(tasks) == 0 {
 			return
 		}
@@ -102,7 +90,7 @@ func (s *Service) sweepParkDeployments(now time.Time, hub string) {
 			paths = update.DeployedCommitPaths(identitypkg.HomeDir())
 		}
 		manifest := s.deploy.files.For(hub, paths)
-		results := map[parkDeployment]parkDeploymentObservation{}
+		results := map[todobook.ParkDeployment]todobook.ParkDeploymentObservation{}
 		for _, t := range tasks {
 			if ctx.Err() != nil {
 				return
@@ -129,25 +117,17 @@ func (s *Service) sweepParkDeployments(now time.Time, hub string) {
 	})
 }
 
-func (s *Service) applyParkDeployment(ctx context.Context, id string, held *TaskReview, d parkDeployment, o parkDeploymentObservation) {
-	s.todos.writing.Lock()
-	defer s.todos.writing.Unlock()
-	v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		p := v.Parking()
-		current, bound := todobook.ParkedDeployment(p)
-		t, ok := s.todoNow(id)
-		if !ok || !taskOpen(t) || !bound || current != d || !p.At.Equal(held.At) || o.CheckedAt.Before(p.At) ||
-			!d.Local() && (p.WatchStopped || !p.Until.IsZero() && !o.CheckedAt.Before(p.Until)) {
-			return false
-		}
-		p.DeployObservation = o
-		v.State = todobook.ReviewPending
-		return true
-	})
+func (s *Service) applyParkDeployment(ctx context.Context, id string, held *todobook.TaskReview, d todobook.ParkDeployment, o todobook.ParkDeploymentObservation) {
+	out, changed, err := s.book().ObserveDeployment(ctx, id, held.At, d, o, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, id, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		s.logf("task %s: record deployed wait: %v", id, err)
 	}
 	if changed {
+		v := out.Ledger()
 		s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true})
 	}
 }

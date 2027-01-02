@@ -223,7 +223,7 @@ func (s *Store) resolveLiveProjectSlug(slug string) (target string, exists bool,
 			Status     string `json:"status"`
 			MergedInto string `json:"merged_into"`
 		}
-		ok, err := readJSON(s.entityPath(KindProject, cur), &p)
+		ok, err := s.readCodecJSON(s.entityPath(KindProject, cur), &p)
 		if err != nil {
 			return "", step > 0, err
 		}
@@ -505,6 +505,8 @@ func (e *Engine) knownProjects(text string) []prompts.KnownProject {
 // evolveProject merges a mention into its project (creating it at now), links the chat and its people when link says
 // so, and logs the update dated at, when the messages it tells of were written (timelineAt).
 func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) string {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	slug, _ := e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, at, now)

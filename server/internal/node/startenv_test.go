@@ -58,7 +58,7 @@ func wantStartEnv(t *testing.T, what, dir string, env map[string]any) {
 
 // The shell a start's new tab runs is told before it reads its startup files that it is an Agent's (PERSONA_AGENT,
 // #10111) and that oh-my-zsh's and oh-my-bash's update question and powerlevel10k's wizard are off (#10365):
-// tab.create into a workspace and workspace.create for a directory with none both carry startShellEnv
+// tab.create into a workspace and workspace.create for a directory with none both carry startShellEnvFor("")
 // (host.EnvLauncher).
 func TestStartTabCarriesStartupEnv(t *testing.T) {
 	useSignedInClaudeProbe(t)
@@ -250,7 +250,7 @@ func TestAgentCommandUnsetsStartupEnv(t *testing.T) {
 		fakeProgram(t, filepath.Join(path, "claude"), `env >"$HOME/claude-env"`)
 		line := n.agentCommand("claude", shellQuote, bin) + `; printf '%s' "${DISABLE_AUTO_UPDATE-unset}" >"$HOME/after"`
 		c := exec.Command(bin, "-c", line)
-		c.Env = append([]string{"HOME=" + home, "PATH=" + path + ":/usr/bin:/bin"}, startShellEnv...)
+		c.Env = append([]string{"HOME=" + home, "PATH=" + path + ":/usr/bin:/bin"}, startShellEnvFor("")...)
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("%s: %v: %s", shell, err, out)
 		}

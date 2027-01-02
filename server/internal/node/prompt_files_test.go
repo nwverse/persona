@@ -16,6 +16,7 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -232,9 +233,7 @@ func assertFileRefusalDelivery(t *testing.T, err error) *rpc.Error {
 
 func dialBuiltinAgyForPromptFiles(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeowner.Conn) {
 	t.Helper()
-	n.runtimeHost.agy().mu.Lock()
-	n.runtimeHost.agy().instance = instance
-	n.runtimeHost.agy().mu.Unlock()
+	stageAgy(t, n.runtimeHost, instance, 0, "")
 	fr := dialRuntime(t, n, builtinAgyInboxHello(instance, capOverrides))
 	var conn *runtimeowner.Conn
 	waitFor(t, "built-in agy registered for prompt files", func() bool {
@@ -578,11 +577,9 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 		n, hub := runtimeNode(t)
 		n.machineID = "box"
 		assistantHub(hub)
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "real-builtin-instance"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "real-builtin-instance", 0, "")
 		hello := builtinAgyInboxHello("external-agy-instance", nil)
-		hello["companion_hash"] = builtinAgyPackageHash()
+		hello["companion_hash"] = companions.PackageHash()
 		fr := dialRuntime(t, n, hello)
 		cwd := resolved(t, t.TempDir())
 		writeFile(t, filepath.Join(cwd, "notes.txt"), "data")
@@ -607,9 +604,7 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 		assistantHub(hub)
 		dialBuiltinAgyForPromptFiles(t, n, "old-builtin-instance", nil)
 		// Simulate built-in bridge exit clearing the active instance.
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = ""
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "", 0, "")
 		cwd := resolved(t, t.TempDir())
 		writeFile(t, filepath.Join(cwd, "notes.txt"), "data")
 		sel := makeSelection(n.machineID, cwd, "agy")
@@ -673,9 +668,7 @@ func TestPromptFilesUnsupportedRuntimesRemainRefused(t *testing.T) {
 		}
 
 		// Connect built-in agy WITHOUT caps.assistant.
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = "no-assistant-inst"
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, "no-assistant-inst", 0, "")
 		dialRuntime(t, n, builtinAgyInboxHello("no-assistant-inst", map[string]any{"assistant": false}))
 		sel := makeSelection(n.machineID, cwd, "agy")
 		_, err := nodeCall(t, n, "assistant.content", map[string]any{"cwd": cwd, "launcher": "agy", "text": sel})

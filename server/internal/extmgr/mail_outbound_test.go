@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -297,7 +298,7 @@ func TestMailOutboundReceiptsPostgres(t *testing.T) {
 			if claimed, state, err := store.ClaimPreparedApprovalExecution(ctx, card.ID, created, time.Now()); err != nil || claimed || state != terminal {
 				t.Fatalf("duplicate claim: %v %s %v", claimed, state, err)
 			}
-			rows, err := store.SentAsUsersForInteractions(ctx, []string{card.ID}, created.Add(-time.Second))
+			rows, err := sentstore.NewFromDB(store).SentAsUsersForInteractions(ctx, []string{card.ID}, created.Add(-time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}

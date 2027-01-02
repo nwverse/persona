@@ -115,11 +115,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 				// runs (the same rule as the task-bearing and busy guards).
 				held, claimed := n.takeWarmOverflowHeal(id, p)
 				if claimed {
-					stopAndWait([]*nodeassistant.Process{held})
+					nodeassistant.StopAndWait([]*nodeassistant.Process{held}, keeperStopGrace, keeperKillWait)
 					n.clearTasks(id)
-					n.mu.Lock()
-					delete(n.ctxSent, id) // a fresh process takes the whole snapshot
-					n.mu.Unlock()
+					n.processes.ForgetTurnContext(id) // a fresh process takes the whole snapshot
 					p = nil
 					warmOverflowHealed = true
 				} else {
@@ -170,9 +168,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if err != nil {
 				return err
 			}
-			n.cancelAssistantRecovery(id)
-			if held := n.takeAssistant(id); held != nil {
-				stopAndWait([]*nodeassistant.Process{held})
+			n.seat().CancelRecovery(id)
+			if held := n.seat().Take(id); held != nil {
+				nodeassistant.StopAndWait([]*nodeassistant.Process{held}, keeperStopGrace, keeperKillWait)
 			}
 		}
 		var err error
@@ -207,9 +205,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if err != nil {
 				return err
 			}
-			n.cancelAssistantRecovery(id)
-			if held := n.takeAssistant(id); held != nil {
-				stopAndWait([]*nodeassistant.Process{held})
+			n.seat().CancelRecovery(id)
+			if held := n.seat().Take(id); held != nil {
+				nodeassistant.StopAndWait([]*nodeassistant.Process{held}, keeperStopGrace, keeperKillWait)
 			}
 		} else {
 			if execution.PersistedModel && execution.Model != "" {
@@ -232,14 +230,14 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// file by that starts under the id rather than resuming nothing.
 		emptied, nothingLeft := cli.mendForCompact(id)
 		if emptied {
-			drop = n.startsBegun.begin(id, n.startWait()) // started again right below: an empty chat meanwhile
+			drop = n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait()) // started again right below: an empty chat meanwhile
 		}
 		if nothingLeft {
 			// If the very first turn overflowed there is no clean history to summarize: settle the compaction as done
 			// through the normal completion path and start no process that would only fail with "conversation too short"
 			// (#24951). The .overflow.bak backup stays on disk.
-			n.contextCompacted(id)
-			n.compactions().HealedOverflow(id, origin, &n.assistantState.settledCompactions)
+			n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
+			n.compactions().HealedOverflow(id, origin, n.processes.SettledCompactions())
 			return nil
 		}
 		if p, err = n.spawnAssistant(id, cwd, launcher, cli.goesOn(id), false, execution); err != nil {
@@ -317,15 +315,15 @@ func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answ
 }
 
 func (n *Node) compactions() nodeassistant.Compactions {
-	return nodeassistant.NewCompactions(n.state, n.cacheWarmPool(), n, switchConnection{n}, n.logger)
+	return nodeassistant.NewCompactions(n.state, n.processes.WarmPool(), n, switchConnection{n}, n.logger)
 }
 
 // Resolve local transcript paths through their respective scope and runtime owners.
 func (n *Node) handoffReference(id string) (string, string) {
-	id = n.resolveSessionAlias("assistant.handoff", id)
+	id = n.ResolveSessionAlias("assistant.handoff", id)
 	native := id
 	var path string
-	if conv := n.agyHandoffConversation(id); conv != "" {
+	if conv := n.AgyHandoffConversation(id); conv != "" {
 		native = conv
 		if localAgyCompactionRuntime(n.runtimes.OwnerOf(id)) {
 			if file := n.agyTranscriptFilePath(conv); n.scopedTranscriptAllows(file) {

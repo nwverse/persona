@@ -65,7 +65,7 @@ type prRoutedEvent struct {
 	ParkAt      time.Time `json:",omitzero"`
 }
 
-func parkedPREvent(held *TaskReview, status stages.TodoPRStatus) bool {
+func parkedPREvent(held *todobook.TaskReview, status stages.TodoPRStatus) bool {
 	return held != nil && !held.At.IsZero() && !status.CheckedAt.Before(held.At) &&
 		(todobook.ParkWaitsOnPR(held, status.URL) || todobook.ExternalParkPRURL(held) == triageNormalizePRURL(status.URL))
 }
@@ -97,7 +97,7 @@ func prEventDedupeKey(ev prRoutedEvent) string {
 }
 
 // extractPREvents returns actionable PR events observed on a PR an open to-do delivers, for the current status pass.
-func extractPREvents(t Todo, cur stages.TodoStage, held *TaskReview, status stages.TodoPRStatus) []prRoutedEvent {
+func extractPREvents(t todobook.Todo, cur stages.TodoStage, held *todobook.TaskReview, status stages.TodoPRStatus) []prRoutedEvent {
 	// A parked PR's merge or close wakes the supervisor to accept, not the Agent that already reported; pr_merged / pr_closed envelopes #25098 queued still deliver.
 	if !taskOpen(t) || status.State != "open" || status.HeadOID == "" || status.URL != cur.PR && !slices.Contains(cur.PRs, status.URL) {
 		return nil
@@ -110,7 +110,7 @@ func extractPREvents(t Todo, cur stages.TodoStage, held *TaskReview, status stag
 	if (status.URL == cur.PR || parked) && status.Checks == "failure" {
 		events = append(events, prFailureEvent(status, t.ID, parked, held))
 	}
-	if status.URL == cur.PR || parkReviewChangeRequested(held, status) {
+	if status.URL == cur.PR || todobook.ParkReviewChangeRequested(held, status) {
 		switch {
 		case status.ActionableReview.State == "CHANGES_REQUESTED":
 			r := status.ActionableReview
@@ -142,7 +142,7 @@ func (s *Service) prCoalesceVerdict(ev prRoutedEvent, parked bool) coalesce.Verd
 	return s.prFeedback.prWindow.Decide(coalesce.NewPRObservation(coalesce.NewPRKey(ev.TodoID, triageNormalizePRURL(ev.PRURL)), ev.HeadSHA, coalesce.ClassifyPREvent(ev.Kind, ev.ReviewState), coalesce.PRSourceStatus, time.Now().UTC()).WithEventID(ev.EventID).WithParked(parked))
 }
 
-func (s *Service) inboxPRObservation(t Todo, canonicalURL string) coalesce.PRObservation {
+func (s *Service) inboxPRObservation(t todobook.Todo, canonicalURL string) coalesce.PRObservation {
 	class, head := coalesce.PRClassFeedback, ""
 	if f := todobook.PrFacts(t, canonicalURL); f != nil {
 		head, class = f.HeadOID, coalesce.ClassifyInboxPR(f.State, f.Review, f.Checks, f.Conflicts)
@@ -186,7 +186,7 @@ func prEventFallbackSignal(todoID string, ev prRoutedEvent, cause error) supervi
 }
 
 // prEventSignalStillHolds holds a queued PR event only for a PR the task still delivers, never one it only waits on.
-func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
+func (s *Service) prEventSignalStillHolds(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) bool {
 	if !s.stagePRDelivers(ctx, t.ID, g.PRURL) {
 		return false
 	}
@@ -233,12 +233,12 @@ func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervi
 	}
 }
 
-func (s *Service) deliverPREventToAgent(ctx context.Context, t Todo, ev prRoutedEvent, dedupeKey string, beforeSend func(string, string, string) error) (todoNodeReceipt, error) {
-	cur, ok := s.todoNow(t.ID)
+func (s *Service) deliverPREventToAgent(ctx context.Context, t todobook.Todo, ev prRoutedEvent, dedupeKey string, beforeSend func(string, string, string) error) (todoNodeReceipt, error) {
+	cur, ok := s.book().Now(t.ID)
 	if !ok || !taskOpen(cur) {
 		return todoNodeReceipt{}, errors.New("task is no longer open")
 	}
-	if !slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }) {
+	if !slices.ContainsFunc(cur.Agents, func(a todobook.TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }) {
 		return todoNodeReceipt{}, errors.New("task has no bound agent")
 	}
 	var usable []proto.Session
@@ -308,7 +308,7 @@ func (s *Service) deliverPREventToAgent(ctx context.Context, t Todo, ev prRouted
 		return todoNodeReceipt{}, err
 	}
 	why := cleanWhy(fmt.Sprintf("PR %s on %s@%s", ev.Kind, ev.PRURL, shortSHA(ev.HeadSHA)))
-	if err := s.resumeAllowed(ctx, self, am, lastStopped, why, nil, resumeReview{}); err != nil {
+	if err := s.resumeAllowed(ctx, self, am, lastStopped, why, nil, todobook.NewResumeReview()); err != nil {
 		return todoNodeReceipt{}, err
 	}
 	params := map[string]any{"session_id": lastStopped.SessionID, "text": prompt, "client_msg_id": msgID}
@@ -329,10 +329,10 @@ func (ev prRoutedEvent) message() inboxcontext.PREvent {
 	return msg
 }
 func (ev prRoutedEvent) feedbackContent() string { return ev.message().FeedbackContent() }
-func formatPREventForAgent(t Todo, ev prRoutedEvent) string {
+func formatPREventForAgent(t todobook.Todo, ev prRoutedEvent) string {
 	return ev.message().ForAgent(t.Title, t.ID)
 }
-func prFailureEvent(status stages.TodoPRStatus, id string, parked bool, held *TaskReview) prRoutedEvent {
+func prFailureEvent(status stages.TodoPRStatus, id string, parked bool, held *todobook.TaskReview) prRoutedEvent {
 	ev := prRoutedEvent{TodoID: id, PRURL: status.URL, HeadSHA: status.HeadOID, Kind: prEventKindCIFailure, EventID: status.CIEventID(status.FailureEpisodeAt), EventURL: cmp.Or(status.FailingCheck.URL, status.URL), CheckName: status.FailingCheck.Name, CheckCount: status.FailingCheck.Count, Summary: status.FailingCheck.Summary, CheckedAt: status.CheckedAt}
 	if parked {
 		ev.ParkAt = held.At
@@ -344,7 +344,7 @@ func isPreMergePRSignal(g supervisequeue.Signal, prURL string) bool {
 }
 
 func (s *Service) handleMergedDeliveryPR(ctx context.Context, todoID, prURL string) error {
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok || !taskOpen(t) {
 		return nil
 	}
@@ -379,7 +379,7 @@ func (s *Service) handleMergedDeliveryPR(ctx context.Context, todoID, prURL stri
 	}
 	snapResumedAt, snapWorkAt := taskapp.CloneTime(t.Supervision.ResumedAt), taskWorkAt(s, t.ID)
 	snapUnconfKey, _ := s.tasks.turns.Unconfirmed(ctx, t.ID)
-	roundMatches := func(cur Todo) bool {
+	roundMatches := func(cur todobook.Todo) bool {
 		return cur.DoneAt == nil && cur.Supervision != nil && inboxcontext.SameResumedMark(snapResumedAt, cur.Supervision.ResumedAt) && s.taskWorkCurrent(t.ID, snapWorkAt)
 	}
 	agents, notice := s.taskAgents(ctx, t), inboxcontext.PRMergedStopReworkNotice(prURL)
@@ -391,7 +391,7 @@ func (s *Service) handleMergedDeliveryPR(ctx context.Context, todoID, prURL stri
 		return inboxcontext.LastActiveUserTurnItems(items)
 	}
 	stillSameTurn := func(i int, wantKey string) bool {
-		cur, ok := s.todoNow(t.ID)
+		cur, ok := s.book().Now(t.ID)
 		if !ok || !roundMatches(cur) || s.a2aHop.A2AOwnerTurnActive(agents[i].SessionID, time.Now()) {
 			return false
 		}

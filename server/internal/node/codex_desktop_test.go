@@ -157,13 +157,13 @@ func TestFileFollowsAMovedTranscript(t *testing.T) {
 	a, b := filepath.Join(home, "a.jsonl"), filepath.Join(home, "b.jsonl")
 	os.WriteFile(a, []byte(`{"type":"session_meta","payload":{}}`+"\n"), 0o600)
 	n.localTranscripts.Paths().SetNow(id, a)
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.Rename(a, b)
 	n.localTranscripts.Paths().SetNow(id, b)
-	if g, _ := n.file(id); g != f || g.Where() != b {
+	if g, _ := n.files().Open(id); g != f || g.Where() != b {
 		t.Fatalf("still reading %s", f.Where())
 	}
 }

@@ -150,7 +150,7 @@ func (c *Component) normalizeConversationTopicTarget(ctx context.Context, resolv
 }
 
 func (c *Component) conversationTopicProofItems(ctx context.Context, resolved ConversationTopicResolved, sourceItemID string) []proto.Item {
-	page, err := c.host.LogicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{SessionID: resolved.Logical.SessionID, Turns: 6, LazyImages: true})
+	page, err := c.logicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{SessionID: resolved.Logical.SessionID, Turns: 6, LazyImages: true})
 	if err != nil {
 		return nil
 	}
@@ -162,7 +162,7 @@ func (c *Component) conversationTopicProofItems(ctx context.Context, resolved Co
 			return page.Items
 		}
 	}
-	raw, err := c.host.LogicalFullItem(ctx, resolved.Logical, "session.item", durablehistory.Params{SessionID: resolved.Logical.SessionID, ItemID: sourceItemID, LazyImages: true})
+	raw, err := c.logicalFullItem(ctx, resolved.Logical, "session.item", durablehistory.Params{SessionID: resolved.Logical.SessionID, ItemID: sourceItemID, LazyImages: true})
 	if err != nil {
 		return page.Items
 	}
@@ -171,7 +171,7 @@ func (c *Component) conversationTopicProofItems(ctx context.Context, resolved Co
 		return page.Items
 	}
 	from, through := source.Seq, source.Seq+10
-	scoped, err := c.host.LogicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
+	scoped, err := c.logicalHistoryPage(ctx, resolved.Store, resolved.Logical, durablehistory.Params{
 		SessionID: resolved.Logical.SessionID, From: &from, Through: &through, LazyImages: true,
 	})
 	if err != nil {

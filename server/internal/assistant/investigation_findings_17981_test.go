@@ -50,10 +50,10 @@ func issueDecisionRows(t *testing.T, s *Service, id string) []db.TodoDecisionRow
 	return rows
 }
 
-func seedFindingDropAsk(t *testing.T, s *Service, todo Todo, recommend string, options []DecisionOption) (*investigationFindings, *acceptance.Ask) {
+func seedFindingDropAsk(t *testing.T, s *Service, todo todobook.Todo, recommend string, options []todobook.DecisionOption) (*todobook.InvestigationFindings, *acceptance.Ask) {
 	t.Helper()
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -93,8 +93,8 @@ func seedFindingDropAsk(t *testing.T, s *Service, todo Todo, recommend string, o
 	return report, a
 }
 
-func findingDropOptions() []DecisionOption {
-	return []DecisionOption{
+func findingDropOptions() []todobook.DecisionOption {
+	return []todobook.DecisionOption{
 		{Label: "Keep", LeadsTo: "Keep investigating the missing log"},
 		{Label: "Drop", LeadsTo: "Leave this finding as accepted risk"},
 	}
@@ -112,17 +112,17 @@ func postFindingDrop(s *Service, path string, body any, owner bool) *httptest.Re
 	return rec
 }
 
-func postAcceptFindingDrop(s *Service, todo Todo, a *acceptance.Ask, option string, owner bool) *httptest.ResponseRecorder {
+func postAcceptFindingDrop(s *Service, todo todobook.Todo, a *acceptance.Ask, option string, owner bool) *httptest.ResponseRecorder {
 	body := map[string]string{"asked_at": a.AskedAt.UTC().Format(timeKeyLayout), "option": option}
 	return postFindingDrop(s, "todos/"+url.PathEscape(todo.ID)+"/accept", body, owner)
 }
 
-func postAskFindingDrop(s *Service, todo Todo, a *acceptance.Ask, body string, owner bool) *httptest.ResponseRecorder {
+func postAskFindingDrop(s *Service, todo todobook.Todo, a *acceptance.Ask, body string, owner bool) *httptest.ResponseRecorder {
 	ask := askDecisionPrefix + a.AskedAt.UTC().Format(timeKeyLayout)
 	return postFindingDrop(s, "todos/"+url.PathEscape(todo.ID)+"/asks/"+url.PathEscape(ask)+"/answer", json.RawMessage(body), owner)
 }
 
-func postBatchFindingDrop(s *Service, todo Todo, option string, owner bool) *httptest.ResponseRecorder {
+func postBatchFindingDrop(s *Service, todo todobook.Todo, option string, owner bool) *httptest.ResponseRecorder {
 	body := map[string]any{"items": []map[string]string{{"todo_id": todo.ID, "option": option}}}
 	return postFindingDrop(s, "todos/decisions/batch", body, owner)
 }
@@ -154,24 +154,24 @@ func TestIssue17981OwnerFindingDropProvenanceRoutes(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		recommend string
-		answer    func(*Service, Todo, *acceptance.Ask) *httptest.ResponseRecorder
+		answer    func(*Service, todobook.Todo, *acceptance.Ask) *httptest.ResponseRecorder
 	}{
-		{"accept_recommended", "Drop", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"accept_recommended", "Drop", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAcceptFindingDrop(s, todo, a, "Drop", true)
 		}},
-		{"accept_plain_ok", "Drop", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"accept_plain_ok", "Drop", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAcceptFindingDrop(s, todo, a, "", true)
 		}},
-		{"accept_other_option", "Keep", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"accept_other_option", "Keep", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAcceptFindingDrop(s, todo, a, "Drop", true)
 		}},
-		{"ask_option", "Keep", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"ask_option", "Keep", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAskFindingDrop(s, todo, a, `{"option":"Drop"}`, true)
 		}},
-		{"ask_text", "Keep", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"ask_text", "Keep", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAskFindingDrop(s, todo, a, `{"text":"Drop"}`, true)
 		}},
-		{"batch_recommended", "Drop", func(s *Service, todo Todo, _ *acceptance.Ask) *httptest.ResponseRecorder {
+		{"batch_recommended", "Drop", func(s *Service, todo todobook.Todo, _ *acceptance.Ask) *httptest.ResponseRecorder {
 			return postBatchFindingDrop(s, todo, "Drop", true)
 		}},
 	} {
@@ -195,7 +195,7 @@ func TestIssue17981OwnerFindingDropProvenanceRoutes(t *testing.T) {
 				row.SourceMessage != findingOwnerDecisionPrefix+row.ID || strings.TrimSpace(row.Reason) == "" {
 				t.Fatalf("drop provenance = %+v", row)
 			}
-			if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: investigateLogs.ID, Drop: row.ID}); err != nil {
+			if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Drop: row.ID}); err != nil {
 				t.Fatalf("owner-app provenance did not unlock the drop: %v", err)
 			}
 			got := askOf(s, todo.ID)
@@ -209,7 +209,7 @@ func TestIssue17981OwnerFindingDropProvenanceRoutes(t *testing.T) {
 	}
 }
 
-func findingDropPress(todo Todo, a *acceptance.Ask, option string) json.RawMessage {
+func findingDropPress(todo todobook.Todo, a *acceptance.Ask, option string) json.RawMessage {
 	var press botcard.CardAction
 	press.Operator.OpenID = "ou_owner"
 	press.Context.MessageID = a.MessageID
@@ -246,7 +246,7 @@ func TestFindingDropLarkOwnerButton(t *testing.T) {
 				}
 				return
 			}
-			_, err = confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: investigateLogs.ID, Drop: row.ID})
+			_, err = confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Drop: row.ID})
 			if row.Choice != "Drop" || row.SourceMessage != findingOwnerDecisionPrefix+row.ID || err != nil {
 				t.Fatalf("card closed with source_message=%q, choice=%q, findings review=%v", row.SourceMessage, row.Choice, err)
 			}
@@ -298,7 +298,7 @@ func TestFindingDropLarkRejectsUnverifiedAndGroupedAnswers(t *testing.T) {
 	}
 }
 
-func assertFindingDropStillPending(t *testing.T, s *Service, todo Todo) {
+func assertFindingDropStillPending(t *testing.T, s *Service, todo todobook.Todo) {
 	t.Helper()
 	rows := issueDecisionRows(t, s, todo.ID)
 	if got := askOf(s, todo.ID); len(rows) != 0 || got == nil || !got.AcceptedAt.IsZero() || !got.DueAt.IsZero() ||
@@ -310,21 +310,21 @@ func assertFindingDropStillPending(t *testing.T, s *Service, todo Todo) {
 func TestIssue17981FindingDropRejectsForgedProvenance(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		answer func(*Service, Todo, *acceptance.Ask) *httptest.ResponseRecorder
+		answer func(*Service, todobook.Todo, *acceptance.Ask) *httptest.ResponseRecorder
 	}{
-		{"accept", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"accept", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAcceptFindingDrop(s, todo, a, "Drop", false)
 		}},
-		{"accept_recommendation", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"accept_recommendation", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAcceptFindingDrop(s, todo, a, "", false)
 		}},
-		{"ask", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"ask", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAskFindingDrop(s, todo, a, `{"option":"Drop"}`, false)
 		}},
-		{"batch", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"batch", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postBatchFindingDrop(s, todo, "Drop", false)
 		}},
-		{"ask_text", func(s *Service, todo Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
+		{"ask_text", func(s *Service, todo todobook.Todo, a *acceptance.Ask) *httptest.ResponseRecorder {
 			return postAskFindingDrop(s, todo, a, `{"text":"Please drop it"}`, false)
 		}},
 	} {
@@ -418,7 +418,7 @@ func TestIssue17981FindingDropRejectsForgedProvenance(t *testing.T) {
 		if rows := issueDecisionRows(t, s, todo.ID); len(rows) != 0 {
 			t.Fatalf("automatic default recorded a decision: %+v", rows)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: investigateLogs.ID, Drop: "dec_default"}); err == nil {
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Drop: "dec_default"}); err == nil {
 			t.Fatal("a nonexistent automatic default satisfied an owner finding drop")
 		}
 	})
@@ -443,11 +443,11 @@ func TestIssue17981FindingDropHandsBackWithoutStalingReport(t *testing.T) {
 	decisionID := rows[0].ID
 	waitForFindingHandoff(t, s, rows[0])
 	firstAt := report.Items[0].ReportedAt
-	again := reportFindings(t, s, todoNow(s, todo.ID), []investigationFinding{investigateLogs})
+	again := reportFindings(t, s, todoNow(s, todo.ID), []todobook.InvestigationFinding{investigateLogs})
 	if again.Version != report.Version || !again.Items[0].ReportedAt.Equal(firstAt) {
 		t.Fatalf("unchanged report refreshed its finding: before=%s after=%+v", firstAt, again.Items[0].ReportedAt)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: investigateLogs.ID, Drop: decisionID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Drop: decisionID}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -455,12 +455,12 @@ func TestIssue17981FindingDropHandsBackWithoutStalingReport(t *testing.T) {
 func TestIssue17981DoneEvidenceUsesScopedSupervisorCheck(t *testing.T) {
 	t.Run("direct_without_duplicate_check", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		setFindingTestCriterion(t, s, todo.ID, investigateLogs.Next)
 		const evidence = "The request log exists and was inspected."
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict": reviewFindings,
-			"findings_review": findingReview{Version: report.Version, Dispositions: []findingDisposition{{
+			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{
 				ID: investigateLogs.ID, Done: evidence,
 			}}},
 		}); err != nil {
@@ -477,10 +477,10 @@ func TestIssue17981DoneEvidenceUsesScopedSupervisorCheck(t *testing.T) {
 
 	t.Run("unscoped_is_auto_bound", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		if _, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict": reviewFindings,
-			"findings_review": findingReview{Version: report.Version, Dispositions: []findingDisposition{{
+			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{
 				ID: investigateLogs.ID, Done: "I checked it.",
 			}}},
 		}); err != nil {
@@ -494,14 +494,14 @@ func TestIssue17981DoneEvidenceUsesScopedSupervisorCheck(t *testing.T) {
 
 	t.Run("contradictory_false_check", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		setFindingTestCriterion(t, s, todo.ID, investigateLogs.Next)
 		_, err := reviewErr(s, todo.ID, map[string]any{
 			"verdict": reviewFindings,
-			"findings_review": findingReview{Version: report.Version, Dispositions: []findingDisposition{{
+			"findings_review": todobook.FindingReview{Version: report.Version, Dispositions: []todobook.FindingDisposition{{
 				ID: investigateLogs.ID, Done: "I checked it.",
 			}}},
-			"checks": []ReviewCheck{{Criterion: investigateLogs.Next, Met: false, Evidence: "Still missing."}},
+			"checks": []todobook.ReviewCheck{{Criterion: investigateLogs.Next, Met: false, Evidence: "Still missing."}},
 		})
 		if err == nil || !strings.Contains(err.Error(), "met: false") {
 			t.Fatalf("contradictory check error = %v", err)
@@ -527,7 +527,7 @@ func TestIssue17981FindingsRequireExplicitOptIn(t *testing.T) {
 
 	nonempty, _ := json.Marshal(map[string]any{
 		"kind": "done", "text": "Found one.",
-		"findings": []investigationFinding{investigateLogs},
+		"findings": []todobook.InvestigationFinding{investigateLogs},
 	})
 	if _, err := s.reportToSupervisor(t.Context(), worker.MachineID, worker.SessionID, nonempty, time.Now()); err == nil {
 		t.Fatalf("non-empty findings on an ordinary task = %v", err)
@@ -540,19 +540,19 @@ func TestIssue17981FindingsRequireExplicitOptIn(t *testing.T) {
 func TestIssue17981SplitAndCrossDirectionFollowUps(t *testing.T) {
 	ctx := context.Background()
 	s, todo := findingTask(t, todoTestDB(t))
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 
 	exact := findingReceiver(t, s, "Fix the missing log", "", "conv1", investigateLogs.Next, "plan")
 
 	cross := findingReceiver(t, s, "Harden request logging", "Completes: "+investigateLogs.Next, "lead2", "Logging hardening is deployed", "plan")
-	if _, _, err := s.updateSupervision(ctx, cross.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, cross.ID, func(v *todobook.Supervision) bool {
 		v.SupervisorSource = "plan"
 		return true
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 		ID: investigateLogs.ID, FollowUps: []string{exact.ID, cross.ID},
 	}); err != nil {
 		t.Fatalf("split/cross-direction handoff was refused: %v", err)
@@ -566,13 +566,13 @@ func TestIssue17981SplitAndCrossDirectionFollowUps(t *testing.T) {
 	}
 	if _, err := reviewAs(s, "lead2", cross.ID, map[string]any{
 		"verdict": todobook.ReviewAccepted,
-		"checks":  []ReviewCheck{{Criterion: "Logging hardening is deployed", Met: true, Evidence: "deployment logging-hardening-7 is live"}},
+		"checks":  []todobook.ReviewCheck{{Criterion: "Logging hardening is deployed", Met: true, Evidence: "deployment logging-hardening-7 is live"}},
 	}); err != nil {
 		t.Fatalf("normal evidenced accepted closure: %v", err)
 	}
 	if _, err := reviewErr(s, exact.ID, map[string]any{
 		"verdict": todobook.ReviewAccepted,
-		"checks":  []ReviewCheck{{Criterion: investigateLogs.Next, Met: true, Evidence: "The missing request log is present"}},
+		"checks":  []todobook.ReviewCheck{{Criterion: investigateLogs.Next, Met: true, Evidence: "The missing request log is present"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -586,9 +586,9 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 
 	t.Run("legacy_single_id", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		child := findingReceiver(t, s, "Fix the missing log", "", "conv1", investigateLogs.Next, "plan")
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 			ID: investigateLogs.ID, FollowUp: child.ID,
 		}); err != nil {
 			t.Fatalf("legacy follow_up_todo_id broke: %v", err)
@@ -597,13 +597,13 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 
 	t.Run("part_of_binding_with_own_criteria", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		child := findingReceiver(t, s, "Production logging follow-up", "Owned by another direction", "conv1", "Dedicated logging policy is live", "plan")
 		part := todo.ID
 		if _, err := s.editTodo(ctx, child.ID, db.TodoEdit{PartOf: &part}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 			ID: investigateLogs.ID, FollowUps: []string{child.ID},
 		}); err != nil {
 			t.Fatalf("part_of binding was refused: %v", err)
@@ -612,10 +612,10 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 
 	t.Run("unrelated_second_receiver_rejects_split", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 		good := findingReceiver(t, s, "Fix the missing log", "", "conv1", investigateLogs.Next, "plan")
 		spoof := findingReceiver(t, s, "Unrelated production task", "No finding reference", "conv1", "Some unrelated criterion", "plan")
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 			ID: investigateLogs.ID, FollowUps: []string{good.ID, spoof.ID},
 		}); err == nil {
 			t.Fatal("an unrelated split receiver was accepted")
@@ -624,13 +624,13 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 
 	t.Run("single_and_many_are_exclusive", func(t *testing.T) {
 		s, todo := findingTask(t, todoTestDB(t))
-		report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+		report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 			ID: investigateLogs.ID, FollowUp: "td_one", FollowUps: []string{"td_two"},
 		}); err == nil || !strings.Contains(err.Error(), "follow_up_todo_id") {
 			t.Fatalf("mutual exclusion error = %v", err)
 		}
-		if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+		if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 			ID: investigateLogs.ID, FollowUps: []string{"td_two"}, WaitTarget: "another team",
 		}); err == nil || !strings.Contains(err.Error(), "only one disposition") {
 			t.Fatalf("split plus wait_target error = %v", err)
@@ -641,7 +641,7 @@ func TestIssue17981FollowUpBindingRejectsSpoofAndKeepsLegacy(t *testing.T) {
 func TestIssue17981UnverifiedFollowUpCannotClose(t *testing.T) {
 	ctx := context.Background()
 	s, todo := findingTask(t, todoTestDB(t))
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	child, err := s.newTodo(ctx, "Follow-up without evidence", "", "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -653,7 +653,7 @@ func TestIssue17981UnverifiedFollowUpCannotClose(t *testing.T) {
 	if err := s.superviseTodo(ctx, child.ID, "conv1", nil, 0, "plan"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 		ID: investigateLogs.ID, FollowUps: []string{child.ID},
 	}); err != nil {
 		t.Fatal(err)
@@ -666,7 +666,7 @@ func TestIssue17981UnverifiedFollowUpCannotClose(t *testing.T) {
 func TestIssue17981DoneEvidenceFromCrossDirectionFollowUp(t *testing.T) {
 	ctx := context.Background()
 	s, todo := findingTask(t, todoTestDB(t))
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	child, err := s.newTodo(ctx, "Harden request logging", "Completes: "+investigateLogs.Next, "conv1", "", false)
 	if err != nil {
 		t.Fatal(err)
@@ -680,11 +680,11 @@ func TestIssue17981DoneEvidenceFromCrossDirectionFollowUp(t *testing.T) {
 	}
 	if _, err := reviewErr(s, child.ID, map[string]any{
 		"verdict": todobook.ReviewAccepted,
-		"checks":  []ReviewCheck{{Criterion: "Logging policy is deployed", Met: true, Evidence: "logging policy rollout completed"}},
+		"checks":  []todobook.ReviewCheck{{Criterion: "Logging policy is deployed", Met: true, Evidence: "logging policy rollout completed"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{
 		ID: investigateLogs.ID, Done: "Completed in " + child.ID,
 	}); err != nil {
 		t.Fatalf("done_evidence from a bound completed follow-up was refused: %v", err)
@@ -695,19 +695,19 @@ func findingDropReview(ids []string) map[string]any {
 	return map[string]any{
 		"verdict": todobook.ReviewNeedsUser, "headline": "还要继续排查吗？", "why_owner": whyPriority,
 		"prior_decision": "none", "new_context": "历史数据已经过期", "cost_of_waiting": "排查会暂停",
-		"recommend": "保留", "options": []DecisionOption{
+		"recommend": "保留", "options": []todobook.DecisionOption{
 			{Label: "放弃", LeadsTo: "停止排查", DropsFindings: ids},
 			{Label: "保留", LeadsTo: "继续排查"},
 		},
 	}
 }
 
-func findingDropUserCheck(t *testing.T) (*Service, Todo, *investigationFindings) {
+func findingDropUserCheck(t *testing.T) (*Service, todobook.Todo, *todobook.InvestigationFindings) {
 	t.Helper()
 	s, hub, todo := findingTaskWithHub(t, todoTestDB(t))
 	worker := todo.Agents[0]
 	hub.setSessions(worker.MachineID, proto.Session{MachineID: worker.MachineID, SessionID: worker.SessionID, Status: proto.StatusIdle})
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	completeTestFinding(t, s, todo.ID, report.Version, investigateLogs, "Verified the missing log")
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "user_check": true, "note": "Review the diagnosis"})
 	todo = todoNow(s, todo.ID)
@@ -735,7 +735,7 @@ func TestFindingDropAfterUserCheck(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("expected one owner decision: %+v", rows)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: investigateLogs.ID, Drop: rows[0].ID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Drop: rows[0].ID}); err != nil {
 		t.Fatal(err)
 	}
 	reviewTask(t, s, todo.ID, map[string]any{"verdict": todobook.ReviewAccepted, "note": "Owner declined further investigation"})
@@ -763,7 +763,7 @@ func TestFindingDropAfterUserCheckPark(t *testing.T) {
 	if !findings.ReportedAt.Equal(report.ReportedAt) || !findings.Current(parked, parked.Supervision) {
 		t.Fatal("parking changed the report or lost it at database precision")
 	}
-	parked.Agents = append(parked.Agents, TodoAgent{MachineID: "box", SessionID: "replacement", LinkedAt: report.ReportedAt.Add(time.Nanosecond)})
+	parked.Agents = append(parked.Agents, todobook.TodoAgent{MachineID: "box", SessionID: "replacement", LinkedAt: report.ReportedAt.Add(time.Nanosecond)})
 	if findings.Current(parked, parked.Supervision) {
 		t.Fatal("restart hid a worker linked after the report")
 	}
@@ -791,7 +791,7 @@ func assertOldFindingDropRejected(t *testing.T, s *Service, id string) {
 
 func TestStructuredFindingDropReview(t *testing.T) {
 	s, f, todo := findingTaskWithHub(t, todoTestDB(t))
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	args := findingDropReview([]string{"logs"})
 	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
 		at := time.Now().Add(time.Second)
@@ -834,7 +834,7 @@ func TestStructuredFindingDropReview(t *testing.T) {
 	if len(sentToAgent(f)) != before || askOf(s, todo.ID).TextDelivery != acceptance.TextRecorded {
 		t.Fatal("answer escaped supervisor path")
 	}
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: "logs", Drop: rows[0].ID}); err != nil {
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: "logs", Drop: rows[0].ID}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -844,7 +844,7 @@ func TestStructuredFindingDropInvalid(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, findingDropReview([]string{"logs"})); err == nil {
 		t.Fatal("accepted missing report")
 	}
-	reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+	reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 	many := make([]string, 31)
 	for i := range many {
 		many[i] = fmt.Sprintf("id%d", i)
@@ -856,7 +856,7 @@ func TestStructuredFindingDropInvalid(t *testing.T) {
 	}
 	cur := todoNow(s, todo.ID)
 	cur.Supervision.Round++
-	if err := validateFindingDropOptions(cur, []DecisionOption{{DropsFindings: []string{"logs"}}}, time.Time{}); err == nil {
+	if err := validateFindingDropOptions(cur, []todobook.DecisionOption{{DropsFindings: []string{"logs"}}}, time.Time{}); err == nil {
 		t.Fatal("accepted old generation")
 	}
 	if a := askOf(s, todo.ID); a != nil {
@@ -874,7 +874,7 @@ func TestStructuredFindingDropLarkAndKeep(t *testing.T) {
 			t.Run(tc.label+"/"+tc.via+"/"+report.name, func(t *testing.T) {
 				s, f, todo := findingTaskWithHub(t, todoTestDB(t))
 				holdFindingHandoffs(s)
-				opts := []DecisionOption{{Label: "放弃", DropsFindings: []string{"logs"}, LeadsTo: "不再调查"}, {Label: "保留", LeadsTo: "继续调查"}, {Label: "Drop", LeadsTo: "No scope"}}
+				opts := []todobook.DecisionOption{{Label: "放弃", DropsFindings: []string{"logs"}, LeadsTo: "不再调查"}, {Label: "保留", LeadsTo: "继续调查"}, {Label: "Drop", LeadsTo: "No scope"}}
 				recommend, opt := "放弃", tc.label
 				if tc.via == "lark_recommendation" {
 					recommend, opt = tc.label, ""
@@ -921,7 +921,7 @@ func TestStructuredFindingDropLarkAndKeep(t *testing.T) {
 func TestStructuredFindingDropRequiresIndividualOwnerPress(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo := findingTaskWithHub(t, todoTestDB(t))
-	opts := findingDropReview([]string{"logs"})["options"].([]DecisionOption)
+	opts := findingDropReview([]string{"logs"})["options"].([]todobook.DecisionOption)
 	_, a := seedFindingDropAsk(t, s, todo, "放弃", opts)
 	a.Reason, a.WhyOwner, a.Reversible, a.Deadline = "还要继续排查吗？", whyPriority, true, time.Now().Add(-time.Hour)
 	before := len(sentToAgent(f))
@@ -972,17 +972,17 @@ func TestStructuredFindingDropRequiresIndividualOwnerPress(t *testing.T) {
 
 func TestStructuredFindingDropOnlySelectedOption(t *testing.T) {
 	s, todo := findingTask(t, todoTestDB(t))
-	report := reportFindings(t, s, todo, []investigationFinding{investigateLogs,
+	report := reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs,
 		{ID: "metrics", Summary: "Missing data", Next: "Restore data", Source: "report#metrics"},
 		{ID: "other", Summary: "Other issue", Next: "Check another source", Source: "report#other"}})
 	args := findingDropReview([]string{"logs", "metrics"})
-	args["options"] = append(args["options"].([]DecisionOption), DecisionOption{Label: "只放弃其他项", LeadsTo: "保留日志和指标", DropsFindings: []string{"other"}})
+	args["options"] = append(args["options"].([]todobook.DecisionOption), todobook.DecisionOption{Label: "只放弃其他项", LeadsTo: "保留日志和指标", DropsFindings: []string{"other"}})
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
 	a := askOf(s, todo.ID)
 	// A finding reported again refuses only the option that drops it.
-	report = reportFindings(t, s, todo, []investigationFinding{{ID: "other", Summary: "Other issue, on two hosts", Next: "Check another source", Source: "report#other"}})
+	report = reportFindings(t, s, todo, []todobook.InvestigationFinding{{ID: "other", Summary: "Other issue, on two hosts", Next: "Check another source", Source: "report#other"}})
 	if rec := postAcceptFindingDrop(s, todo, a, "只放弃其他项", true); rec.Code < 400 || !strings.Contains(rec.Body.String(), "is missing or changed") {
 		t.Fatalf("dropped a changed finding: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1000,7 +1000,7 @@ func TestStructuredFindingDropOnlySelectedOption(t *testing.T) {
 			t.Errorf("finding %s allowed=%v", f.ID, got)
 		}
 	}
-	if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: "logs", Drop: d.ID}, findingDisposition{ID: "metrics", Drop: d.ID}, findingDisposition{ID: "other", Drop: d.ID}); err == nil {
+	if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: "logs", Drop: d.ID}, todobook.FindingDisposition{ID: "metrics", Drop: d.ID}, todobook.FindingDisposition{ID: "other", Drop: d.ID}); err == nil {
 		t.Fatal("unselected option released")
 	}
 }
@@ -1017,7 +1017,7 @@ func TestStructuredFindingDropChecksOnlyTheChosenScope(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		card.AskedAt = card.AskedAt.Add(time.Second) // a round of its own
 		a, cur := *card, todoNow(s, todo.ID)
-		a.Options = make([]DecisionOption, rapid.IntRange(2, 4).Draw(rt, "options"))
+		a.Options = make([]todobook.DecisionOption, rapid.IntRange(2, 4).Draw(rt, "options"))
 		for i := range a.Options {
 			a.Options[i].Label = fmt.Sprint("option ", i)
 		}
@@ -1029,7 +1029,7 @@ func TestStructuredFindingDropChecksOnlyTheChosenScope(t *testing.T) {
 			// The ledger keeps microseconds, so a report within the card's own microsecond came before it.
 			after := rapid.SampledFrom([]time.Duration{0, -time.Hour, time.Microsecond - 1, time.Microsecond, time.Hour, missing}).Draw(rt, id+" reported after the card")
 			if unchanged[id] = after != missing && after < time.Microsecond; after != missing {
-				r.Items = append(r.Items, recordedFinding{ID: id, ReportedAt: a.AskedAt.Add(after)})
+				r.Items = append(r.Items, todobook.RecordedFinding{ID: id, ReportedAt: a.AskedAt.Add(after)})
 			}
 		}
 		// Mostly a current report, where the chosen option and its findings' times decide.
@@ -1038,7 +1038,7 @@ func TestStructuredFindingDropChecksOnlyTheChosenScope(t *testing.T) {
 		current, scope := !r.Stale && r.Round == v.Round, []string(nil)
 		choice := rapid.SampledFrom([]string{"option 0", "option 1", "option 2", "option 3", "my own words"}).Draw(rt, "answer")
 		freeText := choice == "my own words" && rapid.Bool().Draw(rt, "as text")
-		i := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
+		i := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == choice })
 		if i >= 0 {
 			scope = a.Options[i].DropsFindings
 		}
@@ -1060,7 +1060,7 @@ func TestStructuredFindingDropChecksOnlyTheChosenScope(t *testing.T) {
 func TestStructuredFindingDropFullScope(t *testing.T) {
 	s, _, todo := findingTaskWithHub(t, todoTestDB(t))
 	var ids []string
-	var findings []investigationFinding
+	var findings []todobook.InvestigationFinding
 	for i := range 30 {
 		f := investigateLogs
 		f.ID = fmt.Sprintf("finding%041d", i)
@@ -1069,7 +1069,7 @@ func TestStructuredFindingDropFullScope(t *testing.T) {
 	}
 	reportFindings(t, s, todo, findings)
 	args := findingDropReview(ids)
-	args["options"].([]DecisionOption)[0].Label = strings.Repeat("Stop ", 6) + "now"
+	args["options"].([]todobook.DecisionOption)[0].Label = strings.Repeat("Stop ", 6) + "now"
 	if _, err := reviewErr(s, todo.ID, args); err != nil {
 		t.Fatal(err)
 	}
@@ -1097,7 +1097,7 @@ func TestStructuredFindingDropRejectsMixedCard(t *testing.T) {
 	} {
 		t.Run(action, func(t *testing.T) {
 			s, _, todo := findingTaskWithHub(t, todoTestDB(t))
-			reportFindings(t, s, todo, []investigationFinding{investigateLogs})
+			reportFindings(t, s, todo, []todobook.InvestigationFinding{investigateLogs})
 			args := findingDropReview([]string{"logs"})
 			args["options"] = []map[string]any{
 				{"label": "Stop", "leads_to": "End investigation", "drops_findings": []string{"logs"}},
@@ -1114,7 +1114,7 @@ func TestStructuredFindingDropRejectsMixedCard(t *testing.T) {
 	}
 }
 
-func postRouteFindingDrop(s *Service, todo Todo, a *acceptance.Ask, text string, owner bool) *httptest.ResponseRecorder {
+func postRouteFindingDrop(s *Service, todo todobook.Todo, a *acceptance.Ask, text string, owner bool) *httptest.ResponseRecorder {
 	body := map[string]string{"todo_id": todo.ID, "asked_at": a.AskedAt.UTC().Format(timeKeyLayout), "text": text}
 	return postFindingDrop(s, "assistant/conversations/"+url.PathEscape(todo.Origin)+"/route", body, owner)
 }
@@ -1123,16 +1123,16 @@ func postRouteFindingDrop(s *Service, todo Todo, a *acceptance.Ask, text string,
 // worker started another turn or reported the finding again. refusal is what an option that drops the finding then gets.
 var findingReportAges = []struct {
 	name, refusal string
-	age           func(*testing.T, *Service, Todo)
+	age           func(*testing.T, *Service, todobook.Todo)
 }{
-	{"current", "", func(*testing.T, *Service, Todo) {}},
-	{"worker_resumed", "requires a current investigation report", func(t *testing.T, s *Service, todo Todo) {
+	{"current", "", func(*testing.T, *Service, todobook.Todo) {}},
+	{"worker_resumed", "requires a current investigation report", func(t *testing.T, s *Service, todo todobook.Todo) {
 		s.supervisedWorking(t.Context(), todoNow(s, todo.ID))
 	}},
-	{"finding_changed", "is missing or changed", func(t *testing.T, s *Service, todo Todo) {
+	{"finding_changed", "is missing or changed", func(t *testing.T, s *Service, todo todobook.Todo) {
 		changed := investigateLogs
 		changed.Summary = "The log is missing on two hosts"
-		reportFindings(t, s, todo, []investigationFinding{changed})
+		reportFindings(t, s, todo, []todobook.InvestigationFinding{changed})
 	}},
 }
 
@@ -1160,9 +1160,9 @@ func TestStructuredFindingDropCustomReplyForSupervisor(t *testing.T) {
 
 	for _, tc := range []struct {
 		name   string
-		submit func(*Service, Todo, *acceptance.Ask, string, bool) *httptest.ResponseRecorder
+		submit func(*Service, todobook.Todo, *acceptance.Ask, string, bool) *httptest.ResponseRecorder
 	}{
-		{"ask_route", func(s *Service, todo Todo, a *acceptance.Ask, text string, owner bool) *httptest.ResponseRecorder {
+		{"ask_route", func(s *Service, todo todobook.Todo, a *acceptance.Ask, text string, owner bool) *httptest.ResponseRecorder {
 			return postAskFindingDrop(s, todo, a, string(mustJSON(map[string]string{"text": text})), owner)
 		}},
 		{"conversation_route", postRouteFindingDrop},
@@ -1171,7 +1171,7 @@ func TestStructuredFindingDropCustomReplyForSupervisor(t *testing.T) {
 			t.Run(tc.name+"/verified_custom_reply_recorded_for_supervisor/"+age.name, func(t *testing.T) {
 				s, f, todo := findingTaskWithHub(t, todoTestDB(t))
 				holdFindingHandoffs(s)
-				opts := findingDropReview([]string{investigateLogs.ID})["options"].([]DecisionOption)
+				opts := findingDropReview([]string{investigateLogs.ID})["options"].([]todobook.DecisionOption)
 				report, a := seedFindingDropAsk(t, s, todo, "保留", opts)
 				age.age(t, s, todo)
 				before := len(sentToAgent(f))
@@ -1198,7 +1198,7 @@ func TestStructuredFindingDropCustomReplyForSupervisor(t *testing.T) {
 				if taskapp.OwnerFindingDrop(row, row.ID, investigateLogs.ID, report.ReportedAt) {
 					t.Fatalf("custom text unexpectedly satisfied OwnerFindingDrop: %+v", row)
 				}
-				if _, err := confirmTestFindings(s, todo.ID, report.Version, findingDisposition{ID: investigateLogs.ID, Drop: row.ID}); err == nil {
+				if _, err := confirmTestFindings(s, todo.ID, report.Version, todobook.FindingDisposition{ID: investigateLogs.ID, Drop: row.ID}); err == nil {
 					t.Fatal("custom text decision unlocked finding drop")
 				}
 				if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.TextDelivery != acceptance.TextRecorded {
@@ -1210,7 +1210,7 @@ func TestStructuredFindingDropCustomReplyForSupervisor(t *testing.T) {
 
 		t.Run(tc.name+"/rejects_unverified_caller", func(t *testing.T) {
 			s, _, todo := findingTaskWithHub(t, todoTestDB(t))
-			opts := findingDropReview([]string{investigateLogs.ID})["options"].([]DecisionOption)
+			opts := findingDropReview([]string{investigateLogs.ID})["options"].([]todobook.DecisionOption)
 			_, a := seedFindingDropAsk(t, s, todo, "保留", opts)
 
 			rec := tc.submit(s, todo, a, customReply, false)
@@ -1225,7 +1225,7 @@ func TestStructuredFindingDropCustomReplyForSupervisor(t *testing.T) {
 
 		t.Run(tc.name+"/rejects_drop_option_text", func(t *testing.T) {
 			s, _, todo := findingTaskWithHub(t, todoTestDB(t))
-			opts := findingDropReview([]string{investigateLogs.ID})["options"].([]DecisionOption)
+			opts := findingDropReview([]string{investigateLogs.ID})["options"].([]todobook.DecisionOption)
 			_, a := seedFindingDropAsk(t, s, todo, "保留", opts)
 
 			for _, text := range []string{"放弃", "「放弃」", "放弃。"} {

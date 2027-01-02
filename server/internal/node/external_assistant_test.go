@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
@@ -67,7 +69,7 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	pid := nowOf(p).Cmd.Process.Pid
 	state, _ := recordtest.Get(f.n.state, id)
 	keeper := residentOf(f.n)
-	f.n.handOverAssistants()
+	f.n.seat().HandOverConnection(f.n.execution())
 	f.n.external.Close()
 	t.Cleanup(keeper.end)
 	update("sha256:" + strings.Repeat("2", 64))
@@ -90,7 +92,7 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	if _, ok := next.external.Lookup(launcher); ok {
 		t.Fatal("new resident connection unexpectedly inherited the old registry cache")
 	}
-	if adopted := next.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
+	if adopted := next.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
 		t.Fatal("resident handover did not adopt the existing process")
 	}
 	if _, err := next.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "after handover", mode: "default"}, execution); err != nil {
@@ -191,7 +193,7 @@ func TestExternalAdapterRefusesCodingProbeAndSDKFallback(t *testing.T) {
 	if f.file("start.json") != "" || f.file("external-argv") != "" {
 		t.Fatal("unsupported SDK selection started a bridge or silently fell back to CLI")
 	}
-	_, err = f.n.startAsync(id, f.n.home, launcher, "hello", "", "default", "", "")
+	_, err = f.n.startAsyncIn("", id, f.n.home, launcher, "hello", "", "default", "", "", modelswitch.Execution{}, nil, nil)
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
 	_, err = f.n.start(context.Background(), f.n.home, launcher, "hello", "", "", "default", "", "", "", "")
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
@@ -200,7 +202,7 @@ func TestExternalAdapterRefusesCodingProbeAndSDKFallback(t *testing.T) {
 	if f.n.launcherConfig().LauncherCommand(launcher) != "false" || f.n.profiles().LauncherCommand(launcher, "", shellQuote) != "false" {
 		t.Fatal("an external identity became a shell command")
 	}
-	if f.n.recoverAssistantResult(testProc(agentexec.ProcessStart{Launcher: launcher}), true, "API Error: overloaded") {
+	if f.n.recoverAssistantResult(testProc(agentexec.ProcessStart{Launcher: launcher}), nil, true, "API Error: overloaded") {
 		t.Fatal("an explicit external pick entered automatic model recovery")
 	}
 }

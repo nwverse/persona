@@ -3,9 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"strings"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
@@ -58,7 +60,7 @@ func (s *Service) feishuPushToldFor(ctx context.Context, notifID, machine, sessi
 }
 
 // larkReminder binds one claimed occurrence to Core's privacy policy and validity check; a generic notice stays for retries.
-func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef, todo Todo, title, body string, private, known bool, space string) assistantwire.LarkReminder {
+func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef, todo todobook.Todo, title, body string, private, known bool, space string) assistantwire.LarkReminder {
 	var noticeTitle, noticeBody string
 	if !private && !known {
 		noticeTitle, noticeBody = spaceNotice(s.botLang(ctx))
@@ -85,7 +87,7 @@ func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef,
 		at := *todo.RemindAt
 		reminder.Schedule = assistantwire.LarkReminderAt(at)
 		reminder.Current = func() bool {
-			cur, ok := s.todoNow(todo.ID)
+			cur, ok := s.book().Now(todo.ID)
 			return ok && cur.DoneAt == nil && cur.RemindAt != nil && cur.RemindAt.Equal(at)
 		}
 	}

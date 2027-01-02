@@ -88,7 +88,7 @@ func (s *Service) checkChildStart(ctx context.Context, parentMachine, parentSess
 }
 
 func (s *Service) startResolved(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, custody launchCustodyMeta) (proto.Session, error) {
-	if t, _ := s.todoNow(custody.TodoID); t.Origin != "" || custody.ParentSession != "" {
+	if t, _ := s.book().Now(custody.TodoID); t.Origin != "" || custody.ParentSession != "" {
 		ctx = context.WithValue(ctx, startFromKey{}, cmp.Or(t.Origin, leaderRef(custody.ParentMachine, custody.ParentSession)))
 	}
 	s.models().ApplyResolvedToParams(ctx, r, params)

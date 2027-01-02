@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/fail"
+
 	// Named apart: the package's tests declare a helper called outcome.
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -68,7 +69,7 @@ func (l *liveBook) ch() chan struct{} {
 // LiveChanged: what the fleet is made of may have changed; force: tell the hub even when it did not (it may have
 // restarted).
 func (c *Component) LiveChanged(force bool) {
-	if !c.host.FleetOn() {
+	if !c.fleetOn() {
 		return
 	}
 	if force {
@@ -76,7 +77,7 @@ func (c *Component) LiveChanged(force bool) {
 		c.book.sent = ""
 		c.book.forceGen++
 		c.book.mu.Unlock()
-		c.host.ForgetCountsTold()
+		c.forgetCountsTold()
 	}
 	select {
 	case c.book.ch() <- struct{}{}:
@@ -114,10 +115,12 @@ func (c *Component) Loop(ctx context.Context) {
 		}
 		l := c.host.Lang(context.Background())
 		agents, ixs, told := c.fleetInputsForRound(lists, &quiet)
-		round.hideAgentIntroducedUnread = c.host.HideAgentIntroducedUnread(context.Background())
+		round.hideAgentIntroducedUnread = c.hideAgentIntroducedUnread(context.Background())
 		c.tellLive(round.buildFleet(l, agents, ixs))
-		attention, counts := round.linkAndCounts(l, agents, ixs, told, quiet, c.host.TodoCounts())
-		c.host.Computers().SetAttention(attention) // sent on only when it changed
+		attention, counts := round.linkAndCounts(l, agents, ixs, told, quiet, c.todoCounts())
+		if devs := c.devices(); devs != nil {
+			devs.SetAttention(attention) // sent on only when it changed
+		}
 		c.host.TellCounts(counts)
 		c.host.TellTrays(agents, quiet, ixs)
 		clear(quiet)
@@ -126,6 +129,10 @@ func (c *Component) Loop(ctx context.Context) {
 }
 
 func (c *Component) tellLive(st assistantwire.FleetState) {
+	hub := c.hub()
+	if hub == nil {
+		return
+	}
 	msg := assistantwire.FleetLive{State: st, Stats: c.fleetStats()}
 	b, _ := json.Marshal(msg)
 	l := &c.book
@@ -136,7 +143,7 @@ func (c *Component) tellLive(st assistantwire.FleetState) {
 	if same {
 		return
 	}
-	if c.host.Hub().Tell(assistantwire.EventFleetLive, rpc.Marshaled(b)) == nil { // json.Marshal's bytes: into the line as they are
+	if hub.Tell(assistantwire.EventFleetLive, rpc.Marshaled(b)) == nil { // json.Marshal's bytes: into the line as they are
 		l.mu.Lock()
 		if l.forceGen == gen {
 			l.sent = string(b)
@@ -186,7 +193,6 @@ func (c *Component) fleetInputsForRound(kept map[string][]proto.Session, quiet *
 	}
 	c.host.PruneRemovedFoldMachines()
 	agents := make([]Input, 0, n)
-	turnStart := c.host.TurnStarts()
 	for i, m := range machines {
 		list := lists[i]
 		for j := range list {
@@ -201,7 +207,7 @@ func (c *Component) fleetInputsForRound(kept map[string][]proto.Session, quiet *
 			agents = append(agents, Input{
 				// Its own space, not muted's lookup of the node's row: that scanned the machine's list once per session.
 				Machine: m.name, Session: sess, Muted: c.host.MutedAs(m.id, sess.SessionID, sess.SpaceName),
-				TurnStart: turnStart(m.id + "/" + sess.SessionID),
+				TurnStart: c.turnStart(m.id + "/" + sess.SessionID),
 			})
 		}
 	}
@@ -248,15 +254,16 @@ func round2(n int64) int64 {
 
 // fleetStats turns the usage summary into the island's numbers.
 func (c *Component) fleetStats() assistantwire.FleetStats {
-	if c.host.Computers() == nil {
+	devs := c.devices()
+	if devs == nil {
 		return assistantwire.FleetStats{}
 	}
-	u := c.host.Computers().Usage()
+	u := devs.Usage()
 	st := assistantwire.FleetStats{TPM: round2(u.TPM), Tokens: round2(u.Tokens), Requests: int(round2(int64(u.Requests)))}
 	for _, m := range u.Machines {
 		st.Loads = append(st.Loads, assistantwire.FleetLoad{
 			ID:      assistantwire.FleetLoadID(m.ID),
-			Name:    c.host.MachineName(string(m.ID)),
+			Name:    c.machineName(devs, string(m.ID)),
 			Percent: loadPercent(m.Load),
 		})
 	}

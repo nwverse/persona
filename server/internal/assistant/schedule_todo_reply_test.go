@@ -66,7 +66,7 @@ func sourceRun(t *testing.T, s *Service, f *fakeHub, task schedule.Task, key str
 
 func TestLinkedRunsInOneConversationKeepTheirOwnReasons(t *testing.T) {
 	s, f, backfill := scheduledTodoFixture(t)
-	other := Todo{ID: "todo-other", Title: "Validate the first ad", Origin: "conv1", Supervision: &Supervision{Supervisor: "conv1"}}
+	other := todobook.Todo{ID: "todo-other", Title: "Validate the first ad", Origin: "conv1", Supervision: &todobook.Supervision{Supervisor: "conv1"}}
 	putTodo(s, other)
 	backfillTask := todoProgressTask(backfill.ID)
 	backfillTask.SessionID, backfillTask.MachineID = "conv1", "server"
@@ -86,7 +86,7 @@ func TestLinkedRunsInOneConversationKeepTheirOwnReasons(t *testing.T) {
 	cur := todoNow(s, backfill.ID)
 	cur.Supervision.Criteria[0].State = "met"
 	putTodo(s, cur)
-	s.noteProgress(t.Context(), other.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Compared the first fields", Step: 1, Steps: 3, At: time.Now()})
+	s.noteProgress(t.Context(), other.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Compared the first fields", Step: 1, Steps: 3, At: time.Now()})
 	if mine, theirs := run(1); mine.State != "progress" || mine.Reason != backfillReply || theirs.State != "progress" || theirs.Reason != otherReply {
 		t.Fatalf("a run quoted another run's reply: backfill %+v, other %+v", mine, theirs)
 	}

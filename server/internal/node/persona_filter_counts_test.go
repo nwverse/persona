@@ -25,14 +25,14 @@ func TestVisibleSessionsWithCounts(t *testing.T) {
 	}
 
 	// Filter off: every row is shown and the accounting says so.
-	visible, counts := n.visibleSessionsWithCounts(list)
+	visible, counts := n.publisher().VisibleWithCounts(list)
 	if len(visible) != 4 || counts.On || counts.Total != 4 || counts.Shown != 4 || counts.Hidden != 0 {
 		t.Fatalf("filter off: visible=%d counts=%+v", len(visible), counts)
 	}
 
 	// Filter on: the external terminal session is hidden; the three Persona rows stay.
 	n.personaStartedSessionsOnly.Store(true)
-	visible, counts = n.visibleSessionsWithCounts(list)
+	visible, counts = n.publisher().VisibleWithCounts(list)
 	if counts.On != true || counts.Total != 4 || counts.Shown != 3 || counts.Hidden != 1 {
 		t.Fatalf("filter on counts=%+v, want total 4 shown 3 hidden 1", counts)
 	}
@@ -47,7 +47,7 @@ func TestVisibleSessionsWithCounts(t *testing.T) {
 		t.Fatalf("visible rows = %v", got)
 	}
 	// The legacy wrapper keeps returning just the filtered list.
-	if legacy := n.visibleSessions(list); len(legacy) != 3 {
+	if legacy := n.publisher().Visible(list); len(legacy) != 3 {
 		t.Fatalf("visibleSessions = %d rows, want 3", len(legacy))
 	}
 }
@@ -59,7 +59,7 @@ func TestVisibleSessionsWithCountsAllPersona(t *testing.T) {
 	})}
 	n.personaStartedSessionsOnly.Store(true)
 	list := []proto.Session{{SessionID: "p1"}}
-	visible, counts := n.visibleSessionsWithCounts(list)
+	visible, counts := n.publisher().VisibleWithCounts(list)
 	if len(visible) != 1 || counts.Hidden != 0 || counts.Shown != 1 || counts.Total != 1 {
 		t.Fatalf("all-persona: visible=%d counts=%+v", len(visible), counts)
 	}

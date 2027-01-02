@@ -106,7 +106,7 @@ var extensionToken = map[string]string{assistantwire.RoleHeader: roleExtension}
 // a 500.
 func TestHistoryReadsTheNewestCards(t *testing.T) {
 	h := memoryHost(t)
-	c := New(h)
+	c := h.component()
 	if code, body := history(t, c, url.Values{"machine_id": {"mac"}}, nil); code != http.StatusOK || body != "{\"interactions\":[]}\n" {
 		t.Fatalf("no store: %d %q", code, body)
 	}
@@ -157,7 +157,7 @@ func TestHistoryReadsTheNewestCards(t *testing.T) {
 // before_id without before, is refused before the store is asked; a store that does not page, or fails, is a 500.
 func TestHistoryPagesBackByTime(t *testing.T) {
 	h := memoryHost(t)
-	c := New(h)
+	c := h.component()
 	st := &pagingStore{}
 	h.interactions, h.fleetNames = st, map[string]string{"old-mac": "mac"}
 	before := historyAt.Add(30*time.Minute + 500*time.Millisecond)
@@ -258,7 +258,7 @@ func TestHistoryForAnExtensionFailsClosed(t *testing.T) {
 			Resolution: &proto.Resolution{Allow: new(true), Values: map[string]string{"password": "example-secret"}}},
 	}
 	h.interactions = &cardStore{recs: recs}
-	c := New(h)
+	c := h.component()
 
 	code, body := history(t, c, url.Values{}, nil)
 	all := make([]historyRecord, 0, len(recs))
@@ -320,7 +320,7 @@ func TestHistoryNamesNoTodoAnExtensionIsNotShown(t *testing.T) {
 		ix.ToolInput = json.RawMessage(`{"todo_id":"` + tc.has.input + `"}`)
 		h.interactions = &cardStore{recs: []db.InteractionRecord{{Interaction: ix, Status: "resolved"}}}
 		read := func(headers map[string]string) names {
-			code, body := history(t, New(h), url.Values{}, headers)
+			code, body := history(t, h.component(), url.Values{}, headers)
 			var out struct {
 				Interactions []struct {
 					Interaction proto.Interaction `json:"interaction"`
@@ -340,7 +340,7 @@ func TestHistoryNamesNoTodoAnExtensionIsNotShown(t *testing.T) {
 		}
 		if tc.has.todo != "" {
 			h.todosErr = errors.New("the store does not answer")
-			if code, body := history(t, New(h), url.Values{}, extensionToken); code != http.StatusServiceUnavailable || strings.Contains(body, tc.has.todo) {
+			if code, body := history(t, h.component(), url.Values{}, extensionToken); code != http.StatusServiceUnavailable || strings.Contains(body, tc.has.todo) {
 				t.Errorf("about %s, when the to-dos cannot be read: %d %s", name, code, body)
 			}
 		}
@@ -358,7 +358,7 @@ func TestExtensionHidesInteraction(t *testing.T) {
 	h.hiddenSpaces = map[string]bool{identity.SpaceHealth: true}
 	h.noted = map[string]string{"noted-hidden": identity.SpaceHealth, "noted-shown": "work"}
 	h.SetSessions("mac", proto.Session{MachineID: "mac", SessionID: "s1", Cwd: "/work/project"})
-	c, ctx := New(h), context.Background()
+	c, ctx := h.component(), context.Background()
 	private := asked("private", "mac", "s1", "/work/project", 2)
 	private.Private = true
 	for _, tc := range []struct {
@@ -406,7 +406,7 @@ func TestExtensionBriefWaitsOnlyOnCardsItMaySee(t *testing.T) {
 		{ID: "w-noted", Title: "noted"}, {ID: "w-unknown", Title: "unknown"},
 	}}
 	items := []assistantwire.FeedItem{card("i-brief", modapi.FeedKindBrief, "", historyAt, brief)}
-	out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+	out, _, _ := ExtensionFeed(h.component(), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
 	if len(out) != 1 {
 		t.Fatalf("items %v, want the brief", ids(out))
 	}
@@ -416,5 +416,31 @@ func TestExtensionBriefWaitsOnlyOnCardsItMaySee(t *testing.T) {
 	}
 	if want := []modapi.BriefBodyRow{{ID: "w-shown", Title: "shown"}}; !reflect.DeepEqual(got.Waiting, want) {
 		t.Fatalf("waiting %+v, want %+v", got.Waiting, want)
+	}
+}
+
+func TestHistoryExpiredQuestionAfterDisconnect(t *testing.T) {
+	h := memoryHost(t)
+	q := asked("q", "mac", "s", "/work", 0)
+	held := q
+	held.Resumable = true
+	st := &cardStore{recs: []db.InteractionRecord{
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByWithdrawn},
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByCleared},
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByDevice},
+		{Interaction: held, Status: "pending"},
+		{Interaction: held, Status: "cancelled", EndedBy: db.EndedByWithdrawn},
+		{Interaction: q, Status: "cancelled", EndedBy: db.EndedByWithdrawn, Resolution: &proto.Resolution{Dismiss: true}},
+	}}
+	h.interactions = st
+	code, body := history(t, h.component(), url.Values{}, nil)
+	var got struct{ Interactions []historyRecord }
+	if code != http.StatusOK || json.Unmarshal([]byte(body), &got) != nil || len(got.Interactions) != len(st.recs) {
+		t.Fatalf("history: %d %s", code, body)
+	}
+	for i, status := range []string{"expired", "expired", "cancelled", "pending", "cancelled", "cancelled"} {
+		if got.Interactions[i].Status != status || got.Interactions[i].EndedBy != st.recs[i].EndedBy {
+			t.Errorf("record %d = %+v, want %s", i, got.Interactions[i], status)
+		}
 	}
 }

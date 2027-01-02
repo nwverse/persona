@@ -51,7 +51,7 @@ func (n *Node) lookSettled(p *nodeassistant.Process, wait time.Duration) {
 }
 
 // roundSettled looks at p, a round's process, until it settled: then its row goes to the manager as no longer working
-// (assistantSessionsIn), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
+// (AssistantSessionsIn), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
 // conversation's next message starts a process with every tool (admitAssistant). Under the conversation's assistantLife
 // lock, as a send replaces a process; the owner looks again before removal.
 func (n *Node) roundSettled(p *nodeassistant.Process) {

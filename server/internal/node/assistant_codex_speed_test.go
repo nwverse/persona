@@ -62,7 +62,7 @@ func TestCodexAssistantStartSpeedPrecedesFirstTurn(t *testing.T) {
 				if _, known := recordtest.Get(n.state, testThread); known {
 					t.Fatal("refused start persisted a conversation")
 				}
-				for _, row := range n.assistantSessionsIn(nil) {
+				for _, row := range n.AssistantSessionsIn(nil) {
 					if row.SessionID == testThread {
 						t.Fatalf("refused start is still listed: %+v", row)
 					}
@@ -160,7 +160,7 @@ func TestCodexAssistantSpeed(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register(testThread, "", p)
 	n.mu.Unlock()
-	rows := n.assistantSessionsIn(nil)
+	rows := n.AssistantSessionsIn(nil)
 	if len(rows) != 1 || rows[0].ServiceTier != "default" || len(rows[0].ServiceTiers) != 2 {
 		t.Fatalf("assistant speed missing: %+v", rows)
 	}
@@ -234,7 +234,7 @@ func TestCodexAssistantSpeedFollowsLiveSwitchAndExplicitModel(t *testing.T) {
 		}
 
 		// L0 live switch to fast-capable: speed choices appear and setSpeed succeeds.
-		if !n.liveSwitch(t.Context(), p, "codex", modelExecution{Model: "fast-capable", ProcFingerprint: "proc-1"}) {
+		if !p.SwitchLive(t.Context(), "codex", (modelExecution{Model: "fast-capable", ProcFingerprint: "proc-1"}).Execution, &n.managed, n.launcherConfig()) {
 			t.Fatal("expected L0 liveSwitch to fast-capable to succeed")
 		}
 		row = proto.Session{}
@@ -247,7 +247,7 @@ func TestCodexAssistantSpeedFollowsLiveSwitchAndExplicitModel(t *testing.T) {
 		}
 
 		// L0 live switch back to standard-only: speed choices disappear and setSpeed refuses.
-		if !n.liveSwitch(t.Context(), p, "codex", modelExecution{Model: "standard-only", ProcFingerprint: "proc-1"}) {
+		if !p.SwitchLive(t.Context(), "codex", (modelExecution{Model: "standard-only", ProcFingerprint: "proc-1"}).Execution, &n.managed, n.launcherConfig()) {
 			t.Fatal("expected L0 liveSwitch back to standard-only to succeed")
 		}
 		row = proto.Session{}
@@ -304,8 +304,8 @@ func TestCodexAssistantSpeedFollowsLiveSwitchAndExplicitModel(t *testing.T) {
 		go func() {
 			defer close(done)
 			for range 20 {
-				n.liveSwitch(t.Context(), p, "codex", modelExecution{Model: "fast-capable", ProcFingerprint: "proc-1"})
-				n.liveSwitch(t.Context(), p, "codex", modelExecution{Model: "standard-only", ProcFingerprint: "proc-1"})
+				p.SwitchLive(t.Context(), "codex", (modelExecution{Model: "fast-capable", ProcFingerprint: "proc-1"}).Execution, &n.managed, n.launcherConfig())
+				p.SwitchLive(t.Context(), "codex", (modelExecution{Model: "standard-only", ProcFingerprint: "proc-1"}).Execution, &n.managed, n.launcherConfig())
 			}
 		}()
 		for i := range 10 {

@@ -73,7 +73,7 @@ func TestDecisionTextCardDelivery(t *testing.T) {
 					v.BackgroundSupervisor = ""
 				})
 				if tc.supervisor == "missing" {
-					if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = ""; return true }); err != nil {
+					if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = ""; return true }); err != nil {
 						t.Fatal(err)
 					}
 				}

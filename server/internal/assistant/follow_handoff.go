@@ -3,13 +3,14 @@ package assistant
 import (
 	"context"
 	"errors"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/db"
-	"strings"
-	"time"
 )
 
 // followAcrossAgents: assistant.follow_defaults_across_agents is on.

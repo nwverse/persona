@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
@@ -15,6 +13,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
@@ -35,7 +36,7 @@ import (
 const longAgent = "s100001"
 
 // plannedTask is newSupervisedServiceOn (quietIn: in inBubble, on its hub) with its agent longAgent (on box), st its database.
-func plannedTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func plannedTask(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := quietIn(t, st)
 	f.mu.Lock()
@@ -147,7 +148,7 @@ func sendVia(t *testing.T, s *Service, via, from, id, text string) error {
 
 // acceptedPlanTask is plannedTask (st its database, nil: none) with its agent's work done and accepted by conv1, the
 // clock past the acceptance.
-func acceptedPlanTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func acceptedPlanTask(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := plannedTask(t, st)
 	longTurn(s, f, proto.StatusWorking, "")
@@ -161,7 +162,7 @@ func acceptedPlanTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 // acceptedByBackground is plannedTask with a real pre-#5732 notice delivered to an existing legacy background
 // supervisor bg. That supervisor accepts the old task for the main conversation (the ledger still names conv1), and
 // the clock moves past the acceptance. No replacement background conversation is created.
-func acceptedByBackground(t *testing.T) (s *Service, f *fakeHub, accepted Todo, bg string) {
+func acceptedByBackground(t *testing.T) (s *Service, f *fakeHub, accepted todobook.Todo, bg string) {
 	t.Helper()
 	s, f, todo := plannedTask(t, nil)
 	s.noBackground = false
@@ -772,12 +773,15 @@ func TestASendOfMoreThatCannotBeKeptIsNotSent(t *testing.T) {
 				database.arm(read, !read)
 				err := sendVia(t, s, via, "conv1", accepted.ID, "Please cover the landscape case too")
 				var msg *i18n.Message
+				var lost errSendNotKept
 				switch {
 				case err == nil:
 					t.Fatal("sent, with its note not kept")
 				case via == "card" && !(errors.As(err, &msg) && msg.Key == "assistant-tasks.route_not_kept"):
 					t.Fatalf("the card message: %v, want route_not_kept", err)
-				case via != "card" && !strings.Contains(err.Error(), "nothing was sent"):
+				case via == "agent_interrupt" && (!errors.As(err, &lost) || lost.task != accepted.ID):
+					t.Fatalf("interrupt: %v, want failed send note for %s", err, accepted.ID)
+				case via == "agent_send" && !strings.Contains(err.Error(), "nothing was sent"):
 					t.Fatalf("the %s: %v, want it to say nothing was sent", via, err)
 				}
 				if n := sessionSends(f); n != before {

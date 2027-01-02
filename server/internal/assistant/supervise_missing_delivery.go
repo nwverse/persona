@@ -6,12 +6,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Reuse the durable report outbox and its deduplication rather than creating
 // a separate notification channel for delivery association failures.
-func (s *Service) watchMissingDeliveryPR(ctx context.Context, t Todo, now time.Time) {
+func (s *Service) watchMissingDeliveryPR(ctx context.Context, t todobook.Todo, now time.Time) {
 	if !s.taskMissingDeliveryPR(ctx, t) {
 		return
 	}
@@ -20,7 +21,7 @@ func (s *Service) watchMissingDeliveryPR(ctx context.Context, t Todo, now time.T
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.delivery_pr_missing")})
 }
 
-func (s *Service) taskMissingDeliveryPR(ctx context.Context, t Todo) bool {
+func (s *Service) taskMissingDeliveryPR(ctx context.Context, t todobook.Todo) bool {
 	if t.Supervision == nil || t.DoneAt != nil || t.StageKind != "code" || (t.Stage != "review" && t.Stage != "deploy") || t.PRURL != "" || len(t.PRs) != 0 {
 		return false
 	}
@@ -41,7 +42,7 @@ func (s *Service) taskMissingDeliveryPR(ctx context.Context, t Todo) bool {
 
 // Only an authoritative delivery association resolves a rejected association notice.
 // Read failures and reference links leave it pending; unrelated report failures never use this condition.
-func (s *Service) deliveryAssociationResolved(ctx context.Context, t Todo, pr string) bool {
+func (s *Service) deliveryAssociationResolved(ctx context.Context, t todobook.Todo, pr string) bool {
 	if sameReplyPR(t.PRURL, pr) {
 		return true
 	}

@@ -7,14 +7,12 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexspare"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -57,7 +55,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if agent == traexAgent {
 		// The in-tree TRAE app-server launch is retired; active TRAE is owned by the runtime/remote-driver extension.
 		// The closed family and its read-only history remain, but the main repository no longer starts the CLI.
-		return nil, unsupportedAgentTypeError(traexAgent)
+		return nil, agentexec.UnsupportedAgentTypeError(traexAgent)
 	}
 	execution := executionOption(options)
 	if err := execution.check(agent); err != nil {
@@ -117,6 +115,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 		writePolicy = n.writes().Launch(context.Background(), id, execution.Execution)
 	}
 	args := n.codexAssistantArgs(key, !writePolicy.IsZero())
+	guest, _, _, _, _ := n.guests(nil).Resolve(id, cwd)
+	if writePolicy.IsZero() && !visitor && !guest && !execution.IsRouter() && !n.sessionFlags().Router(id) && procOrigin != originInbox && n.commandLink().HasCommandGates(context.Background()) {
+		args = append(args, codexhooks.GateArgs(n.codexBoundaryCommand(key))...)
+	}
 	if visitor {
 		args = agentexec.VisitorCodexArgs(n.bin, n.dir, firstNonEmpty(visitorID, id, key), true)
 	}
@@ -160,12 +162,12 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if processExecution.IsRouter() || n.sessionFlags().Router(id) {
 		processExecution.SessionProfile = assistantwire.SessionProfileRouter
 	}
-	p, err := n.startPrepared(context.Background(), id, cwd, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
+	p, err := n.seat().StartPrepared(context.Background(), id, cwd, launcher, spare, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
 		Fingerprint: n.executionFingerprint(launcher, processExecution), ProcKey: n.processKey(launcher, processExecution),
 		CatalogDigest: catalog, CodexRoutine: nodeassistant.CodexRoutineScope(processExecution.Execution, firstNonEmpty(mode, n.codexPermissionMode(id))),
-		WritePolicy: writePolicy, Categories: categories.Value, CategoriesKnown: categories.Known, Origin: procOrigin, Visitor: visitor},
+		WritePolicy: writePolicy, Categories: categories.Value, CategoriesKnown: categories.Known, Origin: procOrigin, Guest: guest, Visitor: visitor},
 		processExecution.Execution, processExecution.opening, runner,
-		assistantCodexStart{n: n, id: id, root: root, resume: resume, spare: spare, main: execution.IsMain, startup: startup, timing: timing, proc: &proc}).
+		assistantCodexStart{n: n, id: id, root: root, resume: resume, main: execution.IsMain, startup: startup, timing: timing, proc: &proc}).
 		Resumes(resume).Holds(releaseGates).AsAppServer(agentexec.CodexLink{Key: key, VisitorID: agentexec.VisitorID(visitorID), MemDir: memDir,
 		ResumeHome: source.Home(), ResumeThread: source.Thread(), ResumePath: source.Path()}, nameGates))
 	started = p != nil
@@ -178,12 +180,12 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 
 // assistantCodexStart is what a start of an app-server changes on n outside its process.
 type assistantCodexStart struct {
-	n                   *Node
-	id, root            string // the conversation, "" for a new one; its workspace as Codex gets it
-	resume, spare, main bool
-	startup             codexThreadOptions
-	timing              telemetry.NodeSendTiming
-	proc                *atomic.Pointer[nodeassistant.Process] // whose record its runner's end removes (codexRunnerRetire)
+	n            *Node
+	id, root     string // the conversation, "" for a new one; its workspace as Codex gets it
+	resume, main bool
+	startup      codexThreadOptions
+	timing       telemetry.NodeSendTiming
+	proc         *atomic.Pointer[nodeassistant.Process] // whose record its runner's end removes (codexRunnerRetire)
 }
 
 func (s assistantCodexStart) Launched(string, *nodeassistant.Runner) {
@@ -192,11 +194,7 @@ func (s assistantCodexStart) Launched(string, *nodeassistant.Runner) {
 
 func (s assistantCodexStart) Installed(p *nodeassistant.Process) {
 	s.proc.Store(p)
-	s.n.mu.Lock()
-	s.n.processes.Register("", p.Codex().StartedWith().Key, p)
-	s.n.mu.Unlock()
-	s.n.seat().Connects(p)
-	p.Lives()
+
 }
 
 func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
@@ -211,8 +209,8 @@ func (s assistantCodexStart) OpenThread(p *nodeassistant.Process) error {
 	return err
 }
 
-func (s assistantCodexStart) ThreadOpened(p *nodeassistant.Process) {
-	if !s.spare && s.n.publishSession(p) && p.StartedWith().Agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
+func (s assistantCodexStart) Published(p *nodeassistant.Process) {
+	if p.StartedWith().Agent == "codex" { // with its thread id, a new thread's too (write_boundary_starts.go)
 		s.n.recordWriteBoundaryStart(p.ID(), s.main, p.Origin() == originInbox, p.StartedWith().WritePolicy)
 	}
 }

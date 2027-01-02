@@ -1337,7 +1337,7 @@ export function BuiltinModuleDetail({
   const providerMissing = Boolean(model.extensionProviderMissing);
 
   const dotTone = providerMissing
-    ? "bg-orange"
+    ? (restartRequired ? "bg-orange" : "bg-line-strong")
     : !compiled
     ? "bg-line-strong"
     : restartRequired
@@ -1351,7 +1351,7 @@ export function BuiltinModuleDetail({
   const statusText = providerMissing
     ? restartRequired
       ? t("settings-integrations.restart_pending_badge")
-      : t("settings-extensions.unavailable")
+      : t("settings-integrations.status_not_installed")
     : !compiled
     ? (lifecycle?.reason || t("settings-integrations.module_uncompiled_badge"))
     : restartRequired
@@ -1391,10 +1391,16 @@ export function BuiltinModuleDetail({
   const hasActionStrip = Boolean(
     showRestartStrip || showOffNotice || showUncompiledNotice || showProviderMissingNotice || loadFailed || saveError || conflictNotice,
   );
+  // The Hub's standard missing-dependency reason is generic; the web owns the clear "provided by a standalone
+  // extension" explanation for this placeholder. A custom backend reason (not that default) is still shown verbatim.
+  const genericProviderMissingReason = t("settings-integrations.provider_missing_default_reason");
+  const providerMissingHint = model.providerMissingReason && model.providerMissingReason !== genericProviderMissingReason
+    ? model.providerMissingReason
+    : t("settings-integrations.extension_provider_missing_hint");
   const heroActionTone: "neutral" | "caution" | "danger" =
     saveError || loadFailed || restartError
       ? "danger"
-      : providerMissing || restartRequired || isRestarting || restartPhase === "timeout" || conflictNotice
+      : restartRequired || isRestarting || restartPhase === "timeout" || conflictNotice
         ? "caution"
         : "neutral";
 
@@ -1425,7 +1431,7 @@ export function BuiltinModuleDetail({
       {showProviderMissingNotice && (
         <div data-module-provider-missing className="flex flex-col items-start gap-2">
           <p className="text-label leading-relaxed text-ink-2">
-            {model.providerMissingReason || t("settings-integrations.module_uncompiled_hint")}
+            {providerMissingHint}
           </p>
           {onOpenMarket && (
             <Button tone="secondary" size="sm" icon="hub" onClick={onOpenMarket}>

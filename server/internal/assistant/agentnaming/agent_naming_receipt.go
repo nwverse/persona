@@ -146,11 +146,11 @@ func ReceiptBounds(sinceText, beforeText string) (time.Time, time.Time, error) {
 }
 
 func (c *Component) autonameReceiptTarget(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
-	if c.host.FleetOn() {
+	if c.fleetOn() {
 		if row, ok := c.host.NodeSession(machine, sid); ok {
 			return row, true, nil
 		}
-		row, ok, err := c.host.ArchivedRow(ctx, machine, sid)
+		row, ok, err := c.archivedRow(ctx, machine, sid)
 		return row, ok, err
 	}
 	row, ok := c.host.Session(ctx, machine, sid)
@@ -158,7 +158,7 @@ func (c *Component) autonameReceiptTarget(ctx context.Context, machine, sid stri
 }
 
 func (c *Component) autonameReceiptCards(ctx context.Context, machine, self, targetMachine, targetSID string, since, before time.Time) ([]autonameReceiptCard, string, error) {
-	st := c.host.InteractionPages()
+	st := c.interactionPages()
 	if st == nil {
 		return nil, "unknown", errors.New("agent_autoname_receipt cannot read the confirmation history")
 	}

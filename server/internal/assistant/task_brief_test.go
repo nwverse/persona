@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -132,7 +133,7 @@ func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 		setTodosV2Enabled(t, s, on)
 		raw, err := s.todoView(ctx, todo.ID)
 		mustDo(t, err)
-		var got Todo
+		var got todobook.Todo
 		if err := json.Unmarshal(raw, &got); err != nil || got.Brief == nil {
 			t.Fatalf("todos_v2=%t brief: %s (%v)", on, raw, err)
 		}
@@ -294,7 +295,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
 		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
 			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: supervisequeue.SigOrphaned}}})})
-	takeOver := func(title, prompt, from, why string) Todo {
+	takeOver := func(title, prompt, from, why string) todobook.Todo {
 		t.Helper()
 		before := len(todoNow(s, first.ID).Agents)
 		got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"title": title, "prompt": prompt, "continues": from, "continues_why": why,
@@ -302,16 +303,16 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 		if isErr {
 			t.Fatal(got)
 		}
-		var todo Todo
+		var todo todobook.Todo
 		waitFor(t, "the take-over "+title+": "+got, func() bool {
-			todo, ok = s.todoNow(first.ID)
+			todo, ok = s.book().Now(first.ID)
 			return ok && len(todo.Agents) == before+1
 		})
 		return todo
 	}
 	second := takeOver("take over login", "you are taking over a session that stopped: carry on from its branch", first.ID, "its computer went offline")
 	third := takeOver("retry login fix", "second hand-over: the branch is pushed, finish the test", second.ID, "the model service kept failing")
-	for _, todo := range []Todo{second, third} {
+	for _, todo := range []todobook.Todo{second, third} {
 		if todo.ID != first.ID || todoCount(s) != 1 {
 			t.Fatalf("take-over split the original task: %+v", todo)
 		}
@@ -333,8 +334,8 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	raw, err := s.todoView(context.Background(), third.ID)
 	mustDo(t, err)
 	var view struct {
-		Brief   *briefs.TaskBrief `json:"brief"`
-		Lineage []LineageStep     `json:"lineage"`
+		Brief   *briefs.TaskBrief      `json:"brief"`
+		Lineage []todobook.LineageStep `json:"lineage"`
 	}
 	if err := json.Unmarshal(raw, &view); err != nil || view.Brief == nil || view.Brief.Request.Text != brief.Request.Text {
 		t.Fatalf("view = %s (%v)", raw, err)
