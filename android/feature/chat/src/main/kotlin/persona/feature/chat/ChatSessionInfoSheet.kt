@@ -23,6 +23,7 @@ import persona.core.contracts.StandingAuthorization
 import persona.core.contracts.archiveReason
 import persona.core.contracts.localizedArchiveLabel
 import persona.core.contracts.parseTime
+import persona.core.data.ProjectionAdapters
 import persona.core.designsystem.*
 import persona.core.designsystem.R as DesignR
 import persona.core.domain.answer.AgentCommunicationGrants
@@ -102,7 +103,11 @@ internal data class ContextUsage(val used: Int, val tokens: Long, val window: Lo
 
         fun of(session: Session): ContextUsage? = of(session.contextTokens, session.contextWindow)
 
-        fun short(n: Long): String = persona.core.contracts.TokenFormat.count(n)
+        fun short(n: Long): String {
+            val label = persona.core.contracts.TokenFormat.count(n)
+            if (ProjectionAdapters.enabled) ProjectionAdapters.tokenCount(n, label)
+            return label
+        }
     }
 }
 

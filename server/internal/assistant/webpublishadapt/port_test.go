@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -253,6 +255,7 @@ type fakeParentRef struct {
 }
 
 type fakeHost struct {
+	platform.Base
 	mu                sync.Mutex
 	builtin           bool
 	assistantSession  bool
@@ -307,6 +310,7 @@ type fakeHost struct {
 
 func newFakeHost(hub *fakeHubClient) *fakeHost {
 	return &fakeHost{
+		Base:             &platformtest.FakeBase{},
 		builtin:          true,
 		assistantSession: true,
 		lang:             i18n.Lang("en"),
@@ -329,8 +333,21 @@ func (h *fakeHost) portOptions() []webpublishadapt.Option {
 			}
 			return h.hub
 		}),
+		webpublishadapt.WithCollaborators(
+			func() webpublishadapt.ViewHTMLReader { return fakeViewReader{h} },
+			nil,
+			nil,
+			func(context.Context, string) error { return h.machineTrustErr },
+			h.nodeCall,
+		),
 		webpublishadapt.WithClock(func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) }),
 	}
+}
+
+type fakeViewReader struct{ h *fakeHost }
+
+func (v fakeViewReader) ReadViewHTML(_ context.Context, _, _, _ string, _ int64) (string, string, error) {
+	return v.h.viewHTML, v.h.viewTitle, v.h.viewErr
 }
 
 func newTestPort(host *fakeHost, extra ...webpublishadapt.Option) *webpublishadapt.Port {
@@ -341,8 +358,6 @@ func bindTestPort(host *fakeHost, extensions func() any, appCall func(context.Co
 	return webpublishadapt.Bind(host, extensions, appCall, append(host.portOptions(), extra...)...)
 }
 
-func (h *fakeHost) CanonicalMachine(m string) string                               { return m }
-func (h *fakeHost) ExecutionMachine(_ context.Context, m, _ string, _ bool) string { return m }
 func (h *fakeHost) Session(_ context.Context, m, id string) (proto.Session, bool) {
 	if h.sessions != nil {
 		if s, ok := h.sessions[m+"/"+id]; ok {
@@ -425,12 +440,8 @@ func (h *fakeHost) ConfirmOutboundOrErr(_ context.Context, _, _, _, _, _, _, _ s
 	h.mu.Unlock()
 	return h.privacyErr
 }
-func (h *fakeHost) ReadViewHTML(_ context.Context, _, _, _ string, _ int64) (string, string, error) {
-	return h.viewHTML, h.viewTitle, h.viewErr
-}
 func (h *fakeHost) DeviceList(context.Context) []assistantwire.Device { return h.devices }
-func (h *fakeHost) MachineTrust(context.Context, string) error        { return h.machineTrustErr }
-func (h *fakeHost) Call(_ context.Context, device, method string, params, out any) error {
+func (h *fakeHost) nodeCall(_ context.Context, device, method string, params, out any) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	switch method {

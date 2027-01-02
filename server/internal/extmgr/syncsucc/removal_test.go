@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/botport/syncstore"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -42,9 +43,10 @@ func (ignores) Seq(int64) error                                { return nil }
 
 func handOver(t *testing.T, store *db.DB, to string) capabilitywire.Tenure {
 	t.Helper()
-	held, err := store.LarkSyncTenure(t.Context())
+	ss := syncstore.NewFromDB(store)
+	held, err := ss.LarkSyncTenure(t.Context())
 	if err == nil {
-		held, err = store.HandOverLarkSync(t.Context(), held, capabilitywire.SuccessorID(to), ignores{})
+		held, err = ss.HandOverLarkSync(t.Context(), held, capabilitywire.SuccessorID(to), ignores{})
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +56,7 @@ func handOver(t *testing.T, store *db.DB, to string) capabilitywire.Tenure {
 
 func takeBack(t *testing.T, store *db.DB, held capabilitywire.Tenure) {
 	t.Helper()
-	if _, err := store.TakeBackLarkSync(t.Context(), held, func(larksyncwire.Saved) error { return nil }, ignores{}); err != nil {
+	if _, err := syncstore.NewFromDB(store).TakeBackLarkSync(t.Context(), held, func(larksyncwire.Saved) error { return nil }, ignores{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -168,7 +170,7 @@ func TestTheOwnerKeepsItsID(t *testing.T) {
 	store, ctx := openStore(t), t.Context()
 	reg := extension.NewRegistry(t.TempDir(), store, plain{}, 202612280000)
 	reg.MayRemove = syncsucc.MayRemove(func(ctx context.Context) ([]capabilitywire.Tenure, error) {
-		held, err := store.LarkSyncTenure(ctx)
+		held, err := syncstore.NewFromDB(store).LarkSyncTenure(ctx)
 		return []capabilitywire.Tenure{{
 			Owner:     held.Owner,
 			Extension: held.Extension,

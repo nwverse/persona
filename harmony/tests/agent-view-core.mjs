@@ -178,6 +178,18 @@ export function hostMapTiles(input) {
   return project(12, 'map_tiles', input);
 }
 
+export function hostMeetingEcho(input) {
+  return project(12, 'meeting_echo', input);
+}
+
+export function hostMeetingTranscriptionProblems(input) {
+  return project(12, 'meeting_transcription_problems', input);
+}
+
+export function hostCapabilityMatrix(input) {
+  return project(12, 'capability_matrix', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
