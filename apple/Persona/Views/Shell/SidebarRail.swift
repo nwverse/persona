@@ -63,9 +63,26 @@ nonisolated enum DuoTrailingActionRailLayout {
         max(0, inset - columnWidth(inset: inset))
     }
 
-    /// Minimum top clearance below the status bar clock and battery ring on the inner Duo display.
-    static func topClearance(windowWidth: CGFloat) -> CGFloat {
-        TabSwitchLayout.systemBarTop(windowWidth: windowWidth)
+    /// Minimum top clearance below the status bar clock and battery ring on the inner Duo display,
+    /// dynamically following expanded status-bar / Live Activity heights when live clearance is available.
+    static func topClearance(
+        windowWidth: CGFloat,
+        edge: HorizontalEdge? = nil,
+        clearance: SideBarTopClearance? = nil,
+        occlusionFrames: [CGRect] = [],
+        pageHeight: CGFloat = 0,
+        sideSafeInset: CGFloat = 0,
+        rightToLeft: Bool = false
+    ) -> CGFloat {
+        TabSwitchLayout.systemBarTop(
+            windowWidth: windowWidth,
+            edge: edge,
+            clearance: clearance,
+            occlusionFrames: occlusionFrames,
+            pageHeight: pageHeight,
+            sideSafeInset: sideSafeInset,
+            rightToLeft: rightToLeft
+        )
     }
 
     /// Whether the left sidebar omits its bottom action footer (`New Chat` + `Search | Settings`) because
@@ -83,11 +100,14 @@ nonisolated enum DuoTrailingActionRailLayout {
 /// edge to `SideColumn` so Agent chat system toolbar items (`sideBarItems`) stay clear above it.
 struct DuoTrailingActionRail: View {
     private nonisolated static let columnSpace = "duo-trailing-action-rail.column"
-    private static let sideColumnID = UUID()
 
     @Environment(AppModel.self) private var model
     @Environment(\.padRouter) private var router
     @Environment(\.sideColumn) private var sideColumn
+    @Environment(\.sideBarTopClearance) private var sideBarTopClearance
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sideColumnID = UUID()
     let edge: HorizontalEdge
     let state: UnifiedSidebar
     let bottomClearance: CGFloat
@@ -99,19 +119,35 @@ struct DuoTrailingActionRail: View {
                 let inset = max(0, whole.size.width - inside.size.width)
                 let column = DuoTrailingActionRailLayout.columnWidth(inset: inset)
                 let outerPad = DuoTrailingActionRailLayout.outerEdgePadding(inset: inset)
-                let topMin = DuoTrailingActionRailLayout.topClearance(windowWidth: whole.size.width)
-                railStack
-                    .dynamicTypeSize(Theme.Shell.switchTypeSize)
-                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.columnSpace)).minY } action: { top in
-                        sideColumn?.report(Self.sideColumnID, top: top, windowWidth: whole.size.width)
-                    }
-                    .onDisappear { sideColumn?.report(Self.sideColumnID, top: nil, windowWidth: whole.size.width) }
-                    .frame(width: column)
-                    .padding(.top, topMin)
-                    .padding(edge == .trailing ? .trailing : .leading, outerPad)
-                    .padding(.bottom, bottomClearance)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: edge == .trailing ? .bottomTrailing : .bottomLeading)
+                let topMin = DuoTrailingActionRailLayout.topClearance(
+                    windowWidth: whole.size.width,
+                    edge: edge,
+                    clearance: sideBarTopClearance,
+                    occlusionFrames: whole.duoOcclusionFrames(),
+                    pageHeight: whole.size.height,
+                    sideSafeInset: inset,
+                    rightToLeft: layoutDirection == .rightToLeft
+                )
+                VStack(spacing: Theme.Space.flush) {
+                    Spacer(minLength: 0)
+                    railStack
+                        .dynamicTypeSize(Theme.Shell.switchTypeSize)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.columnSpace)).minY } action: { top in
+                            sideColumn?.report(sideColumnID, top: top, windowWidth: whole.size.width, topClearance: topMin)
+                        }
+                        .onChange(of: topMin) { _, next in
+                            sideColumn?.updateTopClearance(next, for: sideColumnID, windowWidth: whole.size.width)
+                        }
+                        .onDisappear { sideColumn?.report(sideColumnID, top: nil, windowWidth: whole.size.width) }
+                }
+                .frame(width: column)
+                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(.top, topMin)
+                .padding(edge == .trailing ? .trailing : .leading, outerPad)
+                .padding(.bottom, bottomClearance)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: edge == .trailing ? .topTrailing : .topLeading)
+                .animation(reduceMotion ? nil : Theme.Motion.layout, value: topMin)
             }
             .coordinateSpace(.named(Self.columnSpace))
             .ignoresSafeArea(.container, edges: edgeSet)

@@ -60,6 +60,44 @@ public enum PersonaCoreProjections {
         try project(inputJSON, using: persona_core_project_inbox)
     }
 
+    /// Projects one caller-timed Assistant entries snapshot into the shared rows, platform lists, activity and tray.
+    public static func entries(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_entries)
+    }
+
+    /// Projects one `{operation, input}` request: triage (section, rule, last), groups (rows and counts) or related
+    /// (ordered keys).
+    public static func triage(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_triage)
+    }
+
+    /// Projects one pending card record into `{card_class, actions}` without executing any action. No card returns `{}`.
+    public static func cardActions(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_card_actions)
+    }
+
+    /// Projects one settled background round `{items, display?}` into `{folds, lock?, marked?}`.
+    public static func backgroundFold(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_background_fold)
+    }
+
+    /// Replays one side-session snapshot into `{fold, rows, cards}`.
+    public static func sideFold(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_side_fold)
+    }
+
+    /// Projects one `{operation, ...}` deep-link request: build `{path}`, links `{web, app}` or parse
+    /// `{page, reason?, route?}`. A refused URL returns a result object, not an error.
+    public static func deepLinks(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_deep_links)
+    }
+
+    /// Projects one `{operation, input}` rewind request (`eligibility`, `rewind_points` or `branch_view`) without
+    /// executing any rewind.
+    public static func rewindEdit(inputJSON: String) throws -> String {
+        try project(inputJSON, using: persona_core_project_rewind_edit)
+    }
+
     private static func project(
         _ input: String,
         using projection: (UnsafePointer<UInt8>?, Int) -> PersonaCoreBytes

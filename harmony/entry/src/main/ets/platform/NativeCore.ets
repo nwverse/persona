@@ -432,6 +432,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectScreenLink(input));
   hooks.coreProjectScreenVideo = displayReplay(() => typeof native.coreProjectScreenVideo === 'function',
     (input: string): string => native.coreProjectScreenVideo(input));
+  hooks.coreProjectTodoWrites = displayReplay(() => typeof native.coreProjectTodoWrites === 'function',
+    (input: string): string => native.coreProjectTodoWrites(input));
+  hooks.coreProjectComments = displayReplay(() => typeof native.coreProjectComments === 'function',
+    (input: string): string => native.coreProjectComments(input));
+  hooks.coreProjectMapTiles = displayReplay(() => typeof native.coreProjectMapTiles === 'function',
+    (input: string): string => native.coreProjectMapTiles(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -651,6 +657,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectApprovalPolicy) names.push('coreProjectApprovalPolicy');
   if (hooks.coreProjectScreenLink) names.push('coreProjectScreenLink');
   if (hooks.coreProjectScreenVideo) names.push('coreProjectScreenVideo');
+  if (hooks.coreProjectTodoWrites) names.push('coreProjectTodoWrites');
+  if (hooks.coreProjectComments) names.push('coreProjectComments');
+  if (hooks.coreProjectMapTiles) names.push('coreProjectMapTiles');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');

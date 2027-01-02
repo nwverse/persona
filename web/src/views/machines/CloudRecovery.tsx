@@ -280,7 +280,7 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
 
 export type Recovery = ReturnType<typeof useCloudRecovery>;
 
-/** Power, connection and the provider's notes. Each says "unknown" when nobody said. */
+/** Power, connection and, when it gave any, the provider's notes. */
 export function CloudStatus({ machine, cm }: { machine: Machine; cm: CloudMachine | null }) {
   const instance = cm?.problem ? undefined : cm?.host?.instance;
   const seen = relativeTime(machine.last_seen);
@@ -295,15 +295,13 @@ export function CloudStatus({ machine, cm }: { machine: Machine; cm: CloudMachin
       <Tile label={t("machines-cloud.connection")} testId="cloud-connection" note={!machine.online && (seen ? t("machines-alerts.last_seen", { time: seen }) : t("machines-alerts.last_seen_unknown"))}>
         <Pill tone={machine.online ? "green" : "orange"}>{machine.online ? t("machines.online") : t("machines.offline")}</Pill>
       </Tile>
-      <Tile label={t("machines-cloud.quota")} testId="cloud-quota" className="col-span-2">
-        {notes.length ? (
+      {notes.length > 0 && (
+        <Tile label={t("machines-cloud.quota")} testId="cloud-quota" className="col-span-2">
           <span className="block space-y-0.5 text-label leading-relaxed text-ink">
             {notes.map((n) => <span key={n} className="block break-words">{n}</span>)}
           </span>
-        ) : (
-          <span className="text-label text-ink-3">{t("machines-cloud.quota_unknown")}</span>
-        )}
-      </Tile>
+        </Tile>
+      )}
     </dl>
   );
 }
@@ -387,6 +385,8 @@ export function CloudTargets({ source, machines, metrics, launcherIssues, onHand
     () => rankTargets(source, machines.map((m) => ({ machine: m, metrics: metrics?.find((x) => x.machine_id === m.id), launcherIssues: launcherIssues?.(m.id) }))).filter((r) => r.eligible),
     [source, machines, metrics, launcherIssues],
   );
+  // nowhere to go and nothing to move: two lines that only say "none" are left out
+  if (!ready.length && !onHandoff && !gone) return null;
   return (
     <div data-testid="cloud-targets">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">

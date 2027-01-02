@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 )
 
 // Page-storage list parsing bounds: 100 items by default and at most 200, or at most 50 items and 512 KiB of
@@ -21,8 +21,8 @@ const (
 
 // ParseStateList reads prefix, limit, cursor and include_values: 100 items by default and at most 200, or at
 // most 50 items and 512 KiB of values when values are included.
-func ParseStateList(q url.Values) (db.ArtifactStateListOptions, bool) {
-	opts := db.ArtifactStateListOptions{Prefix: q.Get("prefix"), Limit: ListDefault}
+func ParseStateList(q url.Values) (statestore.ArtifactStateListOptions, bool) {
+	opts := statestore.ArtifactStateListOptions{Prefix: q.Get("prefix"), Limit: ListDefault}
 	switch q.Get("include_values") {
 	case "", "0", "false":
 	case "1", "true":
@@ -44,12 +44,12 @@ func ParseStateList(q url.Values) (db.ArtifactStateListOptions, bool) {
 	}
 	if raw := q.Get("cursor"); raw != "" {
 		key, err := base64.RawURLEncoding.DecodeString(raw)
-		if err != nil || !db.ValidArtifactStateKey(string(key)) {
+		if err != nil || !statestore.ValidArtifactStateKey(string(key)) {
 			return opts, false
 		}
 		opts.Cursor = string(key)
 	}
-	return opts, db.ValidArtifactStatePrefix(opts.Prefix)
+	return opts, statestore.ValidArtifactStatePrefix(opts.Prefix)
 }
 
 // ParseIfMatch reads an optional If-Match: "<rev>" (or a bare number); 0 means "only if absent".
@@ -94,7 +94,7 @@ func ParseIfMatch(r *http.Request) (*int64, bool) {
 // StateKeyParam reads the single validated key query parameter.
 func StateKeyParam(r *http.Request) (string, bool) {
 	vals := r.URL.Query()["key"]
-	if len(vals) != 1 || !db.ValidArtifactStateKey(vals[0]) {
+	if len(vals) != 1 || !statestore.ValidArtifactStateKey(vals[0]) {
 		return "", false
 	}
 	return vals[0], true

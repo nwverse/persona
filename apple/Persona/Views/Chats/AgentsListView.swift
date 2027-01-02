@@ -1983,8 +1983,9 @@ nonisolated extension AgentsNeedsYou {
     /// as the phases go, #19617) does not already show. When that section is not drawn (`needsYou` empty, or searching
     /// with `query` non-empty) every phase row is returned. When it is drawn, a phase row whose session the section
     /// represents — its own row (`key`), or a card under another row (`card.sessionKey`, a folded child or side) — is
-    /// left out, so no session is listed twice and no second Needs you total is drawn. A phase row the section leaves
-    /// out (a hidden session kept by Show hidden sessions, which never gets a Needs you row) stays in the bucket.
+    /// left out, so no session is listed twice and no second Needs you total is drawn. The only unrepresented phase
+    /// row kept is a hidden session shown by Show hidden sessions; an all-held or archived session has no Needs you
+    /// row because it is suppressed, and must not reappear in the phase total.
     static func stateNeedsPhaseRows(_ phaseRows: [Session], needsYou: [Row], query: String) -> [Session] {
         guard !needsYou.isEmpty, query.isEmpty else { return phaseRows }
         var represented = Set<SessionKey>()
@@ -1992,6 +1993,6 @@ nonisolated extension AgentsNeedsYou {
             represented.insert(row.key)
             for card in row.cards { represented.insert(card.sessionKey) }
         }
-        return phaseRows.filter { !represented.contains($0.key) }
+        return phaseRows.filter { !represented.contains($0.key) && $0.hiddenByDirectory == true }
     }
 }
