@@ -9,6 +9,7 @@ import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
 import { AgentConsoleTabBar } from './PhoneAgentSettingsPage';
 import { PhoneChatsTrialHost } from './settings/PhoneFirstTrialViews';
+import { ScreenshotWatermarkHost } from './settings/ScreenshotWatermarkViews';
 import { ClientModel } from '../models/ClientModel';
 import { DeviceLook } from '../models/DeviceLook';
 import { PhoneChatsController } from '../models/PhoneChatsController';
@@ -46,6 +47,8 @@ export struct FloatingToastOverlay {
   @Param phoneChatsSelectedKey: string = '';
   @Param phoneChatsBottomRoomVp: number = 0;
   @Param phoneChatsCompactInset: number = 0;
+  @Param screenshotWatermarkLook: DeviceLook | undefined = undefined;
+  @Param screenshotWatermarkIsWide: boolean = false;
   @Event onSelectConsoleTab: (tab: AgentConsoleTab) => void = () => {};
   @Event onPhoneChatsSelectTab: (card: PhoneBarCard) => void = () => {};
   @Event onPhoneChatsBeginDragFromBar: (card: PhoneBarCard) => void = () => {};
@@ -108,6 +111,21 @@ export struct FloatingToastOverlay {
           onOpenAllChats: () => this.onPhoneChatsOpenAllChats(),
           onConfirmEdit: () => this.onPhoneChatsConfirmEdit()
         })
+      }
+      if (this.screenshotWatermarkLook) {
+        Column() {
+          ScreenshotWatermarkHost({
+            look: this.screenshotWatermarkLook,
+            environment: this.env,
+            isWide: this.screenshotWatermarkIsWide,
+            topOffset: this.topOffset
+          })
+        }
+        .width('100%')
+        .height('100%')
+        .alignItems(HorizontalAlign.Center)
+        .justifyContent(FlexAlign.Start)
+        .hitTestBehavior(HitTestMode.Transparent)
       }
     Column({ space: Tokens.spaceS }) {
       if (this.toasts.current) {

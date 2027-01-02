@@ -369,31 +369,39 @@ test('chat appearance options default off, persist apart from the Hub, and resto
   assert.equal(first.composerGlow, false);
   assert.equal(first.returnSends, false);
   assert.equal(first.hapticsEnabled, true);
+  assert.equal(first.screenshotBannerEnabled, true);
   assert.equal(deviceLookBoundary.hapticsEnabled, true);
   const writes = await Promise.all([
     first.setChatInteraction('ui.composerGlow', true),
     first.setChatInteraction('ui.returnSends', true),
-    first.setHapticsEnabled(false)
+    first.setHapticsEnabled(false),
+    first.setScreenshotBannerEnabled(false)
   ]);
-  assert.deepEqual(writes, [true, true, true]);
+  assert.deepEqual(writes, [true, true, true, true]);
   assert.equal(deviceLookBoundary.hapticsEnabled, false);
+  assert.equal(deviceLookBoundary.saved.get('ui.screenshotBanner'), 'false');
   const next = await openModel();
   assert.equal(next.composerGlow, true);
   assert.equal(next.returnSends, true);
   assert.equal(next.hapticsEnabled, false);
+  assert.equal(next.screenshotBannerEnabled, false);
   assert.equal(deviceLookBoundary.hapticsEnabled, false);
   deviceLookBoundary.putError = true;
   assert.equal(await next.setChatInteraction('ui.composerGlow', false), false);
   assert.equal(next.composerGlow, true);
   assert.equal(await next.setHapticsEnabled(true), false);
   assert.equal(next.hapticsEnabled, false);
+  assert.equal(await next.setScreenshotBannerEnabled(true), false);
+  assert.equal(next.screenshotBannerEnabled, false);
   assert.equal(deviceLookBoundary.hapticsEnabled, false);
   assert.equal(await next.setChatInteraction('unsupported', false), false);
   deviceLookBoundary.putError = false;
   assert.equal(await next.setChatInteraction('ui.returnSends', false), true);
   assert.equal(await next.setHapticsEnabled(true), true);
+  assert.equal(await next.setScreenshotBannerEnabled(true), true);
   assert.equal((await openModel()).returnSends, false);
   assert.equal((await openModel()).hapticsEnabled, true);
+  assert.equal((await openModel()).screenshotBannerEnabled, true);
   assert.equal(deviceLookBoundary.hapticsEnabled, true);
   assert.deepEqual(deviceLookBoundary.calls, []);
 });

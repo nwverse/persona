@@ -61,6 +61,7 @@ import { LabsSettingsPage } from './LabsSettingsPage';
 import { AssistantWatchesPage } from './AssistantWatchesPage';
 import { InboxTwinSettingsPage } from './settings/InboxTwinSettingsPage';
 import { MachineScreenActionRow } from './settings/MachineScreenActionRow';
+import { ScreenshotBannerSettingRow } from './settings/ScreenshotWatermarkViews';
 import { isInboxTwinSettingsRoute, parseInboxTwinRouteManager } from '../core/InboxTwinSettings';
 import { IntegrationsV2Page } from './IntegrationsV2Page';
 import { SettingsV2View } from './SettingsV2View';
@@ -4647,7 +4648,7 @@ export struct SettingsPage {
           label: tr('phone_look_conversation_layout'),
           symbol: Symbols.spaces,
           tint: Colors.teal,
-          last: true,
+          last: false,
           identity: 'settings.appearance.conversation-layout',
           action: () => {
             if (this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration())) {
@@ -4655,6 +4656,12 @@ export struct SettingsPage {
             }
           }
         }).accessibilityRole(AccessibilityRoleType.BUTTON)
+        ScreenshotBannerSettingRow({
+          look: this.look,
+          active: this.appearanceCurrent(this.model, this.appearanceRevision, this.model.scope(), this.model.connectionGeneration()),
+          classic: true,
+          identity: 'appearance.screenshot-banner'
+        })
       }
       .width('100%')
       .clip(true)

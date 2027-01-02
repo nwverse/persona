@@ -271,6 +271,42 @@
     {
       "name": "phone_look_return_note",
       "value": "Send with Return; Shift-Return starts a new line"
+    },
+    {
+      "name": "phone_look_screenshot_banner",
+      "value": "Persona Banner in Screenshots"
+    },
+    {
+      "name": "phone_look_screenshot_banner_note",
+      "value": "Screenshots keep the top bar intact and add GitHub and nwverse/persona centered in the status bar when space allows. Saved on this device only."
+    },
+    {
+      "name": "screenshot_watermark_preparing",
+      "value": "Preparing watermarked screenshot…"
+    },
+    {
+      "name": "screenshot_watermark_ready",
+      "value": "Watermarked screenshot ready"
+    },
+    {
+      "name": "screenshot_watermark_share",
+      "value": "Share"
+    },
+    {
+      "name": "screenshot_watermark_save",
+      "value": "Save"
+    },
+    {
+      "name": "screenshot_watermark_saved",
+      "value": "Watermarked screenshot saved"
+    },
+    {
+      "name": "screenshot_watermark_save_failed",
+      "value": "Couldn't save watermarked screenshot"
+    },
+    {
+      "name": "screenshot_watermark_share_failed",
+      "value": "Couldn't share watermarked screenshot"
     }
   ]
 }

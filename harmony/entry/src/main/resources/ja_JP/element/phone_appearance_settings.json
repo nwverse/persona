@@ -271,6 +271,42 @@
     {
       "name": "phone_look_return_note",
       "value": "Returnで送信、Shift + Returnで改行"
+    },
+    {
+      "name": "phone_look_screenshot_banner",
+      "value": "スクリーンショットに Persona のバナーを表示"
+    },
+    {
+      "name": "phone_look_screenshot_banner_note",
+      "value": "スクリーンショット時に上部バーを保ったまま、余白がある場合はステータスバー中央に GitHub と nwverse/persona を添えた画像を生成し、共有・保存できます。この端末にのみ保存されます。"
+    },
+    {
+      "name": "screenshot_watermark_preparing",
+      "value": "透かし入りスクリーンショットを準備中…"
+    },
+    {
+      "name": "screenshot_watermark_ready",
+      "value": "透かし入りスクリーンショットを準備しました"
+    },
+    {
+      "name": "screenshot_watermark_share",
+      "value": "共有"
+    },
+    {
+      "name": "screenshot_watermark_save",
+      "value": "保存"
+    },
+    {
+      "name": "screenshot_watermark_saved",
+      "value": "透かし入りスクリーンショットを保存しました"
+    },
+    {
+      "name": "screenshot_watermark_save_failed",
+      "value": "透かし入りスクリーンショットを保存できませんでした"
+    },
+    {
+      "name": "screenshot_watermark_share_failed",
+      "value": "透かし入りスクリーンショットを共有できませんでした"
     }
   ]
 }

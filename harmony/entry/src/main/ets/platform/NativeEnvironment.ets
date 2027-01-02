@@ -12,6 +12,7 @@ import {
 } from '../core/VisualMorphMatrix';
 import type { FontScaleBand, MorphVisualMetrics, VisualMorphKind } from '../core/VisualMorphMatrix';
 import { resolveActivePaneCountForMorph } from '../core/RuntimeMemoryBudget';
+import { normalizeCutoutRectsPxToVp, type ScreenshotAvoidRect } from '../core/ScreenshotWatermark';
 
 class ViewerSystemBars {
   layoutFull: boolean;
@@ -45,6 +46,10 @@ export class NativeEnvironment {
   @Trace windowWidthPx: number = 0;
   @Trace windowHeightPx: number = 0;
   @Trace windowWidthVp: number = 0;
+  @Trace windowHeightVp: number = 0;
+  @Trace safeTopVp: number = 0;
+  @Trace statusBarHidden: boolean = false;
+  @Trace cutoutRectsVp: ScreenshotAvoidRect[] = [];
   @Trace isFullScreen: boolean = false;
   @Trace isFoldable: boolean = false;
   @Trace foldStatus: number = 0;
@@ -68,6 +73,52 @@ export class NativeEnvironment {
   private foldModeListener: ((mode: display.FoldDisplayMode) => void) | undefined;
   private cachedMorphKey: string = '';
   private cachedMorphMetrics: MorphVisualMetrics | undefined;
+  private screenshotListeners: Set<() => void> = new Set();
+  private windowScreenshotCallback: (() => void) | undefined = undefined;
+
+  currentWindow(): window.Window | undefined {
+    return this.windowRef;
+  }
+
+  subscribeScreenshot(listener: () => void): () => void {
+    this.screenshotListeners.add(listener);
+    this.ensureWindowScreenshotListener();
+    return (): void => {
+      this.screenshotListeners.delete(listener);
+      if (this.screenshotListeners.size === 0) {
+        this.detachWindowScreenshotListener(this.windowRef);
+      }
+    };
+  }
+
+  private ensureWindowScreenshotListener(): void {
+    const win = this.windowRef;
+    if (!win || this.screenshotListeners.size === 0 || this.windowScreenshotCallback) return;
+    const cb = (): void => {
+      if (this.windowRef !== win || this.windowScreenshotCallback !== cb) return;
+      this.screenshotListeners.forEach((listener: () => void) => {
+        try { listener(); } catch (err) {
+          console.warn('env:screenshot_listener', err instanceof Error ? err.name : 'error');
+        }
+      });
+    };
+    try {
+      win.on('screenshot', cb);
+      this.windowScreenshotCallback = cb;
+    } catch (err) {
+      this.windowScreenshotCallback = undefined;
+      console.warn('env:screenshot_on', err instanceof Error ? err.name : 'error');
+    }
+  }
+
+  private detachWindowScreenshotListener(win: window.Window | undefined): void {
+    const cb = this.windowScreenshotCallback;
+    this.windowScreenshotCallback = undefined;
+    if (!win || !cb) return;
+    try { win.off('screenshot', cb); } catch (err) {
+      console.warn('env:screenshot_off', err instanceof Error ? err.name : 'error');
+    }
+  }
 
   viewingOrientation(): window.Orientation {
     const rect = this.windowRef?.getWindowProperties().windowRect;
@@ -198,6 +249,7 @@ export class NativeEnvironment {
       this.keyboardWillHideListener = undefined;
     }
     this.bindFoldListeners();
+    this.ensureWindowScreenshotListener();
     this.refreshWindow();
     this.refreshFoldCapability();
   }
@@ -233,8 +285,9 @@ export class NativeEnvironment {
     this.keyboardWillShowListener = undefined; this.keyboardWillHideListener = undefined;
     this.keyboardHeightPx = 0; this.keyboardTargetHeightPx = 0;
     this.keyboardAnimDurationMs = 0; this.keyboardAnimCurve = -1; this.keyboardAnimParams = [];
-    this.isFullScreen = false; this.windowHeightPx = 0; this.safeBottomInsetPx = 0;
+    this.isFullScreen = false; this.windowHeightPx = 0; this.windowHeightVp = 0; this.safeTopVp = 0; this.statusBarHidden = false; this.cutoutRectsVp = []; this.safeBottomInsetPx = 0;
     this.unbindFoldListeners();
+    this.detachWindowScreenshotListener(value);
     if (!value) return;
     try { value.off('windowSizeChange', this.sizeChanged); value.off('windowRectChange', this.rectChanged); value.off('avoidAreaChange', this.avoidChanged); if (keyboard) value.off('keyboardHeightChange', keyboard); } catch (_) {}
     try { if (willShow) value.off('keyboardWillShow', willShow); } catch (_) {}
@@ -284,16 +337,46 @@ export class NativeEnvironment {
       }
       this.windowWidthPx = nextWidth;
       this.windowHeightPx = nextHeight;
-      if (nextWidth > 0) {
-        const density = this.displayDensity();
-        if (density > 0) {
-          this.windowWidthVp = nextWidth / density;
-        }
+      const density = this.displayDensity();
+      if (density > 0) {
+        if (nextWidth > 0) this.windowWidthVp = nextWidth / density;
+        if (nextHeight > 0) this.windowHeightVp = nextHeight / density;
       }
-      this.safeTopPx = this.windowRef.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect?.height || 0;
+      const systemArea = this.windowRef.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const topPx = systemArea?.topRect?.height || 0;
+      this.safeTopPx = Number.isFinite(topPx) && topPx > 0 ? topPx : 0;
+      this.safeTopVp = density > 0 ? this.safeTopPx / density : 0;
+      const props = this.windowRef.getWindowProperties();
+      this.statusBarHidden = Boolean(props?.isFullScreen) || systemArea?.visible === false;
+      this.cutoutRectsVp = this.readCutoutRectsVp(this.windowRef, density);
       this.isFullScreen = this.windowRef.getWindowStatus() === window.WindowStatusType.FULL_SCREEN;
       this.syncPosture();
     } catch (_) {}
+  }
+
+  private readCutoutRectsVp(win: window.Window, density: number): ScreenshotAvoidRect[] {
+    try {
+      const cutoutType = window.AvoidAreaType?.TYPE_CUTOUT;
+      if (cutoutType === undefined) return [];
+      const area = win.getWindowAvoidArea(cutoutType);
+      if (!area) return [];
+      const raw: ScreenshotAvoidRect[] = [];
+      const candidates: Array<window.Rect | undefined> = [area.topRect, area.leftRect, area.rightRect, area.bottomRect];
+      for (let i = 0; i < candidates.length; i++) {
+        const r = candidates[i];
+        if (r && Number.isFinite(r.width) && Number.isFinite(r.height) && r.width > 0 && r.height > 0) {
+          raw.push({
+            left: Number.isFinite(r.left) ? r.left : 0,
+            top: Number.isFinite(r.top) ? r.top : 0,
+            width: r.width,
+            height: r.height
+          });
+        }
+      }
+      return normalizeCutoutRectsPxToVp(raw, density);
+    } catch (_) {
+      return [];
+    }
   }
 
   @Trace nativeHoverAvailable: boolean = false;

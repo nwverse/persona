@@ -17,6 +17,7 @@ const HIDDEN_CHAT_TOOLS_KEY: string = 'ui.hiddenChatTools';
 const STORAGE_KEY: string = 'device-look';
 const SIDEBAR_CONVERSATION_TREE_KEY: string = 'ui.sidebarConversationTree';
 const PHONE_CHATS_ENABLED_KEY: string = 'labs.phoneChats';
+const SCREENSHOT_BANNER_KEY: string = 'ui.screenshotBanner';
 const BUILTIN_ID: string = 'persona';
 const BUILTIN_KEY: string = 'builtin:persona';
 const MAX_AVATAR_BYTES: number = DEVICE_LOOK_MAX_AVATAR_BYTES;
@@ -63,6 +64,7 @@ export class DeviceLook {
   @Trace composerGlow: boolean = false;
   @Trace returnSends: boolean = false;
   @Trace hapticsEnabled: boolean = true;
+  @Trace screenshotBannerEnabled: boolean = true;
   @Trace sidebarConversationTreeEnabled: boolean = true;
   @Trace phoneChatsEnabled: boolean = false;
   @Trace avatars: DeviceLookAvatar[] = [new DeviceLookAvatar(BUILTIN_ID, 'Mochi')];
@@ -120,6 +122,8 @@ export class DeviceLook {
     this.returnSends = await store.get('ui.returnSends').catch(() => '') === 'true';
     this.hapticsEnabled = (await store.get('ui.hapticsEnabled').catch(() => '')) !== 'false';
     Haptics.setEnabled(this.hapticsEnabled);
+    const savedScreenshotBanner = (await store.get(SCREENSHOT_BANNER_KEY).catch(() => '')).trim().toLowerCase();
+    this.screenshotBannerEnabled = savedScreenshotBanner !== 'false' && savedScreenshotBanner !== '0' && savedScreenshotBanner !== 'off';
     this.savedSidebarConversationTree = (await store.get(SIDEBAR_CONVERSATION_TREE_KEY).catch(() => '')) !== 'false';
     this.publishSidebarConversationTree(this.savedSidebarConversationTree);
     const savedPhoneChatsRaw = (await store.get(PHONE_CHATS_ENABLED_KEY).catch(() => '')).trim().toLowerCase();
@@ -330,6 +334,10 @@ export class DeviceLook {
     return this.setChatInteraction('ui.hapticsEnabled', on);
   }
 
+  async setScreenshotBannerEnabled(on: boolean): Promise<boolean> {
+    return this.setChatInteraction(SCREENSHOT_BANNER_KEY, on);
+  }
+
   subscribeSidebarConversationTree(listener: (enabled: boolean) => void): () => void {
     this.sidebarConversationTreeListeners.add(listener);
     return (): void => { this.sidebarConversationTreeListeners.delete(listener); };
@@ -444,7 +452,7 @@ export class DeviceLook {
   }
 
   async setChatInteraction(key: string, value: boolean): Promise<boolean> {
-    if (!this.ready || (key !== 'ui.composerGlow' && key !== 'ui.returnSends' && key !== 'ui.hapticsEnabled')) return false;
+    if (!this.ready || (key !== 'ui.composerGlow' && key !== 'ui.returnSends' && key !== 'ui.hapticsEnabled' && key !== SCREENSHOT_BANNER_KEY)) return false;
     const task = this.commitTail.then(async (): Promise<boolean> => {
       const store = this.storage;
       if (!store) return false;
@@ -452,13 +460,16 @@ export class DeviceLook {
         ? this.composerGlow
         : key === 'ui.returnSends'
           ? this.returnSends
-          : this.hapticsEnabled;
+          : key === SCREENSHOT_BANNER_KEY
+            ? this.screenshotBannerEnabled
+            : this.hapticsEnabled;
       if (prior === value) {
         if (key === 'ui.hapticsEnabled') Haptics.setEnabled(value);
         return true;
       }
       if (key === 'ui.composerGlow') this.composerGlow = value;
       else if (key === 'ui.returnSends') this.returnSends = value;
+      else if (key === SCREENSHOT_BANNER_KEY) this.screenshotBannerEnabled = value;
       else {
         this.hapticsEnabled = value;
         Haptics.setEnabled(value);
@@ -470,6 +481,7 @@ export class DeviceLook {
       } catch (_) {
         if (key === 'ui.composerGlow') this.composerGlow = prior;
         else if (key === 'ui.returnSends') this.returnSends = prior;
+        else if (key === SCREENSHOT_BANNER_KEY) this.screenshotBannerEnabled = prior;
         else {
           this.hapticsEnabled = prior;
           Haptics.setEnabled(prior);

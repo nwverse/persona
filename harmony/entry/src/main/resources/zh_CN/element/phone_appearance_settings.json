@@ -271,6 +271,42 @@
     {
       "name": "phone_look_return_note",
       "value": "回车直接发送，Shift + 回车换行"
+    },
+    {
+      "name": "phone_look_screenshot_banner",
+      "value": "截屏时显示 Persona 标识"
+    },
+    {
+      "name": "phone_look_screenshot_banner_note",
+      "value": "在移动端截屏时保持原顶栏不动，空间允许时在顶部状态栏居中叠加 GitHub 与 nwverse/persona 水印副本，支持一键分享或保存。仅保存在本机。"
+    },
+    {
+      "name": "screenshot_watermark_preparing",
+      "value": "正在生成带水印截屏…"
+    },
+    {
+      "name": "screenshot_watermark_ready",
+      "value": "带水印截屏已就绪"
+    },
+    {
+      "name": "screenshot_watermark_share",
+      "value": "分享"
+    },
+    {
+      "name": "screenshot_watermark_save",
+      "value": "保存"
+    },
+    {
+      "name": "screenshot_watermark_saved",
+      "value": "已保存带水印截屏"
+    },
+    {
+      "name": "screenshot_watermark_save_failed",
+      "value": "无法保存带水印截屏"
+    },
+    {
+      "name": "screenshot_watermark_share_failed",
+      "value": "无法分享带水印截屏"
     }
   ]
 }
