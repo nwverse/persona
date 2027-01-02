@@ -570,6 +570,28 @@ class HttpTasksApiTest {
                 server.enqueue(MockResponse().setBody("""{"items":[],"older_cursor":"","watermark":"2026-12-20T10:00:01Z"}"""))
                 requireNotNull(api.feedPages("c-legacy").tail())
                 assertNull(server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
+
+                // Ordinary non-tail feed read also requests timeline_meta=1 and decodes today_briefing / task_done_notice verdicts.
+                val briefingAndNoticeJson = """{"items":[
+                    {"id":"today-1","conversation":"c1","at":"2026-12-20T09:00:00Z","kind":"today","ref":"2026-12-20","body":{"date":"2026-12-20"}},
+                    {"id":"notice-1","conversation":"c1","at":"2026-12-20T09:05:00Z","kind":"notice","body":{"text":"Build failed","state":"failed"}}
+                ],"timeline_entries":[
+                    {"id":"feed:today-1","class_id":"today_briefing","eligibility":"movable","anchor":{"source_kind":"feed","item_id":"today-1"}},
+                    {"id":"feed:notice-1","class_id":"task_done_notice","eligibility":"locked_outside","lock_reason":"failure_or_alert","anchor":{"source_kind":"feed","item_id":"notice-1"}}
+                ]}"""
+                server.enqueue(MockResponse().setBody(briefingAndNoticeJson))
+                val full = api.feed("c1", null)
+                assertEquals("1", server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
+                assertEquals(2, full.timelineEntries.size)
+                assertEquals(persona.core.contracts.generated.TimelineEntryClass.TodayBriefing, full.timelineEntries[0].classId)
+                assertEquals(persona.core.contracts.generated.TimelineEligibility.Movable, full.timelineEntries[0].eligibility)
+                assertEquals(persona.core.contracts.generated.TimelineEntryClass.TaskDoneNotice, full.timelineEntries[1].classId)
+                assertEquals(persona.core.contracts.generated.TimelineEligibility.LockedOutside, full.timelineEntries[1].eligibility)
+                assertEquals(persona.core.contracts.generated.TimelineLockReason.FailureOrAlert, full.timelineEntries[1].lockReason)
+
+                server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+                api.feed("c-legacy", null)
+                assertNull(server.takeRequest().requestUrl?.queryParameter("timeline_meta"))
             }
         } finally { choice.reset(); choice.forgetItems() }
     }

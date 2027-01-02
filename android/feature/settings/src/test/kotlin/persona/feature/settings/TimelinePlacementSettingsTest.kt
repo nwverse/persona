@@ -610,4 +610,81 @@ class TimelinePlacementSettingsTest {
         rule.onNodeWithTag("timeline-takeover-error")
             .assertTextEquals("Couldn't confirm the change. Review the current choice and try again.")
     }
+
+    @Test fun catalogWithoutRetiredClassesListsBriefingAndNoticeAndPreservesSavedRetiredLabels() {
+        val snapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                owner = owner,
+                revision = UIPlacementRevision("rev-16"),
+                timeline = UIPlacementTimelineSection(
+                    adopted = false,
+                    overrides = listOf(
+                        UIPlacementTimelineBucket(
+                            scope = phone,
+                            entries = listOf(
+                                UIPlacementTimelineEntry(
+                                    UIPlacementTimelineClassID.ModeChange,
+                                    UIPlacementTimelinePosition.Inside,
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            recommendation = UIPlacementRecommendation(
+                digest = "timeline-digest-16",
+                timeline = UIPlacementTimelineRecommendation(
+                    catalog = listOf(
+                        UIPlacementTimelineCatalogEntry(
+                            classId = UIPlacementTimelineClassID.Supervision,
+                            hosts = listOf("android", "web"),
+                            defaultPosition = UIPlacementTimelinePosition.Inside,
+                        ),
+                        UIPlacementTimelineCatalogEntry(
+                            classId = UIPlacementTimelineClassID.TaskDoneNotice,
+                            hosts = listOf("android", "web"),
+                            defaultPosition = UIPlacementTimelinePosition.Inside,
+                        ),
+                        UIPlacementTimelineCatalogEntry(
+                            classId = UIPlacementTimelineClassID.TodayBriefing,
+                            hosts = listOf("android", "web"),
+                            defaultPosition = UIPlacementTimelinePosition.Outside,
+                        ),
+                    ),
+                ),
+            ),
+            effectiveTimeline = listOf(
+                UIPlacementTimelineBucket(
+                    scope = phone,
+                    entries = listOf(
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.Supervision, UIPlacementTimelinePosition.Inside),
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.TaskDoneNotice, UIPlacementTimelinePosition.Inside),
+                        UIPlacementTimelineEntry(UIPlacementTimelineClassID.TodayBriefing, UIPlacementTimelinePosition.Outside),
+                    ),
+                ),
+            ),
+            timelineV2 = true,
+        )
+        val editor = FakeEditor(snapshot)
+        render(editor)
+
+        rule.onNodeWithText("Timeline").performClick()
+        rule.onNodeWithText("Today's briefing").assertExists()
+        rule.onNodeWithText("Task completion notices").assertExists()
+        // Retired non-foldable classes omitted from the server catalog must not appear in settings.
+        rule.onNodeWithText("Mode changes").assertDoesNotExist()
+        rule.onNodeWithText("Compaction recaps").assertDoesNotExist()
+
+        // Editing Today's briefing to Background group still shows a localized label for saved retired overrides in takeover.
+        rule.onNodeWithText("Today's briefing").performClick()
+        choice("Background group").performClick()
+        rule.onNodeWithText("Android phone · Mode changes: Background group").assertExists()
+        rule.onNodeWithText("Apply to all assistants").performClick()
+        rule.waitForIdle()
+
+        val setPos = editor.patches.single().operations[1] as UIPlacementSetTimelinePosition
+        assertEquals(phone, setPos.scope)
+        assertEquals(UIPlacementTimelineClassID.TodayBriefing, setPos.classId)
+        assertEquals(UIPlacementTimelinePosition.Inside, setPos.position)
+    }
 }

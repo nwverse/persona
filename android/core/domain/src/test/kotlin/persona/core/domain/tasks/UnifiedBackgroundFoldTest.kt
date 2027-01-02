@@ -1,7 +1,9 @@
 package persona.core.domain.tasks
 
+import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -1388,5 +1390,256 @@ class UnifiedBackgroundFoldTest {
             assertTrue("grouping=$grouping must not merge mixed/single rounds", groups(lines).isEmpty())
             assertEquals(listOf("bg-u10", "bg-u20"), rounds(lines).map { it.id })
         }
+    }
+
+    private fun feedCard(
+        id: String,
+        second: Int,
+        kind: String,
+        body: kotlinx.serialization.json.JsonObject,
+        ref: String? = null,
+    ) = FeedItem(
+        id = id,
+        conversation = "c1",
+        at = "2026-12-20T10:00:${second.toString().padStart(2, '0')}Z",
+        kind = kind,
+        ref = ref,
+        body = body,
+    )
+
+    private fun cleanTodayBody(date: String = "2026-12-20") = buildJsonObject {
+        put("date", date)
+        putJsonArray("done") {
+            addJsonObject {
+                put("id", "todo-done-1")
+                put("title", "Weekly backup")
+            }
+        }
+    }
+
+    private fun cleanBriefBody() = buildJsonObject {
+        put("title", "Morning briefing")
+        put("at", "2026-12-20T09:00:00Z")
+    }
+
+    private fun doneNoticeBody(text: String = "Build artifacts verified.") = buildJsonObject {
+        put("text", text)
+        put("state", "done")
+    }
+
+    private fun feedVerdict(
+        itemId: String,
+        classId: TimelineEntryClass,
+        eligibility: TimelineEligibility = TimelineEligibility.Movable,
+        lockReason: TimelineLockReason? = null,
+    ) = TimelineEntryMeta(
+        id = TimelineEntryID("feed:$itemId"),
+        classId = classId,
+        eligibility = eligibility,
+        lockReason = lockReason,
+        anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID(itemId)),
+    )
+
+    @Test fun todayBriefingAndTaskDoneNoticeJoinBackgroundGroupWhenInsideAndMovable() {
+        val items = listOf(
+            user(1, "Owner first"), reply(2, "Answer to First"),
+            user(50, "Owner second"), reply(51, "Answer to Second"),
+        )
+        val doneNotice = feedCard("done-1", 20, "notice", doneNoticeBody())
+        val cleanToday = feedCard("today-ok", 21, "today", cleanTodayBody(), ref = "2026-12-20")
+        val cleanBrief = feedCard("brief-ok", 22, "brief", cleanBriefBody())
+        val insideAll = setOf(TimelineEntryClass.TodayBriefing, TimelineEntryClass.TaskDoneNotice)
+        val verdicts = listOf(
+            feedVerdict("done-1", TimelineEntryClass.TaskDoneNotice),
+            feedVerdict("today-ok", TimelineEntryClass.TodayBriefing),
+            feedVerdict("brief-ok", TimelineEntryClass.TodayBriefing),
+        )
+
+        // 1. Standalone today briefing folds into a 1-member group and expands back to the original card.
+        val soloPolicy = TimelineReadPolicy(
+            scope = UIPlacementScope("android:compact"),
+            insideClasses = setOf(TimelineEntryClass.TodayBriefing),
+            valid = true,
+            grouping = UIPlacementTimelineGrouping.Adjacent,
+        )
+        val soloFolding = BackgroundFolding(unified = true, timelinePolicy = soloPolicy)
+        val soloRaw = AssistantConversation.project(chatLines(items.map(::LineItem), LineOptions()).lines, items, soloFolding, inline = true).foreground
+        val soloInterleaved = AssistantTaskCards.lines(soloRaw, listOf(cleanToday), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+        val soloCoalesced = coalesceBackgroundLines(soloInterleaved, soloFolding, feedTimelineEntries = listOf(verdicts[1]))
+        val soloGroup = groups(soloCoalesced).single()
+        assertEquals(1, soloGroup.count)
+        assertEquals(listOf("feed-today-ok"), soloGroup.members.map { it.id })
+        assertEquals(listOf(BackgroundFoldCategories.NOTICE to 1), soloGroup.counts.map { it.kind to it.count })
+        assertFalse(soloGroup.open)
+        assertTrue(soloCoalesced.none { ((it as? ChatLine.Extra)?.payload as? AssistantExtra.Feed)?.item?.id == "today-ok" })
+
+        val soloExpanded = coalesceBackgroundLines(soloInterleaved, soloFolding.copy(open = setOf(soloGroup.id)), feedTimelineEntries = listOf(verdicts[1]))
+        val expandedFeed = soloExpanded.mapNotNull { ((it as? ChatLine.Extra)?.payload as? AssistantExtra.Feed)?.item }
+        assertEquals(listOf(cleanToday), expandedFeed)
+
+        // Reveal by item id also opens the group automatically.
+        val soloRevealed = coalesceBackgroundLines(soloInterleaved, soloFolding.copy(reveal = "today-ok"), feedTimelineEntries = listOf(verdicts[1]))
+        assertTrue(groups(soloRevealed).single().open)
+
+        // 2. Standalone task_done_notice folds into a 1-member group.
+        val noticePolicy = TimelineReadPolicy(
+            scope = UIPlacementScope("android:compact"),
+            insideClasses = setOf(TimelineEntryClass.TaskDoneNotice),
+            valid = true,
+            grouping = UIPlacementTimelineGrouping.Adjacent,
+        )
+        val noticeFolding = BackgroundFolding(unified = true, timelinePolicy = noticePolicy)
+        val noticeInterleaved = AssistantTaskCards.lines(soloRaw, listOf(doneNotice), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+        val noticeCoalesced = coalesceBackgroundLines(noticeInterleaved, noticeFolding, feedTimelineEntries = listOf(verdicts[0]))
+        val noticeGroup = groups(noticeCoalesced).single()
+        assertEquals(1, noticeGroup.count)
+        assertEquals(listOf("feed-done-1"), noticeGroup.members.map { it.id })
+
+        // 3. Adjacent merges notice + today + brief into one chronological group; SameClass splits by class; Single keeps each separate.
+        val adjacentPolicy = TimelineReadPolicy(UIPlacementScope("android:compact"), insideAll, valid = true, grouping = UIPlacementTimelineGrouping.Adjacent)
+        val adjacentFolding = BackgroundFolding(unified = true, timelinePolicy = adjacentPolicy)
+        val multiInterleaved = AssistantTaskCards.lines(soloRaw, listOf(doneNotice, cleanToday, cleanBrief), emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+        val adjacentCoalesced = coalesceBackgroundLines(multiInterleaved, adjacentFolding, feedTimelineEntries = verdicts)
+        val adjacentGroup = groups(adjacentCoalesced).single()
+        assertEquals(3, adjacentGroup.count)
+        assertEquals(listOf("feed-done-1", "feed-today-ok", "feed-brief-ok"), adjacentGroup.members.map { it.id })
+
+        val sameClassPolicy = TimelineReadPolicy(UIPlacementScope("android:compact"), insideAll, valid = true, grouping = UIPlacementTimelineGrouping.SameClass)
+        val sameClassCoalesced = coalesceBackgroundLines(multiInterleaved, BackgroundFolding(unified = true, timelinePolicy = sameClassPolicy), feedTimelineEntries = verdicts)
+        val sameClassGroups = groups(sameClassCoalesced)
+        assertEquals(2, sameClassGroups.size)
+        assertEquals(listOf("feed-done-1"), sameClassGroups[0].members.map { it.id })
+        assertEquals(listOf("feed-today-ok", "feed-brief-ok"), sameClassGroups[1].members.map { it.id })
+
+        val singlePolicy = TimelineReadPolicy(UIPlacementScope("android:compact"), insideAll, valid = true, grouping = UIPlacementTimelineGrouping.Single)
+        val singleCoalesced = coalesceBackgroundLines(multiInterleaved, BackgroundFolding(unified = true, timelinePolicy = singlePolicy), feedTimelineEntries = verdicts)
+        val singleGroups = groups(singleCoalesced)
+        assertEquals(3, singleGroups.size)
+        assertEquals(listOf(listOf("feed-done-1"), listOf("feed-today-ok"), listOf("feed-brief-ok")), singleGroups.map { g -> g.members.map { it.id } })
+    }
+
+    @Test fun todayBriefingAndTaskDoneNoticeStayOnTimelineWhenLockedFailedPendingMissingOutsideOrUnadopted() {
+        val items = listOf(user(1, "Owner"), reply(2, "Ack"), user(50, "Later"))
+        val cleanToday = feedCard("today-clean", 10, "today", cleanTodayBody(), ref = "2026-12-20")
+        val failedToday = feedCard(
+            "today-failed",
+            11,
+            "today",
+            buildJsonObject {
+                put("date", "2026-12-20")
+                put("failed_total", 1)
+                putJsonArray("failed") {
+                    addJsonObject { put("id", "t2"); put("title", "Nightly sync broke") }
+                }
+            },
+            ref = "2026-12-20",
+        )
+        val pendingToday = feedCard(
+            "today-pending",
+            12,
+            "today",
+            buildJsonObject {
+                put("date", "2026-12-20")
+                put("unread", 2)
+                putJsonArray("waiting") { addJsonObject { put("id", "t3"); put("title", "Approve deploy") } }
+            },
+            ref = "2026-12-20",
+        )
+        val cleanNotice = feedCard("notice-clean", 13, "notice", doneNoticeBody())
+        val failedNotice = feedCard("notice-failed", 14, "notice", buildJsonObject { put("text", "Build failed"); put("state", "failed") })
+        val pendingNotice = feedCard("notice-pending", 15, "notice", buildJsonObject { put("text", "Still running"); put("state", "pending") })
+        val plainNotice = feedCard("notice-plain", 16, "notice", buildJsonObject { put("text", "Free text without state") })
+        val errorNotice = feedCard("notice-err", 17, "notice", buildJsonObject { put("text", "Alert"); put("state", "done"); put("is_error", true) })
+
+        val insideAll = setOf(TimelineEntryClass.TodayBriefing, TimelineEntryClass.TaskDoneNotice)
+        val adoptedPolicy = TimelineReadPolicy(UIPlacementScope("android:compact"), insideAll, valid = true, grouping = UIPlacementTimelineGrouping.Adjacent)
+        val baseLines = AssistantConversation.project(
+            chatLines(items.map(::LineItem), LineOptions()).lines,
+            items,
+            BackgroundFolding(unified = true, timelinePolicy = adoptedPolicy),
+            inline = true,
+        ).foreground
+
+        fun visibleFeedIds(
+            cards: List<FeedItem>,
+            policy: TimelineReadPolicy?,
+            verdicts: List<TimelineEntryMeta>,
+        ): Pair<List<UnifiedBackgroundGroup>, List<String>> {
+            val folding = BackgroundFolding(unified = true, timelinePolicy = policy)
+            val interleaved = AssistantTaskCards.lines(baseLines, cards, emptyMap(), emptyList(), inline = true, zone = java.time.ZoneOffset.UTC)
+            val out = coalesceBackgroundLines(interleaved, folding, feedTimelineEntries = verdicts)
+            val shown = out.mapNotNull { ((it as? ChatLine.Extra)?.payload as? AssistantExtra.Feed)?.item?.id }
+            return groups(out) to shown
+        }
+
+        // 1. Locked verdicts (failure_or_alert, pending, incomplete, owner_content) keep both classes on timeline.
+        val lockedVerdicts = listOf(
+            feedVerdict("today-clean", TimelineEntryClass.TodayBriefing, TimelineEligibility.LockedOutside, TimelineLockReason.FailureOrAlert),
+            feedVerdict("notice-clean", TimelineEntryClass.TaskDoneNotice, TimelineEligibility.LockedOutside, TimelineLockReason.Pending),
+        )
+        val (lockedGroups, lockedShown) = visibleFeedIds(listOf(cleanToday, cleanNotice), adoptedPolicy, lockedVerdicts)
+        assertTrue(lockedGroups.isEmpty())
+        assertEquals(listOf("today-clean", "notice-clean"), lockedShown)
+
+        // 2. Failed, pending, unread, error, or stateless bodies stay visible even if a stale movable verdict is present.
+        val bodyUnsafeCards = listOf(failedToday, pendingToday, failedNotice, pendingNotice, plainNotice, errorNotice)
+        val unsafeMovableVerdicts = listOf(
+            feedVerdict("today-failed", TimelineEntryClass.TodayBriefing),
+            feedVerdict("today-pending", TimelineEntryClass.TodayBriefing),
+            feedVerdict("notice-failed", TimelineEntryClass.TaskDoneNotice),
+            feedVerdict("notice-pending", TimelineEntryClass.TaskDoneNotice),
+            feedVerdict("notice-plain", TimelineEntryClass.TaskDoneNotice),
+            feedVerdict("notice-err", TimelineEntryClass.TaskDoneNotice),
+        )
+        val (unsafeGroups, unsafeShown) = visibleFeedIds(bodyUnsafeCards, adoptedPolicy, unsafeMovableVerdicts)
+        assertTrue("Unsafe bodies must never fold even with stale movable verdicts", unsafeGroups.isEmpty())
+        assertEquals(bodyUnsafeCards.map { it.id }, unsafeShown)
+
+        // 3. Missing verdict (older hub / live push without verdict) keeps both classes on timeline.
+        val (missingGroups, missingShown) = visibleFeedIds(listOf(cleanToday, cleanNotice), adoptedPolicy, emptyList())
+        assertTrue(missingGroups.isEmpty())
+        assertEquals(listOf("today-clean", "notice-clean"), missingShown)
+
+        // 4. Policy placing both classes outside keeps them on timeline even with movable verdicts.
+        val outsidePolicy = TimelineReadPolicy(
+            scope = UIPlacementScope("android:compact"),
+            insideClasses = setOf(TimelineEntryClass.Supervision),
+            valid = true,
+            grouping = UIPlacementTimelineGrouping.Adjacent,
+        )
+        val movableVerdicts = listOf(
+            feedVerdict("today-clean", TimelineEntryClass.TodayBriefing),
+            feedVerdict("notice-clean", TimelineEntryClass.TaskDoneNotice),
+        )
+        val (outsideGroups, outsideShown) = visibleFeedIds(listOf(cleanToday, cleanNotice), outsidePolicy, movableVerdicts)
+        assertTrue(outsideGroups.isEmpty())
+        assertEquals(listOf("today-clean", "notice-clean"), outsideShown)
+
+        // 5. Unadopted policy (timelinePolicy == null) keeps both classes on timeline (Principle 1: Defaults first).
+        val (unadoptedGroups, unadoptedShown) = visibleFeedIds(listOf(cleanToday, cleanNotice), null, movableVerdicts)
+        assertTrue(unadoptedGroups.isEmpty())
+        assertEquals(listOf("today-clean", "notice-clean"), unadoptedShown)
+
+        // 6. Invalid policy (valid == false) and mismatched kind/class or conflicting verdicts fail closed.
+        val invalidPolicy = adoptedPolicy.copy(valid = false)
+        val (invalidGroups, invalidShown) = visibleFeedIds(listOf(cleanToday, cleanNotice), invalidPolicy, movableVerdicts)
+        assertTrue(invalidGroups.isEmpty())
+        assertEquals(listOf("today-clean", "notice-clean"), invalidShown)
+
+        val mismatchedVerdicts = listOf(
+            feedVerdict("today-clean", TimelineEntryClass.TaskDoneNotice),
+            feedVerdict("notice-clean", TimelineEntryClass.TodayBriefing),
+        )
+        val (mismatchGroups, mismatchShown) = visibleFeedIds(listOf(cleanToday, cleanNotice), adoptedPolicy, mismatchedVerdicts)
+        assertTrue(mismatchGroups.isEmpty())
+        assertEquals(listOf("today-clean", "notice-clean"), mismatchShown)
+
+        val conflictingVerdicts = listOf(
+            feedVerdict("today-clean", TimelineEntryClass.TodayBriefing),
+            feedVerdict("today-clean", TimelineEntryClass.TaskDoneNotice),
+        )
+        val (conflictGroups, conflictShown) = visibleFeedIds(listOf(cleanToday), adoptedPolicy, conflictingVerdicts)
+        assertTrue(conflictGroups.isEmpty())
+        assertEquals(listOf("today-clean"), conflictShown)
     }
 }

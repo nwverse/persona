@@ -22,6 +22,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.AssistantFeedEvent
@@ -1823,6 +1824,83 @@ class FeedTailTest {
                 )
             }
         }
+    }
+
+    @Test fun livePushBodyUpdateWithoutVerdictInvalidatesCachedBriefingAndNoticeVerdicts() = runBlocking {
+        val cleanToday = FeedItem(
+            id = "today-1",
+            conversation = "c",
+            at = now.minusSeconds(20).toString(),
+            kind = "today",
+            ref = "2026-11-20",
+            body = buildJsonObject { put("date", "2026-11-20") },
+        )
+        val cleanNotice = FeedItem(
+            id = "notice-1",
+            conversation = "c",
+            at = now.minusSeconds(10).toString(),
+            kind = "notice",
+            body = buildJsonObject { put("text", "Build verified"); put("state", "done") },
+        )
+        val todayMeta = TimelineEntryMeta(
+            id = TimelineEntryID("feed:today-1"),
+            classId = TimelineEntryClass.TodayBriefing,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("today-1")),
+        )
+        val noticeMeta = TimelineEntryMeta(
+            id = TimelineEntryID("feed:notice-1"),
+            classId = TimelineEntryClass.TaskDoneNotice,
+            eligibility = TimelineEligibility.Movable,
+            anchor = TimelineAnchor(sourceKind = TimelineSourceKind.Feed, itemId = TimelineItemID("notice-1")),
+        )
+        val hub = object : TasksApi by Hub(emptyList()) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override val owner = "assistant"
+                override suspend fun tail(cursor: String?): FeedTail? = null
+                override suspend fun read(since: String?, cursor: String?) = FeedResponse(
+                    items = listOf(cleanToday, cleanNotice),
+                    timelineEntries = listOf(todayMeta, noticeMeta),
+                    watermark = now.toString(),
+                )
+            }
+        }
+        val store = store(hub)
+        store.open()
+
+        val initialById = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertEquals(todayMeta, initialById["today-1"])
+        assertEquals(noticeMeta, initialById["notice-1"])
+
+        // Idempotent replay with identical body preserves cached verdict.
+        connection.events.emit(AssistantFeedEvent("c", cleanNotice, "assistant", emptyList()))
+        assertEquals(
+            noticeMeta,
+            store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }["notice-1"],
+        )
+
+        // Live body update without timeline_entries clears the stale movable verdict immediately (fail-closed).
+        val failedNotice = cleanNotice.copy(body = buildJsonObject { put("text", "Build corrupt"); put("state", "failed") })
+        connection.events.emit(AssistantFeedEvent("c", failedNotice, "assistant", emptyList()))
+        val afterNoticeFail = store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }
+        assertNull(afterNoticeFail["notice-1"])
+        assertEquals(todayMeta, afterNoticeFail["today-1"])
+
+        // Same for Today briefing when a failure is pushed live without timeline_entries.
+        val failedToday = cleanToday.copy(body = buildJsonObject { put("date", "2026-11-20"); put("failed_total", 1) })
+        connection.events.emit(AssistantFeedEvent("c", failedToday, "assistant", emptyList()))
+        assertTrue(store.feedTimelineEntries.value["c"].isNullOrEmpty())
+
+        // Pushing a fresh locked verdict alongside the update stores the authoritative locked entry.
+        val lockedNoticeMeta = noticeMeta.copy(
+            eligibility = TimelineEligibility.LockedOutside,
+            lockReason = TimelineLockReason.FailureOrAlert,
+        )
+        connection.events.emit(AssistantFeedEvent("c", failedNotice, "assistant", listOf(lockedNoticeMeta)))
+        assertEquals(
+            lockedNoticeMeta,
+            store.feedTimelineEntries.value["c"].orEmpty().associateBy { it.anchor.itemId?.raw }["notice-1"],
+        )
     }
 
     private companion object {

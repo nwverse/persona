@@ -2030,6 +2030,20 @@ class TasksStore(
         }
     }
 
+    /** Called holding [feedLock]: clears any cached feed timeline verdict for [itemId] when a body update arrives without one. */
+    private fun removeFeedTimelineEntry(conversation: String, itemId: String) {
+        if (conversation.isBlank() || itemId.isBlank()) return
+        _feedTimelineEntries.update { held ->
+            val entries = held[conversation] ?: return@update held
+            val filtered = entries.filterNot { it.anchor.itemId?.raw == itemId }
+            when {
+                filtered.size == entries.size -> held
+                filtered.isEmpty() -> held - conversation
+                else -> held + (conversation to filtered)
+            }
+        }
+    }
+
     /** Called holding [feedLock]: prunes retained feed `timeline_entries` to item ids still held in [feeds]. */
     private fun pruneFeedTimelineEntries(feeds: Map<String, List<FeedItem>>) {
         _feedTimelineEntries.update { held ->
@@ -2457,10 +2471,16 @@ class TasksStore(
         val (moved, reproject, room) = synchronized(feedLock) {
             val owner = api.feedPages(item.conversation).owner
             feedChanges.note(toldKey(owner, item.id))
+            val previousItem = _feeds.value[item.conversation]?.firstOrNull { it.id == item.id }
             val existingMetaByKey = _feedTimelineEntries.value[item.conversation].orEmpty()
                 .groupBy { it.anchor.itemId?.raw?.takeIf(String::isNotBlank) ?: it.id.raw }
             received(listOf(item))
             var needsReproject = false
+            if (previousItem != null && previousItem.body != item.body &&
+                timelineEntries.none { it.anchor.itemId?.raw == item.id }
+            ) {
+                removeFeedTimelineEntry(item.conversation, item.id)
+            }
             if (timelineEntries.isNotEmpty()) {
                 val pendingTodoReproject = item.conversation in fullFeedReads ||
                     item.conversation in todoTimelineReprojectConversations ||
