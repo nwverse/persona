@@ -165,7 +165,7 @@ func (c *Component) DirectionExists(ctx context.Context, id assistantwire.Extern
 		return true, nil
 	}
 	// A newly named leader can be in settings before the direction book is reconciled.
-	leaders, ok := c.host.Leaders(ctx)
+	leaders, ok := c.savedLeaderIDs(ctx)
 	if !ok {
 		return false, errors.New("could not read direction membership")
 	}
@@ -177,7 +177,7 @@ func (x externalSourceRoutes) deleteBinding(w http.ResponseWriter, r *http.Reque
 		x.storeError(w, err)
 		return
 	}
-	x.service.host.TodosChanged(r.Context())
+	x.service.todosChanged(r.Context())
 	w.WriteHeader(http.StatusNoContent)
 }
 

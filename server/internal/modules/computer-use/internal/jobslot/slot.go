@@ -119,6 +119,17 @@ func (s *Slot) CancelInstall() bool {
 	return true
 }
 
+// Cancel stops the running job of any kind, reporting whether one was running.
+func (s *Slot) Cancel() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if j := s.job; j == nil || j.State != "running" {
+		return false
+	}
+	s.cancel()
+	return true
+}
+
 // Reset cancels any running job and clears the slot, so a later job starts
 // fresh. It is for test teardown (the slots are process singletons); production
 // code cancels a job through CancelInstall.

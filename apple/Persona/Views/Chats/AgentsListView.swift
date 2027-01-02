@@ -135,6 +135,8 @@ struct AgentsList: View {
     #if DEBUG && os(iOS)
     @State var sortShadow = AgentSortShadowObserver()
     #endif
+    /// The DEBUG Needs You shadow: an empty stub outside Debug iOS, so production never waits for it.
+    @State var needsYouShadow = NeedsYouShadowObserver()
 
     /// The machines and agents the rows name, as the body last saw them (`Lookup`).
     @State var lookup = Lookup()
@@ -288,6 +290,18 @@ struct AgentsList: View {
         #endif
     }
 
+    /// Submits the complete Needs You snapshot to the DEBUG shadow; the stub returns immediately on every other build.
+    @discardableResult
+    func needsYouShadowSubmit(sessions: [Session], interactions: [Interaction]) -> Int {
+        guard needsYouShadow.enabled else { return 0 }
+        let group = model.hub?.group ?? ""
+        let mutes = model.pinsStore(group)?.mutes ?? Pins()
+        let quiet = Set(sessions.filter { model.isQuiet($0) }.map { AppModel.pinKey(session: $0.key) })
+        needsYouShadow.submit(sessions: sessions, interactions: interactions, mutes: mutes, quiet: quiet,
+                              multiHub: model.isMultiHub, revision: feed.revision)
+        return 0
+    }
+
     #if DEBUG && os(iOS)
     func shadowPresentation(_ groups: [SpaceGroup]) -> AgentSortPresentation {
         guard sortShadow.enabled else { return .init() }
@@ -395,6 +409,7 @@ struct AgentsList: View {
             waiting: AgentsNeedsYou.waiting(base)) // a folded child's card sits under its parent; a subtask the hub did not fold stays its own row
         let _ = (lookup.needsYou = needsYouCount(waiting))
         let needsYou = AgentsNeedsYou.inNeedsYouScope(quick) ? waiting : []
+        let _ = needsYouShadowSubmit(sessions: sessions, interactions: feed.following ? feed.interactions : model.scopedInteractions)
         let interactions = needsYou.flatMap(\.cards)
         let unreadShown = projection.unread
         let byHost = projection.byHost
@@ -731,6 +746,7 @@ struct AgentsList: View {
                 #if DEBUG && os(iOS)
                 sortShadow.enable()
                 #endif
+                needsYouShadow.enable()
                 feed.follow(model)
                 // The list rests with the field folded, a band down from its top: that is still the top (`atTop`); counted
                 // as read down, a change at launch kept a row and threw the list ~350 pt down (SearchOpenTests).

@@ -414,6 +414,7 @@ go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
 go server/internal/assistant/memorycontrols/provenance core
+go server/internal/assistant/memorycontrols/provenance/provenancestore core
 go server/internal/assistant/memorycontrols/purge core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorylab core
@@ -818,6 +819,7 @@ go server/internal/depguard core
 go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devices/devicestest core
+go server/internal/devices/heldstore core
 go server/internal/devices/maintenance core
 go server/internal/devices/usagestore core
 go server/internal/devicewire core

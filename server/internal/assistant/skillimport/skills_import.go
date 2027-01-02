@@ -14,11 +14,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -165,9 +165,9 @@ func (c *Component) recordImportProvenance(ctx context.Context, target skillImpo
 	}
 	switch {
 	case in.Op == "install" && out.Status == "installed":
-		if len(in.Archive) > db.ArtifactSkillArchiveMaxRawBytes {
+		if len(in.Archive) > provenancestore.ArtifactSkillArchiveMaxRawBytes {
 			c.host.Logf("provenance: skipping skill snapshot %s: archive %d bytes exceeds %d-byte provenance limit",
-				out.Name, len(in.Archive), db.ArtifactSkillArchiveMaxRawBytes)
+				out.Name, len(in.Archive), provenancestore.ArtifactSkillArchiveMaxRawBytes)
 			return
 		}
 		req := provenance.NewWriteRequest(
@@ -195,8 +195,8 @@ func (c *Component) SyncSkillArchive(ctx context.Context, sessionRef, name strin
 	if expectedName == "" || len(rawArchive) == 0 || len(rawArchive) > assistantskills.MaxImportZIP {
 		return provenance.GuardDecision{}, &rpc.Error{Code: "skill_import_request", Message: "invalid skill archive for sync"}
 	}
-	if len(rawArchive) > db.ArtifactSkillArchiveMaxRawBytes {
-		return provenance.GuardDecision{}, db.ErrArtifactContentTooLarge
+	if len(rawArchive) > provenancestore.ArtifactSkillArchiveMaxRawBytes {
+		return provenance.GuardDecision{}, provenancestore.ErrArtifactContentTooLarge
 	}
 	target, err := c.skillImportTarget(ctx)
 	if err != nil {

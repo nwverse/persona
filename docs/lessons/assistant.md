@@ -1326,6 +1326,14 @@ nothing, a command named as a read also counts as one (`larkCLINamedRead`): a sh
 list only) starts with fetch, agenda, search, list, get or mget, and a generated method named list, get, search, mget or
 batch_get. Every other name, sends, replies, reactions, create and update included, stays a write.
 
+## lark-cli reads its flags twice, and the two readings differ (#53177)
+
+Cobra first looks for the command, knowing no switches: every bare `--name` or `-x` skips the next word, and a cluster
+such as `-ho` skips none. pflag then parses the flags for that command, and there `-ho out` does take `out`. So
+`-ho api out GET /x`, `-h -o api out GET /x` and `-h GET api /x` all run `api GET /x`. A parser that follows only pflag
+reads another route and misses its deny rule. Returning "unclassified" is not a refusal either: Full access lets such a
+call run, so the gate must return a deny reason. Check a new form against the real binary with `--dry-run`, offline.
+
 ## One `$?` in a literal loop made its lark-cli reads writes (#11193)
 
 `literalLarkLoopCommands` binds a literal `for` list into each lark-cli call so a variable path such as

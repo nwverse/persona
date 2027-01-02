@@ -171,6 +171,42 @@ func TestBrowserLinuxCDPLocalization(t *testing.T) {
 	}
 }
 
+func TestBrowserWindowsLocalization(t *testing.T) {
+	cases := []struct {
+		key  string
+		args Args
+	}{
+		{"rpc_windows_missing", nil},
+		{"rpc_windows_already_installed", nil},
+		{"rpc_windows_desktop_locked", nil},
+		{"rpc_windows_desktop_away", nil},
+		{"rpc_windows_install_step", nil},
+		{"rpc_windows_winget_missing", nil},
+		{"rpc_windows_install_manual", Args{"detail": "exit status 1"}},
+		{"rpc_windows_open_step", nil},
+		{"rpc_windows_ego_browser_missing", nil},
+		{"rpc_windows_cookies_unreadable", nil},
+		{"rpc_windows_secret_fill", nil},
+	}
+	for _, tc := range cases {
+		original := T(En, "hub-browser."+tc.key, tc.args)
+		for _, lang := range []Lang{En, ZhHans, Ja} {
+			want := T(lang, "hub-browser."+tc.key, tc.args)
+			if got := ComputerText(lang, original); got != want {
+				t.Errorf("%s %s ComputerText = %q, want %q", lang, tc.key, got, want)
+			}
+			raw := &proto.Browser{Note: original, Job: &proto.ComputerJob{Kind: "install", State: "failed", Step: original, Error: original}}
+			status := BrowserStatus(lang, raw)
+			if status.Note != want || status.Job.Error != want || status.Job.Step != want {
+				t.Errorf("%s %s BrowserStatus = %+v, want %q", lang, tc.key, status, want)
+			}
+		}
+		if got := BrowserStatus("", &proto.Browser{Note: original}); got.Note != original {
+			t.Errorf("%s empty lang changed canonical note: got %q, want %q", tc.key, got.Note, original)
+		}
+	}
+}
+
 func TestBrowserDesktopAwayLanguages(t *testing.T) {
 	const original = "这台 Mac 的桌面无人登录（停留在登录界面），ego lite 无法启动。请到这台 Mac 本机或通过屏幕共享登录桌面后再试"
 	raw := &proto.Browser{Desktop: "away", Note: original}
