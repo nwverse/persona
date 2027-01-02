@@ -24,12 +24,13 @@ import (
 func TestHarnessProgramsOnAChannel(t *testing.T) {
 	const key = "fake-gateway-key"
 	gw := fakegateway.New(t, key)
+	// Codex adds /responses to its address, so the channel names the one its Responses API is at, as in Add provider.
 	channel := models.StoredChannel{Name: "team", DisplayName: "Team Gateway", BaseURL: gw.URL, Auth: "bearer", Share: models.ShareAll,
-		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}, {Protocol: proto.ProtocolOpenAIResponses}},
+		Endpoints: []proto.ChannelEndpoint{{Protocol: proto.ProtocolAnthropicMessages}, {Protocol: proto.ProtocolOpenAIResponses, BaseURL: gw.URL + "/v1"}},
 		Models:    []proto.ChannelModel{{Canonical: "claude-opus-5-5"}, {Canonical: "gpt-6.1-sol"}}}
 	// alias is the launcher the channel makes for runtime, as a computer gets it once model is picked.
 	alias := func(runtime, model string) proto.ManagedLauncher {
-		for _, r := range channel.Runs(models.BuiltinRuntimeCaps()) {
+		for _, r := range channel.Runs(models.MergeRuntimeCaps(models.BuiltinRuntimeCaps(), nil)) {
 			if r.Runtime == runtime && r.API == "" {
 				l := channel.Alias(r).ManagedLauncher
 				l.APIKey, l.Model = key, model
