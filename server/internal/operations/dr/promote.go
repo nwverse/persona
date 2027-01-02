@@ -3,6 +3,7 @@ package dr
 import (
 	"bytes"
 	"context"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -441,7 +442,7 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 		}
 	}
 
-	hubTarget, mgrTarget, hasMgr, err := resolveTargets(opts.targetOpts)
+	hubTarget, mgrTarget, hasMgr, err := resolveLiveTargets(ctx, opts.targetOpts)
 	if err != nil {
 		return promoteResult{}, err
 	}
@@ -768,27 +769,116 @@ func verifyExistingInPlaceTLSPair(home string) (string, error) {
 	return pin, nil
 }
 
+const artifactLinkSealInfo = "persona/artifacts/link-seal/v1"
+
+func verifyHubSealingKey(ctx context.Context, conn *pgx.Conn, keyPath string) error {
+	var rawKey []byte
+	if keyPath != "" {
+		var err error
+		rawKey, err = secretkey.ReadKey(keyPath)
+		if err != nil {
+			return fmt.Errorf("verify runtime hub secret.key: %w", err)
+		}
+		defer clear(rawKey)
+	}
+
+	var directSealed []struct {
+		source string
+		value  string
+	}
+	for _, spec := range []struct {
+		table, col string
+	}{
+		{"peers", "token"},
+		{"connector_credentials", "token"},
+	} {
+		var hasCol bool
+		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND attnum > 0 AND NOT attisdropped)`, "public."+spec.table, spec.col).Scan(&hasCol); err != nil {
+			return err
+		}
+		if !hasCol {
+			continue
+		}
+		rows, err := conn.Query(ctx, `SELECT `+spec.col+` FROM `+spec.table+` WHERE `+spec.col+` <> ''`)
+		if err != nil {
+			return err
+		}
+		vals, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		for _, v := range vals {
+			directSealed = append(directSealed, struct {
+				source string
+				value  string
+			}{spec.table + "." + spec.col, v})
+		}
+	}
+
+	var artifactSealed []string
+	var hasArtifactsCol bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('public.published_artifacts') AND attname = 'token_sealed' AND attnum > 0 AND NOT attisdropped)`).Scan(&hasArtifactsCol); err != nil {
+		return err
+	}
+	if hasArtifactsCol {
+		rows, err := conn.Query(ctx, `SELECT token_sealed FROM published_artifacts WHERE token_sealed <> ''`)
+		if err != nil {
+			return err
+		}
+		var errCollect error
+		artifactSealed, errCollect = pgx.CollectRows(rows, pgx.RowTo[string])
+		if errCollect != nil {
+			return errCollect
+		}
+	}
+
+	totalSealed := len(directSealed) + len(artifactSealed)
+	if totalSealed == 0 {
+		return nil
+	}
+	if len(rawKey) == 0 {
+		return fmt.Errorf("hub database contains %d sealed credential(s), but runtime hub secret.key is missing (provide --home with the synced secret.key)", totalSealed)
+	}
+	for i, item := range directSealed {
+		if _, err := secretkey.OpenWith(rawKey, item.value); err != nil {
+			return fmt.Errorf("runtime hub secret.key cannot decrypt %s value #%d", item.source, i+1)
+		}
+	}
+	if len(artifactSealed) > 0 {
+		derived, err := hkdf.Key(sha256.New, rawKey, nil, artifactLinkSealInfo, secretkey.Size)
+		if err != nil {
+			return fmt.Errorf("derive hub artifact sealing key: %w", err)
+		}
+		defer clear(derived)
+		for i, sealed := range artifactSealed {
+			if _, err := secretkey.OpenWith(derived, sealed); err != nil {
+				return fmt.Errorf("runtime hub secret.key cannot decrypt published_artifacts.token_sealed value #%d", i+1)
+			}
+		}
+	}
+	return nil
+}
+
 func verifyInPlaceHomeKeys(ctx context.Context, home string, hasMgr bool, mgrConn, hubConn *pgx.Conn, mgrSealingKeyFP string) error {
-	var homeAbs string
+	var homeAbs, hubKeyPath string
 	if home != "" {
 		var err error
 		homeAbs, err = filepath.Abs(home)
 		if err != nil {
 			return err
 		}
-		hubKeyPath := filepath.Join(homeAbs, managerconf.SecretKey)
-		if fi, err := os.Lstat(hubKeyPath); err == nil {
+		candidate := filepath.Join(homeAbs, managerconf.SecretKey)
+		if fi, err := os.Lstat(candidate); err == nil {
 			if !fi.Mode().IsRegular() {
 				return fmt.Errorf("runtime hub %s is not a regular file", managerconf.SecretKey)
 			}
-			raw, err := secretkey.ReadKey(hubKeyPath)
-			if err != nil {
-				return fmt.Errorf("verify runtime hub secret.key: %w", err)
-			}
-			clear(raw)
+			hubKeyPath = candidate
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("inspect runtime hub secret.key: %w", err)
 		}
+	}
+	if err := verifyHubSealingKey(ctx, hubConn, hubKeyPath); err != nil {
+		return err
 	}
 
 	if !hasMgr {
@@ -1336,7 +1426,7 @@ func runUnquarantineOp(ctx context.Context, opts unquarantineOpts) (unquarantine
 	if operator == "" {
 		operator = "dr-cli"
 	}
-	hubTarget, mgrTarget, hasMgr, err := resolveTargets(opts.targetOpts)
+	hubTarget, mgrTarget, hasMgr, err := resolveLiveTargets(ctx, opts.targetOpts)
 	if err != nil {
 		return unquarantineResult{}, err
 	}
@@ -1465,7 +1555,7 @@ func resolveManagerOrCombinedTarget(ctx context.Context, opts targetOpts) (backu
 	if opts.managerDatabaseURL != "" {
 		return backup.MakeTarget("manager", opts.managerDatabaseURL, opts.managerContainer, "persona-postgres")
 	}
-	hubTarget, mgrTarget, hasMgr, err := resolveTargets(opts)
+	hubTarget, mgrTarget, hasMgr, err := resolveLiveTargets(ctx, opts)
 	if err != nil {
 		return backup.Target{}, err
 	}

@@ -396,7 +396,7 @@ func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	hubTarget, mgrTarget, hasMgr, err := resolveTargets(tOpts)
+	hubTarget, mgrTarget, hasMgr, err := resolveLiveTargets(ctx, tOpts)
 	if err != nil {
 		return redactCommandError(err, tOpts, keySpec{})
 	}

@@ -596,6 +596,49 @@ func resolveTargets(opts targetOpts) (backup.Target, backup.Target, bool, error)
 	return hub, mgr, true, nil
 }
 
+// resolveLiveTargets resolves the hub and optional separate manager database for live DR
+// operations (--in-place promote, status, uncertain, unquarantine). Unlike resolveTargets
+// (which enforces whole-install separate-database discovery for archives), it also supports
+// combined single-database homes where manager tables live in the hub database.
+func resolveLiveTargets(ctx context.Context, opts targetOpts) (backup.Target, backup.Target, bool, error) {
+	if opts.databaseURL != "" {
+		return resolveTargets(opts)
+	}
+	hub, mgr, err := backup.Discover(backup.Options{
+		Home: opts.home, DatabaseURL: opts.databaseURL, ManagerDatabaseURL: opts.managerDatabaseURL,
+		HubDockerContainer: opts.hubContainer, ManagerDockerContainer: opts.managerContainer, BundleHome: opts.bundleHome,
+	})
+	if err == nil {
+		// backup.Discover synthesizes "<hub>_manager" when manager.json has no own URL/name.
+		// If that derived database does not exist and the hub database itself holds manager DR
+		// tables, treat this home as a combined single-database layout.
+		exists, existsErr := backup.DatabaseExists(ctx, mgr, mgr.Database)
+		if existsErr == nil && !exists {
+			if combined, cErr := hasManagerDRTables(ctx, hub, hub.Database); cErr == nil && combined {
+				return hub, backup.Target{}, false, nil
+			}
+		}
+		return hub, mgr, true, nil
+	}
+	// When manager.json explicitly names the same database as hub.json, backup.Discover rejects
+	// the shared database; fall back to DiscoverDevelopment only for that shared-database case
+	// (never bypassing assistant.external or missing config errors).
+	if !strings.Contains(err.Error(), "separate databases") {
+		return backup.Target{}, backup.Target{}, false, err
+	}
+	devHub, devMgr, shared, devErr := backup.DiscoverDevelopment(backup.Options{
+		Home: opts.home, DatabaseURL: opts.databaseURL, ManagerDatabaseURL: opts.managerDatabaseURL,
+		HubDockerContainer: opts.hubContainer, ManagerDockerContainer: opts.managerContainer, BundleHome: opts.bundleHome,
+	})
+	if devErr != nil {
+		return backup.Target{}, backup.Target{}, false, err
+	}
+	if shared {
+		return devHub, backup.Target{}, false, nil
+	}
+	return devHub, devMgr, true, nil
+}
+
 func redactCommandError(err error, tOpts targetOpts, key keySpec) error {
 	if err == nil {
 		return nil

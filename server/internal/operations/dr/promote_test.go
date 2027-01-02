@@ -858,11 +858,24 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	if err := hubDB.PutSetting(ctx, "hub.event_log", map[string]any{"seq": 99}); err != nil {
 		t.Fatal(err)
 	}
+	hubKey, err := secretkey.Fresh()
+	if err != nil {
+		t.Fatal(err)
+	}
 	hubConn, err := backup.Connect(ctx, hubT, hubName, "dr-inplace-seed")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := hubConn.Exec(ctx, `UPDATE bus_identities SET bus_epoch = 6, writer_epoch = 4 WHERE id = 'assistant'`); err != nil {
+		_ = hubConn.Close(ctx)
+		t.Fatal(err)
+	}
+	sealedPeerTok, err := secretkey.SealWith(hubKey, "peer-secret-token")
+	if err != nil {
+		_ = hubConn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err := hubConn.Exec(ctx, `INSERT INTO peers (hub_id, name, fp, token, credential_id) VALUES ('peer-1', 'Peer 1', 'fp-1', $1, 'cred-1')`, sealedPeerTok); err != nil {
 		_ = hubConn.Close(ctx)
 		t.Fatal(err)
 	}
@@ -890,10 +903,6 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	}
 
 	home := t.TempDir()
-	hubKey, err := secretkey.Fresh()
-	if err != nil {
-		t.Fatal(err)
-	}
 	mgrKey, err := secretkey.Fresh()
 	if err != nil {
 		t.Fatal(err)
@@ -994,12 +1003,39 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	}
 	assertNoDBMutations(t, "wrong-sealing-key")
 
-	// Explicit --database-url/--manager-database-url WITHOUT --home must also fail closed when manager DB has sealing_key/sealed values.
+	// Explicit --database-url/--manager-database-url WITHOUT --home must also fail closed when hub or manager DB has sealed credentials.
 	err = Run(ctx, []string{"promote", "--in-place", "--database-url", hubURL, "--manager-database-url", mgrURL, "--json"}, &out, &errOut)
-	if err == nil || !strings.Contains(err.Error(), "sealing_key") {
-		t.Fatalf("expected sealing_key failure when --home is omitted for sealed manager DB, got %v", err)
+	if err == nil || (!strings.Contains(err.Error(), "secret.key") && !strings.Contains(err.Error(), "sealing_key")) {
+		t.Fatalf("expected sealing key failure when --home is omitted for sealed DBs, got %v", err)
 	}
-	assertNoDBMutations(t, "no-home-sealed-manager")
+	assertNoDBMutations(t, "no-home-sealed-dbs")
+
+	// Missing hub secret.key under --home when hub DB contains sealed peer/connector credentials must fail closed with zero DB mutations.
+	hubKeyFile := filepath.Join(home, "secret.key")
+	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(hubKeyFile); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "hub secret.key is missing") {
+		t.Fatalf("expected missing hub secret.key failure, got %v", err)
+	}
+	assertNoDBMutations(t, "missing-hub-sealing-key")
+
+	// Wrong hub secret.key under --home must also fail closed with zero DB mutations.
+	if err := secretkey.WriteKeys(hubKeyFile, wrongMgrKey); err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, []string{"promote", "--in-place", "--home", home, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "cannot decrypt peers.token") {
+		t.Fatalf("expected mismatched hub secret.key decrypt failure, got %v", err)
+	}
+	assertNoDBMutations(t, "wrong-hub-sealing-key")
+	if err := secretkey.WriteKeys(hubKeyFile, hubKey); err != nil {
+		t.Fatal(err)
+	}
 
 	// Corrupt secret.key.prev also fails closed with zero DB mutations even when primary secret.key matches.
 	if err := secretkey.WriteKeys(filepath.Join(home, "managers", "assistant", "secret.key"), mgrKey); err != nil {
@@ -1216,12 +1252,15 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	combDB.Close()
 
 	combHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(combHome, "hub.json"), []byte(`{"database_url":"`+combURL+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := secretkey.WriteKeys(filepath.Join(combHome, "secret.key"), combKey); err != nil {
 		t.Fatal(err)
 	}
 
-	// Combined single-DB in-place promote with text output (non-JSON), also verifying that a post-commit
-	// event-mode tagging error does NOT abort hub fencing or fail the promotion.
+	// Combined single-DB in-place promote via --home discovery (no --database-url), with text output,
+	// also verifying that a post-commit event-mode tagging error does NOT abort hub fencing or fail the promotion.
 	origTagMode := tagDRPromoteMode
 	var tagCalls atomic.Int64
 	tagDRPromoteMode = func(context.Context, backup.Target, string, int64, string) error {
@@ -1231,12 +1270,12 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	out.Reset()
 	errOut.Reset()
 	combPromoteErr := Run(ctx, []string{
-		"promote", "--in-place", "--home", combHome, "--database-url", combURL,
+		"promote", "--in-place", "--home", combHome,
 		"--self-hub-id", "hub-comb-ip", "--operator", "ops-comb",
 	}, &out, &errOut)
 	tagDRPromoteMode = origTagMode
 	if combPromoteErr != nil {
-		t.Fatalf("combined single-DB in-place promote must not fail on post-commit event tagging error: %v stderr=%s", combPromoteErr, errOut.String())
+		t.Fatalf("combined single-DB in-place promote via --home failed: %v stderr=%s", combPromoteErr, errOut.String())
 	}
 	if tagCalls.Load() != 2 {
 		t.Fatalf("expected post-commit event mode tagging attempted for both manager and hub, got %d", tagCalls.Load())
@@ -1245,9 +1284,10 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 		t.Fatalf("unexpected text output for in-place promote: %s", out.String())
 	}
 
+	// Verify status, uncertain list/resolve, and unquarantine all work on combined single-DB via --home alone.
 	out.Reset()
-	if err := Run(ctx, []string{"status", "--database-url", combURL, "--json"}, &out, &errOut); err != nil {
-		t.Fatalf("dr status on combined DB after in-place promote failed: %v", err)
+	if err := Run(ctx, []string{"status", "--home", combHome, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr status on combined DB via --home failed: %v", err)
 	}
 	var combSt drStatusReport
 	if err := json.Unmarshal(out.Bytes(), &combSt); err != nil {
@@ -1255,5 +1295,28 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	}
 	if !combSt.Hub.Quarantine.Active || combSt.Manager == nil || !combSt.Manager.Quarantine.Active || combSt.Manager.UnresolvedUncertain != 1 {
 		t.Fatalf("unexpected combined DB status after in-place promote: %+v", combSt)
+	}
+	out.Reset()
+	if err := Run(ctx, []string{"uncertain", "list", "--state", "uncertain", "--home", combHome, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr uncertain list on combined DB via --home failed: %v", err)
+	}
+	var combList uncertainListResult
+	if err := json.Unmarshal(out.Bytes(), &combList); err != nil || len(combList.Items) != 1 {
+		t.Fatalf("unexpected combined DB uncertain list: %+v err=%v", combList, err)
+	}
+	out.Reset()
+	if err := Run(ctx, []string{
+		"uncertain", "resolve", "--seq", formatInt64(combList.Items[0].Seq), "--state", "discarded",
+		"--operator", "ops-comb", "--note", "combined verified", "--home", combHome, "--json",
+	}, &out, &errOut); err != nil {
+		t.Fatalf("dr uncertain resolve on combined DB via --home failed: %v", err)
+	}
+	out.Reset()
+	if err := Run(ctx, []string{"unquarantine", "--confirm", "--operator", "ops-comb", "--home", combHome, "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("dr unquarantine on combined DB via --home failed: %v", err)
+	}
+	var combUnq unquarantineResult
+	if err := json.Unmarshal(out.Bytes(), &combUnq); err != nil || !combUnq.HubCleared || !combUnq.ManagerCleared || combUnq.UnresolvedUncertain != 0 {
+		t.Fatalf("unexpected combined DB unquarantine result: %+v err=%v", combUnq, err)
 	}
 }
