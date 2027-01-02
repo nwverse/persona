@@ -7885,14 +7885,17 @@ test('Stop pressed while Send now waits for the record: one cut, and nothing goe
 })
 
 test('Stop does not wait for the record', async t => {
-  const { fx, call, taken, cuts } = await realQueue(t)
+  // Keep workClock frozen so any accidental awaitExported() call would wait the full 5 s recordMs
+  // instead of returning early.
+  const { fx, call, taken, record, cuts } = await realQueue(t, {}, { workClock: () => 0 })
   fx.setControl({ real: { recordMs: 5000 } })
   await call('session.queue.send_now')
   await until('the first is out', () => taken().includes('First'), SLOW)
   const before = Date.now()
   await call('session.interrupt', { interactive: true })
   assert.equal(cuts(), 2)
-  assert.ok(Date.now() - before < 800, `${Date.now() - before} ms`)
+  assert.deepEqual(record(), ['Opening turn'])
+  assert.ok(Date.now() - before < 2_500, `${Date.now() - before} ms`)
   await until('stopped', () => fx.runtime.idle(), SLOW)
   await until('nothing waits', () => !fx.row()?.queued, SLOW)
   assert.deepEqual(taken(), ['Opening turn', 'First'])
@@ -7921,27 +7924,105 @@ test('Send now on the next message, pressed while the first is still being prepa
 })
 
 test('Stop right after a cut does not wait either, when the record never comes', async t => {
-  const { fx, call, taken, cuts } = await realQueue(t, { hidden: 'First' })
+  let clock = 0
+  let clockReads = 0
+  const { fx, call, taken, cuts } = await realQueue(t, { hidden: 'First' }, {
+    exportPollMs: 60_000,
+    workClock: () => { clockReads++; return clock },
+  })
   await call('session.queue.send_now')
   await until('the first is out', () => taken().includes('First'), SLOW)
   fx.setControl({ real: { recordMs: 5000 } })
+  const entered = clockReads
   const pressed = call('session.queue.send_now').catch(() => {})
+  await until('send now entered the record wait', () => clockReads >= entered + 3, SLOW)
+  clock = 1_000
   await until('the second cut', () => cuts() === 2, SLOW)
+  // Keep workClock frozen at 1_000: if Stop waited on any post-cut record budget (or recordMs: 5000),
+  // it would either hang forever or take >= 5 s.
   const before = Date.now()
   await call('session.interrupt')
   await until('stopped', () => fx.runtime.idle(), SLOW)
-  assert.ok(Date.now() - before < 600, `${Date.now() - before} ms`)
+  assert.ok(Date.now() - before < 2_500, `${Date.now() - before} ms`)
   await pressed
 })
 
 test('Send now waits a second for the record of a turn, before and after the cut together', async t => {
-  const { call, taken } = await realQueue(t, { hidden: 'First' })
+  let clock = 0
+  let clockReads = 0
+  const { fx, call, taken, cuts } = await realQueue(t, { hidden: 'First' }, {
+    exportPollMs: 60_000,
+    workClock: () => { clockReads++; return clock },
+  })
   await call('session.queue.send_now')
   await until('the first is out', () => taken().includes('First'), SLOW)
-  const before = Date.now()
-  await call('session.queue.send_now')
-  await until('the second is out', () => taken().includes('Second'), SLOW)
-  assert.ok(Date.now() - before < 1700, `${Date.now() - before} ms`)
+  clock = 10_000
+  const entered = clockReads
+  const pressed = call('session.queue.send_now')
+  await until('send now entered the record wait', () => clockReads >= entered + 3, SLOW)
+  clock = 10_999
+  const beforeExpiry = clockReads
+  await until('still polling 1 ms before the 1 s budget expires', () => clockReads >= beforeExpiry + 4, SLOW)
+  assert.equal(cuts(), 1)
+  // Expire the 1 s budget and keep workClock frozen: post-cut awaitExported must share the same
+  // turn.exportedBy deadline (0 ms extra wait) rather than starting a second 1 s budget.
+  clock = 11_000
+  await pressed
+  await until('the second cut', () => cuts() === 2, SLOW)
+  await until('the second is out without any second wait budget', () => taken().includes('Second'), SLOW)
+  assert.deepEqual(taken(), ['Opening turn', 'First', 'Second'])
+  await until('the first stays unconfirmed', () => fx.row()?.queued?.join() === 'First' && fx.row().queued_unconfirmed?.join() === '0', SLOW)
+})
+
+test('Send now clamps record-wait backoff to the remaining budget and Stop wakes an in-flight wait', async t => {
+  // 1. A slow export poll near the end of the 1 s budget must clamp its 10 + 4 * readMs sleep to
+  // remaining = by - now (and break immediately once remaining <= 0) instead of sleeping 4x past by.
+  let stalledReads = 0
+  let armStall = false
+  const first = await realQueue(t, { hidden: 'First' }, {
+    exportPollMs: 60_000,
+    workClock: () => {
+      if (!armStall) return 0
+      stalledReads++
+      // Call 1 captures by = 10_000 + 1_000 = 11_000; call 2 is at = 10_000; call 3 is now after
+      // notExported() simulating a 990 ms stall (old unclamped 10 + 4 * 990 = 3_970 ms sleep);
+      // call 4+ reaches 11_000 so the clamped 10 ms sleep exits right on budget.
+      if (stalledReads <= 2) return 10_000
+      if (stalledReads === 3) return 10_990
+      return 11_000
+    },
+  })
+  await first.call('session.queue.send_now')
+  await until('the first is out', () => first.taken().includes('First'), SLOW)
+  armStall = true
+  const beforeClamped = Date.now()
+  await first.call('session.queue.send_now')
+  await until('the second is out without unclamped 4x backoff overshoot', () => first.taken().includes('Second'), SLOW)
+  assert.ok(Date.now() - beforeClamped < 2_000, `${Date.now() - beforeClamped} ms`)
+
+  // 2. When a slow poll leaves awaitExported sleeping for most of the 1 s budget, Stop wakes it at once.
+  let stopReads = 0
+  let armStopSleep = false
+  const second = await realQueue(t, { hidden: 'First' }, {
+    exportPollMs: 60_000,
+    workClock: () => {
+      if (!armStopSleep) return 0
+      stopReads++
+      // Call 1 captures by = 11_000; call 2 is at = 10_000; call 3 is now = 10_200 -> remaining = 800 ms,
+      // sleep = min(800, 10 + 4 * 200) = 800 ms. Keep returning 10_200 until Stop wakes it.
+      return stopReads <= 2 ? 10_000 : 10_200
+    },
+  })
+  await second.call('session.queue.send_now')
+  await until('the first is out in stop test', () => second.taken().includes('First'), SLOW)
+  armStopSleep = true
+  const pressed = second.call('session.queue.send_now').catch(() => {})
+  await until('awaitExported entered its 800 ms sleep', () => stopReads >= 3, SLOW)
+  await second.call('session.interrupt', { interactive: true })
+  const afterInterrupt = Date.now()
+  await pressed
+  assert.ok(Date.now() - afterInterrupt < 400, `${Date.now() - afterInterrupt} ms`)
+  await until('stopped cleanly', () => second.fx.runtime.idle() && !second.fx.row()?.queued, SLOW)
 })
 
 test('a message withdrawn while Send now waits for the record cuts nothing', async t => {
